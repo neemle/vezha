@@ -1,5 +1,11 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
 use crate::testing::{
-    InMemoryIdentity, block_on, port_contract_identity_admin, port_contract_token_verifier,
+    InMemoryIdentity, ManualClock, block_on, port_contract_identity_admin,
+    port_contract_token_lifetime, port_contract_token_verifier,
 };
 use crate::{
     AdminToken, AdminVerdict, IdentityAdmin, IdentityError, IdentityErrorKind, IdentityStep,
@@ -281,4 +287,80 @@ fn secrets_stay_out_of_debug_output() {
     ] {
         assert!(!shown.contains("s3cret"), "{shown}");
     }
+}
+
+/// A `wait` for the contract suites: moves the clock by hand.
+fn clock_wait(
+    clock: &Arc<ManualClock>,
+) -> impl Fn(Duration) -> Pin<Box<dyn Future<Output = ()>>> + use<> {
+    let clock = clock.clone();
+    move |d: Duration| {
+        clock.advance_seconds(i64::try_from(d.as_secs()).unwrap());
+        Box::pin(async {})
+    }
+}
+
+#[test]
+fn the_double_passes_the_token_lifetime_contract_on_its_clock() {
+    let clock = Arc::new(ManualClock::at_unix(1_800_000_000));
+    let idp = InMemoryIdentity::with_clock(clock.clone());
+    let wait = clock_wait(&clock);
+    block_on(port_contract_token_lifetime(
+        &idp,
+        &idp,
+        "lifetime@example.test",
+        &wait,
+    ));
+}
+
+#[test]
+fn an_access_token_lives_for_its_expires_in_to_the_second_and_a_refresh_gives_a_new_lifetime() {
+    let clock = Arc::new(ManualClock::at_unix(1_800_000_000));
+    let idp = InMemoryIdentity::with_clock(clock.clone());
+    let id = idp.seed_user("u@example.test", "pw-1", "U", true);
+    block_on(async {
+        let first = idp
+            .exchange_token(&password("u@example.test", "pw-1"))
+            .await
+            .unwrap();
+        assert_eq!(first.expires_in, 300);
+        clock.advance_seconds(299);
+        assert!(
+            idp.userinfo(&first.access_token).await.is_ok(),
+            "one second left"
+        );
+        assert_eq!(
+            idp.verify_admin_role(&first.access_token).await,
+            AdminVerdict::Admin
+        );
+        // a refresh at that moment starts a new lifetime; the old access token still ends on its own deadline
+        let second = idp
+            .exchange_token(&TokenGrant::RefreshToken {
+                refresh_token: first.refresh_token.clone(),
+            })
+            .await
+            .unwrap();
+        clock.advance_seconds(1);
+        let err = idp.userinfo(&first.access_token).await.unwrap_err();
+        assert_eq!(
+            (err.step, err.kind),
+            (IdentityStep::Userinfo, IdentityErrorKind::Rejected),
+            "at the deadline itself"
+        );
+        assert_eq!(
+            idp.verify_admin_role(&first.access_token).await,
+            AdminVerdict::NotAdmin
+        );
+        assert!(
+            idp.userinfo(&second.access_token).await.is_ok(),
+            "the new token has its own 300 s"
+        );
+        clock.advance_seconds(299);
+        assert!(idp.userinfo(&second.access_token).await.is_err());
+        // a shortcut token follows the same clock
+        let shortcut = idp.issue_access_token(&id);
+        assert!(idp.userinfo(&shortcut).await.is_ok());
+        clock.advance_seconds(300);
+        assert!(idp.userinfo(&shortcut).await.is_err());
+    });
 }

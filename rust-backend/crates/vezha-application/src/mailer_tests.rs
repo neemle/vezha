@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use crate::testing::{RecordingMailer, block_on, port_contract_mailer};
+use crate::testing::{
+    RecordingMailer, block_on, port_contract_mailer, port_contract_mailer_delivery,
+};
 use crate::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 
 fn mail(to: &str) -> Mail {
@@ -108,4 +110,27 @@ fn mail_errors_read_as_text() {
         detail: "d".to_string(),
     };
     assert_eq!(failed.to_string(), "mail failed at TimedOut: d");
+}
+
+#[test]
+fn the_double_passes_the_delivery_contract_and_records_what_it_delivered_once() {
+    let mailer = RecordingMailer::new();
+    let outbox = || mailer.sent();
+    block_on(port_contract_mailer_delivery(
+        &mailer,
+        "someone@example.test",
+        &outbox,
+    ));
+    assert_eq!(
+        mailer.sent().len(),
+        2,
+        "the two valid mails of the suite, once each"
+    );
+    // the suite does not assume an empty outbox
+    block_on(port_contract_mailer_delivery(
+        &mailer,
+        "someone@example.test",
+        &outbox,
+    ));
+    assert_eq!(mailer.sent().len(), 4);
 }

@@ -1,16 +1,23 @@
 //! The event bus double: an in-process NATS. Subjects match by the NATS rules, every matching subscription gets a copy,
 //! a request with no matching subscription fails at once with `NoResponders` (the server's 503), and the wait for a
-//! reply has NO timer: a test makes a pending request time out with [`InMemoryBus::expire_requests`].
+//! reply has no timer of its own: a test makes a pending request time out with [`InMemoryBus::expire_requests`] (all of them) or,
+//! on a bus made with [`InMemoryBus::with_clock`], moves the clock and calls [`InMemoryBus::expire_due_requests`] (those whose
+//! `timeout` has passed: the same rule the real bus applies with its timer).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use vezha_domain::datetime::{self, Timestamp};
 
 use super::queue::Queue;
+use crate::clock::Clock;
 use crate::event_bus::{BusError, BusMessage, EventBus, Subscription};
 use crate::subjects::{Subject, SubjectPattern};
+
+/// A request timeout beyond a century is a century (the date arithmetic must not panic on `Duration::MAX`).
+const MAX_TIMEOUT_SECONDS: i64 = 100 * 365 * 24 * 3600;
 
 struct Sub {
     id: u64,
@@ -19,6 +26,8 @@ struct Sub {
 }
 
 struct Pending {
+    /// When the request times out, if the bus has a clock.
+    deadline: Option<Timestamp>,
     id: u64,
     queue: Arc<Queue<BusMessage>>,
 }
@@ -53,12 +62,43 @@ fn deliver(state: &State, message: &BusMessage) -> usize {
 #[derive(Default)]
 pub struct InMemoryBus {
     shared: Shared,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl InMemoryBus {
-    /// An empty bus.
+    /// An empty bus with no clock: a request waits until a reply, [`InMemoryBus::expire_requests`] or the bus going down.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty bus that stamps every request with its deadline (`clock.now()` plus `timeout`, rounded up to whole seconds) so
+    /// that [`InMemoryBus::expire_due_requests`] can time it out by the clock.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        InMemoryBus {
+            shared: Shared::default(),
+            clock: Some(clock),
+        }
+    }
+
+    /// Makes every request whose deadline has passed fail with `Timeout` (a deadline is passed when the clock is AT it or
+    /// beyond, like the real bus's timer); returns how many it timed out. Zero on a bus made without a clock.
+    pub fn expire_due_requests(&self) -> usize {
+        let Some(clock) = &self.clock else {
+            return 0;
+        };
+        let now = clock.now();
+        let state = lock(&self.shared);
+        let mut expired = 0;
+        for pending in &state.pending {
+            if pending
+                .deadline
+                .is_some_and(|deadline| datetime::millis_between(now, deadline) >= 0)
+            {
+                pending.queue.close();
+                expired += 1;
+            }
+        }
+        expired
     }
 
     /// Every message published so far, in order: plain publishes, replies and requests (a request carries its inbox in
@@ -201,7 +241,17 @@ impl EventBus for InMemoryBus {
                 pattern: SubjectPattern::exact(&inbox),
                 queue: queue.clone(),
             });
+            let deadline = self.clock.as_ref().map(|clock| {
+                let seconds = timeout
+                    .as_secs()
+                    .saturating_add(u64::from(timeout.subsec_nanos() > 0));
+                let seconds = i64::try_from(seconds)
+                    .unwrap_or(i64::MAX / 2)
+                    .min(MAX_TIMEOUT_SECONDS);
+                datetime::plus_seconds(clock.now(), seconds)
+            });
             state.pending.push(Pending {
+                deadline,
                 id,
                 queue: queue.clone(),
             });

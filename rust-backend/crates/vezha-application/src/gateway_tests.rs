@@ -4,14 +4,18 @@ use std::sync::Arc;
 use bytes::Bytes;
 use uuid::Uuid;
 
-use crate::testing::{InMemoryAgents, block_on, join2, port_contract_agent_gateway};
+use crate::testing::{
+    InMemoryAgents, block_on, join2, port_contract_agent_gateway,
+    port_contract_agent_gateway_tunnel,
+};
 use crate::{
     AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, Route, RoutingGateway,
-    SessionId, TunnelFrame, TunnelKind,
+    SessionId, TunnelEnd, TunnelFrame, TunnelKind,
 };
 
 const ONLINE: Uuid = Uuid::from_u128(1);
 const OFFLINE: Uuid = Uuid::from_u128(2);
+const REMOTE: Uuid = Uuid::from_u128(3);
 
 fn command(kind: i32) -> Command {
     Command {
@@ -45,10 +49,10 @@ fn the_double_passes_the_gateway_contract() {
 #[test]
 fn the_routing_gateway_passes_the_gateway_contract_over_two_doubles() {
     let local = agents();
-    let relay = Arc::new(InMemoryAgents::new());
+    let relay = Arc::new(InMemoryAgents::relay());
     relay.connect(ONLINE);
     let routing = RoutingGateway::new(local, Some(relay));
-    // OFFLINE is on neither side: the relay's double says Offline, like a relay whose bus has no responder
+    // OFFLINE is on neither side: the relay's double says NoResponders, like a relay whose bus has no responder
     block_on(port_contract_agent_gateway(&routing, ONLINE, OFFLINE));
 }
 
@@ -136,10 +140,14 @@ fn a_tunnel_carries_frames_both_ways_and_is_counted_until_it_ends() {
         );
 
         assert!(agents.push_from_agent(&session("s1"), frame("vnc", b"to-browser")));
-        assert_eq!(tunnel.rx.recv().await, Some(frame("vnc", b"to-browser")));
+        assert_eq!(tunnel.rx.recv().await, Ok(frame("vnc", b"to-browser")));
 
         agents.end_from_agent(&session("s1"));
-        assert_eq!(tunnel.rx.recv().await, None, "the agent ended it");
+        assert_eq!(
+            tunnel.rx.recv().await,
+            Err(TunnelEnd::AgentEndedSession),
+            "the agent ended it"
+        );
         assert!(!agents.tunnel_is_open(&session("s1")));
         assert_eq!(agents.live_session_counts(None).await.vnc, 0);
         assert!(
@@ -179,7 +187,7 @@ fn an_agent_that_goes_away_ends_its_tunnels() {
             .await
             .unwrap();
         agents.disconnect(ONLINE);
-        assert_eq!(tunnel.rx.recv().await, None);
+        assert_eq!(tunnel.rx.recv().await, Err(TunnelEnd::AgentStreamEnded));
         assert_eq!(agents.live_session_counts(None).await.terminals, 0);
     });
 }
@@ -276,7 +284,7 @@ fn with_no_relay_an_agent_that_is_not_here_is_not_connected() {
         let err = routing.send_command(OFFLINE, command(1)).await.unwrap_err();
         assert_eq!(
             err,
-            GatewayError::offline(Route::Unrouted, "Agent not connected")
+            GatewayError::no_responders(Route::Unrouted, "Agent not connected")
         );
         let err = routing
             .open_tunnel(OFFLINE, session("s"), TunnelKind::Terminal, Bytes::new())
@@ -285,7 +293,7 @@ fn with_no_relay_an_agent_that_is_not_here_is_not_connected() {
             .unwrap();
         assert_eq!(
             err,
-            GatewayError::offline(Route::Unrouted, "Agent not connected")
+            GatewayError::no_responders(Route::Unrouted, "Agent not connected")
         );
         assert!(routing.is_online(ONLINE).await);
         assert!(
@@ -298,7 +306,7 @@ fn with_no_relay_an_agent_that_is_not_here_is_not_connected() {
 #[test]
 fn routing_opens_a_tunnel_through_the_relay_when_the_agent_is_elsewhere() {
     let local = agents();
-    let relay = Arc::new(InMemoryAgents::new());
+    let relay = Arc::new(InMemoryAgents::relay());
     relay.connect(OFFLINE);
     let routing = RoutingGateway::new(local.clone(), Some(relay.clone()));
     block_on(async {
@@ -308,11 +316,214 @@ fn routing_opens_a_tunnel_through_the_relay_when_the_agent_is_elsewhere() {
             .unwrap();
         assert!(relay.tunnel_is_open(&session("r")));
         assert!(!local.tunnel_is_open(&session("r")));
-        // the local counters do not include a relayed session (the hub counts its own: `remote_sessions` is the
-        // relay implementation's business)
-        assert_eq!(routing.live_session_counts(None).await.terminals, 0);
+        // QA F3: a relayed session IS counted. DIFFERENTIAL against the hub: `AgentHub::count_live_sessions`
+        // (grpc_modes.rs) adds the sessions relayed over NATS whose browser socket is on this node (`remote_sessions`, filled
+        // by `track_remote_session` at ws.rs 701 and ws_terminal.rs 649) to the tunnels of its registry, and the dashboard
+        // counters (platform_admin_lists.rs 257 / 957) read that sum. The relay of the port cannot reach the hub's map, so
+        // the relay counts the tunnels IT opened and the routing gateway adds them.
+        assert_eq!(routing.live_session_counts(None).await.terminals, 1);
+        assert_eq!(
+            routing.live_session_counts(Some(OFFLINE)).await.terminals,
+            1,
+            "counted per server"
+        );
+        assert_eq!(routing.live_session_counts(Some(ONLINE)).await.terminals, 0);
         drop(tunnel);
+        assert_eq!(
+            routing.live_session_counts(None).await.terminals,
+            0,
+            "given back with the tunnel"
+        );
     });
+}
+
+#[test]
+fn routing_adds_the_tunnels_of_both_halves_kind_by_kind_and_counts_none_twice() {
+    // the hub's own registry and its relayed sessions are two sets: `local` + `relay`, once each (grpc_modes.rs
+    // `count_live_sessions`: "a session is in one of the two, so none is counted twice")
+    let local = agents();
+    let relay = Arc::new(InMemoryAgents::relay());
+    relay.connect(OFFLINE);
+    let routing = RoutingGateway::new(local.clone(), Some(relay.clone()));
+    block_on(async {
+        let mut open = Vec::new();
+        for (name, server, kind) in [
+            ("l1", ONLINE, TunnelKind::Terminal),
+            ("l2", ONLINE, TunnelKind::Vnc),
+            ("r1", OFFLINE, TunnelKind::Terminal),
+            ("r2", OFFLINE, TunnelKind::Terminal),
+            ("r3", OFFLINE, TunnelKind::DockerExec),
+            ("r4", OFFLINE, TunnelKind::Other),
+        ] {
+            open.push(
+                routing
+                    .open_tunnel(server, session(name), kind, Bytes::new())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let all = routing.live_session_counts(None).await;
+        assert_eq!((all.terminals, all.vnc, all.docker_exec), (3, 1, 1));
+        let relayed = routing.live_session_counts(Some(OFFLINE)).await;
+        assert_eq!(
+            (relayed.terminals, relayed.vnc, relayed.docker_exec),
+            (2, 0, 1)
+        );
+        let here = routing.live_session_counts(Some(ONLINE)).await;
+        assert_eq!((here.terminals, here.vnc, here.docker_exec), (1, 1, 0));
+        // each half still reports only its own
+        assert_eq!(local.live_session_counts(None).await.terminals, 1);
+        assert_eq!(relay.live_session_counts(None).await.terminals, 2);
+    });
+    let none = RoutingGateway::new(local, None);
+    assert_eq!(
+        block_on(none.live_session_counts(None)).terminals,
+        0,
+        "no relay: the local registry alone (the tunnels above are dropped)"
+    );
+}
+
+#[test]
+fn a_relay_nobody_answers_for_is_no_responders_and_a_remote_hub_that_says_not_connected_is_offline()
+{
+    // QA F2: `0x000D0011` (nobody listens on `vezha.cmd.{id}`, `is_no_responders`) and `0x000D0012` (the remote hub's
+    // `hub_error_answer(NotConnected, ..)`) carry the SAME text today and only the kind can tell them apart
+    let relay = Arc::new(InMemoryAgents::relay());
+    relay.connect(REMOTE);
+    let routing = RoutingGateway::new(agents(), Some(relay.clone()));
+    block_on(async {
+        // nobody holds the agent
+        let none = routing.send_command(OFFLINE, command(1)).await.unwrap_err();
+        assert_eq!(
+            none,
+            GatewayError::no_responders(Route::Relay, "Agent not connected")
+        );
+        // a node answers that its hub has no such connection
+        relay.script_reply(
+            REMOTE,
+            Err(GatewayError::offline(Route::Relay, "Agent not connected")),
+        );
+        let remote = routing.send_command(REMOTE, command(1)).await.unwrap_err();
+        assert_eq!(
+            remote,
+            GatewayError::offline(Route::Relay, "Agent not connected")
+        );
+        assert_eq!(none.message, remote.message, "the texts are the same");
+        assert_ne!(
+            none.kind, remote.kind,
+            "only the kind tells the codes apart"
+        );
+        assert!(none.kind.is_not_connected() && remote.kind.is_not_connected());
+        // tunnels: the same answer for nobody
+        let tunnel = routing
+            .open_tunnel(OFFLINE, session("t"), TunnelKind::Terminal, Bytes::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(tunnel.kind, GatewayErrorKind::NoResponders);
+        assert_eq!(tunnel.route, Route::Relay);
+        // no relay: no way to reach it is NoResponders as well (the facade's 0x000D0011)
+        let alone = RoutingGateway::new(agents(), None);
+        let err = alone.send_command(OFFLINE, command(1)).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.route),
+            (GatewayErrorKind::NoResponders, Route::Unrouted)
+        );
+        // a local hub that says so is Offline via Local
+        let local = agents();
+        let err = local.send_command(OFFLINE, command(1)).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.route),
+            (GatewayErrorKind::Offline, Route::Local)
+        );
+    });
+}
+
+#[test]
+fn a_relay_never_knows_who_is_online_and_the_routing_gateway_asks_the_local_half() {
+    let relay = Arc::new(InMemoryAgents::relay());
+    relay.connect(OFFLINE);
+    let routing = RoutingGateway::new(agents(), Some(relay.clone()));
+    block_on(async {
+        assert!(!relay.is_online(OFFLINE).await, "a relay cannot know");
+        assert!(!routing.is_online(OFFLINE).await);
+        assert!(routing.is_online(ONLINE).await);
+    });
+}
+
+#[test]
+fn a_tunnel_ends_for_the_reason_it_ended_and_the_first_reason_wins() {
+    // QA F4: the terminal loop of the backend tells four endings apart (ws_terminal.rs after the relay loop:
+    // `closed_for_stall`, `agent_ended_session`, `agent_stream_ended`, a plain end)
+    let agents = agents();
+    block_on(async {
+        for (name, end, want) in [
+            ("a", 0, TunnelEnd::AgentEndedSession),
+            ("b", 1, TunnelEnd::Stalled),
+            ("c", 2, TunnelEnd::AgentStreamEnded),
+            ("d", 3, TunnelEnd::Closed),
+        ] {
+            let mut tunnel = agents
+                .open_tunnel(ONLINE, session(name), TunnelKind::Terminal, Bytes::new())
+                .await
+                .unwrap();
+            agents.push_from_agent(&session(name), frame("terminal-data", b"queued"));
+            match end {
+                0 => agents.end_from_agent(&session(name)),
+                1 => agents.stall(&session(name)),
+                2 => agents.end_stream(&session(name)),
+                _ => tunnel.tx.close().await.unwrap(),
+            }
+            assert_eq!(
+                tunnel.rx.recv().await,
+                Ok(frame("terminal-data", b"queued")),
+                "{want:?}: the queued frame comes first"
+            );
+            assert_eq!(tunnel.rx.recv().await, Err(want));
+            assert_eq!(tunnel.rx.recv().await, Err(want), "sticky");
+            // a later ending of another kind does not rewrite it
+            agents.end_from_agent(&session(name));
+            agents.stall(&session(name));
+            agents.disconnect(OFFLINE);
+            assert_eq!(tunnel.rx.recv().await, Err(want), "the first reason wins");
+        }
+        // an agent that goes away ends its tunnels as a stream that ended
+        agents.connect(OFFLINE);
+        let mut tunnel = agents
+            .open_tunnel(OFFLINE, session("e"), TunnelKind::Terminal, Bytes::new())
+            .await
+            .unwrap();
+        agents.disconnect(OFFLINE);
+        assert_eq!(tunnel.rx.recv().await, Err(TunnelEnd::AgentStreamEnded));
+        // dropping the sending half is a plain end, too
+        let mut tunnel = agents
+            .open_tunnel(ONLINE, session("f"), TunnelKind::Terminal, Bytes::new())
+            .await
+            .unwrap();
+        tunnel.tx.close().await.unwrap();
+        assert_eq!(tunnel.rx.recv().await, Err(TunnelEnd::Closed));
+    });
+}
+
+#[test]
+fn the_tunnel_contract_runs_on_the_local_double_and_on_the_relay_double() {
+    for (name, gateway) in [
+        ("local", Arc::new(InMemoryAgents::new())),
+        ("relay", Arc::new(InMemoryAgents::relay())),
+    ] {
+        gateway.connect(ONLINE);
+        block_on(port_contract_agent_gateway_tunnel(
+            &*gateway, &*gateway, ONLINE, name,
+        ));
+    }
+    // the same suite through the routing gateway (local first), with the relay behind it
+    let local = agents();
+    let relay = Arc::new(InMemoryAgents::relay());
+    relay.connect(ONLINE);
+    let routing = RoutingGateway::new(local.clone(), Some(relay));
+    block_on(port_contract_agent_gateway_tunnel(
+        &routing, &*local, ONLINE, "routing",
+    ));
 }
 
 #[test]
@@ -333,7 +544,7 @@ fn two_tunnels_wait_for_their_own_frames() {
         };
         let ((got_a, got_b), ()) =
             join2(async { (a.rx.recv().await, b.rx.recv().await) }, feed).await;
-        assert_eq!(got_a, Some(frame("terminal-data", b"for a")));
-        assert_eq!(got_b, Some(frame("terminal-data", b"for b")));
+        assert_eq!(got_a, Ok(frame("terminal-data", b"for a")));
+        assert_eq!(got_b, Ok(frame("terminal-data", b"for b")));
     });
 }

@@ -4,14 +4,20 @@
 //! the Keycloak adapter will.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
+use vezha_domain::datetime::{self, Timestamp};
 
+use super::clock::ManualClock;
+use crate::clock::Clock;
 use crate::identity::{
     AdminToken, AdminVerdict, IdentityAdmin, IdentityError, IdentityErrorKind, IdentityStep,
     IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier, UserProfile,
 };
+
+/// How long an access token the double issues is valid (the `expires_in` it hands out).
+const ACCESS_TOKEN_SECONDS: i64 = 300;
 
 #[derive(Clone)]
 struct UserRecord {
@@ -27,7 +33,7 @@ struct State {
     next: u64,
     users: BTreeMap<IdentityUserId, UserRecord>,
     admin_tokens: HashSet<String>,
-    access_tokens: HashMap<String, IdentityUserId>,
+    access_tokens: HashMap<String, (IdentityUserId, Timestamp)>,
     refresh_tokens: HashMap<String, IdentityUserId>,
     codes: HashMap<String, IdentityUserId>,
     failures: Vec<IdentityError>,
@@ -40,17 +46,22 @@ impl State {
         format!("{prefix}-{}", self.next)
     }
 
-    fn issue(&mut self, user: &IdentityUserId) -> TokenSet {
+    fn issue(&mut self, user: &IdentityUserId, now: Timestamp) -> TokenSet {
         let access_token = self.mint("access");
         let refresh_token = self.mint("refresh");
-        self.access_tokens
-            .insert(access_token.clone(), user.clone());
+        self.access_tokens.insert(
+            access_token.clone(),
+            (
+                user.clone(),
+                datetime::plus_seconds(now, ACCESS_TOKEN_SECONDS),
+            ),
+        );
         self.refresh_tokens
             .insert(refresh_token.clone(), user.clone());
         TokenSet {
             access_token,
             refresh_token,
-            expires_in: 300,
+            expires_in: ACCESS_TOKEN_SECONDS,
         }
     }
 
@@ -64,15 +75,36 @@ impl State {
 }
 
 /// The in-memory identity provider.
-#[derive(Default)]
 pub struct InMemoryIdentity {
+    clock: Arc<dyn Clock>,
     state: Mutex<State>,
 }
 
+impl Default for InMemoryIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InMemoryIdentity {
-    /// A provider with no users.
+    /// A provider with no users whose clock never moves (its access tokens never expire).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_clock(Arc::new(ManualClock::at_unix(1_798_761_600)))
+    }
+
+    /// A provider with no users that reads time from `clock`: an access token it issues is valid for the `expires_in` of its
+    /// [`TokenSet`] (300 s) and is refused by `userinfo` and `verify_admin_role` once the clock reaches that instant (the
+    /// provider's `exp` check; VEZHA-36 O0 QA F7 / F9).
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        InMemoryIdentity {
+            clock,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// Whether the access token issued with deadline `expires` is still valid now.
+    fn alive(&self, expires: Timestamp) -> bool {
+        datetime::millis_between(expires, self.clock.now()) > 0
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -133,7 +165,8 @@ impl InMemoryIdentity {
 
     /// The access token of a user, as the token endpoint would issue it (a shortcut for tests of the verifier).
     pub fn issue_access_token(&self, user: &IdentityUserId) -> String {
-        self.lock().issue(user).access_token
+        let now = self.clock.now();
+        self.lock().issue(user, now).access_token
     }
 
     fn step_guard(&self, step: IdentityStep) -> Result<MutexGuard<'_, State>, IdentityError> {
@@ -219,7 +252,7 @@ impl IdentityAdmin for InMemoryIdentity {
     ) -> Result<(), IdentityError> {
         let mut state = self.admin_guard(IdentityStep::DeleteUser, token)?;
         state.users.remove(user);
-        state.access_tokens.retain(|_, owner| owner != user);
+        state.access_tokens.retain(|_, (owner, _)| owner != user);
         state.refresh_tokens.retain(|_, owner| owner != user);
         Ok(())
     }
@@ -276,7 +309,8 @@ impl IdentityAdmin for InMemoryIdentity {
                 .remove(refresh_token)
                 .ok_or_else(rejected)?,
         };
-        Ok(state.issue(&user))
+        let now = self.clock.now();
+        Ok(state.issue(&user, now))
     }
 }
 
@@ -285,7 +319,10 @@ impl TokenVerifier for InMemoryIdentity {
     async fn userinfo(&self, access_token: &str) -> Result<UserProfile, IdentityError> {
         let state = self.step_guard(IdentityStep::Userinfo)?;
         let rejected = || IdentityError::new(IdentityStep::Userinfo, IdentityErrorKind::Rejected);
-        let id = state.access_tokens.get(access_token).ok_or_else(rejected)?;
+        let (id, expires) = state.access_tokens.get(access_token).ok_or_else(rejected)?;
+        if !self.alive(*expires) {
+            return Err(rejected());
+        }
         let record = state
             .users
             .get(id)
@@ -307,7 +344,8 @@ impl TokenVerifier for InMemoryIdentity {
         match state
             .access_tokens
             .get(token)
-            .and_then(|id| state.users.get(id))
+            .filter(|(_, expires)| self.alive(*expires))
+            .and_then(|(id, _)| state.users.get(id))
         {
             Some(user) if user.platform_admin => AdminVerdict::Admin,
             _ => AdminVerdict::NotAdmin,

@@ -1,8 +1,14 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::testing::{InMemoryBus, block_on, join2, port_contract_event_bus};
+use crate::testing::{
+    InMemoryBus, ManualClock, block_on, join2, port_contract_event_bus,
+    port_contract_event_bus_timeout, yield_now,
+};
 use crate::{BusError, EventBus, Subject, SubjectPattern};
 
 fn subject(text: &str) -> Subject {
@@ -166,4 +172,81 @@ fn bus_errors_read_as_text() {
         BusError::NotConfigured.to_string(),
         "no event bus is configured"
     );
+}
+
+/// A `wait` for the contract suites: moves the clock and times the due requests out (what the real bus does with its timer).
+fn clock_wait<'a>(
+    clock: &'a ManualClock,
+    bus: &'a InMemoryBus,
+) -> impl Fn(Duration) -> Pin<Box<dyn Future<Output = ()>>> + 'a {
+    move |d: Duration| {
+        clock.advance_seconds(i64::try_from(d.as_secs()).unwrap());
+        bus.expire_due_requests();
+        Box::pin(async {})
+    }
+}
+
+#[test]
+fn the_double_passes_the_request_timeout_contract_on_its_clock() {
+    let clock = Arc::new(ManualClock::at_unix(1_800_000_000));
+    let bus = InMemoryBus::with_clock(clock.clone());
+    let wait = clock_wait(&clock, &bus);
+    block_on(port_contract_event_bus_timeout(
+        &bus,
+        "contract.timeout",
+        &wait,
+    ));
+    assert_eq!(
+        bus.pending_requests(),
+        0,
+        "a timed out request leaves nothing behind"
+    );
+}
+
+#[test]
+fn a_request_times_out_when_the_clock_reaches_its_deadline_and_not_before() {
+    let clock = Arc::new(ManualClock::at_unix(1_800_000_000));
+    let bus = InMemoryBus::with_clock(clock.clone());
+    block_on(async {
+        let _responder = bus.subscribe(&pattern("t.silent")).await.unwrap();
+        let silent = subject("t.silent");
+        let ask = bus.request(&silent, Bytes::new(), Duration::from_millis(1500));
+        let time = async {
+            yield_now().await;
+            assert_eq!(bus.pending_requests(), 1);
+            clock.advance_seconds(1);
+            assert_eq!(
+                bus.expire_due_requests(),
+                0,
+                "1 s of 1.5 s (rounded up to 2 s)"
+            );
+            clock.advance_seconds(1);
+            assert_eq!(bus.expire_due_requests(), 1, "at the deadline itself");
+        };
+        let (reply, ()) = join2(ask, time).await;
+        assert_eq!(reply, Err(BusError::Timeout));
+        assert_eq!(bus.pending_requests(), 0);
+        assert_eq!(bus.expire_due_requests(), 0, "nothing left to expire");
+    });
+}
+
+#[test]
+fn a_bus_with_no_clock_never_times_a_request_out_by_itself_and_a_huge_timeout_does_not_panic() {
+    let bus = InMemoryBus::new();
+    assert_eq!(bus.expire_due_requests(), 0);
+    let clock = Arc::new(ManualClock::at_unix(1_800_000_000));
+    let timed = InMemoryBus::with_clock(clock.clone());
+    block_on(async {
+        let _responder = timed.subscribe(&pattern("t.silent")).await.unwrap();
+        let silent = subject("t.silent");
+        let ask = timed.request(&silent, Bytes::new(), Duration::MAX);
+        let time = async {
+            yield_now().await;
+            clock.advance_seconds(365 * 24 * 3600);
+            assert_eq!(timed.expire_due_requests(), 0, "a century has not passed");
+            assert_eq!(timed.expire_requests(), 1);
+        };
+        let (reply, ()) = join2(ask, time).await;
+        assert_eq!(reply, Err(BusError::Timeout));
+    });
 }

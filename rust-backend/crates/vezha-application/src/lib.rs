@@ -34,7 +34,7 @@ pub use error::NotWired;
 pub use event_bus::{BusError, BusMessage, EventBus, Subscription};
 pub use gateway::{
     AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, LiveSessionCounts, Route,
-    RoutingGateway, SessionId, Tunnel, TunnelFrame, TunnelKind, TunnelRx, TunnelTx,
+    RoutingGateway, SessionId, Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelRx, TunnelTx,
 };
 pub use identity::{
     AdminToken, AdminVerdict, IdentityAdmin, IdentityError, IdentityErrorKind, IdentityStep,
@@ -60,6 +60,8 @@ mod identity_tests;
 mod mailer_tests;
 #[cfg(test)]
 mod ports_tests;
+#[cfg(test)]
+mod qa_fix_mutants_tests;
 #[cfg(test)]
 mod qa_mutants_tests;
 #[cfg(test)]

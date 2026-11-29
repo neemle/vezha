@@ -99,6 +99,21 @@ pub async fn run_alongside<A: Future, B: Future>(main: A, side: B) -> A::Output 
     .await
 }
 
+/// Lets the other futures of a `join2` / `run_alongside` run once before this one goes on (a runtime-free `yield_now`).
+pub async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
 fn poll_once<F: Future>(mut f: Pin<&mut F>, slot: &mut Option<F::Output>, cx: &mut Context<'_>) {
     if slot.is_none()
         && let Poll::Ready(v) = f.as_mut().poll(cx)

@@ -17,7 +17,7 @@ use super::exec::run_alongside;
 use crate::cache::{CacheStore, NonceClaim};
 use crate::clock::Clock;
 use crate::event_bus::EventBus;
-use crate::gateway::{AgentGateway, Command, GatewayErrorKind, SessionId, TunnelKind};
+use crate::gateway::{AgentGateway, Command, SessionId, TunnelKind};
 use crate::identity::{
     AdminVerdict, IdentityAdmin, IdentityErrorKind, IdentityStep, NewIdentityUser, TokenGrant,
     TokenVerifier,
@@ -443,10 +443,10 @@ pub async fn port_contract_agent_gateway(gateway: &dyn AgentGateway, online: Uui
         .send_command(offline, command)
         .await
         .expect_err("gateway: a command to an absent agent");
-    assert_eq!(
-        err.kind,
-        GatewayErrorKind::Offline,
-        "gateway: an absent agent is Offline"
+    assert!(
+        err.kind.is_not_connected(),
+        "gateway: an absent agent is Offline (a hub says so) or NoResponders (nobody to ask), got {:?}",
+        err.kind
     );
 
     let session = SessionId("contract-session".to_string());
@@ -455,10 +455,10 @@ pub async fn port_contract_agent_gateway(gateway: &dyn AgentGateway, online: Uui
         .await
         .err()
         .expect("gateway: a tunnel to an absent agent");
-    assert_eq!(
-        err.kind,
-        GatewayErrorKind::Offline,
-        "gateway: a tunnel to an absent agent is Offline"
+    assert!(
+        err.kind.is_not_connected(),
+        "gateway: a tunnel to an absent agent is Offline or NoResponders, got {:?}",
+        err.kind
     );
 
     let before = gateway.live_session_counts(Some(online)).await;

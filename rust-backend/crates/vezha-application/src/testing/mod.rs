@@ -13,6 +13,7 @@ pub mod cache;
 pub mod clock;
 pub mod contract;
 pub mod contract_qa;
+pub mod contract_scenarios;
 pub mod exec;
 pub mod gateway;
 pub mod identity;
@@ -27,14 +28,18 @@ pub use contract::{
     port_contract_identity_admin, port_contract_mailer, port_contract_token_verifier,
 };
 pub use contract_qa::{Wait, port_contract_cache_expiry, port_contract_event_bus_edges};
-pub use exec::{block_on, join2, run_alongside};
-pub use gateway::InMemoryAgents;
+pub use contract_scenarios::{
+    port_contract_agent_gateway_tunnel, port_contract_event_bus_timeout,
+    port_contract_mailer_delivery, port_contract_token_lifetime,
+};
+pub use exec::{block_on, join2, run_alongside, yield_now};
+pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
 pub use mailer::RecordingMailer;
 
 /// The concrete doubles behind a [`Ports`], for the test to script and inspect.
 pub struct Doubles {
-    /// The clock every double that needs time reads (the cache).
+    /// The clock every double that needs time reads (the cache, the identity provider, the bus for its request deadlines).
     pub clock: Arc<ManualClock>,
     /// The event bus.
     pub bus: Arc<InMemoryBus>,
@@ -53,9 +58,9 @@ impl Doubles {
     pub fn new() -> Self {
         let clock = Arc::new(ManualClock::at_unix(1_798_761_600));
         Doubles {
-            bus: Arc::new(InMemoryBus::new()),
+            bus: Arc::new(InMemoryBus::with_clock(clock.clone())),
             cache: Arc::new(InMemoryCache::new(clock.clone())),
-            identity: Arc::new(InMemoryIdentity::new()),
+            identity: Arc::new(InMemoryIdentity::with_clock(clock.clone())),
             mailer: Arc::new(RecordingMailer::new()),
             agents: Arc::new(InMemoryAgents::new()),
             clock,
