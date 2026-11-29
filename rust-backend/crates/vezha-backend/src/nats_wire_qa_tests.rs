@@ -41,13 +41,15 @@ fn big() -> Vec<u8> {
 }
 
 /// (name, subject, reply, payload, the 60-byte header hex computed by the QA script)
-fn golden() -> Vec<(
+type GoldenCase = (
     &'static str,
     String,
     Option<&'static str>,
     Vec<u8>,
     &'static str,
-)> {
+);
+
+fn golden() -> Vec<GoldenCase> {
     vec![
         (
             "fire-and-forget command (upgrade): no reply subject, first domain tag",
