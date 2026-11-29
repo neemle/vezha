@@ -17,18 +17,27 @@ describe('AdminServerLicensesComponent (BUG-001 — license reassignment applies
   let fixture: ComponentFixture<AdminServerLicensesComponent>;
   let adminServiceSpy: Record<string, ReturnType<typeof vi.fn>>;
 
-  const today = new Date().toISOString().split('T')[0];
+  /** The UTC date `days` from today (negative: before), as `YYYY-MM-DD`. The component judges an assignment
+   *  against the real clock, so every date of a fixture is computed from it (a literal date turns the
+   *  "active" fixture into an expired one on the day after it). */
+  const utcDay = (days: number): string => {
+    const d = new Date();
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().split('T')[0];
+  };
+
+  const today = utcDay(0);
 
   const activeAssignment: ServerLicenseAssignment = {
     id: 'a1',
     serverId: 's1',
     licenseId: 'l1',
-    activatesAt: '2026-01-01',
+    activatesAt: utcDay(-30),
     deactivatedAt: null,
     isPending: false,
     level: '360',
     durationMonths: 12,
-    endDate: '2026-12-31',
+    endDate: utcDay(335),
   };
 
   beforeEach(async () => {
@@ -107,11 +116,7 @@ describe('AdminServerLicensesComponent (BUG-001 — license reassignment applies
   });
 
   describe('BUG-003 — expired status', () => {
-    const yesterday = (() => {
-      const d = new Date();
-      d.setUTCDate(d.getUTCDate() - 1);
-      return d.toISOString().split('T')[0];
-    })();
+    const yesterday = utcDay(-1);
 
     const expiredAssignment: ServerLicenseAssignment = {
       ...activeAssignment,
