@@ -17,10 +17,10 @@ use crate::identity::{
     UserProfile,
 };
 
-/// A call about a user whose id is empty: the real adapter refuses it before it sends anything (an empty id would address the
-/// user list), so does the double.
+/// A call about a user whose id cannot be one path segment: the real adapter refuses it before it sends anything (an empty id would
+/// address the user list, `.` and `..` are dot segments a URL parser resolves), so does the double.
 fn refuse_empty(step: IdentityStep, user: &IdentityUserId) -> Result<(), IdentityError> {
-    if user.0.is_empty() {
+    if user.0.is_empty() || user.0 == "." || user.0 == ".." {
         Err(IdentityError::new(step, IdentityErrorKind::InvalidInput))
     } else {
         Ok(())

@@ -392,50 +392,54 @@ pub async fn port_contract_identity_admin(admin: &dyn IdentityAdmin, email: &str
         "identity: the role mapping of a missing user is refused (404), unlike block and delete"
     );
 
-    // An empty id would address the user LIST (`/users/`): refused before anything is sent, at every step that takes an id.
-    let nobody = IdentityUserId(String::new());
-    let invalid = |step: IdentityStep, err: crate::identity::IdentityError| {
-        assert_eq!(
-            (err.step, err.kind),
-            (step, IdentityErrorKind::InvalidInput),
-            "identity: an empty user id is InvalidInput at {step:?}"
+    // An empty id would address the user LIST (`/users/`), and `.` / `..` are dot segments a URL parser resolves (`/users/..` is the
+    // realm): all three are refused before anything is sent, at every step that takes an id (QA of O3: the contract pinned the
+    // empty id only, the adapter also refused the dot names and the double did not).
+    for bad in ["", ".", ".."] {
+        let nobody = IdentityUserId(bad.to_string());
+        let invalid = |step: IdentityStep, err: crate::identity::IdentityError| {
+            assert_eq!(
+                (err.step, err.kind),
+                (step, IdentityErrorKind::InvalidInput),
+                "identity: the user id {bad:?} is InvalidInput at {step:?}"
+            );
+        };
+        invalid(
+            IdentityStep::UserLookup,
+            admin
+                .user_exists(&token, &nobody)
+                .await
+                .expect_err("identity: lookup of an empty id"),
         );
-    };
-    invalid(
-        IdentityStep::UserLookup,
-        admin
-            .user_exists(&token, &nobody)
-            .await
-            .expect_err("identity: lookup of an empty id"),
-    );
-    invalid(
-        IdentityStep::UserLookup,
-        admin
-            .user_account(&token, &nobody)
-            .await
-            .expect_err("identity: account of an empty id"),
-    );
-    invalid(
-        IdentityStep::SetUserEnabled,
-        admin
-            .set_user_enabled(&token, &nobody, false)
-            .await
-            .expect_err("identity: block an empty id"),
-    );
-    invalid(
-        IdentityStep::DeleteUser,
-        admin
-            .delete_user(&token, &nobody)
-            .await
-            .expect_err("identity: delete an empty id"),
-    );
-    invalid(
-        IdentityStep::RoleMapping,
-        admin
-            .set_platform_admin_role(&token, &nobody, true)
-            .await
-            .expect_err("identity: the role of an empty id"),
-    );
+        invalid(
+            IdentityStep::UserLookup,
+            admin
+                .user_account(&token, &nobody)
+                .await
+                .expect_err("identity: account of an empty id"),
+        );
+        invalid(
+            IdentityStep::SetUserEnabled,
+            admin
+                .set_user_enabled(&token, &nobody, false)
+                .await
+                .expect_err("identity: block an empty id"),
+        );
+        invalid(
+            IdentityStep::DeleteUser,
+            admin
+                .delete_user(&token, &nobody)
+                .await
+                .expect_err("identity: delete an empty id"),
+        );
+        invalid(
+            IdentityStep::RoleMapping,
+            admin
+                .set_platform_admin_role(&token, &nobody, true)
+                .await
+                .expect_err("identity: the role of an empty id"),
+        );
+    }
 }
 
 /// What a presented token says: a token that is not one of the provider's.
