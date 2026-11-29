@@ -42,6 +42,9 @@ enum Step {
     End,
     /// The source fails to unsubscribe.
     FailUnsubscribe,
+    /// Nothing more comes and the source has not ended: a quiet subject, waited on for ever (only a deadline ends it). A script
+    /// that is polled PAST its last step without saying so is a defect of the code under test: it panics instead of hanging.
+    Silence,
 }
 
 struct Script {
@@ -81,8 +84,10 @@ impl MessageSource for Script {
                     return None;
                 }
                 Some(Step::FailUnsubscribe) => self.fail_unsubscribe = true,
-                // nothing more is coming and the source has not ended: wait for ever (a quiet subject)
-                None => std::future::pending::<()>().await,
+                Some(Step::Silence) => std::future::pending::<()>().await,
+                None => panic!(
+                    "the scripted source was polled past its last step: the code under test asked for a message nobody scripted"
+                ),
             }
         }
     }
@@ -463,11 +468,10 @@ async fn the_servers_503_with_no_payload_is_no_responders_at_once_and_is_read_be
 #[tokio::test(start_paused = true)]
 async fn a_503_that_carries_a_payload_is_a_message_like_another() {
     let (intake, _) = keyed();
-    let mut src = source(vec![Step::Message(status(
-        503,
-        "_INBOX.r",
-        b"not a status",
-    ))]);
+    let mut src = source(vec![
+        Step::Message(status(503, "_INBOX.r", b"not a status")),
+        Step::Silence,
+    ]);
     let outcome = await_reply(&mut src, &intake, Instant::now() + Duration::from_secs(1)).await;
     // it does not open (no envelope), so it is dropped and the wait runs out
     assert_eq!(outcome, Err(BusError::Timeout));
@@ -540,7 +544,7 @@ async fn a_reply_subscription_that_ends_after_the_publish_is_reply_lost() {
 #[tokio::test(start_paused = true)]
 async fn a_request_nobody_answers_is_a_timeout_after_exactly_its_timeout() {
     let intake = plain();
-    let mut src = source(vec![]);
+    let mut src = source(vec![Step::Silence]);
     let started = Instant::now();
     let outcome = await_reply(&mut src, &intake, started + Duration::from_secs(30)).await;
     assert_eq!(outcome, Err(BusError::Timeout));

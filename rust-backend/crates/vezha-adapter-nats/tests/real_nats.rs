@@ -23,13 +23,16 @@ use std::time::{Duration, Instant};
 
 use async_nats::Client;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use uuid::Uuid;
 use vezha_adapter_nats::NatsEventBus;
 use vezha_application::testing::{
     port_contract_event_bus, port_contract_event_bus_edges, port_contract_event_bus_kinds,
     port_contract_event_bus_timeout,
 };
-use vezha_application::{BusError, EventBus, Sealer, Subject, SubjectPattern, Subjects};
+use vezha_application::{
+    BusError, EventBus, Sealer, Subject, SubjectPattern, Subjects, Subscription,
+};
 
 const NEEDS: &str =
     "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)";
@@ -38,7 +41,25 @@ fn url() -> String {
     std::env::var("VEZHA_TEST_NATS_URL").expect(NEEDS)
 }
 
+/// How long the whole test binary may run (it takes about 4 s): a suite that waits for a message an implementation never delivers (a
+/// broken seal, a loop that ended) would wait for ever, and the contract suites have no timer of their own.
+const WHOLE_BINARY_BOUND: Duration = Duration::from_secs(150);
+
+fn arm_watchdog() {
+    static ARMED: std::sync::Once = std::sync::Once::new();
+    ARMED.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(WHOLE_BINARY_BOUND);
+            eprintln!(
+                "real_nats: still running after {WHOLE_BINARY_BOUND:?}: a test is waiting for a message nobody delivers; aborting the run"
+            );
+            std::process::exit(101);
+        });
+    });
+}
+
 async fn connect() -> Client {
+    arm_watchdog();
     async_nats::connect(url())
         .await
         .expect("connect to the disposable NATS server")
@@ -102,6 +123,46 @@ async fn sealed_bus() -> (NatsEventBus, Client) {
 
 fn sleep_for(d: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
     Box::pin(tokio::time::sleep(d))
+}
+
+/// What a subscriber publishes to itself to learn that the server knows its subscription.
+const READY: &[u8] = b"__ready__";
+
+/// `Client::flush` of async-nats 0.53 flushes the client's own socket (the connection handler answers a flush when `poll_flush` of the
+/// writer is ready); it is NOT a round trip to the server. On ONE connection that is enough (its SUB precedes its PUB on the wire), but
+/// when ANOTHER connection publishes, the server may not know the subscription yet: a message goes nowhere, and a request is answered
+/// `503 no responders`. These tests hung one run in four before they waited for this: a subscription is READY when a message its own
+/// connection publishes to it has come back.
+async fn raw_ready(client: &Client, subject: &str, sub: &mut async_nats::Subscriber) {
+    client
+        .publish(subject.to_owned(), Bytes::from_static(READY))
+        .await
+        .unwrap();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("the raw subscription became ready")
+            .expect("the raw subscription is alive");
+        if message.payload.as_ref() == READY {
+            return;
+        }
+    }
+}
+
+/// [`raw_ready`] for a subscription of the bus under test (the probe goes through the bus, sealed or not as its subject says).
+async fn bus_ready(bus: &NatsEventBus, subject: &Subject, sub: &mut Box<dyn Subscription>) {
+    bus.publish(subject, Bytes::from_static(READY))
+        .await
+        .unwrap();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), sub.next())
+            .await
+            .expect("the bus subscription became ready")
+            .expect("the bus subscription is alive");
+        if message.payload.as_ref() == READY {
+            return;
+        }
+    }
 }
 
 // ---- the contract suites of the port
@@ -171,11 +232,12 @@ async fn a_sealed_subject_goes_out_sealed_and_a_plain_one_goes_out_as_it_is() {
     let session = format!("s-{}", id.simple());
     let tunnel = Subjects::tunnel_to_agent(id, &session, "terminal-data").unwrap();
     let telemetry = Subjects::telemetry_accepted();
-    use futures_util::StreamExt;
     let mut raw_cmd = raw.subscribe(cmd.as_str().to_owned()).await.unwrap();
     let mut raw_tunnel = raw.subscribe(tunnel.as_str().to_owned()).await.unwrap();
     let mut raw_telemetry = raw.subscribe(telemetry.as_str().to_owned()).await.unwrap();
-    raw.flush().await.unwrap();
+    raw_ready(&raw, cmd.as_str(), &mut raw_cmd).await;
+    raw_ready(&raw, tunnel.as_str(), &mut raw_tunnel).await;
+    raw_ready(&raw, telemetry.as_str(), &mut raw_telemetry).await;
 
     bus.publish(&cmd, Bytes::from_static(b"{\"command_type\":1}"))
         .await
@@ -222,7 +284,7 @@ async fn a_sealed_subject_is_opened_on_receive_and_what_does_not_open_is_dropped
         .subscribe(&SubjectPattern::exact(&config))
         .await
         .unwrap();
-    bus.flush().await.unwrap();
+    bus_ready(&bus, &config, &mut sub).await;
     // an unsigned push, a push sealed for another subject, then a good one
     raw.publish(
         config.as_str().to_owned(),
@@ -256,9 +318,8 @@ async fn a_command_is_sealed_for_its_reply_subject_and_the_answer_comes_back_sea
     let responder = connect().await;
     let id = Uuid::new_v4();
     let cmd = Subjects::cmd(id);
-    use futures_util::StreamExt;
     let mut incoming = responder.subscribe(cmd.as_str().to_owned()).await.unwrap();
-    responder.flush().await.unwrap();
+    raw_ready(&responder, cmd.as_str(), &mut incoming).await;
 
     let ask = bus.request(
         &cmd,
@@ -294,9 +355,8 @@ async fn a_forged_reply_is_dropped_and_the_real_answer_still_arrives() {
     let responder = connect().await;
     let id = Uuid::new_v4();
     let cmd = Subjects::cmd(id);
-    use futures_util::StreamExt;
     let mut incoming = responder.subscribe(cmd.as_str().to_owned()).await.unwrap();
-    responder.flush().await.unwrap();
+    raw_ready(&responder, cmd.as_str(), &mut incoming).await;
     let ask = bus.request(&cmd, Bytes::from_static(b"{}"), Duration::from_secs(10));
     let answer = async {
         let request = incoming.next().await.unwrap();
@@ -326,9 +386,8 @@ async fn a_forged_reply_does_not_extend_the_deadline() {
     let responder = connect().await;
     let id = Uuid::new_v4();
     let cmd = Subjects::cmd(id);
-    use futures_util::StreamExt;
     let mut incoming = responder.subscribe(cmd.as_str().to_owned()).await.unwrap();
-    responder.flush().await.unwrap();
+    raw_ready(&responder, cmd.as_str(), &mut incoming).await;
     let started = Instant::now();
     // the time is taken when the REQUEST ends, not when the forger does
     let ask = async {
@@ -394,7 +453,7 @@ async fn a_peer_that_publishes_a_wildcard_subject_does_not_end_the_subscriber() 
     let raw = connect().await;
     let p = fresh("f8");
     let mut sub = bus.subscribe(&pattern(&format!("{p}.>"))).await.unwrap();
-    bus.flush().await.unwrap();
+    bus_ready(&bus, &subject(&format!("{p}.ready")), &mut sub).await;
     for bad in ["a.>", "a.*", "a.b*", "a.>b"] {
         raw.publish(format!("{p}.{bad}"), Bytes::from_static(b"hostile"))
             .await
@@ -450,8 +509,8 @@ async fn a_request_with_a_silent_responder_times_out_at_its_timeout() {
     let (bus, _) = plain_bus().await;
     let responder = connect().await;
     let subject_text = format!("{}.silent", fresh("silent"));
-    let _quiet = responder.subscribe(subject_text.clone()).await.unwrap();
-    responder.flush().await.unwrap();
+    let mut quiet = responder.subscribe(subject_text.clone()).await.unwrap();
+    raw_ready(&responder, &subject_text, &mut quiet).await;
     let started = Instant::now();
     let outcome = bus
         .request(
@@ -536,8 +595,8 @@ async fn a_request_leaves_no_subscription_behind_finished_timed_out_or_cancelled
     // timed out
     let responder = connect().await;
     let silent = format!("{}.silent", fresh("left"));
-    let _quiet = responder.subscribe(silent.clone()).await.unwrap();
-    responder.flush().await.unwrap();
+    let mut quiet = responder.subscribe(silent.clone()).await.unwrap();
+    raw_ready(&responder, &silent, &mut quiet).await;
     let timed_out = bus
         .request(&subject(&silent), Bytes::new(), Duration::from_millis(300))
         .await;

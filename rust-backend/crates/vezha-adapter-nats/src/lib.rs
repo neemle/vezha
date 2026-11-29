@@ -41,7 +41,13 @@ mod bus {
     //! * `request`: the exchange of `execute_command_via_nats`, step for step: subscribe the inbox, FLUSH, publish with the reply
     //!   subject, wait. ONE absolute deadline for the whole call; a reply that does not open is dropped and the wait goes on
     //!   WITHOUT extending it; the server's 503 status is read before a reply is opened; the inbox is unsubscribed on every exit
-    //!   (explicitly, bounded, on a normal exit; by the drop of the subscriber when the call is cancelled).
+    //!   (explicitly, bounded, on a normal exit; by the drop of the subscriber when the call is cancelled). What the FLUSH
+    //!   guarantees in `async-nats` 0.53: the client's writer has written the SUB to the socket (`Client::flush` is answered when
+    //!   the connection handler's `poll_flush` is ready; it is NOT a PING / PONG round trip with the server). That is exactly
+    //!   what a request needs: the SUB and the PUB travel on ONE connection, in order, so the server knows the inbox before it
+    //!   routes the request. It does NOT make a subscription visible to ANOTHER connection that publishes right after: a caller
+    //!   that must know the server has a subscription (a test with a raw second client) waits for a message of its own to come
+    //!   back (`tests/real_nats.rs`: `raw_ready`).
     //! * no echo suppression: the client is used as the caller made it, and the default NATS behaviour (a client hears its own
     //!   publishes on its own subscriptions) is what the contract suite pins.
     //!
@@ -399,7 +405,8 @@ mod bus {
             self.intake.counters()
         }
 
-        /// Waits until everything published so far has been written to the server. `publish` only queues.
+        /// Waits until everything published so far has been written to the socket (`async-nats` 0.53: the client's own writer is
+        /// flushed; the server has not necessarily processed it: it is no PING / PONG round trip). `publish` only queues.
         pub async fn flush(&self) -> Result<(), BusError> {
             self.client
                 .flush()
