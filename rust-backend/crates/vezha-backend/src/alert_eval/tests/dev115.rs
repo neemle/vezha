@@ -9,7 +9,7 @@ use super::dev133::{CPU, age, closed, nothing_was_resolved, open};
 use super::*;
 
 /// One message of the standalone `cpu.total` metric with sequence `seq`, session `session-1`.
-async fn send(w: &World, windows: &ClusterWindows, rules: &[AlertRule], seq: u64, value: f64) {
+async fn send(w: &World, windows: &ClusterWindows, rules: &[EvaluatorRule], seq: u64, value: f64) {
     let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], value)]);
     evaluate(
         &w.biz_pool,

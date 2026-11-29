@@ -5,6 +5,7 @@ use vezha_domain::alert_rule::{
     ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevel, AlertRuleCreateFields,
     AlertRuleError, AlertRuleInput, AlertRuleUpdateFields, AlertThresholds, StoredAlertRuleFields,
 };
+use vezha_domain::entities::AlertRule;
 
 // VEZHA-34 D3b: the input rules of an alert-rule create and update live in `vezha_domain::alert_rule`; this file keeps
 // the request bodies, the mapping of each refusal to the 400 it always was, and the order of the checks of a route.

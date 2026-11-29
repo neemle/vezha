@@ -26,7 +26,11 @@ test-support = []
 time = { workspace = true }
 # VEZHA-34 D3a: the id type of the alerting rules (`alerting`). The workspace entry carries no features, so no `v4` (a random
 # source): ids come in as arguments, and scripts/ci/check-domain-deps.sh bans `new_v4` in the sources.
-uuid = { workspace = true }
+# VEZHA-34 D5 (the D3a2 QA note Q7): the ONE feature of `uuid` the domain asks for is `serde` (the telemetry payload
+# `TelemetryAccepted` derives `Deserialize` over `Uuid`). It brings the serde crates and no random source: `cargo tree -p
+# vezha-domain -e normal` still has no getrandom / rand (check-domain-deps.sh --cargo-tree reads the whole tree on every run).
+# Any other feature here, or any `features` key on the workspace entry, is a finding of check-domain-deps.sh (7.).
+uuid = { workspace = true, features = ["serde"] }
 # VEZHA-34 D3a2 (orchestrator decision of 2026-11-28): the alerting rules are pure computations over JSON text (the dimension
 # filter, the incident metadata, the telemetry payload) and over a hash (`compute_dim_hash`), so the closed list gains
 # `serde` itself (`FilterPairs` implements `Deserialize` by hand, the telemetry payload derives it), `serde_json` and `sha2`,

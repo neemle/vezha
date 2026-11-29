@@ -17,7 +17,7 @@ fn dim_of(mount: &str) -> String {
 
 /// What the evaluator's loop does with `points` evaluated in this order: the severity comes from
 /// `evaluate_threshold` as in production, a breach is folded with `keep_worst_breach`.
-fn folded(rule: &AlertRule, points: &[Point]) -> Option<RuleTrigger> {
+fn folded(rule: &EvaluatorRule, points: &[Point]) -> Option<RuleTrigger> {
     let mut triggers = HashMap::new();
     for (mount, avg) in points {
         if let Some(severity) = evaluate_threshold(rule, *avg) {
@@ -53,7 +53,7 @@ fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 }
 
 /// The folded breach is the same in every order of `points`: `(severity, value, mount)`.
-fn same_in_every_order(rule: &AlertRule, points: &[Point]) -> (Severity, f64, String) {
+fn same_in_every_order(rule: &EvaluatorRule, points: &[Point]) -> (Severity, f64, String) {
     let mut seen: Option<(Severity, f64, String)> = None;
     for order in orders(points) {
         let t = folded(rule, &order).unwrap_or_else(|| panic!("no breach for {order:?}"));
@@ -160,7 +160,7 @@ fn the_fold_is_per_rule_and_a_breach_is_replaced_only_by_a_strictly_worse_one() 
         rule_with("Above", Some(80), Some(95)),
     );
     let mut triggers = HashMap::new();
-    let mk = |rule: &AlertRule, severity, avg, mount: &str| RuleTrigger {
+    let mk = |rule: &EvaluatorRule, severity, avg, mount: &str| RuleTrigger {
         rule: rule.clone(),
         severity,
         avg_value: avg,
@@ -187,7 +187,7 @@ type Message<'a> = [(&'a str, &'a [(&'a str, &'a str)], f64)];
 
 /// Run three messages (the window needs three samples before it reports) with `points` of the
 /// rule's metric, in this order of label sets, and return the rule.
-async fn evaluate_disk(w: &World, points: &[Point]) -> AlertRule {
+async fn evaluate_disk(w: &World, points: &[Point]) -> EvaluatorRule {
     let rule = w
         .rule("disk.used_pct", "Above", Some(80), Some(95), 300, None)
         .await;
@@ -219,7 +219,7 @@ async fn evaluate_disk(w: &World, points: &[Point]) -> AlertRule {
 /// set `mount`: in the row, its metadata, its event and the NATS message.
 async fn assert_reported(
     w: &World,
-    rule: &AlertRule,
+    rule: &EvaluatorRule,
     severity: &str,
     value: f64,
     threshold: i32,

@@ -286,7 +286,7 @@ pub(super) async fn rule_for(
     metric: &str,
     channels_json: Option<&str>,
     target: Option<Uuid>,
-) -> AlertRule {
+) -> EvaluatorRule {
     let mut rule = w.rule(metric, "Above", Some(80), None, 300, None).await;
     w.biz
         .execute(
@@ -331,7 +331,7 @@ pub(super) async fn world132() -> World {
     world().await
 }
 
-pub(super) async fn fire_rule(w: &World, rule: &AlertRule) {
+pub(super) async fn fire_rule(w: &World, rule: &EvaluatorRule) {
     fire(w, rule, w.id("server_id"), "default").await;
 }
 

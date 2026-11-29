@@ -5,9 +5,14 @@
 use std::collections::HashMap;
 use uuid::Uuid;
 
+/// The evaluator's slice of a stored alert rule: the fourteen columns it selects (`alert_rules` without `created_at`).
+///
+/// Named `EvaluatorRule` since VEZHA-34 D5 (it was `AlertRule`): the STORED rule, every column, is
+/// `entities::AlertRule`, and a name has one home. The two are different types on purpose: the evaluator reads the rules of a
+/// cluster on every telemetry message and never needs the creation time.
 #[derive(Clone)]
 #[allow(dead_code)] // cluster_id reserved for group-join
-pub struct AlertRule {
+pub struct EvaluatorRule {
     pub id: Uuid,
     pub user_id: Uuid,
     pub cluster_id: Uuid,
@@ -42,7 +47,7 @@ impl std::fmt::Display for Severity {
 }
 
 pub struct RuleTrigger {
-    pub rule: AlertRule,
+    pub rule: EvaluatorRule,
     pub severity: Severity,
     pub avg_value: f64,
     /// `compute_dim_hash` of the label set that breached (the worst breaching one when
@@ -208,7 +213,7 @@ impl Comparator {
     }
 }
 
-pub fn evaluate_threshold(rule: &AlertRule, avg: f64) -> Option<Severity> {
+pub fn evaluate_threshold(rule: &EvaluatorRule, avg: f64) -> Option<Severity> {
     match Comparator::parse(rule.comparator.as_str()) {
         Some(Comparator::Above) => {
             if rule.crit_enabled && avg >= rule.crit_threshold as f64 {

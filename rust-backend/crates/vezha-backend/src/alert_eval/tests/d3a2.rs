@@ -15,7 +15,7 @@ const ROOT: &str = "ad5c8b8f9b354048"; // mount=/
 
 const MALFORMED_TEXT: &str = "alert rule has a malformed dimension filter: it matches no label set and cannot fire until the filter is fixed";
 
-fn rule_on(n: u128, metric: &str, filter: Option<&str>) -> AlertRule {
+fn rule_on(n: u128, metric: &str, filter: Option<&str>) -> EvaluatorRule {
     let mut rule = rule_with("Above", Some(80), Some(95));
     rule.id = Uuid::from_u128(0xD3A2_0000_0000_0000_0000_0000_0000_0000 + n);
     rule.metric_key = metric.to_string();
@@ -52,7 +52,7 @@ fn d3a2_a_malformed_filter_through_judge_message_logs_one_warning_per_rule_id_an
     let third_bad = rule_on(25, "cpu.total", Some("not json"));
     let other_metric = rule_on(26, "mem.used_pct", Some("not json"));
     // fresh ids per run of the process-wide log: a rule id no other test uses
-    let fresh = |rule: &AlertRule| {
+    let fresh = |rule: &EvaluatorRule| {
         let mut r = rule.clone();
         r.id = Uuid::new_v4();
         r

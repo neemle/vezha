@@ -167,3 +167,13 @@ pub(crate) use vezha_domain::alert_rule::{
     ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevelInput, AlertRuleInput,
     AlertThresholds,
 };
+
+// VEZHA-34 D5 (rule M2): the entity structs moved into `vezha_domain::entities`; the TEST modules (`use super::*;`) keep the
+// old names through this re-export. It is `cfg(test)` on purpose: a production file that still named an entity through
+// `crate::*` would stop compiling, so every production file imports the entities it uses directly (and the arch checker,
+// which does not see through a glob re-export, sees the edge).
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use vezha_domain::entities::{
+    AlertRule, Cluster, GeoBlock, GlobalGeoBlock, Incident, NotificationChannel, Server, User,
+};

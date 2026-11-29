@@ -162,6 +162,8 @@ mod enrolment_lockout_tests;
 #[cfg(test)]
 mod enrolment_otp_tests;
 #[cfg(test)]
+mod entity_paths_tests;
+#[cfg(test)]
 mod envelope_qa64b_tests;
 #[cfg(test)]
 mod fail_silent_tests;
@@ -297,6 +299,8 @@ mod prom_text_tests;
 mod proto;
 #[cfg(test)]
 mod qa_d4_differential_tests;
+#[cfg(test)]
+mod qa_d5_entity_sync_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]

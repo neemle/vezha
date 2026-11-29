@@ -30,7 +30,7 @@
 //! `alert-evaluator` service when it runs as its own process, as in `stack/stack.yml`) keeps
 //! serving an entry for up to the TTL after a write; the TTL is the bound there.
 
-use super::AlertRule;
+use super::EvaluatorRule;
 use crate::datetime::{self, Timestamp};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -46,7 +46,7 @@ pub(crate) const RULE_CACHE_MAX_CLUSTERS: usize = 256;
 struct Entry {
     /// When the load that produced `rules` BEGAN (never later than the data it holds).
     fetched_at: Timestamp,
-    rules: Vec<AlertRule>,
+    rules: Vec<EvaluatorRule>,
 }
 
 #[derive(Default)]
@@ -67,7 +67,7 @@ pub(crate) struct RuleCache {
 
 /// What a lookup found.
 enum Lookup<'a> {
-    Hit(Vec<AlertRule>),
+    Hit(Vec<EvaluatorRule>),
     /// Reload; the guard is the load's ticket.
     Miss(Pending<'a>),
 }
@@ -141,7 +141,7 @@ impl RuleCache {
         &self,
         ticket: &Pending<'_>,
         started: Timestamp,
-        rules: Vec<AlertRule>,
+        rules: Vec<EvaluatorRule>,
         now: Timestamp,
     ) -> bool {
         let cluster = ticket.cluster;
@@ -214,10 +214,10 @@ pub(crate) async fn rules_through<E, F, Fut>(
     cluster: Uuid,
     now: impl Fn() -> Timestamp,
     load: F,
-) -> Result<Vec<AlertRule>, E>
+) -> Result<Vec<EvaluatorRule>, E>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<Vec<AlertRule>, E>>,
+    Fut: Future<Output = Result<Vec<EvaluatorRule>, E>>,
 {
     let started = now();
     let ticket = match cache.lookup(cluster, started) {

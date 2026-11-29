@@ -9,7 +9,9 @@
 # DOMAIN_DEPS_ROOT, so the working tree is never touched; no compile, no cargo. Needs bash, awk, find, xargs, sed.
 # Exit 0 when every case behaves as expected.
 #
-# What the script does NOT see (documented, not asserted here): a multi-line `use std::{\n env,\n fs }`, a randomness or
+# (D5, QA-D4-02: a multi-line `use std::{\n env,\n fs }`, `std :: net`, `extern crate`, `use std as s`, `std::os`, `std::io`, a
+# type alias of `Instant` and the others of the "evasion:" block below are SEEN now: the scan reads a file as one joined text.)
+# What the script does NOT see (documented, not asserted here): a randomness or
 # clock source reached through an allowed crate's other entry point, a `[dev-dependencies]` entry by itself (the Cargo.lock
 # entry, which lists dev-dependencies too, is the backstop: case "lock lists tokio"), code outside src/ other than build.rs,
 # (D3a2 QA) an I/O or entropy entry point of an allowed crate (`serde_json::from_reader(std::io::stdin())`, `to_writer`,
@@ -105,10 +107,30 @@ reset; sed -i '/^name = "vezha-domain"$/,/^$/ s/^name = "vezha-domain"$/name = "
 
 # ---- (D3a QA) the features of uuid: the domain gets no random source (v4 / v7 / rng), through its own entry or the workspace's
 ws="$p/rust-backend/Cargo.toml"
-reset; sed -i 's|^uuid = { workspace = true }|uuid = { workspace = true, features = ["v4"] }|' "$d/Cargo.toml";   check "uuid: features v4 in the domain manifest" red "key on uuid"
-reset; sed -i 's|^uuid = { workspace = true }|uuid = { workspace = true, default-features = false }|' "$d/Cargo.toml"; check "uuid: default-features = false alone in the domain manifest is fine (no random source)" green
-reset; sed -i 's|^uuid = { workspace = true }|uuid.workspace = true\nuuid.features = ["v4"]|' "$d/Cargo.toml"; check "uuid: dotted features key" red "key on uuid"
-reset; sed -i 's|^uuid = { workspace = true }|[dependencies.uuid]\nworkspace = true\nfeatures = ["v4"]|' "$d/Cargo.toml"; check "uuid: [dependencies.uuid] table with features" red "key on uuid"
+# (VEZHA-34 D5) the domain manifest asks for the feature `serde` of uuid (the telemetry payload derives Deserialize over Uuid):
+# that, and nothing else, is allowed there; the manifest line the plants below replace is the real one
+uu='^uuid = { workspace = true, features = \["serde"\] }'
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"v4\"] }|" "$d/Cargo.toml";   check "uuid: features v4 in the domain manifest" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\", \"v4\"] }|" "$d/Cargo.toml"; check "uuid: serde and v4 in the domain manifest" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\", \"rng\"] }|" "$d/Cargo.toml"; check "uuid: serde and rng in the domain manifest" red "the feature 'rng'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\", \"v7\"] }|" "$d/Cargo.toml"; check "uuid: serde and v7 in the domain manifest" red "the feature 'v7'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"fast-rng\"] }|" "$d/Cargo.toml"; check "uuid: fast-rng in the domain manifest" red "the feature 'fast-rng'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\"serde\"], default-features = false }|" "$d/Cargo.toml"; check "uuid: serde with default-features = false is fine" green
+reset; sed -i "s|$uu|uuid = { workspace = true, default-features = false }|" "$d/Cargo.toml"; check "uuid: default-features = false alone in the domain manifest is fine (no random source; the D4 case, kept)" green
+reset; sed -i "s|$uu|uuid = { workspace = true, features = [\n  \"serde\",\n  \"v4\",\n] }|" "$d/Cargo.toml"; check "uuid: a multi-line features array with v4" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid = { workspace = true } # features = [\"v4\"] is what the telemetry payload would not need|" "$d/Cargo.toml"; check "uuid: no features at all is fine, a comment that spells them is exempt" green
+reset; sed -i "s|$uu|uuid.workspace = true\nuuid.features = [\"v4\"]|" "$d/Cargo.toml"; check "uuid: dotted features key" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid.workspace = true\nuuid.features = [\"serde\"]|" "$d/Cargo.toml"; check "uuid: dotted features key with serde is fine" green
+reset; sed -i "/$uu/d" "$d/Cargo.toml"; manifest_add '[dependencies.uuid]
+workspace = true
+features = ["v4"]';                                                                      check "uuid: [dependencies.uuid] table with features" red "the feature 'v4'"
+reset; sed -i "/$uu/d" "$d/Cargo.toml"; manifest_add '[dependencies.uuid]
+workspace = true
+features = ["serde"]';                                                                   check "uuid: [dependencies.uuid] table with serde is fine" green
+reset; manifest_add '[dev-dependencies.uuid]
+workspace = true
+features = ["v4"]';                                                                      check "uuid: [dev-dependencies.uuid] table with v4" red "the feature 'v4'"
+reset; sed -i "s|$uu|uuid = { workspace = true, features = serde_features }|" "$d/Cargo.toml"; check "uuid: a features value this check cannot read" red "cannot read"
 reset; sed -i 's|^uuid = "1.18.1"|uuid = { version = "1.18.1", features = ["v4", "serde"] }|' "$ws"; check "uuid: the workspace entry regains v4 / serde" red "key on uuid"
 reset; sed -i 's|^uuid = "1.18.1"|uuid = { version = "1.18.1", features = ["v7"] }|' "$ws";             check "uuid: the workspace entry gets v7" red "key on uuid"
 reset; sed -i 's|^uuid = "1.18.1"|[workspace.dependencies.uuid]\nversion = "1.18.1"\nfeatures = ["rng"]|' "$ws"; check "uuid: [workspace.dependencies.uuid] table with features" red "key on uuid"
@@ -201,6 +223,51 @@ for case_ in \
   name=${case_%%|*}; code=${case_#*|}
   reset; src_add x "$code"; check "source: $name" red "the domain source reads"
 done
+
+# ---- (VEZHA-34 D5, QA-D4-02) the evasions of the old line-by-line scan: each of these was GREEN before the scan read a file as one
+#      joined text; the names are the shapes of the QA's evade.sh. The `$'..\n..'` texts are the shape rustfmt writes.
+for case_ in \
+  $'multi-line use std::{ net::TcpStream }|use std::{\n    net::TcpStream,\n};' \
+  $'multi-line use std::{ env, fs }|use std::{\n    env,\n    fs,\n};' \
+  $'a nested group with net after a closed brace|use std::{collections::{HashMap, HashSet}, net::TcpStream};' \
+  $'a nested multi-line group with net|use std::{\n    collections::{\n        HashMap,\n    },\n    net::{TcpStream, UdpSocket},\n};' \
+  'std :: net (spaces around ::)|fn zz() { let _ = std :: net :: TcpStream::connect("x"); }' \
+  $'std::<newline>net|fn zz() { let _ = std::\n    net::TcpStream::connect("x"); }' \
+  $'std<newline>::net|fn zz() { let _ = std\n    ::net::TcpStream::connect("x"); }' \
+  'extern crate std as s|extern crate std as s; fn zz() { let _ = s::net::TcpStream::connect("x"); }' \
+  'extern crate alloc|extern crate alloc;' \
+  'use std as s|use std as s; fn zz() { let _ = s::net::TcpStream::connect("x"); }' \
+  'use ::std as s|use ::std as s; fn zz() { let _ = s::fs::read("x"); }' \
+  'use std::{self as s}|use std::{self as s}; fn zz() { let _ = s::net::TcpStream::connect("x"); }' \
+  'use std::*|use std::*; fn zz() { let _ = net::TcpStream::connect("x"); }' \
+  'use std::{*}|use std::{*}; fn zz() { let _ = net::TcpStream::connect("x"); }' \
+  'std::os::unix::net::UnixStream|fn zz() { let _ = std::os::unix::net::UnixStream::connect("x"); }' \
+  'std::os::fd|fn zz(fd: std::os::fd::RawFd) -> i32 { fd }' \
+  $'use std::{ os }|use std::{\n    os::fd::RawFd,\n};' \
+  'std::io stdout write|fn zz() { use std::io::Write; let _ = std::io::stdout().write_all(b"x"); }' \
+  $'use std::{ io } multi-line|use std::{\n    fmt,\n    io,\n};' \
+  'println!|fn zz() { println!("x"); }' \
+  'eprintln! split from its bang|fn zz() { eprintln !("x"); }' \
+  'dbg!|fn zz() { let _ = dbg!(1); }' \
+  $'Instant::now split over lines|fn zz() { let _ = std::time::Instant\n    ::now(); }' \
+  'Instant::now through <..>|fn zz() { let _ = <std::time::Instant>::now(); }' \
+  'Instant::elapsed|fn zz(t: std::time::Instant) -> std::time::Duration { t.elapsed() }' \
+  'a type alias of Instant|type Clk = std::time::Instant; fn zz() { let _ = Clk::now(); }' \
+  'an aliased import of Instant, grouped|use std::time::{Duration, Instant as I}; fn zz() { let _ = I::now(); }' \
+  $'SystemTime::now split over lines|fn zz() { let _ = std::time::SystemTime\n    ::now(); }' \
+  'a block comment between the path segments|fn zz() { let _ = std::/* x */net::TcpStream::connect("x"); }'; do
+  name=${case_%%|*}; code=${case_#*|}
+  reset; src_add x "$code"; check "evasion: $name" red "the domain source reads"
+done
+# ... and the shapes that must stay green (what rustfmt writes for the allowed modules, and the declared by-design cases)
+reset; src_add x $'use std::{\n    collections::{HashMap, HashSet},\n    fmt::{self, Write as _},\n    sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},\n};'; check "a multi-line std group of allowed modules, nested braces and self" green
+reset; src_add x $'use std::{\n    borrow::Cow,\n    time::Duration,\n};';                              check "a multi-line std group: borrow and time::Duration" green
+reset; src_add x $'pub fn at(now: std::time::Instant,\n    later: std::time::Instant) -> bool { later >= now }'; check "std::time::Instant as a type over two lines (the log gate takes one as an argument: by design)" green
+reset; src_add x $'pub fn s(x: &str) -> String {\n    let mut o = String::new();\n    std::fmt::Write::write_str(&mut o, x).ok();\n    o\n}'; check "std::fmt over lines" green
+reset; src_add x 'pub fn bang(a: u32, b: u32) -> bool { a != b } // not a macro'; check "a comparison next to the word print is no macro (a != b)" green
+reset; src_add x 'pub fn print(a: u32) -> bool { print != a } fn print() {}' ; check "a function named print without a bang" green
+reset; src_add x $'// use std::{\n// net::TcpStream };\n/// std :: net in a doc comment\nfn zz() {}'; check "multi-line comments naming std::net are exempt" green
+reset; src_add x 'use core::{net::IpAddr, fmt::{self, Write as _}};'; check "core group with net and self is allowed" green
 reset; printf 'fn zz() { let _ = std::time::SystemTime::now(); }\n' >"$d/src/sub.rs"; check "source in a new file" red "the domain source reads"
 reset; mkdir -p "$d/src/sub"; printf 'fn zz() { let _ = std::time::SystemTime::now(); }\n' >"$d/src/sub/m.rs"; check "source in a subdirectory" red "the domain source reads"
 reset; printf 'fn zz() { let _ = std::time::SystemTime::now(); }\n' >"$d/src/clock_tests.rs"; printf 'mod clock_tests;\n' >>"$d/src/lib.rs"; check "a *_tests module declared without #[cfg(test)]" red "without #[cfg(test)]"
@@ -242,6 +309,26 @@ reset; src_add x '// a comment about SystemTime::now() and async fn is not code'
 reset; src_add x 'pub fn plain(now: std::time::Instant) -> std::time::Instant { now }'; check "an Instant taken as an argument" green
 reset; src_add x 'use std::sync::{Mutex, atomic::AtomicU64};'; check "std::sync group use" green
 reset; src_add x 'pub fn operand_of(x: u32) -> u32 { x }  // operand::'; check "a word that ends in rand" green
+
+# ---- (VEZHA-34 D5 QA) the `*_tests.rs` exemption is sound only for a module that is test-only: read in every scanned file, with its
+# attributes, not in lib.rs by the module's name alone
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[path = "evil_tests.rs"]\npub mod evil;\n' >>"$d/src/lib.rs"; check "qa: an exempt *_tests.rs file compiled under another module name through #[path]" red "without #[cfg(test)]"
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[cfg(test)]\n#[path = "evil_tests.rs"]\nmod evil;\n' >>"$d/src/lib.rs"; check "qa: the same under #[cfg(test)] (cfg first) stays green" green
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[path = "evil_tests.rs"]\n#[cfg(test)]\nmod evil;\n' >>"$d/src/lib.rs"; check "qa: the same under #[cfg(test)] (path first) stays green" green
+reset; printf 'pub mod sub;\n' >>"$d/src/lib.rs"; printf 'pub mod evil_tests;\n' >"$d/src/sub.rs"; check "qa: a nested module declares mod x_tests; without #[cfg(test)]" red "without #[cfg(test)]"
+reset; printf 'pub mod sub;\n' >>"$d/src/lib.rs"; printf '#[cfg(test)]\nmod evil_tests;\n' >"$d/src/sub.rs"; check "qa: a nested module declares mod x_tests; under #[cfg(test)]" green
+reset; printf 'pub mod sub;\n' >>"$d/src/lib.rs"; printf '// the tests\n#[cfg(test)]\n// still the attribute above\n#[path = "sub_tests.rs"]\nmod t;\n' >"$d/src/sub.rs"; check "qa: a comment between the attributes and the declaration" green
+reset; printf 'pub mod sub;\n' >>"$d/src/lib.rs"; printf '#[cfg(test)]\nuse std::fmt;\n#[path = "sub_tests.rs"]\nmod t;\n' >"$d/src/sub.rs"; check "qa: a cfg(test) on ANOTHER item does not cover the module" red "without #[cfg(test)]"
+reset; printf '#[path = "../outside.rs"]\npub mod outside;\n' >>"$d/src/lib.rs"; check "qa: a #[path] that leaves src/" red "leaves src/"
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[path = "evil_tests.rs"] pub mod evil;\n' >>"$d/src/lib.rs"; check "qa: #[path] and the declaration on ONE line, no cfg(test)" red "without #[cfg(test)]"
+reset; printf 'pub fn zz() { let _ = std::fs::read("x"); }\n' >"$d/src/evil_tests.rs"; printf '#[cfg(test)] #[path = "evil_tests.rs"] pub mod evil;\n' >>"$d/src/lib.rs"; check "qa: #[cfg(test)], #[path] and the declaration on ONE line" green
+# spacing the scan did not normalise: `.` and `async` are written without or with a space the formatter never writes
+reset; src_add x 'pub fn t(i: std::time::Instant) -> std::time::Duration { i . elapsed () }'; check "qa: i . elapsed ()" red "a clock read"
+reset; src_add x 'pub fn t() { let _ = async{ 1 }; }'; check "qa: async{ with no space" red "async"
+reset; src_add x 'pub fn t() { let _ = async move{ 1 }; }'; check "qa: async move{ with no space" red "async"
+reset; src_add x 'pub fn t(f: impl core::future::Future<Output = ()>) { let _ = f. await; }'; check "qa: . await with a space" red "async"
+reset; src_add x 'pub fn t(is_async: bool) -> u8 { if is_async { 1 } else { 2 } }'; check "qa: an identifier that ENDS in async before a block is no async block" green
+reset; printf '#[cfg(test)]\nmod inline_tests { pub fn f() {} }\n' >>"$d/src/lib.rs"; check "qa: an inline test module has no declaration to read" green
 
 echo
 if [ "$fail" -eq 0 ]; then

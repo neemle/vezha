@@ -89,7 +89,7 @@ async fn the_cooldown_window_index_survives_a_second_migration_and_serves_the_wi
     );
 }
 
-fn lock_name_of(w: &World, rule: &AlertRule) -> String {
+fn lock_name_of(w: &World, rule: &EvaluatorRule) -> String {
     cooldown_lock_name(
         w.id("cluster_id"),
         w.id("server_id"),

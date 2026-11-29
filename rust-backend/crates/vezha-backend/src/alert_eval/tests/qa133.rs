@@ -13,7 +13,7 @@ use super::dev133::{
 use super::*;
 
 /// An open incident of `rule` WITHOUT a `dim_hash` in its metadata, as VEZHA-110 and earlier stored it.
-async fn stored_legacy(w: &World, rule: &AlertRule, age_secs: f64) {
+async fn stored_legacy(w: &World, rule: &EvaluatorRule, age_secs: f64) {
     let metadata = serde_json::json!({
         "rule_id": rule.id.to_string(),
         "metric_key": rule.metric_key,

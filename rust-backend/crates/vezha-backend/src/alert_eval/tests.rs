@@ -66,7 +66,7 @@ fn matches_dimension_filter(
 /// The evaluator's `judge_message` as the tests call it: the domain rule over the payload's metrics, with the evaluator's
 /// logger of a filter that does not parse (`evaluate` passes the same one).
 fn judge_message(
-    rules: &[AlertRule],
+    rules: &[EvaluatorRule],
     telemetry: &TelemetryAccepted,
     average: impl FnMut(&MetricPoint, &str) -> Option<f64>,
 ) -> (HashMap<Uuid, RuleTrigger>, Verdicts) {
@@ -82,8 +82,8 @@ fn judge_message(
 // Pure logic
 // ---------------------------------------------------------------------------
 
-fn rule_with(comparator: &str, warn: Option<i32>, crit: Option<i32>) -> AlertRule {
-    AlertRule {
+fn rule_with(comparator: &str, warn: Option<i32>, crit: Option<i32>) -> EvaluatorRule {
+    EvaluatorRule {
         id: Uuid::new_v4(),
         user_id: Uuid::new_v4(),
         cluster_id: Uuid::new_v4(),
@@ -1409,8 +1409,8 @@ impl World {
         crit: Option<i32>,
         cooldown: i32,
         group_id: Option<Uuid>,
-    ) -> AlertRule {
-        let rule = AlertRule {
+    ) -> EvaluatorRule {
+        let rule = EvaluatorRule {
             id: Uuid::new_v4(),
             user_id: self.id("owner_user_id"),
             cluster_id: self.id("cluster_id"),
@@ -1512,7 +1512,7 @@ async fn all_rules_clear(w: &World) -> Verdicts {
     verdicts
 }
 
-fn trigger(rule: &AlertRule, severity: Severity, avg_value: f64) -> RuleTrigger {
+fn trigger(rule: &EvaluatorRule, severity: Severity, avg_value: f64) -> RuleTrigger {
     RuleTrigger {
         rule: rule.clone(),
         severity,
@@ -1716,7 +1716,7 @@ async fn a_warning_stores_the_warning_threshold_and_the_alias_names_the_server()
 }
 
 /// One firing of `rule` on `server` for the dimension `dim` (a warning at 90).
-async fn fire(w: &World, rule: &AlertRule, server: Uuid, dim: &str) {
+async fn fire(w: &World, rule: &EvaluatorRule, server: Uuid, dim: &str) {
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
@@ -1731,13 +1731,13 @@ async fn fire(w: &World, rule: &AlertRule, server: Uuid, dim: &str) {
     .await;
 }
 
-async fn fire_both(w: &World, a: &AlertRule, b: &AlertRule, server: Uuid) {
+async fn fire_both(w: &World, a: &EvaluatorRule, b: &EvaluatorRule, server: Uuid) {
     fire(w, a, server, "default").await;
     fire(w, b, server, "default").await;
 }
 
 /// How many incidents of the (rule, dimension) are stored.
-async fn incidents_of(w: &World, rule: &AlertRule, dim: &str) -> i64 {
+async fn incidents_of(w: &World, rule: &EvaluatorRule, dim: &str) -> i64 {
     w.biz
         .query_one(
             "SELECT count(*) FROM incidents

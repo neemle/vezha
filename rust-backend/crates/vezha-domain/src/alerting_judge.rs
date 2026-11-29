@@ -1,9 +1,11 @@
 //! What one telemetry message establishes about the rules (VEZHA-34 D3a2): `judge_message` (the breaches and the
-//! verdicts), the `Verdicts` that auto-resolve reads, the metric point of the payload, and the two readers of the
+//! verdicts), the `Verdicts` that auto-resolve reads, the payload with its metric points (`TelemetryAccepted`, D5), and the two readers of the
 //! `metadata_json` an incident was stored with (`incident_holds_cooldown`, `GroupIncidentRef`). Moved out of
 //! `vezha-backend/src/alert_eval.rs` with the one edit the logging needs; see `rust-backend/TESTING.md`,
 //! `## VEZHA-34 D3a2`.
-use crate::alerting::{AlertRule, CooldownKey, RuleTrigger, evaluate_threshold, keep_worst_breach};
+use crate::alerting::{
+    CooldownKey, EvaluatorRule, RuleTrigger, evaluate_threshold, keep_worst_breach,
+};
 use crate::alerting_filter::{compute_dim_hash, matches_dimension_filter};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -19,6 +21,21 @@ pub struct MetricPoint {
     pub value: f64,
 }
 
+/// Telemetry payload published by Ingress after accepting agent data (the NATS `vezha.telemetry.accepted` message), with the
+/// [`MetricPoint`]s it carries. Moved here in VEZHA-34 D5 (the D3a2 QA note Q7), next to the point and to `judge_message`, the
+/// rule that reads it; the `Uuid` fields' `Deserialize` is the reason the domain manifest asks for the feature `serde` of
+/// `uuid` (no random source: `scripts/ci/check-domain-deps.sh`). The derive is the wire: the same fields, order and attributes
+/// as before the move (the differential of `alerting_telemetry_tests.rs` reads one corpus through the old definition and this).
+#[derive(Deserialize, Clone)]
+pub struct TelemetryAccepted {
+    pub server_id: Uuid,
+    #[serde(default)]
+    pub cluster_id: Option<Uuid>,
+    pub session_id: String,
+    pub seq: u64,
+    pub metrics: Vec<MetricPoint>,
+}
+
 /// What one message established about the conditions of the rules (VEZHA-133): the input of
 /// auto-resolve. `triggers` only says which rules breached; a rule that is absent from it may be
 /// clear or may simply not have been evaluated (the window of a new agent session reports no
@@ -31,20 +48,41 @@ pub struct MetricPoint {
 ///   filter matched) and under every enabled threshold;
 /// * breaching: evaluated and at or past a threshold;
 /// * indeterminate: everything else; it has no entry at all.
+///
+/// The maps are private to the crate since VEZHA-34 D5 (the D3a2 QA note Q5): [`Verdicts::record`] is the one writer, so the
+/// two sets of a rule hold only what the judgement of the message recorded; other crates read them through
+/// [`Verdicts::rules`], [`RuleVerdict::breaching`] and [`RuleVerdict::clear`].
 #[derive(Default)]
 pub struct Verdicts {
-    pub rules: HashMap<Uuid, RuleVerdict>,
+    pub(crate) rules: HashMap<Uuid, RuleVerdict>,
 }
 
 #[derive(Default)]
 pub struct RuleVerdict {
     /// Dimension hashes evaluated and breaching.
-    pub breaching: HashSet<String>,
+    pub(crate) breaching: HashSet<String>,
     /// Dimension hashes evaluated and not breaching.
-    pub clear: HashSet<String>,
+    pub(crate) clear: HashSet<String>,
+}
+
+impl RuleVerdict {
+    /// Dimension hashes evaluated and breaching.
+    pub fn breaching(&self) -> &HashSet<String> {
+        &self.breaching
+    }
+
+    /// Dimension hashes evaluated and not breaching.
+    pub fn clear(&self) -> &HashSet<String> {
+        &self.clear
+    }
 }
 
 impl Verdicts {
+    /// What was recorded, by rule id (read-only).
+    pub fn rules(&self) -> &HashMap<Uuid, RuleVerdict> {
+        &self.rules
+    }
+
     /// The rule's condition was evaluated for this dimension on this message.
     pub fn record(&mut self, rule_id: Uuid, dim_hash: &str, breached: bool) {
         let verdict = self.rules.entry(rule_id).or_default();
@@ -194,7 +232,7 @@ pub fn incident_holds_cooldown(metadata_json: Option<&str>, key: &CooldownKey<'_
 /// evaluator used to call `note_malformed_filter`; it is not called for a metric no rule names, for a metric `average`
 /// answers `None` for, for a rule of another metric, or for a filter that parses.
 pub fn judge_message(
-    rules: &[AlertRule],
+    rules: &[EvaluatorRule],
     metrics: &[MetricPoint],
     mut average: impl FnMut(&MetricPoint, &str) -> Option<f64>,
     mut on_malformed_filter: impl FnMut(Uuid),

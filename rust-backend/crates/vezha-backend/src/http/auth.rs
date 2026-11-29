@@ -1,6 +1,7 @@
 // VEZHA-37: login, OIDC exchange, JWKS and the admin role check (slice H3).
 
 use crate::*;
+use vezha_domain::entities::User;
 
 pub(crate) async fn register(
     State(state): State<Arc<AppState>>,

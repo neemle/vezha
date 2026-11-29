@@ -19,6 +19,8 @@ mod alerting_judge_tests;
 #[cfg(test)]
 mod alerting_qa_tests;
 #[cfg(test)]
+mod alerting_telemetry_tests;
+#[cfg(test)]
 mod alerting_tests;
 pub mod alerting_window;
 #[cfg(test)]
@@ -32,6 +34,9 @@ pub mod client_address;
 pub mod datetime;
 #[cfg(test)]
 mod datetime_tests;
+pub mod entities;
+#[cfg(test)]
+mod entities_tests;
 pub mod hello_text;
 #[cfg(test)]
 mod hello_text_tests;
@@ -61,6 +66,10 @@ pub mod policy;
 mod policy_qa_tests;
 #[cfg(test)]
 mod policy_tests;
+#[cfg(test)]
+mod qa_d5_entities_tests;
+#[cfg(test)]
+mod qa_d5_telemetry_tests;
 pub mod validation;
 #[cfg(test)]
 mod validation_tests;

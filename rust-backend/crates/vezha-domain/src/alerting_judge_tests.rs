@@ -5,7 +5,7 @@
 //! legacy shapes of `metadata_json` that OLDER replicas wrote (`qa110`, `tl111`, `qa133` of the backend exercise them against
 //! the database; these run without one).
 
-use crate::alerting::{AlertRule, CooldownKey, Severity};
+use crate::alerting::{CooldownKey, EvaluatorRule, Severity};
 use crate::alerting_filter::compute_dim_hash;
 use crate::alerting_judge::*;
 use std::cell::RefCell;
@@ -22,8 +22,8 @@ fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
-fn rule_on(n: u128, metric: &str, filter: Option<&str>) -> AlertRule {
-    AlertRule {
+fn rule_on(n: u128, metric: &str, filter: Option<&str>) -> EvaluatorRule {
+    EvaluatorRule {
         id: Uuid::from_u128(0xD3A2_0000_0000_0000_0000_0000_0000_0000 + n),
         user_id: Uuid::from_u128(1),
         cluster_id: Uuid::from_u128(2),
@@ -379,4 +379,36 @@ fn d3a2_the_hash_the_judge_hands_to_the_window_is_the_stored_one() {
         triggers[&rule.id].dim_hash,
         compute_dim_hash(&labels(&[("a", "1"), ("b", "2")]))
     );
+}
+
+/// VEZHA-34 D5 (the D3a2 QA note Q5): `Verdicts::record` is the one writer, so the maps are private to the crate and the
+/// accessors are what other crates read. A visibility change is invisible to every behaviour test, so the declaration is pinned.
+#[test]
+fn the_verdict_maps_are_private_to_the_crate_and_read_through_accessors() {
+    let text = include_str!("alerting_judge.rs");
+    for pinned in [
+        "    pub(crate) rules: HashMap<Uuid, RuleVerdict>,",
+        "    pub(crate) breaching: HashSet<String>,",
+        "    pub(crate) clear: HashSet<String>,",
+        "    pub fn rules(&self) -> &HashMap<Uuid, RuleVerdict> {",
+        "    pub fn breaching(&self) -> &HashSet<String> {",
+        "    pub fn clear(&self) -> &HashSet<String> {",
+    ] {
+        assert!(text.contains(pinned), "the declaration changed: {pinned}");
+    }
+    for public in ["    pub rules:", "    pub breaching:", "    pub clear:"] {
+        assert!(
+            !text.contains(public),
+            "a verdict map is public again: {public}"
+        );
+    }
+    // and the accessors read what `record` wrote
+    let mut v = Verdicts::default();
+    let id = Uuid::from_u128(7);
+    v.record(id, "a", true);
+    v.record(id, "b", false);
+    let rule = &v.rules()[&id];
+    assert_eq!(rule.breaching().iter().collect::<Vec<_>>(), vec!["a"]);
+    assert_eq!(rule.clear().iter().collect::<Vec<_>>(), vec!["b"]);
+    assert_eq!(v.rules().len(), 1);
 }

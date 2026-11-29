@@ -29,7 +29,7 @@ pub(super) fn dim_of(mount: &str) -> String {
 pub(super) struct Feed<'a> {
     w: &'a World,
     windows: ClusterWindows,
-    rules: Vec<AlertRule>,
+    rules: Vec<EvaluatorRule>,
     session: u32,
     seq: u64,
     /// The fixture server the messages come from (`server_id` unless `on` says otherwise).
@@ -37,7 +37,7 @@ pub(super) struct Feed<'a> {
 }
 
 impl<'a> Feed<'a> {
-    pub(super) async fn start(w: &'a World, rules: Vec<AlertRule>) -> Feed<'a> {
+    pub(super) async fn start(w: &'a World, rules: Vec<EvaluatorRule>) -> Feed<'a> {
         let windows = ClusterWindows::new();
         Feed {
             w,
@@ -166,7 +166,7 @@ pub(super) async fn closed_dims(w: &World) -> Vec<String> {
 }
 
 /// An open incident of `rule` for `dim`, as `fire_incident` stores it, `age_secs` old.
-pub(super) async fn stored(w: &World, rule: &AlertRule, dim: &str, age_secs: f64) {
+pub(super) async fn stored(w: &World, rule: &EvaluatorRule, dim: &str, age_secs: f64) {
     let metadata = serde_json::json!({
         "rule_id": rule.id.to_string(),
         "metric_key": rule.metric_key,

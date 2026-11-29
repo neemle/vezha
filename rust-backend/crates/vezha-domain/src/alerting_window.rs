@@ -121,6 +121,9 @@ pub struct Series {
 }
 
 impl Series {
+    /// A series for `window_size` samples. The ring is allocated for that many up front: the caller bounds it (the shard does,
+    /// at [`MAX_WINDOW_SAMPLES`], in [`Shard::push`]); a series cannot be obtained from a shard, so a caller that builds its own
+    /// with an absurd size only hurts itself.
     pub fn fresh(window_size: usize) -> Self {
         Series {
             window_size,
@@ -327,6 +330,10 @@ impl Shard {
 
     /// Stores one sample of a series: the windowed average (`None` while warming up, and for a NEW series the shard
     /// refuses) and, when the refusal is one the runner must log now, the line to log ([`Pushed`]).
+    ///
+    /// `window_size` is bounded at [`MAX_WINDOW_SAMPLES`] (VEZHA-34 D5, the F3 note of the D3b-W QA): a ring is allocated up
+    /// front, so an unbounded size would allocate that much (and `usize::MAX` aborted the process). A size inside
+    /// `0..=MAX_WINDOW_SAMPLES` is used as it is; the runner's own clamp (`1..=MAX_WINDOW_SAMPLES`) is in front of this one.
     pub fn push(
         &mut self,
         now_ms: i64,
@@ -334,6 +341,7 @@ impl Shard {
         sample: &Sample<'_>,
         window_size: usize,
     ) -> Pushed {
+        let window_size = window_size.min(MAX_WINDOW_SAMPLES);
         if now_ms.saturating_sub(self.last_sweep_ms) >= SWEEP_INTERVAL_MS {
             self.sweep(now_ms);
         }
@@ -594,3 +602,13 @@ mod shard_tests;
 #[cfg(test)]
 #[path = "alerting_window_qa_tests.rs"]
 mod qa_tests;
+
+// the bound on the window size a caller hands the public shard (VEZHA-34 D5, F3 of the D3b-W QA)
+#[cfg(test)]
+#[path = "alerting_window_clamp_tests.rs"]
+mod clamp_tests;
+
+// the QA of the bound (VEZHA-34 D5 QA): every window size 0..=2048 against a stand-alone series, and the huge sizes
+#[cfg(test)]
+#[path = "qa_d5_shard_tests.rs"]
+mod qa_d5_tests;

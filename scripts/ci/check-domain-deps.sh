@@ -29,9 +29,11 @@
 #      the manifest has no `path =` / `build =` key and the crate no build.rs (the scan reads src/ only).
 #   5. the backend's clock facade (src/datetime.rs, mapped to the domain layer) holds only the four clock functions.
 #   6. no crate asks for the feature test-support of vezha-domain outside a [dev-dependencies] table.
-#   7. (D3a QA) `uuid` carries no `features` key in the domain manifest or in the workspace entry of
-#      rust-backend/Cargo.toml: `v4` / `v7` / `rng` bring getrandom (a random source), and Cargo unifies the features of the
-#      workspace, so the entry the domain inherits decides. The crates that mint or serialise ids ask for them themselves.
+#   7. (D3a QA) `uuid` carries no `features` key in the workspace entry of rust-backend/Cargo.toml and, in the domain manifest,
+#      the one feature `serde` (VEZHA-34 D5: the telemetry payload derives `Deserialize` over `Uuid`; `uuid/serde` brings the
+#      serde crates and NO random source: `--cargo-tree` keeps `getrandom` / `rand*` out of the tree on every run): `v4` / `v7` /
+#      `rng` bring getrandom (a random source), and Cargo unifies the features of the workspace, so the entry the domain
+#      inherits decides. The crates that mint ids ask for `v4` themselves.
 #   8. (D3a2) `serde_json` and `sha2` are declared with `default-features = false` in the domain manifest; `serde_json` asks
 #      for the feature `alloc` and nothing else (no `std`, `preserve_order`, `float_roundtrip`, `arbitrary_precision`,
 #      `raw_value`, `unbounded_depth`: each changes what the parser does or what the crate pulls), `sha2` for none (no `std`,
@@ -40,6 +42,21 @@
 #   9. (D3a2 QA) the `[features]` table of the domain manifest has no `crate/feature` entry for a crate other than the E1
 #      pair (it would switch a feature of serde_json / sha2 / uuid on in the production build, which 7. and 8. do not read);
 #      the feature text of 8. is read without a trailing comment, and a `[dev-dependencies.NAME]` table counts like any other.
+#  10. (VEZHA-34 D5, QA-D4-02) the source scan of 4. reads each file as ONE text (whole-line `//` comments dropped, the rest joined with
+#      single spaces, the spaces around `::` removed), so a path or a `use` group that rustfmt wrapped over several lines is read like
+#      the one-line form; `std::{ .. }` groups are read item by item with balanced braces (`std::{collections::{HashMap}, net::X}`).
+#      This replaces the "one-line group" wording of 4. Banned in addition: `std::os` and `std::io` (process streams, raw file
+#      descriptors, unix sockets), `extern crate`, `std` aliased (`use std as s`, `use ::std as s`, `std::{self as s}`) or globbed
+#      (`std::*`, `std::{*}`), the print macros and `dbg!`, `.elapsed(` (reads the clock through an `Instant` it was handed), an
+#      alias of `Instant` (`type C = Instant;`, so `C::now()` hides the call), `<Instant>::now`, and block comments (`std::/* */net`).
+#      By design NOT banned: `std::time::Instant` and `Duration` as TYPES (`log_gate` takes an `Instant` as an argument; the rule is
+#      that the domain never asks for the time). Not seen (a text scan): a macro that builds a path (`concat!`), `include!`, a path
+#      through an allowed crate's re-export, a forbidden call through a function pointer received as an argument (which is the point
+#      of the seam), and a string that holds `/*` (red by the block-comment rule: write the literal another way).
+#  11. (VEZHA-34 D5 QA) the exemption of `*_tests.rs` is read in EVERY scanned file: a `mod x_tests;` (or `mod tests;`) of any file, and a
+#      module declared with `#[path = "..._tests.rs"]` under any name, must carry `#[cfg(test)]` among the attributes above it; a
+#      `#[path]` with `..` is refused. Still not read: the attributes of a declaration written over several lines, and the other
+#      residuals of 10. (strings and trailing `//` comments that merely NAME a banned word are red: a false alarm, not an evasion).
 #   scripts/ci/test-domain-deps.sh is the self-test (planted violations on a copy; VEZHA-34 D1 QA).
 # --cargo-tree (needs cargo and the locked dependency graph; for a local proof): the DIRECT dependencies reported by
 #   `cargo tree -p vezha-domain -e normal --prefix none --depth 1 --locked` are the allowed ones, once without and once with
@@ -148,6 +165,11 @@ if [ "$mode" = static ]; then
   #     must not have, and the source scan of 4. only sees a call spelled `new_v4` (a `Uuid::from_u128(rand..)` or a later
   #     `Builder::from_random_bytes` is not a call it knows). Cargo unifies features across the workspace, so a `v4` added
   #     anywhere in the workspace entry reaches the domain too. Skipped when the tree has no workspace manifest.
+  #     (VEZHA-34 D5: the DOMAIN manifest may ask for the feature `serde` and nothing else, read by 2d below with the other two
+  #     crates: the telemetry payload derives `Deserialize` over `Uuid`; `uuid/serde` brings the serde crates and no random source,
+  #     which `--cargo-tree` proves on every run. This check keeps reading the WORKSPACE entry: no `features` key there at all.)
+  uuid_hits=
+  if [ -f "$root/rust-backend/Cargo.toml" ]; then
   uuid_hits=$(awk '
     { sub(/\r$/, "") }
     /^[[:space:]]*#/ { next }
@@ -158,9 +180,10 @@ if [ "$mode" = static ]; then
     }
     intable && /(^|[^A-Za-z0-9_-])(features)[[:space:]]*=/ { print FILENAME ":" FNR ": " $0 }
     /^[[:space:]]*["\047]?uuid["\047]?[[:space:]]*(\.[a-z-]+)?[[:space:]]*=/ && /(^|[^A-Za-z0-9_-])(features)[[:space:]]*=/ { print FILENAME ":" FNR ": " $0 }
-  ' "$manifest" $( [ -f "$root/rust-backend/Cargo.toml" ] && echo "$root/rust-backend/Cargo.toml" ) | head -n 5)
+  ' "$root/rust-backend/Cargo.toml" | head -n 5)
+  fi
   if [ -n "$uuid_hits" ]; then
-    violation "a \`features\` key on uuid in the domain manifest or the workspace entry (the domain gets no random source: v4 / v7 / rng are for the crates that mint ids): $(printf '%s' "$uuid_hits" | tr '\n' ';')"
+    violation "a \`features\` key on uuid in the workspace entry (the domain gets no random source: v4 / v7 / rng are for the crates that mint ids, and the one feature the domain asks for, serde, is in its own manifest): $(printf '%s' "$uuid_hits" | tr '\n' ';')"
   fi
   # 2d. (VEZHA-34 D3a2) the features of `serde_json` and `sha2` (see 8. in the header). The text of one dependency is every
   #     line of its inline entry (continued while a `[` / `{` is open), its dotted keys and its `[dependencies.NAME]` table;
@@ -183,11 +206,11 @@ if [ "$mode" = static ]; then
   }
   feature_keys() { printf '%s' "$1" | grep -oE '(^|[^A-Za-z0-9_-])features[[:space:]]*=' | wc -l; }
   feature_lists() { printf '%s' "$1" | grep -oE '(^|[^A-Za-z0-9_-])features[[:space:]]*=[[:space:]]*\[[^]]*\]'; }
-  for crate in serde_json sha2; do
-    case $crate in serde_json) ok_features="alloc" ;; *) ok_features="" ;; esac
+  for crate in serde_json sha2 uuid; do
+    case $crate in serde_json) ok_features="alloc" ;; uuid) ok_features="serde" ;; *) ok_features="" ;; esac
     spec=$(dep_text "$manifest" "$crate")
     if [ -n "$spec" ]; then
-      if ! printf '%s' "$spec" | grep -qE 'default[-_]features[[:space:]]*=[[:space:]]*false'; then
+      if [ "$crate" != uuid ] && ! printf '%s' "$spec" | grep -qE 'default[-_]features[[:space:]]*=[[:space:]]*false'; then
         violation "$crate in the domain manifest must say \`default-features = false\` (the domain takes the minimum feature set: no std, no asm)"
       fi
       lists=$(feature_lists "$spec" || true)
@@ -251,24 +274,82 @@ if [ "$mode" = static ]; then
   #    lines are exempt: the domain takes time as an argument (`now: Timestamp`), it never asks for it.
   srcdir="$root/rust-backend/crates/vezha-domain/src"
   if [ -d "$srcdir" ]; then
-    hits=$(find "$srcdir" -name '*.rs' ! -name '*_tests.rs' -print0 | sort -z | xargs -0 awk '
-      { sub(/\r$/, "") }
-      /^[[:space:]]*\/\// { next }
-      /now_utc|now_local|SystemTime|Instant::now|Instant[[:space:]]+as[[:space:]]|UNIX_EPOCH|async[[:space:]]+fn|async[[:space:]]+(move[[:space:]]+)?[{|]|\.await([^A-Za-z0-9_]|$)|tokio|anyhow|std::env|std::fs|std::net|std::process|std::thread|std::[{][^}]*(env|fs|net|process|thread)[^A-Za-z0-9_]|new_v4|new_v7|now_v7|(^|[^A-Za-z0-9_])(rand|getrandom)::/ {
-        f = FILENAME; sub(/^.*\/src\//, "src/", f); print f ":" FNR ": " $0
-      }' | head -n 5)
+    # (VEZHA-34 D5, QA-D4-02) the scan reads each file as ONE text, not line by line: the whole-line `//` comments go, the rest is
+    # joined with single spaces and the spaces around `::` are removed, so `use std::{\n    net::TcpStream,\n};`, `std ::net`
+    # and `std::\n    net` read as `std::{ net::TcpStream, };`, `std::net`. The groups `std::{..}` are read item by item with their
+    # braces balanced (`std::{collections::{HashMap}, net::TcpStream}`). The report names the file and the text around the hit
+    # (the joined text has no line numbers).
+    scan_prog=$(cat <<'AWK'
+function ctx(pos,    s) { s = pos - 25; if (s < 1) s = 1; return substr(text, s, 90) }
+function report(label, pos) { printf "%s: %s: ...%s...\n", fname, label, ctx(pos) }
+function check_item(item,    seg) {
+  gsub(/^ +| +$/, "", item)
+  seg = item; sub(/(::| ).*$/, "", seg)
+  if (seg ~ /^(env|fs|net|process|thread|os|io)$/) report("std::{ " seg " .. } (a module the domain may not touch)", gpos)
+  else if (seg == "self" || seg == "*") report("std::{ " seg " .. } (std itself aliased or globbed)", gpos)
+}
+function scan(    rest, i, k, c, depth, item, base) {
+  if (fname == "") return
+  gsub(/[[:space:]]+/, " ", text)
+  gsub(/ ?:: ?/, "::", text)
+  if (match(text, /now_utc|now_local|SystemTime|UNIX_EPOCH|Instant>?::now|Instant as |\. ?elapsed ?\(/)) report("a clock read", RSTART)
+  if (match(text, /type [A-Za-z0-9_]+ ?(<[^>]*>)? ?= ?[^;]*Instant/)) report("an alias of Instant (I::now() would read the clock)", RSTART)
+  if (match(text, /(^|[^A-Za-z0-9_])async ?(fn|unsafe|(move ?)?[{|])|\. ?await([^A-Za-z0-9_]|$)/)) report("async", RSTART)
+  if (match(text, /tokio|anyhow/)) report("a runtime or anyhow", RSTART)
+  if (match(text, /std::(env|fs|net|process|thread|os|io)/)) report("a std module the domain may not touch", RSTART)
+  if (match(text, /(^|[^A-Za-z0-9_:])std as |::std as |extern crate |std::\*/)) report("std aliased, globbed or declared with extern crate", RSTART)
+  if (match(text, /new_v4|new_v7|now_v7|(^|[^A-Za-z0-9_])(rand|getrandom)::/)) report("a random source", RSTART)
+  if (match(text, /(^|[^A-Za-z0-9_])(e?print(ln)?|dbg) ?![({[]/)) report("a print macro (writes a process stream)", RSTART)
+  if (match(text, /\/\*/)) report("a block comment (it can hide the separator of a path; write // lines)", RSTART)
+  rest = text; base = 0
+  while ((i = index(rest, "std::{")) > 0) {
+    gpos = base + i; k = i + 5; depth = 0; item = ""
+    for (; k <= length(rest); k++) {
+      c = substr(rest, k, 1)
+      if (c == "{") { depth++; if (depth == 1) continue }
+      else if (c == "}") { depth--; if (depth == 0) { check_item(item); break } }
+      else if (c == "," && depth == 1) { check_item(item); item = ""; continue }
+      item = item c
+    }
+    base += k; rest = substr(rest, k + 1)
+  }
+}
+FNR == 1 { scan(); fname = FILENAME; sub(/^.*\/src\//, "src/", fname); text = "" }
+{ sub(/\r$/, "") }
+/^[[:space:]]*\/\// { next }
+{ text = text " " $0 }
+END { scan() }
+AWK
+)
+    hits=$(find "$srcdir" -name '*.rs' ! -name '*_tests.rs' -print0 | sort -z | xargs -0 awk "$scan_prog" | head -n 5)
     if [ -n "$hits" ]; then
       violation "the domain source reads a clock, a random source, awaits or reaches the environment (the domain is pure; time is an argument): $(printf '%s' "$hits" | tr '\n' ';')"
     fi
     # the `*_tests.rs` exemption above is only sound for a module that is compiled in test builds only: every `mod x_tests;`
     # of lib.rs must follow a `#[cfg(test)]` line (a `clock_tests.rs` declared without it would be production code the scan skips)
-    bad_tests=$(awk '
+    # (VEZHA-34 D5 QA) ... in EVERY source file that is scanned, not in lib.rs only: a `mod x_tests;` of a nested module (src/sub.rs ->
+    # src/sub/x_tests.rs), and a module whose `#[path = "..._tests.rs"]` gives it another name (`#[path = "evil_tests.rs"] mod evil;`),
+    # put an exempt file into the production build just the same. The attributes stacked above the declaration are read together
+    # (`#[cfg(test)]` and `#[path = ..]` in either order). A `#[path]` that leaves src/ (`".."`) is refused anywhere: the scan reads
+    # src/ only. (An attribute written over several lines is not read: rustfmt does not write one for a short `#[path]`.)
+    bad_tests=$(find "$srcdir" -name '*.rs' ! -name '*_tests.rs' -print0 | sort -z | xargs -0 awk '
       { sub(/\r$/, "") }
-      /^[[:space:]]*(pub[[:space:]]+)?mod[[:space:]]+[A-Za-z0-9_]*_tests[[:space:]]*;/ { if (prev !~ /^[[:space:]]*#\[cfg\(test\)\][[:space:]]*$/) print FNR ": " $0 }
-      /[^[:space:]]/ { prev = $0 }
-    ' "$srcdir/lib.rs" 2>/dev/null || true)
+      FNR == 1 { attrs = "" }
+      /^[[:space:]]*\/\// { next }
+      /#\[[[:space:]]*path[[:space:]]*=[[:space:]]*"[^"]*\.\./ { f = FILENAME; sub(/^.*\/src\//, "src/", f); print f ":" FNR ": " $0 " (a #[path] that leaves src/)" }
+      # a declaration, with the attributes written on its own line (`#[path = "x_tests.rs"] mod x;`) and the stacked ones above it
+      /^[[:space:]]*(#\[[^]]*\][[:space:]]*)*(pub([(][a-z]+[)])?[[:space:]]+)?mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*;/ {
+        all = attrs " " $0
+        name = $0; sub(/^[[:space:]]*(#\[[^]]*\][[:space:]]*)*(pub([(][a-z]+[)])?[[:space:]]+)?mod[[:space:]]+/, "", name); sub(/[[:space:]]*;.*$/, "", name)
+        testy = (name ~ /_tests$/ || name == "tests" || all ~ /#\[[[:space:]]*path[[:space:]]*=[[:space:]]*"[^"]*_tests\.rs"/)
+        if (testy && all !~ /#\[[[:space:]]*cfg[[:space:]]*\([[:space:]]*test[[:space:]]*\)[[:space:]]*\]/) { f = FILENAME; sub(/^.*\/src\//, "src/", f); print f ":" FNR ": " $0 }
+        attrs = ""; next
+      }
+      /^[[:space:]]*#\[/ { attrs = attrs " " $0; next }
+      /[^[:space:]]/ { attrs = "" }
+    ' 2>/dev/null || true)
     if [ -n "$bad_tests" ]; then
-      violation "lib.rs of the domain crate declares a *_tests module without #[cfg(test)] (the source scan exempts *_tests.rs): $(printf '%s' "$bad_tests" | tr '\n' ';')"
+      violation "the domain crate declares a *_tests module without #[cfg(test)] (or a #[path] out of src/): the source scan exempts *_tests.rs, so such a file would be production code it never reads: $(printf '%s' "$bad_tests" | tr '\n' ';')"
     fi
   fi
   # 5. (VEZHA-34 D1 QA) the clock facade of the backend (src/datetime.rs). It is mapped to the `domain` layer in
@@ -357,8 +438,8 @@ for c in serde_json uuid; do
   all_f=$(cd "$root/rust-backend" && cargo tree -p vezha-domain -e features --prefix none --locked --all-features -i "$c" | sed -n "s/^$c feature \"\(.*\)\"\( (\*)\)\{0,1\}\$/\1/p" | sort -u)
   for f in $all_f; do
     case "$c:$f" in
-      serde_json:alloc | uuid:default | uuid:std) ;;
-      *) violation "cargo tree --all-features: $c resolves the feature '$f' for vezha-domain (allowed: $([ "$c" = serde_json ] && echo alloc || echo 'default, std'); a feature of a \`[features]\` entry or another path turned it on)" ;;
+      serde_json:alloc | uuid:default | uuid:std | uuid:serde) ;;
+      *) violation "cargo tree --all-features: $c resolves the feature '$f' for vezha-domain (allowed: $([ "$c" = serde_json ] && echo alloc || echo 'default, std, serde'); a feature of a \`[features]\` entry or another path turned it on)" ;;
     esac
   done
 done

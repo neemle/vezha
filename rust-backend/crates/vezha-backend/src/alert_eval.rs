@@ -46,7 +46,7 @@
 
 use crate::datetime::{self, Timestamp};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use tokio_postgres::Client as PgClient;
 use tokio_postgres::GenericClient;
@@ -54,12 +54,13 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 // the pure alerting rules live in the domain crate (VEZHA-34 D3a); named here directly, not through `compat`
 use vezha_domain::alerting::{
-    AlertRule, CooldownKey, ORPHAN_GRACE_SECS, RuleTrigger, Severity, cooldown_lock_name,
+    CooldownKey, EvaluatorRule, ORPHAN_GRACE_SECS, RuleTrigger, Severity, cooldown_lock_name,
     effective_cooldown_secs, is_past_resolve_window, is_worse_breach,
 };
 // the message judgement, the verdicts and the readers of an incident's metadata (VEZHA-34 D3a2)
 use vezha_domain::alerting_judge::{
-    GroupIncidentRef, MetricPoint, Verdicts, incident_holds_cooldown, judge_message,
+    GroupIncidentRef, MetricPoint, TelemetryAccepted, Verdicts, incident_holds_cooldown,
+    judge_message,
 };
 // (no test-only import here: the source scans of the tests read this file up to the first cfg-test attribute as "the
 // production part", so the names only the tests use are imported in `alert_eval/tests.rs`)
@@ -68,17 +69,6 @@ use crate::alert_window::presence_watch::spawn_presence_watch;
 use crate::alert_window::{AbortOnDrop, ClusterWindows, IdleSweeper};
 use crate::{PgConn, PgPool};
 use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, Sample, SeriesRef};
-
-/// Telemetry payload published by Ingress after accepting agent data.
-#[derive(Deserialize, Clone)]
-pub struct TelemetryAccepted {
-    pub server_id: Uuid,
-    #[serde(default)]
-    pub cluster_id: Option<Uuid>,
-    pub session_id: String,
-    pub seq: u64,
-    pub metrics: Vec<MetricPoint>,
-}
 
 #[derive(Clone)]
 struct AlertRuleGroup {
@@ -495,7 +485,7 @@ async fn write_metrics(
 
 /// The rules of a cluster through the cache of this process (see `rule_cache`).
 /// A cache hit takes no connection; a miss takes one for the one statement and gives it back.
-async fn load_rules_cached(pool: &PgPool, cluster_id: Uuid) -> Vec<AlertRule> {
+async fn load_rules_cached(pool: &PgPool, cluster_id: Uuid) -> Vec<EvaluatorRule> {
     load_rules_cached_through(rule_cache::global(), pool, cluster_id).await
 }
 
@@ -504,7 +494,7 @@ async fn load_rules_cached_through(
     cache: &rule_cache::RuleCache,
     pool: &PgPool,
     cluster_id: Uuid,
-) -> Vec<AlertRule> {
+) -> Vec<EvaluatorRule> {
     match rule_cache::rules_through(cache, cluster_id, datetime::now, || async {
         let db = pool.get().await.map_err(|e| format!("{e:?}"))?;
         load_rules(&db, cluster_id).await.map_err(|e| e.to_string())
@@ -590,7 +580,7 @@ fn watch_rule_changes(
 async fn load_rules(
     db: &PgClient,
     cluster_id: Uuid,
-) -> Result<Vec<AlertRule>, tokio_postgres::Error> {
+) -> Result<Vec<EvaluatorRule>, tokio_postgres::Error> {
     let rows = db
         .query(
             "SELECT id, user_id, cluster_id, metric_key, \
@@ -606,7 +596,7 @@ async fn load_rules(
 
     Ok(rows
         .iter()
-        .map(|r| AlertRule {
+        .map(|r| EvaluatorRule {
             id: r.get("id"),
             user_id: r.get("user_id"),
             cluster_id: r.get("cluster_id"),
@@ -636,7 +626,7 @@ async fn evaluate(
     windows: &ClusterWindows,
     nats: &async_nats::Client,
     telemetry: &TelemetryAccepted,
-    rules: &[AlertRule],
+    rules: &[EvaluatorRule],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cluster_id = telemetry.cluster_id.unwrap_or_default();
     // only the metrics that a rule of the cluster names get a window (see `judge_message`)
@@ -753,7 +743,7 @@ async fn fire_incident(
     db: &PgPool,
     metrics_db: &PgPool,
     nats: &async_nats::Client,
-    rule: &AlertRule,
+    rule: &EvaluatorRule,
     server_id: Uuid,
     cluster_id: Uuid,
     severity: Severity,
@@ -979,12 +969,12 @@ async fn evaluate_groups(
     db: &PgPool,
     metrics_db: &PgPool,
     nats: &async_nats::Client,
-    all_rules: &[AlertRule],
+    all_rules: &[EvaluatorRule],
     triggers: &HashMap<Uuid, RuleTrigger>,
     telemetry: &TelemetryAccepted,
 ) {
     // Group rules by group_id
-    let mut groups: HashMap<Uuid, Vec<&AlertRule>> = HashMap::new();
+    let mut groups: HashMap<Uuid, Vec<&EvaluatorRule>> = HashMap::new();
     for rule in all_rules {
         if let Some(gid) = rule.group_id {
             groups.entry(gid).or_default().push(rule);
@@ -1043,7 +1033,7 @@ async fn load_rule_group(pool: &PgPool, group_id: Uuid) -> Option<AlertRuleGroup
 }
 
 /// The threshold a rule's breach of `severity` was measured against (the one the incident records).
-fn threshold_of(rule: &AlertRule, severity: Severity) -> i32 {
+fn threshold_of(rule: &EvaluatorRule, severity: Severity) -> i32 {
     if severity == Severity::Crit {
         rule.crit_threshold
     } else {
@@ -1507,7 +1497,7 @@ struct NotifyTo<'a> {
 }
 
 impl<'a> NotifyTo<'a> {
-    fn rule(rule: &'a AlertRule) -> Self {
+    fn rule(rule: &'a EvaluatorRule) -> Self {
         NotifyTo {
             source: rule.id,
             cluster: rule.cluster_id,

@@ -11,7 +11,12 @@
 
 use super::*;
 
-async fn run_eval(w: &World, windows: &ClusterWindows, rules: &[AlertRule], t: &TelemetryAccepted) {
+async fn run_eval(
+    w: &World,
+    windows: &ClusterWindows,
+    rules: &[EvaluatorRule],
+    t: &TelemetryAccepted,
+) {
     evaluate(&w.biz_pool, &w.met_pool, windows, &w.client, t, rules)
         .await
         .unwrap();
