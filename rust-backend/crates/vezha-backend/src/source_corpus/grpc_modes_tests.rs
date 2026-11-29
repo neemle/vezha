@@ -716,3 +716,6 @@ fn the_scan_guard_recognises_the_calls_it_guards() {
 
 #[cfg(test)]
 mod qa;
+
+#[cfg(test)]
+mod qa_g1c;
