@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Port mutants of the O3 QA: each ONE exact-text edit of a copy (/w-mut), the plain tests of the crate run, the failing tests named.
+# usage: mutants.sh adapter|double   (log lines: "MUTANT id: KILLED by ..." or "SURVIVED")
+set -u
+which=${1:-adapter}
+cd /w-mut/rust-backend
+# the plant tree gets the current adapter and application crates of /w (the backend plant stays)
+cp -r /w/rust-backend/crates/vezha-adapter-keycloak/. crates/vezha-adapter-keycloak/
+cp -r /w/rust-backend/crates/vezha-application/. crates/vezha-application/
+export CARGO_TARGET_DIR=/target/r8o3q-mut
+A=crates/vezha-adapter-keycloak
+P=crates/vezha-application
+
+edit() { # edit FILE OLD NEW : exactly one occurrence
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import sys
+path, old, new = sys.argv[1:4]
+s = open(path, encoding="utf-8").read()
+n = s.count(old)
+if n != 1:
+    print(f"EDIT-ERROR: {n} occurrences of {old!r} in {path}")
+    sys.exit(3)
+open(path, "w", encoding="utf-8").write(s.replace(old, new))
+PY
+}
+restore() { cp "/w/rust-backend/$1" "/w-mut/rust-backend/$1"; touch "/w-mut/rust-backend/$1"; }
+
+run_mutant() { # run_mutant ID FILE OLD NEW CARGO-ARGS...
+  local id=$1 file=$2 old=$3 new=$4
+  shift 4
+  if ! edit "$file" "$old" "$new"; then echo "MUTANT $id: EDIT-ERROR"; restore "$file"; return; fi
+  touch "$file"
+  local out
+  out=$(timeout 900 cargo test --offline "$@" 2>&1)
+  local failed
+  failed=$(echo "$out" | grep -E '^test .* FAILED$' | sed 's/^test //; s/ \.\.\. FAILED$//' | head -6 | tr '\n' ';')
+  local nfail
+  nfail=$(echo "$out" | grep -cE '^test .* FAILED$')
+  if echo "$out" | grep -qE '^error(\[E[0-9]+\])|^error: could not compile'; then
+    echo "MUTANT $id: COMPILE-ERROR $(echo "$out" | grep -E '^error' | head -2 | tr '\n' ' ')"
+  elif [ "$nfail" -gt 0 ]; then
+    echo "MUTANT $id: KILLED ($nfail failing) $failed"
+  else
+    echo "MUTANT $id: SURVIVED"
+  fi
+  restore "$file"
+}
+
+if [ "$which" = double ]; then
+  T=(-p vezha-application)
+  I=$P/src/testing/identity.rs
+  run_mutant D1 $I 'if user.0.is_empty() {
+        Err(IdentityError::new(step, IdentityErrorKind::InvalidInput))
+    } else {
+        Ok(())
+    }' 'Ok(())' "${T[@]}"
+  run_mutant D2 $I '        refuse_empty(IdentityStep::UserLookup, user)?;
+        let state = self.admin_guard(IdentityStep::UserLookup, token)?;
+        Ok(match state.users.get(user) {' '        let state = self.admin_guard(IdentityStep::UserLookup, token)?;
+        Ok(match state.users.get(user) {' "${T[@]}"
+  run_mutant D3 $I 'Some(record) if record.enabled => IdentityAccount::Enabled,' 'Some(record) if !record.enabled => IdentityAccount::Enabled,' "${T[@]}"
+  run_mutant D4 $I '            None => IdentityAccount::Missing,' '            None => IdentityAccount::Disabled,' "${T[@]}"
+  run_mutant D5 $I '        if let Some(record) = state.users.get_mut(user) {
+            record.enabled = enabled;' '        if let Some(record) = state.users.get_mut(user) {
+            record.enabled = true;' "${T[@]}"
+  run_mutant D6 $I '        refuse_empty(IdentityStep::UserLookup, user)?;
+        let state = self.admin_guard(IdentityStep::UserLookup, token)?;
+        Ok(state.users.contains_key(user))' '        refuse_empty(IdentityStep::SetUserEnabled, user)?;
+        let state = self.admin_guard(IdentityStep::UserLookup, token)?;
+        Ok(state.users.contains_key(user))' "${T[@]}"
+  run_mutant D7 $I '        refuse_empty(IdentityStep::DeleteUser, user)?;
+        let mut state = self.admin_guard(IdentityStep::DeleteUser, token)?;
+        state.users.remove(user);' '        refuse_empty(IdentityStep::DeleteUser, user)?;
+        let mut state = self.admin_guard(IdentityStep::DeleteUser, token)?;' "${T[@]}"
+  run_mutant D8 $I '        refuse_empty(IdentityStep::RoleMapping, user)?;
+        let mut state = self.admin_guard(IdentityStep::RoleLookup, token)?;' '        let mut state = self.admin_guard(IdentityStep::RoleLookup, token)?;' "${T[@]}"
+  run_mutant D9 $P/src/unwired.rs '        Err(identity(IdentityStep::UserLookup, "user_account"))' '        Ok(IdentityAccount::Missing)' "${T[@]}"
+  run_mutant D10 $I '            Some(_) => IdentityAccount::Disabled,' '            Some(_) => IdentityAccount::Enabled,' "${T[@]}"
+  echo DONE-DOUBLE
+  exit 0
+fi
+
+T=(-p vezha-adapter-keycloak --lib --tests)
+run_mutant A1 $A/src/admin.rs 'Some(false) => IdentityAccount::Disabled,' 'Some(false) => IdentityAccount::Enabled,' "${T[@]}"
+run_mutant A2 $A/src/admin.rs 'return Ok(IdentityAccount::Missing);' 'return Ok(IdentityAccount::Undecided);' "${T[@]}"
+run_mutant A3 $A/src/admin.rs 'None => IdentityAccount::Undecided,' 'None => IdentityAccount::Enabled,' "${T[@]}"
+run_mutant A4 $A/src/http.rs 'if id.is_empty() || id == "." || id == ".." {' 'if id.is_empty() || id == "." {' "${T[@]}"
+run_mutant A5 $A/src/http.rs 'if id.is_empty() || id == "." || id == ".." {' 'if id.is_empty() || id == ".." {' "${T[@]}"
+run_mutant A6 $A/src/http.rs "b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {" "b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {" "${T[@]}"
+run_mutant A7 $A/src/http.rs '("http", "http") | ("https", "https") | ("http", "https")' '("http", "http") | ("https", "https") | ("http", "https") | ("https", "http")' "${T[@]}"
+run_mutant A8 $A/src/http.rs '    if !to.username().is_empty() || to.password().is_some() {
+        return false;
+    }' '' "${T[@]}"
+run_mutant A9 $A/src/http.rs 'upgrade || from.port_or_known_default() == to.port_or_known_default()' 'true' "${T[@]}"
+run_mutant A10 $A/src/http.rs 'if !a.eq_ignore_ascii_case(b) {
+        return false;
+    }' '' "${T[@]}"
+run_mutant A11 $A/src/jwks.rs '< self.ttl)' '<= self.ttl)' "${T[@]}"
+run_mutant A12 $A/src/jwks.rs 'if used >= JWKS_UNKNOWN_KID_BURST {' 'if used > JWKS_UNKNOWN_KID_BURST {' "${T[@]}"
+run_mutant A13 $A/src/http.rs '.is_some_and(|announced| announced > limit as u64)' '.is_some_and(|announced| announced >= limit as u64)' "${T[@]}"
+run_mutant A14 $A/src/http.rs 'if body.len() + chunk.len() > limit {' 'if body.len() + chunk.len() >= limit {' "${T[@]}"
+run_mutant A15 $A/src/oidc.rs 'if status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED {' 'if status == StatusCode::UNAUTHORIZED {' "${T[@]}"
+run_mutant A16 $A/src/admin.rs "let id = location.rsplit('/').next().unwrap_or(\"\");" "let id = location.split('/').next().unwrap_or(\"\");" "${T[@]}"
+run_mutant A17 $A/src/admin.rs "name.splitn(2, ' ')" "name.splitn(3, ' ')" "${T[@]}"
+run_mutant A18 $A/src/config.rs '    url.as_deref().map(loggable_url)' '    url.clone()' "${T[@]}"
+run_mutant A19 $A/src/config.rs 'fn url(url: &str) -> String {
+    loggable_url(url)' 'fn url(url: &str) -> String {
+    url.to_string()' "${T[@]}"
+run_mutant A20 $A/src/jwks.rs '            out.insert(kid, key);' '            out.entry(kid).or_insert(key);' "${T[@]}"
+run_mutant A21 $A/src/admin.rs '            .bearer_auth(&token.token);' '            ;' "${T[@]}"
+run_mutant A22 $A/src/verify.rs 'validation.leeway = self.cfg.token_leeway.as_secs();' 'validation.leeway = 0;' "${T[@]}"
+run_mutant A23 $A/src/verify.rs 'validation.set_required_spec_claims(&["exp", "iss"]);' 'validation.set_required_spec_claims(&["exp"]);' "${T[@]}"
+run_mutant A24 $A/src/provider.rs '            error!(error = ?err.without_url(), "{}", failure.transport_log);' '            error!(error = ?err, "{}", failure.transport_log);' "${T[@]}"
+run_mutant A25 $A/src/verify.rs '    in_aud || azp.is_some_and(|azp| configured.iter().any(|c| c == azp))' '    in_aud' "${T[@]}"
+echo DONE-ADAPTER

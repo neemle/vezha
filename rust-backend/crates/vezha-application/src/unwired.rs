@@ -24,8 +24,9 @@ use crate::gateway::{
     SessionId, Tunnel, TunnelKind,
 };
 use crate::identity::{
-    AdminToken, AdminVerdict, IdentityAdmin, IdentityError, IdentityErrorKind, IdentityStep,
-    IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier, UserProfile,
+    AdminToken, AdminVerdict, IdentityAccount, IdentityAdmin, IdentityError, IdentityErrorKind,
+    IdentityStep, IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier,
+    UserProfile,
 };
 use crate::mailer::{Mail, MailError, MailLimits, Mailer};
 use crate::repo::RepoError;
@@ -148,6 +149,14 @@ impl IdentityAdmin for Unwired {
         _user: &IdentityUserId,
     ) -> Result<bool, IdentityError> {
         Err(identity(IdentityStep::UserLookup, "user_exists"))
+    }
+
+    async fn user_account(
+        &self,
+        _token: &AdminToken,
+        _user: &IdentityUserId,
+    ) -> Result<IdentityAccount, IdentityError> {
+        Err(identity(IdentityStep::UserLookup, "user_account"))
     }
 
     async fn exchange_token(&self, _grant: &TokenGrant) -> Result<TokenSet, IdentityError> {

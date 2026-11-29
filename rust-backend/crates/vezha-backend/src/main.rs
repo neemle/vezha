@@ -265,6 +265,8 @@ mod nats_wire_golden_tests;
 mod nats_wire_qa_tests;
 mod nonce_cache;
 #[cfg(test)]
+mod nonce_cache_qa_o2_tests;
+#[cfg(test)]
 mod nonce_cache_tests;
 mod notify;
 #[cfg(test)]

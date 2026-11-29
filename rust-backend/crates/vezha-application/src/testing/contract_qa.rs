@@ -236,6 +236,23 @@ pub async fn port_contract_cache_expiry(cache: &dyn CacheStore, wait: Wait<'_>) 
         "cache: every byte value survives"
     );
 
+    // a time to live of a second and a half is rounded UP (`EX` takes whole seconds): the sample is still there at 1.2 s (QA of O2: a floor
+    // to one second passed the whole suite on the double)
+    cache
+        .put_latest_telemetry(a, Bytes::from_static(b"round"), Duration::from_millis(1500))
+        .await
+        .expect("cache: write");
+    wait(Duration::from_millis(1200)).await;
+    assert_eq!(
+        cache
+            .latest_telemetry(a)
+            .await
+            .expect("cache: read")
+            .as_deref(),
+        Some(&b"round"[..]),
+        "cache: a time to live is rounded up to whole seconds (1.5 s is 2 s, the sample is there at 1.2 s)"
+    );
+
     // a newer put replaces the time to live as well as the value (Redis `SET .. EX`)
     cache
         .put_latest_telemetry(a, Bytes::from_static(b"x"), Duration::from_secs(2))
@@ -269,9 +286,11 @@ pub async fn port_contract_cache_expiry(cache: &dyn CacheStore, wait: Wait<'_>) 
         "cache: a nonce nobody holds is claimed"
     );
     wait(Duration::from_secs(1)).await;
+    // (QA of O2: the replay asks for 10 s, not for the same 2 s. With 2 s an implementation that EXTENDS the claim on a replay would
+    // expire it at exactly the instant this suite looks again (1 + 2 = 3 = 1 + 2), and the mutant passed on the double.)
     assert_eq!(
         cache
-            .claim_hello_nonce(a, &digest, Duration::from_secs(2))
+            .claim_hello_nonce(a, &digest, Duration::from_secs(10))
             .await
             .expect("cache: claim"),
         NonceClaim::Replayed,

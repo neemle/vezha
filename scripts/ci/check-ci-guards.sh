@@ -996,10 +996,12 @@ if [ ! -f "$exp_script" ]; then
 else
   exp_body=$(grep -vE '^[[:space:]]*#' "$exp_script" || true)
   exp_pin() { # exp_pin WHY FIXED-STRING: the string must be in the script
-    printf '%s\n' "$exp_body" | grep -qF -- "$2" || report "$exp_script lost required text: $2 ($1)"
+    # a here-string, not `printf | grep -q`: under `set -o pipefail` grep -q leaves at its first match and a printf that is still
+    # writing dies of SIGPIPE (141), which read as "no match" on a loaded host (the O3 QA measured 7 false reds in 40 runs)
+    grep -qF -- "$2" <<<"$exp_body" || report "$exp_script lost required text: $2 ($1)"
   }
   exp_forbid() { # exp_forbid WHY ERE: no line of the script may match
-    if printf '%s\n' "$exp_body" | grep -qE -- "$2"; then report "$exp_script has a forbidden line matching /$2/ ($1)"; fi
+    if grep -qE -- "$2" <<<"$exp_body"; then report "$exp_script has a forbidden line matching /$2/ ($1)"; fi
   }
   exp_pin "a failing script must stop at the first error" 'set -euo pipefail'
   exp_pin "the export step must be fatal" 'fail "export.sh failed'
@@ -1071,7 +1073,7 @@ if [ -d proto/conformance ] || [ -f "$conf_script" ]; then
     conf_out=$(VEZHA_CONFORMANCE_BASE_SKIP_OK=1 bash "$conf_script" 2>&1) || conf_rc=$?
     if [ "$conf_rc" -ne 0 ]; then
       report "a frame of proto/conformance changed or went missing without a contract version and a CHANGES.md row: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
-    elif printf '%s\n' "$conf_out" | grep -q 'SKIPPED'; then
+    elif grep -q 'SKIPPED' <<<"$conf_out"; then
       printf '%s\n' "$conf_out" | grep 'SKIPPED' | while IFS= read -r v; do echo "check-ci-guards: note: $v" >&2; done
     fi
   fi
@@ -1140,6 +1142,41 @@ if [ -f "$nats_adapter_manifest" ]; then
   fi
 fi
 
+# 13b. (VEZHA-36 O2) the dependency rule of the Redis adapter crate: rust-backend/crates/vezha-adapter-redis depends on vezha-application, redis
+# (at the workspace entry's pinned feature set, the backend's: tokio-comp and connection-manager), async-trait, bytes, tokio, tracing and uuid,
+# nothing else: no other integration client or ORM, no chrono, no C TLS stack, no MAC or random crate; no other crate but the backend names redis
+# or the adapter (manifest, workspace entries, the Cargo.lock entry); the key families are spelled in src/keys.rs only and the only commands are
+# SET and GET (the text of the source; scripts/ci/check-adapter-redis-deps.sh has the rule and the --cargo-tree proof). Static (python3 with
+# tomllib), so it runs in every Rust job through setup-rust.sh; a tree without the crate is skipped by the script itself, the script missing
+# while the crate exists fails.
+redis_adapter_manifest=rust-backend/crates/vezha-adapter-redis/Cargo.toml
+redis_adapter_script=scripts/ci/check-adapter-redis-deps.sh
+if [ -f "$redis_adapter_manifest" ]; then
+  if [ ! -f "$redis_adapter_script" ]; then
+    report "$redis_adapter_script is missing (the dependency rule of the Redis adapter crate was not checked)"
+  elif ! redis_adapter_out=$(bash "$redis_adapter_script" 2>&1); then
+    report "the Redis adapter crate breaks its dependency rule: $(printf '%s\n' "$redis_adapter_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
+# 13b. (VEZHA-36 O3) the dependency rule of the Keycloak adapter crate: rust-backend/crates/vezha-adapter-keycloak depends on
+# vezha-application, vezha-domain, the two clients reqwest and jsonwebtoken (each at the workspace entry's pinned feature set, the
+# backend's: reqwest without default features, `json` + `rustls-tls`, the TLS provider ring), async-trait, serde, serde_json, tokio and
+# tracing, nothing else: no second HTTP / TLS stack, no other integration client or ORM, no chrono, no C TLS stack; no code that turns
+# certificate or signature verification off or follows a redirect to any host; no other crate but the backend names the clients or the
+# adapter (manifest, workspace entries, the Cargo.lock entry, the text of the source; scripts/ci/check-adapter-keycloak-deps.sh has the
+# rule and the --cargo-tree proof). Static (python3 with tomllib), so it runs in every Rust job through setup-rust.sh; a tree without the
+# crate is skipped by the script itself, the script missing while the crate exists fails.
+keycloak_adapter_manifest=rust-backend/crates/vezha-adapter-keycloak/Cargo.toml
+keycloak_adapter_script=scripts/ci/check-adapter-keycloak-deps.sh
+if [ -f "$keycloak_adapter_manifest" ]; then
+  if [ ! -f "$keycloak_adapter_script" ]; then
+    report "$keycloak_adapter_script is missing (the dependency rule of the Keycloak adapter crate was not checked)"
+  elif ! keycloak_adapter_out=$(bash "$keycloak_adapter_script" 2>&1); then
+    report "the Keycloak adapter crate breaks its dependency rule: $(printf '%s\n' "$keycloak_adapter_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 # 13c. (VEZHA-36 O4) the dependency rule of the SMTP adapter crate: rust-backend/crates/vezha-adapter-smtp depends on vezha-application,
 # vezha-domain, lettre (at the workspace entry's closed feature set, the backend's: rustls with ring, no native-tls, no pool, no hostname,
 # no tracing), async-trait, tokio and tracing, and in its tests rcgen, rustls and tokio-rustls (ring only); nothing else: no other
@@ -1164,12 +1201,13 @@ fi
 # that has no crate, so a block that was deleted, a call replaced by `true`, a guard script that was deleted with its crate, or a
 # self-test line taken out of the workflow left every check green. For each guard of the table below this item requires, in the TEXT of
 # this script (comment lines dropped): the assignment `<var>=scripts/ci/<guard>`, at column 0, and within the next 14 lines a call
-# `bash "$<var>"`; scripts/ci/<guard> and scripts/ci/<self-test> exist; and ci.yml has the line `bash scripts/ci/<self-test>` (one plain
+# `bash "$<var>"`; scripts/ci/<guard> and scripts/ci/<self-test> exist; and ci.yml has the line `bash scripts/ci/<self-test>`, or `run: bash scripts/ci/<self-test>` (one plain
 # call, nothing after it, not a comment). Every scripts/ci/check-*-deps.sh on disk must be in the table, so a new adapter's guard is
 # wired in the slice that adds it or this item says so; and this script has no `exit` / `return` at column 0 (a bare exit above the
 # blocks would skip them). Limits, as for the rest of this script: one commit that removes a guard AND its row here together is not
 # caught (review is), and a self-test line that sits in a workflow step carrying `if:` / `continue-on-error` is not noticed.
-guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh smtp_adapter_script:check-adapter-smtp-deps.sh:test-adapter-smtp-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
+
+guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh redis_adapter_script:check-adapter-redis-deps.sh:test-adapter-redis-deps.sh keycloak_adapter_script:check-adapter-keycloak-deps.sh:test-adapter-keycloak-deps.sh smtp_adapter_script:check-adapter-smtp-deps.sh:test-adapter-smtp-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
 guard_text=$(grep -v '^[[:space:]]*#' "$root/scripts/ci/check-ci-guards.sh" || true)
 for row in $guard_table; do
   g_var=${row%%:*}
@@ -1186,12 +1224,12 @@ for row in $guard_table; do
     $0 == want { found = 1; n = 0; next }
     found && n < 14 { print; n++ }
   ')
-  if ! printf '%s\n' "$guard_text" | grep -qxF "${g_var}=scripts/ci/${g_check}"; then
+  if ! grep -qxF "${g_var}=scripts/ci/${g_check}" <<<"$guard_text"; then
     report "this script has no line ${g_var}=scripts/ci/${g_check} at column 0 (item 14: the block that runs $g_check was removed or changed)"
-  elif ! printf '%s\n' "$g_block" | grep -qF "bash \"\$${g_var}\""; then
+  elif ! grep -qF "bash \"\$${g_var}\"" <<<"$g_block"; then
     report "no call bash \"\$${g_var}\" within 14 lines after ${g_var}=scripts/ci/${g_check} (item 14: $g_check is no longer run)"
   fi
-  if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+bash scripts/ci/${g_test}[[:space:]]*\$" "$workflow"; then
+  if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+(run:[[:space:]]+)?bash scripts/ci/${g_test}[[:space:]]*\$" "$workflow"; then
     report "$workflow has no plain step line 'bash scripts/ci/${g_test}' (item 14: the self-test of $g_check is not run)"
   fi
 done
@@ -1203,8 +1241,29 @@ for g_file in scripts/ci/check-*-deps.sh; do
   esac
 done
 
+# 15. (VEZHA-36 O2 / O3 integration) the self-tests of the CI scripts run in a step of their own. They were one `run: |` block in one
+# step whose limit they could not fit (about 700 CPU seconds in a 5 then 8 minute step), and are now one step each in job lint-rust, so
+# a red step names its guard and each step has a limit of its own. Item 14 holds the line of each dependency-rule guard's self-test
+# (anywhere in the workflow); this item holds the STEP: for each script of the list below the job lint-rust has a step that calls it
+# (`bash scripts/ci/<script>`), unconditionally and fatally (no key besides name, id, timeout-minutes and run, no `|| true`, no `exit`)
+# and exactly once in the job (call_ok: the same rule as for the waiver-scope self-test). Deleting a split step, commenting its call
+# out or adding `continue-on-error` / `if` to it is red here, for the six that item 14 does not list as well. The list is the set of
+# self-tests that the one step carried before the split, none dropped.
+selftest_steps=0
+if [ -f "$workflow" ]; then
+  for st in test-baseline-guard.sh test-check-rust-version.sh test-start-postgres.sh test-ci-paths.sh test-ci-guard-calls.sh \
+    test-domain-deps.sh test-application-deps.sh test-adapter-postgres-deps.sh test-adapter-nats-deps.sh test-adapter-redis-deps.sh \
+    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-conformance-changes.sh; do
+    if call_ok lint-rust "$st"; then
+      selftest_steps=$((selftest_steps + 1))
+    else
+      report "$workflow: $call_why [$st in job lint-rust (item 15): its self-test step must be there, without continue-on-error, if, || true or set +e]"
+    fi
+  done
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow; $setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"
+echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $selftest_steps self-test steps (item 15) and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow;$setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"

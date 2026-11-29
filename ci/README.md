@@ -85,12 +85,21 @@ in plain scripts so they can be run in a container:
   Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
   pin guard of the other jobs covers them, they have none of their own.
 - `scripts/ci/check-ci-guards.sh` item 14 (VEZHA-36 O1a QA) holds the dependency-rule guards and the conformance guard of the
-  same script (domain, application, adapter-postgres, adapter-nats, adapter-smtp, conformance): the block that runs each is still there
+  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, adapter-smtp, conformance): the block that runs each is still there
   (`<var>=scripts/ci/<guard>` at column 0 and a `bash "$<var>"` call within 14 lines), the guard and its self-test are on disk,
   `ci.yml` has the plain line `bash scripts/ci/<self-test>`, no `exit` / `return` at column 0 hides the blocks, and **every
   `scripts/ci/check-*-deps.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
   above and its self-test line in `ci.yml`), or the item says which one is missing. Before it, the self-tests of the guards ran
   on partial copies without a crate manifest, where each block does nothing, so a deleted block was green.
+- `scripts/ci/check-ci-guards.sh` item 15 (VEZHA-36 O2 / O3 integration) holds the **self-test steps of `lint-rust`**. The self-tests
+  of the CI scripts (baseline guard, Dockerfile Rust tag, start-postgres, agent-build path filter, guard-call checks, the six
+  dependency-rule guards, the conformance guard) used to be one `run: |` block in one step; they are fork-bound shell of about 700 CPU
+  seconds in all, so no single step limit could hold them, and a red step did not name the guard. Each one is now a step of its own
+  (`run: bash scripts/ci/test-<name>.sh`, a limit of at least three times its measured CPU seconds, see `rust-backend/TESTING.md`,
+  `## VEZHA-36 O2 and O3 integration`) and item 15 requires each of the thirteen in the job, unconditional, fatal and called once
+  (the rule of the waiver-scope self-test: no `continue-on-error`, `if`, `|| true`, `exit`), so deleting or weakening a split step is
+  red. Several scripts in one step stay legal (a `run: |` block of plain `bash scripts/ci/<name>` lines); item 14's plain line may be
+  `bash scripts/ci/<self-test>` or `run: bash scripts/ci/<self-test>`. The job `lint-rust` has a limit of 60 minutes (it was 40).
 - `scripts/ci/check-ci-guards.sh` (the meta-check; also its own step in `lint-rust`) fails when
   `ci.yml` job `lint-rust` has no step `run: bash scripts/ci/<name>` for each of
   `check-toolchain-pin.sh`, `test-toolchain-pin.sh` and `check-ci-guards.sh` (one line, no
@@ -911,6 +920,55 @@ job; `check-adapter-nats-deps.sh --cargo-tree` is the same rule against the reso
 resolves for `async-nats` in the adapter's and the backend's graph); `scripts/ci/test-adapter-nats-deps.sh` is its self-test (planted evasions on a
 copy; run by the baseline-governance step of `ci.yml`). The adapter's tests against a REAL NATS server (`tests/real_nats.rs`) are `#[ignore]`d and
 need `VEZHA_TEST_NATS_URL`; no NATS service is wired into the workflows yet (the proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O1a`).
+
+**The Redis adapter crate has a closed dependency list** (VEZHA-36 O2). `rust-backend/crates/vezha-adapter-redis` (layer `adapters`: `RedisCache`, the
+`CacheStore` port over the `redis` client) may depend on the sibling crate `vezha-application` (the closed edge adapters -> application; it names no type
+of the domain), on the ONE client crate `redis` and on `async-trait`, `bytes`, `tokio` (feature `time`), `tracing` and `uuid`; dev additionally `uuid` (`v4`),
+`tokio` (`macros rt test-util net io-util`) and `vezha-application` with `test-support`. Every entry inherits from `[workspace.dependencies]` (the backend's
+own versions): `redis` carries no `features` and no `default-features` key, so the adapter links the client with exactly the feature set the backend does,
+and the WORKSPACE entry's own set is pinned by the script to `tokio-comp` + `connection-manager` (a TLS feature such as `tokio-native-tls-comp` would pull
+OpenSSL, the cluster and sentinel features are another port): the lock gains only the package `vezha-adapter-redis` and its edges, no registry package.
+`scripts/ci/check-adapter-redis-deps.sh` is the closed list: it PARSES the manifests (python3 3.11+, `tomllib`), checks the effective feature sets, the
+`[features]` table (none), build scripts, any `[patch]` / `[replace]`, a source replacement in any `.cargo/config(.toml)` cargo reads, that no other
+workspace crate but `vezha-backend` names `redis` or the adapter, and the lock. It also reads the SOURCE of the production files as a lexer would (comments
+dropped, string literals kept): a key literal (`vezha:`) outside `src/keys.rs`, a command other than `SET` and `GET` (the port set; a pipeline, a script,
+pub/sub, the typed command traits, a bare `cmd(`, an `include!` or `#[path]` are refused because the scan cannot read what they bring in), a command outside
+`src/cache.rs`, `unsafe`, and a `*_tests` module without `#[cfg(test)]` (the QA of O2 added: the builder named in any form but `redis::cmd("..")`, a glob or
+renamed import of the client, a literal that holds `vezha` or `hello-nonce` outside `keys.rs` once its escapes are decoded, raw byte and C strings read as raw
+strings, a pub/sub or MONITOR connection). `redis` is allowed in `vezha-backend` until O2b has moved the last call site, with the entry exactly `{ workspace = true }`
+(no feature of its own): that is the ratchet, and removing the backend's dependency removes the allowance (rule 5 of the script). `check-ci-guards.sh` runs it (item 13b) in every Rust job;
+`check-adapter-redis-deps.sh --cargo-tree` is the same rule against the resolved graph (a local proof; it also compares the features cargo resolves for
+`redis` in the adapter's and the backend's graph); `scripts/ci/test-adapter-redis-deps.sh` is its self-test (planted evasions on a copy; run by the
+baseline-governance step of `ci.yml`). The adapter's tests against a REAL Redis (`tests/real_redis.rs`) are `#[ignore]`d and need `VEZHA_TEST_REDIS_URL`
+(`scripts/ci/adapter-redis-tests.sh` runs them and fails unless the number passed is the number listed); no Redis service is wired into the workflows yet (the
+proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O2`).
+
+**The Keycloak adapter crate has a closed dependency list** (VEZHA-36 O3). `rust-backend/crates/vezha-adapter-keycloak` (layer `adapters`:
+`KeycloakIdentity`, the `IdentityAdmin` and `TokenVerifier` ports over `reqwest` and `jsonwebtoken`) may depend on the two sibling crates
+`vezha-application` and `vezha-domain`, on the TWO client crates `reqwest` and `jsonwebtoken` and on `async-trait`, `serde`, `serde_json`, `tokio`
+(`sync`) and `tracing`; dev additionally `uuid` (`v4`), `tokio` test features and `vezha-application` with `test-support`. Every entry inherits from
+`[workspace.dependencies]` and asks for no feature of its own: the adapter links each client with exactly the feature set the backend does, and the
+guard PINS the two workspace entries (`reqwest`: `default-features = false` and exactly `json` + `rustls-tls`, the 0.12 hold above; `jsonwebtoken`:
+the defaults and exactly `rust_crypto`), so the TLS provider stays `ring` and the lock gains only the package `vezha-adapter-keycloak` and its edges.
+The source rule (`src/`, comment lines dropped) refuses the code that turns a check off or lets a call leave the configured host: the reqwest
+`danger_*` switches, jsonwebtoken's `insecure_disable_signature_validation` / `validate_signature`, the any-host redirect policies (`Policy::limited`,
+`Policy::default`: the adapter has its own, `Policy::custom`, which it must keep AND use: a `.redirect(` call in `src/http.rs`), a print or `dbg!`; and
+`src/lib.rs` has `#![forbid(unsafe_code)]` on a line of its own. The QA of O3 closed what the first version let through (each was planted and passed): an
+alias, glob or brace import of the redirect policies, a second HTTP client (`Client::new`, `reqwest::get`, a `Client::builder` outside `http.rs`: the
+default policy follows any host), a stdout / stderr handle, a `#[path]` module or `include!` (code the scan does not read), and, in the production
+files of `src/`, a proxy or resolver of its own, `std::net` / `fs` / `process` / `env` and every panic path (`unwrap`, `expect`, `panic!`); a
+`[lib] proc-macro`, a `[[test]]` / `[[bench]]` / `[[example]]` target outside its own directory, and a BACKEND entry that adds features to `reqwest` or
+`jsonwebtoken` (cargo unifies the features of a package across the workspace, so they reach the adapter's client) are refused too.
+`scripts/ci/check-adapter-keycloak-deps.sh` parses the manifests (python3 3.11+, `tomllib`) and also checks the `[features]` table (none), build
+scripts, any `[patch]` / `[replace]`, a source replacement in any `.cargo/config(.toml)` cargo can read, that no other workspace crate but
+`vezha-backend` names `reqwest`, `jsonwebtoken` or the adapter, and the lock (one `reqwest`, one `jsonwebtoken`, no banned crate). The two clients are
+allowed in `vezha-backend` until O3b has moved the last call site: that is the ratchet, and removing the backend's dependencies removes the allowance
+(rule 5 of the script). `check-ci-guards.sh` runs it (item 13b) in every Rust job and item 14 pins that it cannot be switched off;
+`check-adapter-keycloak-deps.sh --cargo-tree` is the same rule against the resolved graph (a local proof; it also compares the features cargo resolves
+for both clients in the adapter's and the backend's graph); `scripts/ci/test-adapter-keycloak-deps.sh` is its self-test (planted evasions on a copy;
+run by the baseline-governance step of `ci.yml`). The adapter's tests against a REAL Keycloak 26.1 (`tests/real_keycloak.rs`, run by
+`scripts/ci/adapter-keycloak-tests.sh`) are `#[ignore]`d and need `VEZHA_TEST_KEYCLOAK_URL`; no Keycloak service is wired into the workflows yet (the
+proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O3`).
 
 **The SMTP adapter crate has a closed dependency list** (VEZHA-36 O4). `rust-backend/crates/vezha-adapter-smtp` (layer `adapters`: `SmtpMailer`
 and `DisabledMailer`, the `Mailer` port over `lettre`) may depend on the sibling crates `vezha-application` and `vezha-domain` (the domain is not used
