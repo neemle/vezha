@@ -605,9 +605,14 @@ async fn both_address_forms_connect_and_a_database_in_the_url_is_selected() {
 
 #[tokio::test]
 #[ignore = "needs a real Redis: VEZHA_TEST_REDIS_URL"]
-async fn nothing_listening_is_none() {
+async fn nothing_listening_is_none_with_a_bounded_attempt() {
+    // without the bound this attempt would wait minutes (the client retries a refused connection inside the call: connect.rs)
+    let policy = vezha_adapter_redis::ConnectPolicy {
+        backoff: vec![Duration::from_millis(10)],
+        attempt_timeout: Some(Duration::from_millis(300)),
+    };
     assert!(
-        RedisCache::connect_with("127.0.0.1:1", &[Duration::from_millis(10)])
+        RedisCache::connect_with_policy("127.0.0.1:1", &policy)
             .await
             .is_none()
     );

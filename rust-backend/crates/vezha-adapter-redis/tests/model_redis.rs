@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vezha_adapter_redis::{
-    DEFAULT_COMMAND_TIMEOUT, DisabledCache, MAX_TTL_SECONDS, RedisCache, keys,
+    ConnectPolicy, DEFAULT_COMMAND_TIMEOUT, DisabledCache, MAX_TTL_SECONDS, RedisCache, keys,
 };
 use vezha_application::testing::{port_contract_cache, port_contract_cache_expiry};
 use vezha_application::{CacheError, CacheStore, NonceClaim};
@@ -1097,6 +1097,89 @@ async fn a_connect_to_a_server_that_is_there_is_one_attempt_and_no_pause() {
         started.elapsed() < Duration::from_secs(1),
         "no 1 s pause on a first-attempt success"
     );
+}
+
+/// CHARACTERIZATION of the dependency, the reason `ConnectPolicy` has a bound on an attempt: `ConnectionManager::new` does not fail on a
+/// refused connection, it retries inside the call (6 times; the waits are about 1 s and then 60 s, see the module doc of `connect.rs`), so
+/// today's `connect_redis_at` of the backend blocks for minutes when Redis is down at start-up. If a redis upgrade makes this test fail the
+/// call now returns an error quickly: the default policy can take an attempt bound of its own.
+#[tokio::test]
+async fn a_refused_connect_does_not_fail_within_three_seconds_in_the_current_client() {
+    let client = redis::Client::open("redis://127.0.0.1:1").unwrap();
+    let started = Instant::now();
+    let r = tokio::time::timeout(
+        Duration::from_secs(3),
+        redis::aio::ConnectionManager::new(client),
+    )
+    .await;
+    assert!(
+        r.is_err(),
+        "the connect returned within 3 s: {:?}",
+        r.map(|x| x.map(|_| ()))
+    );
+    assert!(started.elapsed() >= Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn an_attempt_bound_ends_a_refused_connect_and_the_pauses_are_kept() {
+    let policy = ConnectPolicy {
+        backoff: vec![Duration::from_millis(200), Duration::from_millis(300)],
+        attempt_timeout: Some(Duration::from_millis(250)),
+    };
+    let started = Instant::now();
+    let got = RedisCache::connect_with_policy("127.0.0.1:1", &policy).await;
+    let took = started.elapsed();
+    assert!(got.is_none());
+    assert!(
+        took >= Duration::from_millis(1000) && took < Duration::from_secs(4),
+        "two attempts of 250 ms and the pauses of 200 and 300 ms: {took:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_bound_ends_a_server_that_accepts_and_never_answers() {
+    // the handshake of the client (CLIENT SETINFO) is never answered: without a bound the attempt would wait for ever
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let keep = held.clone();
+    let accept = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            keep.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(stream);
+        }
+    });
+    let policy = ConnectPolicy {
+        backoff: vec![Duration::ZERO, Duration::ZERO],
+        attempt_timeout: Some(Duration::from_millis(250)),
+    };
+    let started = Instant::now();
+    let got = RedisCache::connect_with_policy(&addr, &policy).await;
+    assert!(got.is_none());
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(
+        held.lock().unwrap_or_else(PoisonError::into_inner).len(),
+        2,
+        "one connection per attempt"
+    );
+    accept.abort();
+}
+
+#[tokio::test]
+async fn a_bounded_policy_connects_to_a_server_that_is_there_on_the_first_attempt() {
+    let model = Model::start().await;
+    let policy = ConnectPolicy::backend().with_attempt_timeout(Duration::from_secs(5));
+    let started = Instant::now();
+    let cache = RedisCache::connect_with_policy(&model.addr(), &policy)
+        .await
+        .expect("connect");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "no pause on a first-attempt success"
+    );
+    assert_eq!(cache.latest_telemetry(server(52)).await.unwrap(), None);
 }
 
 #[tokio::test]

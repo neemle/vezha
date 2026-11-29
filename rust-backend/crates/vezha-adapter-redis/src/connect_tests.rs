@@ -1,7 +1,7 @@
 //! The address forms, the redaction of what is logged and the start-up retry loop (on paused time: no real sleep).
 
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -10,7 +10,7 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 
 use crate::cache::RedisCache;
-use crate::connect::{CONNECT_BACKOFF_SECS, redacted, redis_url, retry};
+use crate::connect::{CONNECT_BACKOFF_SECS, ConnectPolicy, redacted, redis_url, retry};
 
 #[test]
 fn a_bare_address_gets_the_scheme_and_a_url_is_left_alone() {
@@ -162,12 +162,41 @@ async fn an_address_the_client_cannot_parse_is_none_at_once_without_a_pause() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn nothing_listening_is_none_after_every_pause() {
+async fn nothing_listening_is_none_after_every_pause_and_every_bounded_attempt() {
+    // the client retries a refused connection inside the attempt for minutes (see the module doc of connect.rs): the bound ends it
     let started = Instant::now();
-    let backoff = [Duration::from_secs(1), Duration::from_secs(2)];
-    let got = RedisCache::connect_with("127.0.0.1:1", &backoff).await;
+    let policy = ConnectPolicy {
+        backoff: vec![Duration::from_secs(1), Duration::from_secs(2)],
+        attempt_timeout: Some(Duration::from_secs(5)),
+    };
+    let got = RedisCache::connect_with_policy("127.0.0.1:1", &policy).await;
     assert!(got.is_none());
-    assert!(started.elapsed() >= Duration::from_secs(3));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(13) && took < Duration::from_secs(14),
+        "two attempts of 5 s and the pauses of 1 s and 2 s: {took:?}"
+    );
+}
+
+#[test]
+fn the_policy_of_the_backend_is_the_four_pauses_and_no_bound_on_an_attempt() {
+    let policy = ConnectPolicy::backend();
+    assert_eq!(
+        policy.backoff,
+        vec![
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(10)
+        ]
+    );
+    assert_eq!(policy.attempt_timeout, None, "today's call has no bound");
+    assert_eq!(
+        policy
+            .with_attempt_timeout(Duration::from_secs(7))
+            .attempt_timeout,
+        Some(Duration::from_secs(7))
+    );
 }
 
 /// A subscriber that keeps every event as one line of text.
@@ -207,24 +236,49 @@ impl Subscriber for Capture {
 
 #[tokio::test(start_paused = true)]
 async fn the_log_names_the_address_without_its_secrets() {
-    let log = Arc::new(Mutex::new(String::new()));
-    let _guard = tracing::subscriber::set_default(Capture(log.clone()));
-    let backoff = [Duration::from_secs(1)];
-    let got = RedisCache::connect_with(
-        "redis://operator:SECRETPW@127.0.0.1:1/0?password=SECRETQ",
-        &backoff,
+    // ONE capture for the whole test binary, installed globally: a per-thread `set_default` loses events when another test thread
+    // registers the same call sites first (tracing's interest cache), which made this test flaky in a full run
+    static LOG: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
+    let log = LOG
+        .get_or_init(|| {
+            let log = Arc::new(Mutex::new(String::new()));
+            let _ = tracing::subscriber::set_global_default(Capture(log.clone()));
+            log
+        })
+        .clone();
+    let policy = ConnectPolicy {
+        backoff: vec![Duration::from_secs(1)],
+        attempt_timeout: Some(Duration::from_secs(2)),
+    };
+    // a host of its own (127.0.0.77, marker-host.invalid) so that the lines of this test are told from the other tests' lines
+    let got = RedisCache::connect_with_policy(
+        "redis://operator:SECRETPW@127.0.0.77:1/0?password=SECRETQ",
+        &policy,
     )
     .await;
     assert!(got.is_none());
-    let bad = RedisCache::connect_with("redis://operator:SECRETPW@h:notaport", &backoff).await;
+    let bad = RedisCache::connect_with_policy(
+        "redis://operator:SECRETPW@marker-host.invalid:notaport",
+        &policy,
+    )
+    .await;
     assert!(bad.is_none());
-    let text = log.lock().unwrap().clone();
+    let text: String = log
+        .lock()
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("127.0.0.77") || l.contains("marker-host.invalid"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(text.contains("Redis connect failed; retrying"), "{text}");
     assert!(text.contains("Redis connect exhausted retries"), "{text}");
     assert!(text.contains("Redis address is not usable"), "{text}");
-    assert!(text.contains("redis://127.0.0.1:1/0"), "{text}");
+    assert!(text.contains("redis://127.0.0.77:1/0"), "{text}");
     for secret in ["SECRETPW", "SECRETQ", "operator"] {
         assert!(!text.contains(secret), "the log holds {secret}: {text}");
     }
-    assert!(text.contains("connection refused"), "{text}");
+    assert!(
+        text.contains("the attempt did not finish within its bound"),
+        "{text}"
+    );
 }

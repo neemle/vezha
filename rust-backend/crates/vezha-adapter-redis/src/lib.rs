@@ -29,7 +29,7 @@ mod disabled;
 pub mod keys;
 
 pub use cache::{DEFAULT_COMMAND_TIMEOUT, MAX_TTL_SECONDS, RedisCache};
-pub use connect::{CONNECT_BACKOFF_SECS, redacted, redis_url};
+pub use connect::{CONNECT_BACKOFF_SECS, ConnectPolicy, redacted, redis_url};
 pub use disabled::DisabledCache;
 
 #[cfg(test)]
