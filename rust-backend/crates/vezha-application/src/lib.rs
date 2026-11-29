@@ -61,6 +61,8 @@ mod mailer_tests;
 #[cfg(test)]
 mod ports_tests;
 #[cfg(test)]
+mod qa_mutants_tests;
+#[cfg(test)]
 mod subjects_tests;
 #[cfg(test)]
 mod testing_tests;
