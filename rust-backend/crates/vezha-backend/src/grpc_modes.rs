@@ -7986,42 +7986,6 @@ fn identity_compare(expected: &[u8], provided: &[u8]) -> bool {
     crate::constant_time_eq(expected, provided)
 }
 
-/// Test seam (VEZHA-176 QA): counts, per thread, the proof computations and comparisons of
-/// [`check_identity_proof`] and remembers the key of the last computation, so that a test can
-/// assert that every refusal branch did the work and used a key, instead of reading the source.
-#[cfg(test)]
-pub(crate) mod proof_work {
-    use std::cell::RefCell;
-
-    #[derive(Debug, Default, Clone, PartialEq, Eq)]
-    pub(crate) struct ProofWork {
-        pub(crate) macs: u32,
-        pub(crate) compares: u32,
-        pub(crate) last_key: Vec<u8>,
-    }
-
-    thread_local! {
-        static WORK: RefCell<ProofWork> = RefCell::new(ProofWork::default());
-    }
-
-    pub(super) fn record_mac(key: &[u8]) {
-        WORK.with(|w| {
-            let mut w = w.borrow_mut();
-            w.macs += 1;
-            w.last_key = key.to_vec();
-        });
-    }
-
-    pub(super) fn record_compare() {
-        WORK.with(|w| w.borrow_mut().compares += 1);
-    }
-
-    /// The work done on this thread since the last call (and resets it).
-    pub(crate) fn take() -> ProofWork {
-        WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
-    }
-}
-
 /// The ONE answer to a hello whose identity was not proven (VEZHA-176): an unknown server id, a
 /// server with a secret and a missing, stale, future, malformed or wrong proof. Same reason, same
 /// text, byte for byte, so that an unauthenticated peer learns nothing about which server ids
@@ -8270,3 +8234,39 @@ mod policy_probes;
 
 #[cfg(test)]
 mod policy_wire_tests;
+
+/// Test seam (VEZHA-176 QA): counts, per thread, the proof computations and comparisons of
+/// [`check_identity_proof`] and remembers the key of the last computation, so that a test can
+/// assert that every refusal branch did the work and used a key, instead of reading the source.
+#[cfg(test)]
+pub(crate) mod proof_work {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(crate) struct ProofWork {
+        pub(crate) macs: u32,
+        pub(crate) compares: u32,
+        pub(crate) last_key: Vec<u8>,
+    }
+
+    thread_local! {
+        static WORK: RefCell<ProofWork> = RefCell::new(ProofWork::default());
+    }
+
+    pub(super) fn record_mac(key: &[u8]) {
+        WORK.with(|w| {
+            let mut w = w.borrow_mut();
+            w.macs += 1;
+            w.last_key = key.to_vec();
+        });
+    }
+
+    pub(super) fn record_compare() {
+        WORK.with(|w| w.borrow_mut().compares += 1);
+    }
+
+    /// The work done on this thread since the last call (and resets it).
+    pub(crate) fn take() -> ProofWork {
+        WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
+    }
+}
