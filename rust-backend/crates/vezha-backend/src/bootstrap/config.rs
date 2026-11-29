@@ -243,6 +243,10 @@ pub(crate) async fn build_app_state_from(
     // to). The first thing this function does, so nothing else has been started and no listener
     // exists when the process ends with this error.
     let business_connection = require_business_connection(config.business_db_url.clone())?;
+    // VEZHA-35 PG1 QA F-3: the metrics pool of the business API is optional (a database that is down is a warning and no
+    // prometheus endpoint), but a metrics string that ASKS for TLS must stop the start like the business string does: it used to
+    // be that warning too, and a deployment that wrote `Encrypt=true` there lost its endpoint quietly.
+    refuse_tls_metrics_connection(config.metrics_db_url.as_deref())?;
     let business_db = open_business_pool(&business_connection).await?;
     // VEZHA-35 PG1: the process favourites repository (the Postgres adapter, on a pool of its own next to the in-tree one). The
     // pool is lazy (QA F-2): no connection of its own until the first favourites call, the in-tree pool above has just proved the
@@ -250,6 +254,20 @@ pub(crate) async fn build_app_state_from(
     // backend holds the repository as the application's port: it never names the adapter's pool.
     let favorites = open_process_favorites(&business_connection, business_db.stats().max_size)?;
     assemble_app_state_with(config, web_root, agent_hub, business_db, favorites).await
+}
+
+/// The start refuses a metrics connection string that asks for TLS this build cannot give (naming the key, never a value). Any
+/// other problem of the string (malformed, unreachable) is left to the metrics pool, which keeps its warning.
+pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<()> {
+    let Some(connection) = connection.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Ok(());
+    };
+    match vezha_adapter_postgres::refuse_tls_requirement_in(connection) {
+        Err(e) if e.is_tls_refusal() => Err(anyhow!(
+            "the metrics database connection string cannot be used: {e}"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The most connections the repositories' pool may open (VEZHA-35 PG1). Two pools of one process share one Postgres

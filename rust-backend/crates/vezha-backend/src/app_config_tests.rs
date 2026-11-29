@@ -776,6 +776,50 @@ fn the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_us
     });
 }
 
+/// VEZHA-35 PG1 QA F-3: a metrics connection string that asks for TLS this build cannot give stops the start of the business API, naming
+/// the key and no value, before any pool is opened (the business database here is a port nothing listens on: reaching its pool
+/// would be another error). It used to be a warning and a lost prometheus endpoint. A string that asks for nothing is not stopped by
+/// this check (the error is the business pool's).
+#[tokio::test]
+async fn a_metrics_string_that_asks_for_tls_stops_the_start_like_the_business_string() {
+    let attempt = |metrics: String| async move {
+        let mut cfg = AppConfig::from_lookup(&lookup_from(MIN_OIDC)).unwrap();
+        cfg.business_db_url = Some("postgres://nobody@127.0.0.1:1/none".to_string());
+        cfg.metrics_db_url = Some(metrics);
+        match build_app_state_from(cfg, PathBuf::from("."), grpc_modes::AgentHub::new()).await {
+            Ok(_) => panic!("nothing listens on the business port"),
+            Err(e) => format!("{e:#}"),
+        }
+    };
+    for (extra, key) in [
+        ("SSL Mode=Require", "SSL Mode"),
+        ("Encrypt=true", "Encrypt"),
+        ("SSL=true", "SSL"),
+        ("Channel Binding=Require", "Channel Binding"),
+    ] {
+        let shown = attempt(format!(
+            "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t;{extra}"
+        ))
+        .await;
+        assert!(
+            shown.contains("metrics database connection string") && shown.contains(key),
+            "{extra}: {shown}"
+        );
+        assert!(!shown.contains("S3cr3t"), "{extra}: {shown}");
+        assert!(
+            !shown.contains(extra.split_once('=').unwrap().1),
+            "{extra}: {shown}"
+        );
+    }
+    // the URL form is the driver's to judge, as before; a metrics string that asks for nothing is the pool's business
+    let shown =
+        attempt("Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t".to_string()).await;
+    assert!(
+        !shown.contains("metrics database connection string"),
+        "{shown}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // the outbound ports of the application (VEZHA-36 O0)
 // ---------------------------------------------------------------------------

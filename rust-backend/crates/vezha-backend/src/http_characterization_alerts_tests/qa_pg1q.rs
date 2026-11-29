@@ -1,8 +1,8 @@
 //! VEZHA-35 PG1 QA (independent review): the wiring facts and the secret-in-the-logs check the slice's own tests leave open.
 //!
 //! * plain tier: only the business-api mode opens the repository pool (the other seven modes never call it: no connection, no
-//!   thread), and the refusal of TLS in the .NET form reaches EVERY pool, the metrics pool included, where it is a warning and
-//!   not a start error (the stack's strings carry no such key, so nothing of the production start changes);
+//!   thread), and the refusal of TLS in the .NET form reaches EVERY pool, the metrics pool included (it was a warning there, F-3:
+//!   the start now refuses it; the stack's strings carry no such key, so nothing of the production start changes);
 //! * database tier: a value bound to a favourite route (a planted secret in the pattern and the display name) reaches neither
 //!   the answer nor ANY log line of the process (debug level and above), whichever error the database raises: a trigger that
 //!   quotes the new row in its message and its DETAIL, a CHECK constraint (the DETAIL of 23514 is the failing row), a NUL
@@ -52,11 +52,13 @@ fn qa_only_the_business_api_builds_the_state_and_so_the_repository_pool() {
 }
 
 /// The refusal of TLS sits in the normaliser that EVERY in-tree pool calls (`connect_postgres`): a metrics string that asks for
-/// TLS is refused as well. For the metrics pool of the business API the refusal is a WARNING (`metrics_db = None`, the
-/// prometheus endpoint goes away), not a start error: a deployment that had `Encrypt=true` on the metrics string loses its
-/// endpoint quietly instead of stopping. Pinned as the fact it is.
+/// TLS is refused as well. The pool itself still answers the refusal as an error, and the connect failure of the OPTIONAL metrics
+/// pool of the business API (a database that is down) is still a warning (`metrics_db = None`). QA F-3 (a refusal of TLS was
+/// that warning too: a deployment that had `Encrypt=true` on the metrics string lost its prometheus endpoint quietly) is closed
+/// at the PG1 integration: the start refuses such a string before anything is opened
+/// (`a_metrics_string_that_asks_for_tls_stops_the_start_like_the_business_string`, `app_config_tests.rs`).
 #[tokio::test]
-async fn qa_the_tls_refusal_reaches_the_metrics_pool_and_is_a_warning_there() {
+async fn qa_the_tls_refusal_reaches_the_metrics_pool_and_a_connect_failure_there_is_a_warning() {
     let metrics = "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t;SSL Mode=Require";
     let error = crate::PgPool::new(metrics, "metrics")
         .await

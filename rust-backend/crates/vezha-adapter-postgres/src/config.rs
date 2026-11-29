@@ -16,11 +16,17 @@ use std::time::Duration;
 /// A configuration that cannot be used. The text never holds a value of the connection string (a password may sit
 /// in any segment): it names a key or a position (VEZHA-253).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigError(String);
+pub struct ConfigError(String, bool);
 
 impl ConfigError {
     fn new(text: impl Into<String>) -> Self {
-        Self(text.into())
+        Self(text.into(), false)
+    }
+
+    /// Is this the refusal of a connection string that asks for TLS (this build cannot give it)? A caller that treats a
+    /// malformed string and a TLS requirement differently (the optional metrics pool of the business API: F-3) asks.
+    pub fn is_tls_refusal(&self) -> bool {
+        self.1
     }
 }
 
@@ -227,11 +233,13 @@ pub fn refuse_tls_requirement_in(raw: &str) -> Result<(), ConfigError> {
 
 /// What the connection string of a database that this adapter cannot give TLS to must not ask for.
 fn tls_refusal(key: &str) -> ConfigError {
-    ConfigError::new(format!(
+    let mut error = ConfigError::new(format!(
         "the connection string asks for TLS (`{key}`), which this build cannot give: the connection to the database is not \
          encrypted (no TLS connector, rust-backend/TESTING.md `VEZHA-35 PG0b`, section 3); remove it, or set `SSL Mode` to \
          `Disable`, only if a connection in clear is intended"
-    ))
+    ));
+    error.1 = true;
+    error
 }
 
 /// A key as the .NET providers spell it, compared without case, blanks, `_` and `-` (`SSL Mode`, `SslMode`, `ssl_mode`).
