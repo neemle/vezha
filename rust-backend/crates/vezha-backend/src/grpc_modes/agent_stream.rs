@@ -632,3 +632,6 @@ pub(super) async fn run_mode_republisher(
         }
     }
 }
+
+#[cfg(test)]
+mod qa_g1e_stream_target_tests;

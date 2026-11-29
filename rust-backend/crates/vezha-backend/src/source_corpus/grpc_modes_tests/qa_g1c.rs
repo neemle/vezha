@@ -357,6 +357,55 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
         "only {} names read: {names:?}",
         names.len()
     );
+    // VEZHA-37 G1e (cut a): the agent stream child is reached by `pub(crate) use agent_stream::*;` (one name, the
+    // `pub(crate)` `republish_input_modes`, keeps its crate path), a fourth glob of the root: found from the root's
+    // text like the others, its seventeen names read (eleven `pub(super)`, one `pub(crate)`, the static, the const and
+    // the three private helpers), among them the ones a root-level `fn` of the same name would silently replace
+    assert!(
+        children
+            .iter()
+            .any(|found| found == "grpc_modes/agent_stream.rs"),
+        "grpc_modes/agent_stream.rs is not a glob-exported child the check covers: {children:?}"
+    );
+    assert!(
+        children.len() >= 4,
+        "the root has {} glob-exported children: {children:?}",
+        children.len()
+    );
+    let stream = files
+        .iter()
+        .find(|(path, _)| *path == "grpc_modes/agent_stream.rs")
+        .expect("the agent stream child");
+    let names = defined_names(stream.1);
+    for name in [
+        "TUNNEL_FRAME_REFUSED_WARN",
+        "TUNNEL_FRAME_REFUSED_WARN_WINDOW",
+        "check_tunnel_frame_size",
+        "extract_hello",
+        "read_first_message",
+        "effective_ip_for_record",
+        "resolve_admission",
+        "send_welcome",
+        "wrap_stream",
+        "close_rejected_stream",
+        "run_agent_loop",
+        "screen_telemetry",
+        "handle_agent_message",
+        "relay_agent_tunnel_frame",
+        "note_terminal_input_mode",
+        "republish_input_modes",
+        "run_mode_republisher",
+    ] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} is not read as defined"
+        );
+    }
+    assert!(
+        names.len() >= 17,
+        "only {} names read: {names:?}",
+        names.len()
+    );
 }
 
 /// The checker on planted text: a local item, a named import, a name in a group and an alias, in the root and in a
@@ -609,4 +658,12 @@ fn qa_the_nats_dispatch_file_makes_no_event_but_the_fourteen_calls_of_the_releas
 #[test]
 fn qa_the_util_file_makes_no_event_but_the_two_calls_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/util.rs", 1, 1, 0, 0);
+}
+
+/// The events of the agent stream child (VEZHA-37 G1e, cut a): the five calls of the G1e release note, `warn!` three
+/// (the refused tunnel frame, the unreadable first message, the telemetry dropped at ingress) and `info!` two (the
+/// stream cancelled in each of the two `select!` arms of the read loop), in no other form.
+#[test]
+fn qa_the_agent_stream_file_makes_no_event_but_the_five_calls_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/agent_stream.rs", 0, 3, 2, 0);
 }
