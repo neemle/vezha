@@ -71,7 +71,11 @@ pub struct Script {
 impl Script {
     /// A relay without TLS that offers AUTH, 8BITMIME and SMTPUTF8 in clear (for the loopback-plaintext mode of the adapter).
     pub fn open() -> Script {
-        let caps = vec!["8BITMIME".to_string(), "SMTPUTF8".to_string(), "AUTH PLAIN LOGIN".to_string()];
+        let caps = vec![
+            "8BITMIME".to_string(),
+            "SMTPUTF8".to_string(),
+            "AUTH PLAIN LOGIN".to_string(),
+        ];
         Script {
             greeting: Act::Normal,
             ehlo: Act::Normal,
@@ -111,11 +115,20 @@ impl Script {
 pub enum Ev {
     Connected,
     /// A line the client sent (no CRLF); `tls`: inside the TLS tunnel.
-    Client { tls: bool, line: String },
+    Client {
+        tls: bool,
+        line: String,
+    },
     /// Bytes the server sent.
-    Server { tls: bool, text: String },
+    Server {
+        tls: bool,
+        text: String,
+    },
     /// The DATA section as the client sent it (dot-stuffed, with the CRLF, without the terminating `.` line).
-    Data { tls: bool, stuffed: Vec<u8> },
+    Data {
+        tls: bool,
+        stuffed: Vec<u8>,
+    },
     /// The TLS handshake of STARTTLS completed.
     TlsUp,
     /// The TLS handshake failed (the client refused the certificate or spoke no TLS).
@@ -180,7 +193,12 @@ impl Conn {
     pub fn verbs(&self) -> Vec<String> {
         self.client_lines()
             .iter()
-            .map(|l| l.split_whitespace().next().unwrap_or("").to_ascii_uppercase())
+            .map(|l| {
+                l.split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase()
+            })
             .collect()
     }
 }
@@ -194,7 +212,9 @@ pub struct Server {
 
 impl Server {
     pub async fn start(script: Script) -> Server {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind a loopback port");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
         let addr = listener.local_addr().expect("the bound address");
         let conns: Arc<Mutex<Vec<Conn>>> = Arc::new(Mutex::new(Vec::new()));
         let shared = conns.clone();
@@ -237,7 +257,10 @@ impl Server {
 
     /// Every message accepted, over all connections, in order.
     pub fn received(&self) -> Vec<Received> {
-        self.lock().iter().flat_map(|c| c.received.clone()).collect()
+        self.lock()
+            .iter()
+            .flat_map(|c| c.received.clone())
+            .collect()
     }
 
     /// Waits until `cond` holds for the connections or `limit` passes; returns whether it held.
@@ -281,7 +304,11 @@ impl Stream {
 }
 
 impl AsyncRead for Stream {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             Stream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
@@ -291,7 +318,11 @@ impl AsyncRead for Stream {
 }
 
 impl AsyncWrite for Stream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Stream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             Stream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
@@ -413,7 +444,10 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
         buf: Vec::new(),
         log,
     };
-    if !w.act(&script.greeting, b"220 recorder ESMTP ready\r\n").await {
+    if !w
+        .act(&script.greeting, b"220 recorder ESMTP ready\r\n")
+        .await
+    {
         return;
     }
     let mut mail_from = String::new();
@@ -422,10 +456,19 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
     while let Some(raw) = w.line().await {
         let line = String::from_utf8_lossy(&raw).into_owned();
         let tls = w.stream.is_tls();
-        w.log.with(|c| c.events.push(Ev::Client { tls, line: line.clone() }));
+        w.log.with(|c| {
+            c.events.push(Ev::Client {
+                tls,
+                line: line.clone(),
+            })
+        });
         let upper = line.to_ascii_uppercase();
         let proceed = if upper.starts_with("EHLO") || upper.starts_with("HELO") {
-            let caps = if tls { &script.caps_tls } else { &script.caps_plain };
+            let caps = if tls {
+                &script.caps_tls
+            } else {
+                &script.caps_plain
+            };
             let mut reply = String::from("250-recorder greets you\r\n");
             for (i, cap) in caps.iter().enumerate() {
                 let sep = if i + 1 == caps.len() { ' ' } else { '-' };
@@ -456,7 +499,8 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
                     if !w.buf.is_empty() {
                         w.log.with(|c| c.pipelined_after_starttls = true);
                     }
-                    let Stream::Plain(plain) = std::mem::replace(&mut w.stream, Stream::Gone) else {
+                    let Stream::Plain(plain) = std::mem::replace(&mut w.stream, Stream::Gone)
+                    else {
                         return;
                     };
                     match TlsAcceptor::from(config).accept(plain).await {
@@ -488,15 +532,19 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
                             if !w.send(b"334 \r\n").await {
                                 return;
                             }
-                            w.line().await.map(|l| String::from_utf8_lossy(&l).into_owned())
+                            w.line()
+                                .await
+                                .map(|l| String::from_utf8_lossy(&l).into_owned())
                         }
                     };
                     blob.map(|b| {
                         let raw = b64_decode(&b);
                         let mut fields = raw.split(|c| *c == 0);
                         let _authzid = fields.next();
-                        let user = String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
-                        let pass = String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
+                        let user =
+                            String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
+                        let pass =
+                            String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned();
                         (user, pass)
                     })
                 }
@@ -510,22 +558,32 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
                     }
                     let Some(pass) = w.line().await else { return };
                     Some((
-                        String::from_utf8_lossy(&b64_decode(&String::from_utf8_lossy(&user))).into_owned(),
-                        String::from_utf8_lossy(&b64_decode(&String::from_utf8_lossy(&pass))).into_owned(),
+                        String::from_utf8_lossy(&b64_decode(&String::from_utf8_lossy(&user)))
+                            .into_owned(),
+                        String::from_utf8_lossy(&b64_decode(&String::from_utf8_lossy(&pass)))
+                            .into_owned(),
                     ))
                 }
                 _ => None,
             };
             match creds {
-                None => w.send(b"504 5.5.4 unrecognized authentication type\r\n").await,
+                None => {
+                    w.send(b"504 5.5.4 unrecognized authentication type\r\n")
+                        .await
+                }
                 Some(c) => {
                     let ok = script.accept_creds.as_ref().is_none_or(|want| *want == c);
                     if ok {
                         auth = Some(c.clone());
                         w.log.with(|conn| conn.auth = Some(c));
-                        w.act(&script.auth, b"235 2.7.0 authentication successful\r\n").await
+                        w.act(&script.auth, b"235 2.7.0 authentication successful\r\n")
+                            .await
                     } else {
-                        w.act(&Act::Normal, b"535 5.7.8 authentication credentials invalid\r\n").await
+                        w.act(
+                            &Act::Normal,
+                            b"535 5.7.8 authentication credentials invalid\r\n",
+                        )
+                        .await
                     }
                 }
             }
@@ -537,7 +595,10 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
             rcpts.push(line.clone());
             w.act(&script.rcpt, b"250 2.1.5 recipient ok\r\n").await
         } else if upper == "DATA" {
-            if !w.act(&script.data, b"354 end data with <CRLF>.<CRLF>\r\n").await {
+            if !w
+                .act(&script.data, b"354 end data with <CRLF>.<CRLF>\r\n")
+                .await
+            {
                 return;
             }
             if !matches!(script.data, Act::Normal) {
@@ -556,7 +617,11 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
                 }
                 stuffed.extend_from_slice(&l);
                 stuffed.extend_from_slice(b"\r\n");
-                let unstuffed: &[u8] = if l.first() == Some(&b'.') { &l[1..] } else { &l };
+                let unstuffed: &[u8] = if l.first() == Some(&b'.') {
+                    &l[1..]
+                } else {
+                    &l
+                };
                 data.extend_from_slice(unstuffed);
                 data.extend_from_slice(b"\r\n");
             }
@@ -591,4 +656,3 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
         }
     }
 }
-

@@ -19,11 +19,17 @@ impl Parsed {
     }
 
     pub fn count(&self, name: &str) -> usize {
-        self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)).count()
+        self.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .count()
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.headers.iter().map(|(n, _)| n.to_ascii_lowercase()).collect()
+        self.headers
+            .iter()
+            .map(|(n, _)| n.to_ascii_lowercase())
+            .collect()
     }
 
     pub fn subject(&self) -> String {

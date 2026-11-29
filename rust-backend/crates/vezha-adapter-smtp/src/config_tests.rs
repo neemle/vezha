@@ -49,14 +49,28 @@ fn the_port_is_587_unless_it_is_a_port_number() {
 
 #[test]
 fn the_user_and_the_password_are_empty_when_unset_and_the_sender_loses_its_quotes() {
-    let s = values(Some("smtp.b.test"), Some("\"Vezha <a@b.test>\""), None, None, None).expect("configured");
+    let s = values(
+        Some("smtp.b.test"),
+        Some("\"Vezha <a@b.test>\""),
+        None,
+        None,
+        None,
+    )
+    .expect("configured");
     assert_eq!((s.user.as_str(), s.pass.as_str()), ("", ""));
     assert_eq!(s.from, "Vezha <a@b.test>");
     assert_eq!(s.host(), "smtp.b.test");
     // only quotes at the two ends go: the rule is `trim_matches('"')`
     let s = values(Some("h"), Some("\"\"x\"\""), None, Some("u"), Some("p")).expect("configured");
     assert_eq!(s.from, "x");
-    let s = values(Some("h"), Some("Vezha \"the\" <a@b.test>"), None, None, None).expect("configured");
+    let s = values(
+        Some("h"),
+        Some("Vezha \"the\" <a@b.test>"),
+        None,
+        None,
+        None,
+    )
+    .expect("configured");
     assert_eq!(s.from, "Vezha \"the\" <a@b.test>");
 }
 
@@ -75,8 +89,12 @@ fn a_new_relay_requires_starttls_and_trusts_no_extra_root() {
 
 #[test]
 fn an_extra_root_is_added_and_the_plaintext_switch_replaces_the_mode() {
-    let s = SmtpSettings::new("h", 587, "u", "p", "a@b.test").with_extra_root_der(vec![1, 2]).with_extra_root_der(vec![3]);
-    assert!(matches!(&s.tls, Tls::StartTlsRequired { extra_roots } if extra_roots == &[vec![1, 2], vec![3]]));
+    let s = SmtpSettings::new("h", 587, "u", "p", "a@b.test")
+        .with_extra_root_der(vec![1, 2])
+        .with_extra_root_der(vec![3]);
+    assert!(
+        matches!(&s.tls, Tls::StartTlsRequired { extra_roots } if extra_roots == &[vec![1, 2], vec![3]])
+    );
     let s = s.plaintext_loopback_for_tests();
     assert_eq!(s.tls, Tls::PlaintextLoopback);
     // an extra root on a plaintext relay is not a way back to TLS
@@ -86,10 +104,19 @@ fn an_extra_root_is_added_and_the_plaintext_switch_replaces_the_mode() {
 
 #[test]
 fn debug_shows_the_relay_and_never_a_credential_or_an_address() {
-    let s = SmtpSettings::new("smtp.example.test", 465, "the-user", "the-S3cret", "Vezha <noreply@vezha.test>")
-        .with_extra_root_der(vec![1, 2, 3]);
+    let s = SmtpSettings::new(
+        "smtp.example.test",
+        465,
+        "the-user",
+        "the-S3cret",
+        "Vezha <noreply@vezha.test>",
+    )
+    .with_extra_root_der(vec![1, 2, 3]);
     let text = format!("{s:?}");
-    assert!(text.contains("smtp.example.test") && text.contains("465"), "{text}");
+    assert!(
+        text.contains("smtp.example.test") && text.contains("465"),
+        "{text}"
+    );
     for secret in ["the-user", "the-S3cret", "noreply", "vezha.test"] {
         assert!(!text.contains(secret), "{secret} in {text}");
     }
@@ -109,7 +136,18 @@ fn loopback_is_exactly_the_three_spellings_the_test_seam_accepts_today() {
         assert!(is_loopback_host(host), "{host}");
     }
     for host in [
-        "", "127.0.0.2", "127.1", "0.0.0.0", "LOCALHOST", "localhost.", "[::1]", "localhost.example.test", "10.0.0.1", "::ffff:127.0.0.1", "127.0.0.1 ", "a@127.0.0.1",
+        "",
+        "127.0.0.2",
+        "127.1",
+        "0.0.0.0",
+        "LOCALHOST",
+        "localhost.",
+        "[::1]",
+        "localhost.example.test",
+        "10.0.0.1",
+        "::ffff:127.0.0.1",
+        "127.0.0.1 ",
+        "a@127.0.0.1",
     ] {
         assert!(!is_loopback_host(host), "{host:?}");
     }

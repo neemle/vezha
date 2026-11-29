@@ -10,14 +10,26 @@ use support::{Act, FROM, LIMITS, PASS, Script, Server, USER, mail, mailer, plain
 use vezha_application::{MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 
 /// What a hostile or chatty relay puts in its replies: none of it may come back in an error.
-const BAIT: [&str; 6] = ["victim@secret.test", "secret.test", "BANNER-SECRET", PASS, USER, "noreply@vezha.test"];
+const BAIT: [&str; 6] = [
+    "victim@secret.test",
+    "secret.test",
+    "BANNER-SECRET",
+    PASS,
+    USER,
+    "noreply@vezha.test",
+];
 
-const ECHO_550: &str = "550 5.1.1 <victim@secret.test> BANNER-SECRET relay-pass-S3cret relay-user noreply@vezha.test";
+const ECHO_550: &str =
+    "550 5.1.1 <victim@secret.test> BANNER-SECRET relay-pass-S3cret relay-user noreply@vezha.test";
 const ECHO_451: &str = "451 4.3.0 victim@secret.test BANNER-SECRET try later";
 
 fn parts(error: MailError) -> (MailStage, MailFailureClass, String) {
     match error {
-        MailError::Failed { stage, class, detail } => (stage, class, detail),
+        MailError::Failed {
+            stage,
+            class,
+            detail,
+        } => (stage, class, detail),
         other => panic!("a Failed was expected, got {other:?}"),
     }
 }
@@ -31,7 +43,10 @@ fn in_vocabulary(detail: &str) -> bool {
         "failed to send email: the connection to the relay timed out",
         "failed to send email: the connection to the relay failed or was dropped",
     ];
-    if let Some(ms) = detail.strip_prefix("failed to send email: timed out after ").and_then(|r| r.strip_suffix(" ms")) {
+    if let Some(ms) = detail
+        .strip_prefix("failed to send email: timed out after ")
+        .and_then(|r| r.strip_suffix(" ms"))
+    {
         return !ms.is_empty() && ms.bytes().all(|b| b.is_ascii_digit());
     }
     PHRASES.iter().any(|p| {
@@ -60,7 +75,9 @@ async fn attempt(script: Script, to: &str) -> (Result<(), MailError>, Server) {
         connect_timeout: Duration::from_secs(2),
         total_timeout: Duration::from_millis(1500),
     };
-    let result = mailer(plain_settings(&server)).send(&mail(to, "s", "b"), limits).await;
+    let result = mailer(plain_settings(&server))
+        .send(&mail(to, "s", "b"), limits)
+        .await;
     (result, server)
 }
 
@@ -86,15 +103,26 @@ async fn a_5xx_reply_at_any_step_is_permanent_and_never_retried_and_a_4xx_is_tra
         let (r, server) = attempt(at(stage, Act::reply(ECHO_550)), "victim@secret.test").await;
         let err = r.unwrap_err();
         let (st, class, detail) = parts(err.clone());
-        assert_eq!((st, class), (MailStage::Send, MailFailureClass::SmtpPermanent), "{stage}: {err:?}");
+        assert_eq!(
+            (st, class),
+            (MailStage::Send, MailFailureClass::SmtpPermanent),
+            "{stage}: {err:?}"
+        );
         assert!(detail.ends_with(" (550)"), "{stage}: {detail}");
         clean(&err);
-        assert!(server.received().is_empty(), "{stage}: nothing was delivered");
+        assert!(
+            server.received().is_empty(),
+            "{stage}: nothing was delivered"
+        );
 
         let (r, _) = attempt(at(stage, Act::reply(ECHO_451)), "victim@secret.test").await;
         let err = r.unwrap_err();
         let (st, class, detail) = parts(err.clone());
-        assert_eq!((st, class), (MailStage::Send, MailFailureClass::SmtpTransient), "{stage}: {err:?}");
+        assert_eq!(
+            (st, class),
+            (MailStage::Send, MailFailureClass::SmtpTransient),
+            "{stage}: {err:?}"
+        );
         assert!(detail.ends_with(" (451)"), "{stage}: {detail}");
         clean(&err);
     }
@@ -103,7 +131,8 @@ async fn a_5xx_reply_at_any_step_is_permanent_and_never_retried_and_a_4xx_is_tra
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn a_multi_line_refusal_is_one_permanent_failure_with_its_code_only() {
-    let multi = b"550-first line victim@secret.test\r\n550-BANNER-SECRET\r\n550 last line\r\n".to_vec();
+    let multi =
+        b"550-first line victim@secret.test\r\n550-BANNER-SECRET\r\n550 last line\r\n".to_vec();
     let (r, _) = attempt(at("rcpt", Act::Reply(multi)), "victim@secret.test").await;
     let err = r.unwrap_err();
     let (_, class, detail) = parts(err.clone());
@@ -120,25 +149,41 @@ async fn a_refused_login_is_permanent_and_does_not_say_who_or_with_what() {
         ..Script::open()
     })
     .await;
-    let err = mailer(plain_settings(&server)).send(&mail("a@example.test", "s", "b"), LIMITS).await.unwrap_err();
+    let err = mailer(plain_settings(&server))
+        .send(&mail("a@example.test", "s", "b"), LIMITS)
+        .await
+        .unwrap_err();
     let (_, class, detail) = parts(err.clone());
-    assert_eq!(class, MailFailureClass::SmtpPermanent, "a 535 will not pass by waiting");
+    assert_eq!(
+        class,
+        MailFailureClass::SmtpPermanent,
+        "a 535 will not pass by waiting"
+    );
     assert!(detail.ends_with(" (535)"), "{detail}");
     clean(&err);
     assert!(server.received().is_empty());
-    assert_eq!(server.connections().len(), 1, "one attempt: the adapter does not retry");
+    assert_eq!(
+        server.connections().len(),
+        1,
+        "one attempt: the adapter does not retry"
+    );
 }
 
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn a_relay_that_hangs_up_or_talks_garbage_is_a_network_failure_that_can_pass() {
-    let junk = Act::Reply(b"\x00\xff\xfe not an smtp reply BANNER-SECRET victim@secret.test\r\n".to_vec());
+    let junk =
+        Act::Reply(b"\x00\xff\xfe not an smtp reply BANNER-SECRET victim@secret.test\r\n".to_vec());
     for stage in ["greeting", "ehlo", "auth", "mail", "rcpt", "data", "body"] {
         for act in [Act::Drop, junk.clone()] {
             let (r, server) = attempt(at(stage, act), "victim@secret.test").await;
             let err = r.unwrap_err();
             let (st, class, _) = parts(err.clone());
-            assert_eq!((st, class), (MailStage::Send, MailFailureClass::Network), "{stage}: {err:?}");
+            assert_eq!(
+                (st, class),
+                (MailStage::Send, MailFailureClass::Network),
+                "{stage}: {err:?}"
+            );
             clean(&err);
             assert!(server.received().is_empty(), "{stage}");
         }
@@ -165,12 +210,20 @@ async fn a_relay_without_auth_cannot_be_used_with_the_empty_credentials_of_an_un
         ..Script::open()
     })
     .await;
-    let settings = vezha_adapter_smtp::SmtpSettings::new("127.0.0.1", server.port(), "", "", FROM).plaintext_loopback_for_tests();
-    let err = mailer(settings).send(&mail("a@example.test", "s", "b"), LIMITS).await.unwrap_err();
+    let settings = vezha_adapter_smtp::SmtpSettings::new("127.0.0.1", server.port(), "", "", FROM)
+        .plaintext_loopback_for_tests();
+    let err = mailer(settings)
+        .send(&mail("a@example.test", "s", "b"), LIMITS)
+        .await
+        .unwrap_err();
     let (_, class, _) = parts(err.clone());
     assert_eq!(class, MailFailureClass::SmtpSetup);
     assert!(server.received().is_empty());
-    assert!(!server.connections()[0].verbs().contains(&"MAIL".to_string()));
+    assert!(
+        !server.connections()[0]
+            .verbs()
+            .contains(&"MAIL".to_string())
+    );
 }
 
 #[tokio::test]
@@ -181,10 +234,19 @@ async fn a_relay_that_offers_a_mechanism_the_adapter_does_not_speak_fails_as_a_s
         ..Script::open()
     })
     .await;
-    let err = mailer(plain_settings(&server)).send(&mail("a@example.test", "s", "b"), LIMITS).await.unwrap_err();
+    let err = mailer(plain_settings(&server))
+        .send(&mail("a@example.test", "s", "b"), LIMITS)
+        .await
+        .unwrap_err();
     let (_, class, _) = parts(err);
     assert_eq!(class, MailFailureClass::SmtpSetup);
-    assert!(!server.connections()[0].client_lines().iter().any(|l| l.contains(PASS)), "no password on the wire");
+    assert!(
+        !server.connections()[0]
+            .client_lines()
+            .iter()
+            .any(|l| l.contains(PASS)),
+        "no password on the wire"
+    );
 }
 
 #[tokio::test]
@@ -198,7 +260,10 @@ async fn a_reply_beyond_the_size_lettre_reads_is_refused_at_once() {
         let started = Instant::now();
         let (r, _) = attempt(at("greeting", Act::Reply(reply)), "a@example.test").await;
         let (_, class, detail) = parts(r.unwrap_err());
-        assert!(started.elapsed() < Duration::from_secs(1), "refused at once, not at the bound");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "refused at once, not at the bound"
+        );
         assert_eq!(class, MailFailureClass::Network, "{detail}");
     }
 }
@@ -207,28 +272,63 @@ async fn a_reply_beyond_the_size_lettre_reads_is_refused_at_once() {
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn an_address_that_does_not_parse_fails_before_any_connection() {
     let server = Server::start(Script::open()).await;
-    for to in ["", "plain", "a b@example.test", "a@example.test\r\nBcc: e@example.test", "a@example.test, b@example.test"] {
-        let (stage, class, detail) = parts(mailer(plain_settings(&server)).send(&mail(to, "s", "b"), LIMITS).await.unwrap_err());
-        assert_eq!((stage, class), (MailStage::InvalidTo, MailFailureClass::InvalidRequest), "{to:?}");
+    for to in [
+        "",
+        "plain",
+        "a b@example.test",
+        "a@example.test\r\nBcc: e@example.test",
+        "a@example.test, b@example.test",
+    ] {
+        let (stage, class, detail) = parts(
+            mailer(plain_settings(&server))
+                .send(&mail(to, "s", "b"), LIMITS)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            (stage, class),
+            (MailStage::InvalidTo, MailFailureClass::InvalidRequest),
+            "{to:?}"
+        );
         assert_eq!(detail, "invalid to address", "no echo of the address");
     }
     // a sender that does not parse is a failure of the SEND, not of the construction, and comes first
     for from in ["", "not an address", "\"\"Vezha <a@b.test>\"\""] {
-        let settings = vezha_adapter_smtp::SmtpSettings::new("127.0.0.1", server.port(), USER, PASS, from).plaintext_loopback_for_tests();
-        let (stage, class, detail) = parts(mailer(settings).send(&mail("not an address", "s", "b"), LIMITS).await.unwrap_err());
-        assert_eq!((stage, class), (MailStage::InvalidFrom, MailFailureClass::InvalidRequest), "{from:?}");
+        let settings =
+            vezha_adapter_smtp::SmtpSettings::new("127.0.0.1", server.port(), USER, PASS, from)
+                .plaintext_loopback_for_tests();
+        let (stage, class, detail) = parts(
+            mailer(settings)
+                .send(&mail("not an address", "s", "b"), LIMITS)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            (stage, class),
+            (MailStage::InvalidFrom, MailFailureClass::InvalidRequest),
+            "{from:?}"
+        );
         assert_eq!(detail, "invalid from address");
     }
-    assert!(server.connections().is_empty(), "no connection was made for any of them");
+    assert!(
+        server.connections().is_empty(),
+        "no connection was made for any of them"
+    );
 }
 
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn a_message_that_cannot_be_built_fails_before_any_connection() {
     let server = Server::start(Script::open()).await;
-    let err = mailer(plain_settings(&server)).send(&mail("a@example.test", &"s".repeat(5000), "b"), LIMITS).await.unwrap_err();
+    let err = mailer(plain_settings(&server))
+        .send(&mail("a@example.test", &"s".repeat(5000), "b"), LIMITS)
+        .await
+        .unwrap_err();
     let (stage, class, detail) = parts(err);
-    assert_eq!((stage, class), (MailStage::BuildMessage, MailFailureClass::InvalidRequest));
+    assert_eq!(
+        (stage, class),
+        (MailStage::BuildMessage, MailFailureClass::InvalidRequest)
+    );
     assert_eq!(detail, "failed to build email");
     assert!(server.connections().is_empty());
 }
@@ -237,10 +337,27 @@ async fn a_message_that_cannot_be_built_fails_before_any_connection() {
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn a_plaintext_adapter_refuses_a_host_that_is_not_this_machine() {
     let server = Server::start(Script::open()).await;
-    for host in ["example.test", "10.0.0.1", "127.0.0.2", "localhost.example.test", "0.0.0.0", ""] {
-        let settings = vezha_adapter_smtp::SmtpSettings::new(host, server.port(), USER, PASS, FROM).plaintext_loopback_for_tests();
-        let (stage, class, detail) = parts(mailer(settings).send(&mail("a@example.test", "s", "b"), LIMITS).await.unwrap_err());
-        assert_eq!((stage, class), (MailStage::RelaySetup, MailFailureClass::InvalidRequest), "{host:?}");
+    for host in [
+        "example.test",
+        "10.0.0.1",
+        "127.0.0.2",
+        "localhost.example.test",
+        "0.0.0.0",
+        "",
+    ] {
+        let settings = vezha_adapter_smtp::SmtpSettings::new(host, server.port(), USER, PASS, FROM)
+            .plaintext_loopback_for_tests();
+        let (stage, class, detail) = parts(
+            mailer(settings)
+                .send(&mail("a@example.test", "s", "b"), LIMITS)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            (stage, class),
+            (MailStage::RelaySetup, MailFailureClass::InvalidRequest),
+            "{host:?}"
+        );
         assert_eq!(detail, "SMTP relay error");
     }
     assert!(server.connections().is_empty());
@@ -254,9 +371,23 @@ async fn a_host_that_is_not_a_name_fails_the_send_and_is_never_echoed() {
     // empty host is the same. Either stage is a failure of the send; what is pinned is that nothing is delivered and nothing is echoed.
     for host in ["", " ", "bad host", "a..b", "exa\r\nmple.test", "\0"] {
         let settings = vezha_adapter_smtp::SmtpSettings::new(host, 587, USER, PASS, FROM);
-        let r = mailer(settings).send(&mail("a@example.test", "s", "b"), MailLimits { connect_timeout: Duration::from_millis(300), total_timeout: Duration::from_secs(2) }).await;
+        let r = mailer(settings)
+            .send(
+                &mail("a@example.test", "s", "b"),
+                MailLimits {
+                    connect_timeout: Duration::from_millis(300),
+                    total_timeout: Duration::from_secs(2),
+                },
+            )
+            .await;
         let (stage, _, detail) = parts(r.unwrap_err());
-        assert!(matches!(stage, MailStage::RelaySetup | MailStage::Send), "{host:?}: {stage:?}");
-        assert!(!detail.contains("bad host") && !detail.contains('\0'), "{detail:?}");
+        assert!(
+            matches!(stage, MailStage::RelaySetup | MailStage::Send),
+            "{host:?}: {stage:?}"
+        );
+        assert!(
+            !detail.contains("bad host") && !detail.contains('\0'),
+            "{detail:?}"
+        );
     }
 }

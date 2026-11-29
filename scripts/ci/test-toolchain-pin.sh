@@ -425,6 +425,16 @@ fresh; rm "$tmp/t/scripts/ci/test-adapter-nats-deps.sh";                       m
 fresh; edit $ci '/bash scripts\/ci\/test-adapter-nats-deps.sh/d';              meta "item 14: the self-test line of the NATS adapter guard deleted from ci.yml" 1
 meta_says "plain step line 'bash scripts/ci/test-adapter-nats-deps.sh'" "item 14: the missing self-test line is named"
 fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-nats-deps.sh$|\1# bash scripts/ci/test-adapter-nats-deps.sh|'; meta "item 14: the self-test line commented out" 1
+fresh; edit $cg '/^smtp_adapter_manifest=/,/^fi$/d'; meta "item 14: the block of the SMTP adapter guard deleted from check-ci-guards.sh" 1
+meta_says 'smtp_adapter_script=scripts/ci/check-adapter-smtp-deps.sh at column 0' "item 14: the deleted SMTP block is named"
+fresh; edit $cg 's|bash "\$smtp_adapter_script"|true "$smtp_adapter_script"|'; meta "item 14: the call of the SMTP adapter guard replaced by true" 1
+meta_says 'no call bash .\$smtp_adapter_script. within 14 lines' "item 14: the replaced SMTP call is named"
+fresh; rm "$tmp/t/scripts/ci/check-adapter-smtp-deps.sh";                       meta "item 14: the SMTP adapter guard script deleted" 1
+meta_says 'scripts/ci/check-adapter-smtp-deps.sh is missing' "item 14: the missing SMTP guard is named"
+fresh; rm "$tmp/t/scripts/ci/test-adapter-smtp-deps.sh";                        meta "item 14: the self-test of the SMTP adapter guard deleted" 1
+fresh; edit $ci '/bash scripts\/ci\/test-adapter-smtp-deps.sh/d';              meta "item 14: the self-test line of the SMTP adapter guard deleted from ci.yml" 1
+meta_says "plain step line 'bash scripts/ci/test-adapter-smtp-deps.sh'" "item 14: the missing SMTP self-test line is named"
+fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-smtp-deps.sh$|\1# bash scripts/ci/test-adapter-smtp-deps.sh|'; meta "item 14: the SMTP self-test line commented out" 1
 fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-postgres-deps.sh$|\1bash scripts/ci/test-adapter-postgres-deps.sh \|\| true|'; meta "item 14: the Postgres self-test line made non-fatal" 1
 fresh; edit $ci '/bash scripts\/ci\/test-conformance-changes.sh/d';            meta "item 14: the self-test line of the conformance guard deleted from ci.yml" 1
 fresh; : >"$tmp/t/scripts/ci/check-adapter-redis-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1

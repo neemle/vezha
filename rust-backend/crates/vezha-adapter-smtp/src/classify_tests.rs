@@ -95,7 +95,10 @@ fn every_combination_has_a_text_from_the_vocabulary() {
             let tail = text.rsplit_once(" (").map(|(_, t)| t);
             match (code, tail) {
                 (Some(c), Some(t)) => assert_eq!(t, format!("{})", String::from_utf8_lossy(&c))),
-                (None, tail) => assert!(tail.is_none() || !text.ends_with(')') || text.contains("(TLS"), "{text}"),
+                (None, tail) => assert!(
+                    tail.is_none() || !text.ends_with(')') || text.contains("(TLS"),
+                    "{text}"
+                ),
                 (Some(_), None) => panic!("the code is missing: {text}"),
             }
         }

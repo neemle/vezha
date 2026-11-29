@@ -35,7 +35,8 @@ pub use contract_kinds::port_contract_event_bus_kinds;
 pub use contract_qa::{Wait, port_contract_cache_expiry, port_contract_event_bus_edges};
 pub use contract_scenarios::{
     port_contract_agent_gateway_tunnel, port_contract_event_bus_timeout,
-    port_contract_mailer_delivery, port_contract_mailer_hostile_input, port_contract_token_lifetime,
+    port_contract_mailer_delivery, port_contract_mailer_hostile_input,
+    port_contract_token_lifetime,
 };
 pub use exec::{block_on, join_all, join2, run_alongside, yield_now};
 pub use favorites::InMemoryFavorites;

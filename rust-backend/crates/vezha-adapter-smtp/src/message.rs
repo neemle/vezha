@@ -11,10 +11,10 @@
 //! not fold a long ASCII subject or display name: today such a mail is sent with a 2000-octet line and the relay decides), and the envelope
 //! is one sender and one recipient.
 
+use lettre::Message;
 use lettre::address::Envelope;
 use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
-use lettre::Message;
 use vezha_application::Mail;
 
 /// RFC 5322 section 2.1.1: no line of a message is longer than 998 octets, CRLF excluded.

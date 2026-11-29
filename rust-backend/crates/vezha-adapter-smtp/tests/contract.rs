@@ -15,7 +15,11 @@ async fn the_adapter_passes_the_mailer_contract_in_clear() {
     let server = Server::start(Script::open()).await;
     let mailer = mailer(plain_settings(&server));
     port_contract_mailer(&mailer, "someone@example.test").await;
-    assert_eq!(server.received().len(), 1, "only the valid mail of the contract reached the relay");
+    assert_eq!(
+        server.received().len(),
+        1,
+        "only the valid mail of the contract reached the relay"
+    );
 }
 
 #[tokio::test]
@@ -25,7 +29,11 @@ async fn the_adapter_passes_the_delivery_contract_in_clear() {
     let mailer = mailer(plain_settings(&server));
     let outbox = || delivered(&server);
     port_contract_mailer_delivery(&mailer, "someone@example.test", &outbox).await;
-    assert_eq!(server.received().len(), 2, "the two valid mails of the suite, once each");
+    assert_eq!(
+        server.received().len(),
+        2,
+        "the two valid mails of the suite, once each"
+    );
     // the suite does not assume an empty outbox
     port_contract_mailer_delivery(&mailer, "someone@example.test", &outbox).await;
     assert_eq!(server.received().len(), 4);
@@ -48,8 +56,16 @@ async fn the_adapter_passes_the_hostile_input_contract_in_clear_and_through_star
     let m = mailer(plain_settings(&server));
     let outbox = || delivered(&server);
     port_contract_mailer_hostile_input(&m, "someone@example.test", &outbox).await;
-    assert_eq!(server.received().len(), 1, "one mail: the one with the odd subject");
-    assert_eq!(server.received()[0].rcpts, ["RCPT TO:<someone@example.test>"], "and one recipient");
+    assert_eq!(
+        server.received().len(),
+        1,
+        "one mail: the one with the odd subject"
+    );
+    assert_eq!(
+        server.received()[0].rcpts,
+        ["RCPT TO:<someone@example.test>"],
+        "and one recipient"
+    );
 
     let (server, ca) = tls_server(|_| {}).await;
     let m = mailer(tls_settings(&server, &ca));

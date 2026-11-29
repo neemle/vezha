@@ -157,6 +157,14 @@ jobs:
           bash scripts/ci/test-adapter-nats-deps.sh
           bash scripts/ci/test-conformance-changes.sh
 
+      # VEZHA-36 O4: the self-test of the SMTP adapter's dependency guard (168 planted cases, about 25 s on a loaded builder) in a step of its
+      # own: the sum of the self-tests of the step above is already close to its time limit and this one must not eat into it. The line stays a
+      # plain `bash scripts/ci/test-...` line of a `run: |` block (check-ci-guards.sh item 14 looks for it).
+      - name: SMTP adapter dependency guard self-test (planted evasions)
+        timeout-minutes: 3
+        run: |
+          bash scripts/ci/test-adapter-smtp-deps.sh
+
       # VEZHA-224: the audit gate (scripts/ci/audit-gate.sh, job audit-rust) against a fake cargo: a planted
       # new advisory, an expired waiver, an incomplete waiver record and a missing report fail it. No network.
       # The same step runs the independent QA cases (test-audit-gate-qa.sh) and the self-test of the waiver scope

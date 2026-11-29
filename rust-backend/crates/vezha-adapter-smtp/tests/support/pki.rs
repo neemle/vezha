@@ -34,21 +34,28 @@ impl Ca {
     }
 
     /// As [`Ca::server_config`], valid only between the two years given (`Some((2019, 2020))`: expired).
-    pub fn server_config_valid(&self, ip: Option<IpAddr>, dns: Option<&str>, years: Option<(i32, i32)>) -> Arc<ServerConfig> {
+    pub fn server_config_valid(
+        &self,
+        ip: Option<IpAddr>,
+        dns: Option<&str>,
+        years: Option<(i32, i32)>,
+    ) -> Arc<ServerConfig> {
         let key = KeyPair::generate().expect("a server key");
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("server params");
         if let Some((from, to)) = years {
             params.not_before = rcgen::date_time_ymd(from, 1, 1);
             params.not_after = rcgen::date_time_ymd(to, 1, 1);
         }
-        params.distinguished_name.push(DnType::CommonName, "recording smtp server");
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "recording smtp server");
         if let Some(ip) = ip {
             params.subject_alt_names.push(SanType::IpAddress(ip));
         }
         if let Some(dns) = dns {
-            params
-                .subject_alt_names
-                .push(SanType::DnsName(dns.to_string().try_into().expect("a DNS name")));
+            params.subject_alt_names.push(SanType::DnsName(
+                dns.to_string().try_into().expect("a DNS name"),
+            ));
         }
         let cert = params
             .signed_by(&key, &self.cert, &self.key)

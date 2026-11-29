@@ -43,8 +43,13 @@ impl SmtpMailer {
         &self,
         connect_timeout: std::time::Duration,
     ) -> Result<AsyncSmtpTransport<Tokio1Executor>, MailError> {
-        let setup_error =
-            || failed(MailStage::RelaySetup, MailFailureClass::InvalidRequest, classify::RELAY_SETUP);
+        let setup_error = || {
+            failed(
+                MailStage::RelaySetup,
+                MailFailureClass::InvalidRequest,
+                classify::RELAY_SETUP,
+            )
+        };
         let s = &self.settings;
         let relay = match &s.tls {
             config::Tls::StartTlsRequired { extra_roots } if extra_roots.is_empty() => {
@@ -76,12 +81,29 @@ impl SmtpMailer {
             .build())
     }
 
-    async fn send_within(&self, mail: &Mail, connect_timeout: std::time::Duration) -> Result<(), MailError> {
-        let (envelope, bytes) = message::build_checked(&self.settings.from, mail).map_err(|why| match why {
-            BuildFailure::InvalidFrom => failed(MailStage::InvalidFrom, MailFailureClass::InvalidRequest, classify::INVALID_FROM),
-            BuildFailure::InvalidTo => failed(MailStage::InvalidTo, MailFailureClass::InvalidRequest, classify::INVALID_TO),
-            BuildFailure::BuildMessage => failed(MailStage::BuildMessage, MailFailureClass::InvalidRequest, classify::BUILD_MESSAGE),
-        })?;
+    async fn send_within(
+        &self,
+        mail: &Mail,
+        connect_timeout: std::time::Duration,
+    ) -> Result<(), MailError> {
+        let (envelope, bytes) =
+            message::build_checked(&self.settings.from, mail).map_err(|why| match why {
+                BuildFailure::InvalidFrom => failed(
+                    MailStage::InvalidFrom,
+                    MailFailureClass::InvalidRequest,
+                    classify::INVALID_FROM,
+                ),
+                BuildFailure::InvalidTo => failed(
+                    MailStage::InvalidTo,
+                    MailFailureClass::InvalidRequest,
+                    classify::INVALID_TO,
+                ),
+                BuildFailure::BuildMessage => failed(
+                    MailStage::BuildMessage,
+                    MailFailureClass::InvalidRequest,
+                    classify::BUILD_MESSAGE,
+                ),
+            })?;
         let transport = self.transport(connect_timeout)?;
         match transport.send_raw(&envelope, &bytes).await {
             Ok(_) => {
@@ -104,21 +126,31 @@ impl SmtpMailer {
 
 impl std::fmt::Debug for SmtpMailer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SmtpMailer").field("settings", &self.settings).finish()
+        f.debug_struct("SmtpMailer")
+            .field("settings", &self.settings)
+            .finish()
     }
 }
 
 #[async_trait]
 impl Mailer for SmtpMailer {
     async fn send(&self, mail: &Mail, limits: MailLimits) -> Result<(), MailError> {
-        match tokio::time::timeout(limits.total_timeout, self.send_within(mail, limits.connect_timeout)).await {
+        match tokio::time::timeout(
+            limits.total_timeout,
+            self.send_within(mail, limits.connect_timeout),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => {
                 tracing::warn!("mail relay: the dialogue timed out");
                 Err(MailError::Failed {
                     stage: MailStage::TimedOut,
                     class: MailFailureClass::Timeout,
-                    detail: format!("failed to send email: timed out after {} ms", limits.total_timeout.as_millis()),
+                    detail: format!(
+                        "failed to send email: timed out after {} ms",
+                        limits.total_timeout.as_millis()
+                    ),
                 })
             }
         }

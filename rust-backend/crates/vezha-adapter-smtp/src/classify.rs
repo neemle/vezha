@@ -56,15 +56,22 @@ impl Facts {
     /// The text of the failure: a fixed phrase for the class (+ the reply code when there is one).
     pub(crate) fn detail(&self) -> String {
         let code = match self.code {
-            Some(digits) => format!(" ({}{}{})", digits[0] as char, digits[1] as char, digits[2] as char),
+            Some(digits) => format!(
+                " ({}{}{})",
+                digits[0] as char, digits[1] as char, digits[2] as char
+            ),
             None => String::new(),
         };
         let phrase = match self.class() {
             MailFailureClass::SmtpPermanent => "the relay refused the mail for good",
-            MailFailureClass::SmtpSetup => "the relay could not be used as configured (TLS, authentication or an extension)",
+            MailFailureClass::SmtpSetup => {
+                "the relay could not be used as configured (TLS, authentication or an extension)"
+            }
             MailFailureClass::SmtpTransient => "the relay asked to try again later",
             MailFailureClass::Timeout => "the connection to the relay timed out",
-            MailFailureClass::Network | MailFailureClass::InvalidRequest => "the connection to the relay failed or was dropped",
+            MailFailureClass::Network | MailFailureClass::InvalidRequest => {
+                "the connection to the relay failed or was dropped"
+            }
         };
         format!("failed to send email: {phrase}{code}")
     }

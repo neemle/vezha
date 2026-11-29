@@ -212,10 +212,7 @@ fn a_mailer_that_takes_hostile_addresses_or_splits_the_subject_fails_the_hostile
             "could carry a second recipient or a header",
         ),
         (Break::CutsTheSubject, "delivered as the subject"),
-        (
-            Break::FansOut,
-            "could carry a second recipient or a header",
-        ),
+        (Break::FansOut, "could carry a second recipient or a header"),
     ] {
         let mailer = HostileBroken {
             inner: RecordingMailer::new(),

@@ -27,7 +27,11 @@ fn mailer_with(from: &str, host: &str) -> SmtpMailer {
 
 fn parts(error: MailError) -> (MailStage, MailFailureClass, String) {
     match error {
-        MailError::Failed { stage, class, detail } => (stage, class, detail),
+        MailError::Failed {
+            stage,
+            class,
+            detail,
+        } => (stage, class, detail),
         other => panic!("a Failed was expected, got {other:?}"),
     }
 }
@@ -35,8 +39,17 @@ fn parts(error: MailError) -> (MailStage, MailFailureClass, String) {
 #[tokio::test]
 async fn the_disabled_mailer_says_not_configured_to_everything() {
     let m = DisabledMailer;
-    for to in ["a@example.test", "", "not an address", "a@example.test\r\nBcc: e@example.test"] {
-        assert_eq!(m.send(&mail(to), LIMITS).await, Err(MailError::NotConfigured), "{to:?}");
+    for to in [
+        "a@example.test",
+        "",
+        "not an address",
+        "a@example.test\r\nBcc: e@example.test",
+    ] {
+        assert_eq!(
+            m.send(&mail(to), LIMITS).await,
+            Err(MailError::NotConfigured),
+            "{to:?}"
+        );
     }
     assert_eq!(
         MailError::NotConfigured.to_string(),
@@ -44,34 +57,67 @@ async fn the_disabled_mailer_says_not_configured_to_everything() {
         "the text callers log"
     );
     let as_port: &dyn Mailer = &m;
-    assert!(matches!(as_port.send(&mail("a@example.test"), LIMITS).await, Err(MailError::NotConfigured)));
+    assert!(matches!(
+        as_port.send(&mail("a@example.test"), LIMITS).await,
+        Err(MailError::NotConfigured)
+    ));
 }
 
 #[tokio::test]
 async fn the_disabled_mailer_is_not_a_wired_unwired_port() {
     // `NotConfigured` is a decision of the deployment, `NotWired` a missing adapter: callers tell them apart
-    let err = DisabledMailer.send(&mail("a@example.test"), LIMITS).await.unwrap_err();
+    let err = DisabledMailer
+        .send(&mail("a@example.test"), LIMITS)
+        .await
+        .unwrap_err();
     assert!(!matches!(err, MailError::NotWired(_)));
 }
 
 #[tokio::test]
 async fn an_address_that_does_not_parse_is_invalid_to_and_touches_no_network() {
     let m = mailer_with("Vezha <noreply@vezha.test>", "127.0.0.1");
-    for to in ["", "plain", "a b@example.test", "a@", "@example.test", "a@example.test, b@example.test", "a@example.test\r\nBcc: e@example.test"] {
+    for to in [
+        "",
+        "plain",
+        "a b@example.test",
+        "a@",
+        "@example.test",
+        "a@example.test, b@example.test",
+        "a@example.test\r\nBcc: e@example.test",
+    ] {
         let (stage, class, detail) = parts(m.send(&mail(to), LIMITS).await.unwrap_err());
-        assert_eq!((stage, class), (MailStage::InvalidTo, MailFailureClass::InvalidRequest), "{to:?}");
-        assert_eq!(detail, "invalid to address", "{to:?}: the text never echoes the address");
+        assert_eq!(
+            (stage, class),
+            (MailStage::InvalidTo, MailFailureClass::InvalidRequest),
+            "{to:?}"
+        );
+        assert_eq!(
+            detail, "invalid to address",
+            "{to:?}: the text never echoes the address"
+        );
     }
 }
 
 #[tokio::test]
-async fn a_sender_that_does_not_parse_is_invalid_from_at_send_time_and_comes_before_the_recipient() {
+async fn a_sender_that_does_not_parse_is_invalid_from_at_send_time_and_comes_before_the_recipient()
+{
     let m = mailer_with("not a sender", "127.0.0.1"); // construction succeeds
     let (stage, class, detail) = parts(m.send(&mail("a@example.test"), LIMITS).await.unwrap_err());
-    assert_eq!((stage, class), (MailStage::InvalidFrom, MailFailureClass::InvalidRequest));
+    assert_eq!(
+        (stage, class),
+        (MailStage::InvalidFrom, MailFailureClass::InvalidRequest)
+    );
     assert_eq!(detail, "invalid from address");
-    let (stage, _, _) = parts(m.send(&mail("also not an address"), LIMITS).await.unwrap_err());
-    assert_eq!(stage, MailStage::InvalidFrom, "the sender is checked first, as in send_email_classified");
+    let (stage, _, _) = parts(
+        m.send(&mail("also not an address"), LIMITS)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(
+        stage,
+        MailStage::InvalidFrom,
+        "the sender is checked first, as in send_email_classified"
+    );
 }
 
 #[tokio::test]
@@ -82,30 +128,47 @@ async fn a_message_that_cannot_be_built_is_build_message() {
         ..mail("a@example.test")
     };
     let (stage, class, detail) = parts(m.send(&long, LIMITS).await.unwrap_err());
-    assert_eq!((stage, class), (MailStage::BuildMessage, MailFailureClass::InvalidRequest));
+    assert_eq!(
+        (stage, class),
+        (MailStage::BuildMessage, MailFailureClass::InvalidRequest)
+    );
     assert_eq!(detail, "failed to build email");
 }
 
 #[tokio::test]
-async fn a_plaintext_relay_that_is_not_this_machine_is_a_relay_setup_failure_and_touches_no_network() {
+async fn a_plaintext_relay_that_is_not_this_machine_is_a_relay_setup_failure_and_touches_no_network()
+ {
     for host in ["example.test", "10.0.0.1", "127.0.0.2", ""] {
         let m = mailer_with("Vezha <noreply@vezha.test>", host);
-        let (stage, class, detail) = parts(m.send(&mail("a@example.test"), LIMITS).await.unwrap_err());
-        assert_eq!((stage, class), (MailStage::RelaySetup, MailFailureClass::InvalidRequest), "{host:?}");
+        let (stage, class, detail) =
+            parts(m.send(&mail("a@example.test"), LIMITS).await.unwrap_err());
+        assert_eq!(
+            (stage, class),
+            (MailStage::RelaySetup, MailFailureClass::InvalidRequest),
+            "{host:?}"
+        );
         assert_eq!(detail, "SMTP relay error");
     }
 }
 
 #[tokio::test]
 async fn a_root_that_is_not_a_certificate_is_a_relay_setup_failure() {
-    let m = SmtpMailer::new(SmtpSettings::new("127.0.0.1", 9, "u", "p", "Vezha <noreply@vezha.test>").with_extra_root_der(b"not a certificate".to_vec()));
+    let m = SmtpMailer::new(
+        SmtpSettings::new("127.0.0.1", 9, "u", "p", "Vezha <noreply@vezha.test>")
+            .with_extra_root_der(b"not a certificate".to_vec()),
+    );
     let (stage, class, _) = parts(m.send(&mail("a@example.test"), LIMITS).await.unwrap_err());
-    assert_eq!((stage, class), (MailStage::RelaySetup, MailFailureClass::InvalidRequest));
+    assert_eq!(
+        (stage, class),
+        (MailStage::RelaySetup, MailFailureClass::InvalidRequest)
+    );
 }
 
 #[test]
 fn the_adapters_are_usable_as_the_port() {
     fn takes_port(_: std::sync::Arc<dyn Mailer>) {}
     takes_port(std::sync::Arc::new(DisabledMailer));
-    takes_port(std::sync::Arc::new(SmtpMailer::new(SmtpSettings::new("h", 587, "u", "p", "a@b.test"))));
+    takes_port(std::sync::Arc::new(SmtpMailer::new(SmtpSettings::new(
+        "h", 587, "u", "p", "a@b.test",
+    ))));
 }

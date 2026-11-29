@@ -5,7 +5,9 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use support::{Act, LIMITS, PASS, Script, Server, USER, mail, mailer, plain_settings, secret_spellings};
+use support::{
+    Act, LIMITS, PASS, Script, Server, USER, mail, mailer, plain_settings, secret_spellings,
+};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
@@ -37,7 +39,10 @@ impl Subscriber for Capture {
         let mut text = Text(String::new());
         event.record(&mut text);
         let line = format!("{} {}", event.metadata().target(), text.0);
-        self.lines.lock().unwrap().push((*event.metadata().level(), line));
+        self.lines
+            .lock()
+            .unwrap()
+            .push((*event.metadata().level(), line));
     }
     fn enter(&self, _: &Id) {}
     fn exit(&self, _: &Id) {}
@@ -56,7 +61,12 @@ const BAIT: [&str; 7] = [
 
 fn assert_clean(lines: &[(Level, String)]) {
     for (_, line) in lines {
-        for bait in BAIT.iter().map(ToString::to_string).chain(secret_spellings()).chain([USER.to_string(), PASS.to_string()]) {
+        for bait in BAIT
+            .iter()
+            .map(ToString::to_string)
+            .chain(secret_spellings())
+            .chain([USER.to_string(), PASS.to_string()])
+        {
             assert!(!line.contains(&bait), "{bait:?} in the log line {line:?}");
         }
     }
@@ -64,7 +74,8 @@ fn assert_clean(lines: &[(Level, String)]) {
 
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
-async fn a_delivery_and_every_failure_log_a_fixed_line_and_no_text_of_the_mail_the_relay_or_the_credentials() {
+async fn a_delivery_and_every_failure_log_a_fixed_line_and_no_text_of_the_mail_the_relay_or_the_credentials()
+ {
     let capture = Capture::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
     let m = |s: &Server| mailer(plain_settings(s));
@@ -75,7 +86,11 @@ async fn a_delivery_and_every_failure_log_a_fixed_line_and_no_text_of_the_mail_t
     m(&ok).send(&victim, LIMITS).await.unwrap();
     let delivered_lines = capture.lines.lock().unwrap().clone();
     assert!(!delivered_lines.is_empty(), "the delivery is logged");
-    assert!(delivered_lines.iter().all(|(level, _)| *level <= Level::DEBUG));
+    assert!(
+        delivered_lines
+            .iter()
+            .all(|(level, _)| *level <= Level::DEBUG)
+    );
     assert_clean(&delivered_lines);
 
     // failures at every step, a relay that quotes everything
@@ -96,13 +111,27 @@ async fn a_delivery_and_every_failure_log_a_fixed_line_and_no_text_of_the_mail_t
         let before = capture.lines.lock().unwrap().len();
         m(&server).send(&victim, LIMITS).await.unwrap_err();
         let lines = capture.lines.lock().unwrap()[before..].to_vec();
-        assert!(lines.iter().any(|(level, _)| *level == Level::WARN), "{stage}: the failure is logged at warn: {lines:?}");
+        assert!(
+            lines.iter().any(|(level, _)| *level == Level::WARN),
+            "{stage}: the failure is logged at warn: {lines:?}"
+        );
         assert_clean(&lines);
     }
 
     // failures before the network: the address, the sender, the build
     let server = Server::start(Script::open()).await;
-    for bad in [mail("victim@secret.test\r\nBcc: e@secret.test", "SECRET-SUBJECT", "SECRET-BODY"), mail("victim@secret.test", &"SECRET-SUBJECT".repeat(500), "SECRET-BODY")] {
+    for bad in [
+        mail(
+            "victim@secret.test\r\nBcc: e@secret.test",
+            "SECRET-SUBJECT",
+            "SECRET-BODY",
+        ),
+        mail(
+            "victim@secret.test",
+            &"SECRET-SUBJECT".repeat(500),
+            "SECRET-BODY",
+        ),
+    ] {
         m(&server).send(&bad, LIMITS).await.unwrap_err();
     }
     assert_clean(&capture.lines.lock().unwrap());

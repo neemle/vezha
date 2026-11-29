@@ -54,7 +54,9 @@ pub fn b64_encode(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
         for i in 0..4 {
             if i <= chunk.len() {
                 out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
@@ -80,7 +82,11 @@ pub fn secret_spellings() -> Vec<String> {
 /// The credentials never crossed the wire in clear: no `AUTH`, and none of their spellings in anything the client sent before TLS.
 pub fn assert_no_secret_in_clear(server: &Server) {
     for conn in server.connections() {
-        assert!(!conn.auth_in_clear(), "an AUTH command in clear: {:?}", conn.client_lines());
+        assert!(
+            !conn.auth_in_clear(),
+            "an AUTH command in clear: {:?}",
+            conn.client_lines()
+        );
         for ev in &conn.events {
             if let server::Ev::Client { tls: false, line } = ev {
                 for secret in secret_spellings() {
@@ -93,10 +99,16 @@ pub fn assert_no_secret_in_clear(server: &Server) {
 
 /// A loopback port that accepts no connection: its accept queue is full, so a new connection attempt hangs (SYNs are dropped).
 /// Returns the listener (keep it alive), the connections that filled the queue (keep them alive) and the address.
-pub async fn blackhole() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>, std::net::SocketAddr) {
+pub async fn blackhole() -> (
+    tokio::net::TcpListener,
+    Vec<tokio::net::TcpStream>,
+    std::net::SocketAddr,
+) {
     use tokio::net::{TcpSocket, TcpStream};
     let socket = TcpSocket::new_v4().expect("a socket");
-    socket.bind("127.0.0.1:0".parse().expect("an address")).expect("bind");
+    socket
+        .bind("127.0.0.1:0".parse().expect("an address"))
+        .expect("bind");
     let listener = socket.listen(1).expect("listen with a backlog of 1");
     let addr = listener.local_addr().expect("the address");
     let mut fillers = Vec::new();
@@ -107,7 +119,9 @@ pub async fn blackhole() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>
             Err(_) => return (listener, fillers, addr),
         }
     }
-    panic!("the premise of the test failed: the accept queue never filled, a connect always succeeded");
+    panic!(
+        "the premise of the test failed: the accept queue never filled, a connect always succeeded"
+    );
 }
 
 /// A server with the certificate of a fresh CA for 127.0.0.1, and the CA.
