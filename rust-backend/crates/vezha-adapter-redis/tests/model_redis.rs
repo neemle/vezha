@@ -433,6 +433,14 @@ fn server(n: u128) -> Uuid {
     Uuid::from_u128(0x5e17_0000_0000_0000_0000_0000_0000_0000 | n)
 }
 
+/// A call that must give up by itself: an adapter with no bound would wait for ever on a server that never answers, so the TEST
+/// bounds the call and fails with the reason instead of hanging.
+async fn within<T>(call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), call)
+        .await
+        .expect("the call held the caller for 10 s: the adapter has no bound of its own")
+}
+
 fn is_unavailable(r: &Result<impl std::fmt::Debug, CacheError>) -> bool {
     matches!(r, Err(CacheError::Unavailable(_)))
 }
@@ -928,19 +936,16 @@ async fn a_command_that_never_answers_is_unavailable_at_the_bound_not_before_not
         let started = Instant::now();
         let text = match what {
             "put" => unavailable_text(
-                cache
-                    .put_latest_telemetry(
-                        server(30),
-                        Bytes::from_static(b"x"),
-                        Duration::from_secs(30),
-                    )
-                    .await,
+                within(cache.put_latest_telemetry(
+                    server(30),
+                    Bytes::from_static(b"x"),
+                    Duration::from_secs(30),
+                ))
+                .await,
             ),
-            "get" => unavailable_text(cache.latest_telemetry(server(30)).await),
+            "get" => unavailable_text(within(cache.latest_telemetry(server(30))).await),
             _ => unavailable_text(
-                cache
-                    .claim_hello_nonce(server(30), b"n", Duration::from_secs(30))
-                    .await,
+                within(cache.claim_hello_nonce(server(30), b"n", Duration::from_secs(30))).await,
             ),
         };
         let took = started.elapsed();
@@ -964,7 +969,7 @@ async fn the_default_bound_is_two_seconds() {
     assert_eq!(cache.timeout(), Duration::from_secs(2));
     model.fault(Fault::Stall);
     let started = Instant::now();
-    let r = cache.latest_telemetry(server(31)).await;
+    let r = within(cache.latest_telemetry(server(31))).await;
     let took = started.elapsed();
     assert!(is_unavailable(&r), "{r:?}");
     assert!(
@@ -979,7 +984,7 @@ async fn a_zero_bound_fails_a_call_that_cannot_be_answered_at_once() {
     let cache = model.cache().await.with_timeout(Duration::ZERO);
     model.fault(Fault::Stall);
     let started = Instant::now();
-    let r = cache.latest_telemetry(server(32)).await;
+    let r = within(cache.latest_telemetry(server(32))).await;
     assert!(is_unavailable(&r), "{r:?}");
     assert!(started.elapsed() < Duration::from_millis(500));
 }

@@ -751,17 +751,33 @@ async fn a_real_redis_that_stops_answering_is_unavailable_at_the_bound() {
     proxy.set(Mode::Blackhole);
     for what in 0..3 {
         let started = Instant::now();
+        // the test bounds the call itself: an adapter with no bound of its own would wait for ever on a server that never answers
+        let bound = Duration::from_secs(10);
         let text = match what {
             0 => unavailable_text(
-                cache
-                    .put_latest_telemetry(id, Bytes::from_static(b"x"), Duration::from_secs(30))
-                    .await,
+                tokio::time::timeout(
+                    bound,
+                    cache.put_latest_telemetry(
+                        id,
+                        Bytes::from_static(b"x"),
+                        Duration::from_secs(30),
+                    ),
+                )
+                .await
+                .expect("the call held the caller: no bound"),
             ),
-            1 => unavailable_text(cache.latest_telemetry(id).await),
+            1 => unavailable_text(
+                tokio::time::timeout(bound, cache.latest_telemetry(id))
+                    .await
+                    .expect("the call held the caller: no bound"),
+            ),
             _ => unavailable_text(
-                cache
-                    .claim_hello_nonce(id, b"n", Duration::from_secs(30))
-                    .await,
+                tokio::time::timeout(
+                    bound,
+                    cache.claim_hello_nonce(id, b"n", Duration::from_secs(30)),
+                )
+                .await
+                .expect("the call held the caller: no bound"),
             ),
         };
         let took = started.elapsed();
