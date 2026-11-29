@@ -386,11 +386,13 @@ fn the_order_is_userinfo_then_the_verifier_in_the_source() {
         + support[db..]
             .find("\n}\n")
             .expect("the end of ensure_oidc_user_db");
-    // every spelling of a call (any argument), the function's own definition apart
+    // every spelling of a call (any argument), the facade's own definition and its one call of the PORT apart
     let calls: Vec<usize> = support
         .match_indices("verify_admin_role(")
         .map(|(at, _)| at)
-        .filter(|at| !support[..*at].ends_with("async fn "))
+        .filter(|at| {
+            !support[..*at].ends_with("async fn ") && !support[..*at].ends_with("token_verifier.")
+        })
         .collect();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(
