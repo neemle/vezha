@@ -159,7 +159,11 @@ async fn qa_cancelled_callers_leak_no_place_of_the_pool() {
     // the gate is free again: the next caller is not wedged behind the dead leader; the endpoint now refuses at once
     fake.refuse_new_connections();
     let started = Instant::now();
-    let answer = pool.get().await.err().expect("the endpoint refuses");
+    let answer = pool
+        .get()
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("the endpoint refuses"));
     assert!(answer.is_unavailable(), "{answer}");
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -477,7 +481,7 @@ async fn qa_a_reset_or_garbage_in_the_handshake_is_a_failure_not_a_hang() {
             .get_as(CallerClass::Standard)
             .await
             .err()
-            .expect("the handshake breaks");
+            .unwrap_or_else(|| panic!("the handshake breaks"));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "hung {:?}",
@@ -577,8 +581,7 @@ async fn qa_idle_connections_killed_by_pg_terminate_backend_are_replaced_at_chec
     let e = diesel::select(common::pg_sleep(0.0))
         .get_result::<String>(&mut *c)
         .await
-        .err()
-        .expect("the backend is gone");
+        .expect_err("the backend is gone");
     assert_eq!(
         RepoError::from(e),
         RepoError::Unavailable(Unavailable::Closed)
@@ -603,8 +606,7 @@ async fn raise(conn: &mut AsyncPgConnection, code: &str, constraint: Option<&str
     let e = diesel::sql_query(sql)
         .execute(conn)
         .await
-        .err()
-        .expect("the block raises");
+        .expect_err("the block raises");
     RepoError::from(e)
 }
 
@@ -621,7 +623,7 @@ async fn qa_the_sqlstate_table_on_the_wire() {
         "08007", "08P01", "25P02", "25006", "22P02", "22003", "42P01", "42601", "42501", "28000",
         "28P01", "3D000", "0A000", "XX000", "P0001",
     ] {
-        let e = raise(&mut *conn, code, None).await;
+        let e = raise(&mut conn, code, None).await;
         table.push((code, e));
     }
     for (code, e) in &table {
@@ -666,7 +668,7 @@ async fn qa_the_sqlstate_table_on_the_wire() {
         "a b  c",
         &"x".repeat(1000),
     ] {
-        match raise(&mut *conn, "23505", Some(name)).await {
+        match raise(&mut conn, "23505", Some(name)).await {
             RepoError::UniqueViolation { constraint } => {
                 assert_eq!(
                     constraint.as_deref(),
@@ -725,8 +727,7 @@ async fn qa_no_secret_reaches_an_error_text() {
             .bind::<Text, _>(secret)
             .execute(&mut *conn)
             .await
-            .err()
-            .expect("invalid input syntax"),
+            .expect_err("invalid input syntax"),
     );
     // a unique violation whose DETAIL quotes the key value
     conn.batch_execute("CREATE TEMP TABLE qa_s (k text UNIQUE, n int NOT NULL)")
@@ -740,8 +741,7 @@ async fn qa_no_secret_reaches_an_error_text() {
             .bind::<Text, _>(secret)
             .execute(&mut *conn)
             .await
-            .err()
-            .expect("unique"),
+            .expect_err("unique"),
     );
     // a not-null violation: the failing ROW is in the DETAIL
     errors.push(
@@ -749,16 +749,14 @@ async fn qa_no_secret_reaches_an_error_text() {
             .bind::<Text, _>(secret)
             .execute(&mut *conn)
             .await
-            .err()
-            .expect("not null"),
+            .expect_err("not null"),
     );
     // a stored secret read back as the wrong type (a deserialisation error of the client side)
     errors.push(
         diesel::sql_query("SELECT k FROM qa_s")
             .get_result::<IntRow>(&mut *conn)
             .await
-            .err()
-            .expect("type mismatch"),
+            .expect_err("type mismatch"),
     );
     // an invalid value for a parameter of a function
     errors.push(
@@ -766,8 +764,7 @@ async fn qa_no_secret_reaches_an_error_text() {
             .bind::<Text, _>(secret)
             .execute(&mut *conn)
             .await
-            .err()
-            .expect("invalid setting"),
+            .expect_err("invalid setting"),
     );
     for e in errors {
         let raw_leaks = format!("{e} {e:?}").contains(secret);
@@ -809,7 +806,7 @@ async fn qa_a_bad_url_never_echoes_its_password() {
             .get_as(CallerClass::Standard)
             .await
             .err()
-            .expect("a bad url cannot connect");
+            .unwrap_or_else(|| panic!("a bad url cannot connect"));
         let shown = format!("{e} | {e:?} | {c:?}");
         let rendered = format!("{shown} | {:?}", RepoError::from(e));
         eprintln!(
@@ -928,9 +925,8 @@ async fn qa_config_options_cannot_override_the_statement_timeout() {
     ] {
         let url = format!("{base}{sep}{smuggled}");
         let cfg = config(&url, 1).with_statement_timeout(Duration::from_millis(250));
-        match cfg.dial_string() {
-            Err(_) => continue, // refused: fine
-            Ok(_) => {}
+        if cfg.dial_string().is_err() {
+            continue; // refused: fine
         }
         let pool = PgPool::build(&cfg).unwrap();
         let mut c = match pool.get().await {
