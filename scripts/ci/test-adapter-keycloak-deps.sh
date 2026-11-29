@@ -120,7 +120,7 @@ sed -i 's|^jsonwebtoken = { workspace = true }$|jwt = { package = "jsonwebtoken"
 check "O3b: the BACKEND names jsonwebtoken under another name in the dev table (harmless)" green
 reset
 sed -i '/^jsonwebtoken = { workspace = true }$/d' "$backend"
-printf '\n[dependencies.jwt]\nworkspace = true\npackage = "jsonwebtoken"\n' >>"$backend"
+printf '\n[dependencies.jwt]\npackage = "jsonwebtoken"\nversion = "12.0.0"\n' >>"$backend"
 check "O3b: the BACKEND names jsonwebtoken under another name in [dependencies]" red "only in [dev-dependencies]"
 reset
 sed -i '/^vezha-adapter-keycloak = /d' "$backend"
