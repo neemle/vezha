@@ -202,6 +202,14 @@ fn glob_exported_children(files: &[(&str, &str)]) -> Result<Vec<String>, String>
     for statement in use_statements(&blanked_root) {
         if let Some(child) = statement.strip_suffix("::*") {
             let child = child.trim();
+            // the module may be named by its path from the root (VEZHA-37 G1e QA: `use self::kid::*;` and `use
+            // crate::grpc_modes::kid::*;` are the same glob as `use kid::*;`; they were skipped, so a child written
+            // that way fell out of the check with no word, the explicit assertions for the first four children
+            // being the only thing that would have noticed)
+            let child = child
+                .strip_prefix("self::")
+                .or_else(|| child.strip_prefix("crate::grpc_modes::"))
+                .unwrap_or(child);
             let path = format!("grpc_modes/{child}.rs");
             if child.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && files.iter().any(|(candidate, _)| *candidate == path)
@@ -489,6 +497,35 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
         mixed("pub(super) async fn shared_name() {}\n").0.len(),
         2,
         "one name in a pub(crate) glob and a plain glob is met from each side"
+    );
+    // VEZHA-37 G1e QA: every spelling a root may use for the same glob is read as a glob of the child (the path forms
+    // `self::kid` and `crate::grpc_modes::kid` were skipped, so a child written that way fell out of the check silently)
+    for form in [
+        "pub(crate) use kid::*;",
+        "use kid::*;",
+        "pub(super) use kid::*;",
+        "pub(in crate::grpc_modes) use kid::*;",
+        "#[allow(unused_imports)]\npub(crate) use kid::*;",
+        "use self::kid::*;",
+        "pub(crate) use crate::grpc_modes::kid::*;",
+    ] {
+        let root = format!("mod kid;\n{form}\n");
+        let view: Vec<(&str, &str)> = vec![
+            ("grpc_modes.rs", root.as_str()),
+            ("grpc_modes/kid.rs", child),
+        ];
+        assert_eq!(
+            glob_exported_children(&view),
+            Ok(vec!["grpc_modes/kid.rs".to_string()]),
+            "not read as a glob of the child: {form}"
+        );
+    }
+    // a named import is not a glob (the check has nothing to guard there: a named import cannot be shadowed silently)
+    let root = "mod kid;\nuse kid::{a, b};\nuse self::kid::c;\n";
+    let view: Vec<(&str, &str)> = vec![("grpc_modes.rs", root), ("grpc_modes/kid.rs", child)];
+    assert!(
+        glob_exported_children(&view).is_err(),
+        "a named import is read as a glob"
     );
     assert!(
         glob_names_met_elsewhere(&[
