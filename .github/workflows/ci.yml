@@ -120,10 +120,11 @@ jobs:
         timeout-minutes: 2
         run: bash scripts/ci/check-ci-guards.sh
 
-      # 2 -> 10 minutes (VEZHA-36 O2 / O3 integration): the self-test measured about 183 CPU seconds, it has no more than
-      # the 120 s of its old limit only on a runner that is 50 % faster than the container it was timed in.
+      # 2 -> 12 minutes (VEZHA-36 O2 / O3 integration): the self-test measured 183 CPU seconds on a loaded host (63 on a quiet
+      # one) before the 38 cases of check-ci-guards.sh item 15 were added to it, so it did not fit the 120 s of its old limit
+      # unless the runner was 50 % faster than the container it was timed in; three times the loaded figure with the new cases.
       - name: Toolchain pin guard self-test (planted mismatches)
-        timeout-minutes: 10
+        timeout-minutes: 12
         run: bash scripts/ci/test-toolchain-pin.sh
 
       # VEZHA-223: the agent test gate (scripts/ci/agent-tests.sh, job test-agent) against a fake
