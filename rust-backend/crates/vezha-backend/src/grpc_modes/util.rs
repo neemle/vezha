@@ -3,18 +3,18 @@ use super::*;
 /// `refusal` is the whole answer text (`[0x000C000C] invalid <field>`): it names the request FIELD,
 /// a constant of the call site, never the value (VEZHA-253: the text is a `&'static str`, so a
 /// value cannot be interpolated into it).
-fn parse_uuid(value: &str, refusal: &'static str) -> Result<Uuid, Status> {
+pub(super) fn parse_uuid(value: &str, refusal: &'static str) -> Result<Uuid, Status> {
     Uuid::parse_str(value).map_err(|_| fixed(Code::InvalidArgument, refusal))
 }
 
-fn to_prost_timestamp(timestamp: Timestamp) -> prost_types::Timestamp {
+pub(super) fn to_prost_timestamp(timestamp: Timestamp) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: datetime::unix_secs(timestamp),
         nanos: datetime::subsec_nanos(timestamp) as i32,
     }
 }
 
-fn non_empty_or(value: String, fallback: &str) -> String {
+pub(super) fn non_empty_or(value: String, fallback: &str) -> String {
     if value.trim().is_empty() {
         fallback.to_string()
     } else {
@@ -22,7 +22,7 @@ fn non_empty_or(value: String, fallback: &str) -> String {
     }
 }
 
-fn parse_env_i32(key: &str, default_value: i32) -> i32 {
+pub(super) fn parse_env_i32(key: &str, default_value: i32) -> i32 {
     std::env::var(key)
         .ok()
         .and_then(|raw| raw.trim().parse::<i32>().ok())
@@ -30,7 +30,7 @@ fn parse_env_i32(key: &str, default_value: i32) -> i32 {
         .unwrap_or(default_value)
 }
 
-fn db_status(err: tokio_postgres::Error) -> Status {
+pub(super) fn db_status(err: tokio_postgres::Error) -> Status {
     error!(error = %crate::error_chain(&err), "grpc database operation failed");
     let mut status = fixed(Code::Internal, "[0x000C000D] database operation failed");
     // The class is decided HERE, where the driver's error is still typed (VEZHA-231). The text
@@ -46,7 +46,7 @@ fn db_status(err: tokio_postgres::Error) -> Status {
 /// a statement, constraint or any other database error (VEZHA-231). Carried by the status as its
 /// `source`; never serialised, so nothing of it is client-visible.
 #[derive(Debug)]
-struct LostConnection;
+pub(super) struct LostConnection;
 
 impl std::fmt::Display for LostConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -61,7 +61,7 @@ impl std::error::Error for LostConnection {}
 /// that it is ending the session (an administrator's termination, a crash, a lost connection).
 /// Anything else (a constraint, a statement that errors, a timeout, a missing relation, a
 /// refused connect) is NOT one: it would fail the same way again, or has already had its effect.
-fn is_lost_connection(err: &tokio_postgres::Error) -> bool {
+pub(super) fn is_lost_connection(err: &tokio_postgres::Error) -> bool {
     err.is_closed()
         || err.code().is_some_and(is_connection_loss_sqlstate)
         || caused_by_reset_connection(err)
@@ -71,7 +71,7 @@ fn is_lost_connection(err: &tokio_postgres::Error) -> bool {
 /// `pg_terminate_backend` and a server stop send), `57P02` crash_shutdown, `08003`
 /// connection_does_not_exist and `08006` connection_failure. Not the rest of class 57 (`57014`
 /// query_canceled is a statement timeout) and not `08P01` (a protocol violation).
-fn is_connection_loss_sqlstate(code: &tokio_postgres::error::SqlState) -> bool {
+pub(super) fn is_connection_loss_sqlstate(code: &tokio_postgres::error::SqlState) -> bool {
     use tokio_postgres::error::SqlState;
     [
         SqlState::ADMIN_SHUTDOWN,
@@ -84,7 +84,7 @@ fn is_connection_loss_sqlstate(code: &tokio_postgres::error::SqlState) -> bool {
 
 /// An I/O error of the kind of a reset, aborted, broken or cut-short connection anywhere in the
 /// source chain of `err` (the error itself included).
-fn caused_by_reset_connection(err: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn caused_by_reset_connection(err: &(dyn std::error::Error + 'static)) -> bool {
     use std::io::ErrorKind;
     let mut current = Some(err);
     while let Some(cause) = current {
@@ -108,7 +108,7 @@ fn caused_by_reset_connection(err: &(dyn std::error::Error + 'static)) -> bool {
 /// Detect a database failure that was a closed or reset connection (see [`db_status`]): the
 /// ONLY failure after which `retry_once_if_closed` runs a step again. Decided by the marker
 /// `db_status` put on the status, never by its text.
-fn is_transient_closed(status: &Status) -> bool {
+pub(super) fn is_transient_closed(status: &Status) -> bool {
     status.code() == Code::Internal
         && std::error::Error::source(status).is_some_and(|cause| cause.is::<LostConnection>())
 }
@@ -120,7 +120,7 @@ fn is_transient_closed(status: &Status) -> bool {
 /// Only a step that is safe to run twice may go through here: the first run may or may not have
 /// reached the database. The enrolment code check is (one statement that takes the attempt);
 /// creating a server record is not (VEZHA-231).
-async fn retry_once_if_closed<T, F, Fut>(
+pub(super) async fn retry_once_if_closed<T, F, Fut>(
     pool: &crate::PgPool,
     what: &str,
     mut step: F,
@@ -143,7 +143,7 @@ where
     }
 }
 
-fn is_undefined_column(err: &tokio_postgres::Error) -> bool {
+pub(super) fn is_undefined_column(err: &tokio_postgres::Error) -> bool {
     err.as_db_error()
         .map(|db_err| db_err.code() == &tokio_postgres::error::SqlState::UNDEFINED_COLUMN)
         .unwrap_or(false)
