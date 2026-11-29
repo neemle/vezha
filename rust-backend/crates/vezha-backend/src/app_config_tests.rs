@@ -811,13 +811,19 @@ async fn a_metrics_string_that_asks_for_tls_stops_the_start_like_the_business_st
             "{extra}: {shown}"
         );
     }
-    // the URL form is the driver's to judge, as before; a metrics string that asks for nothing is the pool's business
-    let shown =
-        attempt("Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t".to_string()).await;
-    assert!(
-        !shown.contains("metrics database connection string"),
-        "{shown}"
-    );
+    // the URL form is the driver's to judge, as before; a metrics string that asks for nothing, or is malformed, is the pool's
+    // business (it keeps its warning): this check is for the TLS refusal only
+    for quiet in [
+        "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t",
+        "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t;nokeyvalue",
+        "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t;SSL Mode=Disable",
+    ] {
+        let shown = attempt(quiet.to_string()).await;
+        assert!(
+            !shown.contains("metrics database connection string"),
+            "{quiet}: {shown}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

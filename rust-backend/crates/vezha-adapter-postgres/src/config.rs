@@ -15,8 +15,16 @@ use std::time::Duration;
 
 /// A configuration that cannot be used. The text never holds a value of the connection string (a password may sit
 /// in any segment): it names a key or a position (VEZHA-253).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConfigError(String, bool);
+
+/// The text only, as the derived `Debug` printed it before the flag below existed (a bare `true` in the output of a refusal
+/// that names its key and never the value would read like the value of `Encrypt=true`).
+impl fmt::Debug for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ConfigError").field(&self.0).finish()
+    }
+}
 
 impl ConfigError {
     fn new(text: impl Into<String>) -> Self {
@@ -550,5 +558,44 @@ mod tests {
         );
         assert_eq!(resolve_max_size(10, Some("many")), 10);
         assert_eq!(resolve_max_size(10, Some("-3")), 10);
+    }
+
+    /// F-3: the refusal of TLS is told apart from every other problem of a string (the metrics pool of the business API treats
+    /// them differently), and its `Debug` is its text only (a bare `true` of the flag would read like the value of `Encrypt=true`).
+    #[test]
+    fn a_tls_refusal_is_told_apart_and_prints_no_flag() {
+        for asks in [
+            "Encrypt=true",
+            "SSL Mode=Require",
+            "SSL=true",
+            "Channel Binding=Require",
+        ] {
+            let raw = format!("Host=h;Database=d;Username=u;{asks}");
+            let refusal = normalize_connection_string(&raw).unwrap_err();
+            assert!(refusal.is_tls_refusal(), "{asks}");
+            assert!(
+                refuse_tls_requirement_in(&raw)
+                    .unwrap_err()
+                    .is_tls_refusal(),
+                "{asks}"
+            );
+            let shown = format!("{refusal:?}");
+            assert!(shown.starts_with("ConfigError(\""), "{shown}");
+            assert!(
+                !shown.contains("true") && !shown.contains("false"),
+                "{asks}: {shown}"
+            );
+        }
+        for other in [
+            "Host=h;Database=d;Username=u;nokeyvalue",
+            "Database=d;Username=u",
+            "Host=h;Username=u",
+        ] {
+            let error = normalize_connection_string(other).unwrap_err();
+            assert!(!error.is_tls_refusal(), "{other}: {error}");
+        }
+        // the URL form
+        let url = normalize_connection_string("postgres://u@h/d?sslmode=require").unwrap_err();
+        assert!(url.is_tls_refusal());
     }
 }
