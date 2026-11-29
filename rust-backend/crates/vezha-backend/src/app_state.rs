@@ -89,15 +89,28 @@ impl vezha_application::Clock for BackendClock {
     }
 }
 
+/// The adapters the composition root hands to [`business_ports`], by NAME (VEZHA-36 O3b integration; before it the function took them
+/// as positional parameters). A slice that wires another port ADDS a field here, a line in the destructure of [`business_ports`] and
+/// the `Ports { .. }` entry, and one `name: value` at the one call in `assemble_app_state_with`; no existing line changes, so the
+/// slices that follow (O4b the mailer, O2b the cache and the bus, O1b the agent gateway and the bus) do not conflict on a parameter list.
+pub(crate) struct BusinessAdapters {
+    /// The process favourites over the Postgres adapter.
+    pub(crate) favorites: Arc<dyn vezha_application::ProcessFavorites>,
+    /// The ONE Keycloak adapter that sits behind both identity ports.
+    pub(crate) identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
+}
+
 /// The ports of the process, built in ONE place (`assemble_app_state`): the real clock, the process favourites over the Postgres
 /// adapter, the identity provider (VEZHA-36 O3b: ONE `KeycloakIdentity` behind BOTH identity ports, so the key-set cache and the
 /// HTTP client are shared by the admin side and the verifier), and every other port NOT WIRED
 /// ([`vezha_application::Ports::unwired`]: each call fails with a typed `NotWired` error naming the port). The adapter slices
 /// replace the placeholders here, one integration each, and the in-memory doubles are never constructed outside tests.
-pub(crate) fn business_ports(
-    favorites: Arc<dyn vezha_application::ProcessFavorites>,
-    identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
-) -> Arc<vezha_application::Ports> {
+pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_application::Ports> {
+    // (an exhaustive destructure: a field a later slice adds to `BusinessAdapters` that is not put into `Ports` here does not compile)
+    let BusinessAdapters {
+        favorites,
+        identity,
+    } = adapters;
     Arc::new(vezha_application::Ports {
         favorites,
         identity_admin: identity.clone(),

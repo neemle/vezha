@@ -429,7 +429,10 @@ pub(crate) async fn assemble_app_state_with(
     // The identity provider is built ONCE, here: the adapter goes into both identity ports of `Ports`, the handlers' view of the
     // configuration into `AppState::oidc`.
     let OidcWiring { oidc, identity } = build_oidc_with_clock(oidc, jwks_clock)?;
-    let ports = crate::app_state::business_ports(favorites, identity);
+    let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
+        favorites,
+        identity,
+    });
     info!(
         issuer = %oidc.issuer_url,
         client_id = %oidc.client_id,
