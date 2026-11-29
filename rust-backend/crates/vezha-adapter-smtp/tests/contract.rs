@@ -5,7 +5,9 @@
 mod support;
 
 use support::{Script, Server, delivered, mailer, plain_settings, tls_server, tls_settings};
-use vezha_application::testing::{port_contract_mailer, port_contract_mailer_delivery};
+use vezha_application::testing::{
+    port_contract_mailer, port_contract_mailer_delivery, port_contract_mailer_hostile_input,
+};
 
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
@@ -37,6 +39,23 @@ async fn the_adapter_passes_the_mailer_contract_through_starttls() {
     port_contract_mailer(&mailer, "someone@example.test").await;
     assert_eq!(server.received().len(), 1);
     assert!(server.received()[0].tls, "the mail went inside TLS");
+}
+
+#[tokio::test]
+#[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
+async fn the_adapter_passes_the_hostile_input_contract_in_clear_and_through_starttls() {
+    let server = Server::start(Script::open()).await;
+    let m = mailer(plain_settings(&server));
+    let outbox = || delivered(&server);
+    port_contract_mailer_hostile_input(&m, "someone@example.test", &outbox).await;
+    assert_eq!(server.received().len(), 1, "one mail: the one with the odd subject");
+    assert_eq!(server.received()[0].rcpts, ["RCPT TO:<someone@example.test>"], "and one recipient");
+
+    let (server, ca) = tls_server(|_| {}).await;
+    let m = mailer(tls_settings(&server, &ca));
+    let outbox = || delivered(&server);
+    port_contract_mailer_hostile_input(&m, "someone@example.test", &outbox).await;
+    assert_eq!(server.received().len(), 1);
 }
 
 #[tokio::test]

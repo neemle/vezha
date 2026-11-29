@@ -41,6 +41,27 @@ fn envelope() -> Envelope {
 }
 
 #[test]
+fn a_sender_with_stray_white_space_is_tolerated_and_every_other_odd_shape_is_invalid() {
+    // a CRLF env file leaves a CR (or LF) behind the value: the parser trims it, the header is the clean one
+    for from in [
+        "Vezha <noreply@vezha.test>\r",
+        "Vezha <noreply@vezha.test>\n",
+        " Vezha <noreply@vezha.test> ",
+    ] {
+        let text = golden(from, &mail("a@example.test", "s", "b"));
+        assert!(text.starts_with("From: Vezha <noreply@vezha.test>\r\nTo:"), "{from:?}: {text:?}");
+    }
+    for from in [
+        "\"Vezha <noreply@vezha.test>\"",
+        "noreply@vezha.test\r\nBcc: e@example.test",
+        "Vezha\r\n <noreply@vezha.test>",
+        "Vezha <noreply@vezha.test>, b@x.test",
+    ] {
+        assert_eq!(build_message(from, &mail("a@example.test", "s", "b")).err(), Some(BuildFailure::InvalidFrom), "{from:?}");
+    }
+}
+
+#[test]
 fn the_message_of_a_verification_mail_is_todays_bytes() {
     assert_eq!(
         golden(FROM, &mail("a@example.test", "Vezha Email Verification", "Your Vezha verification code is: 123456\n\nThis code expires in 10 minutes.")),

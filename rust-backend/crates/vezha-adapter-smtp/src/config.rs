@@ -11,7 +11,7 @@ use std::fmt;
 pub const DEFAULT_PORT: u16 = 587;
 
 /// How the connection to the relay is protected.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Tls {
     /// STARTTLS is REQUIRED: a relay that does not offer it, or answers its `STARTTLS` badly, fails the send before the credentials
     /// or the mail are sent (lettre's `Tls::Required`: today's `starttls_relay`). The certificate is checked against the bundled

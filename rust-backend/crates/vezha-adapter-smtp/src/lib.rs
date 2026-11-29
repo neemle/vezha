@@ -18,4 +18,10 @@ pub use config::{DEFAULT_PORT, SmtpSettings};
 pub use mailer::{DisabledMailer, SmtpMailer};
 
 #[cfg(test)]
+mod classify_tests;
+#[cfg(test)]
+mod config_tests;
+#[cfg(test)]
 mod golden_tests;
+#[cfg(test)]
+mod mailer_tests;

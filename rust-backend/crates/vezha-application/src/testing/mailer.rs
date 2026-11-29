@@ -19,7 +19,11 @@ pub struct RecordingMailer {
     state: Mutex<State>,
 }
 
-/// The shape check the real adapter's address parser makes at the very least: one `@`, something on both sides, no space.
+/// A SHAPE check, not the address parser (VEZHA-36 O0 F10, O4): one `@`, something on both sides, no space, no control character.
+/// The real adapter parses with lettre's `Mailbox`, which differs on the odd addresses (it accepts `Name <a@b.test>` and a quoted
+/// local part, which this refuses; it refuses `a..b@b.test` and `a@b..test`, which this accepts): the contract suites only use
+/// addresses on which the two agree (a plain `local@domain`, and the hostile shapes of `port_contract_mailer_hostile_input`), and the
+/// exact parse is pinned by the adapter's golden tests (`vezha-adapter-smtp`).
 fn is_plausible_address(address: &str) -> bool {
     let mut parts = address.splitn(2, '@');
     let (local, domain) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));

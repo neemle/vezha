@@ -248,7 +248,10 @@ async fn a_plaintext_adapter_refuses_a_host_that_is_not_this_machine() {
 
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
-async fn a_host_that_is_not_a_name_fails_the_relay_setup() {
+async fn a_host_that_is_not_a_name_fails_the_send_and_is_never_echoed() {
+    // lettre does not check the TLS server name when it builds the parameters (`starttls_relay` succeeds): the name is refused when it is
+    // resolved / handed to rustls at connect, so today the failure is a `Send` one (a refused name is a network failure, retried); an
+    // empty host is the same. Either stage is a failure of the send; what is pinned is that nothing is delivered and nothing is echoed.
     for host in ["", " ", "bad host", "a..b", "exa\r\nmple.test", "\0"] {
         let settings = vezha_adapter_smtp::SmtpSettings::new(host, 587, USER, PASS, FROM);
         let r = mailer(settings).send(&mail("a@example.test", "s", "b"), MailLimits { connect_timeout: Duration::from_millis(300), total_timeout: Duration::from_secs(2) }).await;
