@@ -798,11 +798,21 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
             .iter()
             .map(|(name, path)| (name.clone(), layer_of(&rel_of(root, path)).ok().flatten()))
             .collect();
+        let root_layer = rel_root.as_deref().and_then(|r| layer_of(r).ok().flatten());
+        // VEZHA-35 PG0b: a crate whose every mapped file is in the layer of the crate itself (the Postgres adapter) is ONE
+        // module for `same_layer = "deny"`: the rule keeps two adapter CRATES (Cargo.toml, `use other_crate`) and two
+        // adapter MODULES of a mixed crate (the backend: `integration/`, `nats_auth.rs`, ...) apart; it does not
+        // forbid the files of a single-layer adapter crate from using each other.
+        let uniform = root_layer.as_deref().is_none_or(|l| l == def.layer)
+            && top_layer
+                .values()
+                .all(|l| l.as_deref().is_none_or(|l| l == def.layer));
         let ci = CrateInfo {
             name_norm: norm(&def.name),
-            root_layer: rel_root.as_deref().and_then(|r| layer_of(r).ok().flatten()),
+            root_layer,
             top_names: tree.top_names.clone(),
             top_layer,
+            uniform,
         };
         let forbidden_cache: HashMap<String, HashSet<String>> = config
             .layer

@@ -338,6 +338,26 @@ printf 'pub fn f() {}\n' >"$work/samecrate/crates/core-adapter2/src/lib.rs"
 printf '\n[[crate]]\nname = "core-adapter2"\npath = "crates/core-adapter2"\nlayer = "adapters"\n\n[[module]]\nglob = "crates/core-adapter2/src/**"\nlayer = "adapters"\n' >>"$work/samecrate/architecture.toml"
 tool "$work/samecrate" --emit "$work/samecrate.txt" --mode report
 if grep -q '^1 crate-edge crates/core-adapter2/Cargo.toml$' "$work/samecrate.txt"; then pass "an adapter crate depending on another adapter crate is a crate-edge"; else fail "same_layer deny did not fire between crates"; cat "$work/samecrate.txt" >&2; fi
+# VEZHA-35 PG0b: the files of a SINGLE-LAYER adapter crate (every mapped file in the crate's own layer: the Postgres adapter)
+# may use each other; the same_layer rule between modules stays for a crate that mixes layers (core-app, the backend)
+fresh uniform
+mkdir -p "$work/uniform/crates/core-adapter3/src"
+printf '[package]\nname = "core-adapter3"\nversion = "0.0.0"\nedition = "2024"\n' >"$work/uniform/crates/core-adapter3/Cargo.toml"
+printf 'pub mod a;\npub mod b;\npub use crate::b::g;\n' >"$work/uniform/crates/core-adapter3/src/lib.rs"
+printf 'pub fn f() -> u32 {\n    1\n}\n' >"$work/uniform/crates/core-adapter3/src/a.rs"
+printf 'use crate::a::f;\nuse super::a as other;\n\npub fn g() -> u32 {\n    f() + other::f()\n}\n' >"$work/uniform/crates/core-adapter3/src/b.rs"
+printf '\n[[crate]]\nname = "core-adapter3"\npath = "crates/core-adapter3"\nlayer = "adapters"\n\n[[module]]\nglob = "crates/core-adapter3/src/lib.rs"\nlayer = "adapters"\n\n[[module]]\nglob = "crates/core-adapter3/src/a.rs"\nlayer = "adapters"\n\n[[module]]\nglob = "crates/core-adapter3/src/b.rs"\nlayer = "adapters"\n' >>"$work/uniform/architecture.toml"
+tool "$work/uniform" --emit "$work/uniform.txt" --mode report
+if grep -q 'core-adapter3' "$work/uniform.txt"; then fail "the files of a single-layer adapter crate are reported against each other"; grep 'core-adapter3' "$work/uniform.txt" >&2; else pass "same_layer deny does not separate the files of a single-layer adapter crate"; fi
+# the same crate with one module in ANOTHER layer is mixed again: the module edge is reported
+fresh mixed
+cp -R "$work/uniform/crates/core-adapter3" "$work/mixed/crates/"
+cp "$work/uniform/architecture.toml" "$work/mixed/architecture.toml"
+printf 'pub mod a;\npub mod b;\npub mod c;\npub use crate::b::g;\n' >"$work/mixed/crates/core-adapter3/src/lib.rs"
+printf 'pub fn h() {}\n' >"$work/mixed/crates/core-adapter3/src/c.rs"
+printf '\n[[module]]\nglob = "crates/core-adapter3/src/c.rs"\nlayer = "application"\n' >>"$work/mixed/architecture.toml"
+tool "$work/mixed" --emit "$work/mixed.txt" --mode report
+if grep -q '^[0-9]* layer-edge crates/core-adapter3/src/b.rs$' "$work/mixed.txt"; then pass "a crate that mixes layers keeps the module edges"; else fail "the mixed crate lost its module edge"; grep 'core-adapter3' "$work/mixed.txt" >&2; fi
 fresh edgeself
 printf '\n[[edge]]\nfrom = "adapters"\nto = "adapters"\n' >>"$work/edgeself/architecture.toml"
 tool "$work/edgeself" --mode report

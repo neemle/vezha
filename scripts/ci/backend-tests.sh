@@ -4,7 +4,8 @@
 #   backend-tests.sh [plain|db|all]        (default: all)
 #
 #   plain  `cargo test --workspace`: every test that needs no database (the `plain` line of the floor file)
-#   db     `cargo test -p vezha-backend -- --ignored --test-threads 8`: the #[ignore]d tier (the `db` line)
+#   db     `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored --test-threads 8`: the #[ignore]d tier (the `db` line;
+#          since VEZHA-35 PG0b the adapter crate's pool and integration tests are in it)
 #          against the disposable Postgres in VEZHA_TEST_DATABASE_URL
 #   all    plain, then db
 #
@@ -189,7 +190,7 @@ if [ "$mode" = plain ] || [ "$mode" = all ]; then
   run_tier plain "${VEZHA_CI_PLAIN_TIMEOUT:-1200}" cargo test --workspace --locked
 fi
 if [ "$mode" = db ] || [ "$mode" = all ]; then
-  run_tier db "${VEZHA_CI_DB_TIMEOUT:-2400}" cargo test -p vezha-backend --locked -- --ignored --test-threads 8
+  run_tier db "${VEZHA_CI_DB_TIMEOUT:-2400}" cargo test -p vezha-backend -p vezha-adapter-postgres --locked -- --ignored --test-threads 8
 fi
 
 # --- snapshot drift ---------------------------------------------------------------------

@@ -1097,6 +1097,22 @@ if [ -f "$application_manifest" ]; then
   fi
 fi
 
+# 12. (VEZHA-35 PG0b) the dependency rule of the Postgres adapter crate: rust-backend/crates/vezha-adapter-postgres is the one crate that
+# may name the ORM (diesel, diesel-async) and its pool (deadpool), at their pinned feature sets, with no chrono, no libpq, no TLS
+# connector and no second client or ORM; no other workspace crate names them (manifest, workspace entries, the Cargo.lock entry and
+# the lock-wide bans; scripts/ci/check-adapter-postgres-deps.sh has the rule and the --cargo-tree proof). Static (needs python3
+# with tomllib), so it runs in every Rust job through setup-rust.sh. A tree without the crate is skipped by the script itself; the
+# script missing while the crate exists is a failure.
+adapter_manifest=rust-backend/crates/vezha-adapter-postgres/Cargo.toml
+adapter_script=scripts/ci/check-adapter-postgres-deps.sh
+if [ -f "$adapter_manifest" ]; then
+  if [ ! -f "$adapter_script" ]; then
+    report "$adapter_script is missing (the dependency rule of the Postgres adapter crate was not checked)"
+  elif ! adapter_out=$(bash "$adapter_script" 2>&1); then
+    report "the Postgres adapter crate breaks its dependency rule: $(printf '%s\n' "$adapter_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
