@@ -156,9 +156,7 @@ fn the_payload_match_of_the_stream_handler_has_no_catch_all_arm() {
         .find("async fn handle_agent_message(")
         .expect("the handler");
     let body = &source[start..];
-    let end = body
-        .find("\nasync fn publish_telemetry_to_redis(")
-        .expect("the next function");
+    let end = body.find("\nfn parse_uuid(").expect("the next function");
     let handler = &body[..end];
     assert!(
         !handler.contains("_ =>"),

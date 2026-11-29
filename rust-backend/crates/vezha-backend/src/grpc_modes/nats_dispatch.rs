@@ -465,3 +465,6 @@ async fn dispatch_tunnel_command(
     }
     let _ = hub.fire_command(server_id, cmd, params).await;
 }
+
+#[cfg(test)]
+mod qa_g1d_target_tests;

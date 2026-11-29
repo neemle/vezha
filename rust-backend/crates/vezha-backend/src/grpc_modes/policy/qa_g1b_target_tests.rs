@@ -56,17 +56,15 @@ async fn qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_ke
         "the old target is not the target of the moved event: {line}"
     );
     // a warning that stayed in the root (VEZHA-37 G1c: the legacy-hello admission note it used here moved to
-    // `grpc_modes/enrolment.rs`; this one is the tunnel dispatch's drop of an invalid container id, a private item
-    // of the root that a descendant sees)
+    // `grpc_modes/enrolment.rs`; VEZHA-37 G1d: the tunnel dispatch's drop of an invalid container id that replaced
+    // it moved to `grpc_modes/nats_dispatch.rs`; this one is the hub's flap-breaker refusal, `AgentHub::register`
+    // for a server whose live stream a newer one replaced again within the window, a method of the root's own type)
     let stayed = Uuid::new_v4();
-    super::super::dispatch_tunnel_action(
-        &AgentHub::new(),
-        stayed,
-        "sess-qa",
-        "start-docker-exec",
-        b"not a container id".to_vec(),
-    )
-    .await;
+    let hub = AgentHub::new_with_flap_limit(0);
+    let (old_tx, _old_rx) = mpsc::channel(8);
+    let (new_tx, _new_rx) = mpsc::channel(8);
+    hub.register(stayed, old_tx).await;
+    hub.register(stayed, new_tx).await;
     let line = warning_line_about(stayed);
     assert!(
         line.starts_with("WARN vezha_backend::grpc_modes: "),
