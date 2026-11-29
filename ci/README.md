@@ -903,11 +903,11 @@ application and the backend layers (the backend crate included: a `diesel = ..` 
 `forbidden-crate` finding); `scripts/ci/check-adapter-postgres-deps.sh` is the closed list. It PARSES the manifests (python3 3.11+,
 `tomllib`: multi-line tables, dotted keys, `[target.*]` and dev / build tables, a `package =` rename, a `workspace = true`
 entry whose features come from `[workspace.dependencies]`, an `optional` dependency, a git or foreign path source all count),
-checks the effective feature sets, a `[features]` entry that configures another crate, a build script, a `[patch]` of a crate on the
-list, that no other workspace crate names the ORM or its pool, and the lock (the entry of the adapter, the lock-wide bans: chrono,
+checks the effective feature sets, a `[features]` entry that configures another crate, a build script, any `[patch]` or `[replace]` at all (QA F1), a source replacement or patch in `rust-backend/.cargo/config.toml`,
+that no other workspace crate names the ORM or its pool, and the lock (every package from the crates.io registry, QA F1; the entry of the adapter; the lock-wide bans: chrono,
 aws-lc-rs, openssl, native-tls, pq-sys, sqlx*, sea-orm*, ...). `check-ci-guards.sh` runs it (item 11) in every Rust job;
 `--cargo-tree` is the same rule against the resolved graph and the features cargo resolves (a local proof);
-`scripts/ci/test-adapter-postgres-deps.sh` is its self-test (81 cases, planted evasions on a copy; run by the baseline-governance
+`scripts/ci/test-adapter-postgres-deps.sh` is its self-test (88 cases, planted evasions on a copy; run by the baseline-governance
 step of `ci.yml`). TLS to the database is not in the crate (the backend has none: `sslmode=disable`); a connector is its own
 slice with its own dependency intake. The database tier (`scripts/ci/backend-tests.sh db`) runs the adapter's `#[ignore]`d tests
 too: `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored`. `tools/arch-check` treats a crate whose every mapped file is

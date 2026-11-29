@@ -23,14 +23,17 @@
 #      features and the member's; a workspace entry with other features is refused whoever inherits it);
 #   3. `[features]` of the crate: `default` is empty and no entry configures another crate (`diesel/chrono`,
 #      `deadpool/rt_async-std_1`): such an entry switches a feature on in the production build and no dependency entry shows it;
-#   4. no build script (`build =` key, `build.rs`) and no `[patch]` / `[replace]` of any crate of this list in the workspace
-#      manifest (a fork would sit under the pinned feature sets);
+#   4. no build script (`build =` key, `build.rs`) and NO `[patch]` / `[replace]` at all in the workspace manifest (a fork of the
+#      ORM, of a crate under it such as the `diesel_derives` proc-macro, would sit under the pinned feature sets; the names on this
+#      list get their own message), no `[source]` / `[patch]` / `[replace]` / `[registries]` table in rust-backend/.cargo/config.toml
+#      (QA F1: VEZHA-35 PG0b QA);
 #   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names diesel, diesel-async, deadpool or another
 #      pool / ORM / client crate of this list in any table, under any name (the backend stays forbidden: it does not use them);
 #   6. Cargo.lock: the entry of vezha-adapter-postgres lists only allowed dependencies; no package of the lock is one of
 #      the banned crates (aws-lc-rs / aws-lc-sys, openssl, openssl-sys, native-tls, pq-sys, sqlx*, sea-orm*, sea-query*, rusqlite,
 #      libsqlite3-sys, chrono: the last is also the arch gate's and audit-gate's ban); and no other WORKSPACE package of the lock
-#      depends on diesel, diesel-async or deadpool.
+#      depends on diesel, diesel-async or deadpool; every package of the lock comes from the crates.io registry (no git, path or
+#      other registry source; a workspace member has none: QA F1).
 #   scripts/ci/test-adapter-postgres-deps.sh is the self-test (planted evasions on a copy).
 # --cargo-tree (needs cargo and the locked graph; for a local proof): the DIRECT dependencies of the crate (normal, build,
 #   dev, all targets) are the allowed ones; no banned crate is anywhere in the crate's or the backend's graph (every target,
@@ -262,6 +265,21 @@ for table_name in ("patch", "replace"):
         pkg = norm(spec.get("package", name)) if isinstance(spec, dict) else norm(name)
         if norm(name) in watched or pkg in watched:
             violation(f"[{table_name}] in rust-backend/Cargo.toml redirects '{name}': a fork would sit under the pinned feature sets")
+# 4b. (QA F1) NO [patch] / [replace] at all: the list above names only the crates this script knows, and a patch of a
+# transitive crate under the ORM (diesel_derives is a proc-macro: it runs at build time; sqlstate, syn, postgres-protocol ...)
+# would sit under the pinned feature sets unseen. A patch is an owner decision with its own review: it comes with an edit of
+# this check.
+for table_name in ("patch", "replace"):
+    if ws_doc.get(table_name):
+        violation(f"[{table_name}] in rust-backend/Cargo.toml: no patch or replacement of any crate is allowed (the whole dependency tree is the crates.io registry's)")
+# 4c. (QA F1) a cargo configuration that rewrites sources or patches crates (rust-backend/.cargo/config.toml exists: the musl linker)
+for cfg_name in ("config.toml", "config"):
+    cfg_path = os.path.join(root, "rust-backend", ".cargo", cfg_name)
+    if os.path.isfile(cfg_path):
+        cfg = load(cfg_path)
+        for key in ("source", "patch", "replace", "registries", "registry"):
+            if key in cfg:
+                violation(f"rust-backend/.cargo/{cfg_name} has a [{key}] table: a source replacement or patch would change where the ORM's crates come from")
 
 # 5. no other workspace crate names the adapter-only crates
 for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", "Cargo.toml"))):
@@ -282,6 +300,11 @@ packages = lock.get("package") or []
 by_name = {}
 for p in packages:
     by_name.setdefault(p["name"], []).append(p)
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+for p in packages:
+    # (QA F1) every package of the lock is from the crates.io registry; a workspace member has no `source` at all
+    if "source" in p and p["source"] != CRATES_IO:
+        violation(f"Cargo.lock: package '{p['name']}' {p.get('version', '')} comes from '{p['source']}': only the crates.io registry is allowed")
 for p in packages:
     name = p["name"]
     if norm(name) in LOCK_BANNED or norm(name).startswith(LOCK_BANNED_PREFIX):

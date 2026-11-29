@@ -43,6 +43,8 @@ reset() {
   cp "$root/rust-backend/crates/vezha-backend/Cargo.toml" "$backend"
   cp "$root/rust-backend/crates/vezha-domain/Cargo.toml" "$p/rust-backend/crates/vezha-domain/Cargo.toml"
   cp "$root/rust-backend/crates/mock-agent/Cargo.toml" "$p/rust-backend/crates/mock-agent/Cargo.toml"
+  mkdir -p "$p/rust-backend/.cargo"
+  [ ! -f "$root/rust-backend/.cargo/config.toml" ] || cp "$root/rust-backend/.cargo/config.toml" "$p/rust-backend/.cargo/config.toml"
 }
 
 # run the script on the tree as it is now: sets out / rc
@@ -234,6 +236,28 @@ check "a [patch] of diesel in the workspace manifest" red "[patch]"
 reset
 printf '\n[patch.crates-io]\nchrono = { git = "https://example.invalid/chrono" }\n' >>"$ws"
 check "a [patch] of chrono in the workspace manifest" red "[patch]"
+# QA F1 (VEZHA-35 PG0b QA): provenance. A patch or a source other than the registry under crates that are on no list
+reset
+printf '\n[patch.crates-io]\ndiesel_derives = { git = "https://example.invalid/diesel_derives" }\n' >>"$ws"
+check "a [patch] of the diesel_derives proc-macro (a crate under the ORM that is on no list)" red "no patch or replacement"
+reset
+printf '\n[patch.crates-io]\nsqlstate = { path = "../forks/sqlstate" }\n' >>"$ws"
+check "a [patch] of sqlstate" red "no patch or replacement"
+reset
+printf '\n[replace]\n"syn:3.0.10" = { git = "https://example.invalid/syn" }\n' >>"$ws"
+check "a [replace] of syn" red "no patch or replacement"
+reset
+sed -i '/^name = "sqlstate"$/,/^checksum/ s#^source = .*#source = "git+https://example.invalid/sqlstate\#abc"#' "$lock"
+check "the lock takes sqlstate from a git source" red "only the crates.io registry is allowed"
+reset
+sed -i '/^name = "diesel_derives"$/,/^checksum/ s#^source = .*#source = "sparse+https://example.invalid/index/"#' "$lock"
+check "the lock takes diesel_derives from another registry" red "only the crates.io registry is allowed"
+reset
+printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "https://example.invalid/index"\n' >"$p/rust-backend/.cargo/config.toml"
+check "a cargo config that replaces the crates.io source" red "source replacement"
+reset
+printf '[patch.crates-io]\nsqlstate = { path = "x" }\n' >"$p/rust-backend/.cargo/config.toml"
+check "a cargo config that patches a crate" red "source replacement or patch"
 
 # ---- red: another workspace crate names the ORM
 reset
