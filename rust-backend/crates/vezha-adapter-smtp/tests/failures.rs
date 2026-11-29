@@ -192,6 +192,41 @@ async fn a_relay_that_hangs_up_or_talks_garbage_is_a_network_failure_that_can_pa
 
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
+async fn a_relay_that_dies_in_the_middle_of_the_data_is_a_network_failure_and_delivers_nothing() {
+    // a 3 MB message, the relay hangs up after the first 100 KB: the send fails at once, nothing is delivered, the next send is fine
+    let server = Server::start(Script {
+        drop_after_data_bytes: Some(100_000),
+        ..Script::open()
+    })
+    .await;
+    let body = "0123456789abcdef".repeat(200_000);
+    let started = Instant::now();
+    let err = mailer(plain_settings(&server))
+        .send(&mail("victim@secret.test", "s", &body), LIMITS)
+        .await
+        .unwrap_err();
+    let (stage, class, _) = parts(err.clone());
+    assert_eq!((stage, class), (MailStage::Send, MailFailureClass::Network));
+    clean(&err);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        server.received().is_empty(),
+        "a message cut in the middle is not a message"
+    );
+    let ok = Server::start(Script::open()).await;
+    mailer(plain_settings(&ok))
+        .send(&mail("a@example.test", "s", "b"), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(ok.received().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn a_reply_of_the_wrong_class_at_data_is_an_error_not_a_delivery() {
     // a relay that answers DATA with 250 instead of 354: lettre refuses to send the message into the void
     let (r, server) = attempt(at("data", Act::reply("250 ok")), "a@example.test").await;

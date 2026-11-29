@@ -66,6 +66,8 @@ pub struct Script {
     pub starttls_extra: Vec<u8>,
     /// After `354` the server stops reading (a relay that takes the connection and never takes the data).
     pub deaf_after_data: bool,
+    /// The server closes the connection after this many octets of the message (a relay that dies in the middle of the data).
+    pub drop_after_data_bytes: Option<usize>,
 }
 
 impl Script {
@@ -92,6 +94,7 @@ impl Script {
             accept_creds: None,
             starttls_extra: Vec::new(),
             deaf_after_data: false,
+            drop_after_data_bytes: None,
         }
     }
 
@@ -617,6 +620,19 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
                 }
                 stuffed.extend_from_slice(&l);
                 stuffed.extend_from_slice(b"\r\n");
+                if script
+                    .drop_after_data_bytes
+                    .is_some_and(|limit| stuffed.len() >= limit)
+                {
+                    // hangs up in the middle of the message
+                    w.log.with(|c| {
+                        c.events.push(Ev::Data {
+                            tls,
+                            stuffed: stuffed.clone(),
+                        })
+                    });
+                    return;
+                }
                 let unstuffed: &[u8] = if l.first() == Some(&b'.') {
                     &l[1..]
                 } else {

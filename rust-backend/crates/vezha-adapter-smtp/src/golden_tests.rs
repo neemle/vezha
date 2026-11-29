@@ -4,7 +4,10 @@
 use lettre::address::Envelope;
 use vezha_application::Mail;
 
-use crate::message::{BuildFailure, MAX_LINE, build_checked, build_message, verify};
+use crate::message::{BuildFailure, build_checked, build_message, verify};
+
+/// RFC 5322 section 2.1.1, restated here (not read from the code under test): 998 octets a line, CRLF excluded.
+const MAX_LINE: usize = 998;
 
 const FROM: &str = "Vezha <noreply@vezha.test>";
 

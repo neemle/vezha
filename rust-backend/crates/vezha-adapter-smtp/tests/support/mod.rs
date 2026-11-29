@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use vezha_adapter_smtp::{SmtpMailer, SmtpSettings};
-use vezha_application::{Mail, MailLimits, Mailer};
+use vezha_application::{Mail, MailLimits};
 
 pub mod mime;
 pub mod pki;
@@ -52,9 +52,12 @@ impl vezha_application::Mailer for Backstopped {
         mail: &Mail,
         limits: MailLimits,
     ) -> Result<(), vezha_application::MailError> {
-        tokio::time::timeout(Duration::from_secs(20), self.0.send(mail, limits))
-            .await
-            .expect("the bounds of the send did not end it within the 20 s backstop of the test")
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            vezha_application::Mailer::send(&self.0, mail, limits),
+        )
+        .await
+        .expect("the bounds of the send did not end it within the 20 s backstop of the test")
     }
 
     fn is_configured(&self) -> bool {

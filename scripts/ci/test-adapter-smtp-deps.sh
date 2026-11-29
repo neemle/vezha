@@ -242,6 +242,9 @@ reset
 ws_set rcgen 'rcgen = { version = "0.13", features = ["aws_lc_rs"] }'
 check "rcgen with the aws_lc_rs feature" red "aws_lc_rs"
 reset
+ws_set rcgen 'rcgen = { version = "0.13", features = ["native-tls"] }'
+check "rcgen with a native-tls feature (a C TLS stack)" red "native-tls"
+reset
 sed -i 's|^rustls = { workspace = true }|rustls = { workspace = true, features = ["aws_lc_rs"] }|' "$adapter"
 check "rustls asking for aws_lc_rs in the member entry" red "aws_lc_rs"
 reset
