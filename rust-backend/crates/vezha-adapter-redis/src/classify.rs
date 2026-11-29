@@ -49,6 +49,11 @@ pub(crate) fn unavailable(error: &RedisError) -> CacheError {
     CacheError::Unavailable(describe(error))
 }
 
+/// A call on a cache that has no connection yet (its start-up attempt failed and the background task has not succeeded): no wait.
+pub(crate) fn not_connected() -> CacheError {
+    CacheError::Unavailable("not connected".to_string())
+}
+
 /// A command that did not answer within the adapter's bound.
 pub(crate) fn timed_out() -> CacheError {
     CacheError::Unavailable("the command did not answer within its bound".to_string())

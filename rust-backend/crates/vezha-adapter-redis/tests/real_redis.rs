@@ -72,7 +72,7 @@ async fn raw_conn() -> ConnectionManager {
 
 async fn cache_at(db: u8) -> RedisCache {
     arm_watchdog();
-    RedisCache::connect_with(&url_of(db), &[Duration::ZERO])
+    RedisCache::connect(&url_of(db))
         .await
         .expect("connect to the disposable Redis")
 }
@@ -585,7 +585,7 @@ async fn both_address_forms_connect_and_a_database_in_the_url_is_selected() {
     let id = fresh_id();
     let bare = base().trim_start_matches("redis://").to_string();
     for addr in [bare, base(), url_of(0)] {
-        let cache = RedisCache::connect_with(&addr, &[Duration::ZERO])
+        let cache = RedisCache::connect(&addr)
             .await
             .unwrap_or_else(|| panic!("{addr}"));
         cache
@@ -605,17 +605,15 @@ async fn both_address_forms_connect_and_a_database_in_the_url_is_selected() {
 
 #[tokio::test]
 #[ignore = "needs a real Redis: VEZHA_TEST_REDIS_URL"]
-async fn nothing_listening_is_none_with_a_bounded_attempt() {
-    // without the bound this attempt would wait minutes (the client retries a refused connection inside the call: connect.rs)
-    let policy = vezha_adapter_redis::ConnectPolicy {
-        backoff: vec![Duration::from_millis(10)],
-        attempt_timeout: Some(Duration::from_millis(300)),
-    };
-    assert!(
-        RedisCache::connect_with_policy("127.0.0.1:1", &policy)
-            .await
-            .is_none()
-    );
+async fn nothing_listening_is_a_cache_that_is_not_connected_and_says_unavailable() {
+    // without the bound of the attempt this call would wait minutes (the client retries a refused connection inside the call: connect.rs)
+    let started = Instant::now();
+    let cache = RedisCache::connect("127.0.0.1:1")
+        .await
+        .expect("a cache, not connected");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(!cache.is_connected());
+    assert_eq!(unavailable_text(cache.latest_telemetry(fresh_id()).await), "not connected");
 }
 
 // ------------------------------------------------------------------------------- the bound and the recovery (a proxy)
@@ -732,7 +730,7 @@ async fn pipe(client: TcpStream, mode: Arc<Mutex<Mode>>) {
 
 async fn through(proxy: &Proxy) -> RedisCache {
     arm_watchdog();
-    RedisCache::connect_with(&proxy.url(), &[Duration::ZERO])
+    RedisCache::connect(&proxy.url())
         .await
         .expect("connect through the proxy")
         .with_timeout(Duration::from_millis(400))

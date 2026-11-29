@@ -31,6 +31,7 @@
 //!   dropped command's reply is read and discarded, and the next command is unaffected.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -41,6 +42,7 @@ use uuid::Uuid;
 use vezha_application::{CacheError, CacheStore, NonceClaim};
 
 use crate::classify;
+use crate::connect::Link;
 use crate::keys;
 
 /// The longest time to live the adapter sets: a century. A longer one is clamped to it (the in-memory double clamps at the same
@@ -59,19 +61,33 @@ pub(crate) fn ttl_seconds(ttl: Duration) -> u64 {
 }
 
 /// The cache port over Redis.
+///
+/// A cache is a handle: its connection lives in a slot shared by every clone, filled at once ([`RedisCache::new`]) or, for a cache whose
+/// start-up attempt failed, by a task of the adapter that keeps trying (`connect`). A call on a slot that is still empty is
+/// `Unavailable` at once.
 #[derive(Clone)]
 pub struct RedisCache {
-    connection: ConnectionManager,
+    link: Arc<Link>,
     timeout: Duration,
 }
 
 impl RedisCache {
     /// A cache over an established connection (the manager reconnects on its own), with [`DEFAULT_COMMAND_TIMEOUT`].
     pub fn new(connection: ConnectionManager) -> Self {
+        RedisCache::from_link(Link::connected(connection))
+    }
+
+    /// A cache over a slot (the connect of `connect.rs` hands one out, empty or full).
+    pub(crate) fn from_link(link: Arc<Link>) -> Self {
         RedisCache {
-            connection,
+            link,
             timeout: DEFAULT_COMMAND_TIMEOUT,
         }
+    }
+
+    /// Whether the cache has a connection (it may still be dropped and be reconnecting: the manager does that on its own).
+    pub fn is_connected(&self) -> bool {
+        self.link.manager().is_some()
     }
 
     /// The same cache with another backstop bound per command. A bound too short for the server to answer in (`Duration::ZERO` included: the
@@ -87,12 +103,18 @@ impl RedisCache {
         self.timeout
     }
 
-    /// Runs one command under the bound and files its failure.
-    async fn bounded<T>(
+    /// Runs one command under the bound and files its failure. A cache that has no connection yet fails at once, without a wait.
+    async fn bounded<T, Fut>(
         &self,
-        command: impl Future<Output = RedisResult<T>>,
-    ) -> Result<T, CacheError> {
-        match tokio::time::timeout(self.timeout, command).await {
+        command: impl FnOnce(ConnectionManager) -> Fut,
+    ) -> Result<T, CacheError>
+    where
+        Fut: Future<Output = RedisResult<T>>,
+    {
+        let Some(connection) = self.link.manager() else {
+            return Err(classify::not_connected());
+        };
+        match tokio::time::timeout(self.timeout, command(connection)).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(error)) => Err(classify::unavailable(&error)),
             Err(_) => Err(classify::timed_out()),
@@ -118,27 +140,28 @@ impl CacheStore for RedisCache {
         ttl: Duration,
     ) -> Result<(), CacheError> {
         let key = keys::telemetry_key(server);
-        let mut connection = self.connection.clone();
-        self.bounded(
-            redis::cmd("SET")
-                .arg(&key)
-                .arg(snapshot.as_ref())
-                .arg("EX")
-                .arg(ttl_seconds(ttl))
-                .query_async::<()>(&mut connection),
-        )
-        .await
+        let mut command = redis::cmd("SET");
+        command
+            .arg(&key)
+            .arg(snapshot.as_ref())
+            .arg("EX")
+            .arg(ttl_seconds(ttl));
+        self.bounded(move |mut connection| async move {
+            command.query_async::<()>(&mut connection).await
+        })
+            .await
     }
 
     async fn latest_telemetry(&self, server: Uuid) -> Result<Option<Bytes>, CacheError> {
         let key = keys::telemetry_key(server);
-        let mut connection = self.connection.clone();
+        let mut command = redis::cmd("GET");
+        command.arg(&key);
         let reply: Option<Vec<u8>> = self
-            .bounded(
-                redis::cmd("GET")
-                    .arg(&key)
-                    .query_async::<Option<Vec<u8>>>(&mut connection),
-            )
+            .bounded(move |mut connection| async move {
+                command
+                    .query_async::<Option<Vec<u8>>>(&mut connection)
+                    .await
+            })
             .await?;
         Ok(reply.map(Bytes::from))
     }
@@ -150,17 +173,19 @@ impl CacheStore for RedisCache {
         ttl: Duration,
     ) -> Result<NonceClaim, CacheError> {
         let key = keys::hello_nonce_key(server, nonce_digest);
-        let mut connection = self.connection.clone();
+        let mut command = redis::cmd("SET");
+        command
+            .arg(&key)
+            .arg(1u8)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl_seconds(ttl));
         let reply: Option<String> = self
-            .bounded(
-                redis::cmd("SET")
-                    .arg(&key)
-                    .arg(1u8)
-                    .arg("NX")
-                    .arg("EX")
-                    .arg(ttl_seconds(ttl))
-                    .query_async::<Option<String>>(&mut connection),
-            )
+            .bounded(move |mut connection| async move {
+                command
+                    .query_async::<Option<String>>(&mut connection)
+                    .await
+            })
             .await?;
         Ok(match reply {
             // set: nobody had it

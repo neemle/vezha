@@ -295,7 +295,6 @@ fn the_connect_of_the_backend_is_the_one_the_adapter_reproduces() {
     )));
     // an address that does not parse is None at once
     assert!(text.contains(&squash("let client = redis::Client::open(url).ok()?;")));
-    assert_eq!(vezha_adapter_redis::CONNECT_BACKOFF_SECS, [1, 2, 5, 10]);
     assert_eq!(
         vezha_adapter_redis::redis_url("redis:6379"),
         "redis://redis:6379"

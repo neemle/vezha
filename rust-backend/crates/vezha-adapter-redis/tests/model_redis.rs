@@ -290,7 +290,12 @@ async fn serve(shared: Arc<Shared>, stream: TcpStream) {
 
 impl Model {
     async fn start() -> Model {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        Model::start_on(0).await
+    }
+
+    /// The model on a given port (0: any), so that a server can come up LATER on the address a cache was told about.
+    async fn start_on(port: u16) -> Model {
+        let listener = TcpListener::bind(("127.0.0.1", port))
             .await
             .expect("bind the model");
         let port = listener.local_addr().unwrap().port();
@@ -410,7 +415,7 @@ impl Model {
     }
 
     async fn cache(&self) -> RedisCache {
-        RedisCache::connect_with(&self.addr(), &[Duration::ZERO])
+        RedisCache::connect(&self.addr())
             .await
             .expect("connect to the model")
     }
@@ -1084,9 +1089,8 @@ async fn the_cache_does_not_print_its_connection() {
 #[tokio::test]
 async fn both_address_forms_connect() {
     let model = Model::start().await;
-    let bare = RedisCache::connect_with(&model.addr(), &[Duration::ZERO]).await;
-    let url =
-        RedisCache::connect_with(&format!("redis://{}", model.addr()), &[Duration::ZERO]).await;
+    let bare = RedisCache::connect(&model.addr()).await;
+    let url = RedisCache::connect(&format!("redis://{}", model.addr())).await;
     for cache in [bare.expect("host:port"), url.expect("a redis:// URL")] {
         assert_eq!(cache.latest_telemetry(server(41)).await.unwrap(), None);
     }
@@ -1125,25 +1129,33 @@ async fn a_refused_connect_does_not_fail_within_three_seconds_in_the_current_cli
     assert!(started.elapsed() >= Duration::from_secs(3));
 }
 
-#[tokio::test]
-async fn an_attempt_bound_ends_a_refused_connect_and_the_pauses_are_kept() {
-    let policy = ConnectPolicy {
-        backoff: vec![Duration::from_millis(200), Duration::from_millis(300)],
-        attempt_timeout: Some(Duration::from_millis(250)),
-    };
-    let started = Instant::now();
-    let got = within(RedisCache::connect_with_policy("127.0.0.1:1", &policy)).await;
-    let took = started.elapsed();
-    assert!(got.is_none());
-    assert!(
-        took >= Duration::from_millis(1000) && took < Duration::from_secs(4),
-        "two attempts of 250 ms and the pauses of 200 and 300 ms: {took:?}"
-    );
+/// The policy of the tests below: the numbers of the default, shortened so that a test does not wait seconds.
+fn quick() -> ConnectPolicy {
+    ConnectPolicy {
+        attempt_timeout: Duration::from_millis(250),
+        first_pause: Duration::from_millis(50),
+        max_pause: Duration::from_millis(200),
+        ..ConnectPolicy::default()
+    }
 }
 
 #[tokio::test]
-async fn an_attempt_bound_ends_a_server_that_accepts_and_never_answers() {
-    // the handshake of the client (CLIENT SETINFO) is never answered: without a bound the attempt would wait for ever
+async fn a_refused_connect_returns_a_cache_that_is_not_connected_at_once() {
+    let started = Instant::now();
+    let cache = within(RedisCache::connect_with_policy("127.0.0.1:1", &quick()))
+        .await
+        .expect("a cache, not connected");
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "a refusal is instant: {:?}",
+        started.elapsed()
+    );
+    assert!(!cache.is_connected());
+}
+
+#[tokio::test]
+async fn a_server_that_accepts_and_never_answers_ends_the_attempt_at_its_bound_and_the_attempts_go_on() {
+    // the handshake of the client is never answered: without a bound the attempt would wait for ever
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let held = Arc::new(Mutex::new(Vec::new()));
@@ -1155,27 +1167,80 @@ async fn an_attempt_bound_ends_a_server_that_accepts_and_never_answers() {
                 .push(stream);
         }
     });
-    let policy = ConnectPolicy {
-        backoff: vec![Duration::ZERO, Duration::ZERO],
-        attempt_timeout: Some(Duration::from_millis(250)),
-    };
     let started = Instant::now();
-    let got = within(RedisCache::connect_with_policy(&addr, &policy)).await;
-    assert!(got.is_none());
-    assert!(started.elapsed() >= Duration::from_millis(500));
-    assert!(started.elapsed() < Duration::from_secs(4));
-    assert_eq!(
-        held.lock().unwrap_or_else(PoisonError::into_inner).len(),
-        2,
-        "one connection per attempt"
+    let cache = within(RedisCache::connect_with_policy(&addr, &quick()))
+        .await
+        .expect("a cache, not connected");
+    let took = started.elapsed();
+    assert!(!cache.is_connected());
+    assert!(
+        took >= Duration::from_millis(240) && took < Duration::from_millis(900),
+        "one attempt of 250 ms (and its margin at the most): {took:?}"
     );
+    // the background task makes another attempt after the pause: a second connection arrives
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while held.lock().unwrap_or_else(PoisonError::into_inner).len() < 2 {
+        assert!(Instant::now() < deadline, "no second attempt in 5 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // and a call is unavailable at once
+    let call = Instant::now();
+    assert!(matches!(
+        cache.latest_telemetry(server(53)).await,
+        Err(CacheError::Unavailable(_))
+    ));
+    assert!(call.elapsed() < Duration::from_millis(50), "{:?}", call.elapsed());
     accept.abort();
 }
 
 #[tokio::test]
-async fn a_bounded_policy_connects_to_a_server_that_is_there_on_the_first_attempt() {
+async fn a_redis_that_starts_later_is_used_without_a_restart_within_a_pause_and_an_attempt() {
+    // nothing listens on the port the cache is told about
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let cache = within(RedisCache::connect_with_policy(&format!("127.0.0.1:{port}"), &quick()))
+        .await
+        .expect("a cache, not connected");
+    assert!(!cache.is_connected());
+    assert!(matches!(
+        cache.latest_telemetry(server(54)).await,
+        Err(CacheError::Unavailable(_))
+    ));
+    // the server comes up
+    let model = Model::start_on(port).await;
+    let up = Instant::now();
+    loop {
+        match cache.latest_telemetry(server(54)).await {
+            Ok(None) => break,
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => {
+                assert!(
+                    up.elapsed() < Duration::from_secs(3),
+                    "still unusable 3 s after the server came up"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+    // one pause (200 ms at the most) and one attempt, plus the margin of a loaded runner
+    assert!(up.elapsed() < Duration::from_secs(2), "{:?}", up.elapsed());
+    assert!(cache.is_connected());
+    // and it is a full cache from then on
+    cache
+        .put_latest_telemetry(server(54), Bytes::from_static(b"late"), Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        model.value_of(&keys::telemetry_key(server(54))),
+        Some(b"late".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn a_default_policy_connects_to_a_server_that_is_there_on_the_first_attempt() {
     let model = Model::start().await;
-    let policy = ConnectPolicy::backend().with_attempt_timeout(Duration::from_secs(5));
+    let policy = ConnectPolicy::default();
     let started = Instant::now();
     let cache = RedisCache::connect_with_policy(&model.addr(), &policy)
         .await
