@@ -419,6 +419,7 @@ fn the_modes_that_hold_a_redis_connection_are_exactly_these() {
             "bootstrap/config.rs".to_string(),
             "bootstrap/enrolment_ingress.rs".to_string(),
             "grpc_modes.rs".to_string(),
+            "grpc_modes/agent_stream.rs".to_string(),
             "grpc_modes/nats_dispatch.rs".to_string(),
             "http/telemetry_live.rs".to_string(),
             "nonce_cache.rs".to_string(),
