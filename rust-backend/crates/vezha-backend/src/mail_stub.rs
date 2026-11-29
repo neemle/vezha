@@ -65,6 +65,13 @@ pub(crate) enum MailMode {
     /// Accepts the TCP connection and never says a word (no greeting), like a relay that
     /// stopped responding; the connection is held until the client closes it.
     Hang,
+    /// Takes the whole message and answers `250` to the end of the data (the message is delivered: it is in
+    /// [`SmtpStub::messages`]), then never answers the `QUIT` (VEZHA-36 O4b: today a delivered mail turns into a
+    /// timeout, so a retry, at the bound).
+    StallAtQuit,
+    /// Takes the whole message (it is in [`SmtpStub::messages`]) and never answers the end of the data: the relay MAY
+    /// have queued it and the client cannot know (VEZHA-36 O4b: a failure at the bound, as at-least-once says).
+    SilentAfterData,
 }
 
 /// One delivered message, as the server received it.
@@ -173,6 +180,12 @@ async fn line(read: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> Option<St
         Ok(0) | Err(_) => None,
         Ok(_) => Some(buf.trim_end_matches(['\r', '\n']).to_string()),
     }
+}
+
+/// Reads and says nothing until the client hangs up (a relay that stopped answering).
+async fn hold_until_hangup(read: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) {
+    let mut sink = [0u8; 512];
+    while matches!(tokio::io::AsyncReadExt::read(read, &mut sink).await, Ok(n) if n > 0) {}
 }
 
 fn decode_b64(text: &str) -> String {
@@ -331,11 +344,19 @@ async fn serve(inner: Arc<Inner>, stream: TcpStream) {
                         rcpt_to: rcpt_to.clone(),
                         data: data.trim_end_matches("\r\n").to_string(),
                     });
+                    if mode == MailMode::SilentAfterData {
+                        hold_until_hangup(&mut read).await;
+                        return;
+                    }
                     "250 2.0.0 queued\r\n".to_string()
                 }
             }
             "RSET" | "NOOP" => "250 ok\r\n".to_string(),
             "QUIT" => {
+                if mode == MailMode::StallAtQuit {
+                    hold_until_hangup(&mut read).await;
+                    return;
+                }
                 let _ = write.write_all(b"221 bye\r\n").await;
                 return;
             }

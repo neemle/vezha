@@ -948,6 +948,9 @@ mod tests;
 #[cfg(test)]
 mod retry_tests;
 
+#[cfg(test)]
+mod mail_golden_tests;
+
 /// What `telegram_link_tokens.token` holds for a link token (VEZHA-33 D1 QA, finding 3): the
 /// lower-case hex SHA-256 of the token, so a read of the table does not hand out a redeemable
 /// token. The token is 122 random bits, so an unsalted hash is enough.
