@@ -482,6 +482,87 @@ reset
 mv "$d" "$p/rust-backend/crates/redis-adapter"
 check "the adapter directory renamed, the package name kept (the skip must not turn the guard off)" red "is the package vezha-adapter-redis"
 
+# ---- QA of O2: the evasions the review planted and the first version did not see (each verified GREEN on the dev's script, RED now)
+# the builder or the typed traits reached without the names the scan looks for
+reset
+printf '%s\n' 'use redis::*;' 'async fn gone(c: &mut redis::aio::ConnectionManager) { let _: i64 = c.del("k").await.unwrap(); }' >>"$d/src/cache.rs"
+check "QA: a glob import of the client, then a typed trait method (.del)" red "glob import of the client"
+reset
+printf '%s\n' 'use redis::{aio::ConnectionManager, *};' >>"$d/src/cache.rs"
+check "QA: a glob import inside braces" red "glob import of the client"
+reset
+printf '%s\n' 'use redis::cmd as c;' 'fn gone() { let _ = c("DEL"); }' >>"$d/src/cache.rs"
+check "QA: the builder renamed on import (use redis::cmd as c)" red 'names `cmd`'
+reset
+printf '%s\n' 'fn gone() { let f = redis::cmd; let _ = f("DEL"); }' >>"$d/src/cache.rs"
+check "QA: the builder passed as a value (let f = redis::cmd)" red 'names `cmd`'
+reset
+printf '%s\n' 'use redis as r;' 'fn gone() { let _ = r::cmd("DEL"); }' >>"$d/src/cache.rs"
+check "QA: the crate renamed (use redis as r; r::cmd(..))" red "hides a command from this scan"
+reset
+printf '%s\n' 'use redis::{self as r};' >>"$d/src/cache.rs"
+check "QA: the crate renamed through self (use redis::{self as r})" red "hides a command from this scan"
+reset
+printf '%s\n' 'extern crate redis as r;' 'fn gone() { let _ = r::cmd("DEL"); }' >>"$d/src/cache.rs"
+check "QA: extern crate redis as r" red "extern crate"
+reset
+printf '%s\n' 'fn gone() { let _ = br##"a"b//"##; let _ = redis::cmd("DEL"); }' >>"$d/src/cache.rs"
+check "QA: a raw BYTE string with a quote hides the rest of the line from the comment stripper (br##\"a\"b//\"##)" red "sends the command DEL"
+reset
+printf '%s\n' 'fn gone() { let _ = cr##"a"b//"##; let _ = redis::cmd("DEL"); }' >>"$d/src/cache.rs"
+check "QA: a raw C string with a quote (cr##\"a\"b//\"##)" red "sends the command DEL"
+reset
+printf '%s\n' 'async fn gone(c: &redis::Client) { let _ = c.get_async_pubsub().await; }' >>"$d/src/cache.rs"
+check "QA: a pub/sub connection by get_async_pubsub (no 'subscribe' word)" red "pub/sub"
+reset
+printf '%s\n' 'async fn gone(c: redis::Client) { let _ = c.get_async_monitor().await; }' >>"$d/src/cache.rs"
+check "QA: a MONITOR connection" red "MONITOR"
+# the key families spelled so that the text `vezha:` is not in the file
+reset
+printf '%s\n' 'fn k() -> String { let mut s = String::from("vezha"); s.push_str(":telemetry:"); s }' >>"$d/src/lib.rs"
+check "QA: a key prefix split in two literals (the first is 'vezha')" red "string literal that holds"
+reset
+printf '%s\n' 'const K: &str = concat!("vezha", ":", "telemetry");' >>"$d/src/lib.rs"
+check "QA: a key through concat!" red "string literal that holds"
+reset
+printf '%s\n' 'const K: &str = "vezha\x3atelemetry";' >>"$d/src/lib.rs"
+check "QA: a key with an escaped colon (vezha\\x3a)" red "string literal that holds"
+reset
+printf '%s\n' 'const K: &str = "vezha\u{3a}telemetry";' >>"$d/src/lib.rs"
+check "QA: a key with a unicode-escaped colon" red "string literal that holds"
+reset
+printf '%s\n' 'fn k() -> String { format!("{}:telemetry:", "vezha") }' >>"$d/src/lib.rs"
+check "QA: a key through a format argument" red "string literal that holds"
+reset
+printf '%s\n' 'const K: &str = "vezha\' '   :telemetry";' >>"$d/src/lib.rs"
+check "QA: a key with a line continuation inside the literal" red "string literal that holds"
+reset
+printf '%s\n' 'const K: &str = "VEZHA:telemetry";' >>"$d/src/lib.rs"
+check "QA: a key in upper case" red "string literal that holds"
+reset
+printf '%s\n' 'const K: &str = "hello-nonce";' >>"$d/src/connect.rs"
+check "QA: the second family's word alone in a literal outside keys.rs" red "string literal that holds"
+# the backend's own entry of the client: nothing but the workspace entry
+reset
+sed -i 's|^redis = { workspace = true }|redis = { workspace = true, features = ["tokio-native-tls-comp"] }|' "$backend"
+check "QA: the backend's redis entry asks for a TLS feature (the lock and the workspace pin untouched)" red "with more than"
+reset
+sed -i 's|^redis = { workspace = true }|redis = { workspace = true, features = ["streams"] }|' "$backend"
+check "QA: the backend's redis entry asks for a feature that pulls no new crate" red "with more than"
+reset
+sed -i 's|^redis = { workspace = true }|redis = { workspace = true, default-features = false }|' "$backend"
+check "QA: the backend's redis entry turns the defaults off" red "with more than"
+reset
+sed -i 's|^redis = { workspace = true }|redis = { workspace = true, optional = true }|' "$backend"
+check "QA: the backend's redis entry is optional" red "with more than"
+# and what must stay green
+reset
+printf '%s\n' 'use redis::aio::ConnectionManager as Manager;' 'use redis::{RedisResult, aio::ConnectionManager};' 'fn cmdline_of_x() {}' 'const LOG: &str = "vezha-adapter-redis"; const TARGET: &str = "vezha_adapter_redis";' >>"$d/src/cache.rs"
+check "QA: a renamed non-builder import, an identifier that contains cmd, the crate's own name in a literal" green
+reset
+printf '%s\n' 'fn w() { let _ = br##"a"b//"##; let _ = redis::cmd("GET"); }' >>"$d/src/cache.rs"
+check "QA: a raw byte string with a quote beside a legitimate GET" green
+
 # ---- exit 2: the script cannot do its job
 reset
 printf 'this is [not toml\n' >"$adapter"

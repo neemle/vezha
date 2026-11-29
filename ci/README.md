@@ -924,8 +924,10 @@ OpenSSL, the cluster and sentinel features are another port): the lock gains onl
 workspace crate but `vezha-backend` names `redis` or the adapter, and the lock. It also reads the SOURCE of the production files as a lexer would (comments
 dropped, string literals kept): a key literal (`vezha:`) outside `src/keys.rs`, a command other than `SET` and `GET` (the port set; a pipeline, a script,
 pub/sub, the typed command traits, a bare `cmd(`, an `include!` or `#[path]` are refused because the scan cannot read what they bring in), a command outside
-`src/cache.rs`, `unsafe`, and a `*_tests` module without `#[cfg(test)]`. `redis` is allowed in `vezha-backend` until O2b has moved the last call site: that is the
-ratchet, and removing the backend's dependency removes the allowance (rule 5 of the script). `check-ci-guards.sh` runs it (item 13b) in every Rust job;
+`src/cache.rs`, `unsafe`, and a `*_tests` module without `#[cfg(test)]` (the QA of O2 added: the builder named in any form but `redis::cmd("..")`, a glob or
+renamed import of the client, a literal that holds `vezha` or `hello-nonce` outside `keys.rs` once its escapes are decoded, raw byte and C strings read as raw
+strings, a pub/sub or MONITOR connection). `redis` is allowed in `vezha-backend` until O2b has moved the last call site, with the entry exactly `{ workspace = true }`
+(no feature of its own): that is the ratchet, and removing the backend's dependency removes the allowance (rule 5 of the script). `check-ci-guards.sh` runs it (item 13b) in every Rust job;
 `check-adapter-redis-deps.sh --cargo-tree` is the same rule against the resolved graph (a local proof; it also compares the features cargo resolves for
 `redis` in the adapter's and the backend's graph); `scripts/ci/test-adapter-redis-deps.sh` is its self-test (planted evasions on a copy; run by the
 baseline-governance step of `ci.yml`). The adapter's tests against a REAL Redis (`tests/real_redis.rs`) are `#[ignore]`d and need `VEZHA_TEST_REDIS_URL`

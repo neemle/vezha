@@ -28,12 +28,19 @@
 #      `[replace]` / `[registries]` table in ANY `.cargo/config(.toml)` cargo can read from where it runs: the repository root,
 #      rust-backend/ and each crate directory;
 #   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `redis` in any table, under any name, except
-#      `vezha-backend` (see the ratchet above) and the adapter itself; and only `vezha-backend` may name `vezha-adapter-redis` (an adapter
-#      never depends on another adapter, the application and the domain never on an adapter);
+#      `vezha-backend` (see the ratchet above) and the adapter itself, and the backend's entry is EXACTLY `{ workspace = true }` (QA of O2: a
+#      `features` / `default-features` / `optional` / rename there changes its binary without touching the pinned workspace entry); and only
+#      `vezha-backend` may name `vezha-adapter-redis` (an adapter never depends on another adapter, the application and the domain never on an
+#      adapter);
 #   6. the SOURCE of the crate: (a) a key literal (`vezha:`) in the code of a production file other than `src/keys.rs` (the key families have ONE
 #      spelling; the `*_tests.rs` files, `tests/`, comments are exempt); (b) a Redis command other than `SET` and `GET` (`redis::cmd("..")`
 #      with another name, `redis::pipe`, `redis::Script`, `.subscribe`, `.psubscribe`, a `redis::cmd` with a name that is not a literal): the
-#      port set is two commands, a third one is a port change decided in vezha-application first; (c) `redis::cmd(` outside `src/cache.rs`;
+#      port set is two commands, a third one is a port change decided in vezha-application first; the builder may be NAMED only as
+#      `redis::cmd("..")` (QA of O2: `use redis::cmd as c`, `let f = redis::cmd`, `use redis as r`, `extern crate`, a glob `use redis::*` that
+#      brings the typed traits in unnamed, a pub/sub or MONITOR connection are refused); a string literal that holds `vezha` or `hello-nonce`
+#      (decoded: `\x3a`, `\u{..}`, a continuation, a prefix completed by `push_str`) outside keys.rs is a key spelled by another name; the lexer
+#      reads `r#".."#`, `br#".."#` and `cr#".."#` as raw strings (`br#"a"b//"#; redis::cmd("DEL")` used to hide the command as a comment);
+#      (c) `redis::cmd(` outside `src/cache.rs`;
 #      (d) `include!` / `include_str!` / `include_bytes!` and a `#[path]` attribute in `src/` (a source this scan cannot see); (e) `unsafe`;
 #   7. Cargo.lock: the entry of vezha-adapter-redis lists only allowed dependencies; no package of the lock is one of the banned C / forbidden
 #      crates (chrono, aws-lc-rs / aws-lc-sys, openssl, openssl-sys, native-tls: the lock-wide bans of audit-gate and the musl image); no
@@ -311,12 +318,27 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
             for candidate in {norm(name), norm(package)}:
                 if candidate == CLIENT and crate_name not in CLIENT_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (until VEZHA-36 O2b) and {ME} may depend on the Redis client")
+                if candidate == CLIENT and crate_name in CLIENT_USERS and dict(spec if isinstance(spec, dict) else {"version": spec}) != {"workspace": True}:
+                    # QA of O2: the backend links the client with the feature set of the WORKSPACE entry (pinned above) and nothing of its own: a
+                    # `features` / `default-features` / `optional` / `package` key on the backend's entry changes the binary (a TLS stack, the
+                    # cluster code) with no change to the entry the pin reads, and, when it pulls no new crate, to the lock
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies] with more than `{{ workspace = true }}` (features, default-features, optional, a rename or a version of its own): the client's feature set is the workspace entry's alone")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend may depend on the Redis adapter (an adapter never depends on another adapter)")
 
 # 6. the source of the production files (src/, not the *_tests.rs files that lib.rs declares under #[cfg(test)])
-def strip_comments(src):
-    """The code with every comment (line, doc, block, nested) removed and the string and character literals kept as they are."""
+def decode_escapes(text):
+    """The value of an ordinary string literal's body as far as this scan needs it: \\xNN, \\u{..} and a backslash-newline continuation."""
+    text = re.sub(r"\\\r?\n\s*", "", text)
+    text = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), text)
+    return re.sub(r"\\u\{([0-9a-fA-F_]{1,10})\}", lambda m: chr(int(m.group(1).replace("_", ""), 16)) if int(m.group(1).replace("_", ""), 16) < 0x110000 else "", text)
+
+
+def strip_comments(src, literals=None):
+    """The code with every comment (line, doc, block, nested) removed and the string and character literals kept as they are.
+    `literals`, when given, collects the DECODED value of every string literal (QA of O2: a key spelled with an escape or split in two
+    is a literal that holds `vezha` all the same). Raw strings and their byte / C forms (`r#".."#`, `br#".."#`, `cr#".."#`) are read as
+    raw strings: before, `br#"a"b//"#` ended at its first quote and the rest of the line was dropped as a comment."""
     out = []
     i = 0
     n = len(src)
@@ -341,12 +363,16 @@ def strip_comments(src):
                     i += 1
             out.append(" ")
             continue
-        if c == "r" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
-            m = re.match(r'r(#*)"', src[i:i + 80])
+        if c in "rbc" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            m = re.match(r'(?:b|c)?r(#*)"', src[i:i + 80])
             if m:
                 end = '"' + m.group(1)
-                j = src.find(end, i + len(m.group(0)))
+                body_start = i + len(m.group(0))
+                j = src.find(end, body_start)
+                body_end = n if j < 0 else j
                 j = n if j < 0 else j + len(end)
+                if literals is not None:
+                    literals.append(src[body_start:body_end])
                 out.append(src[i:j])
                 i = j
                 continue
@@ -360,6 +386,8 @@ def strip_comments(src):
                     j += 1
                     break
                 j += 1
+            if literals is not None:
+                literals.append(decode_escapes(src[i + 1:j - 1] if j - 1 > i and src[j - 1] == '"' else src[i + 1:j]))
             out.append(src[i:j])
             i = j
             continue
@@ -378,7 +406,8 @@ FORBIDDEN_WORDS = (
     (r"\bAsyncCommands\b|\bCommands\b|\bJsonCommands\b|\bTypedCommands\b|\bAsyncTypedCommands\b", "the typed command traits hide a command from the scan below: use redis::cmd(\"SET\") / redis::cmd(\"GET\") in src/cache.rs"),
     (r"\bredis\s*::\s*pipe\b|\bPipeline\b|\bredis\s*::\s*transaction\b", "a pipeline or a transaction is not part of the port set"),
     (r"\bScript\b|\bScriptInvocation\b", "a script is not part of the port set"),
-    (r"\bsubscribe\b|\bpsubscribe\b|\bPubSub\b|\binto_pubsub\b|\bpublish\b", "pub/sub is not part of the port set (the bus is the NATS adapter's)"),
+    (r"\bsubscribe\b|\bpsubscribe\b|\bPubSub\b|\binto_pubsub\b|\bget_async_pubsub\b|\bpublish\b", "pub/sub is not part of the port set (the bus is the NATS adapter's)"),
+    (r"\bMonitor\b|\binto_monitor\b|\bget_async_monitor\b", "a MONITOR connection is not part of the port set (it streams every command of the server)"),
     (r"(?<![\w:])cmd\s*\(", "a bare `cmd(` (the builder imported by name) hides the command from the scan: write redis::cmd(\"..\")"),
     (r"\bCmd\b", "the `Cmd` type builds a command the scan below cannot read: use redis::cmd(\"..\")"),
     (r"\bsend_packed_command\b|\breq_packed_command\b|\breq_packed_commands\b", "a raw packed command hides the command from the scan"),
@@ -396,19 +425,33 @@ for path in prod_files:
     rel = os.path.relpath(path, root)
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            code = strip_comments(f.read())
+            literals = []
+            code = strip_comments(f.read(), literals)
     except OSError as e:
         print(f"check-adapter-redis-deps: cannot read {path}: {e}", file=sys.stderr)
         sys.exit(2)
     base = os.path.relpath(path, os.path.join(crate_dir, "src")).replace(os.sep, "/")
-    # (a) the key families have ONE spelling
+    # (a) the key families have ONE spelling: the text `vezha:` anywhere in the code, and (QA of O2) any string literal that holds `vezha` or
+    # `hello-nonce` once its escapes are decoded (`"vezha\x3a"`, a prefix literal that a `push_str(":..")` completes, a `concat!` part)
     if base != "keys.rs" and "vezha:" in code:
         violation(f"{rel} spells a key (`vezha:`): the key families belong to src/keys.rs alone")
+    elif base != "keys.rs" and any(re.search(r"(?<![\w-])vezha(?![\w-])|hello-nonce", lit, re.I) for lit in literals):
+        violation(f"{rel} has a string literal that holds `vezha` or `hello-nonce` (an escaped or split spelling of a key): the key families belong to src/keys.rs alone")
     # (b) + (c) the commands
     commands = re.findall(r"\bredis\s*::\s*cmd\s*\(\s*\"([A-Za-z_]+)\"\s*\)", code)
     every = len(re.findall(r"\bredis\s*::\s*cmd\s*\(", code))
     if every != len(commands):
         violation(f"{rel} builds a command whose name is not a string literal: the scan cannot read it")
+    # QA of O2: the builder may be named ONLY as `redis::cmd("..")`: `use redis::cmd as c`, `let f = redis::cmd`, `use redis as r; r::cmd(..)` all
+    # name it once more than the calls the scan above counts
+    named = len(re.findall(r"\bcmd\b", code))
+    if named != every:
+        violation(f"{rel} names `cmd` {named} times but calls redis::cmd(..) {every}: the builder is renamed, imported by name or passed as a value (a command the scan cannot read)")
+    for stmt in re.findall(r"\buse\s[^;]*;", code):
+        if re.search(r"\bredis\b", stmt) and (re.search(r"\*", stmt) or re.search(r"\b(?:redis|self)\s+as\b", stmt)):
+            violation(f"{rel}: `{' '.join(stmt.split())[:80]}`: a glob import of the client (it brings the typed command traits in without naming them) or a rename of the crate (`redis as r`) hides a command from this scan")
+    if re.search(r"\bextern\s+crate\b", code):
+        violation(f"{rel}: `extern crate` (a renamed client would hide a command from this scan)")
     for name in commands:
         if name.upper() not in COMMANDS:
             violation(f"{rel} sends the command {name}: the port set is {' and '.join(sorted(COMMANDS))} (a new command is a port change, decided in vezha-application first)")
