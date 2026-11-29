@@ -185,7 +185,7 @@ fn qa_tls_requirements_in_the_url_form() {
 fn qa_no_value_of_a_malformed_dotnet_string_is_in_the_error() {
     for raw in [
         format!("Host=db;Port=5432;Database=d;Username=u;Password={SECRET};{SECRET}"),
-        format!("{SECRET}"),
+        SECRET.to_string(),
         format!("Host={SECRET}"),
         format!("Host=;Database=d;Username=u;Password={SECRET}"),
         format!("Port={SECRET};Host=h;Database=d;Username=u"),
@@ -782,6 +782,76 @@ async fn qa_a_failed_create_does_not_poison_the_next_call_on_the_same_connection
         5,
         "no audit row for a refused create"
     );
+}
+
+/// The columns the repository does NOT write rely on the table's defaults (`audit_log.id`, `actor_type`, `created_at`;
+/// `process_favorites.created_at`): the reflection test compares names, types and nullability and not defaults, and the contract
+/// suite does not read these columns. Pinned here (a baseline whose `actor_type` default is not `User` survived every other test
+/// of the adapter): the audit row says `User`, has an id, and shares its clock with the favourite (one transaction, one `now()`).
+#[derive(QueryableByName)]
+struct AuditDefaults {
+    #[diesel(sql_type = Text)]
+    actor_type: String,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    id_made: bool,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    same_clock: bool,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    clock_is_now: bool,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_defaults_the_repository_relies_on_are_the_baselines() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    let repository = db.repository(2);
+    let made = match repository
+        .create(
+            new_favorite(user, cluster, "defaults", "d"),
+            Some("198.51.100.3"),
+        )
+        .await
+        .unwrap()
+    {
+        CreateOutcome::Created(f) => f,
+        CreateOutcome::Duplicate => panic!("fresh pattern"),
+    };
+    let mut admin = db.connection().await;
+    // the favourite's own clock is the database's `now()` too
+    let favourite_clock: Vec<AuditDefaults> = diesel::sql_query(
+        "SELECT 'x'::text AS actor_type, true AS id_made, true AS same_clock, \
+                (created_at BETWEEN now() - interval '30 seconds' AND now() + interval '5 seconds') AS clock_is_now \
+         FROM process_favorites WHERE id = $1",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(made.id)
+    .load(&mut admin)
+    .await
+    .unwrap();
+    assert!(favourite_clock.len() == 1 && favourite_clock[0].clock_is_now);
+    assert!(repository.delete(made.id, user, None).await.unwrap());
+    let rows: Vec<AuditDefaults> = diesel::sql_query(
+        "SELECT a.actor_type AS actor_type, (a.id IS NOT NULL) AS id_made, \
+                (a.created_at = (SELECT min(created_at) FROM audit_log WHERE cluster_id = a.cluster_id AND action = 'CreateProcessFavorite') \
+                 OR a.action = 'DeleteProcessFavorite') AS same_clock, \
+                (a.created_at BETWEEN now() - interval '30 seconds' AND now() + interval '5 seconds') AS clock_is_now \
+         FROM audit_log a WHERE a.cluster_id = $1 ORDER BY a.action",
+    )
+    .bind::<diesel::sql_types::Uuid, _>(cluster)
+    .load(&mut admin)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2, "one create row, one delete row");
+    for row in &rows {
+        assert_eq!(
+            row.actor_type, "User",
+            "the default actor type of the baseline"
+        );
+        assert!(row.id_made && row.same_clock && row.clock_is_now);
+    }
 }
 
 /// The duplicate pre-check of `create` exists for the database WITHOUT the unique index (VEZHA-135: the index is skipped with a
