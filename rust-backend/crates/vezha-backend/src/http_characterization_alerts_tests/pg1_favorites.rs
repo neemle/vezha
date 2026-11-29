@@ -25,7 +25,12 @@ fn body(cluster_key: &str, pattern: &str, name: &str) -> String {
     )
 }
 
-async fn create(built: &Built, who: Who, path: &str, payload: &str) -> crate::http_harness::HttpResponse {
+async fn create(
+    built: &Built,
+    who: Who,
+    path: &str,
+    payload: &str,
+) -> crate::http_harness::HttpResponse {
     call(built, Some(who), "POST", path, Some(payload)).await
 }
 
@@ -92,7 +97,12 @@ async fn the_list_follows_created_at_and_holds_only_its_cluster() {
     let mine = |listed: &[serde_json::Value]| -> Vec<String> {
         listed
             .iter()
-            .filter(|f| f["cmdlinePattern"].as_str().unwrap().starts_with("pg1-order-"))
+            .filter(|f| {
+                f["cmdlinePattern"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("pg1-order-")
+            })
             .map(|f| f["id"].as_str().unwrap().to_string())
             .collect()
     };
@@ -108,7 +118,11 @@ async fn the_list_follows_created_at_and_holds_only_its_cluster() {
     );
     let other_listed = favourites_of(&built, Who::Admin, OTHER_FAVORITES).await;
     assert!(other_listed.iter().all(|f| f["clusterId"] == other));
-    assert!(other_listed.iter().any(|f| f["cmdlinePattern"] == "pg1-order-foreign"));
+    assert!(
+        other_listed
+            .iter()
+            .any(|f| f["cmdlinePattern"] == "pg1-order-foreign")
+    );
 
     // the dates decide, not the id and not the insertion order
     run_sql(
@@ -149,17 +163,38 @@ async fn a_duplicate_is_refused_per_cluster_and_pattern_and_leaves_nothing_behin
         assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.text());
         assert_eq!(code_of(&again).as_deref(), Some("0x000F0006"));
     }
-    assert_eq!(counts(&built).await, after_first, "a refusal writes nothing");
+    assert_eq!(
+        counts(&built).await,
+        after_first,
+        "a refusal writes nothing"
+    );
 
     // what differs in the key is another favourite: the cluster, the case, a trailing blank
     let accepted = [
-        (Who::Admin, OTHER_FAVORITES, body("other_cluster_id", "pg1-dup", "other cluster")),
-        (Who::Owner, FAVORITES, body("cluster_id", "PG1-DUP", "upper case")),
-        (Who::Owner, FAVORITES, body("cluster_id", "pg1-dup ", "trailing blank")),
+        (
+            Who::Admin,
+            OTHER_FAVORITES,
+            body("other_cluster_id", "pg1-dup", "other cluster"),
+        ),
+        (
+            Who::Owner,
+            FAVORITES,
+            body("cluster_id", "PG1-DUP", "upper case"),
+        ),
+        (
+            Who::Owner,
+            FAVORITES,
+            body("cluster_id", "pg1-dup ", "trailing blank"),
+        ),
     ];
     for (who, path, payload) in &accepted {
         let made = create(&built, *who, path, payload).await;
-        assert_eq!(made.status, StatusCode::CREATED, "{payload}: {}", made.text());
+        assert_eq!(
+            made.status,
+            StatusCode::CREATED,
+            "{payload}: {}",
+            made.text()
+        );
     }
     let after = counts(&built).await;
     let (rows_before, audit_before) = after_first.split_once('/').unwrap();
@@ -185,7 +220,11 @@ async fn the_audit_detail_is_bounded_in_characters_and_carries_the_client_addres
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let cluster = world_id(&built, "cluster_id");
 
-    for (pattern, glyph) in [("pg1-two-byte", "é"), ("pg1-four-byte", "😀"), ("pg1-ascii", "n")] {
+    for (pattern, glyph) in [
+        ("pg1-two-byte", "é"),
+        ("pg1-four-byte", "😀"),
+        ("pg1-ascii", "n"),
+    ] {
         let name = glyph.repeat(70);
         let made = create(
             &built,
@@ -195,7 +234,11 @@ async fn the_audit_detail_is_bounded_in_characters_and_carries_the_client_addres
         )
         .await;
         assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
-        assert_eq!(made.json()["displayName"], name, "the full name is stored and answered");
+        assert_eq!(
+            made.json()["displayName"],
+            name,
+            "the full name is stored and answered"
+        );
         let id = id_of(&made);
         assert_eq!(
             scalar(
@@ -279,11 +322,23 @@ async fn a_favourite_has_six_members_and_the_timestamp_is_printed_the_same_in_bo
     .await;
     assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
     let created = made.json();
-    let mut keys: Vec<&str> = created.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = created
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
-        ["clusterId", "cmdlinePattern", "createdAt", "displayName", "id", "userId"]
+        [
+            "clusterId",
+            "cmdlinePattern",
+            "createdAt",
+            "displayName",
+            "id",
+            "userId"
+        ]
     );
     assert_eq!(created["userId"], owner);
     assert_eq!(created["clusterId"], cluster);
@@ -293,18 +348,26 @@ async fn a_favourite_has_six_members_and_the_timestamp_is_printed_the_same_in_bo
 
     let listed = favourites_of(&built, Who::Owner, FAVORITES).await;
     let entry = listed.iter().find(|f| f["id"] == id).expect("it is listed");
-    assert_eq!(entry["createdAt"], created["createdAt"], "the same text in both answers");
+    assert_eq!(
+        entry["createdAt"], created["createdAt"],
+        "the same text in both answers"
+    );
     assert_eq!(entry, &created);
 
     for (stored, printed) in [
         ("2031-02-03 04:05:06+00", "2031-02-03T04:05:06+00:00"),
-        ("2031-02-03 04:05:06.123456+00", "2031-02-03T04:05:06.123456+00:00"),
+        (
+            "2031-02-03 04:05:06.123456+00",
+            "2031-02-03T04:05:06.123456+00:00",
+        ),
         ("2031-02-03 04:05:06.5+00", "2031-02-03T04:05:06.500+00:00"),
         ("2031-02-03 06:05:06+02", "2031-02-03T04:05:06+00:00"),
     ] {
         run_sql(
             &built,
-            &format!("UPDATE process_favorites SET created_at = TIMESTAMPTZ '{stored}' WHERE id = '{id}'"),
+            &format!(
+                "UPDATE process_favorites SET created_at = TIMESTAMPTZ '{stored}' WHERE id = '{id}'"
+            ),
         )
         .await;
         let listed = favourites_of(&built, Who::Owner, FAVORITES).await;

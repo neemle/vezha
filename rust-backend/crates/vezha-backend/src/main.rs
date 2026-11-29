@@ -269,6 +269,8 @@ mod owner_standing;
 mod path_rejection;
 #[cfg(test)]
 mod path_rejection_qa_tests;
+#[cfg(test)]
+mod pg1_wiring_tests;
 mod pg_pool;
 #[cfg(test)]
 mod vezha33_f2_tests;

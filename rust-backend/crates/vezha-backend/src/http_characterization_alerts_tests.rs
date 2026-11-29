@@ -89,6 +89,7 @@ mod d33_d1_qa;
 mod d33_d1_qa_fix;
 mod d33_d1_tl;
 mod pg1_favorites;
+mod pg1_favorites_port;
 mod qa_vezha125;
 mod qa_vezha33;
 mod vezha105;

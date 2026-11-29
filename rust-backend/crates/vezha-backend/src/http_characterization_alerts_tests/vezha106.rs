@@ -861,13 +861,68 @@ async fn the_audit_list_shows_the_new_actions_and_keeps_the_old_rows_readable() 
     );
 }
 
-/// Source guard (plain tier): the eight statements each write their audit row from the write's
+/// Source guard (plain tier), VEZHA-35 PG1: the process favourite routes keep no SQL. They call the port (create and delete write
+/// the audit row inside the repository, not by a second call from the handler), run no statement of their own and name no
+/// database driver type except the in-tree client the access gates still read through.
+#[test]
+fn the_favourite_routes_call_the_port_and_hold_no_sql() {
+    let source = crate::source_corpus::MAIN;
+    for (handler, call) in [
+        ("async fn list_process_favorites(", ".list(cluster_id)"),
+        ("async fn create_process_favorite(", ".create(new, "),
+        ("async fn delete_process_favorite(", ".delete(favorite_id, "),
+    ] {
+        let start = source.find(handler).unwrap_or_else(|| panic!("{handler}"));
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(
+            body.contains(call),
+            "{handler}: the repository call `{call}`"
+        );
+        for forbidden in [
+            "INSERT INTO",
+            "SELECT ",
+            "DELETE FROM",
+            "UPDATE ",
+            "audit_log",
+            "write_audit_log",
+            ".query(",
+            ".query_one(",
+            ".query_opt(",
+            ".execute(",
+            "_SQL",
+        ] {
+            assert!(!body.contains(forbidden), "{handler}: `{forbidden}`");
+        }
+    }
+    // and the file as a whole holds no SQL text at all
+    let file = include_str!("../http/favorites.rs");
+    for forbidden in [
+        "INSERT INTO",
+        "SELECT ",
+        "DELETE FROM",
+        "process_favorites (",
+        "FROM clusters",
+        "_SQL",
+    ] {
+        assert!(
+            !file.contains(forbidden),
+            "http/favorites.rs: `{forbidden}`"
+        );
+    }
+}
+
+/// Source guard (plain tier): the six statements each write their audit row from the write's
 /// own RETURNING, the handlers run no second write for the audit, and the answer of the
 /// favourite create is the statement's count.
 #[test]
 fn the_eight_write_statements_are_one_statement_with_their_audit_row() {
     let update = crate::alert_rule_update_sql("metric_key = $2", 3, 4);
-    let statements: [(&str, &str, &str, &str); 8] = [
+    // VEZHA-35 PG1: the favourite create and delete (the other two of the eight) are `ProcessFavorites` port calls now: the
+    // repository writes the row and its audit row in ONE TRANSACTION (diesel has no data-modifying CTE), which the guard below
+    // this one pins at the source (`the_favourite_routes_call_the_port_and_hold_no_sql`) and the adapter's tests at the
+    // database (`a_write_and_its_audit_row_are_both_or_neither`)
+    let statements: [(&str, &str, &str, &str); 6] = [
         (
             crate::CREATE_ALERT_RULE_SQL,
             "CreateAlertRule",
@@ -897,18 +952,6 @@ fn the_eight_write_statements_are_one_statement_with_their_audit_row() {
             crate::DELETE_ALERT_RULE_GROUP_SQL,
             "DeleteAlertRuleGroup",
             "AlertRuleGroup",
-            "FROM del",
-        ),
-        (
-            crate::CREATE_PROCESS_FAVORITE_SQL,
-            "CreateProcessFavorite",
-            "ProcessFavorite",
-            "FROM ins",
-        ),
-        (
-            crate::DELETE_PROCESS_FAVORITE_SQL,
-            "DeleteProcessFavorite",
-            "ProcessFavorite",
             "FROM del",
         ),
     ];
@@ -944,8 +987,6 @@ fn the_eight_write_statements_are_one_statement_with_their_audit_row() {
         "async fn create_alert_rule_group(",
         "async fn update_alert_rule_group(",
         "async fn delete_alert_rule_group(",
-        "async fn create_process_favorite(",
-        "async fn delete_process_favorite(",
     ] {
         let start = source.find(handler).unwrap_or_else(|| panic!("{handler}"));
         let body = &source[start..];
