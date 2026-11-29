@@ -3205,6 +3205,50 @@ async fn attempts_of(built: &Built, row: &str) -> String {
     .await
 }
 
+/// VEZHA-36 O4b: `send-otp` on a deployment with NO mail relay answers `500 0x00060009` BEFORE it reads the channel and before it counts a
+/// send against any cap: for a channel that does not exist (it would be a 404 if the channel were read first), for a channel of the owner
+/// and for a channel of somebody else, and no row is written (`email_verification_sends`, `otps`). The snapshot of the case
+/// `send_otp_without_smtp_configured` cannot tell the order (the port's `NotConfigured` row answers the same way when it is reached late),
+/// so the order is pinned here: it is what `is_configured` is asked first for.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn send_otp_without_a_relay_answers_before_it_reads_the_channel_or_counts_a_send() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let missing = format!(
+        "/api/notifications/channels/{}/send-otp",
+        uuid::Uuid::new_v4()
+    );
+    let mut before = Vec::new();
+    for table in ["email_verification_sends", "otps"] {
+        before.push(scalar(&built, &format!("SELECT count(*)::text FROM {table}")).await);
+    }
+    for (what, who, path) in [
+        (
+            "a channel that does not exist",
+            Who::Owner,
+            missing.as_str(),
+        ),
+        ("the owner's channel", Who::Owner, SEND_OTP),
+        ("somebody else's channel", Who::User, SEND_OTP),
+    ] {
+        let response = call(&built, Some(who), "POST", path, None).await;
+        assert_eq!(
+            (response.status, code_of(&response).as_deref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, Some("0x00060009")),
+            "{what}: {}",
+            response.text()
+        );
+    }
+    for (table, was) in ["email_verification_sends", "otps"].iter().zip(&before) {
+        assert_eq!(
+            &scalar(&built, &format!("SELECT count(*)::text FROM {table}")).await,
+            was,
+            "{table}: nothing is recorded for an answer that came before everything"
+        );
+    }
+}
+
 const OWNER_VERIFY: &str = "/api/notifications/channels/{owner_unverified_channel_id}/verify-otp";
 const OWNER_CODE_ROW: &str =
     "otp_type = 'email_verify' AND subject_id = '{owner_unverified_channel_id}'";
