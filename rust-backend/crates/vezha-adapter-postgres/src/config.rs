@@ -261,10 +261,61 @@ fn encrypt_requires_tls(value: &str) -> Result<bool, ()> {
     }
 }
 
-/// F2: the keys of the .NET form that ask for TLS are refused (see [`normalize_connection_string`]).
+/// A plain switch as the .NET providers spell it (`SSL=true`, `Use SSL Stream=yes`): true / yes / 1 / on ask for TLS.
+fn switch_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "false" | "no" | "0" | "off" => Ok(false),
+        "true" | "yes" | "1" | "on" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+/// `Channel Binding` and `Gss Encryption Mode` (Npgsql 6 and later; libpq's `channel_binding` and `gssencmode` are the same
+/// words): `Require` is a requirement of an encrypted or authenticated channel this build cannot give.
+fn requirement_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "disable" | "prefer" => Ok(false),
+        "require" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+/// `SSL Negotiation` (Npgsql 9, libpq 17): `Direct` opens the connection with a TLS handshake, `Postgres` is the plain start.
+fn negotiation_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "postgres" => Ok(false),
+        "direct" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+/// F2: the keys of the .NET form that ask for TLS are refused (see [`normalize_connection_string`]). F-6 (PG1 QA, closed at
+/// the PG1 integration): so are the legacy and newer keys that ask for it without the word `Mode` (`SSL=true`,
+/// `Use SSL Stream=true`, `Channel Binding=Require`, `SSL Negotiation=direct`, `Gss Encryption Mode=Require`); a value this
+/// reader does not know is not run in clear on a guess, as for `SSL Mode`.
 fn refuse_tls_requirement(kv: &BTreeMap<String, String>) -> Result<(), ConfigError> {
     for (key, value) in kv {
         match squashed(key).as_str() {
+            "ssl" => match switch_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("SSL")),
+            },
+            "usesslstream" => match switch_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("Use SSL Stream")),
+            },
+            "channelbinding" => match requirement_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("Channel Binding")),
+            },
+            "gssencryptionmode" | "gssencmode" => match requirement_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("Gss Encryption Mode")),
+            },
+            "sslnegotiation" => match negotiation_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("SSL Negotiation")),
+            },
             "sslmode" => match ssl_mode_requires_tls(value) {
                 Ok(false) => {}
                 Ok(true) | Err(()) => return Err(tls_refusal("SSL Mode")),

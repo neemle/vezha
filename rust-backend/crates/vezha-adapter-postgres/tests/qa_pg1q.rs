@@ -106,39 +106,69 @@ fn qa_what_does_not_ask_for_tls_is_accepted() {
     }
 }
 
-/// KNOWN GAPS of the key list, stated as facts (not asserted green by the dev): legacy or unusual keys that a .NET provider read
-/// as "use TLS" and this reader does not know. They are DROPPED, the string becomes `sslmode=disable` and the link runs in
-/// clear. Each one is accepted today; the test pins that so that closing the gap flips it on purpose.
+/// F-6 (a known gap of the PG1 QA, closed at the PG1 integration): the legacy and newer .NET keys that a provider reads as "use
+/// TLS" are REFUSED, each naming ITS key and never the value (they were dropped, the string became `sslmode=disable` and the
+/// link ran in clear; this test used to pin that). The same keys with a value that asks for nothing are accepted.
 #[test]
-fn qa_pinned_gap_legacy_dotnet_tls_keys_are_dropped_silently() {
+fn qa_legacy_dotnet_tls_keys_are_refused_not_dropped() {
     let base = format!("Host=db;Port=5432;Database=d;Username=u;Password={SECRET}");
-    let mut accepted = Vec::new();
-    for extra in [
-        "SSL=true",
-        "Ssl=True",
-        "Use SSL Stream=true",
-        "UseSslStream=true",
-        "Channel Binding=Require",
-        "SSL Negotiation=direct",
-        "Gss Encryption Mode=Require",
+    for (extra, key) in [
+        ("SSL=true", "`SSL`"),
+        ("Ssl=True", "`SSL`"),
+        ("SSL=yes", "`SSL`"),
+        ("SSL=1", "`SSL`"),
+        ("Use SSL Stream=true", "`Use SSL Stream`"),
+        ("UseSslStream=true", "`Use SSL Stream`"),
+        ("use_ssl_stream=On", "`Use SSL Stream`"),
+        ("Channel Binding=Require", "`Channel Binding`"),
+        ("channel_binding=require", "`Channel Binding`"),
+        ("SSL Negotiation=direct", "`SSL Negotiation`"),
+        ("SslNegotiation=Direct", "`SSL Negotiation`"),
+        ("Gss Encryption Mode=Require", "`Gss Encryption Mode`"),
+        ("GssEncMode=require", "`Gss Encryption Mode`"),
+        // a value the reader does not know is not run in clear on a guess
+        ("SSL=maybe", "`SSL`"),
+        ("Channel Binding=sometimes", "`Channel Binding`"),
+        ("SSL Negotiation=quic", "`SSL Negotiation`"),
     ] {
-        if refused(&format!("{base};{extra}")).is_none() {
-            accepted.push(extra);
+        for text in [
+            refused(&format!("{base};{extra}")),
+            refused(&format!("{extra};{base}")),
+        ] {
+            let text =
+                text.unwrap_or_else(|| panic!("`{extra}` was accepted: the link runs in clear"));
+            assert!(
+                text.contains(key),
+                "`{extra}` does not name its key: {text}"
+            );
+            assert!(
+                !text.contains(SECRET),
+                "the password is in the text: {text}"
+            );
+            let value = extra.split_once('=').unwrap().1;
+            assert!(
+                !text
+                    .to_ascii_lowercase()
+                    .contains(&value.to_ascii_lowercase())
+                    || value.len() <= 3,
+                "the value of `{extra}` is in the text: {text}"
+            );
         }
     }
-    assert_eq!(
-        accepted,
-        [
-            "SSL=true",
-            "Ssl=True",
-            "Use SSL Stream=true",
-            "UseSslStream=true",
-            "Channel Binding=Require",
-            "SSL Negotiation=direct",
-            "Gss Encryption Mode=Require"
-        ],
-        "the keys the refusal does not know (a finding: the legacy `SSL=true` of the old .NET provider asks for TLS)"
-    );
+    for extra in [
+        "SSL=false",
+        "Use SSL Stream=false",
+        "Channel Binding=Disable",
+        "Channel Binding=Prefer",
+        "SSL Negotiation=postgres",
+        "Gss Encryption Mode=Disable",
+        "Gss Encryption Mode=Prefer",
+    ] {
+        assert!(
+            refused(&format!("{base};{extra}")).is_none(),
+            "`{extra}` asks for nothing and must be accepted"
+        );
+    }
 }
 
 /// The URL form: the driver would fail the connect on `sslmode=require` with `NoTls` anyway; the refusal is earlier and names

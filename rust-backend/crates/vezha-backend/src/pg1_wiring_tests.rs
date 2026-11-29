@@ -172,3 +172,37 @@ fn a_repository_failure_becomes_the_pools_503_or_the_routes_fixed_500() {
         assert!(!format!("{answer:?}").contains(secret), "{error:?}");
     }
 }
+
+/// F-6 (PG1 QA, closed at the PG1 integration): the legacy and newer .NET keys that ask for TLS are refused by the in-tree normaliser
+/// too (it serves every pool that is not behind the adapter yet), each naming its key and no value; the same keys with a value
+/// that asks for nothing are not.
+#[test]
+fn the_legacy_dotnet_keys_that_ask_for_tls_are_refused_by_the_in_tree_normaliser() {
+    for (asks, key) in [
+        ("SSL=true", "`SSL`"),
+        ("Use SSL Stream=true", "`Use SSL Stream`"),
+        ("Channel Binding=Require", "`Channel Binding`"),
+        ("SSL Negotiation=direct", "`SSL Negotiation`"),
+        ("Gss Encryption Mode=Require", "`Gss Encryption Mode`"),
+    ] {
+        let error = normalize_pg_connection_string(&dotnet(asks)).expect_err(asks);
+        let shown = format!("{error:#}");
+        assert!(shown.contains(key), "{asks}: {shown}");
+        assert!(!shown.contains(PASSWORD), "{asks}: {shown}");
+        let value = asks.split_once('=').unwrap().1;
+        assert!(
+            !shown.contains(value),
+            "{asks}: the value is in the error: {shown}"
+        );
+    }
+    for quiet in [
+        "SSL=false",
+        "Use SSL Stream=false",
+        "Channel Binding=Prefer",
+        "SSL Negotiation=postgres",
+        "Gss Encryption Mode=Disable",
+    ] {
+        let got = normalize_pg_connection_string(&dotnet(quiet)).expect(quiet);
+        assert!(got.ends_with("sslmode=disable"), "{quiet}: {got}");
+    }
+}
