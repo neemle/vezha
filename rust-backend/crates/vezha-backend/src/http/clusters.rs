@@ -1,8 +1,8 @@
 // VEZHA-37: clusters, members and invitations (slice H4).
 
 use crate::*;
-use vezha_domain::entities::Cluster;
 use vezha_domain::access::{cluster_role_rank, is_valid_cluster_role};
+use vezha_domain::entities::Cluster;
 
 pub(crate) async fn create_cluster(
     State(state): State<Arc<AppState>>,

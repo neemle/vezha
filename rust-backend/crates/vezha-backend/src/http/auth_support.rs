@@ -1,8 +1,8 @@
 // VEZHA-37: auth helpers, cookies, CSRF support and the refusal log (slice H3).
 
 use crate::*;
-use vezha_domain::entities::User;
 use vezha_domain::access::OwnerState;
+use vezha_domain::entities::User;
 
 /// The uniform answer when the account status cannot be read: no cause in the
 /// body (the cause goes to the log), the same for every user and every route.
