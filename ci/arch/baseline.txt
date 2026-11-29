@@ -42,9 +42,8 @@
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 8 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes.rs
-6410 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
-8 infra-literal-nats rust-backend/crates/vezha-backend/src/grpc_modes.rs
-1 infra-literal-redis rust-backend/crates/vezha-backend/src/grpc_modes.rs
+5946 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
+3 infra-literal-nats rust-backend/crates/vezha-backend/src/grpc_modes.rs
 5 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes.rs
 5 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/agent_frames.rs
@@ -56,6 +55,8 @@
 1 sql-interpolated rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 6 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/identity_rotation.rs
 6 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/identity_rotation.rs
+5 infra-literal-nats rust-backend/crates/vezha-backend/src/grpc_modes/nats_dispatch.rs
+1 infra-literal-redis rust-backend/crates/vezha-backend/src/grpc_modes/nats_dispatch.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
 7 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
 5 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs

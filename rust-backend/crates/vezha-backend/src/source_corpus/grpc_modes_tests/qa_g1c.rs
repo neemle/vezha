@@ -27,16 +27,41 @@ fn defined_names(source: &str) -> Vec<String> {
                 None => after,
             };
         }
-        while let Some(tail) = ["async ", "unsafe ", "default "]
-            .iter()
-            .find_map(|word| rest.strip_prefix(word))
-        {
-            rest = tail.trim_start();
+        // the qualifiers of a function, in any order and number (VEZHA-37 G1d QA, F-G1: `extern "C" fn name` and
+        // `const unsafe fn name` were read as no name / the name `unsafe`, so a same-named function of that form shadowed
+        // a glob without a word from this guard). A literal is blanked by now, so an ABI reads `extern " " fn`.
+        loop {
+            if let Some(tail) = ["async ", "unsafe ", "default ", "safe "]
+                .iter()
+                .find_map(|word| rest.strip_prefix(word))
+            {
+                rest = tail.trim_start();
+                continue;
+            }
+            if let Some(tail) = rest.strip_prefix("extern ") {
+                let tail = tail.trim_start();
+                rest = match tail.strip_prefix('"') {
+                    Some(inner) => inner
+                        .split_once('"')
+                        .map_or(tail, |(_, after)| after.trim_start()),
+                    None => tail,
+                };
+                continue;
+            }
+            // `const` qualifies a function when `fn` or another qualifier follows; `const NAME: T` is a constant
+            if let Some(tail) = rest.strip_prefix("const ") {
+                let tail = tail.trim_start();
+                if ["fn ", "unsafe ", "async ", "extern "]
+                    .iter()
+                    .any(|word| tail.starts_with(word))
+                {
+                    rest = tail;
+                    continue;
+                }
+            }
+            break;
         }
-        // `const fn name` is a function, `const NAME: T` a constant
-        if let Some(tail) = rest.strip_prefix("const fn ") {
-            rest = tail;
-        } else if let Some(tail) = rest.strip_prefix("const ") {
+        if let Some(tail) = rest.strip_prefix("const ") {
             rest = tail;
         } else if let Some(tail) = rest.strip_prefix("static mut ") {
             rest = tail;
@@ -168,11 +193,9 @@ fn use_leaves(body: &str) -> Vec<String> {
     out
 }
 
-/// The names of the children the root re-exports by a glob that are found elsewhere in the production tree: an item of
-/// that name in ANOTHER file (a local item shadows a glob silently, in that file) or a `use` of that name (`use
-/// x::name;`, an alias: a named import shadows a glob silently, in the importing file). Returns `file: name (how)`;
-/// `Err` when the root re-exports no production child by a glob (so the check would pass for want of anything).
-fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
+/// The production children the root re-exports by a glob (`pub(crate) use child::*;`), as paths of the corpus, in the
+/// order of the root's statements. `Err` when there is none (so a check would pass for want of anything).
+fn glob_exported_children(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
     let (root_path, root_text) = files[0];
     let blanked_root = blank_comments_and_literals(root_text);
     let mut children = Vec::new();
@@ -192,6 +215,16 @@ fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, Strin
             "{root_path} re-exports no production child by a glob"
         ));
     }
+    Ok(children)
+}
+
+/// The names of the children the root re-exports by a glob that are found elsewhere in the production tree: an item of
+/// that name in ANOTHER file (a local item shadows a glob silently, in that file, and an item of the same name in a
+/// SIBLING glob child is another file too) or a `use` of that name (`use x::name;`, an alias: a named import shadows a
+/// glob silently, in the importing file). Returns `file: name (how)`; `Err` when the root re-exports no production
+/// child by a glob (so the check would pass for want of anything).
+fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    let children = glob_exported_children(files)?;
     let mut found = Vec::new();
     for child in &children {
         let child_text = files
@@ -253,6 +286,41 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
         );
     }
     assert!(names.len() >= 45, "only {} names read", names.len());
+    // VEZHA-37 G1d: the NATS and Redis dispatch child is one of the glob-exported children the check covers (found
+    // from the root's text, so a later cut that adds a glob line is covered with no edit), and its fourteen names
+    // are read, among them the ones a root-level `fn` of the same name would silently replace
+    let children = glob_exported_children(&files).expect("the root has glob re-exports");
+    for child in ["grpc_modes/enrolment.rs", "grpc_modes/nats_dispatch.rs"] {
+        assert!(
+            children.iter().any(|found| found == child),
+            "{child} is not a glob-exported child the check covers: {children:?}"
+        );
+    }
+    let dispatch = files
+        .iter()
+        .find(|(path, _)| *path == "grpc_modes/nats_dispatch.rs")
+        .expect("the NATS dispatch child");
+    let names = defined_names(dispatch.1);
+    for name in [
+        "publish_telemetry_to_redis",
+        "publish_telemetry_to_nats",
+        "run_nats_command_listener",
+        "handle_nats_command_with",
+        "command_reply_json",
+        "handle_nats_tunnel_with",
+        "dispatch_tunnel_action",
+        "dispatch_tunnel_command",
+    ] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} is not read as defined"
+        );
+    }
+    assert!(
+        names.len() >= 14,
+        "only {} names read: {names:?}",
+        names.len()
+    );
 }
 
 /// The checker on planted text: a local item, a named import, a name in a group and an alias, in the root and in a
@@ -292,6 +360,29 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
         "`self as` renames the parent: the alias is the name imported"
     );
     assert_eq!(run("use a::b::*;", "").len(), 0, "another glob is no name");
+    // VEZHA-37 G1d: two glob-exported children (enrolment and nats_dispatch in the real tree): a name defined in
+    // BOTH is met from each side (a compile error only where it is used, not where it is declared), and two children
+    // with distinct names are clean
+    let two = |second: &str| {
+        let root = "mod kid;\nmod kid2;\npub(crate) use kid::*;\npub(crate) use kid2::*;\n";
+        let view: Vec<(&str, &str)> = vec![
+            ("grpc_modes.rs", root),
+            ("grpc_modes/kid.rs", child),
+            ("grpc_modes/kid2.rs", second),
+        ];
+        (
+            glob_names_met_elsewhere(&view).expect("globs are there"),
+            glob_exported_children(&view).expect("globs are there"),
+        )
+    };
+    let (found, children) = two("use super::*;\npub(super) fn another() {}\n");
+    assert_eq!(found, Vec::<String>::new(), "distinct names are clean");
+    assert_eq!(children, ["grpc_modes/kid.rs", "grpc_modes/kid2.rs"]);
+    assert_eq!(
+        two("pub(super) fn shared_name() {}\n").0.len(),
+        2,
+        "one name in both globs is met from each side"
+    );
     assert!(
         glob_names_met_elsewhere(&[
             ("grpc_modes.rs", "mod kid;\nuse kid::Kept;\n"),
@@ -316,44 +407,69 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
         ),
         ["a", "b", "X", "m"]
     );
+    // VEZHA-37 G1d QA (F-G1): the qualifiers of a function in any order. A same-named `extern "Rust" fn` or `const
+    // unsafe fn` shadows a glob as silently as a plain `fn` (the first was read as no name, the second as `unsafe`)
+    assert_eq!(
+        defined_names(
+            "pub(crate) extern \"Rust\" fn c() {}\nconst unsafe fn d() {}\npub unsafe extern \"C\" fn e() {}\npub(crate) const extern \"C\" fn f() {}\nextern crate g;\nconst LIMIT: u8 = 1;\nunsafe impl Send for A {}\n"
+        ),
+        ["c", "d", "e", "f", "LIMIT"]
+    );
+    assert_eq!(
+        run("pub(crate) extern \"Rust\" fn shared_name() {}", "").len(),
+        1,
+        "an extern fn of a glob's name"
+    );
+    assert_eq!(
+        run("", "const unsafe fn shared_name() {}\n").len(),
+        1,
+        "a const unsafe fn of a glob's name in a sibling"
+    );
 }
 
-/// The events of the enrolment child, by another door than the dev's pin: the dev's test counts `warn!(` and `info!(`
-/// and bans `target:` and `tracing::`; an event made through `event!(Level::WARN, ..)` (after a `use tracing::event`),
-/// a `log::warn!`, a spaced or braced macro call, or an output macro writes a line that no one of those bans sees. Whole
-/// comment lines are not looked at. The count of calls here also requires that no identifier ends in the macro name.
-#[test]
-fn qa_the_enrolment_file_makes_no_event_but_the_seven_calls_of_the_release_note() {
+/// The events of a moved child, by another door than the dev's pin: the dev's test counts `warn!(`, `info!(` and
+/// `debug!(` and bans `target:` and `tracing::`; an event made through `event!(Level::WARN, ..)` (after a `use
+/// tracing::event`), a `log::warn!`, a spaced or braced macro call (`warn! {..}`, `info!{..}`, `debug![..]`), or an
+/// output macro writes a line that no one of those bans sees. Whole comment lines are not looked at. The count of
+/// calls here also requires that no identifier ends in the macro name. `path` is the file, `warn`, `info` and `debug`
+/// the number of calls the release note lists (a level with 0 listed is banned in every form).
+fn assert_no_event_but_the_listed_calls(path: &str, warn: usize, info: usize, debug: usize) {
     let production: String = grpc_modes_production_files()
         .into_iter()
-        .find(|(path, _)| *path == "grpc_modes/enrolment.rs")
-        .expect("the corpus holds grpc_modes/enrolment.rs")
+        .find(|(candidate, _)| *candidate == path)
+        .unwrap_or_else(|| panic!("the corpus holds {path}"))
         .1
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    for forbidden in [
+    let mut forbidden: Vec<&str> = vec![
         "event!",
         "Level::",
         "log::",
         "println!",
         "eprintln!",
         "dbg!",
-        "debug!",
         "error!",
         "trace!",
         "warn!{",
         "info!{",
+        "debug!{",
         "warn! ",
         "info! ",
+        "debug! ",
         "warn![",
         "info![",
-    ] {
+        "debug![",
+    ];
+    if debug == 0 {
+        forbidden.push("debug!");
+    }
+    for forbidden in forbidden {
         assert_eq!(
             production.matches(forbidden).count(),
             0,
-            "`{forbidden}` in grpc_modes/enrolment.rs: an event the release note does not list"
+            "`{forbidden}` in {path}: an event the release note does not list"
         );
     }
     let calls = |name: &str| {
@@ -367,6 +483,51 @@ fn qa_the_enrolment_file_makes_no_event_but_the_seven_calls_of_the_release_note(
             })
             .count()
     };
-    assert_eq!(calls("warn!("), 5, "warn! calls");
-    assert_eq!(calls("info!("), 2, "info! calls");
+    assert_eq!(calls("warn!("), warn, "warn! calls in {path}");
+    assert_eq!(calls("info!("), info, "info! calls in {path}");
+    assert_eq!(calls("debug!("), debug, "debug! calls in {path}");
+}
+
+/// Whether a text (comments and literals blanked first) defines a declarative macro.
+fn defines_a_macro(text: &str) -> bool {
+    blank_comments_and_literals(text).contains("macro_rules!")
+}
+
+/// VEZHA-37 G1d QA (F-G2): an item made by a macro expansion in the root shadows a glob-exported name as silently as a
+/// written item (probe `macro`: `macro_rules! planted_gen { () => { pub(crate) fn command_reply_json(..) {..} } }
+/// planted_gen!();` in the root compiled with no word), and `defined_names` cannot see it, because it reads item heads,
+/// not expansions. No production file of the tree defines a macro today; this keeps it so (a macro that is wanted
+/// is a decision: it goes into the shadow guard's reading in the same commit).
+#[test]
+fn qa_no_production_file_of_the_grpc_modes_tree_defines_a_macro_the_shadow_guard_cannot_see() {
+    let files = grpc_modes_production_files();
+    assert!(files.len() >= 6, "the check saw {} files", files.len());
+    let defining: Vec<&str> = files
+        .iter()
+        .filter(|(_, text)| defines_a_macro(text))
+        .map(|(path, _)| *path)
+        .collect();
+    assert_eq!(
+        defining,
+        Vec::<&str>::new(),
+        "a production file defines a macro: the glob shadow guard does not read expansions"
+    );
+    // the detector sees a macro, and not one in a comment or a string
+    assert!(defines_a_macro("macro_rules! m { () => {} }\nm!();\n"));
+    assert!(!defines_a_macro(
+        "// macro_rules! m\nfn a() { let s = \"macro_rules! m\"; }\n"
+    ));
+}
+
+/// The events of the enrolment child: the seven calls of the G1c release note.
+#[test]
+fn qa_the_enrolment_file_makes_no_event_but_the_seven_calls_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/enrolment.rs", 5, 2, 0);
+}
+
+/// The events of the NATS and Redis dispatch child (VEZHA-37 G1d): the fourteen calls of the G1d release note,
+/// `warn!` six, `info!` seven, `debug!` one (`received NATS cmd message`), in no other form.
+#[test]
+fn qa_the_nats_dispatch_file_makes_no_event_but_the_fourteen_calls_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/nats_dispatch.rs", 6, 7, 1);
 }
