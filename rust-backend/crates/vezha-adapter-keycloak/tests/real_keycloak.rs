@@ -1049,3 +1049,147 @@ async fn forged_tokens_are_not_admins_on_the_real_key_set() {
     assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin);
     idp.delete_user(&admin, &id).await.unwrap();
 }
+
+// --------------------------------------------------------------------------------------- QA of O3: what the verifier relies on
+
+/// The raw token endpoint answer of the public client (the port returns the access and refresh tokens only; the id token is the QA's).
+async fn raw_tokens(email: &str) -> Value {
+    reqwest::Client::new()
+        .post(format!("{}/protocol/openid-connect/token", realm_issuer()))
+        .form(&[
+            ("grant_type", "password"),
+            ("client_id", PUBLIC_CLIENT),
+            ("username", email),
+            ("password", PASSWORD),
+            ("scope", "openid profile email"),
+        ])
+        .send()
+        .await
+        .expect("token endpoint")
+        .json()
+        .await
+        .expect("token endpoint body")
+}
+
+#[tokio::test]
+#[ignore = "needs a real Keycloak"]
+async fn qa_a_real_access_token_has_the_claims_the_hardened_check_needs() {
+    // `iss` is REQUIRED by the adapter (the reference accepted a token without one): a real Keycloak token always has it, equal to the
+    // realm's issuer. `nbf` is not validated by the adapter and NOT PRESENT in a real token (so validating it would change nothing
+    // for Keycloak). `typ` is `Bearer`.
+    setup().await;
+    let idp = real_identity();
+    let (id, token, admin) = user_with_token(&idp, "claims", true).await;
+    let claims = jwt_claims(&token);
+    assert_eq!(
+        claims["iss"],
+        realm_issuer(),
+        "iss is the issuer of the realm"
+    );
+    assert!(claims["exp"].is_u64() && claims["iat"].is_u64());
+    assert_eq!(claims["typ"], "Bearer");
+    assert!(
+        claims.get("nbf").is_none(),
+        "a real Keycloak access token carries no nbf: {claims}"
+    );
+    let header = jwt_header(&token);
+    assert_eq!(header["alg"], "RS256");
+    assert!(header["kid"].is_string());
+    assert!(
+        header.get("jku").is_none() && header.get("x5u").is_none() && header.get("jwk").is_none(),
+        "a real header names no other key source: {header}"
+    );
+    assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin);
+    idp.delete_user(&admin, &id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs a real Keycloak"]
+async fn qa_pinned_the_id_token_of_an_admin_is_an_admin_to_the_local_check_but_userinfo_refuses_it()
+{
+    // The local check reads the signature, the issuer, the expiry and the roles; it does not read `typ`. An ID token (`typ: ID`, signed
+    // with the realm's RS256 key, carrying the roles mapper's claim) therefore verifies as `Admin`. The backend reads userinfo FIRST
+    // and the real server refuses an ID token there (401): the order is what keeps it out. Pinned: a caller of `verify_admin_role`
+    // that does not read userinfo first (O3b must not reorder them) would take an ID token for an access token.
+    setup().await;
+    let idp = real_identity();
+    let (id, access, admin) = user_with_token(&idp, "idtoken", true).await;
+    let email = jwt_claims(&access)["email"].as_str().unwrap().to_string();
+    let tokens = raw_tokens(&email).await;
+    let id_token = tokens["id_token"]
+        .as_str()
+        .expect("an id token")
+        .to_string();
+    assert_eq!(jwt_claims(&id_token)["typ"], "ID");
+    assert_eq!(idp.verify_admin_role(&id_token).await, AdminVerdict::Admin);
+    let err = idp
+        .userinfo(&id_token)
+        .await
+        .expect_err("userinfo refuses an id token");
+    assert_eq!(
+        (err.step, err.kind),
+        (IdentityStep::Userinfo, IdentityErrorKind::Rejected)
+    );
+    // the refresh token (HS512, the realm's HMAC key) and a token of the master realm (another key set) are not admins
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    assert_eq!(idp.verify_admin_role(refresh).await, AdminVerdict::NotAdmin);
+    let master = reqwest::Client::new()
+        .post(format!(
+            "{}/realms/master/protocol/openid-connect/token",
+            base()
+        ))
+        .form(&[
+            ("grant_type", "password"),
+            ("client_id", "admin-cli"),
+            ("username", admin_user().as_str()),
+            ("password", admin_password().as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let master_token = master["access_token"].as_str().unwrap();
+    assert_eq!(
+        idp.verify_admin_role(master_token).await,
+        AdminVerdict::NotAdmin
+    );
+    idp.delete_user(&admin, &id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs a real Keycloak"]
+async fn qa_the_realm_publishes_an_encryption_key_and_verification_still_works() {
+    // Keycloak may list an RSA-OAEP key with `use: enc` in the key set; the adapter keeps every RSA key (it reads neither `use` nor
+    // `alg`, as the reference code did). Recorded on the real server; the signing key is the one a token names.
+    setup().await;
+    let idp = real_identity();
+    let jwks: Value = reqwest::Client::new()
+        .get(format!("{}/protocol/openid-connect/certs", realm_issuer()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let keys = jwks["keys"].as_array().expect("keys");
+    let uses: Vec<(String, String, String)> = keys
+        .iter()
+        .map(|k| {
+            (
+                k["kty"].as_str().unwrap_or("").to_string(),
+                k["use"].as_str().unwrap_or("").to_string(),
+                k["alg"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        uses.iter().any(|(kty, u, _)| kty == "RSA" && u == "sig"),
+        "{uses:?}"
+    );
+    println!("QA: the realm's key set (kty, use, alg): {uses:?}");
+    let (id, token, admin) = user_with_token(&idp, "enc", true).await;
+    assert_eq!(idp.verify_admin_role(&token).await, AdminVerdict::Admin);
+    idp.delete_user(&admin, &id).await.unwrap();
+}
