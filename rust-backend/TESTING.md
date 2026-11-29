@@ -36223,11 +36223,10 @@ Verdict on the guard: it does what it says against the accidents it was written 
 | tunnels: `run_terminal_session_with_audit` chooses `online` -> local, else `nats` -> relay, else closes the socket with a log | `open_tunnel`: same order, `Offline`+`Unrouted` for "no way" | yes for the choice; the loops differ a great deal (stall, reasons, input mode, silence watchdog): F4 |
 | `live_session_counts` | local only | **no**: F3 |
 
-### Release binary (the doubles are not in it)
 
 ### Arch mapping: one glob is enough, and what the gate does to a violation
 
-The merged tree: `scripts/ci/arch-gate.sh` **9465 in 192** (the baseline; the checker scans 527 files, 160 production, in 4 crates: the application crate is one of them), no slack, no new group: the O0 slice adds no finding. Per-file mapping is NOT needed: the one `[[module]] glob = ".../vezha-application/src/**"` maps all 21 files; with the glob removed the gate fails closed (P12: 22 new groups, `unmapped-file` for every file of the crate). Planted violations in a copy (`arch2.sh`; each file declared with `mod plant;` in `lib.rs`; every one is a NEW group, so the ratchet exits 1):
+The merged tree: `scripts/ci/arch-gate.sh` **9465 in 192** (the baseline; the checker scans 527 files, 160 production, in 4 crates: the application crate is one of them), no slack, no new group: the O0 slice adds no finding. Per-file mapping is NOT needed: the one `[[module]] glob = ".../vezha-application/src/**"` maps every production file of the crate (21 files, `testing/` included); with the glob removed the gate fails closed (P12: 22 new groups, `unmapped-file` for every file of the crate). Planted violations in a copy (`arch2.sh`; each file declared with `mod plant;` in `lib.rs`; every one is a NEW group, so the ratchet exits 1):
 
 | plant in `vezha-application/src/plant.rs` | rule that fires | gate |
 |---|---|---|
@@ -36254,4 +36253,63 @@ expires = "2027-02-25"   # at most 180 days ahead: renewed in each review until 
 
 (proven above: the plant goes from red to green and nothing else changes). The `expires` is a recurring chore; the lasting alternative is a new setting of the checker (`infra_allowed_files`), which is a change to `tools/arch-check`, an A-series slice and not O1's. Do NOT map the registry file to the `adapters` layer (every application use of it becomes an `application -> adapters` edge) and do not assemble the subjects from pieces to dodge the literal rule. `nats_auth.rs` permission patterns (38 `"vezha.` literals in 10 backend files today, all in the baseline) must come from the registry or be asserted equal to it in a test.
 
-(gate re-measurements, floors, leftovers: being measured, see the next commit)
+
+### Release binary (the doubles are not in it)
+
+`cargo build --release -p vezha-backend --locked` (5 min 41 s, 31.5 MB): `nm -C` finds **59** symbols of `vezha_application` (the positive control: `Ports`, the `Unwired` impls of every port, `Clock`) and **0** of `InMemoryBus`, `InMemoryCache`, `InMemoryAgents`, `InMemoryIdentity`, `RecordingMailer`, `ManualClock`, `port_contract_*` or `vezha_application::testing`; `strings -a` finds none of those names either. Together with `cargo tree` (only the feature `default` reaches the crate) and the guard's rule 7: no production build contains a double.
+
+### Gate re-measurements (merged tree `run8-o0-qa`, container `r8o0q-w`)
+
+| gate | result |
+|---|---|
+| plain tier (`backend-tests.sh plain`, container OFF every network (only `lo`), `env` shows 0 `VEZHA_TEST_*`, `FLOOR_SLACK=0`) | **2738 passed (floor 2738) in 10 test binaries**, 1968 ignored, snapshots unchanged, 239 s. First run (floor still 2731): 2738 passed in the sum but the tier STOPPED in the backend binary on `pg_pool_qa_tests::qa_the_storm_with_condemned_connections_still_ends_with_exactly_the_pools_size` ("plan coverage: [47, 205, ...]": the first action kind ran 47 times, the test wants more than 50; the host was at load average 40-70 from the other agents). Isolation: alone on the tip 3 of 3 passed (0.87 s each); the second full run, at load 30, passed everything. A load flake of a VEZHA-33 test the slice does not touch (the plan counts follow the scheduler); it is not on the known list: add `pg_pool_qa_tests::qa_the_storm_with_condemned_connections...` (and its sibling `qa_a_seeded_storm...`, same `counts` assertion) to it |
+| db tier (`backend-tests.sh db`, 8 threads, Postgres `r8o0q-pg` from `start-postgres.sh` with `max_connections=100`, bound 7200 s) | the backend binary: **1965 passed, 1 failed**, 2272 s of tests (39.5 min wall incl. the build of the db feature set); the failure is the KNOWN date test `grpc_ingress_tests::qa_d34d2_trace_tests::qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines`; cargo stops after a failing binary, so the two integration binaries ran by hand afterwards (`qa_a3_migrate_up` 1 passed, `qa_f2_binary_with_database` 1 passed): 1965 + 2 = 1967 passed + 1 known = **1968 = the floor** (unchanged, the slice adds no db test). Verified as the dev of the parallel branch did: the failing test alone, left and right split line by line, 106 lines each: the ONLY differing numbers are `expires=Some(1798588799)` (the golden) against `Some(1798502399)` (today, 2026-11-29): exactly 86 400 s, in 14 lines each; every statement count and every log line is identical. Not fixed (branch `run8-datefix`) |
+| agent tier | 786, NOT run: `git diff refactor/backend-hexagonal HEAD -- agent proto` is empty (nothing the agent tier compiles or reads changed) |
+| `scripts/ci/clippy-gate.sh backend` | **125 in 37**, baseline 125 in 37, no slack. The FIRST run said 126 in 38: `clippy::manual_is_multiple_of` in the QA's own `qa_mutants_tests.rs` (`n % 3 == 0`); fixed in `09700c04` (`is_multiple_of`) and re-run; the dev's code had none |
+| `cargo fmt --all --check` / `scripts/ci/fmt-gate.sh backend` | clean / OK |
+| `cargo check --workspace --all-targets --locked` | finished, no warning (4 min 30 s from cold, 1.5 s again after the fix) |
+| `scripts/ci/arch-gate.sh` | **9465 in 192**, the baseline, no slack (before and after the QA files); no baseline commit needed |
+| `scripts/ci/check-ci-guards.sh` | OK (item 11 of the dev next to D4's; `check-conformance-changes` SKIPPED in a work copy without a base branch, as on every integration) |
+| `scripts/ci/check-domain-deps.sh` + `test-domain-deps.sh` | OK, **132 cases** (D4's superset) |
+| `scripts/ci/check-application-deps.sh` + `--cargo-tree` + `test-application-deps.sh` | OK (also on the final tree with the QA files), `--cargo-tree` OK, self-test **139 cases** in 2 min |
+| `scripts/ci/audit-gate.sh` | backend 0 advisory entries (baseline 0), agent 13 (baseline 13): OK |
+| `scripts/ci/export-standalone.sh --check-only` | OK (321 files; the set is the same as main's: the application crate is not exported) |
+
+### Floors
+
+| | main `c9f392b5` | dev tip `aed1849c` on its base `424b3b0f` | merged `run8-o0-qa`, MEASURED |
+|---|---|---|---|
+| plain | 2658 | 2638 (2565 + 73 tests: 70 of the application crate, 3 of the wiring) | **2738** (= 2658 + 73 + 7 QA tests: nothing was summed, the gate printed 2738) |
+| db | 1968 | 1965 | **1968** (unchanged) |
+| agent / agent-windows-rdp | 786 / 81 | | 786 / 81 (not re-run, see above) |
+
+`ci/baselines/test-floor.txt` carries `plain 2738`, `db 1968`, `agent 786` (commit `e4e1c356`); `ci/public-export/repo-files/test-floor.txt` holds the agent line only: nothing to change. NOTE for the integrator: `refactor/backend-hexagonal` has moved to `2491fec9` (VEZHA-37 G1a, plain 2678) since this branch was cut from `c9f392b5`; the plain floor of the next merge is MEASURED again (expected 2678 + 80, not summed).
+
+### Test lists (`cargo test --workspace -- --list` and `-- --list --ignored`, sorted, main `c9f392b5` against the tip)
+
+Main: 4626 lines (2658 + 1968; `--ignored` 1968), tip 4706 (2738 + 1968; `--ignored` 1968). `comm -23` (only in main): **0** in both lists. `comm -13` (only in the tip): **80** in the full list (all plain: 13 `gateway_tests`, 11 `identity_tests`, 9 `testing_tests`, 9 `event_bus_tests`, 8 `cache_tests`, 7 `subjects_tests`, 7 `qa_mutants_tests`, 7 `ports_tests`, 6 `mailer_tests`, 3 `app_config_tests`) and 0 in the `--ignored` list. Only additions, no rename.
+
+### The QA's own code (added to the branch)
+
+* `rust-backend/crates/vezha-application/src/testing/contract_qa.rs` (feature `test-support`, like the other suites): `port_contract_event_bus_edges(bus, prefix)` and `port_contract_cache_expiry(cache, wait)` with the type `Wait`; both run unchanged on a double (`block_on`, the `ManualClock`) and on a real server (a runtime, a real sleep): GREEN on real NATS 2 and Redis 7.
+* `rust-backend/crates/vezha-application/src/qa_mutants_tests.rs`: 7 tests (`qa_*`) carrying the 11 broken doubles above.
+* Wire-up: `pub mod contract_qa` and the re-exports in `testing/mod.rs`, `mod qa_mutants_tests` in `lib.rs`. No production code of the slice or of the backend was changed.
+* NOT committed: the real-server harness (a scratch crate outside the workspace, deleted with the container) and the guard attack script; their results are the tables above, and the code is the adapter shape the O1 / O2 slices have to write anyway (a thin adapter over `async-nats` written like `execute_command_via_nats`, one over `redis` with the three commands). Recommendation to O1 / O2: take the two QA suites into the adapters' `port_contract` runs from day one.
+
+### Flakes and load
+
+The host ran at a load average of 30-70 from the other agents for the whole review. One flake (above, `pg_pool_qa_tests`, plain tier, load); the db tier ran once to completion with the one known date failure; no loaded rounds were run (the slice changes no runtime code path: nothing reads a port).
+
+### Leftovers and cleanup
+
+* Containers `r8o0q-w`, `r8o0q-nats`, `r8o0q-redis` (both `--rm`) and `r8o0q-pg` (`--rm`) stopped; `r8o0q-w` removed by name (no `-f`). The trees `/w`, `/wq`, `/wm`, `/wa`, `/h`, `/gt*` lived in the work container and went with it (no recursive `rm` was issued).
+* `cargo clean` of `/target/r8o0q`, `/target/r8o0q-dev`, `/target/r8o0q-h`, `/target/r8o0q-arch`, `/target/r8o0q-rel`, `/target/r8o0q-chk`, `/target/r8o0q-light`; the logs under `/target/r8o0q-logs` deleted by file name. The volumes `vezha-shared-cargo` and `vezha165-target` and every other agent's container and directory were left alone; no volume removed, no builder prune.
+* The scratchpad sub-directory (job scripts, the harness crate, the section drafts, `attack.out`) was deleted by explicit file names.
+* Hook-blocked leftovers: see the final report of the run (none expected).
+* Branch `run8-o0-qa` only, in the harness worktree; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
+
+### Verdict: APPROVE WITH NOTES
+
+What is right: the crate does what O0 promises and nothing more. It adds code and moves none (M1); no call site reads a port (grep) and the unwired answers are typed and fail closed; the dependency rule holds in four independent ways (manifest, lock, `cargo tree`, source text) and the arch gate maps the crate with one glob, refuses an edge to the backend, a client crate, a literal or SQL inside it, and fails closed on an unmapped file; the doubles agree with a real NATS 2 (156 subject-matching pairs, both bus suites, request / no-responders / cancel / second-reply) and a real Redis 7 (both cache suites, NX, ttl, the byte values) on everything the contract says; the release binary holds no double; every gate of the merged tree is at its floor.
+
+What must happen before the slice that depends on it: **F1 to F4** are cheap in O0 and costly later (a doc that says the opposite of what the call sites do, one error variant, one counting rule, the tunnel end reason): do them in a follow-up commit on the dev branch before O1 is cut. F5 and F6 are for the briefs of O2 and O1 / O2 / O4. The rest are holes in doubles and guards that the QA suites and the notes above already narrow. If the architect reads F1 to F4 as part of "the ports exist" (AC1), the verdict becomes REQUEST CHANGES for those four items only; nothing in the slice is unsafe to merge as it stands.
