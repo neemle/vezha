@@ -1,0 +1,70 @@
+//! The application crate of the Vezha backend (VEZHA-36 O0): the OUTBOUND PORTS of the hexagon, the traits through
+//! which the use cases reach everything outside the process (the agents, the message bus, the cache, the identity
+//! provider, the mail relay and the clock), and the in-memory doubles that stand in for the adapters in tests.
+//!
+//! The dependency rule (rulebook 201.1, `ci/arch/architecture.toml`): this crate depends on `vezha-domain` and on
+//! `async-trait`, `bytes`, `uuid`; on no runtime, driver, framework or integration client. The adapters
+//! (`vezha-adapter-nats`, `-redis`, `-keycloak`, `-smtp`, later) depend on THIS crate and implement the traits; the
+//! backend crate holds them as `Arc<dyn ..>` in ONE field, [`Ports`], and is the only place that names an adapter.
+//! `scripts/ci/check-application-deps.sh` pins the rule (manifest, `Cargo.lock`, the text of the source).
+//!
+//! Nothing here is wired into a call site yet: O0 only creates the ports. Slices O1..O5 move the implementations out
+//! of the backend, one integration each, behind facade functions that keep their name and signature.
+//!
+//! Errors are plain enums (no `anyhow`, no `thiserror`): each failure says WHICH step failed and HOW, and the caller
+//! maps that to its own answer (an HTTP code, a log line). Texts that reach an operator are the adapter's; texts that
+//! reach a caller are the caller's.
+
+#![forbid(unsafe_code)]
+
+pub mod cache;
+pub mod clock;
+pub mod error;
+pub mod event_bus;
+pub mod gateway;
+pub mod identity;
+pub mod mailer;
+pub mod ports;
+pub mod subjects;
+mod unwired;
+
+pub use cache::{CacheError, CacheStore, NonceClaim};
+pub use clock::Clock;
+pub use error::NotWired;
+pub use event_bus::{BusError, BusMessage, EventBus, Subscription};
+pub use gateway::{
+    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, LiveSessionCounts, Route,
+    RoutingGateway, SessionId, Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelRx, TunnelTx,
+};
+pub use identity::{
+    AdminToken, AdminVerdict, IdentityAdmin, IdentityError, IdentityErrorKind, IdentityStep,
+    IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier, UserProfile,
+};
+pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
+pub use ports::Ports;
+pub use subjects::{Subject, SubjectError, SubjectPattern};
+
+/// The in-memory doubles and the contract suites (feature `test-support`, and in this crate's own tests).
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
+
+#[cfg(test)]
+mod cache_tests;
+#[cfg(test)]
+mod event_bus_tests;
+#[cfg(test)]
+mod gateway_tests;
+#[cfg(test)]
+mod identity_tests;
+#[cfg(test)]
+mod mailer_tests;
+#[cfg(test)]
+mod ports_tests;
+#[cfg(test)]
+mod qa_fix_mutants_tests;
+#[cfg(test)]
+mod qa_mutants_tests;
+#[cfg(test)]
+mod subjects_tests;
+#[cfg(test)]
+mod testing_tests;

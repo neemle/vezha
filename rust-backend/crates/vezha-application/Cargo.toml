@@ -1,0 +1,29 @@
+[package]
+name = "vezha-application"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-36 O0: the application crate of the hexagon (rulebook 201, 201.1; layer `application` of ci/arch/architecture.toml):
+# the OUTBOUND PORTS (traits owned by the application: AgentGateway, EventBus, CacheStore, IdentityAdmin / TokenVerifier,
+# Mailer, Clock) and, from the later slices, the use cases over them. Allowed dependencies: `vezha-domain` (the only edge
+# to another crate of the workspace: application -> domain), `async-trait`, `bytes` and `uuid` (no features) and nothing
+# else. In particular NO async runtime (not even `tokio` with `sync`: the in-memory doubles and the contract suites below
+# run on a hand-written executor in `testing::exec`, so the crate stays runtime-free and an adapter chooses its own), no
+# database driver or ORM, no web / gRPC framework and no integration client (`async-nats`, `redis`, `reqwest`,
+# `jsonwebtoken`, `lettre`): those belong to the adapter crates (VEZHA-36 O1..O4, VEZHA-35).
+# scripts/ci/check-application-deps.sh pins this (manifest, Cargo.lock entry and the text of the source).
+
+[features]
+default = []
+# The in-memory doubles of every port and the contract suites (`port_contract_<port>`) an adapter runs against its own
+# implementation and against the double (VEZHA-36 AC3). Adapter crates turn it on in their [dev-dependencies] only; the
+# dependency guard refuses it in a normal dependency table (a double compiled into the production binary).
+test-support = []
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+# No `features` key: the ids come in as arguments, there is no random source in this crate (`v4` would bring getrandom).
+uuid = { workspace = true }
+vezha-domain = { path = "../vezha-domain" }

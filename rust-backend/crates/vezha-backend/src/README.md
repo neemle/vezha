@@ -9,7 +9,8 @@ directories below. Every moved item is `pub(crate)` and reachable through `crate
 | Domain | Where |
 |---|---|
 | start-up, `MODE` dispatch, `AppConfig`, `build_app_state`, aux modes, utility commands | `bootstrap/` (`modes.rs`, `config.rs`, `business_api.rs`, `enrolment_ingress.rs`, `utility.rs`, `schema.rs` = the business schema SQL) |
-| `AppState`, the entities, `OidcConfig` | `app_state.rs` |
+| `AppState`, the entities, `OidcConfig`; `AppState::ports` (`Arc<vezha_application::Ports>`, built in ONE place: `unwired_ports()`, the real clock and every other port not wired until O1..O5) and `BackendClock` | `app_state.rs` |
+| the outbound ports (`AgentGateway`, `EventBus`, `CacheStore`, `IdentityAdmin` / `TokenVerifier`, `Mailer`, `Clock`), `Ports`, the in-memory doubles and the contract suites `port_contract_<port>` (feature `test-support`, dev-dependencies only) | the crate `crates/vezha-application` (VEZHA-36 O0; layer `application`; deps: `vezha-domain`, `async-trait`, `bytes`, `uuid`, pinned by `scripts/ci/check-application-deps.sh`). Nothing in this crate calls a port yet; the adapters (O1..O5) replace the placeholders |
 | router and the layers (`csrf_guard`, client IP, refusal log) | `http/router.rs`, `http/middleware.rs` |
 | login, OIDC exchange, JWKS, admin role check; cookies, CSRF, auth helpers | `http/auth.rs`, `http/auth_support.rs` |
 | clusters, members, invitations | `http/clusters.rs` |

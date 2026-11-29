@@ -1,0 +1,55 @@
+//! [`Ports`]: every outbound port in ONE struct, held by `AppState` as `ports: Arc<Ports>` (VEZHA-36 O0). A later slice
+//! that adds a port appends a field here and never touches `AppState`; the composition root builds the value in ONE place
+//! (`AppState` assembly in the backend).
+
+use std::sync::Arc;
+
+use crate::cache::CacheStore;
+use crate::clock::Clock;
+use crate::event_bus::EventBus;
+use crate::gateway::AgentGateway;
+use crate::identity::{IdentityAdmin, TokenVerifier};
+use crate::mailer::Mailer;
+use crate::unwired::Unwired;
+
+/// The outbound ports of the application, each as a trait object.
+///
+/// An integration that the configuration leaves out (`NATS_URL`, `REDIS_CONNECTION`, `SMTP_*` unset) is still a field: its
+/// adapter answers every call with the port's `NotConfigured` error, which the caller treats as it treats `None` today.
+#[derive(Clone)]
+pub struct Ports {
+    /// What time it is.
+    pub clock: Arc<dyn Clock>,
+    /// The event bus (NATS).
+    pub bus: Arc<dyn EventBus>,
+    /// The cache (Redis).
+    pub cache: Arc<dyn CacheStore>,
+    /// The identity provider's admin side (Keycloak).
+    pub identity_admin: Arc<dyn IdentityAdmin>,
+    /// What a presented access token says (Keycloak).
+    pub token_verifier: Arc<dyn TokenVerifier>,
+    /// The mail relay (SMTP).
+    pub mailer: Arc<dyn Mailer>,
+    /// The way to the agents (the hub, the relay).
+    pub agents: Arc<dyn AgentGateway>,
+}
+
+impl Ports {
+    /// Ports with the real clock (the composition root's) and every other port NOT WIRED: each call fails with
+    /// [`crate::NotWired`] naming the port and the operation (see `unwired.rs` for the two infallible answers). This is the
+    /// value `AppState` carries while no slice has replaced a port; a slice replaces ITS field after construction
+    /// (`Ports { bus: adapter, ..Ports::unwired(clock) }`). There is deliberately no constructor that fills the ports with
+    /// the in-memory doubles in a build without the `test-support` feature.
+    pub fn unwired(clock: Arc<dyn Clock>) -> Ports {
+        let unwired = Arc::new(Unwired);
+        Ports {
+            clock,
+            bus: unwired.clone(),
+            cache: unwired.clone(),
+            identity_admin: unwired.clone(),
+            token_verifier: unwired.clone(),
+            mailer: unwired.clone(),
+            agents: unwired,
+        }
+    }
+}
