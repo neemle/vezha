@@ -36502,7 +36502,6 @@ None of the known timing flakes (`a_token_revoked_or_a_server_switched_off_durin
 * Hook-blocked leftovers: none of mine (a `/target/r8g1aq-bt` of the G1a QA, 4 MB, is still there and is not mine).
 * Branch `run8-int4` only (cut from `refactor/backend-hexagonal` `c9f392b5`), in the harness worktree `worktree-agent-afae6a33bebba1eaa`; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
 
-<<<<<<< HEAD
 ## VEZHA-37 G1b
 
 Slice G1b of VEZHA-37 (the first real cut of `grpc_modes.rs`; architect handoff `8105f489`, the cut order of the VEZHA-34 D2 review on comment `8b036787`, the instructions of `## VEZHA-37 G1a` and `## VEZHA-37 G1a QA`): the inline `proof_work` test module goes to the END of the file, and the POLICY CLUSTER moves into its own child module `grpc_modes/policy.rs`. A pure move: no behaviour change, no test added, renamed or removed (the sorted test lists of main and of the tip are byte-identical). Branch `run8-g1b`, cut from `refactor/backend-hexagonal` (`2491fec9`: G1a integrated, VEZHA-34 D1..D4 / D3b, VEZHA-25 wave A and hardening, VEZHA-59). Nothing is pushed; no tracker ticket; `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path. GitHub CI is unavailable: everything ran in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory, `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), offline, `--locked`, `FLOOR_SLACK=0`, from a `git archive` copy of the tree streamed in with `tar` (no bind mount of the repository), ONE target sub-directory `/target/r8g1b` for the work tree and `/target/r8g1b-mut` for the plant copy (the gates, the arch tool and the release build had their own: `/target/r8g1b-gates`, `/target/r8g1b-rel`), Postgres `r8g1b-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net` (`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`). The host has no `python3`: the mover and its verifier ran in the container.
@@ -36657,7 +36656,6 @@ All on the committed tree (the sources of the tip, `e7bf3684` and the two `basel
 
 * Expected conflicts with the slices in flight: `ci/arch/baseline.txt` (the `grpc_modes.rs` rows and the new `policy.rs` rows: re-run `arch-gate.sh --refresh --allow-increase` on the merged tree, per-rule sums as in "Arch delta"), `src/README.md` (the gRPC row of the module map and the corpus chapter), this file. The test floors do not move (plain 2678, db 1968). `grpc_modes.rs` itself changes only in its import block, its module declarations and the cut; the D5 rename (`alerting::AlertRule` -> `EvaluatorRule`), O0 and PG0b do not touch the moved code.
 * `grpc_ingress_tests/qa_d34d2_trace_expected.txt` changes in the 32 target texts of its `log:` lines (commit 8); the date-fix dev's change to the same test is in other lines (the expiry offsets). If both land, the golden must say `vezha_backend::grpc_modes::policy:` on every line but the last `ERROR` line.
-=======
 
 
 ## VEZHA-36 O0 QA and TL review
@@ -37022,4 +37020,3 @@ expires = "2027-02-25"   # at most 180 days ahead: renewed in each review until 
 * F4: the terminal loop maps `TunnelEnd` to what it does after the relay loop: `Stalled` -> `tell_stalled_browser`; `AgentEndedSession` / `AgentStreamEnded` -> `tell_browser_agent_side_over(.., ended_session)`; and sends no `stop` after `AgentStreamEnded`.
 
 **M1 (all slices):** F12 (the expiry boundary instant differs by one instant between the double and Redis) is a note; F16 (object safety, `Send` bounds) needs nothing.
->>>>>>> refactor/backend-hexagonal
