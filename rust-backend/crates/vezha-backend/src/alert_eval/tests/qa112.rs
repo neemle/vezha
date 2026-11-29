@@ -16,7 +16,7 @@ fn dim_of(mount: &str) -> String {
     compute_dim_hash(&labels(&[("mount", mount)]))
 }
 
-fn breach(rule: &AlertRule, avg: f64, hash: &str) -> Option<RuleTrigger> {
+fn breach(rule: &EvaluatorRule, avg: f64, hash: &str) -> Option<RuleTrigger> {
     evaluate_threshold(rule, avg).map(|severity| RuleTrigger {
         rule: rule.clone(),
         severity,
@@ -26,7 +26,7 @@ fn breach(rule: &AlertRule, avg: f64, hash: &str) -> Option<RuleTrigger> {
 }
 
 /// The breach the fold keeps after `points` (average, hash), in this order.
-fn kept(rule: &AlertRule, points: &[(f64, &str)]) -> Option<(Severity, u64, String)> {
+fn kept(rule: &EvaluatorRule, points: &[(f64, &str)]) -> Option<(Severity, u64, String)> {
     let mut triggers = HashMap::new();
     for (avg, hash) in points {
         if let Some(t) = breach(rule, *avg, hash) {
@@ -55,7 +55,7 @@ fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
 }
 
 /// The fold gives one answer for every order of `points`; returns it.
-fn one_answer(rule: &AlertRule, points: &[(f64, &str)]) -> (Severity, u64, String) {
+fn one_answer(rule: &EvaluatorRule, points: &[(f64, &str)]) -> (Severity, u64, String) {
     let mut seen = None;
     for order in permutations(points) {
         let got = kept(rule, &order).unwrap_or_else(|| panic!("no breach in {order:?}"));
@@ -324,7 +324,7 @@ fn sample_for(targets: &[f64], n: usize) -> f64 {
 struct Driver<'a> {
     w: &'a World,
     windows: ClusterWindows,
-    rules: Vec<AlertRule>,
+    rules: Vec<EvaluatorRule>,
     tracks: Vec<(&'static str, Vec<f64>)>,
     sent: usize,
 }
@@ -332,7 +332,7 @@ struct Driver<'a> {
 impl<'a> Driver<'a> {
     async fn start(
         w: &'a World,
-        rules: Vec<AlertRule>,
+        rules: Vec<EvaluatorRule>,
         tracks: Vec<(&'static str, Vec<f64>)>,
     ) -> Driver<'a> {
         let windows = ClusterWindows::new();

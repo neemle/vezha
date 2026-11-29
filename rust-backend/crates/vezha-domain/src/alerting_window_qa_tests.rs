@@ -960,8 +960,9 @@ fn qa_the_window_sizes_a_caller_may_hand_the_public_shard() {
         assert_eq!(average, Some(2.0), "window {window}");
         assert_eq!(shard.inconsistency(), None);
     }
-    // a size that cannot be allocated would be the caller's error (the shard has no clamp, the runner has); a push that is
-    // REFUSED never builds a ring, so it answers whatever the size and leaves the shard consistent
+    // (until VEZHA-34 D5 a size that cannot be allocated was the caller's error: the shard had no bound, the runner had; the
+    // shard bounds it at MAX_WINDOW_SAMPLES now, see `alerting_window_clamp_tests.rs`.) A push that is REFUSED never builds a
+    // ring, so it answers whatever the size and leaves the shard consistent
     let mut shard = Shard::new(1, 1, 0);
     let s = Sample {
         value: 1.0,

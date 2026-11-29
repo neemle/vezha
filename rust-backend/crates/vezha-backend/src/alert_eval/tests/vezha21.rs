@@ -21,7 +21,7 @@ use crate::alert_window::harness::{Both, Rng, stream};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-fn rules() -> Vec<AlertRule> {
+fn rules() -> Vec<EvaluatorRule> {
     let cluster = Uuid::from_u128(0xC1);
     let mut rules = Vec::new();
     for (metric, comparator, warn, crit, filter, group) in [
@@ -99,11 +99,11 @@ fn decided(triggers: &HashMap<Uuid, RuleTrigger>, verdicts: &Verdicts) -> Decide
         .collect();
     t.sort();
     let mut v: Vec<_> = verdicts
-        .rules
+        .rules()
         .iter()
         .map(|(id, verdict)| {
-            let mut breaching: Vec<String> = verdict.breaching.iter().cloned().collect();
-            let mut clear: Vec<String> = verdict.clear.iter().cloned().collect();
+            let mut breaching: Vec<String> = verdict.breaching().iter().cloned().collect();
+            let mut clear: Vec<String> = verdict.clear().iter().cloned().collect();
             breaching.sort();
             clear.sort();
             (*id, breaching, clear)
@@ -114,7 +114,7 @@ fn decided(triggers: &HashMap<Uuid, RuleTrigger>, verdicts: &Verdicts) -> Decide
 }
 
 /// Whether some rule of `rules` names the metric (the evaluator gives a window only to those).
-fn referenced(rules: &[AlertRule], metric: &MetricPoint) -> bool {
+fn referenced(rules: &[EvaluatorRule], metric: &MetricPoint) -> bool {
     rules.iter().any(|r| r.metric_key == metric.metric_key)
 }
 
@@ -258,7 +258,7 @@ fn message(
 /// `judge_message` asks for. Returns the metric keys it asked for, and each one's answer.
 fn judge_into(
     windows: &ClusterWindows,
-    rules: &[AlertRule],
+    rules: &[EvaluatorRule],
     telemetry: &TelemetryAccepted,
 ) -> Vec<(String, Option<f64>)> {
     let cluster_id = telemetry.cluster_id.unwrap();
@@ -284,7 +284,7 @@ fn judge_into(
     asked
 }
 
-fn rules_for(metrics: &[&str]) -> Vec<AlertRule> {
+fn rules_for(metrics: &[&str]) -> Vec<EvaluatorRule> {
     metrics
         .iter()
         .map(|m| {
@@ -357,7 +357,7 @@ fn a_metric_that_becomes_referenced_starts_cold_and_reports_at_its_third_sample(
 
 fn answer_of_for(
     windows: &ClusterWindows,
-    rules: &[AlertRule],
+    rules: &[EvaluatorRule],
     seq: u64,
 ) -> Vec<(String, Option<f64>)> {
     judge_into(

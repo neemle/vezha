@@ -200,7 +200,7 @@ async fn stored(w: &World, ago_secs: i64, metadata: Option<&str>) {
         .unwrap();
 }
 
-async fn fire_on(w: &World, db: &PgPool, rule: &AlertRule, dim: &str) {
+async fn fire_on(w: &World, db: &PgPool, rule: &EvaluatorRule, dim: &str) {
     fire_incident(
         db,
         &w.met_pool,

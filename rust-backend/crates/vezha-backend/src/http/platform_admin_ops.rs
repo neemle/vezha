@@ -1,6 +1,7 @@
 // VEZHA-37: the platform-admin operations: geo-blocks, customers, vacuum (slice H7).
 
 use crate::*;
+use vezha_domain::entities::{GeoBlock, GlobalGeoBlock};
 use vezha_domain::licensing::is_valid_license_level;
 use vezha_domain::validation::{
     is_valid_geo_level, is_valid_global_block_type, is_valid_ip_policy,

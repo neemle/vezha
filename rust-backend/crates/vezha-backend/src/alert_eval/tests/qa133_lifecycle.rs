@@ -8,7 +8,13 @@
 
 use super::*;
 
-async fn send(w: &World, windows: &ClusterWindows, rules: &[AlertRule], seq: &mut u64, value: f64) {
+async fn send(
+    w: &World,
+    windows: &ClusterWindows,
+    rules: &[EvaluatorRule],
+    seq: &mut u64,
+    value: f64,
+) {
     *seq += 1;
     let telemetry = w.telemetry("server_id", *seq, &[("cpu.total", &[], value)]);
     evaluate(
@@ -24,7 +30,7 @@ async fn send(w: &World, windows: &ClusterWindows, rules: &[AlertRule], seq: &mu
 }
 
 /// The rows, events and messages so far, one line each, sorted, ids replaced.
-async fn trace(w: &World, rule: &AlertRule, label: &str, out: &mut Vec<String>) {
+async fn trace(w: &World, rule: &EvaluatorRule, label: &str, out: &mut Vec<String>) {
     let mut lines: Vec<String> = Vec::new();
     let incidents = w
         .biz

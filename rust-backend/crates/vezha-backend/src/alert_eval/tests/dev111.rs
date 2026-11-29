@@ -22,7 +22,7 @@ pub(super) const MARGIN_SECS: i32 = 20;
 
 /// A group of two rules (`cpu.total`, `mem.used_pct`, each 300 s of its own cooldown, so a window
 /// that follows the RULES instead of the group is told apart) whose own cooldown is `cooldown`.
-pub(super) async fn group_of_two(w: &World, cooldown: i32) -> (Uuid, Vec<AlertRule>) {
+pub(super) async fn group_of_two(w: &World, cooldown: i32) -> (Uuid, Vec<EvaluatorRule>) {
     let group = Uuid::new_v4();
     w.biz
         .execute(
@@ -54,7 +54,7 @@ pub(super) async fn group_of_two(w: &World, cooldown: i32) -> (Uuid, Vec<AlertRu
 }
 
 /// The group fires on a message that breaches every rule of it (critical cpu 99, warning memory 85).
-pub(super) async fn fire_groups(w: &World, rules: &[AlertRule]) {
+pub(super) async fn fire_groups(w: &World, rules: &[EvaluatorRule]) {
     let mut triggers = HashMap::new();
     triggers.insert(rules[0].id, trigger(&rules[0], Severity::Crit, 99.0));
     triggers.insert(rules[1].id, trigger(&rules[1], Severity::Warn, 85.0));
@@ -82,7 +82,7 @@ pub(super) async fn age_all(w: &World, secs: i32) {
 
 /// One auto-resolve pass of a message whose verdict on each rule is `(rule, breached)`; a rule
 /// that is not listed was not evaluated on it (indeterminate).
-pub(super) async fn resolve_with(w: &World, verdicts_of: &[(&AlertRule, bool)]) {
+pub(super) async fn resolve_with(w: &World, verdicts_of: &[(&EvaluatorRule, bool)]) {
     let mut verdicts = Verdicts::default();
     for (rule, breached) in verdicts_of {
         verdicts.record(rule.id, "default", *breached);

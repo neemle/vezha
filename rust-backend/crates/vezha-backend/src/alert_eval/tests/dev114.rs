@@ -70,7 +70,7 @@ impl<'a> Counted<'a> {
         self.loads.load(Ordering::SeqCst)
     }
 
-    async fn get(&self, cluster: Uuid) -> Vec<AlertRule> {
+    async fn get(&self, cluster: Uuid) -> Vec<EvaluatorRule> {
         rules_through(
             &self.cache,
             cluster,
@@ -216,7 +216,7 @@ impl Routes {
     }
 
     /// What the evaluator of this process sees now (and caches).
-    async fn seen(&self, cluster: Uuid) -> Vec<AlertRule> {
+    async fn seen(&self, cluster: Uuid) -> Vec<EvaluatorRule> {
         load_rules_cached(&self.biz_pool, cluster).await
     }
 
@@ -381,7 +381,12 @@ async fn the_evaluator_uses_an_edited_rule_at_once_after_the_hook_and_not_before
     w.channels().await;
     let windows = ClusterWindows::new();
     // one message of 60 % CPU, evaluated against the rules the cache gives now
-    async fn step(w: &World, windows: &ClusterWindows, cluster: Uuid, seq: u64) -> Vec<AlertRule> {
+    async fn step(
+        w: &World,
+        windows: &ClusterWindows,
+        cluster: Uuid,
+        seq: u64,
+    ) -> Vec<EvaluatorRule> {
         let rules = load_rules_cached(&w.biz_pool, cluster).await;
         let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 60.0)]);
         evaluate(

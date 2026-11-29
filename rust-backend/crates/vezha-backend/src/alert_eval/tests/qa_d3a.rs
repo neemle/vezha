@@ -38,7 +38,7 @@ fn message(points: &[(&str, f64)]) -> TelemetryAccepted {
     }
 }
 
-fn rule_of(comparator: &str, warn: (bool, i32), crit: (bool, i32)) -> AlertRule {
+fn rule_of(comparator: &str, warn: (bool, i32), crit: (bool, i32)) -> EvaluatorRule {
     let mut rule = rule_with(comparator, None, None);
     rule.warn_enabled = warn.0;
     rule.warn_threshold = warn.1;
@@ -48,7 +48,7 @@ fn rule_of(comparator: &str, warn: (bool, i32), crit: (bool, i32)) -> AlertRule 
 }
 
 /// The breach `judge_message` keeps for the rule: `(severity, value, mount)`.
-fn kept(rule: &AlertRule, points: &[(&str, f64)]) -> Option<(Severity, f64, String)> {
+fn kept(rule: &EvaluatorRule, points: &[(&str, f64)]) -> Option<(Severity, f64, String)> {
     let (triggers, _) = judge_message(std::slice::from_ref(rule), &message(points), |metric, _| {
         Some(metric.value)
     });
@@ -66,7 +66,7 @@ fn kept(rule: &AlertRule, points: &[(&str, f64)]) -> Option<(Severity, f64, Stri
 fn qa_d3a_the_worst_breach_comes_from_the_threshold_of_the_level_each_breach_reached() {
     // (rule, the label sets of the message, the winner). Each case is also run with the points in the other order.
     type Case = (
-        AlertRule,
+        EvaluatorRule,
         Vec<(&'static str, f64)>,
         (Severity, f64, &'static str),
     );

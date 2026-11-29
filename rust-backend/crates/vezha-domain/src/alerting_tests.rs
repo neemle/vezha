@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 /// An evaluator rule with the given comparator and thresholds (`(enabled, threshold)` per level).
-fn rule(comparator: &str, warn: (bool, i32), crit: (bool, i32)) -> AlertRule {
-    AlertRule {
+fn rule(comparator: &str, warn: (bool, i32), crit: (bool, i32)) -> EvaluatorRule {
+    EvaluatorRule {
         id: Uuid::from_u128(0xa1),
         user_id: Uuid::from_u128(0xa2),
         cluster_id: Uuid::from_u128(0xa3),

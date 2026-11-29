@@ -1,4 +1,7 @@
 use crate::*;
+use vezha_domain::entities::{
+    AlertRule, Cluster, GeoBlock, GlobalGeoBlock, Incident, NotificationChannel, Server, User,
+};
 
 pub(crate) fn user_from_row(row: &tokio_postgres::Row) -> User {
     User {

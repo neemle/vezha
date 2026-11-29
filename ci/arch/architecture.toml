@@ -11,7 +11,8 @@
 # therefore a measure of the work the split has to do, not a verdict on a finished design: the baseline records
 # them and the ratchet keeps them from growing. When the split creates crates (vezha-domain, vezha-application,
 # vezha-adapter-*), add a [[crate]] entry for each and move the [[module]] globs with the files. vezha-domain exists
-# since VEZHA-34 D1 (the crate is the layer: Cargo enforces its edges, the module list below keeps the rest).
+# since VEZHA-34 D1 (the crate is the layer: Cargo enforces its edges, the module list below keeps the rest);
+# vezha-adapter-postgres since VEZHA-35 PG0b.
 #
 # Test code has no layer: it is exempt from the layer rules and from the size limit. A file is test code only when
 # every way the module tree reaches it goes through a `#[cfg(test)]` declaration (`#[cfg(any(test, ..))]` and
@@ -123,6 +124,16 @@ name = "vezha-application"
 path = "rust-backend/crates/vezha-application"
 layer = "application"
 
+# VEZHA-35 PG0b: the Postgres adapter, the ONE crate that may name the ORM (diesel, diesel-async) and its pool (deadpool). Its
+# dependency rule is stronger than the forbid lists below (those name the crates the checker knows and keep the other layers
+# and the backend away from them): scripts/ci/check-adapter-postgres-deps.sh is the closed list (allowed crates, the pinned
+# feature sets, the lock, no other workspace crate naming the ORM), run by check-ci-guards.sh in every Rust job. It depends on
+# vezha-domain (and, once VEZHA-36 O0 lands, on vezha-application); never on the backend, never on another adapter.
+[[crate]]
+name = "vezha-adapter-postgres"
+path = "rust-backend/crates/vezha-adapter-postgres"
+layer = "adapters"
+
 # VEZHA-36 O1a: the NATS adapter (`NatsEventBus`: the EventBus port over async-nats). The crate that may name `async-nats` next to the
 # backend, which still uses it at every call site until O1b moves them (then the backend's `async-nats` dependency is removed and the
 # guard's allowance for it with it). Edges: adapters -> application + domain only (closed set above), never the backend, never another
@@ -151,6 +162,21 @@ reason = "the domain is synchronous and pure; async runtime types belong to the 
 layers = ["adapters"]
 crates = ["axum", "tonic"]
 reason = "an adapter implements an outbound port; it must not depend on the inbound frameworks"
+
+# VEZHA-35 PG0b (orchestrator decision of 2026-11-29: ORM = diesel + diesel-async): the ORM, its pool and the migration facility
+# live in vezha-adapter-postgres ONLY. The forbid is per LAYER, so it covers every crate of the three layers that must not
+# name them, the backend crate included (it does not use them; the Cargo.toml check of this rule is what fails a
+# `diesel = ..` line in vezha-backend). Another adapter crate is covered by the closed list of
+# scripts/ci/check-adapter-postgres-deps.sh (rule 5: no other workspace crate names them).
+[[forbid]]
+layers = ["domain", "application", "backend"]
+crates = ["diesel", "diesel_async", "diesel_migrations", "deadpool", "deadpool_runtime", "bb8", "mobc", "r2d2", "deadpool_postgres"]
+reason = "VEZHA-35: the ORM (diesel, diesel-async), its pool (deadpool) and the migration facility are the Postgres adapter's alone; the other layers and the backend go through the persistence ports"
+
+[[forbid]]
+layers = ["adapters", "backend"]
+crates = ["sea_orm", "sea_orm_migration", "sea_query", "sqlx"]
+reason = "VEZHA-35: the ORM decision is diesel; the second ORM / query-builder candidates of the PG0 intake must not come in by another route (domain and application already forbid them above)"
 
 # ---------------------------------------------------------------------------------------------- module -> layer
 # Path globs relative to the repository root; each production file must match EXACTLY ONE entry (none = the
@@ -327,6 +353,40 @@ note = "notification delivery: SMTP (lettre), Telegram and webhook (reqwest)"
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/notify/**"
 layer = "adapters"
+
+# The Postgres adapter crate (VEZHA-35 PG0b): ONE entry per production file on purpose (a file a later slice adds is an
+# `unmapped-file` until it is decided here, as with mcp/). The crate is single-layer, so for `same_layer = "deny"` its files
+# are one module (tools/arch-check: `uniform` crates). The raw-SQL counter `raw-sql-in-adapter` (sql_adapter_globs) is 0 for
+# all of them: the pool, the error mapping and the transaction helper hold no statement text (the DSL and declared functions).
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/lib.rs"
+layer = "adapters"
+note = "the crate root: the module list and the re-exports (VEZHA-35 PG0b)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/config.rs"
+layer = "adapters"
+note = "PgConfig: the backend's connection string and pool settings as a value; the .NET form normalised (copy of the backend's rule)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/error.rs"
+layer = "adapters"
+note = "RepoError, produced in one place from diesel's error (SQLSTATE 23505 / 23503 / 23502 / 57014, closed connection)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"
+layer = "adapters"
+note = "the single-flight reconnect: one attempt at a time, the shared failure answer, the hold-off, the caller-class bounds (VEZHA-214 / 251)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/pool.rs"
+layer = "adapters"
+note = "PgPool: diesel-async on deadpool behind the gate; PooledConn with the condemn rule; health (SELECT 1)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/tx.rs"
+layer = "adapters"
+note = "the per-transaction timeouts through the declared function set_config(.., true)"
 
 # -- application: use cases, workers, guards ---------------------------------------------------------------------
 [[module]]

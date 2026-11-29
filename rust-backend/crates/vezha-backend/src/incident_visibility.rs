@@ -13,7 +13,8 @@
 
 use uuid::Uuid;
 
-use crate::{ApiError, AuthContext, Incident, db_error, get_member_role_db};
+use crate::{ApiError, AuthContext, db_error, get_member_role_db};
+use vezha_domain::entities::Incident;
 
 // VEZHA-34 D4: the view itself (`IncidentVisibility`, `for_role`, `bound_user`: the ladder of who sees which incidents) is
 // `vezha_domain::access::IncidentVisibility`. The SQL condition each view selects by stays here, as a method of this trait

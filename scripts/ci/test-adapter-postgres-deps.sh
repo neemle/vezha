@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# Self-test of scripts/ci/check-adapter-postgres-deps.sh (VEZHA-35 PG0b): the dependency rule of the Postgres adapter
+# crate against PLANTED evasions. The real tree must pass; every plant below must make the script fail; a few harmless
+# variants must keep it green (no false alarm on the shapes the crate really has).
+#
+#   test-adapter-postgres-deps.sh
+#
+# Runs on a copy (mktemp directory, removed on exit) of the manifests, the lock and the build-script probe of the crate
+# through ADAPTER_DEPS_ROOT, so the working tree is never touched; no compile, no cargo. Needs bash, awk, sed and python3
+# (3.11+, tomllib: the script under test reads the manifests as TOML). Exit 0 when every case behaves as expected.
+#
+# What the script does NOT see (documented, not asserted here): a banned crate reached through an ALLOWED crate's feature
+# that is not in this crate's manifest (that is the --cargo-tree mode's job: it reads the features cargo resolves, and
+# CI runs the cargo-tree proof where cargo is available); source text (`extern crate`, a macro that names a crate): without
+# a dependency entry such a line does not compile.
+# shellcheck disable=SC2016
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+set -uo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+script=${ADAPTER_DEPS_SCRIPT:-$root/scripts/ci/check-adapter-postgres-deps.sh}   # the override is for the mutation run of this self-test
+src_crate="$root/rust-backend/crates/vezha-adapter-postgres"
+[ -f "$script" ] && [ -f "$src_crate/Cargo.toml" ] || { echo "test-adapter-postgres-deps: the script or the crate is missing" >&2; exit 2; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+p="$tmp/tree"
+d="$p/rust-backend/crates/vezha-adapter-postgres"
+ws="$p/rust-backend/Cargo.toml"
+lock="$p/rust-backend/Cargo.lock"
+adapter="$d/Cargo.toml"
+backend="$p/rust-backend/crates/vezha-backend/Cargo.toml"
+fail=0
+total=0
+
+reset() {
+  rm -rf "$p"
+  mkdir -p "$d/src" "$p/rust-backend/crates/vezha-backend/src" "$p/rust-backend/crates/vezha-domain" "$p/rust-backend/crates/mock-agent"
+  cp "$root/rust-backend/Cargo.lock" "$lock"
+  cp "$root/rust-backend/Cargo.toml" "$ws"
+  cp "$src_crate/Cargo.toml" "$adapter"
+  cp "$src_crate/src/lib.rs" "$d/src/lib.rs"
+  cp "$root/rust-backend/crates/vezha-backend/Cargo.toml" "$backend"
+  cp "$root/rust-backend/crates/vezha-domain/Cargo.toml" "$p/rust-backend/crates/vezha-domain/Cargo.toml"
+  cp "$root/rust-backend/crates/mock-agent/Cargo.toml" "$p/rust-backend/crates/mock-agent/Cargo.toml"
+  mkdir -p "$p/rust-backend/.cargo"
+  [ ! -f "$root/rust-backend/.cargo/config.toml" ] || cp "$root/rust-backend/.cargo/config.toml" "$p/rust-backend/.cargo/config.toml"
+}
+
+# run the script on the tree as it is now: sets out / rc
+run() {
+  out=$(ADAPTER_DEPS_ROOT="$p" bash "$script" 2>&1)
+  rc=$?
+}
+# check NAME green|red [needle]: the script on the current tree
+check() {
+  local name=$1 want=$2 needle=${3:-}
+  total=$((total + 1))
+  run
+  if [ "$want" = green ]; then
+    if [ "$rc" -eq 0 ]; then echo "ok   green: $name"; else echo "FAIL green: $name (exit $rc): $(printf '%s' "$out" | head -n 2)"; fail=$((fail + 1)); fi
+  elif [ "$rc" -eq 1 ] && { [ -z "$needle" ] || printf '%s' "$out" | grep -qF -- "$needle"; }; then
+    echo "ok   red:   $name"
+  else
+    echo "FAIL red:   $name (exit $rc, needle '$needle'): $(printf '%s' "$out" | head -n 3)"
+    fail=$((fail + 1))
+  fi
+}
+# the script could not do its job: exit 2
+check_rc2() {
+  local name=$1
+  total=$((total + 1))
+  run
+  if [ "$rc" -eq 2 ]; then echo "ok   exit 2: $name"; else echo "FAIL exit 2: $name (exit $rc): $(printf '%s' "$out" | head -n 2)"; fail=$((fail + 1)); fi
+}
+# add_dep FILE TABLE LINE: insert LINE right after the `[TABLE]` header of FILE
+add_line() { sed -i "/^\[$2\]\$/a $3" "$1"; }
+# a package block appended to the lock
+lock_add_package() { printf '\n[[package]]\nname = "%s"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' "$1" >>"$lock"; }
+# add a dependency NAME to the lock entry of package PKG
+lock_add_dep() {
+  awk -v pkg="$1" -v dep="$2" '
+    $0 == "name = \"" pkg "\"" { f = 1 }
+    f && /^dependencies = \[/ { print; print " \"" dep "\","; f = 0; next }
+    { print }
+  ' "$lock" >"$lock.new" && mv "$lock.new" "$lock"
+}
+
+# ---- green: the real tree and harmless variants
+reset
+check "the real tree" green
+reset
+sed -i 's|^# The pool crate|# chrono is banned; a sqlx / openssl-sys / pq-sys mention in a COMMENT is not a dependency\n# The pool crate|' "$adapter"
+check "banned names inside a comment" green
+reset
+add_line "$adapter" dependencies 'vezha-application = { path = "../vezha-application" }'
+check "the sibling crate vezha-application (the closed edge set: adapters -> application, domain)" green
+reset
+sed -i 's|^tokio = { workspace = true, features = \["net", "io-util", "time", "sync", "macros", "rt-multi-thread"\] }|tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "macros", "rt-multi-thread", "test-util"] }|' "$adapter"
+check "another feature of tokio (not pinned) in the dev table" green
+reset
+rm -rf "$d"
+check "a tree without the adapter crate is skipped" green
+
+# ---- red: a banned crate in every place a dependency can hide
+for crate in chrono aws-lc-rs openssl openssl-sys native-tls pq-sys tokio-postgres sqlx sea-orm bb8 deadpool-postgres diesel-migrations reqwest; do
+  reset
+  add_line "$adapter" dependencies "$crate = \"1\""
+  check "$crate in [dependencies]" red "'$crate'"
+done
+reset
+add_line "$adapter" dev-dependencies 'chrono = "0.4"'
+check "chrono in [dev-dependencies]" red "dev-dependencies"
+reset
+printf '\n[build-dependencies]\nchrono = "0.4"\n' >>"$adapter"
+check "chrono in [build-dependencies]" red "build-dependencies"
+reset
+printf '\n[build-dependencies]\ncc = "1"\n' >>"$adapter"
+check "any build dependency (none are allowed)" red "'cc'"
+reset
+printf "\n[target.'cfg(unix)'.dependencies]\nchrono = \"0.4\"\n" >>"$adapter"
+check "chrono under a target table" red "chrono"
+reset
+printf "\n[target.'cfg(windows)'.dev-dependencies]\nopenssl = \"0.10\"\n" >>"$adapter"
+check "openssl under a target dev table" red "openssl"
+reset
+printf '\n[dependencies.chrono]\nversion = "0.4"\ndefault-features = false\n' >>"$adapter"
+check "chrono as a [dependencies.NAME] table" red "chrono"
+reset
+printf '\n[dev-dependencies.chrono]\nversion = "0.4"\n' >>"$adapter"
+check "chrono as a [dev-dependencies.NAME] table" red "chrono"
+reset
+add_line "$adapter" dependencies 'chrono = {'
+sed -i '/^chrono = {$/a \  version = "0.4",\n  default-features = false,\n}' "$adapter"
+# a newline inside an inline table is TOML 1.1: Cargo's parser may accept it, tomllib (1.0) does not, so the script FAILS CLOSED
+# (exit 2: it cannot read the manifest) instead of passing what it cannot see
+check_rc2 "chrono as a multi-line inline table (TOML 1.1): unreadable, fail closed"
+reset
+printf '\n[dev_dependencies]\nchrono = "0.4"\n' >>"$adapter"
+check "chrono under the underscore spelling dev_dependencies" red "chrono"
+reset
+add_line "$adapter" dependencies 'dates = { package = "chrono", version = "0.4" }'
+check "chrono behind a renamed package" red "renames its package"
+reset
+add_line "$adapter" dependencies 'pool = { package = "bb8", version = "0.9" }'
+check "bb8 behind a renamed package" red "bb8"
+reset
+add_line "$adapter" dependencies 'oops = { package = "diesel_migrations", version = "2" }'
+check "diesel_migrations behind a renamed package" red "diesel-migrations"
+reset
+add_line "$adapter" dependencies 'serde = "1"'
+check "a crate that is simply not on the closed list (serde)" red "'serde'"
+reset
+add_line "$adapter" dependencies 'anyhow = { workspace = true }'
+check "a workspace-inherited crate that is not on the list (anyhow)" red "'anyhow'"
+reset
+add_line "$adapter" dependencies 'time = "0.3"'
+check "time as a NORMAL dependency (dev only)" red "'time'"
+
+# ---- red: the feature sets of diesel / diesel-async / deadpool
+for feature in chrono numeric network-address postgres r2d2 uuid-compat 128-column-tables; do
+  reset
+  sed -i "s|\"32-column-tables\"\]|\"32-column-tables\", \"$feature\"]|" "$adapter"
+  check "diesel with the extra feature $feature" red "diesel: effective features"
+done
+reset
+sed -i 's|, "32-column-tables"\]|]|' "$adapter"
+check "diesel without 32-column-tables (a feature of the pinned set removed)" red "missing"
+reset
+sed -i '/^diesel = /s|default-features = false, ||' "$adapter"
+check "diesel with default features on" red "default-features = false"
+reset
+sed -i '/^diesel-async = /s|"deadpool"\]|"deadpool", "bb8"]|' "$adapter"
+check "diesel-async with the bb8 feature" red "diesel-async: effective features"
+reset
+sed -i '/^deadpool = /s|"rt_tokio_1"\]|"rt_tokio_1", "rt_async-std_1"]|' "$adapter"
+check "deadpool with another runtime" red "deadpool: effective features"
+reset
+sed -i '/^diesel = /s|^diesel = .*$|diesel = "2"|' "$adapter"
+check "diesel as a bare version (default features on, no feature set)" red "diesel"
+# workspace-inherited features
+reset
+add_line "$ws" workspace.dependencies 'diesel = { version = "=2.4.0", default-features = false, features = ["postgres_backend", "chrono"] }'
+sed -i '/^diesel = /s|^diesel = .*$|diesel = { workspace = true, features = ["postgres_backend", "time", "uuid", "serde_json", "32-column-tables"] }|' "$adapter"
+check "chrono smuggled through the workspace entry that the adapter inherits" red "chrono"
+reset
+add_line "$ws" workspace.dependencies 'diesel = { version = "=2.4.0", features = ["postgres_backend", "time", "uuid", "serde_json", "32-column-tables"] }'
+sed -i '/^diesel = /s|^diesel = .*$|diesel = { workspace = true }|' "$adapter"
+check "default features on through an inherited workspace entry" red "default-features = false"
+reset
+add_line "$ws" workspace.dependencies 'diesel = { version = "=2.4.0", default-features = false, features = ["chrono"] }'
+check "a workspace entry of diesel with chrono that the adapter does not inherit (whoever inherits it later)" red "[workspace.dependencies] diesel"
+reset
+add_line "$ws" workspace.dependencies 'diesel = { version = "=2.4.0", default-features = false, features = ["postgres_backend", "time", "uuid", "serde_json", "32-column-tables"] }'
+sed -i '/^diesel = /s|^diesel = .*$|diesel = { workspace = true }|' "$adapter"
+check "the pinned set carried entirely by the workspace entry (a harmless refactor)" green
+reset
+add_line "$ws" workspace.dependencies 'dates = { version = "0.4", package = "chrono" }'
+check "a workspace entry that renames chrono" red "rename of the banned crate"
+reset
+add_line "$ws" workspace.dependencies 'dates = { version = "0.4", package = "chrono" }'
+add_line "$adapter" dependencies 'dates = { workspace = true }'
+check "the adapter inherits a workspace entry that renames chrono" red "chrono"
+reset
+add_line "$adapter" dependencies 'ghost = { workspace = true }'
+check "workspace = true for an entry the workspace does not have" red "no such entry"
+
+# ---- red: the other manifest keys
+reset
+printf '\n[features]\ndefault = []\nwide = ["diesel/chrono"]\n' >>"$adapter"
+check "a [features] entry that turns chrono on in diesel" red "diesel/chrono"
+reset
+printf '\n[features]\ndefault = ["x"]\nx = []\n' >>"$adapter"
+check "a non-empty default feature" red "'default'"
+reset
+printf '\n[features]\ndefault = []\nwide = ["deadpool/rt_async-std_1"]\n' >>"$adapter"
+check "a [features] entry that turns a deadpool feature on" red "deadpool/rt_async-std_1"
+reset
+add_line "$adapter" dependencies 'tracing-extra = { version = "1", optional = true }'
+check "an optional dependency" red "optional"
+reset
+sed -i '/^diesel = /s|^diesel = {|diesel = { git = "https://example.invalid/diesel.git",|' "$adapter"
+check "diesel from a git source" red "git"
+reset
+add_line "$adapter" dependencies 'vezha-domain-fork = { path = "../elsewhere" }'
+check "a path dependency that is not a sibling crate" red "path"
+reset
+sed -i 's|^edition.workspace = true|edition.workspace = true\nbuild = "build.rs"|' "$adapter"
+check "a build key" red "build"
+reset
+printf 'fn main() {}\n' >"$d/build.rs"
+check "a build.rs file" red "build.rs"
+reset
+printf '\n[patch.crates-io]\ndiesel = { path = "../forks/diesel" }\n' >>"$ws"
+check "a [patch] of diesel in the workspace manifest" red "[patch]"
+reset
+printf '\n[patch.crates-io]\nchrono = { git = "https://example.invalid/chrono" }\n' >>"$ws"
+check "a [patch] of chrono in the workspace manifest" red "[patch]"
+# QA F1 (VEZHA-35 PG0b QA): provenance. A patch or a source other than the registry under crates that are on no list
+reset
+printf '\n[patch.crates-io]\ndiesel_derives = { git = "https://example.invalid/diesel_derives" }\n' >>"$ws"
+check "a [patch] of the diesel_derives proc-macro (a crate under the ORM that is on no list)" red "no patch or replacement"
+reset
+printf '\n[patch.crates-io]\nsqlstate = { path = "../forks/sqlstate" }\n' >>"$ws"
+check "a [patch] of sqlstate" red "no patch or replacement"
+reset
+printf '\n[replace]\n"syn:3.0.10" = { git = "https://example.invalid/syn" }\n' >>"$ws"
+check "a [replace] of syn" red "no patch or replacement"
+reset
+sed -i '/^name = "sqlstate"$/,/^checksum/ s#^source = .*#source = "git+https://example.invalid/sqlstate\#abc"#' "$lock"
+check "the lock takes sqlstate from a git source" red "only the crates.io registry is allowed"
+reset
+sed -i '/^name = "diesel_derives"$/,/^checksum/ s#^source = .*#source = "sparse+https://example.invalid/index/"#' "$lock"
+check "the lock takes diesel_derives from another registry" red "only the crates.io registry is allowed"
+reset
+printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "https://example.invalid/index"\n' >"$p/rust-backend/.cargo/config.toml"
+check "a cargo config that replaces the crates.io source" red "source replacement"
+reset
+printf '[patch.crates-io]\nsqlstate = { path = "x" }\n' >"$p/rust-backend/.cargo/config.toml"
+check "a cargo config that patches a crate" red "source replacement or patch"
+
+# ---- red: another workspace crate names the ORM
+reset
+add_line "$backend" dependencies 'diesel = "2"'
+check "the backend depends on diesel" red "vezha-backend/Cargo.toml"
+reset
+add_line "$backend" dependencies 'diesel-async = { version = "0.10", default-features = false }'
+check "the backend depends on diesel-async" red "diesel-async"
+reset
+printf '\n[dev-dependencies]\ndeadpool = "0.13"\n' >>"$p/rust-backend/crates/mock-agent/Cargo.toml"
+check "mock-agent depends on deadpool in its dev table" red "deadpool"
+reset
+add_line "$backend" dependencies 'db = { package = "diesel-async", version = "0.10" }'
+check "the backend depends on diesel-async under another name" red "diesel-async"
+reset
+add_line "$backend" dependencies 'dbwrap = { workspace = true }'
+add_line "$ws" workspace.dependencies 'dbwrap = { package = "diesel", version = "2.4" }'
+check "the backend inherits a workspace entry that is diesel under another name" red "diesel"
+reset
+add_line "$p/rust-backend/crates/vezha-domain/Cargo.toml" dependencies 'bb8 = "0.9"'
+check "the domain crate gets a second pool crate" red "bb8"
+
+# ---- red: the lock
+reset
+lock_add_dep vezha-adapter-postgres chrono
+check "the lock entry of the adapter lists chrono" red "depends on 'chrono'"
+reset
+lock_add_package chrono
+check "the lock lists a chrono package" red "banned crate 'chrono'"
+reset
+lock_add_package openssl-sys
+check "the lock lists openssl-sys" red "openssl-sys"
+reset
+lock_add_package aws-lc-rs
+check "the lock lists aws-lc-rs" red "aws-lc-rs"
+reset
+lock_add_package pq-sys
+check "the lock lists pq-sys" red "pq-sys"
+reset
+lock_add_package sqlx-core
+check "the lock lists sqlx-core" red "sqlx-core"
+reset
+lock_add_package sea-orm
+check "the lock lists sea-orm" red "sea-orm"
+reset
+lock_add_dep vezha-adapter-postgres tokio-postgres
+check "the lock entry of the adapter depends directly on tokio-postgres" red "tokio-postgres"
+reset
+lock_add_dep vezha-backend diesel
+check "the lock entry of the backend depends on diesel" red "vezha-backend"
+reset
+lock_add_dep vezha-domain deadpool
+check "the lock entry of the domain depends on deadpool" red "vezha-domain"
+reset
+sed -i 's|^name = "vezha-adapter-postgres"$|name = "vezha-adapter-elsewhere"|' "$lock"
+check "the lock has no entry for the adapter" red "no package vezha-adapter-postgres"
+
+# ---- the script cannot do its job
+reset
+printf 'this is = not [ valid toml\n' >"$adapter"
+check_rc2 "an unparsable manifest is exit 2, not a pass"
+reset
+rm "$lock"
+check_rc2 "a missing Cargo.lock is exit 2"
+
+echo
+if [ "$fail" -eq 0 ]; then
+  echo "test-adapter-postgres-deps: OK ($total cases)"
+  exit 0
+fi
+echo "test-adapter-postgres-deps: $fail of $total cases FAILED" >&2
+exit 1

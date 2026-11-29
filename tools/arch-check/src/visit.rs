@@ -21,6 +21,8 @@ pub struct CrateInfo {
     pub top_names: BTreeSet<String>,
     /// Layer of each top-level module (None: test or unmapped).
     pub top_layer: BTreeMap<String, Option<String>>,
+    /// Every mapped file of the crate is in the layer of the crate itself: for `same_layer = "deny"` the crate is ONE module.
+    pub uniform: bool,
 }
 
 /// (description, layer, identity) of what a path points at.
@@ -338,13 +340,20 @@ impl<'a> Visitor<'a> {
             Some(layer) => (
                 format!("module {name}"),
                 layer.clone(),
-                format!("{}::{name}", self.ci.name_norm),
+                if self.ci.uniform {
+                    format!("{}::", self.ci.name_norm)
+                } else {
+                    format!("{}::{name}", self.ci.name_norm)
+                },
             ),
             None => self.root_target(),
         }
     }
 
     fn source_id(&self) -> String {
+        if self.ci.uniform {
+            return format!("{}::", self.ci.name_norm);
+        }
         format!(
             "{}::{}",
             self.ci.name_norm,

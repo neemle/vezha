@@ -911,17 +911,21 @@ and `bytes`; nothing else. The `[[forbid]]` list of the arch gate names the crat
 ORM, axum, tonic, the integration clients); `scripts/ci/check-domain-deps.sh` is the closed list: it reads the manifest (every
 dependency of a normal or build table is allowed, the two E1 crates are `optional = true`, no `package =` rename, the feature
 `default` is empty), the `vezha-domain` entry of `rust-backend/Cargo.lock` and the text of the production source (no clock read,
-no `async fn` / `.await`, no tokio / anyhow / std::env / fs / net / process / thread). It needs no cargo, so `check-ci-guards.sh` runs
+no `async fn` / `.await`, no tokio / anyhow / std::env / fs / net / process / thread / os / io, no `extern crate`, no aliased or globbed `std`,
+no print macro, no `.elapsed(`; since VEZHA-34 D5 (QA-D4-02) the scan reads each file as ONE joined text and the `std::{..}` groups with
+balanced braces, so a group or a path that rustfmt wrapped over several lines is read like the one-line form; since the D5 QA the `*_tests.rs`
+exemption is sound in EVERY file: a `mod x_tests;` of any file, and a `#[path = "..._tests.rs"]` module under any name, must carry `#[cfg(test)]`,
+a `#[path]` with `..` is refused, and `i . elapsed ()`, `async{` and `. await` are read like their usual spelling). It needs no cargo, so `check-ci-guards.sh` runs
 it (item 10) in every Rust job through `setup-rust.sh`; `check-domain-deps.sh --cargo-tree` is the same rule against
 `cargo tree -p vezha-domain -e normal --prefix none --depth 1` (a local proof). It also pins the backend's clock facade
 `src/datetime.rs` (mapped to the `domain` layer, so the arch gate does not look at the clock it reads) to its four clock
-functions, the feature `test-support` to `[dev-dependencies]`, and `uuid` to NO `features` key (in the domain
-manifest and in the workspace entry it inherits: `v4` brings `getrandom`, and `--cargo-tree` also looks at the whole tree, not only
-depth 1, for `getrandom` / `rand`; VEZHA-34 D3a QA); the `[features]` table of the domain manifest may configure a feature of the
+functions, the feature `test-support` to `[dev-dependencies]`, and `uuid` to NO `features` key in the workspace entry it inherits and
+to the one feature `serde` in the domain manifest (`v4` brings `getrandom`, and `--cargo-tree` also looks at the whole tree, not only
+depth 1, for `getrandom` / `rand`; VEZHA-34 D3a QA; the `serde` feature since D5, for the telemetry payload: it brings the serde crates and no random source); the `[features]` table of the domain manifest may configure a feature of the
 two E1 crates only (`crate/feature` and `crate?/feature` entries for `serde_json`, `sha2`, `uuid`, `time` would turn a feature on in
 the production build that no dependency entry shows), a trailing comment is not read as manifest text and a
 `[dev-dependencies.NAME]` table counts like any other (VEZHA-34 D3a2 QA); `--cargo-tree` also asks, with every feature of the crate on
-(inverted `cargo tree -i`), that `serde_json` resolves `alloc` only and `uuid` `default` / `std` only. With the feature `postgres` the
+(inverted `cargo tree -i`), that `serde_json` resolves `alloc` only and `uuid` `default` / `std` / `serde` only. With the feature `postgres` the
 tree DOES hold `getrandom` / `rand` / `chacha20` (through `postgres-types` -> `postgres-protocol`, exception E1: no domain code calls them,
 and no tokio / mio / socket2 comes with them); that tree is not asserted free of them. `scripts/ci/test-domain-deps.sh` is its self-test
 (planted violations on a copy; run by the baseline-governance step of `ci.yml`). **E1**: `impl ToSql / FromSql for Timestamp /
@@ -930,6 +934,27 @@ baseline keeps the one `forbidden-crate` group of `vezha-domain/Cargo.toml` and 
 `vezha-domain/src/datetime.rs` as its record. Sunset: when the ORM adapter maps `Timestamp` <-> `time::OffsetDateTime` at the
 row boundary (VEZHA-35 PG2+), the feature, the two optional dependencies and both groups go. The domain reads no clock: `now`
 and `unix_now` live in the backend facade `src/datetime.rs`.
+
+**The Postgres adapter crate has a closed dependency list** (VEZHA-35 PG0b). `rust-backend/crates/vezha-adapter-postgres` (layer
+`adapters`) is the ONE crate that may name the ORM: `diesel` 2.4 and `diesel-async` 0.10 on `deadpool` 0.13, each with
+`default-features = false` and exactly the feature set the DSL coverage spike measured (`diesel`: `postgres_backend`, `time`, `uuid`,
+`serde_json`, `32-column-tables`; `diesel-async`: `postgres`, `deadpool`; `deadpool`: `managed`, `rt_tokio_1`), plus `tokio`,
+`tracing` and the sibling crates `vezha-domain` / `vezha-application`; dev: `time`, `uuid`, `serde_json`; no build dependency.
+The `[[forbid]]` entries of `ci/arch/architecture.toml` keep diesel, deadpool and the migration facility out of the domain, the
+application and the backend layers (the backend crate included: a `diesel = ..` line in `vezha-backend/Cargo.toml` is a
+`forbidden-crate` finding); `scripts/ci/check-adapter-postgres-deps.sh` is the closed list. It PARSES the manifests (python3 3.11+,
+`tomllib`: multi-line tables, dotted keys, `[target.*]` and dev / build tables, a `package =` rename, a `workspace = true`
+entry whose features come from `[workspace.dependencies]`, an `optional` dependency, a git or foreign path source all count),
+checks the effective feature sets, a `[features]` entry that configures another crate, a build script, any `[patch]` or `[replace]` at all (QA F1), a source replacement or patch in `rust-backend/.cargo/config.toml`,
+that no other workspace crate names the ORM or its pool, and the lock (every package from the crates.io registry, QA F1; the entry of the adapter; the lock-wide bans: chrono,
+aws-lc-rs, openssl, native-tls, pq-sys, sqlx*, sea-orm*, ...). `check-ci-guards.sh` runs it (item 11) in every Rust job;
+`--cargo-tree` is the same rule against the resolved graph and the features cargo resolves (a local proof);
+`scripts/ci/test-adapter-postgres-deps.sh` is its self-test (88 cases, planted evasions on a copy; run by the baseline-governance
+step of `ci.yml`). TLS to the database is not in the crate (the backend has none: `sslmode=disable`); a connector is its own
+slice with its own dependency intake. The database tier (`scripts/ci/backend-tests.sh db`) runs the adapter's `#[ignore]`d tests
+too: `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored`. `tools/arch-check` treats a crate whose every mapped file is
+in the crate's own layer as ONE module for `same_layer = "deny"` (the Postgres adapter has several files); a crate that mixes layers
+(the backend) keeps the module-to-module rule.
 
 **Owner checklist for the architecture gate** (settings and files this repository cannot change by itself):
 
