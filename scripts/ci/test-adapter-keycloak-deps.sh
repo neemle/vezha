@@ -439,6 +439,126 @@ mkdir -p "$p/rust-backend/crates/other"
 printf '[package]\nname = "other"\nversion = "0.1.0"\n[dependencies]\nvezha-adapter-keycloak = { path = "../vezha-adapter-keycloak" }\n' >"$p/rust-backend/crates/other/Cargo.toml"
 check "a tree without the adapter whose other crates only NAME it as a dependency is skipped" green
 
+# ---- QA of O3: the evasions the first version of this guard let through (each was planted by the independent review and passed)
+reset
+sed -i 's/\.redirect(redirect_policy())//' "$d/src/http.rs"
+check "QA: the .redirect(..) call removed from the client builder (reqwest's default policy), Policy::custom kept as dead code" red ".redirect("
+reset
+sed -i 's/\.redirect(redirect_policy())//' "$d/src/http.rs"
+printf '\nfn _dead() -> reqwest::redirect::Policy { reqwest::redirect::Policy::custom(|a| a.stop()) }\n' >>"$d/src/http.rs"
+check "QA: ... and a second dead Policy::custom next to it" red ".redirect("
+reset
+sed -i 's/\.redirect(redirect_policy())/.redirect(redirect_policy()).redirect(redirect_policy())/' "$d/src/http.rs"
+check "QA: two .redirect( calls in the builder (harmless: the rule asks for at least one)" green
+reset
+sed -i 's/^use reqwest::redirect::{Attempt, Policy};/use reqwest::redirect::{Attempt, Policy, Policy as P};/' "$d/src/http.rs"
+printf '\nfn _x() -> reqwest::redirect::Policy { P::limited(10) }\n' >>"$d/src/http.rs"
+check "QA: Policy::limited through a use-alias (P::limited)" red "::limited"
+reset
+printf '\nuse reqwest::redirect::Policy::{limited};\nfn _x() -> reqwest::redirect::Policy { limited(10) }\n' >>"$d/src/http.rs"
+check "QA: Policy::{limited} imported by braces" red "Policy::"
+reset
+sed -i 's/^use reqwest::redirect::{Attempt, Policy};/use reqwest::redirect as r;/' "$d/src/http.rs"
+check "QA: the redirect module under an alias (use reqwest::redirect as r)" red "redirect as"
+reset
+sed -i 's/^use reqwest::redirect::{Attempt, Policy};/use reqwest::redirect::*;/' "$d/src/http.rs"
+check "QA: a glob import of reqwest::redirect" red "redirect::*"
+reset
+printf '\nfn _other() -> reqwest::Client { reqwest::Client::new() }\n' >>"$d/src/provider.rs"
+check "QA: a second client, reqwest::Client::new() (default redirect policy)" red "Client::new"
+reset
+printf '\nfn _other() -> reqwest::Client { reqwest::Client::default() }\n' >>"$d/src/provider.rs"
+check "QA: a second client, reqwest::Client::default()" red "Client::default"
+reset
+printf '\nasync fn _other(u: &str) { let _ = reqwest::get(u).await; }\n' >>"$d/src/provider.rs"
+check "QA: the free function reqwest::get (a default client per call)" red "reqwest::get"
+reset
+printf '\nfn _other() { let _ = reqwest::Client::builder().build(); }\n' >>"$d/src/provider.rs"
+check "QA: a second Client::builder() outside http.rs (no redirect rule)" red "builds a reqwest client"
+reset
+printf '\nfn _other() { let _ = reqwest::ClientBuilder::new(); }\n' >>"$d/src/oidc.rs"
+check "QA: ClientBuilder::new()" red "ClientBuilder"
+reset
+printf '\nfn _leak(t: &str) { use std::io::Write; let _ = std::io::stdout().write_all(t.as_bytes()); }\n' >>"$d/src/provider.rs"
+check "QA: a token to stdout through std::io::Write" red "stdout"
+reset
+printf '\nfn _leak(t: &str) { use std::io::Write; let _ = writeln!(std::io::stderr(), "{t}"); }\n' >>"$d/src/provider.rs"
+check "QA: a token to stderr through writeln!(std::io::stderr())" red "stderr"
+reset
+printf 'pub fn evil(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder { b.danger_accept_invalid_certs(true) }\n' >"$d/evil.rs"
+printf '\n#[path = "../evil.rs"]\nmod evil;\n' >>"$d/src/lib.rs"
+check "QA: a #[path] module outside src/ that holds a danger switch" red "#[path"
+reset
+printf 'pub fn evil(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder { b.danger_accept_invalid_certs(true) }\n' >"$d/evil.rs"
+printf '\ninclude!("../evil.rs");\n' >>"$d/src/lib.rs"
+check "QA: include!(..) of a file outside src/" red "include!"
+reset
+printf '\nconst _T: &str = include_str!("../Cargo.toml");\n' >>"$d/src/provider.rs"
+check "QA: include_str! in the source" red "include_str!"
+reset
+printf '\nfn _p(c: reqwest::ClientBuilder) -> reqwest::ClientBuilder { c.proxy(reqwest::Proxy::all("http://x.invalid:3128").unwrap()) }\n' >>"$d/src/provider.rs"
+check "QA: a proxy of its own (.proxy(Proxy::all(..)))" red "proxy"
+reset
+printf '\nfn _p(c: reqwest::ClientBuilder) -> reqwest::ClientBuilder { c.resolve("keycloak", "10.0.0.9:80".parse().unwrap_or_else(|_| unreachable!())) }\n' >>"$d/src/provider.rs"
+check "QA: a resolver override (.resolve(host, addr))" red "resolve"
+reset
+printf '\nfn _t(t: &str) { let _ = std::net::TcpStream::connect("x.invalid:80"); let _ = t; }\n' >>"$d/src/provider.rs"
+check "QA: a raw std::net socket" red "std::net"
+reset
+printf '\nfn _t(t: &str) { let _ = std::fs::write("/tmp/t", t); }\n' >>"$d/src/provider.rs"
+check "QA: a token written to a file (std::fs)" red "std::fs"
+reset
+printf '\nfn _t() -> Option<String> { std::env::var("HOME").ok() }\n' >>"$d/src/provider.rs"
+check "QA: the process environment read from the adapter (std::env)" red "std::env"
+reset
+printf '\nfn _t(t: &str) { panic!("{t}"); }\n' >>"$d/src/provider.rs"
+check "QA: panic!(\"{token}\") in a production file" red "panic!"
+reset
+printf '\nfn _t(r: Result<u8, u8>) -> u8 { r.unwrap() }\n' >>"$d/src/verify.rs"
+check "QA: .unwrap() in a production file" red "unwrap"
+reset
+printf '\nfn _t(r: Result<u8, u8>) -> u8 { r.expect("x") }\n' >>"$d/src/verify.rs"
+check "QA: .expect(..) in a production file" red "expect"
+reset
+printf '\nfn _t(r: Option<u8>) -> u8 { r.unwrap_or(0) }\n' >>"$d/src/verify.rs"
+check "QA: unwrap_or is not unwrap (harmless)" green
+reset
+printf '\nfn _t(r: Result<u8, u8>) -> u8 { r.unwrap() }\n' >>"$d/src/config_tests.rs"
+check "QA: .unwrap() in a *_tests.rs module (cfg(test): harmless)" green
+reset
+sed -i 's|^#!\[forbid(unsafe_code)\]$|/* #![forbid(unsafe_code)] */|' "$d/src/lib.rs"
+check "QA: forbid(unsafe_code) inside a block comment" red "forbid(unsafe_code)"
+reset
+sed -i 's|^#!\[forbid(unsafe_code)\]$|const _S: \&str = "#![forbid(unsafe_code)]";|' "$d/src/lib.rs"
+check "QA: forbid(unsafe_code) inside a string literal" red "forbid(unsafe_code)"
+reset
+printf '\n[lib]\npath = "src/lib.rs"\nproc-macro = true\n' >>"$adapter"
+check "QA: [lib] proc-macro = true" red "proc-macro"
+reset
+printf '\n[[bench]]\nname = "x"\npath = "../../../../evil.rs"\nharness = false\n' >>"$adapter"
+check "QA: a [[bench]] target that points outside the crate" red "[[bench]]"
+reset
+printf '\n[[test]]\nname = "x"\npath = "../vezha-backend/src/main.rs"\n' >>"$adapter"
+check "QA: a [[test]] target that points at the backend" red "[[test]]"
+reset
+printf '\n[[test]]\nname = "x"\npath = "tests/qa_o3_attacks.rs"\n' >>"$adapter"
+check "QA: a [[test]] target inside tests/ (harmless)" green
+reset
+sed -i 's|^reqwest = { workspace = true }|reqwest = { workspace = true, features = ["gzip"] }|' "$backend"
+check "QA: the BACKEND entry adds a feature to reqwest (cargo unifies it into the adapter's client)" red "unifies"
+reset
+sed -i 's|^reqwest = { workspace = true }|reqwest = { workspace = true, features = ["gzip", "brotli", "cookies", "socks", "hickory-dns", "native-tls", "blocking", "default-tls"] }|' "$backend"
+check "QA: the BACKEND entry adds eight reqwest features" red "unifies"
+reset
+sed -i 's|^reqwest = { workspace = true }|reqwest = { workspace = true, default-features = true }|' "$backend"
+check "QA: the BACKEND entry sets default-features on reqwest" red "unifies"
+reset
+sed -i 's|^jsonwebtoken = { workspace = true }|jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }|' "$backend"
+check "QA: the BACKEND entry asks jsonwebtoken for aws_lc_rs" red "unifies"
+reset
+sed -i 's|^reqwest = { workspace = true }|reqwest = { version = "0.12.24", default-features = false }|' "$backend"
+check "QA: the BACKEND entry is not the workspace entry (own version, defaults key)" red "unifies"
+
 # ---- exit 2: the script cannot do its job
 reset
 printf 'this is [not toml\n' >"$adapter"

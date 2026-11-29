@@ -37,7 +37,15 @@
 #      comment after code is): in `src/` nothing that turns a check off or lets a call leave the configured host: the reqwest `danger_*`
 #      switches (certificate / hostname verification off), jsonwebtoken's `insecure_disable_signature_validation` and `validate_signature`,
 #      the redirect policies that follow ANY host (`Policy::limited`, `Policy::default`), a print or a `dbg!` (a token or a secret on
-#      stdout); `src/lib.rs` has `#![forbid(unsafe_code)]`; and the adapter has its own redirect rule (`Policy::custom` in `src/`);
+#      stdout); `src/lib.rs` has `#![forbid(unsafe_code)]` on a line of its own; and the adapter has its own redirect rule (`Policy::custom`
+#      in `src/`) that the client builder USES (a `.redirect(` call in `src/http.rs`: without it reqwest's default policy follows any host).
+#      QA of O3 added what the first version let through: a use-alias, glob or brace import of the redirect policies, a second client
+#      (`Client::new` / `Client::default` / `reqwest::get` / `ClientBuilder::` / a `Client::builder` outside http.rs), stdout / stderr by a
+#      handle, a `#[path]` module or `include!` (code the scan does not read), and, in the production files (not `*_tests.rs`), a proxy or a
+#      resolver of its own, `std::net` / `std::fs` / `std::process` / `std::env`, and every panic path (`unwrap`, `expect`, `panic!`);
+#      `[lib] proc-macro` and a `[[test]]` / `[[bench]]` / `[[example]]` target that points outside its own directory are refused too;
+#      and a client entry of the BACKEND (rule 5) that adds features or a `default-features` key: cargo unifies the features of one
+#      package across the workspace, so they would reach the adapter's client (the static check; `--cargo-tree` proves the resolved sets);
 #   7. Cargo.lock: the entry of vezha-adapter-keycloak lists only allowed dependencies; no package of the lock is one of the banned C /
 #      forbidden crates (chrono, aws-lc-rs / aws-lc-sys, openssl, openssl-sys, native-tls: the lock-wide bans of audit-gate and the musl
 #      image); no other WORKSPACE package of the lock depends on reqwest / jsonwebtoken except `vezha-backend` and the adapter, nor on the
@@ -172,6 +180,20 @@ FORBIDDEN_CODE = [
     (re.compile(r"Policy\s*::\s*limited"), "a redirect policy that follows ANY host (SSRF, and a 307 re-sends the client secret): the adapter has its own rule (Policy::custom)"),
     (re.compile(r"Policy\s*::\s*default"), "the default redirect policy follows ANY host (SSRF): the adapter has its own rule (Policy::custom)"),
     (re.compile(r"\b(?:e?print(?:ln)?|dbg)\s*!"), "a print or dbg!: a token or a secret on stdout (log with tracing, never a body or a secret)"),
+    # QA of O3: the ways round the names above (every one was planted on the first version of this guard and passed it)
+    (re.compile(r"\bPolicy\s+as\b|\bredirect\s+as\b|\bredirect\s*::\s*\*|\bPolicy\s*::\s*\{|::\s*limited\s*\("), "a use-alias, glob or brace import of the redirect policies, or a `::limited(` call: the guard reads the names `Policy::limited` / `Policy::default`, an alias hides them"),
+    (re.compile(r"\bClient\s*::\s*(?:new|default)\b|\breqwest\s*::\s*get\b|\bClientBuilder\s*::"), "a second HTTP client or a free `reqwest::get`: it has the DEFAULT redirect policy (any host); every call goes through the one client of http.rs"),
+    (re.compile(r"\bstd(?:out|err)\b"), "stdout / stderr by a handle (`std::io::stdout().write_all`, `writeln!(stderr(), ..)`): the print rule above reads only the macros"),
+    (re.compile(r"#\s*\[\s*path\s*=|\binclude(?:_str|_bytes)?\s*!"), "a `#[path]` module or an `include!`: code (or a literal) from a file this scan does not read"),
+]
+# the PRODUCTION files of src/ (not the `*_tests.rs` modules, compiled only under cfg(test)): nothing that opens a way out of the client
+# (a proxy or a resolver of its own, a raw socket, a file, the process environment) and nothing that can put a value into a panic
+# message (`unwrap`, `expect`, `panic!`: a token or a secret in a message of a Result that failed)
+FORBIDDEN_PRODUCTION = [
+    (re.compile(r"\.\s*proxy\s*\(|\bProxy\s*::"), "a proxy of its own: every exchange (the client secret, the admin bearer token) would go through it"),
+    (re.compile(r"\.\s*resolve(?:_to_addrs)?\s*\(|\bdns_resolver\b"), "a resolver override: the provider's host name would be sent to another address"),
+    (re.compile(r"\bstd\s*::\s*(?:net|fs|process|env)\b|\btokio\s*::\s*(?:net|fs|process)\b"), "a raw socket, a file, a process or the environment: the one way out of the adapter is the reqwest client"),
+    (re.compile(r"\b(?:panic|unreachable|todo|unimplemented)\s*!|\.\s*(?:unwrap|expect)\s*\("), "a panic path (`unwrap` / `expect` / `panic!`): its message can carry a token or a secret"),
 ]
 FORBID_UNSAFE = "#![forbid(unsafe_code)]"
 REDIRECT_RULE = re.compile(r"Policy\s*::\s*custom")
@@ -327,6 +349,14 @@ if lib_table.get("path") not in (None, "src/lib.rs"):
     violation(f"[lib] path = '{lib_table.get('path')}': the library root is src/lib.rs")
 if manifest.get("bin"):
     violation("[[bin]] targets: the adapter is a library")
+if lib_table.get("proc-macro") or lib_table.get("proc_macro"):
+    violation("[lib] proc-macro = true: the adapter is not a procedural macro (it would run at the build time of whoever links it)")
+# a test, bench or example target reads its code from where `path` says: only the directory of its kind (rule 6 scans those)
+for section, directory in (("test", "tests"), ("bench", "benches"), ("example", "examples")):
+    for target in manifest.get(section) or []:
+        target_path = target.get("path")
+        if target_path is not None and not (target_path.startswith(directory + "/") and ".." not in target_path.split("/")):
+            violation(f"[[{section}]] path = '{target_path}': a {section} target reads its code from {directory}/ only (the source rule scans that directory)")
 
 # 5. who may name the clients, who may name the adapter
 for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", "Cargo.toml"))):
@@ -337,8 +367,13 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
     crate_name = (doc.get("package") or {}).get("name", os.path.basename(os.path.dirname(other)))
     for kind, table in dep_tables(doc):
         for name, spec in table.items():
-            package = effective(name, spec, ws_deps)[0]
+            package, member_features, _wsf, _defaults, _opt, _keys, _path, _renamed, says_default, _inh = effective(name, spec, ws_deps)
             for candidate in {norm(name), norm(package)}:
+                # QA of O3: cargo UNIFIES features across the workspace, so a backend entry that adds a feature to a client
+                # (gzip, brotli, cookies, socks, hickory-dns, native-tls ..) changes the adapter's client too; the pinned
+                # workspace entry is the only place the features of a client are set
+                if candidate in CLIENTS and crate_name in CLIENT_USERS and crate_name != ME and (member_features or says_default):
+                    violation(f"{label} gives '{candidate}' features or a default-features key of its own in [{kind}-dependencies] ({sorted(member_features)}): cargo unifies the features of one package across the workspace, so the adapter's client would get them too; the entry must be `{{ workspace = true }}` as it is")
                 if candidate in CLIENTS and crate_name not in CLIENT_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (until VEZHA-36 O3b) and {ME} may depend on the identity provider clients")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
@@ -361,6 +396,7 @@ def read(path):
 
 src_files = sorted(glob.glob(os.path.join(crate_dir, "src", "**", "*.rs"), recursive=True))
 redirect_rule_found = False
+redirect_call_found = False
 for path in src_files:
     code = code_of(read(path))
     rel = os.path.relpath(path, root)
@@ -368,16 +404,28 @@ for path in src_files:
         m = pattern.search(code)
         if m:
             violation(f"{rel} holds '{m.group(0)}': {why}")
+    if not path.endswith("_tests.rs"):
+        for pattern, why in FORBIDDEN_PRODUCTION:
+            m = pattern.search(code)
+            if m:
+                violation(f"{rel} holds '{m.group(0)}': {why}")
+    if os.path.basename(path) != "http.rs" and re.search(r"\bClient\s*::\s*builder\b", code):
+        violation(f"{rel} builds a reqwest client (`Client::builder`): the one client, with the redirect rule, is built in src/http.rs")
     if REDIRECT_RULE.search(code):
         redirect_rule_found = True
+    if os.path.basename(path) == "http.rs" and re.search(r"\.\s*redirect\s*\(", code):
+        redirect_call_found = True
 lib_rs = os.path.join(crate_dir, "src", "lib.rs")
 if os.path.isfile(lib_rs):
-    if FORBID_UNSAFE not in code_of(read(lib_rs)):
-        violation(f"src/lib.rs has no {FORBID_UNSAFE}: the adapter has no unsafe code and says so")
+    # the attribute must START a code line: `/* #![forbid(unsafe_code)] */` or a string that holds the text is not the attribute
+    if not re.search(r"^\s*" + re.escape(FORBID_UNSAFE) + r"\s*$", code_of(read(lib_rs)), re.MULTILINE):
+        violation(f"src/lib.rs has no {FORBID_UNSAFE} on a line of its own: the adapter has no unsafe code and says so")
 else:
     violation("src/lib.rs is missing: the library root is src/lib.rs")
 if not redirect_rule_found:
     violation("no `Policy::custom` in src/: the adapter must have its own redirect rule (same host only); the library's own policies follow any host")
+if not redirect_call_found:
+    violation("no `.redirect(` call in src/http.rs: a client built without it has reqwest's DEFAULT policy (ten redirects to ANY host), whatever `Policy::custom` text is elsewhere")
 for pattern in ("tests/**/*.rs", "benches/**/*.rs", "examples/**/*.rs"):
     for path in sorted(glob.glob(os.path.join(crate_dir, pattern), recursive=True)):
         code = code_of(read(path))
