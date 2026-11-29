@@ -34,6 +34,32 @@ fn normalise(world: &World, text: &str) -> String {
     text
 }
 
+/// Every `expires=Some(<unix seconds>)` of an answer becomes its distance from the database's today in days (`+30d`, `today`,
+/// `-1d`), the form the snapshots of this suite use (`World::day_offset`). The licence of the world ends `CURRENT_DATE + 30`,
+/// so the absolute second changes every UTC midnight: the first form of this file recorded it as a number, and the test went
+/// red on every UTC date but the one it was recorded on (VEZHA-34 D5 QA, finding QA-D5-10: `answer: .. expires=Some(1798502399)`
+/// against `1798588799` a day later, the same trace otherwise). `expires` is the END of a day (`23:59:59`).
+fn day_offsets_of_the_expiry(world: &World, text: &str) -> String {
+    const KEY: &str = "expires=Some(";
+    let today_end = datetime::unix_secs(datetime::end_of_day(world.today));
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(KEY) {
+        let (head, tail) = rest.split_at(at + KEY.len());
+        out.push_str(head);
+        let digits = tail.find(')').expect("a closed Some(..)");
+        let n: i64 = tail[..digits].parse().expect("unix seconds");
+        match (n - today_end).div_euclid(86_400) {
+            0 => out.push_str("today"),
+            d if d > 0 => out.push_str(&format!("+{d}d")),
+            d => out.push_str(&format!("{d}d")),
+        }
+        rest = &tail[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
 struct Trace {
     out: String,
     overhead: i64,
@@ -69,7 +95,8 @@ impl Trace {
             lines.sort();
         }
         self.out.push_str(&format!(
-            "== {label}\n   answer: {answer}\n   transactions: {}\n",
+            "== {label}\n   answer: {}\n   transactions: {}\n",
+            day_offsets_of_the_expiry(world, &answer),
             after - before - self.overhead
         ));
         for line in lines {
