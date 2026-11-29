@@ -429,9 +429,13 @@ pub(crate) async fn assemble_app_state_with(
     // The identity provider is built ONCE, here: the adapter goes into both identity ports of `Ports`, the handlers' view of the
     // configuration into `AppState::oidc`.
     let OidcWiring { oidc, identity } = build_oidc_with_clock(oidc, jwks_clock)?;
+    // The cache is built ONCE here (VEZHA-36 O2b): a `RedisCache` when `REDIS_CONNECTION` names a server, a `DisabledCache` when it is
+    // unset. It never waits for Redis (see `cache_from_addr`), and the embedded gRPC ingress takes it from `Ports`.
+    let cache = cache_from_addr(redis_addr).await;
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
         identity,
+        cache,
     });
     info!(
         issuer = %oidc.issuer_url,
@@ -452,10 +456,6 @@ pub(crate) async fn assemble_app_state_with(
     };
 
     let geoip_reader = geoip_path.and_then(load_geoip_reader_from);
-    let redis_conn = match redis_addr {
-        Some(addr) => connect_redis_at(addr).await,
-        None => None,
-    };
     let nats_client = match nats_url {
         Some(url) => {
             connect_nats_at(&nats_auth::NatsSettings {
@@ -519,7 +519,6 @@ pub(crate) async fn assemble_app_state_with(
         metrics_db,
         agent_hub,
         geoip_reader,
-        redis_conn,
         nats_client,
         metrics: vezha_metrics,
         smtp_config,
@@ -797,44 +796,30 @@ pub(crate) fn first_present_env(keys: &[&str]) -> Option<String> {
     first_present(&env_lookup, keys)
 }
 
-pub(crate) async fn connect_redis() -> Option<redis::aio::ConnectionManager> {
-    let addr = env::var("REDIS_CONNECTION").ok()?;
-    connect_redis_at(addr).await
+/// The cache of a process, from the configured address (`REDIS_CONNECTION`), built ONCE per process (VEZHA-36 O2b):
+///
+/// * no address: a `DisabledCache` (every call is `NotConfigured`: the callers do without, as they did with `redis_conn: None`);
+/// * an address the client cannot parse: the same (the adapter logged why: "Redis address is not usable"), as it was `None` before;
+/// * an address: a `RedisCache`, whatever Redis is doing. **This never waits for Redis** beyond one bounded attempt (2 s): a Redis that
+///   is down, unresolvable, blackholed or mute at start gives a cache that answers `Unavailable` at once and connects in the
+///   background as soon as the server is there, with no restart. Before O2b this call waited for the client's own retries (473 s per
+///   attempt on a refused port, 1415 s on a blackholed one, for ever on a mute one: F1 of `## VEZHA-36 O2 QA and TL review`) and the
+///   process listened to nothing meanwhile (`## VEZHA-36 O2b`, section "Start-up and reconnect").
+pub(crate) async fn cache_from_addr(addr: Option<String>) -> SharedCache {
+    let Some(addr) = addr else {
+        return Arc::new(vezha_adapter_redis::DisabledCache);
+    };
+    match vezha_adapter_redis::RedisCache::connect(&addr).await {
+        Some(cache) => Arc::new(cache),
+        None => Arc::new(vezha_adapter_redis::DisabledCache),
+    }
 }
 
-pub(crate) async fn connect_redis_at(addr: String) -> Option<redis::aio::ConnectionManager> {
-    let url = if addr.starts_with("redis://") {
-        addr.clone()
-    } else {
-        format!("redis://{addr}")
-    };
-    let client = redis::Client::open(url).ok()?;
-    // `ConnectionManager` (vs `MultiplexedConnection`) auto-reconnects
-    // on TCP / Redis error with internal exponential backoff. Without
-    // this, a single Redis hiccup permanently kills the connection
-    // and silently breaks every telemetry-backed page (live view,
-    // process list, container list, services list) until the binary
-    // is restarted. v1.11.10 redeploy hit this exact gap.
-    //
-    // We also retry the *initial* connect — Redis may be slower to
-    // come up than this binary during a redeploy. After a successful
-    // first connection, the manager handles any subsequent drops
-    // transparently.
-    for backoff_secs in [1_u64, 2, 5, 10] {
-        match redis::aio::ConnectionManager::new(client.clone()).await {
-            Ok(conn) => {
-                info!(%addr, "connected to Redis (auto-reconnecting)");
-                return Some(conn);
-            }
-            Err(e) => {
-                warn!(?e, %addr, backoff_secs, "Redis connect failed; retrying");
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-            }
-        }
-    }
-    warn!(%addr, "Redis connect exhausted retries; telemetry relay disabled");
-    None
+/// [`cache_from_addr`] for the process environment (`MODE=enrollment` and `MODE=ingress`, which have no `AppConfig`).
+pub(crate) async fn cache_from_env() -> SharedCache {
+    cache_from_addr(env::var("REDIS_CONNECTION").ok()).await
 }
+
 
 /// The NATS settings of the process environment, and the process-wide message authentication
 /// installed from them (VEZHA-210). Fails (a startup failure) on an unusable value, and when

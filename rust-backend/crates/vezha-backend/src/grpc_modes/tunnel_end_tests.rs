@@ -274,7 +274,7 @@ impl Local {
             self.server,
             self.generation,
             message,
-            &None,
+            &crate::redis_stub::disabled_cache(),
             &None,
         )
         .await;
@@ -427,7 +427,7 @@ async fn an_exited_frame_of_another_agent_or_for_an_unknown_session_closes_nothi
             from,
             generation,
             Kind::Terminal.frame(named, b"", EXITED),
-            &None,
+            &crate::redis_stub::disabled_cache(),
             &None,
         )
         .await;
@@ -754,7 +754,7 @@ async fn a_storm_of_exited_frames_releases_every_session_once_and_touches_no_oth
             let (server, generation) = (rig.server, rig.generation);
             let frame = kind.frame(session, b"", EXITED);
             storm.spawn(async move {
-                handle_agent_message(&hub, server, generation, frame, &None, &None).await;
+                handle_agent_message(&hub, server, generation, frame, &crate::redis_stub::disabled_cache(), &None).await;
             });
         }
     }

@@ -3696,6 +3696,7 @@ dependencies = [
  "uuid",
  "vezha-adapter-keycloak",
  "vezha-adapter-postgres",
+ "vezha-adapter-redis",
  "vezha-application",
  "vezha-domain",
 ]

@@ -313,7 +313,7 @@ pub(crate) const REDIS_PAUSE: Duration = Duration::from_secs(5);
 /// use [`ReplayGuard::admit_closed`] instead, which fails CLOSED (VEZHA-178 TL F7).
 pub(crate) struct ReplayGuard {
     local: NonceCache,
-    redis: Option<redis::aio::ConnectionManager>,
+    cache: Arc<dyn vezha_application::CacheStore>,
     redis_bound_ms: AtomicU64,
     redis_paused_until: Mutex<Option<tokio::time::Instant>>,
     redis_replays: AtomicU64,
@@ -332,17 +332,17 @@ pub(crate) enum Refused {
 }
 
 impl ReplayGuard {
-    pub(crate) fn new(redis: Option<redis::aio::ConnectionManager>) -> Self {
-        Self::with_cache(NonceCache::new(), redis)
+    pub(crate) fn new(cache: Arc<dyn vezha_application::CacheStore>) -> Self {
+        Self::with_cache(NonceCache::new(), cache)
     }
 
     pub(crate) fn with_cache(
         local: NonceCache,
-        redis: Option<redis::aio::ConnectionManager>,
+        cache: Arc<dyn vezha_application::CacheStore>,
     ) -> Self {
         Self {
             local,
-            redis,
+            cache,
             redis_bound_ms: AtomicU64::new(
                 u64::try_from(REDIS_BOUND.as_millis()).unwrap_or(u64::MAX),
             ),
@@ -379,12 +379,20 @@ impl ReplayGuard {
     /// replayed renewal proof returns a private key and the live pending secret, and a renewal
     /// can wait for the shared layer to come back. The pause that a failing Hello started is NOT
     /// honoured here (the layer is asked, within its bound, so that a recovered layer is used at
-    /// once). A deployment with no shared layer configured has only the local cache, as before.
-    /// The same holds for a replica whose Redis connection was NOT established at startup
-    /// (`connect_redis_at` retries for about 18 s and then returns `None` for the life of the
-    /// process): `admit_closed` degrades to the local cache for it, exactly like `admit`. Failing
-    /// closed covers only the errors that happen AFTER a successful connect; a restart of that
-    /// replica, once Redis is up, restores the shared layer.
+    /// once). A deployment with no shared layer configured (`REDIS_CONNECTION` unset: a
+    /// `DisabledCache`) has only the local cache, as before.
+    ///
+    /// **A replica whose Redis was not reachable at start (VEZHA-36 O2b).** Before O2b such a replica
+    /// waited for Redis for minutes, then ran with NO shared layer for the life of the process, and
+    /// `admit_closed` degraded to the local cache for it exactly like `admit`. The process starts at
+    /// once now, and its cache answers `Unavailable` until the background connect succeeds (seconds
+    /// after Redis is up, no restart), so for that time it is the same state as a Redis that went
+    /// down after the connect: `admit` admits on the local cache (counted, logged, the layer
+    /// paused), and `admit_closed` REFUSES (a renewal waits; the agent asks again). That is the safe
+    /// side for a call that hands out a secret, and it ends by itself; the price is that a replica
+    /// pointed at a Redis that is never reachable refuses renewals and rotation acknowledgements
+    /// for ever (and says so in its log), where it used to admit them on the local cache after the
+    /// long wait. A deployment that wants no shared layer leaves `REDIS_CONNECTION` unset.
     pub(crate) async fn admit_closed(
         &self,
         server: Uuid,
@@ -404,9 +412,6 @@ impl ReplayGuard {
         self.local
             .remember(server, nonce, hello_timestamp)
             .map_err(|Replayed| Refused::Replayed)?;
-        let Some(conn) = &self.redis else {
-            return Ok(());
-        };
         let now = self.local.now();
         if !closed {
             let paused = self
@@ -420,31 +425,26 @@ impl ReplayGuard {
             }
         }
         let seconds = u64::try_from((expiry_of(now, hello_timestamp) - now).max(1)).unwrap_or(1);
-        let key = format!(
-            "vezha:hello-nonce:{server}:{}",
-            hex::encode(nonce_key(nonce))
-        );
         let bound = Duration::from_millis(self.redis_bound_ms.load(Ordering::Relaxed));
-        let mut conn = conn.clone();
-        let set = async {
-            let reply: Result<Option<String>, redis::RedisError> = redis::cmd("SET")
-                .arg(&key)
-                .arg(1u8)
-                .arg("NX")
-                .arg("EX")
-                .arg(seconds)
-                .query_async(&mut conn)
-                .await;
-            reply
-        };
-        match tokio::time::timeout(bound, set).await {
+        // the claim through the port (VEZHA-36 O2b; the command is `SET vezha:hello-nonce:{server}:{hex(digest)} 1 NX EX seconds`, which
+        // the adapter owns): `digest` is the first 16 bytes of the SHA-256 of the nonce, computed here
+        let digest = nonce_key(nonce);
+        let claim = self.cache.claim_hello_nonce(
+            server,
+            &digest,
+            Duration::from_secs(seconds),
+        );
+        match tokio::time::timeout(bound, claim).await {
             // set: nobody had it
-            Ok(Ok(Some(_))) => Ok(()),
+            Ok(Ok(vezha_application::NonceClaim::Fresh)) => Ok(()),
             // nil: another replica (or a past life of this one) already used this nonce
-            Ok(Ok(None)) => {
+            Ok(Ok(vezha_application::NonceClaim::Replayed)) => {
                 self.redis_replays.fetch_add(1, Ordering::Relaxed);
                 Err(Refused::Replayed)
             }
+            // no shared layer in this deployment (`REDIS_CONNECTION` unset): the local layer alone, in BOTH modes, as when there was no
+            // connection to ask (nothing is counted, logged or paused)
+            Ok(Err(vezha_application::CacheError::NotConfigured)) => Ok(()),
             Ok(Err(error)) => {
                 self.redis_failed(&format!("answered with an error: {error}"), closed);
                 Self::failed_verdict(closed)

@@ -85,7 +85,7 @@ fn runtime_over(app: &TestApp, pool: PgPool) -> Arc<GrpcRuntimeState> {
         pool,
         app.state.agent_hub.clone(),
         None,
-        None,
+        crate::redis_stub::disabled_cache(),
         None,
     ))
 }

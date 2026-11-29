@@ -29,17 +29,18 @@ use std::time::Duration;
 
 // -------------------------------------------------------------------------------------------- the seam
 
-/// What the call sites hold. O2b DIFFERENCE (seam): `Arc<dyn CacheStore>`.
-type Cache = Option<redis::aio::ConnectionManager>;
+/// What the call sites hold (before O2b: `Option<redis::aio::ConnectionManager>`: the seam of the golden, the only lines of the setup that
+/// changed).
+type Cache = crate::SharedCache;
 
 /// A cache over the stub (the connect of the process).
 async fn cache_on(stub: &RedisStub) -> Cache {
-    crate::connect_redis_at(stub.url()).await
+    crate::redis_stub::cache_at(stub.url()).await
 }
 
-/// The deployment with no `REDIS_CONNECTION`. O2b DIFFERENCE (seam): a `DisabledCache`.
+/// The deployment with no `REDIS_CONNECTION` (a `DisabledCache`; it was `None`).
 fn no_cache() -> Cache {
-    None
+    crate::redis_stub::disabled_cache()
 }
 
 // ------------------------------------------------------------------------------------------ the fixtures
@@ -158,10 +159,32 @@ async fn golden_a_redis_error_on_the_write_is_a_warning_that_names_the_server_an
         "{}",
         lines[0]
     );
+    // O2b DIFFERENCE (B11): the text of the error is the adapter's fixed vocabulary. On the code before O2b the line carried the client's own
+    // message, which holds part of the server's reply ("simulated failure" is the stub's); it must carry no key, no address and no reply
+    for leak in ["vezha:telemetry", "127.0.0.1", "simulated failure"] {
+        assert!(!lines[0].contains(leak), "the line leaks {leak}: {}", lines[0]);
+    }
+    assert!(
+        lines[0].contains("cache unavailable: the server answered with the error ERR"),
+        "{}",
+        lines[0]
+    );
     // a failed SET is not a publish that timed out: nothing dropped, no pause
     assert_eq!(hub.tunnel_relay_stats().redis_publish_dropped, 0);
     publish_telemetry_to_redis(&hub, &cache, server, &sample(server)).await;
     assert_eq!(stub.recorded().len(), 2, "the next sample is tried again");
+    // O2b DIFFERENCE: ONE warning per 30 s per hub (with the count it held back), where every failed SET wrote a line before. A cache
+    // that is down fails at once now, so without the gate each sample of each agent would log
+    for _ in 0..20 {
+        publish_telemetry_to_redis(&hub, &cache, server, &sample(server)).await;
+    }
+    assert_eq!(stub.recorded().len(), 22, "every sample is still tried");
+    let after: usize = crate::enrolment_otp_tests::capture_warnings()
+        .text()
+        .lines()
+        .filter(|l| l.contains(&server.to_string()))
+        .count();
+    assert_eq!(after, 1, "22 failed SETs, one line");
 }
 
 #[tokio::test]
@@ -204,17 +227,25 @@ async fn golden_the_telemetry_read_is_one_get_of_the_key_and_a_hit_decodes() {
 }
 
 #[tokio::test]
-async fn golden_a_miss_reads_today_as_an_empty_sample_f5() {
+async fn golden_a_miss_reads_as_no_sample_f5() {
     let stub = RedisStub::start().await;
     let cache = cache_on(&stub).await;
-    // O2b DIFFERENCE (F5, B2): a miss is `None` (the port's answer); the `GET` of a key that is not there used to decode as the
-    // EMPTY sample (a nil reply read as a `Vec<u8>` is empty)
+    // O2b DIFFERENCE (F5, B2): a miss is `None` (the port's answer). On the code before O2b the `GET` of a key that is not there decoded as
+    // the EMPTY sample (a nil reply read as a `Vec<u8>` is empty): `Some(TelemetrySample::default())`
     assert_eq!(
         crate::read_telemetry_from_redis(&cache, Uuid::new_v4()).await,
-        Some(crate::proto::v1::TelemetrySample::default()),
-        "F5: today a miss is the empty sample"
+        None,
+        "F5: a miss is no sample"
     );
+    // still exactly one GET
     assert_eq!(stub.recorded().len(), 1);
+    // an EMPTY value that IS stored is a sample (the empty one): the two are different on the wire and stay different
+    let server = Uuid::new_v4();
+    stub.put_blob(&telemetry_key(server), Vec::new());
+    assert_eq!(
+        crate::read_telemetry_from_redis(&cache, server).await,
+        Some(crate::proto::v1::TelemetrySample::default())
+    );
 }
 
 #[tokio::test]
@@ -266,17 +297,17 @@ async fn golden_the_live_stream_reads_redis_only_when_the_hub_has_no_sample() {
 }
 
 #[tokio::test]
-async fn golden_the_live_stream_for_a_server_with_no_sample_anywhere_today() {
+async fn golden_the_live_stream_for_a_server_with_no_sample_anywhere_is_the_no_data_comment() {
     let stub = RedisStub::start().await;
     let cache = cache_on(&stub).await;
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let text = frame(crate::build_sse_event(&hub, &cache, server, SECTIONS, true).await).await;
-    // O2b DIFFERENCE (F5, B2, the user-visible one): the stream sends the `no data` comment (as it does with no Redis at all), where
-    // today a Redis that is configured but has no sample sends an EMPTY event (seq 0, no metrics, the timestamp of now)
-    assert!(text.starts_with("data: {"), "F5: an empty event today: {text}");
-    assert!(text.contains("\"seq\":0") && text.contains("\"metrics\":[]"), "{text}");
-    // and with no Redis configured it is the comment, today and after
+    // O2b DIFFERENCE (F5, B2, the USER-VISIBLE one): the stream sends the `no data` comment, as it does with no Redis at all. On the code
+    // before O2b a Redis that was configured but had no sample for the server sent an EMPTY event instead: a `data:` event with `seq` 0,
+    // `"metrics":[]` and the timestamp of now (the browser drew a sample of zeroes)
+    assert_eq!(text, ": no data\n\n", "F5");
+    // and with no Redis configured it is the comment, before and after
     let text = frame(crate::build_sse_event(&hub, &no_cache(), server, SECTIONS, true).await).await;
     assert_eq!(text, ": no data\n\n");
 }
@@ -338,6 +369,37 @@ async fn golden_the_nonce_claim_is_one_set_nx_ex_with_the_key_of_the_vector_tabl
 }
 
 #[tokio::test]
+async fn golden_the_replay_guards_log_line_names_no_key_no_address_and_no_part_of_a_reply() {
+    // O2b DIFFERENCE (B11): the line of a failed claim carries the adapter's fixed vocabulary; before O2b it carried the client's message
+    // (which holds part of the server's reply). The capture is the process-wide one: every line of the Redis path of every test is checked
+    crate::enrolment_otp_tests::capture_warnings();
+    let stub = RedisStub::start().await;
+    let guard = guard_over(cache_on(&stub).await);
+    stub.error_sets();
+    let server = Uuid::new_v4();
+    assert_eq!(guard.admit(server, "leaky?", T0).await, Ok(()));
+    assert_eq!(guard.redis_counters(), (0, 1));
+    let lines: Vec<String> = crate::enrolment_otp_tests::capture_warnings()
+        .text()
+        .lines()
+        .filter(|l| l.contains("hello nonce memory: Redis"))
+        .map(str::to_string)
+        .collect();
+    assert!(!lines.is_empty(), "the first failure of a guard is logged");
+    for line in &lines {
+        for leak in ["vezha:hello-nonce", "127.0.0.1", "simulated failure"] {
+            assert!(!line.contains(leak), "the line leaks {leak}: {line}");
+        }
+    }
+    assert!(
+        lines.iter().any(|l| l.contains(
+            "Redis answered with an error: cache unavailable: the server answered with the error ERR; the hello is admitted on the local cache alone and the Redis layer is paused for 5 s"
+        )),
+        "{lines:#?}"
+    );
+}
+
+#[tokio::test]
 async fn golden_the_same_claim_on_another_replica_is_a_replay_and_a_failed_one_is_open_or_closed() {
     use crate::nonce_cache::Refused;
     // two replicas (two guards, two local caches) share one Redis
@@ -370,33 +432,58 @@ async fn golden_the_same_claim_on_another_replica_is_a_replay_and_a_failed_one_i
 // ------------------------------------------------------------------------------------------ the connection
 
 #[tokio::test]
-async fn golden_a_server_that_answers_is_connected_to_and_an_unusable_address_is_none() {
+async fn golden_a_server_that_answers_is_connected_to_and_an_unusable_address_is_no_cache() {
+    use vezha_application::CacheError;
+    // O2b DIFFERENCE (seam): `cache_from_addr` (the composition of the process) instead of `connect_redis_at`; an unusable address is a
+    // `DisabledCache` (`NotConfigured` on every call) instead of `None`
     let stub = RedisStub::start().await;
-    assert!(crate::connect_redis_at(stub.url()).await.is_some());
+    let cache = crate::cache_from_addr(Some(stub.url())).await;
+    assert_eq!(cache.latest_telemetry(Uuid::new_v4()).await, Ok(None));
     // both address forms of the deployment: `host:port` and a URL
     let hostport = stub.url().trim_start_matches("redis://").to_string();
-    assert!(crate::connect_redis_at(hostport).await.is_some());
-    // an address the client cannot parse is `None` at once (no retry, no pause)
+    let cache = crate::cache_from_addr(Some(hostport)).await;
+    assert_eq!(cache.latest_telemetry(Uuid::new_v4()).await, Ok(None));
+    // an address the client cannot parse is no cache at once (no retry, no pause)
     let started = tokio::time::Instant::now();
-    assert!(crate::connect_redis_at("redis://[::1".to_string()).await.is_none());
+    let cache = crate::cache_from_addr(Some("redis://[::1".to_string())).await;
+    assert_eq!(
+        cache.latest_telemetry(Uuid::new_v4()).await,
+        Err(CacheError::NotConfigured)
+    );
     assert!(started.elapsed() < Duration::from_secs(1));
+    // no address: no cache
+    let cache = crate::cache_from_addr(None).await;
+    assert_eq!(
+        cache.latest_telemetry(Uuid::new_v4()).await,
+        Err(CacheError::NotConfigured)
+    );
 }
 
-/// F1, as it is TODAY: a refused connection stalls the start-up for minutes. On paused time the sleeps of the client's retries
-/// are virtual (the refusal itself is real and instant): the call returns `None` after at least the four pauses of the loop and the
-/// retries inside each attempt (about 300 s of virtual time per attempt at the least, 473 s measured on the real clock). O2b
-/// DIFFERENCE: the process starts within seconds, whatever Redis does.
+/// F1: a refused connection used to stall the start-up for minutes (the golden on the code before O2b pinned `connect_redis_at` at more
+/// than 600 s of virtual time on a refused port: the client retries inside the call, 473 s measured on the real clock, four attempts of
+/// that). O2b DIFFERENCE: the process starts within the bound of ONE attempt, whatever Redis does, with a cache that says `unavailable`
+/// at once (the three other listeners of the measurement are in `vezha-adapter-redis/tests/startup_o2b.rs`).
 #[tokio::test(start_paused = true)]
-async fn golden_a_refused_connection_stalls_the_start_up_for_minutes_f1() {
+async fn golden_a_refused_connection_no_longer_stalls_the_start_up() {
+    use vezha_application::CacheError;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener); // nothing listens here any more: refused
     let started = tokio::time::Instant::now();
-    let got = crate::connect_redis_at(format!("127.0.0.1:{port}")).await;
-    assert!(got.is_none());
+    let cache = crate::cache_from_addr(Some(format!("127.0.0.1:{port}"))).await;
     assert!(
-        started.elapsed() > Duration::from_secs(600),
-        "four attempts of five minutes each and more: {:?}",
+        started.elapsed() < Duration::from_secs(3),
+        "the start-up took {:?}",
         started.elapsed()
     );
+    assert!(matches!(
+        cache.latest_telemetry(Uuid::new_v4()).await,
+        Err(CacheError::Unavailable(_))
+    ));
+    assert!(matches!(
+        cache
+            .claim_hello_nonce(Uuid::new_v4(), b"n", Duration::from_secs(30))
+            .await,
+        Err(CacheError::Unavailable(_))
+    ));
 }

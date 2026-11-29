@@ -36,6 +36,7 @@ async fn start_and_check(addr: &str, at_least: Duration, at_most: Duration) -> R
         .expect("the start-up held the caller for 20 s: it is not bounded")
         .expect("an address the client can parse is a cache");
     let took = started.elapsed();
+    eprintln!("startup_o2b: {addr}: the start-up returned after {took:?}");
     assert!(
         took >= at_least && took <= at_most,
         "{addr}: the start-up took {took:?}, expected {at_least:?}..={at_most:?}"

@@ -15,12 +15,13 @@
 //!   sends an empty event instead of the `no data` comment (found by the QA of O0, characterized against a real Redis 7 in
 //!   `tests/real_redis.rs`: `f5_*`). The port says a miss is `None` and so does this adapter: it reads the reply as an
 //!   `Option<Vec<u8>>`, so a nil is `None` and a key that holds the EMPTY string is `Some(empty)` (the two are different on the wire
-//!   and are kept different; an empty sample is a sample). O2b changes the call site from today's "miss = empty sample" to the
-//!   port's, and says so (the acceptance list in `TESTING.md`).
+//!   and are kept different; an empty sample is a sample). O2b changed the call site from "miss = empty sample" to the
+//!   port's (`## VEZHA-36 O2b` in `TESTING.md`: the live stream sends the `no data` comment for a server with no sample anywhere).
 //! * **The time to live** is rounded UP to whole seconds (`EX` takes whole seconds), one second at least (`EX 0` is
 //!   `ERR invalid expire time`), and clamped to [`MAX_TTL_SECONDS`] (a century, what the in-memory double holds; Redis refuses a
 //!   time that overflows its millisecond clock): never an error, never a panic, whatever `Duration` is passed.
-//! * **The bound.** The `ConnectionManager` has no response timeout: a Redis that accepts a command and never answers would hold the
+//! * **The bound.** The client's default `ConnectionManager` has no response timeout (a manager built by `connect` has the policy's 2 s, but a
+//!   cache over a manager of the caller's own, `RedisCache::new`, may not): a Redis that accepts a command and never answers would hold the
 //!   caller for ever. The callers keep their own, shorter bounds around a port call (2 s for the telemetry read and write, 500 ms for
 //!   a hello's claim: `TELEMETRY_REDIS_TIMEOUT`, `REDIS_PUBLISH_BOUND`, `REDIS_BOUND`); this adapter adds a BACKSTOP of its own,
 //!   [`DEFAULT_COMMAND_TIMEOUT`] (2 s, the longest of those), so that no port call can hang whatever its caller does. A command that

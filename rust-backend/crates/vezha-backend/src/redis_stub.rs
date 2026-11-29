@@ -48,6 +48,20 @@ struct Data {
     error_gets: bool,
 }
 
+/// The cache of a deployment with no `REDIS_CONNECTION` (VEZHA-36 O2b: what `redis_conn: None` was).
+pub(crate) fn disabled_cache() -> crate::SharedCache {
+    Arc::new(vezha_adapter_redis::DisabledCache)
+}
+
+/// A cache over a Redis (the stub's [`RedisStub::url`], or any server) as the process builds it (`RedisCache::connect`).
+pub(crate) async fn cache_at(url: String) -> crate::SharedCache {
+    Arc::new(
+        vezha_adapter_redis::RedisCache::connect(&url)
+            .await
+            .expect("an address the client can parse"),
+    )
+}
+
 pub(crate) struct RedisStub {
     data: Arc<Mutex<Data>>,
     port: u16,

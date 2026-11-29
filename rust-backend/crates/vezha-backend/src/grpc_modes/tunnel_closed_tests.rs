@@ -111,7 +111,7 @@ impl Rig {
                     },
                 )),
             },
-            &None,
+            &crate::redis_stub::disabled_cache(),
             &self.nats,
         )
         .await;

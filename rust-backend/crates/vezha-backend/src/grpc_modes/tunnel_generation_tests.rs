@@ -87,7 +87,7 @@ impl Duplicate {
             self.server,
             generation,
             frame_of(kind, session, data, action),
-            &None,
+            &crate::redis_stub::disabled_cache(),
             nats,
         )
         .await;
@@ -328,7 +328,7 @@ async fn without_a_duplicate_every_frame_of_the_owning_stream_works_as_before() 
         b,
         rb.generation,
         frame_of("terminal", "s", b"x", DATA),
-        &None,
+        &crate::redis_stub::disabled_cache(),
         &None,
     )
     .await;
@@ -379,7 +379,7 @@ async fn a_reconnected_agents_new_stream_feeds_its_sessions_and_the_evicted_stre
                 server,
                 generation,
                 frame_of("terminal", "s", data, action),
-                &None,
+                &crate::redis_stub::disabled_cache(),
                 &None,
             )
             .await;

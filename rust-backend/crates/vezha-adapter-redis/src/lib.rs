@@ -13,8 +13,10 @@
 //! own), the fail-open / fail-closed choice and the pause of the hello's shared layer, the counters, and what a miss or an error
 //! means for an answer.
 //!
-//! Nothing links this crate yet: O2 delivers the adapter and its tests, O2b moves the backend's call sites onto the port. The tests:
-//! the units (keys, time to live, error text, address redaction, the retry loop), the plain tests that run the adapter through a real
+//! The backend links this crate since O2b (`bootstrap/config.rs`: `cache_from_addr` builds ONE `RedisCache` or a `DisabledCache` per process; the
+//! telemetry write, the telemetry read and the hello nonce claim call the port). The start-up never waits for Redis beyond one bounded attempt
+//! and the cache reconnects in seconds (`connect`). The tests: the units (keys, time to live, error text, address redaction, the pauses and
+//! the background loop on paused time), `tests/startup_o2b.rs` (the four listeners of the F1 measurement), the plain tests that run the adapter through a real
 //! `ConnectionManager` against an in-process RESP server (`tests/support`: a model of `SET` / `GET` with a hand-moved clock, whose
 //! answers on the points the adapter depends on are the ones a real Redis 7 gives: `tests/real_redis.rs` runs the same checks
 //! against it), the contract suites of the application crate through the adapter on that server and on the in-memory double, and, in

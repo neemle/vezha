@@ -48,7 +48,7 @@ async fn wedged_rig() -> (Rig, Agent, String) {
 
 /// One telemetry sample of `from`, as its stream handler receives it.
 async fn telemetry(rig: &Rig, from: &Agent, seq: u64) {
-    telemetry_via(rig, from, seq, &None).await;
+    telemetry_via(rig, from, seq, &crate::redis_stub::disabled_cache()).await;
 }
 
 /// The same with a Redis connection.
@@ -56,7 +56,7 @@ async fn telemetry_via(
     rig: &Rig,
     from: &Agent,
     seq: u64,
-    redis: &Option<redis::aio::ConnectionManager>,
+    redis: &crate::SharedCache,
 ) {
     handle_agent_message(
         &rig.hub,
@@ -355,10 +355,7 @@ async fn a_redis_that_never_answers_the_telemetry_set_holds_the_agent_loop_for_o
     rig.hub.set_redis_publish_bound(BOUND);
     let agent = rig.connect().await;
     let stub = crate::redis_stub::RedisStub::start().await;
-    let conn = redis::aio::ConnectionManager::new(redis::Client::open(stub.url()).unwrap())
-        .await
-        .expect("connect to the stub");
-    let redis = Some(conn);
+    let redis = crate::redis_stub::cache_at(stub.url()).await;
     let key = format!("vezha:telemetry:{}", agent.id);
 
     // a healthy Redis: no wait, nothing counted

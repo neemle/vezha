@@ -931,8 +931,13 @@ async fn a_redis_that_never_answers_no_longer_pins_the_business_pool_through_the
         .config_value("REDIS_CONNECTION", &format!("127.0.0.1:{port}"))
         .build()
         .await;
+    // VEZHA-36 O2b: the cache of the process is a RedisCache over the silent Redis, not the disabled one (it was `redis_conn.is_some()`):
+    // a read ends at the adapter's bound as `unavailable`, where a disabled cache would answer `not configured` at once
     assert!(
-        app.state.redis_conn.is_some(),
+        matches!(
+            app.state.ports.cache.latest_telemetry(uuid::Uuid::nil()).await,
+            Err(vezha_application::CacheError::Unavailable(_))
+        ),
         "the app connected to the silent Redis"
     );
     let token = app.stub.mint(&token_spec(Who::Owner, Some(&fixture)));

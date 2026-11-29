@@ -24,11 +24,11 @@ async fn raw() -> redis::aio::ConnectionManager {
         .expect("connect to the disposable Redis")
 }
 
-/// THE SEAM (see `redis_golden_tests.rs`): the cache the call sites hold.
-type Cache = Option<redis::aio::ConnectionManager>;
+/// THE SEAM (see `redis_golden_tests.rs`): the cache the call sites hold (before O2b an `Option<redis::aio::ConnectionManager>`).
+type Cache = crate::SharedCache;
 
 async fn cache() -> Cache {
-    crate::connect_redis_at(url()).await
+    crate::redis_stub::cache_at(url()).await
 }
 
 const T0: i64 = 1_800_000_000;
@@ -60,7 +60,7 @@ async fn real_redis_golden_the_telemetry_write_leaves_the_key_the_bytes_and_a_tt
 
 #[tokio::test]
 #[ignore = "needs a real Redis: VEZHA_TEST_REDIS_URL"]
-async fn real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_today_the_empty_sample() {
+async fn real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_no_sample() {
     use prost::Message;
     let mut raw = raw().await;
     let cache = cache().await;
@@ -75,10 +75,11 @@ async fn real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_today_
         .await
         .expect("SET");
     assert_eq!(crate::read_telemetry_from_redis(&cache, server).await, Some(sample));
-    // O2b DIFFERENCE (F5, B2): a miss is `None`; today a real Redis answers nil and the read decodes the EMPTY vector as the empty sample
+    // O2b DIFFERENCE (F5, B2): a miss is `None`; before O2b a real Redis answered nil and the read decoded the EMPTY vector as the empty
+    // sample (`Some(TelemetrySample::default())`)
     assert_eq!(
         crate::read_telemetry_from_redis(&cache, Uuid::new_v4()).await,
-        Some(crate::proto::v1::TelemetrySample::default()),
+        None,
         "F5"
     );
 }

@@ -105,9 +105,11 @@ reset
 append_src cache.rs 'fn commented() {} // vezha:telemetry redis::cmd("DEL")\n'
 check "a trailing comment after code that names a key and a command" green
 reset
-add_line "$backend" dependencies 'vezha-adapter-redis = { path = "../vezha-adapter-redis" }'
-lock_add_dep vezha-backend vezha-adapter-redis
-check "the backend depending on the adapter (the O2b shape) and on redis (until O2b removes it)" green
+grep -q '^vezha-adapter-redis = { path = "../vezha-adapter-redis" }' "$backend" || { echo "test-adapter-redis-deps: the real backend manifest does not name the adapter (the O2b shape)" >&2; exit 2; }
+check "the backend depending on the adapter and naming redis in [dev-dependencies] only (the O2b shape: the real tree)" green
+reset
+sed -i '/^redis = { workspace = true }/d' "$backend"
+check "the backend naming no redis at all (the dev entry may go)" green
 reset
 sed -i 's|^tokio = { workspace = true, features = \["time", "macros", "rt", "test-util", "net", "io-util"\] }|tokio = { workspace = true, features = ["time", "macros", "rt", "test-util"] }|' "$adapter"
 check "fewer tokio dev features than the limit" green
@@ -318,6 +320,20 @@ for crate in vezha-domain vezha-application mock-agent; do
   add_line "$p/rust-backend/crates/$crate/Cargo.toml" dependencies 'vezha-adapter-redis = { path = "../vezha-adapter-redis" }'
   check "$crate depending on the adapter" red "only vezha-backend may"
 done
+# VEZHA-36 O2b: the backend may name the client in [dev-dependencies] only (its production code goes through the port)
+reset
+add_line "$backend" dependencies 'redis = { workspace = true }'
+check "O2b: the backend naming redis in [dependencies] again" red "only in [dev-dependencies]"
+reset
+add_line "$backend" build-dependencies 'redis = { workspace = true }'
+check "O2b: the backend naming redis in [build-dependencies]" red "only in [dev-dependencies]"
+reset
+printf '\n[target.x86_64-unknown-linux-gnu.dependencies]\nredis = { workspace = true }\n' >>"$backend"
+check "O2b: the backend naming redis under a [target.*] dependencies table" red "only in [dev-dependencies]"
+reset
+sed -i '/^redis = { workspace = true }/d' "$backend"
+add_line "$backend" dependencies 'cache = { package = "redis", workspace = true }'
+check "O2b: the backend naming redis in [dependencies] under another name" red "only in [dev-dependencies]"
 reset
 printf '\n[dev-dependencies]\nredis = { workspace = true }\n' >>"$p/rust-backend/crates/vezha-domain/Cargo.toml"
 check "the domain naming redis in a dev table" red "vezha-domain"

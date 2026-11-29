@@ -10,8 +10,9 @@
 //!   lower-case hexadecimal.
 //!
 //! `{server}` is the hyphenated lower-case form of the UUID (`Uuid`'s `Display`), as the backend's `format!("{server_id}")` prints
-//! it. The strings are pinned three ways by the tests of this crate: golden values written out by hand, the census of the backend's
-//! own literals (until O2b removes them), and a read of the keys a real Redis holds after each operation.
+//! it. The strings are pinned three ways: golden values written out by hand (this crate), the golden of the backend's call sites through the
+//! port (the 20 hello-nonce vectors and the keys the scripted server received; O2b deleted the census of the backend's own literals together
+//! with them), and a read of the keys a real Redis holds after each operation.
 
 use uuid::Uuid;
 
