@@ -36339,15 +36339,155 @@ None of the known timing flakes (`a_token_revoked_or_a_server_switched_off_durin
 
 ## VEZHA-37 G1b
 
-Slice G1b of VEZHA-37 (the first real cut of `grpc_modes.rs`; handoff comment `8105f489`, the cut order of the VEZHA-34 D2 review on comment `8b036787`, the instructions of `## VEZHA-37 G1a` and `## VEZHA-37 G1a QA`): the inline `proof_work` test module goes to the END of the file, and the policy cluster moves into its own child module `grpc_modes/policy.rs`. Pure move, no behaviour change, no test added, renamed or removed. Branch `run8-g1b`, cut from `refactor/backend-hexagonal` (`2491fec9`, G1a integrated). Nothing is pushed; no tracker ticket; `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path. This section is the EARLY version (written while the gates ran); the final numbers follow below it when the run is complete.
+Slice G1b of VEZHA-37 (the first real cut of `grpc_modes.rs`; architect handoff `8105f489`, the cut order of the VEZHA-34 D2 review on comment `8b036787`, the instructions of `## VEZHA-37 G1a` and `## VEZHA-37 G1a QA`): the inline `proof_work` test module goes to the END of the file, and the POLICY CLUSTER moves into its own child module `grpc_modes/policy.rs`. A pure move: no behaviour change, no test added, renamed or removed (the sorted test lists of main and of the tip are byte-identical). Branch `run8-g1b`, cut from `refactor/backend-hexagonal` (`2491fec9`: G1a integrated, VEZHA-34 D1..D4 / D3b, VEZHA-25 wave A and hardening, VEZHA-59). Nothing is pushed; no tracker ticket; `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path. GitHub CI is unavailable: everything ran in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory, `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), offline, `--locked`, `FLOOR_SLACK=0`, from a `git archive` copy of the tree streamed in with `tar` (no bind mount of the repository), ONE target sub-directory `/target/r8g1b` for the work tree and `/target/r8g1b-mut` for the plant copy (the gates, the arch tool and the release build had their own: `/target/r8g1b-gates`, `/target/r8g1b-rel`), Postgres `r8g1b-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net` (`VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`). The host has no `python3`: the mover and its verifier ran in the container.
 
-### Commits
+### Commits (in this order)
 
-| # | commit | what |
+| # | commit | what | builds alone? |
+|---|---|---|---|
+| 1 | `689b6173` | `proof_work` (35 lines) to the end of `grpc_modes.rs`; the position guard loses its pinned exception; the bound on the root's test tail 1500 -> 3000 bytes | not compiled alone (an in-file move and a test edit; first compiled with commit 2) |
+| 2 | `1c96a3cf` | the mover: `ServerPolicy` .. `compute_license_days` (31 items, 626 lines) -> `grpc_modes/policy.rs` | yes (checked: `cargo check --workspace --all-targets`, no warning) |
+| 3 | `b36e0d07` | the mover: the pin step `write_pin` .. `note_ip_mismatch` (7 items, 125 lines) joins; the visibilities are narrowed to what is read | yes (checked) |
+| 4 | `f310d96c` | `src/README.md`: module map, how the next cutter moves a cluster | yes |
+| 5 | `1b403b5a` | test-only: `the_corpus_holds_the_code_the_scans_look_for` names the policy anchors in `grpc_modes/policy.rs` | yes |
+| 6 | `ebff55fd` | `baseline:` arch, by script | yes |
+| 7 | `e0e794c6` | this file, early version | yes |
+| 8 | `48df733a` | test data: the D2 trace golden names the new log target (see "A finding") | yes |
+| 9 | `e7bf3684` | use lines only: the domain imports that only the cluster uses move into `policy.rs` | yes (checked) |
+| 10 | `06c5959a` | `baseline:` arch, by script (file-size 7498 -> 7495) | yes |
+| 11+ | this section | | |
+
+(The message of commit 3 says "the diff of the visibility is the 11 items that another file reads": it is 6 items (`resolve_server_policy`, `load_geo_facts`, `lookup_geo_place`, `run_policy_loop`, `GEO_UNDECIDED_TEXT`, `GeoUndecidedStatus`: `pub(super)`) and the 8 fields of `ServerPolicy` that the root and the probes read. History is not rewritten.)
+
+### What moved
+
+`grpc_modes.rs` 8272 -> **7495 lines**, `grpc_modes/policy.rs` **new, 797 lines** (751 lines of moved items, the blank lines between them, 8 lines of `use`). The cluster, by name (the contiguous range of commit 2, then the pin step, in source order):
+
+| range | items |
+|---|---|
+| `ServerPolicy` .. `compute_license_days` (commit 2, 31 items, 626 lines) | `ServerPolicy`, `resolve_hello_policy`, `resolve_server_policy`, `PolicyRead`, `load_policy_facts`, `UNKNOWN_LEVEL_WARNED` (+ `_MAX`) and `first_unknown_level_warning`, `load_licence_of_server`, `load_licence_facts`, `GEO_UNDECIDED_TEXT`, the trait `GeoUndecidedStatus` and its impl, the log gates (`IP_MISMATCH_LOG*`, `PIN_FAILED_LOG*`, `GEO_UNDECIDED_LOG*`, `GEO_REFRESH_*`), both `PIN_REFRESH_BOUND` (the `cfg(test)` twin included), `load_geo_rules`, `load_geo_facts`, `lookup_geo_place`, `load_ip_mismatch_policy`, `run_policy_loop`, `send_policy_update`, `compute_license_days` |
+| `write_pin` .. `note_ip_mismatch` (commit 3, 7 items, 125 lines) | `write_pin`, the test-only `PIN_WRITES_TRIED` with `note_pin_write_tried` and `pin_writes_tried`, `settle_hello_pin`, `redecide_after_pin`, `note_ip_mismatch` |
+
+The boundary, decided by reading the code: the cluster is everything that loads, decides, logs or pushes the POLICY of one server (the hello's and the 30 s refresh's), the licence days, and the pin step that mutates the `ServerPolicy` and shares two log gates with the loaders. `run_policy_loop` moved WITH it: its only tie to `AgentHub` is the calls `hub.send_bounded`, `hub.set_license_days`, `hub.set_cluster_collectors`, `hub.push_collection_config` on a `&AgentHub` argument, and a child module sees the private methods of an ancestor's type, so the hub did not change (the loop would have been the one thing left behind otherwise: 160 of the 750 lines). What stayed in the root: `effective_ip_for_record` (the hello's `last_ip`, the agent's own report: the hello path), `resolve_admission` (the caller), `owner_gate` and its three helpers (the gate of join, reconnect and hello: the NEXT cut), the welcome helpers. The mover (`scripts/dev/move-region.py move --src grpc_modes.rs --to grpc_modes/policy.rs --first-item .. --last-item .. --compat "" --header "use super::*;"`; `--compat ""` so that `compat.rs` is not touched) printed `move-region: 31 items, 626 lines` and `move-region: 7 items, 125 lines`.
+
+### The verifier (the moved text IS the removed text)
+
+`scripts/dev/move-region.py verify --before <the src tree of 2491fec9> --after <the src tree of the tip>` (the multiset of items `(kind, name, sha256 of the text with every pub(crate)/pub(super) removed)` over ALL `.rs` files of the crate):
+
+```
+DIFF fn no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code 64f4172f6938: before 0 () after 1 (source_corpus/grpc_modes_tests.rs)
+DIFF fn no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code b50dc4bd494c: before 1 (source_corpus/grpc_modes_tests.rs) after 0 ()
+DIFF fn the_corpus_holds_the_code_the_scans_look_for 0ee855f579a7: before 1 (...) after 0 ()
+DIFF fn the_corpus_holds_the_code_the_scans_look_for 915aeb49f1db: before 0 () after 1 (...)
+DIFF fn the_production_text_cuts_every_file_at_its_own_first_test_module 5c49094c4bdf: before 1 (...) after 0 ()
+DIFF fn the_production_text_cuts_every_file_at_its_own_first_test_module bcec80beded8: before 0 () after 1 (...)
+verify: before 10587 items, after 10587 items, 6 differing
+```
+
+The 6 differing entries are the three guard tests that this slice edits on purpose (3 old texts, 3 new): NO item of production code differs, and the item count is equal. (After commit 2 alone the verifier also listed `static UNKNOWN_LEVEL_WARNED`: the longer `pub(super)` pushed its type past 100 columns and rustfmt wrapped it; commit 3 narrows the visibility back to the original private one and rustfmt puts the type on one line again, so the text is verbatim. The fixed point was checked by `cargo fmt --all --check` on the tip.) Plant of the verifier, on a scratch copy of the tree (never committed): the copy equals the tip (0 differing); `lookup_geo_place` moved back to the root with the mover and verified against the base: the same 4 entries of the guard edits of that time and nothing else; moved forth again: the same; then ONE character edited in a moved region (`PIN_FAILED_LOG_INTERVAL` `from_secs(30)` -> `from_secs(31)`): **`DIFF const PIN_FAILED_LOG_INTERVAL ...: before 1 (grpc_modes.rs) after 0 ()` and `... before 0 () after 1 (grpc_modes/policy.rs)`, 6 differing instead of 4: caught.**
+
+### `proof_work` and the position guard (G1a QA6)
+
+The inline `#[cfg(test)] pub(crate) mod proof_work` (the thread-local counters of `check_identity_proof`, 35 lines with its doc comment) stood in the middle of the root, with ~150 lines of production code after it. It now stands after the last test-module declaration, at the END of the root (commit 1; the verifier sees the item unchanged). The module path `crate::grpc_modes::proof_work` is the same, so the test references (`grpc_ingress_tests`, `hello_refusal_tests`, `identity_rotation_qa2_tests`) and `identity_mac` / `identity_compare` (`proof_work::record_mac(..)`) compile unchanged. In the guard `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code` the pinned `known` list (`["pub(crate) mod proof_work {"]` for the root, `[]` for the others) is gone: the expected list is empty for every file (`assert_eq!(qualified, Vec::<String>::new(), ..)`), the doc comment says there is no exception. One more edit forced by the move: `the_production_text_cuts_every_file_at_its_own_first_test_module` bounded the root's test tail by 1500 bytes; the seam is 1.1 kB of it, the tail is now 2.1 kB, the bound is 3000 (it only has to catch production code cut off with the tail). The guard stays green on the tip, and it still catches a planted early test module: see the plants. The detector of the second check (`qualified_test_modules_above_production_code`) already had its own planted-text assertions in `the_position_guard_sees_a_test_module_above_production_code_and_only_that` (a `pub(crate) mod` followed by a `fn` is reported, one at the end is clean); no test was added.
+
+### Visibility and the imports of the root (M1)
+
+The mover writes `pub(crate)` on everything it moves; it was narrowed by hand to the narrowest that compiles:
+
+| visibility | items |
+|---|---|
+| `pub(crate)` (as before) | `ServerPolicy` with the fields `ingest_mode`, `ignore_reasons`, `pinned_ip`; `resolve_hello_policy`, `load_licence_of_server`, `send_policy_update`, `compute_license_days`, `settle_hello_pin`, `pin_writes_tried` (test-only) |
+| `pub(super)` (was private: the root and its test children read them) | `resolve_server_policy`, `load_geo_facts`, `lookup_geo_place` (the probes), `run_policy_loop` (the root), `GEO_UNDECIDED_TEXT`, `GeoUndecidedStatus`, and the fields `effective_license`, `license_expires_at`, `ip_mismatch_policy`, `effective_ip`, `ip_stick_mode`, `enabled_collectors`, `owner`, `geo_undecided` of `ServerPolicy` |
+| private (as before) | everything else: `PolicyRead`, `load_policy_facts`, `load_licence_facts`, `load_geo_rules`, `load_ip_mismatch_policy`, `write_pin`, `redecide_after_pin`, `note_ip_mismatch`, the statics and constants |
+
+The root reaches the cluster with `mod policy;` and named imports, no glob: `use policy::run_policy_loop;`, `pub(crate) use policy::{load_licence_of_server, resolve_hello_policy, settle_hello_pin};` (names the crate reaches as `crate::grpc_modes::x`), and under `#[cfg(test)]` `pub(crate) use policy::{ServerPolicy, compute_license_days, pin_writes_tried, send_policy_update};` and `use policy::{GEO_UNDECIDED_TEXT, GeoUndecidedStatus, load_geo_facts, lookup_geo_place, resolve_server_policy};` (a name only tests use is `cfg(test)`: a production build has no unused import). `policy.rs` is `use super::*;` plus its own `use` lines for the domain names only it uses (commit 9). The test children of the root (`ip_resolution_tests`, `policy_loop_bound_tests`, `policy_probes`, ...) were not edited: they reach the cluster through `use super::*;`. `cargo check --workspace --all-targets --locked`: no warning.
+
+### A finding: the log target of the moved code changes
+
+A `tracing` event carries the module path of its call site as its target. Every event of the moved code (`resolved server policy`, `geo blocked`, `geo lookup result`, the unknown-level and `IP_MISMATCH` warnings, the pin warnings, the refresh and loop warnings) now has the target `vezha_backend::grpc_modes::policy` instead of `vezha_backend::grpc_modes`. The message text, the fields and the levels are the same. Found by the DB tier (the only red test of it, and not the date bomb): `qa_d34d2_trace_tests::qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines` compares the formatted lines with a golden, `qa_d34d2_trace_expected.txt`; commit 8 changes the target text of its 32 `log:` lines (the 33rd, `grpc database operation failed`, is `db_status`, which stays in the root, and keeps its target). A `RUST_LOG` directive on `vezha_backend::grpc_modes` still matches (prefix), `stack/` and `docker-compose.yml` set none that names the module; a log pipeline that matches the exact target string would see the new one. The same holds for every earlier cut (`agent_frames`, `identity_rotation`, `policy_wire`) and for every later one: it is a property of a module move, not of this slice, and it is in the owner notes. The date-dependent part of that test (the licence expiry as an offset from the database's today) did not fail on this branch.
+
+### The scans (class A / B / C of G1a)
+
+NO converted scan needed an edit. The tier after the cut (before commit 5) had ONE red test (2677 passed, 1 failed): `the_corpus_holds_the_code_the_scans_look_for` (a G1a guard, not a converted scan), which looked for `async fn run_policy_loop(` in `grpc_modes.rs`; it now looks for it, `load_policy_facts`, `settle_hello_pin` and `compute_license_days` in `grpc_modes/policy.rs` (commit 5, test-only). Why the predicted B and C anchors held: the class B ranges of the policy cluster (`policy_loop_bound_tests`: `run_policy_loop` .. `compute_license_days`, `owner_gate_tests`' `at(refresh, "resolve_server_policy(") < at(refresh, "owner_gate(Some(policy.owner)")`) moved TOGETHER and keep their source order in the one file; the class C anchor `pub(crate) async fn compute_license_days(` is still spelled so (the item was `pub(crate)` and stays); and the narrowing kept every item that a scan anchors on `\nasync fn x(` private as it was. The rest follow through the corpus (`GRPC_MODES`, `GRPC_MODES_PRODUCTION`): `policy.rs` is a production child (no `#[cfg(test)]` above its declaration), found without an edit; `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code` and the orphan guard accept it.
+
+### Plants (the converted scans stay red in the NEW child)
+
+The plants are text APPENDED to the production end of the NEW child `grpc_modes/policy.rs` of a copy of the tip (`/wm`, own target `/target/r8g1b-mut`; the file is restored from the tip and its mtime touched before each batch), one build and the whole `cargo test -p vezha-backend` (plain) per batch, the failed list read. The unplanted tree is green (the plain tier above: 2678 passed), so every red test is the plant's. The plants are the ten of the G1a table (a constant holding the forbidden text, or a small function), now in a file that did not exist when those scans were converted:
+
+| plant in `policy.rs` | red | killed by |
 |---|---|---|
-| 1 | `689b6173` | `proof_work` (35 lines) to the end of `grpc_modes.rs`; the position guard loses its pinned exception (the expected list of `#[cfg(test)]` modules with a visibility above production code is empty for every file); the bound on the root's test tail 1500 -> 3000 bytes |
-| 2 | `1c96a3cf` | the mover: `ServerPolicy` .. `compute_license_days` (31 items, 626 lines) -> `grpc_modes/policy.rs` |
-| 3 | `b36e0d07` | the mover: the pin step `write_pin` .. `note_ip_mismatch` (7 items, 125 lines) joins; the visibilities are narrowed to what is read |
-| 4 | `f310d96c` | `src/README.md` |
-| 5 | `1b403b5a` | test-only: `the_corpus_holds_the_code_the_scans_look_for` names the policy anchors in `grpc_modes/policy.rs` |
-| 6 | `ebff55fd` | `baseline:` arch, by script |
+| P1 `fn planted_p1(e: Box<dyn Error + Send + Sync>) -> Status { tonic::Status::from_error(e) }` | yes | `upstream_text_guard_tests::no_client_visible_grpc_text_is_built_from_an_upstream_error` |
+| P2 a local named `today` | yes | `grpc_ingress_tests::the_licence_paths_take_their_dates_from_the_database_not_from_the_application_clock` |
+| P3 a second `tx.send(Ok(1)).await` | yes | `agent_send_tests::no_caller_waits_unbounded_for_room_in_an_agents_channel` and `every_send_that_can_wait_in_the_hub_is_on_the_known_list` |
+| P4 the text `blocked_at`, P10 a second `read_owner_of_cluster(db, cluster_id)` | yes | `owner_gate_tests::both_sides_use_the_one_predicate_and_neither_has_its_own_copy` |
+| P5 a `"command"` key (a raw string `r#"{"command": 1}"#`; the first attempt, an escaped `\"command\"`, does not contain the scanned text and stayed green: a bad plant, not a blind scan) | yes (own build) | `audit_retention_qa_tests::qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command` (1 failed of 2375) |
+| P6 the text `business_db.get()` | yes | `pool_cooldown_tests::the_production_bound_is_two_seconds_and_only_the_unauthenticated_entry_points_use_it` |
+| P7 the text `.within_db_bound(` (a tenth) | yes | `pool_cooldown_tests::the_production_call_bound_is_fifteen_seconds_and_bounds_the_three_enrolment_calls` |
+| P8 a second `.max_decoding_message_size(AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE)` | yes | `message_limits_tests::the_services_are_built_with_their_limits` |
+| P9 a second reader of `agent_public_ip` | yes | `grpc_modes::ip_resolution_tests::nothing_that_decides_reads_agent_public_ip` |
+
+Batch a (P1 to P4, P6 to P10): 2366 passed, **9 failed**, exactly the nine tests above; batch c (P5): 2374 passed, **1 failed**. Ten plants, ten converted scans red, in the child.
+
+An early test module (`#[cfg(test)] mod planted_early {}` right after the `use` lines of `policy.rs`, ABOVE its production code; batch b): **5 failed**: the position guard `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code` (the guard that no longer has an exception), `the_corpus_holds_the_code_the_scans_look_for` (the hidden `async fn run_policy_loop(` and the three other anchors of `policy.rs`), `qa_the_source_scans_read_the_whole_production_code_of_grpc_modes`, and the two converted scans that need a function the cut hid (`agent_send_tests::no_caller_waits_unbounded_for_room_in_an_agents_channel`, `ip_resolution_tests::nothing_that_decides_reads_agent_public_ip`). The absence scans go vacuously green behind an early module, as designed: the position guard is what protects them. The verifier's own plant (a one-character edit in a moved region, and a fn moved back and forth) is in "The verifier" above.
+
+### Floors, gates
+
+All on the committed tree (the sources of the tip, `e7bf3684` and the two `baseline:` commits; commits after it are this file only), in `vezha165-live:1`, offline, `FLOOR_SLACK=0`.
+
+| gate | result |
+|---|---|
+| `backend-tests.sh plain` (`cargo test --workspace --locked`; the container disconnected from every network: `/sys/class/net` = `lo` only; 0 `VEZHA_TEST_*` variables, both printed by the job script) | **2678 passed**, 0 failed, 1968 ignored, 452 s on the loaded host. Floor **2678 -> 2678** (no test added or removed). The run BEFORE commits 5, 8 and 9 (same container, networked, no `VEZHA_TEST_*`): 2677 passed, 1 failed (the corpus anchor, fixed by commit 5) |
+| `backend-tests.sh db` (`cargo test -p vezha-backend --locked -- --ignored --test-threads 8`, `VEZHA_CI_DB_TIMEOUT=7200`, Postgres `r8g1b-pg` with `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, started and awaited before any build) | **1968 passed**, 0 failed, 0 ignored, 1707 s. Floor **1968 -> 1968**. The first db run, on the tree before commits 8 and 9, showed ONE red test at about 870 of 1968 (`qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines`: the log target, not the date: "A finding"); I stopped that run once the failure was understood (the process was killed, the Postgres container replaced) and ran the tier again, complete, on the final tree: that is the number above. The snapshot-drift step of the script ran in the work copy (a repository of its own for the purpose): "snapshots unchanged" |
+| test names (`cargo test --workspace -- --list`, plain and `--ignored`, sorted, main `2491fec9` vs the tip, two work trees of the same container) | plain 4646 -> 4646, ignored 1968 -> 1968: **byte-identical** (sha256 `4afee073...` plain, `45cbd978...` ignored); 0 added, 0 removed, none renamed, none `#[ignore]`d. This slice adds no test |
+| `cargo fmt --all --check` / `fmt-gate.sh backend` | OK (the rustfmt of the moved files was applied by `cargo fmt --all` in the work copy, the files were taken back; the tip is a fixed point) |
+| `clippy-gate.sh backend` (`cargo clippy --workspace --all-targets --locked`) | **125 in 37** (lint, file) groups = the committed baseline, no new group, no slack: the one finding that touches the file (`clippy::while_let_loop` in `grpc_modes.rs`) did not move |
+| `scripts/ci/arch-gate.sh` (ratchet, no slack) | OK after the two `baseline:` commits: **8688 in 196** groups (committed baseline before: 9465 in 192; see "Arch delta") |
+| `scripts/ci/check-ci-guards.sh`, `check-domain-deps.sh`, `test-domain-deps.sh` | OK, OK (`vezha-domain` unchanged), OK (132 cases) |
+| `cargo check --workspace --all-targets --locked` | OK, no warning (run on the trees of commits 2, 3 and 9; the whole workspace was built again for both tiers) |
+| `scripts/ci/export-standalone.sh --check-only` | OK: 321 files, structure and floors in step (work copy with a repository of its own: the script needs one) |
+| `cargo build --release -p vezha-backend --locked` (the production profile) | **compiled**: `Finished release profile [optimized] target(s) in 2m 17s`, exit 0, `vezha-backend` 31 MB (own target `/target/r8g1b-rel`, `--locked`, offline) |
+
+### Arch delta (`ci/arch/baseline.txt`, by script, two `baseline:` commits)
+
+| rule, file | before | after | why |
+|---|---|---|---|
+| `file-size` `grpc_modes.rs` | 8272 | **7495** | -774 (the cluster) and -3 (five domain `use` lines left the root, its test-only import grew by two): the whole fall of the total |
+| `db-handle-outside-adapter` `grpc_modes.rs` / `policy.rs` | 10 / - | 9 / **1** | the SQL moved with the loaders: sum 10 = 10 |
+| `raw-sql-call` | 20 / - | 13 / **7** | sum 20 = 20 |
+| `raw-sql-literal` | 20 / - | 15 / **5** | sum 20 = 20 |
+| `sql-interpolated` | 2 / - | 1 / **1** | `load_policy_facts` (the `owner_standing::COLUMNS` splice) moved: sum 2 = 2 |
+| `infra-literal-nats`, `infra-literal-redis` | 8, 1 | 8, 1 | the NATS and Redis code is not in the cluster |
+| total | 9465 in 192 | 8688 in 196 | -777, all of it `file-size`; four new (rule, file) groups, all on `policy.rs` (the arch tool lists `policy.rs`, 797 lines, under `file-size`'s threshold: no group there), each with a per-rule sum equal to the old one: `--refresh --allow-increase` printed exactly those four increases |
+
+`ci/arch/architecture.toml` needs no edit: `grpc_modes/**` is layer `backend` and maps `policy.rs`. Clippy: no baseline change (the one `grpc_modes.rs` finding stayed in the root). Test floors: unchanged, as the README says for a pure move.
+
+### Residuals
+
+* **Log target** (above): every module move changes the target of the events of the moved code; no test other than the D2 trace golden pinned it. If a log pipeline keys on `vezha_backend::grpc_modes`, the owner decides.
+* **The mover writes `pub(crate)`** on everything it moves (and on the fields of a moved struct); the cutter narrows by hand (`src/README.md` says how). A `--vis super` option would remove the step; not done (the mover is a throwaway script).
+* The moved items are in the order of their original places: the range of commit 2, then the pin step of commit 3 after it (the pin step stood between the policy and the hello code). Cosmetic.
+* `policy_probes.rs` (test-only, named after the cluster) and `policy_wire.rs` stay root children, not children of `policy`: moving them under `policy/` would rename module paths that other tests use.
+* `ci/arch/architecture.toml`: the note on `grpc_modes.rs` ("its own split is slice G1") is still right (the file is 7495 lines); the last cut updates it.
+* The host has no `python3`: the mover and the verifier run in the container (as in every earlier slice).
+
+### What the NEXT cut (enrolment and identity) needs
+
+* The contiguous range of the root is `owner_gate` .. `IDENTITY_REFUSAL_TEXT` (root lines 6144-7229 at this tip: `owner_gate`, `OWNER_REFUSED_WARN*`, `cluster_owner_may_run_agents`, `server_owner_may_run_agents`, the welcome helpers, `ENROLMENT_OTP_*`, `take_enrolment_otp_attempt`, `validate_*_otp`, `JoinRedeem`, `redeem_join_*`, `consume_reconnect_otp`, `verify_hello_identity`, `log_identity_refusal`, `LegacyHelloPolicy`, `HelloIdentity`, `IdentityCause`, `check_identity_proof`, `ProofKind`, `check_proof_kind`, `identity_mac`, `identity_compare`, `identity_refusal`): about 1080 lines, the "about 1030" of the D2 review. Do it as `--first-item owner_gate --last-item IDENTITY_REFUSAL_TEXT` (the one `other` item inside it, a `tokio::task_local!` block, is hashed by the verifier). `parse_uuid`, `to_prost_timestamp`, `db_status` and the error helpers stay (used by every cluster).
+* `proof_work` is at the END of the root now: the moved `identity_mac` / `identity_compare` call `proof_work::record_mac(..)` / `record_compare()`, which resolve through `use super::*;` (the module is an item of the root, its two recorders are `pub(super)` = visible to the descendants of `grpc_modes`), so nothing to add and nothing to move with them; do NOT move the seam into the child (the tests name `crate::grpc_modes::proof_work`).
+* `policy.rs` calls `owner_gate` (in `run_policy_loop`): after that cut it reaches it through `use super::*;` only if the root imports it (`use enrolment::owner_gate;`), exactly as the root imports `run_policy_loop` from `policy` now.
+* The class C anchors still waiting (G1a table): `pub(crate) async fn age_bootstrap_tokens` (`mint_token_tests`), `\nasync fn publish_telemetry_to_redis(` (`agent_frames_tests`), the `#[tonic::async_trait]\nimpl .. Enrollment for` and `/// What taking one attempt` end anchors (`enrolment_lockout_tests`), the `\nasync fn ` end of `resolve_admission` (`hello_refusal_tests`), the `#[cfg(not(test))]\nconst ENROLMENT_DB_CALL_TIMEOUT` adjacency (`pool_cooldown_tests`). Keep each item's original visibility where a scan anchors on it, or adjust the anchor in its own test-only commit.
+* Expect the SQL groups of the arch baseline to move again (the enrolment SQL is `raw-sql-*` and `db-handle-outside-adapter`): one `baseline:` commit with `--refresh --allow-increase`, per-rule sums equal.
+* The `ServerPolicy` fields are `pub(super)`, so a child that is a SIBLING of `policy` (the enrolment child) can read them; the hello path (`resolve_admission`) does and stays in the root until the hello cut.
+
+### Leftovers and cleanup
+
+* Containers: `r8g1b-w` (build, both tiers, gates, plants, lists; its network was disconnected for the network-less plain tier and reconnected for the db tier) was stopped and removed by name (`docker stop`, `docker rm`, no `-f`); the Postgres `r8g1b-pg` (`start-postgres.sh`, `--rm`) was stopped twice (replaced between the two db runs) and is gone. `docker ps -a` lists no `r8g1b-*` container. The trees `/w`, `/wb` (main, for the lists), `/wm` (the plants), `/base-src` and `/vp-src` (the verifier) lived in the container's own file system and went with it.
+* `cargo clean` of the four target sub-directories: `/target/r8g1b` (8621 files, 11.8 GiB), `/target/r8g1b-mut` (8621, 11.7 GiB), `/target/r8g1b-gates` (3506, 1.6 GiB), `/target/r8g1b-rel` (3138, 830 MiB); none is left. The 21 log, list and marker files `/target/r8g1b-*` of the shared volume were deleted by explicit names (one `rm` per file, from a job script); `ls /target` lists nothing that starts with `r8g1b`. No volume or network was created or removed (`vezha165-target`, `vezha-shared-cargo` and `vezha165-net` are not mine).
+* Host: the private scratchpad sub-directory (job scripts, the index and section drafts) is deleted by explicit file names. `C:` has 231.8 GiB free (the stop line is 30 GB).
+* Hook-blocked leftovers: none. Refused by the guard and redone another way (not worked around): a `perl -pi` whose command line carried `$.` and a `cat >` heredoc ("command word is unresolved indirection"; the scripts were written with the file tool and run from a file), a `git` call joined to a `cd` that is computed ("too complex to verify"), a `sleep` ahead of a command. A `pkill -f` pattern that matched its own shell ended that shell (143) and left the test process alive: it was ended by its pid. No history rewrite, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no recursive or wildcard `rm`, no `git restore` / `checkout --`, no branch deletion, no `git stash drop`.
+* Branch `run8-g1b` only (cut from `refactor/backend-hexagonal` `2491fec9`), in the harness worktree; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
+
+### Owner notes (merge)
+
+* Expected conflicts with the slices in flight: `ci/arch/baseline.txt` (the `grpc_modes.rs` rows and the new `policy.rs` rows: re-run `arch-gate.sh --refresh --allow-increase` on the merged tree, per-rule sums as in "Arch delta"), `src/README.md` (the gRPC row of the module map and the corpus chapter), this file. The test floors do not move (plain 2678, db 1968). `grpc_modes.rs` itself changes only in its import block, its module declarations and the cut; the D5 rename (`alerting::AlertRule` -> `EvaluatorRule`), O0 and PG0b do not touch the moved code.
+* `grpc_ingress_tests/qa_d34d2_trace_expected.txt` changes in the 32 target texts of its `log:` lines (commit 8); the date-fix dev's change to the same test is in other lines (the expiry offsets). If both land, the golden must say `vezha_backend::grpc_modes::policy:` on every line but the last `ERROR` line.
