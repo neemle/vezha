@@ -39,6 +39,13 @@ struct Data {
     nx_keys: HashMap<String, Option<u64>>,
     /// The name of every command received, in order (VEZHA-21: the legacy window issued three per sample).
     commands: Vec<String>,
+    /// Every command as received, argument by argument, as BYTES (VEZHA-36 O2b: the golden of the three call sites pins the exact
+    /// arguments, and a telemetry sample is a protobuf, not text).
+    raw: Vec<Vec<Vec<u8>>>,
+    /// When set, a `GET` is received (and recorded) but never answered (a Redis that accepts the read and hangs).
+    stall_gets: bool,
+    /// When set, a `GET` is answered with an error.
+    error_gets: bool,
 }
 
 pub(crate) struct RedisStub {
@@ -107,6 +114,7 @@ fn execute(data: &mut Data, args: &[String]) -> Vec<u8> {
             b"+OK\r\n".to_vec()
         }
         // `redis::cmd("GET")` of a telemetry key: what a test put there, else nothing stored.
+        "GET" if data.error_gets => b"-ERR simulated failure\r\n".to_vec(),
         "GET" => match args.get(1).and_then(|key| data.blobs.get(key)) {
             Some(bytes) => {
                 let mut out = format!("${}\r\n", bytes.len()).into_bytes();
@@ -139,6 +147,7 @@ async fn serve(data: Arc<Mutex<Data>>, stream: TcpStream) {
             continue;
         };
         let mut args = Vec::with_capacity(count);
+        let mut raw_args: Vec<Vec<u8>> = Vec::with_capacity(count);
         for _ in 0..count {
             line.clear();
             if read.read_line(&mut line).await.unwrap_or(0) == 0 {
@@ -156,12 +165,18 @@ async fn serve(data: Arc<Mutex<Data>>, stream: TcpStream) {
                 return;
             }
             args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+            raw_args.push(buf[..len].to_vec());
         }
         let (reply, stalled) = {
             let mut data = data.lock().unwrap();
+            data.raw.push(raw_args);
             let reply = execute(&mut data, &args);
             let is_set = args.first().is_some_and(|c| c.eq_ignore_ascii_case("SET"));
-            (reply, is_set && data.stall_sets)
+            let is_get = args.first().is_some_and(|c| c.eq_ignore_ascii_case("GET"));
+            (
+                reply,
+                (is_set && data.stall_sets) || (is_get && data.stall_gets),
+            )
         };
         if stalled {
             continue;
@@ -218,6 +233,36 @@ impl RedisStub {
     /// From now on every `SET` is answered with an error (VEZHA-159).
     pub(crate) fn error_sets(&self) {
         self.data.lock().unwrap().error_sets = true;
+    }
+
+    /// From now on a `GET` is received but never answered (the replies of a connection are matched to commands in order: use a
+    /// stub for that test only).
+    pub(crate) fn stall_gets(&self) {
+        self.data.lock().unwrap().stall_gets = true;
+    }
+
+    /// From now on every `GET` is answered with an error.
+    pub(crate) fn error_gets(&self) {
+        self.data.lock().unwrap().error_gets = true;
+    }
+
+    /// Every command received so far, argument by argument, as bytes, in order, WITHOUT the client's own handshake commands
+    /// (`CLIENT`, `SELECT`, `AUTH`, `HELLO`, `PING`): what the call sites sent.
+    pub(crate) fn recorded(&self) -> Vec<Vec<Vec<u8>>> {
+        self.data
+            .lock()
+            .unwrap()
+            .raw
+            .iter()
+            .filter(|args| {
+                !args.first().is_some_and(|name| {
+                    ["CLIENT", "SELECT", "AUTH", "HELLO", "PING"]
+                        .iter()
+                        .any(|handshake| name.eq_ignore_ascii_case(handshake.as_bytes()))
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     /// The keys `SET .. NX` wrote, with the `EX` each was given, sorted (VEZHA-159).

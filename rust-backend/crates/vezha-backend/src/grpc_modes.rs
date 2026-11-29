@@ -5128,6 +5128,14 @@ mod client_cert_tests;
 #[cfg(test)]
 mod mcp_capabilities_tests;
 
+/// VEZHA-36 O2b: the golden of the three Redis call sites (written before they moved onto the CacheStore port).
+#[cfg(test)]
+mod redis_golden_tests;
+
+/// The same against a REAL Redis (ignored; real_redis in the names: run by scripts/ci/adapter-redis-tests.sh).
+#[cfg(test)]
+mod redis_golden_real_tests;
+
 #[cfg(test)]
 mod policy_probes;
 
