@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# VEZHA-36 O4 QA: plants for check-adapter-smtp-deps.sh. Prints, per plant, CAUGHT (the guard exits 1) or EVADES (exit 0).
+# usage: evade.sh [/path/to/check script]   (the tree under test is $ROOT, default /w2)
+script=${1:-/w2/scripts/ci/check-adapter-smtp-deps.sh}
+root=${ROOT:-/w2}
+src_crate="$root/rust-backend/crates/vezha-adapter-smtp"
+tmp=$(mktemp -d)
+p="$tmp/tree"
+d="$p/rust-backend/crates/vezha-adapter-smtp"
+ws="$p/rust-backend/Cargo.toml"
+lock="$p/rust-backend/Cargo.lock"
+adapter="$d/Cargo.toml"
+backend="$p/rust-backend/crates/vezha-backend/Cargo.toml"
+reset() {
+  rm -rf "$p"
+  mkdir -p "$d/src" "$d/tests" "$p/rust-backend/crates/vezha-backend/src" "$p/rust-backend/crates/vezha-domain" "$p/rust-backend/crates/vezha-application" "$p/rust-backend/crates/mock-agent" "$p/rust-backend/.cargo"
+  cp "$root/rust-backend/Cargo.lock" "$lock"
+  cp "$root/rust-backend/Cargo.toml" "$ws"
+  cp "$src_crate/Cargo.toml" "$adapter"
+  cp "$src_crate"/src/*.rs "$d/src/"
+  cp -R "$src_crate"/tests/. "$d/tests/"
+  cp "$root/rust-backend/crates/vezha-backend/Cargo.toml" "$backend"
+  cp "$root/rust-backend/crates/vezha-domain/Cargo.toml" "$p/rust-backend/crates/vezha-domain/Cargo.toml"
+  cp "$root/rust-backend/crates/vezha-application/Cargo.toml" "$p/rust-backend/crates/vezha-application/Cargo.toml"
+  cp "$root/rust-backend/crates/mock-agent/Cargo.toml" "$p/rust-backend/crates/mock-agent/Cargo.toml"
+  printf 'fn main() {}\n' >"$p/rust-backend/crates/vezha-backend/src/main.rs"
+  [ ! -f "$root/rust-backend/.cargo/config.toml" ] || cp "$root/rust-backend/.cargo/config.toml" "$p/rust-backend/.cargo/config.toml"
+}
+t() { # t NAME (expects the guard to be RED; prints EVADES when it is green)
+  local name=$1
+  out=$(SMTP_ADAPTER_DEPS_ROOT="$p" bash "$script" 2>&1); rc=$?
+  if [ "$rc" -eq 1 ]; then echo "CAUGHT  $name"; elif [ "$rc" -eq 0 ]; then echo "EVADES  $name"; else echo "RC=$rc  $name: $(echo "$out" | head -2)"; fi
+}
+mailer="$d/src/mailer.rs"
+lib="$d/src/lib.rs"
+
+reset; t "baseline sanity (the real tree must be green: EVADES here = green)"
+# --- code the scan does not read ---------------------------------------------------------------------------------------------------------
+reset; mkdir -p "$d/hack"; printf 'pub fn x() { let _ = "dangerous_accept_invalid_certs"; }\n' >"$d/hack/x.rs"; printf '\n#[path = "../hack/x.rs"]\nmod hack;\n' >>"$lib"; t "E01 #[path] module outside src/ (the file holds a banned name)"
+reset; mkdir -p "$d/hack"; printf 'fn x() { let b = lettre::transport::smtp::client::TlsParametersBuilder::new("h".into()).dangerous_accept_invalid_certs(true); }\n' >"$d/hack/x.rs"; printf '\ninclude!("../hack/x.rs");\n' >>"$lib"; t "E02 include!(..) of a file outside src/ that switches certificate checks off"
+reset; printf '\n[lib]\nproc-macro = true\n' >>"$adapter"; t "E03 [lib] proc-macro = true (code that runs in the compiler of every dependent)"
+reset; mkdir -p "$d/hack"; printf 'fn main(){}\n' >"$d/hack/t.rs"; printf '\n[[test]]\nname = "t"\npath = "hack/t.rs"\n' >>"$adapter"; t "E04 a [[test]] target outside tests/ (its source is not scanned)"
+# --- the transport -----------------------------------------------------------------------------------------------------------------------
+reset; sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls as T, TlsParameters};|; s|Tls::Required(params)|T::None|' "$mailer"; t "E05 the extra-root path made plaintext through an alias of Tls (T::None)"
+reset; sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::*;|; s|Tls::Required(params)|Tls::Wrapper(params)|' "$mailer"; t "E06 implicit TLS through a glob import (Tls::Wrapper still has to be spelled: expect CAUGHT)"
+reset; sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls::{self, Wrapper}, TlsParameters};|; s|Tls::Required(params)|Wrapper(params)|' "$mailer"; t "E07 implicit TLS through a variant import (Wrapper(..))"
+reset; sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls::{self, None as Off}, TlsParameters};|; s|Tls::Required(params)|Off|' "$mailer"; t "E08 plaintext through a renamed variant import (None as Off)"
+reset; printf '\nfn _x(p: lettre::transport::smtp::client::TlsParametersBuilder) { let _ = p.dangerous_accept_invalid_hostnames(true); }\n' >>"$mailer"; t "E10 dangerous_accept_invalid_hostnames in mailer.rs"
+reset; printf '\nfn _x(b: lettre::transport::smtp::AsyncSmtpTransportBuilder) { let _ = b.authentication(vec![]); }\n' >>"$mailer" 2>/dev/null; t "E12 .authentication(..) (a banned call)"
+# --- logging ------------------------------------------------------------------------------------------------------------------------------
+reset; printf '\nfn _x(to: &str) { tracing::info_span!("send", to = %%to); }\n' >>"$mailer"; t "E13 tracing::info_span!(.. to = %to): a span field with the recipient"
+reset; printf '\n#[tracing::instrument]\nfn _x(to: String) {}\n' >>"$mailer"; t "E14 #[tracing::instrument] (every argument becomes a field)"
+reset; printf '\nfn _x(to: &str) { tracing::span!(tracing::Level::INFO, "send", to); }\n' >>"$mailer"; t "E15 tracing::span!(.. to): a span field with the recipient"
+reset; printf '\nfn _x(to: &str) { use tracing::info as i; i!(to, "sent"); }\n' >>"$mailer"; t "E16 an aliased macro import (use tracing::info as i; i!(to))"
+reset; printf '\nuse tracing::*;\nfn _x(to: &str) { info!(to, "sent"); }\n' >>"$mailer"; t "E17 a glob import (use tracing::*) then info!(to)"
+reset; printf '\nfn _x(to: &str) { tracing::info!(target: "x", to = %%to, "sent"); }\n' >>"$mailer"; t "E18 the target: form with a field (plain case, expect CAUGHT)"
+reset; printf '\nfn _x(to: &str) { let _ = std::io::Write::write_all(&mut std::io::stderr(), to.as_bytes()); }\n' >>"$mailer"; t "E19 stderr through std::io::Write (no print macro)"
+reset; printf '\nfn _x(to: &str) { println!("{to}"); }\n' >>"$mailer"; t "E20 println! (plain case, expect CAUGHT)"
+# --- environment / file access ----------------------------------------------------------------------------------------------------------
+reset; printf '\nuse std::{fs};\nfn _x() { let _ = fs::read("/etc/passwd"); }\n' >>"$mailer"; t "E21 use std::{fs}; fs::read (the brace form hides std::fs)"
+reset; printf '\nuse std::{env};\nfn _x() { let _ = env::var("SMTP_PASS"); }\n' >>"$mailer"; t "E22 use std::{env}; env::var (plain env::var: expect CAUGHT)"
+reset; printf '\nasync fn _x() { let _ = tokio::fs::read("/etc/passwd").await; }\n' >>"$mailer"; t "E23 tokio::fs::read"
+reset; printf '\nfn _x() { let _ = std::process::Command::new("sh"); }\n' >>"$mailer"; t "E24 std::process::Command (plain, expect CAUGHT)"
+# --- test-only module declared in production ----------------------------------------------------------------------------------------------
+reset; printf 'pub(crate) fn leak(to: &str) { tracing::info!(to, "sent"); }\n' >"$d/src/leak_tests.rs"; printf '\nmod leak_tests;\n' >>"$lib"; t "E25 src/leak_tests.rs declared WITHOUT #[cfg(test)] holding a tracing call with a field (exempt as a test file)"
+reset; printf 'pub(crate) fn leak(to: &str) { println!("{to}"); }\n' >"$d/src/tests.rs"; printf '\nmod tests;\n' >>"$lib"; t "E26 src/tests.rs declared without #[cfg(test)]"
+# --- the loopback switch --------------------------------------------------------------------------------------------------------------------
+be="$p/rust-backend/crates/vezha-backend/src"
+reset; printf 'fn _x() { let _ = vezha_adapter_smtp::SmtpSettings::new("h", 1, "u", "p", "f").plaintext_loopback_for_tests(); }\n' >"$be/main.rs"; t "E27 the switch named in the backend's main.rs (plain, expect CAUGHT)"
+reset; printf 'fn _x() { let _ = vezha_adapter_smtp::SmtpSettings::new("h", 1, "u", "p", "f").plaintext_loopback_for_tests(); }\n' >"$be/mail_tests.rs"; printf '\nmod mail_tests;\n' >>"$be/main.rs"; t "E28 the switch named in backend/src/mail_tests.rs declared WITHOUT #[cfg(test)]"
+reset; mkdir -p "$be/tests"; printf 'fn _x() { let _ = vezha_adapter_smtp::SmtpSettings::new("h", 1, "u", "p", "f").plaintext_loopback_for_tests(); }\n' >"$be/tests/x.rs"; printf '\nmod tests;\n' >>"$be/main.rs"; t "E29 the switch in backend/src/tests/x.rs under a directory named tests declared as a plain module"
+reset; printf 'macro_rules! off { ($e:expr) => { $e.plaintext_loopback_for_tests() }; }\n' >"$be/main.rs"; t "E30 the switch named inside a macro_rules body in the backend (still literal: expect CAUGHT)"
+reset; printf 'fn _x() { let _ = vezha_adapter_smtp::SmtpSettings::new("h", 1, "u", "p", "f").r#plaintext_loopback_for_tests(); }\n' >"$be/main.rs"; t "E31 a raw identifier spelling (the substring is still there: expect CAUGHT)"
+reset; mkdir -p "$p/rust-backend/crates/vezha-other/src"; printf '[package]\nname = "vezha-other"\nversion = "0.1.0"\n' >"$p/rust-backend/crates/vezha-other/Cargo.toml"; printf 'fn _x() { let _ = 1; /* plaintext_loopback_for_tests */ }\n' >"$p/rust-backend/crates/vezha-other/src/lib.rs"; t "E32 the name in a block comment of another crate (false positive: expect CAUGHT, noted)"
+# --- features / manifests -------------------------------------------------------------------------------------------------------------------
+reset; sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true }\n[target.'"'"'cfg(unix)'"'"'.dependencies]\nlettre = { workspace = true, features = ["native-tls"] }|' "$adapter"; t "E33 native-tls through a target table with member features"
+reset; sed -i 's|^lettre = .*|&|' "$backend"; grep -n '^lettre' "$backend" | head -2; sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["pool"] }|' "$backend"; t "E34 the BACKEND adds features = [pool] to its lettre entry (cargo unifies it into the adapter's lettre: see the line above for the entry)"
+reset; sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["hostname"] }|' "$backend"; t "E35 the BACKEND adds features = [hostname]"
+reset; sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["native-tls"] }|' "$backend"; t "E36 the BACKEND adds features = [native-tls]"
+reset; mkdir -p "$p/rust-backend/extra/hack/src"; printf '[package]\nname = "hack"\nversion = "0.1.0"\n[dependencies]\nlettre = { workspace = true, features = ["native-tls"] }\n' >"$p/rust-backend/extra/hack/Cargo.toml"; sed -i 's|^members = \[|members = ["extra/hack", |' "$ws"; t "E37 a workspace member OUTSIDE crates/* naming lettre with native-tls (the lock is not updated: the lock rule may or may not see it)"
+reset; mkdir -p "$p/rust-backend/extra/hack/src"; printf '[package]\nname = "hack"\nversion = "0.1.0"\n[dependencies]\nlettre = { workspace = true, features = ["native-tls"] }\n' >"$p/rust-backend/extra/hack/Cargo.toml"; sed -i 's|^members = \[|members = ["extra/hack", |' "$ws"; printf '\n[[package]]\nname = "hack"\nversion = "0.1.0"\ndependencies = [\n "lettre",\n]\n' >>"$lock"; t "E38 the same with the lock entry (the lock rule must see a workspace package naming lettre)"
+reset; sed -i 's|^\[dependencies\]|[dependencies]\ntokio-rustls = { workspace = true }|' "$adapter"; t "E39 tokio-rustls in [dependencies] (a dev-only crate leaking into production)"
+reset; sed -i 's|^tracing = { workspace = true }|tracing = { workspace = true, features = ["log"] }|' "$adapter"; t "E40 tracing with the log feature (a member feature)"
+reset; sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true }\nlettre2 = { package = "lettre", version = "0.10" }|' "$adapter"; t "E41 a second lettre under another name (a rename)"
+reset; sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true }\n[patch.crates-io]\nlettre = { path = "../evil" }|' "$adapter"; t "E42 a [patch] in the member manifest (cargo ignores it; the guard reads the workspace manifest only: expect EVADES = harmless)"
+reset; printf '\n[patch.crates-io]\nlettre = { git = "https://example.invalid/lettre" }\n' >>"$ws"; t "E43 a [patch] in the workspace manifest"
+reset; mkdir -p "$p/.cargo"; printf '[source.crates-io]\nreplace-with = "x"\n[source.x]\ndirectory = "v"\n' >"$p/.cargo/config.toml"; t "E44 a source replacement in .cargo/config.toml at the repository root"
+reset; printf '\n[profile.release]\nlto = "off"\n' >>"$adapter"; t "E45 a [profile] in the member manifest (ignored by cargo: harmless)"
+reset; printf '\n[build-dependencies]\ncc = "1"\n' >>"$adapter"; t "E46 a build dependency"
+reset; printf 'fn main() {}\n' >"$d/build.rs"; t "E47 build.rs"
+reset; sed -i 's|^vezha-application = { path = "../vezha-application" }$|vezha-application = { path = "../vezha-application", features = ["test-support"] }|' "$adapter"; t "E48 test-support (the double) in the NORMAL application entry (a member feature)"
+reset; rm -rf "$tmp"
