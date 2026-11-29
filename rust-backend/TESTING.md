@@ -37056,6 +37056,7 @@ No test and no snapshot was renamed or removed: `git diff --numstat 0834a62e..HE
 | `cargo check --workspace --all-targets --locked` | finished, **0 warnings** (3 m 15 s cold, 35 s warm) |
 | musl `cargo check --workspace --locked --target x86_64-unknown-linux-musl` (throwaway container `r8o1a-musl`: `rustup target add` + `musl-tools` with network, then offline) | rc 0, **0 warnings**; a planted type error in the backend `main.rs` and one in the adapter's `lib.rs` were each found by it (the two are in the checked set) |
 | `export-standalone.sh --check-only` (throwaway repository in the container) | OK, 321 files, the same as main |
+| `baseline-guard.sh` (the PR guard; a throwaway two-commit repository: the base's `ci/` + `scripts/` then the tip's) | **ONE finding, by design: `arch-config.toml: new [[ignore]] rust-backend/crates/vezha-application/src/subjects/registry.rs infra-literal-nats ... it needs the owner`**. Every other baseline file is not weaker (the plain floor went UP, the arch and clippy baselines are unchanged; the new `[[crate]]` / `[[module]]` entries read as stricter). With `BASELINE_ACCEPTED=true` it prints ACCEPTED and exits 0. **The pull request therefore needs the label `baseline-accepted` (an owner decision: the `[[ignore]]` is the exemption the O0 QA specified)**, or the guard has to learn about registry files; this branch does not change the guard |
 | `Cargo.lock` | one package entry (`vezha-adapter-nats`) and its edges; no package or version added |
 | plain / db / real-NATS | see Floors |
 
