@@ -62,6 +62,10 @@ pub struct Script {
     pub tls: Option<Arc<ServerConfig>>,
     /// The only credentials that log in (`None`: any).
     pub accept_creds: Option<(String, String)>,
+    /// Bytes written in the SAME write as the `220` of STARTTLS (a response injection: they arrive in clear, before the handshake).
+    pub starttls_extra: Vec<u8>,
+    /// After `354` the server stops reading (a relay that takes the connection and never takes the data).
+    pub deaf_after_data: bool,
 }
 
 impl Script {
@@ -82,6 +86,8 @@ impl Script {
             caps_tls: caps,
             tls: None,
             accept_creds: None,
+            starttls_extra: Vec::new(),
+            deaf_after_data: false,
         }
     }
 
@@ -356,7 +362,22 @@ impl Wire {
         match act {
             Act::Normal => self.send(normal).await,
             Act::Reply(bytes) => self.send(bytes).await,
-            Act::Stall => std::future::pending::<bool>().await,
+            Act::Stall => {
+                // never answers, but keeps reading, so that the client closing the connection is seen
+                let mut sink = [0u8; 4096];
+                loop {
+                    match self.stream.read(&mut sink).await {
+                        Ok(0) | Err(_) => {
+                            self.log.with(|c| {
+                                c.events.push(Ev::ClientClosed);
+                                c.closed = true;
+                            });
+                            return false;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
             Act::Drop => false,
         }
     }
@@ -417,14 +438,19 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
         } else if upper == "STARTTLS" {
             match &script.starttls {
                 Act::Normal => {
+                    let mut go_ahead = b"220 2.0.0 go ahead\r\n".to_vec();
+                    go_ahead.extend_from_slice(&script.starttls_extra);
                     let Some(config) = script.tls.clone() else {
-                        // advertised, answered 220, and then not spoken: the client's ClientHello arrives as a "command"
-                        if !w.send(b"220 2.0.0 go ahead\r\n").await {
+                        // advertised, answered 220, and then not spoken: the client's ClientHello is answered in clear and the line is closed
+                        if !w.send(&go_ahead).await {
                             return;
                         }
-                        continue;
+                        let mut hello = [0u8; 4096];
+                        let _ = w.stream.read(&mut hello).await;
+                        let _ = w.send(b"554 5.5.0 no TLS here\r\n").await;
+                        return;
                     };
-                    if !w.send(b"220 2.0.0 go ahead\r\n").await {
+                    if !w.send(&go_ahead).await {
                         return;
                     }
                     if !w.buf.is_empty() {
@@ -517,6 +543,9 @@ async fn handle(script: Script, tcp: TcpStream, log: Log) {
             if !matches!(script.data, Act::Normal) {
                 // a refusal to DATA: the client does not send the message
                 continue;
+            }
+            if script.deaf_after_data {
+                std::future::pending::<()>().await;
             }
             let mut stuffed = Vec::new();
             let mut data = Vec::new();

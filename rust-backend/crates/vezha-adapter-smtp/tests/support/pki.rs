@@ -30,8 +30,17 @@ impl Ca {
 
     /// A server configuration with a certificate for the IP address `ip` (and the DNS name `dns`, when given) signed by this CA.
     pub fn server_config(&self, ip: Option<IpAddr>, dns: Option<&str>) -> Arc<ServerConfig> {
+        self.server_config_valid(ip, dns, None)
+    }
+
+    /// As [`Ca::server_config`], valid only between the two years given (`Some((2019, 2020))`: expired).
+    pub fn server_config_valid(&self, ip: Option<IpAddr>, dns: Option<&str>, years: Option<(i32, i32)>) -> Arc<ServerConfig> {
         let key = KeyPair::generate().expect("a server key");
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("server params");
+        if let Some((from, to)) = years {
+            params.not_before = rcgen::date_time_ymd(from, 1, 1);
+            params.not_after = rcgen::date_time_ymd(to, 1, 1);
+        }
         params.distinguished_name.push(DnType::CommonName, "recording smtp server");
         if let Some(ip) = ip {
             params.subject_alt_names.push(SanType::IpAddress(ip));
