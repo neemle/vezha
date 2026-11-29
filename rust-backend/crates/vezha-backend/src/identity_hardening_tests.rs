@@ -382,15 +382,24 @@ fn the_order_is_userinfo_then_the_verifier_in_the_source() {
     let db = support
         .find("pub(crate) async fn ensure_oidc_user_db(")
         .expect("ensure_oidc_user_db");
+    let db_end = db
+        + support[db..]
+            .find("\n}\n")
+            .expect("the end of ensure_oidc_user_db");
+    // every spelling of a call (any argument), the function's own definition apart
     let calls: Vec<usize> = support
-        .match_indices("verify_admin_role(ports,")
+        .match_indices("verify_admin_role(")
         .map(|(at, _)| at)
+        .filter(|at| !support[..*at].ends_with("async fn "))
         .collect();
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(
-        calls.iter().all(|at| *at > db),
-        "only inside ensure_oidc_user_db"
+        calls.iter().all(|at| *at > db && *at < db_end),
+        "the verifier is called only inside ensure_oidc_user_db: {calls:?} (it is {db}..{db_end})"
     );
+    // and not from the function that serves every authenticated request, nor from the login, before the profile was read
+    assert!(!by_token.contains("verify_admin_role"));
+    assert!(!login.contains("verify_admin_role"));
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut stack = vec![src];
     while let Some(dir) = stack.pop() {
