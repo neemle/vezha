@@ -1,0 +1,222 @@
+//! VEZHA-35 PG1 QA (independent review): the wiring facts and the secret-in-the-logs check the slice's own tests leave open.
+//!
+//! * plain tier: only the business-api mode opens the repository pool (the other seven modes never call it: no connection, no
+//!   thread), and the refusal of TLS in the .NET form reaches EVERY pool, the metrics pool included, where it is a warning and
+//!   not a start error (the stack's strings carry no such key, so nothing of the production start changes);
+//! * database tier: a value bound to a favourite route (a planted secret in the pattern and the display name) reaches neither
+//!   the answer nor ANY log line of the process (debug level and above), whichever error the database raises: a trigger that
+//!   quotes the new row in its message and its DETAIL, a CHECK constraint (the DETAIL of 23514 is the failing row), a NUL
+//!   character (22021), a lock that cannot be taken. The log lines are required to EXIST (the error is logged), so the check
+//!   is not vacuous.
+
+use axum::http::StatusCode;
+
+use super::{
+    Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call, run_sql,
+};
+use crate::auth_db_outage_tests::LogBuffer;
+
+const SECRET: &str = "hunter2-qa-secret-pattern";
+
+/// Who calls `open_process_favorites` / `build_app_state`: the business API only. A mode that never builds the state opens no
+/// connection for the repository, whatever it does with the favourites (it serves no such route).
+#[test]
+fn qa_only_the_business_api_builds_the_state_and_so_the_repository_pool() {
+    let business_api = include_str!("../bootstrap/business_api.rs");
+    let modes = include_str!("../bootstrap/modes.rs");
+    let config = include_str!("../bootstrap/config.rs");
+    let enrolment = include_str!("../bootstrap/enrolment_ingress.rs");
+    assert!(
+        business_api.contains("build_app_state(web_root"),
+        "the business API builds the state"
+    );
+    for (file, text) in [("modes.rs", modes), ("enrolment_ingress.rs", enrolment)] {
+        assert!(
+            !text.contains("build_app_state") && !text.contains("open_process_favorites"),
+            "{file} builds the state or opens the repository pool: its mode would hold connections the review did not count"
+        );
+    }
+    // inside config.rs the production call is ONE: the start of the state
+    let calls: Vec<&str> = config
+        .lines()
+        .filter(|l| l.contains("open_process_favorites(") && !l.trim_start().starts_with("//"))
+        .collect();
+    assert_eq!(calls.len(), 2, "the definition and the one call: {calls:?}");
+    // and no other production file calls either
+    let corpus = crate::source_corpus::MAIN;
+    assert_eq!(
+        corpus.matches("open_process_favorites(").count(),
+        calls.len(),
+        "no other file of the main family opens the repository pool"
+    );
+}
+
+/// The refusal of TLS sits in the normaliser that EVERY in-tree pool calls (`connect_postgres`): a metrics string that asks for
+/// TLS is refused as well. For the metrics pool of the business API the refusal is a WARNING (`metrics_db = None`, the
+/// prometheus endpoint goes away), not a start error: a deployment that had `Encrypt=true` on the metrics string loses its
+/// endpoint quietly instead of stopping. Pinned as the fact it is.
+#[tokio::test]
+async fn qa_the_tls_refusal_reaches_the_metrics_pool_and_is_a_warning_there() {
+    let metrics = "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t;SSL Mode=Require";
+    let error = crate::PgPool::new(metrics, "metrics")
+        .await
+        .err()
+        .expect("refused before any dial");
+    let shown = format!("{error:#}");
+    assert!(
+        shown.contains("SSL Mode") && shown.contains("TLS"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("S3cr3t") && !shown.contains("Require"),
+        "{shown}"
+    );
+    let config = include_str!("../bootstrap/config.rs");
+    let at = config
+        .find("PgPool::new(conn, \"metrics\")")
+        .expect("the metrics pool");
+    let after = &config[at..at + 400];
+    assert!(
+        after.contains("warn!") && after.contains("None"),
+        "a failed metrics pool is a warning and `None`: {after}"
+    );
+}
+
+async fn the_secret_is_nowhere(
+    built: &super::Built,
+    buffer: &LogBuffer,
+    answers: &[(String, crate::http_harness::HttpResponse)],
+) {
+    let logs = buffer.text();
+    for (what, answer) in answers {
+        assert!(
+            !answer.text().contains(SECRET),
+            "{what}: the secret is in the answer: {}",
+            answer.text()
+        );
+    }
+    assert!(
+        !logs.contains(SECRET),
+        "the secret is in a log line:\n{logs}"
+    );
+    for leak in ["qa-secret-detail", "Failing row", "Key (", "qa-secret-text"] {
+        assert!(!logs.contains(leak), "`{leak}` is in a log line:\n{logs}");
+    }
+    let _ = built;
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_no_bound_value_reaches_an_answer_or_a_log_line_whichever_error_the_database_raises() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let path = "/api/clusters/{cluster_id}/process-favorites";
+    let payload = |pattern: &str, name: &str| {
+        serde_json::json!({"clusterId": "{cluster_id}", "cmdlinePattern": pattern, "displayName": name}).to_string()
+    };
+    let mut answers = Vec::new();
+
+    // (a) a trigger that quotes the NEW row (the pattern, the name) in its message and in its DETAIL
+    run_sql(
+        &built,
+        "CREATE FUNCTION qa_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         RAISE EXCEPTION 'qa-secret-text %', NEW.metadata USING DETAIL = 'qa-secret-detail ' || NEW.metadata::text; END $$; \
+         CREATE TRIGGER qa_fail_audit BEFORE INSERT ON audit_log FOR EACH ROW \
+         WHEN (NEW.action IN ('CreateProcessFavorite','DeleteProcessFavorite')) EXECUTE FUNCTION qa_fail();",
+    )
+    .await;
+    let r = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        path,
+        Some(&payload("a-pattern", &format!("name {SECRET}"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+    answers.push(("audit trigger".to_string(), r));
+    run_sql(&built, "DROP TRIGGER qa_fail_audit ON audit_log").await;
+
+    // (b) a CHECK constraint: the DETAIL of 23514 is "Failing row contains (..., <the pattern>, ...)"
+    run_sql(
+        &built,
+        "ALTER TABLE process_favorites ADD CONSTRAINT qa_no_secret CHECK (cmdline_pattern NOT LIKE '%hunter2%') NOT VALID",
+    )
+    .await;
+    let r = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        path,
+        Some(&payload(&format!("p {SECRET}"), "n")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+    answers.push(("check constraint".to_string(), r));
+    run_sql(
+        &built,
+        "ALTER TABLE process_favorites DROP CONSTRAINT qa_no_secret",
+    )
+    .await;
+
+    // (c) a NUL character in the pattern and in the name
+    for (pattern, name) in [
+        (format!("nul-{SECRET}\u{0}-x"), "n".to_string()),
+        ("nul-name".to_string(), format!("{SECRET}\u{0}-y")),
+    ] {
+        let r = call(
+            &built,
+            Some(Who::Owner),
+            "POST",
+            path,
+            Some(&payload(&pattern, &name)),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+        answers.push(("nul".to_string(), r));
+    }
+
+    // (d) a delete whose audit insert fails: the favourite exists first
+    let made = call(
+        &built,
+        Some(Who::Owner),
+        "POST",
+        path,
+        Some(&payload("to-delete", &format!("d {SECRET}"))),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.text());
+    let id = made.json()["id"].as_str().unwrap().to_string();
+    run_sql(
+        &built,
+        "CREATE TRIGGER qa_fail_audit BEFORE INSERT ON audit_log FOR EACH ROW \
+         WHEN (NEW.action = 'DeleteProcessFavorite') EXECUTE FUNCTION qa_fail();",
+    )
+    .await;
+    let r = call(
+        &built,
+        Some(Who::Owner),
+        "DELETE",
+        &format!("/api/clusters/{{cluster_id}}/process-favorites/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR, "{}", r.text());
+    answers.push(("delete".to_string(), r));
+
+    // the errors were LOGGED (the check is not vacuous): the route's own text and the class, no value
+    let logs = buffer.text();
+    assert!(
+        logs.contains("failed to create favorite") && logs.contains("failed to delete favorite"),
+        "the failures are logged:\n{logs}"
+    );
+    the_secret_is_nowhere(&built, &buffer, &answers).await;
+    eprintln!("qa log lines of the failing favourite routes:\n{logs}");
+}

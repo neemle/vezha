@@ -1,0 +1,857 @@
+//! VEZHA-35 PG1 QA (independent review): what the slice's own tests leave open, found by attacking it.
+//!
+//! * the TLS refusal (F2): which spellings of the keys of the .NET and URL forms are refused, which are not, and that no
+//!   error of any shape holds a value (plain tier);
+//! * the repository pool (accounting): `connect` holds ONE connection and `lazy` none, the pool never goes over its size, and
+//!   idle connections stay open (database tier);
+//! * the server errors the dev's tests could not provoke (F4): 53300 (a role with a connection limit) at connect time and
+//!   53400 (`temp_file_limit`) at statement time, and what the port says for them;
+//! * the transaction of `create` under SERIALIZABLE (a retryable failure leaves nothing behind), the race of equal patterns,
+//!   the race of deletes, the order of equal `created_at`, a NUL character and an injection-shaped value (database tier).
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::NEEDS_DATABASE;
+use common::favorites_db::FavoritesDb;
+use diesel::prelude::*;
+use diesel::sql_types::{BigInt, Text};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use uuid::Uuid;
+use vezha_adapter_postgres::{
+    PgConfig, PgProcessFavorites, RepoError as AdapterError, Unavailable,
+};
+use vezha_application::testing::FavoritesFixture;
+use vezha_application::{
+    CreateOutcome, NewProcessFavorite, ProcessFavorites, RepoError as PortError,
+};
+
+const SECRET: &str = "hunter2-qa-secret";
+
+// ---- F2: the refusal of TLS ---------------------------------------------------------------------------------------------
+
+fn refused(raw: &str) -> Option<String> {
+    PgConfig::new(raw, 1).err().map(|e| e.to_string())
+}
+
+/// Every spelling of the .NET keys that ask for TLS is refused, the key is named, and no value (the password and the value of
+/// the key itself) is in the text.
+#[test]
+fn qa_tls_requirements_in_the_dotnet_form_are_refused_in_every_spelling_and_hold_no_value() {
+    let base = format!("Host=db;Port=5432;Database=d;Username=u;Password={SECRET}");
+    let asking = [
+        "SSL Mode=Require",
+        "SslMode=Require",
+        "ssl mode=require",
+        "SSL_MODE=Require",
+        "ssl-mode = VerifyFull",
+        "  SSL Mode  =  VerifyCA  ",
+        "SSL Mode=\"Require\"",
+        "SSLMode=Required",
+        "SSL Mode=require ",
+        "Encrypt=true",
+        "ENCRYPT=Yes",
+        "Encrypt=1",
+        "Encrypt=Strict",
+        "Encrypt=mandatory",
+        "Encrypt=verbatim",
+        "Root Certificate=/etc/ca.pem",
+        "SSL Certificate=/etc/c.pem",
+        "SSL Key=/etc/k.pem",
+        "SSL Password=x",
+        "Client Certificate=/etc/c.pem",
+        "Client Certificate Key=/etc/k.pem",
+        "Check Certificate Revocation=true",
+        "SSL Mode=Disable;SSL Mode=Require",
+        "SSL Mode=Disable;SslMode=Require",
+    ];
+    for extra in asking {
+        let text = refused(&format!("{base};{extra}"))
+            .unwrap_or_else(|| panic!("`{extra}` was accepted: the connection would run in clear"));
+        assert!(
+            !text.contains(SECRET),
+            "the password is in the text: {text}"
+        );
+        assert!(
+            !text.contains("Require") && !text.contains("VerifyFull") && !text.contains("/etc/"),
+            "a value is in the text of `{extra}`: {text}"
+        );
+        // and when the TLS key comes first
+        let text = refused(&format!("{extra};{base}")).expect("refused in the first position too");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+}
+
+/// What does NOT ask for TLS is accepted (a deployment that says so on purpose keeps working).
+#[test]
+fn qa_what_does_not_ask_for_tls_is_accepted() {
+    let base = format!("Host=db;Port=5432;Database=d;Username=u;Password={SECRET}");
+    for extra in [
+        "SSL Mode=Disable",
+        "SSL Mode=Allow",
+        "SSL Mode=Prefer",
+        "Encrypt=false",
+        "Encrypt=no",
+        "Encrypt=optional",
+        "Trust Server Certificate=true",
+        "SSL Mode=Require;SSL Mode=Disable",
+        "Pooling=true;Maximum Pool Size=20",
+        "Include Error Detail=true",
+    ] {
+        assert!(
+            refused(&format!("{base};{extra}")).is_none(),
+            "`{extra}` must be accepted"
+        );
+    }
+}
+
+/// KNOWN GAPS of the key list, stated as facts (not asserted green by the dev): legacy or unusual keys that a .NET provider read
+/// as "use TLS" and this reader does not know. They are DROPPED, the string becomes `sslmode=disable` and the link runs in
+/// clear. Each one is accepted today; the test pins that so that closing the gap flips it on purpose.
+#[test]
+fn qa_pinned_gap_legacy_dotnet_tls_keys_are_dropped_silently() {
+    let base = format!("Host=db;Port=5432;Database=d;Username=u;Password={SECRET}");
+    let mut accepted = Vec::new();
+    for extra in [
+        "SSL=true",
+        "Ssl=True",
+        "Use SSL Stream=true",
+        "UseSslStream=true",
+        "Channel Binding=Require",
+        "SSL Negotiation=direct",
+        "Gss Encryption Mode=Require",
+    ] {
+        if refused(&format!("{base};{extra}")).is_none() {
+            accepted.push(extra);
+        }
+    }
+    assert_eq!(
+        accepted,
+        [
+            "SSL=true",
+            "Ssl=True",
+            "Use SSL Stream=true",
+            "UseSslStream=true",
+            "Channel Binding=Require",
+            "SSL Negotiation=direct",
+            "Gss Encryption Mode=Require"
+        ],
+        "the keys the refusal does not know (a finding: the legacy `SSL=true` of the old .NET provider asks for TLS)"
+    );
+}
+
+/// The URL form: the driver would fail the connect on `sslmode=require` with `NoTls` anyway; the refusal is earlier and names
+/// the key. Spellings of the key and of the value, percent-encoding included, must never be accepted silently AND run in clear.
+#[test]
+fn qa_tls_requirements_in_the_url_form() {
+    for query in [
+        "sslmode=require",
+        "sslmode=verify-ca",
+        "sslmode=verify-full",
+        "SSLMODE=require",
+        "sslmode=REQUIRE",
+        "x=1&sslmode=require",
+        "sslmode=require&x=1",
+        "sslrootcert=/etc/ca.pem",
+        "sslcert=/c&sslkey=/k",
+        "sslmode=bogus",
+    ] {
+        let url = format!("postgres://u:{SECRET}@db:5432/d?{query}");
+        let text = refused(&url).unwrap_or_else(|| panic!("`{query}` was accepted"));
+        assert!(!text.contains(SECRET), "{text}");
+    }
+    // percent-encoded key: the refusal does not decode, the DRIVER does (and with NoTls it fails the connect, loudly)
+    let encoded = format!("postgres://u:{SECRET}@db:5432/d?ssl%6Dode=require");
+    let accepted_by_the_refusal = refused(&encoded).is_none();
+    // `PgConfig::new` keeps the URL as given: only the connect decides
+    assert!(
+        accepted_by_the_refusal,
+        "pinned: a percent-encoded key is not decoded by the refusal (the driver fails the connect with NoTls)"
+    );
+    for query in [
+        "sslmode=disable",
+        "sslmode=allow",
+        "sslmode=prefer",
+        "application_name=x",
+    ] {
+        let url = format!("postgres://u:{SECRET}@db:5432/d?{query}");
+        assert!(refused(&url).is_none(), "`{query}` is accepted");
+    }
+}
+
+/// F6 on the config path: a malformed .NET string, whatever the shape, answers with a key or a position, never a value.
+#[test]
+fn qa_no_value_of_a_malformed_dotnet_string_is_in_the_error() {
+    for raw in [
+        format!("Host=db;Port=5432;Database=d;Username=u;Password={SECRET};{SECRET}"),
+        format!("{SECRET}"),
+        format!("Host={SECRET}"),
+        format!("Host=;Database=d;Username=u;Password={SECRET}"),
+        format!("Port={SECRET};Host=h;Database=d;Username=u"),
+        format!("Host=db;Database=;Username=u;Password={SECRET}"),
+        format!("Host=db;Database=d;Username=;Password={SECRET}"),
+        format!("=;Password={SECRET}"),
+        format!("Password={SECRET};SSL Mode={SECRET}"),
+        format!("Password={SECRET};Encrypt={SECRET}"),
+        format!("Host=db;Database=d;Username=u;Password={SECRET};Root Certificate={SECRET}"),
+    ] {
+        match PgConfig::new(&raw, 1) {
+            Ok(config) => {
+                // accepted: the pool builds from it and the failure of a connect names no value either
+                let dial = format!("{config:?}");
+                assert!(!dial.contains(SECRET), "Debug of the config: {dial}");
+            }
+            Err(e) => assert!(!e.to_string().contains(SECRET), "{raw}: {e}"),
+        }
+    }
+}
+
+// ---- the repository pool: accounting ----------------------------------------------------------------------------------------
+
+#[derive(QueryableByName)]
+struct Count {
+    #[diesel(sql_type = BigInt)]
+    n: i64,
+}
+
+async fn sessions(admin: &mut AsyncPgConnection, database: &str) -> i64 {
+    diesel::sql_query(
+        "SELECT count(*)::bigint AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+    )
+    .bind::<Text, _>(database)
+    .get_result::<Count>(admin)
+    .await
+    .unwrap()
+    .n
+}
+
+fn database_name(url: &str) -> String {
+    url.rsplit('/')
+        .next()
+        .unwrap()
+        .split('?')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+fn new_favorite(user: Uuid, cluster: Uuid, pattern: &str, name: &str) -> NewProcessFavorite {
+    NewProcessFavorite {
+        id: Uuid::new_v4(),
+        user_id: user,
+        cluster_id: cluster,
+        cmdline_pattern: pattern.to_string(),
+        display_name: name.to_string(),
+    }
+}
+
+/// `connect` opens exactly ONE connection (the start of a process), `lazy` opens none, a burst never goes over `max_size`, and
+/// every connection the burst opened STAYS open when it is over (no idle timeout in the pool): a business-api process holds
+/// 1..=min(4, in-tree size) connections for the repository for its whole life.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_and_never_exceeds_its_size()
+ {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let name = database_name(db.url());
+    let mut admin = db.connection().await;
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    // the fixture holds its own connection and so does `admin`: the baseline the pools are counted against
+    let base = sessions(&mut admin, &name).await;
+
+    let lazy = PgProcessFavorites::lazy(&db.config(4)).unwrap();
+    assert_eq!(
+        sessions(&mut admin, &name).await,
+        base,
+        "lazy opens nothing"
+    );
+    drop(lazy);
+
+    let connected = Arc::new(PgProcessFavorites::connect(&db.config(4)).await.unwrap());
+    assert_eq!(
+        sessions(&mut admin, &name).await,
+        base + 1,
+        "connect opens exactly one connection"
+    );
+    // a sequential caller reuses it
+    for _ in 0..5 {
+        connected.cluster_owner(cluster).await.unwrap();
+    }
+    assert_eq!(sessions(&mut admin, &name).await, base + 1);
+
+    // a burst of 24 callers on a pool of 4: at most 4, ever (sampled while they run)
+    let mut tasks = Vec::new();
+    for _ in 0..24 {
+        let repository = connected.clone();
+        tasks.push(tokio::spawn(async move {
+            for _ in 0..10 {
+                repository.cluster_owner(cluster).await.unwrap();
+                repository.list(cluster).await.unwrap();
+            }
+        }));
+    }
+    let mut peak = 0;
+    for _ in 0..40 {
+        peak = peak.max(sessions(&mut admin, &name).await - base);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert!(peak <= 4, "never over the pool's size: peak {peak}");
+    let after = sessions(&mut admin, &name).await - base;
+    assert!(
+        (1..=4).contains(&after),
+        "the connections of the burst stay open after it: {after}"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        sessions(&mut admin, &name).await - base,
+        after,
+        "no idle timeout: nothing closes them"
+    );
+    eprintln!("qa pool accounting: connect 1, peak {peak}, idle after the burst {after}");
+}
+
+// ---- F4 on a real server: the codes the dev could not provoke ------------------------------------------------------------------
+
+/// A role of the disposable server. Roles belong to the CLUSTER, not to the test database: they outlive it, so the name is
+/// unique to the run and the guard drops the role (and what it owns or may do in the test database) with the value. Declared
+/// AFTER the database in a test so that it is dropped before it.
+struct Role {
+    name: String,
+    database_url: String,
+}
+
+impl Role {
+    /// The test database's URL as this role.
+    fn url(&self) -> String {
+        self.database_url
+            .replacen("postgres@", &format!("{}@", self.name), 1)
+    }
+}
+
+impl Drop for Role {
+    fn drop(&mut self) {
+        let (url, name) = (self.database_url.clone(), self.name.clone());
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                if let Ok(mut admin) = AsyncPgConnection::establish(&url).await {
+                    let _ = admin
+                        .batch_execute(&format!("DROP OWNED BY {name}; DROP ROLE IF EXISTS {name}"))
+                        .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+async fn limited_role(db: &FavoritesDb, kind: &str, settings: &str) -> Role {
+    let mut admin = db.connection().await;
+    let database = database_name(db.url());
+    let role = format!("qa_{kind}_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN {settings}; GRANT CONNECT ON DATABASE {database} TO {role}; \
+             GRANT USAGE ON SCHEMA public TO {role}; GRANT ALL ON ALL TABLES IN SCHEMA public TO {role};"
+        ))
+        .await
+        .unwrap();
+    Role {
+        name: role,
+        database_url: db.url().to_string(),
+    }
+}
+
+/// 53300 (`too many connections for role`) is raised by the server at CONNECT time: it reaches the caller as the failed
+/// attempt's cause, a 503 for the handler, with the server's own message and no connection string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavailable() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let role = limited_role(&db, "one", "CONNECTION LIMIT 1").await;
+    let url = role.url();
+    let mut config = common::config(&url, 4);
+    config.reconnect_backoff = Duration::ZERO;
+    let first = PgProcessFavorites::connect(&config)
+        .await
+        .expect("the first connection fits");
+    // hold it: a second pool (a second replica) cannot connect
+    let held = first.cluster_owner(Uuid::new_v4()).await;
+    assert!(held.is_ok(), "{held:?}");
+    let second = PgProcessFavorites::connect(&config).await;
+    let error = second
+        .err()
+        .expect("the second connection is refused by the role's limit");
+    let text = error.to_string();
+    assert!(
+        matches!(
+            error,
+            AdapterError::Unavailable(Unavailable::Connect(Some(_)))
+        ),
+        "{error:?}"
+    );
+    assert!(
+        text.contains("too many connections") || text.contains("connection limit"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("postgres://") && !text.contains("qa_one_conn@"),
+        "{text}"
+    );
+    // through the port: the same error is `Unavailable` (the handler's 503), NOT a 500
+    let lazy = PgProcessFavorites::lazy(&config).unwrap();
+    // `first` still holds the only connection of the role while it is idle in ITS pool
+    let refused = lazy.cluster_owner(Uuid::new_v4()).await.unwrap_err();
+    assert!(refused.is_unavailable(), "{refused:?}");
+    eprintln!("qa 53300 through the port: {refused}");
+}
+
+/// 53400 (`temp_file_limit` exceeded) is raised at STATEMENT time, by a sort that does not fit in `work_mem`. The mapping puts
+/// the whole class 53 under `Unavailable(Overloaded)`: through the port that is `Unavailable`, which the handler answers with the
+/// pool's 503 - where the code before the move answered 500 for any failed statement. A change of the status of an error, stated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_53400_a_statement_time_resource_error_is_unavailable_through_the_port() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let role = limited_role(&db, "temp", "").await;
+    let mut admin = db.connection().await;
+    admin
+        .batch_execute(&format!(
+            "ALTER ROLE {0} SET temp_file_limit = '64kB'; ALTER ROLE {0} SET work_mem = '64kB'",
+            role.name
+        ))
+        .await
+        .unwrap();
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name, created_at) \
+             SELECT md5(i::text)::uuid, '{user}', '{cluster}', repeat('p', 4000) || i, 'n', now() - i * interval '1 second' \
+             FROM generate_series(1, 3000) AS i"
+        ))
+        .await
+        .unwrap();
+    let repository = PgProcessFavorites::new(
+        vezha_adapter_postgres::PgPool::build(&common::config(&role.url(), 2)).unwrap(),
+    );
+    let error = repository.list(cluster).await.unwrap_err();
+    eprintln!("qa 53400 through the port: {error:?}");
+    assert!(
+        error.is_unavailable(),
+        "a class-53 error at statement time is `Unavailable` (the handler: 503): {error:?}"
+    );
+    // the text of the error holds no row of the table
+    assert!(!format!("{error}").contains("pppp"), "{error}");
+    // the connection is still usable afterwards (the error did not condemn it) and a small statement runs
+    assert!(repository.cluster_owner(cluster).await.is_ok());
+}
+
+// ---- the transaction of `create` ------------------------------------------------------------------------------------------------
+
+/// Under SERIALIZABLE (a role setting, as a deployment could have) concurrent creates in one cluster fail with 40001: the
+/// failure is `Retryable`, NOTHING of the failed create is left (no favourite, no audit row), so that a retry of the same
+/// request is safe; the adapter and the handler do not retry (the handler answers 500). The ones that succeeded are complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_serialization_failure_of_a_create_leaves_nothing_behind() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let role = limited_role(&db, "ser", "").await;
+    let mut admin = db.connection().await;
+    admin
+        .batch_execute(&format!(
+            "ALTER ROLE {} SET default_transaction_isolation = 'serializable'",
+            role.name
+        ))
+        .await
+        .unwrap();
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    let repository = Arc::new(PgProcessFavorites::new(
+        vezha_adapter_postgres::PgPool::build(&common::config(&role.url(), 8)).unwrap(),
+    ));
+    let mut retryable = 0;
+    let mut created = 0;
+    for round in 0..6 {
+        let mut tasks = Vec::new();
+        for k in 0..8 {
+            let repository = repository.clone();
+            tasks.push(tokio::spawn(async move {
+                repository
+                    .create(
+                        new_favorite(user, cluster, &format!("ser-{round}-{k}"), "n"),
+                        Some("198.51.100.9"),
+                    )
+                    .await
+            }));
+        }
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(CreateOutcome::Created(_)) => created += 1,
+                Ok(CreateOutcome::Duplicate) => panic!("distinct patterns are never duplicates"),
+                Err(PortError::Retryable) => retryable += 1,
+                Err(other) => panic!("only a serialization failure is expected: {other:?}"),
+            }
+        }
+    }
+    let rows = repository.list(cluster).await.unwrap().len();
+    #[derive(QueryableByName)]
+    struct Audit {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    let audits = diesel::sql_query(
+        "SELECT count(*)::bigint AS n FROM audit_log WHERE action = 'CreateProcessFavorite'",
+    )
+    .get_result::<Audit>(&mut admin)
+    .await
+    .unwrap()
+    .n;
+    eprintln!(
+        "qa serializable: created {created}, retryable {retryable}, rows {rows}, audit rows {audits}"
+    );
+    assert_eq!(rows, created, "a failed create left no favourite");
+    assert_eq!(
+        audits as usize, created,
+        "and no audit row: both or neither"
+    );
+}
+
+/// 64 concurrent creates of ONE pattern: exactly one is created and the rest are `Duplicate`, none is an error (the race of the
+/// unique index is the `ON CONFLICT DO NOTHING`, not an error): the same on the pool of the dev (16) and on a pool of 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_sixty_four_creates_of_one_pattern_make_one_favourite_and_one_audit_row() {
+    let _ = NEEDS_DATABASE;
+    for size in [16, 2] {
+        let db = FavoritesDb::create().await;
+        let fixture = db.fixture().await;
+        let user = fixture.user().await;
+        let cluster = fixture.cluster(user).await;
+        let repository = db.repository(size);
+        let mut tasks = Vec::new();
+        for _ in 0..64 {
+            let repository = repository.clone();
+            tasks.push(tokio::spawn(async move {
+                repository
+                    .create(new_favorite(user, cluster, "one-pattern", "n"), None)
+                    .await
+            }));
+        }
+        let mut created = 0;
+        let mut duplicates = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(CreateOutcome::Created(_)) => created += 1,
+                Ok(CreateOutcome::Duplicate) => duplicates += 1,
+                Err(e) => panic!("pool {size}: no create may fail in the race: {e:?}"),
+            }
+        }
+        assert_eq!((created, duplicates), (1, 63), "pool {size}");
+        assert_eq!(repository.list(cluster).await.unwrap().len(), 1);
+        assert_eq!(fixture.audit(cluster).await.len(), 1, "one audit row");
+    }
+}
+
+/// The same race on a database WITHOUT the unique index (a deployment that skipped it, VEZHA-135): the check-then-insert pair
+/// is the old code's, and so is its hole: concurrent creates can both succeed. Pinned as a fact (the old code had it too).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_without_the_unique_index_the_race_can_make_a_pair_as_before_the_move() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    db.connection()
+        .await
+        .batch_execute("DROP INDEX idx_process_favorites_cluster_pattern")
+        .await
+        .unwrap();
+    let repository = db.repository(16);
+    let mut worst = 1;
+    for round in 0..10 {
+        let pattern = format!("no-index-{round}");
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let repository = repository.clone();
+            let pattern = pattern.clone();
+            tasks.push(tokio::spawn(async move {
+                repository
+                    .create(new_favorite(user, cluster, &pattern, "n"), None)
+                    .await
+            }));
+        }
+        let mut created = 0;
+        for t in tasks {
+            if matches!(t.await.unwrap(), Ok(CreateOutcome::Created(_))) {
+                created += 1;
+            }
+        }
+        worst = worst.max(created);
+    }
+    eprintln!("qa no unique index: most favourites made from one pattern in a race: {worst}");
+    assert!(worst >= 1);
+}
+
+/// Eight deletes of ONE favourite at once: exactly one says `true` and writes the one audit row, the others `false` and write
+/// nothing (no error): the TOCTOU of the handler (the ownership read, then the delete) cannot make a second audit row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_eight_deletes_of_one_favourite_say_yes_once_and_write_one_audit_row() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    let repository = db.repository(8);
+    for round in 0..5 {
+        let made = match repository
+            .create(
+                new_favorite(user, cluster, &format!("del-{round}"), "n"),
+                None,
+            )
+            .await
+            .unwrap()
+        {
+            CreateOutcome::Created(f) => f,
+            CreateOutcome::Duplicate => panic!("fresh pattern"),
+        };
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let repository = repository.clone();
+            tasks.push(tokio::spawn(async move {
+                repository.delete(made.id, user, Some("203.0.113.5")).await
+            }));
+        }
+        let mut yes = 0;
+        for t in tasks {
+            if t.await.unwrap().unwrap() {
+                yes += 1;
+            }
+        }
+        assert_eq!(yes, 1, "round {round}");
+    }
+    let deletes = fixture
+        .audit(cluster)
+        .await
+        .into_iter()
+        .filter(|a| a.action == "DeleteProcessFavorite")
+        .count();
+    assert_eq!(deletes, 5, "one audit row per deleted favourite");
+}
+
+/// Equal `created_at` (two favourites made in one transaction time, or a clock that stands still): the list order of the tie is
+/// whatever the plan gives. Pinned as a FACT: the port promises "oldest first" and says nothing of ties; the query has no
+/// tie-break (`id`), the old query had none either. The order seen here is the heap order of the rows, not the id order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_order_of_equal_created_at_is_the_heap_order_not_the_id_order() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    let repository = db.repository(2);
+    // ids chosen so that the id order is the REVERSE of the insertion order
+    let mut admin = db.connection().await;
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name, created_at) VALUES \
+             ('00000000-0000-0000-0000-00000000000a', '{user}', '{cluster}', 'p-first',  'n', TIMESTAMPTZ '2031-01-01 00:00:00+00'), \
+             ('00000000-0000-0000-0000-000000000009', '{user}', '{cluster}', 'p-second', 'n', TIMESTAMPTZ '2031-01-01 00:00:00+00'), \
+             ('00000000-0000-0000-0000-000000000008', '{user}', '{cluster}', 'p-third',  'n', TIMESTAMPTZ '2031-01-01 00:00:00+00')"
+        ))
+        .await
+        .unwrap();
+    let listed: Vec<String> = repository
+        .list(cluster)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.cmdline_pattern)
+        .collect();
+    assert_eq!(
+        listed,
+        ["p-first", "p-second", "p-third"],
+        "a tie is listed in heap order today (nothing promises it)"
+    );
+}
+
+/// A NUL character is not storable in a `text` column: the create is a (non-secret) error, nothing is written, and the same
+/// connection serves the next call. A value shaped like an injection is a value. Both with a planted secret in the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_nul_character_is_an_error_without_the_value_and_an_injection_is_a_value() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    let repository = db.repository(1);
+    for (pattern, name) in [
+        (format!("nul-{SECRET}\u{0}-x"), "n".to_string()),
+        ("ok-pattern".to_string(), format!("nul-{SECRET}\u{0}-y")),
+    ] {
+        let error = repository
+            .create(
+                new_favorite(user, cluster, &pattern, &name),
+                Some("198.51.100.2"),
+            )
+            .await
+            .unwrap_err();
+        let shown = format!("{error} | {error:?}");
+        assert!(!shown.contains(SECRET), "{shown}");
+        assert!(
+            repository.list(cluster).await.unwrap().is_empty(),
+            "nothing was written"
+        );
+    }
+    let nasty = format!("'; DROP TABLE process_favorites; -- {SECRET}");
+    let made = repository
+        .create(
+            new_favorite(user, cluster, &nasty, "x'); DELETE FROM audit_log; --"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(made, CreateOutcome::Created(ref f) if f.cmdline_pattern == nasty));
+    assert_eq!(repository.list(cluster).await.unwrap().len(), 1);
+    assert_eq!(fixture.audit(cluster).await.len(), 1);
+}
+
+/// The connection of a call that failed is not poisoned for the next one: a unique constraint of the table that the
+/// `ON CONFLICT` does not cover (the PRIMARY KEY, `id`) cannot be hit, but a foreign key can: a create for a user or cluster
+/// that does not exist is `Reference`, and the next call on the SAME single connection works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_failed_create_does_not_poison_the_next_call_on_the_same_connection() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    let repository = db.repository(1);
+    for k in 0..5 {
+        let missing_cluster = repository
+            .create(
+                new_favorite(user, Uuid::new_v4(), &format!("fk-{k}"), "n"),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(missing_cluster, Err(PortError::Reference { .. })),
+            "{missing_cluster:?}"
+        );
+        let missing_user = repository
+            .create(
+                new_favorite(Uuid::new_v4(), cluster, &format!("fk-{k}"), "n"),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(missing_user, Err(PortError::Reference { .. })),
+            "{missing_user:?}"
+        );
+        let ok = repository
+            .create(new_favorite(user, cluster, &format!("ok-{k}"), "n"), None)
+            .await
+            .unwrap();
+        assert!(matches!(ok, CreateOutcome::Created(_)));
+    }
+    assert_eq!(repository.list(cluster).await.unwrap().len(), 5);
+    assert_eq!(
+        fixture.audit(cluster).await.len(),
+        5,
+        "no audit row for a refused create"
+    );
+}
+
+/// The duplicate pre-check of `create` exists for the database WITHOUT the unique index (VEZHA-135: the index is skipped with a
+/// warning when the table already holds a pair twice): there the `ON CONFLICT DO NOTHING` has no conflict to see and only the
+/// `SELECT .. LIMIT 1` answers the sequential duplicate, also when the pair is already stored twice (a plain select of the pair
+/// would return two rows). The contract suite runs on the baseline WITH the index, so a mutant that removes the pre-check
+/// survives it; this test is the one that kills it in the adapter's own tier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_database_without_the_unique_index_still_answers_the_sequential_duplicate() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.fixture().await;
+    let user = fixture.user().await;
+    let cluster = fixture.cluster(user).await;
+    let mut admin = db.connection().await;
+    admin
+        .batch_execute("DROP INDEX idx_process_favorites_cluster_pattern")
+        .await
+        .unwrap();
+    let repository = db.repository(2);
+    let first = repository
+        .create(new_favorite(user, cluster, "no-index", "a"), None)
+        .await
+        .unwrap();
+    assert!(matches!(first, CreateOutcome::Created(_)));
+    let second = repository
+        .create(new_favorite(user, cluster, "no-index", "b"), None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(second, CreateOutcome::Duplicate),
+        "without the index only the pre-check can say it: {second:?}"
+    );
+    // a pair that is stored twice already (a database that was never cleaned): a duplicate, not an error
+    admin
+        .batch_execute(&format!(
+            "INSERT INTO process_favorites (id, user_id, cluster_id, cmdline_pattern, display_name) VALUES \
+             (gen_random_uuid(), '{user}', '{cluster}', 'pair', 'p1'), (gen_random_uuid(), '{user}', '{cluster}', 'pair', 'p2')"
+        ))
+        .await
+        .unwrap();
+    let third = repository
+        .create(new_favorite(user, cluster, "pair", "p3"), None)
+        .await;
+    assert!(matches!(third, Ok(CreateOutcome::Duplicate)), "{third:?}");
+    assert_eq!(
+        fixture.audit(cluster).await.len(),
+        1,
+        "the refusals wrote no audit row"
+    );
+}
+
+/// The refusal reads the KEY as written: a percent-encoded key (`ssl%6Dode`) is not seen by it. The DRIVER decodes it and, with
+/// no TLS connector, fails the connect: the link is never run in clear on that spelling. Measured here, so that the day the
+/// driver (or the connector) changes, this is the test that goes red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_percent_encoded_sslmode_is_failed_by_the_driver_and_never_run_in_clear() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let encoded = format!("{}?ssl%6Dode=require", db.url());
+    let pool = vezha_adapter_postgres::PgPool::build(&common::config(&encoded, 1)).unwrap();
+    let got = pool.get().await;
+    eprintln!(
+        "qa percent-encoded sslmode=require: {:?}",
+        got.as_ref().err()
+    );
+    assert!(
+        got.is_err(),
+        "the percent-encoded `sslmode=require` connected: the link ran in clear although it asked for TLS"
+    );
+}
