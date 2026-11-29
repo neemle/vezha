@@ -10,15 +10,16 @@
 //! conn.transaction(async |tx| {
 //!     set_local_timeouts(tx, TxOptions::default()).await?;
 //!     // ... the statements of the transaction ...
-//!     Ok::<_, diesel::result::Error>(())
+//!     Ok::<_, RepoError>(())
 //! }).await
 //! ```
 
 use std::time::Duration;
 
-use diesel::result::QueryResult;
 use diesel::sql_types::{Bool, Text};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
+
+use crate::error::RepoError;
 
 diesel::define_sql_function! {
     /// `set_config(name, value, is_local)`: with `is_local = true` the setting ends with the transaction.
@@ -70,10 +71,13 @@ impl TxOptions {
 
 /// Sets the three timeouts for the CURRENT transaction (one statement). Call it first inside `conn.transaction(..)`: out
 /// of a transaction `set_config(.., true)` has the effect of a single statement and nothing is limited afterwards.
+///
+/// The failure is a [`RepoError`] (QA F6: no raw driver error in a public signature); a transaction closure whose error type
+/// is `RepoError` (it implements `From<diesel::result::Error>`) uses it with `?` next to its own statements.
 pub async fn set_local_timeouts(
     conn: &mut AsyncPgConnection,
     options: TxOptions,
-) -> QueryResult<()> {
+) -> Result<(), RepoError> {
     let [(n1, v1), (n2, v2), (n3, v3)] = options.settings();
     diesel::select((
         set_config(n1, v1, true),
@@ -83,6 +87,7 @@ pub async fn set_local_timeouts(
     .execute(conn)
     .await
     .map(|_| ())
+    .map_err(RepoError::from)
 }
 
 #[cfg(test)]

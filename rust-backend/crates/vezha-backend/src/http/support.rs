@@ -43,6 +43,22 @@ pub(crate) fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {
     ApiError::internal(0x00FF0002, message)
 }
 
+/// The answer to a failed call of a persistence PORT (VEZHA-35 PG1), the counterpart of [`db_error`] for the repositories: no
+/// connection could be had (`RepoError::Unavailable`: the pool is full, a reconnect failed a moment ago or just now) is the pool's
+/// 503 of `PgPool::get` (code `0x00090001`, `Retry-After`), exactly what the routes answered before they moved onto a
+/// repository; every other failure is the fixed 500 `0x00FF0002` with the route's own `message`, which is all a caller ever
+/// sees. The error's text goes to the log: a `RepoError` holds the SQLSTATE, a constraint or column NAME and the driver's
+/// error kind, never a bound value or the server's detail (the adapter builds it from the SQLSTATE and tests that no secret
+/// reaches it), so it may be logged as it is.
+pub(crate) fn repo_api_error(message: &str, err: vezha_application::RepoError) -> ApiError {
+    if err.is_unavailable() {
+        tracing::debug!(error = %err, "{message}: no database connection");
+        return ApiError::pool_unavailable();
+    }
+    error!(error = %err, "{message}");
+    ApiError::internal(0x00FF0002, message)
+}
+
 pub(crate) fn is_unique_violation(err: &tokio_postgres::Error) -> bool {
     err.code() == Some(&SqlState::UNIQUE_VIOLATION)
 }

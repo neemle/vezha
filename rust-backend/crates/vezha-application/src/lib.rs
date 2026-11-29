@@ -21,10 +21,12 @@ pub mod cache;
 pub mod clock;
 pub mod error;
 pub mod event_bus;
+pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod mailer;
 pub mod ports;
+pub mod repo;
 pub mod sealer;
 pub mod subjects;
 mod unwired;
@@ -33,6 +35,9 @@ pub use cache::{CacheError, CacheStore, NonceClaim};
 pub use clock::Clock;
 pub use error::NotWired;
 pub use event_bus::{BusError, BusMessage, EventBus, Subscription};
+pub use favorites::{
+    CreateOutcome, FavoriteOwnership, NewProcessFavorite, ProcessFavorite, ProcessFavorites,
+};
 pub use gateway::{
     AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, LiveSessionCounts, Route,
     RoutingGateway, SessionId, Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelRx, TunnelTx,
@@ -43,6 +48,7 @@ pub use identity::{
 };
 pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 pub use ports::Ports;
+pub use repo::RepoError;
 pub use sealer::Sealer;
 pub use subjects::{
     Seal, Subject, SubjectError, SubjectKind, SubjectPattern, Subjects, TunnelOutSubject,
@@ -57,6 +63,8 @@ pub mod testing;
 mod cache_tests;
 #[cfg(test)]
 mod event_bus_tests;
+#[cfg(test)]
+mod favorites_tests;
 #[cfg(test)]
 mod gateway_tests;
 #[cfg(test)]

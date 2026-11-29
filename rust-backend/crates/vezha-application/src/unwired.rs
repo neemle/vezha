@@ -16,6 +16,9 @@ use uuid::Uuid;
 use crate::cache::{CacheError, CacheStore, NonceClaim};
 use crate::error::NotWired;
 use crate::event_bus::{BusError, EventBus, Subscription};
+use crate::favorites::{
+    CreateOutcome, FavoriteOwnership, NewProcessFavorite, ProcessFavorite, ProcessFavorites,
+};
 use crate::gateway::{
     AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, LiveSessionCounts, Route,
     SessionId, Tunnel, TunnelKind,
@@ -25,6 +28,7 @@ use crate::identity::{
     IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier, UserProfile,
 };
 use crate::mailer::{Mail, MailError, MailLimits, Mailer};
+use crate::repo::RepoError;
 use crate::subjects::{Subject, SubjectPattern};
 
 /// Implements every port by failing it as "not wired".
@@ -195,5 +199,40 @@ impl AgentGateway for Unwired {
 
     async fn live_session_counts(&self, _server: Option<Uuid>) -> LiveSessionCounts {
         LiveSessionCounts::default()
+    }
+}
+
+#[async_trait]
+impl ProcessFavorites for Unwired {
+    async fn cluster_owner(&self, _cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "process_favorites",
+            "cluster_owner",
+        )))
+    }
+
+    async fn list(&self, _cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {
+        Err(RepoError::NotWired(nw("process_favorites", "list")))
+    }
+
+    async fn create(
+        &self,
+        _new: NewProcessFavorite,
+        _client_ip: Option<&str>,
+    ) -> Result<CreateOutcome, RepoError> {
+        Err(RepoError::NotWired(nw("process_favorites", "create")))
+    }
+
+    async fn ownership(&self, _favorite: Uuid) -> Result<Option<FavoriteOwnership>, RepoError> {
+        Err(RepoError::NotWired(nw("process_favorites", "ownership")))
+    }
+
+    async fn delete(
+        &self,
+        _favorite: Uuid,
+        _actor: Uuid,
+        _client_ip: Option<&str>,
+    ) -> Result<bool, RepoError> {
+        Err(RepoError::NotWired(nw("process_favorites", "delete")))
     }
 }

@@ -1,0 +1,253 @@
+//! A database of its own for the tests of the repositories (VEZHA-35 PG1): `CREATE DATABASE vezha_pg1_<uuid>` on the disposable
+//! server, the REAL baseline schema applied to it (the `BUSINESS_SCHEMA_SQL` text of the backend, read from its source file at
+//! compile time: no second copy of the DDL to drift), dropped when the value is dropped. Also the [`FavoritesFixture`] of the
+//! contract suite over the real tables.
+//!
+//! The admin URL is `VEZHA_TEST_DATABASE_URL` (the rule of `common::database_url`: a remote host needs the explicit opt-in).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use diesel::prelude::*;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use uuid::Uuid;
+use vezha_adapter_postgres::schema::{audit_log, clusters};
+use vezha_adapter_postgres::{PgConfig, PgPool, PgProcessFavorites};
+use vezha_application::testing::{AuditEntry, FavoritesFixture};
+
+use super::database_url;
+
+// The users of the baseline schema; the repositories never touch it, the fixture creates the users the foreign keys need.
+diesel::table! {
+    app_users (id) {
+        id -> Uuid,
+        email -> Text,
+        password -> Text,
+        name -> Text,
+    }
+}
+
+/// The baseline schema of every deployment, as the backend runs it at start.
+const BACKEND_SCHEMA_SOURCE: &str = include_str!("../../../vezha-backend/src/bootstrap/schema.rs");
+
+/// The text of `BUSINESS_SCHEMA_SQL`: the raw string literal after the constant's name.
+pub fn baseline_schema_sql() -> &'static str {
+    let at = BACKEND_SCHEMA_SOURCE
+        .find("BUSINESS_SCHEMA_SQL")
+        .expect("the schema constant");
+    let rest = &BACKEND_SCHEMA_SOURCE[at..];
+    let start = rest.find("r#\"").expect("a raw string") + 3;
+    let end = rest[start..]
+        .find("\"#;")
+        .expect("the end of the raw string");
+    &rest[start..start + end]
+}
+
+/// `url` with the database name replaced by `database` (the path of a `postgres://` URL).
+pub fn url_for_database(url: &str, database: &str) -> String {
+    let (head, query) = match url.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (url, None),
+    };
+    let (authority, _) = head
+        .rsplit_once('/')
+        .filter(|(left, _)| left.contains("://") && !left.ends_with(':'))
+        .expect("a URL with a database name");
+    match query {
+        Some(query) => format!("{authority}/{database}?{query}"),
+        None => format!("{authority}/{database}"),
+    }
+}
+
+/// A database of the test's own, with the baseline schema; dropped with the value.
+pub struct FavoritesDb {
+    name: String,
+    admin_url: String,
+    url: String,
+}
+
+impl FavoritesDb {
+    pub async fn create() -> Self {
+        let admin_url = database_url();
+        let name = format!("vezha_pg1_{}", Uuid::new_v4().simple());
+        let url = url_for_database(&admin_url, &name);
+        let mut admin = AsyncPgConnection::establish(&admin_url)
+            .await
+            .expect("the admin connection of the disposable server");
+        admin
+            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .await
+            .expect("create the test database");
+        let mut conn = AsyncPgConnection::establish(&url)
+            .await
+            .expect("a connection to the new database");
+        conn.batch_execute(baseline_schema_sql())
+            .await
+            .expect("the baseline schema applies");
+        Self {
+            name,
+            admin_url,
+            url,
+        }
+    }
+
+    /// The URL of the database (credentials of the admin URL, the database name of this one).
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// A pool on this database with test-sized bounds and room for the concurrent scenario.
+    pub fn pool(&self, max_size: usize) -> PgPool {
+        PgPool::build(&super::config(&self.url, max_size)).expect("a pool")
+    }
+
+    pub fn config(&self, max_size: usize) -> PgConfig {
+        super::config(&self.url, max_size)
+    }
+
+    /// The fixture over this database, with its own connection.
+    pub async fn fixture(&self) -> RealFavoritesFixture {
+        RealFavoritesFixture {
+            conn: tokio::sync::Mutex::new(
+                AsyncPgConnection::establish(&self.url)
+                    .await
+                    .expect("the fixture's connection"),
+            ),
+        }
+    }
+
+    /// The repository on a pool of this database.
+    pub fn repository(&self, max_size: usize) -> Arc<PgProcessFavorites> {
+        Arc::new(PgProcessFavorites::new(self.pool(max_size)))
+    }
+
+    /// A connection of the test's own (to plant a trigger, to read what the repository wrote).
+    pub async fn connection(&self) -> AsyncPgConnection {
+        AsyncPgConnection::establish(&self.url)
+            .await
+            .expect("a connection to the test database")
+    }
+}
+
+impl Drop for FavoritesDb {
+    fn drop(&mut self) {
+        // the sessions of the test's own pools may still be open: FORCE ends them (PostgreSQL 13+). A thread of its own
+        // with a runtime of its own: a drop cannot await, and the test's runtime may be gone or busy.
+        let (admin_url, name) = (self.admin_url.clone(), self.name.clone());
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async {
+                if let Ok(mut admin) = AsyncPgConnection::establish(&admin_url).await {
+                    let _ = admin
+                        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                        .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// The fixture of the contract suite over the real tables.
+pub struct RealFavoritesFixture {
+    conn: tokio::sync::Mutex<AsyncPgConnection>,
+}
+
+#[async_trait]
+impl FavoritesFixture for RealFavoritesFixture {
+    async fn id(&self) -> Uuid {
+        Uuid::new_v4()
+    }
+
+    async fn user(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        let mut conn = self.conn.lock().await;
+        diesel::insert_into(app_users::table)
+            .values((
+                app_users::id.eq(id),
+                app_users::email.eq(format!("{id}@pg1.test")),
+                app_users::password.eq("x"),
+                app_users::name.eq("pg1"),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("insert a user");
+        id
+    }
+
+    async fn cluster(&self, owner: Uuid) -> Uuid {
+        let id = Uuid::new_v4();
+        let mut conn = self.conn.lock().await;
+        diesel::insert_into(clusters::table)
+            .values((
+                clusters::id.eq(id),
+                clusters::owner_id.eq(owner),
+                clusters::name.eq("pg1"),
+                clusters::offline_threshold_seconds.eq(60),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("insert a cluster");
+        id
+    }
+
+    async fn remove_cluster(&self, cluster: Uuid) {
+        let mut conn = self.conn.lock().await;
+        diesel::delete(clusters::table.filter(clusters::id.eq(cluster)))
+            .execute(&mut *conn)
+            .await
+            .expect("delete a cluster");
+    }
+
+    async fn audit(&self, cluster: Uuid) -> Vec<AuditEntry> {
+        let mut conn = self.conn.lock().await;
+        let rows: Vec<(
+            Uuid,
+            String,
+            String,
+            Option<Uuid>,
+            Option<serde_json::Value>,
+            Option<String>,
+        )> = audit_log::table
+            .filter(audit_log::cluster_id.eq(cluster))
+            .order((audit_log::created_at.asc(), audit_log::action.asc()))
+            .select((
+                audit_log::actor_id,
+                audit_log::action,
+                audit_log::resource_type,
+                audit_log::resource_id,
+                audit_log::metadata,
+                audit_log::ip,
+            ))
+            .load(&mut *conn)
+            .await
+            .expect("read the audit rows");
+        rows.into_iter()
+            .map(
+                |(actor_id, action, resource_type, resource_id, metadata, ip)| AuditEntry {
+                    actor_id,
+                    action,
+                    resource_type,
+                    resource_id,
+                    name: metadata
+                        .as_ref()
+                        .and_then(|m| m.get("name"))
+                        .and_then(|n| n.as_str())
+                        .map(str::to_owned),
+                    client_ip: ip,
+                },
+            )
+            .collect()
+    }
+
+    async fn settle(&self) {
+        // `created_at` is the database's `now()` (microseconds): a later transaction has a later one after any pause
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}

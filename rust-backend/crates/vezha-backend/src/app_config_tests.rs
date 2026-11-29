@@ -699,6 +699,133 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
     });
 }
 
+/// VEZHA-35 PG1 QA F-2, counted on the SERVER (`pg_stat_activity`): after the start the repository pool holds NO connection of
+/// its own (the server's count is the in-tree pool's, which the start opened and warmed), the first favourites call opens ONE, a
+/// sequential caller keeps using that one, and 24 callers at once open at most `REPOSITORY_POOL_MAX_SIZE`. The old code took the
+/// favourites' connections from the in-tree pool (no connection of its own); the repository pool used to add one at the start and
+/// keep up to four for as long as the process ran. (The adapter has no idle timeout: the residual after use is PG2's P1.)
+#[test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+fn the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_uses_it() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let db = pg_test_harness::TestDb::create_empty().await.unwrap();
+        let probe = crate::connect_postgres(db.url(), "f2-probe").await.unwrap();
+        let server_side = || async {
+            probe
+                .query_one(
+                    "SELECT count(*)::bigint FROM pg_stat_activity \
+                     WHERE datname = current_database() AND backend_type = 'client backend' \
+                       AND pid <> pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0) as usize
+        };
+
+        let mut cfg = AppConfig::from_lookup(&lookup_from(MIN_OIDC)).unwrap();
+        cfg.business_db_url = Some(db.url().to_string());
+        let state = build_app_state_from(cfg, PathBuf::from("."), grpc_modes::AgentHub::new())
+            .await
+            .unwrap();
+        let in_tree = state.business_db.open_connections();
+        assert!(in_tree >= 1, "the start opened the in-tree pool");
+        assert_eq!(
+            server_side().await,
+            in_tree,
+            "after the start the server holds the in-tree pool's connections and none for the repository"
+        );
+
+        // the first favourites call opens one connection of the repository's pool; a sequential caller keeps it
+        for _ in 0..5 {
+            let owner = state
+                .ports
+                .favorites
+                .cluster_owner(uuid::Uuid::nil())
+                .await
+                .unwrap();
+            assert!(owner.is_none());
+        }
+        assert_eq!(
+            server_side().await,
+            in_tree + 1,
+            "one call (and four more in sequence): one connection of its own"
+        );
+
+        // a crowd never goes over the repository pool's size
+        let mut jobs = Vec::new();
+        for _ in 0..24 {
+            let favorites = state.ports.favorites.clone();
+            jobs.push(tokio::spawn(async move {
+                favorites.cluster_owner(uuid::Uuid::nil()).await.unwrap();
+            }));
+        }
+        for job in jobs {
+            job.await.unwrap();
+        }
+        let after = server_side().await;
+        assert!(
+            after > in_tree && after <= in_tree + crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
+            "{after} connections on the server, {in_tree} of them the in-tree pool's"
+        );
+    });
+}
+
+/// VEZHA-35 PG1 QA F-3: a metrics connection string that asks for TLS this build cannot give stops the start of the business API, naming
+/// the key and no value, before any pool is opened (the business database here is a port nothing listens on: reaching its pool
+/// would be another error). It used to be a warning and a lost prometheus endpoint. A string that asks for nothing is not stopped by
+/// this check (the error is the business pool's).
+#[tokio::test]
+async fn a_metrics_string_that_asks_for_tls_stops_the_start_like_the_business_string() {
+    let attempt = |metrics: String| async move {
+        let mut cfg = AppConfig::from_lookup(&lookup_from(MIN_OIDC)).unwrap();
+        cfg.business_db_url = Some("postgres://nobody@127.0.0.1:1/none".to_string());
+        cfg.metrics_db_url = Some(metrics);
+        match build_app_state_from(cfg, PathBuf::from("."), grpc_modes::AgentHub::new()).await {
+            Ok(_) => panic!("nothing listens on the business port"),
+            Err(e) => format!("{e:#}"),
+        }
+    };
+    for (extra, key) in [
+        ("SSL Mode=Require", "SSL Mode"),
+        ("Encrypt=true", "Encrypt"),
+        ("SSL=true", "SSL"),
+        ("Channel Binding=Require", "Channel Binding"),
+    ] {
+        let shown = attempt(format!(
+            "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t;{extra}"
+        ))
+        .await;
+        assert!(
+            shown.contains("metrics database connection string") && shown.contains(key),
+            "{extra}: {shown}"
+        );
+        assert!(!shown.contains("S3cr3t"), "{extra}: {shown}");
+        assert!(
+            !shown.contains(extra.split_once('=').unwrap().1),
+            "{extra}: {shown}"
+        );
+    }
+    // the URL form is the driver's to judge, as before; a metrics string that asks for nothing, or is malformed, is the pool's
+    // business (it keeps its warning): this check is for the TLS refusal only
+    for quiet in [
+        "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t",
+        "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t;nokeyvalue",
+        "Host=ts;Port=5432;Database=m;Username=u;Password=S3cr3t;SSL Mode=Disable",
+    ] {
+        let shown = attempt(quiet.to_string()).await;
+        assert!(
+            !shown.contains("metrics database connection string"),
+            "{quiet}: {shown}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // the outbound ports of the application (VEZHA-36 O0)
 // ---------------------------------------------------------------------------
