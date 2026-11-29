@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# the two double mutants of the dot names (added by the QA), same harness as mutants.sh
+set -u
+cd /w-mut/rust-backend
+cp -r /w/rust-backend/crates/vezha-adapter-keycloak/. crates/vezha-adapter-keycloak/
+cp -r /w/rust-backend/crates/vezha-application/. crates/vezha-application/
+export CARGO_TARGET_DIR=/target/r8o3q-mut
+P=crates/vezha-application
+edit() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import sys
+path, old, new = sys.argv[1:4]
+s = open(path, encoding="utf-8").read()
+n = s.count(old)
+if n != 1:
+    print(f"EDIT-ERROR: {n} occurrences of {old!r} in {path}")
+    sys.exit(3)
+open(path, "w", encoding="utf-8").write(s.replace(old, new))
+PY
+}
+restore() { cp "/w/rust-backend/$1" "/w-mut/rust-backend/$1"; touch "/w-mut/rust-backend/$1"; }
+run_mutant() {
+  local id=$1 file=$2 old=$3 new=$4
+  shift 4
+  if ! edit "$file" "$old" "$new"; then echo "MUTANT $id: EDIT-ERROR"; restore "$file"; return; fi
+  touch "$file"
+  local out
+  out=$(timeout 900 cargo test --offline "$@" 2>&1)
+  local failed nfail
+  failed=$(echo "$out" | grep -E '^test .* FAILED$' | sed 's/^test //; s/ \.\.\. FAILED$//' | head -6 | tr '\n' ';')
+  nfail=$(echo "$out" | grep -cE '^test .* FAILED$')
+  if echo "$out" | grep -qE '^error(\[E[0-9]+\])|^error: could not compile'; then
+    echo "MUTANT $id: COMPILE-ERROR"
+  elif [ "$nfail" -gt 0 ]; then
+    echo "MUTANT $id: KILLED ($nfail failing) $failed"
+  else
+    echo "MUTANT $id: SURVIVED"
+  fi
+  restore "$file"
+}
+T=(-p vezha-application)
+I=$P/src/testing/identity.rs
+run_mutant D11 $I 'if user.0.is_empty() || user.0 == "." || user.0 == ".." {' 'if user.0.is_empty() || user.0 == ".." {' "${T[@]}"
+run_mutant D12 $I 'if user.0.is_empty() || user.0 == "." || user.0 == ".." {' 'if user.0.is_empty() || user.0 == "." {' "${T[@]}"
+A=crates/vezha-adapter-keycloak
+TA=(-p vezha-adapter-keycloak --lib --tests)
+run_mutant A26 $A/src/http.rs '            .redirect(redirect_policy())
+' '' "${TA[@]}"
+run_mutant A27 $A/src/http.rs '        if allowed {
+            attempt.follow()' '        if true {
+            attempt.follow()' "${TA[@]}"
+run_mutant A28 $A/src/jwks.rs '        if fresh {
+            // A fresh key set without this kid' '        if false {
+            // A fresh key set without this kid' "${TA[@]}"
+echo DONE-DOUBLE2
