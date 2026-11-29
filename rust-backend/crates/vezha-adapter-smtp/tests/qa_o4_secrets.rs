@@ -35,7 +35,10 @@ mod capture {
         fn new_span(&self, a: &Attributes<'_>) -> Id {
             let mut text = Text(String::new());
             a.record(&mut text);
-            self.lines.lock().unwrap().push(format!("SPAN {} {}", a.metadata().target(), text.0));
+            self.lines
+                .lock()
+                .unwrap()
+                .push(format!("SPAN {} {}", a.metadata().target(), text.0));
             Id::from_u64(1)
         }
         fn record(&self, _: &Id, _: &Record<'_>) {}
@@ -43,7 +46,12 @@ mod capture {
         fn event(&self, event: &Event<'_>) {
             let mut text = Text(String::new());
             event.record(&mut text);
-            self.lines.lock().unwrap().push(format!("{} {} {}", event.metadata().level(), event.metadata().target(), text.0));
+            self.lines.lock().unwrap().push(format!(
+                "{} {} {}",
+                event.metadata().level(),
+                event.metadata().target(),
+                text.0
+            ));
         }
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
@@ -54,7 +62,9 @@ fn b64(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
         for i in 0..4 {
             if i <= chunk.len() {
                 out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
@@ -75,7 +85,11 @@ async fn no_secret_reaches_a_log_line_a_display_or_a_debug_on_the_tls_paths() {
     let mut shown: Vec<String> = Vec::new();
     for mode in ["ok", "inject", "no-starttls", "refuse-starttls"] {
         let relay = Relay::start(mode, &[]);
-        for settings in [relay.settings("127.0.0.1"), SmtpSettings::new("127.0.0.1", relay.port, USER, PASS, FROM), relay.settings("localhost")] {
+        for settings in [
+            relay.settings("127.0.0.1"),
+            SmtpSettings::new("127.0.0.1", relay.port, USER, PASS, FROM),
+            relay.settings("localhost"),
+        ] {
             shown.push(format!("{settings:?}"));
             let mailer = SmtpMailer::new(settings);
             shown.push(format!("{mailer:?}"));
@@ -87,9 +101,20 @@ async fn no_secret_reaches_a_log_line_a_display_or_a_debug_on_the_tls_paths() {
         }
     }
     // before the network: the sender, the recipient, the build
-    let mailer = SmtpMailer::new(SmtpSettings::new("127.0.0.1", 9, USER, PASS, "not an address"));
+    let mailer = SmtpMailer::new(SmtpSettings::new(
+        "127.0.0.1",
+        9,
+        USER,
+        PASS,
+        "not an address",
+    ));
     shown.push(format!("{:?}", mailer.send(&victim, LIMITS).await));
-    shown.push(format!("{:?}", SmtpMailer::new(SmtpSettings::new("127.0.0.1", 9, USER, PASS, FROM)).send(&mail("bad\r\nBcc: x@y.test", "s", "b"), LIMITS).await));
+    shown.push(format!(
+        "{:?}",
+        SmtpMailer::new(SmtpSettings::new("127.0.0.1", 9, USER, PASS, FROM))
+            .send(&mail("bad\r\nBcc: x@y.test", "s", "b"), LIMITS)
+            .await
+    ));
     let secrets: Vec<String> = vec![
         USER.to_string(),
         PASS.to_string(),
@@ -103,7 +128,10 @@ async fn no_secret_reaches_a_log_line_a_display_or_a_debug_on_the_tls_paths() {
         b64(PASS.as_bytes()),
     ];
     let lines = cap.lines.lock().unwrap().clone();
-    assert!(!lines.is_empty(), "the adapter logged nothing at all: the capture is broken");
+    assert!(
+        !lines.is_empty(),
+        "the adapter logged nothing at all: the capture is broken"
+    );
     for text in lines.iter().chain(shown.iter()) {
         for secret in &secrets {
             assert!(!text.contains(secret.as_str()), "{secret:?} in {text:?}");

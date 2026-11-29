@@ -37,9 +37,11 @@ pub fn pki(dns: &[&str]) -> Pki {
     let key = KeyPair::generate().unwrap();
     let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
     p.distinguished_name.push(DnType::CommonName, "qa relay");
-    p.subject_alt_names.push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    p.subject_alt_names
+        .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
     for name in dns {
-        p.subject_alt_names.push(SanType::DnsName((*name).to_string().try_into().unwrap()));
+        p.subject_alt_names
+            .push(SanType::DnsName((*name).to_string().try_into().unwrap()));
     }
     let cert = p.signed_by(&key, &ca_cert, &ca_key).unwrap();
     Pki {
@@ -62,7 +64,11 @@ impl Relay {
     }
 
     pub fn start_with(mode: &str, extra: &[&str], dns: &[&str]) -> Relay {
-        let out = std::env::temp_dir().join(format!("qa-o4-relay-{}-{}", std::process::id(), DIRS.fetch_add(1, Ordering::SeqCst)));
+        let out = std::env::temp_dir().join(format!(
+            "qa-o4-relay-{}-{}",
+            std::process::id(),
+            DIRS.fetch_add(1, Ordering::SeqCst)
+        ));
         std::fs::create_dir_all(&out).unwrap();
         let pki = pki(dns);
         std::fs::write(out.join("server.pem"), &pki.cert_pem).unwrap();
@@ -83,38 +89,78 @@ impl Relay {
             .args(extra)
             .stdout(Stdio::piped())
             .spawn()
-            .unwrap_or_else(|e| panic!("cannot start `{python}` (this QA test needs python3 on PATH): {e}"));
+            .unwrap_or_else(|e| {
+                panic!("cannot start `{python}` (this QA test needs python3 on PATH): {e}")
+            });
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        let port: u16 = line.trim().strip_prefix("PORT ").unwrap_or_else(|| panic!("the relay said {line:?}")).parse().unwrap();
-        Relay { child, port, out: out.join("store"), pki }
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let port: u16 = line
+            .trim()
+            .strip_prefix("PORT ")
+            .unwrap_or_else(|| panic!("the relay said {line:?}"))
+            .parse()
+            .unwrap();
+        Relay {
+            child,
+            port,
+            out: out.join("store"),
+            pki,
+        }
     }
 
     pub fn settings(&self, host: &str) -> SmtpSettings {
-        SmtpSettings::new(host, self.port, USER, PASS, FROM).with_extra_root_der(self.pki.ca_der.clone())
+        SmtpSettings::new(host, self.port, USER, PASS, FROM)
+            .with_extra_root_der(self.pki.ca_der.clone())
     }
 
     pub fn meta(&self, n: usize) -> HashMap<String, String> {
-        let text = std::fs::read_to_string(self.out.join(format!("msg{n}.meta"))).unwrap_or_else(|e| panic!("msg{n}.meta: {e}"));
-        text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        let text = std::fs::read_to_string(self.out.join(format!("msg{n}.meta")))
+            .unwrap_or_else(|e| panic!("msg{n}.meta: {e}"));
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
     }
 
     pub fn read(&self, n: usize, ext: &str) -> Vec<u8> {
-        std::fs::read(self.out.join(format!("msg{n}.{ext}"))).unwrap_or_else(|e| panic!("msg{n}.{ext}: {e}"))
+        std::fs::read(self.out.join(format!("msg{n}.{ext}")))
+            .unwrap_or_else(|e| panic!("msg{n}.{ext}: {e}"))
     }
 
     pub fn stored(&self) -> usize {
-        std::fs::read_dir(&self.out).map(|d| d.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".eml")).count()).unwrap_or(0)
+        std::fs::read_dir(&self.out)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".eml"))
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// Every line the client sent on every connection (the logs are written when a connection ends: give them a moment).
     pub fn client_lines(&self) -> Vec<String> {
         std::thread::sleep(Duration::from_millis(400));
         let mut all = Vec::new();
-        let mut names: Vec<_> = std::fs::read_dir(&self.out).map(|d| d.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+        let mut names: Vec<_> = std::fs::read_dir(&self.out)
+            .map(|d| {
+                d.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         names.sort();
-        for name in names.into_iter().filter(|n| n.starts_with("conn") && n.ends_with(".log")) {
-            all.extend(std::fs::read_to_string(self.out.join(name)).unwrap().lines().map(str::to_string));
+        for name in names
+            .into_iter()
+            .filter(|n| n.starts_with("conn") && n.ends_with(".log"))
+        {
+            all.extend(
+                std::fs::read_to_string(self.out.join(name))
+                    .unwrap()
+                    .lines()
+                    .map(str::to_string),
+            );
         }
         all
     }
@@ -131,9 +177,15 @@ impl Drop for Relay {
 }
 
 pub fn mail(to: &str, subject: &str, body: &str) -> Mail {
-    Mail { to: to.to_string(), subject: subject.to_string(), body: body.to_string() }
+    Mail {
+        to: to.to_string(),
+        subject: subject.to_string(),
+        body: body.to_string(),
+    }
 }
 
 pub fn lf(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n")
+    String::from_utf8_lossy(bytes)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
 }

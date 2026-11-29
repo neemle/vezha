@@ -150,6 +150,19 @@ fn cases() -> Vec<Case> {
         ("to: address literal", "a@[127.0.0.1]"),
         ("to: NUL in the address", "a\0@example.test"),
         ("to: leading and trailing blanks", "  a@example.test  "),
+        ("to: quoted local part with CRLF and a RCPT command", "\"a\r\nRCPT TO:<evil@x.test>\"@example.test"),
+        ("to: quoted local part with a >", "\"a>b\"@example.test"),
+        ("to: quoted local part with > and a space", "\"a b>\"@example.test"),
+        ("to: quoted local part with an escaped quote", "\"a\\\"b\"@example.test"),
+        ("to: quoted local part with a NUL", "\"a\0b\"@example.test"),
+        ("to: quoted local part with a bare LF", "\"a\nb\"@example.test"),
+        ("to: angle form with a quoted > local part", "<\"a>\r\nQUIT\"@example.test>"),
+        ("to: display name with CRLF inside the quotes", "\"x\r\nBcc: y@z.test\" <a@example.test>"),
+        ("to: display name with > and a second address", "\"x <evil@x.test>\" <a@example.test>"),
+        ("to: comment in the address", "a(comment)@example.test"),
+        ("to: route address", "<@relay.test:a@example.test>"),
+        ("to: percent hack", "a%evil.test@example.test"),
+        ("to: backslash local part", "a\\b@example.test"),
     ] {
         v.push(case(l, FROM, to, "Your code", "123456"));
     }
@@ -329,7 +342,7 @@ async fn qa_o4_diff_side_by_side() {
     }
     let all = cases();
     println!("QA-O4 cases: {}", all.len());
-    let (mut same, mut diff) = (0, 0);
+    let (mut same, mut diff, mut smuggled) = (0, 0, 0);
     for (i, c) in all.iter().enumerate() {
         let a = run_reference(c).await;
         let b = run_adapter(c).await;
@@ -356,6 +369,27 @@ async fn qa_o4_diff_side_by_side() {
         if !same_cmds {
             println!("QA-O4    cmds ref {:?}\nQA-O4    cmds adp {:?}", cmds(&a.rec), cmds(&b.rec));
         }
+        // command smuggling: every line the relay saw is one of the dialogue's verbs, and one message has exactly one MAIL FROM and one RCPT TO
+        for (side, r) in [("ref", &a.rec), ("adp", &b.rec)] {
+            let mut rcpt = 0;
+            let mut mail_from = 0;
+            for line in &r.commands {
+                let verb = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+                match verb.as_str() {
+                    "EHLO" | "AUTH" | "DATA" | "QUIT" | "STARTTLS" => {}
+                    "MAIL" => mail_from += 1,
+                    "RCPT" => rcpt += 1,
+                    _ => {
+                        println!("QA-O4    SMUGGLED {side} {i:02}: the relay saw the command {line:?}");
+                        smuggled += 1;
+                    }
+                }
+            }
+            if mail_from > 1 || rcpt > 1 || (rcpt == 1) != (mail_from == 1) && !r.data.is_empty() {
+                println!("QA-O4    SMUGGLED {side} {i:02}: MAIL FROM x{mail_from} RCPT TO x{rcpt}");
+                smuggled += 1;
+            }
+        }
         if let Some(dir) = &out {
             let meta = format!(
                 "label={}\nfrom={}\nto={}\nsubject={}\nbody={}\nref={:?}\nadp={:?}\nverdict={verdict}\n",
@@ -370,5 +404,5 @@ async fn qa_o4_diff_side_by_side() {
             }
         }
     }
-    println!("QA-O4 summary: {same} identical, {diff} differ, of {}", all.len());
+    println!("QA-O4 summary: {same} identical, {diff} differ, {smuggled} smuggled commands, of {}", all.len());
 }
