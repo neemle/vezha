@@ -464,7 +464,7 @@ fn qa_an_undecodable_record_never_lets_a_rule_set_through() {
 /// status built from an upstream error planted in a loader is then not found (finding Q1 of the QA review).
 #[test]
 fn qa_the_source_scans_read_the_whole_production_code_of_grpc_modes() {
-    let code = super::production_code_only(include_str!("../grpc_modes.rs"));
+    let code = super::production_code_only(crate::source_corpus::GRPC_MODES_PRODUCTION);
     for name in [
         "fn load_policy_facts(",
         "fn lookup_geo_place(",

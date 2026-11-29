@@ -662,7 +662,7 @@ fn the_production_bound_is_two_seconds_and_only_the_unauthenticated_entry_points
         !main.contains("CallerClass::Unauthenticated)"),
         "the HTTP side must not ask for the unauthenticated class"
     );
-    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let grpc = crate::source_corpus::GRPC_MODES.replace("\r\n", "\n");
     assert_eq!(
         grpc.matches("CallerClass::Unauthenticated").count(),
         2,
@@ -1210,7 +1210,7 @@ async fn a_step_inside_the_call_bound_is_answered_as_before() {
 /// nothing in a test run would notice a changed constant or a call that was left out).
 #[test]
 fn the_production_call_bound_is_fifteen_seconds_and_bounds_the_three_enrolment_calls() {
-    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let grpc = crate::source_corpus::GRPC_MODES.replace("\r\n", "\n");
     assert_eq!(grpc.matches("const ENROLMENT_DB_CALL_TIMEOUT").count(), 2);
     assert_eq!(
         grpc.matches(

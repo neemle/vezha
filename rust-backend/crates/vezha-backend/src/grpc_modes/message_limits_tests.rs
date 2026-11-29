@@ -7,7 +7,7 @@
 use super::*;
 use prost::Message;
 
-const GRPC_MODES_SOURCE: &str = include_str!("../grpc_modes.rs");
+const GRPC_MODES_SOURCE: &str = crate::source_corpus::GRPC_MODES;
 
 /// The values are decisions (see the comments of the constants): written out here on purpose, so
 /// that a change of one is a change of this test too.

@@ -324,15 +324,10 @@ async fn a_step_is_run_again_once_after_a_closed_connection_and_never_otherwise(
 // source pin
 // ---------------------------------------------------------------------------
 
-const GRPC_MODES_SOURCE: &str = include_str!("../grpc_modes.rs");
-
-/// The production part of `grpc_modes.rs` (what precedes its first test module), without the
-/// comment lines.
+/// The production code of the gRPC module tree (`grpc_modes.rs` and its production child modules, each up to its
+/// first test module), without the comment lines.
 fn production() -> String {
-    let end = GRPC_MODES_SOURCE
-        .find("#[cfg(test)]\nmod ip_resolution_tests;")
-        .expect("the test module marker exists");
-    GRPC_MODES_SOURCE[..end]
+    crate::source_corpus::GRPC_MODES_PRODUCTION
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()

@@ -1208,7 +1208,7 @@ mod wire {
     fn the_server_to_agent_direction_does_not_carry_the_field() {
         // the backend builds `TerminalData` for the agent with no mode: nothing the browser typed
         // can ride in it
-        let source = include_str!("grpc_modes.rs");
+        let source = crate::source_corpus::GRPC_MODES;
         let at = source
             .find("let td = grpc::TerminalData {")
             .expect("send_terminal_data builds the frame");

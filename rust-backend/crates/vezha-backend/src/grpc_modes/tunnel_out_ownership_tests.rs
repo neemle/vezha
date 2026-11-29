@@ -501,7 +501,7 @@ fn the_relay_loops_ask_the_gate_and_the_publisher_asks_the_registry() {
         );
     }
 
-    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let grpc = crate::source_corpus::GRPC_MODES.replace("\r\n", "\n");
     let body = grpc
         .split("async fn relay_tunnel_to_nats(")
         .nth(1)

@@ -354,7 +354,7 @@ async fn qa_residual_dropped_outside_a_runtime_with_a_busy_lock_the_entry_stays_
 /// send); the guard's file holds no test module of its own (a scan that cuts at `#[cfg(test)]` sees all of it).
 #[test]
 fn qa_the_guard_is_created_right_after_the_insert_and_before_the_send() {
-    let source = include_str!("../../grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let start = source
         .find("pub async fn send_command(")
         .expect("send_command");
@@ -377,7 +377,7 @@ fn qa_the_guard_is_created_right_after_the_insert_and_before_the_send() {
         0,
         "an await between the insert and the guard: a drop there leaks the entry"
     );
-    let guard_file = include_str!("../command_waiter_guard.rs");
+    let guard_file = crate::source_corpus::grpc_modes_file("grpc_modes/command_waiter_guard.rs");
     assert!(
         !guard_file.contains("#[cfg(test)]"),
         "the guard's file has a test module: scans that cut there lose its code"

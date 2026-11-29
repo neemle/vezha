@@ -475,7 +475,7 @@ fn the_legacy_hello_policy_parses_as_written_defaults_to_admit_and_refuses_a_typ
 /// before the listener), and the hello path reads the same parser.
 #[test]
 fn the_ingress_start_checks_the_policy_and_the_hello_path_reads_it() {
-    let source = include_str!("grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let start = source
         .split("pub async fn run_ingress_server<F>(")
         .nth(1)
@@ -498,7 +498,7 @@ fn the_ingress_start_checks_the_policy_and_the_hello_path_reads_it() {
 /// must be PROPAGATED (`?`) out of `run_ingress_server`, not dropped or defaulted.
 #[test]
 fn the_ingress_start_propagates_a_typo_of_the_policy_and_does_not_drop_or_default_it() {
-    let source = include_str!("grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let start = source
         .split("pub async fn run_ingress_server<F>(")
         .nth(1)
@@ -531,7 +531,7 @@ fn the_ingress_start_propagates_a_typo_of_the_policy_and_does_not_drop_or_defaul
 /// differently.
 #[test]
 fn a_refused_legacy_hello_gets_the_one_uniform_refusal_and_its_cause_stays_in_the_log() {
-    let source = include_str!("grpc_modes.rs");
+    let source = crate::source_corpus::GRPC_MODES;
     let block_start = source
         .find("if let HelloIdentity::Refused(cause) = identity {")
         .expect("the refusal branch of the hello");

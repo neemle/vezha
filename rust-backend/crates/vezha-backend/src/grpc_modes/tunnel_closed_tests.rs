@@ -470,7 +470,7 @@ async fn a_closed_message_without_an_owner_is_always_ignored() {
 /// this keeps a refactor from dropping the wiring.)
 #[test]
 fn the_stream_task_publishes_and_both_relay_loops_end_on_the_closed_verdict() {
-    let grpc = include_str!("../grpc_modes.rs").replace("\r\n", "\n");
+    let grpc = crate::source_corpus::GRPC_MODES.replace("\r\n", "\n");
     assert!(grpc.contains("hub.register_relaying(sid, tx.clone(), &nats)"));
     assert!(
         grpc.contains("StreamCleanup::new(hub.clone(), nats.clone(), sid, generation, permit)")
