@@ -300,6 +300,8 @@ mod proto;
 #[cfg(test)]
 mod qa_d4_differential_tests;
 #[cfg(test)]
+mod qa_d5_entity_sync_tests;
+#[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]
 mod raw_h2;

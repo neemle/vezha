@@ -607,3 +607,8 @@ mod qa_tests;
 #[cfg(test)]
 #[path = "alerting_window_clamp_tests.rs"]
 mod clamp_tests;
+
+// the QA of the bound (VEZHA-34 D5 QA): every window size 0..=2048 against a stand-alone series, and the huge sizes
+#[cfg(test)]
+#[path = "qa_d5_shard_tests.rs"]
+mod qa_d5_tests;

@@ -66,6 +66,10 @@ pub mod policy;
 mod policy_qa_tests;
 #[cfg(test)]
 mod policy_tests;
+#[cfg(test)]
+mod qa_d5_entities_tests;
+#[cfg(test)]
+mod qa_d5_telemetry_tests;
 pub mod validation;
 #[cfg(test)]
 mod validation_tests;
