@@ -305,12 +305,8 @@ const KNOWN: &[(&str, &str)] = &[
     ("create user / a Location that is two dots", "0x00010008"),
     ("delete / the id a@b.test", "users/a%40b.test"),
     ("delete / the id plus+sign", "users/plus%2Bsign"),
-    // the facade builds the token form from the three grants a handler builds: a field no handler sends is not forwarded, and a
-    // code grant without a verifier sends an empty one (unreachable: the request type requires the field)
-    (
-        "token endpoint grant / a code grant without a verifier",
-        "code_verifier=&redirect_uri",
-    ),
+    // the facade builds the token form from the three grants a handler builds: a field no handler sends is not forwarded (a code
+    // grant without a verifier and a password grant without a scope leave the field OUT again since N1, as the reference did)
     (
         "token endpoint grant / a form with the grant fields twice",
         "refresh_token=a&client_id",

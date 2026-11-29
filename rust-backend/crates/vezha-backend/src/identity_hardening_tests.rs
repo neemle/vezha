@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use crate::auth_db_outage_tests::capture_warnings;
 use crate::http_harness::TestApp;
 use crate::identity_facade_golden_tests::{
-    ADMIN, Idp, R, err, settings_for, user, user_reply, with_service,
+    ADMIN, Idp, R, Req, err, settings_for, user, user_reply, with_service,
 };
 use crate::idp_standing::IdpStanding;
 use crate::integration::keycloak::identity_api_error;
@@ -513,6 +513,74 @@ async fn an_outage_costs_the_watchdog_one_warning_and_no_error_line_per_lookup()
             .count(),
         1
     );
+}
+
+/// N1 of the O3b QA: a field the handler's form does not hold is LEFT OUT of the token form, as the reference's form (the fields as
+/// given) did. A real Keycloak refuses `scope=` (empty) with a 401 where it accepts the form without the field; the facade's empty
+/// fields turned the second into the first. The three grants the handlers build are unchanged byte for byte (the golden).
+#[tokio::test]
+async fn a_scope_or_verifier_the_form_does_not_hold_is_left_out_of_the_token_form() {
+    fn tokens(_: &Req) -> R {
+        R::Json(
+            200,
+            json!({"access_token": "a", "refresh_token": "r", "expires_in": 300}),
+        )
+    }
+    let form_of = |fields: &[(&str, &str)]| -> Vec<(String, String)> {
+        fields
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    for (name, fields, sent) in [
+        (
+            "a password grant without a scope",
+            vec![
+                ("grant_type", "password"),
+                ("username", "ada@example.test"),
+                ("password", "pw"),
+            ],
+            "grant_type=password&username=ada%40example.test&password=pw&client_id=vezha-api",
+        ),
+        (
+            "a code grant without a verifier",
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", "c"),
+                ("redirect_uri", "http://x/cb"),
+            ],
+            "grant_type=authorization_code&code=c&redirect_uri=http%3A%2F%2Fx%2Fcb&client_id=vezha-api",
+        ),
+        (
+            "a password grant with a scope (the handler's form)",
+            vec![
+                ("grant_type", "password"),
+                ("username", "ada@example.test"),
+                ("password", "pw"),
+                ("scope", "openid profile email"),
+            ],
+            "grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api",
+        ),
+        (
+            "a code grant with a verifier (the handler's form)",
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", "c"),
+                ("code_verifier", "v"),
+                ("redirect_uri", "http://x/cb"),
+            ],
+            "grant_type=authorization_code&code=c&code_verifier=v&redirect_uri=http%3A%2F%2Fx%2Fcb&client_id=vezha-api",
+        ),
+    ] {
+        let idp = Idp::start(tokens).await;
+        let mut form = form_of(&fields);
+        exchange_oidc_token(&with_service(&idp), &mut form, "caller text")
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {}", err(&e)));
+        let requests = idp.requests();
+        assert_eq!(requests.len(), 1, "{name}");
+        assert_eq!(requests[0].body, sent, "{name}");
+    }
 }
 
 /// N8 of the O3b QA: the one warning says WHICH failure it was. An outage of the identity provider is attributable from the log to

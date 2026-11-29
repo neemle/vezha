@@ -942,6 +942,28 @@ async fn each_grant_is_posted_to_the_token_url_with_the_client_id() {
     }
 }
 
+/// N1 (VEZHA-36 O3b QA), on the wire: no `scope=` and no `code_verifier=` field when the grant has none.
+#[tokio::test]
+async fn a_grant_without_a_scope_or_a_verifier_posts_no_such_field() {
+    for (grant, form) in [
+        (
+            TokenGrant::Password { username: "a@b.test".into(), password: "pw".into(), scope: String::new() },
+            "grant_type=password&username=a%40b.test&password=pw",
+        ),
+        (
+            TokenGrant::AuthorizationCode { code: "c".into(), code_verifier: String::new(), redirect_uri: "https://app.test/cb".into() },
+            "grant_type=authorization_code&code=c&redirect_uri=https%3A%2F%2Fapp.test%2Fcb",
+        ),
+    ] {
+        let (server, idp) = once(Reply::ok_json(&json!({"access_token": "a"}))).await;
+        idp.exchange_token(&grant).await.unwrap();
+        assert_eq!(
+            server.only().body_text(),
+            format!("{form}&client_id={CLIENT_ID}")
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_confidential_client_adds_its_secret_last() {
     for (grant, form) in grants() {
