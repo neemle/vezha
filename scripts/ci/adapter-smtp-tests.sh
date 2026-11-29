@@ -6,6 +6,8 @@
 #
 #   scripts/ci/adapter-smtp-tests.sh
 #
+# The files `tests/qa_o4_python_relay.rs` and `tests/qa_o4_secrets.rs` (VEZHA-36 O4 QA) run the adapter against an INDEPENDENT relay, `tests/fixtures/qa_relay.py`
+# (python 3 standard library only: its own SMTP code, OpenSSL for TLS): `python3` must be on PATH (a missing one fails those tests with one clear message).
 # No external service is needed: the "relay" is the recording SMTP server of `tests/support/server.rs` (a loopback listener that speaks ESMTP, STARTTLS
 # with a test CA made by rcgen, AUTH PLAIN / LOGIN, and misbehaves on demand), started by each test on its own port, so the tests are independent and run
 # in parallel. No mail server image (MailHog, mailpit, smtp4dev) is used: none is cached where these tests are run, and the tests need to script the
