@@ -159,7 +159,7 @@ pub(crate) fn account_row_for(
 /// it is read, never extended.
 pub(crate) async fn exchange_oidc_token(
     ports: &Ports,
-    form: &mut Vec<(String, String)>,
+    form: &mut [(String, String)],
     invalid_message: &str,
 ) -> Result<OidcTokenResponse, ApiError> {
     // VEZHA-25 QA-2: an MCP token (`vzm_...`) offered as a refresh token, an authorization code or a
