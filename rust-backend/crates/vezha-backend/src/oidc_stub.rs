@@ -288,6 +288,16 @@ impl TestKey {
             .expect("embedded test key has valid JWK components")
     }
 
+    /// (QA of O3b) Signs `claims` under `header` with this key: the QA differential mints tokens the [`TokenSpec`] cannot express (an
+    /// `nbf`, an `iss` that is a list, a header with another algorithm or a `kid` that is a number).
+    pub(crate) fn qa_sign(
+        &self,
+        header: &jsonwebtoken::Header,
+        claims: &serde_json::Value,
+    ) -> String {
+        jsonwebtoken::encode(header, claims, &self.encoding_key()).expect("sign the QA token")
+    }
+
     fn jwk(&self, kid: &str) -> serde_json::Value {
         serde_json::json!({
             "kid": kid, "kty": "RSA", "alg": "RS256", "use": "sig",

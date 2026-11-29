@@ -1,0 +1,350 @@
+A: urls / plain issuer => admin_token: POST /realms/vezha/protocol/openid-connect/token; create: POST /admin/realms/vezha/users | PUT /admin/realms/vezha/users/new-id/reset-password; enable: PUT /admin/realms/vezha/users/u1; role: GET /admin/realms/vezha/roles/platform-admin | POST /admin/realms/vezha/users/u1/role-mappings/realm; token: POST /realms/vezha/protocol/openid-connect/token; userinfo: GET /realms/vezha/protocol/openid-connect/userinfo
+A: urls / trailing slashes on the issuer => admin_token: POST /realms/vezha/protocol/openid-connect/token; create: POST /admin/realms/vezha/users | PUT /admin/realms/vezha/users/new-id/reset-password; enable: PUT /admin/realms/vezha/users/u1; role: GET /admin/realms/vezha/roles/platform-admin | POST /admin/realms/vezha/users/u1/role-mappings/realm; token: POST /realms/vezha/protocol/openid-connect/token; userinfo: GET /realms/vezha/protocol/openid-connect/userinfo
+A: urls / a path prefix before /realms/ => admin_token: POST /auth/realms/vezha/protocol/openid-connect/token; create: POST /auth/admin/realms/vezha/users | PUT /auth/admin/realms/vezha/users/new-id/reset-password; enable: PUT /auth/admin/realms/vezha/users/u1; role: GET /auth/admin/realms/vezha/roles/platform-admin | POST /auth/admin/realms/vezha/users/u1/role-mappings/realm; token: POST /auth/realms/vezha/protocol/openid-connect/token; userinfo: GET /auth/realms/vezha/protocol/openid-connect/userinfo
+A: urls / no /realms/ in the issuer => admin_token: POST /identity/realms/vezha/protocol/openid-connect/token; create: POST /identity/admin/realms/vezha/users | PUT /identity/admin/realms/vezha/users/new-id/reset-password; enable: PUT /identity/admin/realms/vezha/users/u1; role: GET /identity/admin/realms/vezha/roles/platform-admin | POST /identity/admin/realms/vezha/users/u1/role-mappings/realm; token: POST /identity/protocol/openid-connect/token; userinfo: GET /identity/protocol/openid-connect/userinfo
+A: urls / two /realms/ in the issuer => admin_token: POST /realms/a/realms/b/protocol/openid-connect/token; create: POST /admin/realms/a/realms/b/users | PUT /admin/realms/a/realms/b/users/new-id/reset-password; enable: PUT /admin/realms/a/realms/b/users/u1; role: GET /admin/realms/a/realms/b/roles/platform-admin | POST /admin/realms/a/realms/b/users/u1/role-mappings/realm; token: POST /realms/a/realms/b/protocol/openid-connect/token; userinfo: GET /realms/a/realms/b/protocol/openid-connect/userinfo
+A: urls / a realm with a slash => admin_token: POST /realms/a/b/protocol/openid-connect/token; create: POST /admin/realms/a/b/users | PUT /admin/realms/a/b/users/new-id/reset-password; enable: PUT /admin/realms/a/b/users/u1; role: GET /admin/realms/a/b/roles/platform-admin | POST /admin/realms/a/b/users/u1/role-mappings/realm; token: POST /realms/a/b/protocol/openid-connect/token; userinfo: GET /realms/a/b/protocol/openid-connect/userinfo
+A: urls / a realm with a space written as %20 => admin_token: POST /realms/my%20realm/protocol/openid-connect/token; create: POST /admin/realms/my%20realm/users | PUT /admin/realms/my%20realm/users/new-id/reset-password; enable: PUT /admin/realms/my%20realm/users/u1; role: GET /admin/realms/my%20realm/roles/platform-admin | POST /admin/realms/my%20realm/users/u1/role-mappings/realm; token: POST /realms/my%20realm/protocol/openid-connect/token; userinfo: GET /realms/my%20realm/protocol/openid-connect/userinfo
+A: urls / an issuer with a query => admin_token: POST /realms/vezha?x=1/protocol/openid-connect/token; create: POST /admin/realms/vezha?x=1/users | PUT /admin/realms/vezha?x=1/users/new-id/reset-password; enable: PUT /admin/realms/vezha?x=1/users/u1; role: GET /admin/realms/vezha?x=1/roles/platform-admin | POST /admin/realms/vezha?x=1/users/u1/role-mappings/realm; token: POST /realms/vezha?x=1/protocol/openid-connect/token; userinfo: GET /realms/vezha?x=1/protocol/openid-connect/userinfo
+A: urls / an empty realm => admin_token: POST /realms/realms/vezha/protocol/openid-connect/token; create: POST /realms/admin/realms/vezha/users | PUT /realms/admin/realms/vezha/users/new-id/reset-password; enable: PUT /realms/admin/realms/vezha/users/u1; role: GET /realms/admin/realms/vezha/roles/platform-admin | POST /realms/admin/realms/vezha/users/u1/role-mappings/realm; token: POST /realms/protocol/openid-connect/token; userinfo: GET /realms/protocol/openid-connect/userinfo
+A: urls / token, userinfo and key-set URLs overridden => admin_token: POST /realms/vezha/protocol/openid-connect/token; create: POST /admin/realms/vezha/users | PUT /admin/realms/vezha/users/new-id/reset-password; enable: PUT /admin/realms/vezha/users/u1; role: GET /admin/realms/vezha/roles/platform-admin | POST /admin/realms/vezha/users/u1/role-mappings/realm; token: POST /custom/tok; userinfo: GET /custom/ui
+A: urls / the admin user flow => admin_token: POST /realms/master/protocol/openid-connect/token; create: POST /admin/realms/vezha/users | PUT /admin/realms/vezha/users/new-id/reset-password; enable: PUT /admin/realms/vezha/users/u1; role: GET /admin/realms/vezha/roles/platform-admin | POST /admin/realms/vezha/users/u1/role-mappings/realm; token: POST /realms/vezha/protocol/openid-connect/token; userinfo: GET /realms/vezha/protocol/openid-connect/userinfo
+A: urls / a service id and a secret that is empty text => admin_token: POST /realms/vezha/protocol/openid-connect/token; create: POST /admin/realms/vezha/users | PUT /admin/realms/vezha/users/new-id/reset-password; enable: PUT /admin/realms/vezha/users/u1; role: GET /admin/realms/vezha/roles/platform-admin | POST /admin/realms/vezha/users/u1/role-mappings/realm; token: POST /realms/vezha/protocol/openid-connect/token; userinfo: GET /realms/vezha/protocol/openid-connect/userinfo
+A: urls / a confidential client => admin_token: POST /realms/vezha/protocol/openid-connect/token; create: POST /admin/realms/vezha/users | PUT /admin/realms/vezha/users/new-id/reset-password; enable: PUT /admin/realms/vezha/users/u1; role: GET /admin/realms/vezha/roles/platform-admin | POST /admin/realms/vezha/users/u1/role-mappings/realm; token: POST /realms/vezha/protocol/openid-connect/token; userinfo: GET /realms/vezha/protocol/openid-connect/userinfo
+B: admin token / expires_in is the largest u64 => Ok(("t", Some(18446744073709551615)))
+B: admin token / expires_in is 0 => Ok(("t", Some(0)))
+B: admin token / expires_in is 1e3 => Ok(("t", None))
+B: admin token / a JSON array => Err("500 0x00010004 identity provider admin token missing")
+B: admin token / JSON null => Err("500 0x00010004 identity provider admin token missing")
+B: admin token / an empty access token => Ok(("", Some(5)))
+B: admin token / a duplicated key => Ok(("second", None))
+B: admin token / a 204 => Err("500 0x00010003 identity provider unavailable")
+B: admin token / a 201 with a token => Ok(("t", None))
+B: admin token / a body that is not UTF-8 => Err("500 0x00010003 identity provider unavailable")
+B: admin token / a body cut short => Err("500 0x00010003 identity provider unavailable")
+B: admin token / a chunked body => Ok(("chunked", Some(7)))
+B: admin token / a body that ends with the connection => Ok(("closed", None))
+B: admin token / a 3xx without a Location => Err("500 0x00010002 failed to authenticate with identity provider admin")
+B: admin token / a 400 => Err("500 0x00010002 failed to authenticate with identity provider admin")
+B: admin token / a 404 => Err("500 0x00010002 failed to authenticate with identity provider admin")
+B: admin token / a 408 => Err("500 0x00010002 failed to authenticate with identity provider admin")
+B: admin token / a 429 => Err("500 0x00010002 failed to authenticate with identity provider admin")
+B: admin token / a 502 => Err("500 0x00010002 failed to authenticate with identity provider admin")
+B: admin token / a 504 => Err("500 0x00010002 failed to authenticate with identity provider admin")
+B: admin token / a 307 to another path of the same host => Ok(("admin-tok", Some(60))) sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=qa-service-secret | POST /moved/token grant_type=client_credentials&client_id=vezha-service&client_secret=qa-service-secret
+B: admin token / a 302 to another path of the same host => Ok(("admin-tok", Some(60))) sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=qa-service-secret | GET /moved/token
+B: admin token / a redirect loop => Err("500 0x00010001 identity provider unavailable") requests: 11
+B: admin token / a 307 to ANOTHER PORT of the same host => Ok(("admin-tok", Some(60))) first saw: [POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=qa-service-secret] second saw: [POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=qa-service-secret]
+B: admin token / a 307 to ANOTHER HOST => Ok(("admin-tok", Some(60))) first saw: [POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=qa-service-secret] second saw: [POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=qa-service-secret]
+B: admin token / two calls on one handle => requests: 2
+B: create user / an empty name => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada+tag@example.test","emailVerified":false,"enabled":true,"firstName":"","lastName":"","username":"ada+tag@example.test"} | PUT /admin/realms/vezha/users/new-1/reset-password [bearer] {"temporary":false,"type":"password","value":"p\"w\\\n€"}
+B: create user / a blank name => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada+tag@example.test","emailVerified":false,"enabled":true,"firstName":"","lastName":"","username":"ada+tag@example.test"} | PUT /admin/realms/vezha/users/new-1/reset-password [bearer] {"temporary":false,"type":"password","value":"p\"w\\\n€"}
+B: create user / two spaces => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada+tag@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":" B","username":"ada+tag@example.test"} | PUT /admin/realms/vezha/users/new-1/reset-password [bearer] {"temporary":false,"type":"password","value":"p\"w\\\n€"}
+B: create user / a tab => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada+tag@example.test","emailVerified":false,"enabled":true,"firstName":"A\tB","lastName":"A\tB","username":"ada+tag@example.test"} | PUT /admin/realms/vezha/users/new-1/reset-password [bearer] {"temporary":false,"type":"password","value":"p\"w\\\n€"}
+B: create user / a leading space => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada+tag@example.test","emailVerified":false,"enabled":true,"firstName":"","lastName":"A B","username":"ada+tag@example.test"} | PUT /admin/realms/vezha/users/new-1/reset-password [bearer] {"temporary":false,"type":"password","value":"p\"w\\\n€"}
+B: create user / a long first name => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"ada+tag@example.test","emailVerified":false,"enabled":true,"firstName":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","lastName":"B","username":"ada+tag@example.test"} | PUT /admin/realms/vezha/users/new-1/reset-password [bearer] {"temporary":false,"type":"password","value":"p\"w\\\n€"}
+B: create user / a Location with a query => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/abc?x=1/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+B: create user / a Location with a fragment => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/abc [bearer] {"temporary":false,"type":"password","value":"pw"}
+B: create user / a Location with an encoded slash => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/a%2Fb/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+B: create user / a Location with a space => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/a%20b/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+B: create user / a Location that is a dot => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+B: create user / a Location that is two dots => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+B: create user / a Location with a trailing id and a trailing slash pair => 500 0x00010008 identity provider did not return user id sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+B: create user / a plain id => ok sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | PUT /admin/realms/vezha/users/0b9d3f6e-1111-2222-3333-444455556666/reset-password [bearer] {"temporary":false,"type":"password","value":"pw"}
+B: create user / first call: a 200 with a Location => 500 0x00010008 identity provider did not return user id sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+B: create user / first call: a 204 => 500 0x00010008 identity provider did not return user id sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+B: create user / first call: a 400 => 500 0x00010007 failed to create user in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+B: create user / first call: a 404 => 500 0x00010007 failed to create user in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+B: create user / first call: a 429 => 500 0x00010007 failed to create user in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+B: create user / first call: a 502 => 500 0x00010007 failed to create user in identity provider sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"}
+B: create user / first call: a 3xx => 500 0x00010005 identity provider unavailable sent: POST /admin/realms/vezha/users [bearer] {"email":"a@example.test","emailVerified":false,"enabled":true,"firstName":"A","lastName":"B","username":"a@example.test"} | GET /elsewhere [bearer] | GET /elsewhere [bearer] | GET /elsewhere [bearer] | GET /elsewhere [bearer] | GET /elsewhere [bearer] | GET /elsewhere [bearer] | GET /elsewhere [bearer] | GET /elsewhere [bearer] | GET /elsewhere [bearer] | GET /elsewhere [bearer]
+B: create user / password reset: a 401 => 500 0x0001000a failed to set password in identity provider
+B: create user / password reset: a 409 => 500 0x0001000a failed to set password in identity provider
+B: create user / password reset: a 200 => ok
+B: create user / password reset: a 503 => 500 0x0001000a failed to set password in identity provider
+B: status 200 / block, unblock, delete, exists => ok | ok | ok | true
+B: status 201 / block, unblock, delete, exists => ok | ok | ok | true
+B: status 202 / block, unblock, delete, exists => ok | ok | ok | true
+B: status 205 / block, unblock, delete, exists => ok | ok | ok | true
+B: status 400 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 403 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 405 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 409 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 410 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 418 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 429 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 500 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 502 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 504 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: status 599 / block, unblock, delete, exists => 500 0x0001000c failed to update user in identity provider | 500 0x0001000c failed to update user in identity provider | 500 0x0001000e failed to delete user in identity provider | 500 0x00010010 failed to query user in identity provider
+B: an admin token with a newline => 500 0x0001000b identity provider unavailable requests: 0
+B: an admin token with a non-ASCII letter => ok requests: 1
+B: an empty admin token => ok sent: DELETE /admin/realms/vezha/users/user-1 [bearer] | DELETE /admin/realms/vezha/users/user-1
+B: delete / the id 0b9d3f6e-1111-2222-3333-444455556666 => DELETE /admin/realms/vezha/users/0b9d3f6e-1111-2222-3333-444455556666 [bearer]
+B: delete / the id user_1.x~y => DELETE /admin/realms/vezha/users/user_1.x~y [bearer]
+B: delete / the id a@b.test => DELETE /admin/realms/vezha/users/a@b.test [bearer]
+B: delete / the id plus+sign => DELETE /admin/realms/vezha/users/plus+sign [bearer]
+B: delete / a 307 to another user path of the same host => ok sent: DELETE /admin/realms/vezha/users/user-1 [bearer] | DELETE /admin/realms/vezha/users/moved-1 [bearer]
+B: role / lookup: an empty id => ok sent: GET /admin/realms/vezha/roles/platform-admin [bearer] | POST /admin/realms/vezha/users/user-1/role-mappings/realm [bearer] [{"id":"","name":"platform-admin"}]
+B: role / lookup: an array => 500 0x00010033 failed to update user in identity provider sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+B: role / lookup: a null id => 500 0x00010033 failed to update user in identity provider sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+B: role / lookup: a 204 => 500 0x00010032 identity provider unavailable sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+B: role / lookup: a 401 => 500 0x00010031 failed to update user in identity provider sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+B: role / lookup: a 403 => 500 0x00010031 failed to update user in identity provider sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+B: role / lookup: a body cut short => 500 0x00010032 identity provider unavailable sent: GET /admin/realms/vezha/roles/platform-admin [bearer]
+B: role / lookup: an id with a quote => ok sent: GET /admin/realms/vezha/roles/platform-admin [bearer] | POST /admin/realms/vezha/users/user-1/role-mappings/realm [bearer] [{"id":"a\"b\\c","name":"platform-admin"}]
+B: role / lookup: a 3xx => 500 0x00010032 identity provider unavailable sent: GET /admin/realms/vezha/roles/platform-admin [bearer] | GET /x [bearer]
+B: role / mapping 200, grant => ok
+B: role / mapping 200, remove => ok
+B: role / mapping 201, grant => ok
+B: role / mapping 201, remove => ok
+B: role / mapping 204, grant => ok
+B: role / mapping 204, remove => ok
+B: role / mapping 401, grant => 500 0x00010035 failed to update user in identity provider
+B: role / mapping 401, remove => 500 0x00010035 failed to update user in identity provider
+B: role / mapping 403, grant => 500 0x00010035 failed to update user in identity provider
+B: role / mapping 403, remove => 500 0x00010035 failed to update user in identity provider
+B: role / mapping 500, grant => 500 0x00010035 failed to update user in identity provider
+B: role / mapping 500, remove => 500 0x00010035 failed to update user in identity provider
+B: role / mapping 502, grant => 500 0x00010035 failed to update user in identity provider
+B: role / mapping 502, remove => 500 0x00010035 failed to update user in identity provider
+B: token endpoint / extra fields and a type => ok access=a refresh=r expires_in=5
+B: token endpoint / a float expiry => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / an expiry above i64 => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / an expiry that is a bool => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / a null refresh token => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / a refresh token that is a number => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / a padded access token => ok access=  a   refresh= r  expires_in=0
+B: token endpoint / a JSON array => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / a 200 with an empty body => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / a 201 => ok access=a refresh=r expires_in=0
+B: token endpoint / a 204 => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / a 400 with a JSON error => 401 0x00010019 caller text
+B: token endpoint / a 401 with an empty body => 401 0x00010019 caller text
+B: token endpoint / a 403 with a body => 500 0x0001001a identity provider token exchange failed
+B: token endpoint / a 404 => 500 0x0001001a identity provider token exchange failed
+B: token endpoint / a 408 => 500 0x0001001a identity provider token exchange failed
+B: token endpoint / a 429 => 500 0x0001001a identity provider token exchange failed
+B: token endpoint / a 502 => 500 0x0001001a identity provider token exchange failed
+B: token endpoint / a 504 => 500 0x0001001a identity provider token exchange failed
+B: token endpoint / a 3xx without a Location => 500 0x0001001a identity provider token exchange failed
+B: token endpoint / a body cut short => 500 0x0001001b identity provider token payload is invalid
+B: token endpoint / a chunked answer => ok access=a refresh=r expires_in=0
+B: token endpoint form / special characters in the password => ok access=a refresh=r expires_in=0 sent: 129 bytes, grant_type=password&username=ada%40example.test&password=p%26w%3D%2520%2B%C3%A9%0A&scope=openid+profile+email&client_id=vezha-api
+B: token endpoint form / an empty password => ok access=a refresh=r expires_in=0 sent: 104 bytes, grant_type=password&username=ada%40example.test&password=&scope=openid+profile+email&client_id=vezha-api
+B: token endpoint form / an empty user name => ok access=a refresh=r expires_in=0 sent: 88 bytes, grant_type=password&username=&password=pw&scope=openid+profile+email&client_id=vezha-api
+B: token endpoint form / a confidential client with special characters => ok access=a refresh=r expires_in=0 sent: 133 bytes, grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api&client_secret=s%26e%3Dc%25
+B: token endpoint form / a long password => ok access=a refresh=r expires_in=0 sent: 5104 bytes, (long)
+B: token endpoint MCP token / the user name => 401 0x00010019 caller text requests: 0
+B: token endpoint MCP token / a blank in front => 401 0x00010019 caller text requests: 0
+B: token endpoint MCP token / a quote in front => 401 0x00010019 caller text requests: 0
+B: token endpoint MCP token / a word that only starts like one => 401 0x00010019 caller text requests: 0
+B: token endpoint MCP token / embedded in a longer word => ok access=a refresh=r expires_in=0 requests: 1
+B: token endpoint grant / a code grant without a verifier => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=authorization_code&code=c&redirect_uri=http%3A%2F%2Fx%2Fcb&client_id=vezha-api
+B: token endpoint grant / a refresh grant with an empty token => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=refresh_token&refresh_token=&client_id=vezha-api
+B: token endpoint grant / a form with the grant fields twice => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=refresh_token&refresh_token=a&refresh_token=b&client_id=vezha-api
+B: token endpoint grant / a code grant with extra fields => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=authorization_code&code=c&code_verifier=v&redirect_uri=u&state=s&client_id=vezha-api
+B: token endpoint / a 301 to another path of the same host => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api | GET /moved/token
+B: token endpoint / a 302 to another path of the same host => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api | GET /moved/token
+B: token endpoint / a 303 to another path of the same host => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api | GET /moved/token
+B: token endpoint / a 307 to another path of the same host => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api | POST /moved/token grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api
+B: token endpoint / a 308 to another path of the same host => ok access=a refresh=r expires_in=0 sent: POST /realms/vezha/protocol/openid-connect/token grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api | POST /moved/token grant_type=password&username=ada%40example.test&password=pw&scope=openid+profile+email&client_id=vezha-api
+B: userinfo / an upper-case padded address => ok sub=s email="ada@example.test" name="" email_verified=false
+B: userinfo / a tab-only address => 401 0x00010021 access token email claim is required
+B: userinfo / an address that is a number => 401 0x00010020 invalid access token
+B: userinfo / a null address => 401 0x00010020 invalid access token
+B: userinfo / a null name => 401 0x00010020 invalid access token
+B: userinfo / a sub that is a number => 401 0x00010020 invalid access token
+B: userinfo / a null sub => 401 0x00010020 invalid access token
+B: userinfo / an empty sub => ok sub= email="a@b.test" name="" email_verified=false
+B: userinfo / email_verified TRUE => ok sub=s email="a@b.test" name="" email_verified=true
+B: userinfo / email_verified padded true => ok sub=s email="a@b.test" name="" email_verified=true
+B: userinfo / email_verified 1 => ok sub=s email="a@b.test" name="" email_verified=false
+B: userinfo / email_verified an object => ok sub=s email="a@b.test" name="" email_verified=false
+B: userinfo / email_verified an array => ok sub=s email="a@b.test" name="" email_verified=false
+B: userinfo / a unicode name => ok sub=s email="ä@ö.test" name="Zoë \u{200b}Müller" email_verified=false
+B: userinfo / a JSON array => 401 0x00010020 invalid access token
+B: userinfo / an empty body => 401 0x00010020 invalid access token
+B: userinfo / a 204 => 401 0x00010020 invalid access token
+B: userinfo / a 201 => ok sub=s email="a@b.test" name="" email_verified=false
+B: userinfo / a 400 => 401 0x0001001f invalid access token
+B: userinfo / a 410 => 401 0x0001001f invalid access token
+B: userinfo / a 429 => 401 0x0001001f invalid access token
+B: userinfo / a 502 => 401 0x0001001f invalid access token
+B: userinfo / a 504 => 401 0x0001001f invalid access token
+B: userinfo / a 3xx without a Location => 401 0x0001001f invalid access token
+B: userinfo / a body cut short => 401 0x00010020 invalid access token
+B: userinfo / a chunked body => ok sub=s email="c@d.test" name="" email_verified=false
+B: userinfo / a body that is not UTF-8 => 401 0x00010020 invalid access token
+B: userinfo token / a token with a newline => 401 0x0001001d invalid access token requests: 0
+B: userinfo token / a token with a non-ASCII letter => ok sub=s email="a@b.test" name="" email_verified=false requests: 1
+B: userinfo token / a token with spaces => ok sub=s email="a@b.test" name="" email_verified=false requests: 1
+B: userinfo token / a very long token => ok sub=s email="a@b.test" name="" email_verified=false requests: 1
+B: userinfo token / an empty token => ok sub=s email="a@b.test" name="" email_verified=false requests: 1
+B: userinfo token / a token that is an MCP token after a separator => 401 0x0001001e invalid access token requests: 0
+B: userinfo / a 302 to another path of the same host => ok sub=s email="m@b.test" name="" email_verified=false sent: GET /realms/vezha/protocol/openid-connect/userinfo [bearer] | GET /moved/ui [bearer]
+C: verdict / control: an admin => Admin
+C: verdict / exp 55 s ago (inside the leeway) => Admin
+C: verdict / exp 70 s ago (outside the leeway) => NotAdmin
+C: verdict / exp absent => NotAdmin
+C: verdict / exp a string => NotAdmin
+C: verdict / exp a float in the future => Admin
+C: verdict / nbf an hour ahead (not checked) => Admin
+C: verdict / iat an hour ahead => Admin
+C: verdict / iss with a trailing slash => NotAdmin
+C: verdict / iss in another case => NotAdmin
+C: verdict / iss a list with the right one => Admin
+C: verdict / iss a number => NotAdmin
+C: verdict / iss empty => NotAdmin
+C: verdict / iss null => Admin
+C: verdict / realm_access.roles a string => NotAdmin
+C: verdict / realm_access.roles with a number => NotAdmin
+C: verdict / realm_access.roles null => NoClaim
+C: verdict / realm_access null => NoClaim
+C: verdict / realm_access an array => NoClaim
+C: verdict / realm_access without roles => NoClaim
+C: verdict / role in another case => NotAdmin
+C: verdict / role with a space => NotAdmin
+C: verdict / role among many => Admin
+C: verdict / azp a number => NotAdmin
+C: verdict / aud a number => Admin
+C: verdict / extra claims and a deep object => Admin
+C: verdict / a huge claim (200 KB) => Admin
+C: verdict / PS256 under the published kid => NotAdmin
+C: verdict / RS384 under the published kid => NotAdmin
+C: verdict / RS512 under the published kid => NotAdmin
+C: verdict / alg none with the published kid => NotAdmin
+C: verdict / alg None (capitalised) => NotAdmin
+C: verdict / alg HS256 with the modulus as the secret => NotAdmin
+C: verdict / alg ES256 with a garbage signature => NotAdmin
+C: verdict / alg missing in the header => NotAdmin
+C: verdict / kid a number => NotAdmin
+C: verdict / kid null => NotAdmin
+C: verdict / kid empty => NotAdmin
+C: verdict / a header with crit and jku => NotAdmin
+C: verdict / four segments => NotAdmin
+C: verdict / two segments => NotAdmin
+C: verdict / a leading space => NotAdmin
+C: verdict / a trailing newline => NotAdmin
+C: verdict / a Bearer prefix => NotAdmin
+C: verdict / an empty signature => NotAdmin
+C: verdict / a flipped signature byte => NotAdmin
+C: verdict / a payload re-encoded with another role set => NotAdmin
+C: verdict / garbage with dots => NotAdmin
+C: verdict / the unicode token => NotAdmin
+C: verdict / 200 KB of text => NotAdmin
+C: verdict / the rogue key under the published kid => NotAdmin
+C: verdict / key set fetches over the list above => 2
+C: C / token without iss => Admin
+C: C / token without iss, external issuer configured => Admin
+C: verdict / the external issuer's token, external configured => Admin
+C: verdict / the external issuer's token, none configured => NotAdmin
+C: verdict / exp 50 s ago => Admin
+C: verdict / exp 56 s ago => Admin
+C: verdict / exp 64 s ago => NotAdmin
+C: verdict / exp 70 s ago => NotAdmin
+C: audience / OIDC_AUDIENCE="account" => Admin,Admin,NoClaim,Admin,Admin,NoClaim,NoClaim,NoClaim,NoClaim
+C: audience / OIDC_AUDIENCE="vezha" => Admin,NoClaim,Admin,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim
+C: audience / OIDC_AUDIENCE=" account , vezha " => Admin,Admin,Admin,Admin,Admin,NoClaim,NoClaim,NoClaim,NoClaim
+C: audience / OIDC_AUDIENCE=",account," => Admin,Admin,NoClaim,Admin,Admin,NoClaim,NoClaim,NoClaim,NoClaim
+C: audience / OIDC_AUDIENCE="other" => NoClaim,Admin,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim
+C: audience / OIDC_AUDIENCE="ACCOUNT" => NoClaim,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim
+C: audience / OIDC_AUDIENCE="," => Admin,Admin,Admin,Admin,Admin,Admin,Admin,Admin,Admin
+C: audience / OIDC_AUDIENCE="   " => Admin,Admin,Admin,Admin,Admin,Admin,Admin,Admin,Admin
+C: audience / OIDC_AUDIENCE="a,b,c,vezha" => Admin,NoClaim,Admin,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim,NoClaim
+C: audience / OIDC_AUDIENCE="account\n" => Admin,Admin,NoClaim,Admin,Admin,NoClaim,NoClaim,NoClaim,NoClaim
+C: jwks ttl / "0" => 60s
+C: jwks ttl / "1" => 60s
+C: jwks ttl / "59" => 60s
+C: jwks ttl / "60" => 60s
+C: jwks ttl / "61" => 61s
+C: jwks ttl / "299" => 299s
+C: jwks ttl / "3600" => 3600s
+C: jwks ttl / "3601" => 3600s
+C: jwks ttl / "99999999999999999999" => 300s
+C: jwks ttl / "-5" => 300s
+C: jwks ttl / "abc" => 300s
+C: jwks ttl / " 120 " => 120s
+C: jwks ttl / "1e3" => 300s
+C: jwks ttl / "" => 300s
+C: jwks ttl / "+90" => 90s
+C: jwks ttl / "0x10" => 300s
+C: jwks ttl / "300.0" => 300s
+C: audiences / "a" => ["a"]
+C: audiences / "a,b" => ["a", "b"]
+C: audiences / " a , b " => ["a", "b"]
+C: audiences / ",," => []
+C: audiences / "a,,b" => ["a", "b"]
+C: audiences / "A,a" => ["A", "a"]
+C: audiences / "a\tb" => ["a\tb"]
+C: audiences / "a;b" => ["a;b"]
+C: audiences / " " => []
+C: audiences / "α,β" => ["α", "β"]
+C: key set / 1 warm up with the published key => Admin stub fetches 1
+C: key set / 2 a kid the fresh set lacks (the stub does not publish it) => NotAdmin stub fetches 2
+C: key set / 3 the rotated-in key now published: a forced refetch finds it => Admin stub fetches 3
+C: key set / 4 the first key from the cache => Admin stub fetches 3
+C: key set / 5 the first key withdrawn: the fresh cache still serves it => Admin stub fetches 3
+C: key set / 6 after the lifetime: refetched, the first key is gone => NotAdmin stub fetches 4
+C: key set / 7 the new key from the fresh cache => Admin stub fetches 4
+C: key set / 8 the endpoint is down and the cache is stale => Unknown stub fetches 5
+C: key set / 9 again inside the back-off: no fetch => Unknown stub fetches 5
+C: key set / 10 5 s later, still inside the back-off => Unknown stub fetches 5
+C: key set / 11 11 s after the failure: asked again, fails again => Unknown stub fetches 6
+C: key set / 12 recovered but inside the new back-off: no fetch => Unknown stub fetches 6
+C: key set / 13 after the back-off: fetched, verified => Admin stub fetches 7
+C: key set / 12 made-up kids on a fresh cache => NotAdmin,NotAdmin,NotAdmin,NotAdmin,NotAdmin,NotAdmin,NotAdmin,NotAdmin,Unknown,Unknown,Unknown,Unknown stub fetches 16
+C: key set / a made-up kid after the window (budget returned) => NotAdmin stub fetches 17
+C: key set / odd answer: an object without keys => Unknown, Unknown, fetches 1
+C: key set / odd answer: keys a string => Unknown, Unknown, fetches 1
+C: key set / odd answer: a JSON array => Unknown, Unknown, fetches 1
+C: key set / odd answer: keys with a null entry => Unknown, Unknown, fetches 1
+C: key set / odd answer: an RSA key with no kid => Unknown, Unknown, fetches 1
+C: key set / odd answer: an RSA key with an invalid modulus => Unknown, Unknown, fetches 1
+C: key set / odd answer: an empty modulus => NotAdmin, NotAdmin, fetches 2
+C: key set / odd answer: a body that is empty => Unknown, Unknown, fetches 1
+C: key set / odd answer: a status 204 => Unknown, Unknown, fetches 1
+C: key set / odd answer: a status 404 => Unknown, Unknown, fetches 1
+C: key set / odd answer: a status 429 => Unknown, Unknown, fetches 1
+C: key set / odd answer: a status 503 => Unknown, Unknown, fetches 1
+C: key set transport / the key among junk and an EC key => Admin, requests 1
+C: key set transport / the key twice (the later wins) => Admin, requests 1
+C: key set transport / a chunked key set => Admin, requests 1
+C: key set transport / a key set cut short => Unknown, requests 1
+C: key set transport / a key set that ends with the connection => Admin, requests 1
+C: key set transport / a 300 KB key set with the key at the end => Admin, requests 1
+C: key set transport / a key set with unknown extra members => Admin, requests 1
+C: key set transport / a 3xx without a Location => Unknown, requests 1
+C: key set transport / a 302 to another path of the same host => Admin sent: GET /certs | GET /moved/certs
+D: watchdog / enabled true with extra fields => Active misconfiguration errors: 0
+D: watchdog / enabled the number 1 => Unknown misconfiguration errors: 0
+D: watchdog / enabled the text true => Unknown misconfiguration errors: 0
+D: watchdog / enabled an array => Unknown misconfiguration errors: 0
+D: watchdog / a JSON array => Unknown misconfiguration errors: 0
+D: watchdog / JSON null => Unknown misconfiguration errors: 0
+D: watchdog / an empty body => Unknown misconfiguration errors: 0
+D: watchdog / a 204 => Unknown misconfiguration errors: 0
+D: watchdog / a 201 with a user => Active misconfiguration errors: 0
+D: watchdog / a body cut short => Unknown misconfiguration errors: 0
+D: watchdog / a chunked user => Disabled misconfiguration errors: 0
+D: watchdog / a body that is not UTF-8 => Unknown misconfiguration errors: 0
+D: watchdog / a 400 => Unknown misconfiguration errors: 0
+D: watchdog / a 405 => Unknown misconfiguration errors: 0
+D: watchdog / a 408 => Unknown misconfiguration errors: 0
+D: watchdog / a 502 => Unknown misconfiguration errors: 0
+D: watchdog / a 3xx without a Location => Unknown misconfiguration errors: 0
+D: watchdog sequence / 200 404 200 404 => Active,Gone,Active,Gone misconfiguration errors: 0
+D: watchdog sequence / 404 x 6 => Unknown,Unknown,Unknown,Unknown,Unknown,Unknown misconfiguration errors: 1
+D: watchdog sequence / 500 500 404 404 => Unknown,Unknown,Unknown,Unknown misconfiguration errors: 1
+D: watchdog sequence / 200 x 8 then 404 x 8 => Active,Active,Active,Active,Active,Active,Active,Active,Gone,Gone,Gone,Gone,Gone,Gone,Gone,Gone misconfiguration errors: 0
+D: watchdog sequence / 404 204 404 => Unknown,Unknown,Unknown misconfiguration errors: 1
+D: watchdog sequence / 401 404 404 => Unknown,Unknown,Unknown misconfiguration errors: 1
+D: watchdog sequence / 200 404 404 404 404 404 404 404 404 404 404 404 => Active,Gone,Unknown,Unknown,Unknown,Unknown,Unknown,Unknown,Unknown,Unknown,Unknown,Unknown misconfiguration errors: 1
+D: watchdog admin token / expires_in None => token requests: 1
+D: watchdog admin token / expires_in Some(0) => token requests: 3
+D: watchdog admin token / expires_in Some(5) => token requests: 3
+D: watchdog admin token / expires_in Some(30) => token requests: 1
+D: watchdog admin token / expires_in Some(61) => token requests: 1
+D: watchdog admin token / expires_in Some(3600) => token requests: 1
+D: watchdog / the admin user flow => Disabled sent: POST /realms/master/protocol/openid-connect/token grant_type=password&client_id=admin-cli&username=adm&password=pw | GET /admin/realms/vezha/users/00000000-0000-0000-0000-00000000012c [bearer]
+D: watchdog / a 302 to another path of the same host => Disabled sent: POST /realms/vezha/protocol/openid-connect/token grant_type=client_credentials&client_id=vezha-service&client_secret=qa-service-secret | GET /admin/realms/vezha/users/00000000-0000-0000-0000-00000000012d [bearer] | GET /moved/user [bearer]

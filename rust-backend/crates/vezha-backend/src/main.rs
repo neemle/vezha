@@ -193,6 +193,10 @@ mod identity_facade_golden_tests;
 mod identity_hardening_tests;
 #[cfg(test)]
 mod identity_real_keycloak_tests;
+#[cfg(test)]
+mod qa_o3b_diff_tests;
+#[cfg(test)]
+mod qa_o3b_real_diff_tests;
 mod idp_standing;
 mod incident_visibility;
 mod ingest_gate;
