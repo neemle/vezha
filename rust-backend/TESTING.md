@@ -38522,3 +38522,68 @@ Each source mutation was an exact one-place text replacement in a COPY of the tr
 * `cargo clean --target-dir` on the six target subdirectories of the shared volume (`/target/r8i7` 12.1 GiB, `-mut` 12.1, `-main` 6.9, `-gates` 2.5, `-rel` 1.0, `-tools` 0.2: about 34.8 GiB removed, the directories no longer exist); every log, list and backup file of the run (`/target/r8i7-*`) was deleted by its explicit name, 0 remain; the private scratchpad sub-directory (scripts, section drafts, golden copies) was deleted file by file and then removed.
 * Hook-blocked, NOT worked around: no destructive command of this task was blocked; the only refusals were the shell-text forms under "Host quirks", resolved by splitting commands and writing script files. No hook-blocked leftover remains. Host `C:` free space after cleanup: 231.5 GB (the floor of the brief is 30 GB).
 * Branch `run8-int7` only (cut from `refactor/backend-hexagonal` `2bd3891a`), in the harness worktree `worktree-agent-a4cf4fdd1b2cd8586`; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched (the diff against main shows none of them); commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path: `2bccb169` (the merge), `e9ee3f30`, `5905acc0`, `7ffd2b9b` (`baseline:` floors), `16e42bc9` (measurements) and the last commit (this part).
+
+## VEZHA-37 G1c
+
+Slice G1c of VEZHA-37 (the second real cut of `grpc_modes.rs`; architect handoff `8105f489`, the instructions of `## VEZHA-37 G1a`, `## VEZHA-37 G1b` and the binding NEXT-CUT REVIEW (finding F4, item (8)) of `## VEZHA-37 G1b QA and TL review`, the release-note decision of `## VEZHA-37 G1b integration`): the enrolment and identity cluster moves into its own child module `grpc_modes/enrolment.rs`. A pure move: no behaviour change, no test removed or renamed; the only added tests are four target pins. Branch `run8-g1c`, cut from `refactor/backend-hexagonal` (`be67bfd6`: G1b integrated; floors plain 2864, db 1987, agent 786, rdp 81; clippy backend 125 in 37; arch 8687 in 196). Nothing is pushed; no tracker ticket; `stack/`, `.claude/`, `http/favorites.rs` and the adapter crate (the parallel branch `run8-pg1`) are untouched; commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. GitHub CI is unavailable: everything ran in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory, `CARGO_HOME=/cargo-home` (volume `vezha-shared-cargo`), offline, `--locked`, from a `git archive` copy streamed in with `tar` (no bind mount of the repository), ONE target sub-directory per purpose (`/target/r8g1c`, plants `/target/r8g1c-mut`, gates and release their own), Postgres from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`. The host has no `python3` or `cargo`: the mover, its verifier and every build ran in the container.
+
+### What moved
+
+`grpc_modes.rs` 7495 -> **6410 lines** (-1085: 1087 lines out, `mod enrolment;` and the glob import in), `grpc_modes/enrolment.rs` **new, 1108 lines** (the moved items and the blank lines between them, `use super::*;`, and the declaration of the target-pin test module at its end). The mover (`scripts/dev/move-region.py move --src grpc_modes.rs --to grpc_modes/enrolment.rs --first-item owner_gate --last-item IDENTITY_REFUSAL_TEXT --compat "" --header "use super::*;" --force-kind`) printed `move-region: 54 items, 1038 lines`. The cluster is the contiguous range of the root from `owner_gate` to `IDENTITY_REFUSAL_TEXT` (G1b QA found the same range right: nothing in it belongs elsewhere, nothing outside it belongs in it; `proof_work` stays at the end of the root, as planned):
+
+| part | items |
+|---|---|
+| the owner gate | `owner_gate`, `OWNER_REFUSED_WARN` (+ `_WINDOW`), `cluster_owner_may_run_agents`, `server_owner_may_run_agents`, the welcomes `cluster_disabled_welcome`, `rejected_welcome`, `rejected_welcome_with` |
+| the enrolment codes | `ENROLMENT_OTP_MAX_ATTEMPTS`, `EnrolmentOtp` (+ impl), `EnrolmentAttempt`, `take_enrolment_otp_attempt`, `validate_enrolment_otp`, `used_up_warning`, `validate_join_otp`, `validate_reconnect_otp` |
+| join and reconnect | `fetch_cluster_info`, `JoinRedeem`, `redeem_join_otp_sql`, `redeem_join_otp`, `JOIN_TRIAL_LOCK_SQL`, `redeem_join_in`, `CONSUME_RECONNECT_OTP_SQL`, `consume_reconnect_otp`, `ensure_server_exists`, `server_exists` |
+| the hello's identity | `verify_hello_identity`, `log_identity_refusal`, `LegacyHelloPolicy` (+ impl), the legacy-admission counter and log gate (`LEGACY_HELLO_ADMITTED*`), the test-only task-local `LEGACY_HELLO_TEST_COUNTER`, `note_legacy_hello_admitted`, `UNKNOWN_SERVER_HELLO_WARN` (+ `_WINDOW`, both cfg twins), `UNKNOWN_SERVER_PROOF_KEY`, `IDENTITY_PROOF_WINDOW_SECS`, `IDENTITY_FIELD_MAX_BYTES`, `identity_fields_too_long`, `HelloIdentity`, `IdentityCause` (+ impl), `check_identity_proof`, `ProofKind` (+ impl), `identity_proof_shape_ok`, `check_proof_kind`, `identity_mac`, `identity_compare`, `identity_refusal`, `IDENTITY_REFUSAL_TEXT` |
+
+(The mover counts two items for the `#[cfg(not(test))]` / `#[cfg(test)]` twin of a constant and one nameless `other` item for the `task_local!` block, `note_legacy_hello_admitted` and `UNKNOWN_SERVER_HELLO_WARN` together: that is why it says 54.)
+
+Commits, in this order: (1) the move (`4a475ed0`: root + new file, builds, `cargo fmt --all` applied); (2) test-only (`1eb85f20`): four target-pin tests, the G1b QA test re-pointed, four corpus anchors; the rest below.
+
+### The mover and the verifier
+
+The mover needs `--force-kind` (the range holds a `mod`/`other` item: the G1b QA finding F4 item 1). The first output of the mover had inserted a blank line between the items it had split (a `static` and the `#[cfg(..)] const` twin below it) and wrote `pub(crate)` on every item, field and method; both were undone by script (`vis2.py`, `vis3.py`, outside the repository): the new file is the removed text line for line (a `difflib` comparison of the removed range against the new body shows zero differing lines but the visibility edits below), and every visibility was then rebuilt from the compiler (see "Visibility"). `scripts/dev/move-region.py verify --before <the src tree of be67bfd6> --after <the src tree of the tip>`:
+
+```
+DIFF fn cluster_owner_may_run_agents 40e75d88d30c: before 0 () after 1 (grpc_modes/enrolment.rs)
+DIFF fn cluster_owner_may_run_agents e76eb5d6e2cb: before 1 (grpc_modes.rs) after 0 ()
+DIFF fn fetch_cluster_info 39b445180754: before 0 () after 1 (grpc_modes/enrolment.rs)
+DIFF fn fetch_cluster_info cebd16e3b3e0: before 1 (grpc_modes.rs) after 0 ()
+DIFF fn owner_gate 6428f964ebad: before 0 () after 1 (grpc_modes/enrolment.rs)
+DIFF fn owner_gate bc28b00c7436: before 1 (grpc_modes.rs) after 0 ()
+DIFF fn redeem_join_otp 21937ba1f395: before 1 (grpc_modes.rs) after 0 ()
+DIFF fn redeem_join_otp 4e83147ad598: before 0 () after 1 (grpc_modes/enrolment.rs)
+DIFF fn server_owner_may_run_agents 030045df0ec4: before 0 () after 1 (grpc_modes/enrolment.rs)
+DIFF fn server_owner_may_run_agents 2a1192b6b44d: before 1 (grpc_modes.rs) after 0 ()
+DIFF other  370f1e74c33b: before 0 () after 1 (grpc_modes/enrolment.rs)
+DIFF other  870623a944cd: before 1 (grpc_modes.rs) after 0 ()
+verify: before 10607 items, after 10607 items, 12 differing
+```
+
+The 12 entries are six items (a before and an after each): the five functions whose signature `pub(super)` pushed over 100 columns, so `rustfmt` wrapped their parameters (`owner_gate`, `cluster_owner_may_run_agents`, `server_owner_may_run_agents`, `fetch_cluster_info`, `redeem_join_otp`), and the nameless `other` item (the static `UNKNOWN_SERVER_HELLO_WARN`, whose type `pub(super)` also wrapped). The verifier's own `--loose` mode (whitespace outside literals and trailing commas dropped, for exactly this case) says `verify: before 10607 items, after 10607 items, 0 differing`: the item count is equal, no production item differs but visibility and `rustfmt`'s layout, and no guard test needed an edit to a PRODUCTION item (the three guard edits of this slice are edits of test text, see "Tests"; they add or change an element of a list inside a test, whose item hash did change: they are listed by the plain verifier too, see below).
+
+### Visibility (every change, by hand: the compiler decided, not the grep)
+
+The mover wrote `pub(crate)` on everything; all of it was removed (the file equals the removed text) and a visibility was added only where `cargo check -p vezha-backend --all-targets` (production and test build) said a name was missing in the root, in a sibling or in a test. The glob in the root re-exports a name only up to its own visibility, so an item the root does not need stays private; a name the compiler asks for becomes `pub(super)` (the root `grpc_modes` and everything below it: `identity_rotation.rs`, `policy.rs`, the test children), never `pub(crate)`. Items that were `pub(crate)` in the root stay so (the rest of the crate reads them as `crate::grpc_modes::x`).
+
+| visibility | items |
+|---|---|
+| `pub(crate)` (as before, unchanged) | `ENROLMENT_OTP_MAX_ATTEMPTS`, `EnrolmentOtp` (+ its `take_attempt_sql` method), `EnrolmentAttempt`, `take_enrolment_otp_attempt`, `used_up_warning`, `validate_join_otp`, `validate_reconnect_otp`, `verify_hello_identity`, `LegacyHelloPolicy` (+ `parse`, `from_env`), `LEGACY_HELLO_TEST_COUNTER` (cfg(test)), `UNKNOWN_SERVER_PROOF_KEY`, `IDENTITY_FIELD_MAX_BYTES`, `HelloIdentity`, `IdentityCause`, `ProofKind` (+ `prefix`) |
+| `pub(super)` (was private: read by the root, `identity_rotation.rs`, `policy.rs` or a test child) | `owner_gate` (policy.rs), `cluster_owner_may_run_agents`, `server_owner_may_run_agents`, `cluster_disabled_welcome`, `rejected_welcome`, `fetch_cluster_info`, `JoinRedeem` and its 7 fields, `redeem_join_otp_sql`, `redeem_join_otp`, `consume_reconnect_otp`, `ensure_server_exists`, `log_identity_refusal`, `note_legacy_hello_admitted`, the static `UNKNOWN_SERVER_HELLO_WARN`, both twins of `UNKNOWN_SERVER_HELLO_WARN_WINDOW`, `identity_fields_too_long`, `IdentityCause::as_log`, `check_identity_proof`, `check_proof_kind`, `identity_refusal`, `IDENTITY_REFUSAL_TEXT` (the last two of them and `check_identity_proof`, `note_legacy_hello_admitted` are read by test children only: they are `pub(super)` and not `cfg(test)` because they are production items) |
+| private (as before) | everything else: `OWNER_REFUSED_WARN`, `OWNER_REFUSED_WARN_WINDOW`, `rejected_welcome_with`, `validate_enrolment_otp`, `JOIN_TRIAL_LOCK_SQL`, `redeem_join_in`, `CONSUME_RECONNECT_OTP_SQL`, `server_exists`, the `LEGACY_HELLO_ADMITTED*` statics and constants, `IDENTITY_PROOF_WINDOW_SECS`, `identity_proof_shape_ok`, `identity_mac`, `identity_compare` |
+
+The two private items of the `other` item that G1b QA warned about (`UNKNOWN_SERVER_HELLO_WARN`, `note_legacy_hello_admitted`) got their `pub(super)` by hand, as predicted (5 errors a glob does not cure, as predicted).
+
+### The root's imports
+
+`mod enrolment;` and ONE glob re-export, `pub(crate) use enrolment::*;`, placed with the other child declarations. G1b QA F4 item 3 listed 25 names read in production (18 by the root, 5 by `identity_rotation.rs`, `owner_gate` by `policy.rs`, `ENROLMENT_OTP_MAX_ATTEMPTS` by `enrolment_code.rs`) and 16 by tests; the README says named imports, and G1b used them, but a named list here is 41 names in two `use` blocks that two cfg forms would have to keep in step with every later cut, so the brief asked for the glob and I checked it against the rules:
+
+* **clippy**: the repo does not enable `clippy::wildcard_imports` (no lint table in `rust-backend/Cargo.toml` or the crate, and the baseline 125 in 37 did not move); `compat.rs` already holds 16 `pub(crate) use ...::*;`.
+* **the architecture gate**: its only glob rule is `layer-edge` (a `use` of a crate or module of a layer the file may not reach, written as a glob too, `tools/arch-check/fixtures/qa/.../d_glob_use.rs`); `crate::grpc_modes::enrolment` is the same layer (`backend`) as the root and `grpc_modes/**` has ONE `[[module]]` entry. Result below: the gate is green with no new group.
+* **visibility**: a glob re-export carries each name at the narrower of its own visibility and the `use`'s, so `pub(super)` items are not widened to `pub(crate)` by `pub(crate) use ..::*` (the compile above: the production build has no error, the names of the second row are not nameable from outside `grpc_modes`).
+* **`ENROLMENT_OTP_MAX_ATTEMPTS`** is reached by `enrolment_code.rs` as `crate::grpc_modes::ENROLMENT_OTP_MAX_ATTEMPTS` in PRODUCTION code; the glob is not `#[cfg(test)]`, so it stays a production import (the trap of G1b QA F4 item 3 does not exist).
+* **no unused import, no warning**: a glob has no per-name unused lint, and `cargo check --workspace --all-targets` is warning-free. No `use` line of the root became unused by the move (checked by script: every root import still has a user, the two that have none in the root were already used by the neighbouring children); `enrolment.rs` is `use super::*;` only, like `policy.rs`.
+
+The cost, stated: the root no longer lists what it takes from the child; the test children and `identity_rotation.rs` keep reaching the names through `use super::*;` as before.
