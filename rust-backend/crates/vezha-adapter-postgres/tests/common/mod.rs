@@ -2,6 +2,7 @@
 //! database tier: see rust-backend/TESTING.md, section 2) and the fault-injecting endpoint (`fault.rs`).
 #![allow(dead_code, unused_imports)]
 pub mod fault;
+pub mod favorites_db;
 
 use std::time::Duration;
 

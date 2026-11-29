@@ -171,11 +171,20 @@ fn has_options_parameter(connection: &str) -> bool {
 }
 
 /// The connection string of the backend as the driver wants it: a URL is kept, the .NET form is converted.
+///
+/// TLS (VEZHA-35 PG0b QA F2, closed in PG1): this adapter has no TLS to the database (`NoTls`, section 3 of the PG0b notes in
+/// rust-backend/TESTING.md), so a connection string that REQUIRES TLS is refused here, loudly and at the start, instead of
+/// being run in clear with the requirement dropped: `SSL Mode` = `Require` / `VerifyCA` / `VerifyFull`, `Encrypt` = true, the
+/// certificate and key settings of a TLS client, and in the URL form `sslmode=require|verify-ca|verify-full`. `Disable`,
+/// `Allow`, `Prefer` (which a libpq client runs in clear when the server has no TLS to offer), `Encrypt=false` and a
+/// `Trust Server Certificate` that no TLS requirement goes with are accepted. The text names the KEY, never the value.
 pub fn normalize_connection_string(raw: &str) -> Result<String, ConfigError> {
     if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+        refuse_tls_in_url(raw)?;
         return Ok(raw.to_string());
     }
     let kv = parse_dotnet_connection_string(raw)?;
+    refuse_tls_requirement(&kv)?;
     let host = required(&kv, "host")?;
     let port = kv
         .get("port")
@@ -203,6 +212,86 @@ pub fn normalize_connection_string(raw: &str) -> Result<String, ConfigError> {
     }
     parts.push("sslmode=disable".to_string());
     Ok(parts.join(" "))
+}
+
+/// What the connection string of a database that this adapter cannot give TLS to must not ask for.
+fn tls_refusal(key: &str) -> ConfigError {
+    ConfigError::new(format!(
+        "the connection string asks for TLS (`{key}`), which this build cannot give: the connection to the database is not \
+         encrypted (no TLS connector, rust-backend/TESTING.md `VEZHA-35 PG0b`, section 3); remove it, or set `SSL Mode` to \
+         `Disable`, only if a connection in clear is intended"
+    ))
+}
+
+/// A key as the .NET providers spell it, compared without case, blanks, `_` and `-` (`SSL Mode`, `SslMode`, `ssl_mode`).
+fn squashed(key: &str) -> String {
+    key.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The values of `SSL Mode` that ask for TLS, and the ones that do not.
+fn ssl_mode_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "disable" | "allow" | "prefer" => Ok(false),
+        "require" | "verifyca" | "verifyfull" => Ok(true),
+        // a value this reader does not know could be a typo of `Require`: not run in clear on a guess
+        _ => Err(()),
+    }
+}
+
+/// `Encrypt` as the SQL-client style spells it: true / yes / 1 / strict ask for TLS.
+fn encrypt_requires_tls(value: &str) -> Result<bool, ()> {
+    match squashed(value).as_str() {
+        "false" | "no" | "0" | "optional" => Ok(false),
+        "true" | "yes" | "1" | "mandatory" | "strict" => Ok(true),
+        _ => Err(()),
+    }
+}
+
+/// F2: the keys of the .NET form that ask for TLS are refused (see [`normalize_connection_string`]).
+fn refuse_tls_requirement(kv: &BTreeMap<String, String>) -> Result<(), ConfigError> {
+    for (key, value) in kv {
+        match squashed(key).as_str() {
+            "sslmode" => match ssl_mode_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("SSL Mode")),
+            },
+            "encrypt" => match encrypt_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("Encrypt")),
+            },
+            // the material of a TLS client: nothing to give it to
+            "sslcertificate" | "sslkey" | "sslpassword" | "rootcertificate" | "clientcertificate"
+            | "clientcertificatekey" | "checkcertificaterevocation" => {
+                return Err(tls_refusal(key));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The URL form: `sslmode=require | verify-ca | verify-full` (or a value this reader does not know) in the query.
+fn refuse_tls_in_url(url: &str) -> Result<(), ConfigError> {
+    let Some((_, query)) = url.split_once('?') else {
+        return Ok(());
+    };
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        match squashed(key).as_str() {
+            "sslmode" => match ssl_mode_requires_tls(value) {
+                Ok(false) => {}
+                Ok(true) | Err(()) => return Err(tls_refusal("sslmode")),
+            },
+            "sslcert" | "sslkey" | "sslrootcert" | "sslpassword" => return Err(tls_refusal(key)),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_dotnet_connection_string(raw: &str) -> Result<BTreeMap<String, String>, ConfigError> {

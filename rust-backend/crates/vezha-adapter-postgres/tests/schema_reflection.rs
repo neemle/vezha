@@ -1,0 +1,174 @@
+//! VEZHA-35 PG1: the `table!` declarations of `src/schema.rs` against the real baseline schema.
+//!
+//! `schema.rs` is written by hand from `BUSINESS_SCHEMA_SQL` (no `diesel print-schema` in the build), so this is what keeps it
+//! honest: the database test applies the baseline the backend applies at start to a database of its own, reads
+//! `information_schema.columns` for every table the file declares, and compares it with the declarations PARSED FROM THE TEXT of
+//! the file (name, order, SQL type, nullability). A column the database has and the file lacks, a type that drifted, a nullable
+//! column declared NOT NULL: all red. The plain tests pin the reader of the declarations.
+mod common;
+
+use common::NEEDS_DATABASE;
+use common::favorites_db::FavoritesDb;
+use diesel::prelude::*;
+use diesel::sql_types::{Bool, Text};
+use diesel_async::RunQueryDsl;
+
+const SCHEMA_SOURCE: &str = include_str!("../src/schema.rs");
+
+/// `(table, [(column, information_schema data_type, nullable)])` as `src/schema.rs` declares them.
+fn declared() -> Vec<(String, Vec<(String, String, bool)>)> {
+    let mut tables = Vec::new();
+    let mut current: Option<(String, Vec<(String, String, bool)>)> = None;
+    let mut inside = false;
+    for line in SCHEMA_SOURCE.lines() {
+        let t = line.trim();
+        if t.starts_with("diesel::table!") {
+            inside = true;
+            continue;
+        }
+        if !inside || t.starts_with("///") || t.is_empty() {
+            continue;
+        }
+        if line == "}" {
+            inside = false;
+        } else if current.is_none() {
+            // `name (id) {`
+            let name = t.split_whitespace().next().expect("a table name");
+            assert!(t.ends_with('{'), "a table header: {t}");
+            current = Some((name.to_string(), Vec::new()));
+        } else if line == "    }" {
+            tables.push(current.take().expect("an open table"));
+        } else if let Some((column, ty)) = t.trim_end_matches(',').split_once(" -> ") {
+            let (ty, nullable) = match ty.strip_prefix("Nullable<").and_then(|r| r.strip_suffix('>')) {
+                Some(inner) => (inner, true),
+                None => (ty, false),
+            };
+            let sql = match ty {
+                "Uuid" => "uuid",
+                "Text" => "text",
+                "Int4" => "integer",
+                "Timestamptz" => "timestamp with time zone",
+                "Jsonb" => "jsonb",
+                other => panic!("schema.rs uses the type `{other}`: teach this reader its information_schema name"),
+            };
+            current
+                .as_mut()
+                .expect("a column inside a table")
+                .1
+                .push((column.to_string(), sql.to_string(), nullable));
+        }
+    }
+    tables
+}
+
+#[test]
+fn the_reader_of_the_declarations_finds_every_table_and_column() {
+    let tables = declared();
+    let names: Vec<&str> = tables.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["audit_log", "clusters", "process_favorites"]);
+    let columns = |t: &str| tables.iter().find(|(n, _)| n == t).unwrap().1.len();
+    assert_eq!(
+        (columns("audit_log"), columns("clusters"), columns("process_favorites")),
+        (10, 8, 6)
+    );
+    // the types and the nullability are read, not assumed
+    let audit = &tables[0].1;
+    assert!(audit.contains(&("resource_id".into(), "uuid".into(), true)));
+    assert!(audit.contains(&("metadata".into(), "jsonb".into(), true)));
+    assert!(audit.contains(&("created_at".into(), "timestamp with time zone".into(), false)));
+    assert!(tables[1].1.contains(&("offline_threshold_seconds".into(), "integer".into(), false)));
+}
+
+#[test]
+fn the_baseline_schema_is_the_one_text_the_backend_runs() {
+    let sql = common::favorites_db::baseline_schema_sql();
+    assert!(sql.contains("CREATE TABLE IF NOT EXISTS process_favorites"));
+    assert!(sql.contains("CREATE TABLE IF NOT EXISTS audit_log"));
+    assert!(sql.contains("CREATE TABLE IF NOT EXISTS clusters"));
+    assert!(sql.len() > 10_000, "the whole script, not a fragment: {} bytes", sql.len());
+}
+
+#[derive(QueryableByName)]
+struct Column {
+    #[diesel(sql_type = Text)]
+    column_name: String,
+    #[diesel(sql_type = Text)]
+    data_type: String,
+    #[diesel(sql_type = Bool)]
+    nullable: bool,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_declared_table_matches_the_baseline_schema_column_for_column() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let mut conn = db.connection().await;
+    for (table, expected) in declared() {
+        let actual: Vec<(String, String, bool)> = diesel::sql_query(
+            "SELECT column_name::text AS column_name, data_type::text AS data_type, \
+                    (is_nullable = 'YES') AS nullable \
+             FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position",
+        )
+        .bind::<Text, _>(&table)
+        .load::<Column>(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.column_name, c.data_type, c.nullable))
+        .collect();
+        assert!(!actual.is_empty(), "the baseline has no table `{table}`");
+        assert_eq!(
+            actual, expected,
+            "`{table}` of the baseline schema against the `table!` declaration of src/schema.rs"
+        );
+    }
+}
+
+/// What the repository relies on and a `table!` cannot say: the unique index on `(cluster_id, md5(cmdline_pattern))`
+/// (VEZHA-135) and the foreign keys with `ON DELETE CASCADE` of the favourites and the audit rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_index_and_the_foreign_keys_the_repository_relies_on_exist() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let mut conn = db.connection().await;
+    #[derive(QueryableByName)]
+    struct One {
+        #[diesel(sql_type = Text)]
+        definition: String,
+    }
+    let index: Vec<One> = diesel::sql_query(
+        "SELECT indexdef::text AS definition FROM pg_indexes \
+         WHERE tablename = 'process_favorites' AND indexname = 'idx_process_favorites_cluster_pattern'",
+    )
+    .load(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(index.len(), 1, "the unique index of VEZHA-135");
+    assert!(
+        index[0].definition.contains("UNIQUE") && index[0].definition.contains("md5"),
+        "{}",
+        index[0].definition
+    );
+    let cascades: Vec<One> = diesel::sql_query(
+        "SELECT (conrelid::regclass::text || ' -> ' || confrelid::regclass::text || ' ' || confdeltype::text) AS definition \
+         FROM pg_constraint \
+         WHERE contype = 'f' AND conrelid::regclass::text IN ('process_favorites', 'audit_log') \
+         ORDER BY 1",
+    )
+    .load(&mut conn)
+    .await
+    .unwrap();
+    let defs: Vec<&str> = cascades.iter().map(|c| c.definition.as_str()).collect();
+    assert_eq!(
+        defs,
+        [
+            "audit_log -> clusters c",
+            "process_favorites -> app_users c",
+            "process_favorites -> clusters c"
+        ],
+        "foreign keys, all ON DELETE CASCADE ('c')"
+    );
+}

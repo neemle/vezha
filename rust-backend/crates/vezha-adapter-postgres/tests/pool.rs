@@ -28,7 +28,7 @@ use diesel_async::AsyncConnection;
 use diesel_async::RunQueryDsl;
 use tokio::time::Instant as TokioInstant;
 use vezha_adapter_postgres::{
-    CallerClass, GateError, PgPool, RepoError, TxOptions, Unavailable, set_local_timeouts,
+    CallerClass, PgPool, RepoError, TxOptions, Unavailable, set_local_timeouts,
 };
 
 /// 1. max size and the acquire timeout: the third caller of a pool of two is refused after the bound, never hangs.
@@ -103,9 +103,7 @@ async fn caller_class_bounds_on_a_slow_connect() {
     assert!(
         matches!(
             r.as_ref().err(),
-            Some(deadpool::managed::PoolError::Backend(GateError::TimedOut(
-                _
-            )))
+            Some(RepoError::Unavailable(Unavailable::Connect(Some(cause)))) if cause.contains("timed out")
         ),
         "{:?}",
         r.as_ref().err()
@@ -118,10 +116,11 @@ async fn caller_class_bounds_on_a_slow_connect() {
     // the next unauthenticated caller is held off at once, without an attempt of its own
     let accepted = fake.accepted();
     let r = pool.get_as(CallerClass::Unauthenticated).await;
+    // held off, and told why: the failure the window stands for is the cause of this caller's refusal too (QA F5)
     assert!(
         matches!(
             r.as_ref().err(),
-            Some(deadpool::managed::PoolError::Backend(GateError::HeldOff))
+            Some(RepoError::Unavailable(Unavailable::HeldOff(Some(cause)))) if cause.contains("timed out")
         ),
         "{:?}",
         r.as_ref().err()
@@ -153,12 +152,29 @@ async fn refused_then_recovered_on_the_same_pool_through_the_hold_off() {
     fake.cut(); // live connections closed, new ones accepted and closed
     let started = Instant::now();
     let err = pool.get().await.err().expect("the database is down");
-    assert_eq!(err, RepoError::Unavailable(Unavailable::Connect));
+    assert!(
+        matches!(&err, RepoError::Unavailable(Unavailable::Connect(Some(_)))),
+        "the leader's refusal carries the driver's cause: {err:?}"
+    );
     assert!(started.elapsed() < Duration::from_millis(2500));
     // inside the window: refused at once, the endpoint sees nothing
     let accepted = fake.accepted();
     let held = pool.get().await.err().expect("held off");
-    assert_eq!(held, RepoError::Unavailable(Unavailable::HeldOff));
+    // and the caller that is held off is told why (QA F5): the failure the window stands for
+    assert!(
+        matches!(&held, RepoError::Unavailable(Unavailable::HeldOff(Some(_)))),
+        "{held:?}"
+    );
+    if let (
+        RepoError::Unavailable(Unavailable::HeldOff(Some(held_cause))),
+        RepoError::Unavailable(Unavailable::Connect(Some(leader_cause))),
+    ) = (&held, &err)
+    {
+        assert_eq!(
+            held_cause, leader_cause,
+            "the held-off caller and the leader name the same cause"
+        );
+    }
     assert_eq!(
         fake.accepted(),
         accepted,
@@ -277,7 +293,7 @@ async fn statement_timeout_per_transaction_through_set_config() {
         ..TxOptions::default()
     };
     let started = Instant::now();
-    let r: Result<(), diesel::result::Error> = conn
+    let r: Result<(), RepoError> = conn
         .transaction(async |tx| {
             set_local_timeouts(tx, options).await?;
             diesel::select(pg_sleep(2.0)).execute(tx).await?;
@@ -285,7 +301,7 @@ async fn statement_timeout_per_transaction_through_set_config() {
         })
         .await;
     assert!(started.elapsed() < Duration::from_millis(1500));
-    assert_eq!(RepoError::from(r.unwrap_err()), RepoError::Timeout);
+    assert_eq!(r.unwrap_err(), RepoError::Timeout);
     // the LOCAL settings are gone with the transaction
     for name in [
         "statement_timeout",
@@ -318,7 +334,7 @@ async fn statement_timeout_per_transaction_through_set_config() {
                         .await?,
                 );
             }
-            Ok::<_, diesel::result::Error>(seen)
+            Ok::<_, RepoError>(seen)
         })
         .await
         .unwrap();
@@ -393,15 +409,28 @@ async fn single_flight_reconnect() {
     assert_eq!(
         errors
             .iter()
-            .filter(|e| **e == RepoError::Unavailable(Unavailable::Connect))
+            .filter(|e| matches!(e, RepoError::Unavailable(Unavailable::Connect(Some(_)))))
             .count(),
         1,
         "{errors:?}"
     );
-    // and the window holds for the callers that come later
+    // and every one of the twenty is told the SAME cause: the leader's (QA F5: a queued caller used to get a bare
+    // `HeldOff` and the cause was only in the log line)
+    let cause_of = |e: &RepoError| match e {
+        RepoError::Unavailable(Unavailable::Connect(Some(c)))
+        | RepoError::Unavailable(Unavailable::HeldOff(Some(c))) => c.clone(),
+        other => panic!("a refusal with no cause: {other:?}"),
+    };
+    let first = cause_of(&errors[0]);
+    assert!(
+        errors.iter().all(|e| cause_of(e) == first),
+        "one cause for twenty callers: {errors:?}"
+    );
+    // and the window holds for the callers that come later, with the same cause
+    let later = pool.get().await.err();
     assert_eq!(
-        pool.get().await.err(),
-        Some(RepoError::Unavailable(Unavailable::HeldOff))
+        later,
+        Some(RepoError::Unavailable(Unavailable::HeldOff(Some(first))))
     );
     assert_eq!(fake.accepted() - before, 1);
 }
@@ -416,7 +445,16 @@ async fn connect_against_a_database_that_is_down_fails_without_leaking_the_strin
     assert!(fake.url().contains("hunter2"));
     let pool = PgPool::connect(&config(fake.url(), 2)).await;
     let e = pool.expect_err("no database");
-    assert_eq!(e, RepoError::Unavailable(Unavailable::Connect));
+    // QA F5: the start of a process says WHY it failed (the driver's text, which holds no credential), not only the class
+    match &e {
+        RepoError::Unavailable(Unavailable::Connect(Some(cause))) => {
+            assert!(
+                cause.to_lowercase().contains("connect"),
+                "the cause names the connect failure: {cause}"
+            );
+        }
+        other => panic!("a start against a database that is down: {other:?}"),
+    }
     assert!(!format!("{e} {e:?}").contains("hunter2"));
 }
 

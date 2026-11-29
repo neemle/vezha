@@ -1,14 +1,30 @@
 //! The error of this adapter, produced in ONE place from what the driver and the pool say (VEZHA-35 SP, section 6).
 //!
-//! `RepoError` is the adapter's own enum for now: the application layer (`vezha-application`, VEZHA-36 O0) will own
-//! the error type of the ports, and PG1 maps this one onto it. The mapping reads the SQLSTATE (diesel 2.4:
-//! `DatabaseErrorInformation::sqlstate()`), never the text of a message, which the server translates. A constraint
-//! name is the one thing taken from the server's text-free fields (`constraint_name()`), because the callers
-//! classify a violation by it (`issue_license_error`: which unique index fired).
+//! `RepoError` is what the repositories of this crate fail with internally and what [`crate::PgPool::get_as`] answers; the
+//! port error the application sees is `vezha_application::RepoError`, a coarser enum, and `From<RepoError>` below maps one
+//! onto the other. The mapping reads the SQLSTATE (diesel 2.4: `DatabaseErrorInformation::sqlstate()`), never the text of a
+//! message, which the server translates. A constraint name is the one thing taken from the server's text-free fields
+//! (`constraint_name()`), because the callers classify a violation by it (`issue_license_error`: which unique index fired).
 //!
-//! Nothing bound to a statement reaches an error here: the server's `details()` (`Key (email)=(x@y) already exists`)
-//! and its `message()` (which may quote an input value) are NOT copied. An unclassified database error carries the
-//! SQLSTATE and the driver's error kind only.
+//! Nothing bound to a statement reaches an error here: the server's `details()` (`Key (email)=(x@y) already exists`) and its
+//! `message()` (which may quote an input value: a 22P02 says `invalid input syntax for type uuid: "<the value>"`) are NOT
+//! copied. An unclassified database error carries the SQLSTATE and the driver's error kind only. The raw
+//! `diesel::result::Error` DOES carry them (VEZHA-35 PG0b QA F6), so it never leaves this crate: every public item answers
+//! [`RepoError`], and the source scan `a_raw_driver_error_is_in_no_public_signature` (`tests/qa_pg1_boundary.rs`) says so.
+//!
+//! The SQLSTATE table (PG1, QA F4: before it, 40001, 40P01, 53300, 08001 / 08004 / 08007 / 08P01 and 25P02 were `Internal`
+//! and 55P03 was a `Timeout`):
+//!
+//! | SQLSTATE | meaning | variant |
+//! |---|---|---|
+//! | 23505 / 23503 / 23502 | unique / foreign key / not null | `UniqueViolation` / `ForeignKeyViolation` / `NotNullViolation` |
+//! | 57014 | cancelled (`statement_timeout`) | `Timeout` |
+//! | 55P03 | lock not available (`lock_timeout` AND `NOWAIT`: the code says both) | `LockNotAvailable` |
+//! | 40001 / 40P01 | serialization failure / deadlock victim: the whole unit may be run again | `Retryable` |
+//! | 08001 / 08004 | the connection could not be established / was refused | `Unavailable(Connect)` |
+//! | 08000 / 08003 / 08006 / 08007 / 08P01, 57P01 / 57P02 / 57P03 | connection exception, shutdown, starting up | `Unavailable(Closed)` |
+//! | 25P02 | the transaction is aborted: nothing more can run on that connection | `Unavailable(Closed)` |
+//! | class 53 (53000 / 53100 / 53200 / 53300 / 53400) | out of resources: connections, disk, memory | `Unavailable(Overloaded)` |
 
 use std::fmt;
 
@@ -16,16 +32,42 @@ use diesel::pg::sql_state;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
 
 /// Why a pooled connection could not be handed out or a statement ran on a connection that was gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unavailable {
-    /// Every place of the pool was taken for as long as the caller's bound (the pool's 503).
+    /// Every place of the pool was taken for as long as the caller's bound (the pool's 503), or the pool is closed.
     Exhausted,
-    /// A connect failed a moment ago and no new attempt is made inside the hold-off window (VEZHA-214).
-    HeldOff,
-    /// The connect failed, was refused or ran out of its bound.
-    Connect,
-    /// The connection was closed or cut under the statement.
+    /// A connect failed a moment ago and no new attempt is made inside the hold-off window (VEZHA-214); the cause is the
+    /// failure that started the window (the driver's text: it holds no connection string), when the pool knows it.
+    HeldOff(Option<String>),
+    /// The connect failed, was refused or ran out of its bound; the cause is the driver's text (no connection string).
+    Connect(Option<String>),
+    /// The connection was closed or cut under the statement, or its transaction state is unusable.
     Closed,
+    /// The server is out of connections, memory or disk (SQLSTATE class 53).
+    Overloaded,
+}
+
+impl fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exhausted => f.write_str("pool exhausted"),
+            Self::HeldOff(None) => f.write_str("held off after a recent connect failure"),
+            Self::HeldOff(Some(cause)) => write!(f, "held off after a recent connect failure: {cause}"),
+            Self::Connect(None) => f.write_str("connect failed"),
+            Self::Connect(Some(cause)) => write!(f, "connect failed: {cause}"),
+            Self::Closed => f.write_str("connection closed"),
+            Self::Overloaded => f.write_str("server out of resources"),
+        }
+    }
+}
+
+/// Why a unit of work may be run again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retryable {
+    /// SQLSTATE 40001.
+    SerializationFailure,
+    /// SQLSTATE 40P01: this transaction was the deadlock's victim.
+    Deadlock,
 }
 
 /// What a repository operation can fail with.
@@ -39,8 +81,13 @@ pub enum RepoError {
     ForeignKeyViolation { constraint: Option<String> },
     /// SQLSTATE 23502: a NOT NULL column got a null; `column` is the name the server reports.
     NotNullViolation { column: Option<String> },
-    /// SQLSTATE 57014 (`statement_timeout`, a cancelled statement) or 55P03 (`lock_timeout`): the server gave up.
+    /// SQLSTATE 57014 (`statement_timeout`, a cancelled statement): the server gave up on the statement.
     Timeout,
+    /// SQLSTATE 55P03: a lock could not be taken, by `lock_timeout` or by a `NOWAIT` statement (one code, two causes: use
+    /// [`RepoError::is_timeout`] where the two are the same to the caller).
+    LockNotAvailable,
+    /// SQLSTATE 40001 or 40P01: the whole unit of work may be run again.
+    Retryable(Retryable),
     /// No connection, or the one the statement was on is gone.
     Unavailable(Unavailable),
     /// Anything else. The text holds the SQLSTATE and the driver's error kind, never a bound value.
@@ -51,6 +98,16 @@ impl RepoError {
     /// Is this a failure of the connection or the pool (a caller may retry it; a constraint violation it may not)?
     pub fn is_unavailable(&self) -> bool {
         matches!(self, Self::Unavailable(_))
+    }
+
+    /// Did the server give up on a statement or on a lock (the two retention workers treat both as "too slow, later")?
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout | Self::LockNotAvailable)
+    }
+
+    /// Must the connection this error came from be thrown away rather than given back to the pool?
+    pub fn condemns_the_connection(&self) -> bool {
+        matches!(self, Self::Unavailable(Unavailable::Closed))
     }
 }
 
@@ -68,7 +125,9 @@ impl fmt::Display for RepoError {
                 write!(f, "not-null violation (column {})", name(column))
             }
             Self::Timeout => f.write_str("the database gave up on the statement (timeout)"),
-            Self::Unavailable(why) => write!(f, "database unavailable ({why:?})"),
+            Self::LockNotAvailable => f.write_str("a database lock could not be taken"),
+            Self::Retryable(why) => write!(f, "the unit of work may be retried ({why:?})"),
+            Self::Unavailable(why) => write!(f, "database unavailable ({why})"),
             Self::Internal(text) => write!(f, "database error: {text}"),
         }
     }
@@ -79,6 +138,26 @@ fn name(n: &Option<String>) -> &str {
 }
 
 impl std::error::Error for RepoError {}
+
+/// The port error the application sees. `NotFound` has no counterpart (a port answers `Option` / `bool` for a missing
+/// row): a repository that lets it through is a bug, and it is reported as such.
+impl From<RepoError> for vezha_application::RepoError {
+    fn from(error: RepoError) -> Self {
+        use vezha_application::RepoError as Port;
+        match error {
+            RepoError::NotFound => Port::Internal("a row that a statement required was not found".into()),
+            RepoError::UniqueViolation { constraint } => Port::Conflict { constraint },
+            RepoError::ForeignKeyViolation { constraint } => Port::Reference { constraint },
+            RepoError::NotNullViolation { column } => Port::NotNull { column },
+            RepoError::Timeout => Port::Timeout,
+            RepoError::LockNotAvailable => Port::LockNotAvailable,
+            RepoError::Retryable(_) => Port::Retryable,
+            RepoError::Unavailable(Unavailable::Closed) => Port::ConnectionLost,
+            RepoError::Unavailable(why) => Port::Unavailable(why.to_string()),
+            RepoError::Internal(text) => Port::Internal(text),
+        }
+    }
+}
 
 impl From<DieselError> for RepoError {
     fn from(error: DieselError) -> Self {
@@ -98,27 +177,48 @@ impl From<DieselError> for RepoError {
                     (Some(sql_state::NOT_NULL_VIOLATION), _) => Self::NotNullViolation {
                         column: info.column_name().map(str::to_owned),
                     },
-                    (Some(sql_state::QUERY_CANCELED | sql_state::LOCK_NOT_AVAILABLE), _) => {
-                        Self::Timeout
+                    (Some(sql_state::QUERY_CANCELED), _) => Self::Timeout,
+                    (Some(sql_state::LOCK_NOT_AVAILABLE), _) => Self::LockNotAvailable,
+                    (Some(sql_state::T_R_SERIALIZATION_FAILURE), _) => {
+                        Self::Retryable(Retryable::SerializationFailure)
                     }
-                    // a connection that went away under the statement: the driver says it by the kind (a
-                    // closed socket has no SQLSTATE: `UnableToSendCommand` with the driver's text), and the
-                    // server by the connection classes 08xxx / 57P01..03 (admin shutdown, crash, starting up)
+                    (Some(sql_state::T_R_DEADLOCK_DETECTED), _) => {
+                        Self::Retryable(Retryable::Deadlock)
+                    }
+                    // the transaction is aborted and every later statement on this connection fails the same way
+                    (Some(sql_state::IN_FAILED_SQL_TRANSACTION), _) => {
+                        Self::Unavailable(Unavailable::Closed)
+                    }
+                    // the connection could not be established / was refused
                     (
+                        Some(
+                            sql_state::SQLCLIENT_UNABLE_TO_ESTABLISH_SQLCONNECTION
+                            | sql_state::SQLSERVER_REJECTED_ESTABLISHMENT_OF_SQLCONNECTION,
+                        ),
                         _,
-                        DatabaseErrorKind::ClosedConnection
-                        | DatabaseErrorKind::UnableToSendCommand,
-                    ) => Self::Unavailable(Unavailable::Closed),
+                    ) => Self::Unavailable(Unavailable::Connect(None)),
+                    // a connection that went away under the statement: the driver says it by the kind (a closed socket
+                    // has no SQLSTATE: `UnableToSendCommand` with the driver's text), and the server by the connection
+                    // class 08 (08000 / 08003 / 08006 / 08007 / 08P01) and 57P01..03 (admin shutdown, crash, starting up)
+                    (Some(s), _) if s.class().as_str() == "08" => {
+                        Self::Unavailable(Unavailable::Closed)
+                    }
                     (
                         Some(
                             sql_state::ADMIN_SHUTDOWN
                             | sql_state::CRASH_SHUTDOWN
-                            | sql_state::CANNOT_CONNECT_NOW
-                            | sql_state::CONNECTION_EXCEPTION
-                            | sql_state::CONNECTION_DOES_NOT_EXIST
-                            | sql_state::CONNECTION_FAILURE,
+                            | sql_state::CANNOT_CONNECT_NOW,
                         ),
                         _,
+                    ) => Self::Unavailable(Unavailable::Closed),
+                    // out of connections, memory or disk
+                    (Some(s), _) if s.class().as_str() == "53" => {
+                        Self::Unavailable(Unavailable::Overloaded)
+                    }
+                    (
+                        _,
+                        DatabaseErrorKind::ClosedConnection
+                        | DatabaseErrorKind::UnableToSendCommand,
                     ) => Self::Unavailable(Unavailable::Closed),
                     (state, kind) => Self::Internal(format!(
                         "sqlstate {} ({kind:?})",
@@ -126,8 +226,8 @@ impl From<DieselError> for RepoError {
                     )),
                 }
             }
-            // an error of our own side (a value that does not fit its type, a query that cannot be built): the
-            // text is the library's and holds no bound value
+            // an error of our own side (a value that does not fit its type, a query that cannot be built): the text is
+            // the library's and holds no bound value
             other => Self::Internal(other.to_string()),
         }
     }
@@ -236,15 +336,33 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_statement_and_a_lock_timeout_are_timeouts() {
+    fn a_cancelled_statement_is_a_timeout_and_a_lock_that_cannot_be_taken_is_not() {
         assert_eq!(
             RepoError::from(db(DatabaseErrorKind::Unknown, "57014", None, None)),
             RepoError::Timeout
         );
+        // 55P03 is `lock_timeout` AND a `NOWAIT` that found the row locked: not a statement timeout (QA F4)
+        let lock = RepoError::from(db(DatabaseErrorKind::Unknown, "55P03", None, None));
+        assert_eq!(lock, RepoError::LockNotAvailable);
+        assert_ne!(lock, RepoError::Timeout);
+        // the call sites that treat the two alike (the retention workers) ask `is_timeout`
+        assert!(lock.is_timeout() && RepoError::Timeout.is_timeout());
+        assert!(!RepoError::Retryable(Retryable::Deadlock).is_timeout());
+    }
+
+    #[test]
+    fn serialization_failures_and_deadlocks_are_retryable() {
         assert_eq!(
-            RepoError::from(db(DatabaseErrorKind::Unknown, "55P03", None, None)),
-            RepoError::Timeout
+            RepoError::from(db(DatabaseErrorKind::SerializationFailure, "40001", None, None)),
+            RepoError::Retryable(Retryable::SerializationFailure)
         );
+        assert_eq!(
+            RepoError::from(db(DatabaseErrorKind::Unknown, "40P01", None, None)),
+            RepoError::Retryable(Retryable::Deadlock)
+        );
+        // the other codes of the class are not a reason to run the unit again
+        let e = RepoError::from(db(DatabaseErrorKind::Unknown, "40002", None, None));
+        assert!(matches!(e, RepoError::Internal(_)), "{e:?}");
     }
 
     #[test]
@@ -263,6 +381,68 @@ mod tests {
                 RepoError::from(e),
                 RepoError::Unavailable(Unavailable::Closed)
             );
+        }
+    }
+
+    /// QA F4: the rows of the table in the module text, one by one.
+    #[test]
+    fn the_sqlstate_table() {
+        use Unavailable::{Closed, Connect, Overloaded};
+        let unavailable = |why| RepoError::Unavailable(why);
+        for (state, expected) in [
+            // connection could not be established / refused: a connect failure
+            ("08001", unavailable(Connect(None))),
+            ("08004", unavailable(Connect(None))),
+            // the rest of class 08 and the shutdown codes: the connection is gone
+            ("08000", unavailable(Closed)),
+            ("08003", unavailable(Closed)),
+            ("08006", unavailable(Closed)),
+            ("08007", unavailable(Closed)),
+            ("08P01", unavailable(Closed)),
+            ("57P01", unavailable(Closed)),
+            ("57P02", unavailable(Closed)),
+            ("57P03", unavailable(Closed)),
+            // the transaction is aborted: the connection is of no further use
+            ("25P02", unavailable(Closed)),
+            // class 53: out of resources
+            ("53000", unavailable(Overloaded)),
+            ("53100", unavailable(Overloaded)),
+            ("53200", unavailable(Overloaded)),
+            ("53300", unavailable(Overloaded)),
+            ("53400", unavailable(Overloaded)),
+            ("57014", RepoError::Timeout),
+            ("55P03", RepoError::LockNotAvailable),
+            ("40001", RepoError::Retryable(Retryable::SerializationFailure)),
+            ("40P01", RepoError::Retryable(Retryable::Deadlock)),
+        ] {
+            assert_eq!(
+                RepoError::from(db(DatabaseErrorKind::Unknown, state, None, None)),
+                expected,
+                "SQLSTATE {state}"
+            );
+        }
+        // and what stays unclassified: the neighbours of the classified codes
+        for state in ["22P02", "22023", "42601", "42P01", "40002", "40003", "54000", "55006", "57P04", "25001", "52000"] {
+            let e = RepoError::from(db(DatabaseErrorKind::Unknown, state, None, None));
+            assert!(
+                matches!(&e, RepoError::Internal(t) if t.contains(state)),
+                "SQLSTATE {state}: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_closed_connection_is_thrown_away() {
+        assert!(RepoError::Unavailable(Unavailable::Closed).condemns_the_connection());
+        for e in [
+            RepoError::Timeout,
+            RepoError::LockNotAvailable,
+            RepoError::Retryable(Retryable::Deadlock),
+            RepoError::Unavailable(Unavailable::Overloaded),
+            RepoError::UniqueViolation { constraint: None },
+            RepoError::Internal("x".into()),
+        ] {
+            assert!(!e.condemns_the_connection(), "{e:?}");
         }
     }
 
@@ -299,10 +479,74 @@ mod tests {
         assert!(!shown.contains("secret-value"), "{shown}");
     }
 
+    /// QA F6: the secret-looking values the server puts in its messages reach NO variant, whatever the SQLSTATE, and none
+    /// reaches the port error either (the one the handlers log and map).
+    #[test]
+    fn no_state_copies_the_server_text_into_the_error_or_the_port_error() {
+        for state in [
+            "22P02", "22023", "22003", "23505", "23503", "23502", "23514", "40001", "40P01", "55P03", "57014", "08001", "08006",
+            "25P02", "53300", "42883", "XX000",
+        ] {
+            let e = RepoError::from(db(DatabaseErrorKind::Unknown, state, Some("c"), Some("k")));
+            let port: vezha_application::RepoError = e.clone().into();
+            let shown = format!("{e} {e:?} {port} {port:?}");
+            assert!(!shown.contains("secret-value"), "SQLSTATE {state}: {shown}");
+        }
+    }
+
     #[test]
     fn only_the_connection_failures_say_a_retry_may_help() {
-        assert!(RepoError::Unavailable(Unavailable::Connect).is_unavailable());
+        assert!(RepoError::Unavailable(Unavailable::Connect(None)).is_unavailable());
         assert!(!RepoError::Timeout.is_unavailable());
         assert!(!RepoError::UniqueViolation { constraint: None }.is_unavailable());
+    }
+
+    /// The port error: each class maps to the one a handler decides on.
+    #[test]
+    fn the_port_error_of_each_class() {
+        use vezha_application::RepoError as Port;
+        let map = |e: RepoError| Port::from(e);
+        assert_eq!(
+            map(RepoError::UniqueViolation { constraint: Some("c".into()) }),
+            Port::Conflict { constraint: Some("c".into()) }
+        );
+        assert_eq!(
+            map(RepoError::ForeignKeyViolation { constraint: Some("f".into()) }),
+            Port::Reference { constraint: Some("f".into()) }
+        );
+        assert_eq!(
+            map(RepoError::NotNullViolation { column: Some("k".into()) }),
+            Port::NotNull { column: Some("k".into()) }
+        );
+        assert_eq!(map(RepoError::Timeout), Port::Timeout);
+        assert_eq!(map(RepoError::LockNotAvailable), Port::LockNotAvailable);
+        assert_eq!(map(RepoError::Retryable(Retryable::Deadlock)), Port::Retryable);
+        assert_eq!(map(RepoError::Retryable(Retryable::SerializationFailure)), Port::Retryable);
+        assert_eq!(map(RepoError::Unavailable(Unavailable::Closed)), Port::ConnectionLost);
+        for why in [
+            Unavailable::Exhausted,
+            Unavailable::HeldOff(None),
+            Unavailable::Connect(Some("refused".into())),
+            Unavailable::Overloaded,
+        ] {
+            assert!(
+                matches!(map(RepoError::Unavailable(why)), Port::Unavailable(_)),
+                "no connection is the port's Unavailable"
+            );
+        }
+        assert_eq!(map(RepoError::Internal("x".into())), Port::Internal("x".into()));
+        assert!(matches!(map(RepoError::NotFound), Port::Internal(_)));
+    }
+
+    #[test]
+    fn the_cause_of_a_connect_failure_is_in_the_text() {
+        let e = RepoError::Unavailable(Unavailable::Connect(Some("Connection refused (os error 111)".into())));
+        assert!(e.to_string().contains("Connection refused"), "{e}");
+        let e = RepoError::Unavailable(Unavailable::HeldOff(Some("Connection refused".into())));
+        assert!(e.to_string().contains("held off") && e.to_string().contains("Connection refused"), "{e}");
+        assert_eq!(
+            RepoError::Unavailable(Unavailable::Connect(None)).to_string(),
+            "database unavailable (connect failed)"
+        );
     }
 }

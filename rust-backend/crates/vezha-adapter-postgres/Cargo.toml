@@ -26,12 +26,22 @@ tokio = { workspace = true, features = ["time", "sync"] }
 tracing = { workspace = true }
 # The one-line-per-window log gate of the reconnect failure line (VEZHA-251), the same gate the in-tree pool uses.
 vezha-domain = { path = "../vezha-domain" }
+# VEZHA-35 PG1: the ports the adapter implements (adapters -> application) and the value types of their signatures.
+# `async-trait` for the object-safe async port traits; `uuid` and `time` for the ids and the timestamps the schema maps
+# (diesel names them); `serde_json` for the audit detail (jsonb). No features beyond the workspace entries: no random
+# source in the normal build (`v4` is a dev feature), the application crate without its `test-support` doubles.
+vezha-application = { path = "../vezha-application" }
+async-trait = { workspace = true }
+uuid = { workspace = true }
+time = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
+# The in-memory double and the contract suite of the favourites port (feature `test-support`, dev only: the double is
+# never compiled into the production binary).
+vezha-application = { path = "../vezha-application", features = ["test-support"] }
 # TEST ONLY: the fault-injecting endpoint (tests/common/fault.rs, a copy of the backend's harness: the backend's lives in
 # the binary crate and cannot be reused from here) needs tokio's sockets and io; the integration tests round-trip the
 # three column mappings. All of them are in the tree already.
 tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "macros", "rt-multi-thread"] }
-time = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-serde_json = { workspace = true }

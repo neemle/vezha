@@ -40,9 +40,7 @@ pub type Conn = AsyncPgConnection;
 
 /// What the gate and the recycle say, with the driver's error inside.
 type InnerManager = AsyncDieselConnectionManager<Conn>;
-type InnerError = <InnerManager as managed::Manager>::Error;
 type Manager = GatedManager<InnerManager>;
-type PoolError = managed::PoolError<GateError<InnerError>>;
 
 tokio::task_local! {
     /// Set around the acquisition of a connection (`PgPool::get_as`): the caller's class and its ONE deadline, which the
@@ -194,15 +192,14 @@ impl PgPool {
 
     /// A connection for a standard caller.
     pub async fn get(&self) -> Result<PooledConn, RepoError> {
-        self.get_as(CallerClass::Standard)
-            .await
-            .map_err(RepoError::from)
+        self.get_as(CallerClass::Standard).await
     }
 
     /// A connection for a caller of `class`. The caller has ONE deadline for everything it may have to wait for: a
     /// free place, another caller's connect, its own; inside the hold-off window of a failed connect it gets the
-    /// answer at once.
-    pub async fn get_as(&self, class: CallerClass) -> Result<PooledConn, PoolError> {
+    /// answer at once. The refusal is a [`RepoError`], never the pool library's error (QA F6: nothing of the drivers'
+    /// own error types leaves this crate).
+    pub async fn get_as(&self, class: CallerClass) -> Result<PooledConn, RepoError> {
         let limit = self.limits.limit_for(class);
         let deadline = TokioInstant::now() + limit;
         let timeouts = Timeouts {
@@ -212,7 +209,8 @@ impl PgPool {
         };
         let object = CALL
             .scope(Call { class, deadline }, self.pool.timeout_get(&timeouts))
-            .await?;
+            .await
+            .map_err(|e| pool_error(e, self.gate.last_failure()))?;
         Ok(PooledConn {
             object: Some(object),
             condemned: false,
@@ -269,19 +267,35 @@ impl PgPool {
     }
 }
 
-impl From<PoolError> for RepoError {
-    fn from(error: PoolError) -> Self {
-        match error {
-            managed::PoolError::Timeout(managed::TimeoutType::Wait)
-            | managed::PoolError::Closed => RepoError::Unavailable(Unavailable::Exhausted),
-            managed::PoolError::Timeout(_) => RepoError::Unavailable(Unavailable::Connect),
-            managed::PoolError::Backend(
-                GateError::HeldOff | GateError::WaitedOut | GateError::Shared,
-            ) => RepoError::Unavailable(Unavailable::HeldOff),
-            managed::PoolError::Backend(_) => RepoError::Unavailable(Unavailable::Connect),
-            managed::PoolError::NoRuntimeSpecified | managed::PoolError::PostCreateHook(_) => {
-                RepoError::Internal("pool configuration".into())
-            }
+/// What the pool refused with, as a [`RepoError`] (the one place the pool's errors are classified; `last_failure` is the
+/// gate's latest failure text, told to the callers that were refused without an attempt of their own). The driver's text of
+/// a failed attempt (`GateError::Connect`, `TimedOut`) holds no connection string and no bound value.
+fn pool_error<E: fmt::Display>(
+    error: managed::PoolError<GateError<E>>,
+    last_failure: Option<String>,
+) -> RepoError {
+    match error {
+        managed::PoolError::Timeout(managed::TimeoutType::Wait) | managed::PoolError::Closed => {
+            RepoError::Unavailable(Unavailable::Exhausted)
+        }
+        managed::PoolError::Timeout(_) => RepoError::Unavailable(Unavailable::Connect(last_failure)),
+        // the failure the window stands for is the cause of every caller that was refused because of it
+        managed::PoolError::Backend(GateError::HeldOff | GateError::Shared) => {
+            RepoError::Unavailable(Unavailable::HeldOff(last_failure))
+        }
+        // another caller's attempt outlasted this caller's deadline: there is no failure to point at yet
+        managed::PoolError::Backend(GateError::WaitedOut) => {
+            RepoError::Unavailable(Unavailable::HeldOff(None))
+        }
+        // the leader's own failure: the gate recorded its text before it counted the failure, so the leader and every
+        // caller that shares the failure name the same cause (the error's own text is the fallback)
+        managed::PoolError::Backend(failed @ (GateError::Connect(_) | GateError::TimedOut(_))) => {
+            RepoError::Unavailable(Unavailable::Connect(Some(
+                last_failure.unwrap_or_else(|| failed.to_string()),
+            )))
+        }
+        managed::PoolError::NoRuntimeSpecified | managed::PoolError::PostCreateHook(_) => {
+            RepoError::Internal("pool configuration".into())
         }
     }
 }
@@ -474,7 +488,8 @@ mod tests {
     #[test]
     fn pool_errors_map_to_unavailable_with_a_reason() {
         use managed::{PoolError as P, TimeoutType};
-        let map = |e: PoolError| RepoError::from(e);
+        let cause = || Some("Connection refused (os error 111)".to_string());
+        let map = |e: managed::PoolError<GateError<String>>| pool_error(e, cause());
         assert_eq!(
             map(P::Timeout(TimeoutType::Wait)),
             RepoError::Unavailable(Unavailable::Exhausted)
@@ -483,21 +498,58 @@ mod tests {
             map(P::Closed),
             RepoError::Unavailable(Unavailable::Exhausted)
         );
+        // a bound that ran out inside deadpool: the gate's own cause is not known here, the latest failure is
         assert_eq!(
             map(P::Timeout(TimeoutType::Create)),
-            RepoError::Unavailable(Unavailable::Connect)
+            RepoError::Unavailable(Unavailable::Connect(cause()))
         );
+        // the callers that were refused without an attempt of their own are told WHY (QA F5: the cause of the failure
+        // the window stands for), not only that they were held off
         assert_eq!(
             map(P::Backend(GateError::HeldOff)),
-            RepoError::Unavailable(Unavailable::HeldOff)
+            RepoError::Unavailable(Unavailable::HeldOff(cause()))
         );
         assert_eq!(
             map(P::Backend(GateError::Shared)),
-            RepoError::Unavailable(Unavailable::HeldOff)
+            RepoError::Unavailable(Unavailable::HeldOff(cause()))
+        );
+        // a caller that waited out its deadline behind another caller's attempt has no failure to point at yet
+        assert_eq!(
+            map(P::Backend(GateError::WaitedOut)),
+            RepoError::Unavailable(Unavailable::HeldOff(None))
+        );
+        // the leader's own failure names the same cause as the callers that share it (the gate's record) ...
+        assert_eq!(
+            map(P::Backend(GateError::Connect("refused".to_string()))),
+            RepoError::Unavailable(Unavailable::Connect(cause()))
         );
         assert_eq!(
-            map(P::Backend(GateError::TimedOut(Duration::ZERO))),
-            RepoError::Unavailable(Unavailable::Connect)
+            map(P::Backend(GateError::<String>::TimedOut(Duration::from_secs(2)))),
+            RepoError::Unavailable(Unavailable::Connect(cause()))
         );
+        // ... and has its own text when no record exists
+        let alone = |e: managed::PoolError<GateError<String>>| pool_error(e, None);
+        assert_eq!(
+            alone(P::Backend(GateError::Connect(
+                "password authentication failed for user \"app\"".to_string()
+            ))),
+            RepoError::Unavailable(Unavailable::Connect(Some(
+                "failed to connect to the database: password authentication failed for user \"app\"".to_string()
+            )))
+        );
+        assert_eq!(
+            alone(P::Backend(GateError::<String>::TimedOut(Duration::from_secs(2)))),
+            RepoError::Unavailable(Unavailable::Connect(Some(
+                "timed out after 2s connecting to the database".to_string()
+            )))
+        );
+        assert_eq!(
+            alone(P::Backend(GateError::HeldOff)),
+            RepoError::Unavailable(Unavailable::HeldOff(None))
+        );
+        assert!(matches!(
+            map(P::NoRuntimeSpecified),
+            RepoError::Internal(_)
+        ));
     }
 }
