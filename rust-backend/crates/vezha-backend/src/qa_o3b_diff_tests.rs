@@ -275,15 +275,13 @@ const KNOWN: &[(&str, &str)] = &[
         "NotAdmin",
     ),
     ("verdict / iss null", "NotAdmin"),
-    // the redirect rule (F4): a redirect to another port or another host is not followed, the secret is not re-sent; and the budget
-    // is ten requests in all (the reference made eleven)
+    // the redirect rule (F4): a redirect to another port or another host is not followed, the secret is not re-sent. (The budget of
+    // ten follows is the reference's again since N2: the loop rows are the recording's, eleven requests, no entry here.)
     (
         "admin token / a 307 to ANOTHER PORT of the same host",
         "second saw: []",
     ),
     ("admin token / a 307 to ANOTHER HOST", "second saw: []"),
-    ("admin token / a redirect loop", "requests: 10"),
-    ("create user / first call: a 3xx", "0x00010005"),
     // N5: a key set whose only entry has an EMPTY modulus holds no usable key: "could not verify" (Unknown, nothing decided, no
     // stored administrator demoted), where the reference counted the set as usable and answered NotAdmin
     (
