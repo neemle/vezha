@@ -73,15 +73,10 @@ pub(crate) struct AppState {
     /// global negative limiters, the coalescer of denied-call audit rows. Off by default.
     pub(crate) mcp: Arc<mcp::McpRuntime>,
     /// The outbound ports of the application (VEZHA-36 O0): the agent gateway, the event bus, the cache, the identity provider,
-    /// the mailer and the clock, as trait objects. ONE field: a later slice (O1..O5) appends a field to `Ports` and replaces
-    /// its placeholder in [`unwired_ports`]; it never touches this struct. Nothing calls a port yet.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no call site reads a port until slices O1..O5 (VEZHA-36)"
-        )
-    )]
+    /// the mailer, the clock and (VEZHA-35 PG1) the process favourites, as trait objects. ONE field: a later slice appends a
+    /// field to `Ports` and replaces its placeholder in [`business_ports`]; it never touches this struct. The favourites port
+    /// is the first one a call site reads (`http/favorites.rs`); the other ports are still the placeholders of
+    /// [`vezha_application::Ports::unwired`] until slices O1..O5.
     pub(crate) ports: Arc<vezha_application::Ports>,
 }
 
@@ -94,9 +89,21 @@ impl vezha_application::Clock for BackendClock {
     }
 }
 
-/// The ports of the process, built in ONE place (`build_app_state_from`): the real clock and every other port NOT WIRED
-/// ([`vezha_application::Ports::unwired`]: each call fails with a typed `NotWired` error naming the port). The adapter slices
-/// replace the placeholders here, one integration each, and the in-memory doubles are never constructed outside tests.
+/// The ports of the process, built in ONE place (`assemble_app_state`): the real clock, the process favourites over the Postgres
+/// adapter, and every other port NOT WIRED ([`vezha_application::Ports::unwired`]: each call fails with a typed `NotWired` error
+/// naming the port). The adapter slices replace the placeholders here, one integration each, and the in-memory doubles are never
+/// constructed outside tests.
+pub(crate) fn business_ports(
+    favorites: Arc<dyn vezha_application::ProcessFavorites>,
+) -> Arc<vezha_application::Ports> {
+    Arc::new(vezha_application::Ports {
+        favorites,
+        ..vezha_application::Ports::unwired(Arc::new(BackendClock))
+    })
+}
+
+/// Ports with EVERY port not wired (the tests of the placeholders).
+#[cfg(test)]
 pub(crate) fn unwired_ports() -> Arc<vezha_application::Ports> {
     Arc::new(vezha_application::Ports::unwired(Arc::new(BackendClock)))
 }

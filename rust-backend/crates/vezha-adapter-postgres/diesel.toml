@@ -1,0 +1,9 @@
+# VEZHA-35 PG1: what `diesel print-schema` would write, and where. `src/schema.rs` is written by hand from the baseline schema of
+# the backend (rust-backend/crates/vezha-backend/src/bootstrap/schema.rs) and compared with it, column by column, by the database
+# tier test `tests/schema_reflection.rs`; the diesel CLI is NOT part of the build (it needs libpq, which this repository does not
+# link). Regenerating the file with the CLI against a database the baseline built must give the same tables; keep only the
+# tables the repositories use (`only_tables`), and add the table of a query to the list when the slice that moves it does.
+[print_schema]
+file = "src/schema.rs"
+custom_type_derives = ["diesel::query_builder::QueryId", "Clone"]
+filter = { only_tables = ["audit_log", "clusters", "process_favorites"] }

@@ -244,7 +244,49 @@ pub(crate) async fn build_app_state_from(
     // exists when the process ends with this error.
     let business_connection = require_business_connection(config.business_db_url.clone())?;
     let business_db = open_business_pool(&business_connection).await?;
-    assemble_app_state(config, web_root, agent_hub, business_db).await
+    // VEZHA-35 PG1: the process favourites repository (the Postgres adapter, on a pool of its own next to the in-tree one),
+    // opened with ONE connection so that a start that cannot reach the database through it fails here, with the reason (QA
+    // F5), and not at the first request. A connection string that asks for TLS this build cannot give is refused here as well
+    // (QA F2). The backend holds the repository as the application's port: it never names the adapter's pool.
+    let favorites =
+        open_process_favorites(&business_connection, business_db.stats().max_size).await?;
+    assemble_app_state_with(config, web_root, agent_hub, business_db, favorites).await
+}
+
+/// The most connections the repositories' pool may open (VEZHA-35 PG1). Two pools of one process share one Postgres
+/// (`max_connections`, the rule of `PoolConfig::default_max_size`: the sum of the sizes over all replicas stays at 70 or below), and
+/// until PG2 moves the rest of the statements the repositories carry the favourites routes only, a handful of calls a minute:
+/// the pool grows on demand from one connection, and this is its ceiling. The size of the in-tree pool is the other ceiling
+/// (`DB_POOL_MAX_SIZE` makes both smaller).
+pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 4;
+
+/// The adapter's configuration from the business connection string: the in-tree string, the in-tree bounds, at most
+/// [`REPOSITORY_POOL_MAX_SIZE`] (and at most the in-tree pool's size) connections. A string the adapter cannot honour (it asks for
+/// TLS) is a start-up error that names the key and no value.
+pub(crate) fn repository_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    vezha_adapter_postgres::PgConfig::new(
+        connection,
+        business_pool_size.min(REPOSITORY_POOL_MAX_SIZE),
+    )
+    .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))
+}
+
+/// The process favourites repository on a pool of its own with its first connection open (the start of a process that cannot reach
+/// its database fails, with the reason), held as the application's port.
+pub(crate) async fn open_process_favorites(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<Arc<dyn vezha_application::ProcessFavorites>> {
+    let config = repository_pool_config(connection, business_pool_size)?;
+    let repository = vezha_adapter_postgres::PgProcessFavorites::connect(&config)
+        .await
+        .map_err(|e| {
+            anyhow!("the business database is unreachable through the repository pool: {e}")
+        })?;
+    Ok(Arc::new(repository))
 }
 
 /// VEZHA-33 T-START: the pool, then the phases of `startup` (schema, legacy-user sync) in
@@ -278,12 +320,46 @@ pub(crate) const BUSINESS_POOL_WARM: usize = 4;
 /// Everything after the business pool: the state of the process around it. Split out so the
 /// tests can put a pool of their own (a fault endpoint, one that never connects) under the real
 /// state without a database behind it (VEZHA-33 F2).
+#[cfg(test)]
 pub(crate) async fn assemble_app_state(
     config: AppConfig,
     web_root: PathBuf,
     agent_hub: Arc<grpc_modes::AgentHub>,
     business_db: PgPool,
 ) -> Result<Arc<AppState>> {
+    // the tests put a pool of their own under the state (a fault endpoint, a database of the test, one that never connects):
+    // the repositories' pool is built from the same connection string WITHOUT dialling, so the first call goes to the same
+    // place. A pool that never connects has no string at all: its repositories go to a port that refuses.
+    let connection = if business_db.conn_str.is_empty() {
+        "postgres://nobody@127.0.0.1:1/nothing"
+    } else {
+        business_db.conn_str.as_str()
+    };
+    let favorites = vezha_adapter_postgres::PgProcessFavorites::lazy(&repository_pool_config(
+        connection,
+        business_db.stats().max_size,
+    )?)
+    .map_err(|e| anyhow!("the repository pool cannot be built: {e}"))?;
+    assemble_app_state_with(
+        config,
+        web_root,
+        agent_hub,
+        business_db,
+        Arc::new(favorites),
+    )
+    .await
+}
+
+/// The state of the process around the in-tree pool and the favourites repository (the production start opened the latter
+/// with its first connection, [`open_process_favorites`]).
+pub(crate) async fn assemble_app_state_with(
+    config: AppConfig,
+    web_root: PathBuf,
+    agent_hub: Arc<grpc_modes::AgentHub>,
+    business_db: PgPool,
+    favorites: Arc<dyn vezha_application::ProcessFavorites>,
+) -> Result<Arc<AppState>> {
+    let ports = crate::app_state::business_ports(favorites);
     let AppConfig {
         oidc,
         business_db_url: _,
@@ -411,7 +487,7 @@ pub(crate) async fn assemble_app_state(
         metrics_vacuum: vacuum_gate::VacuumGate::production(),
         audit_input_policy: terminal_audit_mode::policy_from_lookup(&env_lookup),
         mcp: Arc::new(mcp::McpRuntime::new(mcp).with_metrics(mcp_metrics)),
-        ports: crate::app_state::unwired_ports(),
+        ports,
     }))
 }
 
@@ -786,6 +862,11 @@ pub(crate) fn normalize_pg_connection_string(raw: &str) -> Result<String> {
     }
 
     let kv = parse_dotnet_connection_string(raw)?;
+    // VEZHA-35 PG0b QA F2 (PG1): the .NET form used to drop `SSL Mode=Require` / `Encrypt=true` silently and say
+    // `sslmode=disable`, so a deployment that asked for an encrypted link ran in clear. This build has no TLS to the database: a
+    // string that asks for it is refused at the start, naming the KEY (the rule is the adapter's, one rule for every pool).
+    vezha_adapter_postgres::refuse_tls_requirement_in(raw)
+        .map_err(|e| anyhow!("the connection string cannot be used: {e}"))?;
     let host = required_connection_value(&kv, "host")?;
     let port = kv
         .get("port")

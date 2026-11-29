@@ -13,8 +13,8 @@
 # Default mode (static; no cargo; Python 3.11+ for tomllib; check-ci-guards.sh runs it in every Rust job):
 #   1. every entry of EVERY dependency table of the manifest (`dependencies`, `build-dependencies`, `dev-dependencies`, the
 #      same under `[target.<cfg>.*]`, the underscore spellings, a multi-line or dotted entry: the manifest is parsed, not
-#      grepped) is on the allowed list: normal `diesel diesel-async deadpool tokio tracing vezha-domain vezha-application`,
-#      dev additionally `time uuid serde_json`, build none. An entry that renames a package (`package = ".."`: the real
+#      grepped) is on the allowed list: normal `diesel diesel-async deadpool tokio tracing vezha-domain vezha-application async-trait time uuid serde_json`,
+#      dev the same (the double of the ports lives in vezha-application behind its `test-support` feature, a dev feature only), build none. An entry that renames a package (`package = ".."`: the real
 #      name would be hidden), points at git / a registry or a path other than the two sibling crates, or is `optional`
 #      (a feature-gated dependency) is refused. The names that must never appear are listed with their reason (chrono,
 #      aws-lc-rs, openssl, native-tls, pq-sys, tokio-postgres as a DIRECT dependency, sqlx, sea-orm, ...);
@@ -81,8 +81,15 @@ manifest_path = os.path.join(crate_dir, "Cargo.toml")
 ws_path = os.path.join(root, "rust-backend", "Cargo.toml")
 lock_path = os.path.join(root, "rust-backend", "Cargo.lock")
 
-NORMAL = {"diesel", "diesel-async", "deadpool", "tokio", "tracing", "vezha-domain", "vezha-application"}
-DEV_EXTRA = {"time", "uuid", "serde-json"}
+# VEZHA-35 PG1: `async-trait` (the object-safe async port traits the repository implements), `time` and `uuid` (diesel's column
+# mappings name them: `OffsetDateTime`, `Uuid`) and `serde_json` (the audit detail is a jsonb value) joined the normal list with
+# the first repository; they carry no feature beyond the workspace entries (NORMAL_FEATURES): in particular no `v4` on `uuid` (a
+# random source in the production build: ids come in as arguments) and no `preserve_order` / `arbitrary_precision` on `serde_json`.
+NORMAL = {"diesel", "diesel-async", "deadpool", "tokio", "tracing", "vezha-domain", "vezha-application",
+          "async-trait", "time", "uuid", "serde-json"}
+DEV_EXTRA = set()
+# the features a NORMAL entry may carry (the effective set: the workspace entry's and the member's together)
+NORMAL_FEATURES = {"async-trait": set(), "time": {"large-dates"}, "uuid": set(), "serde-json": set(), "vezha-application": set()}
 SIBLING_PATHS = {"vezha-domain": "../vezha-domain", "vezha-application": "../vezha-application"}
 PINNED = {
     "diesel": {"postgres_backend", "time", "uuid", "serde_json", "32-column-tables"},
@@ -214,6 +221,11 @@ for kind, table in dep_tables(manifest):
             violation(f"{real}: path = '{path}': only the sibling crates vezha-domain and vezha-application (../<name>) may be path dependencies")
         if optional:
             violation(f"{real}: optional = true: a feature-gated dependency is not allowed (the feature sets are pinned)")
+        if kind == "normal" and real in NORMAL_FEATURES and features - NORMAL_FEATURES[real]:
+            extra = sorted(features - NORMAL_FEATURES[real])
+            what = ("the in-memory doubles of the ports would be compiled into the production binary" if real == "vezha-application"
+                    else "a feature beyond the workspace entry changes what the production build pulls in")
+            violation(f"{real} in [dependencies] carries the feature(s) {extra}: {what} (a dev-dependency may)")
         if real in PINNED:
             if defaults_on:
                 violation(f"{real} must say `default-features = false` (the pinned feature set is the whole set)")
@@ -340,7 +352,7 @@ violation() {
   echo "check-adapter-postgres-deps FAIL: $*" >&2
   status=1
 }
-allowed=" diesel diesel-async deadpool tokio tracing vezha-domain vezha-application time uuid serde_json "
+allowed=" diesel diesel-async deadpool tokio tracing vezha-domain vezha-application async-trait time uuid serde_json "
 banned="chrono aws-lc-rs aws-lc-sys openssl openssl-sys native-tls pq-sys tokio-postgres-rustls deadpool-postgres bb8 mobc r2d2 sqlx sea-orm sea-query rusqlite libsqlite3-sys"
 tree() { (cd "$root/rust-backend" && cargo tree --locked --target all "$@"); }
 # direct dependencies of the crate, every kind

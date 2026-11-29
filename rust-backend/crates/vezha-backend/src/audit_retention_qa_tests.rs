@@ -136,7 +136,10 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
     let inserts_grpc = GRPC_SOURCE.matches("INSERT INTO audit_log").count();
     assert_eq!(
         (inserts, inserts_grpc),
-        // 16: the MCP call row of VEZHA-25 A3 (`mcp/repo.rs`, `insert_audit_row`), read for unbounded text:
+        // 14 (was 16): VEZHA-35 PG1 moved the process favourite create and delete rows into the Postgres adapter
+        // (`PgProcessFavorites`, two DSL inserts into `audit_log`, counted below): their detail is
+        // `{"name": the first 64 characters of the display name}`, the same bound the two statements had (`left(.., 64)`);
+        // the rest of this inventory is as it was: the MCP call row of VEZHA-25 A3 (`mcp/repo.rs`, `insert_audit_row`), read for unbounded text:
         // its metadata is built from the typed `mcp::audit::CallRecord`, which has no field for content
         // (the path is bounded to 1024 characters and cleaned, `reason` is a `&'static str`); and the row of
         // the MCP administration of A4 (`mcp/repo.rs`, `insert_admin_audit_row`), read for unbounded text:
@@ -147,9 +150,19 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
         // `grpc_modes.rs` this count was 3 for, and the 4 of `grpc_modes/identity_rotation.rs` (the sweep and the
         // rotation's audit rows, built from ids and counts) that no scan counted before. A cut moves statements
         // between the files of the tree and leaves the sum.
-        (16, 7),
+        (14, 7),
         "the set of audit writers changed: read the new one for unbounded text"
     );
+    // the two audit rows the favourites repository writes (VEZHA-35 PG1): two inserts, one detail key, the name cut to
+    // `AUDIT_NAME_CHARACTERS` characters; no other key and no other free text
+    let repository = include_str!("../../vezha-adapter-postgres/src/favorites.rs");
+    assert_eq!(
+        repository.matches("insert_into(audit_log::table)").count(),
+        2
+    );
+    assert_eq!(repository.matches("\"name\": display_name").count(), 1);
+    assert_eq!(repository.matches("serde_json::json!").count(), 1);
+    assert!(repository.contains(".take(AUDIT_NAME_CHARACTERS)"));
 }
 
 // ---------------------------------------------------------------------------

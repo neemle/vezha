@@ -12,10 +12,12 @@ pub mod bus;
 pub mod cache;
 pub mod clock;
 pub mod contract;
+pub mod contract_favorites;
 pub mod contract_kinds;
 pub mod contract_qa;
 pub mod contract_scenarios;
 pub mod exec;
+pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod mailer;
@@ -28,13 +30,15 @@ pub use contract::{
     port_contract_agent_gateway, port_contract_cache, port_contract_clock, port_contract_event_bus,
     port_contract_identity_admin, port_contract_mailer, port_contract_token_verifier,
 };
+pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_kinds::port_contract_event_bus_kinds;
 pub use contract_qa::{Wait, port_contract_cache_expiry, port_contract_event_bus_edges};
 pub use contract_scenarios::{
     port_contract_agent_gateway_tunnel, port_contract_event_bus_timeout,
     port_contract_mailer_delivery, port_contract_token_lifetime,
 };
-pub use exec::{block_on, join2, run_alongside, yield_now};
+pub use exec::{block_on, join_all, join2, run_alongside, yield_now};
+pub use favorites::InMemoryFavorites;
 pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
 pub use mailer::RecordingMailer;
@@ -53,6 +57,8 @@ pub struct Doubles {
     pub mailer: Arc<RecordingMailer>,
     /// The agents.
     pub agents: Arc<InMemoryAgents>,
+    /// The process favourites (Persistence).
+    pub favorites: Arc<InMemoryFavorites>,
 }
 
 impl Doubles {
@@ -65,6 +71,7 @@ impl Doubles {
             identity: Arc::new(InMemoryIdentity::with_clock(clock.clone())),
             mailer: Arc::new(RecordingMailer::new()),
             agents: Arc::new(InMemoryAgents::new()),
+            favorites: Arc::new(InMemoryFavorites::new(clock.clone())),
             clock,
         }
     }
@@ -79,6 +86,7 @@ impl Doubles {
             token_verifier: self.identity.clone(),
             mailer: self.mailer.clone(),
             agents: self.agents.clone(),
+            favorites: self.favorites.clone(),
         }
     }
 }

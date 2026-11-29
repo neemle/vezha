@@ -3582,6 +3582,7 @@ dependencies = [
 name = "vezha-adapter-postgres"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "deadpool",
  "diesel",
  "diesel-async",
@@ -3590,6 +3591,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "vezha-application",
  "vezha-domain",
 ]
 
