@@ -141,7 +141,7 @@ impl EventBus for BrokenBus {
                 self.inner.publish(subject, payload.clone()).await?;
                 self.inner.publish(subject, payload).await
             }
-            Break::LosesEveryThird if n % 3 == 0 => Ok(()),
+            Break::LosesEveryThird if n.is_multiple_of(3) => Ok(()),
             _ => self.inner.publish(subject, payload).await,
         }
     }
