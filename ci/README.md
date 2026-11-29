@@ -930,7 +930,7 @@ crate's non-test source names `plaintext_loopback_for_tests` (the loopback switc
 `vezha-backend` until O4b has moved the last call site: that is the ratchet, and removing the backend's dependency removes the allowance (rule 5 of
 the script). `check-ci-guards.sh` runs it (item 13c) in every Rust job and item 14 holds its row; `check-adapter-smtp-deps.sh --cargo-tree` is the
 same rule against the resolved graph (it also compares the features cargo resolves for `lettre` in the adapter's and the backend's graph);
-`scripts/ci/test-adapter-smtp-deps.sh` is its self-test (168 planted evasions on a copy, about ten seconds; it has a step of its own in `ci.yml`
+`scripts/ci/test-adapter-smtp-deps.sh` is its self-test (169 planted evasions on a copy, about ten seconds; it has a step of its own in `ci.yml`
 because the step that holds the other self-tests is close to its time limit). The adapter's tests that open a socket (`tests/*.rs`, against a recording
 SMTP server the tests start themselves, no external service) are `#[ignore]`d and run by `scripts/ci/adapter-smtp-tests.sh`, which fails unless the
 number that passed is the number the binaries list; they are not wired into the workflows yet (the proposal is in `rust-backend/TESTING.md`,

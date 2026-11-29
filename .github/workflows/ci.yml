@@ -157,7 +157,7 @@ jobs:
           bash scripts/ci/test-adapter-nats-deps.sh
           bash scripts/ci/test-conformance-changes.sh
 
-      # VEZHA-36 O4: the self-test of the SMTP adapter's dependency guard (168 planted cases, about 25 s on a loaded builder) in a step of its
+      # VEZHA-36 O4: the self-test of the SMTP adapter's dependency guard (169 planted cases, about 25 s on a loaded builder) in a step of its
       # own: the sum of the self-tests of the step above is already close to its time limit and this one must not eat into it. The line stays a
       # plain `bash scripts/ci/test-...` line of a `run: |` block (check-ci-guards.sh item 14 looks for it).
       - name: SMTP adapter dependency guard self-test (planted evasions)
