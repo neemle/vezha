@@ -84,6 +84,13 @@ in plain scripts so they can be run in a container:
   install, the job is red, nothing else of it runs on the wrong toolchain). The two macOS /
   Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
   pin guard of the other jobs covers them, they have none of their own.
+- `scripts/ci/check-ci-guards.sh` item 14 (VEZHA-36 O1a QA) holds the dependency-rule guards and the conformance guard of the
+  same script (domain, application, adapter-postgres, adapter-nats, conformance): the block that runs each is still there
+  (`<var>=scripts/ci/<guard>` at column 0 and a `bash "$<var>"` call within 14 lines), the guard and its self-test are on disk,
+  `ci.yml` has the plain line `bash scripts/ci/<self-test>`, no `exit` / `return` at column 0 hides the blocks, and **every
+  `scripts/ci/check-*-deps.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
+  above and its self-test line in `ci.yml`), or the item says which one is missing. Before it, the self-tests of the guards ran
+  on partial copies without a crate manifest, where each block does nothing, so a deleted block was green.
 - `scripts/ci/check-ci-guards.sh` (the meta-check; also its own step in `lint-rust`) fails when
   `ci.yml` job `lint-rust` has no step `run: bash scripts/ci/<name>` for each of
   `check-toolchain-pin.sh`, `test-toolchain-pin.sh` and `check-ci-guards.sh` (one line, no
@@ -885,6 +892,25 @@ the whole tree free of `tokio*` / `mio` / `socket2` / `getrandom` / `rand*`). `s
 (planted violations on a copy; run by the baseline-governance step of `ci.yml`). The arch gate maps the crate to the layer
 `application` (`ci/arch/architecture.toml`, one `[[crate]]` and one `[[module]]` glob) and holds the closed edge set
 (`application -> domain`).
+
+**The NATS adapter crate has a closed dependency list** (VEZHA-36 O1a). `rust-backend/crates/vezha-adapter-nats` (layer `adapters`:
+`NatsEventBus`, the `EventBus` port over `async-nats`) may depend on the two sibling crates `vezha-application` and `vezha-domain` (the closed
+edges adapters -> application + domain), on the ONE client crate `async-nats` and on `async-trait`, `bytes`, `futures-util`, `tokio` and
+`tracing`; dev additionally `uuid` (`v4`) and `vezha-application` with `test-support`. Every entry inherits from `[workspace.dependencies]`
+(the backend's own versions): `async-nats` carries no `features` and no `default-features` key, so the adapter links the client with exactly the
+feature set the backend does (the default one: the TLS provider is `ring`; `aws-lc-rs`, the C build the musl images refuse, stays out for the same
+reason as the `reqwest` 0.12 hold above) and the lock gains only the package `vezha-adapter-nats` and its edges, no package. There is no MAC code
+in the crate (`hmac`, `sha2` and `rand` are refused, and so are the envelope constants `VZN1` / `vezha-nats-v1` in code): the `VZN1` envelope stays
+in the backend's `nats_auth` and reaches the adapter through the `Sealer` trait of the application crate. `scripts/ci/check-adapter-nats-deps.sh`
+is the closed list: it PARSES the manifests (python3 3.11+, `tomllib`), checks the effective feature sets, the `[features]` table (none), build
+scripts, any `[patch]` / `[replace]`, a source replacement in `rust-backend/.cargo/config.toml`, that no other workspace crate but `vezha-backend`
+names `async-nats` or the adapter (the `[[forbid]]` entries of the arch gate keep the client out of the domain and application layers and cannot say
+"adapters except this one"), the source text and the lock. `async-nats` is allowed in `vezha-backend` until O1b has moved the last call site: that is
+the ratchet, and removing the backend's dependency removes the allowance (rule 5 of the script). `check-ci-guards.sh` runs it (item 12) in every Rust
+job; `check-adapter-nats-deps.sh --cargo-tree` is the same rule against the resolved graph (a local proof; it also compares the features cargo
+resolves for `async-nats` in the adapter's and the backend's graph); `scripts/ci/test-adapter-nats-deps.sh` is its self-test (planted evasions on a
+copy; run by the baseline-governance step of `ci.yml`). The adapter's tests against a REAL NATS server (`tests/real_nats.rs`) are `#[ignore]`d and
+need `VEZHA_TEST_NATS_URL`; no NATS service is wired into the workflows yet (the proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O1a`).
 
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
 on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`

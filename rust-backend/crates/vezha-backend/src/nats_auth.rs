@@ -575,6 +575,92 @@ pub(crate) async fn publish_with_reply(
 }
 
 // ---------------------------------------------------------------------------------------------
+// the sealer of the NATS adapter
+// ---------------------------------------------------------------------------------------------
+
+/// VEZHA-36 O1a: this module's envelope code handed to `vezha-adapter-nats` through the `Sealer` trait of the application crate.
+///
+/// The adapter decides WHICH subjects are sealed (the subject registry, `vezha_application::Subjects::seal_of`) and calls the
+/// sealer for those; the bytes are made by the functions above (`seal_reply_with`, `open_reply_with`), the same ones every call
+/// site uses today, so the wire is byte-identical by construction (`nats_wire_golden_tests` pins the bytes and the
+/// round trip through this type). Nothing in the production build constructs it yet: O1b wires the adapter, and the compiler
+/// says so (the expectation below becomes unfulfilled) in the slice that does.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "VEZHA-36 O1a: no call site yet; O1b wires the adapter, which takes this sealer"
+    )
+)]
+pub(crate) mod adapter_sealer {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use vezha_application::{Sealer, Subject};
+
+    use super::{NatsAuth, global, open_reply_with, seal_reply_with};
+
+    /// Where the sealer reads the authentication from.
+    enum Source {
+        /// The process-wide one installed at startup (`nats_auth::install`), read at every call: unset means unkeyed.
+        Process,
+        /// An authentication of its own (a test, or a second keyed bus).
+        Own(Option<Arc<NatsAuth>>),
+    }
+
+    /// `Sealer` over this module: keyed, it seals into the `VZN1` envelope and opens with the replay memory; unkeyed, it seals
+    /// nothing and drops what starts with the envelope magic (`open_reply_with`).
+    pub(crate) struct AuthSealer {
+        source: Source,
+    }
+
+    impl AuthSealer {
+        /// The sealer of the process: what `global()` says at each call.
+        pub(crate) fn process_wide() -> Self {
+            Self {
+                source: Source::Process,
+            }
+        }
+
+        /// A sealer over its own authentication (`None`: unkeyed).
+        pub(crate) fn with_auth(auth: Option<Arc<NatsAuth>>) -> Self {
+            Self {
+                source: Source::Own(auth),
+            }
+        }
+
+        fn auth(&self) -> Option<&NatsAuth> {
+            match &self.source {
+                Source::Process => global(),
+                Source::Own(auth) => auth.as_deref(),
+            }
+        }
+    }
+
+    impl Sealer for AuthSealer {
+        fn seal(&self, subject: &Subject, reply: Option<&Subject>, payload: Bytes) -> Bytes {
+            seal_reply_with(
+                self.auth(),
+                subject.as_str(),
+                reply.map(Subject::as_str),
+                payload.to_vec(),
+            )
+        }
+
+        fn open(&self, subject: &Subject, reply: Option<&Subject>, wire: Bytes) -> Option<Bytes> {
+            let payload = open_reply_with(
+                self.auth(),
+                subject.as_str(),
+                reply.map(Subject::as_str),
+                &wire,
+            )?;
+            // the opened payload is a slice of the received bytes: no copy
+            Some(wire.slice_ref(payload))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // settings
 // ---------------------------------------------------------------------------------------------
 

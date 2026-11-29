@@ -98,6 +98,16 @@ workflow=.github/workflows/ci.yml
 guard_job=lint-rust
 setup=scripts/ci/setup-rust.sh
 
+# Item 14, first part (VEZHA-36 O1a QA): this script has no `exit` / `return` at column 0. It sits HERE, before every check, because a
+# bare exit placed above any of the blocks below would skip them (and the second part of item 14, at the end, with them). The rest of
+# item 14 is at the end of the script.
+if grep -v '^[[:space:]]*#' "$root/scripts/ci/check-ci-guards.sh" | grep -Eq '^(exit|return)([[:space:]]|$)'; then
+  # not `report`: a bare exit later in the file would also skip the final status check, so this one fails at once
+  echo "check-ci-guards: this script has an exit or return at column 0 (item 14: it would skip the checks below it)" >&2
+  echo "check-ci-guards: FAILED" >&2
+  exit 1
+fi
+
 # the awk program: does JOB of the workflow have exactly-one-line, unconditional step `run: bash
 # scripts/ci/SCRIPT` (a step with no key besides name/id/timeout-minutes)? exit 0 yes, 1 no (with a
 # reason on stdout). Block-style YAML with any indentation width; CRLF tolerated.
@@ -1112,6 +1122,67 @@ if [ -f "$adapter_manifest" ]; then
     report "the Postgres adapter crate breaks its dependency rule: $(printf '%s\n' "$adapter_out" | head -n 3 | tr '\n' ';')"
   fi
 fi
+
+# 13. (VEZHA-36 O1a) the dependency rule of the NATS adapter crate: rust-backend/crates/vezha-adapter-nats depends on vezha-application,
+# vezha-domain, async-nats (at the workspace entry's feature set, the backend's), async-trait, bytes, futures-util, tokio and tracing,
+# nothing else: no MAC code (hmac, sha2, rand, the envelope constants), no other integration client or ORM, no chrono, no C TLS stack;
+# no other crate but the backend names async-nats or the adapter (manifest, workspace entries, the Cargo.lock entry, the text of the
+# source; scripts/ci/check-adapter-nats-deps.sh has the rule and the --cargo-tree proof). Static (python3 with tomllib), so it runs in
+# every Rust job through setup-rust.sh; a tree without the crate is skipped by the script itself, the script missing while the crate
+# exists fails.
+nats_adapter_manifest=rust-backend/crates/vezha-adapter-nats/Cargo.toml
+nats_adapter_script=scripts/ci/check-adapter-nats-deps.sh
+if [ -f "$nats_adapter_manifest" ]; then
+  if [ ! -f "$nats_adapter_script" ]; then
+    report "$nats_adapter_script is missing (the dependency rule of the NATS adapter crate was not checked)"
+  elif ! nats_adapter_out=$(bash "$nats_adapter_script" 2>&1); then
+    report "the NATS adapter crate breaks its dependency rule: $(printf '%s\n' "$nats_adapter_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
+# 14. (VEZHA-36 O1a QA, the harness gap the PG0b integrator found) the guards of items 9 to 13 cannot be switched off in silence. Each of
+# them is a block of THIS script that runs a guard script when its crate exists; every self-test of the guards runs on a partial copy
+# that has no crate, so a block that was deleted, a call replaced by `true`, a guard script that was deleted with its crate, or a
+# self-test line taken out of the workflow left every check green. For each guard of the table below this item requires, in the TEXT of
+# this script (comment lines dropped): the assignment `<var>=scripts/ci/<guard>`, at column 0, and within the next 14 lines a call
+# `bash "$<var>"`; scripts/ci/<guard> and scripts/ci/<self-test> exist; and ci.yml has the line `bash scripts/ci/<self-test>` (one plain
+# call, nothing after it, not a comment). Every scripts/ci/check-*-deps.sh on disk must be in the table, so a new adapter's guard is
+# wired in the slice that adds it or this item says so; and this script has no `exit` / `return` at column 0 (a bare exit above the
+# blocks would skip them). Limits, as for the rest of this script: one commit that removes a guard AND its row here together is not
+# caught (review is), and a self-test line that sits in a workflow step carrying `if:` / `continue-on-error` is not noticed.
+guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
+guard_text=$(grep -v '^[[:space:]]*#' "$root/scripts/ci/check-ci-guards.sh" || true)
+for row in $guard_table; do
+  g_var=${row%%:*}
+  g_rest=${row#*:}
+  g_check=${g_rest%%:*}
+  g_test=${g_rest#*:}
+  # item 9 lets a partial copy have neither the frames nor the script (the other self-tests run this script on such copies)
+  if [ "$g_var" = conf_script ] && [ ! -d proto/conformance ] && [ ! -f "scripts/ci/$g_check" ]; then
+    continue
+  fi
+  [ -f "scripts/ci/$g_check" ] || report "scripts/ci/$g_check is missing (item 14: the guard of the table is gone)"
+  [ -f "scripts/ci/$g_test" ] || report "scripts/ci/$g_test is missing (item 14: the self-test of the guard $g_check is gone)"
+  g_block=$(printf '%s\n' "$guard_text" | awk -v want="${g_var}=scripts/ci/${g_check}" '
+    $0 == want { found = 1; n = 0; next }
+    found && n < 14 { print; n++ }
+  ')
+  if ! printf '%s\n' "$guard_text" | grep -qxF "${g_var}=scripts/ci/${g_check}"; then
+    report "this script has no line ${g_var}=scripts/ci/${g_check} at column 0 (item 14: the block that runs $g_check was removed or changed)"
+  elif ! printf '%s\n' "$g_block" | grep -qF "bash \"\$${g_var}\""; then
+    report "no call bash \"\$${g_var}\" within 14 lines after ${g_var}=scripts/ci/${g_check} (item 14: $g_check is no longer run)"
+  fi
+  if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+bash scripts/ci/${g_test}[[:space:]]*\$" "$workflow"; then
+    report "$workflow has no plain step line 'bash scripts/ci/${g_test}' (item 14: the self-test of $g_check is not run)"
+  fi
+done
+for g_file in scripts/ci/check-*-deps.sh; do
+  [ -f "$g_file" ] || continue
+  case " $guard_table " in
+    *":${g_file##*/}:"*) ;;
+    *) report "$g_file is a dependency-rule guard that item 14 does not list (add it to guard_table here, with its block above and its self-test line in $workflow)" ;;
+  esac
+done
 
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2

@@ -1,0 +1,34 @@
+[package]
+name = "vezha-adapter-nats"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-36 O1a: the NATS adapter of the hexagon (layer `adapters` of ci/arch/architecture.toml): `NatsEventBus` implements the
+# `EventBus` port of `vezha-application` over `async-nats`. Allowed dependencies (scripts/ci/check-adapter-nats-deps.sh pins
+# them against Cargo.lock and the text of the source): the two sibling crates `vezha-application` and `vezha-domain` (the closed
+# edge set: adapters -> application + domain; never the backend, never another adapter), the ONE client crate `async-nats`, and
+# `async-trait`, `bytes`, `futures-util`, `tokio` (the timer of a request), `tracing`. All of them are workspace entries the
+# backend already uses, with the backend's own features: this crate adds NO package to Cargo.lock, only itself and its edges.
+# No MAC code here (`hmac`, `sha2`, `rand` are refused by the guard): the `VZN1` envelope stays in the backend's `nats_auth` and
+# reaches the adapter through the `Sealer` trait of the application crate.
+
+[dependencies]
+async-nats = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+# `time` is the timer of a request (`timeout_at`); the workspace entry's features stay the backend's (tokio's feature
+# unification already turns `time` on through async-nats: the lock lists no feature).
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+vezha-application = { path = "../vezha-application" }
+vezha-domain = { path = "../vezha-domain" }
+
+[dev-dependencies]
+# TEST ONLY: `#[tokio::test]` (+ paused time for the deadline tests, `test-util`), a raw TCP read of the server's monitoring port
+# (`net`, `io-util`: the real-NATS tests count the subscriptions of one connection), random ids for the real-NATS tests.
+tokio = { workspace = true, features = ["time", "macros", "rt", "test-util", "net", "io-util"] }
+uuid = { workspace = true, features = ["v4"] }
+# TEST ONLY: the in-memory double and the contract suites (`port_contract_*`) the real-NATS tests run the adapter through.
+vezha-application = { path = "../vezha-application", features = ["test-support"] }
