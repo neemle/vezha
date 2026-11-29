@@ -229,11 +229,11 @@ impl ConnectGate {
         let Ok(_attempt) = tokio::time::timeout_at(deadline, self.reconnecting.lock()).await else {
             return Err(GateError::WaitedOut);
         };
+        // an attempt that failed while this caller queued: its failure is this caller's answer. (The in-tree pool checks
+        // the hold-off a second time here; every way to arm the hold-off, `attempt_failed`, also counts the failure, so
+        // after the first check and this one the second look at the window could never differ.)
         if self.failures_for(class) != failures_before {
             return Err(GateError::Shared);
-        }
-        if self.holding_off_for(class) {
-            return Err(GateError::HeldOff);
         }
         let remaining = deadline
             .saturating_duration_since(TokioInstant::now())
