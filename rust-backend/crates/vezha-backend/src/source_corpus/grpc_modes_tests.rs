@@ -547,8 +547,9 @@ fn the_position_guard_sees_a_test_module_above_production_code_and_only_that() {
 // what the scans read
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The anchors the scans look for are in the corpus whichever file they sit in: root, and three children, in the
-/// whole text and in the production text (a few names per cluster that the cut will move).
+/// The anchors the scans look for are in the corpus whichever file they sit in: root, and its production
+/// children, in the whole text and in the production text (a few names per cluster that a cut moves; the policy
+/// cluster stands in `grpc_modes/policy.rs` since VEZHA-37 G1b).
 #[test]
 fn the_corpus_holds_the_code_the_scans_look_for() {
     let files = grpc_modes_files();
@@ -559,7 +560,10 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
             .unwrap_or_else(|| panic!("{path}"))
     };
     for (path, anchor) in [
-        ("grpc_modes.rs", "async fn run_policy_loop("),
+        ("grpc_modes/policy.rs", "async fn run_policy_loop("),
+        ("grpc_modes/policy.rs", "async fn load_policy_facts("),
+        ("grpc_modes/policy.rs", "async fn settle_hello_pin("),
+        ("grpc_modes/policy.rs", "async fn compute_license_days("),
         ("grpc_modes.rs", "async fn validate_enrolment_otp("),
         ("grpc_modes.rs", "pub async fn run_ingress_server<F>("),
         ("grpc_modes.rs", "fn is_undefined_column("),
