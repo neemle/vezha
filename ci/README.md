@@ -921,7 +921,13 @@ guard PINS the two workspace entries (`reqwest`: `default-features = false` and 
 the defaults and exactly `rust_crypto`), so the TLS provider stays `ring` and the lock gains only the package `vezha-adapter-keycloak` and its edges.
 The source rule (`src/`, comment lines dropped) refuses the code that turns a check off or lets a call leave the configured host: the reqwest
 `danger_*` switches, jsonwebtoken's `insecure_disable_signature_validation` / `validate_signature`, the any-host redirect policies (`Policy::limited`,
-`Policy::default`: the adapter has its own, `Policy::custom`, which it must keep), a print or `dbg!`; and `src/lib.rs` has `#![forbid(unsafe_code)]`.
+`Policy::default`: the adapter has its own, `Policy::custom`, which it must keep AND use: a `.redirect(` call in `src/http.rs`), a print or `dbg!`; and
+`src/lib.rs` has `#![forbid(unsafe_code)]` on a line of its own. The QA of O3 closed what the first version let through (each was planted and passed): an
+alias, glob or brace import of the redirect policies, a second HTTP client (`Client::new`, `reqwest::get`, a `Client::builder` outside `http.rs`: the
+default policy follows any host), a stdout / stderr handle, a `#[path]` module or `include!` (code the scan does not read), and, in the production
+files of `src/`, a proxy or resolver of its own, `std::net` / `fs` / `process` / `env` and every panic path (`unwrap`, `expect`, `panic!`); a
+`[lib] proc-macro`, a `[[test]]` / `[[bench]]` / `[[example]]` target outside its own directory, and a BACKEND entry that adds features to `reqwest` or
+`jsonwebtoken` (cargo unifies the features of a package across the workspace, so they reach the adapter's client) are refused too.
 `scripts/ci/check-adapter-keycloak-deps.sh` parses the manifests (python3 3.11+, `tomllib`) and also checks the `[features]` table (none), build
 scripts, any `[patch]` / `[replace]`, a source replacement in any `.cargo/config(.toml)` cargo can read, that no other workspace crate but
 `vezha-backend` names `reqwest`, `jsonwebtoken` or the adapter, and the lock (one `reqwest`, one `jsonwebtoken`, no banned crate). The two clients are
