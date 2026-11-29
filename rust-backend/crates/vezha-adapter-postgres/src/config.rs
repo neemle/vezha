@@ -214,6 +214,17 @@ pub fn normalize_connection_string(raw: &str) -> Result<String, ConfigError> {
     Ok(parts.join(" "))
 }
 
+/// `Ok` when the connection string, in either form, asks for no TLS (see [`normalize_connection_string`]); the error names the
+/// key, never the value. The backend's own normaliser of the `.NET` form (`bootstrap/config.rs`, which serves the pools that are
+/// not behind this adapter yet, the metrics database) calls it so that the rule is one rule, not two.
+pub fn refuse_tls_requirement_in(raw: &str) -> Result<(), ConfigError> {
+    if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+        refuse_tls_in_url(raw)
+    } else {
+        refuse_tls_requirement(&parse_dotnet_connection_string(raw)?)
+    }
+}
+
 /// What the connection string of a database that this adapter cannot give TLS to must not ask for.
 fn tls_refusal(key: &str) -> ConfigError {
     ConfigError::new(format!(
@@ -263,8 +274,13 @@ fn refuse_tls_requirement(kv: &BTreeMap<String, String>) -> Result<(), ConfigErr
                 Ok(true) | Err(()) => return Err(tls_refusal("Encrypt")),
             },
             // the material of a TLS client: nothing to give it to
-            "sslcertificate" | "sslkey" | "sslpassword" | "rootcertificate" | "clientcertificate"
-            | "clientcertificatekey" | "checkcertificaterevocation" => {
+            "sslcertificate"
+            | "sslkey"
+            | "sslpassword"
+            | "rootcertificate"
+            | "clientcertificate"
+            | "clientcertificatekey"
+            | "checkcertificaterevocation" => {
                 return Err(tls_refusal(key));
             }
             _ => {}

@@ -37,6 +37,7 @@ use vezha_application::{
 };
 use vezha_domain::datetime::{self, Timestamp};
 
+use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::gate::CallerClass;
 use crate::pool::{Conn, PgPool, PooledConn};
@@ -120,6 +121,19 @@ impl PgProcessFavorites {
         Self { pool }
     }
 
+    /// The repository on a NEW pool built from `config`, with its first connection open: the start of a process that cannot
+    /// reach its database through it fails, with the reason (QA F5). The composition root holds the result as the port and never
+    /// names the pool.
+    pub async fn connect(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::connect(config).await?))
+    }
+
+    /// The repository on a new pool built from `config` WITHOUT dialling: the first call connects (the tests that put a pool of
+    /// their own under the state, a fault endpoint or one that never connects, go to the same place).
+    pub fn lazy(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::build(config)?))
+    }
+
     /// A connection for a standard caller, refused as the port's error.
     async fn connection(&self) -> Result<PooledConn, PortError> {
         self.pool
@@ -160,7 +174,7 @@ impl ProcessFavorites for PgProcessFavorites {
     async fn create(
         &self,
         new: NewProcessFavorite,
-        client_ip: &str,
+        client_ip: Option<&str>,
     ) -> Result<CreateOutcome, PortError> {
         let mut conn = self.connection().await?;
         let result = create_favorite(&mut conn, &new, client_ip).await;
@@ -177,7 +191,7 @@ impl ProcessFavorites for PgProcessFavorites {
         &self,
         favorite: Uuid,
         actor: Uuid,
-        client_ip: &str,
+        client_ip: Option<&str>,
     ) -> Result<bool, PortError> {
         let mut conn = self.connection().await?;
         let result = delete_favorite(&mut conn, favorite, actor, client_ip).await;
@@ -224,7 +238,7 @@ async fn ownership_of(
 async fn create_favorite(
     conn: &mut Conn,
     new: &NewProcessFavorite,
-    client_ip: &str,
+    client_ip: Option<&str>,
 ) -> Result<CreateOutcome, RepoError> {
     conn.transaction::<CreateOutcome, RepoError, _>(async |tx: &mut AsyncPgConnection| {
         set_local_timeouts(tx, TxOptions::default()).await?;
@@ -271,7 +285,7 @@ async fn create_favorite(
                 resource_type: AUDIT_RESOURCE_PROCESS_FAVORITE,
                 resource_id: Some(stored.id),
                 metadata: Some(audit_detail(&stored.display_name)),
-                ip: Some(client_ip),
+                ip: client_ip,
             })
             .execute(tx)
             .await?;
@@ -285,15 +299,19 @@ async fn delete_favorite(
     conn: &mut Conn,
     favorite: Uuid,
     actor: Uuid,
-    client_ip: &str,
+    client_ip: Option<&str>,
 ) -> Result<bool, RepoError> {
     conn.transaction::<bool, RepoError, _>(async |tx: &mut AsyncPgConnection| {
         set_local_timeouts(tx, TxOptions::default()).await?;
-        let deleted = diesel::delete(process_favorites::table.filter(process_favorites::id.eq(favorite)))
-            .returning((process_favorites::cluster_id, process_favorites::display_name))
-            .get_result::<(Uuid, String)>(tx)
-            .await
-            .optional()?;
+        let deleted =
+            diesel::delete(process_favorites::table.filter(process_favorites::id.eq(favorite)))
+                .returning((
+                    process_favorites::cluster_id,
+                    process_favorites::display_name,
+                ))
+                .get_result::<(Uuid, String)>(tx)
+                .await
+                .optional()?;
         // a delete that finds nothing (the second of a pair, an id that was never there) writes nothing
         let Some((cluster_id, display_name)) = deleted else {
             return Ok(false);
@@ -306,7 +324,7 @@ async fn delete_favorite(
                 resource_type: AUDIT_RESOURCE_PROCESS_FAVORITE,
                 resource_id: Some(favorite),
                 metadata: Some(audit_detail(&display_name)),
-                ip: Some(client_ip),
+                ip: client_ip,
             })
             .execute(tx)
             .await?;

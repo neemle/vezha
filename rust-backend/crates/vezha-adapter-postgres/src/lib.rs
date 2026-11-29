@@ -22,7 +22,8 @@ pub mod schema;
 pub mod tx;
 
 pub use config::{
-    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string, resolve_max_size,
+    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string,
+    refuse_tls_requirement_in, resolve_max_size,
 };
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;

@@ -52,7 +52,9 @@ impl fmt::Display for Unavailable {
         match self {
             Self::Exhausted => f.write_str("pool exhausted"),
             Self::HeldOff(None) => f.write_str("held off after a recent connect failure"),
-            Self::HeldOff(Some(cause)) => write!(f, "held off after a recent connect failure: {cause}"),
+            Self::HeldOff(Some(cause)) => {
+                write!(f, "held off after a recent connect failure: {cause}")
+            }
             Self::Connect(None) => f.write_str("connect failed"),
             Self::Connect(Some(cause)) => write!(f, "connect failed: {cause}"),
             Self::Closed => f.write_str("connection closed"),
@@ -145,7 +147,9 @@ impl From<RepoError> for vezha_application::RepoError {
     fn from(error: RepoError) -> Self {
         use vezha_application::RepoError as Port;
         match error {
-            RepoError::NotFound => Port::Internal("a row that a statement required was not found".into()),
+            RepoError::NotFound => {
+                Port::Internal("a row that a statement required was not found".into())
+            }
             RepoError::UniqueViolation { constraint } => Port::Conflict { constraint },
             RepoError::ForeignKeyViolation { constraint } => Port::Reference { constraint },
             RepoError::NotNullViolation { column } => Port::NotNull { column },
@@ -353,7 +357,12 @@ mod tests {
     #[test]
     fn serialization_failures_and_deadlocks_are_retryable() {
         assert_eq!(
-            RepoError::from(db(DatabaseErrorKind::SerializationFailure, "40001", None, None)),
+            RepoError::from(db(
+                DatabaseErrorKind::SerializationFailure,
+                "40001",
+                None,
+                None
+            )),
             RepoError::Retryable(Retryable::SerializationFailure)
         );
         assert_eq!(
@@ -412,7 +421,10 @@ mod tests {
             ("53400", unavailable(Overloaded)),
             ("57014", RepoError::Timeout),
             ("55P03", RepoError::LockNotAvailable),
-            ("40001", RepoError::Retryable(Retryable::SerializationFailure)),
+            (
+                "40001",
+                RepoError::Retryable(Retryable::SerializationFailure),
+            ),
             ("40P01", RepoError::Retryable(Retryable::Deadlock)),
         ] {
             assert_eq!(
@@ -422,7 +434,10 @@ mod tests {
             );
         }
         // and what stays unclassified: the neighbours of the classified codes
-        for state in ["22P02", "22023", "42601", "42P01", "40002", "40003", "54000", "55006", "57P04", "25001", "52000"] {
+        for state in [
+            "22P02", "22023", "42601", "42P01", "40002", "40003", "54000", "55006", "57P04",
+            "25001", "52000",
+        ] {
             let e = RepoError::from(db(DatabaseErrorKind::Unknown, state, None, None));
             assert!(
                 matches!(&e, RepoError::Internal(t) if t.contains(state)),
@@ -484,8 +499,8 @@ mod tests {
     #[test]
     fn no_state_copies_the_server_text_into_the_error_or_the_port_error() {
         for state in [
-            "22P02", "22023", "22003", "23505", "23503", "23502", "23514", "40001", "40P01", "55P03", "57014", "08001", "08006",
-            "25P02", "53300", "42883", "XX000",
+            "22P02", "22023", "22003", "23505", "23503", "23502", "23514", "40001", "40P01",
+            "55P03", "57014", "08001", "08006", "25P02", "53300", "42883", "XX000",
         ] {
             let e = RepoError::from(db(DatabaseErrorKind::Unknown, state, Some("c"), Some("k")));
             let port: vezha_application::RepoError = e.clone().into();
@@ -507,22 +522,43 @@ mod tests {
         use vezha_application::RepoError as Port;
         let map = |e: RepoError| Port::from(e);
         assert_eq!(
-            map(RepoError::UniqueViolation { constraint: Some("c".into()) }),
-            Port::Conflict { constraint: Some("c".into()) }
+            map(RepoError::UniqueViolation {
+                constraint: Some("c".into())
+            }),
+            Port::Conflict {
+                constraint: Some("c".into())
+            }
         );
         assert_eq!(
-            map(RepoError::ForeignKeyViolation { constraint: Some("f".into()) }),
-            Port::Reference { constraint: Some("f".into()) }
+            map(RepoError::ForeignKeyViolation {
+                constraint: Some("f".into())
+            }),
+            Port::Reference {
+                constraint: Some("f".into())
+            }
         );
         assert_eq!(
-            map(RepoError::NotNullViolation { column: Some("k".into()) }),
-            Port::NotNull { column: Some("k".into()) }
+            map(RepoError::NotNullViolation {
+                column: Some("k".into())
+            }),
+            Port::NotNull {
+                column: Some("k".into())
+            }
         );
         assert_eq!(map(RepoError::Timeout), Port::Timeout);
         assert_eq!(map(RepoError::LockNotAvailable), Port::LockNotAvailable);
-        assert_eq!(map(RepoError::Retryable(Retryable::Deadlock)), Port::Retryable);
-        assert_eq!(map(RepoError::Retryable(Retryable::SerializationFailure)), Port::Retryable);
-        assert_eq!(map(RepoError::Unavailable(Unavailable::Closed)), Port::ConnectionLost);
+        assert_eq!(
+            map(RepoError::Retryable(Retryable::Deadlock)),
+            Port::Retryable
+        );
+        assert_eq!(
+            map(RepoError::Retryable(Retryable::SerializationFailure)),
+            Port::Retryable
+        );
+        assert_eq!(
+            map(RepoError::Unavailable(Unavailable::Closed)),
+            Port::ConnectionLost
+        );
         for why in [
             Unavailable::Exhausted,
             Unavailable::HeldOff(None),
@@ -534,16 +570,24 @@ mod tests {
                 "no connection is the port's Unavailable"
             );
         }
-        assert_eq!(map(RepoError::Internal("x".into())), Port::Internal("x".into()));
+        assert_eq!(
+            map(RepoError::Internal("x".into())),
+            Port::Internal("x".into())
+        );
         assert!(matches!(map(RepoError::NotFound), Port::Internal(_)));
     }
 
     #[test]
     fn the_cause_of_a_connect_failure_is_in_the_text() {
-        let e = RepoError::Unavailable(Unavailable::Connect(Some("Connection refused (os error 111)".into())));
+        let e = RepoError::Unavailable(Unavailable::Connect(Some(
+            "Connection refused (os error 111)".into(),
+        )));
         assert!(e.to_string().contains("Connection refused"), "{e}");
         let e = RepoError::Unavailable(Unavailable::HeldOff(Some("Connection refused".into())));
-        assert!(e.to_string().contains("held off") && e.to_string().contains("Connection refused"), "{e}");
+        assert!(
+            e.to_string().contains("held off") && e.to_string().contains("Connection refused"),
+            "{e}"
+        );
         assert_eq!(
             RepoError::Unavailable(Unavailable::Connect(None)).to_string(),
             "database unavailable (connect failed)"

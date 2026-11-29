@@ -66,9 +66,15 @@ async fn a_write_and_its_audit_row_are_both_or_neither() {
         .await
         .unwrap();
     let refused = repository
-        .create(new_favorite(user, cluster, "pg1-atomic"), "198.51.100.1")
+        .create(
+            new_favorite(user, cluster, "pg1-atomic"),
+            Some("198.51.100.1"),
+        )
         .await;
-    assert!(matches!(refused, Err(RepoError::Internal(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(RepoError::Internal(_))),
+        "{refused:?}"
+    );
     assert!(
         repository.list(cluster).await.unwrap().is_empty(),
         "the write was rolled back with the audit row that failed"
@@ -80,7 +86,10 @@ async fn a_write_and_its_audit_row_are_both_or_neither() {
 
     // the same pattern is free: nothing of the refused create is left (no row, no index entry)
     let made = match repository
-        .create(new_favorite(user, cluster, "pg1-atomic"), "198.51.100.1")
+        .create(
+            new_favorite(user, cluster, "pg1-atomic"),
+            Some("198.51.100.1"),
+        )
         .await
         .unwrap()
     {
@@ -95,8 +104,11 @@ async fn a_write_and_its_audit_row_are_both_or_neither() {
         )
         .await
         .unwrap();
-    let refused = repository.delete(made.id, user, "198.51.100.1").await;
-    assert!(matches!(refused, Err(RepoError::Internal(_))), "{refused:?}");
+    let refused = repository.delete(made.id, user, Some("198.51.100.1")).await;
+    assert!(
+        matches!(refused, Err(RepoError::Internal(_))),
+        "{refused:?}"
+    );
     assert_eq!(
         repository.list(cluster).await.unwrap().len(),
         1,
@@ -115,11 +127,21 @@ async fn a_write_and_its_audit_row_are_both_or_neither() {
         )
         .await
         .unwrap();
-    assert!(repository
-        .create(new_favorite(user, cluster, "pg1-never"), "198.51.100.1")
-        .await
-        .is_err());
-    assert!(repository.delete(made.id, user, "198.51.100.1").await.is_err());
+    assert!(
+        repository
+            .create(
+                new_favorite(user, cluster, "pg1-never"),
+                Some("198.51.100.1")
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        repository
+            .delete(made.id, user, Some("198.51.100.1"))
+            .await
+            .is_err()
+    );
     assert_eq!(
         fixture.audit(cluster).await.len(),
         audit_before,
@@ -132,7 +154,61 @@ async fn a_write_and_its_audit_row_are_both_or_neither() {
         .unwrap();
 
     // and with nothing planted the same calls work
-    assert!(repository.delete(made.id, user, "198.51.100.1").await.unwrap());
+    assert!(
+        repository
+            .delete(made.id, user, Some("198.51.100.1"))
+            .await
+            .unwrap()
+    );
+}
+
+/// Every write of the repository runs under the in-tree transaction limits (`set_local_timeouts` first: 5 s lock, 15 s statement,
+/// 30 s idle in transaction): a trigger on the audit table stamps what the SERVER says those settings are into the row the
+/// transaction writes. Without the call the settings are the session's (`0`: no limit).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_writes_of_the_repository_run_under_the_transaction_limits() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let (fixture, user, cluster) = world(&db).await;
+    let repository = db.repository(2);
+    let mut probe = db.connection().await;
+    probe
+        .batch_execute(
+            "CREATE FUNCTION pg1_settings() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               NEW.ip := current_setting('lock_timeout') || '/' || current_setting('statement_timeout') || '/' \
+                         || current_setting('idle_in_transaction_session_timeout'); RETURN NEW; END $$; \
+             CREATE TRIGGER pg1_settings BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION pg1_settings();",
+        )
+        .await
+        .unwrap();
+    let made = match repository
+        .create(
+            new_favorite(user, cluster, "pg1-limits"),
+            Some("203.0.113.5"),
+        )
+        .await
+        .unwrap()
+    {
+        CreateOutcome::Created(row) => row,
+        CreateOutcome::Duplicate => panic!("a new pattern"),
+    };
+    assert!(
+        repository
+            .delete(made.id, user, Some("203.0.113.5"))
+            .await
+            .unwrap()
+    );
+    let trail = fixture.audit(cluster).await;
+    assert_eq!(trail.len(), 2, "{trail:?}");
+    for entry in &trail {
+        assert_eq!(
+            entry.client_ip.as_deref(),
+            Some("5s/15s/30s"),
+            "the {} ran under the limits of the in-tree transactions",
+            entry.action
+        );
+    }
 }
 
 /// QA F6: a server error whose message and detail quote the bound value (a 22P02 `invalid input syntax`, a 22023
@@ -175,7 +251,7 @@ async fn a_bound_value_never_reaches_the_error_the_caller_gets() {
             .await
             .unwrap();
         let error = repository
-            .create(new_favorite(user, cluster, SECRET), "198.51.100.1")
+            .create(new_favorite(user, cluster, SECRET), Some("198.51.100.1"))
             .await
             .expect_err("the trigger raises");
         let shown = format!("{error} | {error:?}");
@@ -200,7 +276,9 @@ async fn a_connection_killed_under_the_repository_is_replaced_for_the_next_call(
     let db = FavoritesDb::create().await;
     let (_fixture, _user, cluster) = world(&db).await;
     let pool = db.pool(2);
-    let repository = Arc::new(vezha_adapter_postgres::PgProcessFavorites::new(pool.clone()));
+    let repository = Arc::new(vezha_adapter_postgres::PgProcessFavorites::new(
+        pool.clone(),
+    ));
     assert!(repository.list(cluster).await.unwrap().is_empty());
     // find the pool's connection and kill it from outside
     let victim = {
@@ -214,5 +292,9 @@ async fn a_connection_killed_under_the_repository_is_replaced_for_the_next_call(
         .unwrap();
     // the checkout verifies the idle connection (`SELECT 1`), finds it dead and opens another: the call works
     assert!(repository.list(cluster).await.unwrap().is_empty());
-    assert_eq!(pool.stats().size, 1, "the dead connection was replaced, not added to");
+    assert_eq!(
+        pool.stats().size,
+        1,
+        "the dead connection was replaced, not added to"
+    );
 }

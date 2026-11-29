@@ -448,9 +448,12 @@ async fn connect_against_a_database_that_is_down_fails_without_leaking_the_strin
     // QA F5: the start of a process says WHY it failed (the driver's text, which holds no credential), not only the class
     match &e {
         RepoError::Unavailable(Unavailable::Connect(Some(cause))) => {
+            // the driver's own text: diesel-async keeps only the top of tokio-postgres's chain (`error communicating with the
+            // server`, `error connecting to server`, or the server's message: `db error: FATAL: password authentication failed
+            // for user ..`), never the connection string
             assert!(
-                cause.to_lowercase().contains("connect"),
-                "the cause names the connect failure: {cause}"
+                cause.to_lowercase().contains("server") || cause.to_lowercase().contains("connect"),
+                "the cause names what failed: {cause}"
             );
         }
         other => panic!("a start against a database that is down: {other:?}"),

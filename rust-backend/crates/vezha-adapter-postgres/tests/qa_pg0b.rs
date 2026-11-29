@@ -500,7 +500,10 @@ async fn qa_a_reset_or_garbage_in_the_handshake_is_a_failure_not_a_hang() {
         assert!(pool.cooling_down());
         let second = pool.get().await.err().unwrap();
         assert!(
-            matches!(second, RepoError::Unavailable(Unavailable::HeldOff(Some(_)))),
+            matches!(
+                second,
+                RepoError::Unavailable(Unavailable::HeldOff(Some(_)))
+            ),
             "{second:?}"
         );
         assert!(!format!("{second} {second:?}").contains("SECRETPW"));
@@ -819,7 +822,7 @@ async fn qa_a_bad_url_never_echoes_its_password() {
         "postgres://u:SECRETPW@h:notaport/db",
         "postgres://u:SECRETPW%ZZ@127.0.0.1:1/db",
         "postgres://u:SECRETPW@[::1/db",
-        "postgres://u:SECRETPW@127.0.0.1:1/db?sslmode=verify-full",
+        "postgres://u:SECRETPW@127.0.0.1:1/db?sslmode=prefer",
         "postgres://u:SECRETPW@127.0.0.1:1/db?connect_timeout=SECRETPW",
         "postgres://u:SECRETPW@127.0.0.1:1/db?target_session_attrs=SECRETPW",
         "postgres://u:SECRETPW@127.0.0.1:1/db?unknown_key=SECRETPW",
@@ -914,8 +917,12 @@ fn qa_config_dotnet_ssl_mode_require_is_refused_not_dropped() {
         );
     }
     // a password that LOOKS like a setting is a password
-    let got = normalize_connection_string("Host=db;Database=d;Username=u;Password=Require").unwrap();
-    assert!(got.contains("password='Require'") && got.contains("sslmode=disable"), "{got}");
+    let got =
+        normalize_connection_string("Host=db;Database=d;Username=u;Password=Require").unwrap();
+    assert!(
+        got.contains("password='Require'") && got.contains("sslmode=disable"),
+        "{got}"
+    );
     // the URL form says the same: `require`, `verify-ca`, `verify-full` fail at the start, `prefer` and `disable` pass
     for url in [
         "postgres://u@h/db?sslmode=require",
@@ -967,8 +974,10 @@ fn qa_config_options_spellings_against_the_refusal() {
     eprintln!("qa fragment -> {dial}");
 }
 
-/// `sslmode=require` (and `verify-full`) with a build that has no TLS: the connect FAILS, it is not downgraded;
-/// `prefer` (the libpq default) connects in clear, as the backend does today.
+/// `sslmode=require` (and `verify-ca`, `verify-full`) with a build that has no TLS: the configuration is REFUSED at the start
+/// (PG1, QA F2: before, the pool was built and every connect failed; the refusal is the same loud failure, earlier, with the
+/// key named and no value); `disable` and `prefer` (the libpq default, which connects in clear when the server has no TLS to
+/// offer) connect in clear, as the backend does today.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_config_sslmode_require_fails_loudly_and_prefer_connects_in_clear() {
@@ -983,24 +992,18 @@ async fn qa_config_sslmode_require_fails_loudly_and_prefer_connects_in_clear() {
         ("verify-full", false),
     ] {
         let url = format!("{base}{sep}sslmode={mode}");
+        if !must_connect {
+            let refused =
+                PgConfig::new(&url, 1).expect_err(&format!("sslmode={mode} asks for TLS"));
+            assert!(
+                refused.to_string().contains("TLS") && !refused.to_string().contains(mode),
+                "sslmode={mode}: {refused}"
+            );
+            continue;
+        }
         let pool = PgPool::build(&config(&url, 1)).unwrap();
         let got = pool.get().await;
-        assert_eq!(
-            got.is_ok(),
-            must_connect,
-            "sslmode={mode}: {:?}",
-            got.as_ref().err()
-        );
-        if !must_connect {
-            assert!(
-                matches!(
-                    got.as_ref().err(),
-                    Some(RepoError::Unavailable(Unavailable::Connect(Some(_))))
-                ),
-                "{:?}",
-                got.as_ref().err()
-            );
-        }
+        assert!(got.is_ok(), "sslmode={mode}: {:?}", got.as_ref().err());
     }
 }
 

@@ -261,7 +261,9 @@ impl ConnectGate {
                 Err(GateError::Connect(e))
             }
             Err(_) => {
-                self.remember_failure(format!("timed out after {remaining:?} connecting to the database"));
+                self.remember_failure(format!(
+                    "timed out after {remaining:?} connecting to the database"
+                ));
                 self.attempt_failed(class, true);
                 tracing::error!(limit = ?remaining, "database reconnect failed: timed out");
                 Err(GateError::TimedOut(remaining))

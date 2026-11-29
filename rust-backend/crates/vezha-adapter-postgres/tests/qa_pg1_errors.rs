@@ -57,7 +57,10 @@ async fn a_nowait_statement_and_a_lock_timeout_are_a_lock_that_could_not_be_take
     let nowait = RepoError::from(nowait);
     assert_eq!(nowait, RepoError::LockNotAvailable, "NOWAIT");
 
-    other.batch_execute("SET lock_timeout = '150ms'").await.unwrap();
+    other
+        .batch_execute("SET lock_timeout = '150ms'")
+        .await
+        .unwrap();
     let waited = clusters::table
         .find(a)
         .for_update()
@@ -70,7 +73,10 @@ async fn a_nowait_statement_and_a_lock_timeout_are_a_lock_that_could_not_be_take
     assert!(nowait.is_timeout() && waited.is_timeout());
 
     // a statement cancelled by `statement_timeout` is the other class
-    other.batch_execute("SET statement_timeout = '100ms'").await.unwrap();
+    other
+        .batch_execute("SET statement_timeout = '100ms'")
+        .await
+        .unwrap();
     let cancelled = diesel::select(common::pg_sleep(2.0))
         .execute(&mut other)
         .await
@@ -90,8 +96,12 @@ async fn a_serialization_failure_is_retryable() {
     let (owner, _a, _b) = two_clusters(&db).await;
     let mut x = db.connection().await;
     let mut y = db.connection().await;
-    x.batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE").await.unwrap();
-    y.batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE").await.unwrap();
+    x.batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .await
+        .unwrap();
+    y.batch_execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .await
+        .unwrap();
 
     async fn insert(conn: &mut AsyncPgConnection, owner: Uuid, name: &str) -> QueryResult<usize> {
         diesel::insert_into(clusters::table)
@@ -147,7 +157,9 @@ async fn a_deadlock_victim_is_retryable() {
     let mut x = db.connection().await;
     let mut y = db.connection().await;
     for conn in [&mut x, &mut y] {
-        conn.batch_execute("SET deadlock_timeout = '200ms'").await.unwrap();
+        conn.batch_execute("SET deadlock_timeout = '200ms'")
+            .await
+            .unwrap();
         conn.batch_execute("BEGIN").await.unwrap();
     }
     async fn lock(conn: &mut AsyncPgConnection, id: Uuid) -> Result<(), RepoError> {
@@ -242,16 +254,25 @@ fn public_headers(source: &str) -> Vec<String> {
         if line.starts_with("#[cfg(test)]") {
             break;
         }
-        let is_item = ["pub fn ", "pub async fn ", "pub use ", "pub type ", "pub const fn "]
-            .iter()
-            .any(|p| line.starts_with(p));
+        let is_item = [
+            "pub fn ",
+            "pub async fn ",
+            "pub use ",
+            "pub type ",
+            "pub const fn ",
+        ]
+        .iter()
+        .any(|p| line.starts_with(p));
         if is_item {
             let mut text = String::new();
             let mut j = i;
             loop {
                 text.push_str(lines[j].trim());
                 text.push(' ');
-                if lines[j].contains('{') || lines[j].trim_end().ends_with(';') || j + 1 >= lines.len() {
+                if lines[j].contains('{')
+                    || lines[j].trim_end().ends_with(';')
+                    || j + 1 >= lines.len()
+                {
                     break;
                 }
                 j += 1;
@@ -323,9 +344,27 @@ fn the_repository_logs_and_prints_nothing() {
     let code: String = SOURCES
         .iter()
         .find(|(f, _)| *f == "favorites.rs")
-        .map(|(_, s)| s.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n"))
+        .map(|(_, s)| {
+            s.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
         .unwrap();
-    for word in ["tracing::", "println!", "eprintln!", "dbg!", "log::info", "log::warn", "log::error", "log::debug", "info!(", "warn!(", "error!(", "debug!("] {
+    for word in [
+        "tracing::",
+        "println!",
+        "eprintln!",
+        "dbg!",
+        "log::info",
+        "log::warn",
+        "log::error",
+        "log::debug",
+        "info!(",
+        "warn!(",
+        "error!(",
+        "debug!(",
+    ] {
         assert!(!code.contains(word), "favorites.rs: `{word}`");
     }
 }

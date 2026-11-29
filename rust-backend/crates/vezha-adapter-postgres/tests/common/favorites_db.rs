@@ -38,7 +38,9 @@ pub fn baseline_schema_sql() -> &'static str {
         .expect("the schema constant");
     let rest = &BACKEND_SCHEMA_SOURCE[at..];
     let start = rest.find("r#\"").expect("a raw string") + 3;
-    let end = rest[start..].find("\"#;").expect("the end of the raw string");
+    let end = rest[start..]
+        .find("\"#;")
+        .expect("the end of the raw string");
     &rest[start..start + end]
 }
 
@@ -205,34 +207,42 @@ impl FavoritesFixture for RealFavoritesFixture {
 
     async fn audit(&self, cluster: Uuid) -> Vec<AuditEntry> {
         let mut conn = self.conn.lock().await;
-        let rows: Vec<(Uuid, String, String, Option<Uuid>, Option<serde_json::Value>, Option<String>)> =
-            audit_log::table
-                .filter(audit_log::cluster_id.eq(cluster))
-                .order((audit_log::created_at.asc(), audit_log::action.asc()))
-                .select((
-                    audit_log::actor_id,
-                    audit_log::action,
-                    audit_log::resource_type,
-                    audit_log::resource_id,
-                    audit_log::metadata,
-                    audit_log::ip,
-                ))
-                .load(&mut *conn)
-                .await
-                .expect("read the audit rows");
+        let rows: Vec<(
+            Uuid,
+            String,
+            String,
+            Option<Uuid>,
+            Option<serde_json::Value>,
+            Option<String>,
+        )> = audit_log::table
+            .filter(audit_log::cluster_id.eq(cluster))
+            .order((audit_log::created_at.asc(), audit_log::action.asc()))
+            .select((
+                audit_log::actor_id,
+                audit_log::action,
+                audit_log::resource_type,
+                audit_log::resource_id,
+                audit_log::metadata,
+                audit_log::ip,
+            ))
+            .load(&mut *conn)
+            .await
+            .expect("read the audit rows");
         rows.into_iter()
-            .map(|(actor_id, action, resource_type, resource_id, metadata, ip)| AuditEntry {
-                actor_id,
-                action,
-                resource_type,
-                resource_id,
-                name: metadata
-                    .as_ref()
-                    .and_then(|m| m.get("name"))
-                    .and_then(|n| n.as_str())
-                    .map(str::to_owned),
-                client_ip: ip,
-            })
+            .map(
+                |(actor_id, action, resource_type, resource_id, metadata, ip)| AuditEntry {
+                    actor_id,
+                    action,
+                    resource_type,
+                    resource_id,
+                    name: metadata
+                        .as_ref()
+                        .and_then(|m| m.get("name"))
+                        .and_then(|n| n.as_str())
+                        .map(str::to_owned),
+                    client_ip: ip,
+                },
+            )
             .collect()
     }
 

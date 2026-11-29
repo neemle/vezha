@@ -278,7 +278,9 @@ fn pool_error<E: fmt::Display>(
         managed::PoolError::Timeout(managed::TimeoutType::Wait) | managed::PoolError::Closed => {
             RepoError::Unavailable(Unavailable::Exhausted)
         }
-        managed::PoolError::Timeout(_) => RepoError::Unavailable(Unavailable::Connect(last_failure)),
+        managed::PoolError::Timeout(_) => {
+            RepoError::Unavailable(Unavailable::Connect(last_failure))
+        }
         // the failure the window stands for is the cause of every caller that was refused because of it
         managed::PoolError::Backend(GateError::HeldOff | GateError::Shared) => {
             RepoError::Unavailable(Unavailable::HeldOff(last_failure))
@@ -524,7 +526,9 @@ mod tests {
             RepoError::Unavailable(Unavailable::Connect(cause()))
         );
         assert_eq!(
-            map(P::Backend(GateError::<String>::TimedOut(Duration::from_secs(2)))),
+            map(P::Backend(GateError::<String>::TimedOut(
+                Duration::from_secs(2)
+            ))),
             RepoError::Unavailable(Unavailable::Connect(cause()))
         );
         // ... and has its own text when no record exists
@@ -538,7 +542,9 @@ mod tests {
             )))
         );
         assert_eq!(
-            alone(P::Backend(GateError::<String>::TimedOut(Duration::from_secs(2)))),
+            alone(P::Backend(GateError::<String>::TimedOut(
+                Duration::from_secs(2)
+            ))),
             RepoError::Unavailable(Unavailable::Connect(Some(
                 "timed out after 2s connecting to the database".to_string()
             )))
@@ -547,9 +553,6 @@ mod tests {
             alone(P::Backend(GateError::HeldOff)),
             RepoError::Unavailable(Unavailable::HeldOff(None))
         );
-        assert!(matches!(
-            map(P::NoRuntimeSpecified),
-            RepoError::Internal(_)
-        ));
+        assert!(matches!(map(P::NoRuntimeSpecified), RepoError::Internal(_)));
     }
 }

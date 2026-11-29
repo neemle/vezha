@@ -39,7 +39,10 @@ fn declared() -> Vec<(String, Vec<(String, String, bool)>)> {
         } else if line == "    }" {
             tables.push(current.take().expect("an open table"));
         } else if let Some((column, ty)) = t.trim_end_matches(',').split_once(" -> ") {
-            let (ty, nullable) = match ty.strip_prefix("Nullable<").and_then(|r| r.strip_suffix('>')) {
+            let (ty, nullable) = match ty
+                .strip_prefix("Nullable<")
+                .and_then(|r| r.strip_suffix('>'))
+            {
                 Some(inner) => (inner, true),
                 None => (ty, false),
             };
@@ -49,13 +52,15 @@ fn declared() -> Vec<(String, Vec<(String, String, bool)>)> {
                 "Int4" => "integer",
                 "Timestamptz" => "timestamp with time zone",
                 "Jsonb" => "jsonb",
-                other => panic!("schema.rs uses the type `{other}`: teach this reader its information_schema name"),
+                other => panic!(
+                    "schema.rs uses the type `{other}`: teach this reader its information_schema name"
+                ),
             };
-            current
-                .as_mut()
-                .expect("a column inside a table")
-                .1
-                .push((column.to_string(), sql.to_string(), nullable));
+            current.as_mut().expect("a column inside a table").1.push((
+                column.to_string(),
+                sql.to_string(),
+                nullable,
+            ));
         }
     }
     tables
@@ -68,15 +73,27 @@ fn the_reader_of_the_declarations_finds_every_table_and_column() {
     assert_eq!(names, ["audit_log", "clusters", "process_favorites"]);
     let columns = |t: &str| tables.iter().find(|(n, _)| n == t).unwrap().1.len();
     assert_eq!(
-        (columns("audit_log"), columns("clusters"), columns("process_favorites")),
+        (
+            columns("audit_log"),
+            columns("clusters"),
+            columns("process_favorites")
+        ),
         (10, 8, 6)
     );
     // the types and the nullability are read, not assumed
     let audit = &tables[0].1;
     assert!(audit.contains(&("resource_id".into(), "uuid".into(), true)));
     assert!(audit.contains(&("metadata".into(), "jsonb".into(), true)));
-    assert!(audit.contains(&("created_at".into(), "timestamp with time zone".into(), false)));
-    assert!(tables[1].1.contains(&("offline_threshold_seconds".into(), "integer".into(), false)));
+    assert!(audit.contains(&(
+        "created_at".into(),
+        "timestamp with time zone".into(),
+        false
+    )));
+    assert!(
+        tables[1]
+            .1
+            .contains(&("offline_threshold_seconds".into(), "integer".into(), false))
+    );
 }
 
 #[test]
@@ -85,7 +102,11 @@ fn the_baseline_schema_is_the_one_text_the_backend_runs() {
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS process_favorites"));
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS audit_log"));
     assert!(sql.contains("CREATE TABLE IF NOT EXISTS clusters"));
-    assert!(sql.len() > 10_000, "the whole script, not a fragment: {} bytes", sql.len());
+    assert!(
+        sql.len() > 10_000,
+        "the whole script, not a fragment: {} bytes",
+        sql.len()
+    );
 }
 
 #[derive(QueryableByName)]
