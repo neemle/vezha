@@ -84,10 +84,9 @@ fn args(command: &[Vec<u8>]) -> Vec<String> {
 }
 
 async fn frame(event: axum::response::sse::Event) -> String {
-    let response = axum::response::sse::Sse::new(futures_util::stream::iter([Ok::<_, Infallible>(
-        event,
-    )]))
-    .into_response();
+    let response =
+        axum::response::sse::Sse::new(futures_util::stream::iter([Ok::<_, Infallible>(event)]))
+            .into_response();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("the frame");
@@ -115,7 +114,12 @@ async fn golden_the_telemetry_write_is_one_set_with_the_key_the_protobuf_bytes_a
     let sample = sample(server);
     publish_telemetry_to_redis(&hub, &cache, server, &sample).await;
     let sent = stub.recorded();
-    assert_eq!(sent.len(), 1, "exactly one command: {:?}", sent.iter().map(|c| args(c)).collect::<Vec<_>>());
+    assert_eq!(
+        sent.len(),
+        1,
+        "exactly one command: {:?}",
+        sent.iter().map(|c| args(c)).collect::<Vec<_>>()
+    );
     let command = &sent[0];
     assert_eq!(command.len(), 5);
     assert_eq!(command[0], b"SET");
@@ -123,11 +127,21 @@ async fn golden_the_telemetry_write_is_one_set_with_the_key_the_protobuf_bytes_a
         command[1],
         b"vezha:telemetry:0f8fad5b-d9cb-469f-a165-70867728950e"
     );
-    assert_eq!(command[2], sample.encode_to_vec(), "the value is the encoded sample, byte for byte");
+    assert_eq!(
+        command[2],
+        sample.encode_to_vec(),
+        "the value is the encoded sample, byte for byte"
+    );
     assert_eq!(command[3], b"EX");
     assert_eq!(command[4], b"30");
     // a second sample of the same server is a second SET of the same key (an overwrite, a new time to live)
-    publish_telemetry_to_redis(&hub, &cache, server, &grpc::TelemetrySample { seq: 42, ..sample }).await;
+    publish_telemetry_to_redis(
+        &hub,
+        &cache,
+        server,
+        &grpc::TelemetrySample { seq: 42, ..sample },
+    )
+    .await;
     assert_eq!(stub.set_count(&telemetry_key(server)), 2);
     assert_eq!(stub.recorded().len(), 2, "nothing but the two SETs");
 }
@@ -141,7 +155,11 @@ async fn golden_a_redis_error_on_the_write_is_a_warning_that_names_the_server_an
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     publish_telemetry_to_redis(&hub, &cache, server, &sample(server)).await;
-    assert_eq!(stub.recorded().len(), 1, "the SET was sent once, not retried");
+    assert_eq!(
+        stub.recorded().len(),
+        1,
+        "the SET was sent once, not retried"
+    );
     let lines: Vec<String> = crate::enrolment_otp_tests::capture_warnings()
         .text()
         .lines()
@@ -162,7 +180,11 @@ async fn golden_a_redis_error_on_the_write_is_a_warning_that_names_the_server_an
     // O2b DIFFERENCE (B11): the text of the error is the adapter's fixed vocabulary. On the code before O2b the line carried the client's own
     // message, which holds part of the server's reply ("simulated failure" is the stub's); it must carry no key, no address and no reply
     for leak in ["vezha:telemetry", "127.0.0.1", "simulated failure"] {
-        assert!(!lines[0].contains(leak), "the line leaks {leak}: {}", lines[0]);
+        assert!(
+            !lines[0].contains(leak),
+            "the line leaks {leak}: {}",
+            lines[0]
+        );
     }
     assert!(
         lines[0].contains("cache unavailable: the server answered with the error ERR"),
@@ -254,7 +276,10 @@ async fn golden_an_error_a_garbage_value_and_a_hang_are_no_sample() {
     let stub = RedisStub::start().await;
     let cache = cache_on(&stub).await;
     stub.error_gets();
-    assert_eq!(crate::read_telemetry_from_redis(&cache, Uuid::new_v4()).await, None);
+    assert_eq!(
+        crate::read_telemetry_from_redis(&cache, Uuid::new_v4()).await,
+        None
+    );
     // a value that is not a sample
     let stub = RedisStub::start().await;
     let cache = cache_on(&stub).await;
@@ -262,7 +287,10 @@ async fn golden_an_error_a_garbage_value_and_a_hang_are_no_sample() {
     stub.put_blob(&telemetry_key(server), vec![0xff, 0xff, 0xff, 0xff]);
     assert_eq!(crate::read_telemetry_from_redis(&cache, server).await, None);
     // no cache at all
-    assert_eq!(crate::read_telemetry_from_redis(&no_cache(), Uuid::new_v4()).await, None);
+    assert_eq!(
+        crate::read_telemetry_from_redis(&no_cache(), Uuid::new_v4()).await,
+        None
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -292,7 +320,10 @@ async fn golden_the_live_stream_reads_redis_only_when_the_hub_has_no_sample() {
     // the hub has none: the event is built from the Redis sample
     let text = frame(crate::build_sse_event(&hub, &cache, server, SECTIONS, true).await).await;
     assert!(text.starts_with("data: {"), "{text}");
-    assert!(text.contains("\"seq\":41") && text.contains("cpu.usage_percent"), "{text}");
+    assert!(
+        text.contains("\"seq\":41") && text.contains("cpu.usage_percent"),
+        "{text}"
+    );
     assert_eq!(stub.recorded().len(), 1, "one GET");
 }
 
@@ -320,23 +351,95 @@ const VECTORS: [(u128, &str, i64, u64, &str); 20] = [
     (1, "", 0, 150, "e3b0c44298fc1c149afbf4c8996fb924"),
     (2, "a", 0, 150, "ca978112ca1bbdcafac231b39a23dc4d"),
     (3, "abc", 100, 250, "ba7816bf8f01cfea414140de5dae2223"),
-    (4, "00000000000000000000000000000001", -100, 50, "e0cca2965509df678c8064f5e0b90760"),
-    (5, "00000000000000000000000000000002", -119, 31, "d2b1f1d83f0ad4f52dec8a1e2091f5c9"),
-    (6, "ffffffffffffffffffffffffffffffff", 120, 270, "352302489bc2fcf025cf00cda8308033"),
-    (7, "nonce with spaces", -120, 30, "8e192ecee88a656353b07586bbea188e"),
-    (8, "\u{fc}n\u{ef}c\u{f6}d\u{e9}-nonce", 0, 150, "9b1898eb6443bb9220a4104c1357c1e9"),
-    (9, "0123456789abcdef0123456789abcdef", -10_000, 30, "3eb1bd439947eb762998e566ccc2e099"),
-    (10, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 10_000, 270, "22a48051594c1949deed7040850c1f0f"),
-    (11, "dGVzdC1ub25jZS1iYXNlNjQ=", 0, 150, "204d58b89d8ae51aeeca1cb5f0fd8262"),
+    (
+        4,
+        "00000000000000000000000000000001",
+        -100,
+        50,
+        "e0cca2965509df678c8064f5e0b90760",
+    ),
+    (
+        5,
+        "00000000000000000000000000000002",
+        -119,
+        31,
+        "d2b1f1d83f0ad4f52dec8a1e2091f5c9",
+    ),
+    (
+        6,
+        "ffffffffffffffffffffffffffffffff",
+        120,
+        270,
+        "352302489bc2fcf025cf00cda8308033",
+    ),
+    (
+        7,
+        "nonce with spaces",
+        -120,
+        30,
+        "8e192ecee88a656353b07586bbea188e",
+    ),
+    (
+        8,
+        "\u{fc}n\u{ef}c\u{f6}d\u{e9}-nonce",
+        0,
+        150,
+        "9b1898eb6443bb9220a4104c1357c1e9",
+    ),
+    (
+        9,
+        "0123456789abcdef0123456789abcdef",
+        -10_000,
+        30,
+        "3eb1bd439947eb762998e566ccc2e099",
+    ),
+    (
+        10,
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        10_000,
+        270,
+        "22a48051594c1949deed7040850c1f0f",
+    ),
+    (
+        11,
+        "dGVzdC1ub25jZS1iYXNlNjQ=",
+        0,
+        150,
+        "204d58b89d8ae51aeeca1cb5f0fd8262",
+    ),
     (12, "a:b:c", 0, 150, "b0ee04f880c4ff4261479e2e7822b741"),
-    (13, "vezha:hello-nonce", 0, 150, "778c4da4a58de8b8a233475d086a395e"),
-    (14, "12345678-1234-5678-1234-567812345678", 0, 150, "749408f8a9da785412c79bcdefaacb92"),
+    (
+        13,
+        "vezha:hello-nonce",
+        0,
+        150,
+        "778c4da4a58de8b8a233475d086a395e",
+    ),
+    (
+        14,
+        "12345678-1234-5678-1234-567812345678",
+        0,
+        150,
+        "749408f8a9da785412c79bcdefaacb92",
+    ),
     (15, "x", 0, 150, "2d711642b726b04401627ca9fbac32f5"),
     (16, "xx", 0, 150, "5dde896887f6754c9b15bfe3a441ae48"),
     (17, "0", 0, 150, "5feceb66ffc86f38d952786c6d696c79"),
-    (18, "11111111111111111111111111111111", 0, 150, "8a83665f3798727f14f92ad0e6c99fda"),
+    (
+        18,
+        "11111111111111111111111111111111",
+        0,
+        150,
+        "8a83665f3798727f14f92ad0e6c99fda",
+    ),
     (19, "tab\tnonce", 0, 150, "6c3e569e9aef9dc89c20931bb6d1b517"),
-    (20, "the quick brown fox jumps over the lazy dog", 0, 150, "05c6e08f1d9fdafa03147fcb8f82f124"),
+    (
+        20,
+        "the quick brown fox jumps over the lazy dog",
+        0,
+        150,
+        "05c6e08f1d9fdafa03147fcb8f82f124",
+    ),
 ];
 
 fn guard_over(cache: Cache) -> ReplayGuard {
@@ -350,7 +453,11 @@ async fn golden_the_nonce_claim_is_one_set_nx_ex_with_the_key_of_the_vector_tabl
         let stub = RedisStub::start().await;
         let guard = guard_over(cache_on(&stub).await);
         let server = Uuid::from_u128(server);
-        assert_eq!(guard.admit(server, nonce, T0 + delta).await, Ok(()), "{nonce:?}");
+        assert_eq!(
+            guard.admit(server, nonce, T0 + delta).await,
+            Ok(()),
+            "{nonce:?}"
+        );
         let sent = stub.recorded();
         assert_eq!(sent.len(), 1, "{nonce:?}: exactly one command");
         assert_eq!(
@@ -408,9 +515,15 @@ async fn golden_the_same_claim_on_another_replica_is_a_replay_and_a_failed_one_i
     let b = guard_over(cache_on(&stub).await);
     let server = Uuid::from_u128(7);
     assert_eq!(a.admit_closed(server, "shared", T0).await, Ok(()));
-    assert_eq!(b.admit(server, "shared", T0).await, Err(crate::nonce_cache::Replayed));
+    assert_eq!(
+        b.admit(server, "shared", T0).await,
+        Err(crate::nonce_cache::Replayed)
+    );
     assert_eq!(b.redis_counters(), (1, 0));
-    assert_eq!(b.admit_closed(server, "shared", T0).await, Err(Refused::Replayed));
+    assert_eq!(
+        b.admit_closed(server, "shared", T0).await,
+        Err(Refused::Replayed)
+    );
     // the layer fails: open admits (counted, paused), closed refuses (counted, asked again)
     stub.error_sets();
     assert_eq!(a.admit(server, "fresh-open", T0).await, Ok(()));
@@ -424,8 +537,14 @@ async fn golden_the_same_claim_on_another_replica_is_a_replay_and_a_failed_one_i
     let local = guard_over(no_cache());
     assert_eq!(local.admit(server, "n1", T0).await, Ok(()));
     assert_eq!(local.admit_closed(server, "n2", T0).await, Ok(()));
-    assert_eq!(local.admit(server, "n1", T0).await, Err(crate::nonce_cache::Replayed));
-    assert_eq!(local.admit_closed(server, "n2", T0).await, Err(Refused::Replayed));
+    assert_eq!(
+        local.admit(server, "n1", T0).await,
+        Err(crate::nonce_cache::Replayed)
+    );
+    assert_eq!(
+        local.admit_closed(server, "n2", T0).await,
+        Err(Refused::Replayed)
+    );
     assert_eq!(local.redis_counters(), (0, 0));
 }
 

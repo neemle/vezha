@@ -32,7 +32,14 @@ async fn poll_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn state_over(pool: PgPool) -> GrpcRuntimeState {
-    GrpcRuntimeState::new(pool, AgentHub::new(), None, crate::redis_stub::disabled_cache(), None).with_db_call_limit(BOUND)
+    GrpcRuntimeState::new(
+        pool,
+        AgentHub::new(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    )
+    .with_db_call_limit(BOUND)
 }
 
 /// A tick on a connection that is up and never answers a statement ends at the bound with the

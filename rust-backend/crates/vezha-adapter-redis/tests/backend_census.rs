@@ -209,7 +209,11 @@ fn the_variable_is_redis_connection_and_unset_means_a_disabled_cache() {
         "match vezha_adapter_redis::RedisCache::connect(&addr).await { Some(cache) => Arc::new(cache), None => Arc::new(vezha_adapter_redis::DisabledCache), }"
     )));
     // and the old connect (the loop of four attempts, the client called by hand) is gone
-    for gone in ["for backoff_secs in", "ConnectionManager::new", "connect_redis_at"] {
+    for gone in [
+        "for backoff_secs in",
+        "ConnectionManager::new",
+        "connect_redis_at",
+    ] {
         assert!(!text.contains(&squash(gone)), "{gone}");
     }
 }

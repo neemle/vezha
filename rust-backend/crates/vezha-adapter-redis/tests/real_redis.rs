@@ -611,9 +611,16 @@ async fn nothing_listening_is_a_cache_that_is_not_connected_and_says_unavailable
     let cache = RedisCache::connect("127.0.0.1:1")
         .await
         .expect("a cache, not connected");
-    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
     assert!(!cache.is_connected());
-    assert_eq!(unavailable_text(cache.latest_telemetry(fresh_id()).await), "not connected");
+    assert_eq!(
+        unavailable_text(cache.latest_telemetry(fresh_id()).await),
+        "not connected"
+    );
 }
 
 // ------------------------------------------------------------------------------- the bound and the recovery (a proxy)

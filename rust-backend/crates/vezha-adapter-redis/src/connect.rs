@@ -147,7 +147,10 @@ impl Link {
 }
 
 /// One attempt, bounded: `Err` carries the reason in the adapter's vocabulary.
-async fn attempt(client: &redis::Client, policy: &ConnectPolicy) -> Result<ConnectionManager, String> {
+async fn attempt(
+    client: &redis::Client,
+    policy: &ConnectPolicy,
+) -> Result<ConnectionManager, String> {
     let connecting = ConnectionManager::new_with_config(client.clone(), policy.manager_config());
     match tokio::time::timeout(policy.attempt_timeout + ATTEMPT_MARGIN, connecting).await {
         Ok(Ok(manager)) => Ok(manager),

@@ -935,7 +935,11 @@ async fn a_redis_that_never_answers_no_longer_pins_the_business_pool_through_the
     // a read ends at the adapter's bound as `unavailable`, where a disabled cache would answer `not configured` at once
     assert!(
         matches!(
-            app.state.ports.cache.latest_telemetry(uuid::Uuid::nil()).await,
+            app.state
+                .ports
+                .cache
+                .latest_telemetry(uuid::Uuid::nil())
+                .await,
             Err(vezha_application::CacheError::Unavailable(_))
         ),
         "the app connected to the silent Redis"

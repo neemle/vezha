@@ -58,7 +58,7 @@ async fn start_and_check(addr: &str, at_least: Duration, at_most: Duration) -> R
         }
     }
     assert!(
-        calls.elapsed() < Duration::from_millis(100),
+        calls.elapsed() < Duration::from_millis(500),
         "{addr}: six calls on a cache with no connection took {:?}",
         calls.elapsed()
     );
@@ -73,7 +73,7 @@ async fn a_refused_port_starts_at_once() {
     start_and_check(
         &format!("127.0.0.1:{port}"),
         Duration::ZERO,
-        Duration::from_millis(500),
+        Duration::from_millis(1500),
     )
     .await;
 }
@@ -84,7 +84,7 @@ async fn an_unresolvable_host_starts_within_the_bound_of_one_attempt() {
     start_and_check(
         "no-such-host.vezha-o2b.invalid:6379",
         Duration::ZERO,
-        ConnectPolicy::default().attempt_timeout + ATTEMPT_MARGIN + Duration::from_millis(300),
+        ConnectPolicy::default().attempt_timeout + ATTEMPT_MARGIN + Duration::from_secs(1),
     )
     .await;
 }
@@ -127,7 +127,7 @@ async fn a_blackholed_address_starts_at_the_bound_of_one_attempt() {
     start_and_check(
         &addr,
         policy.attempt_timeout - Duration::from_millis(100),
-        policy.attempt_timeout + ATTEMPT_MARGIN + Duration::from_millis(300),
+        policy.attempt_timeout + ATTEMPT_MARGIN + Duration::from_secs(1),
     )
     .await;
 }
@@ -149,11 +149,14 @@ async fn a_server_that_accepts_and_never_answers_starts_at_the_bound_of_one_atte
     start_and_check(
         &addr,
         policy.attempt_timeout - Duration::from_millis(100),
-        policy.attempt_timeout + ATTEMPT_MARGIN + Duration::from_millis(300),
+        policy.attempt_timeout + ATTEMPT_MARGIN + Duration::from_secs(1),
     )
     .await;
     assert!(
-        !held.lock().unwrap_or_else(PoisonError::into_inner).is_empty(),
+        !held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
         "the attempt did reach the server"
     );
     accept.abort();

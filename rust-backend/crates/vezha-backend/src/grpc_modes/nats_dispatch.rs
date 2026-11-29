@@ -25,7 +25,8 @@ pub(super) async fn publish_telemetry_to_redis(
             // no cache in this deployment (`REDIS_CONNECTION` unset): nothing to publish, nothing to say (the sample is in the hub)
             Err(vezha_application::CacheError::NotConfigured) => true,
             Err(e) => {
-                if let Some(held_back) = hub.redis_publish_failed_log.due(std::time::Instant::now()) {
+                if let Some(held_back) = hub.redis_publish_failed_log.due(std::time::Instant::now())
+                {
                     warn!(%e, %server_id, held_back, "failed to publish telemetry to Redis");
                 }
                 false

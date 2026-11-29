@@ -1208,7 +1208,9 @@ impl AgentHub {
             ),
             nats_publish_gate: PublishGate::new(NATS_PUBLISH_BOUND),
             redis_publish_gate: PublishGate::new(REDIS_PUBLISH_BOUND),
-            redis_publish_failed_log: crate::log_gate::IntervalGate::new(StdDuration::from_secs(30)),
+            redis_publish_failed_log: crate::log_gate::IntervalGate::new(StdDuration::from_secs(
+                30,
+            )),
             #[cfg(test)]
             stream_cleanups: AtomicU64::new(0),
             #[cfg(test)]

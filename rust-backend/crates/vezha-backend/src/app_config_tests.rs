@@ -699,8 +699,10 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
             // no `REDIS_CONNECTION`: the process cache is the disabled one (VEZHA-36 O2b; it was `redis_conn: None`)
             let cache_answer = state.ports.cache.latest_telemetry(uuid::Uuid::nil()).await;
             anyhow::ensure!(
-                matches!(cache_answer, Err(vezha_application::CacheError::NotConfigured))
-                    && state.nats_client.is_none(),
+                matches!(
+                    cache_answer,
+                    Err(vezha_application::CacheError::NotConfigured)
+                ) && state.nats_client.is_none(),
                 "Redis/NATS must be unset"
             );
             anyhow::ensure!(state.smtp_config.is_none(), "SMTP must be unset");

@@ -429,11 +429,9 @@ impl ReplayGuard {
         // the claim through the port (VEZHA-36 O2b; the command is `SET vezha:hello-nonce:{server}:{hex(digest)} 1 NX EX seconds`, which
         // the adapter owns): `digest` is the first 16 bytes of the SHA-256 of the nonce, computed here
         let digest = nonce_key(nonce);
-        let claim = self.cache.claim_hello_nonce(
-            server,
-            &digest,
-            Duration::from_secs(seconds),
-        );
+        let claim = self
+            .cache
+            .claim_hello_nonce(server, &digest, Duration::from_secs(seconds));
         match tokio::time::timeout(bound, claim).await {
             // set: nobody had it
             Ok(Ok(vezha_application::NonceClaim::Fresh)) => Ok(()),

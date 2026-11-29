@@ -130,7 +130,13 @@ async fn a_statement_error_the_bare_text_and_a_pool_refusal_are_not_a_closed_con
         tokio::time::sleep(StdDuration::from_millis(10)).await;
     }
     let app = crate::http_harness::TestApp::unconnected().await;
-    let runtime = GrpcRuntimeState::new(pool, app.state.agent_hub.clone(), None, crate::redis_stub::disabled_cache(), None);
+    let runtime = GrpcRuntimeState::new(
+        pool,
+        app.state.agent_hub.clone(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    );
     let Err(refused) = runtime.db().await else {
         panic!("a pool that cannot connect hands out no client");
     };

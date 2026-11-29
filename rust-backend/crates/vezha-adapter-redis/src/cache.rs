@@ -150,7 +150,7 @@ impl CacheStore for RedisCache {
         self.bounded(move |mut connection| async move {
             command.query_async::<()>(&mut connection).await
         })
-            .await
+        .await
     }
 
     async fn latest_telemetry(&self, server: Uuid) -> Result<Option<Bytes>, CacheError> {
@@ -183,9 +183,7 @@ impl CacheStore for RedisCache {
             .arg(ttl_seconds(ttl));
         let reply: Option<String> = self
             .bounded(move |mut connection| async move {
-                command
-                    .query_async::<Option<String>>(&mut connection)
-                    .await
+                command.query_async::<Option<String>>(&mut connection).await
             })
             .await?;
         Ok(match reply {

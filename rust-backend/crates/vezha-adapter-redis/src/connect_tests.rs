@@ -61,7 +61,8 @@ fn what_is_logged_has_no_userinfo_and_no_query() {
 // ----------------------------------------------------------------------------------------------------- the policy
 
 #[test]
-fn the_default_policy_is_an_attempt_of_two_seconds_pauses_of_a_quarter_to_two_seconds_and_no_retries_of_the_manager() {
+fn the_default_policy_is_an_attempt_of_two_seconds_pauses_of_a_quarter_to_two_seconds_and_no_retries_of_the_manager()
+ {
     let policy = ConnectPolicy::default();
     assert_eq!(policy.attempt_timeout, Duration::from_secs(2));
     assert_eq!(policy.first_pause, Duration::from_millis(250));
@@ -138,7 +139,9 @@ async fn the_loop_keeps_going_for_ever_with_growing_pauses_until_an_attempt_work
     // the caller made failure 1; the loop made 2..=10 (nine failed attempts, the ninth of them was attempt 9, then attempt 10 works)
     assert_eq!(said.len(), 9);
     assert_eq!(
-        said.iter().map(|(_, failures, _)| *failures).collect::<Vec<_>>(),
+        said.iter()
+            .map(|(_, failures, _)| *failures)
+            .collect::<Vec<_>>(),
         (2..=10).collect::<Vec<_>>()
     );
     assert_eq!(
@@ -146,7 +149,10 @@ async fn the_loop_keeps_going_for_ever_with_growing_pauses_until_an_attempt_work
         vec![500, 1000, 2000, 2000, 2000, 2000, 2000, 2000, 2000]
     );
     // 250 + 500 + 1000 + 2000 x 7 before the tenth attempt: the pause before attempt k is `pause_after(k)`
-    assert_eq!(started.elapsed(), Duration::from_millis(250 + 500 + 1000 + 2000 * 7));
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(250 + 500 + 1000 + 2000 * 7)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -201,7 +207,11 @@ async fn nothing_listening_returns_a_cache_that_says_unavailable_at_once_and_kee
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(before.elapsed(), Duration::ZERO, "a call on a cache with no connection waits for nothing");
+    assert_eq!(
+        before.elapsed(),
+        Duration::ZERO,
+        "a call on a cache with no connection waits for nothing"
+    );
     // it is still trying: after a minute of (virtual) time it has made attempts and is still not connected
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(!cache.is_connected());
@@ -287,7 +297,10 @@ async fn the_log_names_the_address_without_its_secrets() {
         text.contains("Redis connect failed; the cache answers `unavailable` and keeps trying in the background"),
         "{text}"
     );
-    assert!(text.contains("Redis connect failed; retrying in the background"), "{text}");
+    assert!(
+        text.contains("Redis connect failed; retrying in the background"),
+        "{text}"
+    );
     assert!(text.contains("Redis address is not usable"), "{text}");
     assert!(text.contains("redis://127.0.0.77:1/0"), "{text}");
     assert!(
@@ -298,7 +311,10 @@ async fn the_log_names_the_address_without_its_secrets() {
         assert!(!text.contains(secret), "the log holds {secret}: {text}");
     }
     // a dozen lines at most for a long outage: the lines of the background loop are those of the power-of-two failures
-    let retrying = text.lines().filter(|l| l.contains("retrying in the background")).count();
+    let retrying = text
+        .lines()
+        .filter(|l| l.contains("retrying in the background"))
+        .count();
     assert!((2..=8).contains(&retrying), "{retrying} lines: {text}");
     assert!(!cache.is_connected());
 }

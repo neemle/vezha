@@ -869,7 +869,8 @@ async fn a_healthy_shared_layer_admits_once_for_a_call_that_fails_closed() {
     );
 
     let (cache, _) = cache_at(T0);
-    let local_only = super::nonce_cache::ReplayGuard::with_cache(cache, crate::redis_stub::disabled_cache());
+    let local_only =
+        super::nonce_cache::ReplayGuard::with_cache(cache, crate::redis_stub::disabled_cache());
     assert_eq!(
         local_only.admit_closed(server(1), &nonce(1), T0).await,
         Ok(())

@@ -75,7 +75,13 @@ async fn admit(
     server: Uuid,
     capabilities: Vec<String>,
 ) -> (Option<Uuid>, grpc::Welcome) {
-    let state = GrpcRuntimeState::new(rig.pool.clone(), AgentHub::new(), None, crate::redis_stub::disabled_cache(), None);
+    let state = GrpcRuntimeState::new(
+        rig.pool.clone(),
+        AgentHub::new(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    );
     let mut hello = default_hello(server);
     hello.capabilities = capabilities;
     resolve_admission(&rig.db, &hello, None, None, &state.hello_replay, None)

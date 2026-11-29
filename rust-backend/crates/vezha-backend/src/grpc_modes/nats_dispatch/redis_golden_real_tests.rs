@@ -34,7 +34,10 @@ async fn cache() -> Cache {
 const T0: i64 = 1_800_000_000;
 
 fn guard_over(cache: Cache) -> ReplayGuard {
-    ReplayGuard::with_cache(NonceCache::with_clock(10_000, 1_000, Arc::new(|| T0)), cache)
+    ReplayGuard::with_cache(
+        NonceCache::with_clock(10_000, 1_000, Arc::new(|| T0)),
+        cache,
+    )
 }
 
 #[tokio::test]
@@ -71,10 +74,17 @@ async fn real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_no_sam
         ..Default::default()
     };
     let _: () = raw
-        .set_ex(format!("vezha:telemetry:{server}"), sample.encode_to_vec(), 30)
+        .set_ex(
+            format!("vezha:telemetry:{server}"),
+            sample.encode_to_vec(),
+            30,
+        )
         .await
         .expect("SET");
-    assert_eq!(crate::read_telemetry_from_redis(&cache, server).await, Some(sample));
+    assert_eq!(
+        crate::read_telemetry_from_redis(&cache, server).await,
+        Some(sample)
+    );
     // O2b DIFFERENCE (F5, B2): a miss is `None`; before O2b a real Redis answered nil and the read decoded the EMPTY vector as the empty
     // sample (`Some(TelemetrySample::default())`)
     assert_eq!(
@@ -86,7 +96,8 @@ async fn real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_no_sam
 
 #[tokio::test]
 #[ignore = "needs a real Redis: VEZHA_TEST_REDIS_URL"]
-async fn real_redis_golden_the_claim_leaves_a_key_with_the_seconds_left_and_a_second_replica_is_refused() {
+async fn real_redis_golden_the_claim_leaves_a_key_with_the_seconds_left_and_a_second_replica_is_refused()
+ {
     use crate::nonce_cache::Refused;
     let mut raw = raw().await;
     let a = guard_over(cache().await);
@@ -108,14 +119,24 @@ async fn real_redis_golden_the_claim_leaves_a_key_with_the_seconds_left_and_a_se
     assert_eq!(found.len(), 1, "{found:?}");
     let digest = found[0].rsplit(':').next().unwrap();
     assert_eq!(digest.len(), 32);
-    assert!(digest.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    assert!(
+        digest
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    );
     let value: String = raw.get(&found[0]).await.expect("GET");
     assert_eq!(value, "1");
     let ttl: i64 = raw.ttl(&found[0]).await.expect("TTL");
     assert!((148..=150).contains(&ttl), "ttl {ttl}");
     // another replica: refused, in both modes; the first claim's time to live is not extended
-    assert_eq!(b.admit(server, &nonce, T0).await, Err(crate::nonce_cache::Replayed));
-    assert_eq!(b.admit_closed(server, &nonce, T0).await, Err(Refused::Replayed));
+    assert_eq!(
+        b.admit(server, &nonce, T0).await,
+        Err(crate::nonce_cache::Replayed)
+    );
+    assert_eq!(
+        b.admit_closed(server, &nonce, T0).await,
+        Err(Refused::Replayed)
+    );
     assert_eq!(b.redis_counters().0, 1);
     let ttl_after: i64 = raw.ttl(&found[0]).await.expect("TTL");
     assert!(ttl_after <= ttl, "{ttl_after} > {ttl}");

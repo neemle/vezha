@@ -52,12 +52,7 @@ async fn telemetry(rig: &Rig, from: &Agent, seq: u64) {
 }
 
 /// The same with a Redis connection.
-async fn telemetry_via(
-    rig: &Rig,
-    from: &Agent,
-    seq: u64,
-    redis: &crate::SharedCache,
-) {
+async fn telemetry_via(rig: &Rig, from: &Agent, seq: u64, redis: &crate::SharedCache) {
     handle_agent_message(
         &rig.hub,
         from.id,

@@ -1032,8 +1032,14 @@ const CALL_BOUND: StdDuration = StdDuration::from_millis(400);
 fn service_with_call_bound(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
     EnrollmentGrpcService {
         state: Arc::new(
-            GrpcRuntimeState::new(pool, app.state.agent_hub.clone(), None, crate::redis_stub::disabled_cache(), None)
-                .with_db_call_limit(CALL_BOUND),
+            GrpcRuntimeState::new(
+                pool,
+                app.state.agent_hub.clone(),
+                None,
+                crate::redis_stub::disabled_cache(),
+                None,
+            )
+            .with_db_call_limit(CALL_BOUND),
         ),
     }
 }

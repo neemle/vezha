@@ -754,7 +754,15 @@ async fn a_storm_of_exited_frames_releases_every_session_once_and_touches_no_oth
             let (server, generation) = (rig.server, rig.generation);
             let frame = kind.frame(session, b"", EXITED);
             storm.spawn(async move {
-                handle_agent_message(&hub, server, generation, frame, &crate::redis_stub::disabled_cache(), &None).await;
+                handle_agent_message(
+                    &hub,
+                    server,
+                    generation,
+                    frame,
+                    &crate::redis_stub::disabled_cache(),
+                    &None,
+                )
+                .await;
             });
         }
     }

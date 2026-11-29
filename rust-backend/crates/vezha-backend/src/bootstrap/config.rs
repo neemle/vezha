@@ -820,7 +820,6 @@ pub(crate) async fn cache_from_env() -> SharedCache {
     cache_from_addr(env::var("REDIS_CONNECTION").ok()).await
 }
 
-
 /// The NATS settings of the process environment, and the process-wide message authentication
 /// installed from them (VEZHA-210). Fails (a startup failure) on an unusable value, and when
 /// `NATS_REQUIRE_SIGNED` is on without a key.

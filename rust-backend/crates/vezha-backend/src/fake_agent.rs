@@ -343,7 +343,9 @@ impl Ingress {
             pool,
             state.agent_hub.clone(),
             options.geoip,
-            options.redis.unwrap_or_else(crate::redis_stub::disabled_cache),
+            options
+                .redis
+                .unwrap_or_else(crate::redis_stub::disabled_cache),
             options.nats,
         )
         .with_ingress_guard(guard.clone());
