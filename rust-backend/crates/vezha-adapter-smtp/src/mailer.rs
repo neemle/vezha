@@ -77,13 +77,13 @@ impl SmtpMailer {
     }
 
     async fn send_within(&self, mail: &Mail, connect_timeout: std::time::Duration) -> Result<(), MailError> {
-        let message = message::build_message(&self.settings.from, mail).map_err(|why| match why {
+        let (envelope, bytes) = message::build_checked(&self.settings.from, mail).map_err(|why| match why {
             BuildFailure::InvalidFrom => failed(MailStage::InvalidFrom, MailFailureClass::InvalidRequest, classify::INVALID_FROM),
             BuildFailure::InvalidTo => failed(MailStage::InvalidTo, MailFailureClass::InvalidRequest, classify::INVALID_TO),
             BuildFailure::BuildMessage => failed(MailStage::BuildMessage, MailFailureClass::InvalidRequest, classify::BUILD_MESSAGE),
         })?;
         let transport = self.transport(connect_timeout)?;
-        match transport.send(message).await {
+        match transport.send_raw(&envelope, &bytes).await {
             Ok(_) => {
                 tracing::debug!("mail relay: sent");
                 Ok(())
