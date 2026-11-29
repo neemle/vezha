@@ -222,7 +222,7 @@ impl IdpStanding {
                     match tokio::time::timeout(LOOKUP_TIMEOUT, self.lookup(ports, user)).await {
                         Ok(answer) => answer,
                         Err(_elapsed) => {
-                            self.note_failure("the lookup did not answer in time");
+                            self.note_failure("the lookup did not answer in time", None);
                             IdpAccount::Unknown
                         }
                     };
@@ -277,10 +277,14 @@ impl IdpStanding {
             .remove(&user);
     }
 
-    fn note_failure(&self, what: &'static str) {
+    /// The one warning of a failed lookup (at most once every 5 minutes). `status` is the HTTP status the provider answered with, when
+    /// it answered one (a refused call: 401, 403, 429, 5xx ...): the line says WHICH failure it was. Never a URL, a body or a
+    /// credential (the adapter's error carries none).
+    fn note_failure(&self, what: &'static str, status: Option<u16>) {
         if self.failure_gate.due(std::time::Instant::now()).is_some() {
             tracing::warn!(
                 what,
+                status,
                 "the identity provider could not say whether an open session's account is still \
                  enabled; the session is kept (fail open) and the next tick asks again. Logged at \
                  most once every 5 minutes"
@@ -317,11 +321,11 @@ impl IdpStanding {
                 state.token = Some((Instant::now() + reuse, token.clone()));
                 Some(token)
             }
-            Err(_) => {
+            Err(error) => {
                 // (the adapter logged the status, never a body)
                 state.failed_at = Some(now);
                 drop(state);
-                self.note_failure("the admin token could not be had");
+                self.note_failure("the admin token could not be had", status_of(&error));
                 None
             }
         }
@@ -375,18 +379,29 @@ impl IdpStanding {
                 if matches!(error.kind, IdentityErrorKind::Refused { status: 401 | 403 }) =>
             {
                 self.token.lock().await.token = None;
-                self.note_failure("the admin token was refused");
+                self.note_failure("the admin token was refused", status_of(&error));
                 IdpAccount::Unknown
             }
             Err(error) if matches!(error.kind, IdentityErrorKind::Refused { .. }) => {
-                self.note_failure("the identity provider answered a failure status");
+                self.note_failure(
+                    "the identity provider answered a failure status",
+                    status_of(&error),
+                );
                 IdpAccount::Unknown
             }
             // no answer (and a port that is not wired, which the watchdog cannot tell from it)
             Err(_) => {
-                self.note_failure("the identity provider is unreachable");
+                self.note_failure("the identity provider is unreachable", None);
                 IdpAccount::Unknown
             }
         }
+    }
+}
+
+/// The HTTP status of a refused call, for the log line; `None` for every other kind of failure.
+fn status_of(error: &vezha_application::IdentityError) -> Option<u16> {
+    match error.kind {
+        IdentityErrorKind::Refused { status } => Some(status),
+        _ => None,
     }
 }

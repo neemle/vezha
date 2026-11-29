@@ -515,6 +515,69 @@ async fn an_outage_costs_the_watchdog_one_warning_and_no_error_line_per_lookup()
     );
 }
 
+/// N8 of the O3b QA: the one warning says WHICH failure it was. An outage of the identity provider is attributable from the log to
+/// a 401 / 403 (the token), a 429 or a 5xx (the provider), or no status at all (no answer): the line carries the HTTP status of a
+/// refused call, and never the URL, a body or a credential. The 5-minute gate stays: thirty lookups, one line.
+#[tokio::test]
+async fn the_watchdogs_warning_carries_the_status_of_a_refused_call_and_never_a_url_or_credential() {
+    let cases: Vec<(&str, R, Option<u16>)> = vec![
+        ("a 500", R::Status(500), Some(500)),
+        ("a 503", R::Status(503), Some(503)),
+        ("a 429", R::Status(429), Some(429)),
+        ("a 403", R::Status(403), Some(403)),
+        ("a 401", R::Status(401), Some(401)),
+        ("no answer", R::Drop, None),
+    ];
+    for (name, reply, status) in cases {
+        let idp = Idp::start(user_reply(reply)).await;
+        let standing = IdpStanding::new();
+        let rig = with_service(&idp);
+        let (log, _guard) = capture_warnings();
+        for n in 0..30 {
+            standing.account(&rig, user(4000 + n)).await;
+        }
+        let text = log.text();
+        let ours: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.contains("could not say whether an open session's account is still enabled")
+            })
+            .collect();
+        assert_eq!(ours.len(), 1, "{name}: one warning for 30 lookups: {text}");
+        match status {
+            Some(status) => assert!(
+                ours[0].contains(&format!("status={status}")),
+                "{name}: the warning carries the status: {}",
+                ours[0]
+            ),
+            None => assert!(
+                !ours[0].contains("status="),
+                "{name}: no answer, no status: {}",
+                ours[0]
+            ),
+        }
+        for secret in [idp.origin(), "http".to_string(), "127.0.0.1".to_string()] {
+            assert!(
+                !ours[0].contains(&secret),
+                "{name}: the warning names no URL: {}",
+                ours[0]
+            );
+        }
+    }
+    // the admin token refused: the status of THAT call
+    let idp = Idp::start(|_| R::Status(401)).await;
+    let standing = IdpStanding::new();
+    let rig = with_service(&idp);
+    let (log, _guard) = capture_warnings();
+    standing.account(&rig, user(5000)).await;
+    let text = log.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("could not say whether an open session's account is still enabled"))
+        .unwrap_or_else(|| panic!("a warning: {text}"));
+    assert!(line.contains("status=401"), "{line}");
+}
+
 /// The other calls of the port keep their one line per failure (the sync loop's `user_exists` is NOT quiet).
 #[tokio::test]
 async fn the_users_sync_calls_still_log_their_failures() {
