@@ -379,11 +379,13 @@ fn reads_of_a_tree_file(text: &str, relative: &str, known: &[&str]) -> Vec<usize
             }
             let against_the_file = normalised(&format!("{directory}/{literal}"));
             let against_src = normalised(&literal);
-            let against_the_crate = normalised(
-                literal
-                    .split_once("/src/")
-                    .map_or(literal.as_str(), |(_, after)| after),
-            );
+            // a run-time read is relative to the crate root (the directory `cargo test` runs in): `src/grpc_modes/x.rs` has
+            // no `/src/` inside it and was resolved against nothing (VEZHA-37 G1e QA, plant A3: `fs::read("src/grpc_modes/
+            // agent_stream.rs")` passed the ban)
+            let against_the_crate = normalised(literal.split_once("/src/").map_or_else(
+                || literal.strip_prefix("src/").unwrap_or(literal.as_str()),
+                |(_, after)| after,
+            ));
             if [against_the_file, against_src, against_the_crate]
                 .iter()
                 .any(|resolved| known.contains(&resolved.as_str()))
@@ -473,6 +475,19 @@ fn qa_the_path_reader_resolves_relative_split_and_other_reading_calls() {
             "grpc_modes/x_tests.rs",
             "let g = include_str!(\n    \"identity_rotation.rs\"\n);",
         ),
+        // VEZHA-37 G1e QA: a run-time read relative to the crate root, with no `/src/` inside the path
+        (
+            "a_tests.rs",
+            "let g = std::fs::read(\"src/grpc_modes/identity_rotation.rs\");",
+        ),
+        (
+            "grpc_modes/x_tests.rs",
+            "let g = std::fs::read_to_string(\"src/grpc_modes/command_waiter_guard.rs\");",
+        ),
+        (
+            "a_tests.rs",
+            "let g = std::fs::File::open(\"src/grpc_modes.rs\");",
+        ),
     ] {
         assert_eq!(
             reads_of_a_tree_file(planted, relative, &known),
@@ -492,6 +507,8 @@ fn qa_the_path_reader_resolves_relative_split_and_other_reading_calls() {
         ),
         ("a_tests.rs", "// include_str!(\"grpc_modes.rs\")"),
         ("a_tests.rs", "let g = crate::source_corpus::GRPC_MODES;"),
+        // a crate-root-relative read of a file that is not of the tree
+        ("a_tests.rs", "let g = std::fs::read(\"src/pg_pool.rs\");"),
         (
             "a_tests.rs",
             "let g = std::fs::read_to_string(&path).unwrap();",
