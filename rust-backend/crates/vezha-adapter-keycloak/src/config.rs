@@ -133,16 +133,27 @@ fn secret(set: bool) -> &'static str {
     if set { "<set>" } else { "<unset>" }
 }
 
+/// A URL as the `Debug` of the settings shows it: scheme, host, port and path (see [`loggable_url`]). An operator may have written
+/// the credentials of `user:password@host`, or a token in a query string, into a URL setting; `Debug` is the one place a whole
+/// settings struct is printed. (QA of O3: the first version printed the URLs as they were given.)
+fn url(url: &str) -> String {
+    loggable_url(url)
+}
+
+fn opt_url(url: &Option<String>) -> Option<String> {
+    url.as_deref().map(loggable_url)
+}
+
 impl fmt::Debug for KeycloakSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeycloakSettings")
-            .field("issuer_url", &self.issuer_url)
+            .field("issuer_url", &url(&self.issuer_url))
             .field("client_id", &self.client_id)
             .field("client_secret", &secret(self.client_secret.is_some()))
-            .field("external_issuer_url", &self.external_issuer_url)
-            .field("token_url", &self.token_url)
-            .field("userinfo_url", &self.userinfo_url)
-            .field("jwks_url", &self.jwks_url)
+            .field("external_issuer_url", &opt_url(&self.external_issuer_url))
+            .field("token_url", &opt_url(&self.token_url))
+            .field("userinfo_url", &opt_url(&self.userinfo_url))
+            .field("jwks_url", &opt_url(&self.jwks_url))
             .field("service_client_id", &self.service_client_id)
             .field(
                 "service_client_secret",
@@ -324,14 +335,14 @@ impl KeycloakConfig {
 impl fmt::Debug for KeycloakConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KeycloakConfig")
-            .field("issuer_url", &self.issuer_url)
-            .field("external_issuer_url", &self.external_issuer_url)
-            .field("token_url", &self.token_url)
-            .field("userinfo_url", &self.userinfo_url)
-            .field("jwks_url", &self.jwks_url)
+            .field("issuer_url", &url(&self.issuer_url))
+            .field("external_issuer_url", &url(&self.external_issuer_url))
+            .field("token_url", &url(&self.token_url))
+            .field("userinfo_url", &url(&self.userinfo_url))
+            .field("jwks_url", &url(&self.jwks_url))
             .field("client_id", &self.client_id)
             .field("client_secret", &secret(self.client_secret.is_some()))
-            .field("admin_base_url", &self.admin_base_url)
+            .field("admin_base_url", &url(&self.admin_base_url))
             .field("realm", &self.realm)
             .field("admin_username", &self.admin_username)
             .field("admin_password", &secret(!self.admin_password.is_empty()))
