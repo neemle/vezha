@@ -118,22 +118,22 @@ pub(super) async fn resolve_server_policy(
 
 /// What the statements of `load_policy_facts` read of one server: the facts `decide_policy` judges and
 /// the values that pass through to `ServerPolicy` unjudged.
-pub(super) struct PolicyRead {
-    pub(super) facts: PolicyFacts,
-    pub(super) owner: vezha_domain::access::OwnerStanding,
-    pub(super) owner_id: Uuid,
-    pub(super) pinned_ip: String,
-    pub(super) ip_stick_mode: bool,
-    pub(super) enabled_collectors: Vec<String>,
+struct PolicyRead {
+    facts: PolicyFacts,
+    owner: vezha_domain::access::OwnerStanding,
+    owner_id: Uuid,
+    pinned_ip: String,
+    ip_stick_mode: bool,
+    enabled_collectors: Vec<String>,
     /// The client address as text (the empty text when none was resolved).
-    pub(super) effective_ip: String,
+    effective_ip: String,
 }
 
 /// The loader half of `resolve_server_policy` (VEZHA-34 D2): SQL and the GeoIP lookup, no rule. It
 /// reads in this order, as the function did before the split: the server row with the owner's standing,
 /// the licence (only for an owner who may run agents), the geo rules and, when rules apply, the lookup of
 /// the address, the owner's IP mismatch policy. The only choice it makes is WHAT TO READ.
-pub(super) async fn load_policy_facts(
+async fn load_policy_facts(
     db: &Client,
     server_id: Uuid,
     client_ip: Option<IpAddr>,
@@ -211,15 +211,14 @@ pub(super) async fn load_policy_facts(
 
 /// The owners whose unknown licence level has been warned about (VEZHA-162): the policy is
 /// resolved again every 30 s per server, and one bad row must not fill the log.
-pub(super) static UNKNOWN_LEVEL_WARNED: std::sync::OnceLock<
-    Mutex<std::collections::HashSet<Uuid>>,
-> = std::sync::OnceLock::new();
+static UNKNOWN_LEVEL_WARNED: std::sync::OnceLock<Mutex<std::collections::HashSet<Uuid>>> =
+    std::sync::OnceLock::new();
 
 /// An upper bound on the owners remembered, so that the set cannot grow without limit.
-pub(super) const UNKNOWN_LEVEL_WARNED_MAX: usize = 4096;
+const UNKNOWN_LEVEL_WARNED_MAX: usize = 4096;
 
 /// True the first time `owner_id` is seen (and while there is room to remember it).
-pub(super) fn first_unknown_level_warning(owner_id: Uuid) -> bool {
+fn first_unknown_level_warning(owner_id: Uuid) -> bool {
     let mut seen = UNKNOWN_LEVEL_WARNED
         .get_or_init(Default::default)
         .lock()
@@ -246,7 +245,7 @@ pub(crate) async fn load_licence_of_server(
 /// deterministic order, together with the database's own `CURRENT_DATE` (VEZHA-180: the date the
 /// licence is judged by is the database's, so the count cannot disagree with the licence check by a
 /// day when the database's time zone is not UTC); `None` when the server has no assignment at all.
-pub(super) async fn load_licence_facts(
+async fn load_licence_facts(
     db: &Client,
     server_id: Uuid,
 ) -> Result<Option<LicenceFacts>, tokio_postgres::Error> {
@@ -315,45 +314,45 @@ impl GeoUndecidedStatus for GeoUndecided {
 /// ignored servers are each named; the refresh runs every 30 s per stream). The map of servers
 /// is bounded (`IP_MISMATCH_LOG_SERVERS`): beyond it the servers that did not fit share one line
 /// per interval.
-pub(super) const IP_MISMATCH_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
+const IP_MISMATCH_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
 
-pub(super) const IP_MISMATCH_LOG_SERVERS: usize = 1024;
+const IP_MISMATCH_LOG_SERVERS: usize = 1024;
 
-pub(super) static IP_MISMATCH_LOG: crate::log_gate::KeyedGate<Uuid> =
+static IP_MISMATCH_LOG: crate::log_gate::KeyedGate<Uuid> =
     crate::log_gate::KeyedGate::new(IP_MISMATCH_LOG_INTERVAL, IP_MISMATCH_LOG_SERVERS);
 
 /// How long the pin of a live stream's address may wait inside the licence-days step of the policy
 /// refresh (VEZHA-1 TL review F6 / F8). Far above a keyed single-row write; a test process uses a
 /// short one so that a lock held on the row can be shown not to hold the PolicyUpdate back.
 #[cfg(not(test))]
-pub(super) const PIN_REFRESH_BOUND: StdDuration = StdDuration::from_secs(5);
+const PIN_REFRESH_BOUND: StdDuration = StdDuration::from_secs(5);
 
 #[cfg(test)]
-pub(super) const PIN_REFRESH_BOUND: StdDuration = StdDuration::from_secs(1);
+const PIN_REFRESH_BOUND: StdDuration = StdDuration::from_secs(1);
 
 /// At most one warning in this long about a pin that could not be written (VEZHA-1).
-pub(super) const PIN_FAILED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(30);
+const PIN_FAILED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(30);
 
-pub(super) static PIN_FAILED_LOG: crate::log_gate::IntervalGate =
+static PIN_FAILED_LOG: crate::log_gate::IntervalGate =
     crate::log_gate::IntervalGate::new(PIN_FAILED_LOG_INTERVAL);
 
 /// At most one warning in this long about hellos refused because a geo check could not be made.
-pub(super) const GEO_UNDECIDED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
+const GEO_UNDECIDED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
 
-pub(super) static GEO_UNDECIDED_LOG: crate::log_gate::IntervalGate =
+static GEO_UNDECIDED_LOG: crate::log_gate::IntervalGate =
     crate::log_gate::IntervalGate::new(GEO_UNDECIDED_LOG_INTERVAL);
 
 /// At most one warning in this long about live streams whose geo check could not be made at the
 /// policy refresh (one gate for all the streams: the refresh runs every 30 s per stream).
-pub(super) const GEO_REFRESH_LOG_INTERVAL: StdDuration = StdDuration::from_secs(30);
+const GEO_REFRESH_LOG_INTERVAL: StdDuration = StdDuration::from_secs(30);
 
-pub(super) static GEO_REFRESH_UNDECIDED_LOG: crate::log_gate::IntervalGate =
+static GEO_REFRESH_UNDECIDED_LOG: crate::log_gate::IntervalGate =
     crate::log_gate::IntervalGate::new(GEO_REFRESH_LOG_INTERVAL);
 
 /// The geo and IP rules that apply to an owner's hello: the owner's own blocks and the global
 /// blocks of the types the ingress enforces (`Ingress`, `Total`); `None` when a block table cannot
 /// be read (`GeoRuleSet::Unreadable`: it is not known whether any rule applies).
-pub(super) async fn load_geo_rules(db: &Client, owner_id: Uuid) -> Option<Vec<GeoRule>> {
+async fn load_geo_rules(db: &Client, owner_id: Uuid) -> Option<Vec<GeoRule>> {
     let owner_rows = db
         .query(
             "SELECT level, code FROM geo_blocks \
@@ -454,7 +453,7 @@ pub(super) fn lookup_geo_place(
 
 /// The owner's IP mismatch policy as stored (`app_users.ip_mismatch_policy`); `None` when the
 /// statement fails or the owner has no row (`decide_ip_mismatch_policy` reads that as Allow).
-pub(super) async fn load_ip_mismatch_policy(db: &Client, owner_id: Uuid) -> Option<String> {
+async fn load_ip_mismatch_policy(db: &Client, owner_id: Uuid) -> Option<String> {
     let row = db
         .query_opt(
             "SELECT ip_mismatch_policy FROM app_users \
@@ -655,5 +654,137 @@ pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
     match load_licence_of_server(db, server_id).await {
         Ok(held) => held.days_for_metric(),
         Err(_) => -1.0,
+    }
+}
+
+/// Writes the effective client address of an admitted hello or a live stream's refresh as the
+/// server's pin (VEZHA-1, `ip_stick`): with `ip_stick_mode` on the address becomes the pinned
+/// one, with it off it is pinned only while none is known. The caller has already decided that
+/// a write is wanted (`ip_stick::pin_wanted`); the SQL stays the race-safe authority and says
+/// what STANDS afterwards: the row it wrote, or, when it wrote nothing (another hello got there
+/// first, the mode changed since the policy was read), a fresh read of the row. Best effort: a
+/// failed statement is logged (bounded) and the next hello or refresh tries again (`None`).
+async fn write_pin(
+    db: &Client,
+    server_id: Uuid,
+    ip: IpAddr,
+) -> Option<vezha_domain::ip_stick::PinState> {
+    #[cfg(test)]
+    note_pin_write_tried(server_id);
+    let text = vezha_domain::ip_stick::pinned_text(ip);
+    let outcome = async {
+        let written = db
+            .query_opt(crate::ip_stick::PIN_SQL, &[&server_id, &text])
+            .await?;
+        match written {
+            Some(row) => Ok(Some(row)),
+            None => {
+                db.query_opt(crate::ip_stick::READ_PIN_SQL, &[&server_id])
+                    .await
+            }
+        }
+    }
+    .await;
+    match outcome {
+        Ok(row) => row.map(|row| vezha_domain::ip_stick::PinState {
+            pinned_ip: row.get("pinned_ip"),
+            ip_stick_mode: row.get("ip_stick_mode"),
+        }),
+        Err(e) => {
+            if let Some(held_back) = PIN_FAILED_LOG.due(std::time::Instant::now()) {
+                warn!(%server_id, ?e, held_back, "the effective address of a server could not be pinned. Logged at most once every 30 seconds");
+            }
+            None
+        }
+    }
+}
+
+/// TEST ONLY (F5): how many times the pin statement was run for each server. The ids are unique
+/// per test world, so a test reads the count of its own server whatever else runs.
+#[cfg(test)]
+static PIN_WRITES_TRIED: std::sync::OnceLock<Mutex<HashMap<Uuid, u32>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn note_pin_write_tried(server_id: Uuid) {
+    *PIN_WRITES_TRIED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(server_id)
+        .or_default() += 1;
+}
+
+/// TEST ONLY (F5): see [`PIN_WRITES_TRIED`].
+#[cfg(test)]
+pub(crate) fn pin_writes_tried(server_id: Uuid) -> u32 {
+    PIN_WRITES_TRIED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&server_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The pin step of an ADMITTED hello: writes the address when that can change anything (F5) and
+/// the policy did not ignore it for a geo block (F3), then decides the mode again against the
+/// pin that stands (F7, [`redecide_after_pin`]). Split from `resolve_admission` so that a test
+/// can run the two halves of a race in a fixed order.
+pub(crate) async fn settle_hello_pin(
+    db: &Client,
+    server_id: Uuid,
+    client_ip: Option<IpAddr>,
+    policy: &mut ServerPolicy,
+) {
+    if let Some(ip) = client_ip
+        && crate::ip_stick::pin_wanted(
+            policy.ip_stick_mode,
+            &policy.pinned_ip,
+            ip,
+            &policy.ignore_reasons,
+        )
+        && let Some(state) = write_pin(db, server_id, ip).await
+    {
+        redecide_after_pin(policy, &state, client_ip, server_id);
+    }
+}
+
+/// F7 (VEZHA-1 TL review): the hello decided on the pin it READ; after the pin step it knows
+/// what stands. When that is a pin of another address on a server that must stick (the first of
+/// two racing hellos won it), this hello is told what the loser of that race would have been
+/// told a moment later: Ignore with IP_MISMATCH and the pin that stands. Nothing changes for a
+/// hello that already is a mismatch, or that fits what stands.
+fn redecide_after_pin(
+    policy: &mut ServerPolicy,
+    state: &vezha_domain::ip_stick::PinState,
+    client_ip: Option<IpAddr>,
+    server_id: Uuid,
+) {
+    let already = policy
+        .ignore_reasons
+        .contains(&(grpc::IgnoreReason::IpMismatch as i32));
+    if already || !vezha_domain::ip_stick::mismatch_after_pin(state, client_ip) {
+        return;
+    }
+    policy.ingest_mode = 2;
+    policy
+        .ignore_reasons
+        .push(grpc::IgnoreReason::IpMismatch as i32);
+    policy.pinned_ip = state.pinned_ip.clone();
+    note_ip_mismatch(server_id, &policy.effective_ip, &state.pinned_ip);
+}
+
+/// The bounded, PER SERVER warning about a stream ignored for its address (several servers
+/// ignored at once are each named, F1).
+fn note_ip_mismatch(server_id: Uuid, effective_ip: &str, pinned_ip: &str) {
+    if let Some(held_back) = IP_MISMATCH_LOG.due(server_id, std::time::Instant::now()) {
+        warn!(
+            %server_id,
+            effective_ip = %effective_ip,
+            pinned_ip = %pinned_ip,
+            held_back,
+            "ip_stick_mode is off and the server is reached from an address other than the pinned one: its stream is ignored (IP_MISMATCH). Logged at most once every 10 seconds per server"
+        );
     }
 }
