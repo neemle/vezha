@@ -1,0 +1,32 @@
+[package]
+name = "vezha-adapter-redis"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-36 O2: the Redis adapter of the hexagon (layer `adapters` of ci/arch/architecture.toml): `RedisCache` implements the
+# `CacheStore` port of `vezha-application` over the `redis` client the backend already uses. Allowed dependencies
+# (scripts/ci/check-adapter-redis-deps.sh pins them against Cargo.lock and the text of the source): the sibling crate
+# `vezha-application` (the closed edge set: adapters -> application + domain; never the backend, never another adapter), the ONE
+# client crate `redis`, and `async-trait`, `bytes`, `tokio` (the timer of a command and of the connect backoff), `tracing`, `uuid`
+# (the server ids of the port's signatures). All of them are workspace entries the backend already uses, with the backend's own
+# features: this crate adds NO package to Cargo.lock, only itself and its edges.
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+redis = { workspace = true }
+# `time` is the timer of a command (`timeout`) and of the connect backoff (`sleep`): the workspace entry's features stay the
+# backend's (the redis client's tokio-comp feature already turns the runtime on).
+tokio = { workspace = true, features = ["time"] }
+tracing = { workspace = true }
+uuid = { workspace = true }
+vezha-application = { path = "../vezha-application" }
+
+[dev-dependencies]
+# TEST ONLY: `#[tokio::test]` (+ paused time for the backoff tests, `test-util`), the in-process RESP server of the plain tests and the
+# TCP proxy of the real-Redis tests (`net`, `io-util`), random ids for the real-Redis tests.
+tokio = { workspace = true, features = ["time", "macros", "rt", "test-util", "net", "io-util"] }
+uuid = { workspace = true, features = ["v4"] }
+# TEST ONLY: the in-memory double and the contract suites (`port_contract_cache*`) the adapter is run through.
+vezha-application = { path = "../vezha-application", features = ["test-support"] }
