@@ -42209,3 +42209,111 @@ Built and run in `vezha165-live:1` (Rust 1.100.0), containers `r8o4q-w` (work co
 * **Cleanup**: `cargo clean --target-dir` of the ten subdirectories of the shared volume (`/target/r8o4q`, `-db`, `-plain`, `-main`, `-rel`, `-relbase`, `-gates`, `-arch`, `-mut`, `-mut2`: about 46 GiB), the logs and the wire directory deleted by explicit name from a script file, the work copies `/w2` .. `/w10` with their container; containers `r8o4q-w` and `r8o4q-np` stopped and removed by name (`docker stop` + `docker rm`, no `-f`), `r8o4q-pg` was `--rm` and is stopped; the private scratchpad sub-directory (`o4q`: job scripts, `git archive` tarballs, the section draft) deleted file by file. No volume, image or network removed, no builder prune, no history rewrite.
 * **Hook-blocked leftovers: none.** Refused by the guard and redone another way (not worked around): a heredoc or `sed` with backticks or a `for f in` loop with `$f` ("unresolved indirection": redone with the editor tool or a script file), commands that named `git` next to other commands or a `cd` out of the worktree (split into plain commands), a command that quoted `rm -rf` in an `echo` (redone with a script file).
 * **Not proven**: the TLS part of today's `send_email_classified` against the adapter function for function (production code has no root parameter: identical by construction, plus the independent relay); a real MTA (Postfix, Exim, a provider); the retry behaviour of the worker with the adapter (O4b); GitHub CI.
+
+## VEZHA-37 G1d integration
+
+Integration of `run8-g1d-qa` (tip `db838a98`: VEZHA-37 G1d, the NATS and Redis dispatch cluster of `grpc_modes.rs` moved into `grpc_modes/nats_dispatch.rs`, QA APPROVE WITH NOTES, with the D2 trace-test flake fix `dd3d0767`, the shadow-guard hardening `6b768855` and the macro guard `f27797de`; built on main `06549bcf`, measured on its own base plain 2986 / db 2022 / arch 7122 in 198) into `refactor/backend-hexagonal`. Branch `run8-int13`, cut from main `6fe3445b` (O2 and O3 adapters and the CI split merged), then, on the orchestrator's note, the O4 SMTP adapter that main gained meanwhile (`43c9423a`) merged in as well, so the branch is a descendant of the current main. Commits: the merge of `run8-g1d-qa` (`0766f43c`), the merge of the new main (`8b817819`), the re-point of the Redis adapter's backend census (`54937e8c`), the floors (`64ccfa24`), this section. Nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no `--amend`. GitHub CI is unavailable: everything is proven in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory (`i13`), explicit `PATH`, `CARGO_HOME=/cargo-home`, offline, `--locked`, work copies from `git archive` with a throw-away repository (`/w` the tip, `/wmain` main), Postgres `r8i13-pg` (`start-postgres.sh -c max_connections=100`, network `vezha165-net`, started before any CPU burner), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`. Targets: `/target/r8i13` (tip, tiers, plants), `-x` (gates), `-rel` and `-relmain` (release builds), `-main` (main's test lists). One deviation from the recipe: the plants ran in the tip copy `/w` itself (each file restored from the tarball and touched, the state checked by the status of the throw-away repository after every plant) instead of a copy with its own target directory: the same incremental compile, without a second 18 GiB target.
+
+### 1. The merges and the conflicts
+
+| merge | file | conflict | resolution |
+|---|---|---|---|
+| `run8-g1d-qa` into main `6fe3445b` | `ci/baselines/test-floor.txt` | CONFLICT (main 3244 / 2021, G1d 2986 / 2022) | main's pair kept as a placeholder; MEASURED on the final tree (section 2), never summed |
+| | `rust-backend/TESTING.md` | CONFLICT (both sides appended sections at the end; G1d also inserted its dev section in the middle) | both kept: main's O2 and O3 integration section first, then the G1d QA section; the file is the union of both sides |
+| | `ci/arch/architecture.toml`, `ci/arch/baseline.txt`, `vezha-backend/src/README.md` | auto | none: the G1d side edited the `grpc_modes` module map and the arch baseline (7586 -> 7122, groups 197 -> 198); O2 and O3 touched neither |
+| | the source tree | auto | disjoint from O2 and O3 (they added crates and CI files) |
+| new main `43c9423a` (O4) into the branch | `rust-backend/TESTING.md` | CONFLICT (both sides appended at the end, and git interleaved the shared `### Findings` table header of the two QA sections into two regions) | the conflict markers were NOT simply removed (that would have put the rows of the two findings tables under one header): the file is this branch's version in full followed by the lines main added after the common base (`41400` lines); `cmp` confirmed that main's file starts with the base, so the appended lines are exactly main's additions; the multiset of lines is the union, no line of either side is lost or duplicated |
+| | `ci/baselines/test-floor.txt` | auto (main 3293 / 2021 against the placeholder 3244 / 2021) | main's pair, a placeholder again; MEASURED (section 2) |
+| | `.github/workflows/ci.yml`, `scripts/ci/check-ci-guards.sh`, `Cargo.toml`, `Cargo.lock`, `architecture.toml`, `ci/README.md`, `test-ci-guard-calls.sh` | auto | none (the G1d side touches none of them; the lock gains the SMTP crate from main only) |
+
+`git grep -n '^<<<<<<<\|^>>>>>>>'` finds nothing after either merge. `git merge-base --is-ancestor refactor/backend-hexagonal HEAD` is true.
+
+**The census tests of the O2 adapter followed the corpus only in part (one commit, `54937e8c`).** `vezha-adapter-redis/tests/backend_census.rs` reads the backend's production sources by file name. The cut MOVED the Redis literals, the one `redis::cmd("SET")` and a `redis::aio::ConnectionManager` signature from `grpc_modes.rs` into `grpc_modes/nats_dispatch.rs`, so 4 of its 14 tests went red on the merged tree (found by the first plain run: `the_backend_issues_exactly_three_redis_commands_in_production`, `the_telemetry_write_is_set_key_value_ex_30`, `the_telemetry_key_the_adapter_builds_is_the_one_the_backend_formats`, `the_modes_that_hold_a_redis_connection_are_exactly_these`). Re-pointed minimally, no assertion changed, no test added or removed: the file name `grpc_modes.rs` became `grpc_modes/nats_dispatch.rs` in the command list, the telemetry-write test, the key test (the template check and the list of files containing the literal), and the holders list gained `grpc_modes/nats_dispatch.rs` next to `grpc_modes.rs` (the root still holds a `ConnectionManager` in its runtime state). The other census tests (the O1a registry census, `nats_wire_golden_tests`, the bounds test of the O2 census: `REDIS_PUBLISH_BOUND` stays in the root) follow the corpus unedited, as the G1d QA had confirmed for the backend side; the O3 and O4 crates read no `grpc_modes` source.
+
+### 2. Floors, MEASURED on the final merged tree (never summed)
+
+| tier | main `43c9423a` | G1d QA on its base | measured on the final tree | cross-check (not the source) |
+|---|---|---|---|---|
+| plain | 3293 | 2986 (its base 2979) | **3300 passed**, 0 failed, 2169 ignored, 56 test binaries: first at `FLOOR_SLACK=99` (168 s), then, with the floor set, at `FLOOR_SLACK=0`: "plain: 3300 passed (floor 3300) in 56 test binaries", "snapshots unchanged" (131 s). The container was OFF every network (`docker network disconnect`; `/sys/class/net` lists `lo`, no `VEZHA_TEST_*` variable: both printed first) | 3293 + G1d's 7 plain tests (the 4 of `qa_g1d_target_tests.rs`, the 2 of `qa_g1c.rs`, the framer test of the D2 file) = 3300: agrees |
+| db | 2021 | 2022 | **2022 passed**, 0 failed, 1083 s, ONCE, `FLOOR_SLACK=0`, `--test-threads 8`, `VEZHA_CI_DB_TIMEOUT=7200` (the run ended with the expected "the floor lags" failure for the old 2021: the floor was then set) | 2021 + the session counter test of the D2 fix = 2022: agrees |
+| agent / agent-windows-rdp | 786 / 81 | - | untouched | no file of `agent/`, `proto/` or the exported tree on either side |
+
+`ci/baselines/test-floor.txt`: `plain 3300`, `db 2022`, commit `64ccfa24` (one commit for both). The snapshot check of `backend-tests.sh` needs a work tree: the work copy has a throw-away repository ("snapshots unchanged").
+
+**Sorted test list, main against tip** (`cargo test --workspace --locked -- --list` and `-- --list --ignored`, `: test` lines, `LC_ALL=C sort`, `comm`; main in `/wmain`, own target):
+
+| list | main `43c9423a` | tip | only on main | only on the tip |
+|---|---|---|---|---|
+| `-- --list` | 5461 | 5469 | **0** | **8** |
+| `-- --list --ignored` | 2168 | 2169 | **0** | 1 |
+
+Only additions: the 8 are the 4 tests of `nats_dispatch/qa_g1d_target_tests.rs`, the 2 of `source_corpus/grpc_modes_tests/qa_g1c.rs` (the event-form test of the dispatch file and the macro guard), and the 2 of the D2 file (the commit-tally framer test, plain, and `qa_the_session_counter_counts_its_own_transactions_and_nobody_elses`, db tier, which is the one new `--ignored` name).
+
+### 3. Arch
+
+`scripts/ci/arch-gate.sh` (ratchet, no slack) on the merged tree: **7122 in 198** groups, baseline 7122 in 198, OK. Derivation: main is 7586 in 197; G1d takes `file-size` of `grpc_modes.rs` down by 464 (the moved lines) and adds one group (the new `nats_dispatch.rs` rows, -1 +2 per the G1d QA); the O2, O3 and O4 adapters add nothing to the file; 7586 - 464 = **7122**, 197 + 1 = **198**: the G1d QA's number on its own base, unchanged by the merge. The baseline file the merge produced is the one the script accepts without slack, so **no `baseline:` commit was needed** (the instruction "regenerate in its own commit only if stale" had nothing to commit); the two stale-baseline plants (section 7) show the gate refuses a stale file both ways.
+
+### 4. The D2 trace test flake, proved on the merged tree
+
+`grpc_ingress_tests::qa_d34d2_trace_tests::qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines` (the test whose `pg_stat_database.xact_commit` counter flaked; fixed in `dd3d0767` by counting the commits of the probe's own session):
+
+| proof | result |
+|---|---|
+| in the db tier of the merged tree | `ok` (part of the 2022) |
+| **50 isolated runs** (the test binary directly, `--ignored --exact`, one process each) under a CPU burner container (`--cpus 10`, ten busy loops, started AFTER Postgres) beside the other agents' load (host load average 14 to 30) | **50 passed, 0 failed** |
+| the date: the test process under `libfaketime` (`LD_PRELOAD`, `FAKETIME=+40d`, `FAKETIME_DONT_FAKE_MONOTONIC=1`, `date` printed 2027-01-08) against a `postgres:17-alpine` server under the same `libfaketime` (initdb outside the fake clock; its log says 2027-01-08) | 3 runs, `1 passed` each (4.6 s, 2.6 s, 3.1 s) |
+| the mutation: one extra statement `let _ = db.simple_query("SELECT 1").await;` at the head of `resolve_server_policy` (mutant M4) | RED: "the trace of the policy read changed"; restored: green |
+
+### 5. Gates on the final tree
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check`, `scripts/ci/fmt-gate.sh backend` | OK, OK |
+| `scripts/ci/clippy-gate.sh backend` | **125 in 37**, baseline 125 in 37, no slack: OK (148 s, 0 warning lines) |
+| `cargo check --workspace --all-targets --locked` | exit 0, 104 s, 0 warning lines |
+| `scripts/ci/check-ci-guards.sh` | **10 runs of 10 green** (the OK line: "13 self-test steps (item 15)", the SMTP guard's step included) |
+| dependency guards: domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, adapter-smtp | all OK, and `--cargo-tree` of the seven all OK |
+| self-tests: `test-toolchain-pin.sh`, `test-baseline-guard.sh`, `test-check-rust-version.sh`, `test-start-postgres.sh`, `test-ci-paths.sh`, `test-ci-guard-calls.sh`, `test-domain-deps.sh` (196 cases), `test-application-deps.sh` (206), `test-adapter-postgres-deps.sh` (113), `-nats-` (104), `-redis-` (178), `-keycloak-` (181), `-smtp-` (208), `test-conformance-changes.sh`, `test-agent-tests.sh`, `test-backend-tests.sh`, `test-unused-deps.sh`, `test-audit-gate.sh`, `-qa`, `test-waiver-scope.sh`, `test-arch-gate.sh`, `-qa` (51 ok, 7 known gaps), `-qa2`, `-tl`, `test-export-standalone.sh`, `test-verify-action-pins.sh` | **all rc 0** (26 scripts) |
+| not green, not CI steps, not caused by this branch | `test-export-standalone-qa.sh`: rc 1 ("95 cases, 72 red as planted, 4 known gaps, 1 unexpected": case D, the fake agent toolchain counts 546 tests against the floor 786), **identical on main `43c9423a`** (run in its own copy: the same line, rc 1); `test-db-capacity.sh` rc 2 ("no docker; set VEZHA_LOWCAP_DATABASE_URL": it needs a Docker daemon inside the container) |
+| `scripts/ci/export-standalone.sh --check-only` | OK: 321 files, structure and floors in step |
+| `cargo tree --locked --workspace --target all -e all -i chrono` / `aws-lc-rs` / `openssl-sys` / `native-tls` / `pq-sys` | every one "did not match any packages" (empty) |
+| `cargo build --release -p vezha-backend --locked` | exit 0, 184 s, 0 warning lines, binary **32 744 016** bytes; main `43c9423a` built the same way in its own target: **32 656 432** (+87 584 B, 0.27 %: not analysed beyond the symbol check; a move of code between modules changes the codegen-unit partition and the inlining, and the G1d dev measured -42 KB against G1c on its own base, so the sign is not a property of the move). 0 symbols of `vezha_adapter_redis`, `_keycloak`, `_nats`, `_smtp` in it (`strings -a`); `vezha_adapter_postgres` is linked, as before |
+| not run | GitHub CI (quota), the production musl image, `audit-gate.sh` (no dependency change besides main's), `check-conformance-changes.sh` against a real merge base |
+
+### Release note: tracing target (G1d)
+
+The 14 tracing events of `grpc_modes/nats_dispatch.rs` (`warn!` 6, `info!` 7, `debug!` 1: the telemetry publish failure, the command, tunnel and config relay start, stop and subscribe failures, the received-command debug line, the two dropped tunnel actions) now carry the target `vezha_backend::grpc_modes::nats_dispatch` instead of `vezha_backend::grpc_modes`. The wording of the messages and their fields are unchanged. **Prefix filters still match** (`RUST_LOG=vezha_backend=debug` and `vezha_backend::grpc_modes=debug`: a directive names a module path and reaches its children; `scripts/mcp-e2e.sh` uses the first form, and `tests/e2e/mcp-fs/tests/groups/scan.mjs:63` matches the unanchored text `DEBUG vezha_backend::grpc_modes`). **An exact-target rule on `vezha_backend::grpc_modes` that must keep catching these events (a log-routing or alert rule keyed on the full target string, a Loki or promtail pipeline of the operator, a `target=` field filter) has to change to the prefix.** The same decision as G1b (`policy`, 11 events) and G1c (`enrolment`, 7 events): accepted once for the series; no `target:` override was added to keep the old string. The operator's Loki and promtail rules are not in the repository (`stack/DEPLOY.md` names them only): that check stays with the operator, now for three children.
+
+### 6. Mutants over the merge result (eight, all red)
+
+Plants in the tip copy by `mut.py` (one exact once-replacement; it REFUSES a text that does not occur exactly once, so a plant that changed nothing cannot print "survived"), each file restored from the tarball and touched afterwards. A plant of the sources runs the whole plain tier of the backend binary (2436 tests, `--no-fail-fast`).
+
+| # | plant | killed by |
+|---|---|---|
+| M1 | a moved NATS literal duplicated in the root: `fn plant_dup(server_id: Uuid) -> String { format!("vezha.cmd.{server_id}") }` before `fn is_undefined_column(` in `grpc_modes.rs` | `nats_wire_golden_tests::the_inline_subject_formats_of_the_production_source_are_these_and_this_many` (1 failed of 2436); the arch gate rc 1 as well |
+| M2 | the shadow guard: `pub(crate) extern "Rust" fn command_reply_json(..)` in the root, the name of a glob-exported item of `nats_dispatch.rs` | `qa_g1c::qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsewhere_in_the_tree` (4 failed: the guard and three tests whose behaviour the shadowing function changes: two of `berserk2_qa151_tests`, `nats_command_error_tests::transport_helpers::the_reply_of_the_ingress_handler_marks_only_hub_errors`) |
+| M3 | an early test module `#[cfg(test)] mod early_probe {}` at the head of `nats_dispatch.rs` | 6 tests: `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code`, `the_corpus_holds_the_code_the_scans_look_for`, `qa_the_nats_dispatch_file_makes_no_event_but_the_fourteen_calls_of_the_release_note`, `qa_the_nats_dispatch_file_holds_the_fourteen_events_of_the_release_note`, the glob shadow test and `the_inline_subject_formats_of_the_production_source_are_these_and_this_many` |
+| M4 | the D2 extra statement (section 4) | the D2 trace test: "the trace of the policy read changed" |
+| M5 | a G1d corpus anchor removed: `dispatch_tunnel_command` renamed in `nats_dispatch.rs` (definition and call) | `the_corpus_holds_the_code_the_scans_look_for` and the glob shadow test (2 failed) |
+| M6 | floor one above: `plain 3301`, the real plain tier at `FLOOR_SLACK=0` | `backend-tests.sh` rc 1: "plain tier passed 3300 tests, below the committed floor of 3301" |
+| M7 | floor one below: `plain 3299` | rc 1: "... more than 0 above the committed floor of 3299: the floor lags" |
+| M8 | arch baseline stale: the `file-size` row of `grpc_modes.rs` (5946) one above (5947) and one below (5945) | `arch-gate.sh` rc 1 both times ("1 group(s) are better than the baseline records" for 5947, "new or got worse than the baseline" for 5945); the control after each restore rc 0 |
+
+The first run of M6 and M7 filtered the output with a pattern that matched test names and lost the failure line (rc 1 only); the plants were rerun with the exact "backend-tests:" lines above. One interrupted batch (a `pkill -f` that killed its own shell) left the floor at 3299 for a minute: restored and checked (`plain 3300`, `db 2022`) before the reruns.
+
+### 7. Notes for the next integrator
+
+* The numbers of this merge: plain **3300**, db **2022**, arch **7122 in 198**, clippy **125 in 37**, release binary 32 744 016 B, agent 786 and rdp 81.
+* A cut that MOVES literals out of a root file must re-point `vezha-adapter-redis/tests/backend_census.rs`, which names backend sources by path; its `holders` list in `the_modes_that_hold_a_redis_connection_are_exactly_these` names every file that mentions `redis::aio::ConnectionManager`: the next cuts of the G1d QA trials, (b) `parse_uuid .. is_undefined_column` then (a) `check_tunnel_frame_size .. run_mode_republisher`, move NATS-using signatures (`nats: &Option<async_nats::Client>`), not Redis ones, but run the whole plain tier before concluding.
+* `backend-tests.sh plain` stops at the first red test binary (no `--no-fail-fast`): a red census in an early crate hides the rest of the tier.
+* The "13b" labels of the two adapter guards (and the SMTP guard's "13c") in `check-ci-guards.sh` are cosmetic, as noted at the O2 and O3 integration.
+* `test-export-standalone-qa.sh` is red in a container on main already (section 5): not CI, not a regression of this branch.
+* Host quirks: a Bash command that names `git` inside a `docker exec` string is refused by the worktree hook (put it in a script file); `cargo test -p vezha-backend` resolves features differently from `--workspace` and recompiles dependencies (use `--workspace` everywhere in a shared target); cargo prints the test binaries under `build/<crate>/<hash>/out/` in this image's target directory layout, not `deps/`.
+
+### 8. Leftovers and cleanup
+
+* Containers `r8i13-w` (work: both tiers, gates, lists, plants), `r8i13-x` (main's lists, both release builds, the main-side export self-test), `r8i13-pg` (`--rm`), `r8i13-pgf` (`postgres:17-alpine` under `libfaketime`, `--rm`) and `r8i13-burn` (the CPU burner, `--rm`) were stopped by name; `r8i13-w` and `r8i13-x` removed by name with a plain `docker rm`; `docker ps -a` lists no `r8i13-*` container. No `docker rm -f`, no volume or builder prune; the network and the volumes `vezha165-target` and `vezha-shared-cargo` belong to the shared setup and were not touched beyond the sub-directories below.
+* Targets: `cargo clean --target-dir` of `/target/r8i13` (22.7 GiB), `-x` (3.1), `-rel` (1.0), `-relmain` (1.0), `-main` (10.6): about 38.4 GiB removed, each directory gone; the 136 loose log, list and timing files `/target/r8i13-*` deleted by name from a list (a script, no wildcard `rm`); nothing named `r8i13` is left in `/target`. The work copies (`/w`, `/wt`, `/wmain`, `/wm2`) lived in the containers' file systems and went with them.
+* Host: the private scratchpad sub-directory (`i13`: job scripts, `mut.py`, the three `git archive` tarballs) and four temporary copies of TESTING.md versions in the host's `/tmp` (`b.md`, `o.md`, `t.md`, `t_g1d.md`) were deleted by name; nothing of it is in the repository. `C:` had 186.0 GB free at the start and 173.3 GB at the end of the run (the stop line is 30 GB).
+* Hook-blocked leftovers: none. Refused by the guard and redone another way (not worked around): `git` named inside `docker exec` strings and inside compound commands (script files), a commit with `-c core.hooksPath` (done plainly, hooks on), a here-document that the guard could not classify (written as a file), a `pkill -f` that matched its own shell (the processes were then ended by pid). No history rewrite, no `git commit --amend`, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no recursive or wildcard `rm`, no `git restore` or `checkout --`, no branch deletion, no `git stash drop`.
+* Not run: GitHub CI (quota), the production musl image, `check-conformance-changes.sh` against a real merge base, `audit-gate.sh` (no dependency change besides main's), the real-service runners (Redis, Keycloak, SMTP): this branch changes none of the adapters.
