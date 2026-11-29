@@ -85,7 +85,7 @@ in plain scripts so they can be run in a container:
   Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
   pin guard of the other jobs covers them, they have none of their own.
 - `scripts/ci/check-ci-guards.sh` item 14 (VEZHA-36 O1a QA) holds the dependency-rule guards and the conformance guard of the
-  same script (domain, application, adapter-postgres, adapter-nats, conformance): the block that runs each is still there
+  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, conformance): the block that runs each is still there
   (`<var>=scripts/ci/<guard>` at column 0 and a `bash "$<var>"` call within 14 lines), the guard and its self-test are on disk,
   `ci.yml` has the plain line `bash scripts/ci/<self-test>`, no `exit` / `return` at column 0 hides the blocks, and **every
   `scripts/ci/check-*-deps.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
@@ -911,6 +911,26 @@ job; `check-adapter-nats-deps.sh --cargo-tree` is the same rule against the reso
 resolves for `async-nats` in the adapter's and the backend's graph); `scripts/ci/test-adapter-nats-deps.sh` is its self-test (planted evasions on a
 copy; run by the baseline-governance step of `ci.yml`). The adapter's tests against a REAL NATS server (`tests/real_nats.rs`) are `#[ignore]`d and
 need `VEZHA_TEST_NATS_URL`; no NATS service is wired into the workflows yet (the proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O1a`).
+
+**The Redis adapter crate has a closed dependency list** (VEZHA-36 O2). `rust-backend/crates/vezha-adapter-redis` (layer `adapters`: `RedisCache`, the
+`CacheStore` port over the `redis` client) may depend on the sibling crate `vezha-application` (the closed edge adapters -> application; it names no type
+of the domain), on the ONE client crate `redis` and on `async-trait`, `bytes`, `tokio` (feature `time`), `tracing` and `uuid`; dev additionally `uuid` (`v4`),
+`tokio` (`macros rt test-util net io-util`) and `vezha-application` with `test-support`. Every entry inherits from `[workspace.dependencies]` (the backend's
+own versions): `redis` carries no `features` and no `default-features` key, so the adapter links the client with exactly the feature set the backend does,
+and the WORKSPACE entry's own set is pinned by the script to `tokio-comp` + `connection-manager` (a TLS feature such as `tokio-native-tls-comp` would pull
+OpenSSL, the cluster and sentinel features are another port): the lock gains only the package `vezha-adapter-redis` and its edges, no registry package.
+`scripts/ci/check-adapter-redis-deps.sh` is the closed list: it PARSES the manifests (python3 3.11+, `tomllib`), checks the effective feature sets, the
+`[features]` table (none), build scripts, any `[patch]` / `[replace]`, a source replacement in any `.cargo/config(.toml)` cargo reads, that no other
+workspace crate but `vezha-backend` names `redis` or the adapter, and the lock. It also reads the SOURCE of the production files as a lexer would (comments
+dropped, string literals kept): a key literal (`vezha:`) outside `src/keys.rs`, a command other than `SET` and `GET` (the port set; a pipeline, a script,
+pub/sub, the typed command traits, a bare `cmd(`, an `include!` or `#[path]` are refused because the scan cannot read what they bring in), a command outside
+`src/cache.rs`, `unsafe`, and a `*_tests` module without `#[cfg(test)]`. `redis` is allowed in `vezha-backend` until O2b has moved the last call site: that is the
+ratchet, and removing the backend's dependency removes the allowance (rule 5 of the script). `check-ci-guards.sh` runs it (item 13b) in every Rust job;
+`check-adapter-redis-deps.sh --cargo-tree` is the same rule against the resolved graph (a local proof; it also compares the features cargo resolves for
+`redis` in the adapter's and the backend's graph); `scripts/ci/test-adapter-redis-deps.sh` is its self-test (planted evasions on a copy; run by the
+baseline-governance step of `ci.yml`). The adapter's tests against a REAL Redis (`tests/real_redis.rs`) are `#[ignore]`d and need `VEZHA_TEST_REDIS_URL`
+(`scripts/ci/adapter-redis-tests.sh` runs them and fails unless the number passed is the number listed); no Redis service is wired into the workflows yet (the
+proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O2`).
 
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
 on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
