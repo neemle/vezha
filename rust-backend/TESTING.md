@@ -38369,3 +38369,46 @@ What could go wrong, in the order it will bite: the mover command refuses (1); f
 * `qa_d34d2_trace_expected.txt`: this branch keeps G1b's version (32 `log:` lines with `vezha_backend::grpc_modes::policy:`, the last `ERROR` line with `vezha_backend::grpc_modes:`). The date fix (`3bcd9348`, the expiry as an offset from the database's today) is already in this tree, so the file has no absolute date. The other branch that changes the same golden or test must keep both: the target text on every `log:` line but the last.
 * Floors of this branch: plain **2780**, db **1968**, agent 786 (unchanged); merge with the floors of the other branches by MEASURING the merged tree, never by summing.
 * `ci/arch/baseline.txt`: 8688 in 196 on this branch; a later cut changes the `grpc_modes.rs` / `policy.rs` rows: re-run `arch-gate.sh --refresh --allow-increase` on the merged tree.
+
+## VEZHA-37 G1b integration
+
+Integration of the reviewed slice G1b (the first real cut of `grpc_modes.rs`: the policy cluster moves into `grpc_modes/policy.rs`) on `run8-int7`, cut from the local branch `refactor/backend-hexagonal` (main `2bd3891a`: the D5 and date-fix integration, PG0b; floors plain 2860, db 1987, agent 786, rdp 81; clippy backend 125 in 37; arch 9464 in 192). One branch merged, `run8-g1b-qa` (tip `1dafda3b`: contains `run8-g1b` `2efc5076`, main `0834a62e` and the QA commits; verdict APPROVE WITH NOTES; G1b changes no production behaviour; the QA adds 4 plain tests; measured on ITS base plain 2780 / db 1968 / arch 8688 in 196). Merge commit `2bccb169`. Nothing is pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched; commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. GitHub CI is unavailable (quota): everything ran in containers of the image `vezha165-live:1` (Rust 1.100.0), `bash -c`, `CARGO_HOME=/cargo-home`, script files mounted read-only from a private scratchpad sub-directory, ONE tree per target (`/target/r8i7`; plant copy `/wm` with `/target/r8i7-mut`), Postgres `r8i7-pg` from `scripts/ci/start-postgres.sh -c max_connections=100` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, a `git archive` stream laid into a throw-away repository (the snapshot check needs a work tree).
+
+### Release note: tracing target
+
+For the build that contains this cut (and the same sentence, with the child's name, for every later cut of the G1 series):
+
+> The log events of the policy cluster of the gRPC ingress (11 `info!` / `warn!` events, listed below) now carry the tracing target `vezha_backend::grpc_modes::policy` instead of `vezha_backend::grpc_modes`. Text, fields and levels are unchanged. A prefix filter still matches: `RUST_LOG=vezha_backend::grpc_modes=debug` (and `vezha_backend=...`) still reaches them, and `...::policy=...` is new and reaches only these eleven. A filter or pipeline rule that compares the EXACT target text `vezha_backend::grpc_modes` (an operator Loki / promtail rule: a stage that matches `target="vezha_backend::grpc_modes"`, an anchored regex, a label taken from the line) stops matching them and must be changed to the prefix (`vezha_backend::grpc_modes` followed by an optional `::...`). The repository tracks no such rule (`stack/` sets no `RUST_LOG`; the Loki and promtail configs are swarm configs outside the repository), so the operator has to check theirs.
+
+The eleven events (macro call sites of `grpc_modes/policy.rs`, counted again on the merged tree: 11, all `info!` / `warn!`, no `error!`, `debug!`, `trace!`, span or `#[instrument]`):
+
+| level | message (start) | function |
+|---|---|---|
+| `warn` | geo blocks are configured and the check could not be made: the hello is refused (fail closed) | `resolve_hello_policy` |
+| `warn` | licence assignment with a level the platform does not know licenses nothing | `resolve_server_policy` |
+| `info` | geo blocked | `resolve_server_policy` |
+| `info` | resolved server policy (one per hello and one per 30 s refresh per stream: the busiest) | `resolve_server_policy` |
+| `info` | geo lookup result | `lookup_geo_place` |
+| `warn` | policy loop: db unavailable | `run_policy_loop` |
+| `warn` | policy refresh failed | `run_policy_loop` |
+| `warn` | geo blocks are configured and the check of a live stream could not be made at the policy refresh | `run_policy_loop` |
+| `warn` | the pin of a live stream's address did not finish within its bound | `run_policy_loop` |
+| `warn` | the effective address of a server could not be pinned | the pin step (`write_pin` family) |
+| `warn` | ip_stick_mode is off and the server is reached from an address other than the pinned one (IP_MISMATCH) | `note_ip_mismatch` |
+
+Events that did NOT change: everything that stayed in the root (`grpc database operation failed` of `db_status`, `grpc: business database unavailable`, the legacy-hello admission note, the NATS and tunnel events) and the events of callees in other modules. Pinned by the QA's `grpc_modes/policy/qa_g1b_target_tests.rs` (4 plain tests) and by the 32 `log:` lines of the D2 trace golden.
+
+### Conflicts and their resolution
+
+Two files conflicted textually (the floor file and `TESTING.md`); the known overlap (the trace golden and test) merged without a textual conflict and was PROVED instead of trusted. None of the conflicts is semantic.
+
+| file | conflict | resolution and reason |
+|---|---|---|
+| `rust-backend/crates/vezha-backend/src/grpc_ingress_tests/qa_d34d2_trace_expected.txt` and `qa_d34d2_trace_tests.rs` | the KNOWN overlap: main has the DATEFIX version (the licence expiry as `end of +30d`), G1b rewrote the 32 `log:` target lines (`vezha_backend::grpc_modes` to `vezha_backend::grpc_modes::policy`). Git merged both files WITHOUT a textual conflict (the merge base is `0834a62e`, where main's datefix is not yet in; G1b did not touch the test file, and the golden's lines that G1b changed are disjoint from the `expires` lines) | proved by script (`golden.sh`, a script file): (a) the test file is byte-identical to main's (`git diff refactor/backend-hexagonal -- qa_d34d2_trace_tests.rs` is empty); (b) the merged golden with `::policy` taken back out of `vezha_backend::grpc_modes::policy` is byte-identical to main's golden (`cmp`: equal), so it differs from main's in the renamed `log:` target lines ONLY; (c) exactly 32 lines differ between main's golden and the merged one, and every one of them is a `log:` line; (d) G1b's own golden differs from its base's in the same 32 lines; (e) the one `log:` line that keeps the old target is the 33rd (`ERROR vezha_backend::grpc_modes: grpc database operation failed`, `db_status`, which stays in the root); (f) the 21 `expires` lines of the merged golden read `end of +30d`. The behaviour of the merged test at other dates is in "The trace test" below |
+| `ci/baselines/test-floor.txt` | `plain 2860 / db 1987` (main) against `plain 2780 / db 1968` (the QA branch); the comment line of the db tier (it names the adapter crate) also differs | NEVER summed: main's text kept while merging, then MEASURED on the merged tree (see "Floors") |
+| `rust-backend/TESTING.md` | both sides appended sections: main's tail (the D5, date-fix, PG0b sections that G1b's base did not have) against G1b's two sections (`## VEZHA-37 G1b` after `## VEZHA-37 G1a integration`; `## VEZHA-37 G1b QA and TL review` at the end) | both sides kept, no text line of either side changed (the merge's diff of the file against main is 361 insertions, 0 deletions): G1b's section stays where its branch put it, G1b's QA section follows main's tail, this section follows it; the six marker lines and one surplus blank line were removed. **No conflict marker remains**: `git grep -n '^<<<<<<<\|^>>>>>>>'` over the tracked files finds nothing (the three marker lines that the QA's own merge carried were removed by the QA in `18e5156e` and are not in this tree; the `=====` rules in `ci/public-export/THIRD_PARTY_NOTICES.md` are licence-text separators, not markers) |
+| `ci/arch/baseline.txt` | none (auto-merged: main touched no row of `grpc_modes*`, G1b rewrote them) | regenerated by script on the merged tree, see "Arch gate" |
+| `rust-backend/crates/vezha-backend/src/README.md` | none (auto-merged): G1b's rows against main's D5 / O0 / PG0b rows, disjoint | `git diff refactor/backend-hexagonal HEAD -- <README>` is exactly G1b's 18 changed lines |
+| `ci/arch/architecture.toml` | none | the `[[module]]` note of `grpc_modes.rs` said "7.7k lines; its own split is slice G1": it now says 7.5k lines and names the first cut (comment only, its own commit) |
+
+`grpc_modes.rs` and `grpc_modes/` merged without a conflict because main did not change them since `0834a62e` (`git diff --stat 0834a62e refactor/backend-hexagonal -- grpc_modes.rs grpc_modes/` is empty; the O0, D5 and PG0b work was elsewhere), nor the G1a source corpus (`source_corpus/`).
