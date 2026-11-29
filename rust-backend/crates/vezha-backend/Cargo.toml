@@ -61,6 +61,12 @@ vezha-adapter-postgres = { path = "../vezha-adapter-postgres" }
 # `reqwest` for the Telegram / webhook clients of `notify.rs`, and `jsonwebtoken` only as a dev-dependency (the OIDC stub and four QA
 # suites MINT tokens with it).
 vezha-adapter-keycloak = { path = "../vezha-adapter-keycloak" }
+# VEZHA-36 O4b: the SMTP adapter (layer `adapters`, edge backend -> adapters: the composition root may name it). The composition
+# root builds ONE `SmtpMailer` (or the `DisabledMailer`) from `SMTP_*` (`bootstrap/mail.rs`) for BOTH processes that send mail
+# (`business-api`: `AppState::ports`; `notifications`: `notify::run`), and the two facades (`integration/mail.rs`: `send-otp`;
+# `notify.rs`: the alert mails) call the `Mailer` port. The backend no longer sends mail itself; `lettre` stays here ONLY to parse an
+# address (`channel_config.rs`, `http/notifications.rs`, `verification_mail_guard.rs`).
+vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }
 # VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
 # crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:
 # rustls-webpki 0.103.17 (as Cargo.lock has it) with its `ring` backend, rustls-pki-types), the same versions and features
@@ -73,6 +79,10 @@ protoc-bin-vendored = "3.1.0"
 tonic-prost-build = "0.14.9"
 
 [dev-dependencies]
+# TEST ONLY (VEZHA-36 O4b): the server side of STARTTLS for the end-to-end mail tests (`notify/mail_e2e_tests.rs` includes the SMTP
+# adapter's scripted relay by path). The workspace entries (ring only, no aws-lc-rs), both already in Cargo.lock for the adapter's tests.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 # TEST ONLY (VEZHA-34 D1): `vezha_domain::datetime::test_support` (`utc`, `ymd`, ...) for the test modules that stay here;
 # a feature of the crate this package already depends on, so no package is added and no normal build sees it.
 vezha-domain = { path = "../vezha-domain", features = ["test-support"] }

@@ -486,7 +486,7 @@ async fn the_published_request_still_reaches_the_targets_channel_through_the_wor
         crate::notify::DeliveryLimits::PRODUCTION,
         stats.clone(),
         w.client.clone(),
-        None,
+        crate::mail_stub::mailer_of(None),
         Some(bot.token.clone()),
     ));
     crate::alert_pipeline::wait_until("the worker to subscribe", || {

@@ -3675,6 +3675,7 @@ dependencies = [
  "rcgen",
  "redis",
  "reqwest",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -3684,6 +3685,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-tungstenite",
  "tokio-util",
@@ -3696,6 +3698,7 @@ dependencies = [
  "uuid",
  "vezha-adapter-keycloak",
  "vezha-adapter-postgres",
+ "vezha-adapter-smtp",
  "vezha-application",
  "vezha-domain",
 ]

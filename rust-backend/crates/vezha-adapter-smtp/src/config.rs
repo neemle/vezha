@@ -113,6 +113,12 @@ impl SmtpSettings {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// The sender as configured (what every mail says in `From:`: public by nature, unlike the credentials, which have no getter). The
+    /// composition root logs it once at start (`SMTP configured`, as before); `Debug` still redacts it.
+    pub fn sender(&self) -> &str {
+        &self.from
+    }
 }
 
 impl fmt::Debug for SmtpSettings {

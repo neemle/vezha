@@ -20,18 +20,19 @@ use super::retry::{FailureClass, RetryPolicy, Sleeper};
 use super::*;
 use crate::ApiError;
 use crate::alert_pipeline::wait_until;
-use crate::mail_stub::{MailMode, MailMessage, SmtpStub};
+use crate::mail_stub::{MailMessage, MailMode, SmtpStub};
 use crate::nats_stub::NatsStub;
 
 // ---------------------------------------------------------------------------
 // THE SEAM (edited by the migration, nothing else is)
 // ---------------------------------------------------------------------------
 
-/// What the composition root hands to the two paths: today the settings of the relay.
-type Config = crate::SmtpConfig;
+/// What the composition root hands to the two paths: the relay a stub stands for (before the migration `crate::SmtpConfig`, the settings
+/// the paths sent with; since O4b the test description of the same five values, turned into the real adapter by `mailer()`).
+type Config = crate::mail_stub::SmtpConfig;
 
 fn config(stub: &SmtpStub, from: &str) -> Config {
-    crate::SmtpConfig {
+    Config {
         host: stub.host().to_string(),
         port: stub.port(),
         user: "golden-user".to_string(),
@@ -49,7 +50,7 @@ fn config_at_host(stub: &SmtpStub, host: &str) -> Config {
 
 /// The verification mail: `send_verification_email`.
 async fn otp(config: &Config, to: &str, subject: &str, body: &str) -> Result<(), ApiError> {
-    crate::send_verification_email(config, to, subject, body).await
+    crate::send_verification_email(config.mailer().as_ref(), to, subject, body).await
 }
 
 /// One alert mail attempt (no retry, no outer bound): `dispatch_email_within`.
@@ -60,14 +61,18 @@ async fn alert(
     body: &str,
 ) -> Result<(), retry::AttemptFailure> {
     dispatch_email_within(
-        config,
+        config.mailer().as_ref(),
         to,
         Uuid::nil(),
         subject,
         body,
-        Duration::from_millis(500),
+        vezha_application::MailLimits {
+            connect_timeout: Duration::from_millis(500),
+            total_timeout: Duration::from_secs(5),
+        },
     )
     .await
+    .map_err(|failed| failed.failure)
 }
 
 /// The worker over the relay: `run_with_deps` with the mail setting the config stands for.
@@ -78,7 +83,16 @@ async fn start_worker_with(
     client: async_nats::Client,
     config: Option<Config>,
 ) {
-    run_with_deps(limits, stats, sleeper, None, client, config, None).await;
+    run_with_deps(
+        limits,
+        stats,
+        sleeper,
+        None,
+        client,
+        crate::mail_stub::mailer_of(config),
+        None,
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -148,7 +162,13 @@ async fn alert_row(mode: MailMode, from: &str, to: &str) -> String {
     let stub = SmtpStub::start().await;
     stub.set_mode(mode);
     let config = config(&stub, from);
-    let result = alert(&config, to, "Alert: cpu.total Critical", "Server web-01: cpu avg=97").await;
+    let result = alert(
+        &config,
+        to,
+        "Alert: cpu.total Critical",
+        "Server web-01: cpu avg=97",
+    )
+    .await;
     format!(
         "{} | connections {} | messages {}",
         show_alert(result),
@@ -201,7 +221,8 @@ async fn golden_otp_every_failure_mode_is_one_code_and_the_fixed_text() {
         &format!("drop at the greeting: 0x00FF000C / {FIXED} | connections 1 | messages 0"),
         &format!("hang (no greeting): 0x00FF000C / {FIXED} | connections 1 | messages 0"),
         &format!("silent after the data: 0x00FF000C / {FIXED} | connections 1 | messages 1"),
-        &format!("stall at the QUIT: 0x00FF000C / {FIXED} | connections 1 | messages 1"),
+        // CHANGED (a): before the migration `0x00FF000C / {FIXED}` (a 500 for a mail that arrived); the relay took the message, so it is sent
+        &format!("stall at the QUIT: ok | connections 1 | messages 1"),
         &format!("unparsable sender: 0x00FF0008 / {FIXED} | connections 0 | messages 0"),
         &format!("unparsable recipient: 0x00FF0009 / {FIXED} | connections 0 | messages 0"),
         &format!("sender in quotes (an env file keeps them): 0x00FF0008 / {FIXED} | connections 0 | messages 0"),
@@ -380,7 +401,9 @@ async fn golden_a_very_long_ascii_subject_today() {
             show_alert(result),
             messages.len()
         ),
-        "ok | messages 1 | longest header line 2988 octets"
+        // CHANGED (d): BEFORE the migration (recorded on the old code) `ok | messages 1 | longest header line 2988 octets`; now the subject is
+        // cut to 989 octets, lettre folds after `Group:` and the longest line is the 976 `g` and the folding space
+        "ok | messages 1 | longest header line 977 octets"
     );
 }
 
@@ -441,7 +464,10 @@ async fn worker_row(mode: MailMode) -> String {
         nats.subscriptions().iter().any(|s| s == SUBJECT)
     })
     .await;
-    nats.inject(SUBJECT, &email_request("Alert: cpu.total Critical threshold"));
+    nats.inject(
+        SUBJECT,
+        &email_request("Alert: cpu.total Critical threshold"),
+    );
     wait_until("the delivery to end", || {
         let c = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
         c(&stats.delivered) + c(&stats.failed) >= 1
@@ -455,7 +481,12 @@ async fn worker_row(mode: MailMode) -> String {
         c(&stats.failed),
         c(&stats.retried),
         c(&stats.timed_out),
-        waits.lock().unwrap().iter().map(Duration::as_secs).collect::<Vec<_>>(),
+        waits
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Duration::as_secs)
+            .collect::<Vec<_>>(),
         stub.connections().len(),
         stub.messages().len(),
     );
@@ -507,12 +538,14 @@ worker_golden!(
     MailMode::Hang,
     "delivered 0 failed 1 retried 2 timed_out 3 | waits [1, 4] | connections 3 | messages 0"
 );
-// CHANGED by the migration (decision (a)): a relay that took the message and never answers the QUIT. TODAY the delivered mail is a
-// timeout and is sent THREE times (the duplicate mail); after: one delivery, no retry.
+// CHANGED by the migration (decision (a)): a relay that took the message and never answers the QUIT. BEFORE (this row, recorded on the old
+// code, test `golden_worker_a_relay_that_stalls_at_the_quit_today`): "delivered 0 failed 1 retried 2 timed_out 3 | waits [1, 4] |
+// connections 3 | messages 3", i.e. the delivered mail was a timeout and was sent THREE times (a duplicate alert mail). AFTER: one
+// delivery, no retry, nothing timed out.
 worker_golden!(
-    golden_worker_a_relay_that_stalls_at_the_quit_today,
+    golden_worker_a_relay_that_stalls_at_the_quit_is_one_delivery,
     MailMode::StallAtQuit,
-    "delivered 0 failed 1 retried 2 timed_out 3 | waits [1, 4] | connections 3 | messages 3"
+    "delivered 1 failed 0 retried 0 timed_out 0 | waits [] | connections 1 | messages 1"
 );
 // KEPT (at-least-once): the relay took the message and never said that it did; the client cannot know, so it is a failure and
 // is retried, three copies at most.
@@ -540,11 +573,19 @@ async fn golden_worker_without_a_relay_drops_the_email_silently() {
         nats.subscriptions().iter().any(|s| s == SUBJECT)
     })
     .await;
-    nats.inject(SUBJECT, &email_request("Alert: cpu.total Critical threshold"));
+    nats.inject(
+        SUBJECT,
+        &email_request("Alert: cpu.total Critical threshold"),
+    );
     tokio::time::sleep(Duration::from_millis(400)).await;
     let c = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(
-        (c(&stats.delivered), c(&stats.failed), c(&stats.retried), stub.connections().len()),
+        (
+            c(&stats.delivered),
+            c(&stats.failed),
+            c(&stats.retried),
+            stub.connections().len()
+        ),
         (0, 0, 0, 0)
     );
     task.abort();

@@ -5,15 +5,6 @@
 use crate::*;
 
 #[derive(Clone)]
-pub(crate) struct SmtpConfig {
-    pub(crate) host: String,
-    pub(crate) port: u16,
-    pub(crate) user: String,
-    pub(crate) pass: String,
-    pub(crate) from: String,
-}
-
-#[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) web_root: PathBuf,
     pub(crate) oidc: Arc<OidcConfig>,
@@ -24,7 +15,6 @@ pub(crate) struct AppState {
     pub(crate) redis_conn: Option<redis::aio::ConnectionManager>,
     pub(crate) nats_client: Option<async_nats::Client>,
     pub(crate) metrics: Arc<metrics::VezhaMetrics>,
-    pub(crate) smtp_config: Option<SmtpConfig>,
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
     pub(crate) agent_binary_checksums: HashMap<String, (String, u64)>,
@@ -98,6 +88,9 @@ pub(crate) struct BusinessAdapters {
     pub(crate) favorites: Arc<dyn vezha_application::ProcessFavorites>,
     /// The ONE Keycloak adapter that sits behind both identity ports.
     pub(crate) identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
+    /// The mailer (VEZHA-36 O4b): the SMTP adapter or the disabled one, composed ONCE from `SMTP_*` by `bootstrap::mail::compose_mailer` (the
+    /// `notifications` process composes its own, the same way: it builds no `Ports`).
+    pub(crate) mailer: Arc<dyn vezha_application::Mailer>,
 }
 
 /// The ports of the process, built in ONE place (`assemble_app_state`): the real clock, the process favourites over the Postgres
@@ -110,11 +103,13 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
     let BusinessAdapters {
         favorites,
         identity,
+        mailer,
     } = adapters;
     Arc::new(vezha_application::Ports {
         favorites,
         identity_admin: identity.clone(),
         token_verifier: identity,
+        mailer,
         ..vezha_application::Ports::unwired(Arc::new(BackendClock))
     })
 }

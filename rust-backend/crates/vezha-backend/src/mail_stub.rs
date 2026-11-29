@@ -40,7 +40,9 @@ use base64::Engine;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-use crate::ApiError;
+use vezha_adapter_smtp::{DisabledMailer, SmtpMailer, SmtpSettings};
+use vezha_application::Mailer;
+
 use crate::stub_net::{StubTask, accept_loop, bind_loopback};
 
 /// How the stub answers.
@@ -160,17 +162,49 @@ pub(crate) struct SmtpStub {
     _task: StubTask,
 }
 
-/// The `#[cfg(test)]` seam of `send_email` (see the module comment): `host`
-/// when it is a loopback host, an error otherwise, so a misconfigured test
-/// cannot send real mail.
-pub(crate) fn checked_host(host: &str) -> Result<&str, ApiError> {
-    if host == "127.0.0.1" || host == "localhost" || host == "::1" {
-        Ok(host)
-    } else {
-        Err(ApiError::internal(
-            0x00FF000B,
-            format!("test build: refusing to send mail to non-loopback host {host:?}"),
+/// The `#[cfg(test)]` seam of the composition (see the module comment): the settings of a test build send in clear, and the adapter
+/// refuses every host that is not loopback at send time (`MailStage::RelaySetup`, `0x00FF000B`: before any connection), so a
+/// misconfigured test cannot send real mail. Called by `bootstrap::mail::compose_mailer` in test builds ONLY; this module is declared
+/// `#[cfg(test)]` (the adapter's guard accepts the name of the switch only in test code).
+pub(crate) fn loopback_for_tests(settings: SmtpSettings) -> SmtpSettings {
+    settings.plaintext_loopback_for_tests()
+}
+
+/// What a test hands to the worker and to the mail facades where production hands a composed `Arc<dyn Mailer>`: the relay the stub stands
+/// for (the five `SMTP_*` values), as the tests of the call sites built it before the migration (`SmtpConfig` of `app_state.rs`). It is
+/// turned into the real adapter (`SmtpMailer`, no TLS, loopback only) by [`SmtpConfig::mailer`]; nothing else is faked.
+#[derive(Clone)]
+pub(crate) struct SmtpConfig {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) user: String,
+    pub(crate) pass: String,
+    pub(crate) from: String,
+}
+
+impl SmtpConfig {
+    /// The settings the composition root would build from these values (STARTTLS required; the test seam switches it off).
+    pub(crate) fn settings(&self) -> SmtpSettings {
+        loopback_for_tests(SmtpSettings::new(
+            self.host.clone(),
+            self.port,
+            self.user.clone(),
+            self.pass.clone(),
+            self.from.clone(),
         ))
+    }
+
+    /// The real SMTP adapter over these settings.
+    pub(crate) fn mailer(&self) -> Arc<dyn Mailer> {
+        Arc::new(SmtpMailer::new(self.settings()))
+    }
+}
+
+/// The mailer a test composes for an optional relay: the adapter, or the disabled one (`None`, a deployment with no `SMTP_*`).
+pub(crate) fn mailer_of(config: Option<SmtpConfig>) -> Arc<dyn Mailer> {
+    match config {
+        Some(config) => config.mailer(),
+        None => Arc::new(DisabledMailer),
     }
 }
 
@@ -432,13 +466,48 @@ impl SmtpStub {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_loopback_hosts_are_allowed_by_the_test_seam() {
-        assert!(checked_host("127.0.0.1").is_ok());
-        assert!(checked_host("localhost").is_ok());
-        let refused = checked_host("smtp.example.com").unwrap_err();
-        assert_eq!(refused.code, 0x00FF000B);
-        assert!(refused.message.contains("non-loopback"));
+    /// (was `only_loopback_hosts_are_allowed_by_the_test_seam`, on `checked_host`) The same property through the seam as it is now: the
+    /// settings of a test build send in clear and ONLY to this machine; any other host is `RelaySetup` (`0x00FF000B`) before a connection.
+    #[tokio::test]
+    async fn only_loopback_hosts_are_allowed_by_the_test_seam() {
+        let stub = SmtpStub::start().await;
+        let mail = vezha_application::Mail {
+            to: "ops@vezha.test".to_string(),
+            subject: "s".to_string(),
+            body: "b".to_string(),
+        };
+        let limits = vezha_application::MailLimits {
+            connect_timeout: std::time::Duration::from_secs(2),
+            total_timeout: std::time::Duration::from_secs(5),
+        };
+        for host in ["smtp.example.com", "10.0.0.1", "127.0.0.2", "LOCALHOST"] {
+            let config = SmtpConfig {
+                host: host.to_string(),
+                port: stub.port(),
+                user: "u".to_string(),
+                pass: "p".to_string(),
+                from: "Vezha <v@vezha.test>".to_string(),
+            };
+            match config.mailer().send(&mail, limits).await {
+                Err(vezha_application::MailError::Failed {
+                    stage: vezha_application::MailStage::RelaySetup,
+                    ..
+                }) => {}
+                other => panic!("{host}: RelaySetup was expected, got {other:?}"),
+            }
+        }
+        assert!(stub.connections().is_empty(), "no connection was made");
+        for host in ["127.0.0.1", "localhost"] {
+            let config = SmtpConfig {
+                host: host.to_string(),
+                port: stub.port(),
+                user: "u".to_string(),
+                pass: "p".to_string(),
+                from: "Vezha <v@vezha.test>".to_string(),
+            };
+            config.mailer().send(&mail, limits).await.expect(host);
+        }
+        assert_eq!(stub.messages().len(), 2);
     }
 
     #[test]

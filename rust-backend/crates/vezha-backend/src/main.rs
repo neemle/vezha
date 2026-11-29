@@ -211,6 +211,8 @@ mod log_filter;
 #[cfg(test)]
 mod log_filter_tests;
 #[cfg(test)]
+mod mail_composition_tests;
+#[cfg(test)]
 mod mail_stub;
 mod mcp;
 #[cfg(test)]

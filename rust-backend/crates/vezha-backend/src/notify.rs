@@ -44,7 +44,9 @@ use tokio_postgres::Client as PgClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::{PgPool, SmtpConfig};
+use vezha_application::{MailError, MailLimits, Mailer};
+
+use crate::PgPool;
 
 pub(crate) mod incident_link;
 pub(crate) mod retry;
@@ -131,7 +133,8 @@ struct NotificationRequest {
 /// One validated request, ready to deliver.
 enum Delivery {
     Email {
-        config: SmtpConfig,
+        /// The process's mailer (VEZHA-36 O4b): composed once by the `notifications` mode, shared by every delivery.
+        mailer: Arc<dyn Mailer>,
         to: String,
         user_id: Uuid,
         subject: String,
@@ -174,7 +177,7 @@ struct Shared {
 pub async fn run(
     business_pool: PgPool,
     nats: async_nats::Client,
-    smtp_config: Option<SmtpConfig>,
+    mailer: Arc<dyn Mailer>,
     telegram_bot_token: Option<String>,
 ) {
     run_with_deps(
@@ -183,7 +186,7 @@ pub async fn run(
         Sleeper::tokio(),
         Some(business_pool),
         nats,
-        smtp_config,
+        mailer,
         telegram_bot_token,
     )
     .await;
@@ -197,7 +200,7 @@ pub(crate) async fn run_with(
     limits: DeliveryLimits,
     stats: Arc<DeliveryStats>,
     nats: async_nats::Client,
-    smtp_config: Option<SmtpConfig>,
+    mailer: Arc<dyn Mailer>,
     telegram_bot_token: Option<String>,
 ) {
     run_with_deps(
@@ -206,7 +209,7 @@ pub(crate) async fn run_with(
         Sleeper::tokio(),
         None,
         nats,
-        smtp_config,
+        mailer,
         telegram_bot_token,
     )
     .await;
@@ -219,7 +222,7 @@ pub(crate) async fn run_with_deps(
     sleeper: Sleeper,
     dead_letters: Option<PgPool>,
     nats: async_nats::Client,
-    smtp_config: Option<SmtpConfig>,
+    mailer: Arc<dyn Mailer>,
     telegram_bot_token: Option<String>,
 ) {
     info!("Notification dispatcher starting");
@@ -282,8 +285,7 @@ pub(crate) async fn run_with_deps(
         let config_json = req.config_json.clone();
         let incident_id = retry::incident_id_of(&req.body);
         let kind = retry::kind_of(&req.subject);
-        let Some(delivery) = prepare(smtp_config.as_ref(), telegram_bot_token.as_deref(), req)
-        else {
+        let Some(delivery) = prepare(&mailer, telegram_bot_token.as_deref(), req) else {
             continue;
         };
         let channel_type = match &delivery {
@@ -330,23 +332,24 @@ fn count_task_end(stats: &DeliveryStats, done: Result<(), tokio::task::JoinError
 
 /// Validates one request (the checks the loop always made) and turns it into a delivery.
 fn prepare(
-    smtp_config: Option<&SmtpConfig>,
+    mailer: &Arc<dyn Mailer>,
     telegram_bot_token: Option<&str>,
     req: NotificationRequest,
 ) -> Option<Delivery> {
     match req.channel_type.as_str() {
         "Email" => {
-            let Some(config) = smtp_config else {
+            // (a deployment with no `SMTP_*`: the disabled mailer, dropped before anything is built, as `smtp_config: None` was)
+            if !mailer.is_configured() {
                 warn!("SMTP not configured, skipping email notification");
                 return None;
-            };
+            }
             // the email should already be in config_json (no user lookup)
             let Some(email) = resolve_email(&req.config_json) else {
                 warn!(user_id = %req.user_id, "no email address for notification");
                 return None;
             };
             Some(Delivery::Email {
-                config: config.clone(),
+                mailer: mailer.clone(),
                 to: email,
                 user_id: req.user_id,
                 subject: req.subject,
@@ -461,7 +464,12 @@ async fn deliver(shared: &Shared, job: Job, first_permit: tokio::sync::OwnedSema
 /// Telegram: the chat id; never an address or a bot token).
 async fn attempt(shared: &Shared, delivery: &Delivery) -> Result<(), AttemptFailure> {
     let limits = shared.limits;
-    match tokio::time::timeout(limits.delivery, attempt_within(shared, delivery)).await {
+    // an e-mail delivery is bounded by the mailer at `limits.delivery`; this bound outlasts it (see `MAIL_ATTEMPT_BACKSTOP`)
+    let outer = match delivery {
+        Delivery::Email { .. } => limits.delivery.saturating_add(MAIL_ATTEMPT_BACKSTOP),
+        Delivery::Telegram { .. } => limits.delivery,
+    };
+    match tokio::time::timeout(outer, attempt_within(shared, delivery)).await {
         Ok(result) => result,
         Err(_) => {
             // the counter is bumped first so that the line carries the new total
@@ -490,21 +498,42 @@ async fn attempt(shared: &Shared, delivery: &Delivery) -> Result<(), AttemptFail
 async fn attempt_within(shared: &Shared, delivery: &Delivery) -> Result<(), AttemptFailure> {
     match delivery {
         Delivery::Email {
-            config,
+            mailer,
             to,
             user_id,
             subject,
             body,
         } => {
-            dispatch_email_within(
-                config,
+            let limits = shared.limits;
+            match dispatch_email_within(
+                mailer.as_ref(),
                 to,
                 *user_id,
                 subject,
                 body,
-                shared.limits.smtp_connect,
+                MailLimits {
+                    connect_timeout: limits.smtp_connect,
+                    total_timeout: limits.delivery,
+                },
             )
             .await
+            {
+                Ok(()) => Ok(()),
+                Err(failed) => {
+                    if failed.bound_hit {
+                        // the mailer's bound ended the dialogue: counted and logged as the bound of an attempt is (see `attempt`)
+                        let total = shared.stats.timed_out.fetch_add(1, Ordering::Relaxed) + 1;
+                        error!(
+                            recipient_domain = %crate::mail_log_recipient(to),
+                            %user_id,
+                            bound_ms = limits.delivery.as_millis() as u64,
+                            timed_out_total = total,
+                            "[0x00060002] notification email delivery timed out"
+                        );
+                    }
+                    Err(failed.failure)
+                }
+            }
         }
         Delivery::Telegram {
             token,
@@ -554,48 +583,111 @@ fn scrub_secret(text: &str, secret: &str) -> String {
 }
 
 /// Sends one alert mail. A failure is logged (never retried) with the recipient's DOMAIN, the user
-/// and the error, never the address: it is the channel owner's verified mailbox, and the error text
-/// that `send_email` returns has already been scrubbed of it (VEZHA-201 / VEZHA-239). The worker
-/// calls [`dispatch_email_within`]; this is the same with the default bound, for the tests.
+/// and the failure's class and fixed text, never the address, the subject or the body (VEZHA-201 / VEZHA-239; the failure text is the
+/// adapter's fixed vocabulary since VEZHA-36 O4b, so nothing a relay said can reach the log). The worker calls
+/// [`dispatch_email_within`]; this is the same with the production bounds, for the tests.
 #[cfg(test)]
 async fn dispatch_email(
-    config: &SmtpConfig,
+    mailer: &dyn Mailer,
     email: &str,
     user_id: Uuid,
     subject: &str,
     body: &str,
 ) {
     let _ = dispatch_email_within(
-        config,
+        mailer,
         email,
         user_id,
         subject,
         body,
-        NOTIFY_SMTP_CONNECT_TIMEOUT,
+        MailLimits {
+            connect_timeout: NOTIFY_SMTP_CONNECT_TIMEOUT,
+            total_timeout: NOTIFY_DELIVERY_TIMEOUT,
+        },
     )
     .await;
 }
 
-/// [`dispatch_email`] with its own SMTP connect bound; `Ok` when the mail was accepted, else the
-/// class of the failure (it decides whether the delivery is retried).
+/// How long the worker's own bound on an attempt outlasts the mailer's, for an e-mail delivery: the mailer is given `limits.delivery` as
+/// ITS bound on the dialogue (it knows what a delivered message is, see `vezha-adapter-smtp`: a relay that took the message and never
+/// answers the `QUIT` is a success, not a timeout that would be retried into a duplicate), so the attempt's own bound must not fire
+/// first; it stays as the backstop for a mailer that does not keep its bound.
+const MAIL_ATTEMPT_BACKSTOP: Duration = Duration::from_secs(1);
+
+/// A failed mail attempt: the class that decides the retry, and whether the mailer's own bound on the dialogue ended it (the worker counts
+/// and logs that as it counts and logs the bound of an attempt).
+struct MailAttemptFailure {
+    failure: AttemptFailure,
+    bound_hit: bool,
+}
+
+/// The class of a failed send for the retry. `NotWired` (a composition error: `Ports::unwired` says it is configured) and
+/// `NotConfigured` (a disabled mailer past the `prepare` check) are PERMANENT: a retry cannot fix a wiring.
+fn mail_failure_class(error: &MailError) -> FailureClass {
+    match error {
+        MailError::Failed { class, .. } => FailureClass::from_mail(class.as_str()),
+        MailError::NotWired(_) | MailError::NotConfigured => FailureClass::InvalidRequest,
+    }
+}
+
+/// One mail through the port, within `limits`; `Ok` when the mail was accepted, else the class of the failure (it decides whether the
+/// delivery is retried). The subject is cut to what a header line can carry (`crate::truncate_subject`); nothing of the mail is logged
+/// but the recipient's domain.
 async fn dispatch_email_within(
-    config: &SmtpConfig,
+    mailer: &dyn Mailer,
     email: &str,
     user_id: Uuid,
     subject: &str,
     body: &str,
-    smtp_connect: Duration,
-) -> Result<(), AttemptFailure> {
-    match crate::send_email_classified(config, email, subject, body, smtp_connect).await {
-        Ok(()) => Ok(()),
-        Err(failure) => {
-            error!(
-                e = ?failure.error,
-                recipient_domain = %crate::mail_log_recipient(email),
-                %user_id,
-                "[0x00060002] failed to send notification email"
+    limits: MailLimits,
+) -> Result<(), MailAttemptFailure> {
+    match mailer
+        .send(&crate::mail_for(email, subject, body), limits)
+        .await
+    {
+        Ok(()) => {
+            info!(recipient_domain = %crate::mail_log_recipient(email), "email sent");
+            Ok(())
+        }
+        Err(error) => {
+            let bound_hit = matches!(
+                error,
+                MailError::Failed {
+                    stage: vezha_application::MailStage::TimedOut,
+                    ..
+                }
             );
-            Err(AttemptFailure::of(FailureClass::from_mail(failure.class)))
+            // (a dialogue ended by the mailer's bound is logged by the caller as a delivery that timed out, once)
+            if !bound_hit {
+                match &error {
+                    MailError::Failed {
+                        stage,
+                        class,
+                        detail,
+                    } => error!(
+                        recipient_domain = %crate::mail_log_recipient(email),
+                        %user_id,
+                        stage = ?stage,
+                        class = class.as_str(),
+                        detail = %detail,
+                        "[0x00060002] failed to send notification email"
+                    ),
+                    MailError::NotWired(_) => error!(
+                        recipient_domain = %crate::mail_log_recipient(email),
+                        %user_id,
+                        "[0x00060002] the mail port is not wired (a composition error): the notification is not sent and not retried"
+                    ),
+                    MailError::NotConfigured => warn!(
+                        recipient_domain = %crate::mail_log_recipient(email),
+                        %user_id,
+                        "[0x00060002] no mail relay is configured: the notification is not sent"
+                    ),
+                }
+            }
+            Err(MailAttemptFailure {
+                failure: AttemptFailure::of(mail_failure_class(&error)),
+                bound_hit,
+            })
         }
     }
 }
@@ -950,6 +1042,12 @@ mod retry_tests;
 
 #[cfg(test)]
 mod mail_golden_tests;
+
+#[cfg(test)]
+mod mail_o4b_tests;
+
+#[cfg(test)]
+mod mail_e2e_tests;
 
 /// What `telegram_link_tokens.token` holds for a link token (VEZHA-33 D1 QA, finding 3): the
 /// lower-case hex SHA-256 of the token, so a read of the table does not hand out a redeemable

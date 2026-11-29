@@ -819,10 +819,14 @@ pub(crate) async fn send_channel_otp(
     let auth = require_user(&headers, &state).await?;
     let channel_id = parse_uuid(&channel_id)?;
 
-    let smtp_config = state
-        .smtp_config
-        .as_ref()
-        .ok_or_else(|| ApiError::internal(0x00060009, "SMTP not configured".to_string()))?;
+    // no mail relay (`SMTP_*` unset or blank): answered BEFORE the channel is read or any guard is touched, as ever (the mailer is the
+    // port of VEZHA-36 O4b; `is_configured` is the question the port has for exactly this)
+    if !state.ports.mailer.is_configured() {
+        return Err(ApiError::internal(
+            0x00060009,
+            "SMTP not configured".to_string(),
+        ));
+    }
 
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
@@ -991,7 +995,13 @@ pub(crate) async fn send_channel_otp(
     // VEZHA-33 S1, step (f): no pooled connection is held across the mail relay (up to its send
     // timeout): the one used so far is given back, the store below takes one again.
     drop(_pool_guard);
-    send_verification_email(smtp_config, &email, "Vezha Email Verification", &body).await?;
+    send_verification_email(
+        state.ports.mailer.as_ref(),
+        &email,
+        "Vezha Email Verification",
+        &body,
+    )
+    .await?;
 
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
 

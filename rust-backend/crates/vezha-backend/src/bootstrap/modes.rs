@@ -134,28 +134,16 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
                     return Ok(());
                 }
             };
-            let smtp_config = match (
-                std::env::var("SMTP_HOST").ok(),
-                std::env::var("SMTP_FROM").ok(),
-            ) {
-                (Some(host), Some(from)) => Some(SmtpConfig {
-                    host,
-                    port: std::env::var("SMTP_PORT")
-                        .ok()
-                        .and_then(|p| p.parse().ok())
-                        .unwrap_or(587),
-                    user: std::env::var("SMTP_USER").unwrap_or_default(),
-                    pass: std::env::var("SMTP_PASS").unwrap_or_default(),
-                    from,
-                }),
-                _ => None,
-            };
+            // The notification worker builds no `Ports`: it composes its own mailer, from the same `SMTP_*` reader as `business-api`
+            // (VEZHA-36 O4b; before, a second reader here kept the quotes of `SMTP_FROM`, so every alert mail of a deployment with a
+            // quoted sender failed while the verification mail worked)
+            let mailer = crate::bootstrap::mail::notification_mailer(&env_lookup);
             let tg_token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
             let tg_token2 = tg_token.clone();
 
             // Spawn dispatcher
             let notify_pool = business_db.clone();
-            tokio::spawn(notify::run(business_db, nats, smtp_config, tg_token));
+            tokio::spawn(notify::run(business_db, nats, mailer, tg_token));
 
             // Spawn Telegram poller (shares the same PgPool)
             if tg_token2.is_some() {
