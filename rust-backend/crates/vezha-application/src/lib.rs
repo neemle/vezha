@@ -25,6 +25,7 @@ pub mod gateway;
 pub mod identity;
 pub mod mailer;
 pub mod ports;
+pub mod sealer;
 pub mod subjects;
 mod unwired;
 
@@ -42,7 +43,11 @@ pub use identity::{
 };
 pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 pub use ports::Ports;
-pub use subjects::{Subject, SubjectError, SubjectPattern};
+pub use sealer::Sealer;
+pub use subjects::{
+    Seal, Subject, SubjectError, SubjectKind, SubjectPattern, Subjects, TunnelOutSubject,
+    TunnelToAgentSubject,
+};
 
 /// The in-memory doubles and the contract suites (feature `test-support`, and in this crate's own tests).
 #[cfg(any(test, feature = "test-support"))]
@@ -64,6 +69,8 @@ mod ports_tests;
 mod qa_fix_mutants_tests;
 #[cfg(test)]
 mod qa_mutants_tests;
+#[cfg(test)]
+mod subjects_registry_tests;
 #[cfg(test)]
 mod subjects_tests;
 #[cfg(test)]

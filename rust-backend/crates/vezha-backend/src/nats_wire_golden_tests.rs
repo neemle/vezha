@@ -22,15 +22,15 @@ const NONCE: [u8; 16] = [
     0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
 ];
 
-fn key() -> Vec<u8> {
+pub(crate) fn key() -> Vec<u8> {
     (0u8..32).collect()
 }
 
-const SERVER: &str = "11111111-2222-3333-4444-555555555555";
-const SESSION: &str = "5e5510a0-0000-4000-8000-00000000abcd";
+pub(crate) const SERVER: &str = "11111111-2222-3333-4444-555555555555";
+pub(crate) const SESSION: &str = "5e5510a0-0000-4000-8000-00000000abcd";
 
 /// (name, subject, reply subject, payload hex, the whole message on the wire as hex)
-const GOLDEN: [(&str, &str, Option<&str>, &str, &str); 6] = [
+pub(crate) const GOLDEN: [(&str, &str, Option<&str>, &str, &str); 6] = [
     (
         "a command with its reply subject (the second domain tag, the reply is in the MAC)",
         "vezha.cmd.11111111-2222-3333-4444-555555555555",
@@ -75,7 +75,7 @@ const GOLDEN: [(&str, &str, Option<&str>, &str, &str); 6] = [
     ),
 ];
 
-fn unhex(text: &str) -> Vec<u8> {
+pub(crate) fn unhex(text: &str) -> Vec<u8> {
     hex::decode(text).expect("the golden hex is valid")
 }
 

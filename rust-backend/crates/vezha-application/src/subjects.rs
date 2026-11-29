@@ -1,13 +1,17 @@
 //! The typed subject of the event bus: [`Subject`] (a concrete address) and [`SubjectPattern`] (what a subscription
 //! listens to), with the token rules of NATS (`a.b.c`; `*` stands for one token, `>` for the rest of the subject).
 //!
-//! O0 defines the TYPES only. The registry of the subject strings (`cmd(server)`, `tunnel_to_agent(..)`, `config(..)`,
-//! `telemetry_accepted`, ...; they are an external contract with the agents and stay BYTE-IDENTICAL) arrives with O1
-//! (`vezha-adapter-nats`), together with the arch-gate exemption for that one file: today the arch checker allows a
-//! `"vezha.` literal in the adapters layer only, and this crate is the application layer, so a registry written here
-//! would be a new `infra-literal-nats` finding.
+//! O0 defined the TYPES. The registry of the subject strings (`cmd(server)`, `tunnel_to_agent(..)`, `config(..)`,
+//! `telemetry_accepted`, ...; the wire between the backend nodes, BYTE-IDENTICAL to what the code spells today) is the
+//! child module [`registry`] (O1a, `subjects/registry.rs`: the ONE file of the workspace outside the adapters that may
+//! spell a `"vezha.` literal; `ci/arch/architecture.toml` has the single `[[ignore]]` entry of the rule
+//! `infra-literal-nats` for exactly that path). Everything below is generic NATS subject syntax.
 
 use std::fmt;
+
+pub mod registry;
+
+pub use registry::{Seal, SubjectKind, Subjects, TunnelOutSubject, TunnelToAgentSubject};
 
 /// Why a string is not a subject or a pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +26,9 @@ pub enum SubjectError {
     WildcardInSubject,
     /// A wildcard that is not a whole token (`a*`), or a `>` that is not the last token.
     MisplacedWildcard,
+    /// A piece the registry puts into ONE token of a subject (a session id, a frame kind) holds a dot, so it would be
+    /// several tokens.
+    NotOneToken,
 }
 
 impl fmt::Display for SubjectError {
@@ -32,6 +39,7 @@ impl fmt::Display for SubjectError {
             SubjectError::Whitespace => "whitespace or control character in a subject",
             SubjectError::WildcardInSubject => "wildcard in a concrete subject",
             SubjectError::MisplacedWildcard => "misplaced wildcard in a subject pattern",
+            SubjectError::NotOneToken => "a piece of a subject that must be one token holds a dot",
         })
     }
 }
@@ -73,6 +81,12 @@ impl Subject {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// A subject the registry built out of pieces it has already checked (a UUID, a token with no dot, no wildcard and no
+    /// whitespace): no second validation. Only [`registry`] calls it.
+    pub(crate) fn from_checked(text: String) -> Self {
+        Subject(text)
+    }
 }
 
 impl fmt::Display for Subject {
@@ -110,6 +124,11 @@ impl SubjectPattern {
     /// The pattern as text, exactly as it goes on the wire.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// A pattern the registry built out of pieces it has already checked: no second validation. Only [`registry`] calls it.
+    pub(crate) fn from_checked(text: String) -> Self {
+        SubjectPattern(text)
     }
 
     /// Whether `subject` is covered by this pattern (NATS rules: tokens are compared one by one, `*` takes exactly

@@ -174,6 +174,13 @@ fn bus_errors_read_as_text() {
     );
 }
 
+#[test]
+fn a_payload_over_the_servers_limit_reads_as_text_and_is_not_any_other_failure() {
+    let error = BusError::PayloadTooLarge("1048577 bytes".to_string());
+    assert_eq!(error.to_string(), "payload too large: 1048577 bytes");
+    assert_ne!(error, BusError::PublishFailed("1048577 bytes".to_string()));
+}
+
 /// A `wait` for the contract suites: moves the clock and times the due requests out (what the real bus does with its timer).
 fn clock_wait<'a>(
     clock: &'a ManualClock,
