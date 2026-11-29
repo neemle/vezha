@@ -196,7 +196,10 @@ async fn stalled_connection_is_not_reused() {
     fake.restore(); // NEW connections relay again; the swallowed one stays dead
     let started = Instant::now();
     let mut conn = pool.get().await.unwrap();
-    let fresh = pid(&mut conn).await;
+    // a stalled connection handed out again would never answer: fail instead of hanging
+    let fresh = tokio::time::timeout(Duration::from_secs(5), pid(&mut conn))
+        .await
+        .expect("the stalled connection was handed out again: its statement is never answered");
     assert_ne!(
         stalled, fresh,
         "the stalled connection was handed out again"
@@ -320,6 +323,19 @@ async fn statement_timeout_per_transaction_through_set_config() {
         .await
         .unwrap();
     assert_eq!(seen, ["5s", "15s", "30s"]);
+    // and a transaction that COMMITTED leaves nothing behind either: `set_config(.., true)` ends with the transaction (a
+    // session-level setting would survive the commit; the rolled-back transaction above would hide it)
+    for name in [
+        "statement_timeout",
+        "lock_timeout",
+        "idle_in_transaction_session_timeout",
+    ] {
+        let v = diesel::select(current_setting(name))
+            .get_result::<String>(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(v, "0", "{name} after a committed transaction");
+    }
 }
 
 /// 9. maximum lifetime: a connection older than the limit is replaced when it is next handed out.
