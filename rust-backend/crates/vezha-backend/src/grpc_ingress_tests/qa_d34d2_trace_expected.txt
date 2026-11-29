@@ -102,7 +102,7 @@
 == an active owner and no assignment table: the policy fails closed with the fixed status
    answer: status Internal [0x000C000D] database operation failed
    transactions: 2
-   log: ERROR vezha_backend::grpc_modes: grpc database operation failed error=db error: ERROR: relation "server_license_assignments" does not exist (SQLSTATE 42P01)
+   log: ERROR vezha_backend::grpc_modes::util: grpc database operation failed error=db error: ERROR: relation "server_license_assignments" does not exist (SQLSTATE 42P01)
 =====
 == the order of the lines: an unknown level, rules, an address in the database
    answer: mode=2 reasons=[1] licence=0 expires=None ip_policy=3 effective_ip="198.51.100.7" pinned="" stick=true collectors=[] owner=active geo=none

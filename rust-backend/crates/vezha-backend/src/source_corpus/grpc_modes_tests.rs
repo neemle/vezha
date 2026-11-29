@@ -257,7 +257,7 @@ fn the_production_text_cuts_every_file_at_its_own_first_test_module() {
     // the root loses only its trailing test modules (the declarations and, since VEZHA-37 G1b, the inline `proof_work` seam:
     // about 2.1 kB together), and the cut is where it should be
     let root = &files[0];
-    assert!(root.production.contains("fn is_undefined_column("));
+    assert!(root.production.contains("async fn run_mode_republisher("));
     assert!(
         root.text.len() - root.production.len() < 3000,
         "the root's test tail is {} bytes: production code was cut off with it",
@@ -551,7 +551,7 @@ fn the_position_guard_sees_a_test_module_above_production_code_and_only_that() {
 /// children, in the whole text and in the production text (a few names per cluster that a cut moves; the policy
 /// cluster stands in `grpc_modes/policy.rs` since VEZHA-37 G1b, the enrolment and identity cluster in
 /// `grpc_modes/enrolment.rs` since G1c, the NATS and Redis dispatch cluster in `grpc_modes/nats_dispatch.rs`
-/// since G1d).
+/// since G1d, the utilities and database-error helpers in `grpc_modes/util.rs` since G1e).
 #[test]
 fn the_corpus_holds_the_code_the_scans_look_for() {
     let files = grpc_modes_files();
@@ -590,7 +590,17 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
             "async fn dispatch_tunnel_command(",
         ),
         ("grpc_modes.rs", "pub async fn run_ingress_server<F>("),
-        ("grpc_modes.rs", "fn is_undefined_column("),
+        // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b); what stays in
+        // the root is the tail of its production code, the ticker of the input-mode re-publish
+        ("grpc_modes.rs", "async fn run_mode_republisher("),
+        ("grpc_modes/util.rs", "fn parse_uuid("),
+        ("grpc_modes/util.rs", "fn db_status("),
+        (
+            "grpc_modes/util.rs",
+            "async fn retry_once_if_closed<T, F, Fut>(",
+        ),
+        ("grpc_modes/util.rs", "fn is_transient_closed("),
+        ("grpc_modes/util.rs", "fn is_undefined_column("),
         (
             "grpc_modes/identity_rotation.rs",
             "pub(super) async fn renew(",

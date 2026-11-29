@@ -156,7 +156,12 @@ fn the_payload_match_of_the_stream_handler_has_no_catch_all_arm() {
         .find("async fn handle_agent_message(")
         .expect("the handler");
     let body = &source[start..];
-    let end = body.find("\nfn parse_uuid(").expect("the next function");
+    // the first item after the handler, in the handler's own file whichever file that is (VEZHA-37 G1e: the end anchor
+    // is spelled ONCE with the handler's real neighbour, so the cuts of the utilities that stood after it and of the
+    // stream helpers that hold it leave this test alone)
+    let end = body
+        .find("\nasync fn relay_agent_tunnel_frame(")
+        .expect("the next function");
     let handler = &body[..end];
     assert!(
         !handler.contains("_ =>"),
