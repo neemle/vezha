@@ -452,6 +452,31 @@ async fn an_answer_of_exactly_the_bound_is_read() {
 }
 
 #[tokio::test]
+async fn a_chunked_body_is_counted_as_it_arrives_to_the_byte() {
+    // no Content-Length to check first: the bound is enforced while the chunks are read
+    for (total, ok) in [
+        (MAX_BODY_BYTES - 1, true),
+        (MAX_BODY_BYTES, true),
+        (MAX_BODY_BYTES + 1, false),
+    ] {
+        let body = json_padded(r#"{"sub":"s"}"#, total);
+        let server = Server::start(move |_| Reply::Chunked {
+            status: 200,
+            body: body.clone(),
+        })
+        .await;
+        let result = identity(&server).userinfo("t").await;
+        match (ok, result) {
+            (true, Ok(profile)) => assert_eq!(profile.sub, "s", "{total} bytes"),
+            (false, Err(err)) => {
+                assert_eq!(err.kind, IdentityErrorKind::Unparsable, "{total} bytes")
+            }
+            (ok, other) => panic!("{total} bytes (ok = {ok}): {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_body_that_never_ends_stops_at_the_bound_not_at_the_timeout() {
     let server = Server::start(|_| Reply::Endless { status: 200 }).await;
     let idp = identity(&server);

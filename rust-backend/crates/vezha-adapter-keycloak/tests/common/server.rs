@@ -104,6 +104,8 @@ pub enum Reply {
     },
     /// A chunked answer that never ends (4 KiB of `a` per chunk) until the client goes away.
     Endless { status: u16 },
+    /// A chunked answer (no `content-length`) with exactly this body, in 8 KiB chunks.
+    Chunked { status: u16, body: Vec<u8> },
     /// Waits, then replies.
     Delay(Duration, Box<Reply>),
 }
@@ -164,6 +166,23 @@ impl Reply {
 
 pub type Handler = dyn Fn(&Request) -> Reply + Send + Sync;
 
+/// How long a test binary may run in all (the longest takes under a minute): a call that never returns because the code under test
+/// lost its timeout or its bound would hang the run for ever, so the binary ends itself, loudly, instead.
+const WHOLE_BINARY_BOUND: Duration = Duration::from_secs(240);
+
+fn arm_watchdog() {
+    static ARMED: std::sync::Once = std::sync::Once::new();
+    ARMED.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(WHOLE_BINARY_BOUND);
+            eprintln!(
+                "vezha-adapter-keycloak test: still running after {WHOLE_BINARY_BOUND:?}: a call never returned (a lost timeout or bound?); aborting the run"
+            );
+            std::process::exit(101);
+        });
+    });
+}
+
 pub struct Server {
     pub addr: SocketAddr,
     requests: Arc<Mutex<Vec<Request>>>,
@@ -171,6 +190,7 @@ pub struct Server {
 
 impl Server {
     pub async fn start(handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Server {
+        arm_watchdog();
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -341,6 +361,18 @@ async fn serve(
                 stream.write_all(&block).await?;
                 stream.write_all(b"\r\n").await?;
             }
+        }
+        Reply::Chunked { status, body } => {
+            stream.write_all(&head(status, &[], None)).await?;
+            for chunk in body.chunks(8192) {
+                stream
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await?;
+                stream.write_all(chunk).await?;
+                stream.write_all(b"\r\n").await?;
+            }
+            stream.write_all(b"0\r\n\r\n").await?;
+            stream.shutdown().await
         }
         Reply::Delay(..) => unreachable!("unwrapped above"),
     }

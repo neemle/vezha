@@ -263,6 +263,27 @@ fn the_audience_setting_is_a_comma_list_without_blanks() {
 }
 
 #[test]
+fn a_url_in_a_log_line_has_no_credentials_query_or_fragment() {
+    for (url, shown) in [
+        (
+            "http://kc:8080/realms/vezha/protocol/openid-connect/certs",
+            "http://kc:8080/realms/vezha/protocol/openid-connect/certs",
+        ),
+        (
+            "https://kc/realms/vezha/certs",
+            "https://kc/realms/vezha/certs",
+        ),
+        ("http://user:pass@kc:8080/certs", "http://kc:8080/certs"),
+        ("http://user@kc/certs?token=abc#frag", "http://kc/certs"),
+        ("http://kc/certs?client_secret=s", "http://kc/certs"),
+        ("not a url", "<not a URL>"),
+        ("", "<not a URL>"),
+    ] {
+        assert_eq!(loggable_url(url), shown, "{url}");
+    }
+}
+
+#[test]
 fn no_secret_is_in_the_debug_of_the_settings_or_the_config() {
     let mut s = settings("http://keycloak:8080/realms/vezha");
     s.client_secret = Some("client-secret-value-123".to_string());

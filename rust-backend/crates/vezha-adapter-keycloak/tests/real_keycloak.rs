@@ -791,7 +791,7 @@ async fn the_realm_role_of_a_real_token_decides_the_verdict() {
         .unwrap();
     let tokens = idp
         .exchange_token(&password_grant(
-            &jwt_claims(&ordinary)["email"].as_str().unwrap().to_string(),
+            jwt_claims(&ordinary)["email"].as_str().unwrap(),
             "openid",
         ))
         .await
@@ -816,7 +816,7 @@ async fn the_realm_role_of_a_real_token_decides_the_verdict() {
         .unwrap();
     let again = idp
         .exchange_token(&password_grant(
-            &jwt_claims(&ordinary)["email"].as_str().unwrap().to_string(),
+            jwt_claims(&ordinary)["email"].as_str().unwrap(),
             "openid",
         ))
         .await
