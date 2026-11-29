@@ -15,40 +15,22 @@ use uuid::Uuid;
 
 use crate::{ApiError, AuthContext, Incident, db_error, get_member_role_db};
 
-/// What a caller may see of the incidents of one cluster.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IncidentVisibility {
-    /// Every incident (Admin, Owner, platform admin, any role the list does not narrow).
-    All,
-    /// Global incidents only (Viewer).
-    GlobalOnly,
-    /// Global incidents and those opened by a rule (or rule group) of the cluster that targets
-    /// the Manager (the user id the condition binds).
-    ManagerScope(Uuid),
+// VEZHA-34 D4: the view itself (`IncidentVisibility`, `for_role`, `bound_user`: the ladder of who sees which incidents) is
+// `vezha_domain::access::IncidentVisibility`. The SQL condition each view selects by stays here, as a method of this trait
+// (an inherent method cannot be added to a type of another crate); a call is written as it always was,
+// `view.condition(n)`, with the trait in scope. The tests keep the old path `incident_visibility::IncidentVisibility`.
+#[cfg(not(test))]
+use vezha_domain::access::IncidentVisibility;
+
+pub(crate) trait IncidentVisibilitySql {
+    fn condition(&self, user_param: usize) -> String;
 }
 
-impl IncidentVisibility {
-    /// The view of a caller whose member role in the incident's cluster is `role`.
-    pub(crate) fn for_role(role: &str, user_id: Uuid) -> Self {
-        match role {
-            "Viewer" => Self::GlobalOnly,
-            "Manager" => Self::ManagerScope(user_id),
-            _ => Self::All,
-        }
-    }
-
-    /// The value to bind at the placeholder `condition` was given, if it uses one.
-    pub(crate) fn bound_user(&self) -> Option<Uuid> {
-        match self {
-            Self::ManagerScope(user_id) => Some(*user_id),
-            Self::All | Self::GlobalOnly => None,
-        }
-    }
-
+impl IncidentVisibilitySql for IncidentVisibility {
     /// The SQL condition on `incidents` this view selects by. `user_param` is the 1-based number
-    /// of the placeholder that [`bound_user`](Self::bound_user) is bound to; a view that has no
+    /// of the placeholder that `bound_user` is bound to; a view that has no
     /// bound user does not mention it, so the caller binds the parameter only when there is one.
-    pub(crate) fn condition(&self, user_param: usize) -> String {
+    fn condition(&self, user_param: usize) -> String {
         match self {
             Self::All => "TRUE".to_string(),
             Self::GlobalOnly => "is_global = TRUE".to_string(),
@@ -132,6 +114,11 @@ pub(crate) async fn ensure_incident_visible(
         Err(incident_not_found(not_found_code))
     }
 }
+
+// VEZHA-34 D4 QA: the test-only re-export (the tests keep the old path) sits AFTER the production code: the source scans cut a file at its first
+// `#[cfg(test)]`, and one at the top of the file hides everything below it from them.
+#[cfg(test)]
+pub(crate) use vezha_domain::access::IncidentVisibility;
 
 #[cfg(test)]
 mod tests {

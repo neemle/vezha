@@ -61,13 +61,15 @@ use tracing::warn;
 
 use crate::log_gate::IntervalGate;
 
+// VEZHA-34 D4: the address parser (`parse_address`, with the length cap `MAX_ENTRY_LEN` it applies) moved into the domain
+// crate, beside the IP-stick rules that compare addresses; the tests keep the old path `client_ip::parse_address`.
+use vezha_domain::client_address::MAX_ENTRY_LEN;
+#[cfg(not(test))]
+use vezha_domain::client_address::parse_address;
+
 /// Most proxy hops the setting accepts; also how many entries of `X-Forwarded-For` are ever
 /// looked at (counted from the right).
 pub(crate) const MAX_TRUSTED_PROXY_COUNT: usize = 16;
-
-/// Longest entry of `X-Forwarded-For` that can be an address: an IPv6 literal in brackets
-/// with a port is 47 characters. Anything longer is not one and is not parsed.
-const MAX_ENTRY_LEN: usize = 64;
 
 /// The internal header that carries the resolved address from [`stamp_client_ip`] to
 /// [`extract_client_ip`]. Callers cannot set it: the layer removes theirs.
@@ -352,31 +354,6 @@ pub(crate) fn parse_trusted_proxy_count(raw: Option<&str>) -> Result<usize, Stri
              reverse proxies in front of the backend), got {raw:?}"
         )),
     }
-}
-
-/// An address as a proxy writes it: `192.0.2.1`, `192.0.2.1:443`, `2001:db8::1`,
-/// `[2001:db8::1]`, `[2001:db8::1]:443`, `::ffff:192.0.2.1` (the last as the IPv4 address).
-/// Nothing else is an address: not a name, not a zone, not a list.
-pub(crate) fn parse_address(token: &str) -> Option<IpAddr> {
-    // The cap comes first: nothing longer than any address (padding included) is looked at.
-    if token.len() > MAX_ENTRY_LEN {
-        return None;
-    }
-    let token = token.trim();
-    if token.is_empty() {
-        return None;
-    }
-    if let Ok(ip) = token.parse::<IpAddr>() {
-        return Some(ip.to_canonical());
-    }
-    if let Ok(socket) = token.parse::<SocketAddr>() {
-        return Some(socket.ip().to_canonical());
-    }
-    let inner = token.strip_prefix('[')?.strip_suffix(']')?;
-    inner
-        .parse::<std::net::Ipv6Addr>()
-        .ok()
-        .map(|ip| IpAddr::V6(ip).to_canonical())
 }
 
 /// The `from_right`th entry (1 = the last) of `X-Forwarded-For`, counted across all the
@@ -713,3 +690,8 @@ pub(crate) async fn stamp_client_ip(
     }
     next.run(request).await
 }
+
+// VEZHA-34 D4 QA: the test-only re-export (the tests keep the old path) sits AFTER the production code: the source scans cut a file at its first
+// `#[cfg(test)]`, and one at the top of the file hides everything below it from them.
+#[cfg(test)]
+pub(crate) use vezha_domain::client_address::parse_address;
