@@ -947,11 +947,19 @@ async fn each_grant_is_posted_to_the_token_url_with_the_client_id() {
 async fn a_grant_without_a_scope_or_a_verifier_posts_no_such_field() {
     for (grant, form) in [
         (
-            TokenGrant::Password { username: "a@b.test".into(), password: "pw".into(), scope: String::new() },
+            TokenGrant::Password {
+                username: "a@b.test".into(),
+                password: "pw".into(),
+                scope: String::new(),
+            },
             "grant_type=password&username=a%40b.test&password=pw",
         ),
         (
-            TokenGrant::AuthorizationCode { code: "c".into(), code_verifier: String::new(), redirect_uri: "https://app.test/cb".into() },
+            TokenGrant::AuthorizationCode {
+                code: "c".into(),
+                code_verifier: String::new(),
+                redirect_uri: "https://app.test/cb".into(),
+            },
             "grant_type=authorization_code&code=c&redirect_uri=https%3A%2F%2Fapp.test%2Fcb",
         ),
     ] {

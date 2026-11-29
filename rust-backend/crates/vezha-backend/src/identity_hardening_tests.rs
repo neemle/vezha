@@ -587,7 +587,8 @@ async fn a_scope_or_verifier_the_form_does_not_hold_is_left_out_of_the_token_for
 /// a 401 / 403 (the token), a 429 or a 5xx (the provider), or no status at all (no answer): the line carries the HTTP status of a
 /// refused call, and never the URL, a body or a credential. The 5-minute gate stays: thirty lookups, one line.
 #[tokio::test]
-async fn the_watchdogs_warning_carries_the_status_of_a_refused_call_and_never_a_url_or_credential() {
+async fn the_watchdogs_warning_carries_the_status_of_a_refused_call_and_never_a_url_or_credential()
+{
     let cases: Vec<(&str, R, Option<u16>)> = vec![
         ("a 500", R::Status(500), Some(500)),
         ("a 503", R::Status(503), Some(503)),
@@ -641,7 +642,9 @@ async fn the_watchdogs_warning_carries_the_status_of_a_refused_call_and_never_a_
     let text = log.text();
     let line = text
         .lines()
-        .find(|line| line.contains("could not say whether an open session's account is still enabled"))
+        .find(|line| {
+            line.contains("could not say whether an open session's account is still enabled")
+        })
         .unwrap_or_else(|| panic!("a warning: {text}"));
     assert!(line.contains("status=401"), "{line}");
 }

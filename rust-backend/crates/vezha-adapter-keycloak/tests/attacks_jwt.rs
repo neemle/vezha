@@ -922,7 +922,8 @@ async fn a_key_published_for_encryption_never_verifies_a_token() {
         "the encryption key is not a verification key: its kid is unknown to the verifier"
     );
     assert_eq!(
-        idp.verify_admin_role(&mint(&ROGUE, "no-use", &claims)).await,
+        idp.verify_admin_role(&mint(&ROGUE, "no-use", &claims))
+            .await,
         AdminVerdict::Admin,
         "a key that does not say what it is for stays a verification key"
     );
