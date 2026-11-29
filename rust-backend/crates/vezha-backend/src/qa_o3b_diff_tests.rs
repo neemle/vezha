@@ -1732,6 +1732,16 @@ async fn verdict_rows(t: &mut Rows) {
         ROGUE.qa_sign(&good, &claims(&stub)),
     ));
     for (name, token) in &cases {
+        // The one case that sits 5 s inside the 60 s leeway is signed NOW and not when the list was built: the list holds
+        // ~130 RSA signatures made in a debug build, and on a loaded host they took longer than the 5 s of margin (G1e QA:
+        // `exp 55 s ago` read NotAdmin under three parallel compiles). The recorded row and its label are unchanged.
+        let fresh;
+        let token = if *name == "exp 55 s ago (inside the leeway)" {
+            fresh = with(&|c| c["exp"] = json!(datetime::unix_now() - 55));
+            &fresh
+        } else {
+            token
+        };
         t.row(
             &format!("verdict / {name}"),
             verdict(verify_admin_role(&h, token).await),
@@ -1771,7 +1781,8 @@ async fn verdict_rows(t: &mut Rows) {
     );
     // the leeway is only for exp: an exp at the edge
     for secs in [50i64, 56, 64, 70] {
-        let tok = with(&|c| c["exp"] = json!(now - secs));
+        // signed just before it is checked, from the clock of this moment (the 56 s row is 4 s inside the leeway)
+        let tok = with(&|c| c["exp"] = json!(datetime::unix_now() - secs));
         t.row(
             &format!("verdict / exp {secs} s ago"),
             verdict(verify_admin_role(&h, &tok).await),
