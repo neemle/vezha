@@ -68,13 +68,21 @@ impl SmtpSettings {
         user: Option<String>,
         pass: Option<String>,
     ) -> Option<Self> {
-        let (host, from) = (host?, from?);
+        // a BLANK host or sender is no relay (VEZHA-36 O4b, QA-F5): `stack.yml` passes `SMTP_HOST: ${VEZHA_SMTP_HOST}`, which compose
+        // turns into an EMPTY string for a deployment without mail, and "mail is on, every send fails (and is retried)" is the wrong
+        // reading of that; the quotes of the sender are dropped first, so a sender that is only quotes is blank too
+        let host = host.filter(|h| !h.trim().is_empty())?;
+        let from = from?;
+        let from = from.trim_matches('"');
+        if from.trim().is_empty() {
+            return None;
+        }
         Some(SmtpSettings::new(
             host,
             port.and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT),
             user.unwrap_or_default(),
             pass.unwrap_or_default(),
-            from.trim_matches('"'),
+            from,
         ))
     }
 

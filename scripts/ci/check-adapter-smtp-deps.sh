@@ -177,8 +177,13 @@ SOURCE_BANNED = [
     (".authentication(", "the mechanisms are lettre's default list (PLAIN, LOGIN)"),
     ("Xoauth2", "no XOAUTH2: the credentials are the configured user and password"),
     ("hello_name", "the EHLO identity is lettre's default, as today"),
-    ("ClientId", "the EHLO identity is lettre's default, as today"),
+    # (`ClientId` is judged by the rule below: it may be named only as `ClientId::default()` since O4b drives lettre's connection itself)
     ("allow_partial_recipients", "one recipient: a refused recipient fails the send"),
+    # (VEZHA-36 O4b) the dialogue is driven with lettre's `AsyncSmtpConnection` in src/mailer.rs; a transport (`AsyncSmtpTransport`, `SmtpTransport`) is a second door
+    # with a TLS mode of its own, and `starttls_relay` / `builder_dangerous` are the doors the transport had
+    ("SmtpTransport", "the dialogue is driven with lettre's connection in src/mailer.rs; a transport is a second door with its own TLS mode"),
+    ("starttls_relay(", "no transport: the connection is driven in src/mailer.rs (connect, STARTTLS required, auth, send)"),
+    ("builder_dangerous", "no transport builder: the connection is driven in src/mailer.rs"),
     ("AsyncSmtpTransport::relay", "implicit TLS on port 465 is not today's mode"),
     ("::relay(", "implicit TLS on port 465 is not today's mode"),
 ]
@@ -406,8 +411,12 @@ for path in source_files(crate_dir):
     for needle, why in SOURCE_BANNED:
         if needle in code:
             violation(f"{rel} says '{needle}': {why}")
-    if "builder_dangerous" in code and os.path.relpath(path, crate_dir).replace(os.sep, "/") != "src/mailer.rs":
-        violation(f"{rel} says 'builder_dangerous': the transport is built in src/mailer.rs only (the one place the TLS mode is decided)")
+    # (VEZHA-36 O4b) `ClientId`: the EHLO identity is lettre's default (finding F2, an owner decision), so the type is named only to import it and to
+    # write `ClientId::default()`; `ClientId::new`, a domain or an address literal is a decision somebody must see
+    judged = re.sub(r"\buse\s+lettre::transport::smtp::extension::ClientId\s*;", "", code)
+    judged = re.sub(r"\bClientId\s*::\s*default\s*\(\s*\)", "", judged)
+    if re.search(r"\bClientId\b", judged):
+        violation(f"{rel} says 'ClientId' other than as `ClientId::default()`: the EHLO identity is lettre's default, as today (an owner decision, finding F2)")
     if re.search(r"\bunsafe\b", code):
         violation(f"{rel} says 'unsafe': the crate has no unsafe code")
     # (the QA of O4) the transport mode spelled through an import that hides the name the list above looks for: `Tls as T` / `Tls::{self, Wrapper}` /
@@ -445,8 +454,37 @@ for path in source_files(crate_dir):
         if re.search(r"\bcfg!\s*\(|#\s*\[\s*cfg_attr\b|#\s*!?\s*\[\s*cfg\s*\((?!\s*test\s*\))", code):
             violation(f"{rel}: conditional compilation other than #[cfg(test)]: a build that differs from the tested one (a debug-build plaintext path) is how TLS is turned off quietly")
         if os.path.relpath(path, crate_dir).replace(os.sep, "/") == "src/mailer.rs":
-            if code.count("builder_dangerous") != 2 or len(re.findall(r"\.tls\s*\(", code)) != 1 or code.count("starttls_relay") != 1:
-                violation(f"{rel}: the transport shape changed: exactly two `builder_dangerous` (extra-root and loopback), one `.tls(` and one `starttls_relay` are the reviewed modes; a new transport is a new mode of the relay (update this rule with the review)")
+            # (VEZHA-36 O4b) the shape of the dialogue is the one place a build could quietly turn TLS off: ONE `connect_tokio1` whose TLS-parameters and local-address
+            # arguments are the literal `None` (implicit TLS is not today's mode), ONE `.starttls(` inside `if let Mode::StartTls(..) = mode`, the plain mode
+            # (`Mode::Plain`) built exactly once and only behind the loopback check, and `.auth(` always with lettre's default mechanisms
+            shape_ok = True
+            connects = list(re.finditer(r"\bconnect_tokio1\s*\(", code))
+            if len(connects) != 1:
+                shape_ok = False
+            else:
+                depth, i, args, cur = 1, connects[0].end(), [], ""
+                while i < len(code) and depth:
+                    ch = code[i]
+                    depth += {"(": 1, ")": -1, "[": 1, "]": -1, "{": 1, "}": -1}.get(ch, 0)
+                    if depth == 1 and ch == ",":
+                        args.append(cur.strip())
+                        cur = ""
+                    elif depth:
+                        cur += ch
+                    i += 1
+                if cur.strip():
+                    args.append(cur.strip())
+                if len(args) != 5 or args[3] != "None" or args[4] != "None":
+                    shape_ok = False
+            if len(re.findall(r"\.\s*starttls\s*\(", code)) != 1 or not re.search(r"if\s+let\s+Mode::StartTls\s*\(\s*\w+\s*\)\s*=\s*mode\s*\{\s*\w+\s*\.\s*starttls\s*\(", code):
+                shape_ok = False
+            if code.count("Mode::Plain") != 1 or not re.search(r"is_loopback_host\s*\([^)]*\)\s*\{\s*Ok\s*\(\s*Mode::Plain\s*\)", code):
+                shape_ok = False
+            for auth in re.finditer(r"\.\s*auth\s*\(", code):
+                if not re.match(r"\s*DEFAULT_MECHANISMS\s*,", code[auth.end():]):
+                    shape_ok = False
+            if not shape_ok:
+                violation(f"{rel}: the transport shape changed: exactly one `connect_tokio1` with no TLS parameters and no local address (`None, None`), one `.starttls(` inside `if let Mode::StartTls(..) = mode`, `Mode::Plain` built once and only behind `is_loopback_host`, and `.auth(` only with `DEFAULT_MECHANISMS` are the reviewed shape; a new mode of the relay is a decision (update this rule with the review)")
         # a `*_tests` / `tests` module declared without #[cfg(test)] would compile its (unscanned: they are exempt as test files) code into the crate
         for m in re.finditer(r"(#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w*_tests|tests)\s*;", code):
             if not m.group(1):

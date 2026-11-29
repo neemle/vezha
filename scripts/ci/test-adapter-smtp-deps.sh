@@ -355,7 +355,7 @@ from_url|let _ = AsyncSmtpTransport::<Tokio1Executor>::from_url(u);
 .authentication(|let _ = b.authentication(v);
 Xoauth2|let _ = Mechanism::Xoauth2;
 hello_name|let _ = b.hello_name(n);
-ClientId|let _ = ClientId::default();
+ClientId|let _ = ClientId::new("x".to_string());
 allow_partial_recipients|let _ = b.allow_partial_recipients(true);
 AsyncSmtpTransport::relay|let _ = AsyncSmtpTransport::relay(h);
 ::relay(|let _ = AsyncSmtpTransport::<Tokio1Executor>::relay(h);
@@ -568,13 +568,13 @@ printf '\nmod tests;\n' >>"$d/src/lib.rs"
 check "src/tests.rs declared as a plain module" red "declared without #[cfg(test)]"
 # the transport mode spelled through an import
 reset
-sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls as T, TlsParameters};|; s|Tls::Required(params)|T::None|' "$d/src/mailer.rs"
+printf 'use lettre::transport::smtp::client::Tls as T;\nfn t() { let _ = T::None; }\n' >>"$d/src/mailer.rs"
 check "plaintext through an alias of Tls (T::None)" red "alias of"
 reset
-sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls::{self, Wrapper}, TlsParameters};|; s|Tls::Required(params)|Wrapper(params)|' "$d/src/mailer.rs"
+printf 'use lettre::transport::smtp::client::Tls::{self, Wrapper};\nfn t(p: TlsParameters) { let _ = Wrapper(p); }\n' >>"$d/src/mailer.rs"
 check "implicit TLS through a brace import (Wrapper(..))" red "Tls"
 reset
-sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls::{self, None as Off}, TlsParameters};|; s|Tls::Required(params)|Off|' "$d/src/mailer.rs"
+printf 'use lettre::transport::smtp::client::Tls::{self, None as Off};\nfn t() { let _ = Off; }\n' >>"$d/src/mailer.rs"
 check "plaintext through a renamed variant import (None as Off)" red "Tls"
 reset
 printf 'fn t(p: lettre::transport::smtp::client::TlsParameters) { let _ = Wrapper(p); }\n' >>"$d/src/mailer.rs"
@@ -624,13 +624,46 @@ printf '#[cfg(test)]\nfn t() {}\n' >>"$d/src/mailer.rs"
 check "#[cfg(test)] stays legal" green
 reset
 printf 'fn t() { let _ = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("h"); }\n' >>"$d/src/mailer.rs"
-check "a third builder_dangerous in mailer.rs (a plain transport nobody reviewed)" red "transport shape"
-reset
-printf 'fn t(b: lettre::transport::smtp::AsyncSmtpTransportBuilder, p: TlsParameters) { let _ = b.tls(Tls::Required(p)); }\n' >>"$d/src/mailer.rs"
-check "a second .tls( call in mailer.rs" red "transport shape"
+check "a transport builder in mailer.rs (a plain transport nobody reviewed)" red "builder_dangerous"
 reset
 printf 'fn t() { let _ = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay("h"); }\n' >>"$d/src/mailer.rs"
-check "a second starttls_relay in mailer.rs" red "transport shape"
+check "a transport relay in mailer.rs (the second door)" red "starttls_relay("
+# (VEZHA-36 O4b) the shape of the connection that replaced the transport
+reset
+check "the connection shape as it is" green
+reset
+printf 'async fn t(h: &str, hello: &ClientId) { let _ = AsyncSmtpConnection::connect_tokio1((h, 25u16), None, hello, None, None).await; }\n' >>"$d/src/mailer.rs"
+check "a second connect_tokio1 in mailer.rs" red "transport shape"
+reset
+sed -i 's|^            None,$|            Some(params_for_wrapper),|' "$d/src/mailer.rs"
+check "implicit TLS: a TLS-parameters argument in the connect call" red "transport shape"
+reset
+sed -i 's|connection.starttls(params, &hello).await?;|let _ = params;|' "$d/src/mailer.rs"
+check "STARTTLS made optional: the starttls call is gone" red "transport shape"
+reset
+sed -i 's|if let Mode::StartTls(params) = mode {|if let Mode::Plain = mode {|' "$d/src/mailer.rs"
+check "STARTTLS skipped for the wrong mode" red "transport shape"
+reset
+sed -i 's|if config::is_loopback_host(&s.host) {|if true {|' "$d/src/mailer.rs"
+check "the plain mode without the loopback check" red "transport shape"
+reset
+printf 'fn t() -> Mode { Mode::Plain }\n' >>"$d/src/mailer.rs"
+check "a second place that builds the plain mode" red "transport shape"
+reset
+sed -i 's|^\( *\)DEFAULT_MECHANISMS,|\1\&[Mechanism::Login],|' "$d/src/mailer.rs"
+check "another list of authentication mechanisms" red "transport shape"
+reset
+printf 'fn t() { let _ = ClientId::default(); }\n' >>"$d/src/mailer.rs"
+check "ClientId::default() stays legal (lettre's default identity)" green
+reset
+printf 'fn t() { let _ = ClientId::Domain("evil.test".to_string()); }\n' >>"$d/src/mailer.rs"
+check "an EHLO identity of our own (ClientId::Domain)" red "says 'ClientId'"
+reset
+printf 'use lettre::transport::smtp::extension::{ClientId, Extension};\n' >>"$d/src/mailer.rs"
+check "ClientId through a brace import" red "says 'ClientId'"
+reset
+printf 'fn t() { let _ = SmtpTransport::builder_dangerous("h"); }\n' >>"$d/src/mailer.rs"
+check "the blocking transport" red "SmtpTransport"
 
 # ---- exit 2: the script cannot do its job
 reset
