@@ -1,6 +1,7 @@
 // VEZHA-37: licences and their assignments (slice H8).
 
 use crate::*;
+use vezha_domain::licensing::is_valid_license_level;
 
 // ── TASK-029-F: Platform admin license lifecycle ────────────────
 

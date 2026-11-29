@@ -142,6 +142,32 @@ pub(crate) use vezha_domain::{
     pagination,
 };
 
+// VEZHA-34 D4 (rule M2): the rules that moved into the domain crate keep the names the tests use. The `validate_*` wrappers
+// that answer an `ApiError` stay in `http/support.rs` and `http/server_ops.rs` under their old names; the domain's own
+// `validate_*` (which return a plain `ValidationError`) are NOT re-exported here (the names would clash). The SQL form of the
+// incident views (`IncidentVisibilitySql`) is a trait of the backend: its method needs it in scope.
+#[allow(unused_imports)]
+pub(crate) use crate::incident_visibility::IncidentVisibilitySql;
+#[allow(unused_imports)]
+pub(crate) use vezha_domain::access::{cluster_role_rank, is_valid_cluster_role};
+#[allow(unused_imports)]
+pub(crate) use vezha_domain::licensing::is_valid_license_level;
+#[allow(unused_imports)]
+pub(crate) use vezha_domain::validation::{
+    DEFAULT_LOG_TAIL, GEO_CITY_MAX_CHARS, GEO_CONTINENT_CODES, MAX_CONTAINER_ID_LEN, MAX_LOG_TAIL,
+    MAX_SERVICE_NAME_LEN, is_valid_container_id, is_valid_geo_code, is_valid_geo_level,
+    is_valid_global_block_type, is_valid_ingest_mode, is_valid_ip_policy, is_valid_service_name,
+    parse_log_tail,
+};
+
+// VEZHA-34 D3b (rule M2): the alert-rule input types that moved into `vezha_domain::alert_rule` keep their old paths for
+// the test modules (`crate::AlertRuleInput`, `crate::AlertThresholds`, ..). The production code names them directly.
+#[allow(unused_imports)]
+pub(crate) use vezha_domain::alert_rule::{
+    ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevelInput, AlertRuleInput,
+    AlertThresholds,
+};
+
 // VEZHA-34 D5 (rule M2): the entity structs moved into `vezha_domain::entities`; the TEST modules (`use super::*;`) keep the
 // old names through this re-export. It is `cfg(test)` on purpose: a production file that still named an entity through
 // `crate::*` would stop compiling, so every production file imports the entities it uses directly (and the arch checker,

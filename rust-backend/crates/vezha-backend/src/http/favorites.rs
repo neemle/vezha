@@ -1,6 +1,7 @@
 // VEZHA-37: process favorites (slice H8).
 
 use crate::*;
+use vezha_domain::access::cluster_role_rank;
 
 /// `$1`..`$5` the favourite (id, user, cluster, pattern, display name), `$6` the client
 /// address. `ON CONFLICT DO NOTHING` inserts nothing for a duplicate and then writes no audit

@@ -2,6 +2,7 @@
 
 use crate::*;
 use vezha_domain::entities::User;
+use vezha_domain::access::OwnerState;
 
 /// The uniform answer when the account status cannot be read: no cause in the
 /// body (the cause goes to the log), the same for every user and every route.
@@ -131,33 +132,24 @@ pub(crate) async fn read_account_standing(
     account_row_for(standing.state, standing.is_admin, paused)
 }
 
-/// What an account's standing means for a request: the ONE mapping of [`owner_standing::OwnerState`]
+/// What an account's standing means for a request: the ONE mapping of [`OwnerState`]
 /// to the answer, made of the database row (`read_account_standing`). Deleted -> 403 `0x00010016`,
 /// blocked -> 403 `0x00010017`, platform-paused under `PausedRule::Refuse` and not an admin ->
 /// 403 `0x00010029` (the code is spelled as a literal HERE, once: the role-refusal source scan
 /// classifies by it); `Missing` is `AccountRow::Missing`.
 pub(crate) fn account_row_for(
-    state: owner_standing::OwnerState,
+    state: OwnerState,
     is_admin: bool,
     paused: PausedRule,
 ) -> Result<AccountRow, ApiError> {
     match state {
-        owner_standing::OwnerState::Missing => Ok(AccountRow::Missing),
-        owner_standing::OwnerState::Deleted => {
-            Err(ApiError::forbidden(0x00010016, "account has been deleted"))
-        }
-        owner_standing::OwnerState::Blocked => {
-            Err(ApiError::forbidden(0x00010017, "account has been blocked"))
-        }
-        owner_standing::OwnerState::PlatformPaused if paused == PausedRule::Refuse && !is_admin => {
-            Err(ApiError::forbidden(
-                codes::ERR_ACCOUNT_PAUSED,
-                ACCOUNT_PAUSED_MESSAGE,
-            ))
-        }
-        owner_standing::OwnerState::Active | owner_standing::OwnerState::PlatformPaused => {
-            Ok(AccountRow::Stored { is_admin })
-        }
+        OwnerState::Missing => Ok(AccountRow::Missing),
+        OwnerState::Deleted => Err(ApiError::forbidden(0x00010016, "account has been deleted")),
+        OwnerState::Blocked => Err(ApiError::forbidden(0x00010017, "account has been blocked")),
+        OwnerState::PlatformPaused if paused == PausedRule::Refuse && !is_admin => Err(
+            ApiError::forbidden(codes::ERR_ACCOUNT_PAUSED, ACCOUNT_PAUSED_MESSAGE),
+        ),
+        OwnerState::Active | OwnerState::PlatformPaused => Ok(AccountRow::Stored { is_admin }),
     }
 }
 

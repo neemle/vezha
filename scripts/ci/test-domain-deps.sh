@@ -272,6 +272,21 @@ reset; mkdir -p "$d/src/sub"; printf 'fn zz() { let _ = std::time::SystemTime::n
 reset; printf 'fn zz() { let _ = std::time::SystemTime::now(); }\n' >"$d/src/clock_tests.rs"; printf 'mod clock_tests;\n' >>"$d/src/lib.rs"; check "a *_tests module declared without #[cfg(test)]" red "without #[cfg(test)]"
 reset; printf 'fn zz() { let _ = std::time::SystemTime::now(); }\n' >"$d/src/clock_tests.rs"; printf '#[cfg(test)]\nmod clock_tests;\n' >>"$d/src/lib.rs"; check "a *_tests module under #[cfg(test)] stays exempt" green
 
+# ---- (VEZHA-34 D4) `core::net`: the value types are allowed, `std::net` stays banned whatever it is used for
+reset; src_add x 'use core::net::IpAddr;';                                                check "core::net::IpAddr is allowed" green
+reset; src_add x 'use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};';              check "core::net group of the four value types is allowed" green
+reset; src_add x 'use core::{fmt, net::IpAddr};';                                          check "core::{.., net::IpAddr} group is allowed" green
+reset; src_add x 'pub fn ip(a: core::net::IpAddr) -> core::net::IpAddr { a.to_canonical() }'; check "core::net in a signature is allowed" green
+reset; src_add x 'pub fn p(t: &str) -> Option<core::net::SocketAddr> { t.parse().ok() }';  check "core::net::SocketAddr parse is allowed" green
+reset; src_add x 'use std::net::IpAddr;';                                                  check "std::net::IpAddr is refused (the same type, spelled with the module that holds the sockets)" red "the domain source reads"
+reset; src_add x 'use std::net::{IpAddr, TcpStream};';                                     check "std::net group with a socket is refused" red "the domain source reads"
+reset; src_add x 'use std::{net::IpAddr};';                                                check "std::{net::IpAddr} group is refused" red "the domain source reads"
+reset; src_add x 'pub fn ip(a: std::net::Ipv4Addr) -> std::net::Ipv4Addr { a }';           check "std::net::Ipv4Addr in a signature is refused" red "the domain source reads"
+reset; src_add x 'use core::net::IpAddr; use std::net::UdpSocket;';                        check "core::net next to std::net::UdpSocket is refused" red "the domain source reads"
+reset; src_add x '// std::net is mentioned in a comment, core::net::IpAddr is the type';   check "a comment that names std::net is exempt" green
+reset; printf 'use core::net::IpAddr;\npub fn zz(a: IpAddr) -> bool { a.is_loopback() }\n' >"$d/src/net_tests.rs"; printf '#[cfg(test)]\nmod net_tests;\n' >>"$d/src/lib.rs"; check "core::net in a test module is allowed" green
+reset; facade_add 'use core::net::IpAddr;';                                               check "facade: core::net is not on its list either" green
+
 # ---- the clock facade of the backend (mapped to the domain layer, so pinned to its four functions)
 reset; facade_add 'pub(crate) fn later() -> i64 { 0 }';                                   check "facade: a fifth function" red "clock facade"
 reset; facade_add 'pub(crate) fn now2() { let _ = std::fs::read("x"); }';                 check "facade: a file read" red "clock facade"

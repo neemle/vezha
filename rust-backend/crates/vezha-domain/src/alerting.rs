@@ -174,7 +174,7 @@ pub fn cooldown_lock_name(cluster_id: Uuid, server_id: Uuid, key: &CooldownKey<'
 /// The spellings of the comparator that mean "fire when the average is at or above the
 /// threshold" (VEZHA-107). This and [`BELOW_SPELLINGS`] are the ONE list of comparators the
 /// evaluator understands: [`evaluate_threshold`] reads them through [`Comparator::parse`], and
-/// the alert-rule create / update validators (`validate_alert_rule_input` in main.rs) read the
+/// the alert-rule create / update validators (`alert_rule::validate_alert_rule_input`) read the
 /// same constants, so a spelling can not be accepted by the API and ignored here, or the other
 /// way round.
 pub const ABOVE_SPELLINGS: [&str; 2] = ["Above", "above"];
