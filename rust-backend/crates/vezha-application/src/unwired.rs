@@ -205,7 +205,10 @@ impl AgentGateway for Unwired {
 #[async_trait]
 impl ProcessFavorites for Unwired {
     async fn cluster_owner(&self, _cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
-        Err(RepoError::NotWired(nw("process_favorites", "cluster_owner")))
+        Err(RepoError::NotWired(nw(
+            "process_favorites",
+            "cluster_owner",
+        )))
     }
 
     async fn list(&self, _cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {
@@ -215,7 +218,7 @@ impl ProcessFavorites for Unwired {
     async fn create(
         &self,
         _new: NewProcessFavorite,
-        _client_ip: &str,
+        _client_ip: Option<&str>,
     ) -> Result<CreateOutcome, RepoError> {
         Err(RepoError::NotWired(nw("process_favorites", "create")))
     }
@@ -228,7 +231,7 @@ impl ProcessFavorites for Unwired {
         &self,
         _favorite: Uuid,
         _actor: Uuid,
-        _client_ip: &str,
+        _client_ip: Option<&str>,
     ) -> Result<bool, RepoError> {
         Err(RepoError::NotWired(nw("process_favorites", "delete")))
     }

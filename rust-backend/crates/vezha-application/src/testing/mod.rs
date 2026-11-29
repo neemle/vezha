@@ -29,12 +29,12 @@ pub use contract::{
     port_contract_agent_gateway, port_contract_cache, port_contract_clock, port_contract_event_bus,
     port_contract_identity_admin, port_contract_mailer, port_contract_token_verifier,
 };
+pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_qa::{Wait, port_contract_cache_expiry, port_contract_event_bus_edges};
 pub use contract_scenarios::{
     port_contract_agent_gateway_tunnel, port_contract_event_bus_timeout,
     port_contract_mailer_delivery, port_contract_token_lifetime,
 };
-pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use exec::{block_on, join_all, join2, run_alongside, yield_now};
 pub use favorites::InMemoryFavorites;
 pub use gateway::{AgentEnd, InMemoryAgents};

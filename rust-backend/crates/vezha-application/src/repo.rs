@@ -71,7 +71,9 @@ impl fmt::Display for RepoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(why) => write!(f, "database unavailable ({why})"),
-            Self::ConnectionLost => f.write_str("the database connection was lost under the statement"),
+            Self::ConnectionLost => {
+                f.write_str("the database connection was lost under the statement")
+            }
             Self::Timeout => f.write_str("the database gave up on the statement (timeout)"),
             Self::LockNotAvailable => f.write_str("a database lock could not be taken"),
             Self::Retryable => f.write_str("the database asks for the unit of work to be retried"),
@@ -79,7 +81,11 @@ impl fmt::Display for RepoError {
                 write!(f, "unique violation (constraint {})", named(constraint))
             }
             Self::Reference { constraint } => {
-                write!(f, "foreign key violation (constraint {})", named(constraint))
+                write!(
+                    f,
+                    "foreign key violation (constraint {})",
+                    named(constraint)
+                )
             }
             Self::NotNull { column } => write!(f, "not-null violation (column {})", named(column)),
             Self::Internal(text) => write!(f, "database error: {text}"),

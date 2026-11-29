@@ -3,14 +3,17 @@
 //! line of it: wrong order, no uniqueness, a looser or a trimmed key, a name cut in bytes or at 63 / 65 characters, a missing
 //! audit row, the wrong actor, a delete that says yes twice, no foreign key, no cascade, an address that is not kept.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::favorites::{AUDIT_NAME_CHARACTERS, CreateOutcome, FavoriteOwnership, NewProcessFavorite, ProcessFavorite, ProcessFavorites};
+use crate::favorites::{
+    AUDIT_NAME_CHARACTERS, CreateOutcome, FavoriteOwnership, NewProcessFavorite, ProcessFavorite,
+    ProcessFavorites,
+};
 use crate::testing::{
     AuditEntry, Doubles, FavoritesFixture, InMemoryFavorites, ManualClock, block_on, join_all,
     port_contract_process_favorites,
@@ -53,7 +56,8 @@ fn join_all_returns_every_output_in_the_order_given() {
     // futures that finish in another order than they were given: the outputs keep the order given
     let queue = crate::testing::queue::Queue::<u8>::default();
     let out = block_on(join_all(vec![
-        Box::pin(async { queue.pop().await.map(u32::from) }) as std::pin::Pin<Box<dyn std::future::Future<Output = Option<u32>> + '_>>,
+        Box::pin(async { queue.pop().await.map(u32::from) })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = Option<u32>> + '_>>,
         Box::pin(async {
             queue.push(9);
             Some(2)
@@ -67,10 +71,18 @@ fn join_all_returns_every_output_in_the_order_given() {
 #[test]
 fn every_unwired_favourites_call_names_itself_and_the_operation() {
     let ports = Ports::unwired(Arc::new(ManualClock::at_unix(0)));
-    let nw = |operation| RepoError::NotWired(NotWired { port: "process_favorites", operation });
+    let nw = |operation| {
+        RepoError::NotWired(NotWired {
+            port: "process_favorites",
+            operation,
+        })
+    };
     block_on(async {
         let id = Uuid::nil();
-        assert_eq!(ports.favorites.cluster_owner(id).await, Err(nw("cluster_owner")));
+        assert_eq!(
+            ports.favorites.cluster_owner(id).await,
+            Err(nw("cluster_owner"))
+        );
         assert_eq!(ports.favorites.list(id).await, Err(nw("list")));
         let new = NewProcessFavorite {
             id,
@@ -79,9 +91,15 @@ fn every_unwired_favourites_call_names_itself_and_the_operation() {
             cmdline_pattern: "p".into(),
             display_name: "n".into(),
         };
-        assert_eq!(ports.favorites.create(new, "ip").await, Err(nw("create")));
+        assert_eq!(
+            ports.favorites.create(new, Some("ip")).await,
+            Err(nw("create"))
+        );
         assert_eq!(ports.favorites.ownership(id).await, Err(nw("ownership")));
-        assert_eq!(ports.favorites.delete(id, id, "ip").await, Err(nw("delete")));
+        assert_eq!(
+            ports.favorites.delete(id, id, Some("ip")).await,
+            Err(nw("delete"))
+        );
     });
 }
 
@@ -99,14 +117,32 @@ fn a_scripted_failure_fails_every_call_and_changes_nothing() {
             display_name: "n".into(),
         };
         favorites.fail_with(Some(RepoError::Unavailable("down".into())));
-        assert!(matches!(favorites.cluster_owner(cluster).await, Err(RepoError::Unavailable(_))));
-        assert!(matches!(favorites.list(cluster).await, Err(RepoError::Unavailable(_))));
-        assert!(matches!(favorites.create(new.clone(), "ip").await, Err(RepoError::Unavailable(_))));
-        assert!(matches!(favorites.ownership(new.id).await, Err(RepoError::Unavailable(_))));
-        assert!(matches!(favorites.delete(new.id, owner, "ip").await, Err(RepoError::Unavailable(_))));
+        assert!(matches!(
+            favorites.cluster_owner(cluster).await,
+            Err(RepoError::Unavailable(_))
+        ));
+        assert!(matches!(
+            favorites.list(cluster).await,
+            Err(RepoError::Unavailable(_))
+        ));
+        assert!(matches!(
+            favorites.create(new.clone(), Some("ip")).await,
+            Err(RepoError::Unavailable(_))
+        ));
+        assert!(matches!(
+            favorites.ownership(new.id).await,
+            Err(RepoError::Unavailable(_))
+        ));
+        assert!(matches!(
+            favorites.delete(new.id, owner, Some("ip")).await,
+            Err(RepoError::Unavailable(_))
+        ));
         assert_eq!(favorites.stored(), 0);
         favorites.fail_with(None);
-        assert!(matches!(favorites.create(new, "ip").await, Ok(CreateOutcome::Created(_))));
+        assert!(matches!(
+            favorites.create(new, Some("ip")).await,
+            Ok(CreateOutcome::Created(_))
+        ));
         assert_eq!(favorites.stored(), 1);
     });
 }
@@ -119,7 +155,10 @@ fn the_error_texts_hold_what_they_were_given_and_nothing_else() {
     assert!(RepoError::Unavailable("pool exhausted".into()).is_unavailable());
     assert!(!RepoError::ConnectionLost.is_unavailable());
     assert_eq!(
-        RepoError::Conflict { constraint: Some("c".into()) }.to_string(),
+        RepoError::Conflict {
+            constraint: Some("c".into())
+        }
+        .to_string(),
         "unique violation (constraint c)"
     );
     assert_eq!(
@@ -127,7 +166,10 @@ fn the_error_texts_hold_what_they_were_given_and_nothing_else() {
         "foreign key violation (constraint unnamed)"
     );
     assert_eq!(
-        RepoError::NotNull { column: Some("k".into()) }.to_string(),
+        RepoError::NotNull {
+            column: Some("k".into())
+        }
+        .to_string(),
         "not-null violation (column k)"
     );
     assert_eq!(
@@ -218,7 +260,11 @@ impl ProcessFavorites for Flawed {
         Ok(rows)
     }
 
-    async fn create(&self, mut new: NewProcessFavorite, ip: &str) -> Result<CreateOutcome, RepoError> {
+    async fn create(
+        &self,
+        mut new: NewProcessFavorite,
+        ip: Option<&str>,
+    ) -> Result<CreateOutcome, RepoError> {
         if self.is(Flaw::TrimmedKey) {
             new.cmdline_pattern = new.cmdline_pattern.trim().to_string();
         }
@@ -273,7 +319,7 @@ impl ProcessFavorites for Flawed {
                                 .take(AUDIT_NAME_CHARACTERS)
                                 .collect(),
                         ),
-                        client_ip: Some(ip.to_string()),
+                        client_ip: ip.map(str::to_string),
                     },
                 ));
                 outcome
@@ -293,12 +339,20 @@ impl ProcessFavorites for Flawed {
     async fn ownership(&self, favorite: Uuid) -> Result<Option<FavoriteOwnership>, RepoError> {
         let found = self.inner.ownership(favorite).await?;
         if self.is(Flaw::OwnershipOfTheWrongCluster) {
-            return Ok(found.map(|o| FavoriteOwnership { cluster_id: o.user_id, ..o }));
+            return Ok(found.map(|o| FavoriteOwnership {
+                cluster_id: o.user_id,
+                ..o
+            }));
         }
         Ok(found)
     }
 
-    async fn delete(&self, favorite: Uuid, actor: Uuid, ip: &str) -> Result<bool, RepoError> {
+    async fn delete(
+        &self,
+        favorite: Uuid,
+        actor: Uuid,
+        ip: Option<&str>,
+    ) -> Result<bool, RepoError> {
         let actor = if self.is(Flaw::DeleteAuditNamesTheMaker) {
             self.inner
                 .ownership(favorite)
@@ -350,8 +404,16 @@ impl FavoritesFixture for Flawed {
         for row in &mut rows {
             let name = row.name.clone().unwrap_or_default();
             match self.flaw {
-                Flaw::NameCutAt63 => row.name = Some(name.chars().take(AUDIT_NAME_CHARACTERS - 1).collect()),
-                Flaw::NameCutAt65 => row.name = Some(self.inner_full_name(row.resource_id, &name, AUDIT_NAME_CHARACTERS + 1)),
+                Flaw::NameCutAt63 => {
+                    row.name = Some(name.chars().take(AUDIT_NAME_CHARACTERS - 1).collect())
+                }
+                Flaw::NameCutAt65 => {
+                    row.name = Some(self.inner_full_name(
+                        row.resource_id,
+                        &name,
+                        AUDIT_NAME_CHARACTERS + 1,
+                    ))
+                }
                 Flaw::NameCutInBytes => {
                     let mut cut = 64.min(name.len());
                     while !name.is_char_boundary(cut) {
@@ -409,7 +471,10 @@ fn the_contract_is_red_on_a_key_that_ignores_case() {
 #[test]
 fn the_contract_is_red_on_a_key_that_is_trimmed() {
     let text = red(Flaw::TrimmedKey);
-    assert!(text.contains("byte for byte") || text.contains("stored as given"), "{text}");
+    assert!(
+        text.contains("byte for byte") || text.contains("stored as given"),
+        "{text}"
+    );
 }
 
 #[test]

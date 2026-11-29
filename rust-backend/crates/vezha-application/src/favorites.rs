@@ -103,13 +103,14 @@ pub trait ProcessFavorites: Send + Sync {
     /// The favourites of `cluster`, oldest first; empty for a cluster without any or without existing.
     async fn list(&self, cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError>;
 
-    /// Stores `new` and writes the audit row of the create with `client_ip` (one unit), unless the cluster already has the
+    /// Stores `new` and writes the audit row of the create with `client_ip` (`None`: the request has no address, the audit row
+    /// has a NULL `ip`) (one unit), unless the cluster already has the
     /// pattern ([`CreateOutcome::Duplicate`]: a sequential duplicate and the loser of a concurrent pair alike). A cluster or
     /// a user that does not exist is [`RepoError::Reference`] and nothing is written.
     async fn create(
         &self,
         new: NewProcessFavorite,
-        client_ip: &str,
+        client_ip: Option<&str>,
     ) -> Result<CreateOutcome, RepoError>;
 
     /// The maker and the cluster of `favorite`; `None` when there is no such favourite.
@@ -121,6 +122,6 @@ pub trait ProcessFavorites: Send + Sync {
         &self,
         favorite: Uuid,
         actor: Uuid,
-        client_ip: &str,
+        client_ip: Option<&str>,
     ) -> Result<bool, RepoError>;
 }

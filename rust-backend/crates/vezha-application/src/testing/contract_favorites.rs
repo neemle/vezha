@@ -61,7 +61,13 @@ pub trait FavoritesFixture: Send + Sync {
 const IP: &str = "198.51.100.7";
 const IP_OF_THE_DELETE: &str = "203.0.113.9";
 
-fn new_favorite(id: Uuid, user: Uuid, cluster: Uuid, pattern: &str, name: &str) -> NewProcessFavorite {
+fn new_favorite(
+    id: Uuid,
+    user: Uuid,
+    cluster: Uuid,
+    pattern: &str,
+    name: &str,
+) -> NewProcessFavorite {
     NewProcessFavorite {
         id,
         user_id: user,
@@ -81,12 +87,14 @@ async fn created(
 ) -> ProcessFavorite {
     let new = new_favorite(fx.id().await, user, cluster, pattern, name);
     match port
-        .create(new, IP)
+        .create(new, Some(IP))
         .await
         .unwrap_or_else(|e| panic!("process favorites: create `{pattern}` failed: {e}"))
     {
         CreateOutcome::Created(row) => row,
-        CreateOutcome::Duplicate => panic!("process favorites: `{pattern}` was refused as a duplicate"),
+        CreateOutcome::Duplicate => {
+            panic!("process favorites: `{pattern}` was refused as a duplicate")
+        }
     }
 }
 
@@ -106,7 +114,7 @@ async fn duplicate(
 ) -> bool {
     let new = new_favorite(fx.id().await, user, cluster, pattern, name);
     match port
-        .create(new, IP)
+        .create(new, Some(IP))
         .await
         .unwrap_or_else(|e| panic!("process favorites: create `{pattern}` failed: {e}"))
     {
@@ -117,7 +125,10 @@ async fn duplicate(
 
 /// The favourites port: lookups, the order of the list, the unit of the duplicate rule, the audit rows (what they hold and when
 /// they are NOT written), the delete, the foreign keys, the cascade and the concurrent pair.
-pub async fn port_contract_process_favorites(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
+pub async fn port_contract_process_favorites(
+    port: &dyn ProcessFavorites,
+    fx: &dyn FavoritesFixture,
+) {
     lookups(port, fx).await;
     order_and_isolation(port, fx).await;
     duplicates(port, fx).await;
@@ -133,17 +144,23 @@ async fn lookups(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
     let (cluster, other_cluster) = (fx.cluster(owner).await, fx.cluster(other).await);
 
     assert_eq!(
-        port.cluster_owner(cluster).await.expect("process favorites: cluster_owner"),
+        port.cluster_owner(cluster)
+            .await
+            .expect("process favorites: cluster_owner"),
         Some(owner),
         "process favorites: the owner of a cluster is the user it was made for"
     );
     assert_eq!(
-        port.cluster_owner(other_cluster).await.expect("process favorites: cluster_owner"),
+        port.cluster_owner(other_cluster)
+            .await
+            .expect("process favorites: cluster_owner"),
         Some(other),
         "process favorites: each cluster has its own owner"
     );
     assert_eq!(
-        port.cluster_owner(fx.id().await).await.expect("process favorites: cluster_owner"),
+        port.cluster_owner(fx.id().await)
+            .await
+            .expect("process favorites: cluster_owner"),
         None,
         "process favorites: no cluster, no owner"
     );
@@ -156,7 +173,9 @@ async fn lookups(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
         "process favorites: an unknown cluster lists none (it is not an error)"
     );
     assert_eq!(
-        port.ownership(fx.id().await).await.expect("process favorites: ownership"),
+        port.ownership(fx.id().await)
+            .await
+            .expect("process favorites: ownership"),
         None,
         "process favorites: an unknown favourite has no maker"
     );
@@ -168,11 +187,32 @@ async fn order_and_isolation(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixt
 
     // three favourites, each a moment after the other, made by two users
     let mut made = Vec::new();
-    for (pattern, user) in [("nginx: master", owner), ("postgres", other), ("redis-server *:6379", owner)] {
-        let row = created(port, fx, user, cluster, pattern, &format!("name of {pattern}")).await;
-        assert_eq!(row.user_id, user, "process favorites: the row is the maker's");
-        assert_eq!(row.cluster_id, cluster, "process favorites: the row is in its cluster");
-        assert_eq!(row.cmdline_pattern, pattern, "process favorites: the pattern is stored as given");
+    for (pattern, user) in [
+        ("nginx: master", owner),
+        ("postgres", other),
+        ("redis-server *:6379", owner),
+    ] {
+        let row = created(
+            port,
+            fx,
+            user,
+            cluster,
+            pattern,
+            &format!("name of {pattern}"),
+        )
+        .await;
+        assert_eq!(
+            row.user_id, user,
+            "process favorites: the row is the maker's"
+        );
+        assert_eq!(
+            row.cluster_id, cluster,
+            "process favorites: the row is in its cluster"
+        );
+        assert_eq!(
+            row.cmdline_pattern, pattern,
+            "process favorites: the pattern is stored as given"
+        );
         assert_eq!(
             row.display_name,
             format!("name of {pattern}"),
@@ -200,7 +240,10 @@ async fn order_and_isolation(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixt
         "process favorites: another cluster lists only its own"
     );
     for row in &made {
-        let found = port.ownership(row.id).await.expect("process favorites: ownership");
+        let found = port
+            .ownership(row.id)
+            .await
+            .expect("process favorites: ownership");
         assert_eq!(
             found.map(|o| (o.user_id, o.cluster_id)),
             Some((row.user_id, row.cluster_id)),
@@ -261,7 +304,11 @@ async fn duplicates(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
         !duplicate(port, fx, other, other_cluster, "pg1-dup", "other cluster").await,
         "process favorites: the same pattern in another cluster is a new favourite"
     );
-    assert_eq!(listed(port, cluster).await.len(), 5, "process favorites: the original and four variants");
+    assert_eq!(
+        listed(port, cluster).await.len(),
+        5,
+        "process favorites: the original and four variants"
+    );
     assert_eq!(
         fx.audit(cluster).await.len(),
         audit_before + 4,
@@ -275,10 +322,22 @@ async fn duplicates(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
     let mut other_end = long.clone();
     other_end.pop();
     other_end.push('z');
-    assert!(!duplicate(port, fx, owner, cluster, &long, "long").await, "process favorites: a 10 kB pattern is stored");
-    assert!(duplicate(port, fx, owner, cluster, &long, "long").await, "process favorites: a 10 kB pattern is a duplicate of itself");
-    assert!(!duplicate(port, fx, owner, cluster, &longer, "longer").await, "process favorites: a longer pattern is another");
-    assert!(!duplicate(port, fx, owner, cluster, &other_end, "other end").await, "process favorites: a pattern that differs at the end is another");
+    assert!(
+        !duplicate(port, fx, owner, cluster, &long, "long").await,
+        "process favorites: a 10 kB pattern is stored"
+    );
+    assert!(
+        duplicate(port, fx, owner, cluster, &long, "long").await,
+        "process favorites: a 10 kB pattern is a duplicate of itself"
+    );
+    assert!(
+        !duplicate(port, fx, owner, cluster, &longer, "longer").await,
+        "process favorites: a longer pattern is another"
+    );
+    assert!(
+        !duplicate(port, fx, owner, cluster, &other_end, "other end").await,
+        "process favorites: a pattern that differs at the end is another"
+    );
     let stored = listed(port, cluster).await;
     assert_eq!(
         stored.iter().filter(|f| f.cmdline_pattern == long).count(),
@@ -286,7 +345,9 @@ async fn duplicates(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
         "process favorites: the long pattern was stored once"
     );
     assert!(
-        stored.iter().any(|f| f.cmdline_pattern == long && f.display_name == "long"),
+        stored
+            .iter()
+            .any(|f| f.cmdline_pattern == long && f.display_name == "long"),
         "process favorites: the long pattern is stored whole"
     );
 }
@@ -298,20 +359,41 @@ async fn audit_rows(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
     // the detail is the first 64 CHARACTERS of the name: bytes would cut a two- or four-byte character in half
     let names = [
         ("pg1-short", "name".to_string(), "name".to_string()),
-        ("pg1-64", "n".repeat(AUDIT_NAME_CHARACTERS), "n".repeat(AUDIT_NAME_CHARACTERS)),
-        ("pg1-65", "n".repeat(AUDIT_NAME_CHARACTERS + 1), "n".repeat(AUDIT_NAME_CHARACTERS)),
-        ("pg1-two-byte", "\u{e9}".repeat(70), "\u{e9}".repeat(AUDIT_NAME_CHARACTERS)),
-        ("pg1-four-byte", "\u{1F600}".repeat(70), "\u{1F600}".repeat(AUDIT_NAME_CHARACTERS)),
+        (
+            "pg1-64",
+            "n".repeat(AUDIT_NAME_CHARACTERS),
+            "n".repeat(AUDIT_NAME_CHARACTERS),
+        ),
+        (
+            "pg1-65",
+            "n".repeat(AUDIT_NAME_CHARACTERS + 1),
+            "n".repeat(AUDIT_NAME_CHARACTERS),
+        ),
+        (
+            "pg1-two-byte",
+            "\u{e9}".repeat(70),
+            "\u{e9}".repeat(AUDIT_NAME_CHARACTERS),
+        ),
+        (
+            "pg1-four-byte",
+            "\u{1F600}".repeat(70),
+            "\u{1F600}".repeat(AUDIT_NAME_CHARACTERS),
+        ),
     ];
     for (pattern, name, bounded) in &names {
         let row = created(port, fx, owner, cluster, pattern, name).await;
-        assert_eq!(&row.display_name, name, "process favorites: `{pattern}`: the stored name is whole");
+        assert_eq!(
+            &row.display_name, name,
+            "process favorites: `{pattern}`: the stored name is whole"
+        );
         let trail = fx.audit(cluster).await;
         let entry = trail
             .iter()
             .rev()
             .find(|a| a.resource_id == Some(row.id))
-            .unwrap_or_else(|| panic!("process favorites: `{pattern}`: no audit row of the create"));
+            .unwrap_or_else(|| {
+                panic!("process favorites: `{pattern}`: no audit row of the create")
+            });
         assert_eq!(
             entry,
             &AuditEntry {
@@ -331,16 +413,70 @@ async fn audit_rows(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
         "process favorites: one audit row per create"
     );
 
+    // a request that has no client address writes its audit rows with none (the column is NULL), create and delete alike
+    let new = new_favorite(
+        fx.id().await,
+        owner,
+        cluster,
+        "pg1-no-address",
+        "no address",
+    );
+    let row = match port
+        .create(new, None)
+        .await
+        .expect("process favorites: create without an address")
+    {
+        CreateOutcome::Created(row) => row,
+        CreateOutcome::Duplicate => {
+            panic!("process favorites: a new pattern was refused as a duplicate")
+        }
+    };
+    fx.settle().await;
+    assert!(
+        port.delete(row.id, owner, None)
+            .await
+            .expect("process favorites: delete without an address"),
+        "process favorites: the favourite made without an address is deleted"
+    );
+    let trail = fx.audit(cluster).await;
+    let of_it: Vec<&AuditEntry> = trail
+        .iter()
+        .filter(|a| a.resource_id == Some(row.id))
+        .collect();
+    assert_eq!(
+        of_it.len(),
+        2,
+        "process favorites: one audit row for the create and one for the delete"
+    );
+    assert!(
+        of_it.iter().all(|a| a.client_ip.is_none()),
+        "process favorites: no client address, no address in the audit row"
+    );
+
     // the delete writes the same shape with the DELETING actor and the delete's own address
-    let row = created(port, fx, owner, cluster, "pg1-to-delete", &"\u{e9}".repeat(70)).await;
+    let row = created(
+        port,
+        fx,
+        owner,
+        cluster,
+        "pg1-to-delete",
+        &"\u{e9}".repeat(70),
+    )
+    .await;
     fx.settle().await;
     let before = fx.audit(cluster).await.len();
     assert!(
-        port.delete(row.id, other, IP_OF_THE_DELETE).await.expect("process favorites: delete"),
+        port.delete(row.id, other, Some(IP_OF_THE_DELETE))
+            .await
+            .expect("process favorites: delete"),
         "process favorites: the delete of a favourite that exists says so"
     );
     let trail = fx.audit(cluster).await;
-    assert_eq!(trail.len(), before + 1, "process favorites: the delete writes one audit row");
+    assert_eq!(
+        trail.len(),
+        before + 1,
+        "process favorites: the delete writes one audit row"
+    );
     assert_eq!(
         trail.last().expect("a row"),
         &AuditEntry {
@@ -364,7 +500,9 @@ async fn deletes(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
     let audit_before = fx.audit(cluster).await.len();
 
     assert!(
-        port.delete(gone.id, owner, IP).await.expect("process favorites: delete"),
+        port.delete(gone.id, owner, Some(IP))
+            .await
+            .expect("process favorites: delete"),
         "process favorites: a favourite that exists is deleted"
     );
     assert_eq!(
@@ -378,19 +516,31 @@ async fn deletes(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
         "process favorites: the same pattern in another cluster is untouched"
     );
     assert_eq!(
-        port.ownership(gone.id).await.expect("process favorites: ownership"),
+        port.ownership(gone.id)
+            .await
+            .expect("process favorites: ownership"),
         None,
         "process favorites: a deleted favourite has no maker any more"
     );
-    assert_eq!(fx.audit(cluster).await.len(), audit_before + 1, "process favorites: one audit row for the delete");
+    assert_eq!(
+        fx.audit(cluster).await.len(),
+        audit_before + 1,
+        "process favorites: one audit row for the delete"
+    );
 
     // a delete that finds nothing (the second of a pair, an unknown id) is `false` and writes nothing
     assert!(
-        !port.delete(gone.id, owner, IP).await.expect("process favorites: delete"),
+        !port
+            .delete(gone.id, owner, Some(IP))
+            .await
+            .expect("process favorites: delete"),
         "process favorites: deleting twice is false the second time"
     );
     assert!(
-        !port.delete(fx.id().await, owner, IP).await.expect("process favorites: delete"),
+        !port
+            .delete(fx.id().await, owner, Some(IP))
+            .await
+            .expect("process favorites: delete"),
         "process favorites: deleting an unknown favourite is false"
     );
     assert_eq!(
@@ -411,13 +561,13 @@ async fn references(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
     let cluster = fx.cluster(owner).await;
 
     let no_cluster = new_favorite(fx.id().await, owner, fx.id().await, "pg1-ref", "ref");
-    let refused = port.create(no_cluster, IP).await;
+    let refused = port.create(no_cluster, Some(IP)).await;
     assert!(
         matches!(refused, Err(RepoError::Reference { .. })),
         "process favorites: a cluster that does not exist is a Reference error, got {refused:?}"
     );
     let no_user = new_favorite(fx.id().await, fx.id().await, cluster, "pg1-ref", "ref");
-    let refused = port.create(no_user, IP).await;
+    let refused = port.create(no_user, Some(IP)).await;
     assert!(
         matches!(refused, Err(RepoError::Reference { .. })),
         "process favorites: a user that does not exist is a Reference error, got {refused:?}"
@@ -440,10 +590,23 @@ async fn cascade(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
     let kept = created(port, fx, owner, survivor, "a", "kept").await;
 
     fx.remove_cluster(cluster).await;
-    assert!(listed(port, cluster).await.is_empty(), "process favorites: a deleted cluster takes its favourites with it");
-    assert_eq!(port.cluster_owner(cluster).await.expect("process favorites: cluster_owner"), None);
+    assert!(
+        listed(port, cluster).await.is_empty(),
+        "process favorites: a deleted cluster takes its favourites with it"
+    );
+    assert_eq!(
+        port.cluster_owner(cluster)
+            .await
+            .expect("process favorites: cluster_owner"),
+        None
+    );
     for gone in [a.id, b.id] {
-        assert_eq!(port.ownership(gone).await.expect("process favorites: ownership"), None);
+        assert_eq!(
+            port.ownership(gone)
+                .await
+                .expect("process favorites: ownership"),
+            None
+        );
     }
     assert_eq!(
         listed(port, survivor).await,
@@ -472,35 +635,57 @@ async fn concurrent_pair(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture)
             .iter()
             .zip(&ids)
             .map(|(user, id)| {
-                port.create(new_favorite(*id, *user, cluster, "race", &format!("by {user}")), IP)
+                port.create(
+                    new_favorite(*id, *user, cluster, "race", &format!("by {user}")),
+                    Some(IP),
+                )
             })
             .collect(),
     )
     .await;
     let mut winners = Vec::new();
     for outcome in outcomes {
-        match outcome.expect("process favorites: a concurrent create is a Created or a Duplicate, never an error") {
+        match outcome.expect(
+            "process favorites: a concurrent create is a Created or a Duplicate, never an error",
+        ) {
             CreateOutcome::Created(row) => winners.push(row),
             CreateOutcome::Duplicate => {}
         }
     }
-    assert_eq!(winners.len(), 1, "process favorites: of {CALLERS} concurrent creates of one pair exactly one wins");
-    assert_eq!(listed(port, cluster).await, winners, "process favorites: one row");
+    assert_eq!(
+        winners.len(),
+        1,
+        "process favorites: of {CALLERS} concurrent creates of one pair exactly one wins"
+    );
+    assert_eq!(
+        listed(port, cluster).await,
+        winners,
+        "process favorites: one row"
+    );
     let trail = fx.audit(cluster).await;
-    assert_eq!(trail.len(), 1, "process favorites: one audit row: the losers write none");
+    assert_eq!(
+        trail.len(),
+        1,
+        "process favorites: one audit row: the losers write none"
+    );
     assert_eq!(trail[0].resource_id, Some(winners[0].id));
-    assert_eq!(trail[0].actor_id, winners[0].user_id, "process favorites: the audit actor is the winner");
+    assert_eq!(
+        trail[0].actor_id, winners[0].user_id,
+        "process favorites: the audit actor is the winner"
+    );
 
     let favorite = winners[0].id;
     let deleted = join_all(
         (0..CALLERS)
-            .map(|_| port.delete(favorite, owner, IP_OF_THE_DELETE))
+            .map(|_| port.delete(favorite, owner, Some(IP_OF_THE_DELETE)))
             .collect(),
     )
     .await;
     let deleted: Vec<bool> = deleted
         .into_iter()
-        .map(|r| r.expect("process favorites: a concurrent delete is true or false, never an error"))
+        .map(|r| {
+            r.expect("process favorites: a concurrent delete is true or false, never an error")
+        })
         .collect();
     assert_eq!(
         deleted.iter().filter(|d| **d).count(),
@@ -510,7 +695,10 @@ async fn concurrent_pair(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture)
     assert!(listed(port, cluster).await.is_empty());
     let trail = fx.audit(cluster).await;
     assert_eq!(
-        trail.iter().filter(|a| a.action == AUDIT_DELETE_PROCESS_FAVORITE).count(),
+        trail
+            .iter()
+            .filter(|a| a.action == AUDIT_DELETE_PROCESS_FAVORITE)
+            .count(),
         1,
         "process favorites: one audit row of the delete: the others found nothing"
     );

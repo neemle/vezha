@@ -116,7 +116,7 @@ impl ProcessFavorites for InMemoryFavorites {
     async fn create(
         &self,
         new: NewProcessFavorite,
-        client_ip: &str,
+        client_ip: Option<&str>,
     ) -> Result<CreateOutcome, RepoError> {
         let mut state = self.up()?;
         if !state.clusters.contains_key(&new.cluster_id) {
@@ -152,7 +152,7 @@ impl ProcessFavorites for InMemoryFavorites {
                 resource_type: AUDIT_RESOURCE_PROCESS_FAVORITE.to_string(),
                 resource_id: Some(row.id),
                 name: Some(audit_name(&row.display_name)),
-                client_ip: Some(client_ip.to_string()),
+                client_ip: client_ip.map(str::to_string),
             },
         ));
         state.favorites.push(row.clone());
@@ -175,7 +175,7 @@ impl ProcessFavorites for InMemoryFavorites {
         &self,
         favorite: Uuid,
         actor: Uuid,
-        client_ip: &str,
+        client_ip: Option<&str>,
     ) -> Result<bool, RepoError> {
         let mut state = self.up()?;
         let Some(at) = state.favorites.iter().position(|f| f.id == favorite) else {
@@ -190,7 +190,7 @@ impl ProcessFavorites for InMemoryFavorites {
                 resource_type: AUDIT_RESOURCE_PROCESS_FAVORITE.to_string(),
                 resource_id: Some(row.id),
                 name: Some(audit_name(&row.display_name)),
-                client_ip: Some(client_ip.to_string()),
+                client_ip: client_ip.map(str::to_string),
             },
         ));
         Ok(true)
