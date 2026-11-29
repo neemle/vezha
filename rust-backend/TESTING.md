@@ -42819,3 +42819,94 @@ Not changed, by decision: **Q4** (the redirect rule's doc says "the default port
 | 2 | started like the stack (`r8i14-kc2`: `KC_HOSTNAME=https://auth.example.test`, `KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true`, `KC_PROXY_HEADERS=xforwarded`; `VEZHA_TEST_EXTERNAL_ISSUER=https://auth.example.test/realms/vezha`) | **23 + 3 passed**, exit 0, 27 s |
 
 The adapter's 23 now prove the production shape (before N3: 13 passed, 10 failed, section 2). Containers `r8i14-kc` and `r8i14-kc2` are `--rm` and were stopped by name.
+
+### 4. Floors, MEASURED on the final merged tree (never summed)
+
+| tier | main `3665737b` | the O3b QA on its base `43c9423a` | measured | cross-check (not the source) |
+|---|---|---|---|---|
+| plain | 3300 | 3320 (its base 3293) | **3333 passed**, 0 failed, **2174 ignored**, 56 test binaries. First run at `FLOOR_SLACK=99` (the floor said the placeholder 3327): 3333 in 163 s; then, with the floor set, **at `FLOOR_SLACK=0` on the final tree** (after the `rustfmt:` commit): "plain: 3333 passed (floor 3333) in 56 test binaries", "snapshots unchanged". The container was OFF every network (`docker network disconnect`; `/sys/class/net` lists `lo`; 0 `VEZHA_TEST_*` variables: both printed by the script first) | main 3300 + the O3b side's 27 (3320 - 3293) = 3327, + the fix batch's 6 (N5: the adapter's `a_key_published_for_encryption_never_verifies_a_token` and the facade's `a_key_published_for_encryption_is_not_a_verification_key`; N8: 1; N1: 3) = 3333: agrees |
+| db | 2022 | 2021 | **2023 passed**, 0 failed, **1094 s**, ONCE, `FLOOR_SLACK=0`, `--test-threads 8` (the script's own), `VEZHA_CI_DB_TIMEOUT=7200`, Postgres `r8i14-pg`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`: "db: 2023 passed (floor 2023) in 16 test binaries", "snapshots unchanged" (this run was on the tree before the whitespace-only `rustfmt:` commit; the test list did not change) | main 2022 + the one new db test (`db_a_key_set_with_only_an_encryption_key_never_demotes_a_stored_admin`) = 2023: agrees |
+| agent / agent-windows-rdp | 786 / 81 | - | untouched | no file of `agent/`, `proto/` or the exported tree is touched |
+
+`ci/baselines/test-floor.txt`: `plain 3333`, `db 2023`, commit `f6956460` (one commit for both).
+
+**N14, verified**: the db command's `--skip real_keycloak` matches by SUBSTRING of the test path; of the 2027 ignored tests of `vezha-backend` and `vezha-adapter-postgres` exactly **4** contain it (`identity_real_keycloak_tests::real_keycloak_e2e_...`, `::real_keycloak_golden_admin_exchanges`, `::real_keycloak_golden_token_endpoint_userinfo_and_verify`, `qa_o3b_real_diff_tests::qa_o3b_real_keycloak_differential`), 2027 - 4 = the 2023 the tier ran: still exactly the four, none of the batch's tests contains the word.
+
+**Sorted test list, main against tip** (`cargo test --workspace --locked -- --list` and `-- --list --ignored`, `: test` lines, `LC_ALL=C sort`, `comm`; main `3665737b` in `/wmain` with its own target):
+
+| list | main | tip | only on main | only on the tip |
+|---|---|---|---|---|
+| `-- --list` | 5469 | 5507 | **1** | 39 |
+| `-- --list --ignored` | 2169 | 2174 | **0** | 5 |
+
+The one name only on main is the replaced adapter log pin, `pinned_every_failed_account_lookup_writes_one_error_line` (the O3b dev's `a_failed_account_lookup_writes_no_log_line_of_its_own` replaces it: the adapter's lookup is quiet now, the watchdog logs). The 39 on the tip are the O3b side's tests (the identity facade golden, `identity_hardening_tests`, `qa_o3b_*`, `identity_real_keycloak_tests`, the adapter's) and the batch's 6 plain and 1 db test; the 5 `--ignored` additions are the 4 real-Keycloak tests (3 of the dev, the QA's differential) and the one new db test. No test was renamed or removed besides that one; the O3 QA pin `pinned_a_published_rsa_key_verifies_whatever_its_use_key_ops_or_alg_say` keeps its name although its `use: enc` row now expects `Unknown` (the comment says so).
+
+### 5. Arch, clippy and the other gates
+
+| gate | result |
+|---|---|
+| `scripts/ci/arch-gate.sh` (ratchet, no slack) | **7122 in 198**, baseline 7122 in 198: OK, delta 0 (main 7122 in 198; the O3b side's own claim "delta 0 on its base 7586 in 197" holds on top of G1d). **No `baseline:` commit** for it: the merged `ci/arch/baseline.txt` is the one the script accepts. Self-tests `test-arch-gate.sh` "all checks passed", `-qa2` "25 ok, 0 known gap(s), 0 failure(s)", `-tl` "12 ok, 0 known gap(s), 0 failure(s)", `-qa` "51 ok, 7 known gap(s), 0 failure(s)" |
+| `scripts/ci/clippy-gate.sh backend` (no slack) | **124 in 36**, baseline 124 in 36: "OK: nothing new relative to the baseline", no slack. The merged baseline already is the O3b side's improvement over main's 125 in 37; the gate needs no refresh, **no `baseline:` commit for clippy** |
+| `cargo fmt --all --check`, `scripts/ci/fmt-gate.sh backend` | first run on the batch: 4 test files not formatted (my tests: long lines); fixed in the `rustfmt:` commit; then OK, OK |
+| `cargo check --workspace --all-targets --locked` | exit 0, 2 m 0 s (the incremental check after the final sync) |
+| `scripts/ci/check-ci-guards.sh` | **10 runs of 10 green** ("3 guard steps, 6 setup-rust.sh steps and 6 audit / waiver-scope / architecture-gate calls unconditional and 13 self-test steps (item 15)") |
+| dependency guards: domain, application, adapter-postgres, -nats, -redis, -keycloak, -smtp | all OK, and `--cargo-tree` of the seven all OK |
+| self-tests: `test-domain-deps.sh` (196 cases), `-application-` (206), `-adapter-postgres-` (113), `-nats-` (104), `-redis-` (178), `-keycloak-` (188), `-smtp-` (208), `test-toolchain-pin.sh`, `test-baseline-guard.sh`, `test-check-rust-version.sh`, `test-start-postgres.sh`, `test-ci-paths.sh`, `test-ci-guard-calls.sh`, `test-conformance-changes.sh`, `test-agent-tests.sh`, `test-backend-tests.sh`, `test-unused-deps.sh`, `test-audit-gate.sh`, `-qa`, `test-waiver-scope.sh`, `test-verify-action-pins.sh`, `test-export-standalone.sh` | **all rc 0** |
+| `scripts/ci/export-standalone.sh --check-only` (the throw-away repository) | OK: 321 files, structure and floors in step |
+| `cargo tree --locked --workspace --target all -e all -i chrono` / `aws-lc-rs` / `openssl-sys` / `native-tls` / `pq-sys` | every one "did not match any packages" (empty) |
+| `cargo build --release -p vezha-backend --locked` | exit 0, 3 m 38 s, binary **32 653 688** bytes (for reference: the O3b QA measured 32 636 360 on its base, the G1d integration 32 744 016 for main; the absolute numbers move with the build path and the code layout, not analysed further) |
+| not run | GitHub CI (quota), the production musl image, `check-conformance-changes.sh` against a real merge base, `audit-gate.sh` (no dependency change), `test-export-standalone-qa.sh` and `test-db-capacity.sh` (red in a container on main already, see the G1d integration) |
+
+### 6. Mutants over the final result (thirteen plants for the eleven kinds asked for, all red)
+
+Source plants in the tip copy `/w` (a reverse patch of the fix's commit for the four fixes, `mut.py`'s exact once-replacement for the others, which REFUSES a text that does not occur exactly once, so a plant that changed nothing cannot print "survived"), each file restored from the tarball with `tar -x` and touched afterwards; the killing filters of the plain tier (and the db filter for N5) were run, `--no-fail-fast`.
+
+| # | plant | killed by |
+|---|---|---|
+| M1 | **N5 reverted** (`jwks.rs`: no `use` filter, no empty-`n`/`e` check) | the adapter's `a_key_published_for_encryption_never_verifies_a_token` and `a_malformed_key_set_is_could_not_verify_and_the_cache_recovers`, the O3 QA pin, the facade's `a_key_published_for_encryption_is_not_a_verification_key` and `a_key_set_without_a_usable_key_is_unknown_and_leaves_the_cache_alone`, and, through the router, `db_a_key_set_with_only_an_encryption_key_never_demotes_a_stored_admin` and `db_a_key_set_without_a_usable_key_never_demotes_a_stored_admin` (7 FAILED) |
+| M2 | **N2 reverted** (`>` back to `>=`) | `a_redirect_loop_ends_in_an_error_after_ten_follows`, `a_redirect_to_a_target_that_is_not_http_is_not_followed`, the QA differential `qa_o3b_diff_b_the_facades_over_new_answers` and the QA's planted-secret test at trace (4 FAILED) |
+| M3 | **N1 reverted** (`scope=` / `code_verifier=` always written) | `an_empty_scope_or_verifier_is_left_out_of_the_form`, `a_grant_without_a_scope_or_a_verifier_posts_no_such_field`, `a_scope_or_verifier_the_form_does_not_hold_is_left_out_of_the_token_form`, `qa_o3b_diff_b_...` (4 FAILED) |
+| M4 | **N8 reverted** (no status in the warning) | `the_watchdogs_warning_carries_the_status_of_a_refused_call_and_never_a_url_or_credential` (1 FAILED) |
+| M5 | **the facade does not delegate**: `verify_admin_role` of `http/auth_support.rs` answers `NotAdmin` without asking `ports.token_verifier` | 10 FAILED in `auth_admin_sync_tests` alone (the head of the list: `a_key_published_for_encryption_is_not_a_verification_key`, `verdict_is_unknown_when_the_jwks_cannot_be_used`, ...) |
+| M6 | **the `iss` check dropped** (`set_required_spec_claims(&["exp"])` instead of `["exp", "iss"]`) | the adapter's `a_token_without_an_issuer_or_with_a_wrong_one_is_not_admin`, the backend's `a_correctly_signed_token_without_an_issuer_is_not_an_admin` and the QA's trace test (3 FAILED) |
+| M7 | **the named-fields refactor drops a field**: `token_verifier: identity,` removed from `business_ports` | `an_identity_provider_that_fails_is_answered_as_the_handler_answers_it`, `the_layer_asks_the_identity_provider_once_and_only_for_a_refusal`, `a_token_the_provider_refuses_never_reaches_the_verifier`, `one_adapter_is_behind_both_identity_ports_of_the_state` (4 FAILED) |
+| M8 | floor one above: `plain 3334`, the real plain tier at `FLOOR_SLACK=0` (off the network) | `backend-tests.sh` rc 1: "plain tier passed 3333 tests, below the committed floor of 3334" |
+| M9 | floor one below: `plain 3332` | rc 1: "... more than 0 above the committed floor of 3332 ...: the floor lags" |
+| M10a, M10b | arch baseline stale both ways: the `abuse_limits.rs` row `1 unmapped-file` raised to 2, and deleted | `arch-gate.sh` rc 1 both times: "1 group(s) are better than the baseline records" (2 -> 1) and "+1 unmapped-file ... (0 -> 1)"; the control after the restore: rc 0, 7122 in 198 |
+| M11a, M11b | clippy baseline stale both ways: the `grpc_ingress_tests.rs` `clippy::collapsible_if` row lowered 2 -> 1 and raised 2 -> 3 | `clippy-gate.sh backend` rc 1 both times: "1 group(s) are new or got worse" (1 -> 2) and "1 group(s) are better than the baseline records" (3 -> 2); the control after the restore: "124 in 36 ... OK", no slack |
+
+N3 is a change of test files that only the real-Keycloak runner runs (`#[ignore]`d): it is "mutated" by the section 2 measurement itself (the merge tip's `real_keycloak.rs` against the stack-shaped server: 10 of 23 red; the batch's: 23 green).
+
+### 7. Residual queue
+
+Open, none blocks. Owner in brackets.
+
+| id | what | note |
+|---|---|---|
+| Q4 | the redirect rule's doc comment (`redirect_allowed`) says an http -> https upgrade goes to "the default port"; the rule allows any port of the same host on an upgrade | comment fix, or tighten to 443; not reachable from the stack's URLs. The N2 doc paragraph is about the other-port rule and does not touch it [adapter] |
+| Q6 | `typ` is not required: an ID token of an administrator is `Admin` to the local check (userinfo-first order keeps it out; pinned and mutated) | optional `typ == "Bearer"` [adapter] |
+| Q7, F3 | `nbf` is not validated (a real Keycloak token has none); the 60 s `exp` leeway is the library's, stated in the composition | one line `validate_nbf = true` and the owner's word on the leeway (0 would also meet the O0 lifetime contract) [adapter] |
+| N4 | a `Location` whose last segment already holds `%XX` is percent-encoded again (`a%2Fb` -> `a%252Fb`) | a real server returns a UUID; leave or decode first [adapter] |
+| N6 | `check-adapter-keycloak-deps.sh` lets a DEV `jsonwebtoken` come from a `path` or `git` source (`--locked` would show the lock change) | none, or pin the source [workflow] |
+| N7 | `OidcUserInfoResponse` derives `Deserialize` with a copy of the adapter's lenient `email_verified` reader that nothing deserializes any more | remove the derive and the function [backend] |
+| N10 | **`stack/DEPLOY.md` gaps (an owner file, NOT edited here)**: (a) no step creates the service-account client and its five `realm-management` roles (`manage-users`, `view-users`, `query-users`, `view-realm`, `manage-realm`; the production deployment already has the client, the reference needed it identically); (b) no `NO_PROXY` line: with a proxy variable set and the provider not listed, the client secrets and the admin bearer go through the proxy (`stack.yml` sets none); (c) an external issuer written with a trailing `/` never equals a token's `iss` (see F11) | [owner] |
+| F11 | an explicit `OIDC_EXTERNAL_ISSUER_URL` is not trimmed of a trailing `/` (the issuer is): such a value makes every token `NotAdmin` and demotes every administrator at the next request. Pre-existing, identical in the reference | one `trim_end_matches('/')` in `KeycloakConfig::from_settings` [adapter] |
+| N11 | `oidc_stub.rs::IdentityRig::build` builds its own `Ports` literal, not through `business_ports` | a slice that makes an identity handler read another port extends it (it can now use `BusinessAdapters` once it has a seam for the other adapters) [O4b / O2b / O1b] |
+| N14 | the db tier's `--skip real_keycloak` is a substring match of the test path | verified above: exactly 4 tests today; a future db test with the word in its path would be skipped silently (the floor would show it) [workflow] |
+| CI | a job that starts the fixture-realm Keycloak and runs `adapter-keycloak-tests.sh` (it needs `VEZHA_TEST_DATABASE_URL` for the end-to-end test), now also able to run against the stack-shaped server with `VEZHA_TEST_EXTERNAL_ISSUER` | [workflow] |
+
+### 8. Merge points for O4b, O2b and O1b, now simpler
+
+The QA's section 12 listed the points where the next adapter slices conflict. After this branch:
+
+1. **`business_ports` is by name** (`app_state.rs`: `BusinessAdapters { favorites, identity }`, one exhaustive destructure, one `Ports { .. }` literal; the one call site is `assemble_app_state_with` in `bootstrap/config.rs`). A slice that wires a port adds a field to the struct, a line to the destructure, a line to the literal and one `name: value` at the call; no existing line changes. Two slices still touch the same few adjacent regions (the end of the struct and of the literal), so a textual conflict between them is possible but is always "keep both lines".
+2. Unchanged: `assemble_app_state_with` (the `AppConfig` destructure and the seams a later adapter needs), `build_app_state_from` / `build_app_state_with_clock` / the `#[cfg(test)]` `assemble_app_state`, `http_harness.rs`, the `IdentityRig`'s own `Ports` literal (N11), the floors and baselines (MEASURE on the merged tree, never sum), `ci.yml`, `check-ci-guards.sh` item 15 (thirteen self-test steps now), `ci/README.md`, `architecture.toml`, `Cargo.toml` / `Cargo.lock`, the backend `src/README.md` module-map rows (the `app_state.rs` row now says "a slice adds a NAMED field to `BusinessAdapters`"), `TESTING.md` (append-only: keep both).
+3. Order as the QA recommended: O4b (the mailer: smallest port, removes `smtp_config` and `mail_stub` readers), then O2b (Redis), then O1b (NATS, next to `grpc_modes`: the G1e cuts are in flight there).
+
+### 9. Leftovers and cleanup
+
+* Containers: `r8i14-w` (work: both tiers, the Keycloak runner, gates, lists, plants; stopped, then removed by name with a plain `docker rm`), `r8i14-pg` (Postgres, `--rm`, stopped), `r8i14-kc` and `r8i14-kc2` (the two Keycloaks, `--rm`, stopped after their runs). `docker ps -a` lists no `r8i14-*` container; the only other container is the G1e dev's `r8g1e-w`, which is not mine and was not touched. No `docker rm -f`, no volume or builder prune; the network `vezha165-net` and the volumes `vezha165-target` and `vezha-shared-cargo` belong to the shared setup (the work container was disconnected from the network and reconnected by `docker network disconnect` / `connect` around the plain tier, as at the G1d integration).
+* Targets: `cargo clean --target-dir` of `/target/r8i14` (21 GiB), `-kc` (6.9), `-rel` (1.0) and `-main` (10.6): about 40 GiB removed, each directory gone; the 37 loose log, list and marker files `/target/r8i14-*` deleted by name from a list written by a script (`ls /target | grep '^r8i14'`, then one `rm` per name; no wildcard `rm`); `ls -d /target/r8i14*` lists nothing. The work copies (`/w`, `/wmain`) lived in the container's file system and went with it.
+* Host: the private scratchpad sub-directory (`i14`: job scripts, `mut.py`, the reverse patches of the four fixes, the three `git archive` tarballs, the section draft) was deleted file by file after this section was committed; nothing of it is in the repository. `C:` had 182.4 GB free at the end of the run (the stop line is 30 GB).
+* Hook-blocked leftovers: none. Refused by the guard and redone another way (not worked around): commands that named `git` next to `docker`, `cat` or `sed` in one line (the worktree guard: "too complex to verify": split into plain, separate commands run from the worktree, or the work moved into script files), a command whose word was a variable or that held backticks inside a `sed` script (the CRR-3 "unresolved indirection": redone with explicit paths and the editor tools), a foreground `sleep` (replaced by bounded polling loops and background waits; one waiter whose own command line held the pattern it pgrep'd for never ended and was killed by pid). No history rewrite, no `git commit --amend`, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no recursive or wildcard `rm`, no `git restore` or `checkout --` (restores of plants were `tar -x` from the tarball), no branch deletion, no `git stash drop`.
+* Not run: GitHub CI (quota), the production musl image, `check-conformance-changes.sh` against a real merge base, `audit-gate.sh` (no dependency change), `test-export-standalone-qa.sh` and `test-db-capacity.sh`. The db tier was not rerun after the whitespace-only `rustfmt:` commit (the plain tier was, at `FLOOR_SLACK=0`, and so were the gates).
