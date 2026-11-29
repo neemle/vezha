@@ -15,14 +15,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::oidc_stub::{
-    JwksMode, OidcStub, PRIMARY, PRIMARY_KID, ROGUE, ROGUE_KID,
-};
+use crate::oidc_stub::{JwksMode, OidcStub, PRIMARY, PRIMARY_KID, ROGUE, ROGUE_KID};
 use crate::stub_net::{StubTask, accept_loop, bind_loopback};
 use crate::*;
 
@@ -273,27 +270,51 @@ async fn serve(
 const KNOWN: &[(&str, &str)] = &[
     // F1: a correctly signed token with no `iss` (absent, or null) is no administrator
     ("C / token without iss", "NotAdmin"),
-    ("C / token without iss, external issuer configured", "NotAdmin"),
+    (
+        "C / token without iss, external issuer configured",
+        "NotAdmin",
+    ),
     ("verdict / iss null", "NotAdmin"),
     // the redirect rule (F4): a redirect to another port or another host is not followed, the secret is not re-sent; and the budget
     // is ten requests in all (the reference made eleven)
-    ("admin token / a 307 to ANOTHER PORT of the same host", "second saw: []"),
+    (
+        "admin token / a 307 to ANOTHER PORT of the same host",
+        "second saw: []",
+    ),
     ("admin token / a 307 to ANOTHER HOST", "second saw: []"),
     ("admin token / a redirect loop", "requests: 10"),
     ("create user / first call: a 3xx", "0x00010005"),
     // F7: a user id is ONE percent-encoded path segment; `.` and `..` are refused before anything is sent
-    ("create user / a Location with a query", "abc%3Fx%3D1/reset-password"),
-    ("create user / a Location with a fragment", "abc%23frag/reset-password"),
-    ("create user / a Location with an encoded slash", "a%252Fb/reset-password"),
+    (
+        "create user / a Location with a query",
+        "abc%3Fx%3D1/reset-password",
+    ),
+    (
+        "create user / a Location with a fragment",
+        "abc%23frag/reset-password",
+    ),
+    (
+        "create user / a Location with an encoded slash",
+        "a%252Fb/reset-password",
+    ),
     ("create user / a Location that is a dot", "0x00010008"),
     ("create user / a Location that is two dots", "0x00010008"),
     ("delete / the id a@b.test", "users/a%40b.test"),
     ("delete / the id plus+sign", "users/plus%2Bsign"),
     // the facade builds the token form from the three grants a handler builds: a field no handler sends is not forwarded, and a
     // code grant without a verifier sends an empty one (unreachable: the request type requires the field)
-    ("token endpoint grant / a code grant without a verifier", "code_verifier=&redirect_uri"),
-    ("token endpoint grant / a form with the grant fields twice", "refresh_token=a&client_id"),
-    ("token endpoint grant / a code grant with extra fields", "code_verifier=v&redirect_uri=u&client_id"),
+    (
+        "token endpoint grant / a code grant without a verifier",
+        "code_verifier=&redirect_uri",
+    ),
+    (
+        "token endpoint grant / a form with the grant fields twice",
+        "refresh_token=a&client_id",
+    ),
+    (
+        "token endpoint grant / a code grant with extra fields",
+        "code_verifier=v&redirect_uri=u&client_id",
+    ),
 ];
 
 struct Rows(&'static str, Vec<String>);
@@ -324,7 +345,9 @@ impl Rows {
             let known = g.is_some_and(|g| {
                 KNOWN.iter().any(|(name, new)| {
                     let head = format!("{tag}{name} => ");
-                    g.starts_with(&head) && w.is_some_and(|w| w.starts_with(&head)) && g.contains(new)
+                    g.starts_with(&head)
+                        && w.is_some_and(|w| w.starts_with(&head))
+                        && g.contains(new)
                 })
             });
             if !known {
@@ -467,10 +490,7 @@ async fn urls_for(settings: impl FnOnce(&str) -> OidcSettings) -> String {
 
 async fn url_rows(t: &mut Rows) {
     let cases: Vec<(&str, Box<dyn FnOnce(&str) -> OidcSettings>)> = vec![
-        (
-            "plain issuer",
-            Box::new(|o| settings_for(o, |_| {})),
-        ),
+        ("plain issuer", Box::new(|o| settings_for(o, |_| {}))),
         (
             "trailing slashes on the issuer",
             Box::new(|o| {
@@ -585,7 +605,10 @@ async fn admin_token_rows(t: &mut Rows) {
     let replies: Vec<(&str, R)> = vec![
         (
             "expires_in is the largest u64",
-            R::Text(200, r#"{"access_token":"t","expires_in":18446744073709551615}"#),
+            R::Text(
+                200,
+                r#"{"access_token":"t","expires_in":18446744073709551615}"#,
+            ),
         ),
         (
             "expires_in is 0",
@@ -606,7 +629,10 @@ async fn admin_token_rows(t: &mut Rows) {
             R::Text(200, r#"{"access_token":"first","access_token":"second"}"#),
         ),
         ("a 204", R::Status(204)),
-        ("a 201 with a token", R::Json(201, json!({"access_token": "t"}))),
+        (
+            "a 201 with a token",
+            R::Json(201, json!({"access_token": "t"})),
+        ),
         (
             "a body that is not UTF-8",
             R::Bytes(200, vec![0x7b, 0xff, 0xfe, 0x7d]),
@@ -619,7 +645,10 @@ async fn admin_token_rows(t: &mut Rows) {
             "a chunked body",
             R::Chunked(
                 200,
-                vec![br#"{"access_to"#.to_vec(), br#"ken":"chunked","expires_in":7}"#.to_vec()],
+                vec![
+                    br#"{"access_to"#.to_vec(),
+                    br#"ken":"chunked","expires_in":7}"#.to_vec(),
+                ],
             ),
         ),
         (
@@ -729,7 +758,13 @@ async fn admin_token_rows(t: &mut Rows) {
             .await
             .map_err(|e| err(&e));
         t.row(
-            &format!("admin token / a 307 to {}", name.to_uppercase().replace("ANOTHER PORT OF THE SAME HOST", "ANOTHER PORT of the same host")),
+            &format!(
+                "admin token / a 307 to {}",
+                name.to_uppercase().replace(
+                    "ANOTHER PORT OF THE SAME HOST",
+                    "ANOTHER PORT of the same host"
+                )
+            ),
             format!(
                 "{got:?} first saw: [{}] second saw: [{}]",
                 idp.seen_lines(),
@@ -755,16 +790,18 @@ async fn create_user_rows(t: &mut Rows) {
         ("two spaces", "A  B"),
         ("a tab", "A\tB"),
         ("a leading space", " A B"),
-        ("a long first name", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B"),
+        (
+            "a long first name",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B",
+        ),
     ] {
-        let idp =
-            Idp::start(|r: &Req| match (r.method.as_str(), r.path.as_str()) {
-                ("POST", p) if p.ends_with("/users") => {
-                    R::Created(format!("http://{}{ADMIN}/users/new-1", r.host))
-                }
-                _ => R::Status(204),
-            })
-            .await;
+        let idp = Idp::start(|r: &Req| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", p) if p.ends_with("/users") => {
+                R::Created(format!("http://{}{ADMIN}/users/new-1", r.host))
+            }
+            _ => R::Status(204),
+        })
+        .await;
         let got = create_keycloak_user(
             &with_service(&idp),
             "admin-tok",
@@ -779,14 +816,38 @@ async fn create_user_rows(t: &mut Rows) {
         );
     }
     let locations: Vec<(&str, String)> = vec![
-        ("a Location with a query", "http://idp/admin/realms/vezha/users/abc?x=1".to_string()),
-        ("a Location with a fragment", "http://idp/admin/realms/vezha/users/abc#frag".to_string()),
-        ("a Location with an encoded slash", "http://idp/admin/realms/vezha/users/a%2Fb".to_string()),
-        ("a Location with a space", "http://idp/admin/realms/vezha/users/a b".to_string()),
-        ("a Location that is a dot", "http://idp/admin/realms/vezha/users/.".to_string()),
-        ("a Location that is two dots", "http://idp/admin/realms/vezha/users/..".to_string()),
-        ("a Location with a trailing id and a trailing slash pair", "users//".to_string()),
-        ("a plain id", "http://idp/admin/realms/vezha/users/0b9d3f6e-1111-2222-3333-444455556666".to_string()),
+        (
+            "a Location with a query",
+            "http://idp/admin/realms/vezha/users/abc?x=1".to_string(),
+        ),
+        (
+            "a Location with a fragment",
+            "http://idp/admin/realms/vezha/users/abc#frag".to_string(),
+        ),
+        (
+            "a Location with an encoded slash",
+            "http://idp/admin/realms/vezha/users/a%2Fb".to_string(),
+        ),
+        (
+            "a Location with a space",
+            "http://idp/admin/realms/vezha/users/a b".to_string(),
+        ),
+        (
+            "a Location that is a dot",
+            "http://idp/admin/realms/vezha/users/.".to_string(),
+        ),
+        (
+            "a Location that is two dots",
+            "http://idp/admin/realms/vezha/users/..".to_string(),
+        ),
+        (
+            "a Location with a trailing id and a trailing slash pair",
+            "users//".to_string(),
+        ),
+        (
+            "a plain id",
+            "http://idp/admin/realms/vezha/users/0b9d3f6e-1111-2222-3333-444455556666".to_string(),
+        ),
     ];
     for (name, loc) in locations {
         let idp = Idp::start(move |r: &Req| {
@@ -797,7 +858,14 @@ async fn create_user_rows(t: &mut Rows) {
             }
         })
         .await;
-        let got = create_keycloak_user(&with_service(&idp), "admin-tok", "a@example.test", "pw", "A B").await;
+        let got = create_keycloak_user(
+            &with_service(&idp),
+            "admin-tok",
+            "a@example.test",
+            "pw",
+            "A B",
+        )
+        .await;
         t.row(
             &format!("create user / {name}"),
             format!("{} sent: {}", unit(got), idp.seen_lines()),
@@ -814,7 +882,14 @@ async fn create_user_rows(t: &mut Rows) {
         ("a 3xx", R::Redirect(302, "/elsewhere".to_string())),
     ] {
         let idp = Idp::start(move |_| reply.clone()).await;
-        let got = create_keycloak_user(&with_service(&idp), "admin-tok", "a@example.test", "pw", "A B").await;
+        let got = create_keycloak_user(
+            &with_service(&idp),
+            "admin-tok",
+            "a@example.test",
+            "pw",
+            "A B",
+        )
+        .await;
         t.row(
             &format!("create user / first call: {name}"),
             format!("{} sent: {}", unit(got), idp.seen_lines()),
@@ -835,11 +910,15 @@ async fn create_user_rows(t: &mut Rows) {
             }
         })
         .await;
-        let got = create_keycloak_user(&with_service(&idp), "admin-tok", "a@example.test", "pw", "A B").await;
-        t.row(
-            &format!("create user / password reset: {name}"),
-            unit(got),
-        );
+        let got = create_keycloak_user(
+            &with_service(&idp),
+            "admin-tok",
+            "a@example.test",
+            "pw",
+            "A B",
+        )
+        .await;
+        t.row(&format!("create user / password reset: {name}"), unit(got));
     }
 }
 
@@ -930,7 +1009,10 @@ async fn role_rows(t: &mut Rows) {
         ("a 204", R::Status(204)),
         ("a 401", R::Status(401)),
         ("a 403", R::Status(403)),
-        ("a body cut short", R::Truncated(200, 50, br#"{"id":"x""#.to_vec())),
+        (
+            "a body cut short",
+            R::Truncated(200, 50, br#"{"id":"x""#.to_vec()),
+        ),
         ("an id with a quote", R::Json(200, json!({"id": "a\"b\\c"}))),
         ("a 3xx", R::Redirect(302, "/x".to_string())),
     ];
@@ -943,7 +1025,8 @@ async fn role_rows(t: &mut Rows) {
             }
         })
         .await;
-        let got = keycloak_set_platform_admin_role(&with_service(&idp), "tok", "user-1", true).await;
+        let got =
+            keycloak_set_platform_admin_role(&with_service(&idp), "tok", "user-1", true).await;
         t.row(
             &format!("role / lookup: {name}"),
             format!("{} sent: {}", unit(got), idp.seen_lines()),
@@ -959,9 +1042,13 @@ async fn role_rows(t: &mut Rows) {
                 }
             })
             .await;
-            let got = keycloak_set_platform_admin_role(&with_service(&idp), "tok", "user-1", grant).await;
+            let got =
+                keycloak_set_platform_admin_role(&with_service(&idp), "tok", "user-1", grant).await;
             t.row(
-                &format!("role / mapping {status}, {}", if grant { "grant" } else { "remove" }),
+                &format!(
+                    "role / mapping {status}, {}",
+                    if grant { "grant" } else { "remove" }
+                ),
                 unit(got),
             );
         }
@@ -987,19 +1074,31 @@ async fn token_endpoint_rows(t: &mut Rows) {
     let replies: Vec<(&str, R)> = vec![
         (
             "extra fields and a type",
-            R::Json(200, json!({"access_token": "a", "refresh_token": "r", "expires_in": 5, "token_type": "Bearer", "x": [1]})),
+            R::Json(
+                200,
+                json!({"access_token": "a", "refresh_token": "r", "expires_in": 5, "token_type": "Bearer", "x": [1]}),
+            ),
         ),
         (
             "a float expiry",
-            R::Text(200, r#"{"access_token":"a","refresh_token":"r","expires_in":5.5}"#),
+            R::Text(
+                200,
+                r#"{"access_token":"a","refresh_token":"r","expires_in":5.5}"#,
+            ),
         ),
         (
             "an expiry above i64",
-            R::Text(200, r#"{"access_token":"a","refresh_token":"r","expires_in":9223372036854775808}"#),
+            R::Text(
+                200,
+                r#"{"access_token":"a","refresh_token":"r","expires_in":9223372036854775808}"#,
+            ),
         ),
         (
             "an expiry that is a bool",
-            R::Json(200, json!({"access_token": "a", "refresh_token": "r", "expires_in": true})),
+            R::Json(
+                200,
+                json!({"access_token": "a", "refresh_token": "r", "expires_in": true}),
+            ),
         ),
         (
             "a null refresh token",
@@ -1011,13 +1110,25 @@ async fn token_endpoint_rows(t: &mut Rows) {
         ),
         (
             "a padded access token",
-            R::Json(200, json!({"access_token": "  a  ", "refresh_token": " r "})),
+            R::Json(
+                200,
+                json!({"access_token": "  a  ", "refresh_token": " r "}),
+            ),
         ),
         ("a JSON array", R::Json(200, json!([]))),
         ("a 200 with an empty body", R::Status(200)),
-        ("a 201", R::Json(201, json!({"access_token": "a", "refresh_token": "r"}))),
+        (
+            "a 201",
+            R::Json(201, json!({"access_token": "a", "refresh_token": "r"})),
+        ),
         ("a 204", R::Status(204)),
-        ("a 400 with a JSON error", R::Json(400, json!({"error": "invalid_grant", "error_description": "Invalid user credentials"}))),
+        (
+            "a 400 with a JSON error",
+            R::Json(
+                400,
+                json!({"error": "invalid_grant", "error_description": "Invalid user credentials"}),
+            ),
+        ),
         ("a 401 with an empty body", R::Status(401)),
         ("a 403 with a body", R::Json(403, json!({"error": "x"}))),
         ("a 404", R::Status(404)),
@@ -1026,8 +1137,20 @@ async fn token_endpoint_rows(t: &mut Rows) {
         ("a 502", R::Status(502)),
         ("a 504", R::Status(504)),
         ("a 3xx without a Location", R::Status(303)),
-        ("a body cut short", R::Truncated(200, 80, br#"{"access_token":"a""#.to_vec())),
-        ("a chunked answer", R::Chunked(200, vec![br#"{"access_token":"a","#.to_vec(), br#""refresh_token":"r"}"#.to_vec()])),
+        (
+            "a body cut short",
+            R::Truncated(200, 80, br#"{"access_token":"a""#.to_vec()),
+        ),
+        (
+            "a chunked answer",
+            R::Chunked(
+                200,
+                vec![
+                    br#"{"access_token":"a","#.to_vec(),
+                    br#""refresh_token":"r"}"#.to_vec(),
+                ],
+            ),
+        ),
     ];
     for (name, reply) in replies {
         let idp = Idp::start(move |_| reply.clone()).await;
@@ -1039,30 +1162,78 @@ async fn token_endpoint_rows(t: &mut Rows) {
     }
     // the form that is sent: special characters, an empty password, a confidential client
     for (name, user, pass, secret) in [
-        ("special characters in the password", "ada@example.test", "p&w=%20+é\n", None),
+        (
+            "special characters in the password",
+            "ada@example.test",
+            "p&w=%20+é\n",
+            None,
+        ),
         ("an empty password", "ada@example.test", "", None),
         ("an empty user name", "", "pw", None),
-        ("a confidential client with special characters", "ada@example.test", "pw", Some("s&e=c%")),
-        ("a long password", "ada@example.test", &*"x".repeat(5000).leak(), None),
+        (
+            "a confidential client with special characters",
+            "ada@example.test",
+            "pw",
+            Some("s&e=c%"),
+        ),
+        (
+            "a long password",
+            "ada@example.test",
+            &*"x".repeat(5000).leak(),
+            None,
+        ),
     ] {
-        let idp = Idp::start(|_| R::Json(200, json!({"access_token": "a", "refresh_token": "r"}))).await;
+        let idp =
+            Idp::start(|_| R::Json(200, json!({"access_token": "a", "refresh_token": "r"}))).await;
         let h = handle(settings_for(&idp.origin(), |s| {
             s.client_secret = secret.map(str::to_string);
         }));
         let mut form = pw(user, pass);
         let got = shown(exchange_oidc_token(&h, &mut form, "caller text").await);
-        let sent = idp.requests().first().map(|r| r.body.clone()).unwrap_or_default();
-        t.row(&format!("token endpoint form / {name}"), format!("{got} sent: {} bytes, {}", sent.len(), if sent.len() < 300 { sent.clone() } else { String::from("(long)") }));
+        let sent = idp
+            .requests()
+            .first()
+            .map(|r| r.body.clone())
+            .unwrap_or_default();
+        t.row(
+            &format!("token endpoint form / {name}"),
+            format!(
+                "{got} sent: {} bytes, {}",
+                sent.len(),
+                if sent.len() < 300 {
+                    sent.clone()
+                } else {
+                    String::from("(long)")
+                }
+            ),
+        );
     }
     // MCP tokens: in the user name and in the redirect uri; with a blank and a quote in front
     for (name, field, value) in [
-        ("the user name", "username", "vzm_0123456789abcdef0123456789abcdef0123456789ab"),
-        ("a blank in front", "password", " vzm_0123456789abcdef0123456789abcdef0123456789ab"),
-        ("a quote in front", "password", "\"vzm_0123456789abcdef0123456789abcdef0123456789ab\""),
+        (
+            "the user name",
+            "username",
+            "vzm_0123456789abcdef0123456789abcdef0123456789ab",
+        ),
+        (
+            "a blank in front",
+            "password",
+            " vzm_0123456789abcdef0123456789abcdef0123456789ab",
+        ),
+        (
+            "a quote in front",
+            "password",
+            "\"vzm_0123456789abcdef0123456789abcdef0123456789ab\"",
+        ),
         ("a word that only starts like one", "password", "vzm_short"),
-        ("embedded in a longer word", "password", "xvzm_0123456789abcdef0123456789abcdef0123456789abx"),
+        (
+            "embedded in a longer word",
+            "password",
+            "xvzm_0123456789abcdef0123456789abcdef0123456789abx",
+        ),
     ] {
-        let idp = Idp::start(|_| R::Json(200, json!({"access_token": "a", "refresh_token": "r"}))).await;
+        let idp =
+            Idp::start(|_| R::Json(200, json!({"access_token": "a", "refresh_token": "r"}))).await;
         let mut form = pw("ada@example.test", "pw");
         for (k, v) in form.iter_mut() {
             if k == field {
@@ -1077,12 +1248,39 @@ async fn token_endpoint_rows(t: &mut Rows) {
     }
     // the other grants with their fields in odd shapes
     for (name, form) in [
-        ("a code grant without a verifier", vec![("grant_type", "authorization_code"), ("code", "c"), ("redirect_uri", "http://x/cb")]),
-        ("a refresh grant with an empty token", vec![("grant_type", "refresh_token"), ("refresh_token", "")]),
-        ("a form with the grant fields twice", vec![("grant_type", "refresh_token"), ("refresh_token", "a"), ("refresh_token", "b")]),
-        ("a code grant with extra fields", vec![("grant_type", "authorization_code"), ("code", "c"), ("code_verifier", "v"), ("redirect_uri", "u"), ("state", "s")]),
+        (
+            "a code grant without a verifier",
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", "c"),
+                ("redirect_uri", "http://x/cb"),
+            ],
+        ),
+        (
+            "a refresh grant with an empty token",
+            vec![("grant_type", "refresh_token"), ("refresh_token", "")],
+        ),
+        (
+            "a form with the grant fields twice",
+            vec![
+                ("grant_type", "refresh_token"),
+                ("refresh_token", "a"),
+                ("refresh_token", "b"),
+            ],
+        ),
+        (
+            "a code grant with extra fields",
+            vec![
+                ("grant_type", "authorization_code"),
+                ("code", "c"),
+                ("code_verifier", "v"),
+                ("redirect_uri", "u"),
+                ("state", "s"),
+            ],
+        ),
     ] {
-        let idp = Idp::start(|_| R::Json(200, json!({"access_token": "a", "refresh_token": "r"}))).await;
+        let idp =
+            Idp::start(|_| R::Json(200, json!({"access_token": "a", "refresh_token": "r"}))).await;
         let mut form: Vec<(String, String)> = form
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1121,33 +1319,111 @@ async fn userinfo_rows(t: &mut Rows) {
         Err(e) => err(&e),
     };
     let replies: Vec<(&str, R)> = vec![
-        ("an upper-case padded address", R::Json(200, json!({"sub": "s", "email": "  ADA@Example.TEST \n"}))),
-        ("a tab-only address", R::Json(200, json!({"sub": "s", "email": "\t"}))),
-        ("an address that is a number", R::Json(200, json!({"sub": "s", "email": 5}))),
-        ("a null address", R::Json(200, json!({"sub": "s", "email": null}))),
-        ("a null name", R::Json(200, json!({"sub": "s", "email": "a@b.test", "name": null}))),
-        ("a sub that is a number", R::Json(200, json!({"sub": 7, "email": "a@b.test"}))),
-        ("a null sub", R::Json(200, json!({"sub": null, "email": "a@b.test"}))),
-        ("an empty sub", R::Json(200, json!({"sub": "", "email": "a@b.test"}))),
-        ("email_verified TRUE", R::Json(200, json!({"sub": "s", "email": "a@b.test", "email_verified": "TRUE"}))),
-        ("email_verified padded true", R::Json(200, json!({"sub": "s", "email": "a@b.test", "email_verified": " true "}))),
-        ("email_verified 1", R::Json(200, json!({"sub": "s", "email": "a@b.test", "email_verified": 1}))),
-        ("email_verified an object", R::Json(200, json!({"sub": "s", "email": "a@b.test", "email_verified": {"v": true}}))),
-        ("email_verified an array", R::Json(200, json!({"sub": "s", "email": "a@b.test", "email_verified": [true]}))),
-        ("a unicode name", R::Json(200, json!({"sub": "s", "email": "Ä@Ö.TEST", "name": "Zoë \u{200b}Müller"}))),
+        (
+            "an upper-case padded address",
+            R::Json(200, json!({"sub": "s", "email": "  ADA@Example.TEST \n"})),
+        ),
+        (
+            "a tab-only address",
+            R::Json(200, json!({"sub": "s", "email": "\t"})),
+        ),
+        (
+            "an address that is a number",
+            R::Json(200, json!({"sub": "s", "email": 5})),
+        ),
+        (
+            "a null address",
+            R::Json(200, json!({"sub": "s", "email": null})),
+        ),
+        (
+            "a null name",
+            R::Json(200, json!({"sub": "s", "email": "a@b.test", "name": null})),
+        ),
+        (
+            "a sub that is a number",
+            R::Json(200, json!({"sub": 7, "email": "a@b.test"})),
+        ),
+        (
+            "a null sub",
+            R::Json(200, json!({"sub": null, "email": "a@b.test"})),
+        ),
+        (
+            "an empty sub",
+            R::Json(200, json!({"sub": "", "email": "a@b.test"})),
+        ),
+        (
+            "email_verified TRUE",
+            R::Json(
+                200,
+                json!({"sub": "s", "email": "a@b.test", "email_verified": "TRUE"}),
+            ),
+        ),
+        (
+            "email_verified padded true",
+            R::Json(
+                200,
+                json!({"sub": "s", "email": "a@b.test", "email_verified": " true "}),
+            ),
+        ),
+        (
+            "email_verified 1",
+            R::Json(
+                200,
+                json!({"sub": "s", "email": "a@b.test", "email_verified": 1}),
+            ),
+        ),
+        (
+            "email_verified an object",
+            R::Json(
+                200,
+                json!({"sub": "s", "email": "a@b.test", "email_verified": {"v": true}}),
+            ),
+        ),
+        (
+            "email_verified an array",
+            R::Json(
+                200,
+                json!({"sub": "s", "email": "a@b.test", "email_verified": [true]}),
+            ),
+        ),
+        (
+            "a unicode name",
+            R::Json(
+                200,
+                json!({"sub": "s", "email": "Ä@Ö.TEST", "name": "Zoë \u{200b}Müller"}),
+            ),
+        ),
         ("a JSON array", R::Json(200, json!([]))),
         ("an empty body", R::Status(200)),
         ("a 204", R::Status(204)),
-        ("a 201", R::Json(201, json!({"sub": "s", "email": "a@b.test"}))),
+        (
+            "a 201",
+            R::Json(201, json!({"sub": "s", "email": "a@b.test"})),
+        ),
         ("a 400", R::Status(400)),
         ("a 410", R::Status(410)),
         ("a 429", R::Status(429)),
         ("a 502", R::Status(502)),
         ("a 504", R::Status(504)),
         ("a 3xx without a Location", R::Status(302)),
-        ("a body cut short", R::Truncated(200, 90, br#"{"sub":"s""#.to_vec())),
-        ("a chunked body", R::Chunked(200, vec![br#"{"sub":"s","#.to_vec(), br#""email":"c@d.test"}"#.to_vec()])),
-        ("a body that is not UTF-8", R::Bytes(200, vec![0x7b, 0xff, 0x7d])),
+        (
+            "a body cut short",
+            R::Truncated(200, 90, br#"{"sub":"s""#.to_vec()),
+        ),
+        (
+            "a chunked body",
+            R::Chunked(
+                200,
+                vec![
+                    br#"{"sub":"s","#.to_vec(),
+                    br#""email":"c@d.test"}"#.to_vec(),
+                ],
+            ),
+        ),
+        (
+            "a body that is not UTF-8",
+            R::Bytes(200, vec![0x7b, 0xff, 0x7d]),
+        ),
     ];
     for (name, reply) in replies {
         let idp = Idp::start(move |_| reply.clone()).await;
@@ -1163,7 +1439,10 @@ async fn userinfo_rows(t: &mut Rows) {
         ("a token with spaces", "to ken"),
         ("a very long token", &*"x".repeat(70_000).leak()),
         ("an empty token", ""),
-        ("a token that is an MCP token after a separator", "x:vzm_0123456789abcdef0123456789abcdef0123456789ab"),
+        (
+            "a token that is an MCP token after a separator",
+            "x:vzm_0123456789abcdef0123456789abcdef0123456789ab",
+        ),
     ] {
         let idp = Idp::start(|_| R::Json(200, json!({"sub": "s", "email": "a@b.test"}))).await;
         t.row(
@@ -1186,7 +1465,11 @@ async fn userinfo_rows(t: &mut Rows) {
     .await;
     t.row(
         "userinfo / a 302 to another path of the same host",
-        format!("{} sent: {}", shown(fetch_oidc_profile(&with_service(&idp), "tok").await), idp.seen_lines()),
+        format!(
+            "{} sent: {}",
+            shown(fetch_oidc_profile(&with_service(&idp), "tok").await),
+            idp.seen_lines()
+        ),
     );
 }
 
@@ -1245,63 +1528,146 @@ async fn verdict_rows(t: &mut Rows) {
         edit(&mut c);
         sign(&good, &c)
     };
-    cases.push(("exp 55 s ago (inside the leeway)", with(&|c| c["exp"] = json!(now - 55))));
-    cases.push(("exp 70 s ago (outside the leeway)", with(&|c| c["exp"] = json!(now - 70))));
-    cases.push(("exp absent", with(&|c| { c.as_object_mut().unwrap().remove("exp"); })));
+    cases.push((
+        "exp 55 s ago (inside the leeway)",
+        with(&|c| c["exp"] = json!(now - 55)),
+    ));
+    cases.push((
+        "exp 70 s ago (outside the leeway)",
+        with(&|c| c["exp"] = json!(now - 70)),
+    ));
+    cases.push((
+        "exp absent",
+        with(&|c| {
+            c.as_object_mut().unwrap().remove("exp");
+        }),
+    ));
     cases.push(("exp a string", with(&|c| c["exp"] = json!("9999999999"))));
-    cases.push(("exp a float in the future", with(&|c| c["exp"] = json!(now as f64 + 100.5))));
-    cases.push(("nbf an hour ahead (not checked)", with(&|c| c["nbf"] = json!(now + 3600))));
+    cases.push((
+        "exp a float in the future",
+        with(&|c| c["exp"] = json!(now as f64 + 100.5)),
+    ));
+    cases.push((
+        "nbf an hour ahead (not checked)",
+        with(&|c| c["nbf"] = json!(now + 3600)),
+    ));
     cases.push(("iat an hour ahead", with(&|c| c["iat"] = json!(now + 3600))));
-    cases.push(("iss with a trailing slash", with(&|c| c["iss"] = json!(format!("{}/", stub.issuer())))));
-    cases.push(("iss in another case", with(&|c| c["iss"] = json!(stub.issuer().to_uppercase()))));
-    cases.push(("iss a list with the right one", with(&|c| c["iss"] = json!([stub.issuer()]))));
+    cases.push((
+        "iss with a trailing slash",
+        with(&|c| c["iss"] = json!(format!("{}/", stub.issuer()))),
+    ));
+    cases.push((
+        "iss in another case",
+        with(&|c| c["iss"] = json!(stub.issuer().to_uppercase())),
+    ));
+    cases.push((
+        "iss a list with the right one",
+        with(&|c| c["iss"] = json!([stub.issuer()])),
+    ));
     cases.push(("iss a number", with(&|c| c["iss"] = json!(5))));
     cases.push(("iss empty", with(&|c| c["iss"] = json!(""))));
     cases.push(("iss null", with(&|c| c["iss"] = Value::Null)));
-    cases.push(("realm_access.roles a string", with(&|c| c["realm_access"] = json!({"roles": "platform-admin"}))));
-    cases.push(("realm_access.roles with a number", with(&|c| c["realm_access"] = json!({"roles": ["platform-admin", 7]}))));
-    cases.push(("realm_access.roles null", with(&|c| c["realm_access"] = json!({"roles": null}))));
-    cases.push(("realm_access null", with(&|c| c["realm_access"] = Value::Null)));
-    cases.push(("realm_access an array", with(&|c| c["realm_access"] = json!([]))));
-    cases.push(("realm_access without roles", with(&|c| c["realm_access"] = json!({"x": 1}))));
-    cases.push(("role in another case", with(&|c| c["realm_access"] = json!({"roles": ["Platform-Admin"]}))));
-    cases.push(("role with a space", with(&|c| c["realm_access"] = json!({"roles": [" platform-admin"]}))));
-    cases.push(("role among many", with(&|c| c["realm_access"] = json!({"roles": ["a", "b", "platform-admin", "c"]}))));
+    cases.push((
+        "realm_access.roles a string",
+        with(&|c| c["realm_access"] = json!({"roles": "platform-admin"})),
+    ));
+    cases.push((
+        "realm_access.roles with a number",
+        with(&|c| c["realm_access"] = json!({"roles": ["platform-admin", 7]})),
+    ));
+    cases.push((
+        "realm_access.roles null",
+        with(&|c| c["realm_access"] = json!({"roles": null})),
+    ));
+    cases.push((
+        "realm_access null",
+        with(&|c| c["realm_access"] = Value::Null),
+    ));
+    cases.push((
+        "realm_access an array",
+        with(&|c| c["realm_access"] = json!([])),
+    ));
+    cases.push((
+        "realm_access without roles",
+        with(&|c| c["realm_access"] = json!({"x": 1})),
+    ));
+    cases.push((
+        "role in another case",
+        with(&|c| c["realm_access"] = json!({"roles": ["Platform-Admin"]})),
+    ));
+    cases.push((
+        "role with a space",
+        with(&|c| c["realm_access"] = json!({"roles": [" platform-admin"]})),
+    ));
+    cases.push((
+        "role among many",
+        with(&|c| c["realm_access"] = json!({"roles": ["a", "b", "platform-admin", "c"]})),
+    ));
     cases.push(("azp a number", with(&|c| c["azp"] = json!(5))));
     cases.push(("aud a number", with(&|c| c["aud"] = json!(5))));
-    cases.push(("extra claims and a deep object", with(&|c| c["x"] = json!({"a": {"b": [1, 2, {"c": null}]}}))));
-    cases.push(("a huge claim (200 KB)", with(&|c| c["blob"] = json!("x".repeat(200_000)))));
+    cases.push((
+        "extra claims and a deep object",
+        with(&|c| c["x"] = json!({"a": {"b": [1, 2, {"c": null}]}})),
+    ));
+    cases.push((
+        "a huge claim (200 KB)",
+        with(&|c| c["blob"] = json!("x".repeat(200_000))),
+    ));
     cases.push((
         "PS256 under the published kid",
-        sign(&header_for(jsonwebtoken::Algorithm::PS256, Some(PRIMARY_KID)), &claims(&stub)),
+        sign(
+            &header_for(jsonwebtoken::Algorithm::PS256, Some(PRIMARY_KID)),
+            &claims(&stub),
+        ),
     ));
     cases.push((
         "RS384 under the published kid",
-        sign(&header_for(jsonwebtoken::Algorithm::RS384, Some(PRIMARY_KID)), &claims(&stub)),
+        sign(
+            &header_for(jsonwebtoken::Algorithm::RS384, Some(PRIMARY_KID)),
+            &claims(&stub),
+        ),
     ));
     cases.push((
         "RS512 under the published kid",
-        sign(&header_for(jsonwebtoken::Algorithm::RS512, Some(PRIMARY_KID)), &claims(&stub)),
+        sign(
+            &header_for(jsonwebtoken::Algorithm::RS512, Some(PRIMARY_KID)),
+            &claims(&stub),
+        ),
     ));
     cases.push((
         "alg none with the published kid",
-        raw_token(&json!({"alg": "none", "typ": "JWT", "kid": PRIMARY_KID}), &claims(&stub), b""),
+        raw_token(
+            &json!({"alg": "none", "typ": "JWT", "kid": PRIMARY_KID}),
+            &claims(&stub),
+            b"",
+        ),
     ));
     cases.push((
         "alg None (capitalised)",
-        raw_token(&json!({"alg": "None", "typ": "JWT", "kid": PRIMARY_KID}), &claims(&stub), b""),
+        raw_token(
+            &json!({"alg": "None", "typ": "JWT", "kid": PRIMARY_KID}),
+            &claims(&stub),
+            b"",
+        ),
     ));
-    cases.push((
-        "alg HS256 with the modulus as the secret",
-        {
-            let mut hh = header_for(jsonwebtoken::Algorithm::HS256, Some(PRIMARY_KID));
-            hh.typ = Some("JWT".into());
-            jsonwebtoken::encode(&hh, &claims(&stub), &jsonwebtoken::EncodingKey::from_secret(PRIMARY.public_modulus().as_bytes()).expect("hs256 key")).expect("hs256 token")
-        },
-    ));
+    cases.push(("alg HS256 with the modulus as the secret", {
+        let mut hh = header_for(jsonwebtoken::Algorithm::HS256, Some(PRIMARY_KID));
+        hh.typ = Some("JWT".into());
+        jsonwebtoken::encode(
+            &hh,
+            &claims(&stub),
+            &jsonwebtoken::EncodingKey::from_secret(PRIMARY.public_modulus().as_bytes())
+                .expect("hs256 key"),
+        )
+        .expect("hs256 token")
+    }));
     cases.push((
         "alg ES256 with a garbage signature",
-        raw_token(&json!({"alg": "ES256", "kid": PRIMARY_KID}), &claims(&stub), &[7u8; 64]),
+        raw_token(
+            &json!({"alg": "ES256", "kid": PRIMARY_KID}),
+            &claims(&stub),
+            &[7u8; 64],
+        ),
     ));
     cases.push((
         "alg missing in the header",
@@ -1309,65 +1675,109 @@ async fn verdict_rows(t: &mut Rows) {
     ));
     cases.push((
         "kid a number",
-        raw_token(&json!({"alg": "RS256", "kid": 5}), &claims(&stub), &[7u8; 64]),
+        raw_token(
+            &json!({"alg": "RS256", "kid": 5}),
+            &claims(&stub),
+            &[7u8; 64],
+        ),
     ));
     cases.push((
         "kid null",
-        raw_token(&json!({"alg": "RS256", "kid": null}), &claims(&stub), &[7u8; 64]),
+        raw_token(
+            &json!({"alg": "RS256", "kid": null}),
+            &claims(&stub),
+            &[7u8; 64],
+        ),
     ));
-    cases.push((
-        "kid empty",
-        sign(&header_for(rs, Some("")), &claims(&stub)),
-    ));
+    cases.push(("kid empty", sign(&header_for(rs, Some("")), &claims(&stub))));
     cases.push((
         "a header with crit and jku",
         raw_token(&json!({"alg": "RS256", "kid": PRIMARY_KID, "jku": "http://127.0.0.1:1/x", "crit": ["x"]}), &claims(&stub), &[7u8; 64]),
     ));
     let valid = sign(&good, &claims(&stub));
     cases.push(("four segments", format!("{valid}.x")));
-    cases.push(("two segments", valid.rsplit_once('.').unwrap().0.to_string()));
+    cases.push((
+        "two segments",
+        valid.rsplit_once('.').unwrap().0.to_string(),
+    ));
     cases.push(("a leading space", format!(" {valid}")));
     cases.push(("a trailing newline", format!("{valid}\n")));
     cases.push(("a Bearer prefix", format!("Bearer {valid}")));
-    cases.push(("an empty signature", format!("{}.", valid.rsplit_once('.').unwrap().0)));
     cases.push((
-        "a flipped signature byte",
-        {
-            let (head, sig) = valid.rsplit_once('.').unwrap();
-            let mut s = sig.to_string();
-            let last = s.pop().unwrap();
-            s.push(if last == 'A' { 'B' } else { 'A' });
-            format!("{head}.{s}")
-        },
+        "an empty signature",
+        format!("{}.", valid.rsplit_once('.').unwrap().0),
     ));
+    cases.push(("a flipped signature byte", {
+        let (head, sig) = valid.rsplit_once('.').unwrap();
+        let mut s = sig.to_string();
+        let last = s.pop().unwrap();
+        s.push(if last == 'A' { 'B' } else { 'A' });
+        format!("{head}.{s}")
+    }));
     cases.push(("a payload re-encoded with another role set", {
         let (head, _) = valid.rsplit_once('.').unwrap();
         let mut parts = head.split('.');
         let (h0, _p) = (parts.next().unwrap(), parts.next().unwrap());
         let mut c = claims(&stub);
         c["realm_access"] = json!({"roles": ["customer"]});
-        format!("{h0}.{}.{}", b64(c.to_string().as_bytes()), valid.rsplit_once('.').unwrap().1)
+        format!(
+            "{h0}.{}.{}",
+            b64(c.to_string().as_bytes()),
+            valid.rsplit_once('.').unwrap().1
+        )
     }));
     cases.push(("garbage with dots", "a.b.c".to_string()));
     cases.push(("the unicode token", "töken.é.ü".to_string()));
     cases.push(("200 KB of text", "A".repeat(200_000)));
-    cases.push(("the rogue key under the published kid", ROGUE.qa_sign(&good, &claims(&stub))));
+    cases.push((
+        "the rogue key under the published kid",
+        ROGUE.qa_sign(&good, &claims(&stub)),
+    ));
     for (name, token) in &cases {
-        t.row(&format!("verdict / {name}"), verdict(verify_admin_role(&h, token).await));
+        t.row(
+            &format!("verdict / {name}"),
+            verdict(verify_admin_role(&h, token).await),
+        );
     }
-    t.row("verdict / key set fetches over the list above", stub.jwks_hits());
+    t.row(
+        "verdict / key set fetches over the list above",
+        stub.jwks_hits(),
+    );
     // no iss with the external issuer configured, no iss at all
-    let h2 = stub_handle(&stub, &[("OIDC_EXTERNAL_ISSUER_URL", "https://auth.example.test/realms/vezha")]);
-    let no_iss = with(&|c| { c.as_object_mut().unwrap().remove("iss"); });
-    t.row("C / token without iss", verdict(verify_admin_role(&h, &no_iss).await));
-    t.row("C / token without iss, external issuer configured", verdict(verify_admin_role(&h2, &no_iss).await));
+    let h2 = stub_handle(
+        &stub,
+        &[(
+            "OIDC_EXTERNAL_ISSUER_URL",
+            "https://auth.example.test/realms/vezha",
+        )],
+    );
+    let no_iss = with(&|c| {
+        c.as_object_mut().unwrap().remove("iss");
+    });
+    t.row(
+        "C / token without iss",
+        verdict(verify_admin_role(&h, &no_iss).await),
+    );
+    t.row(
+        "C / token without iss, external issuer configured",
+        verdict(verify_admin_role(&h2, &no_iss).await),
+    );
     let ext = with(&|c| c["iss"] = json!("https://auth.example.test/realms/vezha"));
-    t.row("verdict / the external issuer's token, external configured", verdict(verify_admin_role(&h2, &ext).await));
-    t.row("verdict / the external issuer's token, none configured", verdict(verify_admin_role(&h, &ext).await));
+    t.row(
+        "verdict / the external issuer's token, external configured",
+        verdict(verify_admin_role(&h2, &ext).await),
+    );
+    t.row(
+        "verdict / the external issuer's token, none configured",
+        verdict(verify_admin_role(&h, &ext).await),
+    );
     // the leeway is only for exp: an exp at the edge
     for secs in [50i64, 56, 64, 70] {
         let tok = with(&|c| c["exp"] = json!(now - secs));
-        t.row(&format!("verdict / exp {secs} s ago"), verdict(verify_admin_role(&h, &tok).await));
+        t.row(
+            &format!("verdict / exp {secs} s ago"),
+            verdict(verify_admin_role(&h, &tok).await),
+        );
     }
 }
 
@@ -1375,17 +1785,31 @@ async fn verdict_rows(t: &mut Rows) {
 async fn audience_rows(t: &mut Rows) {
     let stub = OidcStub::start().await;
     let now = datetime::unix_now();
-    let key = |c: &Value| sign(&header_for(jsonwebtoken::Algorithm::RS256, Some(PRIMARY_KID)), c);
+    let key = |c: &Value| {
+        sign(
+            &header_for(jsonwebtoken::Algorithm::RS256, Some(PRIMARY_KID)),
+            c,
+        )
+    };
     let base = json!({
         "iss": stub.issuer(), "sub": "s", "iat": now, "exp": now + 3600,
         "realm_access": {"roles": ["platform-admin"]},
     });
     let claim_sets: Vec<(&str, Value)> = vec![
-        ("aud a string, azp a string", json!({"aud": "account", "azp": "vezha"})),
-        ("aud a list", json!({"aud": ["x", "account"], "azp": "other"})),
+        (
+            "aud a string, azp a string",
+            json!({"aud": "account", "azp": "vezha"}),
+        ),
+        (
+            "aud a list",
+            json!({"aud": ["x", "account"], "azp": "other"}),
+        ),
         ("aud absent, azp present", json!({"azp": "vezha"})),
         ("aud present, azp absent", json!({"aud": "account"})),
-        ("aud a list with a number", json!({"aud": [5, "account"], "azp": "o"})),
+        (
+            "aud a list with a number",
+            json!({"aud": [5, "account"], "azp": "o"}),
+        ),
         ("aud an empty list", json!({"aud": [], "azp": "o"})),
         ("aud an object", json!({"aud": {"a": 1}, "azp": "o"})),
         ("aud padded", json!({"aud": " account ", "azp": "o"})),
@@ -1424,7 +1848,23 @@ async fn audience_rows(t: &mut Rows) {
 async fn setting_rows(t: &mut Rows) {
     let stub = OidcStub::start().await;
     for raw in [
-        "0", "1", "59", "60", "61", "299", "3600", "3601", "99999999999999999999", "-5", "abc", " 120 ", "1e3", "", "+90", "0x10", "300.0",
+        "0",
+        "1",
+        "59",
+        "60",
+        "61",
+        "299",
+        "3600",
+        "3601",
+        "99999999999999999999",
+        "-5",
+        "abc",
+        " 120 ",
+        "1e3",
+        "",
+        "+90",
+        "0x10",
+        "300.0",
     ] {
         let s = stub.settings(&[("OIDC_JWKS_TTL_SECONDS", raw)]);
         t.row(&format!("jwks ttl / {raw:?}"), format!("{:?}", s.jwks_ttl));
@@ -1433,7 +1873,10 @@ async fn setting_rows(t: &mut Rows) {
         "a", "a,b", " a , b ", ",,", "a,,b", "A,a", "a\tb", "a;b", " ", "α,β",
     ] {
         let s = stub.settings(&[("OIDC_AUDIENCE", raw)]);
-        t.row(&format!("audiences / {raw:?}"), format!("{:?}", s.audiences));
+        t.row(
+            &format!("audiences / {raw:?}"),
+            format!("{:?}", s.audiences),
+        );
     }
 }
 
@@ -1452,34 +1895,99 @@ async fn key_set_rows(t: &mut Rows) {
     };
     let primary = tok(PRIMARY_KID, &PRIMARY);
     let rogue = tok(ROGUE_KID, &ROGUE);
-    let mut step = |name: &str, v: AdminVerdict, stub: &OidcStub, h: &Handle| {
+    let mut step = |name: &str, v: AdminVerdict, stub: &OidcStub, _h: &Handle| {
         t.row(
             &format!("key set / {name}"),
             format!("{v:?} stub fetches {}", stub.jwks_hits()),
         );
     };
-    step("1 warm up with the published key", verify_admin_role(&h, &primary).await, &stub, &h);
-    step("2 a kid the fresh set lacks (the stub does not publish it)", verify_admin_role(&h, &rogue).await, &stub, &h);
+    step(
+        "1 warm up with the published key",
+        verify_admin_role(&h, &primary).await,
+        &stub,
+        &h,
+    );
+    step(
+        "2 a kid the fresh set lacks (the stub does not publish it)",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
     stub.publish_only(vec![(PRIMARY_KID, &PRIMARY), (ROGUE_KID, &ROGUE)]);
-    step("3 the rotated-in key now published: a forced refetch finds it", verify_admin_role(&h, &rogue).await, &stub, &h);
-    step("4 the first key from the cache", verify_admin_role(&h, &primary).await, &stub, &h);
+    step(
+        "3 the rotated-in key now published: a forced refetch finds it",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
+    step(
+        "4 the first key from the cache",
+        verify_admin_role(&h, &primary).await,
+        &stub,
+        &h,
+    );
     stub.publish_only(vec![(ROGUE_KID, &ROGUE)]);
-    step("5 the first key withdrawn: the fresh cache still serves it", verify_admin_role(&h, &primary).await, &stub, &h);
+    step(
+        "5 the first key withdrawn: the fresh cache still serves it",
+        verify_admin_role(&h, &primary).await,
+        &stub,
+        &h,
+    );
     age(&h, 301);
-    step("6 after the lifetime: refetched, the first key is gone", verify_admin_role(&h, &primary).await, &stub, &h);
-    step("7 the new key from the fresh cache", verify_admin_role(&h, &rogue).await, &stub, &h);
+    step(
+        "6 after the lifetime: refetched, the first key is gone",
+        verify_admin_role(&h, &primary).await,
+        &stub,
+        &h,
+    );
+    step(
+        "7 the new key from the fresh cache",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
     stub.set_jwks_mode(JwksMode::Status(500));
     age(&h, 301);
-    step("8 the endpoint is down and the cache is stale", verify_admin_role(&h, &rogue).await, &stub, &h);
-    step("9 again inside the back-off: no fetch", verify_admin_role(&h, &rogue).await, &stub, &h);
+    step(
+        "8 the endpoint is down and the cache is stale",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
+    step(
+        "9 again inside the back-off: no fetch",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
     age(&h, 5);
-    step("10 5 s later, still inside the back-off", verify_admin_role(&h, &rogue).await, &stub, &h);
+    step(
+        "10 5 s later, still inside the back-off",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
     age(&h, 6);
-    step("11 11 s after the failure: asked again, fails again", verify_admin_role(&h, &rogue).await, &stub, &h);
+    step(
+        "11 11 s after the failure: asked again, fails again",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
     stub.set_jwks_mode(JwksMode::Serve);
-    step("12 recovered but inside the new back-off: no fetch", verify_admin_role(&h, &rogue).await, &stub, &h);
+    step(
+        "12 recovered but inside the new back-off: no fetch",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
     age(&h, 11);
-    step("13 after the back-off: fetched, verified", verify_admin_role(&h, &rogue).await, &stub, &h);
+    step(
+        "13 after the back-off: fetched, verified",
+        verify_admin_role(&h, &rogue).await,
+        &stub,
+        &h,
+    );
     // the flood of made-up kids
     let flood = stub_handle(&stub, &[]);
     let _ = verify_admin_role(&flood, &rogue).await;
@@ -1496,17 +2004,33 @@ async fn key_set_rows(t: &mut Rows) {
     let t_a = tok("made-up-after-window", &PRIMARY);
     t.row(
         "key set / a made-up kid after the window (budget returned)",
-        format!("{} stub fetches {}", verdict(verify_admin_role(&flood, &t_a).await), stub.jwks_hits()),
+        format!(
+            "{} stub fetches {}",
+            verdict(verify_admin_role(&flood, &t_a).await),
+            stub.jwks_hits()
+        ),
     );
     // odd key sets
     let odd: Vec<(&str, JwksMode)> = vec![
         ("an object without keys", JwksMode::Body(r#"{}"#)),
         ("keys a string", JwksMode::Body(r#"{"keys":"x"}"#)),
         ("a JSON array", JwksMode::Body(r#"[]"#)),
-        ("keys with a null entry", JwksMode::Body(r#"{"keys":[null]}"#)),
-        ("an RSA key with no kid", JwksMode::Body(r#"{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB"}]}"#)),
-        ("an RSA key with an invalid modulus", JwksMode::Body(r#"{"keys":[{"kid":"k","kty":"RSA","n":"!!!","e":"AQAB"}]}"#)),
-        ("an empty modulus", JwksMode::Body(r#"{"keys":[{"kid":"k","kty":"RSA","n":"","e":"AQAB"}]}"#)),
+        (
+            "keys with a null entry",
+            JwksMode::Body(r#"{"keys":[null]}"#),
+        ),
+        (
+            "an RSA key with no kid",
+            JwksMode::Body(r#"{"keys":[{"kty":"RSA","n":"AQAB","e":"AQAB"}]}"#),
+        ),
+        (
+            "an RSA key with an invalid modulus",
+            JwksMode::Body(r#"{"keys":[{"kid":"k","kty":"RSA","n":"!!!","e":"AQAB"}]}"#),
+        ),
+        (
+            "an empty modulus",
+            JwksMode::Body(r#"{"keys":[{"kid":"k","kty":"RSA","n":"","e":"AQAB"}]}"#),
+        ),
         ("a body that is empty", JwksMode::Body("")),
         ("a status 204", JwksMode::Status(204)),
         ("a status 404", JwksMode::Status(404)),
@@ -1548,17 +2072,48 @@ async fn key_set_transport_rows(t: &mut Rows) {
     let junk = json!({"kid": "junk", "kty": "RSA", "n": "!!", "e": "AQAB"});
     let ec = json!({"kid": "ec", "kty": "EC", "crv": "P-256", "x": "a", "y": "b"});
     let bodies: Vec<(&str, R)> = vec![
-        ("the key among junk and an EC key", R::Json(200, json!({"keys": [junk.clone(), ec.clone(), jwk.clone()]}))),
-        ("the key twice (the later wins)", R::Json(200, json!({"keys": [jwk.clone(), jwk.clone()]}))),
-        ("a chunked key set", R::Chunked(200, vec![serde_json::to_vec(&json!({"keys": [jwk.clone()]})).unwrap()])),
-        ("a key set cut short", R::Truncated(200, 500, serde_json::to_vec(&json!({"keys": [jwk.clone()]})).unwrap()[..20].to_vec())),
-        ("a key set that ends with the connection", R::CloseDelimited(200, serde_json::to_vec(&json!({"keys": [jwk.clone()]})).unwrap())),
+        (
+            "the key among junk and an EC key",
+            R::Json(
+                200,
+                json!({"keys": [junk.clone(), ec.clone(), jwk.clone()]}),
+            ),
+        ),
+        (
+            "the key twice (the later wins)",
+            R::Json(200, json!({"keys": [jwk.clone(), jwk.clone()]})),
+        ),
+        (
+            "a chunked key set",
+            R::Chunked(
+                200,
+                vec![serde_json::to_vec(&json!({"keys": [jwk.clone()]})).unwrap()],
+            ),
+        ),
+        (
+            "a key set cut short",
+            R::Truncated(
+                200,
+                500,
+                serde_json::to_vec(&json!({"keys": [jwk.clone()]})).unwrap()[..20].to_vec(),
+            ),
+        ),
+        (
+            "a key set that ends with the connection",
+            R::CloseDelimited(
+                200,
+                serde_json::to_vec(&json!({"keys": [jwk.clone()]})).unwrap(),
+            ),
+        ),
         ("a 300 KB key set with the key at the end", {
             let mut keys: Vec<Value> = (0..1500).map(|i| json!({"kid": format!("pad-{i}"), "kty": "EC", "crv": "P-256", "x": "a".repeat(100), "y": "b"})).collect();
             keys.push(jwk.clone());
             R::Json(200, json!({"keys": keys}))
         }),
-        ("a key set with unknown extra members", R::Json(200, json!({"keys": [jwk.clone()], "extra": {"a": [1]}}))),
+        (
+            "a key set with unknown extra members",
+            R::Json(200, json!({"keys": [jwk.clone()], "extra": {"a": [1]}})),
+        ),
         ("a 3xx without a Location", R::Status(302)),
     ];
     for (name, reply) in bodies {
@@ -1569,7 +2124,10 @@ async fn key_set_transport_rows(t: &mut Rows) {
         }));
         let token = tok_for(&stub, PRIMARY_KID);
         let a = verdict(verify_admin_role(&h, &token).await);
-        t.row(&format!("key set transport / {name}"), format!("{a}, requests {}", idp.requests().len()));
+        t.row(
+            &format!("key set transport / {name}"),
+            format!("{a}, requests {}", idp.requests().len()),
+        );
     }
     // a same-host redirect of the key set
     let idp = Idp::start({
@@ -1589,7 +2147,11 @@ async fn key_set_transport_rows(t: &mut Rows) {
     }));
     t.row(
         "key set transport / a 302 to another path of the same host",
-        format!("{} sent: {}", verdict(verify_admin_role(&h, &tok_for(&stub, PRIMARY_KID)).await), idp.seen_lines()),
+        format!(
+            "{} sent: {}",
+            verdict(verify_admin_role(&h, &tok_for(&stub, PRIMARY_KID)).await),
+            idp.seen_lines()
+        ),
     );
 }
 
@@ -1606,17 +2168,29 @@ fn user(n: u128) -> Uuid {
 async fn watchdog_rows(t: &mut Rows) {
     use crate::idp_standing::IdpStanding;
     let bodies: Vec<(&str, R)> = vec![
-        ("enabled true with extra fields", R::Json(200, json!({"id": "u", "enabled": true, "x": {"y": 1}}))),
+        (
+            "enabled true with extra fields",
+            R::Json(200, json!({"id": "u", "enabled": true, "x": {"y": 1}})),
+        ),
         ("enabled the number 1", R::Json(200, json!({"enabled": 1}))),
-        ("enabled the text true", R::Json(200, json!({"enabled": "true"}))),
+        (
+            "enabled the text true",
+            R::Json(200, json!({"enabled": "true"})),
+        ),
         ("enabled an array", R::Json(200, json!({"enabled": [true]}))),
         ("a JSON array", R::Json(200, json!([{"enabled": true}]))),
         ("JSON null", R::Text(200, "null")),
         ("an empty body", R::Status(200)),
         ("a 204", R::Status(204)),
         ("a 201 with a user", R::Json(201, json!({"enabled": true}))),
-        ("a body cut short", R::Truncated(200, 99, br#"{"enabled":tr"#.to_vec())),
-        ("a chunked user", R::Chunked(200, vec![br#"{"enab"#.to_vec(), br#"led":false}"#.to_vec()])),
+        (
+            "a body cut short",
+            R::Truncated(200, 99, br#"{"enabled":tr"#.to_vec()),
+        ),
+        (
+            "a chunked user",
+            R::Chunked(200, vec![br#"{"enab"#.to_vec(), br#"led":false}"#.to_vec()]),
+        ),
         ("a body that is not UTF-8", R::Bytes(200, vec![0xff, 0xfe])),
         ("a 400", R::Status(400)),
         ("a 405", R::Status(405)),
@@ -1630,7 +2204,10 @@ async fn watchdog_rows(t: &mut Rows) {
         let a = standing(state.account(&with_service(&idp), user(1)).await);
         t.row(
             &format!("watchdog / {name}"),
-            format!("{a} misconfiguration errors: {}", state.misconfiguration_errors()),
+            format!(
+                "{a} misconfiguration errors: {}",
+                state.misconfiguration_errors()
+            ),
         );
     }
     // sequences against the 404 ratio
@@ -1638,10 +2215,16 @@ async fn watchdog_rows(t: &mut Rows) {
         ("200 404 200 404", vec![200, 404, 200, 404]),
         ("404 x 6", vec![404; 6]),
         ("500 500 404 404", vec![500, 500, 404, 404]),
-        ("200 x 8 then 404 x 8", [vec![200; 8], vec![404; 8]].concat()),
+        (
+            "200 x 8 then 404 x 8",
+            [vec![200; 8], vec![404; 8]].concat(),
+        ),
         ("404 204 404", vec![404, 204, 404]),
         ("401 404 404", vec![401, 404, 404]),
-        ("200 404 404 404 404 404 404 404 404 404 404 404", [vec![200], vec![404; 11]].concat()),
+        (
+            "200 404 404 404 404 404 404 404 404 404 404 404",
+            [vec![200], vec![404; 11]].concat(),
+        ),
     ];
     for (name, seq) in sequences {
         let counter = Arc::new(Mutex::new(0usize));
@@ -1668,7 +2251,11 @@ async fn watchdog_rows(t: &mut Rows) {
         }
         t.row(
             &format!("watchdog sequence / {name}"),
-            format!("{} misconfiguration errors: {}", got.join(","), state.misconfiguration_errors()),
+            format!(
+                "{} misconfiguration errors: {}",
+                got.join(","),
+                state.misconfiguration_errors()
+            ),
         );
     }
     // the admin token's own lifetime decides how long it is reused
@@ -1689,7 +2276,11 @@ async fn watchdog_rows(t: &mut Rows) {
         for n in 0..3 {
             state.account(&h, user(200 + n)).await;
         }
-        let token_calls = idp.requests().iter().filter(|r| r.path == TOKEN_PATH).count();
+        let token_calls = idp
+            .requests()
+            .iter()
+            .filter(|r| r.path == TOKEN_PATH)
+            .count();
         t.row(
             &format!("watchdog admin token / expires_in {expires:?}"),
             format!("token requests: {token_calls}"),
@@ -1713,7 +2304,11 @@ async fn watchdog_rows(t: &mut Rows) {
     let state = IdpStanding::new();
     t.row(
         "watchdog / the admin user flow",
-        format!("{} sent: {}", standing(state.account(&h, user(300)).await), idp.seen_lines()),
+        format!(
+            "{} sent: {}",
+            standing(state.account(&h, user(300)).await),
+            idp.seen_lines()
+        ),
     );
     // a same-host redirect of the lookup
     let idp = Idp::start(|r: &Req| {
@@ -1729,7 +2324,11 @@ async fn watchdog_rows(t: &mut Rows) {
     let state = IdpStanding::new();
     t.row(
         "watchdog / a 302 to another path of the same host",
-        format!("{} sent: {}", standing(state.account(&with_service(&idp), user(301)).await), idp.seen_lines()),
+        format!(
+            "{} sent: {}",
+            standing(state.account(&with_service(&idp), user(301)).await),
+            idp.seen_lines()
+        ),
     );
 }
 

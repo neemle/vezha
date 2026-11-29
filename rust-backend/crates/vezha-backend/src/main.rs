@@ -193,10 +193,6 @@ mod identity_facade_golden_tests;
 mod identity_hardening_tests;
 #[cfg(test)]
 mod identity_real_keycloak_tests;
-#[cfg(test)]
-mod qa_o3b_diff_tests;
-#[cfg(test)]
-mod qa_o3b_real_diff_tests;
 mod idp_standing;
 mod incident_visibility;
 mod ingest_gate;
@@ -289,6 +285,12 @@ mod path_rejection_qa_tests;
 #[cfg(test)]
 mod pg1_wiring_tests;
 mod pg_pool;
+#[cfg(test)]
+mod qa_o3b_diff_tests;
+#[cfg(test)]
+mod qa_o3b_real_diff_tests;
+#[cfg(test)]
+mod qa_o3b_wiring_tests;
 #[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]

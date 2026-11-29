@@ -1,7 +1,7 @@
 // ---- the log lines of the facades with planted secrets (every `tracing` event of the thread, at TRACE) ---------------------------
 // (included by `qa_o3b_diff_tests.rs`: `include!("qa_o3b_trace_part.txt")`)
 
-mod trace {
+pub(crate) mod trace {
     use std::sync::{Arc, Mutex};
 
     use tracing::field::{Field, Visit};
@@ -9,8 +9,8 @@ mod trace {
     use tracing::{Event, Metadata, Subscriber};
 
     #[derive(Clone, Default)]
-    pub(super) struct Everything {
-        pub(super) lines: Arc<Mutex<Vec<(String, String)>>>,
+    pub(crate) struct Everything {
+        pub(crate) lines: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     struct Fields(String);
