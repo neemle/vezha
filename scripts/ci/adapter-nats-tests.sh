@@ -8,7 +8,7 @@
 #
 # against a DISPOSABLE server (`docker run --rm --name <name> --network <net> nats:2 -m 8222`): the tests publish to the real subjects of the backend
 # (`vezha.telemetry.accepted`, `vezha.cmd.<id>`, ...). The monitoring port is read by the tests that count the subscriptions of one connection.
-# The runner refuses to run without both variables, runs `cargo test -p vezha-adapter-nats --test real_nats --locked -- --ignored`, and checks that the
+# The runner refuses to run without both variables, runs `cargo test -p vezha-adapter-nats --tests --locked -- --ignored` (every test file of the crate: real_nats.rs and qa_real_nats.rs), and checks that the
 # number of tests that PASSED is the number the test binary lists (a test that stays ignored or is filtered out cannot pass unseen).
 # NATS_TEST_THREADS (default 4) is the test-thread count. Exit 0: all passed and all counted; 1: a failure or a count mismatch; 2: not run.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
@@ -19,15 +19,18 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root/rust-backend" || exit 2
 
-listed=$(cargo test -p vezha-adapter-nats --test real_nats --locked -- --ignored --list 2>/dev/null | grep -c ': test$' || true)
-[ "$listed" -gt 0 ] || { echo "adapter-nats-tests: the test binary lists no ignored test (the filter or the build is broken)" >&2; exit 2; }
+# QA (VEZHA-36 O1a): EVERY test target of the crate (`--tests`: the library's unit tests and each file of tests/), not `--test real_nats`: a
+# real-NATS test written in a new file of tests/ was never run by the runner (and was in no floor either), and the count of passed tests is
+# the SUM over the binaries, compared with the number of ignored tests all of them list.
+listed=$(cargo test -p vezha-adapter-nats --tests --locked -- --ignored --list 2>/dev/null | grep -c ': test$' || true)
+[ "$listed" -gt 0 ] || { echo "adapter-nats-tests: the test binaries list no ignored test (the filter or the build is broken)" >&2; exit 2; }
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-timeout "${NATS_TEST_TIMEOUT:-600}" cargo test -p vezha-adapter-nats --test real_nats --locked -- --ignored --test-threads "${NATS_TEST_THREADS:-4}" 2>&1 | tee "$log"
+timeout "${NATS_TEST_TIMEOUT:-600}" cargo test -p vezha-adapter-nats --tests --locked -- --ignored --test-threads "${NATS_TEST_THREADS:-4}" 2>&1 | tee "$log"
 code=${PIPESTATUS[0]}
-passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log" | tail -n 1)
-if [ "$code" -ne 0 ] || [ -z "$passed" ]; then
+passed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$log" | awk '{ s += $1 } END { print s + 0 }')
+if [ "$code" -ne 0 ] || [ "$passed" -eq 0 ]; then
   echo "adapter-nats-tests: FAILED (cargo exit $code)" >&2
   exit 1
 fi
