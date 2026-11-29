@@ -154,6 +154,7 @@ jobs:
           bash scripts/ci/test-domain-deps.sh
           bash scripts/ci/test-application-deps.sh
           bash scripts/ci/test-adapter-postgres-deps.sh
+          bash scripts/ci/test-adapter-nats-deps.sh
           bash scripts/ci/test-conformance-changes.sh
 
       # VEZHA-224: the audit gate (scripts/ci/audit-gate.sh, job audit-rust) against a fake cargo: a planted

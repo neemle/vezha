@@ -256,7 +256,13 @@ mod nats_keyed_tests;
 #[cfg(test)]
 mod nats_qa_tests;
 #[cfg(test)]
+mod nats_registry_sealer_tests;
+#[cfg(test)]
 mod nats_stub;
+#[cfg(test)]
+mod nats_wire_golden_tests;
+#[cfg(test)]
+mod nats_wire_qa_tests;
 mod nonce_cache;
 #[cfg(test)]
 mod nonce_cache_tests;

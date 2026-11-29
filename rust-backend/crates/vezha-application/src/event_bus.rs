@@ -18,8 +18,10 @@
 //! FORBIDDEN**: it would change the wire (a consumer of an unsealed subject reads `VZN1...` where it expects JSON, a keyed
 //! receiver that opens would drop the unsealed messages of an older node) and break a rolling upgrade.
 //!
-//! The exact list today (QA audit of VEZHA-36 O0, F1; the registry of O1 carries it as data, with both kinds in the
-//! contract suite so that a double and an adapter prove each):
+//! The exact list today (QA audit of VEZHA-36 O0, F1). Since O1a the registry carries it as data
+//! ([`crate::Subjects::seal_of`], [`crate::SubjectKind::seal`]), the adapter (`vezha-adapter-nats`) calls a [`crate::Sealer`]
+//! for the sealed ones only, and the contract suite `port_contract_event_bus_kinds` runs a sealed and an unsealed kind through
+//! every implementation:
 //!
 //! * SEALED (published through `nats_auth::publish*`, received through `nats_auth::open*`): `vezha.cmd.{server}` (the
 //!   command relay; the seal is bound to the REPLY subject as well), `vezha.tunnel.{server}.to-agent.{session}.{kind}`
@@ -32,6 +34,11 @@
 //!   beat), `vezha.incident.started` and `vezha.incident.resolved` and `vezha.notification.request` (published by the
 //!   evaluator, the last read by the notification worker).
 //!
+//! The ANSWER to a request is published to the reply subject (an `_INBOX.*` subject): that publish is sealed for the inbox
+//! subject it goes to, and [`EventBus::request`] opens every reply (`handle_nats_command_with` / `execute_command_via_nats`
+//! today). The rule is the subject's, like the others (`Subjects::seal_of`: a reply inbox is sealed), because the responder
+//! that publishes the answer cannot know whether the request was sealed.
+//!
 //! # Request semantics (what the call site `execute_command_via_nats` has and every adapter must keep)
 //!
 //! * the `timeout` of [`EventBus::request`] is ONE absolute deadline for the whole call (`timeout_at`), not a timeout per
@@ -42,6 +49,14 @@
 //! * the reply subscription is made and FLUSHED before the request is published (a fast responder must not answer to an
 //!   inbox the server does not know yet), and is unsubscribed on EVERY exit, including a dropped (cancelled) request future;
 //! * [`Subscription::next`] is cancel-safe: the call sites `select!` on it, and a dropped call loses no message.
+//!
+//! # A message the subscriber cannot take is SKIPPED, never the end of the stream (F8 of the O0 QA)
+//!
+//! A peer can publish to a subject [`Subject::new`] refuses: NATS delivers `x.a.>`, `x.a.*`, `x.a.b*` and `x.a.>b` to an `x.>`
+//! subscriber (proved on a real NATS 2), and the agents' `tunnel-out` tail is agent-controlled. [`Subscription::next`] returns
+//! `None` only when the subscription has ended; an implementation that cannot represent a message (its subject or its reply
+//! subject does not validate) or whose sealed payload does not open DROPS it, counts it, logs it with a bound, and waits for the
+//! next one. A hostile publisher must not be able to end a subscriber loop.
 
 use std::fmt;
 use std::time::Duration;
@@ -66,9 +81,13 @@ pub enum BusError {
     SubscribeFailed(String),
     /// The flush that makes the subscription visible to the server failed.
     FlushFailed(String),
-    /// The message could not be published.
+    /// The message could not be published (the client's channel is closed, or the subject was refused).
     PublishFailed(String),
-    /// The bus is down or the client is disconnected (what is left of the failures above).
+    /// The payload is larger than the server accepts (`max_payload`, 1 MiB by default): nothing was sent. A call site that
+    /// maps every publish failure to one answer maps this to the same one; the variant exists so that a caller which cares
+    /// can tell "this message is the problem" from "the bus is the problem".
+    PayloadTooLarge(String),
+    /// The bus is down or the client is disconnected (what is left of the failures above: an unsubscribe that cannot be sent).
     Down(String),
     /// The configuration has no bus (`NATS_URL` unset): the single-node deployment. Callers that skip the bus today when
     /// `nats_client` is `None` skip it on this.
@@ -86,6 +105,7 @@ impl fmt::Display for BusError {
             BusError::SubscribeFailed(e) => write!(f, "subscribe failed: {e}"),
             BusError::FlushFailed(e) => write!(f, "flush failed: {e}"),
             BusError::PublishFailed(e) => write!(f, "publish failed: {e}"),
+            BusError::PayloadTooLarge(e) => write!(f, "payload too large: {e}"),
             BusError::Down(e) => write!(f, "bus down: {e}"),
             BusError::NotConfigured => f.write_str("no event bus is configured"),
             BusError::NotWired(e) => fmt::Display::fmt(e, f),
