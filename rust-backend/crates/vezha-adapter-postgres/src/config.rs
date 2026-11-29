@@ -1,0 +1,375 @@
+//! The configuration of the pool: what the backend's in-tree `PgPool` is configured with today (VEZHA-33, 214, 218,
+//! 251), as a plain value the composition root builds from its own environment. This crate reads no environment
+//! variable: `DB_POOL_MAX_SIZE` is parsed by [`resolve_max_size`] from the text the caller hands over.
+//!
+//! The connection string is the one the backend takes today (`ConnectionStrings__BusinessDb`, `BUSINESS_DB_CONNECTION`):
+//! a `postgres://` / `postgresql://` URL as it is, or the .NET form `Host=..;Port=..;Database=..;Username=..;Password=..`,
+//! which becomes a libpq key/value string with `sslmode=disable` (the backend has no TLS to its database; the
+//! TLS decision of PG0b is in rust-backend/TESTING.md). The normalisation below is a copy of
+//! `normalize_pg_connection_string` of the backend (bootstrap/config.rs) because an adapter may not depend on the
+//! backend; the unit tests pin the same cases.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+/// A configuration that cannot be used. The text never holds a value of the connection string (a password may sit
+/// in any segment): it names a key or a position (VEZHA-253).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(String);
+
+impl ConfigError {
+    fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// How long a standard caller may wait for everything it needs (a free place, another caller's connect, its own):
+/// the in-tree `DB_POOL_ACQUIRE_TIMEOUT` (VEZHA-33), one deadline, not two.
+pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one connect (TCP, startup, authentication) may take: the in-tree `POSTGRES_CONNECT_TIMEOUT` (VEZHA-96).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The shorter bound of a caller that has not authenticated: the in-tree `UNAUTHENTICATED_CONNECT_TIMEOUT` (VEZHA-251).
+pub const DEFAULT_UNAUTHENTICATED_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a connection lives: the in-tree `DB_POOL_MAX_LIFETIME`.
+pub const DEFAULT_MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// The hold-off after a failed connect: the in-tree `RECONNECT_BACKOFF` (VEZHA-214, 3 s since VEZHA-251).
+pub const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
+/// How long the liveness check of an idle connection may take before it is replaced (new here: the in-tree pool
+/// found a dead idle connection through `is_closed()`, which a library pool cannot read; a stalled one is the case
+/// of VEZHA-218). One second is generous for a `SELECT 1` on an open socket.
+pub const DEFAULT_RECYCLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The environment variable that overrides the size of every pool of the process (the in-tree name; the composition
+/// root reads it and passes the text to [`resolve_max_size`]).
+pub const DB_POOL_MAX_SIZE_ENV: &str = "DB_POOL_MAX_SIZE";
+
+/// Everything a pool needs. `Debug` never prints the connection string.
+#[derive(Clone)]
+pub struct PgConfig {
+    /// A libpq URL or key/value string, already normalised ([`normalize_connection_string`]).
+    connection: String,
+    /// At most this many connections are open at the same time (at least 1).
+    pub max_size: usize,
+    /// A connection older than this is replaced when it is next handed out.
+    pub max_lifetime: Duration,
+    /// The server-side `statement_timeout` of EVERY connection of the pool (sent in the startup packet, no SQL), or
+    /// `None` (the in-tree default: no per-connection limit; the transactions set their own with
+    /// [`crate::TxOptions`]).
+    pub statement_timeout: Option<Duration>,
+    /// The deadline of a standard caller (`CallerClass::Standard`): a free place and the connect that may follow it.
+    pub acquire_timeout: Duration,
+    /// The bound of ONE connect attempt, whoever makes it.
+    pub connect_timeout: Duration,
+    /// The deadline of a caller that has not authenticated (`CallerClass::Unauthenticated`).
+    pub unauthenticated_timeout: Duration,
+    /// How long the check of an idle connection may take.
+    pub recycle_timeout: Duration,
+    /// How long no new attempt is made after a connect FAILED.
+    pub reconnect_backoff: Duration,
+}
+
+impl fmt::Debug for PgConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgConfig")
+            .field("connection", &"<redacted>")
+            .field("max_size", &self.max_size)
+            .field("max_lifetime", &self.max_lifetime)
+            .field("statement_timeout", &self.statement_timeout)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("unauthenticated_timeout", &self.unauthenticated_timeout)
+            .field("recycle_timeout", &self.recycle_timeout)
+            .field("reconnect_backoff", &self.reconnect_backoff)
+            .finish()
+    }
+}
+
+impl PgConfig {
+    /// A configuration with the in-tree defaults. `connection` is the backend's connection string in either form;
+    /// `max_size` below 1 is raised to 1 (a pool of zero connections would never hand one out).
+    pub fn new(connection: &str, max_size: usize) -> Result<Self, ConfigError> {
+        Ok(Self {
+            connection: normalize_connection_string(connection)?,
+            max_size: max_size.max(1),
+            max_lifetime: DEFAULT_MAX_LIFETIME,
+            statement_timeout: None,
+            acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            unauthenticated_timeout: DEFAULT_UNAUTHENTICATED_TIMEOUT,
+            recycle_timeout: DEFAULT_RECYCLE_TIMEOUT,
+            reconnect_backoff: DEFAULT_RECONNECT_BACKOFF,
+        })
+    }
+
+    /// The same with a per-connection `statement_timeout`.
+    #[must_use]
+    pub fn with_statement_timeout(mut self, limit: Duration) -> Self {
+        self.statement_timeout = Some(limit);
+        self
+    }
+
+    /// The connection string the pool dials: the normalised one, with the `options` parameter that carries the
+    /// per-connection `statement_timeout` when there is one. A string that already sets `options` is refused (two
+    /// settings of the same parameter would leave the winner to the driver).
+    pub fn dial_string(&self) -> Result<String, ConfigError> {
+        let Some(limit) = self.statement_timeout else {
+            return Ok(self.connection.clone());
+        };
+        with_statement_timeout(&self.connection, limit)
+    }
+}
+
+/// `DB_POOL_MAX_SIZE` as the in-tree pool reads it: no value (or an empty one) is the mode's default; a number of at
+/// least 1 is used; anything else is the default again (the caller logs the unusable text, it is its variable).
+pub fn resolve_max_size(mode_default: usize, env_value: Option<&str>) -> usize {
+    match env_value.map(str::trim).filter(|value| !value.is_empty()) {
+        None => mode_default,
+        Some(value) => match value.parse::<usize>() {
+            Ok(size) if size >= 1 => size,
+            _ => mode_default,
+        },
+    }
+}
+
+/// `options='-c statement_timeout=<ms>'` for a libpq key/value string, `?options=-c%20statement_timeout%3D<ms>` for a
+/// URL. The value is in milliseconds, which is what the server's `statement_timeout` takes without a unit.
+fn with_statement_timeout(connection: &str, limit: Duration) -> Result<String, ConfigError> {
+    let ms = limit.as_millis().max(1);
+    if has_options_parameter(connection) {
+        return Err(ConfigError::new(
+            "the connection string already sets `options`; the per-connection statement_timeout cannot be added to it",
+        ));
+    }
+    if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
+        let sep = if connection.contains('?') { '&' } else { '?' };
+        Ok(format!(
+            "{connection}{sep}options=-c%20statement_timeout%3D{ms}"
+        ))
+    } else {
+        Ok(format!("{connection} options='-c statement_timeout={ms}'"))
+    }
+}
+
+/// Is there an `options` parameter in a URL (`?options=`, `&options=`) or a key/value string (` options=`)?
+fn has_options_parameter(connection: &str) -> bool {
+    let lower = connection.to_ascii_lowercase();
+    lower.contains("?options=")
+        || lower.contains("&options=")
+        || lower.starts_with("options=")
+        || lower
+            .split_whitespace()
+            .any(|word| word.starts_with("options="))
+}
+
+/// The connection string of the backend as the driver wants it: a URL is kept, the .NET form is converted.
+pub fn normalize_connection_string(raw: &str) -> Result<String, ConfigError> {
+    if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+        return Ok(raw.to_string());
+    }
+    let kv = parse_dotnet_connection_string(raw)?;
+    let host = required(&kv, "host")?;
+    let port = kv
+        .get("port")
+        .cloned()
+        .unwrap_or_else(|| "5432".to_string());
+    let dbname = kv
+        .get("database")
+        .or_else(|| kv.get("dbname"))
+        .cloned()
+        .ok_or_else(|| ConfigError::new("missing database in connection string"))?;
+    let user = kv
+        .get("username")
+        .or_else(|| kv.get("user"))
+        .cloned()
+        .ok_or_else(|| ConfigError::new("missing username in connection string"))?;
+
+    let mut parts = vec![
+        format!("host={}", quote_value(&host)),
+        format!("port={}", quote_value(&port)),
+        format!("dbname={}", quote_value(&dbname)),
+        format!("user={}", quote_value(&user)),
+    ];
+    if let Some(password) = kv.get("password") {
+        parts.push(format!("password={}", quote_value(password)));
+    }
+    parts.push("sslmode=disable".to_string());
+    Ok(parts.join(" "))
+}
+
+fn parse_dotnet_connection_string(raw: &str) -> Result<BTreeMap<String, String>, ConfigError> {
+    let mut values = BTreeMap::new();
+    for (index, segment) in raw.split(';').enumerate() {
+        let part = segment.trim();
+        if part.is_empty() {
+            continue;
+        }
+        // the error names the POSITION of the segment (1-based, empty ones counted) and never a part of the
+        // value: a password with a `;` in it splits into a segment that is a password fragment (VEZHA-253)
+        let (key, value) = part.split_once('=').ok_or_else(|| {
+            ConfigError::new(format!(
+                "invalid connection string: segment {} has no `key=value` form",
+                index + 1
+            ))
+        })?;
+        values.insert(key.trim().to_lowercase(), value.trim().to_string());
+    }
+    Ok(values)
+}
+
+fn required(map: &BTreeMap<String, String>, key: &str) -> Result<String, ConfigError> {
+    map.get(key)
+        .cloned()
+        .ok_or_else(|| ConfigError::new(format!("missing {key} in connection string")))
+}
+
+fn quote_value(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('\'', "\\'");
+    format!("'{escaped}'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_url_is_kept_as_it_is() {
+        for url in [
+            "postgres://u:p@h:5432/db",
+            "postgresql://u@h/db?sslmode=disable",
+        ] {
+            assert_eq!(normalize_connection_string(url).unwrap(), url);
+        }
+    }
+
+    #[test]
+    fn the_dotnet_form_becomes_a_key_value_string_without_tls() {
+        let got = normalize_connection_string(
+            "Host=db.internal;Port=6543;Database=vezha;Username=app;Password=s3cret",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            "host='db.internal' port='6543' dbname='vezha' user='app' password='s3cret' sslmode=disable"
+        );
+        // the port defaults to 5432, `dbname` and `user` are accepted spellings, no password is fine
+        let got = normalize_connection_string("host=h;dbname=d;user=u").unwrap();
+        assert_eq!(got, "host='h' port='5432' dbname='d' user='u' sslmode=disable");
+    }
+
+    #[test]
+    fn a_quote_or_a_backslash_in_a_value_is_escaped() {
+        let got = normalize_connection_string(r"Host=h;Database=d;Username=u;Password=a'b\c").unwrap();
+        assert!(got.contains(r"password='a\'b\\c'"), "{got}");
+    }
+
+    #[test]
+    fn a_missing_part_is_named_and_a_value_is_never_echoed() {
+        for (raw, needle) in [
+            ("Database=d;Username=u", "missing host"),
+            ("Host=h;Username=u", "missing database"),
+            ("Host=h;Database=d", "missing username"),
+        ] {
+            let e = normalize_connection_string(raw).unwrap_err().to_string();
+            assert!(e.contains(needle), "{e}");
+        }
+        // a password with a `;` splits into a segment with no `=`: the error names the position, not the text
+        let e = normalize_connection_string("Host=h;Database=d;Username=u;Password=ab;cd-secret-tail")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("segment 5"), "{e}");
+        assert!(!e.contains("secret"), "{e}");
+    }
+
+    #[test]
+    fn the_statement_timeout_goes_into_the_url_or_the_key_value_string() {
+        let url = PgConfig::new("postgres://u@h/db", 2)
+            .unwrap()
+            .with_statement_timeout(Duration::from_millis(250))
+            .dial_string()
+            .unwrap();
+        assert_eq!(url, "postgres://u@h/db?options=-c%20statement_timeout%3D250");
+        let url = PgConfig::new("postgres://u@h/db?sslmode=disable", 2)
+            .unwrap()
+            .with_statement_timeout(Duration::from_secs(15))
+            .dial_string()
+            .unwrap();
+        assert_eq!(
+            url,
+            "postgres://u@h/db?sslmode=disable&options=-c%20statement_timeout%3D15000"
+        );
+        let kv = PgConfig::new("Host=h;Database=d;Username=u", 2)
+            .unwrap()
+            .with_statement_timeout(Duration::from_secs(1))
+            .dial_string()
+            .unwrap();
+        assert!(kv.ends_with(" options='-c statement_timeout=1000'"), "{kv}");
+        // no statement timeout: the string is untouched
+        let plain = PgConfig::new("postgres://u@h/db", 2).unwrap();
+        assert_eq!(plain.dial_string().unwrap(), "postgres://u@h/db");
+    }
+
+    #[test]
+    fn a_connection_string_that_sets_options_refuses_the_statement_timeout() {
+        for raw in [
+            "postgres://u@h/db?options=-c%20work_mem%3D1MB",
+            "postgres://u@h/db?sslmode=disable&options=x",
+        ] {
+            let c = PgConfig::new(raw, 1)
+                .unwrap()
+                .with_statement_timeout(Duration::from_secs(1));
+            assert!(c.dial_string().is_err(), "{raw}");
+        }
+        // with no statement timeout it is the caller's string, used as it is
+        let c = PgConfig::new("postgres://u@h/db?options=-c%20work_mem%3D1MB", 1).unwrap();
+        assert!(c.dial_string().is_ok());
+    }
+
+    #[test]
+    fn a_sub_millisecond_statement_timeout_is_one_millisecond_not_zero() {
+        // `statement_timeout = 0` means NO limit: a limit that rounds down to it would remove the guard
+        let url = PgConfig::new("postgres://u@h/db", 1)
+            .unwrap()
+            .with_statement_timeout(Duration::from_micros(10))
+            .dial_string()
+            .unwrap();
+        assert!(url.ends_with("%3D1"), "{url}");
+    }
+
+    #[test]
+    fn the_defaults_are_the_in_tree_values() {
+        let c = PgConfig::new("postgres://u@h/db", 0).unwrap();
+        assert_eq!(c.max_size, 1, "a pool of zero connections is raised to one");
+        assert_eq!(c.acquire_timeout, Duration::from_secs(5));
+        assert_eq!(c.connect_timeout, Duration::from_secs(10));
+        assert_eq!(c.unauthenticated_timeout, Duration::from_secs(2));
+        assert_eq!(c.max_lifetime, Duration::from_secs(30 * 60));
+        assert_eq!(c.reconnect_backoff, Duration::from_secs(3));
+        assert_eq!(c.statement_timeout, None);
+    }
+
+    #[test]
+    fn debug_never_prints_the_connection_string() {
+        let c = PgConfig::new("postgres://app:hunter2@h/db", 3).unwrap();
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("hunter2") && !shown.contains("postgres://"), "{shown}");
+    }
+
+    #[test]
+    fn max_size_from_the_environment_text() {
+        assert_eq!(resolve_max_size(10, None), 10);
+        assert_eq!(resolve_max_size(10, Some("  ")), 10);
+        assert_eq!(resolve_max_size(10, Some(" 7 ")), 7);
+        assert_eq!(resolve_max_size(10, Some("0")), 10, "zero would never hand a connection out");
+        assert_eq!(resolve_max_size(10, Some("many")), 10);
+        assert_eq!(resolve_max_size(10, Some("-3")), 10);
+    }
+}

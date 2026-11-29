@@ -35914,3 +35914,34 @@ The brief's list is covered: a From-arm mapping code (D4-1, D3b-1), a role rank 
 * Host scratch: the private scratchpad sub-directory (the tarballs of the tip, of main and of the delta, the job scripts, the section drafts) was deleted by explicit file names and the directory removed; two temporary files of the Git Bash `/tmp` (`d4add.txt`, `res.py`) deleted by name. `C:` has 249 GB free (the bar was 30 GB).
 * Hook-blocked leftovers: none.
 * Branch `run8-int3` only (cut from `refactor/backend-hexagonal` `f6f4d1d1`), in the harness worktree `worktree-agent-a02a94768d431f84d`; nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched.
+
+## VEZHA-35 PG0b
+
+Slice PG0b of the story VEZHA-35 (persistence port; architect handoff `f6492606`, plan and gates of VEZHA-30): the dependency intake of diesel + diesel-async into the repository, the crate `vezha-adapter-postgres` (skeleton, pool with single-flight reconnect, error mapping, transaction helper), its guards and its tests. Branch `run8-pg0b`, cut from the local branch `refactor/backend-hexagonal` at `c9f392b5` (the tip had moved from the `6ce78999` named in the brief: it now holds the D4 + D3b integration; the PG0 and SP sections are above this one). Nothing pushed, no ticket created, `stack/` and `.claude/` untouched. No query is migrated, no schema changes, no call site changes. Decisions applied (orchestrator, owner delegated; VEZHA-35 comments `c00ebd9f`, `b6a4bc6b`): ORM = diesel 2.4.x + diesel-async 0.10.x; a declared SQL function counts as DSL; a diesel migration is a plain `.sql` file; typed raw statements need §5.3.3 waivers and maintenance statements `[[allow_sql]]` lines, per slice.
+
+Everything was built and run in `vezha165-live:1` (Rust 1.100.0) from `git archive` / `git ls-files` copies (no bind mount of the repository; the job scripts are mounted read-only), `CARGO_HOME=/cargo-home` (the shared volume; offline after the first resolve, every crate was already in it from the SP spike), ONE target subdirectory `/target/r8pg0b`, `-j4`, the work container `r8pg0b-w` (`--cpus 4`) and a `max_connections=100` Postgres `r8pg0b-pg` from `scripts/ci/start-postgres.sh` on `vezha165-net`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`, `PROTOC_INCLUDE` per `## VEZHA-178 / VEZHA-181 integration`.
+
+### 1. Dependency intake (measured on the real lock, before any other change)
+
+The entry of the crate (`rust-backend/crates/vezha-adapter-postgres/Cargo.toml`) is EXACTLY the set the SP spike proved:
+
+| dependency | entry |
+|---|---|
+| `diesel` | `=2.4.0`, `default-features = false`, features `postgres_backend`, `time`, `uuid`, `serde_json`, `32-column-tables` |
+| `diesel-async` | `=0.10.0`, `default-features = false`, features `postgres`, `deadpool` |
+| `deadpool` | `0.13.1`, `default-features = false`, features `managed`, `rt_tokio_1` (the pool crate `diesel-async`'s `deadpool` feature brings; the direct edge is for `Manager`, `Timeouts`, `Object::take`) |
+| `tokio` (workspace), `tracing` (workspace), `vezha-domain` (path) | `tokio` with `time`, `sync` added; `vezha-domain` for the one-line-per-window `LogGate` of the reconnect failure line |
+| dev: `tokio` (+ `net`, `io-util`, `macros`, `rt-multi-thread`), `time`, `uuid` (`v4`), `serde_json` | the fault endpoint and the round trip; all in the tree already |
+
+NOT added: `diesel_migrations` (the spike proved the facility and counted +8 packages for it; it has no user before PG2 and is not taken here), any TLS connector (see section 3), `chrono` / numeric / network-address features, `pq-sys` / libpq (`diesel` has no `postgres` feature, only `postgres_backend`: the connection is tokio-postgres under diesel-async), `tokio-postgres` as a direct dependency (it is in the tree through `diesel-async`; the guard bans a direct edge).
+
+| check | result |
+|---|---|
+| `rust-backend/Cargo.lock` | 376 -> **391 packages (+15)**: the 14 third-party crates `darling`, `darling_core`, `darling_macro`, `deadpool`, `deadpool-runtime`, `diesel`, `diesel-async`, `diesel_attribute_parser`, `diesel_derives`, `diesel_table_macro_syntax`, `downcast-rs`, `dsl_auto_type`, `ident_case`, `sqlstate`, and the workspace package `vezha-adapter-postgres`. The diff is 167 inserted lines and **no removed or changed line**: no existing package moved to another version (`tokio-postgres 0.7.18`, `tokio 1.54.1`, `time 0.3.55`, `uuid 1.29.3` are the ones already locked) |
+| `cargo tree --workspace --target all -e all -i X --locked` for `chrono`, `aws-lc-rs`, `aws-lc-sys`, `openssl`, `openssl-sys`, `native-tls`, `pq-sys`, `libpq`, `sea-orm`, `sqlx` | every one: `package ID specification .. did not match any packages` (not in the graph of any target, any feature, dev included); `grep '^name = "chrono"' Cargo.lock`: 0 (and the same 0 for the other nine) |
+| the same `-i chrono` for `vezha-backend` on `x86_64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl` (normal, build, dev) | empty |
+| `scripts/ci/audit-gate.sh backend` (the committed baselines, unchanged) | `banned crates: OK, none of the 1 banned crates is in the lockfile`; `cargo audit` (cargo-audit 0.23.0): **0 advisory entries**, baseline 0 |
+| licences (`cargo metadata`) | the 14 new crates: `MIT OR Apache-2.0` (`deadpool`, `deadpool-runtime`, the six diesel crates, `downcast-rs`, `dsl_auto_type`, `sqlstate`), `MIT` (`darling` x3), `MIT/Apache-2.0` (`ident_case`); no copyleft, none without a licence field |
+| C dependency | none added (`ring`, already built by the backend, is the only C build in the graph) |
+| features cargo resolves (`cargo tree -p vezha-adapter-postgres -e features`) | `diesel`: `32-column-tables`, `postgres_backend` (+ its `i-implement-a-third-party-backend-and-opt-into-breaking-changes`, which `postgres_backend` itself turns on), `serde_json`, `std`, `time`, `uuid`; `diesel-async`: `deadpool`, `pool`, `postgres`, `tokio`, `tokio-postgres`; `deadpool`: `managed`, `rt_tokio_1`; `diesel_derives`: `32-column-tables`, `default`, `postgres`, `time` |
+| the adapter's own normal graph (musl) | 122 packages (set of `cargo tree -p vezha-adapter-postgres -e normal,build --target x86_64-unknown-linux-musl --prefix none`); direct: `deadpool`, `diesel`, `diesel-async`, `tokio`, `tracing`, `vezha-domain` |

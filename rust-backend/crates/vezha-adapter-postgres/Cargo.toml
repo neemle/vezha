@@ -1,0 +1,37 @@
+[package]
+name = "vezha-adapter-postgres"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-35 PG0b: the Postgres adapter of the hexagon (rulebook 201, 201.1; layer `adapters` of ci/arch/architecture.toml).
+# The ONE crate that may name the ORM: diesel and diesel-async, and the pool they ride on (deadpool). The arch gate
+# (`[[forbid]]` for domain, application and backend) and scripts/ci/check-adapter-postgres-deps.sh (the closed list, the
+# feature sets, the whole tree, Cargo.lock) pin that. Decisions of the orchestrator (VEZHA-35, comments c00ebd9f and b6a4bc6b):
+# ORM = diesel 2.4.x + diesel-async 0.10.x; the feature sets below are exactly the ones the DSL coverage spike measured
+# (rust-backend/TESTING.md, `## VEZHA-35 SP`): the PostgreSQL BACKEND only (no libpq, no `pq-sys`, no C dependency: the
+# connection is tokio-postgres under diesel-async), the `time` / `uuid` / `serde_json` mappings the schema needs, NOT
+# chrono, numeric, network-address or any other mapping feature (`chrono` is banned on the lock:
+# ci/baselines/banned-crates.txt). TLS: none, as the backend today (`NoTls`; the connection string says `sslmode=disable`).
+#
+# No query is migrated yet; the crate holds the pool, the error mapping and the transaction helper (PG0b).
+
+[dependencies]
+diesel = { version = "=2.4.0", default-features = false, features = ["postgres_backend", "time", "uuid", "serde_json", "32-column-tables"] }
+diesel-async = { version = "=0.10.0", default-features = false, features = ["postgres", "deadpool"] }
+# The pool crate diesel-async's `deadpool` feature already brings (0.13.1); the direct edge is for `Runtime`, `Timeouts`,
+# `Manager` (the single-flight gate wraps the manager), `Object::take` (the condemn guard).
+deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
+tokio = { workspace = true, features = ["time", "sync"] }
+tracing = { workspace = true }
+# The one-line-per-window log gate of the reconnect failure line (VEZHA-251), the same gate the in-tree pool uses.
+vezha-domain = { path = "../vezha-domain" }
+
+[dev-dependencies]
+# TEST ONLY: the fault-injecting endpoint (tests/common/fault.rs, a copy of the backend's harness: the backend's lives in
+# the binary crate and cannot be reused from here) needs tokio's sockets and io; the integration tests round-trip the
+# three column mappings. All of them are in the tree already.
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "macros", "rt-multi-thread"] }
+time = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+serde_json = { workspace = true }
