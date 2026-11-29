@@ -33,7 +33,7 @@ const STUCK_AFTER_PARKS: u32 = 30;
 /// Runs `future` to completion on the current thread.
 ///
 /// # Panics
-/// When the future makes no progress for about [`STUCK_AFTER_PARKS`] seconds (a test that waits for a message nobody
+/// When the future makes no progress for about `STUCK_AFTER_PARKS` seconds (a test that waits for a message nobody
 /// sends fails instead of hanging).
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);

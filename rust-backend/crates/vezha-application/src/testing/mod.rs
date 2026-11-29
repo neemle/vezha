@@ -1,8 +1,8 @@
 //! In-memory doubles of every port and the contract suites (feature `test-support`; always compiled in this crate's own
 //! tests). Deterministic: no clock read (time comes from [`ManualClock`]), no sleep, no randomness, no socket, no runtime
-//! (see [`exec`]).
+//! (see `exec`).
 //!
-//! [`Doubles::ports`] builds a [`crate::Ports`] out of them and keeps the concrete handles for the test to drive and inspect.
+//! `Doubles::ports` builds a [`crate::Ports`] out of them and keeps the concrete handles for the test to drive and inspect.
 
 use std::sync::Arc;
 
