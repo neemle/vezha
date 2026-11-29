@@ -146,6 +146,18 @@ name = "vezha-adapter-nats"
 path = "rust-backend/crates/vezha-adapter-nats"
 layer = "adapters"
 
+# VEZHA-36 O3: the Keycloak adapter (`KeycloakIdentity`: the IdentityAdmin and TokenVerifier ports over reqwest and jsonwebtoken). The
+# crate that may name `reqwest` and `jsonwebtoken` next to the backend, which still uses them at every call site until O3b moves them
+# (then the backend's two dependencies are removed and the guard's allowance for them with them). Edges: adapters -> application +
+# domain only (closed set above), never the backend, never another adapter. scripts/ci/check-adapter-keycloak-deps.sh is the closed
+# dependency list (allowed crates, the pinned feature sets of the two clients, no code that turns verification off or follows a redirect
+# to any host, the lock, no other workspace crate but the backend naming the clients), run by check-ci-guards.sh in every Rust job. The
+# `[[forbid]]` entries below keep the clients out of the domain and the application layers; they cannot say "adapters except this one".
+[[crate]]
+name = "vezha-adapter-keycloak"
+path = "rust-backend/crates/vezha-adapter-keycloak"
+layer = "adapters"
+
 # ---------------------------------------------------------------------------------------------- forbidden crates
 
 [[forbid]]
@@ -464,6 +476,47 @@ note = "the application crate: ports (traits owned by the application), the unwi
 glob = "rust-backend/crates/vezha-adapter-nats/src/lib.rs"
 layer = "adapters"
 note = "NatsEventBus and NatsSubscription (publish / subscribe / request over async-nats, the seal policy through the Sealer, the skip of a message the port cannot represent) and the table from async-nats errors to the BusError of the port"
+
+# The Keycloak adapter crate (VEZHA-36 O3), one entry per production file. The crate is single-layer, so for `same_layer = "deny"` its
+# files are one module (tools/arch-check: `uniform` crates). A file a later slice adds is an `unmapped-file` until it is decided here.
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-keycloak/src/lib.rs"
+layer = "adapters"
+note = "the crate root: the module list and the re-exports (VEZHA-36 O3)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-keycloak/src/config.rs"
+layer = "adapters"
+note = "KeycloakSettings / KeycloakConfig: the OIDC_* / KEYCLOAK_* settings as values and the URLs derived from the issuer (copy of build_oidc_config_from), the numbers of the key-set cache, no secret in Debug"
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-keycloak/src/http.rs"
+layer = "adapters"
+note = "the one reqwest client (whole-call timeout, the same-host redirect rule), the bounded body read, the percent-encoded user id path segment"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-keycloak/src/provider.rs"
+layer = "adapters"
+note = "KeycloakIdentity: one struct for both ports, the checked send, the bounded JSON read, the failure log lines (status only, never a body)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-keycloak/src/admin.rs"
+layer = "adapters"
+note = "IdentityAdmin over the admin REST API: admin token, create / block / delete user, platform-admin role, user lookup, the token endpoint"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-keycloak/src/oidc.rs"
+layer = "adapters"
+note = "the token endpoint (login, code exchange, refresh) and userinfo of the backend's own client"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-keycloak/src/jwks.rs"
+layer = "adapters"
+note = "the key-set cache: lifetime, single-flight fetch, failure back-off, the budget of forced refetches for unknown key ids"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-keycloak/src/verify.rs"
+layer = "adapters"
+note = "TokenVerifier: verify_admin_role (RS256 only, issuer required, audience rule, the verdicts) and userinfo"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/datetime.rs"

@@ -1140,6 +1140,24 @@ if [ -f "$nats_adapter_manifest" ]; then
   fi
 fi
 
+# 13b. (VEZHA-36 O3) the dependency rule of the Keycloak adapter crate: rust-backend/crates/vezha-adapter-keycloak depends on
+# vezha-application, vezha-domain, the two clients reqwest and jsonwebtoken (each at the workspace entry's pinned feature set, the
+# backend's: reqwest without default features, `json` + `rustls-tls`, the TLS provider ring), async-trait, serde, serde_json, tokio and
+# tracing, nothing else: no second HTTP / TLS stack, no other integration client or ORM, no chrono, no C TLS stack; no code that turns
+# certificate or signature verification off or follows a redirect to any host; no other crate but the backend names the clients or the
+# adapter (manifest, workspace entries, the Cargo.lock entry, the text of the source; scripts/ci/check-adapter-keycloak-deps.sh has the
+# rule and the --cargo-tree proof). Static (python3 with tomllib), so it runs in every Rust job through setup-rust.sh; a tree without the
+# crate is skipped by the script itself, the script missing while the crate exists fails.
+keycloak_adapter_manifest=rust-backend/crates/vezha-adapter-keycloak/Cargo.toml
+keycloak_adapter_script=scripts/ci/check-adapter-keycloak-deps.sh
+if [ -f "$keycloak_adapter_manifest" ]; then
+  if [ ! -f "$keycloak_adapter_script" ]; then
+    report "$keycloak_adapter_script is missing (the dependency rule of the Keycloak adapter crate was not checked)"
+  elif ! keycloak_adapter_out=$(bash "$keycloak_adapter_script" 2>&1); then
+    report "the Keycloak adapter crate breaks its dependency rule: $(printf '%s\n' "$keycloak_adapter_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 # 14. (VEZHA-36 O1a QA, the harness gap the PG0b integrator found) the guards of items 9 to 13 cannot be switched off in silence. Each of
 # them is a block of THIS script that runs a guard script when its crate exists; every self-test of the guards runs on a partial copy
 # that has no crate, so a block that was deleted, a call replaced by `true`, a guard script that was deleted with its crate, or a
@@ -1150,7 +1168,7 @@ fi
 # wired in the slice that adds it or this item says so; and this script has no `exit` / `return` at column 0 (a bare exit above the
 # blocks would skip them). Limits, as for the rest of this script: one commit that removes a guard AND its row here together is not
 # caught (review is), and a self-test line that sits in a workflow step carrying `if:` / `continue-on-error` is not noticed.
-guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
+guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh keycloak_adapter_script:check-adapter-keycloak-deps.sh:test-adapter-keycloak-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
 guard_text=$(grep -v '^[[:space:]]*#' "$root/scripts/ci/check-ci-guards.sh" || true)
 for row in $guard_table; do
   g_var=${row%%:*}

@@ -11,6 +11,8 @@
 //! The contract suites of the application crate (`port_contract_*`) run against the in-memory double (the plain tier) and against
 //! this adapter on a real Keycloak (`tests/real_keycloak.rs`, `#[ignore]`, `scripts/ci/adapter-keycloak-tests.sh`).
 
+#![forbid(unsafe_code)]
+
 mod admin;
 mod config;
 mod http;
