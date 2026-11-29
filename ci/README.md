@@ -84,6 +84,13 @@ in plain scripts so they can be run in a container:
   install, the job is red, nothing else of it runs on the wrong toolchain). The two macOS /
   Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
   pin guard of the other jobs covers them, they have none of their own.
+- `scripts/ci/check-ci-guards.sh` item 14 (VEZHA-36 O1a QA) holds the dependency-rule guards and the conformance guard of the
+  same script (domain, application, adapter-postgres, adapter-nats, conformance): the block that runs each is still there
+  (`<var>=scripts/ci/<guard>` at column 0 and a `bash "$<var>"` call within 14 lines), the guard and its self-test are on disk,
+  `ci.yml` has the plain line `bash scripts/ci/<self-test>`, no `exit` / `return` at column 0 hides the blocks, and **every
+  `scripts/ci/check-*-deps.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
+  above and its self-test line in `ci.yml`), or the item says which one is missing. Before it, the self-tests of the guards ran
+  on partial copies without a crate manifest, where each block does nothing, so a deleted block was green.
 - `scripts/ci/check-ci-guards.sh` (the meta-check; also its own step in `lint-rust`) fails when
   `ci.yml` job `lint-rust` has no step `run: bash scripts/ci/<name>` for each of
   `check-toolchain-pin.sh`, `test-toolchain-pin.sh` and `check-ci-guards.sh` (one line, no

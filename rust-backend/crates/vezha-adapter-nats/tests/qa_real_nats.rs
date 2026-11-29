@@ -544,6 +544,57 @@ async fn qa_a_slow_consumer_loses_messages_and_the_port_says_nothing_about_it() 
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
+async fn qa_a_bus_made_with_new_hands_a_foreign_envelope_to_the_caller_raw_so_production_must_always_wire_a_sealer() {
+    // PINS A FOOTGUN. `NatsEventBus::new` has no sealer, so the "unkeyed node" rule of `nats_auth` (drop what starts with the
+    // envelope magic: a keyed peer is talking, and its 60-byte envelope would be written into an agent's terminal) is not applied.
+    // O1b must build the bus with `with_sealer(.., AuthSealer::process_wide())` in EVERY mode, keyed or not, never with `new`.
+    let client = connect().await;
+    let bare = NatsEventBus::new(client.clone());
+    let guarded = NatsEventBus::with_sealer(client.clone(), Arc::new(Fussy {
+        panic_on_seal: false,
+        panic_on_open_of_inbox: false,
+    }));
+    let raw = connect().await;
+    let id = Uuid::new_v4();
+    let tunnel = Subjects::tunnel_to_agent(id, "s-qa", "terminal-data").unwrap();
+    let mut bare_sub = bare.subscribe(&SubjectPattern::exact(&tunnel)).await.unwrap();
+    let mut guarded_sub = guarded
+        .subscribe(&SubjectPattern::exact(&tunnel))
+        .await
+        .unwrap();
+    // wait until the server knows both subscriptions: a probe through the bare bus comes back on the bare subscription (the
+    // guarded one drops it as unopened: its sealer wants its own format)
+    bare.publish(&tunnel, Bytes::from_static(READY)).await.unwrap();
+    assert_eq!(bare_sub.next().await.unwrap().payload.as_ref(), READY);
+    // an envelope-looking payload, as a keyed peer would send it (60 bytes of header then the keystrokes)
+    let mut looks_sealed = b"VZN1".to_vec();
+    looks_sealed.extend_from_slice(&[0u8; 56]);
+    looks_sealed.extend_from_slice(b"rm -rf /\n");
+    raw.publish(tunnel.as_str().to_owned(), Bytes::from(looks_sealed.clone()))
+        .await
+        .unwrap();
+    raw.flush().await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), bare_sub.next())
+        .await
+        .expect("delivered")
+        .unwrap();
+    assert_eq!(
+        got.payload.as_ref(),
+        looks_sealed.as_slice(),
+        "the bare bus delivers the envelope as the payload"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), guarded_sub.next())
+            .await
+            .is_err(),
+        "the bus with a sealer drops it (nothing is delivered)"
+    );
+    // two drops: the readiness probe (the bare bus sent it unsealed) and the envelope-looking payload
+    assert_eq!(guarded.counters().dropped_unopened, 2);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
 async fn qa_next_is_cancel_safe_under_a_busy_timer_with_a_sealed_subject() {
     let client = connect().await;
     let bus = NatsEventBus::with_sealer(
