@@ -27,16 +27,41 @@ fn defined_names(source: &str) -> Vec<String> {
                 None => after,
             };
         }
-        while let Some(tail) = ["async ", "unsafe ", "default "]
-            .iter()
-            .find_map(|word| rest.strip_prefix(word))
-        {
-            rest = tail.trim_start();
+        // the qualifiers of a function, in any order and number (VEZHA-37 G1d QA, F-G1: `extern "C" fn name` and
+        // `const unsafe fn name` were read as no name / the name `unsafe`, so a same-named function of that form shadowed
+        // a glob without a word from this guard). A literal is blanked by now, so an ABI reads `extern " " fn`.
+        loop {
+            if let Some(tail) = ["async ", "unsafe ", "default ", "safe "]
+                .iter()
+                .find_map(|word| rest.strip_prefix(word))
+            {
+                rest = tail.trim_start();
+                continue;
+            }
+            if let Some(tail) = rest.strip_prefix("extern ") {
+                let tail = tail.trim_start();
+                rest = match tail.strip_prefix('"') {
+                    Some(inner) => inner
+                        .split_once('"')
+                        .map_or(tail, |(_, after)| after.trim_start()),
+                    None => tail,
+                };
+                continue;
+            }
+            // `const` qualifies a function when `fn` or another qualifier follows; `const NAME: T` is a constant
+            if let Some(tail) = rest.strip_prefix("const ") {
+                let tail = tail.trim_start();
+                if ["fn ", "unsafe ", "async ", "extern "]
+                    .iter()
+                    .any(|word| tail.starts_with(word))
+                {
+                    rest = tail;
+                    continue;
+                }
+            }
+            break;
         }
-        // `const fn name` is a function, `const NAME: T` a constant
-        if let Some(tail) = rest.strip_prefix("const fn ") {
-            rest = tail;
-        } else if let Some(tail) = rest.strip_prefix("const ") {
+        if let Some(tail) = rest.strip_prefix("const ") {
             rest = tail;
         } else if let Some(tail) = rest.strip_prefix("static mut ") {
             rest = tail;
@@ -381,6 +406,24 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
             "pub(crate) async fn a() {}\nconst fn b() {}\npub(super) static X: u8 = 1;\nimpl A {}\nmod m;\n"
         ),
         ["a", "b", "X", "m"]
+    );
+    // VEZHA-37 G1d QA (F-G1): the qualifiers of a function in any order. A same-named `extern "Rust" fn` or `const
+    // unsafe fn` shadows a glob as silently as a plain `fn` (the first was read as no name, the second as `unsafe`)
+    assert_eq!(
+        defined_names(
+            "pub(crate) extern \"Rust\" fn c() {}\nconst unsafe fn d() {}\npub unsafe extern \"C\" fn e() {}\npub(crate) const extern \"C\" fn f() {}\nextern crate g;\nconst LIMIT: u8 = 1;\nunsafe impl Send for A {}\n"
+        ),
+        ["c", "d", "e", "f", "LIMIT"]
+    );
+    assert_eq!(
+        run("pub(crate) extern \"Rust\" fn shared_name() {}", "").len(),
+        1,
+        "an extern fn of a glob's name"
+    );
+    assert_eq!(
+        run("", "const unsafe fn shared_name() {}\n").len(),
+        1,
+        "a const unsafe fn of a glob's name in a sibling"
     );
 }
 
