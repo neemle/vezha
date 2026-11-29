@@ -14,23 +14,33 @@
 #   1. every dependency in a [dependencies] / [dev-dependencies] / [build-dependencies] table of the manifest (also the
 #      [target.*.*] and [*.NAME] forms and the `name.key = ..` dotted form) is on the allowed list; a `package = ".."` rename is
 #      refused (it would hide the real name); no dependency asks for a `features` list (each would widen what a crate pulls: the
-#      domain's `postgres` feature is a driver); no [patch] / [replace] table;
+#      domain's `postgres` feature is a driver); no `git` / `registry` / `path` source on any dependency (an allowed NAME could
+#      be any crate: only vezha-domain by `../vezha-domain`); no [patch] / [replace] table;
 #   2. the [features] table is exactly `default = []` and `test-support = []` (no optional dependency, no `crate/feature`
 #      entry, no other feature: a closed set, changed on purpose together with this script);
 #   3. the entry of vezha-application in rust-backend/Cargo.lock lists no dependency outside the allowed list (the lock lists
 #      dev-dependencies too: the backstop for a dependency table this reader does not parse);
 #   4. the workspace entries of async-trait, bytes and uuid in rust-backend/Cargo.toml carry no `features` key (Cargo unifies
 #      the features of an inherited entry: `uuid` with `v4` would put a random source into the crate), and neither does the
-#      manifest of the crate;
-#   5. no `build =` / `path =` key at the start of a line of the manifest (the scan reads src/ only) and no build.rs;
-#   6. the text of src/ (every .rs file; comment lines and block comments exempt, a `use` spread over lines is read as one):
-#      no runtime or client crate name (tokio*, async_nats, redis, lettre, reqwest, jsonwebtoken, sea_orm, sea_query, sqlx,
-#      postgres_types, axum, tonic, hyper, anyhow, rustls, ...), no `extern crate`, no std::net / fs / process / env
-#      (a `use std::{..}` group included), no std::thread outside src/testing/exec.rs, no sleep, no clock read (SystemTime,
-#      Instant, UNIX_EPOCH, now_utc, OffsetDateTime: time comes in through the Clock port), no random source (new_v4, rand::,
-#      getrandom::), no `unsafe`; lib.rs says #![forbid(unsafe_code)];
-#   7. no crate turns the feature test-support of vezha-application on outside a [dev-dependencies] table (the doubles would be
-#      compiled into the production binary), and vezha-domain does not depend on vezha-application (the edge goes one way).
+#      manifest of the crate; neither carries a git / registry / path / package key, and the workspace root has no [patch] /
+#      [replace] table (the one place cargo honours it);
+#   5. no `build =` / `path =` key at the start of a line of the manifest (the scan reads the Rust directories only) and no
+#      build.rs;
+#   6. the CODE of src/, tests/, benches/ and examples/ (every .rs file), as the compiler's lexer sees it: comments (line, doc,
+#      block, nested) and the contents of string, raw string and character literals are blanked, so a trailing comment or a
+#      string that says "redis is down" is not a hit and a string that opens `/*` does not hide the rest of the file;
+#      whitespace around `::` is removed (`std :: net`) and a `use` spread over lines is read as one: no runtime or client crate
+#      name (tokio*, async_nats, redis, lettre, reqwest, jsonwebtoken, sea_orm, sea_query, sqlx, postgres_types, axum, tonic,
+#      hyper, anyhow, rustls, ...), no `extern crate`, no std::net / fs / process / env / os, no std::io::stdin / stdout /
+#      stderr (a `use std::{..}` group included), no alias of std (`use std as s`), no `include!` / `include_str!` /
+#      `include_bytes!` and no `#[path = ..]` (code or text from another file), no std::thread outside src/testing/exec.rs, no
+#      sleep, no clock read (SystemTime, std::time::Instant, UNIX_EPOCH, now_utc, OffsetDateTime: time comes in through the
+#      Clock port; a type of the crate that is merely NAMED Instant is fine), no random source (new_v4, rand::, getrandom::),
+#      no `unsafe`; lib.rs says #![forbid(unsafe_code)];
+#   7. no crate and not the workspace root turns the feature test-support of vezha-application on outside a [dev-dependencies]
+#      table, in any spelling (inline entry, `[dependencies.NAME]` table, dotted key, a feature of another crate; the doubles
+#      would be compiled into the production binary), and vezha-domain does not depend on vezha-application (the edge goes one
+#      way).
 #   scripts/ci/test-application-deps.sh is the self-test (planted violations on a copy).
 # --cargo-tree (needs cargo and the locked dependency graph; for a local proof): the DIRECT dependencies reported by
 #   `cargo tree -p vezha-application -e normal --prefix none --depth 1 --locked` are the allowed ones, with and without
@@ -73,8 +83,17 @@ is_allowed() {
 }
 
 if [ "$mode" = static ]; then
-  # 1. the manifest: "<name> <renamed 0|1> <features key 0|1>" per dependency of any dependency table
+  # 1. the manifest: "<name> <renamed 0|1> <features key 0|1> <source>" per dependency of any dependency table; <source> is
+  #    empty, `git` (a git / registry source) or `path:<value>`
   deps=$(awk '
+    function source_of(text,    p) {
+      if (text ~ /(^|[^A-Za-z0-9_-])(git|registry|registry-index)[[:space:]]*=/) return "git"
+      if (match(text, /(^|[^A-Za-z0-9_-])path[[:space:]]*=[[:space:]]*["\047][^"\047]*["\047]/)) {
+        p = substr(text, RSTART, RLENGTH); sub(/^[^=]*=[[:space:]]*["\047]/, "", p); sub(/["\047]$/, "", p)
+        return "path:" p
+      }
+      return ""
+    }
     { sub(/\r$/, "") }
     /^[[:space:]]*#/ { next }
     /^[[:space:]]*\[/ {
@@ -83,7 +102,7 @@ if [ "$mode" = static ]; then
       if (h ~ /^\[(target\.[^]]*\.)?(((dev|build)[-_])?dependencies)\]$/) { intable = 1 }
       else if (h ~ /^\[(target\.[^]]*\.)?(((dev|build)[-_])?dependencies)\.[A-Za-z0-9_-]+\]$/) {
         n = h; sub(/^.*dependencies\./, "", n); sub(/\]$/, "", n); named = n; intable = 2
-        print n, 0, 0
+        print n, 0, 0, "-"
       }
       next
     }
@@ -91,13 +110,15 @@ if [ "$mode" = static ]; then
       line = $0; name = line; sub(/^[[:space:]]*/, "", name); sub(/[[:space:]]*(\.[A-Za-z_-]+)?[[:space:]]*=.*$/, "", name); gsub(/["\047]/, "", name)
       ren = (line ~ /package[[:space:]]*=/) ? 1 : 0
       feat = (line ~ /(^|[^A-Za-z0-9_-])features[[:space:]]*=/ || line ~ /^[[:space:]]*["\047]?[A-Za-z0-9_-]+["\047]?[[:space:]]*\.features[[:space:]]*=/) ? 1 : 0
-      print name, ren, feat
+      src = source_of(line); if (src == "") src = "-"
+      print name, ren, feat, src
     }
-    intable == 2 && /package[[:space:]]*=/ { print named, 1, 0 }
-    intable == 2 && /^[[:space:]]*features[[:space:]]*=/ { print named, 0, 1 }
+    intable == 2 && /package[[:space:]]*=/ { print named, 1, 0, "-" }
+    intable == 2 && /^[[:space:]]*features[[:space:]]*=/ { print named, 0, 1, "-" }
+    intable == 2 && /^[[:space:]]*(git|registry|registry-index|path)[[:space:]]*=/ { src = source_of($0); if (src != "") print named, 0, 0, src }
   ' "$manifest")
   [ -n "$deps" ] || violation "no dependency found in $manifest: the manifest reader is broken, not the crate"
-  while read -r name ren feat; do
+  while read -r name ren feat src; do
     [ -n "$name" ] || continue
     if [ "$ren" = 1 ]; then
       violation "$manifest renames a dependency (package = \"..\" on $name): the real name would be hidden from this check"
@@ -105,6 +126,12 @@ if [ "$mode" = static ]; then
     fi
     is_allowed "$name" || violation "vezha-application depends on '$name' (allowed: $allowed)"
     [ "$feat" = 0 ] || violation "'$name' in $manifest asks for \`features\`: the application takes every dependency with its minimum feature set"
+    # a dependency is its NAME and its SOURCE: an allowed name from a git repository, another registry or a path is another crate
+    case $src in
+      -) ;;
+      path:../vezha-domain|path:../vezha-domain/) [ "$name" = vezha-domain ] || violation "'$name' in $manifest has the source '$src': only vezha-domain may be a path dependency (git / registry / path sources are refused)" ;;
+      *) violation "'$name' in $manifest has a source key ($src): git / registry / path sources are refused (an allowed name could be any crate); only vezha-domain by its path" ;;
+    esac
   done <<<"$deps"
   if grep -qE '^[[:space:]]*\[(patch|replace)([].]|$)' "$manifest" || grep -qE '^[[:space:]]*\[(patch|replace)' "$manifest"; then
     violation "$manifest has a [patch] / [replace] table"
@@ -166,7 +193,15 @@ if [ "$mode" = static ]; then
       if printf '%s' "$wspec" | grep -qE '(^|[^A-Za-z0-9_-])features[[:space:]]*='; then
         violation "a \`features\` key on $crate in the workspace entry of rust-backend/Cargo.toml (vezha-application inherits it: the crates that need a feature ask for it themselves)"
       fi
+      if printf '%s' "$wspec" | grep -qE '(^|[^A-Za-z0-9_-])(git|path|registry|registry-index|package)[[:space:]]*='; then
+        violation "a git / registry / path (or package) key on $crate in the workspace entry of rust-backend/Cargo.toml (vezha-application inherits it: the name would be an allowed one and the crate another)"
+      fi
     done
+    # a [patch] or [replace] in the workspace root is the one place cargo honours it: it swaps any crate of the tree,
+    # an allowed one included
+    if grep -qE '^[[:space:]]*\[(patch|replace)([].]|$)' "$ws_manifest"; then
+      violation "$ws_manifest has a [patch] / [replace] table: it can substitute any crate the application is allowed to use (patch it on purpose together with this script)"
+    fi
   fi
   # 5. no build script, no path keys outside the dependency lines
   if grep -qE '^[[:space:]]*(path|build)[[:space:]]*=' "$manifest"; then
@@ -182,10 +217,14 @@ if [ "$mode" = static ]; then
     patterns=(
       "(^|[^A-Za-z0-9_])($crates)([^A-Za-z0-9_]|\$)|a runtime or integration crate"
       "(^|[^A-Za-z0-9_])extern[[:space:]]+crate([^A-Za-z0-9_]|\$)|extern crate"
-      "std::(net|fs|process|env)([^A-Za-z0-9_]|\$)|file, network, process or environment access"
-      "std::\\{([^;]*[^A-Za-z0-9_])?(net|fs|process|env)([^A-Za-z0-9_])[^;]*;|file, network, process or environment access (group use)"
+      "std::(net|fs|process|env|os)([^A-Za-z0-9_]|\$)|file, network, process, operating-system or environment access"
+      "std::\\{([^;]*[^A-Za-z0-9_])?(net|fs|process|env|os)([^A-Za-z0-9_])[^;]*;|file, network, process, operating-system or environment access (group use)"
+      "(^|[^A-Za-z0-9_])io::(stdin|stdout|stderr)([^A-Za-z0-9_]|\$)|io::\\{[^;}]*(stdin|stdout|stderr)|standard input / output"
       "std::\\*|a glob import of std (it hides net / fs / process)"
-      "SystemTime|(^|[^A-Za-z0-9_])Instant([^A-Za-z0-9_]|\$)|UNIX_EPOCH|now_utc|now_local|OffsetDateTime|a clock read (time comes in through the Clock port)"
+      "(^|[^A-Za-z0-9_])use[[:space:]]+(::)?std[[:space:]]+as([^A-Za-z0-9_]|\$)|std::\\{[^;]*self[[:space:]]+as([^A-Za-z0-9_]|\$)|std::time[[:space:]]+as([^A-Za-z0-9_]|\$)|an alias of std (it hides net / fs / process behind another name)"
+      "(^|[^A-Za-z0-9_])include(_str|_bytes)?[[:space:]]*!|include! (the text of another file, outside this scan)"
+      "#[[:space:]]*!?\\[[[:space:]]*path[[:space:]]*=|cfg_attr\\([^]]*path[[:space:]]*=|a #[path] attribute (a module from another file, outside this scan)"
+      "SystemTime|(^|[^A-Za-z0-9_])time::Instant([^A-Za-z0-9_]|\$)|(^|[^A-Za-z0-9_])time::\\{[^;]*[^A-Za-z0-9_]Instant([^A-Za-z0-9_]|\$)|(^|[^A-Za-z0-9_])time::\\*|UNIX_EPOCH|now_utc|now_local|OffsetDateTime|a clock read (time comes in through the Clock port)"
       "new_v4|new_v7|now_v7|(^|[^A-Za-z0-9_])(rand|getrandom)::|a random source"
       "(^|[^A-Za-z0-9_])sleep([^A-Za-z0-9_]|\$)|a sleep"
       "(^|[^A-Za-z0-9_])unsafe([^A-Za-z0-9_]|\$)|unsafe code"
@@ -193,35 +232,82 @@ if [ "$mode" = static ]; then
     thread_pattern="std::thread|std::\\{([^;]*[^A-Za-z0-9_])?thread([^A-Za-z0-9_])[^;]*;|(^|[^A-Za-z0-9_])thread::"
     all_pat=""
     for entry in "${patterns[@]}"; do all_pat="${all_pat:+$all_pat|}(${entry%|*})"; done
+    crate_dir_path="$(dirname "$manifest")"
+    # every directory cargo builds Rust from for a crate: its library (src/), the integration tests, benches and examples
+    scan_dirs=("$srcdir")
+    for extra in tests benches examples; do [ -d "$crate_dir_path/$extra" ] && scan_dirs+=("$crate_dir_path/$extra"); done
     while IFS= read -r -d '' file; do
-      rel=${file#"$srcdir"/}
-      # comment lines and block comments out, lines joined: a `use std::{ .. }` spread over lines reads as one
-      flat=$(awk '
-        { sub(/\r$/, "") }
-        inblock { if (index($0, "*/")) { sub(/^.*\*\//, ""); inblock = 0 } else next }
-        /^[[:space:]]*\/\// { next }
-        { line = $0
-          while ((s = index(line, "/*")) > 0) {
-            rest = substr(line, s + 2); e = index(rest, "*/")
-            if (e > 0) { line = substr(line, 1, s - 1) " " substr(rest, e + 2) } else { line = substr(line, 1, s - 1); inblock = 1; break }
+      rel=${file#"$crate_dir_path"/}
+      # The text as the compiler's lexer sees the CODE: comments (line, doc, block with its nesting) and the CONTENTS of
+      # string, raw string and character literals are blanked (a string that says "redis is down" or opens `/*` is not code, and a
+      # `/*` inside a string does not hide the rest of the file), the lines are joined, and whitespace around `::` is removed
+      # (`std :: net`, a path spread over two lines). LC_ALL=C: byte-wise, so a multi-byte character literal is read as bytes.
+      flat=$(LC_ALL=C awk '
+        BEGIN { state = 0; depth = 0; raw = 0 }
+        { sub(/\r$/, ""); line = $0; out = ""
+          while (length(line) > 0) {
+            if (state == 0) {
+              m = match(line, /["\047\/]/)
+              if (m == 0) { out = out line; break }
+              out = out substr(line, 1, m - 1); c = substr(line, m, 1); rest = substr(line, m + 1)
+              if (c == "/") {
+                n = substr(rest, 1, 1)
+                if (n == "/") break
+                if (n == "*") { state = 1; depth = 1; out = out " "; line = substr(rest, 2); continue }
+                out = out "/"; line = rest; continue
+              }
+              if (c == "\"") {
+                if (match(out, /(^|[^A-Za-z0-9_])b?r#*$/)) {
+                  tail = substr(out, RSTART); gsub(/[^#]/, "", tail); raw = length(tail); state = 3
+                } else state = 2
+                out = out "\""; line = rest; continue
+              }
+              if (substr(rest, 1, 1) == "\\") {
+                e = index(substr(rest, 3), "\047")
+                if (e > 0) { out = out "\047 \047"; line = substr(rest, e + 3); continue }
+              } else if (match(rest, /^[^\047\\]\047/)) {
+                out = out "\047 \047"; line = substr(rest, 3); continue
+              } else if (match(rest, /^[\200-\377]+\047/)) {
+                out = out "\047 \047"; line = substr(rest, RLENGTH + 1); continue
+              }
+              out = out "\047"; line = rest; continue
+            }
+            if (state == 1) {
+              o = index(line, "/*"); e = index(line, "*/")
+              if (o == 0 && e == 0) break
+              if (o > 0 && (e == 0 || o < e)) { depth++; line = substr(line, o + 2) }
+              else { depth--; line = substr(line, e + 2); if (depth == 0) state = 0 }
+              continue
+            }
+            if (state == 2) {
+              m = match(line, /["\\]/)
+              if (m == 0) break
+              if (substr(line, m, 1) == "\\") line = substr(line, m + 2)
+              else { out = out "\""; line = substr(line, m + 1); state = 0 }
+              continue
+            }
+            closer = "\""; for (i = 0; i < raw; i++) closer = closer "#"
+            e = index(line, closer)
+            if (e == 0) break
+            out = out "\""; line = substr(line, e + length(closer)); state = 0
           }
-          print line }
-      ' "$file" | tr '\n' ' ')
+          print out }
+      ' "$file" | tr '\n' ' ' | sed -E 's/[[:space:]]*::[[:space:]]*/::/g')
       # one grep for every pattern (a clean file costs one); the per-pattern pass below only runs on a file that has a hit
       gate=$all_pat
-      [ "$rel" = "testing/exec.rs" ] || gate="$all_pat|($thread_pattern)"
+      [ "$rel" = "src/testing/exec.rs" ] || gate="$all_pat|($thread_pattern)"
       if grep -qE -- "$gate" <<<"$flat"; then
         for entry in "${patterns[@]}"; do
           pat=${entry%|*}; why=${entry##*|}
           hit=$(printf '%s' "$flat" | grep -oE -- "$pat" | head -n 1 || true)
-          [ -z "$hit" ] || violation "src/$rel has $why: '$(printf '%s' "$hit" | cut -c1-60)' (the application is pure: ports are traits, adapters do the I/O)"
+          [ -z "$hit" ] || violation "$rel has $why: '$(printf '%s' "$hit" | cut -c1-60)' (the application is pure: ports are traits, adapters do the I/O)"
         done
-        if [ "$rel" != "testing/exec.rs" ]; then
+        if [ "$rel" != "src/testing/exec.rs" ]; then
           hit=$(printf '%s' "$flat" | grep -oE -- "$thread_pattern" | head -n 1 || true)
-          [ -z "$hit" ] || violation "src/$rel uses std::thread ('$(printf '%s' "$hit" | cut -c1-60)'): only src/testing/exec.rs (the test executor) may"
+          [ -z "$hit" ] || violation "$rel uses std::thread ('$(printf '%s' "$hit" | cut -c1-60)'): only src/testing/exec.rs (the test executor) may"
         fi
       fi
-    done < <(find "$srcdir" -name '*.rs' -print0 | sort -z)
+    done < <(find "${scan_dirs[@]}" -name '*.rs' -print0 | sort -z)
     if ! grep -qE '^[[:space:]]*#!\[forbid\(unsafe_code\)\]' "$srcdir/lib.rs" 2>/dev/null; then
       violation "src/lib.rs does not say #![forbid(unsafe_code)]"
     fi
@@ -229,15 +315,48 @@ if [ "$mode" = static ]; then
     violation "$srcdir is missing"
   fi
   # 7. test-support in [dev-dependencies] only; who may depend on the crate at all
+  # The manifest is read as ENTRIES, not lines: an inline entry (also when its value spreads over lines), a `[dependencies.NAME]`
+  # table (every line of it belongs to NAME; `package = "vezha-application"` under another name is caught by its body), a
+  # dotted key, a feature of another crate (`x = ["vezha-application/test-support"]`). The workspace root is read the same way:
+  # a `test-support` on the workspace entry reaches every crate that inherits it as a normal dependency.
+  test_support_hits() {
+    awk '
+      function flush() {
+        if (named && !dev && sec ~ /vezha-application/ && sec ~ /test-support/) print secline ": " sec
+        sec = ""
+      }
+      { sub(/\r$/, "") }
+      /^[[:space:]]*#/ { next }
+      /^[[:space:]]*\[/ {
+        flush(); ent = ""; depth = 0
+        h = $0; sub(/[[:space:]]#.*$/, "", h); gsub(/[[:space:]"\047]/, "", h)
+        dev = (h ~ /dev[-_]dependencies/)
+        named = (h ~ /dependencies\.[^]]+\]$/) ? 1 : 0
+        secline = FNR; sec = h
+        next
+      }
+      {
+        line = $0; sub(/[[:space:]]#.*$/, "", line)
+        if (named) { sec = sec " " line; next }
+        if (depth > 0 || line ~ /vezha-application/) {
+          ent = ent " " line
+          c = line; o = gsub(/[\[{]/, "", c); c = line; k = gsub(/[\]}]/, "", c)
+          depth += o - k
+          if (depth <= 0) { depth = 0; if (!dev && ent ~ /test-support/) print FNR ": " ent; ent = "" }
+        }
+      }
+      END { flush() }
+    ' "$1"
+  }
+  ws_hits=""
+  [ -f "$ws_manifest" ] && ws_hits=$(test_support_hits "$ws_manifest")
+  if [ -n "$ws_hits" ]; then
+    violation "$ws_manifest turns the feature test-support of vezha-application on outside [dev-dependencies] (the workspace entry is inherited by every crate): $(printf '%s' "$ws_hits" | tr '\n' ';')"
+  fi
   for m in "$root"/rust-backend/crates/*/Cargo.toml; do
     [ -f "$m" ] || continue
     crate_dir=$(basename "$(dirname "$m")")
-    ts_hits=$(awk '
-      { sub(/\r$/, "") }
-      /^[[:space:]]*\[/ { h = $0; sub(/[[:space:]]#.*$/, "", h); gsub(/[[:space:]]/, "", h); indev = (h ~ /dev[-_]dependencies/) }
-      /^[[:space:]]*#/ { next }
-      !indev && /vezha-application/ && /test-support/ { print FNR ": " $0 }
-    ' "$m")
+    ts_hits=$(test_support_hits "$m")
     if [ -n "$ts_hits" ]; then
       violation "$m turns the feature test-support of vezha-application on outside [dev-dependencies]: $(printf '%s' "$ts_hits" | tr '\n' ';')"
     fi

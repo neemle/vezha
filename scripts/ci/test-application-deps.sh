@@ -9,11 +9,14 @@
 # the working tree is never touched; no compile, no cargo. Needs bash, awk, find, sed, grep. Exit 0 when every case behaves as
 # expected.
 #
-# What the script does NOT see (documented, not asserted): code outside src/ other than build.rs, a path dependency to another
-# workspace crate that is itself on the allowed list under a different name, an I/O or entropy entry point of an allowed crate
-# (`bytes`, `uuid` have none that the crate uses), a `[patch]` of an allowed crate in the WORKSPACE manifest (the supply-chain
-# gates read sources), and an identifier built by `concat!` / a macro (the arch gate reads string literals; the compiler refuses the
-# crate it cannot find).
+# What the script does NOT see (documented, not asserted): Rust code outside src/, tests/, benches/ and examples/ other than
+# build.rs (a `#[path]` or `include!` to it is refused instead), an I/O or entropy entry point of an allowed crate (`bytes`,
+# `uuid` have none that the crate uses), a `[patch]` in a `.cargo/config.toml` (the workspace root's own [patch] IS refused), a
+# dependency feature switched on from a manifest the script does not read, and an identifier built by `concat!` / a macro (the arch
+# gate reads string literals; the compiler refuses the crate it cannot find). The VEZHA-36 O0 QA-fix batch (F13) closed: spaced paths
+# (`std :: net`), `use std as s`, `include!` / `#[path]`, `std::os`, `std::io::stdin`, the table form of `test-support` in a
+# manifest and in the workspace root, a git / path / registry source on an allowed name, a string literal that opens `/*`, the
+# `tests/` directory, and the three false positives (a trailing comment, a string literal, a type named `Instant`).
 # shellcheck disable=SC2016
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -uo pipefail
@@ -210,6 +213,54 @@ reset; printf 'use tokio::sync::Mutex;\n' >"$d/src/clock_tests.rs";             
 reset; sed -i 's|^#!\[forbid(unsafe_code)\]||' "$d/src/lib.rs";                       check "lib.rs without #![forbid(unsafe_code)]" red "forbid(unsafe_code)"
 reset; rm -rf "$d/src";                                                               check "no src directory" red "is missing"
 
+# ---- VEZHA-36 O0 QA F13: the evasions the QA planted, now refused (appended to src/clock.rs)
+for case_ in \
+  'spaced path|use std :: net :: TcpStream;' \
+  'path spread over two lines|use std ::
+    net::TcpStream;' \
+  'alias of std|use std as s; fn zz() { let _ = s::fs::read("x"); }' \
+  'alias of std in a group|use std::{self as s};' \
+  'alias of std::time|use std::time as t; fn zz() { let _ = t::Instant::now(); }' \
+  'include! of a file outside src|include!("../../vezha-backend/src/x.rs");' \
+  'include_str!|pub const X: &str = include_str!("../Cargo.toml");' \
+  'include_bytes!|pub const X: &[u8] = include_bytes!("../Cargo.toml");' \
+  '#[path] module|#[path = "../../vezha-backend/src/evil.rs"] mod evil;' \
+  'cfg_attr path|#[cfg_attr(test, path = "../x.rs")] mod evil;' \
+  'std::os|fn zz() { let _ = std::os::unix::net::UnixStream::connect("x"); }' \
+  'std::io::stdin|fn zz() { let _ = std::io::stdin(); }' \
+  'std::io::stdout|fn zz() { let _ = std::io::stdout(); }' \
+  'io group with stdin|use std::io::{stdin, Read};' \
+  'a string that opens a block comment|const OPEN: &str = "/*"; use std::net::TcpStream; const CLOSE: &str = "*/";' \
+  'a raw string that opens a block comment|const OPEN: &str = r#"/*"#; use std::net::TcpStream;' \
+  'a character literal of a quote|const Q: char = '"'"'"'"'"'; use std::net::TcpStream;' \
+  'a string with an escaped quote before the code|const S: &str = "a \" b"; use std::net::TcpStream;' \
+  'a lifetime before the code|fn zz<'"'"'a>(x: &'"'"'a str) -> &'"'"'a str { x } use std::net::TcpStream;' \
+  'code after a nested block comment|/* a /* nested */ still a comment */ use std::net::TcpStream;' \
+  'a trailing comment does not hide the code before it|use std::net::TcpStream; // harmless' \
+  'glob import of std::time|use std::time::*;' \
+  'tokio after a string on the same line|const S: &str = "x"; use tokio::sync::Mutex;'; do
+  name=${case_%%|*}; code=${case_#*|}
+  reset; src_add x clock.rs "$code"; check "source: $name" red "src/clock.rs has"
+done
+reset; mkdir -p "$d/tests"; printf 'use std::net::TcpStream;\n' >"$d/tests/x.rs";             check "source: std::net in tests/" red "tests/x.rs has"
+reset; mkdir -p "$d/benches"; printf 'use reqwest::Client;\n' >"$d/benches/b.rs";              check "source: a client crate in benches/" red "benches/b.rs has"
+reset; mkdir -p "$d/examples"; printf 'fn main() { std::process::exit(0); }\n' >"$d/examples/e.rs"; check "source: std::process in examples/" red "examples/e.rs has"
+reset; mkdir -p "$d/tests"; printf 'use std::thread;\n' >"$d/tests/t.rs";                     check "source: std::thread in tests/ (only src/testing/exec.rs may)" red "uses std::thread"
+reset; mkdir -p "$d/tests"; printf 'pub fn fine() {}\n' >"$d/tests/ok.rs";                    check "tests/ with clean code is fine" green
+
+# ---- F13: a dependency is a NAME and a SOURCE
+reset; sed -i 's|^uuid = { workspace = true }|uuid = { git = "https://example.invalid/uuid" }|' "$d/Cargo.toml";   check "uuid from a git repository" red "git / registry / path"
+reset; sed -i 's|^bytes = { workspace = true }|bytes = { path = "../vezha-backend" }|' "$d/Cargo.toml";            check "bytes from a path (another crate under an allowed name)" red "git / registry / path"
+reset; sed -i 's|^bytes = { workspace = true }|bytes = { version = "1", registry = "other" }|' "$d/Cargo.toml";    check "bytes from another registry" red "git / registry / path"
+reset; sed -i 's|^bytes = { workspace = true }|bytes.git = "https://example.invalid/bytes"|' "$d/Cargo.toml";       check "bytes with a dotted git key" red "git / registry / path"
+reset; sed -i 's|^uuid = { workspace = true }|[dependencies.uuid]\ngit = "https://example.invalid/uuid"|' "$d/Cargo.toml"; check "[dependencies.uuid] table with a git key" red "git / registry / path"
+reset; sed -i 's|^vezha-domain = { path = "../vezha-domain" }|vezha-domain = { path = "../vezha-backend" }|' "$d/Cargo.toml"; check "vezha-domain from another path" red "git / registry / path"
+reset; sed -i 's|^vezha-domain = { path = "../vezha-domain" }|vezha-domain = { path = "../vezha-domain/" }|' "$d/Cargo.toml"; check "vezha-domain by its path with a trailing slash is fine" green
+reset; sed -i 's|^uuid = "1.18.1"|uuid = { git = "https://example.invalid/uuid" }|' "$ws";                         check "workspace uuid from a git repository" red "workspace entry of rust-backend/Cargo.toml"
+reset; sed -i 's|^bytes = "1"|bytes = { path = "../vezha-backend" }|' "$ws";                                       check "workspace bytes from a path" red "workspace entry of rust-backend/Cargo.toml"
+reset; printf '[patch.crates-io]\nbytes = { path = "../vezha-backend" }\n' >>"$ws";                               check "a [patch] in the workspace root" red "[patch] / [replace]"
+reset; printf '[replace]\n"bytes:1.0.0" = { path = "../x" }\n' >>"$ws";                                           check "a [replace] in the workspace root" red "[patch] / [replace]"
+
 # ---- test-support is for dev-dependencies only; the domain never depends on the application
 be="$p/rust-backend/crates/vezha-backend/Cargo.toml"
 reset; sed -i 's|^vezha-application = { path = "../vezha-application" }|vezha-application = { path = "../vezha-application", features = ["test-support"] }|' "$be"; check "test-support in [dependencies] of the backend" red "outside [dev-dependencies]"
@@ -217,6 +268,22 @@ reset; printf '[build-dependencies]\nvezha-application = { path = "../vezha-appl
 reset; printf '[dev-dependencies]\nvezha-application = { path = "../vezha-application", features = ["test-support"] }\n' >>"$be"; check "test-support in [dev-dependencies] is what the doubles are for" green
 reset; printf '[target.x.dev-dependencies]\nvezha-application = { path = "../vezha-application", features = ["test-support"] }\n' >>"$be"; check "test-support in a target dev-dependencies table" green
 reset; printf '[dependencies]\nvezha-application = { path = "../vezha-application" }\n' >>"$p/rust-backend/crates/vezha-domain/Cargo.toml"; check "the domain depends on the application (a cycle)" red "depends on vezha-application"
+# F13: the table form, the multi-line value, another crate's feature, the workspace root
+reset; printf '[dependencies.vezha-application]\npath = "../vezha-application"\nfeatures = ["test-support"]\n' >>"$be"; check "test-support in a [dependencies.vezha-application] table" red "outside [dev-dependencies]"
+reset; printf '[dependencies.vezha-application]\npath = "../vezha-application"\nfeatures = [\n  "test-support",\n]\n' >>"$be"; check "test-support in a table, the features array over lines" red "outside [dev-dependencies]"
+reset; printf '[dependencies.app]\npackage = "vezha-application"\npath = "../vezha-application"\nfeatures = ["test-support"]\n' >>"$be"; check "test-support on a renamed dependency table" red "outside [dev-dependencies]"
+reset; printf '[target.x.dependencies.vezha-application]\npath = "../vezha-application"\nfeatures = ["test-support"]\n' >>"$be"; check "test-support in a target dependencies table" red "outside [dev-dependencies]"
+reset; printf '[build-dependencies.vezha-application]\npath = "../vezha-application"\nfeatures = ["test-support"]\n' >>"$be"; check "test-support in a build-dependencies table" red "outside [dev-dependencies]"
+reset; printf '[dependencies]\nvezha-application.path = "../vezha-application"\nvezha-application.features = ["test-support"]\n' >>"$be"; check "test-support through a dotted key" red "outside [dev-dependencies]"
+reset; printf '[dependencies]\nvezha-application = { path = "../vezha-application", features = [\n  "test-support",\n] }\n' >>"$be"; check "test-support in an inline table spread over lines" red "outside [dev-dependencies]"
+reset; printf '[features]\nfast = [\n  "vezha-application/test-support",\n]\n' >>"$be"; check "test-support switched on by a feature of the backend" red "outside [dev-dependencies]"
+reset; printf '[dev-dependencies.vezha-application]\npath = "../vezha-application"\nfeatures = ["test-support"]\n' >>"$be"; check "test-support in a [dev-dependencies.vezha-application] table is what the doubles are for" green
+reset; printf '[target.x.dev-dependencies.vezha-application]\npath = "../vezha-application"\nfeatures = ["test-support"]\n' >>"$be"; check "test-support in a target dev-dependencies table (table form)" green
+reset; printf '[dependencies.serde]\nfeatures = ["test-support"]\n' >>"$be"; check "test-support on another crate's table is not this rule's business" green
+reset; printf '[dependencies]\nvezha-application = { path = "../vezha-application" }\nother = { features = ["test-support"] }\n' >>"$be"; check "test-support on the NEXT entry is not a hit" green
+reset; printf '\nvezha-application = { path = "crates/vezha-application", features = ["test-support"] }\n' >>"$ws"; check "test-support on the workspace entry (inherited by every crate)" red "outside [dev-dependencies]"
+reset; printf '\n[workspace.dependencies.vezha-application]\npath = "crates/vezha-application"\nfeatures = ["test-support"]\n' >>"$ws"; check "test-support in a [workspace.dependencies.vezha-application] table" red "outside [dev-dependencies]"
+reset; printf '\nvezha-application = { path = "crates/vezha-application" }\n' >>"$ws"; check "the workspace entry without a feature is fine" green
 
 # ---- shapes that are fine and must stay green
 reset; src_add x clock.rs '// a comment about tokio, SystemTime::now(), std::net and sleep is not code';  check "a comment line is exempt" green
@@ -232,6 +299,23 @@ reset; src_add x clock.rs 'use std::sync::{Mutex, atomic::AtomicU64};';         
 reset; src_add x clock.rs 'pub fn operand_of(x: u32) -> u32 { x } // operand::';                           check "a word that ends in rand" green
 reset; src_add x clock.rs 'pub fn sleeper() {} pub fn instantly() {} pub fn thread_id() {}';                check "words that merely contain sleep / instant / thread" green
 reset; src_add x clock.rs 'pub const UNSAFE_CODE: &str = "forbid(unsafe_code)";';                            check "unsafe_code as an identifier part" green
+# F13: the three false positives of the QA, and the lexer shapes behind them
+reset; src_add x clock.rs 'pub fn zz() {} // the sleep of the relay, std::net, tokio and Instant::now()';  check "a trailing comment after code is exempt" green
+reset; src_add x clock.rs 'pub const M: &str = "redis is down: sleep, std::net, tokio, SystemTime, unsafe";'; check "a string literal that names Redis, sleep and std::net is not code" green
+reset; src_add x clock.rs 'pub struct Instant(pub u8); pub enum Moment { Instant }';                        check "a type named Instant is not a clock read" green
+reset; src_add x clock.rs 'pub const M: &str = "a \" quote then tokio::spawn";';                              check "an escaped quote does not end the string early" green
+reset; src_add x clock.rs 'pub const M: &str = r#"a " quote then tokio::spawn"#;';                           check "a raw string with a quote inside" green
+reset; src_add x clock.rs 'pub const M: &str = r##"a "# not yet the end, tokio::spawn"##;';                   check "a raw string with a hash inside" green
+reset; src_add x clock.rs 'pub const M: &str = "first line tokio
+second line std::net
+last";';                                                                                                      check "a string literal over several lines" green
+reset; src_add x clock.rs 'pub const M: &str = "ends with a backslash \
+   and goes on: tokio std::fs";';                                                                            check "a string with a line continuation" green
+reset; src_add x clock.rs 'pub const OPEN: &str = "/*"; pub fn zz() {} pub const CLOSE: &str = "*/";';        check "a string that opens a block comment is not one" green
+reset; src_add x clock.rs "pub const Q: char = '\"'; pub const B: char = '\\\\'; pub fn zz<'a>(x: &'a str) -> &'a str { x }"; check "character literals and lifetimes" green
+reset; src_add x clock.rs '/* a /* nested */ std::net::TcpStream still inside */ pub fn after() {}';        check "a nested block comment is one comment" green
+reset; src_add x clock.rs 'pub fn zz() { let _ = "http://example.test/a"; } // a // b';                       check "// inside a string and in a comment" green
+reset; src_add x clock.rs 'use std::time::Duration; pub fn zz(_d: Duration) {}';                             check "std::time::Duration stays fine" green
 
 echo
 if [ "$fail" -eq 0 ]; then
