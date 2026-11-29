@@ -1,0 +1,881 @@
+//! VEZHA-36 O3 QA: DIFFERENTIAL test of the Keycloak adapter against the backend's CURRENT identity code, on a REAL Keycloak 26.1.
+//!
+//! PLANT (not part of the product): this file is compiled into `vezha-backend` as `#[cfg(test)] mod qa_o3_diff_tests;` with
+//! `vezha-adapter-keycloak` added to the backend's `[dev-dependencies]` (the O3b edge), because the reference functions are
+//! `pub(crate)`. Every test is `#[ignore]` and needs `VEZHA_TEST_KEYCLOAK_URL` (the realm of
+//! `vezha-adapter-keycloak/tests/fixtures/test-realm.json`, the `vezha-service` client created by the adapter's real-Keycloak run).
+//!
+//! Each scenario runs the reference function and the adapter with the SAME inputs and compares the observable result: the
+//! success value, or `(HTTP status, ApiError code)` of the failure, where the adapter's `(step, kind)` is mapped to the code by the
+//! census table of `## VEZHA-36 O3` (the mapping function below IS that table).
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+use vezha_adapter_keycloak::{KeycloakConfig, KeycloakIdentity, KeycloakSettings};
+use vezha_application::{
+    AdminToken, AdminVerdict as PortVerdict, IdentityAccount, IdentityAdmin, IdentityError,
+    IdentityErrorKind as K, IdentityStep as S, IdentityUserId, NewIdentityUser, TokenGrant,
+    TokenVerifier,
+};
+
+use super::*;
+use crate::idp_standing::IdpStanding;
+
+fn base() -> String {
+    std::env::var("VEZHA_TEST_KEYCLOAK_URL")
+        .expect("VEZHA_TEST_KEYCLOAK_URL")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+#[derive(Clone)]
+struct Variant {
+    issuer: String,
+    client_id: String,
+    client_secret: Option<String>,
+    service_id: Option<String>,
+    service_secret: Option<String>,
+    admin_user: String,
+    admin_password: String,
+    audiences: Vec<String>,
+    external: Option<String>,
+}
+
+impl Variant {
+    fn good() -> Variant {
+        Variant {
+            issuer: format!("{}/realms/vezha", base()),
+            client_id: "vezha-api".into(),
+            client_secret: None,
+            service_id: Some("vezha-service".into()),
+            service_secret: Some("test-only-service-secret".into()),
+            admin_user: String::new(),
+            admin_password: String::new(),
+            audiences: vec![],
+            external: std::env::var("VEZHA_TEST_EXTERNAL_ISSUER").ok(),
+        }
+    }
+    fn admin_user_flow() -> Variant {
+        let mut v = Variant::good();
+        v.service_id = None;
+        v.service_secret = None;
+        v.admin_user = "admin".into();
+        v.admin_password = "test-only-admin-password".into();
+        v
+    }
+}
+
+fn reference(v: &Variant) -> std::sync::Arc<OidcConfig> {
+    build_oidc_config_from(OidcSettings {
+        issuer_url: v.issuer.clone(),
+        client_id: v.client_id.clone(),
+        client_secret: v.client_secret.clone(),
+        scope: "openid profile email".into(),
+        external_issuer_url: v.external.clone(),
+        token_url: None,
+        userinfo_url: None,
+        jwks_url: None,
+        service_client_id: v.service_id.clone(),
+        service_client_secret: v.service_secret.clone(),
+        admin_username: v.admin_user.clone(),
+        admin_password: v.admin_password.clone(),
+        audiences: v.audiences.clone(),
+        jwks_ttl: Duration::from_secs(300),
+    })
+    .expect("reference config")
+}
+
+fn adapter(v: &Variant) -> KeycloakIdentity {
+    let mut s = KeycloakSettings::new(v.issuer.clone(), v.client_id.clone());
+    s.client_secret = v.client_secret.clone();
+    s.external_issuer_url = v.external.clone();
+    s.service_client_id = v.service_id.clone();
+    s.service_client_secret = v.service_secret.clone();
+    s.admin_username = v.admin_user.clone();
+    s.admin_password = v.admin_password.clone();
+    s.audiences = v.audiences.clone();
+    s.http_timeout = Duration::from_secs(15);
+    KeycloakIdentity::new(KeycloakConfig::from_settings(s).expect("adapter config"))
+        .expect("adapter client")
+}
+
+/// The census table: `(step, kind)` of the adapter -> `(HTTP status, ApiError code)` the facade would answer.
+fn mapped(e: IdentityError) -> (u16, u64) {
+    let code = match (e.step, e.kind) {
+        (S::AdminToken, K::Unavailable) => 0x00010001,
+        (S::AdminToken, K::Refused { .. }) => 0x00010002,
+        (S::AdminToken, K::Unparsable) => 0x00010003,
+        (S::AdminToken, K::MissingField) => 0x00010004,
+        (S::CreateUser, K::Unavailable) => 0x00010005,
+        (S::CreateUser, K::Conflict) => return (409, 0x00010006),
+        (S::CreateUser, K::Refused { .. }) => 0x00010007,
+        (S::CreateUser, K::MissingField) => 0x00010008,
+        (S::SetPassword, K::Unavailable) => 0x00010009,
+        (S::SetPassword, K::Refused { .. }) => 0x0001000A,
+        (S::SetUserEnabled, K::Unavailable) => 0x0001000B,
+        (S::SetUserEnabled, K::Refused { .. }) => 0x0001000C,
+        (S::DeleteUser, K::Unavailable) => 0x0001000D,
+        (S::DeleteUser, K::Refused { .. }) => 0x0001000E,
+        (S::UserLookup, K::Unavailable) => 0x0001000F,
+        (S::UserLookup, K::Refused { .. }) => 0x00010010,
+        (S::RoleLookup, K::Unavailable) => 0x00010030,
+        (S::RoleLookup, K::Refused { .. }) => 0x00010031,
+        (S::RoleLookup, K::Unparsable) => 0x00010032,
+        (S::RoleLookup, K::MissingField) => 0x00010033,
+        (S::RoleMapping, K::Unavailable) => 0x00010034,
+        (S::RoleMapping, K::Refused { .. }) => 0x00010035,
+        (S::TokenExchange, K::Rejected) => return (401, codes::ERR_INVALID_CREDENTIALS),
+        (S::TokenExchange, K::Unavailable) => 0x00010018,
+        (S::TokenExchange, K::Refused { .. }) => 0x0001001A,
+        (S::TokenExchange, K::Unparsable) => 0x0001001B,
+        (S::Userinfo, K::Rejected) => return (401, 0x0001001E),
+        (S::Userinfo, K::Unavailable) => return (401, 0x0001001D),
+        (S::Userinfo, K::Refused { .. }) => return (401, 0x0001001F),
+        (S::Userinfo, K::Unparsable) => return (401, 0x00010020),
+        other => panic!("no row of the census table for {other:?}"),
+    };
+    (500, code)
+}
+
+fn api((status, code): (u16, u64)) -> String {
+    format!("{status} {code:#010x}")
+}
+
+fn api_err(e: &ApiError) -> (u16, u64) {
+    (e.status.as_u16(), e.code)
+}
+
+/// Collected comparison lines; a mismatch is recorded, printed and fails the test at the end.
+#[derive(Default)]
+struct Table {
+    rows: Vec<String>,
+    mismatches: usize,
+}
+
+impl Table {
+    fn row<T: std::fmt::Debug + PartialEq>(&mut self, name: &str, reference: T, adapter: T) {
+        let same = reference == adapter;
+        if !same {
+            self.mismatches += 1;
+        }
+        let line = format!(
+            "{} {name}: reference={reference:?} adapter={adapter:?}",
+            if same { "SAME" } else { "DIFF" }
+        );
+        println!("{line}");
+        self.rows.push(line);
+    }
+    fn finish(self) {
+        println!("ROWS {} MISMATCHES {}", self.rows.len(), self.mismatches);
+        assert_eq!(self.mismatches, 0, "the adapter differs from the reference");
+    }
+}
+
+fn r_unit(r: Result<(), ApiError>) -> Result<(), String> {
+    r.map_err(|e| api(api_err(&e)))
+}
+fn a_unit(r: Result<(), IdentityError>) -> Result<(), String> {
+    r.map_err(|e| api(mapped(e)))
+}
+
+/// A raw admin API session of the test itself (master realm), to read what the two sides did and to clean up.
+struct Raw {
+    http: reqwest::Client,
+    bearer: String,
+}
+
+impl Raw {
+    async fn new() -> Raw {
+        let http = reqwest::Client::new();
+        let t: Value = http
+            .post(format!("{}/realms/master/protocol/openid-connect/token", base()))
+            .form(&[
+                ("grant_type", "password"),
+                ("client_id", "admin-cli"),
+                ("username", "admin"),
+                ("password", "test-only-admin-password"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        Raw {
+            bearer: t["access_token"].as_str().unwrap().to_string(),
+            http,
+        }
+    }
+    async fn user(&self, id: &str) -> Value {
+        self.http
+            .get(format!("{}/admin/realms/vezha/users/{id}", base()))
+            .bearer_auth(&self.bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+    async fn find(&self, email: &str) -> Option<String> {
+        let v: Value = self
+            .http
+            .get(format!("{}/admin/realms/vezha/users?email={email}&exact=true", base()))
+            .bearer_auth(&self.bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(|u| u["id"].as_str())
+            .map(str::to_string)
+    }
+    async fn roles_of(&self, id: &str) -> Vec<String> {
+        let v: Value = self
+            .http
+            .get(format!("{}/admin/realms/vezha/users/{id}/role-mappings/realm", base()))
+            .bearer_auth(&self.bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mut names: Vec<String> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str().map(str::to_string))
+            .filter(|n| n == "platform-admin" || n == "customer")
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn email(tag: &str) -> String {
+    format!("diff-{tag}-{}@real.example.test", Uuid::new_v4().simple())
+}
+
+/// The fields of a user representation the registration sets (what the two creators must produce alike).
+fn shape(u: &Value) -> Value {
+    json!({
+        "username": u["username"], "email": u["email"], "emailVerified": u["emailVerified"],
+        "enabled": u["enabled"], "firstName": u["firstName"], "lastName": u["lastName"],
+    })
+}
+
+#[tokio::test]
+#[ignore = "needs a real Keycloak (VEZHA_TEST_KEYCLOAK_URL)"]
+async fn diff_admin_exchanges() {
+    let mut t = Table::default();
+    let raw = Raw::new().await;
+
+    // 1 + 2: the admin token, both flows, and the failures
+    let variants: Vec<(&str, Variant)> = vec![
+        ("service account", Variant::good()),
+        ("admin user", Variant::admin_user_flow()),
+        ("wrong service secret", {
+            let mut v = Variant::good();
+            v.service_secret = Some("not-the-secret".into());
+            v
+        }),
+        ("wrong realm (service)", {
+            let mut v = Variant::good();
+            v.issuer = format!("{}/realms/nope", base());
+            v
+        }),
+        ("wrong admin password", {
+            let mut v = Variant::admin_user_flow();
+            v.admin_password = "wrong".into();
+            v
+        }),
+        ("service id without secret falls back to the admin user", {
+            let mut v = Variant::admin_user_flow();
+            v.service_id = Some("vezha-service".into());
+            v
+        }),
+        ("unreachable provider", {
+            let mut v = Variant::good();
+            v.issuer = "http://127.0.0.1:9/realms/vezha".into();
+            v
+        }),
+    ];
+    for (name, v) in &variants {
+        let r = request_keycloak_admin_token(&reference(v)).await;
+        let a = adapter(v).admin_token().await;
+        // the token text differs per call; compare the shape: success + whether an expiry came
+        let r = r
+            .map(|(tok, exp)| (!tok.is_empty(), exp.is_some()))
+            .map_err(|e| api(api_err(&e)));
+        let a = a
+            .map(|tok| (!tok.token.is_empty(), tok.expires_in.is_some()))
+            .map_err(|e| api(mapped(e)));
+        t.row(&format!("admin_token / {name}"), r, a);
+    }
+
+    // tokens for the admin calls (one per side, both valid)
+    let good = Variant::good();
+    let (r_cfg, a_idp) = (reference(&good), adapter(&good));
+    let (r_tok, _) = request_keycloak_admin_token(&r_cfg).await.unwrap();
+    let a_tok = a_idp.admin_token().await.unwrap();
+    let bad_tok = "not.a.token";
+    let bad_a = AdminToken {
+        token: bad_tok.into(),
+        expires_in: None,
+    };
+
+    // 3 + 4: create user, the name forms, a conflict, a refused token
+    for (tag, name) in [
+        ("two", "Ada Lovelace"),
+        ("one", "Cher"),
+        ("three", "Mary Jane Watson"),
+        ("trail", "Trailing "),
+        ("uni", "Zoë Müller"),
+        ("quote", "Quo\"te \\Back"),
+    ] {
+        let (re, ae) = (email(&format!("r-{tag}")), email(&format!("a-{tag}")));
+        let r = r_unit(create_keycloak_user(&r_cfg, &r_tok, &re, "Contract-Pw-1", name).await);
+        let a = a_idp
+            .create_user(
+                &a_tok,
+                &NewIdentityUser {
+                    email: ae.clone(),
+                    name: name.into(),
+                    password: "Contract-Pw-1".into(),
+                },
+            )
+            .await;
+        let a_id = a.as_ref().ok().cloned();
+        let a = a_unit(a.map(|_| ()));
+        t.row(&format!("create_user / {name}"), r, a);
+        // what was stored: the same fields (names and flags) apart from the address
+        let ru = raw.find(&re).await.map(|id| id);
+        let au = a_id.map(|i| i.0);
+        let (rs, as_) = match (&ru, &au) {
+            (Some(r), Some(a)) => (raw.user(r).await, raw.user(a).await),
+            _ => (json!(null), json!(null)),
+        };
+        let mut rs = shape(&rs);
+        let mut as_ = shape(&as_);
+        for s in [&mut rs, &mut as_] {
+            s["username"] = json!("-");
+            s["email"] = json!("-");
+        }
+        t.row(&format!("created user shape / {name}"), rs, as_);
+    }
+    // a password that Keycloak can verify: log in as the adapter-created user
+    let login_mail = email("login");
+    a_idp
+        .create_user(
+            &a_tok,
+            &NewIdentityUser {
+                email: login_mail.clone(),
+                name: "Log In".into(),
+                password: "Contract-Pw-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let dup = email("dup");
+    r_unit(create_keycloak_user(&r_cfg, &r_tok, &dup, "Contract-Pw-1", "Du Plicate").await).unwrap();
+    t.row(
+        "create_user / the same address again",
+        r_unit(create_keycloak_user(&r_cfg, &r_tok, &dup, "Contract-Pw-1", "Du Plicate").await),
+        a_unit(
+            a_idp
+                .create_user(
+                    &a_tok,
+                    &NewIdentityUser {
+                        email: dup.clone(),
+                        name: "Du Plicate".into(),
+                        password: "Contract-Pw-1".into(),
+                    },
+                )
+                .await
+                .map(|_| ()),
+        ),
+    );
+    t.row(
+        "create_user / the address in another case",
+        r_unit(create_keycloak_user(&r_cfg, &r_tok, &dup.to_uppercase(), "Contract-Pw-1", "Du Plicate").await),
+        a_unit(
+            a_idp
+                .create_user(
+                    &a_tok,
+                    &NewIdentityUser {
+                        email: dup.to_uppercase(),
+                        name: "Du Plicate".into(),
+                        password: "Contract-Pw-1".into(),
+                    },
+                )
+                .await
+                .map(|_| ()),
+        ),
+    );
+    t.row(
+        "create_user / a refused admin token",
+        r_unit(create_keycloak_user(&r_cfg, bad_tok, &email("badtok"), "Contract-Pw-1", "Bad Tok").await),
+        a_unit(
+            a_idp
+                .create_user(
+                    &bad_a,
+                    &NewIdentityUser {
+                        email: email("badtok"),
+                        name: "Bad Tok".into(),
+                        password: "Contract-Pw-1".into(),
+                    },
+                )
+                .await
+                .map(|_| ()),
+        ),
+    );
+    // an empty password: Keycloak's password policy / validation decides (the user is created, the reset may fail)
+    let (re, ae) = (email("r-nopw"), email("a-nopw"));
+    t.row(
+        "create_user / an empty password",
+        r_unit(create_keycloak_user(&r_cfg, &r_tok, &re, "", "No Pw").await),
+        a_unit(
+            a_idp
+                .create_user(
+                    &a_tok,
+                    &NewIdentityUser {
+                        email: ae,
+                        name: "No Pw".into(),
+                        password: String::new(),
+                    },
+                )
+                .await
+                .map(|_| ()),
+        ),
+    );
+
+    // a user both sides act on
+    let who = email("who");
+    r_unit(create_keycloak_user(&r_cfg, &r_tok, &who, "Contract-Pw-1", "Who Ever").await).unwrap();
+    let id = raw.find(&who).await.unwrap();
+    let uid = IdentityUserId(id.clone());
+    let ghost = Uuid::new_v4().to_string();
+    let ghost_id = IdentityUserId(ghost.clone());
+
+    // 5 block / unblock
+    for (name, enabled) in [("block", false), ("unblock", true)] {
+        t.row(
+            &format!("set_user_enabled / {name}"),
+            r_unit(keycloak_set_user_enabled(&r_cfg, &r_tok, &id, enabled).await),
+            a_unit(a_idp.set_user_enabled(&a_tok, &uid, enabled).await),
+        );
+    }
+    t.row(
+        "set_user_enabled / an unknown user (404 is success)",
+        r_unit(keycloak_set_user_enabled(&r_cfg, &r_tok, &ghost, false).await),
+        a_unit(a_idp.set_user_enabled(&a_tok, &ghost_id, false).await),
+    );
+    t.row(
+        "set_user_enabled / a refused admin token",
+        r_unit(keycloak_set_user_enabled(&r_cfg, bad_tok, &id, true).await),
+        a_unit(a_idp.set_user_enabled(&bad_a, &uid, true).await),
+    );
+
+    // 8: role grant and remove, the resulting mapping on the server
+    for (name, grant) in [("grant", true), ("remove", false), ("remove again", false), ("grant", true)] {
+        let r = r_unit(keycloak_set_platform_admin_role(&r_cfg, &r_tok, &id, grant).await);
+        let roles_r = raw.roles_of(&id).await;
+        // undo to the same starting point for the adapter's turn
+        let a = a_unit(a_idp.set_platform_admin_role(&a_tok, &uid, grant).await);
+        let roles_a = raw.roles_of(&id).await;
+        t.row(&format!("set_platform_admin_role / {name}"), r, a);
+        t.row(&format!("roles on the server after {name}"), roles_r, roles_a);
+    }
+    t.row(
+        "set_platform_admin_role / an unknown user (404 is NOT success)",
+        r_unit(keycloak_set_platform_admin_role(&r_cfg, &r_tok, &ghost, true).await),
+        a_unit(a_idp.set_platform_admin_role(&a_tok, &ghost_id, true).await),
+    );
+    t.row(
+        "set_platform_admin_role / a refused admin token (role lookup)",
+        r_unit(keycloak_set_platform_admin_role(&r_cfg, bad_tok, &id, true).await),
+        a_unit(a_idp.set_platform_admin_role(&bad_a, &uid, true).await),
+    );
+
+    // 9: user exists
+    let exists_r = |r: Result<bool, ApiError>| r.map_err(|e| api(api_err(&e)));
+    let exists_a = |r: Result<bool, IdentityError>| r.map_err(|e| api(mapped(e)));
+    t.row(
+        "user_exists / present",
+        exists_r(keycloak_user_exists(&r_cfg, &r_tok, &id).await),
+        exists_a(a_idp.user_exists(&a_tok, &uid).await),
+    );
+    t.row(
+        "user_exists / unknown",
+        exists_r(keycloak_user_exists(&r_cfg, &r_tok, &ghost).await),
+        exists_a(a_idp.user_exists(&a_tok, &ghost_id).await),
+    );
+    t.row(
+        "user_exists / a refused admin token",
+        exists_r(keycloak_user_exists(&r_cfg, bad_tok, &id).await),
+        exists_a(a_idp.user_exists(&bad_a, &uid).await),
+    );
+    // not a uuid at all (Keycloak answers 404 for unknown ids of any shape)
+    t.row(
+        "user_exists / an id that is not a uuid",
+        exists_r(keycloak_user_exists(&r_cfg, &r_tok, "not-a-uuid").await),
+        exists_a(a_idp.user_exists(&a_tok, &IdentityUserId("not-a-uuid".into())).await),
+    );
+
+    // 10: the watchdog's lookup: IdpStanding::account vs user_account mapped as O3b will map it
+    let standing = IdpStanding::new();
+    let uuid = Uuid::parse_str(&id).unwrap();
+    let ghost_uuid = Uuid::parse_str(&ghost).unwrap();
+    let a_account = |r: Result<IdentityAccount, IdentityError>| match r {
+        Ok(IdentityAccount::Enabled) => "Active",
+        Ok(IdentityAccount::Disabled) => "Disabled",
+        Ok(IdentityAccount::Missing) => "Gone",
+        Ok(IdentityAccount::Undecided) => "Unknown",
+        Err(_) => "Unknown",
+    };
+    // prime the 404 ratio with answers of existing users so one 404 is read as "deleted"
+    for _ in 0..3 {
+        standing.forget(uuid);
+        let _ = standing.account(&r_cfg, uuid).await;
+    }
+    standing.forget(uuid);
+    t.row(
+        "idp_standing / an enabled user",
+        format!("{:?}", standing.account(&r_cfg, uuid).await),
+        a_account(a_idp.user_account(&a_tok, &uid).await).to_string(),
+    );
+    keycloak_set_user_enabled(&r_cfg, &r_tok, &id, false).await.unwrap();
+    standing.forget(uuid);
+    t.row(
+        "idp_standing / a disabled user",
+        format!("{:?}", standing.account(&r_cfg, uuid).await),
+        a_account(a_idp.user_account(&a_tok, &uid).await).to_string(),
+    );
+    t.row(
+        "idp_standing / an unknown user",
+        format!("{:?}", standing.account(&r_cfg, ghost_uuid).await),
+        a_account(a_idp.user_account(&a_tok, &ghost_id).await).to_string(),
+    );
+    // a refused admin token: the reference reads 401 as Unknown; the adapter returns Refused{401}
+    let bad_variant = {
+        let mut v = Variant::good();
+        v.service_secret = Some("wrong".into());
+        v
+    };
+    let standing2 = IdpStanding::new();
+    t.row(
+        "idp_standing / the admin token cannot be had",
+        format!("{:?}", standing2.account(&reference(&bad_variant), uuid).await),
+        a_account(adapter(&bad_variant).admin_token().await.map(|_| IdentityAccount::Enabled)).to_string(),
+    );
+    t.row(
+        "user_account / a refused admin token is Refused{401} (the caller drops the cached token)",
+        "Err(Refused 401)".to_string(),
+        match a_idp.user_account(&bad_a, &uid).await {
+            Err(e) if e.kind == (K::Refused { status: 401 }) => "Err(Refused 401)".to_string(),
+            other => format!("{other:?}"),
+        },
+    );
+
+    // 6: delete
+    t.row(
+        "delete_user / a refused admin token",
+        r_unit(keycloak_delete_user(&r_cfg, bad_tok, &id).await),
+        a_unit(a_idp.delete_user(&bad_a, &uid).await),
+    );
+    t.row(
+        "delete_user / present",
+        r_unit(keycloak_delete_user(&r_cfg, &r_tok, &id).await),
+        {
+            // the adapter deletes a user of its own (the reference's one is gone after this row)
+            let own = a_idp
+                .create_user(
+                    &a_tok,
+                    &NewIdentityUser {
+                        email: email("del"),
+                        name: "Del Ete".into(),
+                        password: "Contract-Pw-1".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            a_unit(a_idp.delete_user(&a_tok, &own).await)
+        },
+    );
+    t.row(
+        "delete_user / unknown (404 is success)",
+        r_unit(keycloak_delete_user(&r_cfg, &r_tok, &ghost).await),
+        a_unit(a_idp.delete_user(&a_tok, &ghost_id).await),
+    );
+    t.finish();
+}
+
+#[tokio::test]
+#[ignore = "needs a real Keycloak (VEZHA_TEST_KEYCLOAK_URL)"]
+async fn diff_token_endpoint_userinfo_and_verify() {
+    let mut t = Table::default();
+    let raw = Raw::new().await;
+    let good = Variant::good();
+    let (r_cfg, a_idp) = (reference(&good), adapter(&good));
+    let (r_tok, _) = request_keycloak_admin_token(&r_cfg).await.unwrap();
+    let a_tok = a_idp.admin_token().await.unwrap();
+
+    // two users (one admin) through the adapter
+    let (admin_mail, plain_mail) = (email("adm"), email("pln"));
+    let admin_id = a_idp
+        .create_user(
+            &a_tok,
+            &NewIdentityUser {
+                email: admin_mail.clone(),
+                name: "Ad Min".into(),
+                password: "Contract-Pw-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    a_idp.set_platform_admin_role(&a_tok, &admin_id, true).await.unwrap();
+    a_idp
+        .create_user(
+            &a_tok,
+            &NewIdentityUser {
+                email: plain_mail.clone(),
+                name: "Pl Ain".into(),
+                password: "Contract-Pw-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let _ = &r_tok;
+
+    // 11: the token endpoint: password grant, refresh, and the failures; the reference takes a form
+    let pw_form = |user: &str, pw: &str| -> Vec<(String, String)> {
+        vec![
+            ("grant_type".into(), "password".into()),
+            ("username".into(), user.into()),
+            ("password".into(), pw.into()),
+            ("scope".into(), "openid profile email".into()),
+        ]
+    };
+    let grant = |user: &str, pw: &str| TokenGrant::Password {
+        username: user.into(),
+        password: pw.into(),
+        scope: "openid profile email".into(),
+    };
+    let shape_r = |r: Result<OidcTokenResponse, ApiError>| {
+        r.map(|t| (!t.access_token.is_empty(), !t.refresh_token.is_empty(), t.expires_in > 0))
+            .map_err(|e| api(api_err(&e)))
+    };
+    let shape_a = |r: Result<vezha_application::TokenSet, IdentityError>| {
+        // the facade's 0x0001001C check (empty access / refresh token) stays with the caller
+        match r {
+            Ok(t) if t.access_token.trim().is_empty() || t.refresh_token.trim().is_empty() => {
+                Err(api((500, 0x0001001C)))
+            }
+            Ok(t) => Ok((!t.access_token.is_empty(), !t.refresh_token.is_empty(), t.expires_in > 0)),
+            Err(e) => Err(api(mapped(e))),
+        }
+    };
+    let mut form = pw_form(&admin_mail, "Contract-Pw-1");
+    t.row(
+        "token endpoint / password grant",
+        shape_r(exchange_oidc_token(&r_cfg, &mut form, "bad credentials").await),
+        shape_a(a_idp.exchange_token(&grant(&admin_mail, "Contract-Pw-1")).await),
+    );
+    let mut form = pw_form(&admin_mail, "wrong");
+    t.row(
+        "token endpoint / wrong password",
+        shape_r(exchange_oidc_token(&r_cfg, &mut form, "bad credentials").await),
+        shape_a(a_idp.exchange_token(&grant(&admin_mail, "wrong")).await),
+    );
+    let mut form = pw_form("nobody@real.example.test", "x");
+    t.row(
+        "token endpoint / unknown user",
+        shape_r(exchange_oidc_token(&r_cfg, &mut form, "bad credentials").await),
+        shape_a(a_idp.exchange_token(&grant("nobody@real.example.test", "x")).await),
+    );
+    let mut form = vec![
+        ("grant_type".to_string(), "refresh_token".to_string()),
+        ("refresh_token".to_string(), "garbage".to_string()),
+    ];
+    t.row(
+        "token endpoint / a garbage refresh token",
+        shape_r(exchange_oidc_token(&r_cfg, &mut form, "bad credentials").await),
+        shape_a(
+            a_idp
+                .exchange_token(&TokenGrant::RefreshToken {
+                    refresh_token: "garbage".into(),
+                })
+                .await,
+        ),
+    );
+    let mut form = vec![
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("code".to_string(), "bogus".to_string()),
+        ("code_verifier".to_string(), "v".repeat(50)),
+        ("redirect_uri".to_string(), "http://localhost/cb".to_string()),
+    ];
+    t.row(
+        "token endpoint / a bogus authorization code",
+        shape_r(exchange_oidc_token(&r_cfg, &mut form, "bad credentials").await),
+        shape_a(
+            a_idp
+                .exchange_token(&TokenGrant::AuthorizationCode {
+                    code: "bogus".into(),
+                    code_verifier: "v".repeat(50),
+                    redirect_uri: "http://localhost/cb".into(),
+                })
+                .await,
+        ),
+    );
+    let down = Variant {
+        issuer: "http://127.0.0.1:9/realms/vezha".into(),
+        ..Variant::good()
+    };
+    let mut form = pw_form(&admin_mail, "Contract-Pw-1");
+    t.row(
+        "token endpoint / unreachable",
+        shape_r(exchange_oidc_token(&reference(&down), &mut form, "bad credentials").await),
+        shape_a(adapter(&down).exchange_token(&grant(&admin_mail, "Contract-Pw-1")).await),
+    );
+
+    // tokens: an admin and a plain user, from the reference path
+    let mut f = pw_form(&admin_mail, "Contract-Pw-1");
+    let admin_tokens = exchange_oidc_token(&r_cfg, &mut f, "x").await.unwrap();
+    let mut f = pw_form(&plain_mail, "Contract-Pw-1");
+    let plain_tokens = exchange_oidc_token(&r_cfg, &mut f, "x").await.unwrap();
+    // the id token and a token of another realm (master admin) for the verifier
+    let id_token = {
+        let v: Value = reqwest::Client::new()
+            .post(format!("{}/realms/vezha/protocol/openid-connect/token", base()))
+            .form(&[
+                ("grant_type", "password"),
+                ("client_id", "vezha-api"),
+                ("username", admin_mail.as_str()),
+                ("password", "Contract-Pw-1"),
+                ("scope", "openid profile email"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["id_token"].as_str().unwrap().to_string()
+    };
+
+    // 12: userinfo
+    let up_r = |r: Result<OidcUserInfoResponse, ApiError>| {
+        r.map(|p| (p.sub, p.email, p.name, p.email_verified))
+            .map_err(|e| api(api_err(&e)))
+    };
+    let up_a = |r: Result<vezha_application::UserProfile, IdentityError>| match r {
+        // the facade trims and lower-cases the e-mail and refuses an empty one (0x00010021)
+        Ok(mut p) => {
+            p.email = p.email.trim().to_lowercase();
+            if p.email.is_empty() {
+                Err(api((401, 0x00010021)))
+            } else {
+                Ok((p.sub, p.email, p.name, p.email_verified))
+            }
+        }
+        Err(e) => Err(api(mapped(e))),
+    };
+    for (name, token) in [
+        ("an admin's access token", admin_tokens.access_token.clone()),
+        ("a plain user's access token", plain_tokens.access_token.clone()),
+        ("a garbage token", "garbage".to_string()),
+        ("the id token offered as an access token", id_token.clone()),
+        ("the refresh token offered as an access token", admin_tokens.refresh_token.clone()),
+        ("an empty token", String::new()),
+    ] {
+        t.row(
+            &format!("userinfo / {name}"),
+            up_r(fetch_oidc_profile(&r_cfg, &token).await),
+            up_a(a_idp.userinfo(&token).await),
+        );
+    }
+    t.row(
+        "userinfo / unreachable",
+        up_r(fetch_oidc_profile(&reference(&down), &admin_tokens.access_token).await),
+        up_a(adapter(&down).userinfo(&admin_tokens.access_token).await),
+    );
+
+    // 13 + local check: the verdicts over real tokens
+    let master_token = {
+        let v: Value = reqwest::Client::new()
+            .post(format!("{}/realms/master/protocol/openid-connect/token", base()))
+            .form(&[
+                ("grant_type", "password"),
+                ("client_id", "admin-cli"),
+                ("username", "admin"),
+                ("password", "test-only-admin-password"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["access_token"].as_str().unwrap().to_string()
+    };
+    let service_token = a_tok.token.clone();
+    let verdict_r = |v: AdminVerdict| format!("{v:?}");
+    let verdict_a = |v: PortVerdict| format!("{v:?}");
+    for (name, token) in [
+        ("an admin's access token", admin_tokens.access_token.clone()),
+        ("a plain user's access token", plain_tokens.access_token.clone()),
+        ("the id token of an admin", id_token.clone()),
+        ("the refresh token (HS512)", admin_tokens.refresh_token.clone()),
+        ("a master realm token (other realm, other key)", master_token),
+        ("the service account's token", service_token),
+        ("garbage", "a.b.c".to_string()),
+        ("empty", String::new()),
+    ] {
+        t.row(
+            &format!("verify_admin_role / {name}"),
+            verdict_r(verify_admin_role(&r_cfg, &token).await),
+            verdict_a(a_idp.verify_admin_role(&token).await),
+        );
+    }
+    // the audience rule, the same configuration on both
+    for aud in [vec!["vezha-api".to_string()], vec!["account".to_string()], vec!["nobody".to_string()]] {
+        let v = Variant {
+            audiences: aud.clone(),
+            ..Variant::good()
+        };
+        let (rc, ai) = (reference(&v), adapter(&v));
+        t.row(
+            &format!("verify_admin_role / audience {aud:?}"),
+            verdict_r(verify_admin_role(&rc, &admin_tokens.access_token).await),
+            verdict_a(ai.verify_admin_role(&admin_tokens.access_token).await),
+        );
+    }
+    // the issuer rule: external issuer set to something else (the token's iss is the request's host)
+    let other = Variant {
+        issuer: format!("{}/realms/vezha", base().replace("r8o3q-kc", "r8o3q-kc.")),
+        external: Some("https://auth.example.test/realms/vezha".into()),
+        ..Variant::good()
+    };
+    let _ = other;
+    // the token's own iss and what the two sides compare it with
+    let claims = {
+        use base64::Engine;
+        let payload = admin_tokens.access_token.split('.').nth(1).unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    println!("CLAIMS of a real access token: {}", {
+        let mut names: Vec<&str> = claims.as_object().unwrap().keys().map(String::as_str).collect();
+        names.sort();
+        names.join(",")
+    });
+    println!("iss={} aud={} azp={} typ={} nbf={}", claims["iss"], claims["aud"], claims["azp"], claims["typ"], claims["nbf"]);
+    let _ = raw;
+    t.finish();
+}

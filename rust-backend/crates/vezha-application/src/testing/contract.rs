@@ -19,8 +19,8 @@ use crate::clock::Clock;
 use crate::event_bus::EventBus;
 use crate::gateway::{AgentGateway, Command, SessionId, TunnelKind};
 use crate::identity::{
-    AdminVerdict, IdentityAdmin, IdentityErrorKind, IdentityStep, NewIdentityUser, TokenGrant,
-    TokenVerifier,
+    AdminVerdict, IdentityAccount, IdentityAdmin, IdentityErrorKind, IdentityStep, IdentityUserId,
+    NewIdentityUser, TokenGrant, TokenVerifier,
 };
 use crate::mailer::{Mail, MailFailureClass, MailLimits, MailStage, Mailer};
 use crate::subjects::{Subject, SubjectPattern};
@@ -276,6 +276,14 @@ pub async fn port_contract_identity_admin(admin: &dyn IdentityAdmin, email: &str
             .expect("identity: lookup"),
         "identity: a created user exists"
     );
+    assert_eq!(
+        admin
+            .user_account(&token, &id)
+            .await
+            .expect("identity: the account of a created user"),
+        IdentityAccount::Enabled,
+        "identity: a created user is enabled"
+    );
 
     let again = admin
         .create_user(&token, &user)
@@ -291,10 +299,26 @@ pub async fn port_contract_identity_admin(admin: &dyn IdentityAdmin, email: &str
         .set_user_enabled(&token, &id, false)
         .await
         .expect("identity: block");
+    assert_eq!(
+        admin
+            .user_account(&token, &id)
+            .await
+            .expect("identity: the account of a blocked user"),
+        IdentityAccount::Disabled,
+        "identity: a blocked user is disabled"
+    );
     admin
         .set_user_enabled(&token, &id, true)
         .await
         .expect("identity: unblock");
+    assert_eq!(
+        admin
+            .user_account(&token, &id)
+            .await
+            .expect("identity: the account of an unblocked user"),
+        IdentityAccount::Enabled,
+        "identity: an unblocked user is enabled again"
+    );
     admin
         .set_platform_admin_role(&token, &id, true)
         .await
@@ -342,6 +366,14 @@ pub async fn port_contract_identity_admin(admin: &dyn IdentityAdmin, email: &str
             .expect("identity: lookup"),
         "identity: a deleted user is gone"
     );
+    assert_eq!(
+        admin
+            .user_account(&token, &id)
+            .await
+            .expect("identity: the account of a deleted user"),
+        IdentityAccount::Missing,
+        "identity: a deleted user is Missing"
+    );
     admin
         .delete_user(&token, &id)
         .await
@@ -359,6 +391,55 @@ pub async fn port_contract_identity_admin(admin: &dyn IdentityAdmin, email: &str
         IdentityErrorKind::Refused { status: 404 },
         "identity: the role mapping of a missing user is refused (404), unlike block and delete"
     );
+
+    // An empty id would address the user LIST (`/users/`), and `.` / `..` are dot segments a URL parser resolves (`/users/..` is the
+    // realm): all three are refused before anything is sent, at every step that takes an id (QA of O3: the contract pinned the
+    // empty id only, the adapter also refused the dot names and the double did not).
+    for bad in ["", ".", ".."] {
+        let nobody = IdentityUserId(bad.to_string());
+        let invalid = |step: IdentityStep, err: crate::identity::IdentityError| {
+            assert_eq!(
+                (err.step, err.kind),
+                (step, IdentityErrorKind::InvalidInput),
+                "identity: the user id {bad:?} is InvalidInput at {step:?}"
+            );
+        };
+        invalid(
+            IdentityStep::UserLookup,
+            admin
+                .user_exists(&token, &nobody)
+                .await
+                .expect_err("identity: lookup of an empty id"),
+        );
+        invalid(
+            IdentityStep::UserLookup,
+            admin
+                .user_account(&token, &nobody)
+                .await
+                .expect_err("identity: account of an empty id"),
+        );
+        invalid(
+            IdentityStep::SetUserEnabled,
+            admin
+                .set_user_enabled(&token, &nobody, false)
+                .await
+                .expect_err("identity: block an empty id"),
+        );
+        invalid(
+            IdentityStep::DeleteUser,
+            admin
+                .delete_user(&token, &nobody)
+                .await
+                .expect_err("identity: delete an empty id"),
+        );
+        invalid(
+            IdentityStep::RoleMapping,
+            admin
+                .set_platform_admin_role(&token, &nobody, true)
+                .await
+                .expect_err("identity: the role of an empty id"),
+        );
+    }
 }
 
 /// What a presented token says: a token that is not one of the provider's.

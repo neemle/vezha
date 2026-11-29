@@ -437,6 +437,16 @@ meta_says 'check-adapter-redis-deps.sh is a dependency-rule guard that item 14 d
 fresh; edit $ci '/bash scripts\/ci\/test-adapter-nats-deps.sh/d';              meta "item 14: the self-test line of the NATS adapter guard deleted from ci.yml" 1
 meta_says "plain step line 'bash scripts/ci/test-adapter-nats-deps.sh'" "item 14: the missing self-test line is named"
 fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-nats-deps.sh$|\1# bash scripts/ci/test-adapter-nats-deps.sh|'; meta "item 14: the self-test line commented out" 1
+fresh; edit $cg '/^keycloak_adapter_manifest=/,/^fi$/d'; meta "item 14: the block of the Keycloak adapter guard deleted from check-ci-guards.sh" 1
+meta_says 'keycloak_adapter_script=scripts/ci/check-adapter-keycloak-deps.sh at column 0' "item 14: the deleted Keycloak block is named"
+fresh; edit $cg 's|bash "\$keycloak_adapter_script"|true "$keycloak_adapter_script"|'; meta "item 14: the call of the Keycloak adapter guard replaced by true" 1
+meta_says 'no call bash .\$keycloak_adapter_script. within 14 lines' "item 14: the replaced Keycloak call is named"
+fresh; rm "$tmp/t/scripts/ci/check-adapter-keycloak-deps.sh";                   meta "item 14: the Keycloak adapter guard script deleted" 1
+meta_says 'scripts/ci/check-adapter-keycloak-deps.sh is missing' "item 14: the missing Keycloak guard is named"
+fresh; rm "$tmp/t/scripts/ci/test-adapter-keycloak-deps.sh";                    meta "item 14: the self-test of the Keycloak adapter guard deleted" 1
+fresh; edit $ci '/bash scripts\/ci\/test-adapter-keycloak-deps.sh/d';           meta "item 14: the self-test line of the Keycloak adapter guard deleted from ci.yml" 1
+meta_says "plain step line 'bash scripts/ci/test-adapter-keycloak-deps.sh'" "item 14: the missing Keycloak self-test line is named"
+fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-keycloak-deps.sh$|\1# bash scripts/ci/test-adapter-keycloak-deps.sh|'; meta "item 14: the Keycloak self-test line commented out" 1
 fresh; edit $ci 's|^\( *\)bash scripts/ci/test-adapter-postgres-deps.sh$|\1bash scripts/ci/test-adapter-postgres-deps.sh \|\| true|'; meta "item 14: the Postgres self-test line made non-fatal" 1
 fresh; edit $ci '/bash scripts\/ci\/test-conformance-changes.sh/d';            meta "item 14: the self-test line of the conformance guard deleted from ci.yml" 1
 fresh; : >"$tmp/t/scripts/ci/check-adapter-zzplant-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1

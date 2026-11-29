@@ -996,10 +996,12 @@ if [ ! -f "$exp_script" ]; then
 else
   exp_body=$(grep -vE '^[[:space:]]*#' "$exp_script" || true)
   exp_pin() { # exp_pin WHY FIXED-STRING: the string must be in the script
-    printf '%s\n' "$exp_body" | grep -qF -- "$2" || report "$exp_script lost required text: $2 ($1)"
+    # a here-string, not `printf | grep -q`: under `set -o pipefail` grep -q leaves at its first match and a printf that is still
+    # writing dies of SIGPIPE (141), which read as "no match" on a loaded host (the O3 QA measured 7 false reds in 40 runs)
+    grep -qF -- "$2" <<<"$exp_body" || report "$exp_script lost required text: $2 ($1)"
   }
   exp_forbid() { # exp_forbid WHY ERE: no line of the script may match
-    if printf '%s\n' "$exp_body" | grep -qE -- "$2"; then report "$exp_script has a forbidden line matching /$2/ ($1)"; fi
+    if grep -qE -- "$2" <<<"$exp_body"; then report "$exp_script has a forbidden line matching /$2/ ($1)"; fi
   }
   exp_pin "a failing script must stop at the first error" 'set -euo pipefail'
   exp_pin "the export step must be fatal" 'fail "export.sh failed'
@@ -1071,7 +1073,7 @@ if [ -d proto/conformance ] || [ -f "$conf_script" ]; then
     conf_out=$(VEZHA_CONFORMANCE_BASE_SKIP_OK=1 bash "$conf_script" 2>&1) || conf_rc=$?
     if [ "$conf_rc" -ne 0 ]; then
       report "a frame of proto/conformance changed or went missing without a contract version and a CHANGES.md row: $(printf '%s\n' "$conf_out" | grep -v 'FAILED' | head -n 5 | tr '\n' ';')"
-    elif printf '%s\n' "$conf_out" | grep -q 'SKIPPED'; then
+    elif grep -q 'SKIPPED' <<<"$conf_out"; then
       printf '%s\n' "$conf_out" | grep 'SKIPPED' | while IFS= read -r v; do echo "check-ci-guards: note: $v" >&2; done
     fi
   fi
@@ -1157,6 +1159,24 @@ if [ -f "$redis_adapter_manifest" ]; then
   fi
 fi
 
+# 13b. (VEZHA-36 O3) the dependency rule of the Keycloak adapter crate: rust-backend/crates/vezha-adapter-keycloak depends on
+# vezha-application, vezha-domain, the two clients reqwest and jsonwebtoken (each at the workspace entry's pinned feature set, the
+# backend's: reqwest without default features, `json` + `rustls-tls`, the TLS provider ring), async-trait, serde, serde_json, tokio and
+# tracing, nothing else: no second HTTP / TLS stack, no other integration client or ORM, no chrono, no C TLS stack; no code that turns
+# certificate or signature verification off or follows a redirect to any host; no other crate but the backend names the clients or the
+# adapter (manifest, workspace entries, the Cargo.lock entry, the text of the source; scripts/ci/check-adapter-keycloak-deps.sh has the
+# rule and the --cargo-tree proof). Static (python3 with tomllib), so it runs in every Rust job through setup-rust.sh; a tree without the
+# crate is skipped by the script itself, the script missing while the crate exists fails.
+keycloak_adapter_manifest=rust-backend/crates/vezha-adapter-keycloak/Cargo.toml
+keycloak_adapter_script=scripts/ci/check-adapter-keycloak-deps.sh
+if [ -f "$keycloak_adapter_manifest" ]; then
+  if [ ! -f "$keycloak_adapter_script" ]; then
+    report "$keycloak_adapter_script is missing (the dependency rule of the Keycloak adapter crate was not checked)"
+  elif ! keycloak_adapter_out=$(bash "$keycloak_adapter_script" 2>&1); then
+    report "the Keycloak adapter crate breaks its dependency rule: $(printf '%s\n' "$keycloak_adapter_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 # 14. (VEZHA-36 O1a QA, the harness gap the PG0b integrator found) the guards of items 9 to 13 cannot be switched off in silence. Each of
 # them is a block of THIS script that runs a guard script when its crate exists; every self-test of the guards runs on a partial copy
 # that has no crate, so a block that was deleted, a call replaced by `true`, a guard script that was deleted with its crate, or a
@@ -1167,7 +1187,8 @@ fi
 # wired in the slice that adds it or this item says so; and this script has no `exit` / `return` at column 0 (a bare exit above the
 # blocks would skip them). Limits, as for the rest of this script: one commit that removes a guard AND its row here together is not
 # caught (review is), and a self-test line that sits in a workflow step carrying `if:` / `continue-on-error` is not noticed.
-guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh redis_adapter_script:check-adapter-redis-deps.sh:test-adapter-redis-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
+
+guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh redis_adapter_script:check-adapter-redis-deps.sh:test-adapter-redis-deps.sh keycloak_adapter_script:check-adapter-keycloak-deps.sh:test-adapter-keycloak-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
 guard_text=$(grep -v '^[[:space:]]*#' "$root/scripts/ci/check-ci-guards.sh" || true)
 for row in $guard_table; do
   g_var=${row%%:*}
@@ -1184,9 +1205,9 @@ for row in $guard_table; do
     $0 == want { found = 1; n = 0; next }
     found && n < 14 { print; n++ }
   ')
-  if ! printf '%s\n' "$guard_text" | grep -qxF "${g_var}=scripts/ci/${g_check}"; then
+  if ! grep -qxF "${g_var}=scripts/ci/${g_check}" <<<"$guard_text"; then
     report "this script has no line ${g_var}=scripts/ci/${g_check} at column 0 (item 14: the block that runs $g_check was removed or changed)"
-  elif ! printf '%s\n' "$g_block" | grep -qF "bash \"\$${g_var}\""; then
+  elif ! grep -qF "bash \"\$${g_var}\"" <<<"$g_block"; then
     report "no call bash \"\$${g_var}\" within 14 lines after ${g_var}=scripts/ci/${g_check} (item 14: $g_check is no longer run)"
   fi
   if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+bash scripts/ci/${g_test}[[:space:]]*\$" "$workflow"; then

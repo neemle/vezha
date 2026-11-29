@@ -62,6 +62,9 @@ pub enum IdentityErrorKind {
     /// The provider refused the credential itself: bad password, code or refresh token (token endpoint 400 / 401), an
     /// access token it does not accept (userinfo 401 / 403).
     Rejected,
+    /// The adapter refused the call before it sent anything: an argument cannot be put on the wire (an empty user id: a
+    /// request for `/users/` would be the user LIST, not a user). Nothing reached the provider.
+    InvalidInput,
     /// No adapter is wired ([`crate::Ports::unwired`]).
     NotWired(NotWired),
 }
@@ -208,6 +211,19 @@ pub struct UserProfile {
     pub email_verified: bool,
 }
 
+/// What the provider says about one account (`GET /users/{id}`): the answer the session watchdog (`idp_standing`) acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityAccount {
+    /// The provider has no such user (404).
+    Missing,
+    /// The user exists and its `enabled` flag is the JSON boolean `true`.
+    Enabled,
+    /// The user exists and its `enabled` flag is the JSON boolean `false`.
+    Disabled,
+    /// A success status whose body is JSON but has no boolean `enabled` (anything but an explicit boolean decides nothing).
+    Undecided,
+}
+
 /// What `verify_admin_role` decided about a token (VEZHA-213, VEZHA-219). Only `Admin` elevates a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminVerdict {
@@ -285,6 +301,16 @@ pub trait IdentityAdmin: Send + Sync {
         token: &AdminToken,
         user: &IdentityUserId,
     ) -> Result<bool, IdentityError>;
+
+    /// What the provider says about the account (`GET /users/{id}`, the watchdog's lookup): [`IdentityAccount::Missing`] on a
+    /// 404, otherwise the explicit boolean `enabled` of the user representation. Every failure is an error whose step is
+    /// `UserLookup`: no answer is `Unavailable`; a status that is not a success is `Refused { status }` (the caller reads a
+    /// 401 / 403 as "the admin token was refused"); a body that is not JSON is `Unparsable`.
+    async fn user_account(
+        &self,
+        token: &AdminToken,
+        user: &IdentityUserId,
+    ) -> Result<IdentityAccount, IdentityError>;
 
     /// The token endpoint: exchanges a credential for tokens (`exchange_oidc_token` after its MCP-token refusal).
     /// [`IdentityErrorKind::Rejected`] when the provider refuses the credential (400 / 401).

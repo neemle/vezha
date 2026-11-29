@@ -85,7 +85,7 @@ in plain scripts so they can be run in a container:
   Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
   pin guard of the other jobs covers them, they have none of their own.
 - `scripts/ci/check-ci-guards.sh` item 14 (VEZHA-36 O1a QA) holds the dependency-rule guards and the conformance guard of the
-  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, conformance): the block that runs each is still there
+  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, conformance): the block that runs each is still there
   (`<var>=scripts/ci/<guard>` at column 0 and a `bash "$<var>"` call within 14 lines), the guard and its self-test are on disk,
   `ci.yml` has the plain line `bash scripts/ci/<self-test>`, no `exit` / `return` at column 0 hides the blocks, and **every
   `scripts/ci/check-*-deps.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
@@ -933,6 +933,33 @@ strings, a pub/sub or MONITOR connection). `redis` is allowed in `vezha-backend`
 baseline-governance step of `ci.yml`). The adapter's tests against a REAL Redis (`tests/real_redis.rs`) are `#[ignore]`d and need `VEZHA_TEST_REDIS_URL`
 (`scripts/ci/adapter-redis-tests.sh` runs them and fails unless the number passed is the number listed); no Redis service is wired into the workflows yet (the
 proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O2`).
+
+**The Keycloak adapter crate has a closed dependency list** (VEZHA-36 O3). `rust-backend/crates/vezha-adapter-keycloak` (layer `adapters`:
+`KeycloakIdentity`, the `IdentityAdmin` and `TokenVerifier` ports over `reqwest` and `jsonwebtoken`) may depend on the two sibling crates
+`vezha-application` and `vezha-domain`, on the TWO client crates `reqwest` and `jsonwebtoken` and on `async-trait`, `serde`, `serde_json`, `tokio`
+(`sync`) and `tracing`; dev additionally `uuid` (`v4`), `tokio` test features and `vezha-application` with `test-support`. Every entry inherits from
+`[workspace.dependencies]` and asks for no feature of its own: the adapter links each client with exactly the feature set the backend does, and the
+guard PINS the two workspace entries (`reqwest`: `default-features = false` and exactly `json` + `rustls-tls`, the 0.12 hold above; `jsonwebtoken`:
+the defaults and exactly `rust_crypto`), so the TLS provider stays `ring` and the lock gains only the package `vezha-adapter-keycloak` and its edges.
+The source rule (`src/`, comment lines dropped) refuses the code that turns a check off or lets a call leave the configured host: the reqwest
+`danger_*` switches, jsonwebtoken's `insecure_disable_signature_validation` / `validate_signature`, the any-host redirect policies (`Policy::limited`,
+`Policy::default`: the adapter has its own, `Policy::custom`, which it must keep AND use: a `.redirect(` call in `src/http.rs`), a print or `dbg!`; and
+`src/lib.rs` has `#![forbid(unsafe_code)]` on a line of its own. The QA of O3 closed what the first version let through (each was planted and passed): an
+alias, glob or brace import of the redirect policies, a second HTTP client (`Client::new`, `reqwest::get`, a `Client::builder` outside `http.rs`: the
+default policy follows any host), a stdout / stderr handle, a `#[path]` module or `include!` (code the scan does not read), and, in the production
+files of `src/`, a proxy or resolver of its own, `std::net` / `fs` / `process` / `env` and every panic path (`unwrap`, `expect`, `panic!`); a
+`[lib] proc-macro`, a `[[test]]` / `[[bench]]` / `[[example]]` target outside its own directory, and a BACKEND entry that adds features to `reqwest` or
+`jsonwebtoken` (cargo unifies the features of a package across the workspace, so they reach the adapter's client) are refused too.
+`scripts/ci/check-adapter-keycloak-deps.sh` parses the manifests (python3 3.11+, `tomllib`) and also checks the `[features]` table (none), build
+scripts, any `[patch]` / `[replace]`, a source replacement in any `.cargo/config(.toml)` cargo can read, that no other workspace crate but
+`vezha-backend` names `reqwest`, `jsonwebtoken` or the adapter, and the lock (one `reqwest`, one `jsonwebtoken`, no banned crate). The two clients are
+allowed in `vezha-backend` until O3b has moved the last call site: that is the ratchet, and removing the backend's dependencies removes the allowance
+(rule 5 of the script). `check-ci-guards.sh` runs it (item 13b) in every Rust job and item 14 pins that it cannot be switched off;
+`check-adapter-keycloak-deps.sh --cargo-tree` is the same rule against the resolved graph (a local proof; it also compares the features cargo resolves
+for both clients in the adapter's and the backend's graph); `scripts/ci/test-adapter-keycloak-deps.sh` is its self-test (planted evasions on a copy;
+run by the baseline-governance step of `ci.yml`). The adapter's tests against a REAL Keycloak 26.1 (`tests/real_keycloak.rs`, run by
+`scripts/ci/adapter-keycloak-tests.sh`) are `#[ignore]`d and need `VEZHA_TEST_KEYCLOAK_URL`; no Keycloak service is wired into the workflows yet (the
+proposal is in `rust-backend/TESTING.md`, `## VEZHA-36 O3`).
 
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
 on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# QA plants for the WIRING of the Keycloak guard in check-ci-guards.sh (block 13b + item 14): prints CAUGHT (rc 1) or EVADES (rc 0)
+root=/w
+tmp=$(mktemp -d)
+fresh() {
+  rm -rf "$tmp/t"
+  mkdir -p "$tmp/t/ci" "$tmp/t/scripts" "$tmp/t/docker" "$tmp/t/rust-backend/crates/vezha-backend/tests"
+  cp "$root/ci/RUST_VERSION" "$tmp/t/ci/"
+  cp -R "$root/scripts/ci" "$tmp/t/scripts/ci"
+  cp -R "$root/.github" "$tmp/t/.github"
+  cp "$root/README.md" "$tmp/t/"
+  cp "$root"/Dockerfile* "$tmp/t/"
+  cp "$root"/docker/Dockerfile* "$tmp/t/docker/"
+  cp "$root/rust-backend/clippy.toml" "$tmp/t/rust-backend/"
+  cp "$root/rust-backend/crates/vezha-backend/Cargo.toml" "$tmp/t/rust-backend/crates/vezha-backend/"
+  cp "$root/rust-backend/crates/vezha-backend/tests/clippy_threshold_canary.rs" "$tmp/t/rust-backend/crates/vezha-backend/tests/"
+  if [ -f "$root/agent/clippy.toml" ]; then
+    mkdir -p "$tmp/t/agent/tests"
+    cp "$root/agent/clippy.toml" "$tmp/t/agent/"
+    [ ! -f "$root/agent/Cargo.toml" ] || cp "$root/agent/Cargo.toml" "$tmp/t/agent/"
+    [ ! -f "$root/agent/tests/clippy_threshold_canary.rs" ] || cp "$root/agent/tests/clippy_threshold_canary.rs" "$tmp/t/agent/tests/"
+  fi
+}
+cg="$tmp/t/scripts/ci/check-ci-guards.sh"
+edit() { sed -i -e "$1" "$cg"; }
+t() {
+  out=$(bash "$cg" 2>&1); rc=$?
+  if [ "$rc" -eq 1 ]; then echo "CAUGHT  $1"; elif [ "$rc" -eq 0 ]; then echo "EVADES  $1"; else echo "RC=$rc  $1: $(echo "$out" | head -2)"; fi
+}
+fresh; t "baseline (rc 0 expected: EVADES = green)"
+fresh; edit 's|^keycloak_adapter_manifest=.*|keycloak_adapter_manifest=rust-backend/crates/vezha-adapter-keycloak/Cargo.toml.moved|'; t "W1 the manifest variable of block 13b points at a file that does not exist (block skipped, as a tree without the crate)"
+fresh; edit 's|elif ! keycloak_adapter_out=$(bash "$keycloak_adapter_script" 2>&1); then|elif ! keycloak_adapter_out=$(bash "$keycloak_adapter_script" 2>\&1 \|\| true); then|'; t "W2 the guard call ends in || true inside the command substitution"
+fresh; edit 's|^if \[ -f "$keycloak_adapter_manifest" \]; then|if false; then|'; t "W3 the block of 13b is guarded by if false"
+fresh; edit 's|report "the Keycloak adapter crate breaks its dependency rule: .*|:|'; t "W4 the report line of 13b replaced by a no-op"
+fresh; sed -i 's|^  elif ! keycloak_adapter_out=\$(bash "\$keycloak_adapter_script" 2>&1); then|  elif ! keycloak_adapter_out=$(bash "$keycloak_adapter_script" >/dev/null 2>\&1; true); then|' "$cg"; t "W5 the guard exit status swallowed with ; true"
+rm -rf "$tmp"
