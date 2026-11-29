@@ -1097,6 +1097,23 @@ if [ -f "$application_manifest" ]; then
   fi
 fi
 
+# 12. (VEZHA-36 O1a) the dependency rule of the NATS adapter crate: rust-backend/crates/vezha-adapter-nats depends on vezha-application,
+# vezha-domain, async-nats (at the workspace entry's feature set, the backend's), async-trait, bytes, futures-util, tokio and tracing,
+# nothing else: no MAC code (hmac, sha2, rand, the envelope constants), no other integration client or ORM, no chrono, no C TLS stack;
+# no other crate but the backend names async-nats or the adapter (manifest, workspace entries, the Cargo.lock entry, the text of the
+# source; scripts/ci/check-adapter-nats-deps.sh has the rule and the --cargo-tree proof). Static (python3 with tomllib), so it runs in
+# every Rust job through setup-rust.sh; a tree without the crate is skipped by the script itself, the script missing while the crate
+# exists fails.
+nats_adapter_manifest=rust-backend/crates/vezha-adapter-nats/Cargo.toml
+nats_adapter_script=scripts/ci/check-adapter-nats-deps.sh
+if [ -f "$nats_adapter_manifest" ]; then
+  if [ ! -f "$nats_adapter_script" ]; then
+    report "$nats_adapter_script is missing (the dependency rule of the NATS adapter crate was not checked)"
+  elif ! nats_adapter_out=$(bash "$nats_adapter_script" 2>&1); then
+    report "the NATS adapter crate breaks its dependency rule: $(printf '%s\n' "$nats_adapter_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
