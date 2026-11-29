@@ -558,6 +558,76 @@ async fn qa_a_connection_closed_mid_command_is_unavailable_and_says_nothing_of_t
     }
 }
 
+// ------------------------------------------------------------------------- the start-up finding: what the client CAN be told
+
+// `ConnectionManager::new` (what `connect_redis_at` and `ConnectPolicy::backend()` call) retries a refused connection for 7 to 8 minutes, a
+// blackholed address for 23 minutes and waits for ever for a server that accepts and never answers (MEASURED in the review, redis 0.27.6:
+// `## VEZHA-36 O2 QA and TL review` in rust-backend/TESTING.md). The client has the knobs for the fix: `ConnectionManagerConfig`. These tests pin
+// that the knobs do what the proposal for O2b / B1 needs, so a client upgrade that changes them shows here.
+
+async fn refused_address() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    drop(listener);
+    addr
+}
+
+#[tokio::test]
+async fn qa_a_manager_without_retries_fails_a_refused_connect_at_once() {
+    use redis::aio::ConnectionManagerConfig;
+    let addr = refused_address().await;
+    let client = redis::Client::open(format!("redis://{addr}")).expect("a client");
+    let config = ConnectionManagerConfig::new()
+        .set_number_of_retries(0)
+        .set_connection_timeout(Duration::from_millis(500))
+        .set_response_timeout(Duration::from_millis(500));
+    let started = Instant::now();
+    let result = ConnectionManager::new_with_config(client, config).await;
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn qa_a_connection_timeout_ends_the_wait_for_a_server_that_accepts_and_never_answers() {
+    use redis::aio::ConnectionManagerConfig;
+    // a server that sends nothing, not even the reply to the handshake's first command (the default manager waits for ever on it:
+    // measured, 150 s and no return)
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr").to_string();
+    let _hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let client = redis::Client::open(format!("redis://{addr}")).expect("a client");
+    let config = ConnectionManagerConfig::new()
+        .set_number_of_retries(0)
+        .set_connection_timeout(Duration::from_millis(400))
+        .set_response_timeout(Duration::from_millis(400));
+    let started = Instant::now();
+    let result = ConnectionManager::new_with_config(client, config).await;
+    // the manager of this client version connects without a command: it is the first command that meets the silence
+    match result {
+        Err(_) => assert!(started.elapsed() < Duration::from_secs(3)),
+        Ok(manager) => {
+            let cache = RedisCache::new(manager).with_timeout(Duration::from_secs(5));
+            let started = Instant::now();
+            let got = cache.latest_telemetry(Uuid::new_v4()).await;
+            assert!(matches!(got, Err(CacheError::Unavailable(_))), "{got:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the response timeout of the manager (400 ms) must end the wait well before the adapter's own 5 s: {:?}",
+                started.elapsed()
+            );
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------------- a real Redis
 
 const NEEDS: &str = "needs VEZHA_TEST_REDIS_URL (disposable Redis, see rust-backend/TESTING.md)";
