@@ -986,11 +986,15 @@ in `src/`, every `tracing` call of `src/` names no field but `class` (the adapte
 text, also not through a `"{var}"` capture in the format string), the settings type (it holds the password) has no derived `Debug`, and no other
 crate's non-test source names `plaintext_loopback_for_tests` (the loopback switch that turns TLS off is for test files). `lettre` is allowed in
 `vezha-backend` until O4b has moved the last call site: that is the ratchet, and removing the backend's dependency removes the allowance (rule 5 of
-the script). `check-ci-guards.sh` runs it (item 13c) in every Rust job and item 14 holds its row; `check-adapter-smtp-deps.sh --cargo-tree` is the
+the script). The QA of O4 added: the backend's `lettre` entry is exactly `{ workspace = true }` (cargo unifies the features of one package across the
+workspace), no `#[path]` / `include!` / proc-macro / out-of-tree test target, no conditional compilation but `#[cfg(test)]` and exactly two
+`builder_dangerous` and one `.tls(` in `src/mailer.rs`, no aliased or brace-imported `Tls` variant, no tracing span / `#[instrument]` / aliased macro, and
+another crate's file may name the loopback switch only when cargo builds it for tests only (a crate-level `tests/` target or a module declared under
+`#[cfg(test)]`, whatever its name). `check-ci-guards.sh` runs it (item 13c) in every Rust job and item 14 holds its row; `check-adapter-smtp-deps.sh --cargo-tree` is the
 same rule against the resolved graph (it also compares the features cargo resolves for `lettre` in the adapter's and the backend's graph);
-`scripts/ci/test-adapter-smtp-deps.sh` is its self-test (200 planted evasions on a copy, about twenty seconds; it has a step of its own in `ci.yml`
-because the step that holds the other self-tests is close to its time limit). The adapter's tests that open a socket (`tests/*.rs`, against a recording
-SMTP server the tests start themselves, no external service) are `#[ignore]`d and run by `scripts/ci/adapter-smtp-tests.sh`, which fails unless the
+`scripts/ci/test-adapter-smtp-deps.sh` is its self-test (208 planted evasions on a copy; one of the thirteen split steps of `ci.yml`, item 15 holds it). The
+adapter's tests that open a socket (`tests/*.rs`, against a recording SMTP server the tests start themselves and, in `qa_o4_*.rs`, against an independent
+python relay, `tests/fixtures/qa_relay.py`, with `python3` on PATH) are `#[ignore]`d and run by `scripts/ci/adapter-smtp-tests.sh`, which fails unless the
 number that passed is the number the binaries list; they are not wired into the workflows yet (the proposal is in `rust-backend/TESTING.md`,
 `## VEZHA-36 O4`).
 

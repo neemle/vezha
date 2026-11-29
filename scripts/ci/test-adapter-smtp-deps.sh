@@ -606,6 +606,32 @@ reset
 printf 'fn t(to: &str) { let _ = std::io::Write::write_all(&mut std::io::stderr(), to.as_bytes()); }\n' >>"$d/src/mailer.rs"
 check "a stream of the process written without a print macro" red "std::io::stderr"
 
+# a build that differs from the tested one; a new mode of the transport
+reset
+printf '#[cfg(debug_assertions)]\nfn t() {}\n' >>"$d/src/mailer.rs"
+check "#[cfg(debug_assertions)] in production source" red "conditional compilation"
+reset
+printf 'fn t() -> bool { cfg!(debug_assertions) }\n' >>"$d/src/mailer.rs"
+check "cfg!(debug_assertions)" red "conditional compilation"
+reset
+printf '#[cfg(any(test, debug_assertions))]\nfn t() {}\n' >>"$d/src/mailer.rs"
+check "#[cfg(any(test, ..))] (true on a debug build)" red "conditional compilation"
+reset
+printf '#[cfg_attr(not(test), inline)]\nfn t() {}\n' >>"$d/src/mailer.rs"
+check "#[cfg_attr(..)]" red "conditional compilation"
+reset
+printf '#[cfg(test)]\nfn t() {}\n' >>"$d/src/mailer.rs"
+check "#[cfg(test)] stays legal" green
+reset
+printf 'fn t() { let _ = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("h"); }\n' >>"$d/src/mailer.rs"
+check "a third builder_dangerous in mailer.rs (a plain transport nobody reviewed)" red "transport shape"
+reset
+printf 'fn t(b: lettre::transport::smtp::AsyncSmtpTransportBuilder, p: TlsParameters) { let _ = b.tls(Tls::Required(p)); }\n' >>"$d/src/mailer.rs"
+check "a second .tls( call in mailer.rs" red "transport shape"
+reset
+printf 'fn t() { let _ = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay("h"); }\n' >>"$d/src/mailer.rs"
+check "a second starttls_relay in mailer.rs" red "transport shape"
+
 # ---- exit 2: the script cannot do its job
 reset
 printf 'this is [not toml\n' >"$adapter"

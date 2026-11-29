@@ -438,6 +438,15 @@ for path in source_files(crate_dir):
             violation(f"{rel}: a tracing span or #[instrument]: their fields are logged and the adapter logs only the `class` word")
         if re.search(r"\buse\s+tracing\b[^;]*(?:\bas\b|\*)", code):
             violation(f"{rel}: a renamed or glob import of tracing hides the macro calls from the tracing rule (write `tracing::warn!(class = ..)`)")
+        # (the QA of O4) the shape of the transport is the one place a build could quietly turn TLS off, and a `cfg` is how a build differs from
+        # another: no conditional compilation but `#[cfg(test)]` (a debug-build plaintext path, an `any(..)` that is true on the builder), and
+        # src/mailer.rs builds exactly TWO plain-capable transports (`builder_dangerous`: the extra-root path, which adds `.tls(Tls::Required)`,
+        # and the loopback path) with exactly ONE `.tls(` call: a third one is a new mode, which a reviewer must see
+        if re.search(r"\bcfg!\s*\(|#\s*\[\s*cfg_attr\b|#\s*!?\s*\[\s*cfg\s*\((?!\s*test\s*\))", code):
+            violation(f"{rel}: conditional compilation other than #[cfg(test)]: a build that differs from the tested one (a debug-build plaintext path) is how TLS is turned off quietly")
+        if os.path.relpath(path, crate_dir).replace(os.sep, "/") == "src/mailer.rs":
+            if code.count("builder_dangerous") != 2 or len(re.findall(r"\.tls\s*\(", code)) != 1 or code.count("starttls_relay") != 1:
+                violation(f"{rel}: the transport shape changed: exactly two `builder_dangerous` (extra-root and loopback), one `.tls(` and one `starttls_relay` are the reviewed modes; a new transport is a new mode of the relay (update this rule with the review)")
         # a `*_tests` / `tests` module declared without #[cfg(test)] would compile its (unscanned: they are exempt as test files) code into the crate
         for m in re.finditer(r"(#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w*_tests|tests)\s*;", code):
             if not m.group(1):
