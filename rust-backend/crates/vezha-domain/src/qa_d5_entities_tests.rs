@@ -51,10 +51,14 @@ fn qa_entities_rs_holds_structs_and_nothing_else() {
         if line.starts_with("pub struct ") && line.ends_with(" {") {
             in_struct = true;
             structs += 1;
-        } else if line == "#[derive(Clone)]" {
-        } else if line == "use crate::datetime::Timestamp;" || line == "use uuid::Uuid;" {
         } else {
-            panic!("entities.rs holds something that is not a plain-data struct: {line}");
+            // the only other lines: the derive and the two `use` lines of the field types
+            assert!(
+                line == "#[derive(Clone)]"
+                    || line == "use crate::datetime::Timestamp;"
+                    || line == "use uuid::Uuid;",
+                "entities.rs holds something that is not a plain-data struct: {line}"
+            );
         }
     }
     assert_eq!(structs, 8, "the eight entities");
