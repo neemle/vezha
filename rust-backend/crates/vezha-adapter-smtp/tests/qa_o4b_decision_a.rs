@@ -253,8 +253,9 @@ fn failure(result: &Result<(), MailError>) -> Option<(MailStage, MailFailureClas
 async fn the_caller_believes_a_delivery_exactly_when_the_relay_said_2xx_to_the_end_of_the_data() {
     use MailFailureClass as C;
     use MailStage as S;
-    // (end, believes delivery, the failure when not, the relay has the message)
-    let rows: Vec<(End, bool, Option<(S, C)>)> = vec![
+    // (end, believes delivery, the failure when not)
+    type Row = (End, bool, Option<(S, C)>);
+    let rows: Vec<Row> = vec![
         (End::OkAfter(0), true, None),
         (End::OkSplit, true, None),
         (End::OkThenClose, true, None),
