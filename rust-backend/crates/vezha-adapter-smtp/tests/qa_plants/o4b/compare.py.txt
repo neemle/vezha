@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""compare.py <old-dir> <new-dir> [cases.jsonl]: per case, result + relay-observed client transcript, old against new."""
+import json
+import re
+import sys
+from collections import defaultdict
+
+
+def load(d):
+    res = {}
+    for line in open(d + '/out.jsonl'):
+        r = json.loads(line)
+        res[r['id']] = r
+    tr = defaultdict(list)
+    try:
+        for line in open(d + '/transcripts.jsonl'):
+            t = json.loads(line)
+            tr[t['case']].append(t)
+    except FileNotFoundError:
+        pass
+    return res, tr
+
+
+def norm_data(lines):
+    if lines is None:
+        return None
+    return [('Date: <date>' if l.startswith('Date: ') else l) for l in lines]
+
+
+def conn_summary(t):
+    c = [e[2] for e in t['events'] if e[1] == 'C']
+    # the AUTH payload is the same in both trees (same credentials): kept
+    kinds = [e[1] for e in t['events']]
+    quit_sent = any(e[1] == 'C' and e[2].upper() == 'QUIT' for e in t['events'])
+    eof = any(e[1] == 'C-eof' for e in t['events'])
+    return {'client': c, 'data': norm_data(t['data']), 'quit': quit_sent, 'eof': eof, 'ms': t['ms'],
+            'dincomplete': any(k == 'D-incomplete' for k in kinds)}
+
+
+def norm_result(r):
+    # the elapsed time is not a result; the bound counters are
+    return r['result']
+
+
+old, otr = load(sys.argv[1])
+new, ntr = load(sys.argv[2])
+same = []
+diff = []
+for cid in sorted(set(old) | set(new)):
+    o, n = old.get(cid), new.get(cid)
+    if o is None or n is None:
+        diff.append((cid, 'MISSING', o and norm_result(o), n and norm_result(n)))
+        continue
+    oc = [conn_summary(t) for t in otr.get(cid, [])]
+    nc = [conn_summary(t) for t in ntr.get(cid, [])]
+    problems = []
+    if norm_result(o) != norm_result(n):
+        problems.append('result')
+    if len(oc) != len(nc):
+        problems.append('conns %d/%d' % (len(oc), len(nc)))
+    else:
+        for i, (a, b) in enumerate(zip(oc, nc)):
+            for k in ('client', 'data', 'quit', 'eof'):
+                if a[k] != b[k]:
+                    problems.append('conn%d.%s' % (i, k))
+    if problems:
+        diff.append((cid, ','.join(problems), norm_result(o), norm_result(n), [(a['ms'], b['ms']) for a, b in zip(oc, nc)]))
+    else:
+        same.append(cid)
+print('IDENTICAL %d  DIFFER %d  TOTAL %d' % (len(same), len(diff), len(set(old) | set(new))))
+for d in diff:
+    print('DIFF', json.dumps(d, ensure_ascii=False))
+json.dump({'same': same, 'diff': diff}, open(sys.argv[2] + '/compare.json', 'w'), ensure_ascii=False)

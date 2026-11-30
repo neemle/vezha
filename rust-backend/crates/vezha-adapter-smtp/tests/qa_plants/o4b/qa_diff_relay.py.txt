@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""QA relay for the O4b differential: plaintext ESMTP on 127.0.0.1, one port per behaviour (mode), independent of the code under test.
+Usage: qa_diff_relay.py <state-dir> [base-port]
+  writes <state-dir>/ports.json {mode: port}; reads the current case id from <state-dir>/case.txt at each accept;
+  appends one JSON object per finished connection to <state-dir>/transcripts.jsonl.
+"""
+import json
+import os
+import socket
+import sys
+import threading
+import time
+
+STATE = sys.argv[1]
+BASE = int(sys.argv[2]) if len(sys.argv) > 2 else 43000
+LOCK = threading.Lock()
+T250_BELOW = 1.3   # the cases that use these have a total bound of 1500 ms
+T250_ABOVE = 1.7
+
+# mode -> behaviour flags
+MODES = {
+    'accept': {},
+    'rcpt550quote': {'rcpt': '550 5.1.1 <{rcpt}> User unknown'},
+    'rcpt451': {'rcpt': '451 4.3.0 try again later'},
+    'rcpt452': {'rcpt': '452 4.2.2 mailbox full'},
+    'rcpt554': {'rcpt': '554 5.7.1 relaying denied'},
+    'mail553': {'mail': '553 5.1.8 sender address rejected'},
+    'auth535': {'auth': '535 5.7.8 authentication failed'},
+    'auth454': {'auth': '454 4.7.0 temporary authentication failure'},
+    'data554': {'dataend': '554 5.6.0 message refused'},
+    'data451': {'dataend': '451 4.3.0 local error in processing'},
+    'data552': {'dataend': '552 5.3.4 message too large'},
+    'data354_noread': {'noread_after_354': True},
+    'silent_after_data': {'dataend': None},
+    'close_after_data': {'close_after_data': True},
+    'ok_then_drop': {'drop_after_ok': True},
+    'ok_quit_stall': {'quit': None},
+    'ok_quit_421': {'quit': '421 4.4.2 timeout'},
+    'ok_quit_garbage': {'quit': 'garbage'},
+    'ok_quit_close': {'quit': 'close'},
+    'ok_split': {'ok_split': True},
+    'ok_below_bound': {'ok_delay': T250_BELOW},
+    'ok_above_bound': {'ok_delay': T250_ABOVE},
+    'ok_multiline': {'dataend': '250-2.0.0 queued\r\n250 2.0.0 as ABC123'},
+    'ok_garbled': {'dataend': '25O queued'},
+    'ok_200': {'dataend': '200 ok'},
+    'ok_354': {'dataend': '354 more input'},
+    'ok_221': {'dataend': '221 bye'},
+    'ok_pipelined': {'pipelined': True},
+    'ok_leftover_250': {'leftover': True},
+    'greeting421': {'greeting': '421 4.3.2 service not available'},
+    'greeting554': {'greeting': '554 5.3.2 no SMTP service here'},
+    'greeting_drop': {'greeting': 'close'},
+    'hang': {'greeting': None},
+    'ehlo500': {'ehlo': '500 5.5.1 command not recognized'},
+    'noauth': {'noauth': True},
+    'loginonly': {'loginonly': True},
+    'no8bit': {'no8bit': True},
+    'nosmtputf8': {'nosmtputf8': True},
+    'auth_challenge_junk': {'authjunk': True},
+}
+
+
+def log(entry):
+    with LOCK:
+        with open(os.path.join(STATE, 'transcripts.jsonl'), 'a') as f:
+            f.write(json.dumps(entry) + '\n')
+
+
+def handle(conn, mode, flags):
+    t0 = time.time()
+    try:
+        case = open(os.path.join(STATE, 'case.txt')).read().strip()
+    except Exception:
+        case = '?'
+    events = []
+
+    def ev(kind, text):
+        events.append([round((time.time() - t0) * 1000), kind, text])
+
+    conn.settimeout(30)
+    rfile = conn.makefile('rb')
+
+    def send(text):
+        data = (text + '\r\n').encode('latin-1', 'replace')
+        try:
+            conn.sendall(data)
+            ev('S', text)
+        except Exception as e:  # noqa
+            ev('S-fail', str(e))
+
+    def readline():
+        try:
+            line = rfile.readline()
+        except Exception as e:  # noqa
+            ev('C-err', str(e))
+            return None
+        if not line:
+            ev('C-eof', '')
+            return None
+        return line.rstrip(b'\r\n').decode('latin-1')
+
+    stored = None
+    try:
+        g = flags.get('greeting', '220 qa.relay ESMTP')
+        if 'greeting' in flags and g is None:
+            # hang: say nothing until the client goes away
+            while True:
+                if readline() is None:
+                    break
+            return
+        if g == 'close':
+            ev('S', '(close at greeting)')
+            return
+        send(g)
+        if g.startswith(('4', '5')):
+            # a real server would close; read what the client does
+            line = readline()
+            return
+        authed = False
+        while True:
+            line = readline()
+            if line is None:
+                break
+            ev('C', line)
+            up = line.upper()
+            if up.startswith('EHLO'):
+                if 'ehlo' in flags:
+                    send(flags['ehlo'])
+                    continue
+                send('250-qa.relay')
+                if not flags.get('no8bit'):
+                    send('250-8BITMIME')
+                if not flags.get('nosmtputf8'):
+                    send('250-SMTPUTF8')
+                if flags.get('noauth'):
+                    pass
+                elif flags.get('loginonly'):
+                    send('250-AUTH LOGIN')
+                else:
+                    send('250-AUTH PLAIN LOGIN')
+                send('250 SIZE 52428800')
+            elif up.startswith('AUTH'):
+                if 'auth' in flags:
+                    send(flags['auth'])
+                    continue
+                parts = line.split()
+                if len(parts) >= 3 and parts[1].upper() == 'PLAIN':
+                    send('235 2.7.0 ok')
+                elif parts[1].upper() == 'LOGIN' and len(parts) == 2:
+                    if flags.get('authjunk'):
+                        send('334 junk!!')
+                        l2 = readline()
+                        if l2 is None:
+                            break
+                        ev('C', l2)
+                        send('535 5.7.8 nope')
+                        continue
+                    send('334 VXNlcm5hbWU6')
+                    l2 = readline()
+                    ev('C', l2)
+                    send('334 UGFzc3dvcmQ6')
+                    l3 = readline()
+                    ev('C', l3)
+                    send('235 2.7.0 ok')
+                else:
+                    send('235 2.7.0 ok')
+            elif up.startswith('MAIL FROM'):
+                if 'mail' in flags:
+                    send(flags['mail'])
+                    continue
+                send('250 2.1.0 ok')
+            elif up.startswith('RCPT TO'):
+                rcpt = line[line.find('<') + 1:line.rfind('>')] if '<' in line else line
+                if 'rcpt' in flags:
+                    send(flags['rcpt'].replace('{rcpt}', rcpt))
+                    continue
+                send('250 2.1.5 ok')
+            elif up == 'DATA':
+                send('354 end data with <CR><LF>.<CR><LF>')
+                if flags.get('noread_after_354'):
+                    time.sleep(8)
+                    return
+                lines = []
+                while True:
+                    l = readline()
+                    if l is None:
+                        stored = lines
+                        events.append([round((time.time() - t0) * 1000), 'D-incomplete', len(lines)])
+                        return
+                    if l == '.':
+                        break
+                    lines.append(l[1:] if l.startswith('..') else l)
+                stored = lines
+                ev('D', '%d lines' % len(lines))
+                if flags.get('close_after_data'):
+                    return
+                if flags.get('drop_after_ok'):
+                    send('250 2.0.0 queued')
+                    # hard close without waiting for QUIT
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+                    return
+                if flags.get('ok_split'):
+                    conn.sendall(b'25')
+                    time.sleep(0.15)
+                    conn.sendall(b'0 2.0.0 queued as SPLIT\r\n')
+                    ev('S', '250 (split)')
+                    continue
+                if 'ok_delay' in flags:
+                    time.sleep(flags['ok_delay'])
+                    send('250 2.0.0 queued late')
+                    continue
+                if flags.get('pipelined'):
+                    conn.sendall(b'250 2.0.0 queued\r\n221 2.0.0 bye\r\n')
+                    ev('S', '250 + 221 in one write')
+                    continue
+                if flags.get('leftover'):
+                    conn.sendall(b'250 2.0.0 queued\r\n250 2.0.0 stray\r\n')
+                    ev('S', '250 + stray 250 in one write')
+                    continue
+                if 'dataend' in flags:
+                    de = flags['dataend']
+                    if de is None:
+                        # no answer: keep the connection until the client goes away
+                        while True:
+                            if readline() is None:
+                                return
+                    send(de)
+                    continue
+                send('250 2.0.0 queued as QA123')
+            elif up == 'QUIT':
+                q = flags.get('quit', '221 2.0.0 bye') if 'quit' in flags else '221 2.0.0 bye'
+                if 'quit' in flags and q is None:
+                    # never answer: wait for the client to leave
+                    while True:
+                        if readline() is None:
+                            return
+                if q == 'close':
+                    return
+                if q == 'garbage':
+                    conn.sendall(b'\x00\xff!!\r\n')
+                    return
+                send(q)
+                return
+            elif up in ('RSET', 'NOOP'):
+                send('250 2.0.0 ok')
+            else:
+                send('500 5.5.2 unknown')
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        log({'case': case, 'mode': mode, 'events': events, 'data': stored,
+             'ms': round((time.time() - t0) * 1000)})
+
+
+def serve(mode, flags, port):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(('127.0.0.1', port))
+    s.listen(64)
+    while True:
+        c, _ = s.accept()
+        threading.Thread(target=handle, args=(c, mode, flags), daemon=True).start()
+
+
+def main():
+    os.makedirs(STATE, exist_ok=True)
+    ports = {}
+    for i, (mode, flags) in enumerate(MODES.items()):
+        ports[mode] = BASE + i
+        threading.Thread(target=serve, args=(mode, flags, BASE + i), daemon=True).start()
+    with open(os.path.join(STATE, 'ports.json'), 'w') as f:
+        json.dump(ports, f)
+    open(os.path.join(STATE, 'ready'), 'w').write('1')
+    while True:
+        time.sleep(3600)
+
+
+main()

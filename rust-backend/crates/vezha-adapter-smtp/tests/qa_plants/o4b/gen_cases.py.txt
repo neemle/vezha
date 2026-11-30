@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+import json
+import sys
+
+out = []
+FROM = 'Vezha <alerts@vezha.test>'
+TO = 'ops@vezha.test'
+OTP_SUBJECT = 'Vezha Email Verification'
+OTP_BODY = 'Your Vezha verification code is: 123456\n\nThis code expires in 10 minutes.'
+ALERT_SUBJECT = 'Alert: cpu.total Critical threshold'
+ALERT_BODY = 'Server web-01: cpu.total avg=97.25, threshold=95\nIncident ID: 1\nhttps://vezha.test/incidents/1'
+
+MODES = ['accept', 'rcpt550quote', 'rcpt451', 'rcpt452', 'rcpt554', 'mail553', 'auth535', 'auth454', 'data554', 'data451',
+         'data552', 'data354_noread', 'silent_after_data', 'close_after_data', 'ok_then_drop', 'ok_quit_stall',
+         'ok_quit_421', 'ok_quit_garbage', 'ok_quit_close', 'ok_split', 'ok_below_bound', 'ok_above_bound',
+         'ok_multiline', 'ok_garbled', 'ok_200', 'ok_354', 'ok_221', 'ok_pipelined', 'ok_leftover_250', 'greeting421',
+         'greeting554', 'greeting_drop', 'hang', 'ehlo500', 'noauth', 'loginonly', 'auth_challenge_junk']
+
+
+def add(id_, path, mode, to=TO, subject=None, body=None, frm=FROM, total_ms=1500, **kw):
+    if subject is None:
+        subject = OTP_SUBJECT if path == 'otp' else ALERT_SUBJECT
+    if body is None:
+        body = OTP_BODY if path == 'otp' else ALERT_BODY
+    d = {'id': id_, 'path': path, 'mode': mode, 'from': frm, 'to': to, 'subject': subject, 'body': body, 'total_ms': total_ms}
+    d.update(kw)
+    out.append(d)
+
+
+# A. relay behaviour matrix, both facades
+for m in MODES:
+    add('A-otp-' + m, 'otp', m)
+    add('A-alert-' + m, 'alert', m)
+# A2. the QUIT stall with a wide total bound (the grace of 2 s ends it) and the 250-at-the-bound races
+add('A2-otp-quitstall-wide', 'otp', 'ok_quit_stall', total_ms=6000)
+add('A2-alert-quitstall-wide', 'alert', 'ok_quit_stall', total_ms=6000)
+add('A2-otp-above-wide', 'otp', 'ok_above_bound', total_ms=6000)
+add('A2-alert-above-wide', 'alert', 'ok_above_bound', total_ms=6000)
+
+# B. the worker, every retry-relevant relay mode
+for m in ['accept', 'rcpt550quote', 'rcpt451', 'rcpt554', 'mail553', 'auth535', 'auth454', 'data554', 'data451',
+          'close_after_data', 'silent_after_data', 'ok_then_drop', 'ok_quit_stall', 'ok_quit_421', 'ok_split',
+          'ok_below_bound', 'ok_above_bound', 'ok_multiline', 'ok_garbled', 'ok_200', 'greeting421', 'greeting554',
+          'greeting_drop', 'hang', 'noauth', 'data354_noread']:
+    add('B-worker-' + m, 'worker', m, total_ms=1500)
+
+# C. recipients (otp path and alert path in the accepting relay)
+ADDRS = [
+    'Ops Team <ops@vezha.test>', '"Smith, John" <j@vezha.test>', 'Smith, John <j@vezha.test>', 'польз@vezha.test',
+    'a@xn--80ak6aa92e.com', 'a@bücher.example', '"o\'brien"@vezha.test', "o'brien@vezha.test", '',
+    ' ', 'a', 'a@', '@b.c', 'a@b', 'a b@c.d', 'a@b c.d', 'a@@b.c', 'a\u0000@b.c', 'a@b.c\r\nRCPT TO:<x@y.z>',
+    'a@b.c,d@e.f', '<a@b.c>', '<<a@b.c>>', 'Name <a@b.c> extra', 'a@[127.0.0.1]', 'a@[IPv6:::1]', '"a b"@c.d',
+    'a..b@c.d', '.a@b.c', 'a.@b.c', 'a@-b.c', 'a@b-.c', 'a@b..c', ('x' * 70) + '@vezha.test', 'a@' + ('x' * 70) + '.test',
+    ('y' * 250) + '@vezha.test', '=?utf-8?b?0J/RgNC40LLQtdGC?= <a@b.c>', 'ops@vezha.test ', ' ops@vezha.test',
+    'a\tb@c.d', ' ops@vezha.test', 'Name <a@b.c>\n', '(comment) a@b.c', 'a@b.c (comment)', 'group: a@b.c, d@e.f;',
+    'a%b@c.d', "a!#$%&'*+/=?^_`{|}~-@c.d", 'a@c.d.', 'A@C.D', 'a+tag@c.d', 'Name X <a@b.c>', 'Na\rme <a@b.c>',
+    ('N' * 600) + ' <a@b.c>', ('N' * 960) + ' <a@b.c>', ('N' * 1000) + ' <a@b.c>', ('N' * 2000) + ' <a@b.c>',
+    ('Ж' * 480) + ' <a@b.c>', ('Ж' * 3000) + ' <a@b.c>', '"' + ('q' * 1000) + '" <a@b.c>', 'ops@vezha.test>',
+    'ops@vezha.test\x7f', 'o\x1bps@vezha.test', 'ops@vezha.test​', '﻿ops@vezha.test', '"\\""@vezha.test',
+]
+for i, a in enumerate(ADDRS):
+    add('C%02d-otp' % i, 'otp', 'accept', to=a, total_ms=3000)
+    add('C%02d-alert' % i, 'alert', 'accept', to=a, total_ms=3000)
+
+# D. subjects, bodies, senders (alert path; otp path for senders)
+SUBJECTS = ['', ' ', 'Alert', 'Тревога: CPU', 'emoji \U0001f525\U0001f525', 'a\rb', 'a\nb', 'a\r\nBcc: evil@x.test',
+            'a\tb', 'a\u0000b', 'a b', 'a b', 'a\u0085b', '=?utf-8?b?QQ==?=', '%0d%0aBcc: x@y.z', 'x' * 100, 'x' * 988, 'x' * 989,
+            'x' * 990, 'x ' * 600, 'x' * 3000, 'Ж' * 500, 'Ж' * 3000, 'Alert Group: ' + 'g' * 2987, 'Alert Group: ' + 'g ' * 1500,
+            'Alert Group: Группа ' * 100, 'a' * 76 + ' ' + 'b' * 900, '‮RLO', 'line1\r\nline2\r\n\r\nbody injection',
+            'Subject: x\r\nTo: evil@x.test', '\U0001f600' * 400]
+for i, s in enumerate(SUBJECTS):
+    add('D%02d-subject' % i, 'alert', 'accept', subject=s, total_ms=3000)
+BODIES = ['', '.', '.\n.\n..', 'line\r\n.\r\nMAIL FROM:<evil@x.test>\r\nQUIT', 'x' * 2000, 'a\rb', 'a\0b', 'a\n' * 5000, 'café привет \U0001f600',
+          'trailing space   \n\n\n', '\r\n\r\n', 'x' * 100000, 'Ж' * 50000, '.hidden\n..two\n...three', 'a' * 997 + '\n' + 'b' * 998 + '\n' + 'c' * 999,
+          'Incident https://vezha.test/incidents/1?a=1&b=2\n\n--\nsent by Vezha']
+for i, b in enumerate(BODIES):
+    add('E%02d-body' % i, 'alert', 'accept', body=b, total_ms=5000)
+    add('E%02d-body-otp' % i, 'otp', 'accept', body=b, total_ms=5000)
+FROMS = ['alerts@vezha.test', '"Vezha" <alerts@vezha.test>', 'Вежа <alerts@vezha.test>', 'Vezha Alerts <alerts@vezha.test>',
+         '', 'not an address', 'a@b.c\r\nBcc: x@y.z', ' alerts@vezha.test', 'alerts@vezha.test ', ('V' * 1200) + ' <alerts@vezha.test>',
+         '<alerts@vezha.test>', 'Vezha <alerts@vezha.test>, Other <o@vezha.test>', 'alerts@über.example', 'a b <alerts@vezha.test>']
+for i, f in enumerate(FROMS):
+    add('F%02d-from-otp' % i, 'otp', 'accept', frm=f, total_ms=3000)
+    add('F%02d-from-alert' % i, 'alert', 'accept', frm=f, total_ms=3000)
+# G. credentials: empty user (F3 of O4), a user with CR/LF, a very long user
+for i, u in enumerate(['', 'user@example.test', 'u\r\nRCPT TO:<x@y.z>', 'U' * 3000, 'польз']):
+    add('G%02d-user' % i, 'otp', 'accept', user=u, total_ms=3000)
+# H. host variants: unreachable port (connection refused), host name 'localhost', a non-loopback host (test seam refuses)
+add('H00-refused', 'otp', 'accept', host='127.0.0.1', total_ms=3000)  # port is the relay's; refused case is made by the harness
+add('H01-localhost', 'otp', 'accept', host='localhost', total_ms=3000)
+add('H02-localhost-alert', 'alert', 'accept', host='localhost', total_ms=3000)
+
+with open(sys.argv[1], 'w') as f:
+    for d in out:
+        f.write(json.dumps(d) + '\n')
+print(len(out), 'cases')

@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""plants.py: plant evasions into the SMTP adapter / backend of /wg and run scripts/ci/check-adapter-smtp-deps.sh on each."""
+import os
+import subprocess
+
+ROOT = '/wg'
+AD = ROOT + '/rust-backend/crates/vezha-adapter-smtp/'
+BE = ROOT + '/rust-backend/crates/vezha-backend/'
+GUARD = 'bash scripts/ci/check-adapter-smtp-deps.sh'
+
+
+def guard():
+    p = subprocess.run(['bash', '-c', 'cd %s && %s' % (ROOT, GUARD)], capture_output=True, text=True, timeout=300)
+    return p.returncode, (p.stdout + p.stderr).strip().splitlines()[-3:]
+
+
+def with_file(path, new_text=None, append=None, replace=None, create=None):
+    """returns a restore closure"""
+    if create is not None:
+        open(path, 'w').write(create)
+        return lambda: os.remove(path)
+    old = open(path).read()
+    if replace is not None:
+        a, b = replace
+        assert old.count(a) == 1, (path, a)
+        new = old.replace(a, b)
+    elif append is not None:
+        new = old + append
+    else:
+        new = new_text
+    open(path, 'w').write(new)
+    return lambda: open(path, 'w').write(old)
+
+
+PLANTS = [
+    ('P00 baseline (no plant)', lambda: (lambda: None)),
+    ('P01 second connect_tokio1 (plain) in src/address.rs',
+     lambda: with_file(AD + 'src/address.rs', append='\npub async fn leak_plain(h: &str) {\n    let hello = lettre::transport::smtp::extension::ClientId::default();\n    let _ = lettre::transport::smtp::client::AsyncSmtpConnection::connect_tokio1((h, 25u16), None, &hello, None, None).await;\n}\n')),
+    ('P02 second connect_tokio1 in src/mailer.rs',
+     lambda: with_file(AD + 'src/mailer.rs', append='\nasync fn leak2(h: &str) {\n    let hello = ClientId::default();\n    let _ = AsyncSmtpConnection::connect_tokio1((h, 25u16), None, &hello, None, None).await;\n}\n')),
+    ('P03 AsyncSmtpTransport named in src/message.rs',
+     lambda: with_file(AD + 'src/message.rs', append='\ntype T = lettre::AsyncSmtpTransport<lettre::Tokio1Executor>;\n')),
+    ('P04 sync SmtpConnection (plain) in src/classify.rs',
+     lambda: with_file(AD + 'src/classify.rs', append='\npub fn leak_sync(h: &str) {\n    let hello = lettre::transport::smtp::extension::ClientId::default();\n    let _ = lettre::transport::smtp::client::SmtpConnection::connect((h, 25u16), None, &hello, None, None);\n}\n')),
+    ('P05 send_raw through a generic transport',
+     lambda: with_file(AD + 'src/message.rs', append='\nasync fn raw<T: lettre::AsyncTransport + Sync>(t: &T, e: &lettre::address::Envelope, b: &[u8]) { let _ = t.send_raw(e, b).await; }\n')),
+    ('P06 Tls::None named',
+     lambda: with_file(AD + 'src/message.rs', append='\nfn t() { let _ = lettre::transport::smtp::client::Tls::None; }\n')),
+    ('P07 dangerous_accept_invalid_certs',
+     lambda: with_file(AD + 'src/message.rs', append='\nfn t() { let _ = lettre::transport::smtp::client::TlsParameters::builder("x".to_string()).dangerous_accept_invalid_certs(true); }\n')),
+    ('P08 #[path] module outside src',
+     lambda: with_file(AD + 'src/lib.rs', append='\n#[path = "../tests/support/mime.rs"]\nmod sneaky;\n')),
+    ('P09 include! of a file',
+     lambda: with_file(AD + 'src/message.rs', append='\nconst _X: &str = include_str!("lib.rs");\nmacro_rules! y { () => { include!("config.rs") } }\n')),
+    ('P10 starttls call without await (rule shape satisfied, never polled)',
+     lambda: with_file(AD + 'src/mailer.rs', replace=('connection.starttls(params, &hello).await?;', 'let _ = connection.starttls(params, &hello);'))),
+    ('P11 backend manifest names lettre',
+     lambda: with_file(BE + 'Cargo.toml', replace=('[dependencies]\n', '[dependencies]\nlettre = { workspace = true }\n'))),
+    ('P12 backend renames lettre',
+     lambda: with_file(BE + 'Cargo.toml', replace=('[dependencies]\n', '[dependencies]\nmailer_lib = { package = "lettre", workspace = true }\n'))),
+    ('P13 Mode::Plain built a second time (outside the loopback check)',
+     lambda: with_file(AD + 'src/mailer.rs', replace=('    /// The protection of the connection of one send.\n', '    fn plain() -> Mode { Mode::Plain }\n    /// The protection of the connection of one send.\n'))),
+    ('P14 auth with another mechanism list',
+     lambda: with_file(AD + 'src/mailer.rs', replace=('DEFAULT_MECHANISMS,\n                &Credentials', '&[lettre::transport::smtp::authentication::Mechanism::Login],\n                &Credentials'))),
+    ('P15 connect_tokio1 with TLS parameters (implicit TLS)',
+     lambda: with_file(AD + 'src/mailer.rs', replace=('None,\n            None,\n        )\n        .await?;', 'None,\n            None,\n        )\n        .await?;\n        let _x = AsyncSmtpConnection::connect_tokio1((s.host.as_str(), 465u16), None, &hello, Some(TlsParameters::new(s.host.clone()).unwrap()), None);'))),
+    ('P16 plaintext switch named in a src module of the backend (non-test)',
+     lambda: with_file(BE + 'src/bootstrap/mail.rs', replace=('let settings = crate::mail_stub::loopback_for_tests(settings);', 'let settings = settings.plaintext_loopback_for_tests();'))),
+    ('P17 ClientId::new in the adapter',
+     lambda: with_file(AD + 'src/message.rs', append='\nfn c() { let _ = lettre::transport::smtp::extension::ClientId::new("x".to_string()); }\n')),
+    ('P18 tracing of the recipient in src/message.rs',
+     lambda: with_file(AD + 'src/message.rs', append='\nfn l(m: &vezha_application::Mail) { tracing::info!(class = "x", to = %m.to); }\n')),
+    ('P19 tracing with a non-class field via a macro_rules wrapper',
+     lambda: with_file(AD + 'src/message.rs', append='\nmacro_rules! lg { ($t:expr) => { tracing::info!(who = %$t) } }\n')),
+    ('P20 env read in src',
+     lambda: with_file(AD + 'src/message.rs', append='\nfn e() { let _ = std::env::var("SMTP_PASS"); }\n')),
+]
+
+for name, make in PLANTS:
+    restore = make()
+    try:
+        rc, tail = guard()
+    finally:
+        restore()
+    print('%-78s rc=%d %s' % (name, rc, ('RED: ' + tail[0][:140]) if rc else 'GREEN (not caught by the guard)'), flush=True)

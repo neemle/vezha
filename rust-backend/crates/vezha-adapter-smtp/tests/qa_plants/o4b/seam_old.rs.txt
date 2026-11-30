@@ -1,0 +1,46 @@
+//! QA O4b differential harness, OLD seam (main 61b37da8): the code with lettre in the backend.
+// ---------------------------------------------------------------------------
+// SEAM (old tree)
+// ---------------------------------------------------------------------------
+type Cfg = crate::SmtpConfig;
+
+fn cfg_of(host: &str, port: u16, from: &str, user: Option<&str>) -> Cfg {
+    crate::SmtpConfig {
+        host: host.to_string(),
+        port,
+        user: user.unwrap_or("qa-user").to_string(),
+        pass: "qa-pass".to_string(),
+        from: from.to_string(),
+    }
+}
+
+async fn s_otp(cfg: &Cfg, to: &str, subject: &str, body: &str) -> String {
+    match crate::send_verification_email(cfg, to, subject, body).await {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("{:#010X} | {}", e.code, e.message),
+    }
+}
+
+async fn s_alert(cfg: &Cfg, to: &str, subject: &str, body: &str, total: Duration) -> String {
+    // the worker's outer bound around one attempt
+    match tokio::time::timeout(
+        total,
+        dispatch_email_within(cfg, to, Uuid::nil(), subject, body, Duration::from_millis(500)),
+    )
+    .await
+    {
+        Ok(Ok(())) => "ok".to_string(),
+        Ok(Err(f)) => f.class.as_str().to_string(),
+        Err(_) => "timeout(bound)".to_string(),
+    }
+}
+
+async fn s_worker(
+    limits: DeliveryLimits,
+    stats: Arc<DeliveryStats>,
+    sleeper: Sleeper,
+    client: async_nats::Client,
+    cfg: Option<Cfg>,
+) {
+    run_with_deps(limits, stats, sleeper, None, client, cfg, None).await;
+}
