@@ -1258,6 +1258,17 @@ class QaReview(Tmp):
             items, _ = mr.parse_items(text)
             self.assertNotIn("other", [i["kind"] for i in items], lead)
 
+    def test_a_path_macro_item_does_not_swallow_the_impls_after_it(self):
+        # `tokio::task_local! { .. }` is in 5 files of the crate (pg_pool.rs, abuse_limits.rs, ..): an unnamed `other` item
+        # that ran on to the next `;` and hid the impls after it from verify-methods
+        for mac in ("tokio::task_local! {\n    /// doc\n    static X: u8;\n}", "std::thread_local!(static Y: u8 = 1);",
+                    "a :: b :: c ! { x }"):
+            text = mac + "\n\nimpl A {\n    fn a(&self) {}\n\n    fn b(&self) {}\n}\n\nstruct A;\n"
+            self.assertEqual(_members(text), ["a", "b"], mac)
+            kinds = [(i["kind"], i["name"]) for i in mr.parse_items(text)[0]]
+            self.assertEqual(kinds[0][0], "macro", mac)
+            self.assertNotIn("other", [k for k, _ in kinds], mac)
+
     def test_an_unclassifiable_item_that_swallows_an_impl_is_a_refusal(self):
         text = "weird tokens here\n\nimpl A {\n    fn a(&self) {}\n}\n\nstruct A;\n"
         with self.assertRaises(mr.Refusal) as cm:

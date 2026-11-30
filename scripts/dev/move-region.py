@@ -247,9 +247,11 @@ def parse_head(m, pos):
     p = skip_attrs(m, pos)
     mt = HEAD.match(m, p)
     if not mt:
-        mm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*!", m[p:p + 80])
+        # (QA F11: also a path, `tokio::task_local! { .. }`: it was an unnamed `other` item that ran on to the next
+        # `;` and swallowed the impl blocks after it, 5 files of this crate have one)
+        mm = re.match(r"([A-Za-z_][A-Za-z0-9_]*(?:\s*::\s*[A-Za-z_][A-Za-z0-9_]*)*)\s*!", m[p:p + 120])
         if mm:
-            return ("macro", mm.group(1), p, False)
+            return ("macro", re.sub(r"\s+", "", mm.group(1)), p, False)
         if FOREIGN_BLOCK.match(m, p):
             return ("extern", "", p, False)  # `extern "C" { .. }`: ends at its `}` (QA F11)
         return ("other", "", p, False)
