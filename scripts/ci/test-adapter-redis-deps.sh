@@ -330,6 +330,20 @@ check "O2b: the backend naming redis in [build-dependencies]" red "only in [dev-
 reset
 printf '\n[target.x86_64-unknown-linux-gnu.dependencies]\nredis = { workspace = true }\n' >>"$backend"
 check "O2b: the backend naming redis under a [target.*] dependencies table" red "only in [dev-dependencies]"
+# VEZHA-36 O2b QA F-G: a DEV table under [target.*] is not the top-level [dev-dependencies] (the header of the script says a target table
+# of the backend that names the client is refused; the dev-only one passed)
+reset
+printf "\n[target.'cfg(unix)'.dev-dependencies]\nredis = { workspace = true }\n" >>"$backend"
+check "F-G: the backend naming redis under a [target.*] dev-dependencies table" red "not in a [target.*] table"
+reset
+printf '\n[target.x86_64-unknown-linux-gnu.dev-dependencies]\nredis = { workspace = true }\n' >>"$backend"
+check "F-G: the same under a plain target triple" red "not in a [target.*] table"
+reset
+printf "\n[target.'cfg(unix)'.dev-dependencies]\ncache = { package = \"redis\", workspace = true }\n" >>"$backend"
+check "F-G: a target dev table naming the client under another name" red "not in a [target.*] table"
+reset
+printf "\n[target.'cfg(unix)'.dev-dependencies]\nsha2 = { workspace = true }\n" >>"$backend"
+check "F-G: a target dev table of the backend that names something else stays green (the rule is about the client)" green
 reset
 sed -i '/^redis = { workspace = true }/d' "$backend"
 add_line "$backend" dependencies 'cache = { package = "redis", workspace = true }'

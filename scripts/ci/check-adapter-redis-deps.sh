@@ -182,15 +182,21 @@ def norm(name):
     return name.replace("_", "-").lower()
 
 
-def dep_tables(doc):
-    """(kind, table) for every dependency table of a manifest: top level and under [target.<cfg>]."""
-    scopes = [doc] + [t for t in (doc.get("target") or {}).values() if isinstance(t, dict)]
-    for scope in scopes:
+def dep_tables_scoped(doc):
+    """(kind, table, in_target) for every dependency table of a manifest: top level (in_target False) and under [target.<cfg>] (True)."""
+    scopes = [(doc, False)] + [(t, True) for t in (doc.get("target") or {}).values() if isinstance(t, dict)]
+    for scope, in_target in scopes:
         for key, kind in (("dependencies", "normal"), ("build-dependencies", "build"), ("build_dependencies", "build"),
                           ("dev-dependencies", "dev"), ("dev_dependencies", "dev")):
             table = scope.get(key)
             if isinstance(table, dict):
-                yield kind, table
+                yield kind, table, in_target
+
+
+def dep_tables(doc):
+    """(kind, table) for every dependency table of a manifest: top level and under [target.<cfg>]."""
+    for kind, table, _in_target in dep_tables_scoped(doc):
+        yield kind, table
 
 
 def effective(name, spec, ws_deps):
@@ -313,7 +319,7 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
     doc = load(other)
     label = os.path.relpath(other, root)
     crate_name = (doc.get("package") or {}).get("name", os.path.basename(os.path.dirname(other)))
-    for kind, table in dep_tables(doc):
+    for kind, table, in_target in dep_tables_scoped(doc):
         for name, spec in table.items():
             package = effective(name, spec, ws_deps)[0]
             for candidate in {norm(name), norm(package)}:
@@ -330,6 +336,10 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
                     # HMGET / HSET / EXPIRE oracle, the raw client of the real-Redis tests); `redis` anywhere else (normal, build, a
                     # `[target.*]` table) would let the production code name it again.
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: since VEZHA-36 O2b the Redis client is the adapter's; the backend may name it only in [dev-dependencies] (its tests)")
+                if candidate == CLIENT and crate_name == "vezha-backend" and kind == "dev" and in_target:
+                    # VEZHA-36 O2b QA F-G: the dev-only table under `[target.<cfg>]` passed (kind "dev" is true for both): the backend's
+                    # entry is the top-level `[dev-dependencies]` one and no other table, so the rule is the same for every table
+                    violation(f"{label} names '{candidate}' in a [target.*] table ([{kind}-dependencies]): the backend may name it only in [dev-dependencies] at the top level (its tests), not in a [target.*] table")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend may depend on the Redis adapter (an adapter never depends on another adapter)")
 
