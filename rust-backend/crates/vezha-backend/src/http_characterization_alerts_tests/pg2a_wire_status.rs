@@ -109,7 +109,9 @@ async fn a_table_lock_that_is_not_released_is_a_503_with_retry_after_at_five_sec
         waited >= Duration::from_millis(4_800) && waited < Duration::from_secs(9),
         "the writes gave up at the lock_timeout of 5 s, not before and not much after: {waited:?}"
     );
-    eprintln!("pg2a: the create and the delete under a table lock answered the 503 after {waited:?}");
+    eprintln!(
+        "pg2a: the create and the delete under a table lock answered the 503 after {waited:?}"
+    );
     let (listed, listed_in) = listed;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
     assert!(
