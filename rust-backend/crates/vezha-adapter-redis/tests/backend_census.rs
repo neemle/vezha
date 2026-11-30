@@ -307,7 +307,7 @@ fn the_modes_that_hold_the_cache_are_exactly_these() {
         1,
         "the business API builds ONE cache"
     );
-    assert!(config.contains(&squash("let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters { favorites, identity, cache, });")));
+    assert!(config.contains(&squash("let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters { favorites, identity, cache, mailer, });")));
     let enrol = squash(&production("bootstrap/enrolment_ingress.rs"));
     assert_eq!(
         enrol.matches("cache_from_env().await").count(),
