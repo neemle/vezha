@@ -713,7 +713,7 @@ def analyse_impl(text, m, info, lb):
     if op < 0:
         refuse("line %d: impl without a body" % it["first"])
     cb = match_close(m, op, text)
-    if not (cb + 1 <= it["end"] <= line_end(text, info, cb + 1)[1] - 1):
+    if not (cb + 1 <= it["end"] <= line_end(text, info, cb + 1)[1]):
         refuse("lexer ambiguity: the item parser and the brace matcher disagree on the end of the impl at line %d "
                "(a `{`..`}` in the head, e.g. a const-generic argument?)" % it["first"])
     start = it["start"]
@@ -1113,6 +1113,8 @@ def member_records(text, impl_filter=None, file="", skipped=None):
 
 def tree_member_records(path, impl_filter=None, skipped=None):
     recs = []
+    if not os.path.exists(path):
+        refuse("no such file or directory: %s" % path)
     if os.path.isfile(path):
         recs.extend(member_records(read(path), impl_filter, os.path.basename(path), skipped))
     else:
