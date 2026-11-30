@@ -818,3 +818,6 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         Ok(wrap_stream(rx))
     }
 }
+
+#[cfg(test)]
+mod qa_g1f_target_tests;
