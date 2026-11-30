@@ -11,9 +11,9 @@
 //!   `DEBUG SLEEP`, `CLIENT KILL`, so run them alone on a server of your own): the real error replies (`-OOM`, `-READONLY`, `-NOAUTH`) and the
 //!   stalls, through both versions; the transcript goes to `QA_O2B_OUT.faults`.
 
+use super::qa_o2b_diff_seam_tests as seam;
 use super::*;
 use crate::nonce_cache::{NonceCache, ReplayGuard};
-use super::qa_o2b_diff_seam_tests as seam;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -57,7 +57,10 @@ fn read_text(got: Option<crate::proto::v1::TelemetrySample>) -> String {
 }
 
 fn guard(cache: seam::Cache) -> ReplayGuard {
-    ReplayGuard::with_cache(NonceCache::with_clock(10_000, 1_000, std::sync::Arc::new(|| T0)), cache)
+    ReplayGuard::with_cache(
+        NonceCache::with_clock(10_000, 1_000, std::sync::Arc::new(|| T0)),
+        cache,
+    )
 }
 
 fn v_open(r: Result<(), crate::nonce_cache::Replayed>) -> &'static str {
@@ -96,15 +99,38 @@ async fn plain_transcript() -> Vec<String> {
     let cache = seam::connect(&url()).await;
     let hub = AgentHub::new();
     // ---- the write: sizes, read back with a raw client
-    for (name, size) in [("0", 0usize), ("1", 1), ("1k", 1_024), ("64k", 65_536), ("1m", 1_048_576), ("4m", 4_194_304)] {
+    for (name, size) in [
+        ("0", 0usize),
+        ("1", 1),
+        ("1k", 1_024),
+        ("64k", 65_536),
+        ("1m", 1_048_576),
+        ("4m", 4_194_304),
+    ] {
         let server = Uuid::new_v4();
         let s = sample(size);
         publish_telemetry_to_redis(&hub, &cache, server, &s).await;
         let key = format!("vezha:telemetry:{server}");
-        let stored: Vec<u8> = redis::cmd("GET").arg(&key).query_async(&mut r).await.unwrap();
-        let ttl: i64 = redis::cmd("TTL").arg(&key).query_async(&mut r).await.unwrap();
-        let strlen: usize = redis::cmd("STRLEN").arg(&key).query_async(&mut r).await.unwrap();
-        let kind: String = redis::cmd("TYPE").arg(&key).query_async(&mut r).await.unwrap();
+        let stored: Vec<u8> = redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut r)
+            .await
+            .unwrap();
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(&key)
+            .query_async(&mut r)
+            .await
+            .unwrap();
+        let strlen: usize = redis::cmd("STRLEN")
+            .arg(&key)
+            .query_async(&mut r)
+            .await
+            .unwrap();
+        let kind: String = redis::cmd("TYPE")
+            .arg(&key)
+            .query_async(&mut r)
+            .await
+            .unwrap();
         out.push(format!(
             "RW.size-{name} | type={kind} | strlen={strlen} | bytes_equal={} | sha={} | ttl_in_range={}",
             stored == s.encode_to_vec(),
@@ -116,7 +142,14 @@ async fn plain_transcript() -> Vec<String> {
     let put = |r: &mut redis::aio::ConnectionManager, server: Uuid, value: Vec<u8>| {
         let key = format!("vezha:telemetry:{server}");
         let mut r = r.clone();
-        async move { redis::cmd("SET").arg(&key).arg(value).query_async::<()>(&mut r).await.unwrap() }
+        async move {
+            redis::cmd("SET")
+                .arg(&key)
+                .arg(value)
+                .query_async::<()>(&mut r)
+                .await
+                .unwrap()
+        }
     };
     let cases: Vec<(&str, Option<Vec<u8>>)> = vec![
         ("miss", None),
@@ -125,7 +158,14 @@ async fn plain_transcript() -> Vec<String> {
         ("hit-16m", Some(sample(16_777_216).encode_to_vec())),
         ("empty-value", Some(Vec::new())),
         ("garbage", Some(vec![0xff; 16])),
-        ("unknown-field", Some({ let mut b = sample(5).encode_to_vec(); b.extend([0xa8, 0x06, 0x01]); b })),
+        (
+            "unknown-field",
+            Some({
+                let mut b = sample(5).encode_to_vec();
+                b.extend([0xa8, 0x06, 0x01]);
+                b
+            }),
+        ),
     ];
     for (name, value) in cases {
         let server = Uuid::new_v4();
@@ -137,14 +177,28 @@ async fn plain_transcript() -> Vec<String> {
     }
     // a key of the wrong type (a list)
     let server = Uuid::new_v4();
-    let _: i64 = redis::cmd("LPUSH").arg(format!("vezha:telemetry:{server}")).arg("x").query_async(&mut r).await.unwrap();
-    out.push(format!("RR.wrong-type-list | got={}", read_text(crate::read_telemetry_from_redis(&cache, server).await)));
+    let _: i64 = redis::cmd("LPUSH")
+        .arg(format!("vezha:telemetry:{server}"))
+        .arg("x")
+        .query_async(&mut r)
+        .await
+        .unwrap();
+    out.push(format!(
+        "RR.wrong-type-list | got={}",
+        read_text(crate::read_telemetry_from_redis(&cache, server).await)
+    ));
     // the live stream frame, a miss and a hit
     let server = Uuid::new_v4();
     let frame = |e: axum::response::sse::Event| async move {
         use axum::response::IntoResponse;
-        let response = axum::response::sse::Sse::new(futures_util::stream::iter([Ok::<_, std::convert::Infallible>(e)])).into_response();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let response = axum::response::sse::Sse::new(futures_util::stream::iter([Ok::<
+            _,
+            std::convert::Infallible,
+        >(e)]))
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let mut text = String::from_utf8(bytes.to_vec()).unwrap();
         if let Some(at) = text.find("\"timestamp\":\"") {
             let from = at + 13;
@@ -154,11 +208,23 @@ async fn plain_transcript() -> Vec<String> {
         }
         text
     };
-    let sections = crate::http::telemetry_live::TelemetrySections { processes: true, services: true, containers: true, web_stats: true, stream_web: true };
+    let sections = crate::http::telemetry_live::TelemetrySections {
+        processes: true,
+        services: true,
+        containers: true,
+        web_stats: true,
+        stream_web: true,
+    };
     let miss = frame(crate::build_sse_event(&hub, &cache, server, sections, true).await).await;
     out.push(format!("RS.miss | frame={miss:?}"));
     put(&mut r, server, sample(10).encode_to_vec()).await;
-    let sections = crate::http::telemetry_live::TelemetrySections { processes: true, services: true, containers: true, web_stats: true, stream_web: true };
+    let sections = crate::http::telemetry_live::TelemetrySections {
+        processes: true,
+        services: true,
+        containers: true,
+        web_stats: true,
+        stream_web: true,
+    };
     let hit = frame(crate::build_sse_event(&hub, &cache, server, sections, true).await).await;
     out.push(format!("RS.hit | frame={hit:?}"));
     // ---- the hello claims, two replicas over one real server
@@ -179,11 +245,26 @@ async fn plain_transcript() -> Vec<String> {
         let a = one.admit(server, &nonce, T0 + delta).await;
         let b = two.admit_closed(server, &nonce, T0 + delta).await;
         let c = one.admit(server, &nonce, T0 + delta).await;
-        let key = format!("vezha:hello-nonce:{server}:{}", hex::encode(&Sha256::digest(nonce.as_bytes())[..16]));
-        let ttl: i64 = redis::cmd("TTL").arg(&key).query_async(&mut r).await.unwrap();
-        let value: String = redis::cmd("GET").arg(&key).query_async(&mut r).await.unwrap_or_default();
+        let key = format!(
+            "vezha:hello-nonce:{server}:{}",
+            hex::encode(&Sha256::digest(nonce.as_bytes())[..16])
+        );
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(&key)
+            .query_async(&mut r)
+            .await
+            .unwrap();
+        let value: String = redis::cmd("GET")
+            .arg(&key)
+            .query_async(&mut r)
+            .await
+            .unwrap_or_default();
         let nkeys: usize = {
-            let keys: Vec<String> = redis::cmd("KEYS").arg(format!("vezha:hello-nonce:{server}:*")).query_async(&mut r).await.unwrap();
+            let keys: Vec<String> = redis::cmd("KEYS")
+                .arg(format!("vezha:hello-nonce:{server}:*"))
+                .query_async(&mut r)
+                .await
+                .unwrap();
             keys.len()
         };
         out.push(format!(
@@ -201,21 +282,42 @@ async fn plain_transcript() -> Vec<String> {
     let (s1, s2) = (Uuid::new_v4(), Uuid::new_v4());
     let g = guard(seam::connect(&url()).await);
     let a = g.admit(s1, nonce, T0).await;
-    let b = guard(seam::connect(&url()).await).admit_closed(s2, nonce, T0).await;
-    out.push(format!("RH.same-nonce-other-server | {} {}", v_open(a), v_closed(b)));
+    let b = guard(seam::connect(&url()).await)
+        .admit_closed(s2, nonce, T0)
+        .await;
+    out.push(format!(
+        "RH.same-nonce-other-server | {} {}",
+        v_open(a),
+        v_closed(b)
+    ));
     let server = Uuid::new_v4();
-    let a = guard(seam::connect(&url()).await).admit(server, "expiring", T0).await;
-    let key = format!("vezha:hello-nonce:{server}:{}", hex::encode(&Sha256::digest(b"expiring")[..16]));
-    let _: i64 = redis::cmd("PEXPIRE").arg(&key).arg(50).query_async(&mut r).await.unwrap();
+    let a = guard(seam::connect(&url()).await)
+        .admit(server, "expiring", T0)
+        .await;
+    let key = format!(
+        "vezha:hello-nonce:{server}:{}",
+        hex::encode(&Sha256::digest(b"expiring")[..16])
+    );
+    let _: i64 = redis::cmd("PEXPIRE")
+        .arg(&key)
+        .arg(50)
+        .query_async(&mut r)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let c = guard(seam::connect(&url()).await).admit_closed(server, "expiring", T0).await;
+    let c = guard(seam::connect(&url()).await)
+        .admit_closed(server, "expiring", T0)
+        .await;
     out.push(format!("RH.after-expiry | {} {}", v_open(a), v_closed(c)));
     out
 }
 
 fn compare(lines: &[String]) -> Vec<String> {
     let golden = include_str!("qa_o2b_real_golden.txt");
-    let by_id: std::collections::HashMap<&str, &str> = golden.lines().map(|l| (l.split(" | ").next().unwrap_or(l), l)).collect();
+    let by_id: std::collections::HashMap<&str, &str> = golden
+        .lines()
+        .map(|l| (l.split(" | ").next().unwrap_or(l), l))
+        .collect();
     let known: std::collections::HashMap<&str, &str> = KNOWN.iter().copied().collect();
     let mut diffs = Vec::new();
     for line in lines {
@@ -250,7 +352,12 @@ async fn qa_o2b_real_redis_differential_against_the_old_transcript() {
         return;
     }
     let diffs = compare(&lines);
-    assert!(diffs.is_empty(), "{} differences from the code before O2b:\n{}", diffs.len(), diffs.join("\n"));
+    assert!(
+        diffs.is_empty(),
+        "{} differences from the code before O2b:\n{}",
+        diffs.len(),
+        diffs.join("\n")
+    );
 }
 
 // ------------------------------------------------------------------------------------------------ the faults
@@ -265,7 +372,11 @@ async fn fault_case(id: &str, connect_first: bool, setup: &[&[&str]], undo: &[&[
             guard(seam::connect(&url()).await),
         )
     }
-    let pre = if connect_first { Some(make().await) } else { None };
+    let pre = if connect_first {
+        Some(make().await)
+    } else {
+        None
+    };
     for cmd in setup {
         if let Some(name) = cmd[0].strip_prefix('!') {
             // a command that blocks the server: on a connection of its own
@@ -335,17 +446,71 @@ async fn qa_o2b_real_redis_faults_through_both_versions() {
     }
     let mut out = Vec::new();
     out.push(fault_case("RF.healthy", true, &[], &[]).await);
-    out.push(fault_case("RF.oom", true, &[&["CONFIG", "SET", "maxmemory-policy", "noeviction"], &["CONFIG", "SET", "maxmemory", "1"]], &[&["CONFIG", "SET", "maxmemory", "0"]]).await);
-    out.push(fault_case("RF.readonly", true, &[&["REPLICAOF", "192.0.2.1", "6379"]], &[&["REPLICAOF", "NO", "ONE"]]).await);
-    out.push(fault_case("RF.noauth-new-connections", false, &[&["CONFIG", "SET", "requirepass", "qa-fault-pass"]], &[&["AUTH", "qa-fault-pass"], &["CONFIG", "SET", "requirepass", ""]]).await);
+    out.push(
+        fault_case(
+            "RF.oom",
+            true,
+            &[
+                &["CONFIG", "SET", "maxmemory-policy", "noeviction"],
+                &["CONFIG", "SET", "maxmemory", "1"],
+            ],
+            &[&["CONFIG", "SET", "maxmemory", "0"]],
+        )
+        .await,
+    );
+    out.push(
+        fault_case(
+            "RF.readonly",
+            true,
+            &[&["REPLICAOF", "192.0.2.1", "6379"]],
+            &[&["REPLICAOF", "NO", "ONE"]],
+        )
+        .await,
+    );
+    out.push(
+        fault_case(
+            "RF.noauth-new-connections",
+            false,
+            &[&["CONFIG", "SET", "requirepass", "qa-fault-pass"]],
+            &[
+                &["AUTH", "qa-fault-pass"],
+                &["CONFIG", "SET", "requirepass", ""],
+            ],
+        )
+        .await,
+    );
     // CLIENT PAUSE ... WRITE: writes block for 3 s, reads are served
-    out.push(fault_case("RF.pause-write-3s", true, &[&["CLIENT", "PAUSE", "3000", "WRITE"]], &[]).await);
+    out.push(
+        fault_case(
+            "RF.pause-write-3s",
+            true,
+            &[&["CLIENT", "PAUSE", "3000", "WRITE"]],
+            &[],
+        )
+        .await,
+    );
     tokio::time::sleep(Duration::from_secs(4)).await;
     // the server is frozen for 4 s (DEBUG SLEEP) with the connections ESTABLISHED
-    out.push(fault_case("RF.debug-sleep-4s-established", true, &[&["!DEBUG", "SLEEP", "4"]], &[]).await);
+    out.push(
+        fault_case(
+            "RF.debug-sleep-4s-established",
+            true,
+            &[&["!DEBUG", "SLEEP", "4"]],
+            &[],
+        )
+        .await,
+    );
     tokio::time::sleep(Duration::from_secs(4)).await;
     // and with the connections made while it is frozen
-    out.push(fault_case("RF.debug-sleep-4s-new-connections", false, &[&["!DEBUG", "SLEEP", "4"]], &[]).await);
+    out.push(
+        fault_case(
+            "RF.debug-sleep-4s-new-connections",
+            false,
+            &[&["!DEBUG", "SLEEP", "4"]],
+            &[],
+        )
+        .await,
+    );
     tokio::time::sleep(Duration::from_secs(4)).await;
     if let Ok(path) = std::env::var("QA_O2B_OUT") {
         std::fs::write(format!("{path}.faults"), out.join("\n") + "\n").unwrap();

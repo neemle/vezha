@@ -314,7 +314,11 @@ fn show_arg(arg: &[u8]) -> String {
     if printable(arg) && arg.len() <= 120 {
         format!("{:?}", String::from_utf8_lossy(arg))
     } else {
-        format!("<{} bytes sha {}>", arg.len(), &hex::encode(Sha256::digest(arg))[..8])
+        format!(
+            "<{} bytes sha {}>",
+            arg.len(),
+            &hex::encode(Sha256::digest(arg))[..8]
+        )
     }
 }
 
@@ -440,20 +444,53 @@ fn replies() -> Vec<(&'static str, Act)> {
         ("status-queued", raw("+QUEUED\r\n")),
         ("int-1", raw(":1\r\n")),
         ("array-empty", raw("*0\r\n")),
-        ("err-generic", raw("-ERR something QASECRET-aB3dE5gH7j was refused\r\n")),
-        ("err-oom", raw("-OOM command not allowed when used memory > 'maxmemory'.\r\n")),
-        ("err-readonly", raw("-READONLY You can't write against a read only replica.\r\n")),
+        (
+            "err-generic",
+            raw("-ERR something QASECRET-aB3dE5gH7j was refused\r\n"),
+        ),
+        (
+            "err-oom",
+            raw("-OOM command not allowed when used memory > 'maxmemory'.\r\n"),
+        ),
+        (
+            "err-readonly",
+            raw("-READONLY You can't write against a read only replica.\r\n"),
+        ),
         ("err-noauth", raw("-NOAUTH Authentication required.\r\n")),
-        ("err-loading", raw("-LOADING Redis is loading the dataset in memory\r\n")),
-        ("err-misconf", raw("-MISCONF Redis is configured to save RDB snapshots\r\n")),
-        ("err-wrongtype", raw("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")),
+        (
+            "err-loading",
+            raw("-LOADING Redis is loading the dataset in memory\r\n"),
+        ),
+        (
+            "err-misconf",
+            raw("-MISCONF Redis is configured to save RDB snapshots\r\n"),
+        ),
+        (
+            "err-wrongtype",
+            raw("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"),
+        ),
         ("err-busy", raw("-BUSY Redis is busy running a script.\r\n")),
-        ("err-unknown-code", raw("-QAFOO secret-looking-text QASECRET-zZ9yY8xX7w\r\n")),
-        ("err-lowercase-code", raw("-err lower case QASECRET-kK1jJ2hH3g\r\n")),
+        (
+            "err-unknown-code",
+            raw("-QAFOO secret-looking-text QASECRET-zZ9yY8xX7w\r\n"),
+        ),
+        (
+            "err-lowercase-code",
+            raw("-err lower case QASECRET-kK1jJ2hH3g\r\n"),
+        ),
         ("err-empty", raw("-\r\n")),
-        ("err-unicode-code", Act::Raw("-\u{c9}RR unicode \u{2603}\r\n".as_bytes().to_vec())),
-        ("err-64k", Act::Raw(long_error("ERR", "QASECRET-LongLongLong ", 65_536))),
-        ("garbage", Act::Raw(b"\x00\x01\x02junk without crlf".to_vec())),
+        (
+            "err-unicode-code",
+            Act::Raw("-\u{c9}RR unicode \u{2603}\r\n".as_bytes().to_vec()),
+        ),
+        (
+            "err-64k",
+            Act::Raw(long_error("ERR", "QASECRET-LongLongLong ", 65_536)),
+        ),
+        (
+            "garbage",
+            Act::Raw(b"\x00\x01\x02junk without crlf".to_vec()),
+        ),
         ("garbage-crlf", raw("@@@ not resp\r\n")),
         ("resp3-map", raw("%1\r\n+a\r\n:1\r\n")),
         ("partial-bulk-close", Act::Half(b"$10\r\nabc".to_vec())),
@@ -485,8 +522,7 @@ async fn write_case(id: &str, bytes: usize, act: Act) -> String {
     let line = format!(
         "{id} | done={} | cmds={} | dropped={} | t={}{}",
         done.is_some(),
-        show_cmds(&cmds)
-            .replace(&server.to_string(), "<S>"),
+        show_cmds(&cmds).replace(&server.to_string(), "<S>"),
         hub.tunnel_relay_stats().redis_publish_dropped,
         timed_bucket(&act, took),
         logs_since(mark),
@@ -522,7 +558,12 @@ async fn write_sequence_case(id: &str, n: usize, act: Act) -> String {
 fn read_text(got: Option<crate::proto::v1::TelemetrySample>) -> String {
     match got {
         None => "None".to_string(),
-        Some(s) => format!("Some(seq={} metrics={} len={})", s.seq, s.metrics.len(), s.metrics.iter().map(|m| m.metric_key.len()).sum::<usize>()),
+        Some(s) => format!(
+            "Some(seq={} metrics={} len={})",
+            s.seq,
+            s.metrics.len(),
+            s.metrics.iter().map(|m| m.metric_key.len()).sum::<usize>()
+        ),
     }
 }
 
@@ -549,8 +590,11 @@ async fn read_case(id: &str, stored: Option<Vec<u8>>, act: Act) -> String {
 
 async fn frame_of(event: axum::response::sse::Event) -> String {
     use axum::response::IntoResponse;
-    let response = axum::response::sse::Sse::new(futures_util::stream::iter([Ok::<_, std::convert::Infallible>(event)]))
-        .into_response();
+    let response = axum::response::sse::Sse::new(futures_util::stream::iter([Ok::<
+        _,
+        std::convert::Infallible,
+    >(event)]))
+    .into_response();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("the frame");
@@ -719,7 +763,10 @@ async fn reconnect_case(id: &str, cut: bool, down_ms: u64) -> String {
         // the bucket of the first success measured from the cut, in whole seconds, rounded up to 1 s
         format!("{}s", d.as_secs() + 1)
     });
-    format!("{id} | before={before} | answers={answers} | slowest={} | first_ok<={first_ok}", bucket(slowest))
+    format!(
+        "{id} | before={before} | answers={answers} | slowest={} | first_ok<={first_ok}",
+        bucket(slowest)
+    )
 }
 
 // ------------------------------------------------------------------------------------------------ the transcript
@@ -742,7 +789,14 @@ async fn transcript() -> Vec<String> {
     }
     // ---- the telemetry write to a Redis that answers nothing, or too late, several times in a row (the PublishGate's pause)
     out.push(write_sequence_case("W.sequence-mute-x4", 4, Act::Mute).await);
-    out.push(write_sequence_case("W.sequence-delay3s-x3", 3, Act::Delay(3000, Box::new(Act::Model))).await);
+    out.push(
+        write_sequence_case(
+            "W.sequence-delay3s-x3",
+            3,
+            Act::Delay(3000, Box::new(Act::Model)),
+        )
+        .await,
+    );
     out.push(write_sequence_case("W.sequence-err-x4", 4, Act::Raw(b"-ERR x\r\n".to_vec())).await);
     out.push(write_sequence_case("W.sequence-close-x4", 4, Act::Close).await);
     // ---- the telemetry read
@@ -764,7 +818,18 @@ async fn transcript() -> Vec<String> {
             b
         };
         out.push(read_case("R.truncated-protobuf", Some(truncated), Act::Model).await);
-        out.push(read_case("R.valid-sample-with-unknown-field", Some({ let mut b = hit(5); b.extend([0xa8, 0x06, 0x01]); b }), Act::Model).await);
+        out.push(
+            read_case(
+                "R.valid-sample-with-unknown-field",
+                Some({
+                    let mut b = hit(5);
+                    b.extend([0xa8, 0x06, 0x01]);
+                    b
+                }),
+                Act::Model,
+            )
+            .await,
+        );
         for (name, act) in replies() {
             out.push(read_case(&format!("R.reply-{name}"), Some(hit(10)), act).await);
         }
@@ -794,11 +859,25 @@ async fn transcript() -> Vec<String> {
         ("ts-plus-121", s(12), "t+121".into(), 121),
         ("ts-min", s(13), "tmin".into(), i64::MIN / 2),
         ("ts-max", s(14), "tmax".into(), i64::MAX / 2),
-        ("same-nonce-other-server", s(15), "fresh-nonce-0001".into(), 0),
+        (
+            "same-nonce-other-server",
+            s(15),
+            "fresh-nonce-0001".into(),
+            0,
+        ),
         ("key-like-nonce", s(16), "vezha:hello-nonce:x:y".into(), 0),
     ];
     for (name, server, nonce, delta) in vectors {
-        out.push(claim_case(&format!("H.vector-{name}"), server, &nonce, delta, Act::Model).await);
+        out.push(
+            claim_case(
+                &format!("H.vector-{name}"),
+                server,
+                &nonce,
+                delta,
+                Act::Model,
+            )
+            .await,
+        );
     }
     for (name, act) in replies() {
         out.push(claim_case(&format!("H.reply-{name}"), s(99), "reply-nonce", 0, act).await);
@@ -858,7 +937,9 @@ async fn transcript() -> Vec<String> {
             hub.tunnel_relay_stats().redis_publish_dropped,
             read_text(got)
         ));
-        let frame = frame_of(crate::build_sse_event(&hub, &seam::none(), server, SECTIONS, true).await).await;
+        let frame =
+            frame_of(crate::build_sse_event(&hub, &seam::none(), server, SECTIONS, true).await)
+                .await;
         out.push(format!("S.no-cache | frame={frame:?}"));
     }
     out
@@ -890,10 +971,7 @@ fn compare(prefixes: &[&str], transcript: &[String]) -> Vec<String> {
         }
     }
     for id in by_id.keys() {
-        if !transcript
-            .iter()
-            .any(|l| l.split(" | ").next() == Some(id))
-        {
+        if !transcript.iter().any(|l| l.split(" | ").next() == Some(id)) {
             diffs.push(format!("{id}: in the golden, not produced"));
         }
     }
@@ -918,16 +996,32 @@ const KNOWN: &[(&str, &str)] = &[
         "R.reply-nil | got=None | cmds=[\"GET\" \"vezha:telemetry:<S>\"] | t=-",
     ),
     ("S.miss", "S.miss | frame=\": no data\\n\\n\""),
-    ("C.refused-port", "C.refused-port | state=not-connected | vtime=<3s"),
-    ("C.refused-port-url", "C.refused-port-url | state=not-connected | vtime=<3s"),
-    ("C.mute-server", "C.mute-server | state=not-connected | vtime=<3s"),
-    ("C.handshake-wrongpass", "C.handshake-wrongpass | state=not-connected | vtime=<3s"),
-    ("C.unresolvable-host", "C.unresolvable-host | state=not-connected | vtime=<3s"),
+    (
+        "C.refused-port",
+        "C.refused-port | state=not-connected | vtime=<3s",
+    ),
+    (
+        "C.refused-port-url",
+        "C.refused-port-url | state=not-connected | vtime=<3s",
+    ),
+    (
+        "C.mute-server",
+        "C.mute-server | state=not-connected | vtime=<3s",
+    ),
+    (
+        "C.handshake-wrongpass",
+        "C.handshake-wrongpass | state=not-connected | vtime=<3s",
+    ),
+    (
+        "C.unresolvable-host",
+        "C.unresolvable-host | state=not-connected | vtime=<3s",
+    ),
 ];
 
 fn write_out(suffix: &str, lines: &[String]) -> bool {
     if let Ok(path) = std::env::var("QA_O2B_OUT") {
-        std::fs::write(format!("{path}{suffix}"), lines.join("\n") + "\n").expect("write the transcript");
+        std::fs::write(format!("{path}{suffix}"), lines.join("\n") + "\n")
+            .expect("write the transcript");
         return true;
     }
     false
@@ -953,12 +1047,16 @@ async fn qa_o2b_diff_the_call_sites_against_the_old_transcript() {
 /// 118 s in the dev's measurement). What the tip must do: ONE failed read after a cut, a refused port fails at once, and the first read after
 /// the port answers again is a sample.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_call_after_the_return() {
+async fn qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_call_after_the_return()
+ {
     let healthy = reconnect_case("X.healthy", false, 0).await;
     let cut = reconnect_case("X.cut-server-stays-up", true, 0).await;
     let down = reconnect_case("X.cut-and-down-1200ms", true, 1200).await;
     let long = reconnect_case("X.cut-and-down-3s", true, 3000).await;
-    write_out(".reconnect", &[healthy.clone(), cut.clone(), down.clone(), long.clone()]);
+    write_out(
+        ".reconnect",
+        &[healthy.clone(), cut.clone(), down.clone(), long.clone()],
+    );
     let answers = |line: &str| {
         line.split(" | ")
             .find_map(|part| part.strip_prefix("answers="))
@@ -998,26 +1096,39 @@ async fn qa_o2b_diff_the_connect_on_paused_time() {
     };
     let srv = Srv::start(script(|_| Act::Model)).await;
     let mute = Srv::start(script(|_| Act::Model)).await;
-    mute.st.mute_all.store(true, std::sync::atomic::Ordering::Relaxed);
+    mute.st
+        .mute_all
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let noauth = Srv::start(script(|_| Act::Model)).await;
-    *noauth.st.handshake_reply.lock().unwrap() = Some(b"-NOAUTH Authentication required.\r\n".to_vec());
+    *noauth.st.handshake_reply.lock().unwrap() =
+        Some(b"-NOAUTH Authentication required.\r\n".to_vec());
     let wrongpass = Srv::start(script(|_| Act::Model)).await;
-    *wrongpass.st.handshake_reply.lock().unwrap() = Some(b"-WRONGPASS invalid username-password pair QASECRET-pw\r\n".to_vec());
+    *wrongpass.st.handshake_reply.lock().unwrap() =
+        Some(b"-WRONGPASS invalid username-password pair QASECRET-pw\r\n".to_vec());
     let inputs: Vec<(&str, String)> = vec![
         ("C.refused-port", format!("127.0.0.1:{refused}")),
         ("C.refused-port-url", format!("redis://127.0.0.1:{refused}")),
         ("C.working-bare", format!("127.0.0.1:{}", srv.port)),
         ("C.working-url", srv.url()),
         ("C.working-url-with-db", format!("{}/2", srv.url())),
-        ("C.working-url-with-user-password", format!("redis://user:QASECRET-pw@127.0.0.1:{}/1", srv.port)),
+        (
+            "C.working-url-with-user-password",
+            format!("redis://user:QASECRET-pw@127.0.0.1:{}/1", srv.port),
+        ),
         ("C.mute-server", format!("127.0.0.1:{}", mute.port)),
         ("C.handshake-noauth", format!("127.0.0.1:{}", noauth.port)),
-        ("C.handshake-wrongpass", format!("redis://u:QASECRET-pw@127.0.0.1:{}", wrongpass.port)),
+        (
+            "C.handshake-wrongpass",
+            format!("redis://u:QASECRET-pw@127.0.0.1:{}", wrongpass.port),
+        ),
         ("C.unparsable-bracket", "redis://[::1".to_string()),
         ("C.unparsable-scheme", "rediss://127.0.0.1:1".to_string()),
         ("C.unparsable-port", "127.0.0.1:99999".to_string()),
         ("C.empty", String::new()),
-        ("C.unresolvable-host", "qa-no-such-host.invalid:6379".to_string()),
+        (
+            "C.unresolvable-host",
+            "qa-no-such-host.invalid:6379".to_string(),
+        ),
         ("C.unix-scheme", "unix:///nonexistent.sock".to_string()),
     ];
     for (id, addr) in inputs {
@@ -1093,7 +1204,11 @@ async fn qa_o2b_a_redis_that_answers_too_late_pauses_the_telemetry_write_at_the_
     publish_telemetry_to_redis(&hub, &cache, server, &sample).await;
     let started = std::time::Instant::now();
     publish_telemetry_to_redis(&hub, &cache, server, &sample).await;
-    assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(hub.tunnel_relay_stats().redis_publish_dropped, 2);
 }
 
@@ -1128,7 +1243,10 @@ async fn qa_o2b_the_runtime_state_builds_its_replay_guard_over_the_cache_it_is_g
     assert_eq!(srv.commands().len(), 2, "both claims reached the server");
     // a deployment with no shared layer: the local layer alone, in both modes
     let alone = replica(seam::none());
-    assert_eq!(alone.hello_replay().admit(server, "qa-n", now).await, Ok(()));
+    assert_eq!(
+        alone.hello_replay().admit(server, "qa-n", now).await,
+        Ok(())
+    );
     assert_eq!(
         alone.hello_replay().admit_closed(server, "qa-m", now).await,
         Ok(())

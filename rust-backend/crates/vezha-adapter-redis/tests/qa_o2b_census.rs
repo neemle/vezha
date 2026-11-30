@@ -315,7 +315,10 @@ fn the_classification_follows_the_declarations_not_the_file_names() {
         .into_iter()
         .find(|(rel, _)| rel == "main.rs")
         .expect("main.rs is production");
-    assert!(main.contains(&squash("fn main")), "the tail of main.rs is read");
+    assert!(
+        main.contains(&squash("fn main")),
+        "the tail of main.rs is read"
+    );
 }
 
 #[test]
@@ -328,7 +331,10 @@ fn an_inline_test_module_is_cut_and_the_code_after_it_is_kept() {
     let gated = production_text("#[cfg(test)]\nfn only_in_tests() {}\nfn production() {}\n");
     assert!(gated.contains("production") && gated.contains("only_in_tests"));
     // comments are not code
-    assert!(!production_text("// vezha:telemetry:x\nfn a() {}\n/* redis::cmd */\n").contains("redis::cmd"));
+    assert!(
+        !production_text("// vezha:telemetry:x\nfn a() {}\n/* redis::cmd */\n")
+            .contains("redis::cmd")
+    );
     assert!(production_text("let url = \"http://x\"; fn kept() {}").contains("kept"));
 }
 

@@ -76,7 +76,8 @@ impl tracing::Subscriber for Recorder {
 fn install() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        tracing::subscriber::set_global_default(Recorder).expect("the only global subscriber of this test binary");
+        tracing::subscriber::set_global_default(Recorder)
+            .expect("the only global subscriber of this test binary");
     });
 }
 
@@ -100,7 +101,9 @@ impl Server {
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { return };
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
                 let reply = reply.clone();
                 let handshake = handshake.clone();
                 tokio::spawn(async move {
@@ -112,14 +115,26 @@ impl Server {
                         if read.read_line(&mut line).await.unwrap_or(0) == 0 {
                             return;
                         }
-                        let Some(count) = line.trim_end().strip_prefix('*').and_then(|n| n.parse::<usize>().ok()) else { continue };
+                        let Some(count) = line
+                            .trim_end()
+                            .strip_prefix('*')
+                            .and_then(|n| n.parse::<usize>().ok())
+                        else {
+                            continue;
+                        };
                         let mut name = String::new();
                         for n in 0..count {
                             line.clear();
                             if read.read_line(&mut line).await.unwrap_or(0) == 0 {
                                 return;
                             }
-                            let Some(len) = line.trim_end().strip_prefix('$').and_then(|n| n.parse::<usize>().ok()) else { return };
+                            let Some(len) = line
+                                .trim_end()
+                                .strip_prefix('$')
+                                .and_then(|n| n.parse::<usize>().ok())
+                            else {
+                                return;
+                            };
                             let mut buf = vec![0u8; len + 2];
                             if read.read_exact(&mut buf).await.is_err() {
                                 return;
@@ -184,7 +199,15 @@ fn assert_clean(what: &str, from: usize, returned: &[String], password: &str) {
     let logged = since(from);
     let all: Vec<&String> = logged.iter().chain(returned.iter()).collect();
     for text in all {
-        for needle in [SECRET, password, "vezha:telemetry", "vezha:hello-nonce", "user:", "?password", "#frag"] {
+        for needle in [
+            SECRET,
+            password,
+            "vezha:telemetry",
+            "vezha:hello-nonce",
+            "user:",
+            "?password",
+            "#frag",
+        ] {
             assert!(
                 !text.contains(needle),
                 "{what}: `{needle}` reached a line or an error text: {text}"
@@ -227,60 +250,119 @@ async fn qa_o2b_no_planted_secret_reaches_a_log_line_or_an_error_text_on_any_pat
     // ---- every command against every reply of a server
     let replies: Vec<(&str, Reply)> = vec![
         ("err-generic", raw(&format!("-ERR {SECRET}-text-1\r\n"))),
-        ("err-wrongpass", raw(&format!("-WRONGPASS invalid username-password pair {SECRET}-2\r\n"))),
-        ("err-noauth", raw(&format!("-NOAUTH Authentication required. {SECRET}-3\r\n"))),
-        ("err-unknown-code", raw(&format!("-{SECRET}-CODE some text {SECRET}-4\r\n"))),
-        ("err-code-with-digits", raw("-SKLIVEABC123DEF4567X token\r\n")),
+        (
+            "err-wrongpass",
+            raw(&format!(
+                "-WRONGPASS invalid username-password pair {SECRET}-2\r\n"
+            )),
+        ),
+        (
+            "err-noauth",
+            raw(&format!("-NOAUTH Authentication required. {SECRET}-3\r\n")),
+        ),
+        (
+            "err-unknown-code",
+            raw(&format!("-{SECRET}-CODE some text {SECRET}-4\r\n")),
+        ),
+        (
+            "err-code-with-digits",
+            raw("-SKLIVEABC123DEF4567X token\r\n"),
+        ),
         ("err-lowercase", raw(&format!("-err {SECRET}-5\r\n"))),
-        ("err-unicode", Reply::Raw(format!("-\u{c9}RR \u{2603} {SECRET}-6\r\n").into_bytes())),
+        (
+            "err-unicode",
+            Reply::Raw(format!("-\u{c9}RR \u{2603} {SECRET}-6\r\n").into_bytes()),
+        ),
         ("err-64k", long("ERR", 65_536)),
         ("err-64k-unknown", long(SECRET, 65_536)),
         ("status-secret", raw(&format!("+{SECRET}-status\r\n"))),
-        ("bulk-secret", raw(&format!("${}\r\n{SECRET}-bulk-reply\r\n", SECRET.len() + 11))),
+        (
+            "bulk-secret",
+            raw(&format!(
+                "${}\r\n{SECRET}-bulk-reply\r\n",
+                SECRET.len() + 11
+            )),
+        ),
         ("int", raw(&format!(":{}\r\n", 12345))),
-        ("array-secret", raw(&format!("*1\r\n${}\r\n{SECRET}-in-an-array\r\n", SECRET.len() + 12))),
-        ("garbage", Reply::Raw(format!("@@@ {SECRET} not resp\r\n").into_bytes())),
-        ("garbage-binary", Reply::Raw(b"\x00\x01\x02QASECRET-bin".to_vec())),
+        (
+            "array-secret",
+            raw(&format!(
+                "*1\r\n${}\r\n{SECRET}-in-an-array\r\n",
+                SECRET.len() + 12
+            )),
+        ),
+        (
+            "garbage",
+            Reply::Raw(format!("@@@ {SECRET} not resp\r\n").into_bytes()),
+        ),
+        (
+            "garbage-binary",
+            Reply::Raw(b"\x00\x01\x02QASECRET-bin".to_vec()),
+        ),
         ("close", Reply::Close),
     ];
     for (name, reply) in replies {
         let server = Server::start(reply, None).await;
         let from = mark();
-        let addr = format!("redis://{userinfo}@127.0.0.1:{}/3?password={password}#frag", server.port);
-        let cache = RedisCache::connect(&addr).await.expect("an address that parses");
+        let addr = format!(
+            "redis://{userinfo}@127.0.0.1:{}/3?password={password}#frag",
+            server.port
+        );
+        let cache = RedisCache::connect(&addr)
+            .await
+            .expect("an address that parses");
         let returned = three_calls(&cache).await;
         assert_clean(name, from, &returned, password);
         // the Debug of the cache itself
         let debug = format!("{cache:?}");
-        assert!(!debug.contains(password) && !debug.contains("127.0.0.1"), "{debug}");
+        assert!(
+            !debug.contains(password) && !debug.contains("127.0.0.1"),
+            "{debug}"
+        );
     }
 
     // ---- a mute server on a command (the timeout text), with a short bound
     let server = Server::start(Reply::Mute, None).await;
     let from = mark();
     let addr = format!("redis://{userinfo}@127.0.0.1:{}", server.port);
-    let cache = RedisCache::connect(&addr).await.unwrap().with_timeout(Duration::from_millis(300));
+    let cache = RedisCache::connect(&addr)
+        .await
+        .unwrap()
+        .with_timeout(Duration::from_millis(300));
     let returned = three_calls(&cache).await;
     assert_clean("mute", from, &returned, password);
 
     // ---- the connect itself: a handshake that refuses the password (the reply holds a secret), a refused port, a mute server
     let wrongpass = Server::start(
         raw("+OK\r\n"),
-        Some(format!("-WRONGPASS invalid username-password pair {SECRET}-handshake\r\n").into_bytes()),
+        Some(
+            format!("-WRONGPASS invalid username-password pair {SECRET}-handshake\r\n")
+                .into_bytes(),
+        ),
     )
     .await;
     let from = mark();
-    let cache = RedisCache::connect(&format!("redis://{userinfo}@127.0.0.1:{}/2?password={password}#frag", wrongpass.port))
-        .await
-        .expect("parses");
+    let cache = RedisCache::connect(&format!(
+        "redis://{userinfo}@127.0.0.1:{}/2?password={password}#frag",
+        wrongpass.port
+    ))
+    .await
+    .expect("parses");
     let returned = three_calls(&cache).await;
     assert!(!cache.is_connected());
     // let the background loop log failures 2, 4 and 8 (pauses 250 ms, 500 ms, 1 s, 2 s)
     tokio::time::sleep(Duration::from_secs(9)).await;
-    assert_clean("handshake refused (and the background loop)", from, &returned, password);
+    assert_clean(
+        "handshake refused (and the background loop)",
+        from,
+        &returned,
+        password,
+    );
     let loop_lines = since(from);
     assert!(
-        loop_lines.iter().any(|l| l.contains("retrying in the background")),
+        loop_lines
+            .iter()
+            .any(|l| l.contains("retrying in the background")),
         "the loop logged: {loop_lines:#?}"
     );
     drop(cache);
@@ -290,7 +372,11 @@ async fn qa_o2b_no_planted_secret_reaches_a_log_line_or_an_error_text_on_any_pat
         l.local_addr().unwrap().port()
     };
     let from = mark();
-    let cache = RedisCache::connect(&format!("redis://{userinfo}@127.0.0.1:{refused}/2?password={password}#frag")).await.expect("parses");
+    let cache = RedisCache::connect(&format!(
+        "redis://{userinfo}@127.0.0.1:{refused}/2?password={password}#frag"
+    ))
+    .await
+    .expect("parses");
     let returned = three_calls(&cache).await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_clean("refused port", from, &returned, password);
@@ -299,7 +385,9 @@ async fn qa_o2b_no_planted_secret_reaches_a_log_line_or_an_error_text_on_any_pat
     let mute = Server::start(Reply::Mute, Some(Vec::new())).await;
     let from = mark();
     // a mute handshake: the reply of AUTH never comes (the server answers nothing at all to the handshake)
-    let cache = RedisCache::connect(&format!("redis://{userinfo}@127.0.0.1:{}", mute.port)).await.expect("parses");
+    let cache = RedisCache::connect(&format!("redis://{userinfo}@127.0.0.1:{}", mute.port))
+        .await
+        .expect("parses");
     let returned = three_calls(&cache).await;
     assert_clean("mute handshake", from, &returned, password);
     drop(cache);
@@ -310,13 +398,28 @@ async fn qa_o2b_no_planted_secret_reaches_a_log_line_or_an_error_text_on_any_pat
     assert!(RedisCache::connect(&bad).await.is_none());
     assert_clean("unparsable address", from, &[], password);
     let from = mark();
-    assert!(RedisCache::connect(&format!("rediss://{userinfo}@127.0.0.1:1/0?password={password}")).await.is_none());
+    assert!(
+        RedisCache::connect(&format!(
+            "rediss://{userinfo}@127.0.0.1:1/0?password={password}"
+        ))
+        .await
+        .is_none()
+    );
     assert_clean("unsupported scheme", from, &[], password);
 
     // ---- the log did say something (a clean log of nothing proves nothing)
-    let everything: HashMap<String, usize> = lines().lock().unwrap().iter().fold(HashMap::new(), |mut m, l| {
-        *m.entry(l.split_whitespace().next().unwrap_or("").to_string()).or_default() += 1;
-        m
-    });
-    assert!(everything.get("WARN").copied().unwrap_or(0) >= 5, "{everything:?}");
+    let everything: HashMap<String, usize> =
+        lines()
+            .lock()
+            .unwrap()
+            .iter()
+            .fold(HashMap::new(), |mut m, l| {
+                *m.entry(l.split_whitespace().next().unwrap_or("").to_string())
+                    .or_default() += 1;
+                m
+            });
+    assert!(
+        everything.get("WARN").copied().unwrap_or(0) >= 5,
+        "{everything:?}"
+    );
 }
