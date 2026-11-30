@@ -5,10 +5,10 @@ every one must be seen by the chains.  Same three chains as scripts/dev/qa-g1h/c
 Paths are the ones of the QA container: BEFORE = main (37a4e387), TIP = the dev tip (e0ceffa1)."""
 import os, shutil, subprocess, re, difflib
 
-BEFORE = '/t/main/rust-backend/crates/vezha-backend/src'
-TIP = '/t/tip/rust-backend/crates/vezha-backend/src'
-WORK = '/w/canA'
-MR = '/t/tip/scripts/dev/move-region.py'
+BEFORE = os.environ.get('QA_BEFORE_ROOT', '/t/main') + '/rust-backend/crates/vezha-backend/src'
+TIP = os.environ.get('QA_TIP_ROOT', '/t/tip') + '/rust-backend/crates/vezha-backend/src'
+WORK = os.environ.get('QA_WORK', '/w/canA')
+MR = os.environ.get('QA_TIP_ROOT', '/t/tip') + '/scripts/dev/move-region.py'
 QP = '/w/qa_purity.py'
 
 if not os.path.isdir(WORK):
@@ -31,7 +31,7 @@ CAN = [
     ('C13', H, 'did not read for the whole bound', 'did not read  for the whole bound', 'ONE more space inside the warning literal'),
     ('C14', H, '#[cfg(test)]\n    pub(crate) async fn tunnel_count', '#[cfg(tesT)]\n    pub(crate) async fn tunnel_count', 'a letter of an attribute (cfg(test)) of a moved method'),
     ('C15', H, 'Ordering::SeqCst);\n            stalled.stall.signal();', 'Ordering::SeqCsT);\n            stalled.stall.signal();', 'a letter of the memory ordering'),
-    ('C16', 'grpc_modes.rs', "the stream's channel stayed full: the messages queued for it (the \\n", "the stream's channel stayed fulI: the messages queued for it (the \\n", 'CONTROL: a letter in the multi-line literal of the UNMOVED root (the file has none in the moved part)'),
+    ('C16', 'grpc_modes.rs', "the stream's channel stayed full: the messages queued for it (the \\" + "\n", "the stream's channel stayed fulI: the messages queued for it (the \\" + "\n", 'CONTROL: a letter in the multi-line literal of the UNMOVED root (the file has none in the moved part)'),
     ('C17', 'grpc_modes.rs', 'pub(crate) fn admit_tunnel_out(', 'pub(crate) fn admit_tunnel_oUt(', 'CONTROL: a letter in the name of admit_tunnel_out (stays in the root)'),
 ]
 WS = [

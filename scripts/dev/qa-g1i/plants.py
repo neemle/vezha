@@ -7,8 +7,8 @@ exactly `count` times is a REFUSAL and nothing is run: a plant that changed noth
 workspace .rs is touched, and the tests run.  The report is the list of the failing tests with the first panic text."""
 import sys, os, re, subprocess, time
 
-BASE = '/t/base'
-TREE = '/t/q'
+BASE = os.environ.get('QA_BASE', '/t/base2')
+TREE = os.environ.get('QA_TREE', '/t/q2')
 S = 'rust-backend/crates/vezha-backend/src/'
 GM = S + 'grpc_modes/'
 HT = GM + 'hub_tunnels.rs'
