@@ -195,3 +195,6 @@ impl AgentHub {
         }
     }
 }
+
+#[cfg(test)]
+mod qa_g1i_tunnels_target_tests;

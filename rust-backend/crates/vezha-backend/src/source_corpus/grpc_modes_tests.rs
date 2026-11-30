@@ -659,6 +659,17 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
             "grpc_modes/hub_commands.rs",
             "async fn deliver_command_result(",
         ),
+        // the live session counts, the remote session tracker, the test-only registry views and tunnel gates and the close
+        // of a stalled tunnel (the tunnels blocks that the O1b work does not touch) stand in `grpc_modes/hub_tunnels.rs`
+        // since G1i (step d6a)
+        ("grpc_modes/hub_tunnels.rs", "async fn live_session_counts("),
+        ("grpc_modes/hub_tunnels.rs", "async fn count_live_sessions("),
+        ("grpc_modes/hub_tunnels.rs", "fn track_remote_session("),
+        ("grpc_modes/hub_tunnels.rs", "async fn pass_tunnel_gate("),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn close_stalled_tunnel(",
+        ),
         // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b), the agent
         // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root since G1f is the
         // tail of its production code, the failure verdict of the bootstrap token (the last production item the
