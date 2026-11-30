@@ -1077,7 +1077,7 @@ fn qa_the_agent_hub_struct_keeps_its_fields_private() {
         .count();
     assert!(
         fields >= 30,
-        "the reader found {fields} fields: it is not reading the struct (32 at G1i QA)"
+        "the reader found {fields} fields: it is not reading the struct (31 at G1i QA)"
     );
     // the reader on planted text
     let planted = "pub struct AgentHub {\n    a: u8,\n    pub(crate) b: u8,\n    c: Vec<u8>,\n}\n";
