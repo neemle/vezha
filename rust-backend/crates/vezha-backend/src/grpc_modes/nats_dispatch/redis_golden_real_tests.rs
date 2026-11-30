@@ -63,7 +63,7 @@ async fn real_redis_golden_the_telemetry_write_leaves_the_key_the_bytes_and_a_tt
 
 #[tokio::test]
 #[ignore = "needs a real Redis: VEZHA_TEST_REDIS_URL"]
-async fn real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_no_sample() {
+async fn real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_the_empty_sample() {
     use prost::Message;
     let mut raw = raw().await;
     let cache = cache().await;
@@ -85,12 +85,12 @@ async fn real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_no_sam
         crate::read_telemetry_from_redis(&cache, server).await,
         Some(sample)
     );
-    // O2b DIFFERENCE (F5, B2): a miss is `None`; before O2b a real Redis answered nil and the read decoded the EMPTY vector as the empty
-    // sample (`Some(TelemetrySample::default())`)
+    // F-J (the integration batch, restoring the golden of the code before O2b): a miss reads as the EMPTY sample: a real Redis answers nil
+    // and the read decoded the EMPTY vector (`Some(TelemetrySample::default())`). The adapter answers `None` for it; the call site maps it back
     assert_eq!(
         crate::read_telemetry_from_redis(&cache, Uuid::new_v4()).await,
-        None,
-        "F5"
+        Some(crate::proto::v1::TelemetrySample::default()),
+        "F-J"
     );
 }
 

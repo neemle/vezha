@@ -6,7 +6,7 @@
 //! returned, the commands the server received (arguments as text when they are printable and short, else length and SHA-256), the
 //! counters and the time taken in coarse buckets. `qa_o2b_diff_golden.txt` is the transcript of the OLD code; on the tip the test
 //! compares line by line and the ONLY lines that may differ are those of [`KNOWN`]: each one is a difference the dev lists as an
-//! `O2b DIFFERENCE` (the F5 miss, the F1 / F2 connect and reconnect, the fixed vocabulary of the log, the pause of an unavailable layer)
+//! `O2b DIFFERENCE` (the F1 / F2 connect and reconnect, the fixed vocabulary of the log, the pause of an unavailable layer)
 //! or a QA finding, with the new line pinned.
 //!
 //! Set `QA_O2B_OUT=<file>` to write the transcript (that is how the golden is made, on the old tree), `QA_O2B_LOGS=1` to add the WARN lines
@@ -984,22 +984,14 @@ fn compare(prefixes: &[&str], transcript: &[String]) -> Vec<String> {
 
 /// The differences from the OLD transcript, each pinned (id, the line the tip prints) and each a decision or a QA finding:
 ///
-/// * `R.miss`, `R.reply-nil`, `S.miss`: F5 (a miss is no sample; the live stream sends the `no data` comment: `O2b DIFFERENCE`);
+/// * (`R.miss`, `R.reply-nil` and `S.miss` were here for F5, a miss that read as no sample; F-J of the integration batch maps a miss back to the
+///   empty sample at the call site, so those three lines equal the OLD transcript again and are no longer a difference);
 /// * `C.*` that differ: F1 (a refused port, a mute server, a wrong password and an unresolvable host held the start-up for minutes, or for
 ///   ever, and ended as "no cache for the life of the process"; now the start-up returns within the bound of one attempt with a cache that
 ///   answers `unavailable` and keeps trying: `O2b DIFFERENCE`, section 4 of `## VEZHA-36 O2b`).
 ///
 /// The log lines (vocabulary, the throttle) are not part of the transcript: the dev's golden pins them.
 const KNOWN: &[(&str, &str)] = &[
-    (
-        "R.miss",
-        "R.miss | got=None | cmds=[\"GET\" \"vezha:telemetry:<S>\"] | t=-",
-    ),
-    (
-        "R.reply-nil",
-        "R.reply-nil | got=None | cmds=[\"GET\" \"vezha:telemetry:<S>\"] | t=-",
-    ),
-    ("S.miss", "S.miss | frame=\": no data\\n\\n\""),
     (
         "C.refused-port",
         "C.refused-port | state=not-connected | vtime=<3s",

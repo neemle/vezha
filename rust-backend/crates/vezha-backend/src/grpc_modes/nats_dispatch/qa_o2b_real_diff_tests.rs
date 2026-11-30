@@ -337,11 +337,9 @@ fn compare(lines: &[String]) -> Vec<String> {
     diffs
 }
 
-/// The differences from the OLD transcript against a real Redis (F5: a miss).
-const KNOWN: &[(&str, &str)] = &[
-    ("RR.miss", "RR.miss | got=None"),
-    ("RS.miss", "RS.miss | frame=\": no data\\n\\n\""),
-];
+/// The differences from the OLD transcript against a real Redis: none since F-J of the integration batch (a miss, `RR.miss` and `RS.miss`, was
+/// the one difference of O2b: the call site maps the port's miss back to the empty sample, so both lines equal the old transcript).
+const KNOWN: &[(&str, &str)] = &[];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_REDIS_URL (a disposable Redis): scripts/ci/adapter-redis-tests.sh"]

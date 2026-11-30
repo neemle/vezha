@@ -8,7 +8,7 @@
 //!   Redis error is a warning that names the server and nothing else happens; without a cache nothing is sent;
 //! * the telemetry READ (`read_telemetry_from_redis`, and the live stream's `build_sse_event` over it): exactly one `GET` of the same key;
 //!   a hit decodes, an error, a garbage value and a read that never answers (bounded at `TELEMETRY_REDIS_TIMEOUT`) are "no sample"; and
-//!   the MISS, which today reads as an EMPTY sample (F5);
+//!   the MISS, which reads as an EMPTY sample (F5 of the O2 QA; restored at the integration, F-J: the port answers `None`, the call site maps it back);
 //! * the hello nonce CLAIM (`ReplayGuard`): twenty `(server, nonce, timestamp)` vectors whose key (the first 16 bytes of the SHA-256 of
 //!   the nonce, written out by `sha256sum`, not by this code) and `EX` are pinned, exactly one `SET key 1 NX EX n` per claim and no other
 //!   command;
@@ -249,15 +249,16 @@ async fn golden_the_telemetry_read_is_one_get_of_the_key_and_a_hit_decodes() {
 }
 
 #[tokio::test]
-async fn golden_a_miss_reads_as_no_sample_f5() {
+async fn golden_a_miss_reads_as_the_empty_sample_as_before_o2b_f_j() {
     let stub = RedisStub::start().await;
     let cache = cache_on(&stub).await;
-    // O2b DIFFERENCE (F5, B2): a miss is `None` (the port's answer). On the code before O2b the `GET` of a key that is not there decoded as
-    // the EMPTY sample (a nil reply read as a `Vec<u8>` is empty): `Some(TelemetrySample::default())`
+    // F-J (the integration batch, restoring the golden of the code BEFORE O2b; O2b had made it `None`, F5 of the O2 QA): the `GET` of a key
+    // that is not there decodes as the EMPTY sample (a nil reply read as a `Vec<u8>` is empty): `Some(TelemetrySample::default())`. The port
+    // answers `None` for a miss (the adapter keeps that); the call site maps it back, so no consumer sees the difference
     assert_eq!(
         crate::read_telemetry_from_redis(&cache, Uuid::new_v4()).await,
-        None,
-        "F5: a miss is no sample"
+        Some(crate::proto::v1::TelemetrySample::default()),
+        "F-J: a miss is the empty sample"
     );
     // still exactly one GET
     assert_eq!(stub.recorded().len(), 1);
@@ -328,19 +329,50 @@ async fn golden_the_live_stream_reads_redis_only_when_the_hub_has_no_sample() {
 }
 
 #[tokio::test]
-async fn golden_the_live_stream_for_a_server_with_no_sample_anywhere_is_the_no_data_comment() {
+async fn golden_the_live_stream_for_a_server_with_no_sample_anywhere_is_the_empty_event_with_a_cache_and_the_no_data_comment_without_one()
+ {
     let stub = RedisStub::start().await;
     let cache = cache_on(&stub).await;
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let text = frame(crate::build_sse_event(&hub, &cache, server, SECTIONS, true).await).await;
-    // O2b DIFFERENCE (F5, B2, the USER-VISIBLE one): the stream sends the `no data` comment, as it does with no Redis at all. On the code
-    // before O2b a Redis that was configured but had no sample for the server sent an EMPTY event instead: a `data:` event with `seq` 0,
-    // `"metrics":[]` and the timestamp of now (the browser drew a sample of zeroes)
-    assert_eq!(text, ": no data\n\n", "F5");
-    // and with no Redis configured it is the comment, before and after
+    // F-J (the integration batch; it restores what O2b had changed, F5 of the O2 QA): a Redis that is configured but has no sample for the
+    // server sends the EMPTY event, exactly as the code before O2b did: a `data:` event with `seq` 0, no metrics and the timestamp of now.
+    // The six live pages of the frontend set their lists from it (`processEntries: []`, `services: []`, `containers: []`), so a list is cleared
+    // when a server's sample is gone, as it always was. The adapter keeps its own answer (a miss is `None`); the CALL SITE maps it
+    assert!(text.starts_with("data: {"), "F-J: {text}");
+    let json: serde_json::Value =
+        serde_json::from_str(text.trim_start_matches("data: ").trim_end()).expect("the event is JSON");
+    assert_eq!(json["seq"], 0, "{text}");
+    assert_eq!(json["metrics"], serde_json::json!([]), "{text}");
+    assert_eq!(json["processGroups"], serde_json::json!([]), "{text}");
+    assert_eq!(json["processEntries"], serde_json::json!([]), "{text}");
+    assert_eq!(json["services"], serde_json::json!([]), "{text}");
+    assert_eq!(json["containers"], serde_json::json!([]), "{text}");
+    let at = age_of(json["timestamp"].as_str().expect("a timestamp"));
+    assert!(at < 60, "the timestamp is the time of now: {text}");
+    // the same bytes as the frame the code before O2b wrote (the timestamp aside)
+    assert_eq!(
+        text.replace(json["timestamp"].as_str().unwrap(), "<now>"),
+        "data: {\"seq\":0,\"timestamp\":\"<now>\",\"metrics\":[],\"processGroups\":[],\"processEntries\":[],\"services\":[],\"containers\":[]}\n\n"
+    );
+    // one GET, as before
+    assert_eq!(stub.recorded().len(), 1);
+    // with no Redis configured it is the comment, before and after (a cache that is not configured is an ERROR of the port, not a miss)
     let text = frame(crate::build_sse_event(&hub, &no_cache(), server, SECTIONS, true).await).await;
     assert_eq!(text, ": no data\n\n");
+    // and a Redis that fails is the comment too (an error is not a miss)
+    let stub = RedisStub::start().await;
+    let cache = cache_on(&stub).await;
+    stub.error_gets();
+    let text = frame(crate::build_sse_event(&hub, &cache, server, SECTIONS, true).await).await;
+    assert_eq!(text, ": no data\n\n");
+}
+
+/// Seconds between an RFC 3339 timestamp of the event and now.
+fn age_of(timestamp: &str) -> u64 {
+    let parsed = crate::datetime::parse_rfc3339(timestamp).expect("an RFC 3339 timestamp");
+    crate::datetime::seconds_between(crate::datetime::now(), parsed).unsigned_abs()
 }
 
 // ------------------------------------------------------------------------------------------ the nonce claim

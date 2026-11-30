@@ -424,20 +424,24 @@ pub(crate) async fn build_sse_event(
 pub(crate) const TELEMETRY_REDIS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The latest sample of `server_id` in the cache, through the `CacheStore` port (VEZHA-36 O2b; the command is
-/// `GET vezha:telemetry:{server}`, which the adapter owns). `None` when there is none, **and since O2b that includes a MISS**: the
-/// key being absent used to decode as the EMPTY sample (a nil reply read as a `Vec<u8>` is empty: F5 of `## VEZHA-36 O2 QA and TL
-/// review`), so a live stream for a server with no sample anywhere sent an event with `seq` 0 and no metrics; it sends the
-/// `no data` comment now, as it does with no Redis at all. An error, a value that is not a sample, a cache that is not configured
-/// and a read that does not answer within [`TELEMETRY_REDIS_TIMEOUT`] are `None` as they were.
+/// `GET vezha:telemetry:{server}`, which the adapter owns). The port answers `None` for a MISS (the key is not there: F5 of `## VEZHA-36
+/// O2 QA and TL review`), and **this call site maps it back to the EMPTY sample, as the code before O2b did** (a nil reply read as a
+/// `Vec<u8>` was the empty vector, which decodes as the empty sample; F-J of `## VEZHA-36 O2b and O4b integration and fix batch`): a live
+/// stream for a server with no sample anywhere sends the empty event again (`seq` 0, no metrics, the timestamp of now; the six live pages
+/// of the frontend clear their lists on it), so clients see no difference. The adapter itself keeps its answer (the port's contract is
+/// that a miss is `None`). An error, a value that is not a sample, a cache that is not configured and a read that does not answer within
+/// [`TELEMETRY_REDIS_TIMEOUT`] are `None` as they were (an error is not a miss).
 pub(crate) async fn read_telemetry_from_redis(
     cache: &crate::SharedCache,
     server_id: Uuid,
 ) -> Option<proto::v1::TelemetrySample> {
     use prost::Message;
-    let bytes = tokio::time::timeout(TELEMETRY_REDIS_TIMEOUT, cache.latest_telemetry(server_id))
+    let stored = tokio::time::timeout(TELEMETRY_REDIS_TIMEOUT, cache.latest_telemetry(server_id))
         .await
         .ok()?
-        .ok()??;
+        .ok()?;
+    // F-J: a miss is the empty value, which is the empty sample
+    let bytes = stored.unwrap_or_default();
     proto::v1::TelemetrySample::decode(&bytes[..]).ok()
 }
 
