@@ -895,12 +895,13 @@ fn qa_the_services_file_makes_no_event_but_the_five_calls_of_the_release_note() 
 
 /// The method files of the AgentHub cut (VEZHA-37 G1h): the `impl AgentHub` blocks of a group, no free item. The
 /// root re-exports none of them by a glob (there is no name to export): `mod hub_x;` and nothing else.
-const HUB_METHOD_FILES: [&str; 5] = [
+const HUB_METHOD_FILES: [&str; 6] = [
     "grpc_modes/hub_publish.rs",
     "grpc_modes/hub_ingest.rs",
     "grpc_modes/hub_commands.rs",
     "grpc_modes/hub_tunnels.rs",
     "grpc_modes/hub_config.rs",
+    "grpc_modes/hub_registration.rs",
 ];
 
 /// The glob shadow guard above works from the names a glob-exported child defines. A method file defines NONE: its
@@ -982,6 +983,58 @@ fn qa_the_hub_commands_file_makes_no_event_but_the_two_warnings_of_the_release_n
 #[test]
 fn qa_the_hub_tunnels_file_makes_no_event_but_the_one_warning_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/hub_tunnels.rs", 0, 11, 0, 1);
+}
+
+/// `hub_registration.rs` (step d7 of the AgentHub cut, VEZHA-37 G1j): the registration group holds seven events, two
+/// `warn!` (the flap breaker's refusal to evict a stream that replaced a live one again within the window, in
+/// `register_relaying`, and the drop of the messages queued for a replaced stream whose channel stayed full, in
+/// `notify_replaced_stream`) and five `info!` (the registration with and without a replaced stream, the end of the stream that
+/// owned the server, the deregistration, the end of a replaced stream), in no other form. The two warnings have a runtime
+/// pin of their target (`qa_g1j_registration_target_tests`); the five `info!` are below the level of the process-wide
+/// warning capture and stand on the whole-call table below.
+#[test]
+fn qa_the_hub_registration_file_makes_no_event_but_the_seven_calls_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_registration.rs", 0, 2, 5, 0);
+    assert_events_keep_their_whole_call(
+        "grpc_modes/hub_registration.rs",
+        &[
+            (
+                "warn!",
+                "warn!( %server_id, generation, evictions_in_window = *evictions, window_secs = EVICTION_FLAP_WINDOW.as_secs(), \"..\", )",
+                "agent stream replaced a live one again within the flap window: NOT evicting it (two live processes with one server id?); the newer registration owns the server, the older stream stays open and its telemetry is refused",
+            ),
+            (
+                "info!",
+                "info!( %server_id, generation, replaced_generation = old, closed_tunnels, evicted = matches!(verdict, FlapVerdict::Evict), \"..\", )",
+                "agent registered in hub, replacing an older stream",
+            ),
+            (
+                "info!",
+                "info!(%server_id, generation, closed_tunnels, \"..\")",
+                "agent registered in hub",
+            ),
+            (
+                "warn!",
+                "warn!( %server_id, generation, timeout_secs = EVICTION_SEND_TIMEOUT.as_secs(), \"..\", )",
+                "the stream's channel stayed full: the messages queued for it (the stops of its sessions, the eviction notice) were dropped",
+            ),
+            (
+                "info!",
+                "info!( %server_id, generation, streams = orphans.len(), \"..\", )",
+                "the stream that owned the server ended: telling the streams the flap breaker refused to evict to reconnect",
+            ),
+            (
+                "info!",
+                "info!(%server_id, generation, closed_tunnels, \"..\")",
+                "agent deregistered from hub",
+            ),
+            (
+                "info!",
+                "info!( %server_id, generation, closed_tunnels, \"..\", )",
+                "agent stream ended after a newer stream replaced it (or after it was removed); the hub keeps the current registration",
+            ),
+        ],
+    );
 }
 
 /// `hub_config.rs` (step d5 of the AgentHub cut, VEZHA-37 G1j): the config group holds ONE event, the `info!` of

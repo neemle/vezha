@@ -589,6 +589,54 @@ fn qa_the_hub_config_file_has_the_audited_members_and_visibility() {
     );
 }
 
+/// `grpc_modes/hub_registration.rs` (VEZHA-37 G1j, step d7): the registration group, 16 methods in two `impl AgentHub`
+/// blocks: `register` (test-only) and `register_relaying`, the flap verdict, the notice to a replaced stream
+/// (`notify_replaced_stream`, an associated function), `deregister_if_current` (test-only), `deregister_relaying`,
+/// `end_registration`, the tunnel sweeps, `publish_closed` and `publish_end_message` (the NATS call sites O1b edited
+/// travelled with them) and five `#[cfg(test)]` counters. Three words are the compiler's `pub(super)` (`notify_replaced_stream`,
+/// `end_registration`, `publish_end_message`: called by the stream cleanup, the commands file and the tunnel closes), two are
+/// `pub` and seven `pub(crate)` exactly as in the root; four stay private to the file (`flap_verdict`, `close_tunnels_of`,
+/// `close_tunnels_where`, `publish_closed`).
+#[test]
+fn qa_the_hub_registration_file_has_the_audited_members_and_visibility() {
+    assert_hub_method_file(
+        "grpc_modes/hub_registration.rs",
+        2,
+        &[
+            "pub async fn register(&self, server_id: Uuid, tx: AgentTx) -> StreamRegistration {",
+            "pub(crate) async fn register_relaying(",
+            "pub(super) fn notify_replaced_stream(",
+            "pub async fn deregister_if_current(",
+            "pub(crate) async fn deregister_relaying(",
+            "pub(super) async fn end_registration(",
+            "pub(super) fn publish_end_message(",
+            "pub(crate) fn closed_batches_in_flight(&self) -> u64 {",
+            "pub(crate) fn eviction_log_len(&self) -> usize {",
+            "pub(crate) fn eviction_log_entries(&self) -> usize {",
+            "pub(crate) fn refused_streams_len(&self) -> usize {",
+            "pub(crate) fn stream_cleanups(&self) -> u64 {",
+        ],
+        &[
+            "register",
+            "register_relaying",
+            "flap_verdict",
+            "notify_replaced_stream",
+            "deregister_if_current",
+            "deregister_relaying",
+            "end_registration",
+            "close_tunnels_of",
+            "close_tunnels_where",
+            "publish_closed",
+            "publish_end_message",
+            "closed_batches_in_flight",
+            "eviction_log_len",
+            "eviction_log_entries",
+            "refused_streams_len",
+            "stream_cleanups",
+        ],
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // VEZHA-37 G1h, step d1 (the types that do not wait for O1b): `grpc_modes/hub_types.rs`, `eviction.rs`, `tunnel_guard.rs`
 //

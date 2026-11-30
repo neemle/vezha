@@ -124,7 +124,9 @@ fn qa_the_word_pub_occurs_twelve_times_in_the_services_file_in_any_position() {
 /// `pub(super)`, 3 `pub`, 3 `pub(crate)`; `send_to_agent`, `evict_stuck_stream` and `await_result` are private).
 /// `hub_tunnels.rs` (VEZHA-37 G1i and G1j d6b): thirty of its 32 (2 `pub(super)`, 24 `pub(crate)`, 4 `pub`; `count_live_sessions`
 /// and `companions_with_queued_frames` are private). `hub_config.rs` (G1j d5): eleven of its 13 (1 `pub(super)`, 1 `pub(crate)`,
-/// 9 `pub`; `with_flap_limit` and `get_viewer_counts` are private). The three
+/// 9 `pub`; `with_flap_limit` and `get_viewer_counts` are private). `hub_registration.rs` (G1j d7): twelve of its 16 (3
+/// `pub(super)`, 7 `pub(crate)`, 2 `pub`; `flap_verdict`, `close_tunnels_of`, `close_tunnels_where` and `publish_closed` are
+/// private). The three
 /// type files of step d1: `hub_types.rs` 124 (69 `pub(super)`, 33 `pub(crate)`, 22 `pub`), `eviction.rs` 15 (all
 /// `pub(super)`), `tunnel_guard.rs` 23 (16 `pub(super)`, 1 `pub(crate)`, 6 `pub`).
 #[test]
@@ -135,6 +137,7 @@ fn qa_the_word_pub_occurs_in_the_hub_child_files_exactly_as_audited() {
         ("grpc_modes/hub_commands.rs", 11),
         ("grpc_modes/hub_tunnels.rs", 30),
         ("grpc_modes/hub_config.rs", 11),
+        ("grpc_modes/hub_registration.rs", 12),
         ("grpc_modes/hub_types.rs", 124),
         ("grpc_modes/eviction.rs", 15),
         ("grpc_modes/tunnel_guard.rs", 23),

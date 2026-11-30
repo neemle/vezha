@@ -706,6 +706,27 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ),
         ("grpc_modes/hub_config.rs", "async fn ensure_nats_relay("),
         ("grpc_modes/hub_config.rs", "async fn stop_nats_relay("),
+        // the registration group (the register and deregister paths, the flap verdict, the notice to a replaced stream, the
+        // end of a registration, the closed and ended messages of the NATS sessions) stands in
+        // `grpc_modes/hub_registration.rs` since G1j (step d7)
+        (
+            "grpc_modes/hub_registration.rs",
+            "async fn register_relaying(",
+        ),
+        ("grpc_modes/hub_registration.rs", "fn flap_verdict("),
+        (
+            "grpc_modes/hub_registration.rs",
+            "fn notify_replaced_stream(",
+        ),
+        (
+            "grpc_modes/hub_registration.rs",
+            "async fn deregister_relaying(",
+        ),
+        (
+            "grpc_modes/hub_registration.rs",
+            "async fn end_registration(",
+        ),
+        ("grpc_modes/hub_registration.rs", "fn publish_end_message("),
         // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b), the agent
         // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root since G1f is the
         // tail of its production code, the failure verdict of the bootstrap token (the last production item the

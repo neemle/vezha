@@ -507,3 +507,6 @@ impl AgentHub {
         self.stream_cleanups.load(Ordering::SeqCst)
     }
 }
+
+#[cfg(test)]
+mod qa_g1j_registration_target_tests;
