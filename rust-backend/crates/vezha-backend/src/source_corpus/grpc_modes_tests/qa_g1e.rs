@@ -1028,6 +1028,7 @@ fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
             "pub(crate) use enrolment::*;",
             "pub(crate) use hub_types::*;",
             "pub(crate) use nats_dispatch::*;",
+            "pub(crate) use runtime_state::*;",
             "pub(crate) use services::*;",
             "pub(crate) use tunnel_guard::*;",
             "use eviction::*;",
@@ -1108,6 +1109,7 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
         "nats_dispatch",
         "policy",
         "policy_wire",
+        "runtime_state",
         "services",
         "tunnel_guard",
         "util",
@@ -1196,12 +1198,22 @@ fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
 /// bounded send of a config update, whose error is the caller's to ignore, and the NATS config publish); `hub_registration.rs`
 /// two `tokio::spawn` (the notice to a replaced stream whose channel is full, the closed-batch publisher of `publish_closed`)
 /// and one `tokio::time::Instant::now` (the flap window of `flap_verdict`, a paused clock in the tests); `cleanup.rs` one
-/// `.spawn(` (the cleanup run on the stream's runtime handle). The plants of the G1i QA and of the G1j QA (`std::env::var`,
+/// `.spawn(` (the cleanup run on the stream's runtime handle). Since G1k (step d8) the two files of the last cut are read the
+/// same way: `agent_hub.rs` holds none of the words, `runtime_state.rs` the five listed in its row below. The plants of the G1i QA and of the G1j QA (`std::env::var`,
 /// `std::net::TcpStream`, `tokio::spawn`, `std::thread::sleep`, `let _ = std::fs::read`, `SystemTime::now`, `Instant::now`,
 /// `std::process::Command`, `eprintln!`, `unsafe`) passed every other scan.
 #[test]
 fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
-    let audited: [(&str, &[(&str, usize)]); 5] = [
+    let audited: [(&str, &[(&str, usize)]); 6] = [
+        // VEZHA-37 G1k (step d8): `runtime_state.rs`: one `.spawn(` (the drop guard `TakenToken` puts the bootstrap token back on
+        // the runtime's handle: a drop cannot wait for the database), two `.expect(` (both of the test-only
+        // `age_bootstrap_tokens`) and two `format!(` (the two token builders: `issue_bootstrap_token`,
+        // `unissued_bootstrap_token`); no clock, no environment, no network, no `Status::` (the statuses are `fixed(..)`),
+        // no `unwrap`, no span
+        (
+            "grpc_modes/runtime_state.rs",
+            &[(".spawn(", 1), (".expect(", 2), ("format!(", 2)],
+        ),
         // VEZHA-37 G1k (step d8): the struct of the hub and its companions hold none of the words (they are declarations)
         ("grpc_modes/agent_hub.rs", &[]),
         ("grpc_modes/hub_tunnels.rs", &[("Instant::now", 6)]),
@@ -1445,6 +1457,87 @@ fn qa_the_agent_hub_file_has_the_audited_visibility() {
             "pub(super) struct RemoteOnDemand {",
             "pub(super) process_entry_limit: i32,",
             "pub(super) active_features: Vec<i32>,",
+        ],
+    );
+}
+
+/// `grpc_modes/runtime_state.rs` (VEZHA-37 G1k, step d8): the runtime state of the gRPC modes, the bounded database helper,
+/// the bootstrap-token block; 14 items (`GrpcRuntimeState` with its `impl`, the two `ENROLMENT_DB_CALL_TIMEOUT` constants,
+/// `within_db_bound_on`, `BootstrapSession`, `BOOTSTRAP_TOKEN_TTL_MINUTES`, `unissued_bootstrap_token`,
+/// `bootstrap_token_hash`, `bootstrap_token_server`, `TakenToken` with its `impl` and its `Drop`, `enum TokenFate`), reached
+/// through the root's `pub(crate) use runtime_state::*;` (the glob carries each name at the narrower of its own visibility
+/// and `pub(crate)`: the struct is `pub`, its constructor and builders keep their `pub` / `pub(crate)`, every other word is
+/// the compiler's `pub(super)`). 45 words: 32 of them are the compiler's (5 items, 11 methods, 16 fields of the three
+/// structs; the four fields of `TakenToken` were named by ONE plural `E0451`, a struct literal naming all four) and the
+/// other 13 are the words the items had in the root (`pub` x3: the struct, its field `agent_hub` and `new`; `pub(crate)`
+/// x10). `bootstrap_token_server`, the two constants, `BOOTSTRAP_TOKEN_TTL_MINUTES` and the `ca` field stay private.
+#[test]
+fn qa_the_runtime_state_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/runtime_state.rs",
+        &[
+            "private use super",
+            "pub struct GrpcRuntimeState",
+            "private const ENROLMENT_DB_CALL_TIMEOUT",
+            "private const ENROLMENT_DB_CALL_TIMEOUT",
+            "pub(super) fn within_db_bound_on",
+            "pub(super) struct BootstrapSession",
+            "private impl",
+            "private const BOOTSTRAP_TOKEN_TTL_MINUTES",
+            "pub(crate) fn unissued_bootstrap_token",
+            "pub(super) fn bootstrap_token_hash",
+            "private fn bootstrap_token_server",
+            "pub(super) struct TakenToken",
+            "private impl",
+            "private impl",
+            "pub(super) enum TokenFate",
+        ],
+        &[
+            "pub struct GrpcRuntimeState {",
+            "pub(super) business_db: crate::PgPool,",
+            "pub agent_hub: Arc<AgentHub>,",
+            "pub(super) geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,",
+            "pub(super) cache: crate::SharedCache, // ONE per process (VEZHA-36 O2b): `cache_from_env`, or the `AppState` ports' for the embedded ingress",
+            "pub(super) nats_client: Option<crate::SharedBus>,",
+            "pub(super) enrolment_guard: Arc<EnrolmentGuard>,",
+            "pub(super) ingress_guard: Arc<IngressGuard>,",
+            "pub(super) db_call_limit: StdDuration,",
+            "pub(super) hello_replay: Arc<crate::nonce_cache::ReplayGuard>,",
+            "pub(super) trusted_proxies: Arc<crate::client_ip::TrustedProxies>,",
+            "pub(super) client_cert: Arc<crate::client_cert_header::ClientCertRuntime>,",
+            "pub(super) async fn within_db_bound_on<T>(",
+            "pub(super) struct BootstrapSession {",
+            "pub(super) server_id: Uuid,",
+            "pub(super) expires_at: Timestamp,",
+            "pub fn new(",
+            "pub(crate) fn with_client_cert(",
+            "pub(crate) fn with_client_cert_outcomes(",
+            "pub(super) fn client_cert_headers(",
+            "pub(super) async fn client_cert_admits(",
+            "pub(crate) fn with_trusted_proxies(",
+            "pub(crate) fn trusted_proxies(&self) -> &crate::client_ip::TrustedProxies {",
+            "pub(crate) fn with_db_call_limit(mut self, limit: StdDuration) -> Self {",
+            "pub(super) async fn within_db_bound<T>(",
+            "pub(crate) fn with_ingress_guard(mut self, guard: Arc<IngressGuard>) -> Self {",
+            "pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {",
+            "pub(crate) fn with_enrolment_guard(mut self, guard: Arc<EnrolmentGuard>) -> Self {",
+            "pub(super) async fn ca(&self) -> Result<Arc<crate::ca::CaMaterial>, Status> {",
+            "pub(super) async fn db(&self) -> Result<crate::PgConn, Status> {",
+            "pub(super) async fn issue_bootstrap_token(&self, server_id: Uuid) -> Result<String, Status> {",
+            "pub(crate) async fn age_bootstrap_tokens(&self, by: StdDuration) {",
+            "pub(super) async fn consume_bootstrap_token(",
+            "pub(super) async fn restore_bootstrap_token(&self, token: &str, session: &BootstrapSession) {",
+            "pub(crate) fn unissued_bootstrap_token() -> String {",
+            "pub(super) fn bootstrap_token_hash(token: &str) -> Vec<u8> {",
+            "pub(super) struct TakenToken {",
+            "pub(super) state: GrpcRuntimeState,",
+            "pub(super) token: String,",
+            "pub(super) session: Option<BootstrapSession>,",
+            "pub(super) on_drop: bool,",
+            "pub(super) fn secret_may_be_stored(&mut self) {",
+            "pub(super) fn spent(&mut self) {",
+            "pub(super) async fn give_back(&mut self) {",
+            "pub(super) enum TokenFate {",
         ],
     );
 }

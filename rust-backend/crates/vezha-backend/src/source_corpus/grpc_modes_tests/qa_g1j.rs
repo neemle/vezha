@@ -21,9 +21,10 @@ fn production_of(path: &str) -> &'static str {
 }
 
 /// Every production file of the AgentHub cut and the root, the files a subject or a key prefix must never appear in.
-const CUT_FILES: [&str; 12] = [
+const CUT_FILES: [&str; 13] = [
     "grpc_modes.rs",
     "grpc_modes/agent_hub.rs",
+    "grpc_modes/runtime_state.rs",
     "grpc_modes/hub_publish.rs",
     "grpc_modes/hub_ingest.rs",
     "grpc_modes/hub_commands.rs",
@@ -63,8 +64,9 @@ fn subject_or_key_forms(text: &str) -> Vec<&'static str> {
 }
 
 /// A SQL statement at the start of a string literal: only the arch gate (`raw-sql-literal`) read the hub files for it, and
-/// the gate is not in the plain tier (the root keeps three such literals of `GrpcRuntimeState` until d8, so the root is
-/// not read for this form).
+/// the gate is not in the plain tier (the three such literals of the bootstrap tokens, which were the root's until d8, stand
+/// in `runtime_state.rs` since G1k: that file is read for the exact four forms it holds, the root and every other file for
+/// none).
 fn sql_forms(text: &str) -> Vec<&'static str> {
     [
         "\"SELECT ",
@@ -88,7 +90,16 @@ fn qa_no_file_of_the_agent_hub_cut_spells_a_subject_or_a_key_prefix() {
         for form in subject_or_key_forms(&text) {
             hits.push(format!("{path}: {form}"));
         }
-        if path != "grpc_modes.rs" {
+        if path == "grpc_modes/runtime_state.rs" {
+            // VEZHA-37 G1k (step d8): the bootstrap-token block holds the statements of the bootstrap tokens (the issue `WITH ..
+            // INSERT`, the test-only ageing `UPDATE`, the take `DELETE`, the put-back `INSERT`: 3 in production, the arch
+            // gate's `raw-sql-literal` 3): exactly these four forms and no other statement. It was the root's until d8.
+            assert_eq!(
+                sql_forms(&text),
+                ["\"INSERT ", "\"UPDATE ", "\"DELETE ", "\"WITH "],
+                "the SQL statements of grpc_modes/runtime_state.rs are not the audited four"
+            );
+        } else {
             for form in sql_forms(&text) {
                 hits.push(format!("{path}: {form}"));
             }

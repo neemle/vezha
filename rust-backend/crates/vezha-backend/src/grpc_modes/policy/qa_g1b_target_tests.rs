@@ -3,7 +3,9 @@
 //! A `tracing` event carries the module path of its call site as its target, so every event of the policy cluster
 //! (which moved from `grpc_modes.rs` into `grpc_modes/policy.rs` in G1b) now has the target
 //! `vezha_backend::grpc_modes::policy` and not `vezha_backend::grpc_modes`. These tests pin that fact, on the REAL
-//! code (a moved event and an event that stayed in the root), and the consequence for a filter:
+//! code (a moved event of the policy cluster and a moved event of the runtime state, which must not carry the target of
+//! the root's own test seam: since VEZHA-37 G1k no production event stays in the root), and the consequence for a
+//! filter:
 //!
 //! * a directive on the PARENT (`vezha_backend::grpc_modes=..`) still reaches the child's events (the target of a
 //!   filter is matched as a prefix), so a `RUST_LOG` written for the old target keeps its effect;
@@ -56,13 +58,26 @@ async fn qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_ke
         !line.starts_with("WARN vezha_backend::grpc_modes: "),
         "the old target is not the target of the moved event: {line}"
     );
-    // an event that stayed in the root (VEZHA-37 G1c: the legacy-hello admission note it used here moved to
-    // `grpc_modes/enrolment.rs`; VEZHA-37 G1d: the tunnel dispatch's drop of an invalid container id that replaced
-    // it moved to `grpc_modes/nats_dispatch.rs`; VEZHA-37 G1j d7: the hub's flap-breaker refusal that replaced that one,
-    // `AgentHub::register`, moved to `grpc_modes/hub_registration.rs`; this one is the failure log of
-    // `GrpcRuntimeState::db()` (`grpc: business database unavailable`, an ERROR with the root's own target) for a pool
-    // whose database is down, a method of the runtime state that stays in the root until step d8 of the AgentHub cut:
-    // the d8 slice moves it with `GrpcRuntimeState` and must re-point this half then, as every cut did)
+    // the root's own target (VEZHA-37 G1k, step d8, the last cut: NO production event stays in the root any more. History
+    // of this half: G1c moved the legacy-hello admission note it used first to `grpc_modes/enrolment.rs`; G1d moved the
+    // tunnel dispatch's drop of an invalid container id that replaced it to `grpc_modes/nats_dispatch.rs`; G1j d7 moved the
+    // hub's flap-breaker refusal that replaced that one to `grpc_modes/hub_registration.rs`; the failure log of
+    // `GrpcRuntimeState::db()` that replaced it carried the root's target until d8 moved it, with `GrpcRuntimeState`, to
+    // `grpc_modes/runtime_state.rs`.) What the root can hold is the `#[cfg(test)]` seam `emit_root_target_probe`, one
+    // `warn!` whose call site IS the root: it pins the ROOT's target (weaker than a real call site, the only thing the root
+    // can emit), and the real failure log of `db()`, a moved event on the real code, must carry another target than the
+    // seam's: that is what this half was always for (the target of a moved event is not the root's).
+    let seam = Uuid::new_v4();
+    crate::grpc_modes::emit_root_target_probe(seam);
+    let seam_line = warning_line_about(seam);
+    assert!(
+        seam_line.starts_with("WARN vezha_backend::grpc_modes: "),
+        "an event of the root keeps the root's target: {seam_line}"
+    );
+    assert!(
+        !seam_line.contains("vezha_backend::grpc_modes::"),
+        "the root's event names no child module: {seam_line}"
+    );
     let stayed = Uuid::new_v4();
     let fake = crate::db_fault_harness::FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = crate::PgPool::new(fake.url(), "vezha-g1b-root-probe")
@@ -103,12 +118,24 @@ async fn qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_ke
     let line = &lines[0];
     assert!(
         line.starts_with("ERROR g1b_root_probe{marker=")
-            && line.contains("}: vezha_backend::grpc_modes: grpc: business database unavailable"),
-        "an event of the root keeps the root's target: {line}"
+            && line.contains(
+                "}: vezha_backend::grpc_modes::runtime_state: grpc: business database unavailable"
+            ),
+        "a moved event of the runtime state has the target of its new module: {line}"
     );
-    assert!(
-        !line.contains("vezha_backend::grpc_modes::"),
-        "the root's event names no child module: {line}"
+    // the target of a moved event is not the root's: the two lines name different targets
+    let target_of = |line: &str| {
+        let at = line.find("vezha_backend::").expect("a target");
+        line[at..]
+            .split(": ")
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_ne!(
+        target_of(line),
+        target_of(&seam_line),
+        "a moved event carries the root's target: {line} / {seam_line}"
     );
 }
 
