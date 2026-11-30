@@ -1,0 +1,136 @@
+//! VEZHA-37 G1f QA: what the slice's own guards left open (the cut of `grpc_modes/services.rs`).
+//!
+//! * The message-size limits are pinned by `the_services_are_built_with_their_limits` over the WHOLE corpus: each of the
+//!   four `.max_*_message_size(..)` lines occurs once SOMEWHERE. Swapping the two limits between the two server runners
+//!   (the enrolment runner built with the agent stream's 4 MiB, the ingress runner with the enrolment's 1 MiB) leaves
+//!   every count unchanged and was green in the plain tier (plant M11 of the G1f QA; only the database tier knew), and
+//!   nothing at all pins the h2 keepalive and window settings of the ingress runner (they are not observable by a unit
+//!   test, and the one database test of the keepalive reads a time, not the number). The runners are read here one by one.
+//! * The visibility guards of `qa_g1e` read the head of a top-level item and the lines that BEGIN with `pub`: a `pub` that
+//!   does not begin a line (a tuple field `struct S(pub(crate) T);`, an attribute and its item on one line) is invisible to
+//!   both (plants W5 and W6). The word is counted over the whole blanked text here.
+
+use super::*;
+
+fn services_production() -> &'static str {
+    grpc_modes_production_files()
+        .into_iter()
+        .find(|(path, _)| *path == "grpc_modes/services.rs")
+        .expect("the corpus holds grpc_modes/services.rs")
+        .1
+}
+
+/// The text of the function whose head starts with `head`, up to the first line that is exactly `}` (a top-level
+/// function ends at a column-0 brace), with all whitespace removed so that a rustfmt rewrap cannot move a pin.
+fn function_without_whitespace(source: &str, head: &str) -> String {
+    let from = source
+        .find(head)
+        .unwrap_or_else(|| panic!("`{head}` is not in the text"));
+    let tail = &source[from..];
+    let end = tail.find("\n}\n").expect("the end of the function") + 2;
+    tail[..end]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+fn no_whitespace(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Each runner is built with ITS OWN limits and settings, and with nothing of the other's.
+#[test]
+fn qa_each_server_runner_carries_its_own_limits_and_h2_settings() {
+    let source = services_production();
+    let enrollment = function_without_whitespace(source, "pub async fn run_enrollment_server<F>(");
+    let ingress = function_without_whitespace(source, "pub async fn run_ingress_server<F>(");
+    for line in [
+        ".max_decoding_message_size(ENROLLMENT_MAX_DECODING_MESSAGE_SIZE)",
+        ".max_encoding_message_size(ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE)",
+        // the unreadable-request scrub wraps the Enrollment service and nothing else
+        ".add_service(ScrubDecodeStatus(",
+    ] {
+        assert_eq!(
+            enrollment.matches(&no_whitespace(line)).count(),
+            1,
+            "run_enrollment_server must carry exactly one `{line}`"
+        );
+    }
+    for line in [
+        ".max_decoding_message_size(AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE)",
+        ".max_encoding_message_size(AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE)",
+        // the h2 settings of the ingress listener (the agent applies matching client-side bumps in `build_channel()`): a
+        // keepalive of 15 s with 20 s to answer, flow-control windows of 4 MiB per stream and 8 MiB per connection
+        ".http2_keepalive_interval(Some(std::time::Duration::from_secs(15)))",
+        ".http2_keepalive_timeout(Some(std::time::Duration::from_secs(20)))",
+        ".initial_stream_window_size(4 * 1024 * 1024)",
+        ".initial_connection_window_size(8 * 1024 * 1024)",
+    ] {
+        assert_eq!(
+            ingress.matches(&no_whitespace(line)).count(),
+            1,
+            "run_ingress_server must carry exactly one `{line}`"
+        );
+    }
+    for foreign in [
+        "AGENT_STREAM_MAX",
+        "http2_keepalive",
+        "window_size",
+        "TUNNEL_FRAME",
+    ] {
+        assert!(
+            !enrollment.contains(foreign),
+            "run_enrollment_server carries `{foreign}`: a setting of the ingress listener"
+        );
+    }
+    for foreign in ["ENROLLMENT_MAX", "ScrubDecodeStatus"] {
+        assert!(
+            !ingress.contains(foreign),
+            "run_ingress_server carries `{foreign}`: a setting of the enrolment listener"
+        );
+    }
+}
+
+/// The number of times the WORD `pub` occurs in `text` (a blanked text: no comment, no literal), in any position.
+fn pub_words(blanked: &str) -> usize {
+    let bytes = blanked.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    blanked
+        .match_indices("pub")
+        .filter(|(at, _)| {
+            (*at == 0 || !word(bytes[at - 1])) && bytes.get(at + 3).is_none_or(|c| !word(*c))
+        })
+        .count()
+}
+
+/// The word `pub` occurs in the production text of `grpc_modes/services.rs` exactly twelve times: the two runners, the five
+/// size constants, and the five `pub(super)` words of the audit (`qa_g1e`), wherever they stand in a line. The line readers
+/// of `qa_g1e` see a visibility only at the head of an item or at the start of a line; this one sees a tuple field
+/// (`struct ScrubDecodeStatus<S>(pub(crate) S);`) and an attribute with its item on one line as well.
+#[test]
+fn qa_the_word_pub_occurs_twelve_times_in_the_services_file_in_any_position() {
+    let blanked = blank_comments_and_literals(services_production());
+    assert_eq!(
+        pub_words(&blanked),
+        12,
+        "a visibility word of grpc_modes/services.rs that the audit does not list (or one less)"
+    );
+}
+
+/// The counter on planted text: every position, no false hit in a comment, a literal or a longer word.
+#[test]
+fn qa_the_pub_word_counter_sees_every_position_and_nothing_else() {
+    let text = "pub fn a() {}\n\
+                struct S(pub(crate) u8);\n\
+                #[allow(dead_code)] pub(super) fn b() {}\n\
+                struct T { x: u8, pub y: u8 }\n\
+                // pub in a comment\n\
+                /* pub(crate) in a block comment */\n\
+                const L: &str = \"pub(crate)\";\n\
+                fn pubsub() {} fn is_pub() {} fn pub_x() {}\n\
+                pub(in crate::grpc_modes) struct U;\n";
+    assert_eq!(pub_words(&blank_comments_and_literals(text)), 5);
+    assert_eq!(pub_words(""), 0);
+    assert_eq!(pub_words("pub"), 1);
+    assert_eq!(pub_words("(pub)"), 1);
+}
