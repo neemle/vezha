@@ -57,14 +57,20 @@ and docs above it not part of it) or `impl:Type`; a trailing `#n` / `--nth n` pi
   set-vis       --src FILE --impl HEAD --names a,b [--vis pub(super)] [--replace] [--skip-missing]
                   the visibility word before named members of every block of the head (a separate step from the move)
   verify-methods --before FILE|DIR --after FILE|DIR [--impl HEAD] [--allow-visibility] [--ignore-order] [--loose]
-                 [--skip-unreadable]
+                 [--skip-unreadable] [--expect-methods N]
                   the multiset of (impl head, member name, text) of every top-level impl block of the two states;
-                  the text is the member unit with whitespace outside string literals collapsed per line (a line
-                  break stays: a `//` comment ends there); comment words, doc lines, attributes and visibility are
-                  all part of it. Exit 0 = no difference, 1 = a difference (CHANGED / REMOVED / ADDED / ORDER /
-                  VISIBILITY lines), 2 = unreadable input. --allow-visibility: a member that differs ONLY in its
+                  the head carries the attributes above the impl (`#[cfg(test)]`); the text is the member unit with
+                  whitespace OUTSIDE string / char literals collapsed per line (a line break stays: a `//` comment
+                  ends there; the inside of a literal, a multi-line one too, is compared byte for byte, CRLF = LF);
+                  comment words, doc lines, attributes and visibility are all part of it. Exit 0 = no difference,
+                  1 = a difference (CHANGED / REMOVED / ADDED / ORDER / VISIBILITY lines), 2 = unreadable input or
+                  nothing to compare (the BEFORE state holds no impl member: a typo of --impl; --expect-methods N:
+                  both states must hold exactly N members). --allow-visibility: a member that differs ONLY in its
                   visibility word is listed and not counted; --ignore-order: for blocks moved between files.
-Every impl command ends with a `SUMMARY <command> status=ok key=value ...` line. Exit 2 = refused.
+Every impl command ends with a `SUMMARY <command> status=ok key=value ...` line. Exit 2 = refused (nothing written),
+exit 3 = an internal error of the tool (never exit 1: that is a verify-methods difference). Every file is written by
+a temp file beside it + fsync + os.replace (a symlink is followed, the mode bits are kept, a file that changed since
+it was read is not overwritten, the directory is fsynced); the item mover writes the destination first.
 
 An item is selected by `name`, `kind:name` (kind = fn struct enum const static type trait impl mod union
 macro use) or, for the several impl blocks of one type, `impl:Type#2` (the 2nd, 1-based). A range
@@ -84,6 +90,21 @@ KW_PREFIX = ("async", "unsafe", "const", "extern", "default")
 
 
 # ---------------------------------------------------------------------------------------------- lexing
+SHEBANG_ATTR = re.compile(r"\s*\[")
+# the prefix of a raw / byte / C string literal; matched at the position, so any number of `#` (up to 255) works
+STRING_PREFIX = re.compile(r'(?:br|rb|r|b|c|cr)(#*)"')
+
+
+def file_prefix_end(text):
+    """Offset where the code of a file starts: after a UTF-8 BOM and a `#!` shebang line (not `#![attr]`): rustc
+    ignores both, so a file that starts with one must still have its first item read (QA F4)."""
+    p = 1 if text.startswith("\ufeff") else 0
+    if text.startswith("#!", p) and not SHEBANG_ATTR.match(text, p + 2):
+        nl = text.find("\n", p)
+        return len(text) if nl < 0 else nl
+    return p
+
+
 def mask(text, info=None):
     """Same length as `text`; comments become spaces and the inside of string / char literals `_`
     (newlines are kept), so brackets, `;` and keywords found in the mask are real code.
@@ -98,8 +119,11 @@ def mask(text, info=None):
     if info is not None:
         info.setdefault("comment_nl", set())
         info.setdefault("unterminated", False)
+        info.setdefault("lit", [])  # (a, b) spans of the INTERIOR of every string / char literal (QA F1)
 
     def blank(a, b, ch):
+        if ch == "_" and info is not None:
+            info["lit"].append((a, min(b, n)))
         for k in range(a, min(b, n)):
             if out[k] != "\n":
                 out[k] = ch
@@ -110,6 +134,10 @@ def mask(text, info=None):
         if info is not None:
             info["unterminated"] = True
 
+    i = file_prefix_end(text)  # a BOM and a shebang line are not code (QA F4)
+    for k in range(min(i, n)):
+        if text[k] != "\ufeff" and out[k] != "\n":
+            out[k] = " "
     while i < n:
         c = text[i]
         if c == "/" and i + 1 < n and text[i + 1] == "/":
@@ -133,8 +161,8 @@ def mask(text, info=None):
                 unterminated()
             blank(i, j, " ")
             i = j
-        elif c in "rbc" and re.match(r'(?:br|rb|r|b|c|cr)(#*)"', text[i:i + 12]) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            m = re.match(r'(?:br|rb|r|b|c|cr)(#*)"', text[i:i + 12])
+        elif c in "rbc" and STRING_PREFIX.match(text, i) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            m = STRING_PREFIX.match(text, i)
             prefix = m.group(0)
             hashes = m.group(1)
             raw = "r" in prefix
@@ -206,10 +234,13 @@ def skip_attrs(m, pos):
 
 HEAD = re.compile(
     r"(?P<vis>pub(?:\s*\([^)]*\))?\s+)?"
-    r"(?P<q>(?:(?:async|unsafe|const|extern(?:\s+_+)?|default)\s+)*)"
+    r"(?P<q>(?:(?:async|unsafe|const|extern(?:\s+\"_*\")?|default)\s+)*)"  # the mask turns "C" into "_" (QA F11)
     r"(?P<kind>(?:fn|struct|enum|trait|union|type|static|const|impl|mod|use|extern\s+crate)\b|macro_rules!)"
-    r"(?:\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*))?"
+    r"(?:\s*(?P<name>[^\W\d]\w*))?"  # unicode identifiers (QA F2: `fn gr\u00f6\u00dfe` was named `gr`)
 )
+
+
+FOREIGN_BLOCK = re.compile(r"(?:unsafe\s+)?extern(?:\s+\"_*\")?\s*\{")
 
 
 def parse_head(m, pos):
@@ -219,6 +250,8 @@ def parse_head(m, pos):
         mm = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*!", m[p:p + 80])
         if mm:
             return ("macro", mm.group(1), p, False)
+        if FOREIGN_BLOCK.match(m, p):
+            return ("extern", "", p, False)  # `extern "C" { .. }`: ends at its `}` (QA F11)
         return ("other", "", p, False)
     kind = mt.group("kind").replace("!", "").strip()
     name = mt.group("name") or ""
@@ -265,7 +298,7 @@ def parse_items(text):
         return lo + 1
 
     items = []
-    pos = 0
+    pos = file_prefix_end(text)
     while pos < n:
         # leading blank space belongs to nobody
         q = pos
@@ -458,14 +491,26 @@ def mod_path(rel):
 
 # ---------------------------------------------------------------------------------------------- commands
 def read(path):
-    with open(path, "r", encoding="utf-8", newline="") as fh:
-        return fh.read()
+    """The text of a file, bytes kept (no newline translation). A file that cannot be read or is not UTF-8 is a
+    REFUSAL (exit 2, nothing written), not a traceback: a crash has exit 1, which verify-methods uses for
+    `a difference` (QA F7)."""
+    try:
+        with open(path, "r", encoding="utf-8", newline="") as fh:
+            return fh.read()
+    except UnicodeDecodeError as ex:
+        raise Refusal("%s is not valid UTF-8 (%s)" % (path, ex.reason))
+    except OSError as ex:
+        raise Refusal("cannot read %s: %s" % (path, ex.strerror or ex))
 
 
-def write(path, text):
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(text)
+def write(path, text, expect=None):
+    """Create the directory and write the file ATOMICALLY (QA F8: the item mover used to write the source and
+    the destination in place, one after the other: a crash between them lost the moved items)."""
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        atomic_write(path, text, expect)
+    except OSError as ex:
+        raise Refusal("write failed: %s (%s)" % (ex, path))
 
 
 def cmd_index(a):
@@ -531,8 +576,10 @@ def cmd_move(a):
     print("move-region: %d items, %d lines: %s -> %s" % (len(pieces), sum(p.count("\n") + 1 for p in pieces), a.src, a.to))
     if a.dry_run:
         return
-    write(src_path, new_text)
-    write(dest_path, out)
+    # QA F8: every write is atomic and the DESTINATION goes first: a crash between the two leaves the moved items
+    # in both files (a duplicate the compiler names), never in neither
+    write(dest_path, out, expect=existing if os.path.exists(dest_path) else None)
+    write(src_path, new_text, expect=text)
     if a.compat:
         cpath = os.path.join(a.src_dir, a.compat)
         ctext = read(cpath) if os.path.exists(cpath) else ""
@@ -575,7 +622,14 @@ def tree_items(root, loose=False):
 
 
 def cmd_verify(a):
+    # QA F10: os.walk of a path that is not a directory yields nothing: a typo compared two empty trees and said
+    # `0 differing` (exit 0)
+    for label, path in (("--before", a.before), ("--after", a.after)):
+        if not os.path.isdir(path):
+            refuse("%s %s is not a directory (a source tree is compared)" % (label, path))
     b, c = tree_items(a.before, a.loose), tree_items(a.after, a.loose)
+    if not b:
+        refuse("the BEFORE tree %s holds no item in any .rs file: nothing to compare" % a.before)
     bad = 0
     for key in sorted(set(b) | set(c)):
         nb, nc = len(b.get(key, [])), len(c.get(key, []))
@@ -606,7 +660,7 @@ def norm_ws(s):
 MEMBER_HEAD = re.compile(
     r"(?:pub(?:\s*\([^)]*\))?\s+)?"
     r"(?:(?:default|const|async|unsafe|safe)\s+|extern(?:\s+\"_*\")?\s+)*"
-    r"(?P<kind>fn|const|type)\s+(?:r#)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
+    r"(?P<kind>fn|const|type)\s+(?:r#)?(?P<name>[^\W\d]\w*)"  # unicode identifiers (QA F2)
 )
 VIS_WORD = re.compile(r"pub(?:\s*\([^)]*\))?\s+")
 
@@ -741,6 +795,11 @@ def light_impls(text):
     items, _ = parse_items(text)
     out = []
     for k, it in enumerate(items):
+        if it["kind"] == "other" and re.search(r"\bimpl\b", m[it["start"]:it["end"]]):
+            # QA F11: an item the parser cannot classify runs on to the next `;` and swallows what follows: when an
+            # impl is in there the verifier would silently not see it (`0 differing`), so this is a refusal
+            refuse("line %d: an item the parser cannot classify (%r) swallows an `impl`: the impl blocks of this file "
+                   "cannot be read" % (it["first"], text[it["start"]:it["start"] + 30]))
         if it["kind"] != "impl":
             continue
         p = skip_attrs(m, it["start"])
@@ -1136,29 +1195,64 @@ def norm_member(raw, loose=False, drop_vis=False):
             raw = raw[:p] + raw[mt.end():]
     if loose:
         return loosen(raw)
-    mk = mask(raw)
+    # CRLF is LF for rustc (also inside a literal); every other character of a string / char literal is kept
+    # EXACTLY (QA F1: the per-line strip and the empty-line drop used to eat the indentation, the trailing blanks
+    # and the blank lines inside a multi-line literal, which are part of its value)
+    raw = raw.replace("\r\n", "\n")
+    info = {}
+    mk = mask(raw, info)
+    inlit = bytearray(len(raw))
+    for a, b in info["lit"]:
+        inlit[a:b] = b"\x01" * (b - a)
     out = []
-    pending_space = False
-    for ch, mc in zip(raw, mk):
-        if ch == "\n" and mc == "\n":
-            out.append("\n")
-            pending_space = False
-        elif ch.isspace() and mc.isspace():
-            pending_space = True
-        else:
-            if pending_space and out and out[-1] != "\n":
-                out.append(" ")
-            pending_space = False
-            out.append(ch)
-    s = "".join(out)
-    return "\n".join(ln.strip() for ln in s.split("\n") if ln.strip())
+    pending = ""  # "" | " " | "\n": the whitespace run outside literals that waits for the next character
+    for ch, mc, il in zip(raw, mk, inlit):
+        if not il and ch.isspace() and mc.isspace():
+            pending = "\n" if (ch == "\n" or pending == "\n") else " "
+            continue
+        if pending and out:
+            out.append(pending)
+        pending = ""
+        out.append(ch)
+    return "".join(out)
+
+
+def prefix_attrs(prefix):
+    """The attributes above an `impl` head (`#[cfg(test)]`, `#[allow(..)]`), whitespace-normalised, as one string
+    (QA F5: they decide whether the whole block is compiled; verify-methods used to be blind to them)."""
+    mk = mask(prefix)
+    n = len(mk)
+    pos = 0
+    spans = []
+    while True:
+        while pos < n and mk[pos].isspace():
+            pos += 1
+        if mk.startswith("#", pos) and pos + 1 < n and (mk[pos + 1] == "[" or mk[pos + 1:pos + 3] == "!["):
+            a = pos
+            pos = mk.index("[", pos)
+            depth = 0
+            while pos < n:
+                if mk[pos] == "[":
+                    depth += 1
+                elif mk[pos] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        pos += 1
+                        break
+                pos += 1
+            spans.append((a, pos))
+            continue
+        break
+    return " ".join(norm_member(prefix[a:b]) for a, b in spans)
 
 
 def block_records(text, blk, file="", seq0=0):
     recs = []
+    attrs = prefix_attrs(blk["prefix"])
+    head = (attrs + " " + blk["head"]) if attrs else blk["head"]
     for i, mm in enumerate(blk["members"]):
         raw = text[mm["ustart"]:mm["uend"]]
-        recs.append({"head": blk["head"], "name": mm["name"], "kind": mm["kind"], "raw": raw, "file": file,
+        recs.append({"head": head, "name": mm["name"], "kind": mm["kind"], "raw": raw, "file": file,
                      "line": mm["line"], "pos": seq0 + i, "block": blk["start"]})
     return recs
 
@@ -1289,10 +1383,19 @@ def _vis_of(raw):
 
 
 # ---------------------------------------------------------------------------------------------- impl commands
-def atomic_write(path, text):
+def atomic_write(path, text, expect=None):
     """Write `text` to `path` by a temp file in the same directory and `os.replace`; the temp file is removed on
-    any failure, the original stays intact."""
-    d = os.path.dirname(os.path.abspath(path))
+    any failure, the original stays intact. DECIDED (QA F6):
+      * a symlink is followed: the TARGET is replaced and the link stays a link (os.replace on the link itself
+        used to turn it into a regular file and leave the target untouched);
+      * the permission bits of the file are kept (a new file gets 0666 & ~umask, not mkstemp's 0600); owner, ACLs
+        and hard links are not (the file gets a new inode);
+      * `expect` (the text the caller read): when the file no longer holds exactly that, nothing is written
+        (`the file changed while the tool ran`): the race between the read and the write is narrowed to the gap
+        between this check and os.replace, it is not closed;
+      * the directory is fsynced after the replace (best effort), so a crash cannot lose the rename."""
+    path = os.path.realpath(path)
+    d = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(prefix=".move-region-", suffix=".tmp", dir=d)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
@@ -1302,7 +1405,20 @@ def atomic_write(path, text):
         try:
             shutil.copymode(path, tmp)
         except OSError:
-            pass
+            um = os.umask(0)
+            os.umask(um)
+            try:
+                os.chmod(tmp, 0o666 & ~um)
+            except OSError:
+                pass
+        if expect is not None:
+            try:
+                with open(path, "r", encoding="utf-8", newline="") as fh:
+                    now = fh.read()
+            except (OSError, UnicodeDecodeError):
+                now = None
+            if now != expect:
+                raise OSError("the file changed while the tool ran: %s" % path)
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -1310,6 +1426,14 @@ def atomic_write(path, text):
         except OSError:
             pass
         raise
+    try:
+        dfd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def impl_sel(a, spec_impl=None):
@@ -1341,11 +1465,20 @@ def cmd_methods(a):
     cands = [lb for lb in lights if sel_matches(lb, sel)]
     if not cands:
         refuse("no top-level impl block matches %r" % sel)
+    nth = a.nth if getattr(a, "nth", None) else nth  # (QA: the `#n` of the selector was parsed and ignored)
+    if nth is not None:
+        if nth < 1 or nth > len(cands):
+            refuse("--nth %d: only %d blocks match %r" % (nth, len(cands), sel))
+        picked_one = cands[nth - 1]
+    else:
+        picked_one = None
     gmap = flat_group_map(groups) if groups else None
     if a.blocks_of and gmap is None:
         refuse("--blocks-of needs --spec with explicit method names (no a..b ranges): the blocks may no longer hold both ends")
     picked = []
     for ci, lb in enumerate(cands, 1):
+        if picked_one is not None and lb is not picked_one:
+            continue
         blk = analyse_impl(text, m, info, lb)
         names = [mm["name"] for mm in blk["members"]]
         if gmap is not None:
@@ -1408,11 +1541,22 @@ def cmd_split_impl(a):
                    inf["first_block"], inf["lines_before"], inf["lines_after"], str(a.tidy).lower(),
                    " dry-run" if a.dry_run else ""))
     if not a.dry_run:
+        # the order file FIRST (QA F6): when it cannot be written nothing has changed; when the source cannot be
+        # written afterwards the new order file is removed again (it is only useful beside the split source)
+        order_new = bool(a.order_out) and not os.path.lexists(a.order_out)
         try:
-            atomic_write(path, new_text)
             if a.order_out:
                 atomic_write(a.order_out, "\n".join(inf["order"]) + "\n")
         except OSError as ex:
+            refuse("write failed: %s (nothing was written)" % ex)
+        try:
+            atomic_write(path, new_text, expect=text)
+        except OSError as ex:
+            if order_new:
+                try:
+                    os.unlink(a.order_out)
+                except OSError:
+                    pass
             refuse("write failed: %s (the source file is unchanged)" % ex)
     print(summary)
 
@@ -1434,7 +1578,7 @@ def cmd_merge_impl(a):
         a.src, sel, inf["blocks"], inf["members"], "restored from the list" if inf["reordered"] else "as found"))
     if not a.dry_run:
         try:
-            atomic_write(path, new_text)
+            atomic_write(path, new_text, expect=text)
         except OSError as ex:
             refuse("write failed: %s (the source file is unchanged)" % ex)
     print("SUMMARY merge-impl status=ok file=%s impl=%r blocks=%d members=%d first_block=%d reordered=%s%s" % (
@@ -1506,7 +1650,7 @@ def cmd_set_vis(a):
                                                           ("; not in this file: " + ", ".join(inf["missing"])) if inf["missing"] else ""))
     if not a.dry_run and new_text != text:
         try:
-            atomic_write(path, new_text)
+            atomic_write(path, new_text, expect=text)
         except OSError as ex:
             refuse("write failed: %s (the source file is unchanged)" % ex)
     print("SUMMARY set-vis status=ok file=%s impl=%r vis=%r requested=%d changed=%d missing=%d%s" % (
@@ -1517,6 +1661,12 @@ def cmd_verify_methods(a):
     skipped = [] if a.skip_unreadable else None
     b = tree_member_records(a.before, a.impl, skipped)
     c = tree_member_records(a.after, a.impl, skipped)
+    # QA F9: two empty sides are "0 differing" for any typo of --impl: a comparison of nothing is a refusal
+    if not b:
+        refuse("the BEFORE state has no impl member%s: nothing to compare (a typo in --impl, or a file the lexer "
+               "reads as no impl)" % ((" for --impl %r" % a.impl) if a.impl else ""))
+    if a.expect_methods is not None and (len(b) != a.expect_methods or len(c) != a.expect_methods):
+        refuse("--expect-methods %d: the before state has %d members, the after state %d" % (a.expect_methods, len(b), len(c)))
     res = compare_records(b, c, a.ignore_order, a.allow_visibility, a.loose)
     for ln in res["lines"]:
         print(ln)
@@ -1566,6 +1716,7 @@ def main():
     p.add_argument("--src", default="main.rs")
     p.add_argument("--impl", help='the impl head text ("impl AgentHub"), or impl:Type; a trailing #n picks the nth matching block')
     p.add_argument("--spec")
+    p.add_argument("--nth", type=int, help="only the nth matching block (the same as a trailing #n in --impl)")
     p.add_argument("--blocks-of", help="print the mover selectors (impl:Type#k,..) of the blocks that hold only the members of this "
                                        "spec group (the spec must name its methods, no ranges)")
     p.add_argument("--brief", action="store_true", help="one line per block")
@@ -1612,6 +1763,7 @@ def main():
     p.add_argument("--ignore-order", action="store_true", help="do not compare the member order (blocks moved between files)")
     p.add_argument("--loose", action="store_true", help="ignore whitespace outside literals and trailing commas (after rustfmt)")
     p.add_argument("--skip-unreadable", action="store_true", help="list and skip impl blocks the member scanner refuses (whole-tree runs)")
+    p.add_argument("--expect-methods", type=int, help="refuse (exit 2) unless BOTH states hold exactly this many members (the count in the runbook)")
     p.set_defaults(fn=cmd_verify_methods)
     a = ap.parse_args()
     try:
@@ -1619,6 +1771,14 @@ def main():
     except Refusal as ex:
         sys.stderr.write("move-region: REFUSED: %s\nmove-region: nothing was written\n" % ex)
         sys.exit(2)
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except Exception:
+        # QA F7: a bug of the tool must not look like `verify-methods found a difference` (exit 1)
+        import traceback
+        traceback.print_exc()
+        sys.stderr.write("move-region: INTERNAL ERROR (a bug in the tool; exit 3)\n")
+        sys.exit(3)
 
 
 if __name__ == "__main__":

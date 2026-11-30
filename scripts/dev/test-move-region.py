@@ -836,13 +836,17 @@ class VerifyMethods(Tmp):
         self.assertEqual(rc, 2)
 
     def test_unreadable_impl_is_a_refusal_unless_skipped(self):
-        bad = make("impl A", ["    fn a() {}", "    gen!();"])
+        bad = make("impl A", ["    fn a() {}", "    gen!();"], tail="impl B {\n    fn z() {}\n}\n")
         rc, out, err = self.vm(bad, bad)
         self.assertEqual(rc, 2, out + err)
         rc, out, err = self.vm(bad, bad, "--skip-unreadable")
         self.assertEqual(rc, 0, out + err)
         self.assertIn("SKIPPED", out)
         self.assertIn("skipped=2", out)
+        # (QA F9) when EVERY impl is skipped nothing was compared: that is a refusal, not `0 differing`
+        only = make("impl A", ["    fn a() {}", "    gen!();"])
+        rc, out, err = self.vm(only, only, "--skip-unreadable")
+        self.assertEqual(rc, 2, out + err)
 
     def test_impl_in_a_fn_body_is_not_a_block_of_the_file(self):
         nested = make("impl A", ["    fn a() {\n        impl Z {\n            fn inner() {}\n        }\n    }"])
@@ -1005,6 +1009,457 @@ class Misc(Tmp):
         rc, out, err = run_cli(["verify-methods", "--before", os.path.join(self.dir, "orig"), "--after", src_dir, "--ignore-order"])
         self.assertEqual(rc, 0, out + err)
         self.assertIn("before 1 blocks 2 methods, after 2 blocks 2 methods", out)
+
+
+# ------------------------------------------------------------------------------------------------- QA review (G1g QA)
+# Findings F1..F9 of "VEZHA-37 G1g QA and TL review" (TESTING.md) and the survivors of its tool mutants.
+def _members(text, sel="impl A"):
+    return member_names(text, sel)
+
+
+class QaReview(Tmp):
+    # ---- F1: whitespace INSIDE a string literal is part of its value
+    ML = "struct A;\nimpl A {\n    fn t(&self) -> &str {\n        \"line1\n    line2  \n\n  line4\"\n    }\n}\n"
+
+    def vm(self, before, after, *flags):
+        return VerifyMethods.vm(self, before, after, *flags)
+
+    def test_multiline_literal_indent_is_compared(self):
+        rc, out, err = self.vm(self.ML, self.ML.replace("\n    line2  ", "\nline2  "))
+        self.assertEqual(rc, 1, out + err)
+
+    def test_multiline_literal_trailing_blank_is_compared(self):
+        rc, out, err = self.vm(self.ML, self.ML.replace("line2  \n", "line2\n"))
+        self.assertEqual(rc, 1, out + err)
+
+    def test_multiline_literal_blank_line_is_compared(self):
+        self.assertEqual(self.vm(self.ML, self.ML.replace("\n\n  line4", "\n  line4"))[0], 1)
+        self.assertEqual(self.vm(self.ML, self.ML.replace("line1\n", "line1\n\n"))[0], 1)
+
+    def test_raw_string_whitespace_is_compared(self):
+        raw = "struct A;\nimpl A {\n    fn t(&self) -> &str {\n        r#\"a  \n  b\"#\n    }\n}\n"
+        self.assertEqual(self.vm(raw, raw.replace("a  \n", "a\n"))[0], 1)
+        self.assertEqual(self.vm(raw, raw.replace("\n  b", "\nb"))[0], 1)
+
+    def test_crlf_inside_a_literal_is_lf_for_rustc(self):
+        crlf = self.ML.replace("\n", "\r\n")
+        rc, out, err = self.vm(self.ML, crlf)
+        self.assertEqual(rc, 0, out + err)
+
+    def test_whitespace_outside_literals_stays_free(self):
+        spaced = self.ML.replace("    fn t(&self) ->", "\t  fn   t(&self)    ->").replace("    }\n}", "\n\n    }\n\n}")
+        rc, out, err = self.vm(self.ML, spaced)
+        self.assertEqual(rc, 0, out + err)
+
+    def test_char_literal_space_is_compared(self):
+        c = "struct A;\nimpl A {\n    fn t(&self) -> char { ' ' }\n}\n"
+        self.assertEqual(self.vm(c, c.replace("' '", "'x'"))[0], 1)
+
+    # ---- F2: unicode identifiers
+    def test_unicode_member_names(self):
+        text = make("impl A", ["    fn gr\u00f6\u00dfe(&self) {}", "    fn gr\u00fcn(&self) {}", "    fn \u540d\u524d(&self) {}"], pre="struct A;\n")
+        self.assertEqual(_members(text), ["gr\u00f6\u00dfe", "gr\u00fcn", "\u540d\u524d"])
+        path = self.put("u.rs", text)
+        rc, out, err = run_cli(["split-impl", "--src", path, "--impl", "impl A", "--group", "x=gr\u00f6\u00dfe", "--rest-group", "y"])
+        self.assertEqual(rc, 0, err)
+        rc, out, err = run_cli(["merge-impl", "--src", path, "--impl", "impl A"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.raw(path), text.encode("utf-8"))
+
+    def test_unicode_item_names_in_the_item_parser(self):
+        items, _ = mr.parse_items("fn gr\u00f6\u00dfe() {}\n\nstruct \u540d\u524d;\n")
+        self.assertEqual([(i["kind"], i["name"]) for i in items], [("fn", "gr\u00f6\u00dfe"), ("struct", "\u540d\u524d")])
+
+    # ---- F3: raw strings with many hashes
+    def test_raw_string_with_twelve_hashes(self):
+        h = "#" * 12
+        text = wrap("    fn t(&self) -> &str {\n        r%s\"a\"} \"# b\"%s\n    }" % (h, h))
+        self.assertEqual(_members(text), ["before", "t", "after"])
+        self.assertEqual(mr.mask("r%s\"}\"%s" % (h, h)), "r%s\"_\"%s" % (h, h))
+
+    # ---- F4: a BOM and a shebang line before the first item
+    def test_bom_and_shebang_do_not_hide_the_first_impl(self):
+        for lead in ("\ufeff", "#!/usr/bin/env rust-script\n", "\ufeff#!/usr/bin/env rust-script\n"):
+            text = lead + "impl A {\n    fn a(&self) {}\n\n    fn b(&self) {}\n}\nstruct A;\n"
+            self.assertEqual(_members(text), ["a", "b"], repr(lead))
+            path = self.put("b.rs", text)
+            rc, out, err = run_cli(["split-impl", "--src", path, "--impl", "impl A", "--every"])
+            self.assertEqual(rc, 0, err)
+            rc, out, err = run_cli(["merge-impl", "--src", path, "--impl", "impl A"])
+            self.assertEqual(self.raw(path), text.encode("utf-8"), err)
+
+    def test_inner_attribute_is_not_a_shebang(self):
+        text = "#![allow(dead_code)]\nimpl A {\n    fn a(&self) {}\n}\n"
+        self.assertEqual(mr.file_prefix_end(text), 0)
+        self.assertEqual(_members(text), ["a"])
+
+    # ---- F5: the attributes above an impl are part of what verify-methods compares
+    def test_impl_attribute_added_dropped_changed(self):
+        plain = make("impl A", ["    fn a(&self) {}"], pre="struct A;\n")
+        cfg = make("#[cfg(test)]\nimpl A", ["    fn a(&self) {}"], pre="struct A;\n")
+        self.assertEqual(self.vm(plain, cfg)[0], 1)
+        self.assertEqual(self.vm(cfg, plain)[0], 1)
+        self.assertEqual(self.vm(cfg, cfg.replace("test", "feature = \"x\""))[0], 1)
+        # runs of whitespace in the attribute are free, a doc comment above the impl is not an attribute
+        spaced = cfg.replace("#[cfg(test)]", "#[cfg( test )]")
+        self.assertEqual(self.vm(spaced, spaced.replace("( test )", "(    test   )"))[0], 0)
+        self.assertEqual(self.vm(plain, plain.replace("impl A", "/// a doc\nimpl A"))[0], 0)
+
+    def test_impl_attribute_is_the_same_in_every_split_block(self):
+        text = make("#[cfg(test)]\n#[allow(dead_code)]\nimpl A", ["    fn a(&self) {}", "    fn b(&self) {}"], pre="struct A;\n")
+        path = self.put("a.rs", text)
+        rc, out, err = run_cli(["split-impl", "--src", path, "--impl", "impl A", "--every"])
+        self.assertEqual(rc, 0, err)
+        rc, out, err = run_cli(["verify-methods", "--before", self.put("o.rs", text), "--after", path])
+        self.assertEqual(rc, 0, out + err)
+
+    # ---- F6: atomic writes
+    def test_symlink_target_is_replaced_and_the_link_stays(self):
+        if os.name != "posix":
+            self.skipTest("symlinks")
+        real = self.put("real.rs", BASE2)
+        link = os.path.join(self.dir, "link.rs")
+        os.symlink("real.rs", link)
+        rc, out, err = run_cli(["split-impl", "--src", link, "--impl", "impl A", "--at", "b"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.islink(link))
+        self.assertNotEqual(self.raw(real), BASE2.encode("utf-8"))
+        self.assertEqual(self.listing(), ["link.rs", "real.rs"])
+
+    def test_the_temp_file_is_made_beside_the_target(self):
+        path = self.put("sub/src.rs", BASE2)
+        seen = []
+        real_mkstemp = mr.tempfile.mkstemp
+
+        def spy(*a, **kw):
+            seen.append(kw.get("dir"))
+            return real_mkstemp(*a, **kw)
+
+        with mock.patch.object(mr.tempfile, "mkstemp", side_effect=spy):
+            mr.atomic_write(path, "x\n")
+        self.assertEqual([os.path.realpath(d) for d in seen], [os.path.realpath(os.path.dirname(path))])
+
+    def test_a_file_that_changed_since_it_was_read_is_not_overwritten(self):
+        path = self.put("src.rs", BASE2)
+        with open(path, "wb") as fh:
+            fh.write(b"someone else wrote this\n")
+        with self.assertRaises(OSError) as cm:
+            mr.atomic_write(path, "my result\n", expect=BASE2)
+        self.assertIn("changed while the tool ran", str(cm.exception))
+        self.assertEqual(self.raw(path), b"someone else wrote this\n")
+        self.assertEqual(self.listing(), ["src.rs"])
+
+    def test_an_unchanged_file_is_written(self):
+        path = self.put("src.rs", BASE2)
+        mr.atomic_write(path, "my result\n", expect=BASE2)
+        self.assertEqual(self.raw(path), b"my result\n")
+
+    def test_the_directory_is_fsynced_after_the_replace(self):
+        if os.name != "posix":
+            self.skipTest("posix")
+        path = self.put("src.rs", BASE2)
+        with mock.patch.object(mr.os, "fsync", wraps=mr.os.fsync) as fs:
+            mr.atomic_write(path, "x\n")
+        self.assertGreaterEqual(fs.call_count, 2)  # the file and its directory
+
+    def test_a_new_file_gets_the_umask_mode_not_0600(self):
+        if os.name != "posix":
+            self.skipTest("posix modes")
+        path = os.path.join(self.dir, "new.rs")
+        old = os.umask(0o022)
+        try:
+            mr.atomic_write(path, "x\n")
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
+
+    def test_the_order_file_is_written_before_the_source_and_removed_when_the_source_fails(self):
+        path = self.put("src.rs", BASE2)
+        before = self.raw(path)
+        order = os.path.join(self.dir, "order.txt")
+        real = mr.atomic_write
+        calls = []
+
+        def fake(p, text, expect=None):
+            calls.append(os.path.basename(p))
+            if os.path.basename(p) == "src.rs":
+                raise OSError("disk full")
+            return real(p, text, expect)
+
+        with mock.patch.object(mr, "atomic_write", side_effect=fake), \
+                mock.patch.object(sys, "argv", ["move-region.py", "split-impl", "--src", path, "--impl", "impl A", "--group", "x=a", "--group", "y=b,c",
+                                                "--regroup", "--order-out", order]), \
+                self.assertRaises(SystemExit) as cm:
+            mr.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(calls, ["order.txt", "src.rs"])
+        self.assertEqual(self.raw(path), before)
+        self.assertEqual(self.listing(), ["src.rs"])  # the new order file went again
+
+    def test_a_failing_order_file_write_says_nothing_was_written(self):
+        path = self.put("src.rs", BASE2)
+        before = self.raw(path)
+        order = os.path.join(self.dir, "order.txt")
+        with mock.patch.object(mr, "atomic_write", side_effect=OSError("disk full")), \
+                mock.patch.object(sys, "argv", ["move-region.py", "split-impl", "--src", path, "--impl", "impl A", "--group", "x=a", "--group", "y=b,c",
+                                                "--regroup", "--order-out", order]), \
+                mock.patch.object(sys, "stderr") as err, \
+                self.assertRaises(SystemExit) as cm:
+            mr.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("nothing was written", "".join(str(c.args[0]) for c in err.write.call_args_list))
+        self.assertEqual(self.raw(path), before)
+        self.assertEqual(self.listing(), ["src.rs"])
+
+    # ---- F7: unreadable input is a refusal, a bug is exit 3, never exit 1
+    def test_not_utf8_is_a_refusal_for_every_command(self):
+        path = os.path.join(self.dir, "bad.rs")
+        with open(path, "wb") as fh:
+            fh.write(b"impl A { fn \xe9() {} }\n")
+        for cmd in (["split-impl", "--src", path, "--impl", "impl A", "--every"], ["merge-impl", "--src", path, "--impl", "impl A"],
+                    ["set-vis", "--src", path, "--impl", "impl A", "--names", "x"], ["methods", "--src", path, "--impl", "impl A"],
+                    ["verify-methods", "--before", path, "--after", path], ["index", path]):
+            rc, out, err = run_cli(cmd)
+            self.assertEqual(rc, 2, "%s: %s%s" % (cmd[0], out, err))
+            self.assertNotIn("Traceback", err)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), b"impl A { fn \xe9() {} }\n")
+        self.assertEqual(self.listing(), ["bad.rs"])
+
+    def test_a_missing_file_and_a_directory_are_refusals(self):
+        for src in (os.path.join(self.dir, "none.rs"), self.dir):
+            rc, out, err = run_cli(["split-impl", "--src", src, "--impl", "impl A", "--every"])
+            self.assertEqual(rc, 2, err)
+            self.assertNotIn("Traceback", err)
+
+    def test_an_internal_error_is_exit_3_not_a_difference(self):
+        with mock.patch.object(mr, "cmd_verify_methods", side_effect=RuntimeError("bug")), \
+                mock.patch.object(sys, "argv", ["move-region.py", "verify-methods", "--before", "a", "--after", "b"]), \
+                mock.patch.object(sys, "stderr"), \
+                self.assertRaises(SystemExit) as cm:
+            mr.main()
+        self.assertEqual(cm.exception.code, 3)
+
+    def test_the_cli_writes_the_bytes_it_computed_no_final_newline_added(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}"], pre="struct A;\n", tail="").rstrip("\n")
+        path = self.put("e.rs", text)
+        self.assertEqual(run_cli(["split-impl", "--src", path, "--impl", "impl A", "--at", "b"])[0], 0)
+        self.assertFalse(self.raw(path).endswith(b"\n"))
+        self.assertEqual(run_cli(["merge-impl", "--src", path, "--impl", "impl A"])[0], 0)
+        self.assertEqual(self.raw(path), text.encode())
+
+    # ---- F11: an `extern "C"` item ran on to the next `;` and swallowed the impls after it
+    def test_extern_items_before_an_impl_do_not_hide_it(self):
+        for lead in ('extern "C" { fn x(); }', 'unsafe extern "C" { pub fn y(); }', 'pub extern "C" fn f() {}',
+                     '#[no_mangle]\npub unsafe extern "C" fn g() {}', 'extern "C" fn cb() {}', 'pub(crate) extern "C" fn cb2() {}',
+                     'unsafe extern "C" fn uec() {}', 'extern "" fn e() {}', 'extern crate core;'):
+            text = lead + "\n\nimpl A {\n    fn a(&self) {}\n\n    fn b(&self) {}\n}\n\nstruct A;\n"
+            self.assertEqual(_members(text), ["a", "b"], lead)
+            items, _ = mr.parse_items(text)
+            self.assertNotIn("other", [i["kind"] for i in items], lead)
+
+    def test_an_unclassifiable_item_that_swallows_an_impl_is_a_refusal(self):
+        text = "weird tokens here\n\nimpl A {\n    fn a(&self) {}\n}\n\nstruct A;\n"
+        with self.assertRaises(mr.Refusal) as cm:
+            mr.member_records(text)
+        self.assertIn("cannot classify", str(cm.exception))
+        path = self.put("w.rs", text)
+        rc, out, err = run_cli(["verify-methods", "--before", path, "--after", path])
+        self.assertEqual(rc, 2, out + err)
+        self.assertEqual(self.raw(path), text.encode())
+
+    # ---- F10: the item verifier compared nothing for a path that is not a source tree (and said `0 differing`)
+    def test_item_verify_refuses_a_path_that_is_not_a_tree_and_an_empty_tree(self):
+        good = os.path.join(self.dir, "good")
+        self.put("good/main.rs", "fn a() {}\n")
+        empty = os.path.join(self.dir, "empty")
+        os.makedirs(empty)
+        for before, after in ((os.path.join(self.dir, "typo"), good), (good, os.path.join(self.dir, "typo")), (os.path.join(good, "main.rs"), good),
+                              (empty, empty), (good, empty)):
+            rc, out, err = run_cli(["verify", "--before", before, "--after", after])
+            if before == good and after == empty:
+                self.assertEqual(rc, 1, out + err)  # a real difference: everything removed
+            else:
+                self.assertEqual(rc, 2, "%s %s: %s%s" % (before, after, out, err))
+        self.assertEqual(run_cli(["verify", "--before", good, "--after", good])[0], 0)
+
+    def test_methods_hash_n_prints_only_that_block(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}"], pre="struct A;\n")
+        path = self.put("h.rs", text)
+        run_cli(["split-impl", "--src", path, "--impl", "impl A", "--every"])
+        rc, out, err = run_cli(["methods", "--src", path, "--impl", "impl A#2"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("block 2:", out)
+        self.assertNotIn("block 1:", out)
+        self.assertEqual(run_cli(["methods", "--src", path, "--impl", "impl A#3"])[0], 2)
+
+    # ---- F8: the item mover writes the destination first, atomically
+    def test_mover_writes_the_destination_before_the_source(self):
+        src_dir = os.path.join(self.dir, "s")
+        text = "struct A;\n\n" + make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}"], tail="")
+        self.put("s/main.rs", text)
+        rc, out, err = run_cli(["--src-dir", src_dir, "split-impl", "--src", "main.rs", "--impl", "impl A", "--at", "b"])
+        self.assertEqual(rc, 0, err)
+        split = self.raw(os.path.join(src_dir, "main.rs"))
+        order = []
+        real = mr.atomic_write
+
+        def spy(p, t, expect=None):
+            order.append(os.path.basename(p))
+            return real(p, t, expect)
+
+        with mock.patch.object(mr, "atomic_write", side_effect=spy), \
+                mock.patch.object(sys, "argv", ["move-region.py", "--src-dir", src_dir, "move", "--src", "main.rs", "--to", "child.rs",
+                                                "--items", "impl:A#2", "--force-kind", "--compat", "", "--header", "use super::*;", "--no-vis"]):
+            mr.main()
+        self.assertEqual(order, ["child.rs", "main.rs"])
+        self.assertNotEqual(self.raw(os.path.join(src_dir, "main.rs")), split)
+
+    def test_mover_failing_destination_leaves_the_source_whole(self):
+        src_dir = os.path.join(self.dir, "s")
+        text = "struct A;\n\n" + make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}"], tail="")
+        self.put("s/main.rs", text)
+        run_cli(["--src-dir", src_dir, "split-impl", "--src", "main.rs", "--impl", "impl A", "--at", "b"])
+        split = self.raw(os.path.join(src_dir, "main.rs"))
+        with mock.patch.object(mr, "atomic_write", side_effect=OSError("no space")), \
+                mock.patch.object(sys, "argv", ["move-region.py", "--src-dir", src_dir, "move", "--src", "main.rs", "--to", "child.rs",
+                                                "--items", "impl:A#2", "--force-kind", "--compat", "", "--header", "use super::*;", "--no-vis"]), \
+                self.assertRaises(SystemExit) as cm:
+            mr.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(self.raw(os.path.join(src_dir, "main.rs")), split)
+        self.assertEqual(self.listing(), ["s/main.rs"])
+
+    # ---- F9: comparing nothing is not "0 differing"
+    def test_an_impl_head_that_matches_nothing_is_a_refusal(self):
+        rc, out, err = self.vm(VBASE, VBASE, "--impl", "impl AgentHb")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("BEFORE state has no impl member", err)
+
+    def test_expect_methods(self):
+        self.assertEqual(self.vm(VBASE, VBASE, "--expect-methods", "3")[0], 0)
+        rc, out, err = self.vm(VBASE, VBASE, "--expect-methods", "4")
+        self.assertEqual(rc, 2, out + err)
+        rc, out, err = self.vm(VBASE, VBASE.replace("    fn c() {}", ""), "--expect-methods", "3")
+        self.assertEqual(rc, 2, out + err)
+
+    # ---- survivors of the QA mutants (TESTING.md section 8)
+    def test_where_clause_of_the_impl_head_is_compared(self):
+        a = make("impl<T> G<T>\nwhere\n    T: Clone", ["    fn a(&self) {}"], pre="struct G<T>(T);\n")
+        b = a.replace("T: Clone", "T: Copy")
+        self.assertEqual(self.vm(a, b)[0], 1)
+
+    def test_async_and_generics_are_compared(self):
+        a = make("impl A", ["    async fn a<T>(&self, x: T) {}"], pre="struct A;\n")
+        self.assertEqual(self.vm(a, a.replace("async ", ""))[0], 1)
+        self.assertEqual(self.vm(a, a.replace("<T>", "<U>").replace("x: T", "x: U"))[0], 1)
+        self.assertEqual(self.vm(a, a.replace("a<T>", "a"))[0], 1)
+
+    def test_pub_crate_and_pub_super_differ_in_the_strict_mode(self):
+        a = make("impl A", ["    pub(crate) fn a(&self) {}"], pre="struct A;\n")
+        rc, out, err = self.vm(a, a.replace("pub(crate)", "pub(super)"))
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("VISIBILITY", out)
+
+    def test_long_members_are_compared_to_the_end(self):
+        body = "".join("        let _v%d = %d;\n" % (i, i) for i in range(30))
+        a = make("impl A", ["    fn a(&self) {\n" + body + "    }", "    fn b(&self) {}"], pre="struct A;\n")
+        b = a.replace("_v29 = 29", "_v29 = 28")
+        self.assertEqual(self.vm(a, b)[0], 1)
+
+    def test_the_last_method_of_a_block_is_compared(self):
+        a = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}", "    fn c(&self) {}", "    fn d(&self) { 1; }"], pre="struct A;\n")
+        self.assertEqual(self.vm(a, a.replace("1;", "2;"))[0], 1)
+
+    def test_every_block_of_an_impl_is_read(self):
+        a = make("impl A", ["    fn a(&self) {}"], pre="struct A;\n", tail="impl A {\n    fn z(&self) { 1; }\n}\n")
+        self.assertEqual(self.vm(a, a.replace("1;", "2;"))[0], 1)
+
+    def test_visibility_and_body_change_is_changed_even_with_the_flag(self):
+        a = make("impl A", ["    pub(crate) fn a(&self) { 1; }"], pre="struct A;\n")
+        rc, out, err = self.vm(a, a.replace("pub(crate)", "pub").replace("1;", "2;"), "--allow-visibility")
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("CHANGED", out)
+        self.assertNotIn("VISIBILITY", out)
+
+    def test_set_vis_edits_every_block_of_the_head(self):
+        text = make("impl A", ["    fn a(&self) {}"], pre="struct A;\n", tail="impl A {\n    fn z(&self) {}\n}\n")
+        path = self.put("v.rs", text)
+        rc, out, err = run_cli(["set-vis", "--src", path, "--impl", "impl A", "--names", "a,z"])
+        self.assertEqual(rc, 0, err)
+        got = self.raw(path).decode()
+        self.assertIn("pub(super) fn a", got)
+        self.assertIn("pub(super) fn z", got)
+
+    def test_set_vis_skip_missing_is_needed_for_a_name_that_is_not_there(self):
+        path = self.put("v.rs", make("impl A", ["    fn a(&self) {}"], pre="struct A;\n"))
+        self.assertEqual(run_cli(["set-vis", "--src", path, "--impl", "impl A", "--names", "a,nope"])[0], 2)
+        self.assertEqual(run_cli(["set-vis", "--src", path, "--impl", "impl A", "--names", "a,nope", "--skip-missing"])[0], 0)
+
+    def test_merge_count_stops_at_n_blocks(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}", "    fn c(&self) {}"], pre="struct A;\n")
+        path = self.put("m.rs", text)
+        self.assertEqual(run_cli(["split-impl", "--src", path, "--impl", "impl A", "--every"])[0], 0)
+        rc, out, err = run_cli(["merge-impl", "--src", path, "--impl", "impl A", "--count", "2"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("2 blocks joined", out)
+        self.assertEqual(len(mr.member_records(self.raw(path).decode())), 3)
+        _, _, _, cands = mr.select_impl_blocks(self.raw(path).decode(), "impl A")
+        self.assertEqual(len(cands), 2)
+
+    def test_merge_does_not_join_blocks_with_anything_between(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}"], pre="struct A;\n")
+        path = self.put("m.rs", text)
+        run_cli(["split-impl", "--src", path, "--impl", "impl A", "--at", "b"])
+        got = self.raw(path).decode()
+        for gap in ("\n\n\n", "\n\nconst X: u8 = 1;\n\n"):
+            spread = got.replace("}\n\nimpl A {", "}" + gap + "impl A {", 1)
+            self.assertNotEqual(spread, got)
+            p2 = self.put("m2.rs", spread)
+            rc, out, err = run_cli(["merge-impl", "--src", p2, "--impl", "impl A"])
+            self.assertEqual(rc, 2, out + err)
+            self.assertEqual(self.raw(p2), spread.encode())
+
+    def test_hash_n_selector_picks_the_nth_block(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}", "    fn c(&self) {}"], pre="struct A;\n")
+        path = self.put("n.rs", text)
+        run_cli(["split-impl", "--src", path, "--impl", "impl A", "--every"])
+        rc, out, err = run_cli(["methods", "--src", path, "--impl", "impl A#2"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("fn b", out)
+        self.assertNotIn("fn a", out)
+        self.assertNotIn("fn c", out)
+
+    def test_at_the_first_member_and_at_twice_are_refused(self):
+        path = self.put("f.rs", make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}"], pre="struct A;\n"))
+        self.assertEqual(run_cli(["split-impl", "--src", path, "--impl", "impl A", "--at", "a"])[0], 2)
+        self.assertEqual(run_cli(["split-impl", "--src", path, "--impl", "impl A", "--at", "b", "--at", "b"])[0], 2)
+
+    def test_regroup_places_the_groups_in_order_of_first_appearance(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}", "    fn c(&self) {}"], pre="struct A;\n")
+        path = self.put("g.rs", text)
+        order = os.path.join(self.dir, "order.txt")
+        rc, out, err = run_cli(["split-impl", "--src", path, "--impl", "impl A", "--group", "zed=a,c", "--group", "alpha=b", "--regroup", "--order-out", order])
+        self.assertEqual(rc, 0, err)
+        names = [r["name"] for r in mr.member_records(self.raw(path).decode())]
+        self.assertEqual(names, ["a", "c", "b"])  # zed (first in the file) before alpha
+
+    def test_a_range_includes_both_ends(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}", "    fn c(&self) {}", "    fn d(&self) {}"], pre="struct A;\n")
+        _, m, info, cands = mr.select_impl_blocks(text, "impl A")
+        blk = mr.analyse_impl(text, m, info, cands[0])
+        labels = mr.resolve_labels(blk["members"], [("x", ["a..c"])], "rest", None, False)
+        self.assertEqual(labels, ["x", "x", "x", "rest"])
+
+    def test_spec_hash_comments_are_stripped(self):
+        impl, rest, groups = mr.parse_spec("impl: impl A   # the head\nx: a b  # why\n    c\nrest-group: r # tail\n")
+        self.assertEqual((impl, rest, groups), ("impl A", "r", [("x", ["a", "b", "c"])]))
+
+    def test_the_main_function_exit_codes_are_distinct(self):
+        # 0 ok / 1 verify-methods found a difference / 2 refusal / 3 internal error (see the module docstring)
+        self.assertEqual(self.vm(VBASE, VBASE)[0], 0)
+        self.assertEqual(self.vm(VBASE, VBASE.replace("1\n", "2\n"))[0], 1)
+        self.assertEqual(run_cli(["methods", "--src", os.path.join(self.dir, "none.rs"), "--impl", "impl A"])[0], 2)
 
 
 def main():
