@@ -1496,7 +1496,9 @@ impl AgentHub {
             cancel.cancel();
         }
     }
+}
 
+impl AgentHub {
     /// Registers `tx` as the stream the hub routes to for `server_id` and returns the
     /// generation of this registration and the token that ends the stream's read loop when it
     /// is evicted. An existing registration of the same server is REPLACED (the newest stream
@@ -1991,14 +1993,18 @@ impl AgentHub {
             .map(Vec::len)
             .sum()
     }
+}
 
+impl AgentHub {
     /// TEST ONLY (VEZHA-175): a hub whose flap breaker allows `max` evictions per window
     /// (`usize::MAX`: the breaker is off).
     #[cfg(test)]
     pub(crate) fn new_with_flap_limit(max: usize) -> Arc<Self> {
         Self::with_flap_limit(max)
     }
+}
 
+impl AgentHub {
     /// The live browser sessions of every server on this node by kind (VEZHA-149), what the
     /// dashboard shows: the tunnels of the registry (a session is counted while its entry is
     /// there, so one close takes ONE session off, and a stream that ends or is replaced takes
@@ -2091,7 +2097,9 @@ impl AgentHub {
     pub(crate) async fn hold_tunnel_registry(&self) -> impl Send + '_ {
         self.tunnel_senders.read().await
     }
+}
 
+impl AgentHub {
     /// TEST ONLY (VEZHA-153): the number of agent streams whose cleanup has run
     /// (whether or not it removed a registration). A test that ends a stream waits
     /// for this to move, because once a stale stream's cleanup is a no-op there is
@@ -2100,7 +2108,9 @@ impl AgentHub {
     pub(crate) fn stream_cleanups(&self) -> u64 {
         self.stream_cleanups.load(Ordering::SeqCst)
     }
+}
 
+impl AgentHub {
     pub async fn is_online(&self, server_id: Uuid) -> bool {
         self.connections.read().await.contains_key(&server_id)
     }
@@ -2175,7 +2185,9 @@ impl AgentHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
+}
 
+impl AgentHub {
     /// TEST ONLY (VEZHA-247): arms a one-shot gate at `step`: the next tunnel step that gets there
     /// parks until the returned gate is released (that step consumes the arming).
     #[cfg(test)]
@@ -2206,11 +2218,15 @@ impl AgentHub {
             gate.release.notified().await;
         }
     }
+}
 
+impl AgentHub {
     pub async fn latest_telemetry(&self, sid: Uuid) -> Option<grpc::TelemetrySample> {
         self.latest_telemetry.read().await.get(&sid).cloned()
     }
+}
 
+impl AgentHub {
     pub async fn send_command(
         &self,
         server_id: Uuid,
@@ -2321,7 +2337,9 @@ impl AgentHub {
         )
         .await
     }
+}
 
+impl AgentHub {
     pub async fn send_terminal_data(
         &self,
         server_id: Uuid,
@@ -2769,7 +2787,9 @@ impl AgentHub {
             redis_publish_dropped: c.redis_publish_dropped.load(Ordering::Relaxed),
         }
     }
+}
 
+impl AgentHub {
     /// Records the ingest mode gate of the stream `generation` of `sid` (VEZHA-160), replacing
     /// the one of an older stream of the same server. A gate is never replaced by the one of an
     /// OLDER generation (VEZHA-160 QA): `register_relaying` awaits after it hands the generation
@@ -2848,7 +2868,9 @@ impl AgentHub {
     pub(crate) fn telemetry_ingest_stats(&self) -> TelemetryIngestStats {
         self.telemetry_ingest.stats()
     }
+}
 
+impl AgentHub {
     async fn send_payload(
         &self,
         server_id: Uuid,
@@ -2974,14 +2996,18 @@ impl AgentHub {
             .get(&server_id)
             .map(|registration| registration.tx.capacity())
     }
+}
 
+impl AgentHub {
     /// TEST ONLY (VEZHA-200): the stream task of the agent panics while it handles its next
     /// telemetry sample.
     #[cfg(test)]
     pub(crate) fn panic_on_next_telemetry(&self) {
         self.panic_on_telemetry.store(true, Ordering::SeqCst);
     }
+}
 
+impl AgentHub {
     /// Drops the registration of the stream `generation` of `server_id` because a send to it
     /// found its channel full for the whole bound (VEZHA-200): the stream's read loop is
     /// cancelled (the stream task then ends and runs its cleanup, as for an evicted stream), and
@@ -3098,7 +3124,9 @@ impl AgentHub {
             }
         }
     }
+}
 
+impl AgentHub {
     /// Deliver tunnel bytes — same scope check as command results.
     /// A docker-exec or terminal session_id learned by another agent
     /// can't be used to inject keystroke output into the legitimate
@@ -3396,7 +3424,9 @@ impl AgentHub {
         let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
         self.tunnel_send_timeout_ms.store(millis, Ordering::Relaxed);
     }
+}
 
+impl AgentHub {
     /// Runs one NATS publish of an agent's inbound loop with the bound and the pause of
     /// [`PublishGate::run`] (VEZHA-171): `publish` resolves to whether the client took the message
     /// (the client's send is cancel safe, a cancelled one queues nothing).
@@ -3438,7 +3468,9 @@ impl AgentHub {
             .bound_ms
             .store(millis, Ordering::Relaxed);
     }
+}
 
+impl AgentHub {
     /// Closes the ONE tunnel whose consumer stopped reading (VEZHA-241): its entry is removed
     /// (only if it is still the entry the stalled send was made on: a session id registered
     /// again, or a tunnel already swept by the end of its stream, is left alone) and the flag of
