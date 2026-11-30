@@ -778,6 +778,74 @@ class VerifyMethods(Tmp):
         self.assertDiffer(self.vm(before, before.replace("    // keep me\n", "")), "CHANGED impl A::b")
 
 
+# ------------------------------------------------------------------------------------------------- set-vis
+SV = make("impl A", [
+    "    /// doc\n    #[inline]\n    fn a(&self) {}",
+    "    pub fn b(&self) {}",
+    "    async fn c(&self) {}",
+    "    pub(crate) fn d(&self) {}",
+])
+
+
+class SetVis(Tmp):
+    def test_adds_the_word_after_docs_and_attributes(self):
+        new, inf = mr.set_vis_text(SV, "impl A", ["a", "c"], "pub(super)")
+        self.assertIn("    /// doc\n    #[inline]\n    pub(super) fn a(&self) {}", new)
+        self.assertIn("    pub(super) async fn c(&self) {}", new)
+        self.assertEqual(inf["changed"], 2)
+
+    def test_same_word_is_a_noop_other_word_is_refused_unless_replace(self):
+        new, inf = mr.set_vis_text(SV, "impl A", ["d"], "pub(crate)")
+        self.assertEqual((new, inf["changed"]), (SV, 0))
+        with self.assertRaises(mr.Refusal):
+            mr.set_vis_text(SV, "impl A", ["b"], "pub(super)")
+        new, inf = mr.set_vis_text(SV, "impl A", ["b"], "pub(super)", replace=True)
+        self.assertIn("    pub(super) fn b(&self) {}", new)
+
+    def test_unknown_name_is_refused_unless_skip_missing(self):
+        with self.assertRaises(mr.Refusal):
+            mr.set_vis_text(SV, "impl A", ["a", "zzz"], "pub(super)")
+        new, inf = mr.set_vis_text(SV, "impl A", ["a", "zzz"], "pub(super)", skip_missing=True)
+        self.assertEqual(inf["missing"], ["zzz"])
+
+    def test_bad_visibility_word_is_refused(self):
+        with self.assertRaises(mr.Refusal):
+            mr.set_vis_text(SV, "impl A", ["a"], "public")
+
+    def test_applies_to_every_block_of_the_head_and_verify_methods_sees_visibility_only(self):
+        split, _ = mr.split_impl_text(SV, "impl A", every=True)
+        new, inf = mr.set_vis_text(split, "impl A", ["a", "c"], "pub(super)")
+        self.assertEqual(inf["changed"], 2)
+        p1 = self.put("b.rs", split)
+        p2 = self.put("a.rs", new)
+        rc, out, err = run_cli(["verify-methods", "--before", p1, "--after", p2])
+        self.assertEqual(rc, 1, out)
+        rc, out, err = run_cli(["verify-methods", "--before", p1, "--after", p2, "--allow-visibility"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("visibility-only 2 allowed", out)
+
+    def test_cli_writes_atomically_and_prints_a_summary(self):
+        path = self.put("s.rs", SV.replace("\n", "\r\n"))
+        rc, out, err = run_cli(["set-vis", "--src", path, "--impl", "impl A", "--names", "a,c"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("SUMMARY set-vis status=ok", out)
+        data = self.raw(path).decode()
+        self.assertIn("pub(super) fn a(&self) {}\r\n", data)
+        self.assertEqual(data.replace("\r\n", "").count("\n"), 0)
+        self.assertEqual(self.listing(), ["s.rs"])
+
+    def test_cli_refusal_writes_nothing(self):
+        path = self.put("s.rs", SV)
+        rc, out, err = run_cli(["set-vis", "--src", path, "--impl", "impl A", "--names", "a,nope"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.raw(path), SV.encode())
+
+    def test_trait_impl_blocks_are_skipped(self):
+        text = make("impl Tr for A", ["    fn a(&self) {}"])
+        with self.assertRaises(mr.Refusal):
+            mr.set_vis_text(text, "impl Tr for A", ["a"], "pub(super)")
+
+
 # ------------------------------------------------------------------------------------------------- misc
 class Misc(Tmp):
     def test_methods_listing(self):

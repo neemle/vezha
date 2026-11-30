@@ -22,6 +22,43 @@ Sub-commands (all paths are relative to --src-dir, default `rust-backend/crates/
                                    `pub(crate) ` / `pub(super) ` removed and `include_str!` paths normalised)
                                    of ALL .rs files of the two source trees must be identical; exit 1 when not
 
+Inside ONE impl block (VEZHA-37 G1g, step d0 of the AgentHub cut; the item mover cuts whole items, the item
+verifier cannot see inside an `impl`). Test: `python3 scripts/dev/test-move-region.py` (not CI), plants:
+`test-move-region-plants.py`. `--impl` is the impl head text ("impl AgentHub", whitespace-insensitive, attributes
+and docs above it not part of it) or `impl:Type`; a trailing `#n` / `--nth n` picks the nth matching block.
+
+  methods       --src FILE --impl HEAD [--spec S]   list the members (index, lines, kind, name, group)
+  split-impl    --src FILE --impl HEAD (--spec S | --group G=a,b..c ... [--rest-group R] | --at NAME ... | --every)
+                [--regroup --order-out FILE] [--dry-run]
+                  one block per RUN of equal groups in file order (default: no method moves), or with --regroup one
+                  block per group (members move; the original order goes to --order-out). Each new block is
+                  `<text above the first block's `{`, verbatim: attributes, docs, head, where clause> {` .. `}`:
+                  the ONLY change to the file is the inserted `}` EOL EOL `<head>{` EOL at each cut. The unit of a
+                  member = the blank lines, comment lines, doc comments and attributes above it plus its own lines;
+                  a trailing comment on its last line; the comments before the closing `}` stay with the last member.
+                  Associated `const` / `type` are members (addressable by name); a macro invocation in the body
+                  (it may generate methods), a trait impl, duplicate member names (cfg twins), code sharing a line
+                  with `{` / `}` / another member, an unterminated literal, a bracket mismatch, a const-generic `{..}`
+                  in the head, an unknown / twice-listed / unlisted name are REFUSALS: exit 2, NOTHING written. The
+                  result is verified before the atomic write (temp file + os.replace): the blocks hold exactly the
+                  planned members, the head and closing are verbatim, no other item changed, verify-methods says 0
+                  differing and merge-impl gives back the ORIGINAL BYTES. A second run with the same spec meets
+                  several blocks of the head and is a refusal (say --nth); the second run never changes the file.
+  merge-impl    --src FILE --impl HEAD [--nth K] [--count N] [--order FILE | --order-names a,b,c] [--dry-run]
+                  the inverse: the run of ADJACENT blocks (exactly one blank line between, same head text, same closing)
+                  becomes one block again; --order puts the members back in their original order (after --regroup).
+  set-vis       --src FILE --impl HEAD --names a,b [--vis pub(super)] [--replace] [--skip-missing]
+                  the visibility word before named members of every block of the head (a separate step from the move)
+  verify-methods --before FILE|DIR --after FILE|DIR [--impl HEAD] [--allow-visibility] [--ignore-order] [--loose]
+                 [--skip-unreadable]
+                  the multiset of (impl head, member name, text) of every top-level impl block of the two states;
+                  the text is the member unit with whitespace outside string literals collapsed per line (a line
+                  break stays: a `//` comment ends there); comment words, doc lines, attributes and visibility are
+                  all part of it. Exit 0 = no difference, 1 = a difference (CHANGED / REMOVED / ADDED / ORDER /
+                  VISIBILITY lines), 2 = unreadable input. --allow-visibility: a member that differs ONLY in its
+                  visibility word is listed and not counted; --ignore-order: for blocks moved between files.
+Every impl command ends with a `SUMMARY <command> status=ok key=value ...` line. Exit 2 = refused.
+
 An item is selected by `name`, `kind:name` (kind = fn struct enum const static type trait impl mod union
 macro use) or, for the several impl blocks of one type, `impl:Type#2` (the 2nd, 1-based). A range
 (--first-item .. --last-item) takes every item between the two, both included, in file order.
@@ -1333,6 +1370,77 @@ def cmd_merge_impl(a):
         " dry-run" if a.dry_run else ""))
 
 
+def set_vis_text(text, sel, names, vis, replace=False, skip_missing=False):
+    """-> (new_text, info): the visibility word `vis` in front of the named members of every block of the head
+    (the compiler-driven `pub(super)` words of a slice, kept apart from the moves). A member that already has
+    that word is left alone; another word is refused unless `replace`."""
+    sel, _ = split_sel(sel, None)
+    if not re.match(r"^pub(?:\s*\([^)]*\))?$", vis):
+        refuse("--vis must be a visibility word (pub, pub(crate), pub(super), pub(in path)): %r" % vis)
+    items, m, info, cands = select_impl_blocks(text, sel)
+    found = {}
+    for lb in cands:
+        blk = analyse_impl(text, m, info, lb)
+        if blk["trait"]:
+            continue  # members of a trait impl carry no visibility
+        if blk["layout"]:
+            refuse("line %d: %s" % (blk["first"], "; ".join(blk["layout"])))
+        for mm in blk["members"]:
+            if mm["name"] in names:
+                found.setdefault(mm["name"], []).append(mm)
+    missing = [n for n in names if n not in found]
+    if missing and not skip_missing:
+        refuse("members not found in the blocks of %r: %s" % (sel, ", ".join(missing)))
+    twice = sorted(n for n, v in found.items() if len(v) > 1)
+    if twice:
+        refuse("member names that occur more than once (cfg twins?): %s" % ", ".join(twice))
+    edits = []
+    for name, (mm,) in sorted(found.items(), key=lambda kv: kv[1][0]["cstart"]):
+        hp = skip_attrs(m, mm["cstart"])
+        mt = VIS_WORD.match(m, hp)
+        if mt:
+            cur = norm_ws(text[hp:mt.end()])
+            if cur == vis:
+                continue
+            if not replace:
+                refuse("member %s already has %r (pass --replace to change it)" % (name, cur))
+            edits.append((hp, mt.end(), vis + " "))
+        else:
+            edits.append((hp, hp, vis + " "))
+    new_text = text
+    for a_, b_, ins in sorted(edits, reverse=True):
+        new_text = new_text[:a_] + ins + new_text[b_:]
+    before = []
+    after = []
+    for src, out in ((text, before), (new_text, after)):
+        i2, m2, inf2, c2 = select_impl_blocks(src, sel)
+        for lb in c2:
+            out.extend(block_records(src, analyse_impl(src, m2, inf2, lb)))
+    res = compare_records(before, after, False, True, False)
+    if res["differing"] or res["vis"] != len(edits):
+        refuse("self-check: verify-methods --allow-visibility: %d differing, %d visibility changes for %d edits" %
+               (res["differing"], res["vis"], len(edits)))
+    return new_text, {"edited": sorted(found), "changed": len(edits), "missing": missing}
+
+
+def cmd_set_vis(a):
+    path = os.path.join(a.src_dir, a.src)
+    text = read(path)
+    names = [t for t in re.split(r"[\s,]+", a.names) if t]
+    if not names:
+        refuse("--names is empty")
+    new_text, inf = set_vis_text(text, impl_sel(a), names, a.vis, a.replace, a.skip_missing)
+    print("set-vis: %s: %s: %d of %d members got %s%s" % (a.src, a.impl, inf["changed"], len(names), a.vis,
+                                                          ("; not in this file: " + ", ".join(inf["missing"])) if inf["missing"] else ""))
+    if not a.dry_run and new_text != text:
+        try:
+            atomic_write(path, new_text)
+        except OSError as ex:
+            refuse("write failed: %s (the source file is unchanged)" % ex)
+    print("SUMMARY set-vis status=ok file=%s impl=%r vis=%r requested=%d changed=%d missing=%d%s" % (
+        a.src, a.impl, a.vis, len(names), inf["changed"], len(inf["missing"]), " dry-run" if a.dry_run else ""))
+
+
 def cmd_verify_methods(a):
     skipped = [] if a.skip_unreadable else None
     b = tree_member_records(a.before, a.impl, skipped)
@@ -1409,6 +1517,15 @@ def main():
     p.add_argument("--order-names", help="the same, comma separated")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_merge_impl)
+    p = sub.add_parser("set-vis", help="put a visibility word in front of named members (the compiler-driven words of a slice)")
+    p.add_argument("--src", default="main.rs")
+    p.add_argument("--impl", help="the impl head text, applied to every block of that head in the file")
+    p.add_argument("--names", required=True, help="member names, comma or blank separated")
+    p.add_argument("--vis", default="pub(super)")
+    p.add_argument("--replace", action="store_true", help="change a different visibility word the member already has")
+    p.add_argument("--skip-missing", action="store_true", help="names not in this file are listed, not refused")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_set_vis)
     p = sub.add_parser("verify-methods", help="the multiset of (impl head, member name, normalised text) of two states")
     p.add_argument("--before", required=True, help="a file or a source tree")
     p.add_argument("--after", required=True)
