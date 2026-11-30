@@ -120,8 +120,11 @@ async fn a_relay_that_stops_reading_the_data_ends_the_send_at_the_total_bound() 
         ),
         "{err:?}"
     );
+    // (VEZHA-36 O4b QA: the message is built and checked, 6.4 MB of it, in the first poll of the send, where no bound can interrupt it; on a
+    // host with three times its CPUs in busy loops that took 3.2 to 3.9 s of a 500 ms bound, and the old 3 s limit failed 2 runs of 3. The limit
+    // only has to tell a bound that works from a send that waits for the 20 s backstop of the test.)
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(10),
         "{:?}",
         started.elapsed()
     );
