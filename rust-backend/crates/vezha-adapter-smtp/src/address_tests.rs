@@ -1,9 +1,9 @@
 //! `parse_mailbox`: what the backend reads an address with. It is the sender's own parser, so the test that matters is the AGREEMENT: for every
-//! text, the parser accepts it exactly when the message builder accepts it as a recipient.
+//! text, the parser accepts it exactly when the sender can build a message for it (the recipient is read, and the finished message passes its checks).
 
 use vezha_application::Mail;
 
-use crate::message::{BuildFailure, build_checked};
+use crate::message::build_checked;
 use crate::{ParsedMailbox, parse_mailbox};
 
 fn parsed(user: &str, domain: &str) -> Option<ParsedMailbox> {
@@ -112,14 +112,46 @@ fn the_parser_and_the_sender_agree_on_every_text() {
             subject: "s".to_string(),
             body: "b".to_string(),
         };
-        let sender_accepts = !matches!(
-            build_checked("Vezha <noreply@vezha.test>", &mail),
-            Err(BuildFailure::InvalidTo)
-        );
+        // (O4b QA, D2: a refusal of the FINISHED message, `BuildMessage`, counts too: the backend must not store what the sender cannot send)
+        let sender_accepts = build_checked("Vezha <noreply@vezha.test>", &mail).is_ok();
         assert_eq!(
             parse_mailbox(text).is_some(),
             sender_accepts,
             "the parser and the sender disagree on {text:?}"
         );
     }
+}
+
+/// VEZHA-36 O4b QA, D2: a display name so long that the `To:` line passes 998 octets is a mailbox to lettre's parser and a message the sender
+/// REFUSES (`BuildMessage`: the notification worker dead-letters it, `send-otp` answers `0x00FF000A`). The backend stores what `parse_mailbox`
+/// accepts, so `parse_mailbox` says no to it. The boundary is the sender's, found by growing the name: the parser and the sender flip at the same
+/// length, once, and a non-ASCII name (folded into encoded words by the header writer) never reaches it.
+#[test]
+fn a_name_that_makes_the_to_line_pass_998_octets_is_no_mailbox_and_the_boundary_is_the_senders() {
+    let mut flipped_at = None;
+    let mut last = true;
+    for n in 900..1100 {
+        let text = format!("{} <a@x.test>", "N".repeat(n));
+        let mail = Mail {
+            to: text.clone(),
+            subject: "s".to_string(),
+            body: "b".to_string(),
+        };
+        let builds = build_checked("Vezha <noreply@vezha.test>", &mail).is_ok();
+        assert_eq!(parse_mailbox(&text).is_some(), builds, "{n} octets of name");
+        if builds != last {
+            assert!(flipped_at.is_none(), "one boundary only");
+            flipped_at = Some(n);
+            last = builds;
+        }
+    }
+    let at = flipped_at.expect("the boundary lies between 900 and 1100 octets");
+    assert!(
+        (975..=995).contains(&at),
+        "'To: ' + the name + ' <a@x.test>' passes 998 octets: {at}"
+    );
+    // a long NON-ASCII name is folded and stays a mailbox, a long quoted one is the same case as the plain one
+    assert!(parse_mailbox(&format!("{} <a@x.test>", "\u{416}".repeat(3000))).is_some());
+    assert!(parse_mailbox(&format!("\"{}\" <a@x.test>", "q".repeat(1000))).is_none());
+    assert!(parse_mailbox("Ops Team <ops@x.test>").is_some());
 }

@@ -212,24 +212,16 @@ fn every_accepted_address_is_one_the_sender_builds_a_message_for() {
         corpus.len()
     );
     let mut accepted_count = 0;
-    let mut over_long = 0;
     for address in &corpus {
         if !is_mailable_address(address) {
             continue;
         }
         accepted_count += 1;
-        let Some(formatted) = sender_message(address) else {
-            // VEZHA-36 O4b (finding F5, which reaches the recipient too): the adapter REFUSES a header line over 998 octets (`BuildMessage`,
-            // `0x00FF000A` for `send-otp`), where lettre wrote the long `To:` line and the relay decided. Only a text so long that its `To:`
-            // line passes the limit may be refused here; the check does not know it (it accepts any display name the parser reads).
-            assert!(
-                "To: ".len() + address.len() > 998,
-                "accepted but the sender fails on it: {}",
-                show(address)
-            );
-            over_long += 1;
-            continue;
-        };
+        // (VEZHA-36 O4b QA, D2: the adapter REFUSES a header line over 998 octets (`BuildMessage`, `0x00FF000A` for `send-otp`), where lettre wrote
+        // the long `To:` line and the relay decided. The dev's version of this test let a text whose `To:` line passes the limit through as a
+        // known exception; `parse_mailbox` now says no to such a text, so NOTHING the check accepts is refused by the sender any more.)
+        let formatted = sender_message(address)
+            .unwrap_or_else(|| panic!("accepted but the sender fails on it: {}", show(address)));
         let names = header_names(&formatted);
         assert_eq!(
             names.iter().filter(|name| name.as_str() == "To").count(),
@@ -256,8 +248,47 @@ fn every_accepted_address_is_one_the_sender_builds_a_message_for() {
         }
     }
     assert!(accepted_count > 40, "{accepted_count}");
-    // the difference is real and stays pinned: at least one corpus address is stored by the check and refused at the header limit
-    assert!(over_long > 0, "the corpus has an over-long display name");
+    // D2 (VEZHA-36 O4b QA): the corpus holds display names whose `To:` line passes 998 octets; the check refuses every one of them now
+    // (a name of one unbroken word, which the header writer cannot fold; a name with blanks is folded and sent)
+    let over_long: Vec<&String> = corpus
+        .iter()
+        .filter(|a| {
+            "To: ".len() + a.len() > 998
+                && a.strip_suffix(" <a@x.test>")
+                    .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c == 'N'))
+        })
+        .collect();
+    assert!(
+        !over_long.is_empty(),
+        "the corpus has an over-long display name"
+    );
+    for address in &over_long {
+        assert!(
+            !is_mailable_address(address),
+            "an over-long display name is stored: {}",
+            show(address)
+        );
+    }
+}
+
+/// D2 through the route's own validation: a display name that makes the `To:` line pass 998 octets is refused when the channel is created
+/// (`invalid email address`), not stored and refused at every send (the worker would dead-letter the alert, `send-otp` would answer 500).
+#[test]
+fn a_display_name_that_the_sender_cannot_send_is_refused_when_the_channel_is_created() {
+    use super::channel_config::{Refusal, validate_new_channel};
+    let long = format!("{} <ops@vezha.test>", "N".repeat(1000));
+    assert_eq!(
+        validate_new_channel("Email", Some(&long), "").err(),
+        Some(Refusal::EmailAddress)
+    );
+    let as_config = serde_json::json!({ "email": long }).to_string();
+    assert_eq!(
+        validate_new_channel("Email", None, &as_config).err(),
+        Some(Refusal::EmailConfig)
+    );
+    // the longest one the sender sends is stored, and is mailable
+    let fine = format!("{} <ops@vezha.test>", "N".repeat(900));
+    assert!(validate_new_channel("Email", Some(&fine), "").is_ok());
 }
 
 /// Differential, the other way: nothing the sender reads and the old check accepted is refused,
@@ -339,8 +370,15 @@ fn the_realistic_shapes_the_sender_reads_stay_accepted() {
 #[test]
 fn the_cap_is_exact_on_the_config_built_from_the_address_field() {
     use super::channel_config::{MAX_CONFIG_JSON_BYTES, Refusal, validate_new_channel};
-    // "<N...>" <a@x.test> : two quotes that the config escapes, 10 + 2 bytes of JSON around
-    let address = |fill: usize| format!("\"{}\" <a@x.test>", "N".repeat(fill));
+    // "<N N N...>" <a@x.test> : two quotes that the config escapes, 10 + 2 bytes of JSON around. The name has a blank at every other
+    // position (VEZHA-36 O4b QA, D2: a long name WITHOUT blanks makes a `To:` line past 998 octets that the sender refuses and the
+    // check therefore refuses too; the header writer folds a name with blanks)
+    let address = |fill: usize| {
+        let name: String = (0..fill)
+            .map(|i| if i % 2 == 1 { ' ' } else { 'N' })
+            .collect();
+        format!("\"{name}\" <a@x.test>")
+    };
     let built_len = |fill: usize| {
         serde_json::json!({ "email": address(fill) })
             .to_string()
