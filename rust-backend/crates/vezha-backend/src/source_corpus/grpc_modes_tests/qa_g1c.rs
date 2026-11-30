@@ -93,7 +93,15 @@ fn use_statements(blanked: &str) -> Vec<String> {
     let mut rest = blanked;
     while let Some(at) = rest.find("use ") {
         let line_start = rest[..at].rfind('\n').map_or(0, |n| n + 1);
-        let before = rest[line_start..at].trim();
+        let mut before = rest[line_start..at].trim();
+        // VEZHA-37 G1h QA (F-G1H-1): attributes on the same line (`#[cfg(test)] use other::Name;`) are not text before
+        // the statement: the named import of a glob name written that way was no statement for this reader
+        while before.starts_with("#[") {
+            match before.find(']') {
+                Some(end) => before = before[end + 1..].trim_start(),
+                None => break,
+            }
+        }
         let is_statement = before.is_empty()
             || before == "pub"
             || (before.starts_with("pub(") && before.ends_with(')'));
@@ -962,4 +970,131 @@ fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
 #[test]
 fn qa_the_hub_commands_file_makes_no_event_but_the_two_warnings_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/hub_commands.rs", 0, 2, 0, 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// VEZHA-37 G1h QA: the exemption of `use super::NAME;` and the position guard, attacked on planted text
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The exemption of the shadow guard (a direct child of the root that says exactly `use super::NAME;` imports what the
+/// root calls NAME, the glob's own item) is as narrow as it was stated, and the `use` reader sees a statement whose line
+/// starts with an attribute. Every form below is a planted sibling of a glob-exported child `kid`:
+///
+/// * exempt: the one-name form, spaced, re-exported, under an attribute on its own line or on the same line;
+/// * reported: one level down (`grpc_modes/sib/deep.rs`: there `super` is the sibling, a module of its own), in the
+///   root, the group form, the spaced path `super :: NAME`, an absolute path, another module's name, and a local item
+///   of the glob's name next to the exempt import (the item check is not turned off by the import);
+/// * the attribute on the same line (`#[cfg(test)] use other::NAME;`) is a named import like any other (before this
+///   QA the reader did not see it as a statement at all).
+#[test]
+fn qa_the_one_name_use_super_exemption_is_the_direct_child_form_and_nothing_else() {
+    let kid = "use super::*;\n\npub(crate) struct Kept;\npub(super) fn shared_name() {}\n";
+    let run = |path: &str, text: &str| {
+        let root = "mod kid;\npub(crate) use kid::*;\nfn other() {}\n";
+        let view: Vec<(&str, &str)> = vec![
+            ("grpc_modes.rs", root),
+            ("grpc_modes/kid.rs", kid),
+            (path, text),
+        ];
+        glob_names_met_elsewhere(&view).expect("a glob is there")
+    };
+    for text in [
+        "use super::Kept;\n",
+        "use  super::Kept ;\n",
+        "pub(crate) use super::Kept;\n",
+        "#[cfg(test)]\nuse super::Kept;\n",
+        "#[cfg(test)] use super::Kept;\n",
+        "use super::Kept;\nuse super::shared_name;\n",
+    ] {
+        assert_eq!(
+            run("grpc_modes/sib.rs", text),
+            Vec::<String>::new(),
+            "the exempt form of a direct child: {text:?}"
+        );
+    }
+    for (path, text, why) in [
+        (
+            "grpc_modes/sib/deep.rs",
+            "use super::Kept;\n",
+            "a grandchild (its `super` is `sib`)",
+        ),
+        (
+            "grpc_modes.rs",
+            "use super::Kept;\n",
+            "the root (its `super` is the crate root)",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use super::{Kept};\n",
+            "the group form",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use super :: Kept;\n",
+            "a spaced path (only the exact form is exempt)",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use crate::grpc_modes::Kept;\n",
+            "an absolute path",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use other::Kept;\n",
+            "another module's name",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "#[cfg(test)] use other::Kept;\n",
+            "a named import under an attribute on the same line",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "#[cfg(test)]\nuse other::Kept;\n",
+            "a named import under an attribute on the line above",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use super::Kept;\nstruct Kept;\n",
+            "a local item of the name next to the exempt import",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use super::shared_name;\nfn shared_name() {}\n",
+            "a local fn of the name next to the exempt import",
+        ),
+    ] {
+        assert_eq!(
+            run(path, text).len(),
+            1,
+            "{why}: {path} with {text:?} must be reported exactly once"
+        );
+    }
+}
+
+/// The position guard on planted text (VEZHA-37 G1h lowered its floor from three items to two): a method file of the
+/// hub cut with ONE `impl` and an early test module, in the spellings of a test module, is found; and the same file
+/// without it is clean, so the guard is not red for want of a floor.
+#[test]
+fn qa_the_position_guard_sees_an_early_test_module_in_a_two_item_method_file() {
+    let clean = "use super::*;\n\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n";
+    assert_eq!(top_level_items(clean).len(), 2, "the floor case: two items");
+    assert_eq!(
+        production_code_after_a_test_module(clean),
+        Vec::<String>::new()
+    );
+    for early in [
+        "use super::*;\n\n#[cfg(test)]\nmod early {}\n\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n",
+        "use super::*;\n\n#[cfg(test)]\nmod early;\n\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n",
+        "use super::*;\n\n#[cfg(test)] mod early {}\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n",
+        "#[cfg(test)]\nmod early {}\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n",
+    ] {
+        let after = production_code_after_a_test_module(early);
+        assert_eq!(
+            after.len(),
+            1,
+            "the impl below an early test module must be found: {early:?} gave {after:?}"
+        );
+        assert!(after[0].contains("impl AgentHub"), "{after:?}");
+    }
 }
