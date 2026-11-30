@@ -198,7 +198,8 @@ async fn a_message_on_a_subject_the_port_refuses_is_skipped_and_counted_and_the_
         intake.counters(),
         BusCounters {
             skipped_malformed: 7,
-            dropped_unopened: 0
+            dropped_unopened: 0,
+            slow_consumers: 0
         }
     );
 }
@@ -570,7 +571,8 @@ fn a_reply_step_is_what_admit_reply_says() {
         intake.counters(),
         BusCounters {
             skipped_malformed: 1,
-            dropped_unopened: 1
+            dropped_unopened: 1,
+            slow_consumers: 0
         }
     );
     let plain = plain();
