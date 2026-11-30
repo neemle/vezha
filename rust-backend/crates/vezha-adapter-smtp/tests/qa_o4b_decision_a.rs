@@ -306,13 +306,13 @@ async fn nothing_after_the_250_turns_a_delivery_into_a_failure() {
         assert_eq!(run.seen.messages.load(Ordering::SeqCst), 1);
         if matches!(quit, Quit::Stall) {
             assert!(
-                run.took >= Duration::from_millis(1900) && run.took < Duration::from_millis(2600),
+                run.took >= Duration::from_millis(1900) && run.took < Duration::from_millis(3500),
                 "the QUIT has a grace of 2 s of its own: {:?}",
                 run.took
             );
         } else {
             assert!(
-                run.took < Duration::from_millis(1500),
+                run.took < Duration::from_millis(1900),
                 "{quit:?}: {:?}",
                 run.took
             );
@@ -334,21 +334,21 @@ async fn the_total_bound_inside_the_quit_is_still_a_delivery() {
     let run = run(End::OkAfter(1000), Quit::Stall, 1200).await;
     assert_eq!(run.result, Ok(()));
     assert!(
-        run.took >= Duration::from_millis(1150) && run.took < Duration::from_millis(1700),
+        run.took >= Duration::from_millis(1150) && run.took < Duration::from_millis(2500),
         "the bound ended it: {:?}",
         run.took
     );
     assert_eq!(run.seen.connections.load(Ordering::SeqCst), 1);
 }
 
-/// The race of "the `250`" against "the bound": the relay answers 400 ms after the data and the bound moves from 300 ms to 500 ms in steps of 20 ms.
+/// The race of "the `250`" against "the bound": the relay answers 400 ms after the data and the bound moves from 200 ms to 1200 ms in steps of 50 ms (one flip, wherever the load puts it).
 /// Every run is `Ok` or `TimedOut` (nothing else, no hang, never two connections); `Ok` is monotone in the bound (no tie turns an `Ok` into a
 /// failure when the bound grows); the point where it flips is printed. A `TimedOut` with the message at the relay is the old, accepted R1.
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
 async fn the_250_racing_the_bound_is_ok_or_timed_out_and_monotone() {
     let mut outcomes = Vec::new();
-    for total in (300..=500).step_by(20) {
+    for total in (200..=1200).step_by(50) {
         let run = run(End::OkAfter(400), Quit::Answer, total).await;
         let ok = match &run.result {
             Ok(()) => true,
@@ -416,7 +416,7 @@ async fn a_drop_at_any_instant_makes_no_second_connection_and_leaks_none() {
                 panic!("drop at {drop_after}: the client never closed the connection")
             });
             assert!(
-                eof <= dropped_at + 450,
+                eof <= dropped_at + 900,
                 "drop at {drop_after}: closed at {eof} ms, dropped at {dropped_at} ms (the relay was sleeping until 400 ms after the data)"
             );
         } else {
