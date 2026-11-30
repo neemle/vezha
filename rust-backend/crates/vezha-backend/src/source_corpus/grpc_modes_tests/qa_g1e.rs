@@ -32,13 +32,10 @@ fn visibility_of_items(source: &str) -> Vec<String> {
             None => ("private".to_string(), head),
         };
         let mut rest = rest;
-        loop {
-            let Some(tail) = ["async ", "unsafe ", "default ", "extern ", "safe "]
-                .iter()
-                .find_map(|word| rest.strip_prefix(word))
-            else {
-                break;
-            };
+        while let Some(tail) = ["async ", "unsafe ", "default ", "extern ", "safe "]
+            .iter()
+            .find_map(|word| rest.strip_prefix(word))
+        {
             rest = tail.trim_start();
             // the ABI literal of `extern "C" fn` is blanked to spaces between its quotes by now
             if let Some(after_abi) = rest.strip_prefix('"')
