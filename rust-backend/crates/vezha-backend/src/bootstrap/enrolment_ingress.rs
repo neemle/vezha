@@ -124,7 +124,7 @@ pub(crate) fn grpc_runtime_from_parts(
     pool: PgPool,
     agent_hub: Arc<grpc_modes::AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-    redis_conn: Option<redis::aio::ConnectionManager>,
+    cache: SharedCache,
     nats_client: Option<async_nats::Client>,
     enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
     ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
@@ -135,7 +135,7 @@ pub(crate) fn grpc_runtime_from_parts(
     // unless CLIENT_CERT_STRICT_START=1 (then an `enforce` that cannot be honoured stops the start)
     let client_cert = client_cert_header::ClientCertConfig::from_lookup_checked(lookup)?;
     let mut state =
-        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, redis_conn, nats_client)
+        grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, cache, nats_client)
             .with_client_cert(Arc::new(client_cert_header::ClientCertRuntime::new(
                 client_cert,
                 Default::default(),
@@ -162,14 +162,14 @@ pub(crate) async fn build_grpc_runtime_state(
         .map_err(|e| startup::unreachable_at_start("business", e))?;
     let agent_hub = grpc_modes::AgentHub::new();
     let geoip_reader = load_geoip_reader();
-    let redis_conn = connect_redis().await;
+    let cache = cache_from_env().await;
     let nats_settings = load_nats_settings()?;
     let nats_client = connect_nats_at(&nats_settings).await;
     let state = grpc_runtime_from_parts(
         pool,
         agent_hub,
         geoip_reader,
-        redis_conn,
+        cache,
         nats_client,
         enrolment_guard,
         ingress_guard,
@@ -203,7 +203,7 @@ pub(crate) async fn start_embedded_grpc(
             pool,
             agent_hub,
             state.geoip_reader.clone(),
-            state.redis_conn.clone(),
+            state.ports.cache.clone(),
             state.nats_client.clone(),
             None,
             Some(ingress_guard),

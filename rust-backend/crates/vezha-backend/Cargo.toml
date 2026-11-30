@@ -18,7 +18,6 @@ pbkdf2 = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 rand = { workspace = true }
-redis = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -35,7 +34,6 @@ tonic-prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
-lettre = { workspace = true }
 # VEZHA-236: folds the Unicode spelling of a mail domain to its punycode form in the verification
 # cap key (`canonical_mailbox`). The very crate lettre validates a domain with (lettre does not store
 # the punycode form, only checks it), already in Cargo.lock at 1.1.0 with the default features
@@ -61,6 +59,18 @@ vezha-adapter-postgres = { path = "../vezha-adapter-postgres" }
 # `reqwest` for the Telegram / webhook clients of `notify.rs`, and `jsonwebtoken` only as a dev-dependency (the OIDC stub and four QA
 # suites MINT tokens with it).
 vezha-adapter-keycloak = { path = "../vezha-adapter-keycloak" }
+# VEZHA-36 O2b: the Redis adapter (layer `adapters`, edge backend -> adapters: the composition root may name it). The composition root
+# (`bootstrap/config.rs`, `cache_from_addr`) builds ONE `RedisCache` (or a `DisabledCache` with no `REDIS_CONNECTION`) and holds it as the
+# cache port of `AppState::ports` (`MODE=enrollment` and `MODE=ingress` hold it in their `GrpcRuntimeState`); the three call sites (the
+# telemetry write, the telemetry read, the hello nonce claim) call the port. The backend no longer names the `redis` client in its
+# production code: the entry moved to `[dev-dependencies]` (see there).
+vezha-adapter-redis = { path = "../vezha-adapter-redis" }
+# VEZHA-36 O4b: the SMTP adapter (layer `adapters`, edge backend -> adapters: the composition root may name it). The composition
+# root builds ONE `SmtpMailer` (or the `DisabledMailer`) from `SMTP_*` (`bootstrap/mail.rs`) for BOTH processes that send mail
+# (`business-api`: `AppState::ports`; `notifications`: `notify::run`), and the two facades (`integration/mail.rs`: `send-otp`;
+# `notify.rs`: the alert mails) call the `Mailer` port. The backend no longer sends mail itself and names no mail library: the address
+# parser it needs (`channel_config.rs`, `http/notifications.rs`, `verification_mail_guard.rs`) is `vezha_adapter_smtp::parse_mailbox`.
+vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }
 # VEZHA-177: the chain check of the forwarded agent certificate (`client_cert_header.rs`). NOT a new
 # crate: both are already in the normal dependency graph (through async-nats, reqwest and lettre:
 # rustls-webpki 0.103.17 (as Cargo.lock has it) with its `ring` backend, rustls-pki-types), the same versions and features
@@ -73,6 +83,10 @@ protoc-bin-vendored = "3.1.0"
 tonic-prost-build = "0.14.9"
 
 [dev-dependencies]
+# TEST ONLY (VEZHA-36 O4b): the server side of STARTTLS for the end-to-end mail tests (`notify/mail_e2e_tests.rs` includes the SMTP
+# adapter's scripted relay by path). The workspace entries (ring only, no aws-lc-rs), both already in Cargo.lock for the adapter's tests.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 # TEST ONLY (VEZHA-34 D1): `vezha_domain::datetime::test_support` (`utc`, `ymd`, ...) for the test modules that stay here;
 # a feature of the crate this package already depends on, so no package is added and no normal build sees it.
 vezha-domain = { path = "../vezha-domain", features = ["test-support"] }
@@ -80,6 +94,12 @@ vezha-domain = { path = "../vezha-domain", features = ["test-support"] }
 # adapter only reads them). The same workspace entry as ever, no feature of its own: the backend binary does not link it any more
 # (the adapter does, with the same features).
 jsonwebtoken = { workspace = true }
+# TEST ONLY (VEZHA-36 O2b): the raw Redis client of the tests that need commands outside the port's three (the retired alert window's
+# `HMGET` / `HSET` / `EXPIRE`, kept as the oracle of the VEZHA-21 equivalence tests in `alert_window/legacy.rs`) and of the real-Redis
+# tests, which read back what a call site left on a real server. The same workspace entry as ever (`tokio-comp`, `connection-manager`):
+# the backend binary does not link it any more (the adapter does, with the same features), and `scripts/ci/check-adapter-redis-deps.sh`
+# accepts the backend's entry in `[dev-dependencies]` only.
+redis = { workspace = true }
 # TEST ONLY (VEZHA-192 QA): the raw HTTP/2 client of `grpc_wire_probe_tests` (headers, trailers and
 # bytes chosen by the test). Already in Cargo.lock (hyper depends on it), so only this package's
 # dependency list in Cargo.lock grows.

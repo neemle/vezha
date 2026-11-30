@@ -430,10 +430,7 @@ async fn a_sample_another_nodes_agent_left_in_redis_is_redacted_for_each_caller(
         &format!("vezha:telemetry:{server}"),
         sample_telemetry(server).encode_to_vec(),
     );
-    let connection = connect_redis_at(redis.url())
-        .await
-        .expect("a Redis connection to the stub");
-    let redis = Some(connection);
+    let redis = crate::redis_stub::cache_at(redis.url()).await;
     // this node has no agent of the server: the hub has no sample
     let hub = grpc_modes::AgentHub::new();
     assert!(hub.latest_telemetry(server).await.is_none());

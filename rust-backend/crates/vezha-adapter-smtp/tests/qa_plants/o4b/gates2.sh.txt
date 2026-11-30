@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# gates2.sh: fmt, clippy gate, cargo check --workspace --all-targets, export-standalone --check-only on the final tree /wf
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
+OUT=/tmp/o4bq-gates2.txt
+: > $OUT
+cd /wf
+run() {
+  local name=$1; shift
+  local t0=$(date +%s)
+  local log=/tmp/o4bq-gates2-$(echo "$name" | tr ' /' '__').log
+  "$@" > "$log" 2>&1
+  local rc=$?
+  echo "rc=$rc $(( $(date +%s) - t0 ))s  $name :: $(grep -v '^$' "$log" | tail -2 | tr '\n' '|' | cut -c1-200)" >> "$OUT"
+}
+cd /wf/rust-backend
+run "cargo fmt --all --check" cargo fmt --all --check
+cd /wf
+CARGO_TARGET_DIR=/target/r8o4bq-clip run "clippy-gate.sh backend" bash scripts/ci/clippy-gate.sh backend
+cd /wf/rust-backend
+CARGO_TARGET_DIR=/target/r8o4bq-gates run "cargo check --workspace --all-targets --locked" cargo check --workspace --all-targets --locked --offline
+cd /wf
+CARGO_TARGET_DIR=/target/r8o4bq-gates run "export-standalone.sh --check-only" bash scripts/ci/export-standalone.sh --check-only
+echo DONE >> $OUT

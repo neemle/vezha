@@ -1,0 +1,25 @@
+RW.size-0 | type=string | strlen=0 | bytes_equal=true | sha=e3b0c442 | ttl_in_range=true
+RW.size-1 | type=string | strlen=54 | bytes_equal=true | sha=88398193 | ttl_in_range=true
+RW.size-1k | type=string | strlen=1079 | bytes_equal=true | sha=89a5633d | ttl_in_range=true
+RW.size-64k | type=string | strlen=65593 | bytes_equal=true | sha=38c11b30 | ttl_in_range=true
+RW.size-1m | type=string | strlen=1048633 | bytes_equal=true | sha=b9b8a847 | ttl_in_range=true
+RW.size-4m | type=string | strlen=4194363 | bytes_equal=true | sha=de5faff6 | ttl_in_range=true
+RR.miss | got=Some(seq=0 metrics=0 len=0)
+RR.hit-small | got=Some(seq=7 metrics=1 len=10)
+RR.hit-64k | got=Some(seq=7 metrics=1 len=65536)
+RR.hit-16m | got=Some(seq=7 metrics=1 len=16777216)
+RR.empty-value | got=Some(seq=0 metrics=0 len=0)
+RR.garbage | got=None
+RR.unknown-field | got=Some(seq=7 metrics=1 len=5)
+RR.wrong-type-list | got=None
+RS.miss | frame="data: {\"seq\":0,\"timestamp\":\"<now>\",\"metrics\":[],\"processGroups\":[],\"processEntries\":[],\"services\":[],\"containers\":[]}\n\n"
+RS.hit | frame="data: {\"seq\":7,\"timestamp\":\"<now>\",\"metrics\":[{\"key\":\"mmmmmmmmmm\",\"labels\":{},\"value\":1.5}],\"processGroups\":[],\"processEntries\":[],\"services\":[],\"containers\":[]}\n\n"
+RH.first | Ok Replayed Replayed | key_digest_found=true | value="1" | keys_for_server=1 | ttl_expected=true
+RH.unicode | Ok Replayed Replayed | key_digest_found=true | value="1" | keys_for_server=1 | ttl_expected=true
+RH.empty | Ok Replayed Replayed | key_digest_found=true | value="1" | keys_for_server=1 | ttl_expected=true
+RH.len-65536 | Ok Replayed Replayed | key_digest_found=true | value="1" | keys_for_server=1 | ttl_expected=true
+RH.ts-minus-119 | Ok Replayed Replayed | key_digest_found=true | value="1" | keys_for_server=1 | ttl_expected=true
+RH.ts-plus-121 | Ok Replayed Replayed | key_digest_found=true | value="1" | keys_for_server=1 | ttl_expected=true
+RH.ts-max | Ok Replayed Replayed | key_digest_found=true | value="1" | keys_for_server=1 | ttl_expected=true
+RH.same-nonce-other-server | Ok Ok
+RH.after-expiry | Ok Ok

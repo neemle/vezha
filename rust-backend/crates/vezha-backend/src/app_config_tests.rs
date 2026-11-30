@@ -101,13 +101,15 @@ fn smtp_needs_host_and_from_and_defaults_the_port() {
         .unwrap()
         .smtp
         .unwrap();
-    assert_eq!(smtp.host, "mail.test");
+    assert_eq!(smtp.host(), "mail.test");
     assert_eq!(
-        smtp.from, "Vezha <v@test>",
+        smtp.sender(),
+        "Vezha <v@test>",
         "surrounding quotes are stripped"
     );
-    assert_eq!(smtp.port, 587);
-    assert!(smtp.user.is_empty() && smtp.pass.is_empty());
+    assert_eq!(smtp.port(), 587);
+    // (the user and the password have no getter: they are the adapter's secret. That they are EMPTY when unset is pinned through the relay:
+    // `the_smtp_user_and_password_reach_the_relay_as_the_environment_says`)
 
     pairs.push(("SMTP_PORT", "not-a-port"));
     assert_eq!(
@@ -115,7 +117,7 @@ fn smtp_needs_host_and_from_and_defaults_the_port() {
             .unwrap()
             .smtp
             .unwrap()
-            .port,
+            .port(),
         587
     );
     pairs.push(("SMTP_PORT", "2525"));
@@ -125,7 +127,7 @@ fn smtp_needs_host_and_from_and_defaults_the_port() {
             .unwrap()
             .smtp
             .unwrap()
-            .port,
+            .port(),
         2525
     );
 }
@@ -646,13 +648,10 @@ fn every_environment_key_reaches_its_own_field() {
     assert_eq!(cfg.geoip_path.as_deref(), Some("/geo/db.mmdb"));
     let smtp = cfg.smtp.unwrap();
     assert_eq!(
-        (smtp.host.as_str(), smtp.from.as_str(), smtp.port),
+        (smtp.host(), smtp.sender(), smtp.port()),
         ("smtp.test", "from@test", 2525)
     );
-    assert_eq!(
-        (smtp.user.as_str(), smtp.pass.as_str()),
-        ("smtp-user", "smtp-pass")
-    );
+    // (the user and the password: `the_smtp_user_and_password_reach_the_relay_as_the_environment_says`, through a relay)
 
     // Second keys alone are honoured too.
     let l = lookup_from(&[
@@ -696,11 +695,19 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
         let checks = async {
             let state = result?;
             anyhow::ensure!(state.metrics_db.is_none(), "metrics DB must be unset");
+            // no `REDIS_CONNECTION`: the process cache is the disabled one (VEZHA-36 O2b; it was `redis_conn: None`)
+            let cache_answer = state.ports.cache.latest_telemetry(uuid::Uuid::nil()).await;
             anyhow::ensure!(
-                state.redis_conn.is_none() && state.nats_client.is_none(),
+                matches!(
+                    cache_answer,
+                    Err(vezha_application::CacheError::NotConfigured)
+                ) && state.nats_client.is_none(),
                 "Redis/NATS must be unset"
             );
-            anyhow::ensure!(state.smtp_config.is_none(), "SMTP must be unset");
+            anyhow::ensure!(
+                !state.ports.mailer.is_configured(),
+                "SMTP must be unset: the mailer is the disabled one"
+            );
             let pool = &state.business_db;
             let client = pool.get().await.map_err(|_| anyhow!("pool get failed"))?;
             let row = client

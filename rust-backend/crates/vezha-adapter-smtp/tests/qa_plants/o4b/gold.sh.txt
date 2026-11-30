@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# gold.sh: the dev's golden, run on the commit that FROZE it on the old code (6c4d9a44), in a fresh tree with its own target
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true NO_PROXY=127.0.0.1,localhost CARGO_TARGET_DIR=/target/r8o4bq-gold
+mkdir -p /wgold && cd /wgold && tar -xf /j/gold.tar && find /wgold -name '*.rs' -exec touch {} +
+cd /wgold/rust-backend
+cargo test -p vezha-backend --bin vezha-backend --locked --offline -- notify::mail_golden_tests 2>&1 | grep -E "^test |test result|^error" | sed 's/^test //' | cut -c1-150 > /tmp/o4bq-gold.txt
+echo DONE >> /tmp/o4bq-gold.txt

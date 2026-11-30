@@ -736,9 +736,7 @@ async fn a_failing_shared_replay_layer_refuses_a_renewal_and_an_acknowledgement_
     let server = world.id("s_secret");
     let stub = crate::redis_stub::RedisStub::start().await;
     stub.error_sets();
-    let redis = crate::connect_redis_at(stub.url())
-        .await
-        .expect("a Redis connection to the stub");
+    let redis = crate::redis_stub::cache_at(stub.url()).await;
     let enrollment = Enrollment::start_with_redis(&world.app.state, redis).await;
     let client = enrollment.client().await;
 
@@ -790,9 +788,7 @@ async fn a_failing_shared_replay_layer_refuses_a_renewal_and_an_acknowledgement_
 
     // a healthy layer: both calls work, and the shared layer holds their keys
     let healthy = crate::redis_stub::RedisStub::start().await;
-    let redis = crate::connect_redis_at(healthy.url())
-        .await
-        .expect("a Redis connection to the healthy stub");
+    let redis = crate::redis_stub::cache_at(healthy.url()).await;
     let enrollment = Enrollment::start_with_redis(&world.app.state, redis).await;
     let client = enrollment.client().await;
     let acknowledged = client

@@ -728,7 +728,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             let db_pool = self.state.business_db.clone();
             let db_call_limit = self.state.db_call_limit;
             let geo = self.state.geoip_reader.clone();
-            let redis = self.state.redis_conn.clone();
+            let cache = self.state.cache.clone();
             let nats = self.state.nats_client.clone();
             // The registration is made INSIDE the task that owns the stream's whole life, and the
             // handler only waits for it (VEZHA-175 TL review). tonic drops this handler future when
@@ -791,7 +791,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                     evicted,
                     inbound,
                     tx,
-                    redis,
+                    cache,
                     nats_for_loop,
                     db_pool,
                 )

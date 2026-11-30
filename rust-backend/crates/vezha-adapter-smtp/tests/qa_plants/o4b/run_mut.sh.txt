@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# run_mut.sh <name: wm|wm2> <prefix-filter>  : sets up the tree from tip.tar (+ the QA test) and runs mut.py on it
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true NO_PROXY=127.0.0.1,localhost
+NAME=$1
+FILTER=${2:-all}
+mkdir -p /$NAME
+cd /$NAME
+tar -xf /j/tip.tar
+cp /w/rust-backend/crates/vezha-adapter-smtp/tests/qa_o4b_decision_a.rs /$NAME/rust-backend/crates/vezha-adapter-smtp/tests/qa_o4b_decision_a.rs
+find /$NAME -name '*.rs' -exec touch {} +
+export CARGO_TARGET_DIR=/target/r8o4bq-$NAME
+export MUT_ROOT=/$NAME
+cd /$NAME/rust-backend
+echo "baseline build" > /target/r8o4bq-$NAME.log
+cargo test -p vezha-adapter-smtp -p vezha-application -p vezha-backend --locked --offline --no-run -j 8 >> /target/r8o4bq-$NAME.log 2>&1
+echo "baseline rc=$?" >> /target/r8o4bq-$NAME.log
+python3 /j/mut.py $FILTER >> /target/r8o4bq-$NAME.log 2>&1
+echo "DONE" >> /target/r8o4bq-$NAME.log

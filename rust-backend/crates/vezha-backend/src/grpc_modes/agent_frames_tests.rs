@@ -111,7 +111,15 @@ async fn every_frame_without_a_consumer_is_counted_once_and_only_in_its_own_coun
     let server = Uuid::new_v4();
     for (what, message, read) in frame_kinds() {
         let before = hub.agent_frame_stats();
-        handle_agent_message(&hub, server, 1, message, &None, &None).await;
+        handle_agent_message(
+            &hub,
+            server,
+            1,
+            message,
+            &crate::redis_stub::disabled_cache(),
+            &None,
+        )
+        .await;
         let after = hub.agent_frame_stats();
         assert_eq!(read(&after), read(&before) + 1, "{what}: its counter");
         let sum = |s: &AgentFrameStats| {

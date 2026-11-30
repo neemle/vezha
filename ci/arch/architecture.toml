@@ -147,11 +147,11 @@ name = "vezha-adapter-nats"
 path = "rust-backend/crates/vezha-adapter-nats"
 layer = "adapters"
 
-# VEZHA-36 O2: the Redis adapter (`RedisCache`: the CacheStore port over the `redis` client the backend already uses). The crate that may
-# name `redis` next to the backend, which still uses it at every call site until O2b moves them (then the backend's `redis` dependency is
-# removed and the guard's allowance for it with it). Edges: adapters -> application only (it names no type of the domain), never the
+# VEZHA-36 O2: the Redis adapter (`RedisCache`: the CacheStore port over the `redis` client the backend already used). The only crate whose
+# production code names `redis`: since O2b the backend's three call sites go through the port and the backend keeps the client as a
+# `[dev-dependencies]` entry only (its tests; check-adapter-redis-deps.sh refuses it anywhere else). Edges: adapters -> application only (it names no type of the domain), never the
 # backend, never another adapter. scripts/ci/check-adapter-redis-deps.sh is the closed dependency list (allowed crates, the pinned feature
-# set of the client, the lock, no other workspace crate but the backend naming `redis`, the key families only in keys.rs, only SET and GET in
+# set of the client, the lock, no other workspace crate but the backend (in [dev-dependencies]) naming `redis`, the key families only in keys.rs, only SET and GET in
 # cache.rs), run by check-ci-guards.sh in every Rust job; the `[[forbid]]` entries below keep the client out of the domain and the
 # application layers, which cannot say "adapters except this one".
 [[crate]]
@@ -380,8 +380,8 @@ note = "NATS credentials / JWT minting (async_nats)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/nonce_cache.rs"
-layer = "adapters"
-note = "Redis-backed nonce cache (the `cache` reading of 201.1)"
+layer = "application"
+note = "the replay memory of the agent hello: the local nonce cache and the open / closed choice of the shared layer, which is the cache PORT since VEZHA-36 O2b (the Redis command is the adapter's)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/notify.rs"
@@ -540,7 +540,7 @@ note = "the table from the redis client's errors to the CacheError of the port, 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-redis/src/connect.rs"
 layer = "adapters"
-note = "connect_redis_at of the backend: the address forms, the start-up retry (1, 2, 5, 10 s), the redaction of what is logged"
+note = "the connect: the address forms, ONE bounded start-up attempt (2 s) and a background retry with bounded pauses (O2b: no more 473 s per attempt), the manager's reconnect knobs, the redaction of what is logged"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-redis/src/disabled.rs"
@@ -613,7 +613,12 @@ note = "the class of a failed send (today's order of lettre's error kinds) and i
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-smtp/src/mailer.rs"
 layer = "adapters"
-note = "SmtpMailer (the transport, the credentials, the connect and total bounds, one connection per send) and DisabledMailer (NotConfigured)"
+note = "SmtpMailer (lettre's connection driven directly: connect, STARTTLS required, auth, send, the QUIT with a grace of its own; the credentials, the connect and total bounds, one connection per send) and DisabledMailer (NotConfigured)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-smtp/src/address.rs"
+layer = "adapters"
+note = "parse_mailbox: the sender's own address parser (lettre's Mailbox), exported so that the backend names no mail library (VEZHA-36 O4b)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/datetime.rs"

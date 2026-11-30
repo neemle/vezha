@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# run_diff.sh <tree: old|new> -- runs the harness test of one tree against a fresh independent relay
+set -u
+TREE=$1
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true NO_PROXY=127.0.0.1,localhost
+if [ "$TREE" = old ]; then SRC=/wref; export CARGO_TARGET_DIR=/target/r8o4bq-ref; else SRC=/w; export CARGO_TARGET_DIR=/target/r8o4bq; fi
+STATE=/tmp/o4bq-diff-$TREE
+OUT=/tmp/o4bq-diffout-$TREE
+mkdir -p $STATE $OUT
+rm -f $STATE/transcripts.jsonl $STATE/ready $OUT/out.jsonl $OUT/transcripts.jsonl
+if [ "$TREE" = old ]; then BASE=43000; else BASE=44000; fi
+python3 /j/qa_diff_relay.py $STATE $BASE > $OUT/relay.log 2>&1 &
+RP=$!
+for i in $(seq 1 50); do [ -f $STATE/ready ] && break; sleep 0.2; done
+cd $SRC/rust-backend
+QA_DIFF_CASES=${CASES:-/tmp/o4bq-cases.jsonl} QA_DIFF_OUT=$OUT/out.jsonl QA_DIFF_STATE=$STATE QA_DIFF_ONLY=${ONLY:-} \
+  cargo test -p vezha-backend --locked --offline -- --exact notify::qa_o4b_diff_tests::qa_diff_run --nocapture > $OUT/test.log 2>&1
+echo "test rc=$?" >> $OUT/test.log
+kill $RP 2>/dev/null
+cp $STATE/transcripts.jsonl $OUT/transcripts.jsonl 2>/dev/null
+tail -5 $OUT/test.log

@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""gm.py: mutants of the guard rule added by this review; the self-test must go red (FAIL lines) for each."""
+import os
+import subprocess
+
+G = '/wg/scripts/ci/check-adapter-smtp-deps.sh'
+text = open(G).read()
+MUT = [
+    ('GM1 new rule never fires', '!= "src/mailer.rs" and re.search(r"\\b(?:Async)?SmtpConnection', '!= "src/mailer.rs" and False and re.search(r"\\b(?:Async)?SmtpConnection'),
+    ('GM2 connect_tokio1 dropped from the rule', '|\\bconnect_(?:tokio1|asyncstd1)\\b|', '|'),
+    ('GM3 send_raw dropped from the rule', '|\\bsend_raw\\b"', '"'),
+    ('GM4 test files exempt', 'if os.path.relpath(path, crate_dir).replace(os.sep, "/") != "src/mailer.rs" and re.search(r"\\b(?:Async)?SmtpConnection', 'if in_src and os.path.relpath(path, crate_dir).replace(os.sep, "/") != "src/mailer.rs" and re.search(r"\\b(?:Async)?SmtpConnection'),
+    ('GM5 sync SmtpConnection not matched', '\\b(?:Async)?SmtpConnection\\b', '\\bAsyncSmtpConnection\\b'),
+    ('GM6 starttls await? requirement dropped', '\\.\\s*await\\s*\\?\\s*;\\s*\\}", code):', '[^;{}]*;\\s*\\}", code):'),
+    ('GM7 auth await? requirement dropped', 'if not re.match(r"\\s*\\.\\s*await\\s*\\?\\s*;", code[i:]):', 'if False:'),
+    ('GM8 accepted-order rule dropped', 'if not re.search(r"\\.\\s*send\\s*\\(\\s*envelope', 'if False and not re.search(r"\\.\\s*send\\s*\\(\\s*envelope'),
+    ('GM9 grace rule dropped', 'if not grace or not 1 <= int(grace.group(1)) <= 5:', 'if False:'),
+]
+if __import__('sys').argv[1:]:
+    MUT = [m for m in MUT if m[0].split()[0] in __import__('sys').argv[1:]]
+for name, old, new in MUT:
+    if text.count(old) != 1:
+        print(name, 'PATTERN', text.count(old))
+        continue
+    open('/tmp/guard-mut.sh', 'w').write(text.replace(old, new))
+    p = subprocess.run(['bash', '-c', 'cd /wg && SMTP_ADAPTER_DEPS_SCRIPT=/tmp/guard-mut.sh bash scripts/ci/test-adapter-smtp-deps.sh 2>&1 | grep "^FAIL" | cut -c1-110'], capture_output=True, text=True)
+    fails = [l for l in p.stdout.splitlines() if l.strip()]
+    print(name, 'KILLED' if fails else 'SURVIVED', len(fails), fails[:2])
+os.remove('/tmp/guard-mut.sh')

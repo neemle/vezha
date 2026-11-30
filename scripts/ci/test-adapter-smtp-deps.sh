@@ -104,9 +104,8 @@ reset
 printf '// dangerous_accept_invalid_certs, Tls::Opportunistic, unsafe, println!, std::env, hello_name: a comment may name them\n/// so may a doc comment: from_url, builder_dangerous, Xoauth2\n//! and an inner one: native_tls\n' >>"$d/src/lib.rs"
 check "forbidden names in comment lines" green
 reset
-add_line "$backend" dependencies 'vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }'
-lock_add_dep vezha-backend vezha-adapter-smtp
-check "the backend depending on the adapter (the O4b shape) and on lettre (until O4b removes it)" green
+grep -q '^vezha-adapter-smtp = ' "$backend" || { echo "test-adapter-smtp-deps: the real backend manifest does not depend on the adapter (the O4b shape)" >&2; exit 2; }
+check "the backend depending on the adapter (the O4b shape, as the real tree has it) and naming no mail library" green
 reset
 sed -i 's|^tokio = { workspace = true, features = \["time", "macros", "rt", "rt-multi-thread", "net", "io-util", "sync"\] }|tokio = { workspace = true, features = ["time", "macros", "rt"] }|' "$adapter"
 check "fewer tokio dev features than the limit" green
@@ -317,8 +316,18 @@ check "a [[bin]] target" red "[[bin]]"
 for crate in vezha-domain vezha-application mock-agent vezha-adapter-nats; do
   reset
   add_line "$p/rust-backend/crates/$crate/Cargo.toml" dependencies 'lettre = { workspace = true }'
-  check "$crate naming lettre" red "only vezha-backend"
+  check "$crate naming lettre" red "mail client"
 done
+# (VEZHA-36 O4b) the backend had the allowance; the parser is the adapter's now
+reset
+add_line "$backend" dependencies 'lettre = { workspace = true }'
+check "the backend naming lettre (the allowance is gone: its address parser is the adapter's)" red "mail client"
+reset
+add_line "$backend" dev-dependencies 'lettre = { workspace = true }'
+check "the backend naming lettre in a dev table" red "mail client"
+reset
+lock_add_dep vezha-backend lettre
+check "the backend depending on lettre (lock)" red "vezha-backend"
 reset
 printf '\n[dev-dependencies]\nlettre = { workspace = true }\n' >>"$p/rust-backend/crates/vezha-domain/Cargo.toml"
 check "the domain naming lettre in a dev table" red "vezha-domain"
@@ -327,7 +336,7 @@ printf '\n[target.x86_64-unknown-linux-gnu.dependencies]\nLettre = { workspace =
 check "the application naming lettre under a target table (capitalised)" red "lettre"
 reset
 add_line "$p/rust-backend/crates/vezha-adapter-nats/Cargo.toml" dependencies 'mail = { package = "lettre", workspace = true }'
-check "another adapter naming lettre under a renamed key" red "only vezha-backend"
+check "another adapter naming lettre under a renamed key" red "mail client"
 for crate in vezha-domain vezha-application mock-agent vezha-adapter-nats; do
   reset
   add_line "$p/rust-backend/crates/$crate/Cargo.toml" dependencies 'vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }'
@@ -355,7 +364,7 @@ from_url|let _ = AsyncSmtpTransport::<Tokio1Executor>::from_url(u);
 .authentication(|let _ = b.authentication(v);
 Xoauth2|let _ = Mechanism::Xoauth2;
 hello_name|let _ = b.hello_name(n);
-ClientId|let _ = ClientId::default();
+ClientId|let _ = ClientId::new("x".to_string());
 allow_partial_recipients|let _ = b.allow_partial_recipients(true);
 AsyncSmtpTransport::relay|let _ = AsyncSmtpTransport::relay(h);
 ::relay(|let _ = AsyncSmtpTransport::<Tokio1Executor>::relay(h);
@@ -520,19 +529,20 @@ printf '#[cfg(test)]\nmod shared;\n' >"$be/src/a.rs"
 printf 'mod shared;\n' >"$be/src/b.rs"
 printf 'fn main() {}\nmod a;\nmod b;\n' >"$be/src/main.rs"
 check "two modules of one name, one declared without #[cfg(test)] (the stem alone cannot tell which file: refused)" red "names plaintext_loopback_for_tests"
-# the BACKEND's entry of the client: cargo unifies the features of one package, so a key here changes the lettre the adapter links
+# an entry of the client in the BACKEND with features: cargo unifies the features of one package, so a key here would change the lettre the
+# adapter links; since O4b the backend may not name the client at all (the allowance is gone), so each of these is red for that reason too
 reset
-sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["pool"] }|' "$backend"
-check "the backend adds features = [pool] to its lettre entry" red "exactly"
+add_line "$backend" dependencies 'lettre = { workspace = true, features = ["pool"] }'
+check "the backend adds features = [pool] to a lettre entry" red "mail client"
 reset
-sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, features = ["native-tls"] }|' "$backend"
-check "the backend adds features = [native-tls] to its lettre entry" red "exactly"
+add_line "$backend" dependencies 'lettre = { workspace = true, features = ["native-tls"] }'
+check "the backend adds features = [native-tls] to a lettre entry" red "mail client"
 reset
-sed -i 's|^lettre = { workspace = true }|lettre = { workspace = true, default-features = true }|' "$backend"
-check "the backend turns the default features of lettre on" red "exactly"
+add_line "$backend" dependencies 'lettre = { workspace = true, default-features = true }'
+check "the backend turns the default features of lettre on" red "mail client"
 reset
 printf '\n[dev-dependencies.lettre]\nworkspace = true\nfeatures = ["hostname"]\n' >>"$backend"
-check "the backend adds features = [hostname] to a dev entry of lettre" red "exactly"
+check "the backend adds features = [hostname] to a dev entry of lettre" red "mail client"
 # code the scan does not read
 reset
 mkdir -p "$d/hack"
@@ -568,13 +578,13 @@ printf '\nmod tests;\n' >>"$d/src/lib.rs"
 check "src/tests.rs declared as a plain module" red "declared without #[cfg(test)]"
 # the transport mode spelled through an import
 reset
-sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls as T, TlsParameters};|; s|Tls::Required(params)|T::None|' "$d/src/mailer.rs"
+printf 'use lettre::transport::smtp::client::Tls as T;\nfn t() { let _ = T::None; }\n' >>"$d/src/mailer.rs"
 check "plaintext through an alias of Tls (T::None)" red "alias of"
 reset
-sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls::{self, Wrapper}, TlsParameters};|; s|Tls::Required(params)|Wrapper(params)|' "$d/src/mailer.rs"
+printf 'use lettre::transport::smtp::client::Tls::{self, Wrapper};\nfn t(p: TlsParameters) { let _ = Wrapper(p); }\n' >>"$d/src/mailer.rs"
 check "implicit TLS through a brace import (Wrapper(..))" red "Tls"
 reset
-sed -i 's|^use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};|use lettre::transport::smtp::client::{Certificate, Tls::{self, None as Off}, TlsParameters};|; s|Tls::Required(params)|Off|' "$d/src/mailer.rs"
+printf 'use lettre::transport::smtp::client::Tls::{self, None as Off};\nfn t() { let _ = Off; }\n' >>"$d/src/mailer.rs"
 check "plaintext through a renamed variant import (None as Off)" red "Tls"
 reset
 printf 'fn t(p: lettre::transport::smtp::client::TlsParameters) { let _ = Wrapper(p); }\n' >>"$d/src/mailer.rs"
@@ -624,13 +634,84 @@ printf '#[cfg(test)]\nfn t() {}\n' >>"$d/src/mailer.rs"
 check "#[cfg(test)] stays legal" green
 reset
 printf 'fn t() { let _ = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("h"); }\n' >>"$d/src/mailer.rs"
-check "a third builder_dangerous in mailer.rs (a plain transport nobody reviewed)" red "transport shape"
-reset
-printf 'fn t(b: lettre::transport::smtp::AsyncSmtpTransportBuilder, p: TlsParameters) { let _ = b.tls(Tls::Required(p)); }\n' >>"$d/src/mailer.rs"
-check "a second .tls( call in mailer.rs" red "transport shape"
+check "a transport builder in mailer.rs (a plain transport nobody reviewed)" red "builder_dangerous"
 reset
 printf 'fn t() { let _ = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay("h"); }\n' >>"$d/src/mailer.rs"
-check "a second starttls_relay in mailer.rs" red "transport shape"
+check "a transport relay in mailer.rs (the second door)" red "starttls_relay("
+# (VEZHA-36 O4b) the shape of the connection that replaced the transport
+reset
+check "the connection shape as it is" green
+reset
+printf 'async fn t(h: &str, hello: &ClientId) { let _ = AsyncSmtpConnection::connect_tokio1((h, 25u16), None, hello, None, None).await; }\n' >>"$d/src/mailer.rs"
+check "a second connect_tokio1 in mailer.rs" red "transport shape"
+reset
+sed -i 's|^            None,$|            Some(params_for_wrapper),|' "$d/src/mailer.rs"
+check "implicit TLS: a TLS-parameters argument in the connect call" red "transport shape"
+reset
+sed -i 's|connection.starttls(params, &hello).await?;|let _ = params;|' "$d/src/mailer.rs"
+check "STARTTLS made optional: the starttls call is gone" red "transport shape"
+reset
+sed -i 's|if let Mode::StartTls(params) = mode {|if let Mode::Plain = mode {|' "$d/src/mailer.rs"
+check "STARTTLS skipped for the wrong mode" red "transport shape"
+reset
+sed -i 's|if config::is_loopback_host(&s.host) {|if true {|' "$d/src/mailer.rs"
+check "the plain mode without the loopback check" red "transport shape"
+reset
+printf 'fn t() -> Mode { Mode::Plain }\n' >>"$d/src/mailer.rs"
+check "a second place that builds the plain mode" red "transport shape"
+reset
+sed -i 's|^\( *\)DEFAULT_MECHANISMS,|\1\&[Mechanism::Login],|' "$d/src/mailer.rs"
+check "another list of authentication mechanisms" red "transport shape"
+reset
+printf 'fn t() { let _ = ClientId::default(); }\n' >>"$d/src/mailer.rs"
+check "ClientId::default() stays legal (lettre's default identity)" green
+reset
+printf 'fn t() { let _ = ClientId::Domain("evil.test".to_string()); }\n' >>"$d/src/mailer.rs"
+check "an EHLO identity of our own (ClientId::Domain)" red "says 'ClientId'"
+reset
+printf 'use lettre::transport::smtp::extension::{ClientId, Extension};\n' >>"$d/src/mailer.rs"
+check "ClientId through a brace import" red "says 'ClientId'"
+reset
+printf 'fn t() { let _ = SmtpTransport::builder_dangerous("h"); }\n' >>"$d/src/mailer.rs"
+check "the blocking transport" red "SmtpTransport"
+# (VEZHA-36 O4b QA) the calls of the dialogue are AWAITED and their errors PROPAGATED: a swallowed or never polled STARTTLS sends the credentials in clear
+reset
+sed -i 's|connection.starttls(params, &hello).await?;|connection.starttls(params, \&hello).await.ok();|' "$d/src/mailer.rs"
+check "STARTTLS with its error swallowed (.await.ok())" red "transport shape"
+reset
+sed -i 's|connection.starttls(params, &hello).await?;|connection.starttls(params, \&hello);|' "$d/src/mailer.rs"
+check "STARTTLS never awaited" red "transport shape"
+reset
+python3 -c 'import sys; p = sys.argv[1]; s = open(p).read(); a = "            .await?;\n        connection.send(envelope, bytes)"; assert a in s; open(p, "w").write(s.replace(a, "            .await\n            .ok();\n        connection.send(envelope, bytes)"))' "$d/src/mailer.rs"
+check "AUTH with its error swallowed" red "transport shape"
+reset
+python3 -c 'import sys; p = sys.argv[1]; s = open(p).read(); a = "connection.send(envelope, bytes).await?;\n        accepted.store(true, Ordering::SeqCst);"; assert a in s; open(p, "w").write(s.replace(a, "accepted.store(true, Ordering::SeqCst);\n        connection.send(envelope, bytes).await?;"))' "$d/src/mailer.rs"
+check "the accepted flag set BEFORE the send (decision (a))" red "transport shape"
+reset
+sed -i 's|Duration::from_secs(2);|Duration::from_secs(3600);|' "$d/src/mailer.rs"
+check "a QUIT grace of an hour" red "transport shape"
+reset
+sed -i 's|Duration::from_secs(2);|Duration::from_secs(5);|' "$d/src/mailer.rs"
+check "a QUIT grace of five seconds stays legal" green
+# (VEZHA-36 O4b QA) a second door in ANOTHER file: the shape rule reads src/mailer.rs only
+reset
+printf 'async fn t(h: &str, hello: &lettre::transport::smtp::extension::ClientId) { let _ = lettre::transport::smtp::client::AsyncSmtpConnection::connect_tokio1((h, 25u16), None, hello, None, None).await; }\n' >>"$d/src/address.rs"
+check "a plain connection of lettre in another file of src/" red "driven in src/mailer.rs only"
+reset
+printf 'fn t(h: &str, hello: &lettre::transport::smtp::extension::ClientId) { let _ = lettre::transport::smtp::client::SmtpConnection::connect((h, 25u16), None, hello, None, None); }\n' >>"$d/src/classify.rs"
+check "the blocking connection of lettre in another file" red "driven in src/mailer.rs only"
+reset
+printf 'macro_rules! c { ($t:ty, $x:expr) => { <$t>::connect_tokio1(("h", 25u16), None, $x, None, None) } }\n' >>"$d/src/address.rs"
+check "connect_tokio1 reached through a macro over any type (the type is never named)" red "driven in src/mailer.rs only"
+reset
+printf 'async fn t<T: lettre::AsyncTransport + Sync>(t: &T, e: &lettre::address::Envelope, b: &[u8]) { let _ = t.send_raw(e, b).await; }\n' >>"$d/src/message.rs"
+check "send_raw reintroduced in another file" red "driven in src/mailer.rs only"
+reset
+printf 'async fn t(h: &str, hello: &ClientId) { let _ = AsyncSmtpConnection::connect_tokio1((h, 25u16), None, hello, None, None).await; }\n' >"$d/tests/qa_second_door.rs"
+check "a connection of lettre in a test file of the crate" red "driven in src/mailer.rs only"
+reset
+printf '// AsyncSmtpConnection::connect_tokio1 and send_raw: a comment may name them\nfn t() {}\n' >>"$d/src/message.rs"
+check "the connection names in a comment of another file" green
 
 # ---- exit 2: the script cannot do its job
 reset

@@ -1,0 +1,70 @@
+A01-accepted-never-set KILLED (37s) failed=1 the_total_bound_that_ends_the_quit_is_a_success_as_well .
+A02-quit-grace-unbounded KILLED (8s) failed=1 a_relay_that_never_answers_the_quit_has_still_delivered_the_mail .
+A03-accepted-before-send KILLED (7s) failed=1 a_relay_that_never_answers_the_end_of_the_data_is_still_a_timeout .
+A04-outer-arm-off KILLED (8s) failed=1 the_total_bound_that_ends_the_quit_is_a_success_as_well .
+A05-auth-before-tls KILLED (4s) failed=3 the_adapter_passes_the_delivery_contract_through_starttls .; the_adapter_passes_the_mailer_contract_through_starttls .; the_adapter_passes_the_hostile_input_contract_in_clear_and_through_starttls .
+A06-starttls-skipped KILLED (3s) failed=3 the_adapter_passes_the_mailer_contract_through_starttls .; the_adapter_passes_the_delivery_contract_through_starttls .; the_adapter_passes_the_hostile_input_contract_in_clear_and_through_starttls .
+A07-credentials-swapped KILLED (3s) failed=1 credentials_with_odd_characters_reach_the_relay_exactly .
+A08-total-bound-dropped KILLED (24s) failed=1 a_relay_that_never_answers_the_end_of_the_data_is_still_a_timeout .
+A09-class-order KILLED (3s) failed=4 classify_tests::a_five_hundred_wins_over_a_client_flag_and_a_client_flag_over_a_four_hundred .; classify_tests::the_text_is_a_fixed_phrase_and_the_three_digits_of_a_reply_code_at_most .; classify_tests::the_single_facts_map_to_the_class_words_the_retry_reads .; classify_tests::the_class_follows_todays_order_for_every_combination_of_the_five_facts .
+A10-loopback-check-off KILLED (2s) failed=1 mailer_tests::a_plaintext_relay_that_is_not_this_machine_is_a_relay_setup_failure_and_touches_no_network .
+A11-blank-host-configured KILLED (2s) failed=1 config_tests::a_blank_host_or_sender_is_no_relay .
+A12-blank-sender-configured KILLED (2s) failed=1 config_tests::a_blank_host_or_sender_is_no_relay .
+A13-quoted-from-kept KILLED (2s) failed=2 config_tests::a_blank_host_or_sender_is_no_relay .; config_tests::the_user_and_the_password_are_empty_when_unset_and_the_sender_loses_its_quotes .
+A14a-bcc-added KILLED (2s) failed=8 golden_tests::a_header_line_beyond_the_rfc_limit_is_refused_and_the_limit_itself_is_allowed .; golden_tests::a_subject_with_line_breaks_or_a_nul_never_starts_a_header .; golden_tests::a_huge_or_long_lined_body_is_wrapped_by_the_encoding_and_passes .; golden_tests::an_internationalised_recipient_makes_a_non_ascii_envelope .
+A14b-bcc-added-and-verify-blind KILLED (3s) failed=9 golden_tests::a_header_line_beyond_the_rfc_limit_is_refused_and_the_limit_itself_is_allowed .; golden_tests::a_subject_with_line_breaks_or_a_nul_never_starts_a_header .; golden_tests::an_internationalised_recipient_makes_a_non_ascii_envelope .; golden_tests::the_envelope_is_the_sender_and_the_one_recipient .
+A15-max-line-1998 KILLED (3s) failed=2 golden_tests::a_header_line_beyond_the_rfc_limit_is_refused_and_the_limit_itself_is_allowed .; golden_tests::verify_refuses_a_message_a_header_library_could_have_got_wrong .
+A16-recipient-in-failure-log KILLED (3s) failed=1 a_delivery_and_every_failure_log_a_fixed_line_and_no_text_of_the_mail_the_relay_or_the_credentials .
+A17-pass-in-debug KILLED (2s) failed=1 config_tests::debug_shows_the_relay_and_never_a_credential_or_an_address .
+A18-parse-mailbox-trims KILLED (2s) failed=1 address_tests::the_parser_and_the_sender_agree_on_every_text .
+A19-ehlo-twice-eof KILLED (16s) failed=1 the_dialogue_is_ehlo_auth_mail_rcpt_data_quit .
+A20-no-quit-sent KILLED (3s) failed=1 a_subject_cannot_add_a_header_a_recipient_or_a_body_on_the_wire .
+P01-mail-debug-body KILLED (8s) failed=1 mailer_tests::a_mail_never_prints_its_recipient_subject_or_body .
+SUMMARY 22 killed 0 survived 0 other
+A21-starttls-error-swallowed KILLED (8s) failed=1 a_relay_that_strips_starttls_gets_neither_the_credentials_nor_the_mail .
+A22-starttls-never-awaited KILLED (6s) failed=3 the_adapter_passes_the_delivery_contract_through_starttls .; the_adapter_passes_the_mailer_contract_through_starttls .; the_adapter_passes_the_hostile_input_contract_in_clear_and_through_starttls .
+A23-send-error-swallowed KILLED (4s) failed=5 a_multi_line_refusal_is_one_permanent_failure_with_its_code_only .; a_5xx_reply_at_any_step_is_permanent_and_never_retried_and_a_4xx_is_transient .; a_reply_of_the_wrong_class_at_data_is_an_error_not_a_delivery .; a_relay_that_hangs_up_or_talks_garbage_is_a_network_failure_that_can_pass .
+A24-auth-error-swallowed KILLED (4s) failed=5 a_refused_login_is_permanent_and_does_not_say_who_or_with_what .; a_5xx_reply_at_any_step_is_permanent_and_never_retried_and_a_4xx_is_transient .; a_relay_that_offers_a_mechanism_the_adapter_does_not_speak_fails_as_a_setup_problem .; a_relay_without_auth_cannot_be_used_with_the_empty_credentials_of_an_unset_smtp_user .
+D01-d2-probe-removed-adapter-tests KILLED (0s) failed=1 address_tests::a_name_that_makes_the_to_line_pass_998_octets_is_no_mailbox_and_the_boundary_is_the_senders .
+D02-d2-probe-removed-backend-tests KILLED (352s) failed=2 channel_config_qa_tests::a_display_name_that_the_sender_cannot_send_is_refused_when_the_channel_is_created .; channel_config_qa_tests::every_accepted_address_is_one_the_sender_builds_a_message_for .
+D03-d2-probe-uses-a-different-subject-long SURVIVED (2s) failed=0 
+SUMMARY 6 killed 1 survived 0 other
+B01-truncation-off KILLED (302s) failed=3 mail_composition_tests::a_subject_over_989_octets_is_cut_at_a_character_boundary .; notify::mail_golden_tests::golden_a_very_long_ascii_subject_today .; notify::mail_o4b_tests::an_alert_for_a_group_with_a_3000_character_name_is_delivered_with_a_cut_subject .
+B02-truncation-990 KILLED (89s) failed=3 mail_composition_tests::a_subject_over_989_octets_is_cut_at_a_character_boundary .; notify::mail_golden_tests::golden_a_very_long_ascii_subject_today .; notify::mail_o4b_tests::an_alert_for_a_group_with_a_3000_character_name_is_delivered_with_a_cut_subject .
+B03-truncation-mid-char KILLED (89s) failed=1 mail_composition_tests::a_subject_over_989_octets_is_cut_at_a_character_boundary .
+B04-table-build-vs-setup KILLED (109s) failed=1 mail_composition_tests::the_error_table_maps_every_stage_to_its_code_and_the_fixed_text .
+B05-table-not-configured-code KILLED (52s) failed=1 mail_composition_tests::the_error_table_maps_every_stage_to_its_code_and_the_fixed_text .
+B06-subject-in-sent-log KILLED (137s) failed=1 notify::mail_o4b_tests::no_log_call_of_the_mail_paths_names_the_subject_the_body_or_the_address .
+B07-address-in-failure-log KILLED (130s) failed=4 notify::mail_o4b_tests::no_failure_of_either_facade_logs_the_subject_the_body_or_the_address .; notify::mail_o4b_tests::no_log_call_of_the_mail_paths_names_the_subject_the_body_or_the_address .; notify::tests::a_refusal_that_quotes_the_address_is_not_echoed_in_the_log_or_the_client_message .; notify::tests::a_relay_that_goes_silent_during_send_otp_
+B08-bounds-swapped KILLED (398s) failed=2 notify::mail_golden_tests::golden_otp_every_failure_mode_is_one_code_and_the_fixed_text .; notify::tests::a_relay_that_goes_silent_during_send_otp_is_cut_at_the_dialogue_bound .
+B09-mail-for-no-cut KILLED (119s) failed=3 mail_composition_tests::a_subject_over_989_octets_is_cut_at_a_character_boundary .; notify::mail_golden_tests::golden_a_very_long_ascii_subject_today .; notify::mail_o4b_tests::an_alert_for_a_group_with_a_3000_character_name_is_delivered_with_a_cut_subject .
+B10-prepare-no-is_configured KILLED (121s) failed=2 notify::mail_golden_tests::golden_worker_without_a_relay_drops_the_email_silently .; notify::mail_o4b_tests::prepare_drops_an_email_only_for_a_mailer_that_says_it_is_not_configured .
+B11-notwired-is-network KILLED (331s) failed=2 notify::mail_o4b_tests::a_disabled_mailer_at_the_send_is_a_permanent_failure .; notify::mail_o4b_tests::a_port_that_was_never_wired_is_one_loud_permanent_failure_and_is_not_retried .
+B12-backstop-zero SURVIVED (77s) failed=0 
+B13-worker-limits-swapped SURVIVED (163s) failed=0 
+B14-bound-not-counted BUILD-ERROR (275s) failed=0 
+B15-worker-logs-subject KILLED (616s) failed=3 notify::mail_o4b_tests::no_failure_of_either_facade_logs_the_subject_the_body_or_the_address .; notify::mail_o4b_tests::no_log_call_of_the_mail_paths_names_the_subject_the_body_or_the_address .; notify::tests::a_refusal_that_quotes_the_address_is_not_echoed_in_the_log_or_the_client_message .
+B16-worker-logs-address KILLED (257s) failed=1 notify::mail_o4b_tests::no_log_call_of_the_mail_paths_names_the_subject_the_body_or_the_address .
+B17-outer-backstop-not-added SURVIVED (224s) failed=0 
+B20-port-read-from-user KILLED (111s) failed=6 app_config_tests::every_environment_key_reaches_its_own_field .; app_config_tests::smtp_needs_host_and_from_and_defaults_the_port .; mail_composition_tests::business_ports_carries_the_composed_mailer_not_the_placeholder .; mail_composition_tests::the_notification_worker_reads_a_quoted_sender_as_business_api_does .
+B21-domain-key-untrimmed SURVIVED (203s) failed=0 
+B22-mailable-no-parse KILLED (206s) failed=2 channel_config_tests::a_list_trailing_text_and_unicode_padding_are_not_an_address .; channel_config_qa_tests::every_accepted_address_is_one_the_sender_builds_a_message_for .
+B23-verify-key-untrimmed SURVIVED (188s) failed=0 
+B24-alert-evaluator-builds-a-mailer SURVIVED (522s) failed=0 
+B25-compose-mailer-in-assemble-twice-via-ports KILLED (374s) failed=1 mail_composition_tests::the_mailer_is_composed_in_one_place_and_the_smtp_variables_are_read_in_one_place .
+SUMMARY 3 killed 3 survived 0 other
+B26-send-otp-no-is_configured-db KILLED (418s) failed=1 http_characterization_alerts_tests::send_otp_without_a_relay_answers_before_it_reads_the_channel_or_counts_a_send .
+SUMMARY 1 killed 0 survived 0 other
+B12-backstop-zero KILLED (203s) failed=1 notify::qa_o4b_tests::the_attempt_bound_for_a_mail_outlasts_the_mailers_by_a_margin .
+B13-worker-limits-swapped KILLED (103s) failed=1 notify::qa_o4b_tests::the_attempt_bound_for_a_mail_outlasts_the_mailers_by_a_margin .
+B17-outer-backstop-not-added KILLED (96s) failed=1 notify::qa_o4b_tests::the_attempt_bound_for_a_mail_outlasts_the_mailers_by_a_margin .
+B21-domain-key-untrimmed SURVIVED (80s) failed=0 
+B23-verify-key-untrimmed SURVIVED (56s) failed=0 
+B24-alert-evaluator-builds-a-mailer KILLED (87s) failed=1 notify::qa_o4b_tests::only_the_notifications_arm_calls_notification_mailer .
+B14b-bound-not-counted KILLED (196s) failed=8 notify::mail_golden_tests::golden_worker_a_relay_silent_after_the_data_is_retried_as_before .; notify::mail_golden_tests::golden_worker_a_silent_relay_is_cut_and_retried_twice .; notify::tests::no_mail_failure_class_puts_the_local_part_in_the_log .; notify::tests::a_flood_behind_a_hung_relay_is_held_in_a_bounded_buffer_not_in_spawned_tasks .
+SUMMARY 5 killed 2 survived 0 other
+B18-mailer-twice KILLED (136s) failed=1 mail_composition_tests::the_mailer_is_composed_in_one_place_and_the_smtp_variables_are_read_in_one_place .
+B19-notifications-no-mailer KILLED (157s) failed=2 mail_composition_tests::the_notifications_mode_composes_a_mailer_and_hands_it_to_the_worker .; notify::qa_o4b_tests::only_the_notifications_arm_calls_notification_mailer .
+B21-domain-key-untrimmed KILLED (95s) failed=1 notify::qa_o4b_tests::the_cap_keys_trim_unicode_white_space_round_a_stored_address .
+B23-verify-key-untrimmed KILLED (69s) failed=1 notify::qa_o4b_tests::the_cap_keys_trim_unicode_white_space_round_a_stored_address .
+SUMMARY 4 killed 0 survived 0 other

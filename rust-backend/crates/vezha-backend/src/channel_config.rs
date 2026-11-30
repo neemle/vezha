@@ -8,9 +8,9 @@
 //! is checked, and nothing more:
 //!
 //! * Email: `send_channel_otp` and `notify::resolve_email` read the string field `email` of a JSON
-//!   object and hand it to `send_email`, which parses it as a `lettre` mailbox. The address is
+//!   object and hand it to the mail port (the SMTP adapter), which parses it as a mailbox. The address is
 //!   accepted when `verification_mail_guard::recipient_domain_key` (the parser the VEZHA-235
-//!   domain budget and `send_email` share; no second parser is written here) can read it, it has
+//!   domain budget and the sender share, `vezha_adapter_smtp::parse_mailbox`; no second parser is written here) can read it, it has
 //!   the `@` and the `.` the route always demanded of the `email` field, and it holds no control
 //!   character (CR / LF / NUL / TAB, anywhere in it: a mail header is built from it).
 //! * Telegram: `notify::resolve_telegram_chat_id` reads the field `chat_id` of a JSON object with
@@ -125,9 +125,9 @@ pub(crate) struct ValidChannel {
 }
 
 /// Is `address` one the platform may mail: no control character, the `@` and `.` the route always
-/// wanted, and readable by the mailbox parser of `send_email`. That is `recipient_domain_key`
+/// wanted, and readable by the mailbox parser of the sender. That is `recipient_domain_key`
 /// (the VEZHA-235 domain budget's reading of the text, which trims it first) AND the very call
-/// `send_email` makes on the stored text as it stands (`lettre::message::Mailbox`, untrimmed): the
+/// the sender makes on the stored text as it stands (`vezha_adapter_smtp::parse_mailbox`, untrimmed): the
 /// two differ only for Unicode whitespace around the address (a no-break space is trimmed by the
 /// key and refused by the sender), and an address the sender would refuse is never stored.
 pub(crate) fn is_mailable_address(address: &str) -> bool {
@@ -135,7 +135,7 @@ pub(crate) fn is_mailable_address(address: &str) -> bool {
         && address.contains('@')
         && address.contains('.')
         && recipient_domain_key(address).is_some()
-        && address.parse::<lettre::message::Mailbox>().is_ok()
+        && vezha_adapter_smtp::parse_mailbox(address).is_some()
 }
 
 fn email_config(email: Option<&str>, config_json: &str) -> Result<String, Refusal> {

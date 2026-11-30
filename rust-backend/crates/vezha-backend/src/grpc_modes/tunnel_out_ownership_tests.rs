@@ -116,7 +116,7 @@ impl Rig {
             grpc::AgentToServer {
                 payload: Some(payload),
             },
-            &None,
+            &crate::redis_stub::disabled_cache(),
             &self.nats,
         )
         .await;

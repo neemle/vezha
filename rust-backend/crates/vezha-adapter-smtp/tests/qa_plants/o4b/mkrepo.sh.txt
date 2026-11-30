@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# mkrepo.sh <dir>: make a throw-away git repository of a git-archive tree (the snapshot drift check of backend-tests.sh needs one)
+set -e
+cd "$1"
+git init -q .
+git config user.email qa@example.test
+git config user.name qa
+git add -A
+git commit -q -m base
+echo "repo made in $1: $(git ls-files | wc -l) files"

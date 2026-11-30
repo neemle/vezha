@@ -1,21 +1,33 @@
-//! VEZHA-36 O2, plain tier: the census of the backend's CURRENT Redis usage, read from its source, and the key names, commands and
-//! bounds the adapter reproduces pinned against it. These tests read `rust-backend/crates/vezha-backend/src` (a sibling crate: nothing
-//! is linked, only text is read) and are the reason the adapter's key builders, arguments and bounds cannot drift from the code
-//! they replace. O2b moves the call sites onto the port; each test says what happens to it then (`O2b:`).
+//! VEZHA-36 O2 (reworked in O2b), plain tier: the census of the backend's Redis usage, read from its source. These tests read
+//! `rust-backend/crates/vezha-backend/src` (a sibling crate: nothing is linked, only text is read).
+//!
+//! In O2 they pinned the key names, the commands and the bounds the adapter reproduced against the code it was going to replace (the
+//! telemetry write, the telemetry read, the hello nonce claim, `connect_redis_at`). O2b moved the call sites onto the port and **deleted
+//! those tests together with the literals they read** (B6 of the acceptance list), each only after an equivalent pin existed elsewhere:
+//!
+//! | deleted census test | what it pinned | where the pin is now |
+//! |---|---|---|
+//! | `the_backend_issues_exactly_three_redis_commands_in_production` | three `redis::cmd` in the backend | `the_backends_production_code_names_no_redis_client_no_command_and_no_key` (below: NONE) and `check-adapter-redis-deps.sh` (SET and GET only, in `cache.rs`) |
+//! | `the_telemetry_write_is_set_key_value_ex_30` | `SET key bytes EX 30` | `model_redis.rs` (the bytes the adapter sends), `real_redis.rs` (key, value and TTL read back), and the backend's golden `grpc_modes/redis_golden_tests.rs` (`golden_the_telemetry_write_is_one_set_with_the_key_the_protobuf_bytes_and_ex_30`) and its real-Redis twin |
+//! | `the_telemetry_read_is_get_key_read_as_a_vec_of_bytes` | `GET key`, a miss reads as an EMPTY sample (F5) | `real_redis.rs` `f5_*` (the adapter reads `Option<Vec<u8>>`), the golden (`golden_a_miss_reads_as_no_sample_f5`, `golden_the_live_stream_for_a_server_with_no_sample_anywhere_is_the_no_data_comment`) |
+//! | `the_nonce_claim_is_set_key_1_nx_ex_seconds` | `SET key 1 NX EX n`, the digest (first 16 bytes of the SHA-256) | `qa_o2.rs` (20 independent vectors, plain and real), the golden's 20 vectors (`golden_the_nonce_claim_is_one_set_nx_ex_with_the_key_of_the_vector_table`), `keys_tests.rs` |
+//! | `the_telemetry_key_the_adapter_builds_is_the_one_the_backend_formats`, `the_nonce_key_..._formats` | the adapter's key builders equal the backend's `format!` | `keys_tests.rs` (golden strings written by hand), the golden of the backend through the port (the keys the stub received) |
+//! | `no_other_key_family_is_written_under_the_vezha_colon_prefix` | three `"vezha:` literals, none else | `the_backends_production_code_names_no_redis_client_no_command_and_no_key` (ZERO), the arch gate (`infra-literal-redis` rows of the backend: 0) |
+//! | `the_connect_of_the_backend_is_the_one_the_adapter_reproduces` | the loop of four attempts and the pauses | `connect_tests.rs`, `model_redis.rs`, `startup_o2b.rs` (the start-up bound), `real_redis_startup.rs` (the reconnect); the old loop is gone: F1 and F2 |
+//! | `the_variable_is_redis_connection_and_unset_means_no_cache` | `env::var("REDIS_CONNECTION")`, `connect_redis_at(addr)` | `the_variable_is_redis_connection_and_unset_means_a_disabled_cache` (below, repointed) |
+//!
+//! What stays and what was repointed (F6 of `## VEZHA-36 O0 QA-fix batch and merge`): of the eight `MODE`s only `business-api` builds an
+//! `AppState`, so `AppState.ports` reaches only that mode; `enrollment` and `ingress` build a `GrpcRuntimeState` that holds the cache
+//! port itself. `the_modes_that_hold_the_cache_are_exactly_these` is the census a `ports_for_mode(..)` has to cover.
 //!
 //! The reading is of the text with ALL whitespace removed (`squash`), so a rustfmt re-wrap does not matter, and of the production part
 //! of a file (before an inline `#[cfg(test)] mod`). A file is taken as test code by its name (`tests`, `_tests`, `stub`, `harness`,
 //! `fake_agent`, `legacy`: the oracle of the retired Redis window), which is the convention of the backend.
-//!
-//! F6 (the Requirements of `## VEZHA-36 O0 QA-fix batch and merge`): of the eight `MODE`s only `business-api` builds an `AppState`, so
-//! `AppState.ports` reaches only that mode; `enrollment` and `ingress` build a `GrpcRuntimeState` that holds the Redis connection
-//! itself. `the_modes_that_hold_a_redis_connection_are_exactly_these` is the census a `ports_for_mode(..)` has to cover.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use uuid::Uuid;
-use vezha_adapter_redis::{DEFAULT_COMMAND_TIMEOUT, keys};
+use vezha_adapter_redis::DEFAULT_COMMAND_TIMEOUT;
 
 fn backend_src() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../vezha-backend/src")
@@ -113,149 +125,51 @@ fn number_after(rel: &str, anchor: &str, opener: &str) -> u64 {
         .unwrap_or_else(|_| panic!("{rel}: no number after {anchor} {opener}"))
 }
 
-const SERVER: Uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+// ----------------------------------------------------------------------------------------------------- B6: nothing left
 
-// ---------------------------------------------------------------------------------------------------- the commands
-
+/// B6 of the acceptance list: no `redis` client, no Redis command and no key literal in the backend's PRODUCTION code. The client is a
+/// `[dev-dependencies]` entry of the backend (so production code that names it does not compile; `check-adapter-redis-deps.sh` refuses
+/// it anywhere else), the key families are the adapter's (`keys.rs`), the commands too (`cache.rs`): this reads the text, and the arch
+/// gate's `infra-literal-redis` rows (0 for the backend) count the same thing from the other side.
 #[test]
-fn the_backend_issues_exactly_three_redis_commands_in_production() {
-    let mut commands: Vec<(String, String)> = Vec::new();
+fn the_backends_production_code_names_no_redis_client_no_command_and_no_key() {
+    // `redis::` as a PATH of the client: not the tail of `vezha_adapter_redis::`
+    fn names_client_path(text: &str) -> bool {
+        text.match_indices("redis::").any(|(at, _)| {
+            !text[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    }
+    let mut found = Vec::new();
     for (rel, text) in production_files() {
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find("redis::cmd(\"") {
-            let after = &rest[at + "redis::cmd(\"".len()..];
-            let name: String = after.chars().take_while(|c| *c != '"').collect();
-            commands.push((rel.clone(), name));
-            rest = after;
+        if names_client_path(&text) {
+            found.push((rel.clone(), "redis::"));
+        }
+        for needle in [
+            "externcrateredis",
+            "useredis",
+            "\"vezha:",
+            "connect_redis",
+            "ConnectionManager",
+        ] {
+            if text.contains(needle) {
+                found.push((rel.clone(), needle));
+            }
         }
     }
     assert_eq!(
-        commands,
-        vec![
-            ("grpc_modes/nats_dispatch.rs".to_string(), "SET".to_string()),
-            ("http/telemetry_live.rs".to_string(), "GET".to_string()),
-            ("nonce_cache.rs".to_string(), "SET".to_string()),
-        ],
-        "a new Redis command in production is a new port operation: decide it in vezha-application first (O2 port set)"
-    );
-}
-
-#[test]
-fn the_telemetry_write_is_set_key_value_ex_30() {
-    // O2b: replaced by `put_latest_telemetry(server, bytes, Duration::from_secs(30))`; this test goes with the literal.
-    let text = squash(&production("grpc_modes/nats_dispatch.rs"));
-    assert!(
-        text.contains(&squash(
-            r#"redis::cmd("SET").arg(&key).arg(&bytes).arg("EX").arg(30_u32).query_async(&mut conn)"#
-        )),
-        "the command of publish_telemetry_to_redis changed"
-    );
-    assert!(text.contains(&squash(
-        r#"let key = format!("vezha:telemetry:{server_id}");"#
-    )));
-}
-
-#[test]
-fn the_telemetry_read_is_get_key_read_as_a_vec_of_bytes() {
-    let text = squash(&production("http/telemetry_live.rs"));
-    assert!(text.contains(&squash(
-        r#"let bytes: Vec<u8> = tokio::time::timeout(TELEMETRY_REDIS_TIMEOUT, redis::cmd("GET").arg(&key).query_async(&mut conn),).await.ok()?.ok()?;"#
-    )), "the read of read_telemetry_from_redis changed: it reads a `Vec<u8>`, so a nil reply is an EMPTY sample today (F5)");
-    assert!(text.contains(&squash(
-        r#"let key = format!("vezha:telemetry:{server_id}");"#
-    )));
-}
-
-#[test]
-fn the_nonce_claim_is_set_key_1_nx_ex_seconds() {
-    let text = squash(&production("nonce_cache.rs"));
-    assert!(
-        text.contains(&squash(
-            r#"redis::cmd("SET").arg(&key).arg(1u8).arg("NX").arg("EX").arg(seconds).query_async(&mut conn).await"#
-        )),
-        "the command of ReplayGuard::admit_inner changed"
-    );
-    assert!(text.contains(&squash(
-        r#"let key = format!("vezha:hello-nonce:{server}:{}", hex::encode(nonce_key(nonce)));"#
-    )));
-    // the digest the caller will hand over is the first 16 bytes of the SHA-256 of the nonce
-    assert!(text.contains(&squash("key.copy_from_slice(&digest[..16]);")));
-    assert!(text.contains(&squash("let digest = Sha256::digest(nonce.as_bytes());")));
-    // the reply is `Option<String>`: a value is set, nil is a replay
-    assert!(text.contains(&squash(
-        "let reply: Result<Option<String>, redis::RedisError>"
-    )));
-}
-
-// --------------------------------------------------------------------------------------------------------- keys
-
-#[test]
-fn the_telemetry_key_the_adapter_builds_is_the_one_the_backend_formats() {
-    let template = "vezha:telemetry:{server_id}";
-    for rel in ["grpc_modes/nats_dispatch.rs", "http/telemetry_live.rs"] {
-        assert!(
-            squash(&production(rel)).contains(&squash(&format!("format!(\"{template}\")"))),
-            "{rel}"
-        );
-    }
-    let backend = template.replace("{server_id}", &SERVER.to_string());
-    assert_eq!(keys::telemetry_key(SERVER), backend);
-    assert_eq!(
-        files_containing("\"vezha:telemetry:"),
-        vec![
-            "grpc_modes/nats_dispatch.rs".to_string(),
-            "http/telemetry_live.rs".to_string()
-        ],
-        "O2b: the two literals go; the key is the adapter's alone"
-    );
-}
-
-#[test]
-fn the_nonce_key_the_adapter_builds_is_the_one_the_backend_formats() {
-    let digest: Vec<u8> = (0u8..16).collect();
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    let backend = "vezha:hello-nonce:{server}:{}"
-        .replace("{server}", &SERVER.to_string())
-        .replace("{}", &hex);
-    assert_eq!(keys::hello_nonce_key(SERVER, &digest), backend);
-    assert_eq!(
-        files_containing("\"vezha:hello-nonce:"),
-        vec!["nonce_cache.rs".to_string()],
-        "O2b: the literal goes"
-    );
-}
-
-#[test]
-fn no_other_key_family_is_written_under_the_vezha_colon_prefix() {
-    // every string literal that starts `vezha:` in production code is one of the two families (the NATS subjects use `vezha.`)
-    let mut seen = Vec::new();
-    for (rel, text) in production_files() {
-        let mut rest = text.as_str();
-        while let Some(at) = rest.find("\"vezha:") {
-            let after = &rest[at + 1..];
-            let literal: String = after.chars().take_while(|c| *c != '"').collect();
-            seen.push((rel.clone(), literal));
-            rest = after;
-        }
-    }
-    for (rel, literal) in &seen {
-        assert!(
-            literal.starts_with(keys::TELEMETRY_PREFIX)
-                || literal.starts_with(keys::HELLO_NONCE_PREFIX),
-            "{rel}: a Redis-looking literal {literal} that the port set does not know"
-        );
-    }
-    assert_eq!(
-        seen.len(),
-        3,
-        "the three formats: two telemetry, one nonce: {seen:?}"
+        found,
+        Vec::<(String, &str)>::new(),
+        "the backend's production code must go through the cache port: the client, the commands and the keys are the adapter's"
     );
 }
 
 // --------------------------------------------------------------------------------------------------------- bounds
 
 #[test]
-fn the_callers_bounds_are_two_seconds_two_seconds_and_half_a_second() {
+fn the_callers_bounds_are_two_seconds_a_second_and_a_half_and_half_a_second() {
     assert_eq!(
         number_after(
             "http/telemetry_live.rs",
@@ -264,52 +178,51 @@ fn the_callers_bounds_are_two_seconds_two_seconds_and_half_a_second() {
         ),
         2
     );
-    assert_eq!(
-        number_after("grpc_modes.rs", "REDIS_PUBLISH_BOUND:", "from_secs("),
-        2
-    );
+    // VEZHA-36 O2b QA, F-A: the telemetry write's bound is 1.5 s, STRICTLY shorter than the adapter's 2 s (the manager's response and
+    // connection timeouts and the backstop). At 2 s and 2 s the adapter's error won the tie inside the PublishGate's `timeout`, the gate
+    // saw a failed publish and never paused: a Redis that answers nothing held the agent loop 2 s for EVERY sample (before O2b: one bound,
+    // then the pause)
+    let publish_ms = number_after("grpc_modes.rs", "REDIS_PUBLISH_BOUND:", "from_millis(");
+    assert_eq!(publish_ms, 1500);
     assert_eq!(
         number_after("nonce_cache.rs", "REDIS_BOUND:", "from_millis("),
         500
     );
-    // the adapter's backstop is the longest of them: it never fires before a caller's own bound
+    // the adapter's backstop is the longest of them: it never fires before a caller's own bound (the read's bound ties with it, which is
+    // harmless: a read has no pause machinery, an error and a timeout are both "no sample")
     assert_eq!(DEFAULT_COMMAND_TIMEOUT.as_millis(), 2000);
+    assert!(
+        u128::from(publish_ms) < DEFAULT_COMMAND_TIMEOUT.as_millis(),
+        "the gate's bound must be shorter than the adapter's, or the gate never sees a timeout"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------ connection
 
 #[test]
-fn the_connect_of_the_backend_is_the_one_the_adapter_reproduces() {
+fn the_variable_is_redis_connection_and_unset_means_a_disabled_cache() {
     let text = squash(&production("bootstrap/config.rs"));
-    // the address forms
-    assert!(text.contains(&squash(
-        r#"let url = if addr.starts_with("redis://") { addr.clone() } else { format!("redis://{addr}") };"#
-    )));
-    // a ConnectionManager, four attempts with these pauses, a pause after every failure
-    assert!(text.contains(&squash("for backoff_secs in [1_u64, 2, 5, 10] {")));
-    assert!(text.contains(&squash(
-        "redis::aio::ConnectionManager::new(client.clone()).await"
-    )));
-    assert!(text.contains(&squash(
-        "tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;"
-    )));
-    // an address that does not parse is None at once
-    assert!(text.contains(&squash("let client = redis::Client::open(url).ok()?;")));
-    assert_eq!(vezha_adapter_redis::CONNECT_BACKOFF_SECS, [1, 2, 5, 10]);
-    assert_eq!(
-        vezha_adapter_redis::redis_url("redis:6379"),
-        "redis://redis:6379"
-    );
-}
-
-#[test]
-fn the_variable_is_redis_connection_and_unset_means_no_cache() {
-    let text = squash(&production("bootstrap/config.rs"));
-    assert!(text.contains(&squash(r#"env::var("REDIS_CONNECTION").ok()?"#)));
+    // the variable is read in the two places that read it (the business API's configuration and the enrollment / ingress modes)
+    assert!(text.contains(&squash(r#"env::var("REDIS_CONNECTION").ok()"#)));
     assert!(text.contains(&squash(r#"redis_addr: lookup("REDIS_CONNECTION"),"#)));
+    // the composition: no address (or one the client cannot parse) is a DisabledCache, an address is a RedisCache over ONE bounded attempt
     assert!(text.contains(&squash(
-        "let redis_conn = match redis_addr { Some(addr) => connect_redis_at(addr).await,"
+        "pub(crate) async fn cache_from_addr(addr: Option<String>) -> SharedCache {"
     )));
+    assert!(text.contains(&squash(
+        "let Some(addr) = addr else { return Arc::new(vezha_adapter_redis::DisabledCache); };"
+    )));
+    assert!(text.contains(&squash(
+        "match vezha_adapter_redis::RedisCache::connect(&addr).await { Some(cache) => Arc::new(cache), None => Arc::new(vezha_adapter_redis::DisabledCache), }"
+    )));
+    // and the old connect (the loop of four attempts, the client called by hand) is gone
+    for gone in [
+        "for backoff_secs in",
+        "ConnectionManager::new",
+        "connect_redis_at",
+    ] {
+        assert!(!text.contains(&squash(gone)), "{gone}");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------- F6: modes
@@ -373,21 +286,56 @@ fn only_the_business_api_builds_an_app_state() {
 }
 
 #[test]
-fn the_modes_that_hold_a_redis_connection_are_exactly_these() {
-    // the connection is made in two places: `build_app_state_from` (business-api, through `connect_redis_at`) and
-    // `build_grpc_runtime_state` (enrollment and ingress, through `connect_redis`)
-    let connects = files_containing("connect_redis(");
+fn the_modes_that_hold_the_cache_are_exactly_these() {
+    // the cache is built in two places, once each: `assemble_app_state_with` (business-api: through `cache_from_addr`, into
+    // `BusinessAdapters` and so `AppState::ports`) and `build_grpc_runtime_state` (enrollment and ingress: `cache_from_env`, into
+    // their `GrpcRuntimeState`)
+    let mut builds = files_containing("cache_from_addr(redis_addr).await");
+    builds.extend(files_containing("cache_from_env().await"));
+    builds.sort();
     assert_eq!(
-        connects,
+        builds,
         vec![
             "bootstrap/config.rs".to_string(),
             "bootstrap/enrolment_ingress.rs".to_string()
-        ]
+        ],
+        "a call that builds a cache anywhere else is a second cache in the process"
     );
     let config = squash(&production("bootstrap/config.rs"));
-    assert!(config.contains("Some(addr)=>connect_redis_at(addr).await"));
+    assert_eq!(
+        config.matches("cache_from_addr(redis_addr).await").count(),
+        1,
+        "the business API builds ONE cache"
+    );
+    assert!(config.contains(&squash("let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters { favorites, identity, cache, mailer, });")));
+    // The integration batch (VEZHA-36 O2b and O4b): the two texts above are the SPELLING of the two calls. A second cache built with another
+    // spelling of the same call (`cache_from_addr(redis_addr.clone()).await`, a binding in between) matched neither and the census stayed
+    // green (a plant of the integration's mutant list survived). So every use of the two builders in the production code is counted whatever
+    // its arguments are: `cache_from_addr(` is its definition, the business API's one call and the one inside `cache_from_env`; `cache_from_env(`
+    // is its definition and the one call of enrollment and ingress.
+    let all = production_files();
+    let uses = |needle: &str| -> usize {
+        let needle = squash(needle);
+        all.iter()
+            .map(|(_, text)| text.matches(&needle).count())
+            .sum()
+    };
+    assert_eq!(
+        uses("cache_from_addr("),
+        3,
+        "cache_from_addr is called in a place other than the business API's assembly and cache_from_env: a second cache in the process"
+    );
+    assert_eq!(
+        uses("cache_from_env("),
+        2,
+        "cache_from_env is called in a place other than the one build of enrollment and ingress: a second cache in the process"
+    );
     let enrol = squash(&production("bootstrap/enrolment_ingress.rs"));
-    assert!(enrol.contains("letredis_conn=connect_redis().await;"));
+    assert_eq!(
+        enrol.matches("cache_from_env().await").count(),
+        1,
+        "enrollment and ingress build ONE cache between them (one builder, two guards)"
+    );
     // enrollment and ingress both go through that builder, with different guards
     assert!(
         enrol.contains("build_grpc_runtime_state(Some(guard),None)"),
@@ -397,21 +345,21 @@ fn the_modes_that_hold_a_redis_connection_are_exactly_these() {
         enrol.contains("build_grpc_runtime_state(None,Some(guard))"),
         "ingress"
     );
-    // the embedded ingress of the business API shares the AppState's connection
+    // the embedded ingress of the business API shares the cache of `AppState::ports`: it builds none of its own
     assert!(
-        enrol.contains("state.redis_conn.clone()"),
+        enrol.contains("state.ports.cache.clone()"),
         "the embedded gRPC runtime"
     );
     // the other four modes (live-view, alert-evaluator, notifications, audit-export) hold none: the evaluator's windows left Redis
-    // in VEZHA-21, live-view only REQUIRES the variable to be set (an environment check), and nothing in modes.rs connects
+    // in VEZHA-21, live-view only REQUIRES the variable to be set (an environment check), and nothing in modes.rs builds a cache
     let modes = squash(&production("bootstrap/modes.rs"));
     assert!(
-        !modes.contains("connect_redis"),
-        "a worker mode now connects to Redis: thread the port into it (F6)"
+        !modes.contains("cache_from_") && !modes.contains("DisabledCache"),
+        "a worker mode now builds a cache: thread the port into it (F6)"
     );
-    assert!(!modes.contains("ConnectionManager"));
-    // and the only structs that store a connection are the three that are listed
-    let holders = files_containing("redis::aio::ConnectionManager");
+    assert!(!modes.contains("RedisCache") && !modes.contains("ConnectionManager"));
+    // and the only places that STORE the cache are the three that are listed (the port's type, `SharedCache`)
+    let holders = files_containing("SharedCache");
     assert_eq!(
         holders,
         vec![
@@ -422,9 +370,13 @@ fn the_modes_that_hold_a_redis_connection_are_exactly_these() {
             "grpc_modes/agent_stream.rs".to_string(),
             "grpc_modes/nats_dispatch.rs".to_string(),
             "http/telemetry_live.rs".to_string(),
-            "nonce_cache.rs".to_string(),
         ],
-        "O2b threads the port through exactly these"
+        "O2b threaded the port through exactly these"
+    );
+    // the replay guard (mapped to the application layer: it may not name the crate root's alias) holds the port by its own type
+    assert_eq!(
+        files_containing("Arc<dyn vezha_application::CacheStore>"),
+        vec!["app_state.rs".to_string(), "nonce_cache.rs".to_string()]
     );
 }
 

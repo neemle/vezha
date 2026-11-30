@@ -1,0 +1,265 @@
+
+// ---------------------------------------------------------------------------
+// BODY (identical for both trees): reads QA_DIFF_CASES, drives the independent relay, writes QA_DIFF_OUT
+// ---------------------------------------------------------------------------
+
+use std::io::Write as _;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use uuid::Uuid;
+
+use super::retry::{RetryPolicy, Sleeper};
+use super::*;
+use crate::alert_pipeline::wait_until;
+use crate::nats_stub::NatsStub;
+
+#[derive(serde::Deserialize)]
+struct Case {
+    id: String,
+    path: String,
+    mode: String,
+    from: String,
+    to: String,
+    subject: String,
+    body: String,
+    #[serde(default)]
+    total_ms: u64,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+fn run_limits(total_ms: u64) -> DeliveryLimits {
+    DeliveryLimits {
+        http_connect: Duration::from_millis(500),
+        http_total: Duration::from_millis(500),
+        smtp_connect: Duration::from_millis(500),
+        delivery: Duration::from_millis(total_ms),
+        max_in_flight: 4,
+        retry: RetryPolicy {
+            max_attempts: 3,
+            backoff_base: Duration::from_secs(1),
+            retry_after_cap: Duration::from_secs(30),
+            max_retrying: 4,
+        },
+    }
+}
+
+async fn worker_case(case: &Case, cfg: Cfg) -> String {
+    let nats = NatsStub::start().await;
+    let client = async_nats::connect(nats.url()).await.expect("NATS stub");
+    let stats = Arc::new(DeliveryStats::default());
+    let waits = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+    let log = waits.clone();
+    let sleeper = Sleeper::new(move |wait| {
+        log.lock().unwrap().push(wait);
+        Box::pin(tokio::task::yield_now())
+    });
+    let task = tokio::spawn(s_worker(
+        run_limits(case.total_ms),
+        stats.clone(),
+        sleeper,
+        client,
+        Some(cfg),
+    ));
+    wait_until("the worker to subscribe", || {
+        nats.subscriptions()
+            .iter()
+            .any(|s| s == "vezha.notification.request")
+    })
+    .await;
+    let request = serde_json::json!({
+        "user_id": Uuid::new_v4(),
+        "channel_type": "Email",
+        "config_json": serde_json::json!({ "email": case.to }).to_string(),
+        "subject": case.subject,
+        "body": case.body,
+    })
+    .to_string()
+    .into_bytes();
+    nats.inject("vezha.notification.request", &request);
+    let c = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+    let waited = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            if c(&stats.delivered) + c(&stats.failed) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .is_ok();
+    // let a late connection finish
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let row = format!(
+        "worker{} delivered {} failed {} retried {} timed_out {} waits {:?}",
+        if waited { "" } else { " NO-END" },
+        c(&stats.delivered),
+        c(&stats.failed),
+        c(&stats.retried),
+        c(&stats.timed_out),
+        waits
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Duration::as_secs)
+            .collect::<Vec<_>>(),
+    );
+    task.abort();
+    row
+}
+
+#[tokio::test]
+async fn qa_diff_run() {
+    let Ok(cases_path) = std::env::var("QA_DIFF_CASES") else {
+        return;
+    };
+    let out_path = std::env::var("QA_DIFF_OUT").expect("QA_DIFF_OUT");
+    let state = std::env::var("QA_DIFF_STATE").expect("QA_DIFF_STATE");
+    let ports: std::collections::HashMap<String, u16> =
+        serde_json::from_str(&std::fs::read_to_string(format!("{state}/ports.json")).unwrap())
+            .unwrap();
+    let cases: Vec<Case> = std::fs::read_to_string(&cases_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect();
+    let only = std::env::var("QA_DIFF_ONLY").ok();
+    let mut out = std::fs::File::create(&out_path).unwrap();
+    for case in &cases {
+        if let Some(only) = &only {
+            if !case.id.starts_with(only.as_str()) {
+                continue;
+            }
+        }
+        std::fs::write(format!("{state}/case.txt"), &case.id).unwrap();
+        let port = *ports.get(&case.mode).unwrap_or_else(|| panic!("mode {}", case.mode));
+        let host = case.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+        let cfg = cfg_of(&host, port, &case.from, case.user.as_deref());
+        let started = Instant::now();
+        let total = Duration::from_millis(if case.total_ms == 0 { 5000 } else { case.total_ms });
+        let result = match case.path.as_str() {
+            "otp" => {
+                let r = tokio::time::timeout(
+                    Duration::from_secs(40),
+                    crate::TEST_SMTP_DIALOGUE_TIMEOUT.scope(
+                        total,
+                        s_otp(&cfg, &case.to, &case.subject, &case.body),
+                    ),
+                )
+                .await;
+                match r {
+                    Ok(s) => s,
+                    Err(_) => "HARNESS-HANG".to_string(),
+                }
+            }
+            "alert" => {
+                match tokio::time::timeout(
+                    Duration::from_secs(40),
+                    s_alert(&cfg, &case.to, &case.subject, &case.body, total),
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(_) => "HARNESS-HANG".to_string(),
+                }
+            }
+            "worker" => worker_case(case, cfg).await,
+            other => panic!("path {other}"),
+        };
+        let ms = started.elapsed().as_millis() as u64;
+        // let the relay finish writing its transcript of this case before the next case starts
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({ "id": case.id, "path": case.path, "mode": case.mode, "result": result, "ms": ms })
+        )
+        .unwrap();
+        out.flush().unwrap();
+    }
+}
+
+/// The log lines of both facades for five relay behaviours (TRACE, the lines of the crates of this repository), printed to stderr.
+#[test]
+fn qa_diff_logs() {
+    let Ok(state) = std::env::var("QA_LOG_STATE") else {
+        return;
+    };
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::TRACE)
+        .init();
+    let ports: std::collections::HashMap<String, u16> =
+        serde_json::from_str(&std::fs::read_to_string(format!("{state}/ports.json")).unwrap())
+            .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for mode in ["accept", "rcpt550quote", "data554", "hang", "ok_quit_stall", "ok_above_bound"] {
+            std::fs::write(format!("{state}/case.txt"), format!("L-{mode}")).unwrap();
+            let cfg = cfg_of("127.0.0.1", ports[mode], "Vezha <alerts@vezha.test>", None);
+            eprintln!("=== {mode}");
+            let to = "\"Smith, J\" <qa.person@vezha.test>";
+            let subject = "Alert: cpu.total Critical threshold";
+            let body = "Server web-01: cpu avg=97 code 424242";
+            let r = tokio::time::timeout(
+                Duration::from_secs(20),
+                crate::TEST_SMTP_DIALOGUE_TIMEOUT.scope(Duration::from_millis(1500), s_otp(&cfg, to, subject, body)),
+            )
+            .await;
+            eprintln!("otp -> {r:?}");
+            let r = s_alert(&cfg, to, subject, body, Duration::from_millis(1500)).await;
+            eprintln!("alert -> {r}");
+        }
+        eprintln!("=== done");
+    });
+}
+
+/// The two readers of `SMTP_*` (old tree: both, copied verbatim; new tree: the one) over the product of the interesting values.
+#[test]
+fn qa_diff_env() {
+    let Ok(out_path) = std::env::var("QA_ENV_OUT") else {
+        return;
+    };
+    let hosts: [Option<&str>; 7] = [None, Some(""), Some(" "), Some("smtp.example.com"), Some(" smtp.example.com "), Some("\"smtp.example.com\""), Some("smtp.example.com:587")];
+    let froms: [Option<&str>; 11] = [None, Some(""), Some(" "), Some("\"\""), Some("\"A <a@b.c>\""), Some("'a@b.c'"), Some("A <a@b.c>"), Some("\"\" "), Some(" \"a@b.c\" "), Some("\"A <a@b.c>"), Some("a@b.c\"")];
+    let ports: [Option<&str>; 9] = [None, Some(""), Some("abc"), Some("465"), Some(" 587"), Some("70000"), Some("0"), Some("-1"), Some("2525")];
+    let mut out = std::fs::File::create(out_path).unwrap();
+    for h in hosts {
+        for f in froms {
+            for p in ports {
+                let (a, b) = s_env(h, f, p);
+                let row = serde_json::json!({ "host": h, "from": f, "port": p, "business_api": a, "worker": b });
+                writeln!(out, "{row}").unwrap();
+            }
+        }
+    }
+}
+
+/// The address checks of the backend (the three that read a mailbox), for the strings of QA_ADDR_CASES (a JSON array of strings).
+#[tokio::test]
+async fn qa_diff_addr() {
+    let Ok(path) = std::env::var("QA_ADDR_CASES") else {
+        return;
+    };
+    let out_path = std::env::var("QA_ADDR_OUT").expect("QA_ADDR_OUT");
+    let cases: Vec<String> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut out = std::fs::File::create(out_path).unwrap();
+    for a in &cases {
+        let row = serde_json::json!({
+            "addr": a,
+            "mailable": crate::channel_config::is_mailable_address(a),
+            "domain_key": crate::verification_mail_guard::recipient_domain_key(a),
+            "verify_key": crate::http::notifications::email_verify_address_key(a),
+        });
+        writeln!(out, "{row}").unwrap();
+    }
+}

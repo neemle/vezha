@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+import json
+import sys
+
+A = [
+    # valid
+    'ops@vezha.test', 'Ops Team <ops@vezha.test>', '"Smith, John" <j@vezha.test>', 'a@b.c', 'A@B.C', 'a+tag@b.c', 'a.b.c@d.e', 'a_b@c.d', 'a-b@c.d',
+    '"a b"@c.d', '"a@b"@c.d', '"a\\"b"@c.d', '"a"@c.d', 'a@sub.example.co.uk', 'a@googlemail.com', 'a@GoogleMail.com', 'a.b+c@googlemail.com',
+    '<a@b.c>', 'Name <a@b.c>', 'Name<a@b.c>', '"Name" <a@b.c>', 'Name Surname <a@b.c>', 'N <a@b.c>', '<a@b.c> ', ' <a@b.c>',
+    "a!#$%&'*+/=?^_`{|}~-@c.d", 'a@[127.0.0.1]', 'a@[IPv6:::1]', 'a@127.0.0.1', 'a@1.2',
+    # unicode / IDN
+    'пользователь@vezha.test', 'a@пример.рф', 'a@bücher.example', 'a@xn--bcher-kva.example',
+    'a@☃.net', 'é@é.fr', 'Jürgen <j@vezha.test>', 'Жук <a@b.c>', '=?utf-8?b?0J/RgNC40LLQtdGC?= <a@b.c>', 'a@BÜCHER.EXAMPLE',
+    # whitespace and controls
+    'ops@vezha.test ', ' ops@vezha.test', '\tops@vezha.test', 'ops@vezha.test\n', 'ops@vezha.test\r\n', ' ops@vezha.test', 'ops@vezha.test ', 'o ps@vezha.test',
+    'ops@vezha .test', 'ops\t@vezha.test', 'o\x00ps@vezha.test', 'o\x1bps@vezha.test', 'ops@vezha.test\x7f', 'ops@vezha.test​', '﻿ops@vezha.test', 'ops@vezha.test ',
+    'Name\r\nBcc: x@y.z <a@b.c>', 'a@b.c\r\nRCPT TO:<x@y.z>',
+    # invalid shapes
+    '', ' ', 'a', '@', 'a@', '@b.c', 'a@b', 'a@@b.c', 'a@b@c.d', 'a b@c.d', 'a@b c.d', 'a..b@c.d', '.a@b.c', 'a.@b.c', 'a@-b.c', 'a@b-.c', 'a@b..c', 'a@.b.c', 'a@b.c.',
+    'a@b.c,d@e.f', 'a@b.c;d@e.f', 'a@b.c d@e.f', '<a@b.c', 'a@b.c>', '<<a@b.c>>', '<a@b.c><d@e.f>', 'Name <a@b.c> extra', 'Name <a@b.c>, <d@e.f>',
+    'group: a@b.c, d@e.f;', 'group:;', '(comment) a@b.c', 'a@b.c (comment)', 'a(comment)@b.c', 'a@b(comment).c', '"unterminated@b.c', 'a"b@c.d', 'a\\b@c.d', 'a@b\\.c',
+    '<@route:a@b.c>', '@route:a@b.c', 'a%b@c.d', 'a!b@c.d', 'a:b@c.d', 'a@b:c', 'a@b/c', 'a@b?c', 'mailto:a@b.c', 'a@b.c?subject=x', 'http://a@b.c',
+    # sizes
+    ('x' * 64) + '@b.c', ('x' * 65) + '@b.c', ('x' * 200) + '@b.c', 'a@' + ('x' * 63) + '.c', 'a@' + ('x' * 64) + '.c', 'a@' + ('x.' * 120) + 'c', ('y' * 250) + '@vezha.test',
+    ('N' * 600) + ' <a@b.c>', ('N' * 1000) + ' <a@b.c>', ('Ж' * 400) + ' <a@b.c>', ('Ж' * 2000) + ' <a@b.c>', '"' + ('q' * 1000) + '" <a@b.c>',
+    'a@' + 'b' * 8000 + '.c',
+]
+json.dump(A, open(sys.argv[1], 'w'))
+print(len(A), 'addresses')

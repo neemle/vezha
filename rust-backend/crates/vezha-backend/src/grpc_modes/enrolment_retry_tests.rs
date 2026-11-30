@@ -130,7 +130,13 @@ async fn a_statement_error_the_bare_text_and_a_pool_refusal_are_not_a_closed_con
         tokio::time::sleep(StdDuration::from_millis(10)).await;
     }
     let app = crate::http_harness::TestApp::unconnected().await;
-    let runtime = GrpcRuntimeState::new(pool, app.state.agent_hub.clone(), None, None, None);
+    let runtime = GrpcRuntimeState::new(
+        pool,
+        app.state.agent_hub.clone(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    );
     let Err(refused) = runtime.db().await else {
         panic!("a pool that cannot connect hands out no client");
     };
@@ -470,7 +476,7 @@ async fn enrolment_service_over_a_dead_database() -> (FaultyPostgres, Enrollment
         pool,
         app.state.agent_hub.clone(),
         None,
-        None,
+        crate::redis_stub::disabled_cache(),
         None,
     ));
     (fake, EnrollmentGrpcService { state })

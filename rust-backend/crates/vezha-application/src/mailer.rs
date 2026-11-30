@@ -15,7 +15,10 @@ use async_trait::async_trait;
 use crate::error::NotWired;
 
 /// A plain-text mail. The sender is the adapter's configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is written by hand and prints LENGTHS only (VEZHA-36 O4b, QA-F6): the recipient is a third party's address and the body of
+/// a verification mail IS the one-time code, so a `{mail:?}` in a log line, a panic message or an assertion must never carry them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Mail {
     /// The recipient address.
     pub to: String,
@@ -23,6 +26,16 @@ pub struct Mail {
     pub subject: String,
     /// The text body.
     pub body: String,
+}
+
+impl fmt::Debug for Mail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mail")
+            .field("to_len", &self.to.len())
+            .field("subject_len", &self.subject.len())
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The two bounds of one send (the caller's: `send-otp` passes its own, the notification worker its `DeliveryLimits`).

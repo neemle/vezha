@@ -16,11 +16,12 @@ use uuid::Uuid;
 
 use super::*;
 use crate::alert_pipeline::wait_until;
+use crate::mail_stub::SmtpConfig;
 use crate::mail_stub::{MailMode, SmtpStub};
 use crate::nats_stub::NatsStub;
 use crate::pg_test_harness::TestDb;
 use crate::telegram_stub::{TelegramMode, TelegramStub};
-use crate::{PgPool, SmtpConfig, connect_postgres};
+use crate::{PgPool, connect_postgres};
 
 // ---------------------------------------------------------------------------
 // Pure logic
@@ -255,7 +256,12 @@ async fn start_worker(smtp: Option<SmtpConfig>, bot_token: Option<String>) -> Wo
     let client = async_nats::connect(nats.url())
         .await
         .expect("connect to the NATS stub");
-    let task = tokio::spawn(run(pool, client, smtp, bot_token));
+    let task = tokio::spawn(run(
+        pool,
+        client,
+        crate::mail_stub::mailer_of(smtp),
+        bot_token,
+    ));
     wait_until("the worker to subscribe", || {
         nats.subscriptions().iter().any(|s| s == SUBJECT)
     })
@@ -486,7 +492,7 @@ async fn a_failed_alert_mail_is_logged_by_domain_not_by_address() {
     let domain = format!("alertlog-{}.example", Uuid::new_v4().simple());
     let user = Uuid::new_v4();
     dispatch_email(
-        &smtp_config(&mail),
+        smtp_config(&mail).mailer().as_ref(),
         &format!("SecretOwner.Name@{domain}"),
         user,
         "Alert: cpu.total Critical threshold",
@@ -518,14 +524,15 @@ async fn a_failed_alert_mail_is_logged_by_domain_not_by_address() {
     );
 }
 
-/// VEZHA-239 (QA): a relay that really QUOTES the recipient (three lines: the address as sent, in
-/// capitals, and without its `+tag` under another domain, the last with an escape sequence, a bell
-/// and a bidirectional override) is not echoed: neither the client message of `send_email` nor the
-/// worker's log line carries the local part, the text stays useful (status, the relay's reason)
-/// and no log-unsafe character survives. The dev's end-to-end test uses the stub's plain `550`,
-/// which quotes nothing; the scrub itself was only proven by a unit test.
+/// VEZHA-239 (QA), REWRITTEN by VEZHA-36 O4b (the failure text is the adapter's fixed vocabulary now): a relay that really QUOTES the
+/// recipient (three lines: the address as sent, in capitals, and without its `+tag` under another domain, the last with an escape
+/// sequence, a bell and a bidirectional override) is not echoed. BEFORE the migration the text was lettre's with the address scrubbed
+/// out (`redact_mail_address`) and the relay's reason kept ("recipient address rejected", "user unknown"); NOW nothing the relay said
+/// is repeated at all: neither the answer of `send-otp` nor the worker's log line carries the local part, the alias, the relay's words
+/// or a log-unsafe character, and the text keeps what is useful: the status code and the class. The property that replaces the
+/// scrubber's tests is this one, in the adapter (`tests/failures.rs::clean`) and here at the two facades.
 #[tokio::test]
-async fn a_refusal_that_quotes_the_address_is_scrubbed_in_the_log_and_the_client_message() {
+async fn a_refusal_that_quotes_the_address_is_not_echoed_in_the_log_or_the_client_message() {
     let logs = crate::enrolment_otp_tests::capture_warnings();
     let mail = SmtpStub::start().await;
     mail.set_mode(MailMode::RefuseRecipientQuoting);
@@ -533,23 +540,17 @@ async fn a_refusal_that_quotes_the_address_is_scrubbed_in_the_log_and_the_client
     let address = format!("{local}+Tag@Quoting.Example");
     let config = smtp_config(&mail);
 
-    let refused = crate::send_email(&config, &address, "Alert", "body")
-        .await
-        .expect_err("the relay refuses the recipient");
+    let refused =
+        crate::send_verification_email(config.mailer().as_ref(), &address, "Alert", "body")
+            .await
+            .expect_err("the relay refuses the recipient");
     assert_eq!(refused.code, 0x00FF000C);
     let shown = refused.message.to_lowercase();
-    assert!(
-        shown.contains("550") && shown.contains("recipient address rejected"),
-        "the client still sees what happened: {shown}"
+    assert_eq!(
+        refused.message, "failed to send the verification email, try again later",
+        "the caller sees the fixed text"
     );
-    assert!(
-        shown.contains("<address redacted>") && shown.contains("user unknown"),
-        "{shown}"
-    );
-    assert!(
-        !shown.contains(&local),
-        "the client message names the address: {shown}"
-    );
+    assert!(!shown.contains(&local), "{shown}");
     assert!(!shown.contains("alias.example"), "{shown}");
     assert!(
         !refused.message.chars().any(|c| c.is_control()),
@@ -558,7 +559,7 @@ async fn a_refusal_that_quotes_the_address_is_scrubbed_in_the_log_and_the_client
     );
 
     let user = Uuid::new_v4();
-    dispatch_email(&config, &address, user, "Alert", "body").await;
+    dispatch_email(config.mailer().as_ref(), &address, user, "Alert", "body").await;
     let text = logs.text();
     let ours: Vec<&str> = text
         .lines()
@@ -568,9 +569,19 @@ async fn a_refusal_that_quotes_the_address_is_scrubbed_in_the_log_and_the_client
     let line = ours[0];
     assert!(line.contains("recipient_domain=quoting.example"), "{line}");
     assert!(
-        line.contains("550") && line.contains("Recipient address rejected"),
-        "the relay's reason is kept: {line}"
+        line.contains("(550)") && line.contains("the relay refused the mail for good"),
+        "the status and the class are kept: {line}"
     );
+    for relay_word in [
+        "Recipient address rejected",
+        "User unknown",
+        "alias.example",
+    ] {
+        assert!(
+            !text.contains(relay_word),
+            "the relay's words reached the log ({relay_word}): {text}"
+        );
+    }
     assert!(
         !line.to_lowercase().contains(&local),
         "the address reached the log: {line}"
@@ -627,7 +638,13 @@ async fn start_bounded(
         .await
         .expect("connect to the NATS stub");
     let stats = Arc::new(DeliveryStats::default());
-    let task = tokio::spawn(run_with(limits, stats.clone(), client, smtp, bot_token));
+    let task = tokio::spawn(run_with(
+        limits,
+        stats.clone(),
+        client,
+        crate::mail_stub::mailer_of(smtp),
+        bot_token,
+    ));
     wait_until("the worker to subscribe", || {
         nats.subscriptions().iter().any(|s| s == SUBJECT)
     })
@@ -1302,23 +1319,30 @@ async fn a_relay_that_goes_silent_during_send_otp_is_cut_at_the_dialogue_bound()
     let address = format!("{local}@{domain}");
     let bound = Duration::from_millis(400);
     let started = Instant::now();
-    // through `send_email` itself, with the bound a test gives that call
+    // through the facade of `send-otp` itself, with the bound a test gives that call
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         crate::TEST_SMTP_DIALOGUE_TIMEOUT.scope(
             bound,
-            crate::send_email(&config, &address, "Vezha Email Verification", "code 123456"),
+            crate::send_verification_email(
+                config.mailer().as_ref(),
+                &address,
+                "Vezha Email Verification",
+                "code 123456",
+            ),
         ),
     )
     .await
-    .expect("send_email must return by itself: the dialogue is bounded");
+    .expect("the mail must return by itself: the dialogue is bounded");
     let elapsed = started.elapsed();
     let e = result.expect_err("a silent relay is a failed send");
     assert!(elapsed >= bound, "cut before its bound: {elapsed:?}");
     assert!(elapsed < bound * 5, "cut far after its bound: {elapsed:?}");
     assert_eq!(e.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(e.code, 0x00FF000C);
-    assert!(e.message.contains("timed out"), "{}", e.message);
+    // (before O4b `send_email` returned the failure's own text here, "timed out after .. ms"; the caller of `send-otp` only ever saw the
+    // fixed text, and the facade now is the thing under test: the cause is in the LOG line asserted below)
+    assert_eq!(e.message, crate::MAIL_FAILURE_TEXT);
     assert!(
         !e.message.to_lowercase().contains(&local.to_lowercase()),
         "{}",
@@ -1345,13 +1369,18 @@ async fn a_relay_that_goes_silent_during_send_otp_is_cut_at_the_dialogue_bound()
 }
 
 #[tokio::test]
-async fn send_email_with_a_working_relay_is_unchanged_by_the_dialogue_bound() {
+async fn a_verification_mail_through_a_working_relay_is_unchanged_by_the_dialogue_bound() {
     let mail = SmtpStub::start().await;
     let config = smtp_config(&mail);
     crate::TEST_SMTP_DIALOGUE_TIMEOUT
         .scope(
             Duration::from_millis(5000),
-            crate::send_email(&config, "ok@vezha.test", "Vezha Email Verification", "code"),
+            crate::send_verification_email(
+                config.mailer().as_ref(),
+                "ok@vezha.test",
+                "Vezha Email Verification",
+                "code",
+            ),
         )
         .await
         .expect("a working relay delivers");
@@ -1481,7 +1510,7 @@ async fn a_flood_behind_a_hung_relay_is_held_in_a_bounded_buffer_not_in_spawned_
         short_limits(5000, 300, 1),
         stats.clone(),
         client,
-        Some(smtp_config(&mail)),
+        crate::mail_stub::mailer_of(Some(smtp_config(&mail))),
         None,
     ));
     wait_until("the worker to subscribe", || {
@@ -1591,7 +1620,7 @@ async fn when_the_subscription_ends_the_worker_waits_one_delivery_bound_at_most(
         short_limits(5000, 800, 8),
         stats.clone(),
         client.clone(),
-        Some(smtp_config(&mail)),
+        crate::mail_stub::mailer_of(Some(smtp_config(&mail))),
         None,
     ));
     wait_until("the worker to subscribe", || {
@@ -1810,7 +1839,7 @@ fn what_the_create_route_accepts_is_what_the_worker_reads() {
             pass: "p".into(),
             from: "Vezha <alerts@vezha.test>".into(),
         };
-        let delivery = prepare(Some(&smtp), None, request).expect("a delivery");
+        let delivery = prepare(&smtp.mailer(), None, request).expect("a delivery");
         let Delivery::Email { to, .. } = delivery else {
             panic!("an email delivery");
         };

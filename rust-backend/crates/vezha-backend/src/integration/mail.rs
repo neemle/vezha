@@ -1,4 +1,12 @@
+// VEZHA-36 O4b: the backend's side of the mail port. The SENDING (the message, the relay, STARTTLS, the credentials, the bounds on the
+// dialogue, the class of a failure) is `vezha-adapter-smtp`'s; what stays here is what belongs to the callers: the two bounds they pass
+// (`MailLimits`), the ONE table that turns a failed send into the answer `send-otp` gives (`mail_api_error`), the facade of `send-otp`
+// (`send_verification_email`), the cut of an over-long subject (`mail_for`), and the log helpers for an address (`mail_log_recipient`).
+//
+// What is NOT logged, anywhere in a mail path: the subject (member text: an alert names a rule, a server, a group), the body (the one-time
+// code of a verification mail), the address (a third party's personal data), the credentials. `Mail` has a `Debug` that prints lengths only.
 use crate::*;
+use vezha_application::{Mail, MailError, MailLimits, MailStage, Mailer};
 
 /// The bound on connecting to the SMTP relay (VEZHA-134). lettre's async transport applies its
 /// `timeout` to the TCP connect only (a relay that accepts and then says nothing is not bounded
@@ -8,7 +16,7 @@ use crate::*;
 pub(crate) const SMTP_CONNECT_TIMEOUT: StdDuration = notify::NOTIFY_SMTP_CONNECT_TIMEOUT;
 
 /// The same bound in a test process, long enough never to fire by itself (the reason of
-/// `OIDC_HTTP_TIMEOUT`); the bound is tested through `send_email_within` with its own limit.
+/// `OIDC_HTTP_TIMEOUT`); the bound is tested through the limits a caller passes.
 #[cfg(test)]
 pub(crate) const SMTP_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
@@ -19,16 +27,15 @@ pub(crate) const SMTP_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(300)
 #[cfg(not(test))]
 pub(crate) const SMTP_DIALOGUE_TIMEOUT: StdDuration = notify::NOTIFY_DELIVERY_TIMEOUT;
 
-/// The same bound in a test process, long enough never to fire by itself; tested through
-/// `send_email_bounded` with its own limits.
+/// The same bound in a test process, long enough never to fire by itself; a test gives a call a
+/// short one through [`TEST_SMTP_DIALOGUE_TIMEOUT`].
 #[cfg(test)]
 pub(crate) const SMTP_DIALOGUE_TIMEOUT: StdDuration = StdDuration::from_secs(300);
 
 #[cfg(test)]
 tokio::task_local! {
-    /// TEST BUILDS ONLY: lets one test give `send_email` a short dialogue bound for the task it
-    /// runs in (the constant is 300 s there), so the wiring `send_email` -> `send_email_bounded`
-    /// is exercised and not only the bounded function.
+    /// TEST BUILDS ONLY: lets one test give `send_verification_email` a short dialogue bound for the task it
+    /// runs in (the constant is 300 s there), so the wiring `send-otp` -> the port is exercised with its real bound.
     pub(crate) static TEST_SMTP_DIALOGUE_TIMEOUT: StdDuration;
 }
 
@@ -41,200 +48,113 @@ fn smtp_dialogue_timeout() -> StdDuration {
 }
 
 /// What the caller of `send-otp` is told when the mail could not be built or sent (VEZHA-103).
-/// Fixed: the failure's own text (an SMTP server's reply, which may quote the recipient or name the
-/// relay, a relay host, the stored address) goes to the server log only, never into the answer.
-const MAIL_FAILURE_TEXT: &str = "failed to send the verification email, try again later";
+/// Fixed: the failure's own text (the relay, the stored address) goes to the server log only (and the adapter's text is a fixed
+/// vocabulary anyway), never into the answer.
+pub(crate) const MAIL_FAILURE_TEXT: &str = "failed to send the verification email, try again later";
 
-/// The mail of `send-otp`: [`send_email`] with the failure the CALLER sees reduced to its code
-/// (`0x00FF0008..C`, 500) and `MAIL_FAILURE_TEXT`. The SMTP failure and the timeout are logged
-/// where they happen (domain only, the reply scrubbed of the address); the failures that happen
-/// before any network (a configured sender or a stored recipient that does not parse, the relay
-/// setup) are logged here, with their text scrubbed of the recipient the same way.
-pub(crate) async fn send_verification_email(
-    config: &SmtpConfig,
-    to: &str,
-    subject: &str,
-    body: &str,
-) -> Result<(), ApiError> {
-    send_email(config, to, subject, body).await.map_err(|e| {
-        if e.code != 0x00FF000C {
-            error!(
-                recipient_domain = %mail_log_recipient(to),
-                %subject,
-                code = format_args!("{:#010X}", e.code),
-                error = %redact_mail_address(&e.message, to),
-                "failed to send email: the message could not be prepared"
-            );
-        }
-        ApiError::internal(e.code, MAIL_FAILURE_TEXT)
-    })
+/// The longest subject a mail is sent with, in octets: a header line is at most 998 octets (RFC 5322 section 2.1.1) and `Subject: ` is nine
+/// of them. A subject is member text (an alert names a rule, a server and a group; `alert_rule_groups.name` is unbounded `TEXT`), and the
+/// adapter REFUSES a longer ASCII header line (`BuildMessage`, which the worker dead-letters as permanent): the facade cuts it instead
+/// (VEZHA-36 O4b, QA-F4; before the migration a 3000-octet subject went out on one line and the relay decided).
+pub(crate) const MAX_SUBJECT_OCTETS: usize = 989;
+
+/// `subject` cut to at most [`MAX_SUBJECT_OCTETS`] octets, at a character boundary (never in the middle of a character).
+pub(crate) fn truncate_subject(subject: &str) -> &str {
+    if subject.len() <= MAX_SUBJECT_OCTETS {
+        return subject;
+    }
+    let mut end = MAX_SUBJECT_OCTETS;
+    while !subject.is_char_boundary(end) {
+        end -= 1;
+    }
+    &subject[..end]
 }
 
-pub(crate) async fn send_email(
-    config: &SmtpConfig,
-    to: &str,
-    subject: &str,
-    body: &str,
-) -> Result<(), ApiError> {
-    send_email_bounded(
-        config,
-        to,
-        subject,
-        body,
-        SMTP_CONNECT_TIMEOUT,
-        smtp_dialogue_timeout(),
-    )
-    .await
-}
-
-/// [`send_email_within`] under an outer bound on the whole dialogue. On a timeout the caller
-/// gets the same 500 / `0x00FF000C` as for any other failed send, and the log names the domain.
-pub(crate) async fn send_email_bounded(
-    config: &SmtpConfig,
-    to: &str,
-    subject: &str,
-    body: &str,
-    connect_timeout: StdDuration,
-    total_timeout: StdDuration,
-) -> Result<(), ApiError> {
-    match tokio::time::timeout(
-        total_timeout,
-        send_email_within(config, to, subject, body, connect_timeout),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => {
-            error!(
-                recipient_domain = %mail_log_recipient(to),
-                %subject,
-                bound_ms = total_timeout.as_millis() as u64,
-                "failed to send email: the SMTP dialogue timed out"
-            );
-            Err(ApiError::internal(
-                0x00FF000C,
-                format!(
-                    "failed to send email: timed out after {} ms",
-                    total_timeout.as_millis()
-                ),
-            ))
-        }
+/// The mail a caller asks the port to send: the subject cut to what a header line can carry.
+pub(crate) fn mail_for(to: &str, subject: &str, body: &str) -> Mail {
+    Mail {
+        to: to.to_string(),
+        subject: truncate_subject(subject).to_string(),
+        body: body.to_string(),
     }
 }
 
-pub(crate) async fn send_email_within(
-    config: &SmtpConfig,
-    to: &str,
-    subject: &str,
-    body: &str,
-    connect_timeout: StdDuration,
-) -> Result<(), ApiError> {
-    send_email_classified(config, to, subject, body, connect_timeout)
-        .await
-        .map_err(|failure| failure.error)
-}
-
-/// Why a mail could not be sent, for the notification worker's retry (VEZHA-116): the failure as
-/// [`send_email_within`] has always returned it, plus whether a later attempt can succeed.
-pub(crate) struct MailFailure {
-    pub(crate) error: ApiError,
-    /// A fixed word for the class of failure (never a reply text, an address or a host):
-    /// `smtp_transient` (4xx), `timeout` and `network` can pass; `smtp_permanent` (5xx),
-    /// `smtp_setup` (TLS, client) and `invalid_request` (an address, a sender or a relay setting
-    /// that cannot be built into a message) cannot. `notify::retry::FailureClass::from_mail` reads it.
-    pub(crate) class: &'static str,
-}
-
-impl MailFailure {
-    pub(crate) fn permanent(class: &'static str, error: ApiError) -> Self {
-        MailFailure { error, class }
+/// The error code of a failed send (`0x00FF0008..C`, the codes `send_email_classified` used for the five places it could fail; a send and
+/// a timeout share `0x00FF000C`).
+pub(crate) fn mail_stage_code(stage: MailStage) -> u64 {
+    match stage {
+        MailStage::InvalidFrom => 0x00FF0008,
+        MailStage::InvalidTo => 0x00FF0009,
+        MailStage::BuildMessage => 0x00FF000A,
+        MailStage::RelaySetup => 0x00FF000B,
+        MailStage::Send | MailStage::TimedOut => 0x00FF000C,
     }
 }
 
-/// [`send_email_within`] that also says what kind of failure it was. The message and the code of
-/// the error are exactly those `send_email_within` returned before.
-pub(crate) async fn send_email_classified(
-    config: &SmtpConfig,
-    to: &str,
-    subject: &str,
-    body: &str,
-    connect_timeout: StdDuration,
-) -> Result<(), MailFailure> {
-    use lettre::message::header::ContentType;
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
-    let email = lettre::Message::builder()
-        .from(config.from.parse().map_err(|e| {
-            MailFailure::permanent(
-                "invalid_request",
-                ApiError::internal(0x00FF0008, format!("invalid from address: {e}")),
-            )
-        })?)
-        .to(to.parse().map_err(|e| {
-            MailFailure::permanent(
-                "invalid_request",
-                ApiError::internal(0x00FF0009, format!("invalid to address: {e}")),
-            )
-        })?)
-        .subject(subject)
-        .header(ContentType::TEXT_PLAIN)
-        .body(body.to_string())
-        .map_err(|e| {
-            MailFailure::permanent(
-                "invalid_request",
-                ApiError::internal(0x00FF000A, format!("failed to build email: {e}")),
-            )
-        })?;
-    let creds = Credentials::new(config.user.clone(), config.pass.clone());
-    #[cfg(not(test))]
-    let relay =
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host).map_err(|e| {
-            MailFailure::permanent(
-                "invalid_request",
-                ApiError::internal(0x00FF000B, format!("SMTP relay error: {e}")),
-            )
-        })?;
-    // TEST BUILDS ONLY (VEZHA-47): the same transport without the TLS upgrade
-    // and for loopback hosts only; see `mail_stub`. Production is unchanged.
-    #[cfg(test)]
-    let relay = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
-        mail_stub::checked_host(&config.host)
-            .map_err(|e| MailFailure::permanent("invalid_request", e))?,
-    );
-    let mailer = relay
-        .port(config.port)
-        .credentials(creds)
-        .timeout(Some(connect_timeout))
-        .build();
-    // The log names the recipient's DOMAIN only: the address is a third party's personal data
-    // (any member can make the platform mail any address) and does not belong in log storage.
-    let recipient = mail_log_recipient(to);
-    mailer.send(email).await.map_err(|e| {
-        // An SMTP server's refusal often quotes the address ("550 <person@x> unknown"): the text
-        // is scrubbed of the recipient before it is logged AND before it is returned (VEZHA-239).
-        let shown = redact_mail_address(&e.to_string(), to);
-        error!(recipient_domain = %recipient, %subject, error = %shown, "failed to send email");
-        // permanent: a 5xx reply (an unknown mailbox, a refused login, a refused message), a TLS
-        // problem or a client error; everything else (a refused or dropped connection, a
-        // timeout, a 4xx reply) can pass
-        let class = if e.is_permanent() {
-            "smtp_permanent"
-        } else if e.is_tls() || e.is_client() {
-            "smtp_setup"
-        } else if e.is_transient() {
-            "smtp_transient"
-        } else if e.is_timeout() {
-            "timeout"
-        } else {
-            "network"
-        };
-        MailFailure {
-            error: ApiError::internal(0x00FF000C, format!("failed to send email: {shown}")),
+/// The ApiError a failed mail is answered with: the whole table in ONE function (the shape of `identity_api_error`). The caller of
+/// `send-otp` sees a code and [`MAIL_FAILURE_TEXT`], never the failure's own text. `NotConfigured` is the answer `send-otp` gives before it
+/// reads the channel (it asks `is_configured` first, so this row only keeps the mapping total); `NotWired` is the port that was never
+/// wired: an ordinary send failure to the caller, and a loud line in the log (see [`log_mail_failure`]).
+pub(crate) fn mail_api_error(error: &MailError) -> ApiError {
+    match error {
+        MailError::Failed { stage, .. } => {
+            ApiError::internal(mail_stage_code(*stage), MAIL_FAILURE_TEXT)
+        }
+        MailError::NotConfigured => ApiError::internal(0x00060009, "SMTP not configured"),
+        MailError::NotWired(_) => ApiError::internal(0x00FF000C, MAIL_FAILURE_TEXT),
+    }
+}
+
+/// One log line for a failed send: the recipient's DOMAIN, the code, the stage, the class and the adapter's text (a fixed vocabulary, no
+/// address, no relay text). Never the subject, the body or the address.
+pub(crate) fn log_mail_failure(to: &str, error: &MailError) {
+    match error {
+        MailError::Failed {
+            stage,
             class,
+            detail,
+        } => error!(
+            recipient_domain = %mail_log_recipient(to),
+            code = format_args!("{:#010X}", mail_stage_code(*stage)),
+            stage = ?stage,
+            class = class.as_str(),
+            detail = %detail,
+            "failed to send email"
+        ),
+        MailError::NotConfigured => warn!(
+            recipient_domain = %mail_log_recipient(to),
+            "failed to send email: no mail relay is configured"
+        ),
+        MailError::NotWired(_) => error!(
+            recipient_domain = %mail_log_recipient(to),
+            "failed to send email: the mail port is not wired (a composition error)"
+        ),
+    }
+}
+
+/// The mail of `send-otp`: the port's `send` with the two bounds of a request (the connect bound and [`smtp_dialogue_timeout`]), the
+/// failure the CALLER sees reduced to its code (`0x00FF0008..C`, 500) and [`MAIL_FAILURE_TEXT`] by [`mail_api_error`]. The failure is
+/// logged here (domain, code, stage, class and the adapter's fixed text); nothing else about the mail is.
+pub(crate) async fn send_verification_email(
+    mailer: &dyn Mailer,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), ApiError> {
+    let limits = MailLimits {
+        connect_timeout: SMTP_CONNECT_TIMEOUT,
+        total_timeout: smtp_dialogue_timeout(),
+    };
+    match mailer.send(&mail_for(to, subject, body), limits).await {
+        Ok(()) => {
+            info!(recipient_domain = %mail_log_recipient(to), "email sent");
+            Ok(())
         }
-    })?;
-    info!(recipient_domain = %recipient, %subject, "email sent");
-    Ok(())
+        Err(error) => {
+            log_mail_failure(to, &error);
+            Err(mail_api_error(&error))
+        }
+    }
 }
 
 /// A character a log line must never carry: a control character (a line break, an escape sequence
@@ -271,94 +191,4 @@ pub(crate) fn mail_log_recipient(to: &str) -> String {
     } else {
         domain
     }
-}
-
-/// A character that can be part of the local part or the domain of an address in running text.
-pub(crate) fn is_address_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
-}
-
-/// A character with its simple lower-case form (the character itself when the lower case is not
-/// exactly one character), so a comparison keeps the character count and never splits one.
-pub(crate) fn fold_char(c: char) -> char {
-    let mut lower = c.to_lowercase();
-    match (lower.next(), lower.next()) {
-        (Some(one), None) => one,
-        _ => c,
-    }
-}
-
-/// `text` with every occurrence of `needle` (Unicode simple case folding) replaced by
-/// `<address redacted>`. With `local_part` the needle is the `local@` of an address: it only counts
-/// at the start of a word (the character before it is not part of an address) and the domain run
-/// after it (letters, digits, `.`, `-`, without a closing `.` or `-`) is replaced with it.
-pub(crate) fn replace_address(text: &str, needle: &str, local_part: bool) -> String {
-    let haystack: Vec<char> = text.chars().collect();
-    let folded: Vec<char> = haystack.iter().map(|c| fold_char(*c)).collect();
-    let needle: Vec<char> = needle.chars().map(fold_char).collect();
-    if needle.is_empty() {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    while at < haystack.len() {
-        let hit = folded[at..].starts_with(&needle)
-            && (!local_part || at == 0 || !is_address_char(haystack[at - 1]));
-        if hit {
-            let start = at + needle.len();
-            let mut end = start;
-            if local_part {
-                while end < haystack.len()
-                    && (haystack[end].is_alphanumeric() || matches!(haystack[end], '.' | '-'))
-                {
-                    end += 1;
-                }
-                while end > start && matches!(haystack[end - 1], '.' | '-') {
-                    end -= 1;
-                }
-            }
-            out.push_str("<address redacted>");
-            at = end;
-        } else {
-            out.push(haystack[at]);
-            at += 1;
-        }
-    }
-    out
-}
-
-/// `text` as it may be logged and returned: every occurrence of the recipient's address replaced by
-/// `<address redacted>` and the log-unsafe characters replaced by a blank, for texts that come back
-/// from an SMTP server (often a remote mail server's own words: "550 <address> unknown") or from
-/// the mail library. The bare address is what sits between `<` and `>` of a `Name <address>`
-/// recipient, or the whole trimmed string. Searched (case folded): the whole address; then
-/// `local@domain` for the local part as written and without a `+tag`, since a server may quote
-/// either or rewrite the domain. A local part with no `@` after it is NOT searched for: a short or
-/// common one ("a", "info", "550") would mangle the very text that makes the error useful, and no
-/// threshold makes the scrub complete. A recipient with no `@` has no address to find.
-pub(crate) fn redact_mail_address(text: &str, to: &str) -> String {
-    let to = to.trim();
-    let address = match (to.rfind('<'), to.rfind('>')) {
-        (Some(open), Some(close)) if open < close => &to[open + 1..close],
-        _ => to,
-    }
-    .trim();
-    let scrubbed = match address.rsplit_once('@') {
-        None => text.to_string(),
-        Some((local, _)) => {
-            let mut out = replace_address(text, address, false);
-            if !local.is_empty() {
-                out = replace_address(&out, &format!("{local}@"), true);
-                let base = local.split('+').next().unwrap_or("");
-                if !base.is_empty() && base != local {
-                    out = replace_address(&out, &format!("{base}@"), true);
-                }
-            }
-            out
-        }
-    };
-    scrubbed
-        .chars()
-        .map(|c| if is_log_unsafe(c) { ' ' } else { c })
-        .collect()
 }

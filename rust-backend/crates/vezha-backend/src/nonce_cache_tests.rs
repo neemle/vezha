@@ -681,10 +681,8 @@ fn an_entry_made_while_the_clock_is_stepped_back_is_measured_on_that_clock() {
 /// A guard with a clock the test moves and a connection to `stub`.
 async fn guard_on(stub: &RedisStub, start: i64) -> (ReplayGuard, Arc<AtomicI64>) {
     let (cache, now) = cache_at(start);
-    let redis = super::connect_redis_at(stub.url())
-        .await
-        .expect("a Redis connection to the stub");
-    (ReplayGuard::with_cache(cache, Some(redis)), now)
+    let redis = crate::redis_stub::cache_at(stub.url()).await;
+    (ReplayGuard::with_cache(cache, redis), now)
 }
 
 /// The key the guard writes for `(server, nonce)`.
@@ -871,7 +869,8 @@ async fn a_healthy_shared_layer_admits_once_for_a_call_that_fails_closed() {
     );
 
     let (cache, _) = cache_at(T0);
-    let local_only = super::nonce_cache::ReplayGuard::with_cache(cache, None);
+    let local_only =
+        super::nonce_cache::ReplayGuard::with_cache(cache, crate::redis_stub::disabled_cache());
     assert_eq!(
         local_only.admit_closed(server(1), &nonce(1), T0).await,
         Ok(())

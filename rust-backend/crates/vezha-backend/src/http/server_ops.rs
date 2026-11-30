@@ -52,7 +52,7 @@ pub(crate) async fn get_telemetry_sample(
     if let Some(s) = state.agent_hub.latest_telemetry(server_id).await {
         return Some(s);
     }
-    read_telemetry_from_redis(&state.redis_conn, server_id).await
+    read_telemetry_from_redis(&state.ports.cache, server_id).await
 }
 
 pub(crate) async fn list_services(

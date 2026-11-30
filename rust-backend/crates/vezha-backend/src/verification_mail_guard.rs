@@ -620,8 +620,8 @@ pub(crate) fn utc_day_start(t: Timestamp) -> Timestamp {
 /// (the parser `send_email` uses, so `Name <a@x.test>` is `x.test`), lower case, `googlemail.com`
 /// folded into `gmail.com`. `None` for text that is not a mailbox (it is never mailed).
 pub(crate) fn recipient_domain_key(address: &str) -> Option<String> {
-    let mailbox = address.trim().parse::<lettre::message::Mailbox>().ok()?;
-    let domain = mailbox.email.domain().to_lowercase();
+    let mailbox = vezha_adapter_smtp::parse_mailbox(address.trim())?;
+    let domain = mailbox.domain.to_lowercase();
     Some(if domain == "googlemail.com" {
         "gmail.com".to_string()
     } else {
