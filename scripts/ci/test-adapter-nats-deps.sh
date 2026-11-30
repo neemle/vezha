@@ -364,6 +364,67 @@ mkdir -p "$p/rust-backend/crates/other"
 printf '[package]\nname = "other"\nversion = "0.1.0"\n[dependencies]\nvezha-adapter-nats = { path = "../vezha-adapter-nats" }\n' >"$p/rust-backend/crates/other/Cargo.toml"
 check "QA: a tree without the adapter whose other crates only NAME it as a dependency is skipped" green
 
+# ---- VEZHA-36 O1b integration (F7 of the O1b QA): `extern crate async_nats` in the backend's source. The manifest rules cannot see it (the
+# backend has the client as a dev-dependency, so it COMPILES under `cargo test` and only the production build fails with E0463).
+be_src="$p/rust-backend/crates/vezha-backend/src"
+reset
+printf 'extern crate async_nats;\nfn main() {}\n' >"$be_src/main.rs"
+check "F7: extern crate async_nats; in the backend's main.rs" red "extern crate async_nats"
+reset
+printf 'extern crate async_nats as nats;\n' >"$be_src/main.rs"
+check "F7: extern crate async_nats as an alias" red "extern crate async_nats"
+reset
+printf '#[macro_use]\nextern crate async_nats;\n' >"$be_src/main.rs"
+check "F7: #[macro_use] extern crate async_nats" red "extern crate async_nats"
+reset
+printf 'pub(crate) extern crate async_nats;\n' >"$be_src/main.rs"
+check "F7: a visibility before extern crate" red "extern crate async_nats"
+reset
+printf 'extern\n    crate\n        async_nats;\n' >"$be_src/main.rs"
+check "F7: the three words split over lines" red "extern crate async_nats"
+reset
+printf 'extern /* nothing here */ crate /* or here */ async_nats;\n' >"$be_src/main.rs"
+check "F7: block comments between the words" red "extern crate async_nats"
+reset
+printf 'extern crate r#async_nats;\n' >"$be_src/main.rs"
+check "F7: the raw identifier spelling" red "extern crate async_nats"
+reset
+printf 'macro_rules! hide {\n    () => {\n        extern crate async_nats as hidden;\n    };\n}\nhide!();\n' >"$be_src/main.rs"
+check "F7: inside a macro_rules! body (the macro form)" red "extern crate async_nats"
+reset
+mkdir -p "$be_src/http/deep"
+printf 'extern crate async_nats;\n' >"$be_src/http/deep/ws.rs"
+check "F7: in a nested production file" red "http/deep/ws.rs"
+reset
+mkdir -p "$p/rust-backend/crates/vezha-backend/tests"
+printf 'extern crate async_nats;\n' >"$p/rust-backend/crates/vezha-backend/tests/it.rs"
+check "F7: in a test file of the backend (the form is never needed: the ban is blanket)" red "tests/it.rs"
+reset
+printf "fn f() { let q = '\"'; let s = \"a\"; }\nextern crate async_nats;\n" >"$be_src/main.rs"
+check "F7: after a char literal that holds a double quote and a string (the lexer must not swallow the line)" red "extern crate async_nats"
+reset
+printf 'fn f<'"'"'a>(x: &'"'"'a str) -> &'"'"'a str { x }\nextern crate async_nats;\n' >"$be_src/main.rs"
+check "F7: after lifetimes (a lifetime is not a char literal)" red "extern crate async_nats"
+reset
+printf 'const A: &str = r#"quote " inside"#;\nconst B: &[u8] = br"bytes";\nextern crate async_nats;\n' >"$be_src/main.rs"
+check "F7: after a raw string and a raw byte string" red "extern crate async_nats"
+# harmless shapes: a comment, a string, another crate, a longer name, an ABI
+reset
+printf '// extern crate async_nats; is what the guard refuses\n/// extern crate async_nats;\n/* extern crate async_nats; */\n//! extern crate async_nats;\nfn main() {}\n' >"$be_src/main.rs"
+check "F7: the words in line, doc and block comments" green
+reset
+printf 'const A: &str = "extern crate async_nats;";\nconst B: &str = r#"extern crate async_nats;"#;\nconst C: &str = "a \\" extern crate async_nats; \\" b";\n' >"$be_src/main.rs"
+check "F7: the words in string literals (plain, raw, with an escaped quote)" green
+reset
+printf 'extern crate other_crate;\nextern crate async_nats_other;\nextern "C" fn f() {}\nunsafe extern "C" { fn g(); }\nuse async_nats::Client;\nfn main() {}\n' >"$be_src/main.rs"
+check "F7: another crate, a longer crate name, an ABI, a use path of the client (a dev-dependency use)" green
+reset
+printf "fn q() -> char { '\"' } // extern crate async_nats;\nfn main() {}\n" >"$be_src/main.rs"
+check "F7: a quote character literal before a comment that names the form" green
+reset
+printf 'extern crate async_nats;\n' >"$d/src/other.rs"
+check "F7: only the BACKEND's source is scanned (the adapter's own files may name its client)" green
+
 # ---- exit 2: the script cannot do its job
 reset
 printf 'this is [not toml\n' >"$adapter"

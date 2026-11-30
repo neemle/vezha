@@ -35,6 +35,10 @@
 #   6. the SOURCE of the crate (`src/`, `tests/`, `benches/`, `examples/`, every `.rs` file): none of the envelope's constants (`VZN1`,
 #      `vezha-nats-v1`) outside a comment line: a copy of the MAC code would hide in a hand-written implementation that no dependency
 #      list shows (a trailing comment after code is code, and so is a doc test);
+#   6b. the SOURCE of the backend (every .rs file of rust-backend/crates/vezha-backend, production and tests): no `extern crate async_nats`
+#      (also with an alias, `#[macro_use]`, the raw identifier, a spelling split over lines or around a comment, one inside a macro body; a
+#      comment or a string literal that merely says it is skipped): the backend has the client as a `[dev-dependencies]` entry, so that form
+#      COMPILES under `cargo test` and fails the production build with E0463: no manifest rule sees it (F7 of the O1b QA);
 #   7. Cargo.lock: the entry of vezha-adapter-nats lists only allowed dependencies; no package of the lock is one of the banned C / forbidden
 #      crates (chrono, aws-lc-rs / aws-lc-sys, openssl, openssl-sys, native-tls: the lock-wide bans of audit-gate and the musl image); no
 #      other WORKSPACE package of the lock depends on async-nats except `vezha-backend` and the adapter; every package of the lock comes
@@ -83,6 +87,7 @@ if [ "$mode" = static ]; then
   exec python3 -I - "$root" <<'PY'
 import glob
 import os
+import re
 import sys
 
 try:
@@ -339,6 +344,101 @@ for pattern in ("src/**/*.rs", "tests/**/*.rs", "benches/**/*.rs", "examples/**/
         for constant in ENVELOPE_CONSTANTS:
             if constant in code:
                 violation(f"{os.path.relpath(path, root)} holds '{constant}': the envelope belongs to the backend's nats_auth (the Sealer trait is the interface), not to the adapter")
+
+# 6b. (VEZHA-36 O1b integration, F7 of the O1b QA) the SOURCE of the backend never names the client with `extern crate`. The backend has
+# `async-nats` as a `[dev-dependencies]` entry, which `cargo test` links, so `extern crate async_nats;` (also `extern crate async_nats as
+# nats;`, `#[macro_use] extern crate ..`, the raw identifier, a spelling split over lines or with a comment between the words, one inside a
+# `macro_rules!` body) would COMPILE under the test build while the production build fails with E0463: the manifest rules above cannot see
+# it, and the release build in CI is the only other thing that would. The edition's `use` paths need no `extern crate`, so the ban covers
+# EVERY .rs file of the backend crate (production, tests, build script) and costs nothing; comments and string literals are skipped first
+# (a doc may say what the guard forbids, a test may print the text).
+def rust_code_only(text):
+    """`text` with the comments, string literals (plain, byte, raw with any number of #) and character literals replaced by one space."""
+    out = []
+    i, n = 0, len(text)
+
+    def ident_char(c):
+        return c.isalnum() or c == "_"
+
+    while i < n:
+        c = text[i]
+        two = text[i:i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            out.append(" ")
+        elif two == "/*":
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            out.append(" ")
+        elif c in "rb" and not (i and ident_char(text[i - 1])) and (
+                text.startswith('"', i + 1) or text.startswith("r", i + 1) or text.startswith("#", i + 1) or text.startswith("'", i + 1)):
+            # b"..", r"..", r#".."#, br"..", br#".."#, b'..'
+            k = i + 1
+            if c == "b" and text.startswith("r", k):
+                k += 1
+            raw = text[i:k].endswith("r")
+            hashes = 0
+            while raw and text.startswith("#", k + hashes):
+                hashes += 1
+            q = k + hashes
+            if raw and text.startswith('"', q):
+                end = text.find('"' + "#" * hashes, q + 1)
+                i = n if end < 0 else end + 1 + hashes
+                out.append(" ")
+            elif not raw and text.startswith('"', q):
+                i = q  # a plain byte string: let the string branch below take it
+                out.append(" ")
+                continue
+            elif not raw and text.startswith("'", q):
+                i = q  # a byte char: the char branch below takes it
+                out.append(" ")
+                continue
+            else:
+                out.append(c)  # an identifier that starts with r or b (`r#async_nats`, `break`, `bytes`)
+                i += 1
+        elif c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            out.append(" ")
+        elif c == "'":
+            if text.startswith("\\", i + 1):
+                end = text.find("'", i + 3)
+                i = n if end < 0 else end + 1
+                out.append(" ")
+            elif i + 2 < n and text[i + 2] == "'":
+                i += 3
+                out.append(" ")
+            else:
+                out.append(c)  # a lifetime
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+EXTERN_CLIENT = re.compile(r"\bextern\s+crate\s+(?:r#)?async_nats\b")
+backend_dir = os.path.join(root, "rust-backend", "crates", "vezha-backend")
+for path in sorted(glob.glob(os.path.join(backend_dir, "**", "*.rs"), recursive=True)):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        print(f"check-adapter-nats-deps: cannot read {path}: {e}", file=sys.stderr)
+        sys.exit(2)
+    if "extern" not in text:
+        continue
+    if EXTERN_CLIENT.search(rust_code_only(text)):
+        violation(f"{os.path.relpath(path, root)} has `extern crate async_nats`: the backend names the NATS client only in [dev-dependencies] and through the adapter; the `extern crate` form compiles under `cargo test` and fails the production build (E0463), so no manifest rule sees it")
 
 # 7. the lock
 lock = load(lock_path)
