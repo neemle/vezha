@@ -43168,10 +43168,10 @@ The two figures of the best row are the length of the outage plus the polling in
 
 | listener | the dependency (QA, `ConnectionManager::new`, one call) | `RedisCache::connect` (this slice, `startup_o2b.rs`) |
 |---|---|---|
-| refused port | 473.5 s | STARTUP_REFUSED |
-| unresolvable host | 477.7 s | STARTUP_UNRESOLVABLE |
-| blackholed address | 1414.9 s | STARTUP_BLACKHOLE |
-| accepts and never answers | never returns (killed at 150 s) | STARTUP_MUTE |
+| refused port | 473.5 s | 0.28 ms |
+| unresolvable host | 477.7 s | 39.9 ms (the resolver of a container with no network answers at once; a resolver that never answers is cut at the outer bound, 2.5 s) |
+| blackholed address | 1414.9 s | 2.0015 s (the bound of one attempt) |
+| accepts and never answers | never returns (killed at 150 s) | 2.0019 s (the bound of one attempt) |
 | the backend's loop of four attempts | 32 min / 95 min / for ever, then "no cache" for the life of the process | the start-up returns after one attempt; the cache connects by itself |
 
 Not verified on the live stack (no access): the check CLAUDE.md asks for is `MODE=ingress` with the `redis` service scaled to 0, timing `/readyz`: the expectation is now "answers within about 2.5 s".

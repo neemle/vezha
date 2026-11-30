@@ -4,6 +4,13 @@ use super::*;
 /// stops sending is "no sample" half a minute later.
 const TELEMETRY_CACHE_TTL: StdDuration = StdDuration::from_secs(30);
 
+/// The gate of the warning for a telemetry `SET` that FAILED: one line per 30 s per hub, with the count it held back (VEZHA-36 O2b: a
+/// cache that is down fails at once, so without it every sample of every agent would log). A function here, not an expression in the
+/// hub's constructor, to keep the root file at its size.
+pub(super) fn redis_failed_log_gate() -> crate::log_gate::IntervalGate {
+    crate::log_gate::IntervalGate::new(StdDuration::from_secs(30))
+}
+
 /// Stores the sample as the latest one of `server_id` in the cache (VEZHA-36 O2b: through the `CacheStore` port; the command is
 /// `SET vezha:telemetry:{server} <protobuf> EX 30`, which the adapter owns).
 pub(super) async fn publish_telemetry_to_redis(
