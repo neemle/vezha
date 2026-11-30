@@ -499,3 +499,12 @@ mod qa_o2b_diff_tests;
 /// The same against a REAL Redis (ignored; `real_redis` in the names: run by scripts/ci/adapter-redis-tests.sh).
 #[cfg(test)]
 mod qa_o2b_real_diff_tests;
+
+/// VEZHA-36 O1b: the golden of the NATS sites of this file (and of the hub's config push) as they behaved before they moved onto the
+/// `EventBus` port.
+#[cfg(test)]
+mod o1b_golden_tests;
+
+/// The same sites against a REAL server end to end (ignored; `real_nats` in the names: run by scripts/ci/adapter-nats-tests.sh).
+#[cfg(test)]
+mod o1b_real_tests;

@@ -261,6 +261,8 @@ mod nats_command_error_tests;
 #[cfg(test)]
 mod nats_keyed_tests;
 #[cfg(test)]
+mod nats_o1b_golden_tests;
+#[cfg(test)]
 mod nats_qa_tests;
 #[cfg(test)]
 mod nats_registry_sealer_tests;

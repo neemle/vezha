@@ -3856,6 +3856,8 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
     );
 }
 
+// VEZHA-36 O1b: the golden of the incident publish before it moved onto the EventBus port
+mod o1b_golden;
 // VEZHA-132 developer tests
 mod dev132;
 // VEZHA-132 independent QA
