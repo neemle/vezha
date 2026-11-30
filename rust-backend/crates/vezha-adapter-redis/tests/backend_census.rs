@@ -308,6 +308,26 @@ fn the_modes_that_hold_the_cache_are_exactly_these() {
         "the business API builds ONE cache"
     );
     assert!(config.contains(&squash("let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters { favorites, identity, cache, mailer, });")));
+    // The integration batch (VEZHA-36 O2b and O4b): the two texts above are the SPELLING of the two calls. A second cache built with another
+    // spelling of the same call (`cache_from_addr(redis_addr.clone()).await`, a binding in between) matched neither and the census stayed
+    // green (a plant of the integration's mutant list survived). So every use of the two builders in the production code is counted whatever
+    // its arguments are: `cache_from_addr(` is its definition, the business API's one call and the one inside `cache_from_env`; `cache_from_env(`
+    // is its definition and the one call of enrollment and ingress.
+    let all = production_files();
+    let uses = |needle: &str| -> usize {
+        let needle = squash(needle);
+        all.iter().map(|(_, text)| text.matches(&needle).count()).sum()
+    };
+    assert_eq!(
+        uses("cache_from_addr("),
+        3,
+        "cache_from_addr is called in a place other than the business API's assembly and cache_from_env: a second cache in the process"
+    );
+    assert_eq!(
+        uses("cache_from_env("),
+        2,
+        "cache_from_env is called in a place other than the one build of enrollment and ingress: a second cache in the process"
+    );
     let enrol = squash(&production("bootstrap/enrolment_ingress.rs"));
     assert_eq!(
         enrol.matches("cache_from_env().await").count(),
