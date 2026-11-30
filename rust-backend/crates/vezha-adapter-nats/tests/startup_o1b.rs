@@ -18,6 +18,8 @@
 //! The server of these tests is a MODEL: it speaks the three lines of the NATS handshake (`INFO`, `CONNECT`, `PING` / `PONG`) and nothing
 //! else; the real server's version of the same scenarios is `tests/real_nats_startup.rs`.
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -101,11 +103,9 @@ async fn wait_connected(bus: &NatsEventBus, within: Duration) -> Duration {
 
 #[tokio::test]
 async fn a_refused_port_starts_at_once_and_the_bus_says_it_is_not_connected() {
-    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
-    let (bus, took) = connect(&format!("nats://127.0.0.1:{port}")).await;
-    eprintln!("startup_o1b: refused: the start-up returned after {took:?}");
+    let port = common::Port::reserve();
+    let (bus, took) = connect(&port.url()).await;
+    eprintln!("startup_o1b: refused:the start-up returned after {took:?}");
     assert!(took < Duration::from_millis(1500), "{took:?}");
     assert!(!bus.is_connected());
     assert!(bus.is_configured(), "configured, and down");
@@ -212,17 +212,14 @@ async fn a_server_that_is_there_is_connected_before_the_start_up_returns() {
 
 #[tokio::test]
 async fn a_server_that_starts_later_is_used_without_a_restart() {
-    // reserve a port, give it back, start the bus against it, bring a server up on the same port later
-    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
-    let (bus, took) = connect(&format!("nats://{addr}")).await;
+    // F8 of the O1b QA: a port HELD below the ephemeral range (refused until `listen`), not one given back to the OS: a client that
+    // connects to a closed port of the ephemeral range can be handed the same number as its source port and connect to itself
+    let mut port = common::Port::reserve();
+    let (bus, took) = connect(&port.url()).await;
     assert!(took < Duration::from_millis(1500));
     assert!(!bus.is_connected());
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let listener = TcpListener::bind(addr)
-        .await
-        .expect("the port is free again");
+    let listener = port.listen();
     let connections = Arc::new(Mutex::new(0));
     let _server = model_server(listener, connections.clone());
     let came_up = Instant::now();

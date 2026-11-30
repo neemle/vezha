@@ -7,14 +7,17 @@
 //! same port is the server "starting later". The model-server version of the first two scenarios, and the refused / blackholed / mute
 //! listeners, are in `tests/startup_o1b.rs` (plain tier).
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use common::{Port, rebind};
 use futures_util::StreamExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use uuid::Uuid;
 use vezha_adapter_nats::{ConnectPolicy, NatsConnect, NatsEventBus};
 use vezha_application::{EventBus, Sealer, Subject, SubjectPattern};
@@ -50,18 +53,22 @@ impl Sealer for NoSeal {
 /// A forwarding TCP proxy on a local port that can be stopped (port closed, connections cut) and started again on the same port.
 struct Proxy {
     addr: SocketAddr,
+    /// The port while it is HELD and nothing listens on it yet (the first state of a test: "nothing there", connections refused).
+    held: Option<Port>,
     acceptor: Option<tokio::task::JoinHandle<()>>,
     conns: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl Proxy {
-    /// Reserves a free local port and does NOT listen on it: the first state of a test is "nothing there".
+    /// Holds a local port and does NOT listen on it: the first state of a test is "nothing there". F8 of the O1b QA: the port comes
+    /// from below the ephemeral range (`tests/common`), where no client's source port can equal it (a client that connects to a closed
+    /// port of the ephemeral range can be handed the same number as its source port and connect to itself), and it is held, not given
+    /// back to the OS, until the first `start`.
     async fn reserve() -> Proxy {
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
+        let port = Port::reserve();
         Proxy {
-            addr,
+            addr: port.addr(),
+            held: Some(port),
             acceptor: None,
             conns: Arc::new(Mutex::new(Vec::new())),
         }
@@ -73,17 +80,11 @@ impl Proxy {
 
     async fn start(&mut self) {
         assert!(self.acceptor.is_none(), "already running");
-        let mut listener = None;
-        for _ in 0..50 {
-            match TcpListener::bind(self.addr).await {
-                Ok(l) => {
-                    listener = Some(l);
-                    break;
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-            }
-        }
-        let listener = listener.expect("the proxy port could not be bound again");
+        let listener = match self.held.take() {
+            // the first start: the very socket that held the number listens (nobody could have taken it meanwhile)
+            Some(mut port) => port.listen(),
+            None => rebind(self.addr).await,
+        };
         let conns = self.conns.clone();
         let target = server_hostport();
         self.acceptor = Some(tokio::spawn(async move {
