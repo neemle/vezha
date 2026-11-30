@@ -3,9 +3,12 @@
 //! * The message-size limits are pinned by `the_services_are_built_with_their_limits` over the WHOLE corpus: each of the
 //!   four `.max_*_message_size(..)` lines occurs once SOMEWHERE. Swapping the two limits between the two server runners
 //!   (the enrolment runner built with the agent stream's 4 MiB, the ingress runner with the enrolment's 1 MiB) leaves
-//!   every count unchanged and was green in the plain tier (plant M11 of the G1f QA; only the database tier knew), and
-//!   nothing at all pins the h2 keepalive and window settings of the ingress runner (they are not observable by a unit
-//!   test, and the one database test of the keepalive reads a time, not the number). The runners are read here one by one.
+//!   every count unchanged (plant M11 of the G1f QA: only the behaviour tests of the real enrolment runner, which send
+//!   an oversize request, are red, not one pin of the text), and the h2 KEEPALIVE of the ingress runner (15 s interval, 20 s
+//!   timeout) is pinned by nothing but a database test that moves a clock by 10 s steps and so cannot tell 15 from 16 or
+//!   20 from 21 (plants M8 and M9 were green in both tiers; the windows are pinned by
+//!   `grpc_wire_probe_tests::the_servers_announce_the_http2_settings_the_agent_was_built_against`). The runners are read
+//!   here one by one.
 //! * The visibility guards of `qa_g1e` read the head of a top-level item and the lines that BEGIN with `pub`: a `pub` that
 //!   does not begin a line (a tuple field `struct S(pub(crate) T);`, an attribute and its item on one line) is invisible to
 //!   both (plants W5 and W6). The word is counted over the whole blanked text here.
