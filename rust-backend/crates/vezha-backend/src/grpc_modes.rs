@@ -36,6 +36,7 @@ use crate::telemetry_ingest::{Admission, StreamIngest, TelemetryIngestCounters};
 
 mod agent_frames;
 mod agent_stream;
+mod cleanup;
 mod command_waiter_guard;
 use command_waiter_guard::CommandWaiterGuard;
 mod enrolment;
@@ -60,6 +61,7 @@ mod util;
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
 pub(crate) use agent_stream::*;
+pub(crate) use cleanup::*;
 use eviction::*;
 pub(crate) use hub_types::*;
 use policy::run_policy_loop;
@@ -76,83 +78,6 @@ use policy_wire::{wire_ignore_reason, wire_ingest_mode, wire_ip_mismatch_policy}
 pub(crate) use services::*;
 pub(crate) use tunnel_guard::*;
 use util::*;
-
-/// The live registration of a server: the stream that owns it and its outbound channel.
-struct Registration {
-    generation: StreamGeneration,
-    tx: AgentTx,
-    /// Cancelled when a newer stream evicts this one (see [`StreamRegistration::cancel`]).
-    cancel: tokio_util::sync::CancellationToken,
-    /// How many sends have been let into the channel after they had to WAIT for room (VEZHA-200):
-    /// a slot only frees when the agent's stream takes a message, so a send that waited and got
-    /// in is proof that the agent is reading. A send that times out looks at it
-    /// ([`AgentHub::send_bounded`]): the channel has "stayed full for the whole bound" only when
-    /// no send got in during it.
-    progress: Arc<AtomicU64>,
-    /// The NATS client the stream's own task was registered with (`register_relaying`), so that
-    /// the drop of a stuck stream ([`AgentHub::evict_stuck_stream`]) tells the browser nodes of
-    /// its relayed sessions on the SAME client as the stream's own cleanup would. The hub's
-    /// `nats_for_config` is set in business-api mode only: in ingress mode (the node that holds
-    /// the agents' streams) it is empty, and the `closed` messages of the swept sessions would
-    /// be lost (the cleanup that runs after finds nothing left to tell).
-    nats: Option<crate::SharedBus>,
-}
-
-/// The value of the switch (see [`tunnel_out_requires_owner_from_env`]): only `1` and `true`
-/// (any case, surrounding blanks ignored) switch it on.
-fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {
-    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-}
-
-/// The most of a session id a log line shows (an agent names it: it is bounded and quoted).
-fn log_session_id(session_id: &str) -> String {
-    session_id.chars().take(64).collect()
-}
-
-/// The body of the task [`AgentHub::publish_closed`] spawns: publishes the `closed` message of each
-/// session, at most [`NATS_SESSIONS_PER_SERVER_MAX`], all within [`TUNNEL_CLOSED_PUBLISH_BOUND`].
-async fn publish_closed_batch(
-    nats: &crate::SharedBus,
-    published: &AtomicU64,
-    server_id: Uuid,
-    sessions: Vec<String>,
-    kind: &'static str,
-) {
-    let outcome = tokio::time::timeout(TUNNEL_CLOSED_PUBLISH_BOUND, async {
-        for session_id in sessions.iter().take(NATS_SESSIONS_PER_SERVER_MAX) {
-            if crate::nats_calls::publish_tunnel_out(
-                &**nats,
-                session_id,
-                kind,
-                server_id,
-                Vec::new(),
-            )
-            .await
-            .is_err()
-            {
-                return false;
-            }
-            published.fetch_add(1, Ordering::Relaxed);
-        }
-        true
-    })
-    .await;
-    match outcome {
-        Ok(true) => {}
-        // (VEZHA-240 QA: a failed publish was silent; the other way to lose messages is logged)
-        Ok(false) => warn!(
-            %server_id, sessions = sessions.len(),
-            "publishing the closed messages of an ended agent stream failed (NATS connection \
-             closed); the browser nodes of the rest give up on their own",
-        ),
-        Err(_) => warn!(
-            %server_id, sessions = sessions.len(),
-            bound_secs = TUNNEL_CLOSED_PUBLISH_BOUND.as_secs(),
-            "publishing the closed messages of an ended agent stream took too long; the \
-             browser nodes of the rest give up on their own",
-        ),
-    }
-}
 
 /// Shared registry for connected agents, telemetry, and command routing.
 pub struct AgentHub {
@@ -344,95 +269,6 @@ impl TunnelGate {
 struct RemoteOnDemand {
     process_entry_limit: i32,
     active_features: Vec<i32>,
-}
-
-/// The cleanup of one agent stream, guaranteed to run (VEZHA-200). The task that owns a stream's
-/// whole life makes one right after its registration; the normal end calls [`StreamCleanup::run`]
-/// and the guard is spent. If the task is instead unwound (a panic in the read loop or in a
-/// handler of a message) or dropped before it got there, `Drop` hands the same cleanup to a new
-/// task on the runtime, so the registration (and sample, tunnels, refused streams) of the stream
-/// does not outlive it: the server would otherwise show online, with a sender whose receiver is
-/// gone, until the agent registered again.
-///
-/// Idempotent by generation like the cleanup itself ([`AgentHub::deregister_relaying`]): it runs
-/// at most once per guard, and a registration that a newer stream or a stuck-agent drop
-/// ([`AgentHub::evict_stuck_stream`]) already ended is not touched twice in any way that matters.
-pub(crate) struct StreamCleanup {
-    /// `None` once the cleanup was taken (by [`StreamCleanup::run`] or by `Drop`).
-    parts: Option<CleanupParts>,
-}
-
-/// What the cleanup of one stream needs and owns: the stream's slot in the ingress guard goes
-/// back with it, LAST (after the registration is gone), on every way out.
-struct CleanupParts {
-    hub: Arc<AgentHub>,
-    nats: Option<crate::SharedBus>,
-    server_id: Uuid,
-    generation: StreamGeneration,
-    permit: StreamPermit,
-}
-
-impl CleanupParts {
-    /// The cleanup of the stream: the registration (and sample, tunnels, waiters of THIS
-    /// generation), the ingest gate, then the slot.
-    async fn run(self) -> bool {
-        let removed = self
-            .hub
-            .deregister_relaying(self.server_id, self.generation, &self.nats)
-            .await;
-        self.hub.unbind_ingest_gate(self.server_id, self.generation);
-        // the slot of the stream goes back last, after its registration is gone
-        drop(self.permit);
-        removed
-    }
-}
-
-impl StreamCleanup {
-    pub(crate) fn new(
-        hub: Arc<AgentHub>,
-        nats: Option<crate::SharedBus>,
-        server_id: Uuid,
-        generation: StreamGeneration,
-        permit: StreamPermit,
-    ) -> Self {
-        Self {
-            parts: Some(CleanupParts {
-                hub,
-                nats,
-                server_id,
-                generation,
-                permit,
-            }),
-        }
-    }
-
-    /// The normal end of the stream: the cleanup, awaited; the guard is spent.
-    pub(crate) async fn run(mut self) -> bool {
-        match self.parts.take() {
-            Some(parts) => parts.run().await,
-            None => false,
-        }
-    }
-}
-
-impl Drop for StreamCleanup {
-    fn drop(&mut self) {
-        let Some(parts) = self.parts.take() else {
-            return;
-        };
-        let (server_id, generation) = (parts.server_id, parts.generation);
-        // (no runtime left, the process is shutting down: nothing outlives it)
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            warn!(
-                %server_id, generation,
-                "agent stream task ended without its cleanup (a panic, or the task was \
-                 dropped): the drop guard runs it",
-            );
-            runtime.spawn(async move {
-                parts.run().await;
-            });
-        }
-    }
 }
 
 #[derive(Clone)]
