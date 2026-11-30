@@ -3,11 +3,11 @@
 #
 #   check-adapter-nats-deps.sh [--cargo-tree]
 #
-# rust-backend/crates/vezha-adapter-nats implements the EventBus port of vezha-application over async-nats. It is the ONE adapter
-# crate that may name the NATS client, next to the backend crate, which still uses it at every call site until VEZHA-36 O1b moves
-# them (the ratchet: when O1b has removed the backend's last `async_nats` use, the backend's dependency goes and so does the
-# allowance for it in rule 5 below). This script is the closed list; the arch gate's `[[forbid]]` keeps the client out of the
-# domain and application layers and cannot say "adapters except this crate", so the other crates are covered here.
+# rust-backend/crates/vezha-adapter-nats implements the EventBus port of vezha-application over async-nats. It is the ONE crate whose
+# production code names the NATS client: since VEZHA-36 O1b the backend's call sites go through the port, and the backend keeps the
+# client ONLY as a `[dev-dependencies]` entry (the in-process stub the tests run against is a server the REAL client talks to, the raw
+# client of the real-NATS tests, the hand-made messages). This script is the closed list; the arch gate's `[[forbid]]` keeps the client
+# out of the domain and application layers and cannot say "adapters except this crate", so the other crates are covered here.
 #
 # Default mode (static; no cargo; Python 3.11+ for tomllib; check-ci-guards.sh runs it in every Rust job):
 #   1. every entry of EVERY dependency table of the manifest (`dependencies`, `build-dependencies`, `dev-dependencies`, the same under
@@ -29,8 +29,9 @@
 #      `[replace]` / `[registries]` table in ANY `.cargo/config(.toml)` cargo can read from where it runs: the repository root,
 #      rust-backend/ and each crate directory (QA of VEZHA-36 O1a: only rust-backend/.cargo was read);
 #   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `async-nats` in any table, under any name, except
-#      `vezha-backend` (see the ratchet above) and the adapter itself; and only `vezha-backend` may name `vezha-adapter-nats` (an adapter
-#      never depends on another adapter, the application and the domain never on an adapter);
+#      `vezha-backend` and the adapter itself, and the backend names it in the top-level `[dev-dependencies]` ONLY (VEZHA-36 O1b: not in
+#      `[dependencies]`, `[build-dependencies]` or a `[target.*]` table) with nothing but `{ workspace = true }`; and only `vezha-backend`
+#      may name `vezha-adapter-nats` (an adapter never depends on another adapter, the application and the domain never on an adapter);
 #   6. the SOURCE of the crate (`src/`, `tests/`, `benches/`, `examples/`, every `.rs` file): none of the envelope's constants (`VZN1`,
 #      `vezha-nats-v1`) outside a comment line: a copy of the MAC code would hide in a hand-written implementation that no dependency
 #      list shows (a trailing comment after code is code, and so is a doc test);
@@ -107,7 +108,7 @@ LOCAL_FEATURES = {
     ("dev", "uuid"): {"v4"},
     ("dev", "vezha-application"): {"test-support"},
 }
-# only the backend (until O1b has moved the last call site) and the adapter may name the client; only the backend may name the adapter
+# only the backend (in [dev-dependencies] alone, since O1b) and the adapter may name the client; only the backend may name the adapter
 CLIENT = "async-nats"
 CLIENT_USERS = {"vezha-backend", ME}
 ADAPTER_USERS = {"vezha-backend"}
@@ -166,15 +167,21 @@ def norm(name):
     return name.replace("_", "-").lower()
 
 
-def dep_tables(doc):
-    """(kind, table) for every dependency table of a manifest: top level and under [target.<cfg>]."""
-    scopes = [doc] + [t for t in (doc.get("target") or {}).values() if isinstance(t, dict)]
-    for scope in scopes:
+def dep_tables_scoped(doc):
+    """(kind, table, in_target) for every dependency table of a manifest: top level (in_target False) and under [target.<cfg>] (True)."""
+    scopes = [(doc, False)] + [(t, True) for t in (doc.get("target") or {}).values() if isinstance(t, dict)]
+    for scope, in_target in scopes:
         for key, kind in (("dependencies", "normal"), ("build-dependencies", "build"), ("build_dependencies", "build"),
                           ("dev-dependencies", "dev"), ("dev_dependencies", "dev")):
             table = scope.get(key)
             if isinstance(table, dict):
-                yield kind, table
+                yield kind, table, in_target
+
+
+def dep_tables(doc):
+    """(kind, table) for every dependency table of a manifest: top level and under [target.<cfg>]."""
+    for kind, table, _in_target in dep_tables_scoped(doc):
+        yield kind, table
 
 
 def effective(name, spec, ws_deps):
@@ -295,12 +302,26 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
     doc = load(other)
     label = os.path.relpath(other, root)
     crate_name = (doc.get("package") or {}).get("name", os.path.basename(os.path.dirname(other)))
-    for kind, table in dep_tables(doc):
+    for kind, table, in_target in dep_tables_scoped(doc):
         for name, spec in table.items():
             package = effective(name, spec, ws_deps)[0]
             for candidate in {norm(name), norm(package)}:
                 if candidate == CLIENT and crate_name not in CLIENT_USERS:
-                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (until VEZHA-36 O1b) and {ME} may depend on the NATS client")
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (in [dev-dependencies], since VEZHA-36 O1b) and {ME} may depend on the NATS client")
+                if candidate == CLIENT and crate_name in CLIENT_USERS and dict(spec if isinstance(spec, dict) else {"version": spec}) != {"workspace": True}:
+                    # the backend links the client with the feature set of the WORKSPACE entry (pinned above) and nothing of its own: a
+                    # `features` / `default-features` / `optional` / `package` key on the backend's entry changes the binary with no change
+                    # to the entry the pin reads
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies] with more than `{{ workspace = true }}` (features, default-features, optional, a rename or a version of its own): the client's feature set is the workspace entry's alone")
+                if candidate == CLIENT and crate_name == "vezha-backend" and kind != "dev":
+                    # VEZHA-36 O1b: every publish, subscribe and request goes through the port, so the backend's PRODUCTION code names no NATS
+                    # client at all. A `[dev-dependencies]` entry stays for the tests (the in-process stub is a server the REAL client talks
+                    # to, the raw client of the real-NATS tests, the hand-made messages); `async-nats` anywhere else (normal, build, a
+                    # `[target.*]` table) would let the production code name it again.
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: since VEZHA-36 O1b the NATS client is the adapter's; the backend may name it only in [dev-dependencies] (its tests)")
+                if candidate == CLIENT and crate_name == "vezha-backend" and kind == "dev" and in_target:
+                    # the backend's entry is the top-level `[dev-dependencies]` one and no other table
+                    violation(f"{label} names '{candidate}' in a [target.*] table ([{kind}-dependencies]): the backend may name it only in [dev-dependencies] at the top level (its tests), not in a [target.*] table")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend may depend on the NATS adapter (an adapter never depends on another adapter)")
 

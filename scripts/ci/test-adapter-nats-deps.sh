@@ -99,9 +99,7 @@ reset
 printf '// the VZN1 envelope and vezha-nats-v1 are the backend'"'"'s: a comment may name them\n/// so may a doc comment: VZN1\n//! and an inner one: vezha-nats-v1\n' >>"$d/src/lib.rs"
 check "the envelope constants named in comment lines" green
 reset
-add_line "$backend" dependencies 'vezha-adapter-nats = { path = "../vezha-adapter-nats" }'
-lock_add_dep vezha-backend vezha-adapter-nats
-check "the backend depending on the adapter (the O1b shape) and on async-nats (until O1b removes it)" green
+check "the backend depending on the adapter and naming async-nats in [dev-dependencies] only (the O1b shape: the real manifest)" green
 reset
 sed -i 's|^tokio = { workspace = true, features = \["time", "macros", "rt", "test-util", "net", "io-util"\] }|tokio = { workspace = true, features = ["time", "macros", "rt", "test-util"] }|' "$adapter"
 check "fewer tokio dev features than the limit" green
@@ -234,6 +232,29 @@ check "[lib] path elsewhere" red "[lib] path"
 reset
 printf '\n[[bin]]\nname = "x"\npath = "src/main.rs"\n' >>"$adapter"
 check "a [[bin]] target" red "[[bin]]"
+
+# ---- red: the backend's entry (VEZHA-36 O1b: the client in [dev-dependencies] only, plain `{ workspace = true }`)
+reset
+add_line "$backend" dependencies 'async-nats = { workspace = true }'
+check "O1b: the backend naming async-nats in [dependencies] again" red "may name it only in [dev-dependencies]"
+reset
+printf '\n[build-dependencies.async-nats]\nworkspace = true\n' >>"$backend"
+check "O1b: the backend naming async-nats in [build-dependencies]" red "may name it only in [dev-dependencies]"
+reset
+printf '\n[target.x86_64-unknown-linux-gnu.dependencies]\nasync-nats = { workspace = true }\n' >>"$backend"
+check "O1b: the backend naming async-nats in a [target.*] normal table" red "may name it only in [dev-dependencies]"
+reset
+printf '\n[target.x86_64-unknown-linux-gnu.dev-dependencies]\nasync-nats = { workspace = true }\n' >>"$backend"
+check "O1b: the backend naming async-nats in a [target.*] dev table" red "top level"
+reset
+sed -i 's|^async-nats = { workspace = true }$|async-nats = { workspace = true, features = ["ring"] }|' "$backend"
+check "O1b: the backend's dev entry with a feature of its own" red "more than"
+reset
+sed -i 's|^async-nats = { workspace = true }$|async-nats = { workspace = true, optional = true }|' "$backend"
+check "O1b: the backend's dev entry optional" red "more than"
+reset
+sed -i '/^async-nats = { workspace = true }$/d' "$backend"
+check "O1b: the backend without any async-nats entry (the tests would not compile, the guard has nothing to say)" green
 
 # ---- red: who else names the client / the adapter
 for crate in vezha-domain vezha-application mock-agent; do
