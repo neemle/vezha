@@ -4,8 +4,7 @@
 1 unmapped-file rust-backend/crates/vezha-backend/src/abuse_limits.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/admin_server_sort.rs
 27 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs
-18 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_eval.rs
-5 infra-literal-nats rust-backend/crates/vezha-backend/src/alert_eval.rs
+8 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_eval.rs
 6 layer-edge rust-backend/crates/vezha-backend/src/alert_eval.rs
 22 raw-sql-call rust-backend/crates/vezha-backend/src/alert_eval.rs
 22 raw-sql-literal rust-backend/crates/vezha-backend/src/alert_eval.rs
@@ -42,8 +41,7 @@
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 6 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes.rs
-5170 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
-3 infra-literal-nats rust-backend/crates/vezha-backend/src/grpc_modes.rs
+5162 file-size rust-backend/crates/vezha-backend/src/grpc_modes.rs
 4 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes.rs
 4 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/agent_frames.rs
@@ -58,7 +56,6 @@
 1 sql-interpolated rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 6 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/identity_rotation.rs
 6 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/identity_rotation.rs
-5 infra-literal-nats rust-backend/crates/vezha-backend/src/grpc_modes/nats_dispatch.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
 7 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
 5 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
@@ -108,19 +105,16 @@
 24 raw-sql-literal rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 2 sql-interpolated rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/server_ops.rs
-2 infra-literal-nats rust-backend/crates/vezha-backend/src/http/server_ops.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/http/server_ops.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/http/server_ops.rs
 4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/servers.rs
 10 raw-sql-call rust-backend/crates/vezha-backend/src/http/servers.rs
 11 raw-sql-literal rust-backend/crates/vezha-backend/src/http/servers.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/ws.rs
-6 infra-literal-nats rust-backend/crates/vezha-backend/src/http/ws.rs
 2 infra-literal-url rust-backend/crates/vezha-backend/src/http/ws.rs
 2 raw-sql-call rust-backend/crates/vezha-backend/src/http/ws.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/http/ws.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/ws_terminal.rs
-5 infra-literal-nats rust-backend/crates/vezha-backend/src/http/ws_terminal.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/idp_standing.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/incident_visibility.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/incident_visibility.rs
@@ -191,7 +185,6 @@
 1 unmapped-file rust-backend/crates/vezha-backend/src/storage_health.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/telemetry_ingest.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/telemetry_ingest.rs
-1 infra-literal-nats rust-backend/crates/vezha-backend/src/terminal_audit_mode.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/terminal_audit_mode.rs
 3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 4 forbidden-crate-use rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
