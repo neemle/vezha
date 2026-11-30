@@ -43,9 +43,21 @@ struct Proxy {
 
 impl Proxy {
     async fn reserve() -> Proxy {
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
+        // A port OUTSIDE the ephemeral range (32768-60999): a client that connects to a closed local port in that range can be given
+        // the same port as its own source port and connect to ITSELF (TCP simultaneous open on the loopback), which then holds the
+        // port for ever and makes the later `bind` fail ("the proxy port could not be bound again": seen in the flapping test of the
+        // mutation round, and a latent hazard of `real_nats_startup.rs`, whose proxy takes its port from `bind("127.0.0.1:0")`).
+        let mut addr = None;
+        let seed = std::process::id() as u16;
+        for i in 0..200u16 {
+            let port = 20_000 + (seed.wrapping_mul(7).wrapping_add(i * 13)) % 10_000;
+            let candidate: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            if TcpListener::bind(candidate).await.is_ok() {
+                addr = Some(candidate);
+                break;
+            }
+        }
+        let addr = addr.expect("a free port below the ephemeral range");
         Proxy {
             addr,
             acceptor: None,
@@ -193,9 +205,19 @@ impl tracing::Subscriber for Capture {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-fn counter() -> (Arc<Mutex<Counts>>, tracing::subscriber::DefaultGuard) {
-    let counts = Arc::new(Mutex::new(Counts::default()));
-    (counts.clone(), tracing::subscriber::set_default(Capture(counts)))
+/// The capture is GLOBAL (the tests run on a multi-thread runtime: the client's own tasks are on other threads than the test's, and a
+/// thread-local default would not see them); installed once, reset by each test.
+fn counter() -> (Arc<Mutex<Counts>>, ()) {
+    static COUNTS: std::sync::OnceLock<Arc<Mutex<Counts>>> = std::sync::OnceLock::new();
+    let counts = COUNTS
+        .get_or_init(|| {
+            let counts = Arc::new(Mutex::new(Counts::default()));
+            let _ = tracing::subscriber::set_global_default(Capture(counts.clone()));
+            counts
+        })
+        .clone();
+    *counts.lock().unwrap() = Counts::default();
+    (counts, ())
 }
 
 async fn raw_collect(subject: &str) -> (async_nats::Client, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
@@ -380,7 +402,7 @@ async fn qa_measure_a_flapping_link_for_a_minute() {
         max_fds = max_fds.max(process_numbers().1);
     }
     publisher.await.unwrap();
-    proxy.start().await;
+    // (the loop above ends with the proxy started: a second `start` would fail to bind its own port)
     wait_connected(&bus, Duration::from_secs(8)).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let (rss1, fds1, cpu1) = process_numbers();
