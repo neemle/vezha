@@ -895,10 +895,11 @@ fn qa_the_services_file_makes_no_event_but_the_five_calls_of_the_release_note() 
 
 /// The method files of the AgentHub cut (VEZHA-37 G1h): the `impl AgentHub` blocks of a group, no free item. The
 /// root re-exports none of them by a glob (there is no name to export): `mod hub_x;` and nothing else.
-const HUB_METHOD_FILES: [&str; 3] = [
+const HUB_METHOD_FILES: [&str; 4] = [
     "grpc_modes/hub_publish.rs",
     "grpc_modes/hub_ingest.rs",
     "grpc_modes/hub_commands.rs",
+    "grpc_modes/hub_tunnels.rs",
 ];
 
 /// The glob shadow guard above works from the names a glob-exported child defines. A method file defines NONE: its
@@ -970,6 +971,15 @@ fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
 #[test]
 fn qa_the_hub_commands_file_makes_no_event_but_the_two_warnings_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/hub_commands.rs", 0, 2, 0, 0);
+}
+
+/// `hub_tunnels.rs` (step d6a of the AgentHub cut, VEZHA-37 G1i): the free tunnels blocks (the live session counts, the
+/// remote session tracker, the test-only registry views and tunnel gates, `close_stalled_tunnel`) hold ONE event, the
+/// `warn!` of `close_stalled_tunnel` (`tunnel closed: its consumer did not read for the whole bound while its channel was
+/// full`), in no other form.
+#[test]
+fn qa_the_hub_tunnels_file_makes_no_event_but_the_one_warning_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_tunnels.rs", 0, 1, 0, 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1161,6 +1171,35 @@ fn qa_the_four_moved_warnings_keep_their_whole_call() {
             ),
             ("warn!(x, \"..\")".to_string(), "y".to_string()),
         ]
+    );
+}
+
+/// VEZHA-37 G1i: the warning of `close_stalled_tunnel`, which moved to `hub_tunnels.rs` (step d6a), keeps its WHOLE call in
+/// the form of the four above: the fields in their order, the message to the last character (the skeleton of the call and
+/// the evaluated message are compared apart, `warn_calls`). A rewording is a decision with an edit here and a line in the
+/// release note; the runtime pin of its target is `qa_g1i_tunnels_target_tests`.
+#[test]
+fn qa_the_moved_tunnel_warning_keeps_its_whole_call() {
+    let files = grpc_modes_production_files();
+    let path = "grpc_modes/hub_tunnels.rs";
+    let skeleton = "warn!( %server_id, session_id = %stalled.session_id, generation = stalled.generation, total, timeout_ms = self.tunnel_send_timeout_ms.load(Ordering::Relaxed), \"..\", )";
+    let message =
+        "tunnel closed: its consumer did not read for the whole bound while its channel was full";
+    let text = files
+        .iter()
+        .find(|(candidate, _)| *candidate == path)
+        .unwrap_or_else(|| panic!("the corpus holds {path}"))
+        .1;
+    let calls = warn_calls(text);
+    let found = calls
+        .iter()
+        .filter(|(call_skeleton, call_message)| {
+            call_skeleton == skeleton && call_message == message
+        })
+        .count();
+    assert_eq!(
+        found, 1,
+        "{path} does not hold exactly one `{skeleton}` with the message {message:?}; its warn! calls: {calls:#?}"
     );
 }
 

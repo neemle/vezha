@@ -465,6 +465,47 @@ fn qa_the_hub_commands_file_has_the_audited_members_and_visibility() {
     );
 }
 
+/// `grpc_modes/hub_tunnels.rs` (VEZHA-37 G1i, step d6a: the tunnels blocks that the O1b work does not touch): eleven
+/// methods in three `impl AgentHub` blocks. Two are the compiler's `pub(super)` words (`close_stalled_tunnel`, called by
+/// the tunnel delivery of the root twice, and the test-only `pass_tunnel_gate`, called by the root's tunnel steps and by
+/// `hub_commands.rs`), eight are `pub(crate)` exactly as they were in the root (the dashboard counters, the remote session
+/// tracker, and five `#[cfg(test)]` helpers: the registry views and the tunnel gate arming) and one stays private to the
+/// file: `count_live_sessions` (nothing outside the block calls it: no word was needed and none was added).
+/// The tunnels blocks 7 and 8 (`admit_tunnel_out`, `end_session_of_agent`, which O1b edits) join this file after the O1b
+/// merge: their methods and words are lines of this list then.
+#[test]
+fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
+    assert_hub_method_file(
+        "grpc_modes/hub_tunnels.rs",
+        3,
+        &[
+            "pub(crate) async fn live_session_counts(&self) -> LiveSessionCounts {",
+            "pub(crate) async fn live_session_counts_of(&self, server_id: Uuid) -> LiveSessionCounts {",
+            "pub(crate) fn track_remote_session(",
+            "pub(crate) async fn tunnel_count(&self) -> usize {",
+            "pub(crate) async fn tunnel_sessions(&self) -> Vec<(String, StreamGeneration)> {",
+            "pub(crate) async fn current_generation(&self, server_id: Uuid) -> Option<StreamGeneration> {",
+            "pub(crate) async fn hold_tunnel_registry(&self) -> impl Send + '_ {",
+            "pub(crate) fn gate_tunnel_step(&self, step: TunnelStep) -> Arc<TunnelGate> {",
+            "pub(super) async fn pass_tunnel_gate(&self, step: TunnelStep) {",
+            "pub(super) async fn close_stalled_tunnel(&self, server_id: Uuid, stalled: TunnelHandle) {",
+        ],
+        &[
+            "live_session_counts",
+            "live_session_counts_of",
+            "count_live_sessions",
+            "track_remote_session",
+            "tunnel_count",
+            "tunnel_sessions",
+            "current_generation",
+            "hold_tunnel_registry",
+            "gate_tunnel_step",
+            "pass_tunnel_gate",
+            "close_stalled_tunnel",
+        ],
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // VEZHA-37 G1h, step d1 (the types that do not wait for O1b): `grpc_modes/hub_types.rs`, `eviction.rs`, `tunnel_guard.rs`
 //
