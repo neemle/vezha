@@ -127,7 +127,7 @@ def lex(src):
 
 
 class Item:
-    __slots__ = ('kind', 'name', 'scope', 'toks', 'lead', 'trail', 'start', 'end', 'file', 'offs')
+    __slots__ = ('kind', 'name', 'scope', 'toks', 'lead', 'trail', 'start', 'end', 'file', 'offs', 'inner')
 
 
 def parse(toks, lo, hi, scope, out, file, src):
@@ -249,6 +249,7 @@ def parse(toks, lo, hi, scope, out, file, src):
         it = Item()
         it.kind, it.name, it.scope = kind, name, scope
         it.lead, it.trail = pending, []
+        it.inner = ()
         pending = []
         it.start, it.end, it.file = toks[s][2], toks[end][3], file
         if kind == 'impl' or (kind == 'mod' and first_delim and first_delim[0] == '{'):
@@ -277,6 +278,9 @@ def parse(toks, lo, hi, scope, out, file, src):
             continue
         it.toks = [x[1] for x in toks[s:end + 1] if x[0] != 'com']
         it.offs = [(x[2], x[3]) for x in toks[s:end + 1] if x[0] != 'com']
+        # G1i QA (G1I-Q1): the comments INSIDE the item (a body's `//` lines) are compared too; the G1h form dropped them
+        # (a letter of a line comment inside a moved method was invisible to this chain, seen only by chains B and C)
+        it.inner = tuple(x[1] for x in toks[s:end + 1] if x[0] == 'com')
         out.append(it)
         last = it
         idx = end + 1
@@ -346,7 +350,7 @@ def canon(it, strip=False):
     t = list(it.toks)
     if strip:
         t = strip_vis(t)
-    return (it.scope, it.kind, it.name if it.kind != 'impl' else it.name, tuple(t), tuple(it.lead), tuple(it.trail))
+    return (it.scope, it.kind, it.name if it.kind != 'impl' else it.name, tuple(t), tuple(it.lead), tuple(it.trail), getattr(it, 'inner', ()))
 
 
 def vis_inserts(a, b):
@@ -420,7 +424,7 @@ def main():
     used = set()
 
     def same_but_vis(x, y):
-        return strip_vis(x.toks, True) == strip_vis(y.toks, True) and x.lead == y.lead and x.trail == y.trail
+        return strip_vis(x.toks, True) == strip_vis(y.toks, True) and x.lead == y.lead and x.trail == y.trail and getattr(x, 'inner', ()) == getattr(y, 'inner', ())
 
     for it in rest_b:
         lab = (it.scope, it.kind, it.name)
