@@ -134,3 +134,51 @@ fn qa_the_pub_word_counter_sees_every_position_and_nothing_else() {
     assert_eq!(pub_words("pub"), 1);
     assert_eq!(pub_words("(pub)"), 1);
 }
+
+/// What the production text of `grpc_modes/services.rs` may reach for besides the database and the hub, by counted
+/// word (VEZHA-37 G1f QA, plants M5 to M7, A1, A2, A6: a read of the environment, a `std::net` socket, a spawned task, the
+/// application clock and a client-visible status built from an upstream error were each GREEN in every plain test and the
+/// arch gate when added INSIDE an existing function; only a new top-level item, which the visibility guard lists, made
+/// them red by accident). The file has: ONE environment read (`LEGACY_HELLO_POLICY` of the ingress runner), TWO spawned
+/// tasks (the registered stream's task and its policy loop), ONE monotonic clock read (the hello deadline), no wall clock,
+/// no socket of its own, no file, no process, and no `Status` constructor (every answer is built by `fixed`, or is the
+/// status of a callee passed on with `?`; a status made from an upstream error's text is the leak
+/// `upstream_text_guard_tests` looks for, but only in the forms it knows).
+#[test]
+fn qa_the_services_file_reaches_for_the_environment_clock_network_and_tasks_only_as_audited() {
+    let production = services_production();
+    let blanked = blank_comments_and_literals(production);
+    let count = |needle: &str| blanked.matches(needle).count();
+    for (needle, expected) in [
+        ("std::env::", 1),
+        ("tokio::spawn(", 2),
+        ("Instant::now(", 1),
+        ("SystemTime", 0),
+        ("OffsetDateTime", 0),
+        ("now_utc", 0),
+        ("std::net", 0),
+        ("TcpStream", 0),
+        ("TcpListener", 0),
+        ("UdpSocket", 0),
+        ("std::fs", 0),
+        ("tokio::fs", 0),
+        ("std::process", 0),
+        ("tokio::process", 0),
+        ("std::thread", 0),
+        ("spawn_blocking", 0),
+        ("Status::", 0),
+        ("Status {", 0),
+    ] {
+        assert_eq!(
+            count(needle),
+            expected,
+            "`{needle}` occurs {} times in the production text of grpc_modes/services.rs, the audit says {expected}",
+            count(needle)
+        );
+    }
+    // the one environment read is the policy of the ingress runner
+    assert!(
+        production.contains("std::env::var(\"LEGACY_HELLO_POLICY\")"),
+        "the one environment read of the file is LEGACY_HELLO_POLICY"
+    );
+}
