@@ -45393,3 +45393,134 @@ What O1b still edits in the root, and so what still waits (the 10 `CHANGED` of `
 * **Targets**: `cargo clean --target-dir` of `/target/r8g1h` (25.5 GiB), `-gates` (2.1), `-mut` (8.0), `-rel` (1.0) and `-relmain` (1.0): about 37.6 GiB removed; `ls /target | grep -c r8g1h` is 0 (the other agents' `r8*` entries there are theirs and were not touched).
 * **Host**: the private scratchpad sub-directory `g1h` (the job and helper scripts, the compile logs, the `git archive` tree `before-d0` of the original `src` for the verifier: 528 files and 45 directories) was deleted by a script file that removes every path by its literal name (a listing, no wildcard, no `-Recurse` on a deletion), then the script itself; nothing of it is in the repository (`git status` clean). `C:` had 101.7 GiB free (109.2 GB) before the work and 101.6 GiB after (the stop line is 40 GB; the targets live in the Docker volume, and the host drive showed 101.6 GiB at every check during the run).
 * **Hook-blocked, and how it was met (none worked around)**: `rm -f` of a progress file (the file was truncated with `: >` instead); a heredoc or `sed` whose text held `$` or a backtick (redone with the file tools); `git` named inside a compound command or inside text handed to `docker exec` (split into plain commands / script files); `sleep` before a command (the waits are `Monitor` watches and bounded `timeout .. tail -f /dev/null` / `tail --pid` waits on a named process); a `Remove-Item` over a recursive listing (a script file deleting explicit names). No history rewrite, no `git commit --amend`, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no `git restore` or `checkout --`, no branch deletion, no `git stash drop`. **Hook-blocked leftovers: none.**
+
+## VEZHA-37 G1h QA and TL review
+
+Independent QA and tech-lead review of slice G1h (`run8-g1h`, tip `aa35b58b`: step d0 `split-impl --tidy` of `impl AgentHub` into 17 blocks, d2 `publish`, d3 `ingest`, d4 `commands` to three method files, d1 (free part) 60 + 7 + 6 items to `hub_types.rs`, `eviction.rs`, `tunnel_guard.rs`; root `grpc_modes.rs` 4353 -> 2838 lines). Branch `run8-g1h-qa`, cut from `run8-g1h`. **Step 0, the merge of `refactor/backend-hexagonal`: nothing to merge.** The current tip of that branch, local and `origin/`, is `01029806`, already an ancestor of `run8-g1h`; the branch is merged by construction (no conflict in `test-floor.txt`, `TESTING.md` or the baselines, no marker: `git grep -n '^<<<<<<<\|^>>>>>>>'` is empty on the tip). Nothing is pushed; no tracker ticket; `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no `--amend`.
+
+This section is written early and refined: what is measured so far is stated with its numbers; what a later pass adds is marked in the verdict block at the end.
+
+Environment: the host has no Python; every tool ran in `vezha165-live:1` (Python 3.13.5, rustc 1.100.0) in the container `r8g1hq-w` (`--network vezha165-net`, the target volume `vezha165-target`, `CARGO_HOME=/cargo-home` volume, scripts mounted read-only from the private scratchpad sub-directory `r8g1hq`). Trees are laid from `git archive` of the commit under test, every workspace `.rs` touched after any copy; one target sub-directory per tree (`/target/r8g1hq`, plants `/target/r8g1hq-mut`), cleaned between phases. The QA tools are committed under `scripts/dev/qa-g1h/` (not CI, not referenced by CI).
+
+### 1. Purity, independently of the dev's tool
+
+Three chains, each on `before` = the `src` tree of `01029806` and `after` = the `src` tree of `aa35b58b`.
+
+**Chain B: the QA-fixed tool of G1g** (`scripts/dev/move-region.py`, as on main): `verify-methods --impl 'impl AgentHub' --ignore-order --allow-visibility --expect-methods 95`: before 3 blocks / 95 methods, after 19 blocks / 95 methods, **3 differing** (strict: three signatures that `rustfmt` re-wrapped after the added word), 7 visibility-only; the same with `--loose --skip-unreadable` over the WHOLE tree: before 469 blocks / 1739 methods, after 485 blocks / 1739 methods, **0 differing**, 23 visibility-only. `verify --loose`: before 11 155 items, after 11 205, 61 differing: every one is an `impl AgentHub` head (the split item and its 17 successors) or an item of a test file (the 23 pins and guards of the dev, the 4 edited guards).
+
+**Chain A: my own lexer and splitter** (`scripts/dev/qa-g1h/qa_purity.py`, not derived from the tool: its own tokeniser for comments, strings, raw strings with any number of hashes, byte and C strings, chars versus lifetimes, numbers, idents; its own splitter into top-level items, inline `mod` bodies and the members of every `impl`; whitespace is not a token, every literal and every comment is compared byte for byte, a leading comment travels with its item). 16 318 items and members of 486 files before, 16 393 of 494 after:
+
+| class | count | what |
+|---|---:|---|
+| EQUAL (same tokens, same comments, same scope, any file) | 16 264 | every moved method, every moved item |
+| VIS-ONLY (equal once the visibility words and the trailing commas of a re-wrap are removed) | 49 pairs | **110 inserted words: 24 items, 63 fields, 23 methods** (the dev's 100 + 10) |
+| REWRAP (the raw text differs from the original beyond the inserted words, whitespace and a trailing comma only) | **4** | `publish_to_redis_bounded`, `fail_command_waiters`, `bind_ingest_gate` and **`EvictionLog::admit`**: the dev's text names three (the strict AgentHub chain); the fourth is in d1 and the strict-chain line of d1 was not quoted: finding **G1H-Q3** (doc) |
+| NON-WORD token differences inside a VIS-ONLY pair | 0 | |
+| OTHER (same label, different tokens) | 5 | all in test files: the 4 edited guards (`no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code` 3 -> 2, `the_corpus_holds_the_code_the_scans_look_for` +anchors, `qa_no_name_the_root_takes_a_child..._shadow` +three globs, `qa_the_glob_shadow_check_sees...` +exemption cases) and the checker `glob_names_met_elsewhere`; none in production |
+| REMOVED (a before item with no counterpart) | 0 | |
+| ADDED | 75 | 16 impl heads (17 blocks - the original one: each head is token-equal to `impl AgentHub {`), 6 `mod` lines + the 2 test `mod`s, the 3 globs, the new files' `use super::*;`, 29 test fns, 3 consts and 2 macros of the pins |
+
+**The 10 canaries** (`scripts/dev/qa-g1h/canaries.py`: one character each, applied to a copy of the tip, all three chains run; the baseline of each chain is the unmutated tip):
+
+| id | site | change | A (own lexer) | B (verify-methods --loose) | C (verify --loose) |
+|---|---|---|---|---|---|
+| C01 | `hub_commands.rs` `deliver_command_result` | `==` to `!=` | seen | seen | seen |
+| C02 | `hub_ingest.rs` an ingest gate | `!=` to `==` | seen | seen | seen |
+| C03 | `eviction.rs` `EvictionLog::admit` | `>=` to `>` | seen | seen | seen |
+| C04 | `eviction.rs` `settle_refused` | `!=` to `==` | seen | seen | seen |
+| C05 | `hub_commands.rs` the multi-line literal of `evict_stuck_stream` | a letter | seen | seen | seen |
+| C06 | the same literal | one leading space of the continuation line | seen | seen | seen |
+| C07 | `hub_types.rs` the multi-line literal of `PublishGate::run` | the space before the backslash | seen | seen | seen |
+| C08 | the same literal | one more leading space of the continuation line | seen | seen | seen |
+| C09 | `hub_publish.rs` | a space in the `what` literal of `publish_to_redis_bounded` | seen | seen | seen |
+| C10 | `tunnel_guard.rs` | a dot in the warning of the `Drop` | seen | seen | seen |
+| C11 | `grpc_modes.rs` (unmoved root) | a letter in a multi-line literal | seen | seen | seen |
+| C12 | `hub_commands.rs` | one letter of a doc comment of a moved method | seen | seen | seen |
+| C13 | `hub_types.rs` | a digit appended to a moved constant | seen | **missed** (a methods verifier, by design) | seen |
+| C14 | `hub_ingest.rs` | `==` to `!=` in a hub_ingest method | seen | seen | seen |
+
+14 canaries (the brief asks 10): **chain A 14 / 14, chain C 14 / 14, chain B 13 / 14** (it compares members and cannot see a constant), so every canary is seen by at least two chains. The multi-line literals of the moved code are the two of `hub_commands.rs` / `hub_types.rs` (the other literals of the F1 class of G1g QA are in methods that stay in the root until d5 to d7: C11 is one of them, as a control).
+
+### 2. Visibility, word by word (the big risk)
+
+**The 110 words** (found by the token diff of chain A): 24 items (eviction 5, hub_types 18, tunnel_guard 1), 63 fields (hub_types 44, eviction 5, tunnel_guard 14), 23 methods (hub_types 7, eviction 5, hub_commands 5, hub_ingest 3, hub_publish 2, tunnel_guard 1), all `pub(super)`; plus the two `pub(crate) use ...::*;` lines of the root (`hub_types`, `tunnel_guard`) and the plain `use eviction::*;`.
+
+**Is each needed?** Yes, every one: the words were taken out again in rounds on a copy (`strip_words.py`, `cargo check -p vezha-backend --all-targets`), the compiler's errors read: items (24 removed): all 24 names in `E0425` / `E0433` / `E0422` / `E0432` errors; fields (63 removed): 55 in `E0616` of the first round and the other 8 (`RefusalLogGate.gate`, 5 of `TunnelGuard`, 2 of `RemoteSessionGuard`) in a second round (`E0451` of the struct literals and the one `E0616` the first round did not reach: the privacy pass of the struct literals runs after the typeck errors); methods (23 removed): all 23 in `E0624` (`ViewerCounts::new`, `PublishGate::new`, `EvictionLog::new` and `LiveSessionCounts::add` are called from the root: `AgentHub::with_flap_limit` (the `EvictionLog` and the two `PublishGate`s), `get_viewer_counts`, `count_live_sessions`; the three `new` could not be told apart in the short error text and were checked by their call sites); the two `pub(crate)` globs made plain: 21 names `E0603` (`TunnelGuard`, `HubErrorKind`, `TunnelOutVerdict`, `AGENT_STUCK_ERROR` ... are named by `crate::grpc_modes::` paths outside the module). No unneeded word: **0 of 110**.
+
+**Does each equal the previous reach?** `pub(super)` in `grpc_modes::x` reaches `grpc_modes` and every descendant, which is what the private item, field or method of the root reached. Proved on the compiler, not by the rule: **differential probes** (`gen_probes.py`, `probe_cmp.py`). The names come from the six new files (57 items, 91 named fields incl. the 28 that were `pub` or `pub(crate)` already, 58 inherent methods and associated functions incl. the 32 methods of `AgentHub` in the three method files); each is named by one line of a probe module, the same text in five places (a module of the crate root, one in `http`, one in `bootstrap`, a sibling child of `grpc_modes`, a grandchild `agent_stream::..`), three categories (items by `use crate::grpc_modes::NAME`, fields by `&v.field`, methods by the path `crate::grpc_modes::T::m`), compiled with `cargo check -p vezha-backend --tests` against the `main` tree and against the tip tree: **1 030 probe x place outcomes, error code by error code**.
+
+* **Outside `grpc_modes` (crate root, `http`, `bootstrap`: 3 places x 206 probes = 618 outcomes): no probe changes from error to ok, and only 6 probes change their code** (18 outcomes): the four private items `PUBLISH_PAUSE_MAX_FACTOR`, `REFUSAL_LOG_INTERVAL_MS`, `PublishPause`, `remove_own_entry` and the two private fields of `PublishPause` (`until`, `streak`) say `E0603` (private) before and `E0432` / `E0425` (unresolved: a private item of a child is no name of the glob) after, from each of the three places: **denied in both**. Everything else is identical: 81 probes `ok` in both (the `pub` / `pub(crate)` names reached by `crate::grpc_modes::NAME`), the others `E0603` / `E0616` / `E0624` in both. **No widening**: no name, field or method is reachable from outside `grpc_modes` that was not; **no name is newly `pub(crate)`-reachable through the globs** (the `pub(super)` items that `pub(crate) use hub_types::*;` re-exports stay at `pub(super)`: `E0603` from outside, the same as before).
+* **Inside (a sibling child and a grandchild: 2 places x 206 probes = 412 outcomes): 15 probes narrow (30 outcomes), no widening.** What is private in a moved file is now private to THAT file, where it was private to the root and so visible to every descendant: the items `PublishPause`, `PUBLISH_PAUSE_MAX_FACTOR`, `REFUSAL_LOG_INTERVAL_MS`, `remove_own_entry`, the fields `PublishPause.until` / `.streak`, `PublishGate.pause`, `ClosedBatchInFlight.0`, `EvictionLog.max` / `.last_sweep`, the methods `RefusedStream::is_open`, `EvictionLog::prune` and the three private methods of `hub_commands.rs` (`send_to_agent`, `evict_stuck_stream`, `await_result`). The tree compiles, so none was used from another file: narrowing is safe and is a one-way door (a later cut that needs one of them gets a compiler error and one more word, never a silent widening).
+* **Struct literals from a sibling child** (`hub_ingest.rs` naming a `hub_types` struct): allowed before and after (same parent); **from outside `grpc_modes`**: the type is unnameable for the 24 `pub(super)` items, and for the `pub` / `pub(crate)` types with `pub(super)` fields (`TunnelGuard`, `StreamRegistration`, `ViewerCounts` ...) the probes of the fields say `E0616` in both trees (the struct-literal check `E0451` is the same predicate).
+
+**Per word table** (all rows: `pub(super)`, needed: yes, reach before = after = `grpc_modes` and descendants, outside-probe result before = after):
+
+| file | items |
+|---|---|
+| `eviction.rs` | `FlapVerdict`, `session_evicted_message`, `stop_message`, `EvictionLog`, `RefusedStream` |
+| `hub_types.rs` | consts `INPUT_MODE_REPUBLISH_INTERVAL`, `INPUT_MODE_UNPUBLISHED`, `NATS_SESSIONS_PER_SERVER_MAX`, `NATS_SESSION_ID_MAX`, `TUNNEL_CLOSED_PUBLISH_BOUND`; `fn tunnel_out_requires_owner_from_env`; structs `ClosedBatchInFlight`, `ClosedTunnel`, `NatsSession`, `PublishGate`, `RefusalLogGate`, `RemoteSession`, `StallSignal`, `SweptTunnels`, `TunnelEntry`, `TunnelRelayCounters`; types `AgentTx`, `CommandWaiter` |
+| `tunnel_guard.rs` | `TunnelHandle` |
+
+| file | struct | fields | the fields |
+|---|---|---:|---|
+| `eviction.rs` | `EvictionLog` | 2 | by_server, refused |
+| `eviction.rs` | `RefusedStream` | 3 | generation, tx, cancel |
+| `hub_types.rs` | `ClosedTunnel` | 3 | session_id, generation, stop_cmd |
+| `hub_types.rs` | `NatsSession` | 4 | server_id, generation, input_mode, reported_mode |
+| `hub_types.rs` | `PublishGate` | 1 | bound_ms |
+| `hub_types.rs` | `RefusalLogGate` | 2 | origin, gate |
+| `hub_types.rs` | `RemoteSession` | 2 | server_id, kind |
+| `hub_types.rs` | `RemoteSessionGuard` | 2 | sessions, id |
+| `hub_types.rs` | `StallSignal` | 3 | closed, wake, session_over |
+| `hub_types.rs` | `SweptTunnels` | 2 | closed, nats_sessions |
+| `hub_types.rs` | `TunnelEntry` | 8 | server_id, generation, tx, stream_ended, stall, stop_cmd, kind, input_mode |
+| `hub_types.rs` | `TunnelRelayCounters` | 17 | log_foreign, log_start, log_out, published, refused_foreign, refused_unknown, start_refused, out_wrong_owner, out_malformed, out_unattributed_refused, out_legacy_accepted, closed_published, closed_batches_in_flight, out_closed_unattributed_ignored, stalled_closed, nats_publish_dropped, redis_publish_dropped |
+| `tunnel_guard.rs` | `TunnelGuard` | 7 | senders, session_id, stream_ended, stall, server_id, generation, input_mode |
+| `tunnel_guard.rs` | `TunnelHandle` | 7 | session_id, tx, own, stall, generation, stop_cmd, free |
+
+Methods (23, all `pub(super)`): `EvictionLog::{admit, new, remember_refused, settle_refused, sweep}`, `AgentHub::{deliver_command_result, fail_command_waiters, send_bounded, send_payload, sender_of}` (`hub_commands.rs`), `AgentHub::{bind_ingest_gate, ingest_drop_reason, unbind_ingest_gate}` (`hub_ingest.rs`), `AgentHub::{publish_to_nats_bounded, publish_to_redis_bounded}` (`hub_publish.rs`), `ClosedBatchInFlight::start`, `LiveSessionCounts::add`, `PublishGate::{new, run}`, `RefusalLogGate::permit`, `StallSignal::signal`, `ViewerCounts::new` (`hub_types.rs`), `TunnelHandle::of` (`tunnel_guard.rs`).
+
+**Bisectability** (`bisect.sh`): `cargo check -p vezha-backend --all-targets --locked` on a `git archive` of each of the five code commits in one tree (touched after each extract): `5d17702e` (d0), `1a867bfd` (d2), `5119c188` (d3), `a66ec823` (d4), `4068a0f3` (d1): **all exit 0, 0 warnings, 0 errors** (60 to 74 s each). The intermediate commits compile; the arch gate is red on d0 (+32 lines) and the improvements of d2 to d4 are not locked in before `5a8bba2f`: the dev's deviation, stated by the dev, accepted (section 6).
+
+### 3. Shadowing, globs and the exemption
+
+**The globs.** The root has nine glob imports of children now: `enrolment`, `nats_dispatch`, `agent_stream`, `services`, `util` (G1c to G1f), `hub_types`, `tunnel_guard`, `eviction` (G1h) and the test-only `policy_probes`. Names defined at the top level of the nine children, found by my splitter (`globdup.py`): **179 names, 0 defined by more than one child, 0 that the root also defines**: no `E0659` can arise from a use of any of them and no root item silently shadows one (the item check of the dev's guard says the same for the 8 non-test globs).
+
+**The exemption** (`glob_names_met_elsewhere`: a direct child of the root whose `use` statement is exactly `use super::NAME;` is not an import of NAME; the dev added it because `command_waiter_guard.rs` says `use super::CommandWaiter;`). Why it is sound: in a direct child `super` IS the root, so the statement names what the root calls NAME, the glob's item itself; an item of that name in the root, which would make it another one, is found by the item check of the same loop; two globs that both export the name make the statement a compile error (`E0659`). Attacked on planted text by the QA test `qa_the_one_name_use_super_exemption_is_the_direct_child_form_and_nothing_else` (shape of the dev's `run(root, sibling)`): **exempt**: the one-name form, spaced (`use  super::Kept ;`), re-exported (`pub(crate) use super::Kept;`), under an attribute on its own line, two exempt statements in one file. **Still reported** (exactly once each): a grandchild (`grpc_modes/sib/deep.rs`, where `super` is `sib`), the root itself, the group form `use super::{Kept};`, the spaced path `use super :: Kept;`, `use crate::grpc_modes::Kept;`, `use other::Kept;`, a local `struct Kept;` or `fn shared_name() {}` next to the exempt import. `use super::NAME as X;` is an alias of the glob's item under another name: the reader drops the aliased-away name (the dev's rule since G1c), so it is not reported, which is right (X shadows nothing).
+
+**One survivor of the attack, fixed: G1H-Q1 (low, test helper).** `use_statements` (the reader of the shadow guard) took a `use` as a statement only when nothing but `pub` stood before it on its line: `#[cfg(test)] use other::Kept;` on ONE line was no statement for it, so a named import of a glob name written that way was invisible to the guard (pre-existing since G1c; the dev's three new globs made the guard cover 49 + 5 + 3 more names). The helper now skips attributes on the same line (4 lines); the QA test plants it, red before the fix, green after.
+
+**The position guard minimum, 3 -> 2.** What the floor allows: a method file is exactly `use super::*;` and one `impl AgentHub` (hub_publish.rs: 2 items). The guard `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code` found the scanner reading fewer than the floor and called it broken; with 2 a scanner that loses ONE item of a 3-item file is no longer called broken: the loss is caught by the audit lists of `qa_g1e` instead (each method file states `use super::*;` plus exactly N `impl` blocks, `visibility_of_items`), so the floor is not the only door. The QA test `qa_the_position_guard_sees_an_early_test_module_in_a_two_item_method_file` plants an early test module (`mod early {}`, `mod early;`, the attribute on the same line, no `use` line at all) in a file with ONE impl: found in every spelling, and the clean file is clean (the floor case, two items).
+
+### 4. Impl-block semantics
+
+`impl AgentHub` is now 17 blocks in 5 files plus the 2 other blocks that existed (`agent_frames.rs`, the test helper block of `policy_loop_bound_tests.rs`). The blocks have identical heads (chain A: 16 added heads, each token-equal to `impl AgentHub {`). **Duplicate method names across blocks are `E0592`** (confirmed by the dev on five cuts, and by construction: 95 methods, 95 names, and `cargo check` of d0 to d1 and of the tip passes); trait-impl coherence is untouched (no `impl Trait for AgentHub` anywhere: the two extra blocks are inherent); an inherent method beats a trait method of the same name in any block, so block placement changes no resolution; **the fields of `struct AgentHub` have the same visibility** (the struct and its 31 fields are token-equal in chain A: it is not in the word table; the struct is in the root, its fields are private to `grpc_modes`, and the child `impl` blocks are descendants: they see them, as the test helper block in `policy_loop_bound_tests.rs` always did). **Name resolution in a moved body**: a child sees `use super::*;` (the root's items, explicit imports and glob re-exports, private ones included: a child is a descendant) and its own items; the root saw its own items, explicit imports and globs. A name could change meaning silently only if a child defined or explicitly imported a name that the root resolves differently: the method files define no name (the guard `qa_the_hub_method_files_define_no_name...`), the type files define exactly the names of the moved items (179 names above, no clash with the root), and an explicit `use` in a child other than `use super::*;` would be a named import found by the shadow guard. The compiler plus these three facts leave no silent path.
+
+### 5. Tracing
+
+The four events that change target (the dev's table, re-derived by my own grep of the six files: the event macros of the root fall from 34 to 30, and `hub_types.rs` 1, `hub_commands.rs` 2, `tunnel_guard.rs` 1, the others 0): `evict_stuck_stream` (`hub_commands`), `deliver_command_result` wrong server (`hub_commands`), `PublishGate::run` (`hub_types`), `Drop for TunnelGuard` (`tunnel_guard`); all `warn!`, text, fields and levels token-equal (chain A). **Consumers of the old exact targets**: the repository has three: `tests/e2e/mcp-fs/tests/groups/scan.mjs:63` (`/DEBUG vezha_backend::grpc_modes/`: unanchored, a substring, still matches every child), `scripts/mcp-e2e.sh:190` (`RUST_LOG=info,vezha_backend=debug,vezha_backend::mcp=trace`: a prefix directive) and the pins of the earlier slices; `stack/` (read only) has no filter, no alert rule and no runbook that names a `vezha_backend::` target (`stack.yml`, `stack.env`, `DEPLOY.md`, `vezha-realm.json`); `ci/`, `docker/`, `scripts/`, the frontend and the agent name none. **The D2 golden** (`grpc_ingress_tests/qa_d34d2_trace_expected.txt`) holds 33 `log:` lines: 32 `grpc_modes::policy`, 1 `grpc_modes::util`: none of the four. **Tests that capture these logs**: no test outside the G1h pins mentions any of the four messages (grep of `src/` for the four texts: only the six G1h files, the pin files and the event-form guard), so no existing capture test can have gone silent: the new pins on the real code are the only observers, and the plants of section 7 (a changed message in each event) say whether they are red.
+
+### 6. Guards, anchors, census and plants (in progress: the rows below are the batches finished so far, the verdict block at the end says what is still to come)
+
+Plants are exact text replacements in a COPY of the tip (`/t/plant`, own target `/target/r8g1hq-mut`; `scripts/dev/qa-g1h/plants.py`: it REFUSES a text that does not occur exactly the stated number of times, restores every file any plant touches before each batch, touches every workspace source). Batches: `FIX0` the shadow-guard helper without my fix, `WA` / `WB` / `WC` 15 widenings, `T` the four events, `AN` the anchors, `A` the absence class, the census crates and the arch gate one plant at a time (`--census`), the clippy gate (`--clippy`).
+
+| class | plant | killed by |
+|---|---|---|
+| helper fix (G1H-Q1) | the `use` reader without the attribute skip | my `qa_the_one_name_use_super_exemption_is_the_direct_child_form_and_nothing_else`: red on `#[cfg(test)] use other::Kept;` |
+| widening V01 | field `TunnelEntry.generation` `pub(super)` -> `pub(crate)` | `qa_g1e::qa_the_hub_types_file_has_the_audited_visibility` |
+| widening V02 | method `sender_of` -> `pub(crate)` | `qa_g1e::qa_the_hub_commands_file_has_the_audited_members_and_visibility` |
+| widening V03 | item `FlapVerdict` -> `pub` | `qa_g1e::qa_the_eviction_file_has_the_audited_visibility` |
+| widening V04 | private `remove_own_entry` -> `pub(super)` | `qa_g1e::qa_the_tunnel_guard_file_has_the_audited_visibility`, `qa_g1f` pub counter |
+| widening V05 | the plain `use eviction::*;` -> `pub(crate) use` | **survived every test of the dev**; killed by my `qa_the_root_glob_re_exports_have_exactly_the_audited_visibility` (G1H-Q2) |
+| widening V06 | item `TunnelEntry` -> `pub(crate)` | `qa_g1e` hub_types audit |
+| widening V07 | private `send_to_agent` -> `pub(super)` | `qa_g1e` hub_commands audit + `qa_g1f` pub counter (12 vs 11) |
+| widening V08 | private field `EvictionLog.max` -> `pub(super)` | `qa_g1e` eviction audit |
+| widening V09 | `pub(crate) use hub_types::*;` -> `pub use` | **survived every test of the dev**; killed by `qa_the_root_glob_re_exports...` (G1H-Q2) |
+| widening V10 | `TunnelHandle::of` `pub(super)` -> `pub` | `qa_g1e` tunnel_guard audit |
+| widening V12 | `ingest_drop_reason` -> `pub(crate)` | `qa_g1e` hub_ingest audit |
+| widening V13 | `publish_to_nats_bounded` -> `pub` | `qa_g1e` hub_publish audit |
+| widening V14 | const `NATS_SESSION_ID_MAX` -> `pub(crate)` | `qa_g1e` hub_types audit |
+| widening V15 | `EvictionLog::sweep` -> `pub(crate)` | `qa_g1e` eviction audit |
+| tracing E02 | `command_result from wrong server_id; dropping` -> `dropped` | dev's pin `qa_the_moved_wrong_server_warning_has_the_hub_commands_target` |
+| tracing E04 | `entry not removed` -> `entry kept` | dev's pin `qa_the_moved_tunnel_guard_warning_has_the_tunnel_guard_target` |
+| tracing E01, E03 | one letter of the tail of the stuck-stream message; one extra space in the publish-bound message | **survived the dev's pins** (they check a prefix); killed by my `qa_the_four_moved_warnings_keep_their_whole_call` (G1H-Q4) |
