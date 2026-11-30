@@ -1098,3 +1098,44 @@ fn qa_the_position_guard_sees_an_early_test_module_in_a_two_item_method_file() {
         assert!(after[0].contains("impl AgentHub"), "{after:?}");
     }
 }
+
+/// VEZHA-37 G1h QA (G1H-Q4): the four warnings that changed target keep their WHOLE call (fields, order, message to
+/// the last word). The runtime pins of the dev check the new target and only a PREFIX of the stuck-stream and the
+/// publish-bound messages (`agent stream dropped: a send to it`, the first words of the other), so a change of the rest of
+/// the text, which an operator's alert on the stuck-stream drop may match, survived every test (plants E01 and E03 of
+/// this QA). The text of each call, whitespace squeezed to one space, is stated here once; a rewording is a decision with
+/// an edit here and a line in the release note.
+#[test]
+fn qa_the_four_moved_warnings_keep_their_whole_call() {
+    let files = grpc_modes_production_files();
+    for (path, call) in [
+        (
+            "grpc_modes/hub_commands.rs",
+            r#"warn!( %server_id, generation, timeout_ms = self.agent_send_timeout_ms.load(Ordering::Relaxed), "agent stream dropped: a send to it found its channel full for the whole bound (the \ agent answers the transport's pings and has stopped reading its stream)", )"#,
+        ),
+        (
+            "grpc_modes/hub_commands.rs",
+            r#"warn!( %command_id, %from_server_id, expected = %expected, suppressed, "command_result from wrong server_id; dropping", )"#,
+        ),
+        (
+            "grpc_modes/hub_types.rs",
+            r#"warn!( what, total, bound_ms = bound.as_millis() as u64, pause_ms = pause_for.as_millis() as u64, "a publish held the agent stream for the whole bound (the server is wedged or down); \ it is dropped and these publishes of the agent streams pause", )"#,
+        ),
+        (
+            "grpc_modes/tunnel_guard.rs",
+            r#"warn!( session_id = %session_id, "TunnelGuard dropped outside a tokio runtime; entry not removed", )"#,
+        ),
+    ] {
+        let text = files
+            .iter()
+            .find(|(candidate, _)| *candidate == path)
+            .unwrap_or_else(|| panic!("the corpus holds {path}"))
+            .1;
+        let squeezed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            squeezed.matches(call).count(),
+            1,
+            "{path} does not hold exactly one `{call}`"
+        );
+    }
+}

@@ -791,3 +791,61 @@ fn qa_the_hub_method_reader_sees_every_fn_and_skips_comments() {
         sorted(vec!["private impl", "private use super"])
     );
 }
+
+/// VEZHA-37 G1h QA (G1H-Q2): the visibility of the root's own glob lines. The audits above pin every item and word of the
+/// children, but a glob re-export takes the lower of its own visibility and the item's, and nothing pinned the root's
+/// lines themselves: `pub(crate) use hub_types::*;` made `pub use` and the plain `use eviction::*;` made
+/// `pub(crate) use` both passed every test of the tree (plants V05 and V09 of this QA; in a binary crate neither reaches
+/// anything more today, in a library crate or after one `pub(crate)` item in `eviction.rs` they would). Every
+/// `use child::*;` line of the root, with its visibility word and the `#[cfg(test)]` above it, is a decision with a
+/// line here (a later cut that adds a glob adds its line).
+#[test]
+fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
+    let mut found = glob_reexport_lines(production_of("grpc_modes.rs"));
+    found.sort();
+    assert_eq!(
+        found,
+        sorted(vec![
+            "#[cfg(test)] pub(crate) use policy_probes::*;",
+            "pub(crate) use agent_stream::*;",
+            "pub(crate) use enrolment::*;",
+            "pub(crate) use hub_types::*;",
+            "pub(crate) use nats_dispatch::*;",
+            "pub(crate) use services::*;",
+            "pub(crate) use tunnel_guard::*;",
+            "use eviction::*;",
+            "use util::*;",
+        ]),
+        "the glob re-exports of the root are not the audited ones (a visibility word on one is a widening no compiler names)"
+    );
+    // the reader on planted text: the word, the attribute above and a `use` that is no glob
+    let planted = "#[cfg(test)]\npub(crate) use a::*;\npub use b::*;\nuse c::*;\nuse d::E;\n// pub use f::*;\n";
+    assert_eq!(
+        glob_reexport_lines(planted),
+        vec![
+            "#[cfg(test)] pub(crate) use a::*;",
+            "pub use b::*;",
+            "use c::*;"
+        ]
+    );
+}
+
+/// Every `use path::*;` line of `text` (comments and literals blanked), with its visibility word as written and a
+/// `#[cfg(test)] ` prefix when that attribute is the line above it, in file order.
+fn glob_reexport_lines(text: &str) -> Vec<String> {
+    let blanked = blank_comments_and_literals(text);
+    let mut found: Vec<String> = Vec::new();
+    let mut previous = "";
+    for line in blanked.lines().map(str::trim) {
+        if line.ends_with("::*;") && (line.starts_with("use ") || line.starts_with("pub")) {
+            let test_only = if previous == "#[cfg(test)]" {
+                "#[cfg(test)] "
+            } else {
+                ""
+            };
+            found.push(format!("{test_only}{line}"));
+        }
+        previous = line;
+    }
+    found
+}
