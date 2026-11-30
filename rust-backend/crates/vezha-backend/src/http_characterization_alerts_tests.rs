@@ -91,6 +91,7 @@ mod d33_d1_tl;
 mod pg1_favorites;
 mod pg1_favorites_port;
 mod pg2a_clusters_golden;
+mod pg2a_wire_status;
 mod qa_pg1q;
 mod qa_vezha125;
 mod qa_vezha33;
