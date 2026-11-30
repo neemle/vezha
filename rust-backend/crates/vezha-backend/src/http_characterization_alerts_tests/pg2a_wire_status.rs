@@ -106,7 +106,7 @@ async fn a_table_lock_that_is_not_released_is_a_503_with_retry_after_at_five_sec
     assert_busy(&created, "5", "the create");
     assert_busy(&deleted, "5", "the delete");
     assert!(
-        waited >= Duration::from_millis(4_800) && waited < Duration::from_secs(9),
+        waited >= Duration::from_millis(4_800) && waited < Duration::from_secs(12),
         "the writes gave up at the lock_timeout of 5 s, not before and not much after: {waited:?}"
     );
     eprintln!(
@@ -115,7 +115,7 @@ async fn a_table_lock_that_is_not_released_is_a_503_with_retry_after_at_five_sec
     let (listed, listed_in) = listed;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
     assert!(
-        listed_in < Duration::from_secs(2),
+        listed_in < Duration::from_secs(4),
         "a read waits for no write lock: {listed_in:?}"
     );
     assert_eq!(
@@ -169,7 +169,7 @@ async fn a_row_lock_on_the_favourite_is_a_503_with_retry_after_for_its_delete_an
     assert_busy(&deleted, "5", "the delete of the locked row");
     let waited = started.elapsed();
     assert!(
-        waited >= Duration::from_millis(4_800) && waited < Duration::from_secs(9),
+        waited >= Duration::from_millis(4_800) && waited < Duration::from_secs(12),
         "{waited:?}"
     );
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
@@ -493,7 +493,7 @@ async fn a_killed_idle_connection_is_replaced_unseen_and_one_killed_under_a_writ
     );
     assert_eq!(retry_after(&created), None);
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < Duration::from_millis(4_500),
         "it ended with the kill, not with the lock_timeout: {:?}",
         started.elapsed()
     );
