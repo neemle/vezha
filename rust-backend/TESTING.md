@@ -44805,3 +44805,245 @@ placed between "Unit tests (no database)" and "Start disposable Postgres". Measu
 * **Hook-blocked leftovers: none.** Refused by the guard and redone another way (not worked around): commands that named `git` next to another command in one line (the worktree guard: "too complex to verify": split into plain, separate commands, or the work moved into script files); a command whose heredoc held Perl lines starting with `$` and a `sed` script ending in `$/` (the CRR-3 "unresolved indirection": redone with the editor tools and script files); and a `ls -d /target/r8i15*` next to an `rmdir` (the CRR-3 "recursive or wildcard deletion": redone as two plain commands with no wildcard). No history rewrite, no `git commit --amend`, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no recursive or wildcard `rm`, no `git restore` or `checkout --` (the plants were put back by `cp` from a copy, then compared), no branch deletion, no `git stash drop`.
 * **Not run**: GitHub CI (quota), the production musl image, `check-conformance-changes.sh` against a real merge base, `audit-gate.sh` (no dependency change), `test-export-standalone-qa.sh` and `test-db-capacity.sh` (red in a container on main already). The db tier was run once (before the census commits, which touch one adapter test file and no database test); the plain tier, the gates and the guards were run again on the final code tree, and `check-ci-guards.sh` x10, `export-standalone.sh --check-only`, `fmt-gate.sh`, `arch-gate.sh` and `test-ci-guard-calls.sh` once more on the tree with this section.
 * **One thing that did not behave as the orchestrator's list expected** (reported plainly): the O2b and O4b branches did NOT conflict in `check-ci-guards.sh` and `ci.yml` (neither side touched them: the guard lines and self-test steps came with the earlier O2 and O4 slices) nor in `adapter-redis-tests.sh` and `adapter-smtp-tests.sh` (each side touched only its own); the real conflicts were the nine files of the O4b merge, and the two defects git could not see (section 1).
+
+## VEZHA-37 G1g
+
+Slice G1g of VEZHA-37 = **step d0 of the `AgentHub` cut**: the `split-impl` capability of the move tool (`scripts/dev/move-region.py`), with its inverse, its method-level verifier, its self-test, its plants and the reviewed group spec of the hub. **A TOOLING slice: no production Rust is edited or moved, no `.rs` file differs from main, no test of the crate is added or removed, no floor changes** (plain 3430 / db 2024 / agent 786 / rdp 81, clippy backend 124 in 36, arch 5527 in 202 stay as they are: nothing in `cargo test`, clippy or the arch gate reads `scripts/dev`). Branch `run8-g1g`, cut from `refactor/backend-hexagonal` (`d03b0896`: G1f and its QA merged). Nothing is pushed; no tracker ticket; `stack/` and `.claude/` untouched; the parallel O1b dev (NATS call sites) edits Rust sources, this slice does not. Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no `--amend`.
+
+Environment: the host has no Python (the Windows Store stub), so every tool and self-test run below was in a container of `vezha165-live:1` (Python 3.13.5, Rust 1.100.0), the worktree mounted read-only, `python3` with the stdlib only. The one compile check (trial (c)) used `/target/r8g1g` (one tree, `cargo clean --target-dir` after), a tree laid out from a `git archive` of `d03b0896` (`rust-backend proto ci agent scripts stack docker client.lock proto.lock`: a first tree without `stack/` and `docker/` died on two `include_str!` of the test targets, which hides the type check of the tests), CARGO_HOME `/cargo-home`, offline, `--locked`.
+
+### 1. What changed
+
+| file | what |
+|---|---|
+| `scripts/dev/move-region.py` | the mask lexer gets an optional `info` argument (newlines inside block comments, unterminated literals; the old callers do not pass it: the ordinary `index` / `move` / `verify` are byte-for-byte what they were, one clamp added: a string that ends in a lone backslash at the end of the file no longer raises `IndexError`); new sub-commands `methods`, `split-impl`, `merge-impl`, `verify-methods`, `set-vis` (about 1 000 lines: the file is 1 625 lines, stdlib only, one file) |
+| `scripts/dev/test-move-region.py` | the self-test: **206 cases** (stdlib `unittest`, subprocess for the exit codes, in-process for the pure functions); `MOVE_REGION_TOOL=` points it at a mutated copy |
+| `scripts/dev/test-move-region-plants.py` | the plants: 25 text mutations of the tool, each must turn the self-test red |
+| `scripts/dev/agenthub-split.spec` | the reviewed group spec of `impl AgentHub` (93 methods, six groups, every method named) |
+| `rust-backend/TESTING.md` | this section |
+
+The mover had no self-test and is not run by any CI script (`grep -r "move-region\|scripts/dev" scripts/ci .github ci` is empty), so **no CI step is added** and item 15 of `check-ci-guards.sh` (the self-tests of the CI scripts) is untouched: `check-ci-guards.sh` run in the container: `OK: 3 guard steps ... 13 self-test steps (item 15) ...` (its conformance sub-check says SKIPPED there: the worktree's `.git` is a file the container cannot follow, as in every earlier review; nothing under `proto/` changed).
+
+### 2. Design of the new commands
+
+All of them work INSIDE one `impl` block, which the item mover (whole top-level items) and the item verifier (hash per item) cannot see. `--impl` is the head text (`"impl AgentHub"`, whitespace-insensitive, attributes and docs above it are not part of it) or the mover's `impl:Type`; a trailing `#n` / `--nth n` picks the nth matching block. The lexer is the existing `mask()`; the member scanner reads the MASK (comments blank, string / char interiors `_`), so a brace in a string, a raw string, a char literal, a comment, a doc comment or an attribute is never code, `'a` is a lifetime, and a nested `impl` inside a function body is at depth 2 and never a member.
+
+* **The unit.** A member (`fn`, `const`, `type`; qualifiers `pub(..)`, `async`, `unsafe`, `const`, `extern "C"`, `default`; raw identifiers) owns a UNIT: the blank lines, the comment lines, the doc comments and the attributes above it, up to the line on which it ends (a trailing comment on that line included). So **blank lines and comment lines between methods attach to the FOLLOWING method**, a `#[cfg(..)]` / `#[allow(..)]` / `#[must_use]` / `///` above a method travels with it (the cut is above them, never between them and the method), and the comments before the closing `}` stay with the last member. The units tile the body exactly.
+* **Cut.** `split-impl` closes and reopens: at a cut the text `}` EOL EOL `<head>{` EOL is INSERTED, where `<head>` is the text from the start of the impl item (its attributes, doc comments, comments, `impl<..> Type<..> where ..`) up to its `{`, **verbatim** (the same bytes for every new block, generics, lifetimes and where clause included) and `}` is the original closing line (a trailing comment on it too). Nothing else is touched: `new.replace(inserted, "") == original` is a self-test assertion for every fixture and every subset of cut points. The line terminator of the inserted text is the one of the head line (CRLF files stay CRLF, no bare LF appears; mixed files round-trip).
+* **Modes.** Default **runs**: one block per maximal run of equal groups in file order, no method moves (for the hub: 17 blocks; this is also what `--at NAME` (cut before NAME, repeatable) and `--every` (one block per member) produce). `--regroup`: one block per group, members moved (placed together, in group order of first appearance); it needs `--order-out FILE` (the original member order, for `merge-impl --order`). Groups come from `--spec FILE` (`impl: HEAD`, `rest-group: NAME`, `name: method a..b ...`, `#` comments, an indented line continues the group above), `--group NAME=m1,m2,a..b` (repeatable), `--rest-group NAME` (the leftover group). A range `a..b` is every member from a to b in file order.
+* **Members that are not methods.** Associated `const` and `type` are members like any other (addressable by name, cut by `--at`, kept whole, including `const F: fn() = || {};` and `const X: u8 = { 1 };`). A **macro invocation in the impl body** (`gen_methods!(..)`, `macro_rules!`) is REFUSED: it may generate methods the tool cannot name. A **trait impl** is refused (two blocks of one trait for one type do not compile); `set-vis` skips and refuses it. An inherent `impl<T>` with where clauses is fine: the head is copied, nothing is interpreted.
+* **`--tidy`.** A unit keeps the blank lines that open it, so a new block would start with a blank line after `{`, which rustfmt removes (measured on the hub: the exact split of 17 blocks makes **16** `cargo fmt --check` diffs, one per new block). `--tidy` moves those `n` blank lines into the gap between the blocks (`}` EOL*(n+1) `<head>{`); the result is rustfmt-clean (**0 diffs**, 17, 93 and 6 blocks) and `merge-impl --tidy` is its exact inverse; a whitespace-only blank line makes `--tidy` refuse (the default mode takes it). `merge-impl --tidy` is also the exact inverse of the DEFAULT split after `cargo fmt` has run over it (measured: exact split, `cargo fmt`, `merge-impl --tidy`: byte-identical to the original); the exact merge of a formatted file is not.
+* **Verification before the write.** `split-impl` verifies its own result, and only then writes it (temp file in the same directory, `fsync`, `os.replace`, the mode kept; the temp file is removed on any failure; `--order-out` is written after, also atomically): (1) the new run has exactly the planned blocks with exactly the planned members, (2) every new block's head and closing are byte-identical to the original's, no layout flag, (3) every OTHER top-level item of the file has the same text, (4) `verify-methods` of the original block against the new blocks says 0 differing (order ignored for `--regroup`), (5) **`merge-impl` of the result gives the ORIGINAL BYTES**. Any failure is a refusal: exit 2, nothing written.
+* **`merge-impl`** (the inverse): the run of ADJACENT blocks of one head (consecutive items, identical head text, identical closing, the gap exactly EOL EOL, or with `--tidy` any number of EOLs) becomes one block; `--nth K` starts the run at the Kth matching block, `--count N` takes exactly N (a split followed in the file by an originally separate block of the same head would otherwise be joined with it: say `--count`; the split's summary prints `blocks=N first_block=K`); `--order FILE` / `--order-names a,b,c` put the members back in their original order after `--regroup` (every member exactly once, else a refusal). Without a list the members keep the order found.
+* **`verify-methods`** (what the item verifier cannot be): `--before` and `--after` are a file or a source tree; every TOP-LEVEL impl block of every `.rs` file (inherent and trait, optionally only `--impl HEAD`) contributes its members as `(impl head, member name, normalised unit text)`. The text normalisation collapses whitespace outside string literals per line and drops empty lines, **keeps line breaks** (a `//` comment ends there) and keeps everything else: comment words, doc lines, attributes, visibility. Differences are classified and listed: `CHANGED` (same head and name, other text: the first differing line is shown), `REMOVED`, `ADDED` (the multiset: a duplicated method counts), `ORDER` (equal multisets, other sequence: the position of the first difference; `--ignore-order` for blocks moved between files), and `VISIBILITY` (the two texts are equal once the visibility word of the member itself is removed: counted as a difference unless `--allow-visibility`, always listed). `--loose` is the verifier's rustfmt-proof form. Exit 0 = no difference, 1 = a difference, 2 = unreadable input (an impl whose members the scanner refuses, a missing path; `--skip-unreadable` lists and skips such blocks for whole-tree runs). **Impls nested in a function body or in an inline `mod` are not top-level blocks: they are inside the text of their enclosing method / are not read** (a known limit, noted in the docstring).
+* **`set-vis`**: puts a visibility word in front of named members of every block of a head (`--names a,b --vis pub(super)`): the compiler's words of a slice, kept apart from the move as the G1f recipe says (`move --no-vis`, then the words the compiler names). A member that already has the word is left alone, another word needs `--replace`, an unknown name needs `--skip-missing`; it verifies itself with `verify-methods --allow-visibility` (every edit and nothing else) before the atomic write.
+* **`methods`**: lists the blocks and members of a head (`--spec` adds the group of each member, `--brief` one line per block); `--blocks-of GROUP` prints the mover selectors `impl:AgentHub#k,..` of the blocks that hold only members of that group (needs a spec with explicit names, no ranges: the blocks may have moved apart), so the argument of the mover's `--items` for one slice is computed, not counted by hand.
+* **Output.** Every impl command prints what it did (blocks created with member and line counts) and ends with one machine-checkable line: `SUMMARY split-impl status=ok file=.. impl='..' mode=runs|regroup blocks=17 members=93 groups=6 first_block=1 lines_before=.. lines_after=.. tidy=.. verify=ok roundtrip=ok`, `SUMMARY merge-impl ..`, `SUMMARY verify-methods status=ok|differ before_blocks=.. before_methods=.. after_blocks=.. after_methods=.. differing=.. changed=.. removed=.. added=.. visibility=.. order=same|differs|ignored skipped=..`, `SUMMARY set-vis ..`. Exit codes: 0 ok, 1 `verify-methods` found a difference, 2 refused (stderr: `move-region: REFUSED: ..` and `nothing was written`).
+* **Idempotence.** DECIDED: a second run with the same spec is a **refusal** (the head now matches 17 blocks: `say --nth K`) and writes nothing; `--nth 1` with the same spec refuses too (block 1 holds only part of the methods: an unknown name). Tested on a synthetic file and on the real hub.
+
+### 3. Refusal table (every row is a self-test case that also asserts the file is byte-identical afterwards and no stray file is left)
+
+| condition | message names | exit |
+|---|---|---|
+| unknown method (in a group, a range end or `--at`); a name that exists only inside a nested `impl` of a fn body | the names | 2 |
+| a method listed twice (in one group, in two groups, overlapping ranges, `--at` twice) | `listed twice` | 2 |
+| a method in no group and no `--rest-group`; `--rest-group` named like a group; an empty group; no spec at all | `in no group`, `also a named group`, `no methods`, `no group spec` | 2 |
+| a backwards range; `--at` the first member (an empty block); the spec yields one block (a no-op) | `backwards`, `empty block`, `nothing to split` | 2 |
+| a second split with the same spec / several blocks match | `--nth` | 2 |
+| `--nth` out of range; no impl matches; `--impl` missing | | 2 |
+| a trait impl | `it cannot be split` | 2 |
+| a macro invocation or `macro_rules!` in the impl body; any other member the scanner cannot place (`use`) | `macro invocation`, `cannot place` | 2 |
+| duplicate member names (a `cfg`-gated twin, a macro-made name) | `duplicate member names` | 2 |
+| an unterminated string, raw string, char escape or block comment anywhere in the file; a mismatched or never closed bracket | `unterminated`, `mismatched` | 2 |
+| the item parser and the brace matcher disagree on the end of the impl (a const-generic `{ N }` in the head) | `disagree` | 2 |
+| layout the cut cannot be made in: code or a comment after the opening `{`; the closing `}` sharing its line; two members on one line; a one-line impl | `follows the opening`, `shares its line` | 2 |
+| an empty impl | `no members` | 2 |
+| `--regroup` without `--order-out`, or with `--at` / `--every` | `--order-out` | 2 |
+| a bad spec line | `spec line N` | 2 |
+| `--tidy` over a whitespace-only blank line | `whitespace-only` | 2 |
+| the self-check of the result fails (injected) | `self-check` | 2 |
+| a failing `os.replace` / `fsync` (the source stays, the temp file is removed) | `write failed` | 2 |
+| `merge-impl`: not adjacent / not identical / one block only / `--count` too large / several runs without `--nth` / an order list that does not match the members | `adjacent`, `nothing to merge`, `--count`, `--nth`, `--order` | 2 |
+| `verify-methods`: an unreadable impl, a missing path | | 2 |
+| `set-vis`: an unknown or duplicated name, a bad visibility word, a different word without `--replace`, a trait impl | | 2 |
+
+### 4. The self-test (`scripts/dev/test-move-region.py`, 206 cases, about 20 s in the container)
+
+* **Lexer traps** (40 cases `test_lex_*`, each: the member names are right; `--every` and **every subset of the cut points** split to a result that is the original plus ONLY the inserted text; `merge-impl` gives the original bytes; `verify-methods` 0 differing): braces in strings, line and block comments (nested), raw strings (`r#".."#`, `r##".."##`), char literals (`'{'`, `'}'`, `'"'`, `'\''`, `'\\'`, `'\u{7d}'`), lifetimes and labels, `where` clauses and generics, a nested `impl` in a fn body (not cut), closures, async blocks and `async fn`, macro calls with braces (`vec!{}`, `format!("{{}}")`), attributes with braces and strings (`#[cfg(any(feature = "}", test))]`, `#[doc = "}"]`), doc comments with code fences, `/** } */`, unicode (CJK, an accented letter, an emoji) in strings and chars, byte strings and chars, an escaped quote, multi-line strings, `"http://x }"` and `"/* }"` (comment openers in strings), apostrophes in comments, const generics, `impl Trait` returns, `[u8; 4]`, qualifiers (`pub(crate) async unsafe fn`, `const fn`, `extern "C" fn`), associated `const` / `type`, raw identifiers, `pub(in ..)`, a trailing comment on a closing brace, a block comment that opens after a member and ends two lines later, comment lines and blank lines between methods.
+* **The same 40 fixtures with `--tidy`** (`test_tidy_lex_*`): every subset of cuts, no block opens with a blank line, `merge-impl --tidy` gives the original bytes; plus the tidy shape (the expected text exactly), no blank line between methods, two blank lines, a whitespace-only line (refused), CRLF, `--regroup`, the CLI flags.
+* **Extra lexer / layout cases** (10): generics and where clause on the head, attributes and docs above the impl copied to every block, selector forms (`impl A`, `impl A {`, `impl:A`, extra blanks), adjacent methods without a blank line, a comment before the closing brace, units (comments and blank lines attach to the following method), one-line-body methods, `mask(info=)` unterminated and `comment_nl`, the `#n` selector.
+* **Refusals** (39): every row of the table above through the CLI (exit 2, stderr, file bytes unchanged, directory listing unchanged), including the second split of the same file.
+* **Round trips** (18): CLI split then merge byte-identical, the summary line parsed, CRLF (pure and through the CLI), mixed endings, no trailing newline at EOF, the impl as the last thing of the file, neighbours untouched, a trailing comment on the closing brace, `--regroup` with `--order`, the order file, a spec file with ranges, comments and continuation, the leftover group, exhaustive cuts of a mixed fixture, nested split and merge by `--nth` / `--count`, merge refusals.
+* **Atomic write** (6): a failing `os.replace`, a failing `fsync`, the self-check failing, the mode kept, the order file written only on success, a failing merge writes nothing.
+* **`verify-methods`** (28): identical, a one-character edit in a body and in a string literal, whitespace inside a string literal, an attribute dropped / changed / added, a doc edited, a doc line dropped, a comment word edited, whitespace-only changes (0), reordering (exit 1, and 0 with `--ignore-order`), visibility-only change (1 without, 0 with `--allow-visibility`, listed; plus a body change is still 1), a method added / removed / duplicated, a split is 0 differing, moved to another head (1), trait impls, the `--impl` filter, `--loose` against strict, trees and moves between files, a missing path, an unreadable impl (2, and `--skip-unreadable`), an impl inside a fn body, comments between methods.
+* **`set-vis`** (8), **`methods`** (4: listing, `--blocks-of` including after a block moved away, its refusals), **the old commands** (`index`, `verify`, and the mover moving a split block whole: `move --items impl:A#2 --force-kind`), and the committed spec (93 names, six groups of 13 / 16 / 32 / 14 / 14 / 4).
+
+### 5. Real-file trials (a throw-away copy of `grpc_modes.rs` of `d03b0896`; nothing is committed to the Rust tree)
+
+**Trial (a): the QA's 17-run / 6-group split.** The group spec is the committed `scripts/dev/agenthub-split.spec` (reconstructed from the G1e QA section 11 table and the G1f QA trial: **93 methods named**, config 13, registration 16, tunnels 32, ingest 14, commands 14, publish 4; the 17 runs are 12 + 15 + 1 + 8 + 1 + 5 + 2 + 1 + 3 + 12 + 7 + 6 + 1 + 5 + 9 + 4 + 1 methods; the block sizes below reproduce the QA's file sizes to the line). On the `grpc_modes.rs` of `d03b0896` (4 353 lines, `impl AgentHub` at lines 1175 to 3507: 2 333 lines, 93 members):
+
+    split-impl --spec agenthub-split.spec  ->  17 blocks, 93 members, 6 groups, 2333 -> 2381 lines (16 cuts x 3 inserted lines), the file 4353 -> 4401
+    verify-methods (the file, impl AgentHub)       before 1 block 93 methods, after 17 blocks 93 methods, 0 differing, order same
+    verify-methods (every impl of the file)        before 24 blocks 151 methods, after 40 blocks 151, 0 differing
+    verify-methods (the whole crate tree)          before 468 blocks 1710 methods, after 484 blocks 1710, 0 differing, skipped=0 (no impl of the crate is unreadable for the scanner)
+    verify-methods (tree, --impl "impl AgentHub")  before 3 blocks 95 methods, after 19 blocks 95, 0 differing   [the QA's own numbers]
+    the ordinary item verifier on the same pair    before 11139 items, after 11155 items, 18 differing   [the QA's number: the one split item and its 17 successors]
+    merge-impl                                     17 blocks joined into one, 93 members -> BYTE-IDENTICAL to the original (cmp; sha256 ff387fbd0f95df73..)
+
+* **(a2) `--regroup`** (6 blocks of 13 / 16 / 32 / 14 / 14 / 4 methods, 2 333 -> 2 348 lines, `--order-out`): `verify-methods --ignore-order` 0 differing; with the order checked, exit 1 and `ORDER differs from position 13: impl AgentHub::register -> impl AgentHub::new_with_flap_limit` (the group move is visible); `merge-impl --order` byte-identical.
+* **(a3) `--tidy`**: the exact split makes **16** `cargo fmt --check -p vezha-backend` diffs (a blank line after each new `{`; the original: 0); `--tidy` makes **0** (17 blocks, 2 333 -> 2 365 lines; `--every`: 93 blocks, 2 517 lines, 0; `--regroup`: 6 blocks, 2 343 lines, 0); the tidy round trips (17, 93 and 6 blocks) are byte-identical with `merge-impl --tidy`; the exact split followed by `cargo fmt` and `merge-impl --tidy` is byte-identical too.
+* **Idempotence on the real file**: a second `split-impl` with the same spec: exit 2, `17 impl blocks match 'impl AgentHub' (lines 1175, 1501, ..): say --nth K`, the file unchanged (`cmp`); a head that does not exist: exit 2.
+
+**Trial (b): at EVERY method.** `split-impl --every`: **93 one-method blocks**, 2 333 -> 2 609 lines (the file 4 629), `verify-methods` 93 methods, 0 differing, `merge-impl` byte-identical. As a stress, **a single cut before each of the 92 later methods** (92 separate splits of the original, each merged back): 92 round trips, **0 bad**.
+
+**Trial (c): the ordinary mover into six child files, and the compiler.** `split-impl --spec .. --tidy` (17 blocks), then ONE mover run per group with the selectors that `methods --blocks-of` printed (`config: impl:AgentHub#1,impl:AgentHub#3`; `registration: #1,#3`; `tunnels: #1,#3,#6,#11,#13`; `ingest: #1,#2,#4,#6`; `commands: #1,#2,#3`; `publish: #1`), `move --force-kind --compat "" --header "use super::*;" --no-vis`, six `mod hub_*;` lines in the root:
+
+    root 4353 -> 2025 lines;  hub_config.rs 336 (2 blocks, 13 fns), hub_registration.rs 509 (2, 16), hub_tunnels.rs 947 (5, 32), hub_ingest.rs 174 (4, 14), hub_commands.rs 361 (3, 14), hub_publish.rs 45 (1, 4)
+        [the QA's trial: 947, 509, 361, 335, 174, 45, the root 2027: the same files to the line (config +1: the line of the header), the root 2 lines shorter because the six `mod` lines went in beside the existing ones]
+    verify-methods (original tree vs the tree with the child files, order ignored)   before 3 blocks 95 methods, after 19 blocks 95, 0 differing
+    the ordinary item verifier                                                       before 11139, after 11155 items, 18 differing (the split item and its 17 successors)
+    cargo check --workspace --all-targets --locked, round 1 (1 m 43 s):  101 errors = 100 E0624 + 1 E0599 (policy.rs:648 `no method is_ok for !`, a follow-on), the compiler names 15 words
+    the 15 words (E0624, `method` or `associated function` `x` is private):  bind_ingest_gate, deliver_command_result, end_registration, fail_command_waiters, ingest_drop_reason,
+       notify_replaced_stream, pass_tunnel_gate, publish_end_message, publish_to_nats_bounded, publish_to_redis_bounded, push_collection_config, send_bounded, send_payload, sender_of, unbind_ingest_gate
+    set-vis per file (the words are taken from the compiler's text, not from a call graph)  config 1, registration 3, tunnels 1, ingest 3, commands 5, publish 2 = 15
+    cargo check, round 2 (1 m 13 s):  exit 0, 0 errors, 0 warnings
+    verify-methods --allow-visibility: 0 differing, visibility-only 15 (strict: 15 differing, all `VISIBILITY`)
+    cargo fmt --check on the moved tree: 1 diff = the ORDER of the six `mod` lines I appended (rustfmt sorts them); after the words 4 = that one and 3 signatures the words push over the line width: each slice runs `cargo fmt` in its commit
+
+The QA's figures reproduce exactly (101 errors, 100 + 1, 15 words, round 2 clean). Two things the first runs of this trial taught, kept here because the d-slices will meet them: (1) a tree without `stack/` and `docker/` stops the TEST target at `include_str!` (`stack.env`, `DEPLOY.md`, `vezha-realm.json`) and the type check of the tests, where `notify_replaced_stream` is called, never runs: the compiler then names 14 words, not 15; lay the tree out from a `git archive` that holds them; (2) `notify_replaced_stream` has no `self`, so rustc calls it an `associated function`: a `grep 'method .. is private'` finds 14, which is how the dev's list of 7 and the QA's list of 15 can both look right. `set-vis` takes names, so give it the union of both forms.
+
+### 6. Plants on the tool (the self-test must be RED for each)
+
+`scripts/dev/test-move-region-plants.py` mutates a temp copy of the tool by one text replacement (it checks the old text occurs exactly once) and runs the self-test against the copy; the clean tool first: `SELFTEST cases=206 failures=0`. The ten of the brief, then fifteen more:
+
+| plant | the break | self-test | failing cases | first to fail |
+|---|---|---|---:|---|
+| P01 | the lexer ignores raw strings | RED | 2 | `test_lex_raw_string_hashes` (and its tidy twin) |
+| P02 | the lexer treats `'` as a string start | RED | 18 | `test_lex_byte_strings`, `test_lex_char_braces`, `test_lex_char_double_quote` |
+| P03 | the lexer ignores doc comments (`///` is code) | RED | 34 | `test_lex_apostrophes_in_comments`, `test_lex_attr_doc_attr`, `test_lex_doc_code_fence` |
+| P04 | the cut lands inside an attribute (a unit starts after its attributes) | RED | 14 | `test_lex_attr_braces`, `test_lex_attr_doc_attr`, `test_lex_attr_string_brace` |
+| P05 | the new blocks do not copy the impl head verbatim | RED | 2 | `test_attributes_and_docs_above_the_impl_are_copied`, `test_head_with_generics_and_where` |
+| P06 | an unknown method name is not refused | RED | 2 | `test_unknown_method`, `test_unknown_range_end` |
+| P07 | no atomic write (the file is written in place) | RED | 3 | `test_a_failing_replace_leaves_the_original_and_no_temp_file`, `test_file_mode_is_kept` |
+| P08 | a duplicated method name is accepted | RED | 1 | `test_cfg_gated_duplicate_names` |
+| P09 | `verify-methods` ignores attributes | RED | 3 | `test_attribute_added`, `test_attribute_changed`, `test_attribute_dropped` |
+| P10 | the round trip loses the trailing newline | RED | 121 | `test_lex_apostrophes_in_comments`, `test_lex_array_semicolon`, `test_lex_assoc_const` |
+| P11 | a newline inside a block comment counts as a line end | RED | 2 | `test_lex_block_comment_after_member` (and its tidy twin) |
+| P12 | a trait impl may be split | RED | 1 | `test_trait_impl` |
+| P13 | the inserted text always uses LF | RED | 3 | `test_crlf_file_keeps_every_line_ending`, `test_crlf`, `test_crlf_through_the_cli` |
+| P14 | visibility-only changes are always allowed | RED | 2 | `test_visibility_only_change_needs_the_flag` |
+| P15 | `verify-methods` does not check the order | RED | 2 | `test_reordering`, `test_trees_and_moves_between_files` |
+| P16 | unterminated literals are not refused | RED | 2 | `test_unterminated_block_comment`, `test_unterminated_string` |
+| P17 | the self-check of the split is skipped | RED | 1 | `test_the_file_is_written_only_after_verification_passes` |
+| P18 | `merge-impl` ignores the order list | RED | 4 | `test_merge_refuses_an_order_list_that_does_not_match`, `test_regroup_and_merge_with_order_restores_the_bytes` |
+| P19 | a range may run backwards | RED | 1 | `test_backwards_range` |
+| P20 | an overlap of groups is not refused | RED | 3 | `test_method_in_two_groups`, `test_overlapping_ranges` |
+| P21 | `set-vis` overwrites another visibility word without `--replace` | RED | 1 | `test_same_word_is_a_noop_other_word_is_refused_unless_replace` |
+| P22 | `methods --blocks-of` numbers the blocks from 0 | RED | 2 | `test_blocks_of_prints_the_mover_selectors_of_a_group` |
+| P23 | the tidy inverse restores one blank line whatever the gap | RED | 3 | `test_no_blank_line_between_the_methods`, `test_two_blank_lines_between_the_methods` |
+| P24 | the tidy split leaves the blank lines in the unit | RED | 47 | `test_crlf`, `test_regroup_with_order` |
+| P25 | `--tidy` accepts a whitespace-only blank line | RED | 1 | `test_whitespace_only_blank_line_is_refused` |
+
+Result of the last run (the tool as committed): `PLANTS total=25 survivors_or_errors=0`.
+
+Notes: the first run of the 20 plants left **one survivor**, P12 (a trait impl may be split): the plant was masked by the tool's own self-check, which refuses the trait impl one step later (in the merge of its own round trip) with another message; the test now names the message of the FIRST line of defence (`it cannot be split`) and the plant is red. P04, P05 and P10 corrupt the result and the self-check turns that into a refusal, so the tests fail as errors (`Refusal`), not on silent wrong output; P17 removes the self-check itself and is killed by the test that injects a failing verification. The plants that change what the tool refuses, writes or reports (P06 to P09, P11, P13 to P16, P19 to P25) cannot be caught by any internal verification: the tests are the only guard there.
+
+### 7. The O1b footprint on the hub, measured (what has to wait, and why)
+
+The O1b branch (`run8-o1b`, tip `e7211a86` when this was measured, cut from `7d6a8039`) changes `grpc_modes.rs` in 21 hunks. **The split itself does not conflict with it**: the exact (default, not `--tidy`) `split-impl` of the `7d6a8039` file, then `git merge-file ours base theirs` (ours = the split, base = `7d6a8039`, theirs = the O1b file): **0 conflicts**, and `merge-impl` of the merged file is **byte-identical to the O1b file** (so a split commit may land before O1b, and if O1b lands first on a branch that has already split, `merge-impl`, merge, `split-impl` again is a documented way out: the spec is by name, so it keeps working unless O1b adds or removes a method, in which case the spec is refused until edited). **The cost is in the MOVES**: git does not follow a hunk into a new file, so a block that O1b edited and a slice moved is re-applied by hand (the F8 case of G1f). `verify-methods --before <split base> --after <O1b file> --impl "impl AgentHub" --ignore-order` names exactly the methods O1b changed: **10 `CHANGED`**. The commands (scratch files; `R` as in section 8):
+
+    git show 7d6a8039:$R/grpc_modes.rs > base.rs ; git show run8-o1b:$R/grpc_modes.rs > theirs.rs ; cp base.rs ours.rs
+    python3 scripts/dev/move-region.py --src-dir . split-impl --src ours.rs --spec scripts/dev/agenthub-split.spec     # 17 blocks
+    cp ours.rs merged.rs ; git merge-file merged.rs base.rs theirs.rs ; echo $?                                          # 0 conflicts
+    python3 scripts/dev/move-region.py --src-dir . merge-impl --src merged.rs --impl "impl AgentHub" ; cmp merged.rs theirs.rs     # identical
+    python3 scripts/dev/move-region.py verify-methods --before ours.rs --after theirs.rs --impl "impl AgentHub" --ignore-order      # the 10 CHANGED lines
+
+| group (block of the 17) | methods O1b edits | consequence |
+|---|---|---|
+| `config` (block 1) | `push_collection_config`, `set_nats_for_config`, `ensure_nats_relay` | d5 waits |
+| `registration` (block 2) | `register_relaying`, `deregister_relaying`, `end_registration`, `publish_closed`, `publish_end_message` | d7 waits |
+| `tunnels` (blocks 10 and 15) | `admit_tunnel_out`, `end_session_of_agent` | d6 waits for those two blocks; blocks 4, 7 and 17 (11 of the 32 methods) are untouched |
+| `publish`, `ingest`, `commands` | **none** | d2, d3, d4 do not meet an O1b hunk at this tip |
+
+Outside the hub, O1b edits the `use` at line 10, `struct Registration`, `tunnel_out_requires_owner_from` and `split_tunnel_out_subject` (moved to `nats_dispatch.rs`), `publish_closed_batch`, one field line of `struct AgentHub`, `CleanupParts`, `impl StreamCleanup`, `GrpcRuntimeState` and its `impl`: those parts of d1 and all of d8 wait too. The brief for this slice said "publish / config / registration contain NATS call sites that O1b edits": measured, config and registration do, and so does tunnels; **publish does not at this tip** (its four methods are the NATS and Redis publish BOUNDS, which O1b leaves alone), but it is the closest relative, so d2 is cheap to re-apply by hand (45 lines, 4 methods) if O1b later touches it: the safe order is below. The footprint is a snapshot of a moving branch: run the one command above again before each slice.
+
+### 8. The slicing plan with exact commands (d1 to d8)
+
+Setup for every command (a tree with `python3`; in this repository that is the `vezha165-live:1` container, `python3` is in it):
+
+    R=rust-backend/crates/vezha-backend/src
+    MR="python3 scripts/dev/move-region.py --src-dir $R"
+    SPEC=scripts/dev/agenthub-split.spec
+
+**The 17 blocks of the first split** (file order; sizes are the lines of the exact split): 1 config (12 methods, 325), 2 registration (15, 497), 3 config (1, 9), 4 tunnels (8, 95), 5 registration (1, 11), 6 ingest (5, 77), 7 tunnels (2, 33), 8 ingest (1, 6), 9 commands (3, 113), 10 tunnels (12, 450), 11 ingest (7, 81), 12 commands (6, 128), 13 ingest (1, 9), 14 commands (5, 119), 15 tunnels (9, 300), 16 publish (4, 44), 17 tunnels (1, 68). The block numbers shift as blocks leave the root: never write them by hand, `methods --blocks-of` computes them.
+
+**Step 0, once, before the first impl slice (its own commit, a pure re-grouping, no compile needed to review it):**
+
+    git show <base>:$R/grpc_modes.rs > /tmp/hub-before.rs
+    $MR split-impl --src grpc_modes.rs --spec $SPEC --tidy
+      -> SUMMARY split-impl status=ok ... blocks=17 members=93 groups=6 first_block=1 ... tidy=true verify=ok roundtrip=ok
+    python3 scripts/dev/move-region.py verify-methods --before /tmp/hub-before.rs --after $R/grpc_modes.rs --impl "impl AgentHub"
+      -> 0 differing, order same
+    cargo fmt --check -p vezha-backend            # 0 diffs: --tidy blocks open with the member (the exact split would give 16)
+    # undo, if the base moves (O1b): $MR merge-impl --src grpc_modes.rs --impl "impl AgentHub" --tidy   -> the original bytes
+
+**Every slice d2 to d7 (one group = one mover run = one commit with its words):**
+
+    SEL=$($MR methods --src grpc_modes.rs --impl "impl AgentHub" --spec $SPEC --blocks-of <group>)
+    $MR move --src grpc_modes.rs --to grpc_modes/hub_<group>.rs --items "$SEL" --force-kind --compat "" --header "use super::*;" --no-vis
+    #   add `mod hub_<group>;` in the root, among the other `mod` lines in alphabetical order (rustfmt sorts them)
+    $MR set-vis --src grpc_modes/hub_<group>.rs --impl "impl AgentHub" --names <the compiler's words> --vis "pub(super)"
+    python3 scripts/dev/move-region.py verify-methods --before <the tree before the slice> --after $R --impl "impl AgentHub" --ignore-order --allow-visibility
+      -> 0 differing, visibility-only = the number of words
+    cargo check --workspace --all-targets --locked    # round 1 names the words (E0624, `method` or `associated function` `x` is private); round 2: 0 errors
+    # then the anchors / pins / arch baseline refresh / floors as in G1b to G1f (the arch baseline by scripts/ci/arch-gate.sh --refresh)
+
+The mover appends to an existing file and writes the header once, so a group whose blocks are moved in two slices (tunnels) just calls the mover twice with the same `--to`. Each `--items` list is resolved before anything is removed (the numbers are those of the tree as it stands).
+
+**Rehearsal of the commands below** (mechanics only, no compile: a fresh tree of `d03b0896`, step 0 with `--tidy`, then in the order d3, d4, d2, d1 (the three item moves), d5, d6, d7, d8; `scripts/dev` of this branch): every command ran without a refusal; `methods --blocks-of` printed, as the tree emptied, `ingest: impl:AgentHub#6,#8,#11,#13`; `commands: #7,#9,#10`; `publish: #9`; `config: #1,#3`; `tunnels: #2,#4,#5,#6,#7`; `registration: #1,#2` (the numbers shift, which is why nothing is counted by hand); the words of each slice were put by `set-vis` (2 + 3 + 5 + 1 + 1 + 3 + the d1 and d8 words by the compiler); d1 moved 61, 7 and 6 items (641, 139, 145 lines), d8 the struct with its **31** `pub(super)` fields (the G1e plan said 30: O2b added `redis_publish_failed_log`) and the runtime state; the root fell 4 353 -> 354 lines; at the end `verify-methods --ignore-order --allow-visibility` of the whole sequence: 0 differing, visibility-only 15, and the ordinary `verify`: 18 differing (the split item and its 17 successors).
+
+| slice | group | blocks (initial) | methods / lines | the compiler's words (measured in the trial of section 5) | after O1b? |
+|---|---|---|---|---|---|
+| d1 | value types, eviction types, guards | none (items) | 641 + 139 + 145 lines (61, 7 and 6 items: the mechanics are rehearsed below) | the item and field words by the compiler, as in G1f (`set-vis` is for impl members only) | the parts touched by O1b wait (below) |
+| d2 | `publish` | 16 | 4 / 45 | `publish_to_nats_bounded`, `publish_to_redis_bounded` (2) | not touched at the O1b tip: go, re-measure first |
+| d3 | `ingest` | 6, 8, 11, 13 | 14 / 174 | `bind_ingest_gate`, `unbind_ingest_gate`, `ingest_drop_reason` (3) | **go** |
+| d4 | `commands` | 9, 12, 14 | 14 / 361 | `send_payload`, `send_bounded`, `sender_of`, `fail_command_waiters`, `deliver_command_result` (5) | **go** (not touched by O1b) |
+| d5 | `config` | 1, 3 | 13 / 336 | `push_collection_config` (1) | **after O1b** (3 methods) |
+| d6 | `tunnels` | 4, 7, 10, 15, 17 | 32 / 947 (cut in two files by cohesion, about 400 and 550, to stay far under the 2000-line rule) | `pass_tunnel_gate` (1) | blocks 4, 7, 17 go; **10 and 15 after O1b** (`admit_tunnel_out`, `end_session_of_agent`) |
+| d7 | `registration` | 2, 5 | 16 / 509 | `notify_replaced_stream` (an associated function: the compiler words it `associated function .. is private`, which a grep for `method` misses: it is the 15th word), `end_registration`, `publish_end_message` (3) | **after O1b** (5 methods) and after the re-pointing of the G1b root-event pin |
+| d8 | the struct and the runtime state | none (items) | 191 + 488 lines (the struct is 146 of them) | the **31** fields `pub(super)` by `sed` (the G1e plan said 30: O2b added `redis_publish_failed_log`), not the mover's `pub(crate)` | **after O1b** (a field line of the struct, `GrpcRuntimeState`) |
+
+**Recommended order:** step 0, d3, d4, d2, d1 (the free parts), d6 (blocks 4, 7, 17), then, after O1b merges: d5, d6 (blocks 10 and 15), d7, d1 (the rest), d8. For d6 in two files, move blocks 4, 7, 17 to `hub_tunnels.rs` now and 10, 15 to `hub_tunnel_routing.rs` later (`--blocks-of` works on the spec group, so give the second slice its own `--items` from the numbers `methods --brief` prints, or split the `tunnels` line of the spec in two groups first: the spec is a reviewed text, edit it in its own commit). **d1** (item ranges from `index` at `d03b0896`: re-run `$MR index grpc_modes.rs` first and select by name; the names, not the line numbers, are the selectors):
+
+    $MR move --src grpc_modes.rs --to grpc_modes/hub_types.rs --first-item type:AgentTx --last-item "impl:Drop for ClosedBatchInFlight" \
+         --skip "struct:Registration,fn:tunnel_out_requires_owner_from,fn:split_tunnel_out_subject" --compat "" --header "use super::*;" --no-vis
+    $MR move --src grpc_modes.rs --to grpc_modes/eviction.rs --first-item struct:EvictionLog --last-item fn:stop_message --compat "" --header "use super::*;" --no-vis
+    $MR move --src grpc_modes.rs --to grpc_modes/tunnel_guard.rs --first-item struct:TunnelHandle --last-item "impl:Drop for TunnelGuard" --compat "" --header "use super::*;" --no-vis
+    # after O1b: struct:Registration, fn:publish_closed_batch, fn:tunnel_out_requires_owner_from (and split_tunnel_out_subject where O1b leaves it) to hub_types.rs;
+    #            struct:StreamCleanup, struct:CleanupParts, impl:CleanupParts, impl:StreamCleanup, impl:Drop for StreamCleanup to cleanup.rs
+
+**d8** (after d1 to d7; the struct keeps the fields private to the module tree: `pub(super)` makes them visible to `grpc_modes` and every descendant, which is every `hub_*.rs`):
+
+    $MR move --src grpc_modes.rs --to grpc_modes/agent_hub.rs --first-item struct:AgentHub --last-item struct:RemoteOnDemand --force-kind --compat "" --header "use super::*;" --no-vis
+    sed -i '/^pub struct AgentHub {/,/^}/ s/^    \([a-z_][a-z_0-9]*\):/    pub(super) \1:/' $R/grpc_modes/agent_hub.rs       # the 31 fields; check the count: sed -n '/^pub struct AgentHub {/,/^}/p' $R/grpc_modes/agent_hub.rs | grep -c '^    pub(super) '  -> 31
+    $MR move --src grpc_modes.rs --to grpc_modes/runtime_state.rs --first-item struct:GrpcRuntimeState --last-item enum:TokenFate --force-kind --compat "" --header "use super::*;" --no-vis
+    # the root anchor `enum TokenFate` of the corpus tests is re-pointed in the same commit, as in the earlier slices
+
+The strictest check of every slice is the pair that does not depend on the mover: `verify-methods` (the methods, with the words listed) and the ordinary `verify` (every other item); both read the two trees, and the plain and db tiers, the sorted `-- --list` and the corpus anchors are the same as in G1b to G1f.
+
+### 9. Verification of this slice
+
+* The self-test: **206 cases, 0 failures** (`SELFTEST cases=206 failures=0 errors=0 skipped=0`), run in the container; the plants (section 6): **25 plants, 25 red** (`PLANTS total=25 survivors_or_errors=0`).
+* `scripts/ci/check-ci-guards.sh` (container): `OK ... 13 self-test steps (item 15) ...`; no mover self-test existed to keep green (the mover is not in CI).
+* `git diff --name-only d03b0896..run8-g1g`: `rust-backend/TESTING.md`, `scripts/dev/agenthub-split.spec`, `scripts/dev/move-region.py`, `scripts/dev/test-move-region-plants.py`, `scripts/dev/test-move-region.py` (five paths, nothing else); **no `.rs` file differs from main** (`git diff --name-only d03b0896 run8-g1g -- '*.rs'` is empty), no `Cargo.lock`, no manifest, nothing under `stack/`, `.claude/`, `agent/`, `proto/`, `frontend/`, `ci/`.
+* Floors: **no floor changes** (nothing in `cargo test`, clippy or the arch gate reads `scripts/dev`; plain 3430, db 2024, agent 786, rdp 81, clippy backend 124 in 36, arch 5527 in 202 stay as on main; the trial's `cargo check` is not a floor measurement).
+* The tool's exact behaviour on the real hub is in section 5; none of it is committed (the trial trees are gone, see section 10).
+
+### 10. Leftovers and cleanup
+
+* **Containers** (all `docker run --rm`; nothing of mine is left in `docker ps -a`): `r8g1g-c` (trial (c): the three runs of the tree, the first two ended in the include-path and the `method`-grep findings of section 5), `r8g1g-d` (the `cargo fmt` trials), `r8g1g-f`, `r8g1g-g` (the rehearsal of the d-slice commands), `r8g1g-p` (the plants, twice) and the short unnamed runs of the self-test and of the tool. The `r8o1b-*` containers are the O1b dev's and were not touched. No `docker rm -f`, no volume or builder prune.
+* **Targets**: `/target/r8g1g` (1.4 to 1.8 GiB per tree, the tree was laid out three times) ended each run with `cargo clean --target-dir /target/r8g1g` (`Removed 3998 files, 1.7GiB total`); `ls /target | grep r8g1g` is empty (read from an `alpine:3` container with the volume mounted read-only). Nothing else on the shared volumes was touched. The trial trees lived inside the containers (`/w1` to `/w5`, `/f`) and went with them.
+* **Host**: the private scratchpad (job scripts `trial_ab.sh`, `trial_c*.sh`, `trial_d`..`trial_g`, `flat.sh`, `fmt.sh`, the three `git archive` tarballs of `d03b0896` (30, 33 and 42 MB), their logs and outputs, the O1b merge experiment files, the section drafts of this file, `py.sh`) was deleted one explicit path at a time (`Remove-Item -LiteralPath` over a listing, then the empty directories); the O1b dev's sub-directory of the same scratchpad was not touched. `C:` had 102 GB free before the work and 102 GB after (the stop line is 40 GB). Nothing of the trials is in the repository: the commands of sections 5 and 8 reproduce them.
+* **Hook-blocked, and how it was met (none worked around)**: a command whose command word was a shell variable (`$S/py.sh`, a script with `$f`) was redone with the literal path; `git` with a scratch path given through a variable or a command substitution was redone with the literal path; compound commands that mixed `git` with other commands were split; a `sleep` followed by a command was replaced by an `until` loop in a background job. No history rewrite, no `git commit --amend`, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no recursive or wildcard `rm`, no `git restore` or `checkout --`, no branch deletion, no `git stash drop`. **Hook-blocked leftovers: none.**
+* **Not committed on purpose**: the trial job scripts and their logs; the O1b three-way merge files (reproducible from the two `git show` lines of section 7); `/tmp` stubs.
+* **For the integrator / the dev of d1 to d8**: this branch changes only `scripts/dev/*` and this file, so it merges into any base without a conflict in Rust; no floor moves. The d-slices need `python3` in the container they already use. The spec must be edited (in its own commit) if the hub gains or loses a method before the split is made.
