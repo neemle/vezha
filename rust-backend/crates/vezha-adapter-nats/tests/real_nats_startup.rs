@@ -29,7 +29,11 @@ fn server_url() -> String {
 /// `host:port` of the real server.
 fn server_hostport() -> String {
     let url = server_url();
-    url.split("://").last().unwrap().trim_end_matches('/').to_string()
+    url.split("://")
+        .last()
+        .unwrap()
+        .trim_end_matches('/')
+        .to_string()
 }
 
 struct NoSeal;
@@ -144,7 +148,10 @@ async fn next_within(
     sub: &mut Box<dyn vezha_application::Subscription>,
     within: Duration,
 ) -> Option<vezha_application::BusMessage> {
-    tokio::time::timeout(within, sub.next()).await.ok().flatten()
+    tokio::time::timeout(within, sub.next())
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tokio::test]
@@ -159,30 +166,50 @@ async fn real_nats_a_server_that_starts_later_is_used_without_a_restart() {
     let came_up = Instant::now();
     wait_connected(&bus, Duration::from_secs(6)).await;
     let usable_after = came_up.elapsed();
-    eprintln!("real_nats_startup: started later: connected {usable_after:?} after the server came up");
+    eprintln!(
+        "real_nats_startup: started later: connected {usable_after:?} after the server came up"
+    );
     assert!(usable_after < Duration::from_secs(3), "{usable_after:?}");
 
     // a full round trip on the bus that was made before the server existed: subscribe, publish, and a request with a raw responder
     let subject = Subject::new(fresh("later")).unwrap();
-    let mut sub = bus.subscribe(&SubjectPattern::exact(&subject)).await.unwrap();
-    bus.publish(&subject, Bytes::from_static(b"hello")).await.unwrap();
-    let got = next_within(&mut sub, Duration::from_secs(5)).await.expect("the message came back");
+    let mut sub = bus
+        .subscribe(&SubjectPattern::exact(&subject))
+        .await
+        .unwrap();
+    bus.publish(&subject, Bytes::from_static(b"hello"))
+        .await
+        .unwrap();
+    let got = next_within(&mut sub, Duration::from_secs(5))
+        .await
+        .expect("the message came back");
     assert_eq!(got.payload.as_ref(), b"hello");
 
     let raw = async_nats::connect(server_url()).await.unwrap();
     let service = fresh("svc");
     let mut responder = raw.subscribe(service.clone()).await.unwrap();
     // readiness of the responder's subscription on the server: a message of its own connection comes back
-    raw.publish(service.clone(), Bytes::from_static(b"__ready__")).await.unwrap();
-    assert_eq!(responder.next().await.unwrap().payload.as_ref(), b"__ready__");
+    raw.publish(service.clone(), Bytes::from_static(b"__ready__"))
+        .await
+        .unwrap();
+    assert_eq!(
+        responder.next().await.unwrap().payload.as_ref(),
+        b"__ready__"
+    );
     let raw2 = raw.clone();
     let answering = tokio::spawn(async move {
         let request = responder.next().await.unwrap();
-        raw2.publish(request.reply.unwrap(), Bytes::from_static(b"pong")).await.unwrap();
+        raw2.publish(request.reply.unwrap(), Bytes::from_static(b"pong"))
+            .await
+            .unwrap();
         raw2.flush().await.unwrap();
     });
     let reply = bus
-        .request(&Subject::new(service).unwrap(), Bytes::from_static(b"ping"), Duration::from_secs(5))
+        .request(
+            &Subject::new(service).unwrap(),
+            Bytes::from_static(b"ping"),
+            Duration::from_secs(5),
+        )
         .await
         .expect("a request on a bus that connected late");
     assert_eq!(reply.as_ref(), b"pong");
@@ -198,10 +225,19 @@ async fn real_nats_a_server_that_restarts_mid_run_is_used_again_and_the_subscrip
     let (bus, _) = connect(&proxy.url()).await;
     assert!(bus.is_connected());
     let subject = Subject::new(fresh("restart")).unwrap();
-    let mut sub = bus.subscribe(&SubjectPattern::exact(&subject)).await.unwrap();
-    bus.publish(&subject, Bytes::from_static(b"before")).await.unwrap();
+    let mut sub = bus
+        .subscribe(&SubjectPattern::exact(&subject))
+        .await
+        .unwrap();
+    bus.publish(&subject, Bytes::from_static(b"before"))
+        .await
+        .unwrap();
     assert_eq!(
-        next_within(&mut sub, Duration::from_secs(5)).await.expect("before").payload.as_ref(),
+        next_within(&mut sub, Duration::from_secs(5))
+            .await
+            .expect("before")
+            .payload
+            .as_ref(),
         b"before"
     );
 
@@ -211,10 +247,13 @@ async fn real_nats_a_server_that_restarts_mid_run_is_used_again_and_the_subscrip
     let mut slowest = Duration::ZERO;
     while outage.elapsed() < Duration::from_secs(3) {
         let started = Instant::now();
-        tokio::time::timeout(Duration::from_secs(1), bus.publish(&subject, Bytes::from_static(b"lost")))
-            .await
-            .expect("a publish during the outage blocked for a second")
-            .expect("queued");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            bus.publish(&subject, Bytes::from_static(b"lost")),
+        )
+        .await
+        .expect("a publish during the outage blocked for a second")
+        .expect("queued");
         slowest = slowest.max(started.elapsed());
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -245,7 +284,10 @@ async fn real_nats_a_server_that_restarts_mid_run_is_used_again_and_the_subscrip
             break;
         }
     }
-    assert!(heard, "the subscription did not come back after the restart");
+    assert!(
+        heard,
+        "the subscription did not come back after the restart"
+    );
     proxy.stop();
 }
 
@@ -282,7 +324,9 @@ async fn real_nats_a_slow_consumer_is_counted_every_time_and_logged_once() {
         .await
         .unwrap();
     let probe = Subject::new(format!("{prefix}.ready")).unwrap();
-    bus.publish(&probe, Bytes::from_static(b"__ready__")).await.unwrap();
+    bus.publish(&probe, Bytes::from_static(b"__ready__"))
+        .await
+        .unwrap();
     assert_eq!(sub.next().await.unwrap().payload.as_ref(), b"__ready__");
     assert_eq!(bus.counters().slow_consumers, 0);
 
@@ -290,7 +334,9 @@ async fn real_nats_a_slow_consumer_is_counted_every_time_and_logged_once() {
     let raw = async_nats::connect(server_url()).await.unwrap();
     let subject = format!("{prefix}.flood");
     for _ in 0..90_000 {
-        raw.publish(subject.clone(), Bytes::from_static(b"x")).await.unwrap();
+        raw.publish(subject.clone(), Bytes::from_static(b"x"))
+            .await
+            .unwrap();
     }
     raw.flush().await.unwrap();
     let started = Instant::now();
@@ -302,14 +348,24 @@ async fn real_nats_a_slow_consumer_is_counted_every_time_and_logged_once() {
     // let the rest of the flood arrive, then ask again: more events, still ONE warn
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(bus.counters().slow_consumers >= counted);
-    assert_eq!(warns.load(Ordering::SeqCst), 1, "one warn for the whole flood");
+    assert_eq!(
+        warns.load(Ordering::SeqCst),
+        1,
+        "one warn for the whole flood"
+    );
     // the subscription still works: what fits is delivered
     let mut got = 0usize;
-    while next_within(&mut sub, Duration::from_millis(200)).await.is_some() {
+    while next_within(&mut sub, Duration::from_millis(200))
+        .await
+        .is_some()
+    {
         got += 1;
         if got > 70_000 {
             break;
         }
     }
-    assert!(got > 60_000 && got < 90_000, "{got} messages were delivered, the rest dropped");
+    assert!(
+        got > 60_000 && got < 90_000,
+        "{got} messages were delivered, the rest dropped"
+    );
 }

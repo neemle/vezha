@@ -521,7 +521,10 @@ pub(crate) fn invalidate_cached_rules(cluster_id: Uuid) {
 /// the cluster id as text: the evaluator subscribes and drops the cached rules of that cluster, so an evaluator that runs as its
 /// own process (`MODE=alert-evaluator`) sees the write at once too. Best effort: without NATS nothing is published, and the TTL
 /// stays the bound.
-pub(crate) async fn announce_rules_changed(nats: Option<&crate::nats_calls::SharedBus>, cluster_id: Uuid) {
+pub(crate) async fn announce_rules_changed(
+    nats: Option<&crate::nats_calls::SharedBus>,
+    cluster_id: Uuid,
+) {
     invalidate_cached_rules(cluster_id);
     if let Some(nats) = nats {
         // bounded: publish waits for room in the client's queue while NATS is down, and a
@@ -696,7 +699,10 @@ struct IncidentStarted<'a> {
 
 /// Publish the event to NATS for notification dispatch (a failed publish is not retried, as
 /// before).
-async fn publish_incident_started(nats: &crate::nats_calls::SharedBus, started: &IncidentStarted<'_>) {
+async fn publish_incident_started(
+    nats: &crate::nats_calls::SharedBus,
+    started: &IncidentStarted<'_>,
+) {
     let event = serde_json::json!({
         "incident_id": started.incident_id,
         "cluster_id": started.cluster_id,

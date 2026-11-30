@@ -140,9 +140,16 @@ fn the_group_path_reuses_the_code_of_the_rule_path() {
         .join("\n");
     // (O1b: the subject is the registry's; the ONE place that publishes the event is `publish_incident_started`, which the rule path and
     // the group path share)
-    assert_eq!(code.matches("nats_calls::publish_incident_started(").count(), 1);
+    assert_eq!(
+        code.matches("nats_calls::publish_incident_started(")
+            .count(),
+        1
+    );
     assert_eq!(code.matches("COALESCE(NULLIF(alias, '')").count(), 1);
-    assert!(body("async fn publish_incident_started(").contains("nats_calls::publish_incident_started("));
+    assert!(
+        body("async fn publish_incident_started(")
+            .contains("nats_calls::publish_incident_started(")
+    );
     assert!(body("async fn server_display_name(").contains("COALESCE(NULLIF(alias, '')"));
     // the window of a group incident is asked of the one resolve function, with the group's
     // cooldown standing in for the rule's

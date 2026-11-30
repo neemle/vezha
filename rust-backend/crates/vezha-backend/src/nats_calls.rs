@@ -77,7 +77,12 @@ pub(crate) async fn publish_to_agent(
     kind: &str,
     payload: impl Into<Bytes>,
 ) -> Result<(), BusError> {
-    publish_to(bus, Subjects::tunnel_to_agent(server, session, kind), payload).await
+    publish_to(
+        bus,
+        Subjects::tunnel_to_agent(server, session, kind),
+        payload,
+    )
+    .await
 }
 
 /// `tunnel-out`: one frame (or a `closed` / `ended` marker) of the agent behind `server` for the browser node of `session`.
@@ -201,14 +206,22 @@ pub(crate) async fn subscribe_tunnel_mode(
 
 /// The telemetry the ingress nodes accepted (the evaluator).
 pub(crate) async fn subscribe_telemetry(bus: &dyn EventBus) -> Result<BusSubscription, BusError> {
-    listen(bus, Ok(SubjectPattern::exact(&Subjects::telemetry_accepted()))).await
+    listen(
+        bus,
+        Ok(SubjectPattern::exact(&Subjects::telemetry_accepted())),
+    )
+    .await
 }
 
 /// The rule-change announcements (the evaluator).
 pub(crate) async fn subscribe_rules_changed(
     bus: &dyn EventBus,
 ) -> Result<BusSubscription, BusError> {
-    listen(bus, Ok(SubjectPattern::exact(&Subjects::alert_rules_changed()))).await
+    listen(
+        bus,
+        Ok(SubjectPattern::exact(&Subjects::alert_rules_changed())),
+    )
+    .await
 }
 
 /// The beats of the evaluators.

@@ -223,32 +223,70 @@ fn a_keyed_node_drops_an_unsigned_message() {
 fn the_registry_builds_the_strings_the_removed_inline_formats_spelled() {
     use vezha_application::Subjects;
     let server: uuid::Uuid = SERVER.parse().expect("a uuid");
-    assert_eq!(Subjects::cmd(server).as_str(), format!("vezha.cmd.{server}"));
-    assert_eq!(Subjects::config(server).as_str(), format!("vezha.config.{server}"));
+    assert_eq!(
+        Subjects::cmd(server).as_str(),
+        format!("vezha.cmd.{server}")
+    );
+    assert_eq!(
+        Subjects::config(server).as_str(),
+        format!("vezha.config.{server}")
+    );
     assert_eq!(
         Subjects::tunnel_to_agent_all(server).as_str(),
         format!("vezha.tunnel.{server}.>")
     );
     assert_eq!(
-        Subjects::tunnel_out(SESSION, "terminal", server).unwrap().as_str(),
+        Subjects::tunnel_out(SESSION, "terminal", server)
+            .unwrap()
+            .as_str(),
         format!("vezha.tunnel-out.{SESSION}.terminal.{server}")
     );
     assert_eq!(
         Subjects::tunnel_out_session(SESSION).unwrap().as_str(),
         format!("vezha.tunnel-out.{SESSION}.>")
     );
-    for kind in ["start-terminal", "stop-terminal", "terminal-data", "terminal-resize", "vnc", "start-vnc", "stop-vnc", "start-docker-exec", "stop-docker-exec"] {
+    for kind in [
+        "start-terminal",
+        "stop-terminal",
+        "terminal-data",
+        "terminal-resize",
+        "vnc",
+        "start-vnc",
+        "stop-vnc",
+        "start-docker-exec",
+        "stop-docker-exec",
+    ] {
         assert_eq!(
-            Subjects::tunnel_to_agent(server, SESSION, kind).unwrap().as_str(),
+            Subjects::tunnel_to_agent(server, SESSION, kind)
+                .unwrap()
+                .as_str(),
             format!("vezha.tunnel.{server}.to-agent.{SESSION}.{kind}")
         );
     }
-    assert_eq!(Subjects::telemetry_accepted().as_str(), "vezha.telemetry.accepted");
-    assert_eq!(Subjects::alert_rules_changed().as_str(), "vezha.alert_rules.changed");
-    assert_eq!(Subjects::presence().as_str(), "vezha.alert-evaluator.presence");
-    assert_eq!(Subjects::incident_started().as_str(), "vezha.incident.started");
-    assert_eq!(Subjects::incident_resolved().as_str(), "vezha.incident.resolved");
-    assert_eq!(Subjects::notification_request().as_str(), "vezha.notification.request");
+    assert_eq!(
+        Subjects::telemetry_accepted().as_str(),
+        "vezha.telemetry.accepted"
+    );
+    assert_eq!(
+        Subjects::alert_rules_changed().as_str(),
+        "vezha.alert_rules.changed"
+    );
+    assert_eq!(
+        Subjects::presence().as_str(),
+        "vezha.alert-evaluator.presence"
+    );
+    assert_eq!(
+        Subjects::incident_started().as_str(),
+        "vezha.incident.started"
+    );
+    assert_eq!(
+        Subjects::incident_resolved().as_str(),
+        "vezha.incident.resolved"
+    );
+    assert_eq!(
+        Subjects::notification_request().as_str(),
+        "vezha.notification.request"
+    );
     assert_eq!(
         Subjects::tunnel_mode(SESSION, server).unwrap().as_str(),
         format!("vezha.tunnel-mode.{SESSION}.{SERVER}")
@@ -258,4 +296,3 @@ fn the_registry_builds_the_strings_the_removed_inline_formats_spelled() {
         format!("vezha.tunnel-mode.{SESSION}.>")
     );
 }
-

@@ -112,6 +112,8 @@ mod berserk_s2g2_tests;
 mod berserk_s2g2b_tests;
 mod bootstrap;
 mod browser_socket;
+#[cfg(test)]
+mod bus_composition_tests;
 mod ca;
 mod channel_config;
 #[cfg(test)]
@@ -257,8 +259,6 @@ mod nats_auth;
 #[cfg(test)]
 mod nats_auth_tests;
 mod nats_calls;
-#[cfg(test)]
-mod bus_composition_tests;
 #[cfg(test)]
 mod nats_command_error_tests;
 #[cfg(test)]

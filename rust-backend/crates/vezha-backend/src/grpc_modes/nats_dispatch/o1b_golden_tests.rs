@@ -74,7 +74,8 @@ async fn golden_the_telemetry_sample_is_published_plain_as_the_json_the_evaluato
 }
 
 #[tokio::test]
-async fn golden_the_command_handler_answers_on_the_reply_subject_plain_when_unkeyed_and_sealed_for_the_inbox_when_keyed() {
+async fn golden_the_command_handler_answers_on_the_reply_subject_plain_when_unkeyed_and_sealed_for_the_inbox_when_keyed()
+ {
     let stub = NatsStub::start().await;
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
@@ -83,19 +84,49 @@ async fn golden_the_command_handler_answers_on_the_reply_subject_plain_when_unke
     let expected_body = r#"{"error":"Agent not connected","output":"","success":false,"transport_error":"not_connected"}"#;
 
     // unkeyed: the request is the plain payload, the answer is plain (no agent here: the transport error word)
-    seam::drive_command(None, &hub, server, &subject, Some("_INBOX.golden1"), request.clone(), &stub).await;
-    wait_until("the answer", || !stub.published_on("_INBOX.golden1").is_empty()).await;
+    seam::drive_command(
+        None,
+        &hub,
+        server,
+        &subject,
+        Some("_INBOX.golden1"),
+        request.clone(),
+        &stub,
+    )
+    .await;
+    wait_until("the answer", || {
+        !stub.published_on("_INBOX.golden1").is_empty()
+    })
+    .await;
     let answer = stub.published_on("_INBOX.golden1").remove(0);
     assert_eq!(answer.subject, "_INBOX.golden1");
-    assert_eq!(answer.reply, None, "the answer has no reply subject of its own");
-    assert_eq!(String::from_utf8(answer.payload.clone()).unwrap(), expected_body);
+    assert_eq!(
+        answer.reply, None,
+        "the answer has no reply subject of its own"
+    );
+    assert_eq!(
+        String::from_utf8(answer.payload.clone()).unwrap(),
+        expected_body
+    );
 
     // keyed (an own authentication: no child process needed): the request must be signed for subject AND inbox; the answer is
     // sealed for the INBOX subject, with no reply subject in the MAC
     let auth = peer();
     let wire = auth.sign_reply(&subject, Some("_INBOX.golden2"), &request);
-    seam::drive_command(Some(Arc::new(peer())), &hub, server, &subject, Some("_INBOX.golden2"), wire, &stub).await;
-    wait_until("the sealed answer", || !stub.published_on("_INBOX.golden2").is_empty()).await;
+    seam::drive_command(
+        Some(Arc::new(peer())),
+        &hub,
+        server,
+        &subject,
+        Some("_INBOX.golden2"),
+        wire,
+        &stub,
+    )
+    .await;
+    wait_until("the sealed answer", || {
+        !stub.published_on("_INBOX.golden2").is_empty()
+    })
+    .await;
     let answer = stub.published_on("_INBOX.golden2").remove(0);
     assert_eq!(answer.reply, None);
     assert!(answer.payload.starts_with(crate::nats_auth::ENVELOPE_MAGIC));
@@ -120,7 +151,16 @@ async fn golden_the_command_handler_answers_on_the_reply_subject_plain_when_unke
             ),
         ),
     ] {
-        seam::drive_command(Some(Arc::new(peer())), &hub, server, &subject, Some("_INBOX.golden3"), wire, &stub).await;
+        seam::drive_command(
+            Some(Arc::new(peer())),
+            &hub,
+            server,
+            &subject,
+            Some("_INBOX.golden3"),
+            wire,
+            &stub,
+        )
+        .await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(
             stub.published_on("_INBOX.golden3").is_empty(),
@@ -128,14 +168,32 @@ async fn golden_the_command_handler_answers_on_the_reply_subject_plain_when_unke
         );
     }
     // a command with no reply subject runs and publishes nothing (the fire-and-forget upgrade)
-    let count = |stub: &NatsStub| stub.published().iter().filter(|p| !p.subject.starts_with("vezha.marker.")).count();
+    let count = |stub: &NatsStub| {
+        stub.published()
+            .iter()
+            .filter(|p| !p.subject.starts_with("vezha.marker."))
+            .count()
+    };
     let published_before = count(&stub);
     seam::drive_command(None, &hub, server, &subject, None, request.clone(), &stub).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(count(&stub), published_before, "(the seam's own sync marker is not counted)");
+    assert_eq!(
+        count(&stub),
+        published_before,
+        "(the seam's own sync marker is not counted)"
+    );
     // an unkeyed node drops a keyed peer's envelope (the mixed deployment) and answers nothing
     let envelope = peer().sign_reply(&subject, Some("_INBOX.golden4"), &request);
-    seam::drive_command(None, &hub, server, &subject, Some("_INBOX.golden4"), envelope, &stub).await;
+    seam::drive_command(
+        None,
+        &hub,
+        server,
+        &subject,
+        Some("_INBOX.golden4"),
+        envelope,
+        &stub,
+    )
+    .await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(stub.published_on("_INBOX.golden4").is_empty());
 }
@@ -156,26 +214,106 @@ async fn golden_the_tunnel_handler_takes_six_tokens_and_a_seventh_and_nothing_sh
         n
     };
     // six tokens: a command reaches the agent
-    seam::drive_tunnel(None, &hub, server, &format!("{base}.stop-terminal"), Vec::new(), &stub).await;
+    seam::drive_tunnel(
+        None,
+        &hub,
+        server,
+        &format!("{base}.stop-terminal"),
+        Vec::new(),
+        &stub,
+    )
+    .await;
     assert_eq!(count(&mut commands), 1, "six tokens");
     // O1b DIFFERENCE: a seventh token was accepted and ignored before O1b (`parts.len() >= 6`: the command still ran); the registry's
     // parse is exactly six tokens and no publisher builds seven, so it is refused now (decision of A9, O1a QA F11)
-    seam::drive_tunnel(None, &hub, server, &format!("{base}.stop-terminal.extra"), Vec::new(), &stub).await;
-    assert_eq!(count(&mut commands), 0, "a seventh token is refused (before O1b: ignored, the command ran)");
+    seam::drive_tunnel(
+        None,
+        &hub,
+        server,
+        &format!("{base}.stop-terminal.extra"),
+        Vec::new(),
+        &stub,
+    )
+    .await;
+    assert_eq!(
+        count(&mut commands),
+        0,
+        "a seventh token is refused (before O1b: ignored, the command ran)"
+    );
     // fewer than six tokens, or a fourth token other than to-agent: nothing
-    seam::drive_tunnel(None, &hub, server, &format!("vezha.tunnel.{server}.to-agent.sess-g"), Vec::new(), &stub).await;
-    seam::drive_tunnel(None, &hub, server, &format!("vezha.tunnel.{server}.from-agent.sess-g.stop-terminal"), Vec::new(), &stub).await;
-    assert_eq!(count(&mut commands), 0, "a short subject and a wrong direction do nothing");
+    seam::drive_tunnel(
+        None,
+        &hub,
+        server,
+        &format!("vezha.tunnel.{server}.to-agent.sess-g"),
+        Vec::new(),
+        &stub,
+    )
+    .await;
+    seam::drive_tunnel(
+        None,
+        &hub,
+        server,
+        &format!("vezha.tunnel.{server}.from-agent.sess-g.stop-terminal"),
+        Vec::new(),
+        &stub,
+    )
+    .await;
+    assert_eq!(
+        count(&mut commands),
+        0,
+        "a short subject and a wrong direction do nothing"
+    );
     // keyed: an envelope bound to this subject opens, one that is not does nothing
     let subject = format!("{base}.stop-terminal");
-    seam::drive_tunnel(Some(Arc::new(peer())), &hub, server, &subject, peer().sign(&subject, b""), &stub).await;
+    seam::drive_tunnel(
+        Some(Arc::new(peer())),
+        &hub,
+        server,
+        &subject,
+        peer().sign(&subject, b""),
+        &stub,
+    )
+    .await;
     assert_eq!(count(&mut commands), 1, "a signed tunnel message");
-    seam::drive_tunnel(Some(Arc::new(peer())), &hub, server, &subject, Vec::new(), &stub).await;
-    seam::drive_tunnel(Some(Arc::new(peer())), &hub, server, &subject, peer().sign("vezha.tunnel.other", b""), &stub).await;
-    assert_eq!(count(&mut commands), 0, "unsigned and mis-bound messages do nothing");
+    seam::drive_tunnel(
+        Some(Arc::new(peer())),
+        &hub,
+        server,
+        &subject,
+        Vec::new(),
+        &stub,
+    )
+    .await;
+    seam::drive_tunnel(
+        Some(Arc::new(peer())),
+        &hub,
+        server,
+        &subject,
+        peer().sign("vezha.tunnel.other", b""),
+        &stub,
+    )
+    .await;
+    assert_eq!(
+        count(&mut commands),
+        0,
+        "unsigned and mis-bound messages do nothing"
+    );
     // unkeyed: an envelope of a keyed peer does nothing (it is never handed to the agent as input)
-    seam::drive_tunnel(None, &hub, server, &subject, peer().sign(&subject, b""), &stub).await;
-    assert_eq!(count(&mut commands), 0, "an unkeyed node drops a keyed peer's envelope");
+    seam::drive_tunnel(
+        None,
+        &hub,
+        server,
+        &subject,
+        peer().sign(&subject, b""),
+        &stub,
+    )
+    .await;
+    assert_eq!(
+        count(&mut commands),
+        0,
+        "an unkeyed node drops a keyed peer's envelope"
+    );
 }
 
 /// A8 of the O1a QA, the ingress node's listener: with no NATS (the holder's view of the disabled bus is `None`) the listener says
@@ -194,12 +332,20 @@ async fn golden_the_listener_with_no_nats_logs_relay_disabled_and_subscribes_to_
     let server = Uuid::new_v4();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        run_nats_command_listener(None, hub, server, tokio_util::sync::CancellationToken::new()),
+        run_nats_command_listener(
+            None,
+            hub,
+            server,
+            tokio_util::sync::CancellationToken::new(),
+        ),
     )
     .await
     .expect("the listener returns at once with no client");
     let logged = buffer.text();
-    assert!(logged.contains("NATS relay disabled (no client)"), "{logged}");
+    assert!(
+        logged.contains("NATS relay disabled (no client)"),
+        "{logged}"
+    );
     assert!(logged.contains(&server.to_string()), "{logged}");
 }
 
@@ -222,7 +368,10 @@ async fn config_sub(
     nats: &seam::Nats,
     hub: &Arc<AgentHub>,
     server: Uuid,
-) -> (tokio::task::JoinHandle<()>, tokio_util::sync::CancellationToken) {
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio_util::sync::CancellationToken,
+) {
     let cancel = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(run_nats_config_sub(
         nats.clone(),
@@ -247,7 +396,8 @@ async fn cached_limit(hub: &AgentHub, server: Uuid) -> Option<i32> {
 }
 
 #[tokio::test]
-async fn golden_the_config_subscriber_of_an_unkeyed_node_takes_a_plain_push_and_drops_an_envelope() {
+async fn golden_the_config_subscriber_of_an_unkeyed_node_takes_a_plain_push_and_drops_an_envelope()
+{
     let stub = NatsStub::start().await;
     let nats = seam::connect(&stub).await;
     let hub = AgentHub::new();
@@ -257,17 +407,26 @@ async fn golden_the_config_subscriber_of_an_unkeyed_node_takes_a_plain_push_and_
     // a keyed peer's envelope is NOT handed on as a payload
     stub.inject(
         &subject,
-        &peer().sign(&subject, br#"{"active_collectors":[1],"process_entry_limit":11}"#),
+        &peer().sign(
+            &subject,
+            br#"{"active_collectors":[1],"process_entry_limit":11}"#,
+        ),
     );
     // a plain push is taken (the marker: it comes after the envelope on the same connection)
-    stub.inject(&subject, br#"{"active_collectors":[1],"process_entry_limit":22}"#);
+    stub.inject(
+        &subject,
+        br#"{"active_collectors":[1],"process_entry_limit":22}"#,
+    );
     wait_for("the plain push", || async {
         cached_limit(&hub, server).await == Some(22)
     })
     .await;
     // a plain push that is not JSON changes nothing
     stub.inject(&subject, b"not json");
-    stub.inject(&subject, br#"{"active_collectors":[1],"process_entry_limit":33}"#);
+    stub.inject(
+        &subject,
+        br#"{"active_collectors":[1],"process_entry_limit":33}"#,
+    );
     wait_for("the next plain push", || async {
         cached_limit(&hub, server).await == Some(33)
     })
@@ -277,7 +436,8 @@ async fn golden_the_config_subscriber_of_an_unkeyed_node_takes_a_plain_push_and_
 }
 
 #[test]
-fn golden_keyed_the_config_subscriber_drops_what_does_not_open_counts_each_once_and_takes_a_fresh_push() {
+fn golden_keyed_the_config_subscriber_drops_what_does_not_open_counts_each_once_and_takes_a_fresh_push()
+ {
     run_child(
         "grpc_modes::nats_dispatch::o1b_golden_tests::child::config_subscriber_filtering",
         &[],
@@ -299,7 +459,9 @@ mod child {
         let (task, cancel) = config_sub(&stub, &nats, &hub, server).await;
         let subject = format!("vezha.config.{server}");
         let rejected = || crate::nats_auth::global().expect("keyed").rejected();
-        let push = |limit: i32| format!(r#"{{"active_collectors":[1],"process_entry_limit":{limit}}}"#).into_bytes();
+        let push = |limit: i32| {
+            format!(r#"{{"active_collectors":[1],"process_entry_limit":{limit}}}"#).into_bytes()
+        };
 
         // a fresh push is taken
         let first = peer().sign(&subject, &push(41));

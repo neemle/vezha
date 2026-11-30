@@ -53,7 +53,10 @@ async fn tunnel_commands(
 #[tokio::test]
 async fn a_signed_tunnel_message_reaches_the_agent_and_an_unsigned_one_does_not() {
     let auth = Arc::new(NatsAuth::new(vec![3u8; 32]));
-    let signed = tunnel_commands(Some(auth.clone()), |subject| auth.sign(subject, b"my-app_1.web")).await;
+    let signed = tunnel_commands(Some(auth.clone()), |subject| {
+        auth.sign(subject, b"my-app_1.web")
+    })
+    .await;
     assert_eq!(signed.len(), 1, "{signed:?}");
     assert_eq!(signed[0].params["container_id"], "my-app_1.web");
     // unsigned
@@ -61,7 +64,10 @@ async fn a_signed_tunnel_message_reaches_the_agent_and_an_unsigned_one_does_not(
     assert!(unsigned.is_empty(), "{unsigned:?}");
     // wrong key
     let other = NatsAuth::new(vec![4u8; 32]);
-    let forged = tunnel_commands(Some(auth.clone()), |subject| other.sign(subject, b"my-app_1.web")).await;
+    let forged = tunnel_commands(Some(auth.clone()), |subject| {
+        other.sign(subject, b"my-app_1.web")
+    })
+    .await;
     assert!(forged.is_empty(), "{forged:?}");
     // signed for another subject (another session)
     let moved = tunnel_commands(Some(auth.clone()), |_| {
@@ -98,7 +104,15 @@ async fn a_replayed_tunnel_message_is_dropped() {
     let subject = format!("vezha.tunnel.{server}.to-agent.sess-1.start-docker-exec");
     let wire = auth.sign(&subject, b"my-app_1.web");
     for _ in 0..3 {
-        seam::drive_tunnel(Some(auth.clone()), &hub, server, &subject, wire.clone(), &stub).await;
+        seam::drive_tunnel(
+            Some(auth.clone()),
+            &hub,
+            server,
+            &subject,
+            wire.clone(),
+            &stub,
+        )
+        .await;
     }
     assert_eq!(
         commands_of(&mut rx).await.len(),
@@ -120,7 +134,16 @@ async fn command_reply(
     let inbox = format!("_INBOX.{}", Uuid::new_v4().simple());
     let body = wire(&subject, &inbox);
     for _ in 0..times {
-        seam::drive_command(auth.clone(), &hub, server, &subject, Some(&inbox), body.clone(), &stub).await;
+        seam::drive_command(
+            auth.clone(),
+            &hub,
+            server,
+            &subject,
+            Some(&inbox),
+            body.clone(),
+            &stub,
+        )
+        .await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut replies = Vec::new();
@@ -226,9 +249,13 @@ async fn a_command_republished_with_another_reply_subject_is_refused() {
         "a command signed for another reply subject was answered"
     );
     assert!(
-        command_reply(Some(auth.clone()), |subject, _| auth.sign(subject, COMMAND), 1)
-            .await
-            .is_empty(),
+        command_reply(
+            Some(auth.clone()),
+            |subject, _| auth.sign(subject, COMMAND),
+            1
+        )
+        .await
+        .is_empty(),
         "a command signed without a reply subject was answered on one"
     );
     let ok = command_reply(
@@ -250,9 +277,27 @@ async fn a_command_signed_with_a_reply_subject_is_refused_without_one() {
     let server = Uuid::new_v4();
     let subject = format!("vezha.cmd.{server}");
     let wire = auth.sign_reply(&subject, Some("_INBOX.x"), COMMAND);
-    seam::drive_command(Some(auth.clone()), &hub, server, &subject, None, wire.clone(), &stub).await;
+    seam::drive_command(
+        Some(auth.clone()),
+        &hub,
+        server,
+        &subject,
+        None,
+        wire.clone(),
+        &stub,
+    )
+    .await;
     assert_eq!(auth.rejected(), 1, "the stripped reply header was accepted");
-    seam::drive_command(Some(auth.clone()), &hub, server, &subject, Some("_INBOX.x"), wire, &stub).await;
+    seam::drive_command(
+        Some(auth.clone()),
+        &hub,
+        server,
+        &subject,
+        Some("_INBOX.x"),
+        wire,
+        &stub,
+    )
+    .await;
     assert_eq!(auth.rejected(), 1);
     crate::alert_pipeline::wait_until("the answer to the genuine command", || {
         !stub.published_on("_INBOX.x").is_empty()

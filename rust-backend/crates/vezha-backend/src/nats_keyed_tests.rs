@@ -675,4 +675,3 @@ fn the_rejection_warn_is_one_line_and_carries_neither_payload_nor_key() {
         assert_eq!(error.as_str(), name);
     }
 }
-

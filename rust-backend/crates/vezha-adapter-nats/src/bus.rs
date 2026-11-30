@@ -37,8 +37,7 @@ use futures_util::StreamExt;
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::warn;
 use vezha_application::{
-    BusError, BusMessage, EventBus, Seal, Sealer, Subject, SubjectPattern, Subjects,
-    Subscription,
+    BusError, BusMessage, EventBus, Seal, Sealer, Subject, SubjectPattern, Subjects, Subscription,
 };
 use vezha_domain::log_gate::AtomicGate;
 
@@ -165,12 +164,7 @@ impl Intake {
     }
 
     /// The bytes for the wire: sealed when the subject is sealed and a sealer is wired, the payload itself otherwise.
-    pub(crate) fn seal(
-        &self,
-        subject: &Subject,
-        reply: Option<&Subject>,
-        payload: Bytes,
-    ) -> Bytes {
+    pub(crate) fn seal(&self, subject: &Subject, reply: Option<&Subject>, payload: Bytes) -> Bytes {
         match &self.sealer {
             Some(sealer) if Subjects::seal_of(subject) == Seal::Sealed => {
                 sealer.seal(subject, reply, payload)
@@ -485,10 +479,7 @@ impl EventBus for NatsEventBus {
         self.request_steps(subject, payload, deadline).await
     }
 
-    async fn subscribe(
-        &self,
-        pattern: &SubjectPattern,
-    ) -> Result<Box<dyn Subscription>, BusError> {
+    async fn subscribe(&self, pattern: &SubjectPattern) -> Result<Box<dyn Subscription>, BusError> {
         let subscriber = self
             .client
             .subscribe(pattern.as_str().to_owned())

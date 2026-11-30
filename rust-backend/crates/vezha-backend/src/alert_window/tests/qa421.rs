@@ -7,8 +7,8 @@
 
 use crate::alert_window::harness::Both;
 use crate::alert_window::presence_watch::{PRESENCE_INTERVAL, spawn_presence_watch};
-use crate::nats_stub::PRESENCE_SUBJECT;
 use crate::alert_window::*;
+use crate::nats_stub::PRESENCE_SUBJECT;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
 use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, PresenceTracker};

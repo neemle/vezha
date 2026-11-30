@@ -10962,7 +10962,9 @@ async fn a_web_viewer_of_a_browser_node_and_one_of_the_ingress_node_share_the_ag
         .expect("business NATS client");
     let ingress_hub = world.app.state.agent_hub.clone();
     let browser_hub = crate::grpc_modes::AgentHub::new();
-    browser_hub.set_nats_for_config(crate::nats_stub::bus_of(&business)).await;
+    browser_hub
+        .set_nats_for_config(crate::nats_stub::bus_of(&business))
+        .await;
     let a = world.id("s_total");
     let agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
     wait_online(&ingress_hub, a).await;

@@ -479,12 +479,7 @@ async fn a_firing_cancelled_while_it_holds_the_cooldown_lock_leaves_no_lock_and_
             .get(0)
     };
     let task = {
-        let (biz, met, nats, rule) = (
-            biz.clone(),
-            w.met_pool.clone(),
-            w.bus.clone(),
-            rule.clone(),
-        );
+        let (biz, met, nats, rule) = (biz.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
         let (web, cluster) = (w.id("server_id"), w.id("cluster_id"));
         tokio::spawn(async move {
             fire_incident(
@@ -580,12 +575,7 @@ async fn a_firing_cancelled_while_it_waits_for_the_lock_of_a_holder_leaves_the_h
 
     let biz = one_place(w._db.url(), "t-alert-biz").await;
     let task = {
-        let (biz, met, nats, rule) = (
-            biz.clone(),
-            w.met_pool.clone(),
-            w.bus.clone(),
-            rule.clone(),
-        );
+        let (biz, met, nats, rule) = (biz.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
         let (web, cluster) = (w.id("server_id"), w.id("cluster_id"));
         tokio::spawn(async move {
             fire_incident(
@@ -699,14 +689,14 @@ fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
     // the notification: the lookups' connection is dropped before the first publish
     let notify = function_text(source, "async fn send_notification_requests(");
     let dropped = notify.find("drop(conn);").expect("drop");
-    let publish = notify.find("publish_notification_request(").expect("publish");
+    let publish = notify
+        .find("publish_notification_request(")
+        .expect("publish");
     assert!(dropped < publish);
     // the closing: the transaction block ends before the sample copies and the publish
     let resolve = function_text(source, "async fn resolve_stale_incidents(");
     let commit = resolve.find("tx.commit()").expect("commit");
-    let publish = resolve
-        .find("publish_incident_resolved(")
-        .expect("publish");
+    let publish = resolve.find("publish_incident_resolved(").expect("publish");
     assert!(commit < publish);
     // the two pools are never held together: the metrics connection is dropped before the
     // business one is asked for, in the loop and in the copy

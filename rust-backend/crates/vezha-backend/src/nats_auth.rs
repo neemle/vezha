@@ -793,7 +793,6 @@ impl NatsSettings {
                     .any(|part| part.trim().to_ascii_lowercase().starts_with("tls://"))
             })
     }
-
 }
 
 /// The URL (or comma separated URL list) with the user info of each removed, for the logs (the adapter's: the connect options and

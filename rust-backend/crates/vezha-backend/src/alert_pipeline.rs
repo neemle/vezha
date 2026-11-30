@@ -103,7 +103,11 @@ impl Pipeline {
         let client = async_nats::connect(nats.url())
             .await
             .expect("connect to the NATS stub");
-        let task = tokio::spawn(alert_eval::run(business, metrics, crate::nats_stub::bus_of(&client)));
+        let task = tokio::spawn(alert_eval::run(
+            business,
+            metrics,
+            crate::nats_stub::bus_of(&client),
+        ));
         wait_until("the evaluator to subscribe", || {
             nats.subscriptions()
                 .iter()

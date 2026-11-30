@@ -737,8 +737,7 @@ pub(crate) async fn update_alert_rule(
     // rule belongs to.
     drop(_pool_guard);
     if wrote {
-        alert_eval::announce_rules_changed(state.nats().as_ref(), existing_rule.cluster_id)
-            .await;
+        alert_eval::announce_rules_changed(state.nats().as_ref(), existing_rule.cluster_id).await;
     }
 
     Ok(Json(alert_rule_to_response(&updated_rule)))
@@ -1675,11 +1674,8 @@ pub(crate) async fn update_alert_rule_group(
     // VEZHA-33 D1 QA fix (finding 2): the read-back is done, the connection goes back to the
     // pool BEFORE the NATS publish (up to 2 s when the client's queue is full).
     drop(_pool_guard);
-    alert_eval::announce_rules_changed(
-        state.nats().as_ref(),
-        row.get::<_, Uuid>("cluster_id"),
-    )
-    .await;
+    alert_eval::announce_rules_changed(state.nats().as_ref(), row.get::<_, Uuid>("cluster_id"))
+        .await;
 
     Ok(Json(AlertRuleGroupResponse {
         id: row.get::<_, Uuid>("id").to_string(),

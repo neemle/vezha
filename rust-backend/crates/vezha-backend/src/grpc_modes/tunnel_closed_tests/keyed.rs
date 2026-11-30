@@ -44,7 +44,6 @@ fn keyed_handler_wrappers_read_the_installed_key() {
 mod child {
     use super::*;
 
-
     /// `handle_nats_tunnel` and `handle_nats_command` (the production entry points of the two
     /// listeners) pass the PROCESS-WIDE key to the `_with` handlers: an unsigned message does
     /// nothing, a signed one is served, and the reply is signed for its reply subject.
@@ -72,7 +71,15 @@ mod child {
             commands.try_recv().is_err(),
             "an unsigned message reached the agent"
         );
-        if let Some(msg) = deliver(&nats, &rig.stub, &subject, None, &peer().sign(&subject, b"web")).await {
+        if let Some(msg) = deliver(
+            &nats,
+            &rig.stub,
+            &subject,
+            None,
+            &peer().sign(&subject, b"web"),
+        )
+        .await
+        {
             handle_nats_tunnel(&rig.hub, server, msg, &nats).await;
         }
         assert!(
@@ -84,14 +91,30 @@ mod child {
         let other = Uuid::new_v4();
         let cmd_subject = format!("vezha.cmd.{other}");
         let request = br#"{"command_type":5,"params":{}}"#.to_vec();
-        if let Some(msg) = deliver(&nats, &rig.stub, &cmd_subject, Some("_INBOX.unsigned"), &request).await {
+        if let Some(msg) = deliver(
+            &nats,
+            &rig.stub,
+            &cmd_subject,
+            Some("_INBOX.unsigned"),
+            &request,
+        )
+        .await
+        {
             handle_nats_command(&rig.hub, other, msg, &nats).await;
         }
         crate::nats_stub::sync(&nats, &rig.stub).await;
         assert!(rig.stub.published_on("_INBOX.unsigned").is_empty());
         // a signed one is answered (no agent: an error answer), and the answer is signed for the inbox
         let signed = peer().sign_reply(&cmd_subject, Some("_INBOX.signed"), &request);
-        if let Some(msg) = deliver(&nats, &rig.stub, &cmd_subject, Some("_INBOX.signed"), &signed).await {
+        if let Some(msg) = deliver(
+            &nats,
+            &rig.stub,
+            &cmd_subject,
+            Some("_INBOX.signed"),
+            &signed,
+        )
+        .await
+        {
             handle_nats_command(&rig.hub, other, msg, &nats).await;
         }
         crate::nats_stub::sync(&nats, &rig.stub).await;

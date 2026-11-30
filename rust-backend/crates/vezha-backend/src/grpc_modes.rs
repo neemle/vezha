@@ -803,9 +803,15 @@ async fn publish_closed_batch(
 ) {
     let outcome = tokio::time::timeout(TUNNEL_CLOSED_PUBLISH_BOUND, async {
         for session_id in sessions.iter().take(NATS_SESSIONS_PER_SERVER_MAX) {
-            if crate::nats_calls::publish_tunnel_out(&**nats, session_id, kind, server_id, Vec::new())
-                .await
-                .is_err()
+            if crate::nats_calls::publish_tunnel_out(
+                &**nats,
+                session_id,
+                kind,
+                server_id,
+                Vec::new(),
+            )
+            .await
+            .is_err()
             {
                 return false;
             }
@@ -2639,8 +2645,10 @@ impl AgentHub {
     ) -> bool {
         let (kind, owner) = split_tunnel_out_subject(subject, session_id);
         let counters = &self.tunnel_relay;
-        let malformed =
-            kind.is_empty() || owner.as_deref().is_some_and(|o| o.is_empty() || o.contains('.'));
+        let malformed = kind.is_empty()
+            || owner
+                .as_deref()
+                .is_some_and(|o| o.is_empty() || o.contains('.'));
         if malformed {
             let total = counters.out_malformed.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {

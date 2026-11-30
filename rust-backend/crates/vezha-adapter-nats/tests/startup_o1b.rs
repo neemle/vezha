@@ -152,8 +152,14 @@ async fn a_blackholed_address_starts_at_the_bound_of_one_attempt() {
     let (bus, took) = connect(&format!("nats://{addr}")).await;
     eprintln!("startup_o1b: blackholed: the start-up returned after {took:?}");
     let policy = ConnectPolicy::default();
-    assert!(took >= policy.attempt_timeout - Duration::from_millis(100), "{took:?}");
-    assert!(took <= policy.start_wait + Duration::from_secs(1), "{took:?}");
+    assert!(
+        took >= policy.attempt_timeout - Duration::from_millis(100),
+        "{took:?}"
+    );
+    assert!(
+        took <= policy.start_wait + Duration::from_secs(1),
+        "{took:?}"
+    );
     assert!(!bus.is_connected());
 }
 
@@ -171,15 +177,24 @@ async fn a_server_that_accepts_and_never_answers_starts_at_the_bound_of_one_atte
     let (bus, took) = connect(&format!("nats://{addr}")).await;
     eprintln!("startup_o1b: mute: the start-up returned after {took:?}");
     let policy = ConnectPolicy::default();
-    assert!(took >= policy.attempt_timeout - Duration::from_millis(100), "{took:?}");
-    assert!(took <= policy.start_wait + Duration::from_secs(1), "{took:?}");
+    assert!(
+        took >= policy.attempt_timeout - Duration::from_millis(100),
+        "{took:?}"
+    );
+    assert!(
+        took <= policy.start_wait + Duration::from_secs(1),
+        "{took:?}"
+    );
     assert!(!bus.is_connected());
     // the background attempts go on: a second connection arrives
     let started = Instant::now();
     while held.lock().unwrap().len() < 2 && started.elapsed() < Duration::from_secs(8) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(held.lock().unwrap().len() >= 2, "the bus gave up after one attempt");
+    assert!(
+        held.lock().unwrap().len() >= 2,
+        "the bus gave up after one attempt"
+    );
     acceptor.abort();
 }
 
@@ -205,7 +220,9 @@ async fn a_server_that_starts_later_is_used_without_a_restart() {
     assert!(took < Duration::from_millis(1500));
     assert!(!bus.is_connected());
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let listener = TcpListener::bind(addr).await.expect("the port is free again");
+    let listener = TcpListener::bind(addr)
+        .await
+        .expect("the port is free again");
     let connections = Arc::new(Mutex::new(0));
     let _server = model_server(listener, connections.clone());
     let came_up = Instant::now();
@@ -264,7 +281,8 @@ async fn a_subscription_that_overflows_is_counted_and_logged_once() {
                     } else if let Some(rest) = line.strip_prefix("SUB ") {
                         // `SUB <subject> <sid>`: answer with a flood on that subscription
                         let mut parts = rest.split(' ');
-                        let (subject, sid) = (parts.next().unwrap_or("x"), parts.next().unwrap_or("1"));
+                        let (subject, sid) =
+                            (parts.next().unwrap_or("x"), parts.next().unwrap_or("1"));
                         let one = format!("MSG {subject} {sid} 1\r\nx\r\n");
                         let flood = one.repeat(90_000);
                         if write.write_all(flood.as_bytes()).await.is_err() {
@@ -285,9 +303,16 @@ async fn a_subscription_that_overflows_is_counted_and_logged_once() {
     while bus.counters().slow_consumers == 0 && started.elapsed() < Duration::from_secs(10) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(bus.counters().slow_consumers > 0, "the loss was silent: the counter is 0");
+    assert!(
+        bus.counters().slow_consumers > 0,
+        "the loss was silent: the counter is 0"
+    );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(warns.load(Ordering::SeqCst), 1, "one warn for the whole flood");
+    assert_eq!(
+        warns.load(Ordering::SeqCst),
+        1,
+        "one warn for the whole flood"
+    );
 }
 
 #[tokio::test]
@@ -303,7 +328,10 @@ async fn an_address_the_client_cannot_parse_is_an_error_at_once_and_names_no_val
     let Err(ConnectError::Address(kind)) = result else {
         panic!("expected an address error")
     };
-    assert!(!kind.contains("s3cr3t") && !kind.contains("notaport"), "{kind}");
+    assert!(
+        !kind.contains("s3cr3t") && !kind.contains("notaport"),
+        "{kind}"
+    );
 }
 
 #[tokio::test]
@@ -324,9 +352,16 @@ async fn a_bus_with_no_connection_publishes_into_the_queue_and_a_request_ends_at
     // a request needs the connection (its flush): it ends at its own deadline, not before and not much after
     let started = Instant::now();
     let outcome = bus
-        .request(&subject, bytes::Bytes::from_static(b"x"), Duration::from_millis(600))
+        .request(
+            &subject,
+            bytes::Bytes::from_static(b"x"),
+            Duration::from_millis(600),
+        )
         .await;
     assert_eq!(outcome, Err(BusError::Timeout));
     let took = started.elapsed();
-    assert!(took >= Duration::from_millis(550) && took < Duration::from_millis(1600), "{took:?}");
+    assert!(
+        took >= Duration::from_millis(550) && took < Duration::from_millis(1600),
+        "{took:?}"
+    );
 }

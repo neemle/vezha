@@ -362,7 +362,9 @@ pub(crate) fn bus_with_auth(
 ) -> crate::SharedBus {
     std::sync::Arc::new(vezha_adapter_nats::NatsEventBus::with_sealer(
         client.clone(),
-        std::sync::Arc::new(crate::nats_auth::adapter_sealer::AuthSealer::with_auth(auth)),
+        std::sync::Arc::new(crate::nats_auth::adapter_sealer::AuthSealer::with_auth(
+            auth,
+        )),
     ))
 }
 

@@ -71,7 +71,10 @@ pub(crate) async fn compose_bus(settings: &NatsSettings) -> ComposedBus {
 }
 
 /// [`compose_bus`] with the bounds given (the tests use short ones).
-pub(crate) async fn compose_bus_with(settings: &NatsSettings, policy: ConnectPolicy) -> ComposedBus {
+pub(crate) async fn compose_bus_with(
+    settings: &NatsSettings,
+    policy: ConnectPolicy,
+) -> ComposedBus {
     let Some(url) = settings.url.clone() else {
         return ComposedBus::disabled();
     };

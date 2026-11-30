@@ -685,9 +685,15 @@ pub(crate) async fn run_tunnel_via_nats(
         let _ = socket.close().await;
         return;
     };
-    if nats_calls::publish_to_agent(&**nats, server_id, &session_id, start_kind, start_payload.to_vec())
-        .await
-        .is_err()
+    if nats_calls::publish_to_agent(
+        &**nats,
+        server_id,
+        &session_id,
+        start_kind,
+        start_payload.to_vec(),
+    )
+    .await
+    .is_err()
     {
         let _ = sub.unsubscribe().await;
         let _ = socket.close().await;
@@ -699,17 +705,9 @@ pub(crate) async fn run_tunnel_via_nats(
         server_id,
         grpc_modes::TunnelKind::from_nats_stop_kind(stop_kind),
     );
-    let final_sub = relay_nats_loop(
-        hub,
-        nats,
-        server_id,
-        &session_id,
-        kind,
-        socket,
-        sub,
-    )
-    .await;
-    let _ = nats_calls::publish_to_agent(&**nats, server_id, &session_id, stop_kind, Vec::new()).await;
+    let final_sub = relay_nats_loop(hub, nats, server_id, &session_id, kind, socket, sub).await;
+    let _ =
+        nats_calls::publish_to_agent(&**nats, server_id, &session_id, stop_kind, Vec::new()).await;
     stop_guard.disarm();
     if let Some(mut s) = final_sub {
         let _ = s.unsubscribe().await;
@@ -886,8 +884,14 @@ pub(crate) async fn handle_ws_text_to_nats(
             }
         }
     } else {
-        let _ = nats_calls::publish_to_agent(&**nats, server_id, session_id, kind, text.as_bytes().to_vec())
-            .await;
+        let _ = nats_calls::publish_to_agent(
+            &**nats,
+            server_id,
+            session_id,
+            kind,
+            text.as_bytes().to_vec(),
+        )
+        .await;
     }
     true
 }

@@ -261,7 +261,9 @@ pub(crate) async fn connect_client(
     // the first outcome: connected, or the first attempt failed, or the bound
     let started = tokio::time::Instant::now();
     loop {
-        if stats.connected_once() || client.connection_state() == async_nats::connection::State::Connected {
+        if stats.connected_once()
+            || client.connection_state() == async_nats::connection::State::Connected
+        {
             info!(url = %shown, "connected to NATS (auto-reconnecting)");
             return Ok(client);
         }

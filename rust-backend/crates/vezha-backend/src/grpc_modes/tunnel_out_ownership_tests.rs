@@ -508,7 +508,9 @@ fn the_relay_loops_ask_the_gate_and_the_publisher_asks_the_registry() {
         .expect("relay_tunnel_to_nats");
     let check = body.find("route_agent_tunnel_frame(").expect("the check");
     // (O1b: the publish is the registry's `tunnel_out` builder through `nats_calls`)
-    let publish = body.find("nats_calls::publish_tunnel_out(").expect("the publish");
+    let publish = body
+        .find("nats_calls::publish_tunnel_out(")
+        .expect("the publish");
     assert!(check < publish, "the publisher checks the session first");
     assert_eq!(body.matches("nats_calls::publish_tunnel_out(").count(), 1);
 }

@@ -106,9 +106,15 @@ pub(super) async fn relay_tunnel_to_nats(
     // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop; the frame is dropped
     if hub
         .publish_to_nats_bounded("tunnel frame", async {
-            crate::nats_calls::publish_tunnel_out(&**nats, session_id, kind, server_id, data.to_vec())
-                .await
-                .is_ok()
+            crate::nats_calls::publish_tunnel_out(
+                &**nats,
+                session_id,
+                kind,
+                server_id,
+                data.to_vec(),
+            )
+            .await
+            .is_ok()
         })
         .await
     {
@@ -188,7 +194,8 @@ async fn run_nats_tunnel_sub(
     server_id: Uuid,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let Ok((mut sub, subject)) = crate::nats_calls::subscribe_tunnel_to_agent(&*nats, server_id).await
+    let Ok((mut sub, subject)) =
+        crate::nats_calls::subscribe_tunnel_to_agent(&*nats, server_id).await
     else {
         warn!(%server_id, "failed to subscribe to NATS tunnel subject");
         return;
@@ -215,7 +222,8 @@ pub(super) async fn run_nats_config_sub(
     server_id: Uuid,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let Ok((mut sub, subject)) = crate::nats_calls::subscribe_config(&*nats, server_id).await else {
+    let Ok((mut sub, subject)) = crate::nats_calls::subscribe_config(&*nats, server_id).await
+    else {
         warn!(%server_id, "failed to subscribe to NATS config subject");
         return;
     };
@@ -336,9 +344,8 @@ pub(crate) async fn handle_nats_tunnel(
     msg: vezha_application::BusMessage,
     _nats: &crate::SharedBus,
 ) {
-    let Some(vezha_application::TunnelToAgentSubject {
-        session, kind, ..
-    }) = vezha_application::Subjects::parse_tunnel_to_agent(&msg.subject)
+    let Some(vezha_application::TunnelToAgentSubject { session, kind, .. }) =
+        vezha_application::Subjects::parse_tunnel_to_agent(&msg.subject)
     else {
         return;
     };

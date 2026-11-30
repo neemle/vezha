@@ -382,7 +382,10 @@ fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registr
         "Subjects::incident_resolved(",
         "Subjects::notification_request(",
     ] {
-        assert!(callers.contains(builder), "nats_calls.rs never calls {builder}");
+        assert!(
+            callers.contains(builder),
+            "nats_calls.rs never calls {builder}"
+        );
     }
     // the kinds list and the families agree in number
     assert_eq!(SubjectKind::ALL.len(), 11);

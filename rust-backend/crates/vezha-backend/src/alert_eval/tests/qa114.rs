@@ -8,10 +8,10 @@
 
 use crate::alert_eval::rule_cache::{RuleCache, global as global_cache, rules_through};
 use crate::alert_eval::{announce_rules_changed, watch_rule_changes};
-use crate::nats_stub::RULES_CHANGED_SUBJECT;
 use crate::alert_pipeline::wait_until;
 use crate::datetime;
 use crate::nats_stub::NatsStub;
+use crate::nats_stub::RULES_CHANGED_SUBJECT;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
@@ -70,7 +70,9 @@ async fn an_announcement_of_another_process_drops_that_cluster_and_only_that_clu
     let evaluator = async_nats::connect(stub.url()).await.unwrap();
     let cache = Arc::new(RuleCache::new());
     let for_watcher = cache.clone();
-    let _watcher = watch_rule_changes(crate::nats_stub::bus_of(&evaluator), move |cluster| for_watcher.invalidate(cluster));
+    let _watcher = watch_rule_changes(crate::nats_stub::bus_of(&evaluator), move |cluster| {
+        for_watcher.invalidate(cluster)
+    });
     wait_until("the watcher to subscribe", || {
         stub.subscriptions()
             .iter()

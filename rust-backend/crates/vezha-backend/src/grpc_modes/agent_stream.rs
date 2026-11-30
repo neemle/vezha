@@ -574,9 +574,14 @@ async fn note_terminal_input_mode(
     // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop
     let published = hub
         .publish_to_nats_bounded("tunnel input mode", async {
-            crate::nats_calls::publish_tunnel_mode(&**nats, session_id, server_id, vec![changed.as_u8()])
-                .await
-                .is_ok()
+            crate::nats_calls::publish_tunnel_mode(
+                &**nats,
+                session_id,
+                server_id,
+                vec![changed.as_u8()],
+            )
+            .await
+            .is_ok()
         })
         .await;
     if !published {
@@ -599,9 +604,14 @@ pub(crate) async fn republish_input_modes(
     for (session_id, mode) in hub.known_input_modes(server_id).await {
         let sent = hub
             .publish_to_nats_bounded("tunnel input mode repeat", async {
-                crate::nats_calls::publish_tunnel_mode(&**nats, &session_id, server_id, vec![mode.as_u8()])
-                    .await
-                    .is_ok()
+                crate::nats_calls::publish_tunnel_mode(
+                    &**nats,
+                    &session_id,
+                    server_id,
+                    vec![mode.as_u8()],
+                )
+                .await
+                .is_ok()
             })
             .await;
         published += usize::from(sent);

@@ -97,7 +97,8 @@ async fn client_without_reconnect(url: &str) -> async_nats::Client {
 type Outcome = Result<axum::Json<crate::CommandResultDto>, crate::ApiError>;
 
 async fn command(nats: &async_nats::Client, params: HashMap<String, String>) -> Outcome {
-    crate::execute_command_via_nats(&crate::nats_stub::bus_of(nats), Uuid::new_v4(), 5, params).await
+    crate::execute_command_via_nats(&crate::nats_stub::bus_of(nats), Uuid::new_v4(), 5, params)
+        .await
 }
 
 fn failure(result: Outcome) -> crate::ApiError {
@@ -352,10 +353,14 @@ async fn the_reply_of_an_ingress_node_without_the_field_is_still_a_domain_failur
         Some(br#"{"success":false,"output":"","error":"Agent not connected"}"#.to_vec())
     });
     let business = async_nats::connect(stub.url()).await.expect("connect");
-    let axum::Json(result) =
-        crate::execute_command_via_nats(&crate::nats_stub::bus_of(&business), Uuid::new_v4(), 14, HashMap::new())
-            .await
-            .expect("a reply with no `transport_error` is an answer, not a transport failure");
+    let axum::Json(result) = crate::execute_command_via_nats(
+        &crate::nats_stub::bus_of(&business),
+        Uuid::new_v4(),
+        14,
+        HashMap::new(),
+    )
+    .await
+    .expect("a reply with no `transport_error` is an answer, not a transport failure");
     assert!(!result.success);
     assert_eq!(result.error.as_deref(), Some("Agent not connected"));
 }

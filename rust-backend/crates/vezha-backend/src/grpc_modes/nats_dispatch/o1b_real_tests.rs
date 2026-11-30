@@ -22,7 +22,8 @@ use crate::nats_o1b_golden_tests::seam;
 use futures_util::StreamExt;
 use std::time::Duration;
 
-const NEEDS: &str = "needs VEZHA_TEST_NATS_URL (a disposable NATS server, see rust-backend/TESTING.md)";
+const NEEDS: &str =
+    "needs VEZHA_TEST_NATS_URL (a disposable NATS server, see rust-backend/TESTING.md)";
 
 fn url() -> String {
     std::env::var("VEZHA_TEST_NATS_URL").expect(NEEDS)
@@ -30,7 +31,9 @@ fn url() -> String {
 
 /// A connection to the real server (the raw client of a test, or the handle of a site: see the seam).
 async fn raw() -> async_nats::Client {
-    async_nats::connect(url()).await.expect("connect to the server")
+    async_nats::connect(url())
+        .await
+        .expect("connect to the server")
 }
 
 async fn site_handle() -> seam::Nats {
@@ -59,7 +62,10 @@ async fn raw_ready(client: &async_nats::Client, subject: &str, sub: &mut async_n
 async fn start_listener(
     hub: &Arc<AgentHub>,
     server: Uuid,
-) -> (tokio::task::JoinHandle<()>, tokio_util::sync::CancellationToken) {
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio_util::sync::CancellationToken,
+) {
     let nats = site_handle().await;
     let cancel = tokio_util::sync::CancellationToken::new();
     let task = tokio::spawn(run_nats_command_listener(
@@ -97,14 +103,20 @@ async fn request_until_answered(server: Uuid, nats: &seam::Nats) -> crate::ApiEr
 async fn real_nats_golden_a_request_with_no_listener_is_answered_not_connected_at_once() {
     let nats = site_handle().await;
     let started = std::time::Instant::now();
-    let e = command_to(Uuid::new_v4(), &nats).await.expect_err("nobody listens");
+    let e = command_to(Uuid::new_v4(), &nats)
+        .await
+        .expect_err("nobody listens");
     assert_eq!(e.code, crate::codes::ERR_AGENT_NOT_CONNECTED);
-    assert!(started.elapsed() < Duration::from_secs(5), "the server's 503 ends the wait at once");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the server's 503 ends the wait at once"
+    );
 }
 
 #[tokio::test]
 #[ignore = "needs a real NATS server (VEZHA_TEST_NATS_URL)"]
-async fn real_nats_golden_a_request_reaches_the_command_listener_and_its_answer_comes_back_unkeyed() {
+async fn real_nats_golden_a_request_reaches_the_command_listener_and_its_answer_comes_back_unkeyed()
+{
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (task, cancel) = start_listener(&hub, server).await;
@@ -127,7 +139,8 @@ fn real_nats_golden_keyed_a_request_and_its_answer_cross_a_real_server_sealed() 
 
 #[tokio::test]
 #[ignore = "needs a real NATS server (VEZHA_TEST_NATS_URL)"]
-async fn real_nats_golden_a_browser_frame_is_published_on_the_to_agent_subject_and_read_by_a_raw_client() {
+async fn real_nats_golden_a_browser_frame_is_published_on_the_to_agent_subject_and_read_by_a_raw_client()
+ {
     let observer = raw().await;
     let server = Uuid::new_v4();
     let session = "real-sess";
@@ -141,7 +154,9 @@ async fn real_nats_golden_a_browser_frame_is_published_on_the_to_agent_subject_a
             server,
             session,
             "terminal",
-            Some(Ok(axum::extract::ws::Message::Binary(b"ls\n".to_vec().into()))),
+            Some(Ok(axum::extract::ws::Message::Binary(
+                b"ls\n".to_vec().into()
+            ))),
         )
         .await
     );
@@ -151,7 +166,11 @@ async fn real_nats_golden_a_browser_frame_is_published_on_the_to_agent_subject_a
         .expect("open");
     assert_eq!(message.subject.as_str(), subject);
     assert!(message.reply.is_none());
-    assert_eq!(message.payload.as_ref(), b"ls\n", "unkeyed: the payload as it is");
+    assert_eq!(
+        message.payload.as_ref(),
+        b"ls\n",
+        "unkeyed: the payload as it is"
+    );
 }
 
 #[tokio::test]
@@ -161,7 +180,12 @@ async fn real_nats_golden_the_config_subscriber_takes_a_push_a_raw_client_publis
     let server = Uuid::new_v4();
     let nats = site_handle().await;
     let cancel = tokio_util::sync::CancellationToken::new();
-    let task = tokio::spawn(run_nats_config_sub(nats, hub.clone(), server, cancel.clone()));
+    let task = tokio::spawn(run_nats_config_sub(
+        nats,
+        hub.clone(),
+        server,
+        cancel.clone(),
+    ));
     let publisher = raw().await;
     let subject = format!("vezha.config.{server}");
     let push = br#"{"active_collectors":[1],"process_entry_limit":55}"#;
@@ -230,16 +254,25 @@ mod child {
         let responder = tokio::spawn(async move {
             let message = sub.next().await.expect("the command");
             assert!(
-                message.payload.starts_with(crate::nats_auth::ENVELOPE_MAGIC),
+                message
+                    .payload
+                    .starts_with(crate::nats_auth::ENVELOPE_MAGIC),
                 "a keyed node's command is sealed"
             );
             let reply = message.reply.clone().expect("a reply subject");
             // the command verifies for its subject AND its inbox
             peer()
-                .verify_reply(message.subject.as_str(), Some(reply.as_str()), &message.payload)
+                .verify_reply(
+                    message.subject.as_str(),
+                    Some(reply.as_str()),
+                    &message.payload,
+                )
                 .expect("the command verifies");
             reply_observer
-                .publish(reply, bytes::Bytes::from_static(br#"{"success":true,"output":"x","error":""}"#))
+                .publish(
+                    reply,
+                    bytes::Bytes::from_static(br#"{"success":true,"output":"x","error":""}"#),
+                )
                 .await
                 .unwrap();
             reply_observer.flush().await.unwrap();

@@ -356,7 +356,12 @@ impl AgentStopOnDrop {
 
     /// Over NATS: an empty `stop_kind` message of the session `session_id` for the agent behind `server_id`
     /// (`vezha.tunnel.<server>.to-agent.<session>.<stop kind>`, built by the registry when the guard fires).
-    pub(crate) fn nats(nats: &SharedBus, server_id: Uuid, session_id: &str, stop_kind: &str) -> Self {
+    pub(crate) fn nats(
+        nats: &SharedBus,
+        server_id: Uuid,
+        session_id: &str,
+        stop_kind: &str,
+    ) -> Self {
         let nats = nats.clone();
         let session_id = session_id.to_string();
         let stop_kind = stop_kind.to_string();
@@ -639,9 +644,15 @@ pub(crate) async fn run_terminal_nats_with_audit(
         return;
     };
     let mut mode_sub_live = true;
-    if nats_calls::publish_to_agent(&**nats, server_id, &session_id, "start-terminal", Vec::new())
-        .await
-        .is_err()
+    if nats_calls::publish_to_agent(
+        &**nats,
+        server_id,
+        &session_id,
+        "start-terminal",
+        Vec::new(),
+    )
+    .await
+    .is_err()
     {
         let _ = sub.unsubscribe().await;
         let _ = mode_sub.unsubscribe().await;
@@ -815,7 +826,9 @@ pub(crate) async fn run_terminal_nats_with_audit(
             }
         }
     }
-    let _ = nats_calls::publish_to_agent(&**nats, server_id, &session_id, "stop-terminal", Vec::new()).await;
+    let _ =
+        nats_calls::publish_to_agent(&**nats, server_id, &session_id, "stop-terminal", Vec::new())
+            .await;
     stop_guard.disarm();
     let _ = sub.unsubscribe().await;
     let _ = mode_sub.unsubscribe().await;

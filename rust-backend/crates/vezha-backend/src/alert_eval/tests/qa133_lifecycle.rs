@@ -17,16 +17,9 @@ async fn send(
 ) {
     *seq += 1;
     let telemetry = w.telemetry("server_id", *seq, &[("cpu.total", &[], value)]);
-    evaluate(
-        &w.biz_pool,
-        &w.met_pool,
-        windows,
-        &w.bus,
-        &telemetry,
-        rules,
-    )
-    .await
-    .unwrap();
+    evaluate(&w.biz_pool, &w.met_pool, windows, &w.bus, &telemetry, rules)
+        .await
+        .unwrap();
 }
 
 /// The rows, events and messages so far, one line each, sorted, ids replaced.

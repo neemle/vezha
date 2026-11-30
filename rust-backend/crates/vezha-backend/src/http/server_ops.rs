@@ -1290,20 +1290,17 @@ pub(crate) async fn execute_command_via_nats(
 pub(crate) fn relay_error(error: &vezha_application::BusError) -> ApiError {
     use vezha_application::BusError;
     match error {
-        BusError::NoResponders | BusError::NotConfigured => agent_transport_error(
-            codes::ERR_AGENT_NOT_CONNECTED,
-            "Agent not connected",
-        ),
-        BusError::Timeout => ApiError::gateway_timeout(
-            codes::ERR_AGENT_RELAY_TIMED_OUT,
-            "Command timed out",
-        ),
+        BusError::NoResponders | BusError::NotConfigured => {
+            agent_transport_error(codes::ERR_AGENT_NOT_CONNECTED, "Agent not connected")
+        }
+        BusError::Timeout => {
+            ApiError::gateway_timeout(codes::ERR_AGENT_RELAY_TIMED_OUT, "Command timed out")
+        }
         // the reply subscription closed after the publish: the command may have run, the answer is lost (not "not connected": that
         // is `0x000D0011` / `0x000D0012`)
-        BusError::ReplyLost => agent_transport_error(
-            codes::ERR_AGENT_RELAY_REPLY_LOST,
-            "Agent reply lost",
-        ),
+        BusError::ReplyLost => {
+            agent_transport_error(codes::ERR_AGENT_RELAY_REPLY_LOST, "Agent reply lost")
+        }
         BusError::SubscribeFailed(e) => agent_transport_error(
             codes::ERR_AGENT_RELAY_SUBSCRIBE_FAILED,
             format!("NATS subscribe: {e}"),

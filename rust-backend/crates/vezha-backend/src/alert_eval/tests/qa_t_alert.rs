@@ -550,12 +550,7 @@ async fn qa_the_check_under_the_lock_decides_when_another_replica_committed_firs
             .get(0)
     };
     let task = {
-        let (biz, met, nats, rule) = (
-            biz.clone(),
-            w.met_pool.clone(),
-            w.bus.clone(),
-            rule.clone(),
-        );
+        let (biz, met, nats, rule) = (biz.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
         tokio::spawn(async move {
             fire_incident(
                 &biz,
@@ -1009,8 +1004,14 @@ async fn qa_the_notification_step_parked_in_a_publish_holds_no_connection() {
     let step = {
         let (biz, nats, rule) = (biz.clone(), stalled.clone(), rule.clone());
         tokio::spawn(async move {
-            send_notification_requests(&biz, &crate::nats_stub::bus_of(&nats), &NotifyTo::rule(&rule), "subject", "body")
-                .await;
+            send_notification_requests(
+                &biz,
+                &crate::nats_stub::bus_of(&nats),
+                &NotifyTo::rule(&rule),
+                "subject",
+                "body",
+            )
+            .await;
         })
     };
     crate::alert_pipeline::wait_for("the step to queue for the place", || async {

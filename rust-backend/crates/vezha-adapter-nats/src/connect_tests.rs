@@ -96,9 +96,9 @@ fn the_other_events_count_nothing_and_say_nothing_and_set_the_flags_the_start_up
 fn a_failed_attempt_is_what_ends_the_wait_of_the_start_up() {
     let stats = LinkStats::new();
     assert!(!stats.attempt_failed());
-    stats.on_event(&async_nats::Event::ClientError(async_nats::ClientError::Other(
-        "x".to_string(),
-    )));
+    stats.on_event(&async_nats::Event::ClientError(
+        async_nats::ClientError::Other("x".to_string()),
+    ));
     assert!(stats.attempt_failed());
     assert!(!stats.connected_once());
     assert_eq!(stats.slow_consumers(), 0);
@@ -123,8 +123,14 @@ fn what_a_configuration_shows_never_holds_a_secret() {
     assert!(shown.contains("UserPassword(<redacted>)"));
     let token = format!("{:?}", NatsCredentials::Token("s3cr3t-token".to_string()));
     assert!(!token.contains("s3cr3t"));
-    let creds = format!("{:?}", NatsCredentials::CredsFile("/run/secrets/nats.creds".into()));
-    assert!(!creds.contains("nats.creds"), "the file name is not shown either");
+    let creds = format!(
+        "{:?}",
+        NatsCredentials::CredsFile("/run/secrets/nats.creds".into())
+    );
+    assert!(
+        !creds.contains("nats.creds"),
+        "the file name is not shown either"
+    );
 }
 
 #[test]
@@ -151,6 +157,9 @@ async fn an_unreadable_creds_file_is_an_error_that_names_the_file_and_the_kind_a
     let ConnectError::Unusable(text) = &error else {
         panic!("{error:?}")
     };
-    assert!(text.starts_with("NATS_CREDS_FILE /nonexistent/vezha-o1b.creds cannot be used: "), "{text}");
+    assert!(
+        text.starts_with("NATS_CREDS_FILE /nonexistent/vezha-o1b.creds cannot be used: "),
+        "{text}"
+    );
     assert_eq!(&error.to_string(), text);
 }

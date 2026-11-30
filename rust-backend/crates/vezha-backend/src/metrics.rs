@@ -76,15 +76,18 @@ impl NatsMetrics {
     pub fn refresh(&self) {
         if let Some(bus) = &self.bus {
             let counters = bus.counters();
-            self.skipped_malformed
-                .inner()
-                .store(counters.skipped_malformed, std::sync::atomic::Ordering::Relaxed);
-            self.dropped_unopened
-                .inner()
-                .store(counters.dropped_unopened, std::sync::atomic::Ordering::Relaxed);
-            self.slow_consumers
-                .inner()
-                .store(counters.slow_consumers, std::sync::atomic::Ordering::Relaxed);
+            self.skipped_malformed.inner().store(
+                counters.skipped_malformed,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.dropped_unopened.inner().store(
+                counters.dropped_unopened,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.slow_consumers.inner().store(
+                counters.slow_consumers,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
     }
 }

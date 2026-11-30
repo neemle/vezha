@@ -13,8 +13,8 @@
 
 use super::*;
 use crate::alert_pipeline::wait_until;
-use crate::nats_stub::{NatsStub, Published};
 use crate::nats_stub::mode_subject;
+use crate::nats_stub::{NatsStub, Published};
 use crate::terminal_audit_mode::InputMode;
 
 const ECHO: i32 = grpc::TerminalInputMode::Echo as i32;

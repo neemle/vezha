@@ -51,7 +51,11 @@ pub(crate) mod seam {
 
     /// A handle connected to the server at `url` (a stub, or the real server of the real-NATS tests).
     pub(crate) async fn connect_url(url: &str) -> Nats {
-        bus_of(&async_nats::connect(url).await.expect("connect to the server"))
+        bus_of(
+            &async_nats::connect(url)
+                .await
+                .expect("connect to the server"),
+        )
     }
 
     /// The `Option` the listeners and the hub take.
@@ -121,7 +125,8 @@ async fn wait_published(stub: &NatsStub, prefix: &str, count: usize) {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn golden_the_browser_side_publishes_its_frames_on_the_to_agent_subjects_unsealed_without_a_key() {
+async fn golden_the_browser_side_publishes_its_frames_on_the_to_agent_subjects_unsealed_without_a_key()
+ {
     let stub = NatsStub::start().await;
     let nats = seam::connect(&stub).await;
     let server = Uuid::new_v4();
@@ -163,12 +168,39 @@ async fn golden_the_browser_side_publishes_its_frames_on_the_to_agent_subjects_u
     );
     // a text frame: a terminal's resize document goes as a resize, any other terminal text publishes nothing, a text frame of
     // another kind is published under that kind
-    assert!(handle_ws_text_to_nats(&nats, server, session, "terminal", &String::from_utf8(resize_json()).unwrap()).await);
+    assert!(
+        handle_ws_text_to_nats(
+            &nats,
+            server,
+            session,
+            "terminal",
+            &String::from_utf8(resize_json()).unwrap()
+        )
+        .await
+    );
     assert!(handle_ws_text_to_nats(&nats, server, session, "terminal", "echo hi").await);
     assert!(handle_ws_text_to_nats(&nats, server, session, "vnc", "{\"t\":1}").await);
     // control frames and an ended socket publish nothing; the answer says whether the loop goes on
-    assert!(handle_ws_to_nats(&nats, server, session, "terminal", Some(Ok(Message::Ping(Vec::new().into())))).await);
-    assert!(!handle_ws_to_nats(&nats, server, session, "terminal", Some(Ok(Message::Close(None)))).await);
+    assert!(
+        handle_ws_to_nats(
+            &nats,
+            server,
+            session,
+            "terminal",
+            Some(Ok(Message::Ping(Vec::new().into())))
+        )
+        .await
+    );
+    assert!(
+        !handle_ws_to_nats(
+            &nats,
+            server,
+            session,
+            "terminal",
+            Some(Ok(Message::Close(None)))
+        )
+        .await
+    );
     assert!(!handle_ws_to_nats(&nats, server, session, "terminal", None).await);
 
     wait_published(&stub, "vezha.tunnel.", 5).await;
@@ -191,14 +223,20 @@ async fn golden_the_browser_side_publishes_its_frames_on_the_to_agent_subjects_u
 }
 
 #[tokio::test]
-async fn golden_the_stop_guard_publishes_an_empty_message_on_its_subject_when_dropped_and_none_when_disarmed() {
+async fn golden_the_stop_guard_publishes_an_empty_message_on_its_subject_when_dropped_and_none_when_disarmed()
+ {
     use crate::http::ws_terminal::AgentStopOnDrop;
     let stub = NatsStub::start().await;
     let nats = seam::connect(&stub).await;
     let server = Uuid::new_v4();
     let subject = format!("vezha.tunnel.{server}.to-agent.sess-stop.stop-terminal");
     // (O1b DIFFERENCE, the seam: the guard takes the server, the session and the kind, and the registry builds the subject)
-    drop(AgentStopOnDrop::nats(&nats, server, "sess-stop", "stop-terminal"));
+    drop(AgentStopOnDrop::nats(
+        &nats,
+        server,
+        "sess-stop",
+        "stop-terminal",
+    ));
     let mut disarmed = AgentStopOnDrop::nats(&nats, Uuid::new_v4(), "sess-quiet", "stop-terminal");
     disarmed.disarm();
     drop(disarmed);
@@ -294,7 +332,16 @@ mod child {
             )
             .await
         );
-        assert!(handle_ws_text_to_nats(&nats, server, session, "terminal", &String::from_utf8(resize_json()).unwrap()).await);
+        assert!(
+            handle_ws_text_to_nats(
+                &nats,
+                server,
+                session,
+                "terminal",
+                &String::from_utf8(resize_json()).unwrap()
+            )
+            .await
+        );
         crate::http::ws_terminal::AgentStopOnDrop::nats(&nats, server, session, "stop-terminal");
         wait_published(&stub, "vezha.tunnel.", 3).await;
         let sent = stub.published_on("vezha.tunnel.");
@@ -308,13 +355,19 @@ mod child {
             assert_eq!(message.subject, format!("{base}.{suffix}"));
             assert_eq!(message.reply, None);
             assert!(
-                message.payload.starts_with(crate::nats_auth::ENVELOPE_MAGIC),
+                message
+                    .payload
+                    .starts_with(crate::nats_auth::ENVELOPE_MAGIC),
                 "{suffix}: sealed"
             );
             let opened = peer()
                 .verify(&message.subject, &message.payload)
                 .unwrap_or_else(|e| panic!("{suffix}: the envelope does not verify: {e:?}"));
-            assert_eq!(opened, payload.as_slice(), "{suffix}: the payload under the envelope");
+            assert_eq!(
+                opened,
+                payload.as_slice(),
+                "{suffix}: the payload under the envelope"
+            );
         }
 
         // plain families stay plain under a key
@@ -367,17 +420,25 @@ mod connect {
     }
 
     #[tokio::test]
-    async fn golden_a_refused_port_starts_at_once_with_a_bus_that_is_configured_and_not_connected() {
+    async fn golden_a_refused_port_starts_at_once_with_a_bus_that_is_configured_and_not_connected()
+    {
         let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
         let (configured, took) = took(format!("nats://127.0.0.1:{port}")).await;
-        assert!(configured, "a server that is down is not 'no NATS': the bus is there and retries");
-        assert!(took < Duration::from_millis(1500), "refused: {took:?} (before O1b: 18.0 s)");
+        assert!(
+            configured,
+            "a server that is down is not 'no NATS': the bus is there and retries"
+        );
+        assert!(
+            took < Duration::from_millis(1500),
+            "refused: {took:?} (before O1b: 18.0 s)"
+        );
     }
 
     #[tokio::test]
-    async fn golden_a_server_that_accepts_and_never_answers_starts_within_the_bound_of_one_attempt() {
+    async fn golden_a_server_that_accepts_and_never_answers_starts_within_the_bound_of_one_attempt()
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let held = Arc::new(Mutex::new(Vec::new()));
@@ -425,21 +486,31 @@ mod connect {
     }
 
     #[tokio::test]
-    async fn golden_no_url_is_a_disabled_bus_at_once_and_a_server_that_is_there_is_a_connected_one() {
+    async fn golden_no_url_is_a_disabled_bus_at_once_and_a_server_that_is_there_is_a_connected_one()
+    {
         let started = std::time::Instant::now();
         let none = compose_bus(&NatsSettings::default()).await;
-        assert!(!none.bus.is_configured(), "NATS_URL unset: the disabled bus");
+        assert!(
+            !none.bus.is_configured(),
+            "NATS_URL unset: the disabled bus"
+        );
         assert!(none.nats.is_none());
         assert!(started.elapsed() < Duration::from_secs(1));
         let stub = NatsStub::start().await;
         let started = std::time::Instant::now();
         let composed = compose_bus(&settings(stub.url())).await;
-        assert!(composed.bus.is_configured(), "a server that is there: a bus");
+        assert!(
+            composed.bus.is_configured(),
+            "a server that is there: a bus"
+        );
         assert!(
             composed.nats.as_ref().is_some_and(|bus| bus.is_connected()),
             "connected when the composition returns"
         );
-        assert!(started.elapsed() < Duration::from_secs(2), "no pause on a first-attempt success");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "no pause on a first-attempt success"
+        );
     }
 }
 
@@ -451,26 +522,146 @@ mod connect {
 /// of them), the 14 subscribe sites plus the inbox subscribe of the request, and the request (`## VEZHA-36 O1a QA and TL review`,
 /// the QA's count). A site with two tests names the one that pins the BYTES.
 const CENSUS: &[(&str, &str, &str, &str, &str)] = &[
-    ("server_ops upgrade: vezha.cmd.<id>, no reply", "publish", "sealed", "http_characterization_clusters_tests/keyed_upgrade.rs", "keyed_upgrade_over_nats_is_signed"),
-    ("server_ops request: vezha.cmd.<id> + inbox", "publish+subscribe+request", "sealed", "nats_command_error_tests.rs", "a_request_nobody_listens_to_is_a_502_agent_not_connected_at_once"),
-    ("nats_dispatch reply to a command (to the inbox)", "publish", "sealed", "grpc_modes/tunnel_closed_tests/keyed.rs", "handler_wrappers"),
-    ("grpc_modes push_collection_config: vezha.config.<id>", "publish", "sealed", "grpc_modes/tunnel_closed_tests/keyed.rs", "config_push"),
-    ("nats_dispatch relay_tunnel_to_nats: vezha.tunnel-out.<s>.<kind>.<id>", "publish", "sealed", "grpc_modes/tunnel_closed_tests/keyed.rs", "relay_and_closed"),
-    ("grpc_modes publish_closed_batch: closed / ended markers", "publish", "sealed", "grpc_modes/tunnel_closed_tests/keyed.rs", "relay_and_closed"),
-    ("agent_stream note_terminal_input_mode: vezha.tunnel-mode.<s>.<id>", "publish", "sealed", "grpc_modes/input_mode_tests.rs", "only_a_change_of_the_mode_is_published_on_the_mode_subject"),
-    ("agent_stream republish_input_modes: vezha.tunnel-mode.<s>.<id>", "publish", "sealed", "grpc_modes/input_mode_tests.rs", "a_lost_mode_message_is_repaired_by_the_periodic_republish"),
-    ("ws handle_ws_to_nats / handle_ws_text_to_nats: to-agent frames (4 sites)", "publish", "sealed", "nats_o1b_golden_tests.rs", "golden_the_browser_side_publishes_its_frames_on_the_to_agent_subjects_unsealed_without_a_key"),
-    ("ws run_tunnel_via_nats: start, stop (2 sites)", "publish+subscribe", "sealed", "http_characterization_streaming_tests.rs", "tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing"),
-    ("ws_terminal: start, data, resize, stop, AgentStopOnDrop (5 sites)", "publish+subscribe", "sealed", "nats_o1b_golden_tests.rs", "golden_the_stop_guard_publishes_an_empty_message_on_its_subject_when_dropped_and_none_when_disarmed"),
-    ("nats_dispatch publish_telemetry_to_nats: vezha.telemetry.accepted", "publish", "plain", "grpc_modes/nats_dispatch/o1b_golden_tests.rs", "golden_the_telemetry_sample_is_published_plain_as_the_json_the_evaluator_reads"),
-    ("alert_eval announce_rules_changed: vezha.alert_rules.changed", "publish", "plain", "nats_o1b_golden_tests.rs", "golden_a_rule_change_is_announced_plain_as_the_cluster_id_text"),
-    ("alert_eval publish_incident_started: vezha.incident.started", "publish", "plain", "alert_eval/tests/o1b_golden.rs", "golden_an_incident_started_is_published_plain_as_the_json_the_notifier_reads"),
-    ("alert_eval incident resolved: vezha.incident.resolved", "publish", "plain", "alert_eval/tests/qa133.rs", "vezha.incident.resolved"),
-    ("alert_eval notification request: vezha.notification.request", "publish", "plain", "alert_eval/tests/dev111.rs", "vezha.notification.request"),
-    ("presence_watch beat: vezha.alert-evaluator.presence", "publish+subscribe", "plain", "nats_o1b_golden_tests.rs", "golden_the_presence_watch_subscribes_and_beats_plain_on_the_presence_subject"),
-    ("nats_dispatch run_nats_cmd_sub / run_nats_tunnel_sub / run_nats_config_sub (3 subscribes)", "subscribe", "sealed", "grpc_modes/nats_dispatch/o1b_golden_tests.rs", "golden_keyed_the_config_subscriber_drops_what_does_not_open_counts_each_once_and_takes_a_fresh_push"),
-    ("alert_eval run: vezha.telemetry.accepted; watch_rule_changes: vezha.alert_rules.changed (2 subscribes)", "subscribe", "plain", "alert_pipeline.rs", "TELEMETRY_SUBJECT"),
-    ("notify run_with_deps: vezha.notification.request (1 subscribe)", "subscribe", "plain", "notify/tests.rs", "run_with"),
+    (
+        "server_ops upgrade: vezha.cmd.<id>, no reply",
+        "publish",
+        "sealed",
+        "http_characterization_clusters_tests/keyed_upgrade.rs",
+        "keyed_upgrade_over_nats_is_signed",
+    ),
+    (
+        "server_ops request: vezha.cmd.<id> + inbox",
+        "publish+subscribe+request",
+        "sealed",
+        "nats_command_error_tests.rs",
+        "a_request_nobody_listens_to_is_a_502_agent_not_connected_at_once",
+    ),
+    (
+        "nats_dispatch reply to a command (to the inbox)",
+        "publish",
+        "sealed",
+        "grpc_modes/tunnel_closed_tests/keyed.rs",
+        "handler_wrappers",
+    ),
+    (
+        "grpc_modes push_collection_config: vezha.config.<id>",
+        "publish",
+        "sealed",
+        "grpc_modes/tunnel_closed_tests/keyed.rs",
+        "config_push",
+    ),
+    (
+        "nats_dispatch relay_tunnel_to_nats: vezha.tunnel-out.<s>.<kind>.<id>",
+        "publish",
+        "sealed",
+        "grpc_modes/tunnel_closed_tests/keyed.rs",
+        "relay_and_closed",
+    ),
+    (
+        "grpc_modes publish_closed_batch: closed / ended markers",
+        "publish",
+        "sealed",
+        "grpc_modes/tunnel_closed_tests/keyed.rs",
+        "relay_and_closed",
+    ),
+    (
+        "agent_stream note_terminal_input_mode: vezha.tunnel-mode.<s>.<id>",
+        "publish",
+        "sealed",
+        "grpc_modes/input_mode_tests.rs",
+        "only_a_change_of_the_mode_is_published_on_the_mode_subject",
+    ),
+    (
+        "agent_stream republish_input_modes: vezha.tunnel-mode.<s>.<id>",
+        "publish",
+        "sealed",
+        "grpc_modes/input_mode_tests.rs",
+        "a_lost_mode_message_is_repaired_by_the_periodic_republish",
+    ),
+    (
+        "ws handle_ws_to_nats / handle_ws_text_to_nats: to-agent frames (4 sites)",
+        "publish",
+        "sealed",
+        "nats_o1b_golden_tests.rs",
+        "golden_the_browser_side_publishes_its_frames_on_the_to_agent_subjects_unsealed_without_a_key",
+    ),
+    (
+        "ws run_tunnel_via_nats: start, stop (2 sites)",
+        "publish+subscribe",
+        "sealed",
+        "http_characterization_streaming_tests.rs",
+        "tunnels_to_an_agent_on_another_node_ride_nats_with_the_same_framing",
+    ),
+    (
+        "ws_terminal: start, data, resize, stop, AgentStopOnDrop (5 sites)",
+        "publish+subscribe",
+        "sealed",
+        "nats_o1b_golden_tests.rs",
+        "golden_the_stop_guard_publishes_an_empty_message_on_its_subject_when_dropped_and_none_when_disarmed",
+    ),
+    (
+        "nats_dispatch publish_telemetry_to_nats: vezha.telemetry.accepted",
+        "publish",
+        "plain",
+        "grpc_modes/nats_dispatch/o1b_golden_tests.rs",
+        "golden_the_telemetry_sample_is_published_plain_as_the_json_the_evaluator_reads",
+    ),
+    (
+        "alert_eval announce_rules_changed: vezha.alert_rules.changed",
+        "publish",
+        "plain",
+        "nats_o1b_golden_tests.rs",
+        "golden_a_rule_change_is_announced_plain_as_the_cluster_id_text",
+    ),
+    (
+        "alert_eval publish_incident_started: vezha.incident.started",
+        "publish",
+        "plain",
+        "alert_eval/tests/o1b_golden.rs",
+        "golden_an_incident_started_is_published_plain_as_the_json_the_notifier_reads",
+    ),
+    (
+        "alert_eval incident resolved: vezha.incident.resolved",
+        "publish",
+        "plain",
+        "alert_eval/tests/qa133.rs",
+        "vezha.incident.resolved",
+    ),
+    (
+        "alert_eval notification request: vezha.notification.request",
+        "publish",
+        "plain",
+        "alert_eval/tests/dev111.rs",
+        "vezha.notification.request",
+    ),
+    (
+        "presence_watch beat: vezha.alert-evaluator.presence",
+        "publish+subscribe",
+        "plain",
+        "nats_o1b_golden_tests.rs",
+        "golden_the_presence_watch_subscribes_and_beats_plain_on_the_presence_subject",
+    ),
+    (
+        "nats_dispatch run_nats_cmd_sub / run_nats_tunnel_sub / run_nats_config_sub (3 subscribes)",
+        "subscribe",
+        "sealed",
+        "grpc_modes/nats_dispatch/o1b_golden_tests.rs",
+        "golden_keyed_the_config_subscriber_drops_what_does_not_open_counts_each_once_and_takes_a_fresh_push",
+    ),
+    (
+        "alert_eval run: vezha.telemetry.accepted; watch_rule_changes: vezha.alert_rules.changed (2 subscribes)",
+        "subscribe",
+        "plain",
+        "alert_pipeline.rs",
+        "TELEMETRY_SUBJECT",
+    ),
+    (
+        "notify run_with_deps: vezha.notification.request (1 subscribe)",
+        "subscribe",
+        "plain",
+        "notify/tests.rs",
+        "run_with",
+    ),
 ];
 
 #[test]

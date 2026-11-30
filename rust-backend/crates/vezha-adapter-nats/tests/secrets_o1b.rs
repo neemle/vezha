@@ -107,7 +107,11 @@ impl tracing::Subscriber for Capture {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
         let mut text = self.0.lock().unwrap();
-        text.push_str(&format!("{} {}: ", event.metadata().level(), event.metadata().target()));
+        text.push_str(&format!(
+            "{} {}: ",
+            event.metadata().level(),
+            event.metadata().target()
+        ));
         event.record(&mut Visit(&mut text));
         text.push('\n');
     }
@@ -144,7 +148,10 @@ async fn every_credential_form_is_used_to_connect() {
     }
     // what reached the server: the user and the password, the token
     let sent = server.connects.lock().unwrap().join("\n");
-    assert!(sent.contains("\"user\":\"svc\"") && sent.contains("\"pass\":\"pw\""), "{sent}");
+    assert!(
+        sent.contains("\"user\":\"svc\"") && sent.contains("\"pass\":\"pw\""),
+        "{sent}"
+    );
     assert!(sent.contains("\"auth_token\":\"tok\""), "{sent}");
 }
 
@@ -167,7 +174,10 @@ async fn a_failed_connect_with_a_credentialed_url_logs_no_password_and_no_user()
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let logged = log.lock().unwrap().clone();
     assert!(logged.contains("NATS is not reachable yet"), "{logged}");
-    assert!(logged.contains("127.0.0.1:1"), "the stripped URL is shown: {logged}");
+    assert!(
+        logged.contains("127.0.0.1:1"),
+        "the stripped URL is shown: {logged}"
+    );
     for secret in ["p4ss-LEAK", "svc-user", "u-LEAK", "pw-LEAK"] {
         assert!(!logged.contains(secret), "{secret} leaked: {logged}");
     }
@@ -184,14 +194,18 @@ async fn an_unusable_creds_file_is_an_error_that_names_the_file_and_no_value() {
         credentials: NatsCredentials::CredsFile("/nonexistent/creds-file".into()),
         ..NatsConnect::default()
     };
-    let Err(error) = NatsEventBus::connect(&config, ConnectPolicy::default(), Arc::new(NoSeal)).await
+    let Err(error) =
+        NatsEventBus::connect(&config, ConnectPolicy::default(), Arc::new(NoSeal)).await
     else {
         panic!("an unreadable creds file must fail");
     };
     let ConnectError::Unusable(text) = &error else {
         panic!("{error:?}")
     };
-    assert!(text.contains("NATS_CREDS_FILE") && text.contains("/nonexistent/creds-file"), "{text}");
+    assert!(
+        text.contains("NATS_CREDS_FILE") && text.contains("/nonexistent/creds-file"),
+        "{text}"
+    );
     assert!(!text.contains("urlpassword") && !format!("{error:?}").contains("urlpassword"));
 }
 
@@ -209,12 +223,23 @@ async fn a_request_carries_an_inbox_under_the_default_prefix() {
         .expect("a bus");
     let subject = Subject::new("vezha.cmd.11111111-2222-3333-4444-555555555555").unwrap();
     let outcome = bus
-        .request(&subject, bytes::Bytes::from_static(b"x"), Duration::from_millis(500))
+        .request(
+            &subject,
+            bytes::Bytes::from_static(b"x"),
+            Duration::from_millis(500),
+        )
         .await;
-    assert_eq!(outcome, Err(vezha_application::BusError::Timeout), "the model server never answers");
+    assert_eq!(
+        outcome,
+        Err(vezha_application::BusError::Timeout),
+        "the model server never answers"
+    );
     let published = server.published.lock().unwrap().clone();
     assert_eq!(published.len(), 1, "{published:?}");
     let parts: Vec<&str> = published[0].split(' ').collect();
     assert_eq!(parts[1], subject.as_str());
-    assert!(parts[2].starts_with("_INBOX."), "the reply subject: {published:?}");
+    assert!(
+        parts[2].starts_with("_INBOX."),
+        "the reply subject: {published:?}"
+    );
 }
