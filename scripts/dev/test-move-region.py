@@ -860,6 +860,50 @@ class Misc(Tmp):
         self.assertEqual(impl, "impl AgentHub")
         self.assertEqual([g for g, _ in groups], ["config", "registration", "tunnels", "ingest", "commands", "publish"])
 
+    def test_the_agenthub_spec_names_93_methods_without_ranges(self):
+        impl, rest, groups = mr.parse_spec(open(SPEC_FILE, encoding="utf-8").read())
+        gmap = mr.flat_group_map(groups)
+        self.assertIsNotNone(gmap)
+        self.assertEqual(len(gmap), 93)
+        sizes = {g: len(toks) for g, toks in groups}
+        self.assertEqual(sizes, {"config": 13, "registration": 16, "tunnels": 32, "ingest": 14, "commands": 14, "publish": 4})
+
+    def test_blocks_of_prints_the_mover_selectors_of_a_group(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}", "    fn c(&self) {}", "    fn d(&self) {}"])
+        new, _ = mr.split_impl_text(text, "impl A", groups=[("x", ["a", "c"]), ("y", ["b", "d"])])
+        path = self.put("src.rs", new)
+        spec = self.put("flat.spec", "impl: impl A\nx: a c\ny: b d\n")
+        rc, out, err = run_cli(["methods", "--src", path, "--spec", spec, "--blocks-of", "x"])
+        self.assertEqual((rc, out.strip()), (0, "impl:A#1,impl:A#3"), err)
+        rc, out, err = run_cli(["methods", "--src", path, "--spec", spec, "--blocks-of", "y"])
+        self.assertEqual(out.strip(), "impl:A#2,impl:A#4")
+        rc, out, err = run_cli(["methods", "--src", path, "--spec", spec, "--brief"])
+        self.assertIn("[x]", out)
+        self.assertNotIn("fn a", out)
+
+    def test_blocks_of_refuses_ranges_mixed_blocks_and_absent_groups(self):
+        path = self.put("src.rs", BASE2)
+        ranged = self.put("r.spec", "impl: impl A\nx: a..b\ny: c\n")
+        rc, out, err = run_cli(["methods", "--src", path, "--spec", ranged, "--blocks-of", "x"])
+        self.assertEqual(rc, 2)
+        mixed = self.put("m.spec", "impl: impl A\nx: a b\ny: c\n")
+        rc, out, err = run_cli(["methods", "--src", path, "--spec", mixed, "--blocks-of", "x"])
+        self.assertEqual(rc, 2)
+        self.assertIn("mixes", err)
+        none = self.put("n.spec", "impl: impl A\nx: a b c\nz: q\n")
+        rc, out, err = run_cli(["methods", "--src", path, "--spec", none, "--blocks-of", "z"])
+        self.assertEqual(rc, 2)
+
+    def test_blocks_of_after_a_block_moved_away(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}", "    fn c(&self) {}"])
+        new, _ = mr.split_impl_text(text, "impl A", ats=["b", "c"])
+        # the first block goes away (as a mover run would take it): the selectors are numbered again
+        gone = new.replace("impl A {\n    fn a(&self) {}\n}\n\n", "", 1)
+        path = self.put("src.rs", gone)
+        spec = self.put("f.spec", "impl: impl A\nx: a c\ny: b\n")
+        rc, out, err = run_cli(["methods", "--src", path, "--spec", spec, "--blocks-of", "x"])
+        self.assertEqual(out.strip(), "impl:A#2", err)
+
     def test_old_commands_are_untouched_index_and_verify(self):
         src = self.put("s/main.rs", "fn a() {}\n\nstruct S;\n")
         rc, out, err = run_cli(["--src-dir", os.path.join(self.dir, "s"), "index", "main.rs"])

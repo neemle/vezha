@@ -27,7 +27,10 @@ verifier cannot see inside an `impl`). Test: `python3 scripts/dev/test-move-regi
 `test-move-region-plants.py`. `--impl` is the impl head text ("impl AgentHub", whitespace-insensitive, attributes
 and docs above it not part of it) or `impl:Type`; a trailing `#n` / `--nth n` picks the nth matching block.
 
-  methods       --src FILE --impl HEAD [--spec S]   list the members (index, lines, kind, name, group)
+  methods       --src FILE --impl HEAD [--spec S] [--brief] [--blocks-of GROUP]
+                  list the blocks and their members (index, lines, kind, name, group); --blocks-of prints the mover
+                  selectors `impl:Type#k,..` of the blocks that hold only the members of that group (a spec that
+                  names its methods, no ranges): the argument of the mover's --items for one slice
   split-impl    --src FILE --impl HEAD (--spec S | --group G=a,b..c ... [--rest-group R] | --at NAME ... | --every)
                 [--regroup --order-out FILE] [--dry-run]
                   one block per RUN of equal groups in file order (default: no method moves), or with --regroup one
@@ -1287,22 +1290,61 @@ def impl_sel(a, spec_impl=None):
     return sel
 
 
+def flat_group_map(groups):
+    """name -> group for a spec without ranges (None when a range is present)."""
+    gmap = {}
+    for g, toks in groups:
+        for t in toks:
+            if ".." in t:
+                return None
+            if t in gmap and gmap[t] != g:
+                refuse("the spec lists %r in %r and in %r" % (t, gmap[t], g))
+            gmap[t] = g
+    return gmap
+
+
 def cmd_methods(a):
     text = read(os.path.join(a.src_dir, a.src))
     spec_impl, rest, groups = (parse_spec(read(a.spec)) if a.spec else (None, None, []))
     sel = impl_sel(a, spec_impl)
-    items, m, info, cands = select_impl_blocks(text, sel)
+    sel, nth = split_sel(sel, None)
+    items, m, info, lights = light_impls(text)
+    cands = [lb for lb in lights if sel_matches(lb, sel)]
+    if not cands:
+        refuse("no top-level impl block matches %r" % sel)
+    gmap = flat_group_map(groups) if groups else None
+    if a.blocks_of and gmap is None:
+        refuse("--blocks-of needs --spec with explicit method names (no a..b ranges): the blocks may no longer hold both ends")
+    picked = []
     for ci, lb in enumerate(cands, 1):
         blk = analyse_impl(text, m, info, lb)
-        labels = None
-        if groups and len(cands) == 1:
+        names = [mm["name"] for mm in blk["members"]]
+        if gmap is not None:
+            labels = [gmap.get(n, rest or "?") for n in names]
+        elif groups and len(cands) == 1:
             labels = resolve_labels(blk["members"], groups, rest, None, False)
-        print("block %d: lines %d-%d, %d members, head %r%s" % (
+        else:
+            labels = None
+        if a.blocks_of:
+            gs = set(labels)
+            if gs == {a.blocks_of}:
+                same = [x for x in lights if x["name"] == lb["name"]]
+                picked.append("impl:%s#%d" % (lb["name"], same.index(lb) + 1))
+            elif a.blocks_of in gs:
+                refuse("block %d mixes groups %s" % (ci, sorted(gs)))
+            continue
+        print("block %d: lines %d-%d, %d members, head %r%s%s" % (
             ci, line_of(text, blk["start"]), line_of(text, blk["cl"]), len(blk["members"]), blk["head"],
-            " [trait impl]" if blk["trait"] else ""))
+            " [trait impl]" if blk["trait"] else "", (" [%s]" % ",".join(sorted(set(labels)))) if labels else ""))
+        if a.brief:
+            continue
         for i, mm in enumerate(blk["members"], 1):
             print("%3d %d-%d %s %s%s" % (i, line_of(text, mm["ustart"]), line_of(text, max(mm["ustart"], mm["uend"] - 1)),
                                          mm["kind"], mm["name"], ("  [%s]" % labels[i - 1]) if labels else ""))
+    if a.blocks_of:
+        if not picked:
+            refuse("no block of the group %r (it may already be moved)" % a.blocks_of)
+        print(",".join(picked))
 
 
 def cmd_split_impl(a):
@@ -1494,6 +1536,9 @@ def main():
     p.add_argument("--src", default="main.rs")
     p.add_argument("--impl", help='the impl head text ("impl AgentHub"), or impl:Type; a trailing #n picks the nth matching block')
     p.add_argument("--spec")
+    p.add_argument("--blocks-of", help="print the mover selectors (impl:Type#k,..) of the blocks that hold only the members of this "
+                                       "spec group (the spec must name its methods, no ranges)")
+    p.add_argument("--brief", action="store_true", help="one line per block")
     p.set_defaults(fn=cmd_methods)
     p = sub.add_parser("split-impl", help="cut one impl block into several blocks of the same head, in place")
     p.add_argument("--src", default="main.rs")
