@@ -43489,3 +43489,17 @@ State at this tip: root `grpc_modes.rs` is **4354 lines**; what is left is, in f
 * **Targets**: `cargo clean --target-dir` of `/target/r8g1f` (13.3 GiB), `-fin` (26.6), `-gates` (0.2), `-main` (13.3), `-mut` (20.0), `-rel` (1.0) and `-relmain` (1.0): about 75 GiB removed, each directory gone; the 91 loose log, list and summary files `/target/r8g1f-*` deleted by name from a listing in a script (no wildcard `rm`); nothing named `r8g1f` is left in `/target` (the other agents' `r8*` entries there are theirs and were not touched).
 * **Host**: the private scratchpad sub-directory `g1f` (job scripts, `plants.py`, the tarballs of the trees, the pieces of this section) and my two loose files in the host's `/tmp` (`removed.txt`, `newfile.txt`: the purity check) deleted by name after this file was committed; nothing of it is in the repository. `C:` had about 102 GB free at the end (the stop line is 30 GB).
 * **Hook-blocked leftovers: none.**
+
+## VEZHA-37 G1f QA and TL review
+
+Independent QA and tech-lead review of slice G1f (cut (c): the two gRPC services and their server runners into `grpc_modes/services.rs`; dev branch `run8-g1f`, tip `b7c7e97f`, 10 commits on `f7852206`). Branch `run8-g1f-qa`, cut from `run8-g1f`. Same attacks as `## VEZHA-37 G1e QA and TL review`. Nothing is pushed; no tracker ticket; `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path. GitHub CI is unavailable: everything ran in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory (`g1fq`), `CARGO_HOME=/cargo-home`, offline, `--locked`.
+
+**Status of this section: EARLY COMMIT (the review is in progress; the verdict and the tables are refined as the runs finish).**
+
+### Step 0: the merge
+
+`refactor/backend-hexagonal` is still `f7852206` (the base of the dev branch): the merge says "Already up to date", so there is no conflict and nothing to re-measure for the merge itself; the floors of the base (plain 3347, db 2023, agent 786, rdp 81; clippy 124 in 36; arch 6347 in 202) are the ones the dev started from.
+
+### Purity (independent of the dev's verifier and of the mover)
+
+A script outside the repository (`purity.py`), on trees laid from `git archive` of `f7852206` and of the tip: the production part of `services.rs` (after `use super::*;`, before the `#[cfg(test)] mod qa_g1f_target_tests;` tail) with every whitespace and the words `pub(super)` / `pub(crate)` removed occurs EXACTLY ONCE in the root of `f7852206`; removed from it, what is left equals the new root without its two wiring statements: **TRUE** (149 736 characters on both sides; attributes, derives, doc comments and comments are part of the text). Whitespace-significant line multisets: the root lost **819** lines and gained exactly **2** (`mod services;`, `pub(crate) use services::*;`); against all lines of `services.rs` the removed lines differ by the 5 head lines that got `pub(super) ` (`struct EnrollmentGrpcService {`, `state: Arc<GrpcRuntimeState>,`, `async fn do_join_with_otp(`, `async fn do_reconnect_with_otp(`, `type AgentStreamResponse =`) and the new file's own `use super::*;`, its two blank lines and the two-line test-module tail. No other line differs, so no visibility word, attribute or doc line changed anywhere else.
