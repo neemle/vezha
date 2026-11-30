@@ -45644,3 +45644,36 @@ No production code defect, no behaviour difference (chain A: every moved method 
 * **Host**: the private scratchpad sub-directory `r8g1hq` (the tool and job scripts, the `git archive` tars of main, the tip, the five code commits, the O1b merge tree and the final tree, the d6 trial files and the temporary index) was deleted file by file by literal name (75 files and one directory, then the directory); nothing of it is in the repository except what `scripts/dev/qa-g1h/` holds. `C:` had 109.0 GB free before the work and 109.4 GB after (the stop line is 40 GB; the targets live in the Docker volume).
 * **Git objects**: the trial of the free part of d6 (section 10) made one commit object and two blobs with `commit-tree` and `hash-object -w` on a temporary index; no branch, tag or ref points at them and they sit in the object store until a `gc` (nothing was pushed, no branch was created or deleted).
 * **Hook-blocked, and how it was met (none worked around)**: a heredoc whose body held a backtick or `$` ("command word is unresolved indirection": four times, redone with the file tools); `git` named inside text handed to `docker exec` (script files); `sleep N` followed by a command (the waits are loops inside the container and background notifications); a container removal next to a recursive directory listing in one PowerShell command (split into two plain commands); a PowerShell command whose text only MENTIONED the blocked git forms (this subsection's own text; the text was handed over in a file). No history rewrite, no amend, no forced container removal, no volume removal, no builder prune, no discard of working-tree changes by git, no branch deletion, no stash drop. **Hook-blocked leftovers: none.**
+
+## VEZHA-37 G1i
+
+Slice G1i of VEZHA-37 = **step d6a of the `AgentHub` cut: the tunnels blocks that the O1b integration does not touch** (blocks 4, 6 and 9 of the split `impl AgentHub` of `grpc_modes.rs`: 11 methods, 193 lines, the free part the G1h QA trial measured) move to `grpc_modes/hub_tunnels.rs`. A pure move, no behaviour change, no test removed or renamed; the only tests added are pins, anchors and guard extensions. Branch `run8-g1i`, cut from `refactor/backend-hexagonal` (`37a4e387`: G1g tooling and the G1h cuts merged; floors plain 3457 / db 2024 / agent 786 / rdp 81; clippy backend 124 in 36; arch 4012 in 202). Nothing is pushed; no tracker ticket; `stack/` and `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no `--amend`. **Not moved, on purpose (the O1b integrator `run8-int16` changes them, and a hunk does not follow a move): the tunnels blocks 7 and 8 (`admit_tunnel_out` in 7, `end_session_of_agent` in 8), the config methods `push_collection_config`, `set_nats_for_config`, `ensure_nats_relay`, the registration methods `register_relaying`, `deregister_relaying`, `end_registration`, `publish_closed`, `publish_end_message`.**
+
+Environment: the host has no Python, so the tool ran in `vezha165-live:1` (Python 3.13.5, rustc 1.100.0) in the container `r8g1i-w` with the worktree mounted read-write (`scripts/dev/move-region.py` as committed on main); every build on a tree laid from the worktree's files (`git ls-files -c -o --exclude-standard` into `tar`, every workspace `.rs` touched after each copy: the census hazard of G1e), target `/target/r8g1i`, `CARGO_HOME=/cargo-home`, offline, `--locked`, ONE target directory at a time (the arch gate `/target/r8g1i-gates`).
+
+### 1. What moved
+
+The block numbers are the ones of main NOW (G1h's moves renumbered them), read with the tool, never written by hand:
+
+    $MR methods --src grpc_modes.rs --impl "impl AgentHub" --spec scripts/dev/agenthub-split.spec --brief
+      block 1: 356-680 config (12)         block 2: 682-1177 registration (15)     block 3: 1179-1186 config (1)
+      block 4: 1188-1281 tunnels (8)       block 5: 1283-1292 registration (1)     block 6: 1294-1325 tunnels (2)
+      block 7: 1327-1775 tunnels (12)  <- admit_tunnel_out                         block 8: 1777-2075 tunnels (9)  <- end_session_of_agent
+      block 9: 2077-2143 tunnels (1)
+    $MR methods ... --blocks-of tunnels      -> impl:AgentHub#4,impl:AgentHub#6,impl:AgentHub#7,impl:AgentHub#8,impl:AgentHub#9
+
+Blocks 7 and 8 stay; the move is blocks 4, 6 and 9 (the same 11 methods and 193 lines as the G1h QA trial):
+
+    $MR move --src grpc_modes.rs --to grpc_modes/hub_tunnels.rs --items "impl:AgentHub#4,impl:AgentHub#6,impl:AgentHub#9" \
+         --compat "" --header "use super::*;" --no-vis
+      -> move-region: 3 items, 193 lines: grpc_modes.rs -> grpc_modes/hub_tunnels.rs
+
+(`$MR` = `python3 scripts/dev/move-region.py --src-dir rust-backend/crates/vezha-backend/src`; the container's `bash -c` cannot take a variable as a command word, so the commands ran from script files.) The file is `use super::*;` and three `impl AgentHub` blocks (197 lines, 193 + the header, a blank line and the blocks' separators). The root declares `mod hub_tunnels;` between `mod hub_publish;` and `mod hub_types;` and nothing else (no glob: the file defines no name). **The root falls 2 838 -> 2 643 lines** (-196 from the cut: the 193 lines of the three blocks and the blank lines that stood between them; +1 for the `mod` line; the arch gate counts 2 643).
+
+| block | lines (old) | methods |
+|---|---|---|
+| 4 | 1188-1281 | `live_session_counts`, `live_session_counts_of`, `count_live_sessions` (private), `track_remote_session`, `tunnel_count`\*, `tunnel_sessions`\*, `current_generation`\*, `hold_tunnel_registry`\* |
+| 6 | 1294-1325 | `gate_tunnel_step`\*, `pass_tunnel_gate`\* |
+| 9 | 2077-2143 | `close_stalled_tunnel` |
+
+(\* `#[cfg(test)]`, as they were.) What waits for the next slice of the tunnels group: block 7 (12 methods, 449 lines: the senders, the tunnel registration, the NATS session record, `route_agent_tunnel_frame`, `admit_tunnel_out`, `classify_tunnel_out`, the relay statistics) and block 8 (9 methods, 299 lines: `deliver_tunnel_data(_from)`, the input-mode notes, `end_session_of_agent`, the send bound); with them the file ends at about 940 lines, under the 1 000-line limit.
