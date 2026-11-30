@@ -69,7 +69,7 @@ fn the_clamp_is_the_one_of_the_in_memory_double() {
 
 #[test]
 fn the_backstop_bound_is_the_longest_of_the_callers_bounds() {
-    // the callers: TELEMETRY_REDIS_TIMEOUT 2 s, REDIS_PUBLISH_BOUND 2 s, REDIS_BOUND 500 ms (pinned against the backend's own
+    // the callers: TELEMETRY_REDIS_TIMEOUT 2 s, REDIS_PUBLISH_BOUND 1.5 s, REDIS_BOUND 500 ms (pinned against the backend's own
     // source in tests/backend_literals.rs)
     assert_eq!(DEFAULT_COMMAND_TIMEOUT, Duration::from_secs(2));
 }

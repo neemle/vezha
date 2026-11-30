@@ -1,0 +1,148 @@
+W.size-0 | done=true | cmds=["SET" "vezha:telemetry:<S>" "" "EX" "30"] | dropped=0 | t=-
+W.size-1 | done=true | cmds=["SET" "vezha:telemetry:<S>" <54 bytes sha 88398193> "EX" "30"] | dropped=0 | t=-
+W.size-1k | done=true | cmds=["SET" "vezha:telemetry:<S>" <1079 bytes sha 89a5633d> "EX" "30"] | dropped=0 | t=-
+W.size-64k | done=true | cmds=["SET" "vezha:telemetry:<S>" <65593 bytes sha 38c11b30> "EX" "30"] | dropped=0 | t=-
+W.size-1m | done=true | cmds=["SET" "vezha:telemetry:<S>" <1048633 bytes sha b9b8a847> "EX" "30"] | dropped=0 | t=-
+W.size-4m | done=true | cmds=["SET" "vezha:telemetry:<S>" <4194363 bytes sha de5faff6> "EX" "30"] | dropped=0 | t=-
+W.reply-ok | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-nil | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-bulk-ok | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-bulk-empty | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-status-queued | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-int-1 | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-array-empty | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-generic | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-oom | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-readonly | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-noauth | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-loading | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-misconf | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-wrongtype | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-busy | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-unknown-code | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-lowercase-code | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-empty | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-unicode-code | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-err-64k | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-garbage | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-garbage-crlf | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-resp3-map | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-partial-bulk-close | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-close | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-mute | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=1 | t=<2.8s
+W.reply-delay-1s | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=0 | t=-
+W.reply-delay-3s | done=true | cmds=["SET" "vezha:telemetry:<S>" <2055 bytes sha f7aa6905> "EX" "30"] | dropped=1 | t=<2.8s
+W.sequence-mute-x4 | per_call=<2.8s,<300ms,<300ms,<300ms | total=<2.8s | dropped=4 | sets_received=1
+W.sequence-delay3s-x3 | per_call=<2.8s,<300ms,<300ms | total=<2.8s | dropped=3 | sets_received=1
+W.sequence-err-x4 | per_call=-,-,-,- | total=- | dropped=0 | sets_received=4
+W.sequence-close-x4 | per_call=-,-,-,- | total=- | dropped=0 | sets_received=4
+R.miss | got=Some(seq=0 metrics=0 len=0) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.hit-small | got=Some(seq=7 metrics=1 len=10) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.hit-64k | got=Some(seq=7 metrics=1 len=65536) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.hit-1m | got=Some(seq=7 metrics=1 len=1048576) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.hit-16m | got=Some(seq=7 metrics=1 len=16777216) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.empty-value | got=Some(seq=0 metrics=0 len=0) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.garbage-value | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.truncated-protobuf | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.valid-sample-with-unknown-field | got=Some(seq=7 metrics=1 len=5) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-ok | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-nil | got=Some(seq=0 metrics=0 len=0) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-bulk-ok | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-bulk-empty | got=Some(seq=0 metrics=0 len=0) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-status-queued | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-int-1 | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-array-empty | got=Some(seq=0 metrics=0 len=0) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-generic | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-oom | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-readonly | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-noauth | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-loading | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-misconf | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-wrongtype | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-busy | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-unknown-code | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-lowercase-code | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-empty | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-unicode-code | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-err-64k | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-garbage | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-garbage-crlf | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-resp3-map | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-partial-bulk-close | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-close | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-mute | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=<2.8s
+R.reply-delay-1s | got=Some(seq=7 metrics=1 len=10) | cmds=["GET" "vezha:telemetry:<S>"] | t=-
+R.reply-delay-3s | got=None | cmds=["GET" "vezha:telemetry:<S>"] | t=<2.8s
+S.miss | frame="data: {\"seq\":0,\"timestamp\":\"<now>\",\"metrics\":[],\"processGroups\":[],\"processEntries\":[],\"services\":[],\"containers\":[]}\n\n"
+S.hit | frame="data: {\"seq\":7,\"timestamp\":\"<now>\",\"metrics\":[{\"key\":\"mmmmmmmmmm\",\"labels\":{},\"value\":1.5}],\"processGroups\":[],\"processEntries\":[],\"services\":[],\"containers\":[]}\n\n"
+S.empty-value | frame="data: {\"seq\":0,\"timestamp\":\"<now>\",\"metrics\":[],\"processGroups\":[],\"processEntries\":[],\"services\":[],\"containers\":[]}\n\n"
+S.garbage-value | frame=": no data\n\n"
+S.error | frame=": no data\n\n"
+S.mute | frame=": no data\n\n"
+H.vector-first | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:cfdafac2e6ecdf01061dcb59adaef400" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:cfdafac2e6ecdf01061dcb59adaef400" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-unicode | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:42f265fca73ccd0046df319a58094e5f" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:42f265fca73ccd0046df319a58094e5f" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-empty | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e3b0c44298fc1c149afbf4c8996fb924" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e3b0c44298fc1c149afbf4c8996fb924" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-len-65536 | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:d3a3de88f9a20bfbb1e6190ac9745808" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:d3a3de88f9a20bfbb1e6190ac9745808" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-nul-newline | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:c7962e2824eb5d15c96f6343302fea06" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:c7962e2824eb5d15c96f6343302fea06" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-minus-1 | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:46e9bc3476c92ea24fb17adac6cd9cda" "1" "NX" "EX" "149" ; "SET" "vezha:hello-nonce:<S>:46e9bc3476c92ea24fb17adac6cd9cda" "1" "NX" "EX" "149"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-plus-1 | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:f24a977a00c9f1e06d38298a05b458a4" "1" "NX" "EX" "151" ; "SET" "vezha:hello-nonce:<S>:f24a977a00c9f1e06d38298a05b458a4" "1" "NX" "EX" "151"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-minus-119 | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:7ed9e3aafbfbc734234b7277864a88fd" "1" "NX" "EX" "31" ; "SET" "vezha:hello-nonce:<S>:7ed9e3aafbfbc734234b7277864a88fd" "1" "NX" "EX" "31"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-minus-120 | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:4b3146b9747b016242e8f8395ae02a47" "1" "NX" "EX" "30" ; "SET" "vezha:hello-nonce:<S>:4b3146b9747b016242e8f8395ae02a47" "1" "NX" "EX" "30"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-minus-121 | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:584a7e9e074c188e9ecbf91b924c73df" "1" "NX" "EX" "30" ; "SET" "vezha:hello-nonce:<S>:584a7e9e074c188e9ecbf91b924c73df" "1" "NX" "EX" "30"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-plus-119 | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:b59e928d6f406e89bde8cda6af27d4f6" "1" "NX" "EX" "269" ; "SET" "vezha:hello-nonce:<S>:b59e928d6f406e89bde8cda6af27d4f6" "1" "NX" "EX" "269"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-plus-121 | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:93b171b6f64f199cd0ac78d2882ec553" "1" "NX" "EX" "270" ; "SET" "vezha:hello-nonce:<S>:93b171b6f64f199cd0ac78d2882ec553" "1" "NX" "EX" "270"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-min | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e95b640f67fc8ab58c6764e77c4764dc" "1" "NX" "EX" "30" ; "SET" "vezha:hello-nonce:<S>:e95b640f67fc8ab58c6764e77c4764dc" "1" "NX" "EX" "30"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-ts-max | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:efbedc2d618d448234ea28a171dec2ee" "1" "NX" "EX" "270" ; "SET" "vezha:hello-nonce:<S>:efbedc2d618d448234ea28a171dec2ee" "1" "NX" "EX" "270"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-same-nonce-other-server | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:cfdafac2e6ecdf01061dcb59adaef400" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:cfdafac2e6ecdf01061dcb59adaef400" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.vector-key-like-nonce | open=Ok | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:a4bbca6b44c5e04b18aa0946c0eb1447" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:a4bbca6b44c5e04b18aa0946c0eb1447" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.reply-ok | open=Ok | closed=Ok | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(0, 0)/0 | t=-/-
+H.reply-nil | open=Replayed | closed=Replayed | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(1, 0)/0 ctr2=(1, 0)/0 | t=-/-
+H.reply-bulk-ok | open=Ok | closed=Ok | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(0, 0)/0 | t=-/-
+H.reply-bulk-empty | open=Ok | closed=Ok | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(0, 0)/0 | t=-/-
+H.reply-status-queued | open=Ok | closed=Ok | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(0, 0)/0 | t=-/-
+H.reply-int-1 | open=Ok | closed=Ok | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 0)/0 ctr2=(0, 0)/0 | t=-/-
+H.reply-array-empty | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-generic | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-oom | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-readonly | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-noauth | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-loading | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-misconf | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-wrongtype | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-busy | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-unknown-code | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-lowercase-code | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-empty | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-unicode-code | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-err-64k | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-garbage | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-garbage-crlf | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-resp3-map | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-partial-bulk-close | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-close | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-mute | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=<900ms/<900ms
+H.reply-delay-1s | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=-/-
+H.reply-delay-3s | open=Ok | closed=Unavailable | again=Replayed | cmds=["SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:e77d05e329e9a972d8ef17c7bfe2dbf3" "1" "NX" "EX" "150"] | ctr1=(0, 1)/0 ctr2=(0, 0)/1 | t=<900ms/<900ms
+P.err | Ok Ok Unavailable Ok | cmds=["SET" "vezha:hello-nonce:<S>:676b8bb84ce7267dd520deca4811c8f1" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:8721d664ef60096aa559e1aa6c72caf1" "1" "NX" "EX" "150"] | ctr=(0, 3)/1
+P.close | Ok Ok Unavailable Ok | cmds=["SET" "vezha:hello-nonce:<S>:676b8bb84ce7267dd520deca4811c8f1" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:8721d664ef60096aa559e1aa6c72caf1" "1" "NX" "EX" "150"] | ctr=(0, 3)/1
+P.mute | Ok Ok Unavailable Ok | cmds=["SET" "vezha:hello-nonce:<S>:676b8bb84ce7267dd520deca4811c8f1" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:8721d664ef60096aa559e1aa6c72caf1" "1" "NX" "EX" "150"] | ctr=(0, 3)/1
+P.garbage | Ok Ok Unavailable Ok | cmds=["SET" "vezha:hello-nonce:<S>:676b8bb84ce7267dd520deca4811c8f1" "1" "NX" "EX" "150" ; "SET" "vezha:hello-nonce:<S>:8721d664ef60096aa559e1aa6c72caf1" "1" "NX" "EX" "150"] | ctr=(0, 3)/1
+H.expiry | Ok Replayed Replayed Ok | cmds=["SET" "vezha:hello-nonce:<S>:5fbcf573842884bc8bf07f29ebce4c86" "1" "NX" "EX" "31" ; "SET" "vezha:hello-nonce:<S>:5fbcf573842884bc8bf07f29ebce4c86" "1" "NX" "EX" "31" ; "SET" "vezha:hello-nonce:<S>:5fbcf573842884bc8bf07f29ebce4c86" "1" "NX" "EX" "31" ; "SET" "vezha:hello-nonce:<S>:5fbcf573842884bc8bf07f29ebce4c86" "1" "NX" "EX" "31"]
+H.no-cache | Ok Ok Replayed | ctr=(0, 0)/0
+W.no-cache-R.no-cache | dropped=0 | read=None
+S.no-cache | frame=": no data\n\n"
+C.refused-port | state=disabled | vtime=>=100s
+C.refused-port-url | state=disabled | vtime=>=100s
+C.working-bare | state=connected | vtime=<3s
+C.working-url | state=connected | vtime=<3s
+C.working-url-with-db | state=connected | vtime=<3s
+C.working-url-with-user-password | state=connected | vtime=<3s
+C.mute-server | state=STALLED-OVER-10000s | vtime=>=100s
+C.handshake-noauth | state=connected | vtime=<3s
+C.handshake-wrongpass | state=disabled | vtime=>=100s
+C.unparsable-bracket | state=disabled | vtime=<3s
+C.unparsable-scheme | state=disabled | vtime=<3s
+C.unparsable-port | state=disabled | vtime=<3s
+C.empty | state=disabled | vtime=<3s
+C.unresolvable-host | state=disabled | vtime=>=100s
+C.unix-scheme | state=disabled | vtime=<3s

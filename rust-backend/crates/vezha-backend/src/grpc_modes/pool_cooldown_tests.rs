@@ -125,7 +125,7 @@ fn service_over(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
             pool,
             app.state.agent_hub.clone(),
             None,
-            None,
+            crate::redis_stub::disabled_cache(),
             None,
         )),
     }
@@ -326,7 +326,7 @@ async fn an_unauthenticated_caller_does_not_wait_for_the_longer_attempt_of_anoth
         pool.clone(),
         app.state.agent_hub.clone(),
         None,
-        None,
+        crate::redis_stub::disabled_cache(),
         None,
     ));
     hung(&fake, &pool).await;
@@ -466,7 +466,7 @@ async fn an_outage_is_one_error_line_per_window_with_the_count_of_those_held_bac
         pool.clone(),
         app.state.agent_hub.clone(),
         None,
-        None,
+        crate::redis_stub::disabled_cache(),
         None,
     ));
     fake.cut();
@@ -567,7 +567,7 @@ async fn the_first_call_after_the_window_reconnects_and_later_calls_succeed() {
         pool.clone(),
         app.state.agent_hub.clone(),
         None,
-        None,
+        crate::redis_stub::disabled_cache(),
         None,
     ));
     let generation = pool.generation();
@@ -608,7 +608,7 @@ async fn a_healthy_database_is_served_as_before() {
         pool.clone(),
         app.state.agent_hub.clone(),
         None,
-        None,
+        crate::redis_stub::disabled_cache(),
         None,
     ));
     let attempts = fake.accepted();
@@ -1032,8 +1032,14 @@ const CALL_BOUND: StdDuration = StdDuration::from_millis(400);
 fn service_with_call_bound(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
     EnrollmentGrpcService {
         state: Arc::new(
-            GrpcRuntimeState::new(pool, app.state.agent_hub.clone(), None, None, None)
-                .with_db_call_limit(CALL_BOUND),
+            GrpcRuntimeState::new(
+                pool,
+                app.state.agent_hub.clone(),
+                None,
+                crate::redis_stub::disabled_cache(),
+                None,
+            )
+            .with_db_call_limit(CALL_BOUND),
         ),
     }
 }

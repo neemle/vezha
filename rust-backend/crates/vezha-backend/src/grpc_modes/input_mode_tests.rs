@@ -58,7 +58,15 @@ async fn send(
     nats: &Option<async_nats::Client>,
     message: grpc::AgentToServer,
 ) {
-    handle_agent_message(hub, from.0, from.1, message, &None, nats).await;
+    handle_agent_message(
+        hub,
+        from.0,
+        from.1,
+        message,
+        &crate::redis_stub::disabled_cache(),
+        nats,
+    )
+    .await;
 }
 
 fn session() -> String {

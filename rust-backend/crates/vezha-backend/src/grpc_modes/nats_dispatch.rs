@@ -1,30 +1,41 @@
 use super::*;
 
+/// How long a telemetry sample stays in the cache (the key's time to live): the agent sends one every second or so, a server that
+/// stops sending is "no sample" half a minute later.
+const TELEMETRY_CACHE_TTL: StdDuration = StdDuration::from_secs(30);
+
+/// The gate of the warning for a telemetry `SET` that FAILED: one line per 30 s per hub, with the count it held back (VEZHA-36 O2b: a
+/// cache that is down fails at once, so without it every sample of every agent would log). A function here, not an expression in the
+/// hub's constructor, to keep the root file at its size.
+pub(super) fn redis_failed_log_gate() -> crate::log_gate::IntervalGate {
+    crate::log_gate::IntervalGate::new(StdDuration::from_secs(30))
+}
+
+/// Stores the sample as the latest one of `server_id` in the cache (VEZHA-36 O2b: through the `CacheStore` port; the command is
+/// `SET vezha:telemetry:{server} <protobuf> EX 30`, which the adapter owns).
 pub(super) async fn publish_telemetry_to_redis(
     hub: &AgentHub,
-    redis: &Option<redis::aio::ConnectionManager>,
+    cache: &crate::SharedCache,
     server_id: Uuid,
     sample: &grpc::TelemetrySample,
 ) {
-    let Some(conn) = redis else { return };
     use prost::Message;
-    let key = format!("vezha:telemetry:{server_id}");
-    let bytes = sample.encode_to_vec();
-    let mut conn = conn.clone();
-    // bounded (VEZHA-171): the connection manager has no response timeout, and a Redis that never
-    // answers must not hold the agent's loop; the sample is stored in the hub whatever Redis does
+    let snapshot = bytes::Bytes::from(sample.encode_to_vec());
+    // bounded (VEZHA-171): the adapter has a backstop of its own (2 s), and a Redis that never answers must not hold the agent's loop
+    // for longer than the gate's bound; the sample is stored in the hub whatever Redis does
     hub.publish_to_redis_bounded(async {
-        let result: Result<(), redis::RedisError> = redis::cmd("SET")
-            .arg(&key)
-            .arg(&bytes)
-            .arg("EX")
-            .arg(30_u32)
-            .query_async(&mut conn)
-            .await;
-        match result {
+        match cache
+            .put_latest_telemetry(server_id, snapshot, TELEMETRY_CACHE_TTL)
+            .await
+        {
             Ok(()) => true,
+            // no cache in this deployment (`REDIS_CONNECTION` unset): nothing to publish, nothing to say (the sample is in the hub)
+            Err(vezha_application::CacheError::NotConfigured) => true,
             Err(e) => {
-                warn!(%e, %server_id, "failed to publish telemetry to Redis");
+                if let Some(held_back) = hub.redis_publish_failed_log.due(std::time::Instant::now())
+                {
+                    warn!(%e, %server_id, held_back, "failed to publish telemetry to Redis");
+                }
                 false
             }
         }
@@ -468,3 +479,23 @@ async fn dispatch_tunnel_command(
 
 #[cfg(test)]
 mod qa_g1d_target_tests;
+
+/// VEZHA-36 O2b: the golden of the three Redis call sites, written before they moved onto the CacheStore port (plain, against the scripted
+/// RESP server; the real-Redis twin carries `real_redis` in its names and is run by scripts/ci/adapter-redis-tests.sh).
+#[cfg(test)]
+mod redis_golden_tests;
+
+#[cfg(test)]
+mod redis_golden_real_tests;
+
+/// VEZHA-36 O2b QA: the differential of the three call sites against the transcript of the code before O2b (the seam, the scripted server,
+/// the golden; see the header of the test file).
+#[cfg(test)]
+mod qa_o2b_diff_seam_tests;
+
+#[cfg(test)]
+mod qa_o2b_diff_tests;
+
+/// The same against a REAL Redis (ignored; `real_redis` in the names: run by scripts/ci/adapter-redis-tests.sh).
+#[cfg(test)]
+mod qa_o2b_real_diff_tests;

@@ -138,7 +138,7 @@ impl IngressNode {
             from.id,
             from.generation,
             message,
-            &None,
+            &crate::redis_stub::disabled_cache(),
             &Some(self.nats.clone()),
         )
         .await;
@@ -156,7 +156,7 @@ impl IngressNode {
             from.id,
             from.generation,
             message,
-            &None,
+            &crate::redis_stub::disabled_cache(),
             &Some(self.nats.clone()),
         )
         .await;
@@ -220,7 +220,7 @@ impl Rig {
             from.id,
             from.generation,
             terminal_frame(session, data),
-            &None,
+            &crate::redis_stub::disabled_cache(),
             &Some(self.nats.clone()),
         )
         .await;
@@ -283,7 +283,7 @@ async fn the_session_is_recorded_before_the_agent_can_answer_the_start() {
                 b_id,
                 b_generation,
                 terminal_frame(&session, b"hello"),
-                &None,
+                &crate::redis_stub::disabled_cache(),
                 &Some(nats.clone()),
             )
             .await;
@@ -426,7 +426,7 @@ async fn a_vnc_frame_of_the_owner_is_published_with_the_vnc_kind_and_a_foreign_o
             from.id,
             from.generation,
             message,
-            &None,
+            &crate::redis_stub::disabled_cache(),
             &Some(rig.nats.clone()),
         )
         .await;

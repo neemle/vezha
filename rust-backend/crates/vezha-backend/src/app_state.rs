@@ -21,7 +21,6 @@ pub(crate) struct AppState {
     pub(crate) metrics_db: Option<PgPool>,
     pub(crate) agent_hub: Arc<grpc_modes::AgentHub>,
     pub(crate) geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-    pub(crate) redis_conn: Option<redis::aio::ConnectionManager>,
     pub(crate) nats_client: Option<async_nats::Client>,
     pub(crate) metrics: Arc<metrics::VezhaMetrics>,
     pub(crate) smtp_config: Option<SmtpConfig>,
@@ -98,7 +97,13 @@ pub(crate) struct BusinessAdapters {
     pub(crate) favorites: Arc<dyn vezha_application::ProcessFavorites>,
     /// The ONE Keycloak adapter that sits behind both identity ports.
     pub(crate) identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
+    /// The cache of the process (VEZHA-36 O2b): a `RedisCache` when `REDIS_CONNECTION` names a server, a `DisabledCache` when it is
+    /// unset. Built ONCE by [`cache_from_addr`](crate::bootstrap::config::cache_from_addr); the embedded gRPC ingress shares it.
+    pub(crate) cache: SharedCache,
 }
+
+/// The cache port as the call sites hold it: one per process, shared by the HTTP side, the replay guard and the agent loops.
+pub(crate) type SharedCache = Arc<dyn vezha_application::CacheStore>;
 
 /// The ports of the process, built in ONE place (`assemble_app_state`): the real clock, the process favourites over the Postgres
 /// adapter, the identity provider (VEZHA-36 O3b: ONE `KeycloakIdentity` behind BOTH identity ports, so the key-set cache and the
@@ -110,11 +115,13 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
     let BusinessAdapters {
         favorites,
         identity,
+        cache,
     } = adapters;
     Arc::new(vezha_application::Ports {
         favorites,
         identity_admin: identity.clone(),
         token_verifier: identity,
+        cache,
         ..vezha_application::Ports::unwired(Arc::new(BackendClock))
     })
 }

@@ -42,7 +42,7 @@ fn service_over(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
             pool,
             app.state.agent_hub.clone(),
             None,
-            None,
+            crate::redis_stub::disabled_cache(),
             None,
         )),
     }

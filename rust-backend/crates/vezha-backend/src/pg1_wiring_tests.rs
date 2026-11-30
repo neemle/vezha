@@ -139,14 +139,15 @@ async fn the_state_carries_the_adapter_for_the_favourites_port() {
         "a refused connect is quick: {:?}",
         started.elapsed()
     );
-    // the other ports are still the placeholders
+    // the cache is wired since VEZHA-36 O2b (this state has no `REDIS_CONNECTION`, so it is the DISABLED cache: `NotConfigured`, not the
+    // placeholder's `NotWired`: the composition root did build it); the ports no slice has wired yet are still the placeholders
     assert!(matches!(
         app.state
             .ports
             .cache
             .latest_telemetry(uuid::Uuid::nil())
             .await,
-        Err(vezha_application::CacheError::NotWired(_))
+        Err(vezha_application::CacheError::NotConfigured)
     ));
 }
 

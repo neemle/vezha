@@ -96,8 +96,14 @@ fn runtime_in(
         ClientCertConfig::new(mode, secret),
         Default::default(),
     ));
-    let state = GrpcRuntimeState::new(rig.pool.clone(), AgentHub::new(), None, None, None)
-        .with_client_cert(cert.clone());
+    let state = GrpcRuntimeState::new(
+        rig.pool.clone(),
+        AgentHub::new(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    )
+    .with_client_cert(cert.clone());
     (Arc::new(state), cert)
 }
 
@@ -223,7 +229,7 @@ async fn in_off_nothing_is_read_counted_or_looked_up_and_the_answer_is_unchanged
         rig.pool.clone(),
         AgentHub::new(),
         None,
-        None,
+        crate::redis_stub::disabled_cache(),
         None,
     ));
     let baseline = admit(&rig, &plain, rig.legacy, &HeaderMap::new()).await;
@@ -263,7 +269,7 @@ async fn in_observe_every_outcome_is_counted_and_no_hello_is_refused() {
             rig.pool.clone(),
             AgentHub::new(),
             None,
-            None,
+            crate::redis_stub::disabled_cache(),
             None,
         )),
         rig.legacy,
@@ -573,7 +579,13 @@ async fn a_runtime_is_off_until_the_process_says_otherwise() {
     let pool = PgPool::new(fake.url(), "client-cert-default")
         .await
         .unwrap();
-    let state = GrpcRuntimeState::new(pool.clone(), AgentHub::new(), None, None, None);
+    let state = GrpcRuntimeState::new(
+        pool.clone(),
+        AgentHub::new(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    );
     let metadata = tonic::metadata::MetadataMap::from_headers(headers(Some(SECRET), Some("x")));
     assert!(state.client_cert_headers(&metadata).is_none());
     let observing = state

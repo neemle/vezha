@@ -29,7 +29,7 @@ async fn started(
         pool,
         AgentHub::new(),
         None,
-        None,
+        crate::redis_stub::disabled_cache(),
         None,
         (!ingress).then(|| Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0))),
         ingress.then(|| Arc::new(IngressGuard::new(IngressLimits::default(), 0))),

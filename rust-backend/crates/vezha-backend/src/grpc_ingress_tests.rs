@@ -6528,9 +6528,7 @@ async fn a_flood_of_hellos_with_an_invalid_proof_leaves_the_nonce_memory_empty()
 
 /// An ingress on `world` with a Redis connection to `stub`: one replica of the ingress.
 async fn replica_on(world: &World, stub: &crate::redis_stub::RedisStub) -> Ingress {
-    let redis = super::connect_redis_at(stub.url())
-        .await
-        .expect("a Redis connection to the stub");
+    let redis = crate::redis_stub::cache_at(stub.url()).await;
     Ingress::start_with(
         &world.app.state,
         IngressOptions {
@@ -8576,9 +8574,7 @@ async fn an_unevicted_older_stream_neither_overwrites_the_sample_nor_publishes_t
     let nats = crate::nats_stub::NatsStub::start().await;
     let redis = crate::redis_stub::RedisStub::start().await;
     let ingress_nats = async_nats::connect(nats.url()).await.expect("NATS client");
-    let ingress_redis = super::connect_redis_at(redis.url())
-        .await
-        .expect("a Redis connection to the stub");
+    let ingress_redis = crate::redis_stub::cache_at(redis.url()).await;
     let ingress = Ingress::start_with(
         &world.app.state,
         IngressOptions {

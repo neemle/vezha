@@ -162,10 +162,8 @@ async fn qa_o2_the_key_the_guard_writes_is_the_independent_python_derivation_on_
         super::nonce_cache::MAX_PER_SERVER,
         clock,
     );
-    let redis = super::connect_redis_at(stub.url())
-        .await
-        .expect("a Redis connection to the stub");
-    let guard = ReplayGuard::with_cache(cache, Some(redis));
+    let redis = crate::redis_stub::cache_at(stub.url()).await;
+    let guard = ReplayGuard::with_cache(cache, redis);
     for (server, spec, digest, key) in VECTORS {
         let nonce = expand(spec);
         let server: Uuid = server.parse().expect("a uuid");

@@ -165,9 +165,13 @@ impl Both {
 
     pub(crate) async fn with_cap_and_quota(max_series: usize, max_per_server: usize) -> Both {
         let stub = RedisStub::start().await;
-        let redis = crate::connect_redis_at(stub.url())
-            .await
-            .expect("connect to the Redis stub");
+        // the oracle (`legacy.rs`) speaks the retired window's commands (`HMGET` / `HSET` / `EXPIRE`), which are not the port's: it
+        // keeps the raw client (the dev-dependency `redis`, VEZHA-36 O2b)
+        let redis = redis::aio::ConnectionManager::new(
+            redis::Client::open(stub.url()).expect("the stub's URL"),
+        )
+        .await
+        .expect("connect to the Redis stub");
         let clock = Arc::new(AtomicI64::new(1_000_000));
         let reader = clock.clone();
         Both {

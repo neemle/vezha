@@ -95,12 +95,32 @@ fn a_server_error_is_named_by_its_code_word_alone() {
 }
 
 #[test]
+fn every_code_redis_defines_is_named_and_nothing_else_of_the_reply_is() {
+    // B12: the allow-list is the vocabulary; every word of it comes out as itself, with no part of the detail
+    for code in crate::classify::KNOWN_CODES {
+        let said = describe(&server_error(&format!("-{code} some detail {MARKER}")));
+        assert_eq!(said, format!("the server answered with the error {code}"));
+        assert!(!said.contains(MARKER));
+    }
+    // the list holds no duplicate and only upper-case words (a word that is not could never be matched by a reply's code position)
+    let mut seen = std::collections::BTreeSet::new();
+    for code in crate::classify::KNOWN_CODES {
+        assert!(seen.insert(*code), "{code} twice");
+        assert!(code.bytes().all(|b| b.is_ascii_uppercase()), "{code}");
+    }
+}
+
+#[test]
 fn a_code_that_is_not_a_code_word_says_nothing() {
     for odd in [
         format!("-lower case words {MARKER}"),
         format!("-ERR-DASH {MARKER}"),
         format!("-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 {MARKER}"),
         format!("-{MARKER} detail"),
+        // B12: a token of the shape of a code (upper case, at most 24) that Redis does not define is not echoed either
+        format!("-SKLIVEABC123DEF4567X {MARKER}"),
+        format!("-ERRX {MARKER}"),
+        format!("-WRONGTYPES {MARKER}"),
     ] {
         let said = describe(&server_error(&odd));
         assert_eq!(

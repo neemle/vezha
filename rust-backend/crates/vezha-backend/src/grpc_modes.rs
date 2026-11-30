@@ -178,11 +178,8 @@ pub(crate) const AGENT_STUCK_ERROR: &str =
 /// bound in turn, and a short blip costs the telemetry of one bound only. Lowered per hub by
 /// tests (`AgentHub::set_nats_publish_bound`).
 pub(crate) const NATS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
-/// The same bound for the `SET` of the telemetry sample into Redis, which the agent's loop awaits
-/// right before the NATS publish (VEZHA-171): the connection manager has no response timeout, so a
-/// Redis that accepted the command and never answers would hold the loop for good. Lowered per
-/// hub by tests (`AgentHub::set_redis_publish_bound`); it has the same pause as the NATS one.
-pub(crate) const REDIS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
+/// The bound of the telemetry `SET` into Redis (VEZHA-171), STRICTLY shorter than the Redis adapter's 2 s (the manager's response and connection timeouts and its backstop): at equal lengths `tokio::time::timeout` polls the inner call before its own clock, the adapter's error wins the tie and the gate sees a failed publish, not a timed-out one, so a Redis that answers nothing would cost the loop this bound for EVERY sample with no pause (QA of O2b, F-A). Lowered per hub by tests (`AgentHub::set_redis_publish_bound`).
+pub(crate) const REDIS_PUBLISH_BOUND: StdDuration = StdDuration::from_millis(1500);
 /// The longest pause, in bounds, after publishes timed out one after the other (a fully wedged
 /// server costs a loop at most one bound in five).
 const PUBLISH_PAUSE_MAX_FACTOR: u32 = 4;
@@ -1111,6 +1108,7 @@ pub struct AgentHub {
     nats_publish_gate: PublishGate,
     /// The same for the telemetry `SET` into Redis: [`REDIS_PUBLISH_BOUND`].
     redis_publish_gate: PublishGate,
+    redis_publish_failed_log: crate::log_gate::IntervalGate, // one warning per 30 s for a failed telemetry SET (VEZHA-36 O2b)
     /// TEST ONLY (VEZHA-153): how many agent streams have finished their cleanup.
     #[cfg(test)]
     stream_cleanups: AtomicU64,
@@ -1210,6 +1208,7 @@ impl AgentHub {
             ),
             nats_publish_gate: PublishGate::new(NATS_PUBLISH_BOUND),
             redis_publish_gate: PublishGate::new(REDIS_PUBLISH_BOUND),
+            redis_publish_failed_log: nats_dispatch::redis_failed_log_gate(),
             #[cfg(test)]
             stream_cleanups: AtomicU64::new(0),
             #[cfg(test)]
@@ -3750,7 +3749,7 @@ pub struct GrpcRuntimeState {
     business_db: crate::PgPool,
     pub agent_hub: Arc<AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-    redis_conn: Option<redis::aio::ConnectionManager>,
+    cache: crate::SharedCache, // ONE per process (VEZHA-36 O2b): `cache_from_env`, or the `AppState` ports' for the embedded ingress
     nats_client: Option<async_nats::Client>,
     /// Lazily-loaded internal CA. Populated on first `mint_cert` call
     /// (the enrollment server is the only place that needs it).
@@ -3845,15 +3844,15 @@ impl GrpcRuntimeState {
         business_db: crate::PgPool,
         agent_hub: Arc<AgentHub>,
         geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-        redis_conn: Option<redis::aio::ConnectionManager>,
+        cache: crate::SharedCache,
         nats_client: Option<async_nats::Client>,
     ) -> Self {
-        let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(redis_conn.clone()));
+        let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(cache.clone()));
         Self {
             business_db,
             agent_hub,
             geoip_reader,
-            redis_conn,
+            cache,
             nats_client,
             ca: Arc::new(tokio::sync::OnceCell::new()),
             enrolment_guard: Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0)),
@@ -4962,7 +4961,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
             let db_pool = self.state.business_db.clone();
             let db_call_limit = self.state.db_call_limit;
             let geo = self.state.geoip_reader.clone();
-            let redis = self.state.redis_conn.clone();
+            let cache = self.state.cache.clone();
             let nats = self.state.nats_client.clone();
             // The registration is made INSIDE the task that owns the stream's whole life, and the
             // handler only waits for it (VEZHA-175 TL review). tonic drops this handler future when
@@ -5025,7 +5024,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                     evicted,
                     inbound,
                     tx,
-                    redis,
+                    cache,
                     nats_for_loop,
                     db_pool,
                 )

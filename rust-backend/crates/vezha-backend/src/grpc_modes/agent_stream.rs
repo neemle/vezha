@@ -297,7 +297,7 @@ pub(super) async fn run_agent_loop(
     evicted: tokio_util::sync::CancellationToken,
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
     to_agent: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
-    redis: Option<redis::aio::ConnectionManager>,
+    cache: crate::SharedCache,
     nats: Option<async_nats::Client>,
     pool: crate::PgPool,
 ) {
@@ -342,7 +342,7 @@ pub(super) async fn run_agent_loop(
                         info!(%server_id, generation, "agent stream cancelled (evicted by a newer stream, or its owner is out): read loop ends");
                         break;
                     }
-                    _ = handle_agent_message(hub, server_id, generation, msg, &redis, &nats) => {}
+                    _ = handle_agent_message(hub, server_id, generation, msg, &cache, &nats) => {}
                 }
             }
             Ok(None) => break,
@@ -406,7 +406,7 @@ pub(super) async fn handle_agent_message(
     server_id: Uuid,
     generation: StreamGeneration,
     msg: grpc::AgentToServer,
-    redis: &Option<redis::aio::ConnectionManager>,
+    cache: &crate::SharedCache,
     nats: &Option<async_nats::Client>,
 ) {
     // No catch-all arm below (VEZHA-173): a frame kind added to the proto must be decided here,
@@ -446,7 +446,7 @@ pub(super) async fn handle_agent_message(
                 .store_telemetry(server_id, generation, sample.clone())
                 .await
             {
-                publish_telemetry_to_redis(hub, redis, server_id, &sample).await;
+                publish_telemetry_to_redis(hub, cache, server_id, &sample).await;
                 publish_telemetry_to_nats(hub, nats, server_id, &sample).await;
             }
         }

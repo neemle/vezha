@@ -158,7 +158,7 @@ pub(crate) struct IngressOptions {
     pub(crate) nats: Option<async_nats::Client>,
     /// A Redis connection (the test's [`crate::redis_stub::RedisStub`]): the ingress then also
     /// publishes every accepted telemetry sample with `SET` (VEZHA-175).
-    pub(crate) redis: Option<redis::aio::ConnectionManager>,
+    pub(crate) redis: Option<crate::SharedCache>,
 }
 
 /// The stop signal a test server is run with: it resolves when the test sends (or drops) its end,
@@ -343,7 +343,9 @@ impl Ingress {
             pool,
             state.agent_hub.clone(),
             options.geoip,
-            options.redis,
+            options
+                .redis
+                .unwrap_or_else(crate::redis_stub::disabled_cache),
             options.nats,
         )
         .with_ingress_guard(guard.clone());
@@ -460,7 +462,7 @@ impl Enrollment {
     /// the renewal proofs, VEZHA-178 TL F7: the test's [`crate::redis_stub::RedisStub`]).
     pub(crate) async fn start_with_redis(
         state: &AppState,
-        redis: redis::aio::ConnectionManager,
+        redis: crate::SharedCache,
     ) -> Enrollment {
         let pool = state.business_db.clone();
         Self::start_full(state, pool, None, Some(redis)).await
@@ -470,13 +472,13 @@ impl Enrollment {
         state: &AppState,
         pool: crate::PgPool,
         guard: Option<Arc<crate::grpc_modes::EnrolmentGuard>>,
-        redis: Option<redis::aio::ConnectionManager>,
+        redis: Option<crate::SharedCache>,
     ) -> Enrollment {
         let mut runtime = crate::grpc_modes::GrpcRuntimeState::new(
             pool,
             state.agent_hub.clone(),
             None,
-            redis,
+            redis.unwrap_or_else(crate::redis_stub::disabled_cache),
             None,
         );
         // Without a guard of the caller's the server runs as it did when VEZHA-165 pinned it: a
