@@ -1092,12 +1092,15 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
     for child in [
         "agent_frames",
         "agent_stream",
+        "cleanup",
         "command_waiter_guard",
         "enrolment",
         "eviction",
         "hub_commands",
+        "hub_config",
         "hub_ingest",
         "hub_publish",
+        "hub_registration",
         "hub_tunnels",
         "hub_types",
         "nats_dispatch",
@@ -1126,12 +1129,15 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
     );
 }
 
-/// The ambient effects that the 11 methods of `hub_tunnels.rs` have never had and no other scan of the tree looks for
+/// The ambient effects that the methods of the hub files have never had and no other scan of the tree looks for
 /// (G1H-Q6 of the G1h QA: seven absence forms survive every gate; the G1i QA planted ten more and the same forms
 /// survived): the environment, the network, the file system, a child process, a thread or a task, a wall or monotonic
 /// clock, `unsafe`, a print, a swallowed `let _ =`. The text is read with comments and literals blanked, so a word in a
-/// message or a doc comment is no hit.
-fn ambient_effects(text: &str) -> Vec<&'static str> {
+/// message or a doc comment is no hit. The answer is the COUNT of every word that occurs (VEZHA-37 G1j QA, G1J-Q2: the G1i
+/// QA's scan said "none" for `hub_tunnels.rs` and went red when the 21 methods of the rest of the tunnels group joined the
+/// file, six `Instant::now` of the log throttles; removing the word from the list, as the G1i QA's note proposed, would have
+/// blinded the file to a seventh clock read, so the file keeps an audited COUNT instead and a count is a decision).
+fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
     let blanked = blank_comments_and_literals(text);
     [
         "std::env",
@@ -1154,31 +1160,76 @@ fn ambient_effects(text: &str) -> Vec<&'static str> {
         "eprintln!",
         "dbg!",
         "let _ =",
+        // the panicking forms and the text builders of a client-visible error (VEZHA-37 G1j QA, G1J-Q2: five plants of
+        // the review survived every gate: `.unwrap()` in each of the four files and `todo!()`; the four files hold none of
+        // these words, `format!(` and `Status::` included: a status is built by the services, never by a hub method)
+        ".unwrap()",
+        ".expect(",
+        "todo!",
+        "unimplemented!",
+        "panic!",
+        "unreachable!",
+        "Status::",
+        "format!(",
+        // a span, an instrument attribute and the tracing path form: the pin files of the other three files read them, the
+        // config file has no pin file (G1J-Q2: a span planted in `hub_config.rs` survived)
+        "span!(",
+        "instrument",
+        "tracing::",
     ]
     .into_iter()
-    .filter(|word| blanked.contains(word))
+    .filter_map(|word| {
+        let n = blanked.matches(word).count();
+        (n > 0).then_some((word, n))
+    })
     .collect()
 }
 
-/// VEZHA-37 G1i QA (G1I-Q4): `grpc_modes/hub_tunnels.rs` holds code that touches nothing outside the hub: no environment
-/// read, network, file, process, thread, task, clock, `unsafe`, print or swallowed `let _ =`. The corpus scans of the tree
-/// know a few of these (`now_utc`, `Status::from_error`, the SQL and infra literals), and the plants of the G1i QA
-/// (`std::env::var`, `std::net::TcpStream`, `tokio::spawn`, `std::thread::sleep`, `let _ = std::fs::read`,
-/// `SystemTime::now`, `Instant::now`, `std::process::Command`, `eprintln!`, `unsafe`) passed all of them. The file has none
-/// today, so a hit is a decision. The blocks 5 and 6 of the split `impl AgentHub` (`d6` rest, trial of the G1i QA on the
-/// tree of main with O1b) hold six `Instant::now` (the monotonic clock of the send bound) and no other word of the list:
-/// when they join this file, `"Instant::now"` is removed from the list below with that reason.
+/// VEZHA-37 G1i QA (G1I-Q4), reconciled by the G1j QA (G1J-Q2): the files that hold the AgentHub's methods and the stream
+/// cleanup touch nothing outside the hub but the audited effects below. The table is the whole truth: a word that is not in
+/// a file's row is a hit, and a word of a row at another count is a hit. `hub_tunnels.rs` (32 methods since G1j) holds six
+/// `std::time::Instant::now` (the monotonic clock the log throttles `permit` is given: `route_agent_tunnel_frame` once,
+/// `admit_tunnel_out` four times, `classify_tunnel_out` once), no other word; `hub_config.rs` holds two `tokio::spawn` (the
+/// cancel watcher of `set_nats_for_config`, the relay listener of `ensure_nats_relay`) and two deliberate `let _ =` (the
+/// bounded send of a config update, whose error is the caller's to ignore, and the NATS config publish); `hub_registration.rs`
+/// two `tokio::spawn` (the notice to a replaced stream whose channel is full, the closed-batch publisher of `publish_closed`)
+/// and one `tokio::time::Instant::now` (the flap window of `flap_verdict`, a paused clock in the tests); `cleanup.rs` one
+/// `.spawn(` (the cleanup run on the stream's runtime handle). The plants of the G1i QA and of the G1j QA (`std::env::var`,
+/// `std::net::TcpStream`, `tokio::spawn`, `std::thread::sleep`, `let _ = std::fs::read`, `SystemTime::now`, `Instant::now`,
+/// `std::process::Command`, `eprintln!`, `unsafe`) passed every other scan.
 #[test]
 fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
-    assert_eq!(
-        ambient_effects(production_of("grpc_modes/hub_tunnels.rs")),
-        Vec::<&str>::new(),
-        "grpc_modes/hub_tunnels.rs touches something outside the hub"
+    let audited: [(&str, &[(&str, usize)]); 4] = [
+        ("grpc_modes/hub_tunnels.rs", &[("Instant::now", 6)]),
+        (
+            "grpc_modes/hub_config.rs",
+            &[("tokio::spawn", 2), ("let _ =", 2)],
+        ),
+        (
+            "grpc_modes/hub_registration.rs",
+            &[("tokio::spawn", 2), ("Instant::now", 1)],
+        ),
+        ("grpc_modes/cleanup.rs", &[(".spawn(", 1)]),
+    ];
+    // every file is read before the verdict: a plant in two files shows both (the first failing assertion of a loop
+    // would hide the rest)
+    let mut wrong = Vec::new();
+    for (path, expected) in audited {
+        let found = ambient_effects(production_of(path));
+        if found != expected.to_vec() {
+            wrong.push(format!("{path}: found {found:?}, audited {expected:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a hub file touches something outside the hub that the audit does not list (or at another count): {wrong:#?}"
     );
-    // the reader on planted text: every form is found, a word in a literal or a comment is not
+    // the reader on planted text: every form is found, a word in a literal or a comment is not, a count is a count
     let planted = "fn f() { let _ = std::fs::read(\"x\"); std::env::var(\"A\"); tokio::spawn(async {}); \
-                   std::thread::sleep(d); SystemTime::now(); Instant::now(); unsafe { 1 }; eprintln!(\"x\"); \
-                   std::net::TcpStream::connect(a); std::process::Command::new(c); }";
+                   std::thread::sleep(d); SystemTime::now(); Instant::now(); Instant::now(); unsafe { 1 }; eprintln!(\"x\"); \
+                   std::net::TcpStream::connect(a); std::process::Command::new(c); x.unwrap(); y.expect(\"m\"); \
+                   todo!(); unimplemented!(); panic!(); unreachable!(); Status::internal(format!(\"{e}\")); \
+                   let s = tracing::info_span!(\"x\"); }\n#[tracing::instrument]\nfn g() {}";
     let found = ambient_effects(planted);
     for word in [
         "let _ =",
@@ -1192,9 +1243,27 @@ fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
         "eprintln!",
         "std::net",
         "std::process",
+        ".unwrap()",
+        ".expect(",
+        "todo!",
+        "unimplemented!",
+        "panic!",
+        "unreachable!",
+        "Status::",
+        "format!(",
+        "span!(",
+        "instrument",
+        "tracing::",
     ] {
-        assert!(found.contains(&word), "`{word}` is not seen: {found:?}");
+        assert!(
+            found.iter().any(|(w, _)| *w == word),
+            "`{word}` is not seen: {found:?}"
+        );
     }
+    assert!(
+        found.contains(&("Instant::now", 2)),
+        "two reads of the clock are counted as two: {found:?}"
+    );
     assert!(
         ambient_effects("// std::env and \"std::net\" in a literal\nfn f() {}\n").is_empty(),
         "a word in a comment or a literal is no hit"
