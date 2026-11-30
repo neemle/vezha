@@ -210,14 +210,8 @@ async fn start(end: End, quit: Quit) -> (SmtpMailer, Arc<Seen>, Instant) {
     let t0 = Instant::now();
     tokio::spawn(serve(listener, end, quit, seen.clone(), t0));
     let mailer = SmtpMailer::new(
-        SmtpSettings::new(
-            "127.0.0.1",
-            port,
-            "u",
-            "p",
-            "Vezha <alerts@vezha.test>",
-        )
-        .plaintext_loopback_for_tests(),
+        SmtpSettings::new("127.0.0.1", port, "u", "p", "Vezha <alerts@vezha.test>")
+            .plaintext_loopback_for_tests(),
     );
     (mailer, seen, t0)
 }
@@ -317,11 +311,16 @@ async fn nothing_after_the_250_turns_a_delivery_into_a_failure() {
                 run.took
             );
         } else {
-            assert!(run.took < Duration::from_millis(1500), "{quit:?}: {:?}", run.took);
+            assert!(
+                run.took < Duration::from_millis(1500),
+                "{quit:?}: {:?}",
+                run.took
+            );
         }
         // the client closed the connection (the relay read an EOF): nothing is leaked
         assert!(
-            !run.seen.eof_ms.lock().unwrap().is_empty() || matches!(quit, Quit::Close | Quit::Error421 | Quit::Answer),
+            !run.seen.eof_ms.lock().unwrap().is_empty()
+                || matches!(quit, Quit::Close | Quit::Error421 | Quit::Answer),
             "{quit:?}: the client left the connection open"
         );
     }
@@ -360,7 +359,11 @@ async fn the_250_racing_the_bound_is_ok_or_timed_out_and_monotone() {
             }) => false,
             other => panic!("total {total}: {other:?}"),
         };
-        assert_eq!(run.seen.connections.load(Ordering::SeqCst), 1, "total {total}");
+        assert_eq!(
+            run.seen.connections.load(Ordering::SeqCst),
+            1,
+            "total {total}"
+        );
         outcomes.push((total, ok));
     }
     eprintln!("race: {outcomes:?}");
@@ -371,8 +374,14 @@ async fn the_250_racing_the_bound_is_ok_or_timed_out_and_monotone() {
             "Ok must be monotone in the bound: {outcomes:?}"
         );
     }
-    assert!(!outcomes.first().unwrap().1, "a bound far before the 250 is a timeout");
-    assert!(outcomes.last().unwrap().1, "a bound far after the 250 is a delivery");
+    assert!(
+        !outcomes.first().unwrap().1,
+        "a bound far before the 250 is a timeout"
+    );
+    assert!(
+        outcomes.last().unwrap().1,
+        "a bound far after the 250 is a delivery"
+    );
 }
 
 /// Cancel (the future dropped, as the HTTP server drops the handler of a client that went away) at every stage: before the data, with the data
@@ -388,21 +397,24 @@ async fn a_drop_at_any_instant_makes_no_second_connection_and_leaks_none() {
             total_timeout: Duration::from_secs(30),
         };
         let m = mail();
-        let outcome = tokio::time::timeout(
-            Duration::from_millis(drop_after),
-            mailer.send(&m, limits),
-        )
-        .await;
+        let outcome =
+            tokio::time::timeout(Duration::from_millis(drop_after), mailer.send(&m, limits)).await;
         let dropped_at = t0.elapsed().as_millis();
         // wait for the relay to see the client go
         let deadline = Instant::now() + Duration::from_secs(3);
         while seen.eof_ms.lock().unwrap().is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(seen.connections.load(Ordering::SeqCst), 1, "drop at {drop_after}");
+        assert_eq!(
+            seen.connections.load(Ordering::SeqCst),
+            1,
+            "drop at {drop_after}"
+        );
         if outcome.is_err() {
             let eof = seen.eof_ms.lock().unwrap().first().copied();
-            let eof = eof.unwrap_or_else(|| panic!("drop at {drop_after}: the client never closed the connection"));
+            let eof = eof.unwrap_or_else(|| {
+                panic!("drop at {drop_after}: the client never closed the connection")
+            });
             assert!(
                 eof <= dropped_at + 450,
                 "drop at {drop_after}: closed at {eof} ms, dropped at {dropped_at} ms (the relay was sleeping until 400 ms after the data)"
