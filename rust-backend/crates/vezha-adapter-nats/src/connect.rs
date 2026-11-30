@@ -253,8 +253,14 @@ pub(crate) async fn connect_client(
             let stats = callback_stats.clone();
             async move { stats.on_event(&event) }
         });
+    // The client gets the address WITHOUT its user info (O1b QA, F-DEBUG-LEAK): `async_nats::connector` logs `server = ?addr` at DEBUG
+    // and TRACE, and the `Debug` of a `ServerAddr` is the `Debug` of its `Url`, user name and password included ("attempting
+    // connection ... username: .., password: Some(..)"); an operator's `RUST_LOG=debug` would write the password of `NATS_URL` to the
+    // log. The client (0.53) authenticates with the OPTIONS only and ignores the user info of an address (pinned by
+    // `qa_o1b_trace_secrets::the_connect_the_server_sees_does_not_depend_on_the_user_info_of_the_url`), so nothing is lost by
+    // taking it out here: there is nothing left to leak at any level, whatever `RUST_LOG` says.
     let client = options
-        .connect(config.url.as_str())
+        .connect(strip_userinfo(&config.url))
         .await
         // only the KIND: the error's text may quote the URL, user info included
         .map_err(|e| ConnectError::Address(e.kind().to_string()))?;

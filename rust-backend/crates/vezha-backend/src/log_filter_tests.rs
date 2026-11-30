@@ -40,10 +40,19 @@ macro_rules! emit_probes {
             "received frame {TERMINAL_SECRET}"
         );
         tracing::debug!(target: "tungstenite::protocol", "Received close frame: None");
+        tracing::trace!(
+            target: "async_nats::connection",
+            "read operation completed op=Message {{ sid: 1, payload: b\"{TERMINAL_SECRET}\" }}"
+        );
+        tracing::debug!(
+            target: "async_nats::connector",
+            "attempting connection server=ServerAddr(Url {{ password: Some(\"{PARAMETER_SECRET}\") }})"
+        );
         tracing::debug!(target: "vezha_backend::probe", "application debug line");
         tracing::trace!(target: "vezha_backend::probe", "application trace line");
         tracing::info!(target: "tokio_postgres", "connection established");
         tracing::info!(target: "tungstenite", "handshake done");
+        tracing::info!(target: "async_nats", "connected successfully");
     };
 }
 
@@ -78,7 +87,9 @@ fn assert_no_payload(text: &str, what: &str) {
 /// The `info` lines of the pinned targets are kept (the pin lowers nothing below `info`).
 fn assert_info_kept(text: &str, what: &str) {
     assert!(
-        text.contains("connection established") && text.contains("handshake done"),
+        text.contains("connection established")
+            && text.contains("handshake done")
+            && text.contains("connected successfully"),
         "{what}: the info events of the pinned targets are kept:\n{text}"
     );
 }
@@ -204,11 +215,59 @@ fn the_directives_are_always_present_in_the_filter() {
 }
 
 #[test]
-fn the_pin_is_tokio_postgres_and_tungstenite_at_info() {
-    assert_eq!(PAYLOAD_LOG_TARGETS, ["tokio_postgres", "tungstenite"]);
+fn the_pin_is_tokio_postgres_tungstenite_and_async_nats_at_info() {
+    assert_eq!(
+        PAYLOAD_LOG_TARGETS,
+        ["tokio_postgres", "tungstenite", "async_nats"]
+    );
     assert_eq!(PAYLOAD_LOG_LEVEL, "info");
     let texts: Vec<String> = pinned_directives().iter().map(|d| d.to_string()).collect();
-    assert_eq!(texts, ["tokio_postgres=info", "tungstenite=info"]);
+    assert_eq!(
+        texts,
+        ["tokio_postgres=info", "tungstenite=info", "async_nats=info"]
+    );
+}
+
+/// VEZHA-36 O1b QA, with the REAL client: at `trace` the `async_nats` connection logs every message it reads with its payload
+/// (`read operation completed op=Message { .. payload: b".." }`), and its connector logs the server address at `debug`. The
+/// subscriber is the one `init_tracing` builds (`env_filter` over `fmt`); a real client talks to the in-process server of the
+/// tests, a terminal line arrives on a subscription, and no `RUST_LOG` may bring it into the log.
+#[tokio::test]
+async fn the_real_nats_client_logs_no_payload_whatever_rust_log_says() {
+    for rust_log in [
+        "trace",
+        "debug",
+        "async_nats=trace",
+        "async_nats::connection=trace",
+        "async_nats::connection=trace,async_nats::connector=trace",
+        "async_nats:=trace",
+        "trace,async_nats[handler]=trace",
+    ] {
+        let stub = crate::nats_stub::NatsStub::start().await;
+        let (subscriber, buffer) = subscriber_for(Some(rust_log));
+        let _guard = tracing::dispatcher::set_default(&subscriber);
+        let client = async_nats::connect(stub.url()).await.expect("the stub");
+        let mut sub = client.subscribe("probe.terminal").await.expect("subscribe");
+        crate::nats_stub::sync(&crate::nats_stub::bus_of(&client), &stub).await;
+        stub.inject("probe.terminal", TERMINAL_SECRET.as_bytes());
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), {
+            use futures_util::StreamExt;
+            sub.next()
+        })
+        .await
+        .expect("the message arrives")
+        .expect("a message");
+        assert_eq!(message.payload.as_ref(), TERMINAL_SECRET.as_bytes());
+        let text = buffer.text();
+        assert!(
+            !text.contains(TERMINAL_SECRET),
+            "RUST_LOG={rust_log}: the payload of a NATS message reached the log:\n{text}"
+        );
+        assert!(
+            !text.contains("read operation completed"),
+            "RUST_LOG={rust_log}: a trace line of the client reached the log:\n{text}"
+        );
+    }
 }
 
 #[test]
