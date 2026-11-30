@@ -148,7 +148,11 @@ async fn a_deleted_cluster_is_unknown_and_its_favourites_went_with_it() {
         Some(1)
     );
 
-    run_sql(&built, &format!("DELETE FROM clusters WHERE id = '{cluster}'")).await;
+    run_sql(
+        &built,
+        &format!("DELETE FROM clusters WHERE id = '{cluster}'"),
+    )
+    .await;
     assert_eq!(
         scalar(
             &built,
@@ -222,12 +226,7 @@ async fn the_maker_of_a_cluster_is_the_stored_one_whatever_the_shape_of_its_row(
         assert_eq!(listed.status, StatusCode::OK, "{shape}: {}", listed.text());
         assert_eq!(listed.json(), serde_json::json!([]), "{shape}");
         let made = call(&built, Some(Who::Outsider), "POST", &path, Some(BODY)).await;
-        assert_eq!(
-            made.status,
-            StatusCode::CREATED,
-            "{shape}: {}",
-            made.text()
-        );
+        assert_eq!(made.status, StatusCode::CREATED, "{shape}: {}", made.text());
         assert_eq!(made.json()["clusterId"], cluster.as_str(), "{shape}");
         // a platform admin reads any cluster
         let admin = call(&built, Some(Who::Admin), "GET", &path, None).await;
