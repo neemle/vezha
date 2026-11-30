@@ -365,12 +365,32 @@ async fn real_nats_a_storm_of_publishes_while_the_server_is_cut_is_refused_at_on
     let mut counted = raw.subscribe(format!("{prefix}.>")).await.unwrap();
     raw.flush().await.unwrap();
     let delivered = Arc::new(AtomicUsize::new(0));
-    let tally = delivered.clone();
+    let ready = Arc::new(AtomicUsize::new(0));
+    let (tally, readiness) = (delivered.clone(), ready.clone());
     tokio::spawn(async move {
-        while counted.next().await.is_some() {
-            tally.fetch_add(1, Ordering::SeqCst);
+        while let Some(message) = counted.next().await {
+            // the readiness probe is not a message of the test
+            if message.payload.as_ref() == b"__ready__" {
+                readiness.fetch_add(1, Ordering::SeqCst);
+            } else {
+                tally.fetch_add(1, Ordering::SeqCst);
+            }
         }
     });
+    // `flush` is a socket flush, not a round trip: the server knows the subscription when a message of this very connection comes back
+    // (O1a QA, F13), so the test publishes a probe until it does, and only then counts
+    let probing = Instant::now();
+    while ready.load(Ordering::SeqCst) == 0 {
+        assert!(
+            probing.elapsed() < Duration::from_secs(10),
+            "the subscription never became ready"
+        );
+        raw.publish(format!("{prefix}.ready"), Bytes::from_static(b"__ready__"))
+            .await
+            .unwrap();
+        raw.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     bus.publish(&subject, Bytes::from_static(b"up"))
         .await
         .unwrap();
