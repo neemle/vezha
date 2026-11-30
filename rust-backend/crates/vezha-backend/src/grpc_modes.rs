@@ -45,6 +45,7 @@ mod nats_dispatch;
 pub(crate) use nats_dispatch::*;
 mod policy;
 mod policy_wire;
+mod services;
 mod util;
 #[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
@@ -61,6 +62,7 @@ pub(crate) use policy::{load_licence_of_server, resolve_hello_policy, settle_hel
 #[cfg(test)]
 pub(crate) use policy_probes::*;
 use policy_wire::{wire_ignore_reason, wire_ingest_mode, wire_ip_mismatch_policy};
+pub(crate) use services::*;
 use util::*;
 
 type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;

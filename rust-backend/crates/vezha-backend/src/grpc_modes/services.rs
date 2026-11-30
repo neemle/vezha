@@ -199,8 +199,8 @@ where
 }
 
 #[derive(Clone)]
-struct EnrollmentGrpcService {
-    state: Arc<GrpcRuntimeState>,
+pub(super) struct EnrollmentGrpcService {
+    pub(super) state: Arc<GrpcRuntimeState>,
 }
 
 impl EnrollmentGrpcService {
@@ -215,7 +215,7 @@ impl EnrollmentGrpcService {
 
     /// `peer` is the failure-limit key of the caller (`EnrolmentGuard::peer_key`), `None` when it
     /// cannot be told apart.
-    async fn do_join_with_otp(
+    pub(super) async fn do_join_with_otp(
         &self,
         payload: &grpc::JoinWithOtpRequest,
         peer: Option<&str>,
@@ -302,7 +302,7 @@ impl EnrollmentGrpcService {
         Ok(Response::new(response))
     }
 
-    async fn do_reconnect_with_otp(
+    pub(super) async fn do_reconnect_with_otp(
         &self,
         payload: &grpc::ReconnectWithOtpRequest,
         peer: Option<&str>,
@@ -602,7 +602,7 @@ struct AgentControlGrpcService {
     state: Arc<GrpcRuntimeState>,
 }
 
-type AgentStreamResponse =
+pub(super) type AgentStreamResponse =
     Pin<Box<dyn Stream<Item = Result<grpc::ServerToAgent, Status>> + Send + 'static>>;
 
 #[tonic::async_trait]
