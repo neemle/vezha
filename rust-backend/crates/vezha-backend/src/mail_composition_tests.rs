@@ -346,6 +346,7 @@ async fn business_ports_carries_the_composed_mailer_not_the_placeholder() {
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites: crate::app_state::unwired_ports().favorites.clone(),
         identity,
+        cache: crate::redis_stub::disabled_cache(),
         mailer: mailer.clone(),
     });
     assert!(ports.mailer.is_configured());

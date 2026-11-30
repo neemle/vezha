@@ -55,6 +55,7 @@ fn ports_over(settings: SmtpSettings) -> Arc<Ports> {
     crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites: crate::app_state::unwired_ports().favorites.clone(),
         identity,
+        cache: crate::redis_stub::disabled_cache(),
         mailer: Arc::new(SmtpMailer::new(settings)),
     })
 }
