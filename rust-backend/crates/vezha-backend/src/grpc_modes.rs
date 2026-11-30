@@ -700,21 +700,6 @@ fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {
     value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
-/// Splits a `vezha.tunnel-out.<session>.<kind>[.<owner>]` subject into its kind and its owner
-/// token (the rest after the kind, whatever it holds). A subject of another shape yields an empty
-/// kind (and no owner), which [`AgentHub::admit_tunnel_out`] counts as malformed.
-fn split_tunnel_out_subject(subject: &str, session_id: &str) -> (String, Option<String>) {
-    // VEZHA-36 O1b: the shape is the registry's (`Subjects::parse_tunnel_out`: `vezha.tunnel-out.<session>.<kind>[.<owner>...]`); a
-    // subject that is not a valid subject at all (an empty token, a wildcard) is of "another shape" too
-    match vezha_application::Subject::new(subject)
-        .ok()
-        .and_then(|subject| vezha_application::Subjects::parse_tunnel_out(&subject, session_id))
-    {
-        Some(parts) => (parts.kind, parts.owner),
-        None => (String::new(), None),
-    }
-}
-
 /// The most of a session id a log line shows (an agent names it: it is bounded and quoted).
 fn log_session_id(session_id: &str) -> String {
     session_id.chars().take(64).collect()

@@ -43,6 +43,24 @@ pub(super) async fn publish_telemetry_to_redis(
     .await;
 }
 
+/// Splits a `vezha.tunnel-out.<session>.<kind>[.<owner>]` subject into its kind and its owner
+/// token (the rest after the kind, whatever it holds). A subject of another shape yields an empty
+/// kind (and no owner), which [`AgentHub::admit_tunnel_out`] counts as malformed. VEZHA-36 O1b: the shape is the registry's
+/// (`Subjects::parse_tunnel_out`); a subject that is not a valid subject at all (an empty token, a wildcard) is of "another shape" too.
+/// Lives here, not in the root file: the root is at its size (the arch baseline).
+pub(super) fn split_tunnel_out_subject(
+    subject: &str,
+    session_id: &str,
+) -> (String, Option<String>) {
+    match vezha_application::Subject::new(subject)
+        .ok()
+        .and_then(|subject| vezha_application::Subjects::parse_tunnel_out(&subject, session_id))
+    {
+        Some(parts) => (parts.kind, parts.owner),
+        None => (String::new(), None),
+    }
+}
+
 /// Publish telemetry to NATS for the AlertEvaluator to consume.
 /// Serialises the protobuf sample as JSON with server_id and session metadata.
 pub(super) async fn publish_telemetry_to_nats(

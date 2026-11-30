@@ -38,6 +38,21 @@ pub(crate) struct ComposedBus {
 }
 
 impl ComposedBus {
+    /// The counters of the adapter as the closure `/metrics` reads at each scrape (`None` for the disabled bus: no NATS series).
+    pub(crate) fn totals_source(&self) -> Option<crate::metrics::NatsTotalsSource> {
+        self.nats.clone().map(|bus| {
+            let source: crate::metrics::NatsTotalsSource = Arc::new(move || {
+                let counters = bus.counters();
+                crate::metrics::NatsTotals {
+                    skipped_malformed: counters.skipped_malformed,
+                    dropped_unopened: counters.dropped_unopened,
+                    slow_consumers: counters.slow_consumers,
+                }
+            });
+            source
+        })
+    }
+
     fn disabled() -> Self {
         Self {
             bus: Arc::new(DisabledBus),

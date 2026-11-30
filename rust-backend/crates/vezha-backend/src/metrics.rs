@@ -37,22 +37,34 @@ pub struct VezhaMetrics {
 /// * `vezha_nats_slow_consumer_total`: events of a subscription that lost messages because its channel was full.
 #[derive(Clone, Default)]
 pub struct NatsMetrics {
-    bus: Option<Arc<vezha_adapter_nats::NatsEventBus>>,
+    source: Option<NatsTotalsSource>,
     skipped_malformed: Counter<u64, AtomicU64>,
     dropped_unopened: Counter<u64, AtomicU64>,
     slow_consumers: Counter<u64, AtomicU64>,
 }
 
+/// The totals of the NATS bus at one moment (what the scrape stores into the series).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NatsTotals {
+    pub skipped_malformed: u64,
+    pub dropped_unopened: u64,
+    pub slow_consumers: u64,
+}
+
+/// Where the totals come from: a closure the composition root builds over the adapter (this module may not name an adapter crate: the
+/// arch layers), `None` for a deployment without a NATS bus.
+pub type NatsTotalsSource = Arc<dyn Fn() -> NatsTotals + Send + Sync>;
+
 impl NatsMetrics {
-    fn with_bus(bus: Option<Arc<vezha_adapter_nats::NatsEventBus>>) -> Self {
+    fn with_source(source: Option<NatsTotalsSource>) -> Self {
         Self {
-            bus,
+            source,
             ..Self::default()
         }
     }
 
     fn register(&self, registry: &mut Registry) {
-        if self.bus.is_none() {
+        if self.source.is_none() {
             return;
         }
         registry.register(
@@ -74,8 +86,8 @@ impl NatsMetrics {
 
     /// Stores the adapter's running totals into the series (called by the scrape before it encodes).
     pub fn refresh(&self) {
-        if let Some(bus) = &self.bus {
-            let counters = bus.counters();
+        if let Some(source) = &self.source {
+            let counters = source();
             self.skipped_malformed.inner().store(
                 counters.skipped_malformed,
                 std::sync::atomic::Ordering::Relaxed,
@@ -465,7 +477,7 @@ impl VezhaMetrics {
     pub fn new_with_bus(
         ingest_mode_drops: IngestModeDrops,
         mcp_enabled: bool,
-        nats: Option<Arc<vezha_adapter_nats::NatsEventBus>>,
+        nats: Option<NatsTotalsSource>,
     ) -> Arc<Self> {
         let mut registry = Registry::default();
 
@@ -527,7 +539,7 @@ impl VezhaMetrics {
         if mcp_enabled {
             mcp.register(&mut registry);
         }
-        let nats = NatsMetrics::with_bus(nats);
+        let nats = NatsMetrics::with_source(nats);
         nats.register(&mut registry);
 
         Arc::new(Self {

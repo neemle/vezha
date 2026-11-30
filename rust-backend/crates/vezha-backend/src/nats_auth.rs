@@ -795,6 +795,28 @@ impl NatsSettings {
     }
 }
 
-/// The URL (or comma separated URL list) with the user info of each removed, for the logs (the adapter's: the connect options and
-/// the rule that nothing of a credential is ever logged moved there in O1b).
-pub(crate) use vezha_adapter_nats::strip_userinfo;
+/// The URL (or comma separated URL list) with the user info of each removed, for the logs. VEZHA-36 O1b: the connect and what it logs
+/// moved into `vezha-adapter-nats`, which has its OWN copy of this function (`connect::strip_userinfo`: the adapter shows the URL in the
+/// lines it logs). This one stays for the `Debug` of [`NatsSettings`] and the errors of the settings: this module is layer `adapters`
+/// and cannot name another adapter crate (the arch layers: adapters -> adapters is no edge). Two copies of a function that keeps a
+/// password out of a log: `bus_composition_tests::the_two_strip_userinfo_functions_agree_on_every_vector_of_the_qa_table` runs the same
+/// vectors through both.
+pub(crate) fn strip_userinfo(url: &str) -> String {
+    url.split(',')
+        .map(|part| {
+            let part = part.trim();
+            let (scheme, rest) = match part.find("://") {
+                Some(i) => (&part[..i + 3], &part[i + 3..]),
+                None => ("", part),
+            };
+            // The user info ends at the LAST '@' of the part, wherever the '/', '?' or '#' that a careless password holds (base64
+            // passwords contain '/' and '+') would have ended the authority: cutting at the authority left such a password in the
+            // log (BERSERK QA). A NATS URL has no path or query, so nothing real is lost.
+            match rest.rfind('@') {
+                Some(at) => format!("{scheme}{}", &rest[at + 1..]),
+                None => part.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}

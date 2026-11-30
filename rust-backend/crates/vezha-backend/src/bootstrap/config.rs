@@ -465,7 +465,7 @@ pub(crate) async fn assemble_app_state_with(
     let vezha_metrics = metrics::VezhaMetrics::new_with_bus(
         agent_hub.ingest_mode_drops(),
         mcp.enabled,
-        composed_bus.nats,
+        composed_bus.totals_source(),
     );
     let mcp_metrics = vezha_metrics.mcp.clone();
 

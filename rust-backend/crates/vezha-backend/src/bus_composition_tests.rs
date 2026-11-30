@@ -187,6 +187,49 @@ async fn a_failed_connect_with_a_credentialed_url_logs_no_password_through_the_c
     }
 }
 
+/// Two copies of the function that keeps a password out of a log (the backend's `nats_auth` one, for the settings' `Debug`, and the
+/// adapter's, for the lines the adapter logs; the backend's module is layer `adapters` and cannot name the adapter crate): the same
+/// vectors, the tables of `nats_auth_tests` and `nats_qa_tests` together, through both.
+#[test]
+fn the_two_strip_userinfo_functions_agree_on_every_vector_of_the_qa_table() {
+    for (raw, shown) in [
+        ("nats://user:pass@host:4222", "nats://host:4222"),
+        ("tls://tok@host:4222/x?y=1", "tls://host:4222/x?y=1"),
+        ("nats://host:4222", "nats://host:4222"),
+        ("user:pw@host:4222", "host:4222"),
+        (
+            "nats://a:b@h1:4222, nats://c@h2:4222",
+            "nats://h1:4222,nats://h2:4222",
+        ),
+        ("nats://host:4222/p@q", "nats://q"),
+        ("nats://svc:pa/ss@host:4222", "nats://host:4222"),
+        ("nats://svc:pa?ss#x@host:4222", "nats://host:4222"),
+        ("nats://svc:p@ss@host:4222", "nats://host:4222"),
+        ("nats://svc:@@@@@host:4222", "nats://host:4222"),
+        (
+            "tls://svc:a@b@c@h1:4222,nats://u:p@h2:4222",
+            "tls://h1:4222,nats://h2:4222",
+        ),
+        ("nats://svc:a+b/c=d@host:4222", "nats://host:4222"),
+        (
+            "nats://svc:a/b@host:4222,nats://u:p?q@h2:4222",
+            "nats://host:4222,nats://h2:4222",
+        ),
+        ("", ""),
+    ] {
+        assert_eq!(
+            crate::nats_auth::strip_userinfo(raw),
+            shown,
+            "backend: {raw}"
+        );
+        assert_eq!(
+            vezha_adapter_nats::strip_userinfo(raw),
+            shown,
+            "adapter: {raw}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // F1: the bus of the process has the unkeyed-node rule
 // ---------------------------------------------------------------------------------------------
@@ -331,7 +374,7 @@ fn the_scrape_refreshes_the_nats_series_and_the_metrics_are_built_with_the_compo
     assert!(refresh < encode, "refresh BEFORE encode");
     let config = include_str!("bootstrap/config.rs");
     assert!(
-        config.contains("composed_bus.nats,"),
+        config.contains("composed_bus.totals_source(),"),
         "the metrics of the business API take the adapter instance of the composed bus"
     );
 }
