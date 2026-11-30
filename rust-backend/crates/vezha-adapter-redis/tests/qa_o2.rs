@@ -518,10 +518,12 @@ async fn qa_error_replies_with_secret_looking_text_are_never_echoed() {
 }
 
 #[tokio::test]
-async fn qa_a_secret_shaped_code_word_is_bounded_to_24_upper_case_characters() {
-    // THE FINDING (LOW): the code word of a server error is the one piece of text that comes from the server and is echoed. The vocabulary is
-    // "shape-limited", not a fixed list: an upper-case token of at most 24 characters in the code position is printed. A real Redis uses
-    // ERR / WRONGTYPE / ...; a hostile or confused peer could put a 24-character token there. This test pins the bound: widening it fails.
+async fn qa_a_secret_shaped_code_word_is_not_echoed_only_the_codes_redis_defines_are() {
+    // THE FINDING (LOW, F5 of the QA of O2), FIXED in O2b (B12): the code word of a server error is the one piece of text that comes from
+    // the server and is echoed. It was "shape-limited": an upper-case token of at most 24 characters in the code position was printed
+    // (`SKLIVEABC123DEF4567X` came out), so a hostile or confused peer could have a token of its choice written to the log. Now it is an
+    // ALLOW-LIST of the codes Redis defines (`classify::KNOWN_CODES`): ERR / WRONGTYPE / ... are named, any other word is "of an unknown
+    // kind" whatever its shape.
     let server = fake(|_| Act::Reply(error_reply("SKLIVEABC123DEF4567X details"))).await;
     let [put, ..] = all_three(&server.addr, Duration::from_secs(3)).await;
     let Err(CacheError::Unavailable(text)) = put else {
@@ -529,8 +531,14 @@ async fn qa_a_secret_shaped_code_word_is_bounded_to_24_upper_case_characters() {
     };
     assert_eq!(
         text,
-        "the server answered with the error SKLIVEABC123DEF4567X"
+        "the server answered with the error of an unknown kind"
     );
+    let server = fake(|_| Act::Reply(error_reply("WRONGTYPE details"))).await;
+    let [put, ..] = all_three(&server.addr, Duration::from_secs(3)).await;
+    let Err(CacheError::Unavailable(text)) = put else {
+        panic!("{put:?}")
+    };
+    assert_eq!(text, "the server answered with the error WRONGTYPE");
     let server = fake(|_| Act::Reply(error_reply("SKLIVEABC123DEF4567XYZ9876 details"))).await;
     let [put, ..] = all_three(&server.addr, Duration::from_secs(3)).await;
     let Err(CacheError::Unavailable(text)) = put else {

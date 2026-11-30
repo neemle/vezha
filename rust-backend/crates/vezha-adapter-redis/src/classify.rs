@@ -28,20 +28,48 @@ pub(crate) fn describe(error: &RedisError) -> String {
     }
 }
 
-/// The error code of the server's answer (`ERR`, `WRONGTYPE`, `LOADING`, `OOM`, ...) as long as it is one: upper-case letters and
-/// digits, at most 24. Anything else is not a code word and says nothing.
+/// The error codes Redis defines (the first word of an error reply: `-ERR ...`, `-WRONGTYPE ...`). An ALLOW-LIST since VEZHA-36 O2b (B12 of
+/// the acceptance list, F5 of `## VEZHA-36 O2 QA and TL review`): before, any upper-case token of at most 24 characters in the code position
+/// was printed, so a peer that put a secret-shaped token there had it written to the log; now only a word of this list is.
+pub(crate) const KNOWN_CODES: &[&str] = &[
+    "ERR",
+    "WRONGTYPE",
+    "OOM",
+    "BUSY",
+    "BUSYKEY",
+    "BUSYGROUP",
+    "NOGROUP",
+    "NOSCRIPT",
+    "EXECABORT",
+    "LOADING",
+    "MASTERDOWN",
+    "MISCONF",
+    "NOREPLICAS",
+    "READONLY",
+    "NOAUTH",
+    "WRONGPASS",
+    "NOPERM",
+    "NOPROTO",
+    "NOTBUSY",
+    "UNKILLABLE",
+    "UNBLOCKED",
+    "CLUSTERDOWN",
+    "CROSSSLOT",
+    "MOVED",
+    "ASK",
+    "TRYAGAIN",
+    "NOMASTERLINK",
+];
+
+/// The error code of the server's answer as long as it is one Redis defines ([`KNOWN_CODES`]). Anything else, whatever its shape, is not
+/// echoed: it says "of an unknown kind".
 fn code_word(code: &str) -> &str {
     let word = code.split_whitespace().next().unwrap_or("");
-    if !word.is_empty()
-        && word.len() <= 24
-        && word
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        word
-    } else {
-        "of an unknown kind"
-    }
+    KNOWN_CODES
+        .iter()
+        .find(|known| **known == word)
+        .copied()
+        .unwrap_or("of an unknown kind")
 }
 
 /// A command the client could not carry out.
