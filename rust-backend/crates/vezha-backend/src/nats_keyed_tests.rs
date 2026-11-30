@@ -163,7 +163,7 @@ mod child {
             return;
         }
         let stub = NatsStub::start().await;
-        let nats = async_nats::connect(stub.url()).await.expect("connect");
+        let nats = crate::nats_stub::connect_bus(&stub.url()).await;
         let server_id = Uuid::new_v4();
         let task = {
             let nats = nats.clone();
@@ -249,7 +249,7 @@ mod child {
         }
         let stub = NatsStub::start().await;
         stub.answer_no_responders();
-        let nats = async_nats::connect(stub.url()).await.expect("connect");
+        let nats = crate::nats_stub::connect_bus(&stub.url()).await;
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             crate::execute_command_via_nats(&nats, Uuid::new_v4(), 5, HashMap::new()),
@@ -273,17 +273,21 @@ mod child {
     /// reply that carries `transport_error`; the business side verifies it and answers the 502.
     #[tokio::test]
     async fn typed_transport_error() {
-        use futures_util::StreamExt;
         if !child_prelude() {
             return;
         }
         let stub = NatsStub::start().await;
-        let business = async_nats::connect(stub.url()).await.expect("connect");
-        let ingress = async_nats::connect(stub.url()).await.expect("connect");
+        let business = crate::nats_stub::connect_bus(&stub.url()).await;
+        let ingress_client = async_nats::connect(stub.url()).await.expect("connect");
+        let ingress = crate::nats_stub::bus_of(&ingress_client);
         let server_id = Uuid::new_v4();
         let subject = format!("vezha.cmd.{server_id}");
-        let mut sub = ingress.subscribe(subject.clone()).await.expect("subscribe");
-        ingress.flush().await.expect("flush");
+        // (VEZHA-36 O1b: the listener is a subscription of a bus whose sealer is the process-wide key's; the REAL handler answers)
+        let mut sub = ingress
+            .subscribe(&vezha_application::SubjectPattern::new(subject.clone()).expect("a subject"))
+            .await
+            .expect("subscribe");
+        ingress_client.flush().await.expect("flush");
         wait_until("the ingress subscription", || {
             stub.subscriptions().contains(&subject)
         })
@@ -291,14 +295,7 @@ mod child {
         let hub = crate::grpc_modes::AgentHub::new();
         tokio::spawn(async move {
             while let Some(msg) = sub.next().await {
-                crate::grpc_modes::handle_nats_command_with(
-                    nats_auth::global(),
-                    &hub,
-                    server_id,
-                    msg,
-                    &ingress,
-                )
-                .await;
+                crate::grpc_modes::handle_nats_command(&hub, server_id, msg, &ingress).await;
             }
         });
         let result = tokio::time::timeout(
@@ -349,7 +346,7 @@ mod child {
         // the reply site of `execute_command_via_nats`: a signed reply (an ingress that has the
         // key answering a business node that has not) is not taken for the answer
         let stub = NatsStub::start().await;
-        let nats = async_nats::connect(stub.url()).await.expect("connect");
+        let nats = crate::nats_stub::connect_bus(&stub.url()).await;
         let server_id = Uuid::new_v4();
         let task = {
             let nats = nats.clone();
@@ -395,34 +392,38 @@ mod child {
         assert!(nats_auth::global().is_some(), "the key stays");
 
         let stub = NatsStub::start().await;
-        let nats = async_nats::connect(stub.url()).await.expect("connect");
-        // publish signs
-        nats_auth::publish(&nats, "vezha.cmd.a".to_string(), b"payload".to_vec())
+        let nats = crate::nats_stub::connect_bus(&stub.url()).await;
+        // (VEZHA-36 O1b: through the bus; `nats_auth::publish` and `publish_with_reply` are gone) publish signs
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let (subject_a, subject_b) = (format!("vezha.cmd.{a}"), format!("vezha.cmd.{b}"));
+        crate::nats_calls::publish_cmd(&*nats, a, b"payload".to_vec())
             .await
             .expect("publish");
-        // publish_with_reply signs, and the reply subject is bound by the MAC
-        nats_auth::publish_with_reply(
-            &nats,
-            "vezha.cmd.b".to_string(),
-            "_INBOX.x".to_string(),
-            b"asked".to_vec(),
-        )
-        .await
-        .expect("publish with reply");
-        nats.flush().await.expect("flush");
+        // a request signs, and the reply subject (the inbox) is bound by the MAC
+        let asking = {
+            let nats = nats.clone();
+            tokio::spawn(async move {
+                crate::execute_command_via_nats(&nats, b, 7, HashMap::new()).await
+            })
+        };
         wait_until("both messages", || stub.published().len() == 2).await;
-        let first = stub.published_on("vezha.cmd.a").remove(0);
+        let first = stub.published_on(&subject_a).remove(0);
         assert!(first.payload.starts_with(ENVELOPE_MAGIC));
         assert_eq!(
-            peer().verify("vezha.cmd.a", &first.payload),
+            peer().verify(&subject_a, &first.payload),
             Ok(&b"payload"[..])
         );
-        let second = stub.published_on("vezha.cmd.b").remove(0);
-        assert_eq!(second.reply.as_deref(), Some("_INBOX.x"));
+        let second = stub.published_on(&subject_b).remove(0);
+        let inbox = second.reply.clone().expect("the inbox");
+        assert!(inbox.starts_with("_INBOX."), "{inbox}");
+        let asked = peer()
+            .verify_reply(&subject_b, Some(&inbox), &second.payload)
+            .expect("a request the agent side can verify");
         assert_eq!(
-            peer().verify_reply("vezha.cmd.b", Some("_INBOX.x"), &second.payload),
-            Ok(&b"asked"[..])
+            serde_json::from_slice::<serde_json::Value>(asked).unwrap()["command_type"],
+            7
         );
+        asking.abort();
         // the subject is bound: the same bytes do not verify on another subject
         assert!(peer().verify("vezha.cmd.c", &first.payload).is_err());
 
@@ -464,11 +465,10 @@ mod child {
 
         // unchanged behaviour: the bytes go out and come in as they are
         let stub = NatsStub::start().await;
-        let nats = async_nats::connect(stub.url()).await.expect("connect");
-        nats_auth::publish(&nats, "vezha.cmd.a".to_string(), b"plain".to_vec())
+        let nats = crate::nats_stub::connect_bus(&stub.url()).await;
+        crate::nats_calls::publish_cmd(&*nats, Uuid::new_v4(), b"plain".to_vec())
             .await
             .expect("publish");
-        nats.flush().await.expect("flush");
         wait_until("the message", || !stub.published().is_empty()).await;
         assert_eq!(stub.published()[0].payload, b"plain".to_vec());
         assert_eq!(
@@ -495,7 +495,7 @@ mod child {
         );
         println!("{message}");
         // the workers that start without a Result do not start either
-        assert!(crate::connect_nats().await.is_none());
+        assert!(crate::bootstrap::bus::worker_bus().await.is_none());
         // and the app state of the business API refuses before anything is built
         let hub = crate::grpc_modes::AgentHub::new();
         let err = match crate::build_app_state(std::path::PathBuf::from("."), hub).await {
@@ -673,146 +673,5 @@ fn the_rejection_warn_is_one_line_and_carries_neither_payload_nor_key() {
         (nats_auth::AuthError::Replayed, "replayed"),
     ] {
         assert_eq!(error.as_str(), name);
-    }
-}
-
-/// `connect_nats_at` and the connect options, against the stub (which accepts any credentials):
-/// the credentials of each form are used to connect; an unusable creds file or a missing URL
-/// disables the relay without echoing a secret; the URL is logged without its user info.
-#[tokio::test]
-async fn the_connection_takes_each_credential_form_and_logs_no_secret() {
-    let stub = NatsStub::start().await;
-    let url = stub.url();
-    let with = |credentials: NatsCredentials| NatsSettings {
-        url: Some(url.clone()),
-        credentials,
-        ..NatsSettings::default()
-    };
-    // no URL: no connection
-    assert!(
-        crate::connect_nats_at(&NatsSettings::default())
-            .await
-            .is_none()
-    );
-    for credentials in [
-        NatsCredentials::None,
-        NatsCredentials::UserPassword {
-            user: "svc".into(),
-            password: "pw".into(),
-        },
-        NatsCredentials::Token("tok".into()),
-    ] {
-        let client = crate::connect_nats_at(&with(credentials.clone())).await;
-        assert!(client.is_some(), "{credentials:?}");
-    }
-    // the options of every form build, TLS flags included
-    let tls = NatsSettings {
-        tls_ca_file: Some("/nonexistent/ca.pem".into()),
-        tls_required_flag: true,
-        ..with(NatsCredentials::Token("tok".into()))
-    };
-    assert!(tls.tls_required());
-    assert!(tls.connect_options().await.is_ok());
-    assert!(
-        NatsSettings {
-            url: Some("TLS://nats:4222".into()),
-            ..NatsSettings::default()
-        }
-        .tls_required(),
-        "a tls:// scheme requires TLS, in any case"
-    );
-    assert!(
-        !NatsSettings {
-            url: Some("nats://nats:4222,nats://other:4222".into()),
-            ..NatsSettings::default()
-        }
-        .tls_required()
-    );
-    assert!(
-        NatsSettings {
-            url: Some("nats://nats:4222, tls://other:4222".into()),
-            ..NatsSettings::default()
-        }
-        .tls_required(),
-        "one tls:// entry of a list is enough"
-    );
-
-    // an unusable creds file: the relay is disabled, the error names the file, never a secret
-    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
-    let settings = NatsSettings {
-        url: Some(format!(
-            "nats://svc:urlpassword@{}",
-            &url["nats://".len()..]
-        )),
-        credentials: NatsCredentials::CredsFile("/nonexistent/creds-file".into()),
-        ..NatsSettings::default()
-    };
-    let err = settings.connect_options().await.expect_err("no such file");
-    assert!(err.contains("/nonexistent/creds-file"), "{err}");
-    assert!(crate::connect_nats_at(&settings).await.is_none());
-    let logged = log.text();
-    assert!(
-        logged.contains("NATS credentials or TLS settings are unusable"),
-        "{logged}"
-    );
-    assert!(!logged.contains("urlpassword"), "{logged}");
-    assert!(!logged.contains("svc:"), "{logged}");
-}
-
-/// VEZHA-210 batch 4: the connect-failure warn names the error KIND, never the error value. The
-/// value (`Debug` and `Display` alike) carries a source the code does not control; this one quotes
-/// a credentialed URL the way an I/O, DNS or parse error could.
-#[test]
-fn a_connect_failure_warn_never_carries_the_error_value_or_the_url_password() {
-    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
-    let leaking = async_nats::ConnectError::with_source(
-        async_nats::ConnectErrorKind::Io,
-        std::io::Error::other("cannot reach nats://svc:p4ss-LEAK@nats:4222 (bad auth)"),
-    );
-    // the hazard is real: the error's own Debug and Display hold the secret
-    assert!(format!("{leaking:?}").contains("p4ss-LEAK"));
-    assert!(leaking.to_string().contains("p4ss-LEAK"));
-    crate::warn_nats_connect_failed("nats://nats:4222", 3, &leaking);
-    let logged = log.text();
-    assert!(logged.contains("NATS connect failed; retrying"), "{logged}");
-    assert!(logged.contains("IO error"), "the kind is named: {logged}");
-    assert!(logged.contains("nats://nats:4222"), "{logged}");
-    assert!(
-        !logged.contains("p4ss-LEAK"),
-        "the password leaked: {logged}"
-    );
-    assert!(!logged.contains("svc:"), "{logged}");
-}
-
-/// A real failed connect with a credentialed URL (nothing listens on the port): every retry and the
-/// final line are logged without the password or the user.
-#[tokio::test]
-async fn a_failed_connect_with_a_credentialed_url_logs_no_password() {
-    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
-    let settings = NatsSettings {
-        url: Some("nats://svc-user:p4ss-LEAK@127.0.0.1:1".to_string()),
-        credentials: NatsCredentials::UserPassword {
-            user: "u-LEAK".into(),
-            password: "pw-LEAK".into(),
-        },
-        ..NatsSettings::default()
-    };
-    assert!(
-        crate::connect_nats_with_backoff(&settings, &[0, 0])
-            .await
-            .is_none()
-    );
-    let logged = log.text();
-    assert_eq!(
-        logged.matches("NATS connect failed; retrying").count(),
-        2,
-        "{logged}"
-    );
-    assert!(
-        logged.contains("NATS connect exhausted retries"),
-        "{logged}"
-    );
-    for secret in ["p4ss-LEAK", "svc-user", "u-LEAK", "pw-LEAK"] {
-        assert!(!logged.contains(secret), "{secret} leaked: {logged}");
     }
 }

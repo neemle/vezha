@@ -45,12 +45,12 @@ struct Agent {
 struct Rig {
     hub: Arc<AgentHub>,
     stub: NatsStub,
-    nats: Option<async_nats::Client>,
+    nats: Option<crate::SharedBus>,
 }
 
 async fn rig() -> Rig {
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.expect("connect");
+    let nats = crate::nats_stub::connect_bus(&stub.url()).await;
     Rig {
         hub: AgentHub::new(),
         stub,
@@ -134,8 +134,7 @@ impl Rig {
         self.settle().await;
         let nats = self.nats.as_ref().unwrap();
         let marker = format!("vezha.marker.{}", Uuid::new_v4());
-        nats.publish(marker.clone(), "m".into()).await.unwrap();
-        nats.flush().await.unwrap();
+        crate::nats_stub::publish_marker(nats, &marker).await;
         wait_until("the marker to reach the stub", || {
             self.stub.published().iter().any(|p| p.subject == marker)
         })

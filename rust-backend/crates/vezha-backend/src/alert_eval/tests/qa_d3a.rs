@@ -280,12 +280,7 @@ async fn qa_d3a_a_holder_that_spells_the_lock_name_by_hand_excludes_the_evaluato
     );
     let biz = pool_of(w._db.url(), "qa-d3a-rule", 1).await;
     let fire = {
-        let (biz, met, nats, rule) = (
-            biz.clone(),
-            w.met_pool.clone(),
-            w.client.clone(),
-            rule.clone(),
-        );
+        let (biz, met, nats, rule) = (biz.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
         async move {
             fire_incident(
                 &biz,
@@ -314,12 +309,7 @@ async fn qa_d3a_a_holder_that_spells_the_lock_name_by_hand_excludes_the_evaluato
     let group_name = format!("vezha:alert-cooldown:{cluster}:{web}:group:{}", group.id);
     let biz = pool_of(w._db.url(), "qa-d3a-group", 1).await;
     let fire = {
-        let (biz, met, nats, rule) = (
-            biz.clone(),
-            w.met_pool.clone(),
-            w.client.clone(),
-            rule.clone(),
-        );
+        let (biz, met, nats, rule) = (biz.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
         async move {
             let breach = trigger(&rule, Severity::Crit, 99.0);
             fire_group_incident(&biz, &met, &nats, &group, &[&breach], web, cluster).await;

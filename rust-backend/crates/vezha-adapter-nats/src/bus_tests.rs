@@ -198,7 +198,9 @@ async fn a_message_on_a_subject_the_port_refuses_is_skipped_and_counted_and_the_
         intake.counters(),
         BusCounters {
             skipped_malformed: 7,
-            dropped_unopened: 0
+            dropped_unopened: 0,
+            slow_consumers: 0,
+            dropped_down: 0
         }
     );
 }
@@ -295,6 +297,56 @@ async fn a_sealed_subject_is_opened_with_its_reply_subject_and_a_message_that_do
     assert_eq!(got.reply.as_ref().map(|r| r.as_str()), Some("_INBOX.r1"));
     assert_eq!(intake.counters().dropped_unopened, 2);
     assert_eq!(sealer.calls().len(), 3);
+}
+
+/// F6 of the O1b QA (VEZHA-36 O1b integration), `O1b DIFFERENCE`, the STRICTER DROP: the bus opens every sealed message together with
+/// the reply subject it arrived with. The old subscribe sites called `nats_auth::open(subject, payload)` with no reply subject at all, so
+/// a message that was sealed WITHOUT a reply subject (every sealed publish except a command request: config, tunnel, tunnel-out and
+/// tunnel-mode) and then arrived WITH one (a peer or a server that adds a reply subject: nothing in the system publishes these subjects
+/// with a reply) used to be opened and is now dropped and counted. Harmless today, written down so that it is a decision and not a surprise.
+#[tokio::test]
+async fn a_message_sealed_without_a_reply_subject_that_arrives_with_one_is_dropped_and_counted_on_every_sealed_family()
+ {
+    let sealed: [(&str, Subject); 5] = [
+        ("config", Subjects::config(id())),
+        (
+            "tunnel (to the agent)",
+            Subjects::tunnel_to_agent(id(), "s1", "terminal-data").unwrap(),
+        ),
+        (
+            "tunnel-out",
+            Subjects::tunnel_out("s1", "terminal-data", id()).unwrap(),
+        ),
+        ("tunnel-mode", Subjects::tunnel_mode("s1", id()).unwrap()),
+        ("cmd", Subjects::cmd(id())),
+    ];
+    for (family, subject) in sealed {
+        let (intake, _) = keyed();
+        let mut sealed_without = TestSealer::prefix(&subject, None);
+        sealed_without.extend_from_slice(b"payload");
+        let (mut sub, _) = subscription(
+            vec![
+                // sealed with no reply subject, delivered WITH one: dropped (the stricter drop)
+                Step::Message(raw(subject.as_str(), Some("_INBOX.added"), &sealed_without)),
+                // the same bytes as the publisher sent them (no reply subject): opens
+                Step::Message(raw(subject.as_str(), None, &sealed_without)),
+                Step::End,
+            ],
+            &intake,
+        );
+        let got = sub
+            .next()
+            .await
+            .unwrap_or_else(|| panic!("{family}: the message as published did not open"));
+        assert_eq!(got.payload.as_ref(), b"payload", "{family}");
+        assert_eq!(got.reply, None, "{family}");
+        assert!(sub.next().await.is_none(), "{family}: nothing else");
+        assert_eq!(
+            intake.counters().dropped_unopened,
+            1,
+            "{family}: the one that arrived with a reply subject it was not sealed with was dropped and counted"
+        );
+    }
 }
 
 #[tokio::test]
@@ -570,7 +622,9 @@ fn a_reply_step_is_what_admit_reply_says() {
         intake.counters(),
         BusCounters {
             skipped_malformed: 1,
-            dropped_unopened: 1
+            dropped_unopened: 1,
+            slow_consumers: 0,
+            dropped_down: 0
         }
     );
     let plain = plain();

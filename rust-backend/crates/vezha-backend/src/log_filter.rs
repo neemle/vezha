@@ -13,6 +13,12 @@
 //!   "writing frame ..."), and the terminal bytes of a browser session travel in exactly those
 //!   frames.
 //!
+//! * `async_nats` (VEZHA-36 O1b QA): at `trace` its `connection` module logs every operation it reads, `read operation completed
+//!   op=Message { sid, subject, payload: b"..", .. }`: the FULL PAYLOAD of every message the node receives (the terminal bytes
+//!   of a browser session, the replies of a command, a config push; the `VZN1` envelope seals nothing from a reader, it is a MAC
+//!   around the plain payload), and its `connector` logs the address it connects to at `debug`, with the user info of the URL.
+//!   (The adapter hands the client a URL without user info, so the second is gone at the source; the first is only the pin.)
+//!
 //! So [`env_filter`] ALWAYS pins [`PAYLOAD_LOG_TARGETS`] at [`PAYLOAD_LOG_LEVEL`] on top of what
 //! `RUST_LOG` says: `debug`, `trace`, `info,tokio_postgres=trace` or nothing at all all end with
 //! those targets at `info`. At `info` neither library logs a payload (their `info` and above
@@ -27,10 +33,10 @@
 //!
 //! Inspected and NOT pinned, because their events carry no payload: `tokio_tungstenite` (call
 //! trace only: file and line of a poll), `h2` (the `Debug` of a data frame is its stream id and
-//! flags; a headers frame logs no values), `hyper`, `tonic`, `tower_http`, `axum`, `async_nats`
-//! (core NATS logs the subject and the sid of a message, never its payload; the JetStream
-//! request logs that do show a body are not used by this tree) and `postgres_protocol` (no
-//! events at all). A new dependency that logs payloads goes into [`PAYLOAD_LOG_TARGETS`].
+//! flags; a headers frame logs no values), `hyper`, `tonic`, `tower_http`, `axum` and
+//! `postgres_protocol` (no events at all). (`async_nats` was in this list until the O1b QA
+//! found its `trace` line with the payload of every received message: it is pinned now.) A new
+//! dependency that logs payloads goes into [`PAYLOAD_LOG_TARGETS`].
 //!
 //! Not changed: an invalid `RUST_LOG` still falls back to `info` as a whole (what
 //! `EnvFilter::try_from_default_env` did), an unset one is `info`, and an empty one is what
@@ -47,7 +53,7 @@ use tracing_subscriber::filter::Directive;
 
 /// The event targets that can log a payload at a verbose level (see the module doc). A directive
 /// for one of them, or for a module below it, never comes from `RUST_LOG`.
-pub const PAYLOAD_LOG_TARGETS: [&str; 2] = ["tokio_postgres", "tungstenite"];
+pub const PAYLOAD_LOG_TARGETS: [&str; 3] = ["tokio_postgres", "tungstenite", "async_nats"];
 
 /// The most these targets log, whatever `RUST_LOG` asks.
 pub const PAYLOAD_LOG_LEVEL: &str = "info";

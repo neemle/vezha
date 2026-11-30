@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
-use futures_util::{Stream, StreamExt};
+use futures_util::Stream;
 use tokio::sync::{Notify, RwLock, mpsc, oneshot};
 use tokio_postgres::Client;
 use tokio_stream::wrappers::ReceiverStream;
@@ -93,28 +93,13 @@ struct Registration {
     /// `nats_for_config` is set in business-api mode only: in ingress mode (the node that holds
     /// the agents' streams) it is empty, and the `closed` messages of the swept sessions would
     /// be lost (the cleanup that runs after finds nothing left to tell).
-    nats: Option<async_nats::Client>,
+    nats: Option<crate::SharedBus>,
 }
 
 /// The value of the switch (see [`tunnel_out_requires_owner_from_env`]): only `1` and `true`
 /// (any case, surrounding blanks ignored) switch it on.
 fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {
     value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-}
-
-/// Splits a `vezha.tunnel-out.<session>.<kind>[.<owner>]` subject into its kind and its owner
-/// token (the rest after the kind, whatever it holds). A subject of another shape yields an empty
-/// kind (and no owner), which [`AgentHub::admit_tunnel_out`] counts as malformed.
-fn split_tunnel_out_subject<'a>(subject: &'a str, session_id: &str) -> (&'a str, Option<&'a str>) {
-    let rest = subject
-        .strip_prefix("vezha.tunnel-out.")
-        .and_then(|rest| rest.strip_prefix(session_id))
-        .and_then(|rest| rest.strip_prefix('.'));
-    match rest.map(|rest| rest.split_once('.')) {
-        Some(Some((kind, owner))) => (kind, Some(owner)),
-        Some(None) => (rest.unwrap_or_default(), None),
-        None => ("", None),
-    }
 }
 
 /// The most of a session id a log line shows (an agent names it: it is bounded and quoted).
@@ -125,7 +110,7 @@ fn log_session_id(session_id: &str) -> String {
 /// The body of the task [`AgentHub::publish_closed`] spawns: publishes the `closed` message of each
 /// session, at most [`NATS_SESSIONS_PER_SERVER_MAX`], all within [`TUNNEL_CLOSED_PUBLISH_BOUND`].
 async fn publish_closed_batch(
-    nats: &async_nats::Client,
+    nats: &crate::SharedBus,
     published: &AtomicU64,
     server_id: Uuid,
     sessions: Vec<String>,
@@ -133,10 +118,15 @@ async fn publish_closed_batch(
 ) {
     let outcome = tokio::time::timeout(TUNNEL_CLOSED_PUBLISH_BOUND, async {
         for session_id in sessions.iter().take(NATS_SESSIONS_PER_SERVER_MAX) {
-            let subject = format!("vezha.tunnel-out.{session_id}.{kind}.{server_id}");
-            if crate::nats_auth::publish(nats, subject, Vec::new())
-                .await
-                .is_err()
+            if crate::nats_calls::publish_tunnel_out(
+                &**nats,
+                session_id,
+                kind,
+                server_id,
+                Vec::new(),
+            )
+            .await
+            .is_err()
             {
                 return false;
             }
@@ -272,7 +262,7 @@ pub struct AgentHub {
     /// Debounce timers for stopping collectors (cancel if viewer reconnects within 5s).
     stop_debounce: RwLock<HashMap<(Uuid, &'static str), tokio_util::sync::CancellationToken>>,
     /// Optional NATS client for config relay in business-api mode.
-    nats_for_config: RwLock<Option<async_nats::Client>>,
+    nats_for_config: RwLock<Option<crate::SharedBus>>,
     /// Per-server cluster-level enabled collectors (updated by policy loop).
     cluster_collectors: RwLock<HashMap<Uuid, Vec<String>>>,
     /// Per-server on-demand config received from business-api via NATS.
@@ -617,10 +607,9 @@ impl AgentHub {
                     "web_stats_viewers": counts.web_stats.load(Ordering::Relaxed) > 0,
                     "process_entry_limit": proc_limit,
                 });
-                let subject = format!("vezha.config.{server_id}");
-                let _ = crate::nats_auth::publish(
-                    nats,
-                    subject,
+                let _ = crate::nats_calls::publish_config(
+                    &**nats,
+                    server_id,
                     serde_json::to_vec(&payload).unwrap_or_default(),
                 )
                 .await;
@@ -637,7 +626,7 @@ impl AgentHub {
     }
 
     /// Set the NATS client for config relay (called during init).
-    pub async fn set_nats_for_config(&self, nats: async_nats::Client) {
+    pub async fn set_nats_for_config(&self, nats: crate::SharedBus) {
         *self.nats_for_config.write().await = Some(nats);
     }
 
@@ -653,7 +642,7 @@ impl AgentHub {
     pub async fn ensure_nats_relay(
         self: &Arc<Self>,
         server_id: Uuid,
-        nats: Option<async_nats::Client>,
+        nats: Option<crate::SharedBus>,
     ) {
         let mut relays = self.nats_relays.write().await;
         if relays.contains_key(&server_id) {
@@ -729,7 +718,7 @@ impl AgentHub {
         &self,
         server_id: Uuid,
         tx: AgentTx,
-        nats: &Option<async_nats::Client>,
+        nats: &Option<crate::SharedBus>,
     ) -> StreamRegistration {
         let cancel = tokio_util::sync::CancellationToken::new();
         let (generation, replaced) = {
@@ -934,7 +923,7 @@ impl AgentHub {
         &self,
         server_id: Uuid,
         generation: StreamGeneration,
-        nats: &Option<async_nats::Client>,
+        nats: &Option<crate::SharedBus>,
     ) -> bool {
         let removed = self.end_registration(server_id, generation, nats).await;
         #[cfg(test)]
@@ -951,7 +940,7 @@ impl AgentHub {
         &self,
         server_id: Uuid,
         generation: StreamGeneration,
-        nats: &Option<async_nats::Client>,
+        nats: &Option<crate::SharedBus>,
     ) -> bool {
         let removed = {
             let mut conns = self.connections.write().await;
@@ -1103,7 +1092,7 @@ impl AgentHub {
     /// relayed sessions). Must run inside the tokio runtime.
     fn publish_closed(
         &self,
-        nats: &Option<async_nats::Client>,
+        nats: &Option<crate::SharedBus>,
         server_id: Uuid,
         sessions: Vec<String>,
     ) {
@@ -1115,7 +1104,7 @@ impl AgentHub {
     /// batch accounting).
     fn publish_end_message(
         &self,
-        nats: &Option<async_nats::Client>,
+        nats: &Option<crate::SharedBus>,
         server_id: Uuid,
         sessions: Vec<String>,
         kind: &'static str,
@@ -1519,7 +1508,10 @@ impl AgentHub {
     ) -> bool {
         let (kind, owner) = split_tunnel_out_subject(subject, session_id);
         let counters = &self.tunnel_relay;
-        let malformed = kind.is_empty() || owner.is_some_and(|o| o.is_empty() || o.contains('.'));
+        let malformed = kind.is_empty()
+            || owner
+                .as_deref()
+                .is_some_and(|o| o.is_empty() || o.contains('.'));
         if malformed {
             let total = counters.out_malformed.fetch_add(1, Ordering::Relaxed) + 1;
             if let Some(suppressed) = counters.log_out.permit(std::time::Instant::now()) {
@@ -1547,7 +1539,7 @@ impl AgentHub {
             counters.out_legacy_accepted.fetch_add(1, Ordering::Relaxed);
             return true;
         };
-        match Uuid::parse_str(owner) {
+        match Uuid::parse_str(&owner) {
             Ok(owner_id) if owner_id == expected_server => true,
             Ok(owner_id) => {
                 let total = counters.out_wrong_owner.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1870,7 +1862,7 @@ impl AgentHub {
         session_id: &str,
         from_server_id: Uuid,
         from_generation: StreamGeneration,
-        nats: &Option<async_nats::Client>,
+        nats: &Option<crate::SharedBus>,
     ) -> bool {
         let mut found = false;
         {
@@ -1967,7 +1959,7 @@ pub(crate) struct StreamCleanup {
 /// back with it, LAST (after the registration is gone), on every way out.
 struct CleanupParts {
     hub: Arc<AgentHub>,
-    nats: Option<async_nats::Client>,
+    nats: Option<crate::SharedBus>,
     server_id: Uuid,
     generation: StreamGeneration,
     permit: StreamPermit,
@@ -1991,7 +1983,7 @@ impl CleanupParts {
 impl StreamCleanup {
     pub(crate) fn new(
         hub: Arc<AgentHub>,
-        nats: Option<async_nats::Client>,
+        nats: Option<crate::SharedBus>,
         server_id: Uuid,
         generation: StreamGeneration,
         permit: StreamPermit,
@@ -2042,7 +2034,7 @@ pub struct GrpcRuntimeState {
     pub agent_hub: Arc<AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     cache: crate::SharedCache, // ONE per process (VEZHA-36 O2b): `cache_from_env`, or the `AppState` ports' for the embedded ingress
-    nats_client: Option<async_nats::Client>,
+    nats_client: Option<crate::SharedBus>,
     /// Lazily-loaded internal CA. Populated on first `mint_cert` call
     /// (the enrollment server is the only place that needs it).
     /// Wrapped in OnceCell+Mutex so we serialise the first lookup
@@ -2137,7 +2129,7 @@ impl GrpcRuntimeState {
         agent_hub: Arc<AgentHub>,
         geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
         cache: crate::SharedCache,
-        nats_client: Option<async_nats::Client>,
+        nats_client: Option<crate::SharedBus>,
     ) -> Self {
         let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(cache.clone()));
         Self {

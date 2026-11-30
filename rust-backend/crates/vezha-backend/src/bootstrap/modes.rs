@@ -110,7 +110,7 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
             let metrics_db = PgPool::new(&metrics_conn, "alert-metrics")
                 .await
                 .map_err(|e| startup::unreachable_at_start("metrics", e))?;
-            let nats = match connect_nats().await {
+            let nats = match crate::bootstrap::bus::worker_bus().await {
                 Some(c) => c,
                 None => {
                     error!("AlertEvaluator: failed to connect NATS");
@@ -127,7 +127,7 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
             let business_db = PgPool::new(&business_conn, "notify-business")
                 .await
                 .map_err(|e| startup::unreachable_at_start("business", e))?;
-            let nats = match connect_nats().await {
+            let nats = match crate::bootstrap::bus::worker_bus().await {
                 Some(c) => c,
                 None => {
                     error!("Notifications: failed to connect NATS");

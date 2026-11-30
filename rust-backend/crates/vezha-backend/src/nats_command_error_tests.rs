@@ -97,7 +97,8 @@ async fn client_without_reconnect(url: &str) -> async_nats::Client {
 type Outcome = Result<axum::Json<crate::CommandResultDto>, crate::ApiError>;
 
 async fn command(nats: &async_nats::Client, params: HashMap<String, String>) -> Outcome {
-    crate::execute_command_via_nats(nats, Uuid::new_v4(), 5, params).await
+    crate::execute_command_via_nats(&crate::nats_stub::bus_of(nats), Uuid::new_v4(), 5, params)
+        .await
 }
 
 fn failure(result: Outcome) -> crate::ApiError {
@@ -107,8 +108,15 @@ fn failure(result: Outcome) -> crate::ApiError {
     }
 }
 
+/// O1b integration, F3 of the O1b QA (`O1b DIFFERENCE`): this test was `a_client_that_cannot_subscribe_fails_with_0x000d0009`. A client
+/// that is gone for good (its server closed the socket and it gave up) is a bus that is NOT CONNECTED, and a request on a bus that is not
+/// connected is refused at once as `Down` before it subscribes anything: the relay answers 502 `0x000D000B` "NATS publish: not
+/// connected ..." (the publish-failed row of the table), where it answered 502 `0x000D0009` "NATS subscribe: ..." from the subscribe
+/// that the closed client refused. The status is the same 502, at once; the code of the subscribe row is pinned by the table test
+/// `nats_failfast_tests::the_relay_error_table_keeps_the_code_of_every_step`, and no production client is ever closed for good
+/// (`max_reconnects(None)`).
 #[tokio::test]
-async fn a_client_that_cannot_subscribe_fails_with_0x000d0009() {
+async fn a_client_that_is_gone_for_good_is_a_502_at_once_with_0x000d000b() {
     let url = scripted_nats(Script {
         close_after_pongs: Some(1),
         ..Script::default()
@@ -125,14 +133,16 @@ async fn a_client_that_cannot_subscribe_fails_with_0x000d0009() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(gone, "the client never closed");
+    let started = std::time::Instant::now();
     let error = failure(command(&nats, HashMap::new()).await);
-    assert_eq!(error.code, 0x000D0009, "{}", error.message);
+    assert_eq!(error.code, 0x000D000B, "{}", error.message);
     assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
     assert!(
-        error.message.starts_with("NATS subscribe"),
+        error.message.starts_with("NATS publish: not connected"),
         "{}",
         error.message
     );
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -211,10 +221,15 @@ async fn ingress_node(
     hub: std::sync::Arc<crate::grpc_modes::AgentHub>,
     server: Uuid,
 ) -> tokio::task::JoinHandle<()> {
-    use futures_util::StreamExt;
+    // (VEZHA-36 O1b: the node's listener is a subscription of a bus, whose sealer opens the command, and the REAL handler
+    // `handle_nats_command` answers on the bus, the way the ingress mode does)
     let client = async_nats::connect(stub.url()).await.expect("connect");
+    let bus = crate::nats_stub::bus_of(&client);
     let subject = format!("vezha.cmd.{server}");
-    let mut sub = client.subscribe(subject.clone()).await.expect("subscribe");
+    let mut sub = bus
+        .subscribe(&vezha_application::SubjectPattern::new(subject.clone()).expect("a subject"))
+        .await
+        .expect("subscribe");
     client.flush().await.expect("flush");
     crate::alert_pipeline::wait_until("the ingress subscription", || {
         stub.subscriptions().contains(&subject)
@@ -222,7 +237,7 @@ async fn ingress_node(
     .await;
     tokio::spawn(async move {
         while let Some(msg) = sub.next().await {
-            crate::grpc_modes::handle_nats_command_with(None, &hub, server, msg, &client).await;
+            crate::grpc_modes::handle_nats_command(&hub, server, msg, &bus).await;
         }
     })
 }
@@ -231,7 +246,12 @@ async fn relayed(nats: &async_nats::Client, server: Uuid) -> crate::ApiError {
     failure(
         tokio::time::timeout(
             Duration::from_secs(40),
-            crate::execute_command_via_nats(nats, server, 14, HashMap::new()),
+            crate::execute_command_via_nats(
+                &crate::nats_stub::bus_of(nats),
+                server,
+                14,
+                HashMap::new(),
+            ),
         )
         .await
         .expect("the answer ends the wait"),
@@ -342,10 +362,14 @@ async fn the_reply_of_an_ingress_node_without_the_field_is_still_a_domain_failur
         Some(br#"{"success":false,"output":"","error":"Agent not connected"}"#.to_vec())
     });
     let business = async_nats::connect(stub.url()).await.expect("connect");
-    let axum::Json(result) =
-        crate::execute_command_via_nats(&business, Uuid::new_v4(), 14, HashMap::new())
-            .await
-            .expect("a reply with no `transport_error` is an answer, not a transport failure");
+    let axum::Json(result) = crate::execute_command_via_nats(
+        &crate::nats_stub::bus_of(&business),
+        Uuid::new_v4(),
+        14,
+        HashMap::new(),
+    )
+    .await
+    .expect("a reply with no `transport_error` is an answer, not a transport failure");
     assert!(!result.success);
     assert_eq!(result.error.as_deref(), Some("Agent not connected"));
 }

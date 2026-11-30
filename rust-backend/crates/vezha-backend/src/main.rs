@@ -112,6 +112,8 @@ mod berserk_s2g2_tests;
 mod berserk_s2g2b_tests;
 mod bootstrap;
 mod browser_socket;
+#[cfg(test)]
+mod bus_composition_tests;
 mod ca;
 mod channel_config;
 #[cfg(test)]
@@ -256,14 +258,21 @@ mod metrics_t31_qa_tests;
 mod nats_auth;
 #[cfg(test)]
 mod nats_auth_tests;
+mod nats_calls;
 #[cfg(test)]
 mod nats_command_error_tests;
 #[cfg(test)]
+mod nats_failfast_tests;
+#[cfg(test)]
 mod nats_keyed_tests;
+#[cfg(test)]
+mod nats_o1b_golden_tests;
 #[cfg(test)]
 mod nats_qa_tests;
 #[cfg(test)]
 mod nats_registry_sealer_tests;
+#[cfg(test)]
+mod nats_start_golden_tests;
 #[cfg(test)]
 mod nats_stub;
 #[cfg(test)]
@@ -287,6 +296,10 @@ mod path_rejection_qa_tests;
 #[cfg(test)]
 mod pg1_wiring_tests;
 mod pg_pool;
+#[cfg(test)]
+mod qa_o1b_mut_tests;
+#[cfg(test)]
+mod qa_o1b_tests;
 #[cfg(test)]
 mod qa_o3b_diff_tests;
 #[cfg(test)]

@@ -354,13 +354,28 @@ impl AgentStopOnDrop {
         })
     }
 
-    /// Over NATS: an empty message on `subject`.
-    pub(crate) fn nats(nats: &async_nats::Client, subject: String) -> Self {
+    /// Over NATS: an empty `stop_kind` message of the session `session_id` for the agent behind `server_id`
+    /// (`vezha.tunnel.<server>.to-agent.<session>.<stop kind>`, built by the registry when the guard fires).
+    pub(crate) fn nats(
+        nats: &SharedBus,
+        server_id: Uuid,
+        session_id: &str,
+        stop_kind: &str,
+    ) -> Self {
         let nats = nats.clone();
+        let session_id = session_id.to_string();
+        let stop_kind = stop_kind.to_string();
         Self::new(move || {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 rt.spawn(async move {
-                    let _ = nats_auth::publish(&nats, subject, Vec::new()).await;
+                    let _ = nats_calls::publish_to_agent(
+                        &*nats,
+                        server_id,
+                        &session_id,
+                        &stop_kind,
+                        Vec::new(),
+                    )
+                    .await;
                 });
             }
         })
@@ -377,7 +392,7 @@ impl Drop for AgentStopOnDrop {
 
 pub(crate) async fn run_terminal_session_with_audit(
     hub: Arc<grpc_modes::AgentHub>,
-    nats: Option<async_nats::Client>,
+    nats: Option<SharedBus>,
     server_id: Uuid,
     socket: impl std::borrow::BorrowMut<WebSocket>,
     audit: &mut TerminalAuditCtx,
@@ -608,14 +623,13 @@ pub(crate) async fn run_terminal_local_with_audit(
 
 pub(crate) async fn run_terminal_nats_with_audit(
     hub: &grpc_modes::AgentHub,
-    nats: &async_nats::Client,
+    nats: &SharedBus,
     server_id: Uuid,
     socket: &mut WebSocket,
     audit: &mut TerminalAuditCtx,
 ) {
     let session_id = Uuid::new_v4().to_string();
-    let out_subject = format!("vezha.tunnel-out.{session_id}.>");
-    let Ok(mut sub) = nats.subscribe(out_subject.clone()).await else {
+    let Ok(mut sub) = nats_calls::subscribe_tunnel_out(&**nats, &session_id).await else {
         let _ = socket.close().await;
         return;
     };
@@ -624,27 +638,28 @@ pub(crate) async fn run_terminal_nats_with_audit(
     // subscription is made before the start message, so the mode of the first frame is heard.
     let mode_cell = Arc::new(std::sync::atomic::AtomicU8::new(0));
     audit.input.bind_mode(mode_cell.clone());
-    let Ok(mut mode_sub) = nats
-        .subscribe(terminal_audit_mode::mode_subscription(&session_id))
-        .await
-    else {
+    let Ok(mut mode_sub) = nats_calls::subscribe_tunnel_mode(&**nats, &session_id).await else {
         let _ = sub.unsubscribe().await;
         let _ = socket.close().await;
         return;
     };
     let mut mode_sub_live = true;
-    let start_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.start-terminal");
-    if nats_auth::publish(nats, start_subj, Vec::new())
-        .await
-        .is_err()
+    if nats_calls::publish_to_agent(
+        &**nats,
+        server_id,
+        &session_id,
+        "start-terminal",
+        Vec::new(),
+    )
+    .await
+    .is_err()
     {
         let _ = sub.unsubscribe().await;
         let _ = mode_sub.unsubscribe().await;
         let _ = socket.close().await;
         return;
     }
-    let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.stop-terminal");
-    let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
+    let mut stop_guard = AgentStopOnDrop::nats(nats, server_id, &session_id, "stop-terminal");
     // counted by the dashboard until this function returns, however it ends (VEZHA-149)
     let _live_session = hub.track_remote_session(server_id, grpc_modes::TunnelKind::Terminal);
     // Relay loop with command capture. 10 s keeps us under the 60 s
@@ -675,11 +690,11 @@ pub(crate) async fn run_terminal_nats_with_audit(
             mode_msg = mode_sub.next(), if mode_sub_live => {
                 match mode_msg {
                     Some(msg) => {
-                        let Some(payload) = nats_auth::open(msg.subject.as_str(), &msg.payload) else { continue };
+                        // (a message that does not verify never gets here: the bus drops it, one bounded warn, counted)
                         // (the ingress node re-publishes the current mode every few seconds,
                         // VEZHA-205 F4: a repeat stores the same value)
                         match terminal_audit_mode::apply_mode_message(
-                            &mode_cell, msg.subject.as_str(), &session_id, server_id, payload,
+                            &mode_cell, msg.subject.as_str(), &session_id, server_id, &msg.payload,
                         ) {
                             Ok(_) => {}
                             Err(why) => tracing::debug!(
@@ -701,8 +716,8 @@ pub(crate) async fn run_terminal_nats_with_audit(
                     Some(msg) => {
                         // VEZHA-174: only a frame the agent this session was opened for
                         // sent; a refused one does not count as traffic for the watchdog
-                        // VEZHA-210: a frame that does not verify is dropped (one bounded warn)
-                        let Some(payload) = nats_auth::open(msg.subject.as_str(), &msg.payload) else { continue };
+                        // VEZHA-210: a frame that does not verify never gets here (the bus drops it, one bounded warn, counted)
+                        let payload = &msg.payload;
                         match hub.classify_tunnel_out(
                             msg.subject.as_str(), &session_id, server_id, payload.len(),
                         ) {
@@ -734,7 +749,7 @@ pub(crate) async fn run_terminal_nats_with_audit(
                         let delay = resub_backoff(resub_attempts);
                         resub_attempts += 1;
                         tokio::time::sleep(delay).await;
-                        match nats.subscribe(out_subject.clone()).await {
+                        match nats_calls::subscribe_tunnel_out(&**nats, &session_id).await {
                             Ok(new_sub) => {
                                 sub = new_sub;
                                 last_rx_at = std::time::Instant::now();
@@ -753,20 +768,24 @@ pub(crate) async fn run_terminal_nats_with_audit(
                             audit.feed(&data);
                             "terminal-data"
                         };
-                        let subj = format!(
-                            "vezha.tunnel.{server_id}.to-agent.{session_id}.{suffix}"
-                        );
-                        if !nats_auth::publish(nats, subj, data.to_vec()).await.is_ok() {
+                        if nats_calls::publish_to_agent(&**nats, server_id, &session_id, suffix, data.to_vec())
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(r) = serde_json::from_str::<ResizeCommand>(&text) {
                             if r.action == "resize" {
-                                let subj = format!(
-                                    "vezha.tunnel.{server_id}.to-agent.{session_id}.terminal-resize"
-                                );
-                                let _ = nats_auth::publish(nats, subj, text.as_bytes().to_vec()).await;
+                                let _ = nats_calls::publish_to_agent(
+                                    &**nats,
+                                    server_id,
+                                    &session_id,
+                                    "terminal-resize",
+                                    text.as_bytes().to_vec(),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -788,7 +807,7 @@ pub(crate) async fn run_terminal_nats_with_audit(
                     let delay = resub_backoff(resub_attempts);
                     resub_attempts += 1;
                     tokio::time::sleep(delay).await;
-                    match nats.subscribe(out_subject.clone()).await {
+                    match nats_calls::subscribe_tunnel_out(&**nats, &session_id).await {
                         Ok(new_sub) => {
                             sub = new_sub;
                             last_rx_at = std::time::Instant::now();
@@ -807,7 +826,9 @@ pub(crate) async fn run_terminal_nats_with_audit(
             }
         }
     }
-    let _ = nats_auth::publish(nats, stop_subj, Vec::new()).await;
+    let _ =
+        nats_calls::publish_to_agent(&**nats, server_id, &session_id, "stop-terminal", Vec::new())
+            .await;
     stop_guard.disarm();
     let _ = sub.unsubscribe().await;
     let _ = mode_sub.unsubscribe().await;

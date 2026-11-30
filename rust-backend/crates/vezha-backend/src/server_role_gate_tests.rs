@@ -944,8 +944,11 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
         9 + 1, // the nine handlers and the definition
         "an integrity / forensic write that sends without the audit row, or a new one"
     );
+    // (O1b: the subject is the registry's: the upgrade publishes through `nats_calls::publish_cmd`, the relay asks the bus with
+    // `Subjects::cmd(server_id)`; nothing else builds a `cmd` subject in these files)
     assert_eq!(
-        source.matches("format!(\"vezha.cmd.{server_id}\")").count(),
+        source.matches("nats_calls::publish_cmd(").count()
+            + source.matches("Subjects::cmd(server_id)").count(),
         2,
         "a second publisher on vezha.cmd.*"
     );

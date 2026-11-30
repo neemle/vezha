@@ -1,5 +1,5 @@
 //! The NATS watch for a second evaluator (VEZHA-34 D3b-W): each process publishes a random instance id every
-//! [`PRESENCE_INTERVAL`] on [`PRESENCE_SUBJECT`] and logs an error when it hears another id. The pure part (the tracker that
+//! [`PRESENCE_INTERVAL`] on `Subjects::presence` and logs an error when it hears another id. The pure part (the tracker that
 //! decides when to say so, the beat text and its reader) is `vezha_domain::alerting_window`; what is here is the I/O: the NATS
 //! client, the subscription, the timer and the task. It moved out of `alert_window.rs` (the in-memory window runner, layer
 //! `application`) into its own file so that the NATS client has a file in layer `adapters` (`ci/arch/architecture.toml`).
@@ -13,27 +13,23 @@ use tracing::error;
 use uuid::Uuid;
 use vezha_domain::alerting_window::{PresenceTracker, parse_presence_beat, presence_beat};
 
-/// The NATS subject the evaluators announce themselves on.
-pub(crate) const PRESENCE_SUBJECT: &str = "vezha.alert-evaluator.presence";
-
 /// How often an evaluator announces itself.
 pub(crate) const PRESENCE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Announces this evaluator on NATS and listens for others: logs an error when another one is
 /// alive. Runs until the returned handle is dropped (it aborts the task, as the rule-change
 /// watcher's does: the beat ends with the evaluator). Best effort: a NATS error only skips a beat.
-pub(crate) fn spawn_presence_watch(nats: async_nats::Client) -> AbortOnDrop {
-    use futures_util::StreamExt;
+pub(crate) fn spawn_presence_watch(nats: crate::nats_calls::SharedBus) -> AbortOnDrop {
     let own = Uuid::new_v4();
     AbortOnDrop(tokio::spawn(async move {
         let started = Instant::now();
         let mut tracker = PresenceTracker::new(own);
-        let mut sub = nats.subscribe(PRESENCE_SUBJECT).await.ok();
+        let mut sub = crate::nats_calls::subscribe_presence(&*nats).await.ok();
         let mut beat = tokio::time::interval(PRESENCE_INTERVAL);
         loop {
             tokio::select! {
                 _ = beat.tick() => {
-                    let _ = nats.publish(PRESENCE_SUBJECT, presence_beat(own).into()).await;
+                    let _ = crate::nats_calls::publish_presence(&*nats, presence_beat(own)).await;
                 }
                 msg = async {
                     match sub.as_mut() {

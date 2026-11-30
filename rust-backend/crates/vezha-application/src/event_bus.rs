@@ -163,4 +163,12 @@ pub trait EventBus: Send + Sync {
 
     /// Subscribes to every subject `pattern` matches.
     async fn subscribe(&self, pattern: &SubjectPattern) -> Result<Box<dyn Subscription>, BusError>;
+
+    /// Whether the deployment has a bus at all (VEZHA-36 O1b): `false` only for the DISABLED bus (`NATS_URL` unset), whose every call is
+    /// [`BusError::NotConfigured`]. A bus that is configured and not reachable right now is `true` (its calls fail, the configuration
+    /// is there), and so is every double. A call site that does one thing when there is no NATS and another when NATS is down asks
+    /// this instead of probing with a call.
+    fn is_configured(&self) -> bool {
+        true
+    }
 }

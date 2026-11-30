@@ -473,6 +473,7 @@ pub(crate) fn global() -> Option<&'static NatsAuth> {
 }
 
 /// What goes on the wire for `payload` on `subject`: the envelope when signing is on.
+#[cfg(test)]
 pub(crate) fn seal_with(auth: Option<&NatsAuth>, subject: &str, payload: Vec<u8>) -> Bytes {
     seal_reply_with(auth, subject, None, payload)
 }
@@ -493,6 +494,7 @@ pub(crate) fn seal_reply_with(
 /// The payload of a message received on `subject`, or `None` (dropped, one bounded warn) when
 /// signing is on and the message does not verify. With signing off: the bytes as they are, except
 /// that a message starting with the envelope magic is dropped (see [`open_reply_with`]).
+#[cfg(test)]
 pub(crate) fn open_with<'a>(
     auth: Option<&NatsAuth>,
     subject: &str,
@@ -535,6 +537,7 @@ pub(crate) fn open_reply_with<'a>(
 }
 
 /// [`open_with`] on the process-wide authentication.
+#[cfg(test)]
 pub(crate) fn open<'a>(subject: &str, bytes: &'a [u8]) -> Option<&'a [u8]> {
     open_with(global(), subject, bytes)
 }
@@ -553,27 +556,6 @@ fn warn_unkeyed_if_due(gate: &AtomicGate, now: u64, subject: &str) {
     );
 }
 
-/// `nats.publish` of a payload, signed when signing is on.
-pub(crate) async fn publish(
-    nats: &async_nats::Client,
-    subject: String,
-    payload: Vec<u8>,
-) -> Result<(), async_nats::client::PublishError> {
-    let body = seal_with(global(), &subject, payload);
-    nats.publish(subject, body).await
-}
-
-/// `nats.publish_with_reply` of a payload, signed when signing is on.
-pub(crate) async fn publish_with_reply(
-    nats: &async_nats::Client,
-    subject: String,
-    reply: String,
-    payload: Vec<u8>,
-) -> Result<(), async_nats::client::PublishError> {
-    let body = seal_reply_with(global(), &subject, Some(&reply), payload);
-    nats.publish_with_reply(subject, reply, body).await
-}
-
 // ---------------------------------------------------------------------------------------------
 // the sealer of the NATS adapter
 // ---------------------------------------------------------------------------------------------
@@ -581,18 +563,13 @@ pub(crate) async fn publish_with_reply(
 /// VEZHA-36 O1a: this module's envelope code handed to `vezha-adapter-nats` through the `Sealer` trait of the application crate.
 ///
 /// The adapter decides WHICH subjects are sealed (the subject registry, `vezha_application::Subjects::seal_of`) and calls the
-/// sealer for those; the bytes are made by the functions above (`seal_reply_with`, `open_reply_with`), the same ones every call
-/// site uses today, so the wire is byte-identical by construction (`nats_wire_golden_tests` pins the bytes and the
-/// round trip through this type). Nothing in the production build constructs it yet: O1b wires the adapter, and the compiler
-/// says so (the expectation below becomes unfulfilled) in the slice that does.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "VEZHA-36 O1a: no call site yet; O1b wires the adapter, which takes this sealer"
-    )
-)]
+/// sealer for those; the bytes are made by the functions above (`seal_reply_with`, `open_reply_with`), the same ones the call
+/// sites used before O1b, so the wire is byte-identical by construction (`nats_wire_golden_tests` pins the bytes and the
+/// round trip through this type). Since O1b this is the ONLY way a message is sealed or opened: `bootstrap::bus::compose_bus` builds
+/// every bus of the process with `AuthSealer::process_wide()` (the publish helpers `publish` and `publish_with_reply` that sealed at
+/// each call site are gone).
 pub(crate) mod adapter_sealer {
+    #[cfg(test)]
     use std::sync::Arc;
 
     use bytes::Bytes;
@@ -604,7 +581,9 @@ pub(crate) mod adapter_sealer {
     enum Source {
         /// The process-wide one installed at startup (`nats_auth::install`), read at every call: unset means unkeyed.
         Process,
-        /// An authentication of its own (a test, or a second keyed bus).
+        /// An authentication of its own (the tests: a keyed bus and an unkeyed one in ONE process; production has the one process-wide
+        /// authentication, and the key of a process is installed once).
+        #[cfg(test)]
         Own(Option<Arc<NatsAuth>>),
     }
 
@@ -622,7 +601,8 @@ pub(crate) mod adapter_sealer {
             }
         }
 
-        /// A sealer over its own authentication (`None`: unkeyed).
+        /// A sealer over its own authentication (`None`: unkeyed). Tests only.
+        #[cfg(test)]
         pub(crate) fn with_auth(auth: Option<Arc<NatsAuth>>) -> Self {
             Self {
                 source: Source::Own(auth),
@@ -632,6 +612,7 @@ pub(crate) mod adapter_sealer {
         fn auth(&self) -> Option<&NatsAuth> {
             match &self.source {
                 Source::Process => global(),
+                #[cfg(test)]
                 Source::Own(auth) => auth.as_deref(),
             }
         }
@@ -812,38 +793,14 @@ impl NatsSettings {
                     .any(|part| part.trim().to_ascii_lowercase().starts_with("tls://"))
             })
     }
-
-    /// The connect options: credentials, TLS. The error never contains a secret.
-    pub(crate) async fn connect_options(&self) -> Result<async_nats::ConnectOptions, String> {
-        let mut options = match &self.credentials {
-            NatsCredentials::None => async_nats::ConnectOptions::new(),
-            NatsCredentials::UserPassword { user, password } => {
-                async_nats::ConnectOptions::with_user_and_password(user.clone(), password.clone())
-            }
-            NatsCredentials::Token(token) => async_nats::ConnectOptions::with_token(token.clone()),
-            NatsCredentials::CredsFile(path) => {
-                async_nats::ConnectOptions::with_credentials_file(path)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "NATS_CREDS_FILE {} cannot be used: {}",
-                            path.display(),
-                            e.kind()
-                        )
-                    })?
-            }
-        };
-        if let Some(ca) = &self.tls_ca_file {
-            options = options.add_root_certificates(ca.clone());
-        }
-        if self.tls_required() {
-            options = options.require_tls(true);
-        }
-        Ok(options)
-    }
 }
 
-/// The URL (or comma separated URL list) with the user info of each removed, for the logs.
+/// The URL (or comma separated URL list) with the user info of each removed, for the logs. VEZHA-36 O1b: the connect and what it logs
+/// moved into `vezha-adapter-nats`, which has its OWN copy of this function (`connect::strip_userinfo`: the adapter shows the URL in the
+/// lines it logs). This one stays for the `Debug` of [`NatsSettings`] and the errors of the settings: this module is layer `adapters`
+/// and cannot name another adapter crate (the arch layers: adapters -> adapters is no edge). Two copies of a function that keeps a
+/// password out of a log: `bus_composition_tests::the_two_strip_userinfo_functions_agree_on_every_vector_of_the_qa_table` runs the same
+/// vectors through both.
 pub(crate) fn strip_userinfo(url: &str) -> String {
     url.split(',')
         .map(|part| {
@@ -852,10 +809,9 @@ pub(crate) fn strip_userinfo(url: &str) -> String {
                 Some(i) => (&part[..i + 3], &part[i + 3..]),
                 None => ("", part),
             };
-            // The user info ends at the LAST '@' of the part, wherever the '/', '?' or '#' that a
-            // careless password holds (base64 passwords contain '/' and '+') would have ended
-            // the authority: cutting at the authority left such a password in the log (BERSERK
-            // QA). A NATS URL has no path or query, so nothing real is lost.
+            // The user info ends at the LAST '@' of the part, wherever the '/', '?' or '#' that a careless password holds (base64
+            // passwords contain '/' and '+') would have ended the authority: cutting at the authority left such a password in the
+            // log (BERSERK QA). A NATS URL has no path or query, so nothing real is lost.
             match rest.rfind('@') {
                 Some(at) => format!("{scheme}{}", &rest[at + 1..]),
                 None => part.to_string(),

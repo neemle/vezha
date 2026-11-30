@@ -3,11 +3,11 @@
 #
 #   check-adapter-nats-deps.sh [--cargo-tree]
 #
-# rust-backend/crates/vezha-adapter-nats implements the EventBus port of vezha-application over async-nats. It is the ONE adapter
-# crate that may name the NATS client, next to the backend crate, which still uses it at every call site until VEZHA-36 O1b moves
-# them (the ratchet: when O1b has removed the backend's last `async_nats` use, the backend's dependency goes and so does the
-# allowance for it in rule 5 below). This script is the closed list; the arch gate's `[[forbid]]` keeps the client out of the
-# domain and application layers and cannot say "adapters except this crate", so the other crates are covered here.
+# rust-backend/crates/vezha-adapter-nats implements the EventBus port of vezha-application over async-nats. It is the ONE crate whose
+# production code names the NATS client: since VEZHA-36 O1b the backend's call sites go through the port, and the backend keeps the
+# client ONLY as a `[dev-dependencies]` entry (the in-process stub the tests run against is a server the REAL client talks to, the raw
+# client of the real-NATS tests, the hand-made messages). This script is the closed list; the arch gate's `[[forbid]]` keeps the client
+# out of the domain and application layers and cannot say "adapters except this crate", so the other crates are covered here.
 #
 # Default mode (static; no cargo; Python 3.11+ for tomllib; check-ci-guards.sh runs it in every Rust job):
 #   1. every entry of EVERY dependency table of the manifest (`dependencies`, `build-dependencies`, `dev-dependencies`, the same under
@@ -29,11 +29,16 @@
 #      `[replace]` / `[registries]` table in ANY `.cargo/config(.toml)` cargo can read from where it runs: the repository root,
 #      rust-backend/ and each crate directory (QA of VEZHA-36 O1a: only rust-backend/.cargo was read);
 #   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `async-nats` in any table, under any name, except
-#      `vezha-backend` (see the ratchet above) and the adapter itself; and only `vezha-backend` may name `vezha-adapter-nats` (an adapter
-#      never depends on another adapter, the application and the domain never on an adapter);
+#      `vezha-backend` and the adapter itself, and the backend names it in the top-level `[dev-dependencies]` ONLY (VEZHA-36 O1b: not in
+#      `[dependencies]`, `[build-dependencies]` or a `[target.*]` table) with nothing but `{ workspace = true }`; and only `vezha-backend`
+#      may name `vezha-adapter-nats` (an adapter never depends on another adapter, the application and the domain never on an adapter);
 #   6. the SOURCE of the crate (`src/`, `tests/`, `benches/`, `examples/`, every `.rs` file): none of the envelope's constants (`VZN1`,
 #      `vezha-nats-v1`) outside a comment line: a copy of the MAC code would hide in a hand-written implementation that no dependency
 #      list shows (a trailing comment after code is code, and so is a doc test);
+#   6b. the SOURCE of the backend (every .rs file of rust-backend/crates/vezha-backend, production and tests): no `extern crate async_nats`
+#      (also with an alias, `#[macro_use]`, the raw identifier, a spelling split over lines or around a comment, one inside a macro body; a
+#      comment or a string literal that merely says it is skipped): the backend has the client as a `[dev-dependencies]` entry, so that form
+#      COMPILES under `cargo test` and fails the production build with E0463: no manifest rule sees it (F7 of the O1b QA);
 #   7. Cargo.lock: the entry of vezha-adapter-nats lists only allowed dependencies; no package of the lock is one of the banned C / forbidden
 #      crates (chrono, aws-lc-rs / aws-lc-sys, openssl, openssl-sys, native-tls: the lock-wide bans of audit-gate and the musl image); no
 #      other WORKSPACE package of the lock depends on async-nats except `vezha-backend` and the adapter; every package of the lock comes
@@ -82,6 +87,7 @@ if [ "$mode" = static ]; then
   exec python3 -I - "$root" <<'PY'
 import glob
 import os
+import re
 import sys
 
 try:
@@ -107,7 +113,7 @@ LOCAL_FEATURES = {
     ("dev", "uuid"): {"v4"},
     ("dev", "vezha-application"): {"test-support"},
 }
-# only the backend (until O1b has moved the last call site) and the adapter may name the client; only the backend may name the adapter
+# only the backend (in [dev-dependencies] alone, since O1b) and the adapter may name the client; only the backend may name the adapter
 CLIENT = "async-nats"
 CLIENT_USERS = {"vezha-backend", ME}
 ADAPTER_USERS = {"vezha-backend"}
@@ -166,15 +172,21 @@ def norm(name):
     return name.replace("_", "-").lower()
 
 
-def dep_tables(doc):
-    """(kind, table) for every dependency table of a manifest: top level and under [target.<cfg>]."""
-    scopes = [doc] + [t for t in (doc.get("target") or {}).values() if isinstance(t, dict)]
-    for scope in scopes:
+def dep_tables_scoped(doc):
+    """(kind, table, in_target) for every dependency table of a manifest: top level (in_target False) and under [target.<cfg>] (True)."""
+    scopes = [(doc, False)] + [(t, True) for t in (doc.get("target") or {}).values() if isinstance(t, dict)]
+    for scope, in_target in scopes:
         for key, kind in (("dependencies", "normal"), ("build-dependencies", "build"), ("build_dependencies", "build"),
                           ("dev-dependencies", "dev"), ("dev_dependencies", "dev")):
             table = scope.get(key)
             if isinstance(table, dict):
-                yield kind, table
+                yield kind, table, in_target
+
+
+def dep_tables(doc):
+    """(kind, table) for every dependency table of a manifest: top level and under [target.<cfg>]."""
+    for kind, table, _in_target in dep_tables_scoped(doc):
+        yield kind, table
 
 
 def effective(name, spec, ws_deps):
@@ -295,12 +307,26 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
     doc = load(other)
     label = os.path.relpath(other, root)
     crate_name = (doc.get("package") or {}).get("name", os.path.basename(os.path.dirname(other)))
-    for kind, table in dep_tables(doc):
+    for kind, table, in_target in dep_tables_scoped(doc):
         for name, spec in table.items():
             package = effective(name, spec, ws_deps)[0]
             for candidate in {norm(name), norm(package)}:
                 if candidate == CLIENT and crate_name not in CLIENT_USERS:
-                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (until VEZHA-36 O1b) and {ME} may depend on the NATS client")
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (in [dev-dependencies], since VEZHA-36 O1b) and {ME} may depend on the NATS client")
+                if candidate == CLIENT and crate_name in CLIENT_USERS and dict(spec if isinstance(spec, dict) else {"version": spec}) != {"workspace": True}:
+                    # the backend links the client with the feature set of the WORKSPACE entry (pinned above) and nothing of its own: a
+                    # `features` / `default-features` / `optional` / `package` key on the backend's entry changes the binary with no change
+                    # to the entry the pin reads
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies] with more than `{{ workspace = true }}` (features, default-features, optional, a rename or a version of its own): the client's feature set is the workspace entry's alone")
+                if candidate == CLIENT and crate_name == "vezha-backend" and kind != "dev":
+                    # VEZHA-36 O1b: every publish, subscribe and request goes through the port, so the backend's PRODUCTION code names no NATS
+                    # client at all. A `[dev-dependencies]` entry stays for the tests (the in-process stub is a server the REAL client talks
+                    # to, the raw client of the real-NATS tests, the hand-made messages); `async-nats` anywhere else (normal, build, a
+                    # `[target.*]` table) would let the production code name it again.
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: since VEZHA-36 O1b the NATS client is the adapter's; the backend may name it only in [dev-dependencies] (its tests)")
+                if candidate == CLIENT and crate_name == "vezha-backend" and kind == "dev" and in_target:
+                    # the backend's entry is the top-level `[dev-dependencies]` one and no other table
+                    violation(f"{label} names '{candidate}' in a [target.*] table ([{kind}-dependencies]): the backend may name it only in [dev-dependencies] at the top level (its tests), not in a [target.*] table")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend may depend on the NATS adapter (an adapter never depends on another adapter)")
 
@@ -318,6 +344,101 @@ for pattern in ("src/**/*.rs", "tests/**/*.rs", "benches/**/*.rs", "examples/**/
         for constant in ENVELOPE_CONSTANTS:
             if constant in code:
                 violation(f"{os.path.relpath(path, root)} holds '{constant}': the envelope belongs to the backend's nats_auth (the Sealer trait is the interface), not to the adapter")
+
+# 6b. (VEZHA-36 O1b integration, F7 of the O1b QA) the SOURCE of the backend never names the client with `extern crate`. The backend has
+# `async-nats` as a `[dev-dependencies]` entry, which `cargo test` links, so `extern crate async_nats;` (also `extern crate async_nats as
+# nats;`, `#[macro_use] extern crate ..`, the raw identifier, a spelling split over lines or with a comment between the words, one inside a
+# `macro_rules!` body) would COMPILE under the test build while the production build fails with E0463: the manifest rules above cannot see
+# it, and the release build in CI is the only other thing that would. The edition's `use` paths need no `extern crate`, so the ban covers
+# EVERY .rs file of the backend crate (production, tests, build script) and costs nothing; comments and string literals are skipped first
+# (a doc may say what the guard forbids, a test may print the text).
+def rust_code_only(text):
+    """`text` with the comments, string literals (plain, byte, raw with any number of #) and character literals replaced by one space."""
+    out = []
+    i, n = 0, len(text)
+
+    def ident_char(c):
+        return c.isalnum() or c == "_"
+
+    while i < n:
+        c = text[i]
+        two = text[i:i + 2]
+        if two == "//":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            out.append(" ")
+        elif two == "/*":
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            out.append(" ")
+        elif c in "rb" and not (i and ident_char(text[i - 1])) and (
+                text.startswith('"', i + 1) or text.startswith("r", i + 1) or text.startswith("#", i + 1) or text.startswith("'", i + 1)):
+            # b"..", r"..", r#".."#, br"..", br#".."#, b'..'
+            k = i + 1
+            if c == "b" and text.startswith("r", k):
+                k += 1
+            raw = text[i:k].endswith("r")
+            hashes = 0
+            while raw and text.startswith("#", k + hashes):
+                hashes += 1
+            q = k + hashes
+            if raw and text.startswith('"', q):
+                end = text.find('"' + "#" * hashes, q + 1)
+                i = n if end < 0 else end + 1 + hashes
+                out.append(" ")
+            elif not raw and text.startswith('"', q):
+                i = q  # a plain byte string: let the string branch below take it
+                out.append(" ")
+                continue
+            elif not raw and text.startswith("'", q):
+                i = q  # a byte char: the char branch below takes it
+                out.append(" ")
+                continue
+            else:
+                out.append(c)  # an identifier that starts with r or b (`r#async_nats`, `break`, `bytes`)
+                i += 1
+        elif c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+            out.append(" ")
+        elif c == "'":
+            if text.startswith("\\", i + 1):
+                end = text.find("'", i + 3)
+                i = n if end < 0 else end + 1
+                out.append(" ")
+            elif i + 2 < n and text[i + 2] == "'":
+                i += 3
+                out.append(" ")
+            else:
+                out.append(c)  # a lifetime
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+EXTERN_CLIENT = re.compile(r"\bextern\s+crate\s+(?:r#)?async_nats\b")
+backend_dir = os.path.join(root, "rust-backend", "crates", "vezha-backend")
+for path in sorted(glob.glob(os.path.join(backend_dir, "**", "*.rs"), recursive=True)):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError as e:
+        print(f"check-adapter-nats-deps: cannot read {path}: {e}", file=sys.stderr)
+        sys.exit(2)
+    if "extern" not in text:
+        continue
+    if EXTERN_CLIENT.search(rust_code_only(text)):
+        violation(f"{os.path.relpath(path, root)} has `extern crate async_nats`: the backend names the NATS client only in [dev-dependencies] and through the adapter; the `extern crate` form compiles under `cargo test` and fails the production build (E0463), so no manifest rule sees it")
 
 # 7. the lock
 lock = load(lock_path)

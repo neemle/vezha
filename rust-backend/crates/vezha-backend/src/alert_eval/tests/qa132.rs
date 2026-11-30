@@ -142,7 +142,7 @@ fn an_unusable_selection_never_widens_past_the_recipients_own_verified_channels(
 pub(super) async fn resolve_all(w: &World) {
     let telemetry = w.telemetry("server_id", 1, &[]);
     let clear = all_rules_clear(w).await;
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &clear).await;
 }
 
 /// Makes the incidents raised so far old enough to be resolved by `resolve_all`.
@@ -485,7 +485,7 @@ async fn the_published_request_still_reaches_the_targets_channel_through_the_wor
     let worker = tokio::spawn(crate::notify::run_with(
         crate::notify::DeliveryLimits::PRODUCTION,
         stats.clone(),
-        w.client.clone(),
+        w.bus.clone(),
         crate::mail_stub::mailer_of(None),
         Some(bot.token.clone()),
     ));

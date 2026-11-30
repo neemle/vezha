@@ -28,7 +28,7 @@
 //! # What the builders refuse
 //!
 //! A piece that goes into ONE token (a session id, a frame kind) must be one token: not empty, no dot, no whitespace or control
-//! character, no wildcard. Today's `format!` accepts anything; the callers filter the odd ones before (`route_agent_tunnel_frame`
+//! character, no wildcard, at most [`ONE_TOKEN_MAX_CHARS`] (128) characters (F4 of the O1b QA). Today's `format!` accepts anything; the callers filter the odd ones before (`route_agent_tunnel_frame`
 //! publishes nothing for "a session id with dots or wildcards in it"), and the registry makes that rule a type-level `Result`
 //! instead of a malformed subject on the bus. A server id is a [`Uuid`] and prints hyphenated lowercase, as `{server_id}` does.
 
@@ -156,9 +156,18 @@ const INBOX_ROOT: &str = "_INBOX";
 /// The namespace of the builders and parsers.
 pub struct Subjects;
 
+/// The most characters a piece that goes into ONE token (a session id, a frame kind) may have (F4 of the O1b QA). A NATS server closes the
+/// connection of a client whose control line passes 4096 bytes (`-ERR 'Maximum Control Line Exceeded'`: the bus reconnects, every
+/// subscription is re-established, and the publisher of a 5000 character piece has cost every other caller of the process a
+/// reconnect); a real session id is a UUID (36) and the hub records a relayed session only up to 128 bytes, a frame kind is a word.
+pub const ONE_TOKEN_MAX_CHARS: usize = 128;
+
 fn one_token(text: &str) -> Result<&str, SubjectError> {
     if text.is_empty() {
         return Err(SubjectError::Empty);
+    }
+    if text.chars().count() > ONE_TOKEN_MAX_CHARS {
+        return Err(SubjectError::TokenTooLong);
     }
     if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(SubjectError::Whitespace);

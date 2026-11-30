@@ -204,7 +204,7 @@ async fn fire_on(w: &World, db: &PgPool, rule: &EvaluatorRule, dim: &str) {
     fire_incident(
         db,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         rule,
         w.id("server_id"),
         w.id("cluster_id"),
@@ -302,7 +302,7 @@ async fn one_incident_with_unreadable_metadata_no_longer_stops_the_auto_resolve_
     stored(&w, 3600, Some("not json")).await;
     let telemetry = w.telemetry("server_id", 1, &[]);
     let clear = all_rules_clear(&w).await;
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &clear).await;
     // before: 0 (the query failed on the unreadable row, so the readable stale incident stayed
     // open too); now both are closed: the readable one by its rule, the unreadable one as an
     // orphan (an hour old, past `ORPHAN_GRACE_SECS`)
@@ -524,7 +524,7 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -538,7 +538,7 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,

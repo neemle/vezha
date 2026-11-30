@@ -45,7 +45,6 @@
 //! dropped the sample) is INDETERMINATE and resolves nothing: see `Verdicts`.
 
 use crate::datetime::{self, Timestamp};
-use futures_util::StreamExt;
 use serde::Serialize;
 use std::collections::HashMap;
 use tokio_postgres::Client as PgClient;
@@ -200,7 +199,7 @@ async fn step_conn(pool: &PgPool, step: &str) -> Option<PgConn> {
 }
 
 /// Main entry point — runs forever, processing telemetry from NATS.
-pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: async_nats::Client) {
+pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_calls::SharedBus) {
     info!("AlertEvaluator worker starting");
 
     // The sliding windows live in this process (VEZHA-21); see `alert_window` for why exactly one
@@ -228,7 +227,7 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: async_nats::
         let nats = nats.clone();
         async move {
             for backoff_secs in [1_u64, 2, 5, 10, 30] {
-                match nats.subscribe("vezha.telemetry.accepted").await {
+                match crate::nats_calls::subscribe_telemetry(&*nats).await {
                     Ok(s) => return Some(s),
                     Err(e) => {
                         warn!(%e, backoff_secs, "alert_eval: NATS subscribe failed, retrying");
@@ -515,22 +514,22 @@ pub(crate) fn invalidate_cached_rules(cluster_id: Uuid) {
     rule_cache::invalidate_cluster(cluster_id);
 }
 
-/// The NATS subject on which a node that wrote an alert rule or group announces it (VEZHA-114).
-/// The payload is the cluster id as text. The evaluator subscribes and drops the cached rules of
-/// that cluster, so an evaluator that runs as its own process (`MODE=alert-evaluator`) sees the
-/// write at once too. Best effort: without NATS nothing is published, and the TTL stays the bound.
-pub(crate) const RULES_CHANGED_SUBJECT: &str = "vezha.alert_rules.changed";
-
 /// What the write handlers call after the write: drops the cache entry of this process
 /// ([`invalidate_cached_rules`]) and tells the other processes through NATS. A failed publish is
 /// logged and never fails the write (the TTL covers it); `None` (in-memory runs, no `NATS_URL`)
-/// is a no-op beyond the local invalidation.
-pub(crate) async fn announce_rules_changed(nats: Option<&async_nats::Client>, cluster_id: Uuid) {
+/// is a no-op beyond the local invalidation. The announcement (VEZHA-114) is on `Subjects::alert_rules_changed`, its payload is
+/// the cluster id as text: the evaluator subscribes and drops the cached rules of that cluster, so an evaluator that runs as its
+/// own process (`MODE=alert-evaluator`) sees the write at once too. Best effort: without NATS nothing is published, and the TTL
+/// stays the bound.
+pub(crate) async fn announce_rules_changed(
+    nats: Option<&crate::nats_calls::SharedBus>,
+    cluster_id: Uuid,
+) {
     invalidate_cached_rules(cluster_id);
     if let Some(nats) = nats {
         // bounded: publish waits for room in the client's queue while NATS is down, and a
         // handler must not hang on that (the TTL covers a lost announcement)
-        let publish = nats.publish(RULES_CHANGED_SUBJECT, cluster_id.to_string().into());
+        let publish = crate::nats_calls::publish_rules_changed(&**nats, cluster_id.to_string());
         match tokio::time::timeout(std::time::Duration::from_secs(2), publish).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => warn!(%e, "alert_eval: could not announce the rule change over NATS"),
@@ -539,18 +538,18 @@ pub(crate) async fn announce_rules_changed(nats: Option<&async_nats::Client>, cl
     }
 }
 
-/// Runs `on_change` with the cluster id of every [`RULES_CHANGED_SUBJECT`] message (a payload that
+/// Runs `on_change` with the cluster id of every rule-change announcement (`Subjects::alert_rules_changed`; a payload that
 /// is not a cluster id is ignored). async-nats resubscribes on reconnect; a stream that ends is
 /// subscribed again, and when every attempt fails the watcher ends (the TTL is the bound).
 fn watch_rule_changes(
-    nats: async_nats::Client,
+    nats: crate::nats_calls::SharedBus,
     on_change: impl Fn(Uuid) + Send + 'static,
 ) -> AbortOnDrop {
     AbortOnDrop(tokio::spawn(async move {
         loop {
             let mut subscribed = None;
             for backoff_secs in [1_u64, 2, 5, 10, 30] {
-                match nats.subscribe(RULES_CHANGED_SUBJECT).await {
+                match crate::nats_calls::subscribe_rules_changed(&*nats).await {
                     Ok(s) => {
                         subscribed = Some(s);
                         break;
@@ -624,7 +623,7 @@ async fn evaluate(
     db: &PgPool,
     metrics_db: &PgPool,
     windows: &ClusterWindows,
-    nats: &async_nats::Client,
+    nats: &crate::nats_calls::SharedBus,
     telemetry: &TelemetryAccepted,
     rules: &[EvaluatorRule],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -700,7 +699,10 @@ struct IncidentStarted<'a> {
 
 /// Publish the event to NATS for notification dispatch (a failed publish is not retried, as
 /// before).
-async fn publish_incident_started(nats: &async_nats::Client, started: &IncidentStarted<'_>) {
+async fn publish_incident_started(
+    nats: &crate::nats_calls::SharedBus,
+    started: &IncidentStarted<'_>,
+) {
     let event = serde_json::json!({
         "incident_id": started.incident_id,
         "cluster_id": started.cluster_id,
@@ -711,12 +713,11 @@ async fn publish_incident_started(nats: &async_nats::Client, started: &IncidentS
         "avg_value": started.avg_value,
         "threshold": started.threshold,
     });
-    let _ = nats
-        .publish(
-            "vezha.incident.started",
-            serde_json::to_vec(&event).unwrap_or_default().into(),
-        )
-        .await;
+    let _ = crate::nats_calls::publish_incident_started(
+        &**nats,
+        serde_json::to_vec(&event).unwrap_or_default(),
+    )
+    .await;
 }
 
 /// How the evaluator names a server in what it sends: the alias, else the name, else (the server
@@ -742,7 +743,7 @@ async fn server_display_name(pool: &PgPool, server_id: Uuid) -> String {
 async fn fire_incident(
     db: &PgPool,
     metrics_db: &PgPool,
-    nats: &async_nats::Client,
+    nats: &crate::nats_calls::SharedBus,
     rule: &EvaluatorRule,
     server_id: Uuid,
     cluster_id: Uuid,
@@ -968,7 +969,7 @@ async fn copy_metric_snapshots(
 async fn evaluate_groups(
     db: &PgPool,
     metrics_db: &PgPool,
-    nats: &async_nats::Client,
+    nats: &crate::nats_calls::SharedBus,
     all_rules: &[EvaluatorRule],
     triggers: &HashMap<Uuid, RuleTrigger>,
     telemetry: &TelemetryAccepted,
@@ -1072,7 +1073,7 @@ async fn copy_group_snapshots(
 async fn fire_group_incident(
     db: &PgPool,
     metrics_db: &PgPool,
-    nats: &async_nats::Client,
+    nats: &crate::nats_calls::SharedBus,
     group: &AlertRuleGroup,
     breaching: &[&RuleTrigger],
     server_id: Uuid,
@@ -1264,7 +1265,7 @@ async fn group_condition_is_clear(
 async fn resolve_stale_incidents(
     db: &PgPool,
     metrics_db: &PgPool,
-    nats: &async_nats::Client,
+    nats: &crate::nats_calls::SharedBus,
     telemetry: &TelemetryAccepted,
     verdicts: &Verdicts,
 ) {
@@ -1429,12 +1430,11 @@ async fn resolve_stale_incidents(
             "cluster_id": cluster_id,
             "server_id": telemetry.server_id,
         });
-        let _ = nats
-            .publish(
-                "vezha.incident.resolved",
-                serde_json::to_vec(&event).unwrap_or_default().into(),
-            )
-            .await;
+        let _ = crate::nats_calls::publish_incident_resolved(
+            &**nats,
+            serde_json::to_vec(&event).unwrap_or_default(),
+        )
+        .await;
 
         if let Some(rule_id) = rule_id {
             let rule_notice = match step_conn(db, "the rule of a closed incident").await {
@@ -1775,7 +1775,7 @@ pub(crate) async fn target_may_be_notified(
 /// connection (VEZHA-33).
 async fn send_notification_requests(
     pool: &PgPool,
-    nats: &async_nats::Client,
+    nats: &crate::nats_calls::SharedBus,
     to: &NotifyTo<'_>,
     subject: &str,
     body: &str,
@@ -1881,12 +1881,11 @@ async fn send_notification_requests(
             "body": body,
         });
 
-        let _ = nats
-            .publish(
-                "vezha.notification.request",
-                serde_json::to_vec(&request).unwrap_or_default().into(),
-            )
-            .await;
+        let _ = crate::nats_calls::publish_notification_request(
+            &**nats,
+            serde_json::to_vec(&request).unwrap_or_default(),
+        )
+        .await;
     }
 }
 

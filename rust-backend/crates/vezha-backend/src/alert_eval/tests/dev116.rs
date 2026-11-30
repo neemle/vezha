@@ -25,7 +25,7 @@ async fn a_configured_link_host_is_in_the_message_of_every_channel_of_an_alert()
             fire_incident(
                 &w.biz_pool,
                 &w.met_pool,
-                &w.client,
+                &w.bus,
                 &rule,
                 web,
                 w.id("cluster_id"),

@@ -8,7 +8,7 @@
 #
 # against a DISPOSABLE server (`docker run --rm --name <name> --network <net> nats:2 -m 8222`): the tests publish to the real subjects of the backend
 # (`vezha.telemetry.accepted`, `vezha.cmd.<id>`, ...). The monitoring port is read by the tests that count the subscriptions of one connection.
-# The runner refuses to run without both variables, runs `cargo test -p vezha-adapter-nats --tests --locked -- --ignored` (every test file of the crate: real_nats.rs and qa_real_nats.rs), and checks that the
+# The runner refuses to run without both variables, runs `cargo test -p vezha-adapter-nats --tests --locked -- --ignored` (every test file of the crate: real_nats.rs, qa_real_nats.rs and, since O1b, real_nats_startup.rs), then the backend's own `real_nats` tests (see the end of this file; the numbers of both parts are counted separately), and checks that the
 # number of tests that PASSED is the number the test binary lists (a test that stays ignored or is filtered out cannot pass unseen).
 # NATS_TEST_THREADS (default 4) is the test-thread count. Exit 0: all passed and all counted; 1: a failure or a count mismatch; 2: not run.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
@@ -39,3 +39,27 @@ if [ "$passed" -ne "$listed" ]; then
   exit 1
 fi
 echo "adapter-nats-tests: OK: $passed real-NATS tests passed (all $listed listed)"
+
+# --- the backend's real tests (VEZHA-36 O1b), AFTER the adapter's: `o1b_real_tests` of vezha-backend run the call sites (the request through
+# `execute_command_via_nats` against an ingress node's command listener, unkeyed and keyed in a child process, a browser frame, the config
+# subscriber) against the same disposable server, over the adapter and the real sealer (the golden written on the code before the call sites
+# moved onto the port, and the end-to-end test of the two halves: A4b of the O1a QA). They are #[ignore]d and their names carry `real_nats`,
+# which the database tier skips (`backend-tests.sh`, `--skip real_nats`), so they are in no floor; like the adapter's, the number that PASSED
+# must be the number the backend binary lists under the filter.
+backend_args=(-p vezha-backend --bin vezha-backend --locked)
+blisted=$(cargo test "${backend_args[@]}" -- --ignored --list real_nats 2>/dev/null | grep -c ': test$' || true)
+[ "$blisted" -gt 0 ] || { echo "adapter-nats-tests: the backend binary lists no real-NATS test (the filter or the build is broken)" >&2; exit 2; }
+blog=$(mktemp)
+trap 'rm -f "$log" "$blog"' EXIT
+timeout "${NATS_TEST_TIMEOUT:-600}" cargo test "${backend_args[@]}" -- --ignored --test-threads "${NATS_TEST_THREADS:-4}" real_nats 2>&1 | tee "$blog"
+code=${PIPESTATUS[0]}
+bpassed=$(sed -n 's/^test result: ok\. \([0-9][0-9]*\) passed.*/\1/p' "$blog" | awk '{ s += $1 } END { print s + 0 }')
+if [ "$code" -ne 0 ] || [ "$bpassed" -eq 0 ]; then
+  echo "adapter-nats-tests: the backend's real tests FAILED (cargo exit $code)" >&2
+  exit 1
+fi
+if [ "$bpassed" -ne "$blisted" ]; then
+  echo "adapter-nats-tests: the backend: $bpassed passed but the binary lists $blisted ignored real-NATS tests" >&2
+  exit 1
+fi
+echo "adapter-nats-tests: OK: $bpassed real-NATS tests of the backend passed (all $blisted listed)"

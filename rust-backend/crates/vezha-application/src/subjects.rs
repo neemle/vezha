@@ -29,6 +29,10 @@ pub enum SubjectError {
     /// A piece the registry puts into ONE token of a subject (a session id, a frame kind) holds a dot, so it would be
     /// several tokens.
     NotOneToken,
+    /// A piece the registry puts into ONE token of a subject (a session id, a frame kind) is longer than
+    /// [`registry::ONE_TOKEN_MAX_CHARS`] characters (F4 of the O1b QA: a NATS server closes a connection whose control line passes
+    /// 4096 bytes, and no real session id or frame kind comes near the cap).
+    TokenTooLong,
 }
 
 impl fmt::Display for SubjectError {
@@ -40,6 +44,7 @@ impl fmt::Display for SubjectError {
             SubjectError::WildcardInSubject => "wildcard in a concrete subject",
             SubjectError::MisplacedWildcard => "misplaced wildcard in a subject pattern",
             SubjectError::NotOneToken => "a piece of a subject that must be one token holds a dot",
+            SubjectError::TokenTooLong => "a piece of a subject is longer than 128 characters",
         })
     }
 }

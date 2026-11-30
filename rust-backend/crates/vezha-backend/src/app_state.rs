@@ -12,7 +12,6 @@ pub(crate) struct AppState {
     pub(crate) metrics_db: Option<PgPool>,
     pub(crate) agent_hub: Arc<grpc_modes::AgentHub>,
     pub(crate) geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-    pub(crate) nats_client: Option<async_nats::Client>,
     pub(crate) metrics: Arc<metrics::VezhaMetrics>,
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
@@ -69,6 +68,21 @@ pub(crate) struct AppState {
     pub(crate) ports: Arc<vezha_application::Ports>,
 }
 
+impl AppState {
+    /// The event bus when the deployment HAS one (VEZHA-36 O1b: `NATS_URL` set and its settings usable), `None` for the disabled bus.
+    /// What every handler that used to test `state.nats_client` for `Some` asks: the cases `None` stands for (no relay, no
+    /// announcement, a closed socket) are the cases of a deployment without NATS and are not the cases of a NATS that is down (the
+    /// bus is `Some` then and its calls fail).
+    pub(crate) fn nats(&self) -> Option<SharedBus> {
+        configured(&self.ports.bus)
+    }
+}
+
+/// `Some(bus)` unless `bus` is the disabled bus (see [`AppState::nats`]).
+pub(crate) fn configured(bus: &SharedBus) -> Option<SharedBus> {
+    bus.is_configured().then(|| bus.clone())
+}
+
 /// The clock port over the backend's `datetime` facade (the one place that reads the system clock).
 pub(crate) struct BackendClock;
 
@@ -93,10 +107,19 @@ pub(crate) struct BusinessAdapters {
     /// The mailer (VEZHA-36 O4b): the SMTP adapter or the disabled one, composed ONCE from `SMTP_*` by `bootstrap::mail::compose_mailer` (the
     /// `notifications` process composes its own, the same way: it builds no `Ports`).
     pub(crate) mailer: Arc<dyn vezha_application::Mailer>,
+    /// The event bus (VEZHA-36 O1b): a `NatsEventBus` (the process-wide sealer, the bounded connect) when `NATS_URL` names a server, a
+    /// `DisabledBus` when it is unset. Built ONCE by [`compose_bus`](crate::bootstrap::bus::compose_bus); the embedded gRPC ingress and
+    /// the config relay of the hub take it from `Ports`.
+    pub(crate) bus: SharedBus,
 }
 
 /// The cache port as the call sites hold it: one per process, shared by the HTTP side, the replay guard and the agent loops.
 pub(crate) type SharedCache = Arc<dyn vezha_application::CacheStore>;
+
+/// The event bus port as the call sites hold it (VEZHA-36 O1b): one per process; defined in `nats_calls.rs` (see there). A holder that
+/// must tell "no NATS in this deployment" from "NATS is down" keeps an `Option<SharedBus>` made by [`configured`] (the cases of the old
+/// optional client).
+pub(crate) use crate::nats_calls::SharedBus;
 
 /// The ports of the process, built in ONE place (`assemble_app_state`): the real clock, the process favourites over the Postgres
 /// adapter, the identity provider (VEZHA-36 O3b: ONE `KeycloakIdentity` behind BOTH identity ports, so the key-set cache and the
@@ -110,6 +133,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         identity,
         cache,
         mailer,
+        bus,
     } = adapters;
     Arc::new(vezha_application::Ports {
         favorites,
@@ -117,6 +141,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         token_verifier: identity,
         cache,
         mailer,
+        bus,
         ..vezha_application::Ports::unwired(Arc::new(BackendClock))
     })
 }

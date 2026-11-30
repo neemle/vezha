@@ -17,7 +17,7 @@ async fn run_eval(
     rules: &[EvaluatorRule],
     t: &TelemetryAccepted,
 ) {
-    evaluate(&w.biz_pool, &w.met_pool, windows, &w.client, t, rules)
+    evaluate(&w.biz_pool, &w.met_pool, windows, &w.bus, t, rules)
         .await
         .unwrap();
 }

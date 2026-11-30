@@ -88,7 +88,7 @@ async fn start_worker_with(
         stats,
         sleeper,
         None,
-        client,
+        crate::nats_stub::bus_of(&client),
         crate::mail_stub::mailer_of(config),
         None,
     )

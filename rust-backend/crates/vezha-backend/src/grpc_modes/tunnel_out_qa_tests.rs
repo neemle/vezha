@@ -77,7 +77,7 @@ fn vnc_frame(session: &str, data: &[u8]) -> grpc::AgentToServer {
 /// It talks to the NATS (stub) that the browser node under test uses.
 pub(crate) struct IngressNode {
     pub(crate) hub: Arc<AgentHub>,
-    nats: async_nats::Client,
+    nats: crate::SharedBus,
     cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -85,7 +85,7 @@ impl IngressNode {
     pub(crate) async fn start(nats_url: String) -> IngressNode {
         IngressNode {
             hub: AgentHub::new(),
-            nats: async_nats::connect(nats_url).await.expect("ingress NATS"),
+            nats: crate::nats_stub::connect_bus(&nats_url).await,
             cancel: tokio_util::sync::CancellationToken::new(),
         }
     }
@@ -174,7 +174,7 @@ impl Drop for IngressNode {
 struct Rig {
     hub: Arc<AgentHub>,
     stub: NatsStub,
-    nats: async_nats::Client,
+    nats: crate::SharedBus,
     a: Agent,
     b: Agent,
 }
@@ -193,7 +193,7 @@ async fn connect(hub: &Arc<AgentHub>) -> Agent {
 async fn rig() -> Rig {
     let hub = AgentHub::new();
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.expect("connect");
+    let nats = crate::nats_stub::connect_bus(&stub.url()).await;
     let a = connect(&hub).await;
     let b = connect(&hub).await;
     Rig {
@@ -229,8 +229,7 @@ impl Rig {
     /// Everything published on `vezha.tunnel-out.*` once the messages before a marker arrived.
     async fn tunnel_out(&self) -> Vec<Published> {
         let marker = format!("vezha.marker.{}", Uuid::new_v4());
-        self.nats.publish(marker.clone(), "m".into()).await.unwrap();
-        self.nats.flush().await.unwrap();
+        crate::nats_stub::publish_marker(&self.nats, &marker).await;
         wait_until("the marker to reach the stub", || {
             self.stub.published().iter().any(|p| p.subject == marker)
         })

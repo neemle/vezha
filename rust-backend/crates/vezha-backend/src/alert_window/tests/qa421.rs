@@ -6,10 +6,9 @@
 //! `git show 02254453:.../alert_eval.rs` (identical body, byte for byte).
 
 use crate::alert_window::harness::Both;
-use crate::alert_window::presence_watch::{
-    PRESENCE_INTERVAL, PRESENCE_SUBJECT, spawn_presence_watch,
-};
+use crate::alert_window::presence_watch::{PRESENCE_INTERVAL, spawn_presence_watch};
 use crate::alert_window::*;
+use crate::nats_stub::PRESENCE_SUBJECT;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Instant;
 use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, PresenceTracker};
@@ -743,7 +742,7 @@ fn qa_sweeps_racing_the_pushes_never_drop_a_live_series() {
 async fn qa_a_watcher_beats_again_every_interval_not_only_once() {
     let nats = crate::nats_stub::NatsStub::start().await;
     let a = async_nats::connect(nats.url()).await.unwrap();
-    let watch = spawn_presence_watch(a);
+    let watch = spawn_presence_watch(crate::nats_stub::bus_of(&a));
     let started = Instant::now();
     loop {
         let beats = nats.published_on(PRESENCE_SUBJECT).len();

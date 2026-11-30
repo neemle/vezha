@@ -138,9 +138,18 @@ fn the_group_path_reuses_the_code_of_the_rule_path() {
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(code.matches(r#""vezha.incident.started""#).count(), 1);
+    // (O1b: the subject is the registry's; the ONE place that publishes the event is `publish_incident_started`, which the rule path and
+    // the group path share)
+    assert_eq!(
+        code.matches("nats_calls::publish_incident_started(")
+            .count(),
+        1
+    );
     assert_eq!(code.matches("COALESCE(NULLIF(alias, '')").count(), 1);
-    assert!(body("async fn publish_incident_started(").contains(r#""vezha.incident.started""#));
+    assert!(
+        body("async fn publish_incident_started(")
+            .contains("nats_calls::publish_incident_started(")
+    );
     assert!(body("async fn server_display_name(").contains("COALESCE(NULLIF(alias, '')"));
     // the window of a group incident is asked of the one resolve function, with the group's
     // cooldown standing in for the rule's
@@ -285,7 +294,7 @@ async fn a_group_incident_that_could_not_be_stored_publishes_and_notifies_nothin
     fire_group_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &group,
         &[&breach],
         w.id("server_id"),

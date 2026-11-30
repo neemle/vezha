@@ -8579,7 +8579,7 @@ async fn an_unevicted_older_stream_neither_overwrites_the_sample_nor_publishes_t
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(ingress_nats),
+            nats: Some(crate::nats_stub::bus_of(&ingress_nats)),
             redis: Some(ingress_redis),
         },
     )
@@ -8963,7 +8963,7 @@ async fn telemetry_world() -> Telemetry {
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(nats),
+            nats: Some(crate::nats_stub::bus_of(&nats)),
             redis: None,
         },
     )
@@ -10423,17 +10423,13 @@ async fn a_wedged_nats_connection_does_not_hold_the_agents_inbound_loop() {
     // telemetry stored, no command result, no cleanup at the end of the stream. The publish is
     // bounded now (dropped, counted, the NATS publishes pause) and the loop goes on.
     let world = World::create().await;
-    let wedged = async_nats::ConnectOptions::new()
-        .retry_on_initial_connect()
-        .client_capacity(4)
-        .connect("nats://127.0.0.1:1")
-        .await
-        .expect("a client that retries in the background");
+    // O1b integration (F3 of the O1b QA): the wedge is a bus that takes four publishes and holds the rest (`nats_stub::wedged_bus`); a
+    // client that was never connected refuses at once now (`BusError::Down`) and would wedge nothing
     let ingress = Ingress::start_with(
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(wedged),
+            nats: Some(crate::nats_stub::wedged_bus(4)),
             redis: None,
         },
     )
@@ -10554,7 +10550,7 @@ async fn nats_relay() {
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(ingress_client),
+            nats: Some(crate::nats_stub::bus_of(&ingress_client)),
             redis: None,
         },
     )
@@ -10867,7 +10863,7 @@ async fn the_web_collectors_follow_the_web_stats_viewer_field_of_a_relayed_confi
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(ingress_client),
+            nats: Some(crate::nats_stub::bus_of(&ingress_client)),
             redis: None,
         },
     )
@@ -10952,7 +10948,7 @@ async fn a_web_viewer_of_a_browser_node_and_one_of_the_ingress_node_share_the_ag
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(ingress_client),
+            nats: Some(crate::nats_stub::bus_of(&ingress_client)),
             redis: None,
         },
     )
@@ -10962,7 +10958,9 @@ async fn a_web_viewer_of_a_browser_node_and_one_of_the_ingress_node_share_the_ag
         .expect("business NATS client");
     let ingress_hub = world.app.state.agent_hub.clone();
     let browser_hub = crate::grpc_modes::AgentHub::new();
-    browser_hub.set_nats_for_config(business).await;
+    browser_hub
+        .set_nats_for_config(crate::nats_stub::bus_of(&business))
+        .await;
     let a = world.id("s_total");
     let agent = FakeAgent::connect(&ingress, a, AgentScript::Obliging).await;
     wait_online(&ingress_hub, a).await;
@@ -11056,7 +11054,7 @@ async fn the_ingress_tells_the_browser_node_when_the_stream_of_a_relayed_session
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(ingress_client),
+            nats: Some(crate::nats_stub::bus_of(&ingress_client)),
             redis: None,
         },
     )
@@ -11168,7 +11166,7 @@ async fn the_late_end_of_an_unevicted_older_stream_closes_no_session_of_the_newe
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(ingress_client),
+            nats: Some(crate::nats_stub::bus_of(&ingress_client)),
             redis: None,
         },
     )
@@ -14431,7 +14429,7 @@ async fn the_nats_relay_is_started_once_per_server_however_often_the_agent_recon
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(ingress_client.clone()),
+            nats: Some(crate::nats_stub::bus_of(&ingress_client)),
             redis: None,
         },
     )

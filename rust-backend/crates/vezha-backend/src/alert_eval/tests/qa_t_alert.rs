@@ -157,7 +157,7 @@ async fn qa_a_firing_cancelled_after_any_number_of_polls_leaves_nothing_behind()
             let mut fut = Box::pin(fire_incident(
                 &biz,
                 &met,
-                &w.client,
+                &w.bus,
                 &rule,
                 web,
                 cluster,
@@ -214,7 +214,7 @@ async fn qa_a_firing_cancelled_after_any_number_of_polls_leaves_nothing_behind()
             fire_incident(
                 &biz,
                 &met,
-                &w.client,
+                &w.bus,
                 &rule,
                 web,
                 cluster,
@@ -275,7 +275,7 @@ async fn qa_a_closing_cancelled_after_any_number_of_polls_is_all_or_nothing() {
             fire_incident(
                 &biz,
                 &met,
-                &w.client,
+                &w.bus,
                 &rule,
                 web,
                 cluster,
@@ -288,7 +288,7 @@ async fn qa_a_closing_cancelled_after_any_number_of_polls_is_all_or_nothing() {
             assert_eq!(open_incidents(&w).await, 1);
             let resolved_before = w.published("vezha.incident.resolved").await.len();
             let mut fut = Box::pin(resolve_stale_incidents(
-                &biz, &met, &w.client, &telemetry, &clear,
+                &biz, &met, &w.bus, &telemetry, &clear,
             ));
             let mut done = false;
             for _ in 0..k {
@@ -322,7 +322,7 @@ async fn qa_a_closing_cancelled_after_any_number_of_polls_is_all_or_nothing() {
                 "{what}: announced a closing that was not stored"
             );
             // the next message closes what is still open, and only once
-            resolve_stale_incidents(&biz, &met, &w.client, &telemetry, &clear).await;
+            resolve_stale_incidents(&biz, &met, &w.bus, &telemetry, &clear).await;
             assert_eq!(open_incidents(&w).await, 0, "{what}");
             assert_eq!(
                 w.count("SELECT count(*) FROM incident_events WHERE event_type = 'AutoResolved'")
@@ -371,7 +371,7 @@ async fn qa_eight_evaluators_open_one_incident_per_round_for_a_rule() {
             let (biz, met, nats, rule, barrier) = (
                 biz.clone(),
                 met.clone(),
-                w.client.clone(),
+                w.bus.clone(),
                 rule.clone(),
                 barrier.clone(),
             );
@@ -434,7 +434,7 @@ async fn qa_eight_evaluators_open_one_incident_per_round_for_a_group() {
             let (biz, met, nats, rules, barrier) = (
                 biz.clone(),
                 met.clone(),
-                w.client.clone(),
+                w.bus.clone(),
                 rules.clone(),
                 barrier.clone(),
             );
@@ -474,7 +474,7 @@ async fn qa_the_cooldown_keys_of_a_rule_and_a_group_do_not_block_each_other() {
     for n in 0..4 {
         let biz = pool_of(w._db.url(), &format!("qa-mix-biz-{n}"), 2).await;
         let met = pool_of(w._metrics.url(), &format!("qa-mix-met-{n}"), 2).await;
-        let (nats, rules, standalone) = (w.client.clone(), rules.clone(), standalone.clone());
+        let (nats, rules, standalone) = (w.bus.clone(), rules.clone(), standalone.clone());
         let telemetry = w.telemetry("server_id", 1, &[]);
         tasks.push(tokio::spawn(async move {
             let mut triggers = HashMap::new();
@@ -550,12 +550,7 @@ async fn qa_the_check_under_the_lock_decides_when_another_replica_committed_firs
             .get(0)
     };
     let task = {
-        let (biz, met, nats, rule) = (
-            biz.clone(),
-            w.met_pool.clone(),
-            w.client.clone(),
-            rule.clone(),
-        );
+        let (biz, met, nats, rule) = (biz.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
         tokio::spawn(async move {
             fire_incident(
                 &biz,
@@ -664,7 +659,7 @@ async fn qa_a_lock_not_had_in_five_seconds_still_opens_the_incident() {
     fire_incident(
         &biz,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rule,
         w.id("server_id"),
         w.id("cluster_id"),
@@ -735,7 +730,7 @@ async fn qa_a_rule_with_a_hundred_channels_requests_each_once_after_the_event() 
     fire_incident(
         &biz,
         &met,
-        &w.client,
+        &w.bus,
         &rule,
         w.id("server_id"),
         w.id("cluster_id"),
@@ -785,7 +780,7 @@ async fn qa_a_persistent_event_failure_costs_a_rolled_back_attempt_per_message_a
         fire_incident(
             &biz,
             &w.met_pool,
-            &w.client,
+            &w.bus,
             &rule,
             w.id("server_id"),
             w.id("cluster_id"),
@@ -804,7 +799,7 @@ async fn qa_a_persistent_event_failure_costs_a_rolled_back_attempt_per_message_a
     fire_incident(
         &biz,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rule,
         w.id("server_id"),
         w.id("cluster_id"),
@@ -836,7 +831,7 @@ async fn qa_an_incident_that_cannot_be_closed_stays_open_and_does_not_stop_the_o
         fire_incident(
             &w.biz_pool,
             &w.met_pool,
-            &w.client,
+            &w.bus,
             rule,
             web,
             cluster,
@@ -865,7 +860,7 @@ async fn qa_an_incident_that_cannot_be_closed_stays_open_and_does_not_stop_the_o
     clear.record(mem.id, "default", false);
     let telemetry = w.telemetry("server_id", 2, &[]);
     for _ in 0..5 {
-        resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
+        resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &clear).await;
     }
     assert_eq!(
         open_incidents(&w).await,
@@ -883,7 +878,7 @@ async fn qa_an_incident_that_cannot_be_closed_stays_open_and_does_not_stop_the_o
         .batch_execute("DROP TRIGGER qa_no_close ON incidents; DROP FUNCTION qa_no_close();")
         .await
         .unwrap();
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &clear).await;
     assert_eq!(
         open_incidents(&w).await,
         0,
@@ -916,7 +911,7 @@ async fn qa_the_evaluator_against_saturated_pools_ends_at_the_bound_and_recovers
         let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 99.0)]);
         tokio::time::timeout(
             Duration::from_secs(30),
-            evaluate(&biz, &met, &windows, &w.client, &telemetry, &rules),
+            evaluate(&biz, &met, &windows, &w.bus, &telemetry, &rules),
         )
         .await
         .expect("a saturated pool does not hang the evaluator")
@@ -932,7 +927,7 @@ async fn qa_the_evaluator_against_saturated_pools_ends_at_the_bound_and_recovers
     drop(holding_met);
     for seq in 5..=8u64 {
         let telemetry = w.telemetry("server_id", seq, &[("cpu.total", &[], 99.0)]);
-        evaluate(&biz, &met, &windows, &w.client, &telemetry, &rules)
+        evaluate(&biz, &met, &windows, &w.bus, &telemetry, &rules)
             .await
             .unwrap();
     }
@@ -1009,8 +1004,14 @@ async fn qa_the_notification_step_parked_in_a_publish_holds_no_connection() {
     let step = {
         let (biz, nats, rule) = (biz.clone(), stalled.clone(), rule.clone());
         tokio::spawn(async move {
-            send_notification_requests(&biz, &nats, &NotifyTo::rule(&rule), "subject", "body")
-                .await;
+            send_notification_requests(
+                &biz,
+                &crate::nats_stub::bus_of(&nats),
+                &NotifyTo::rule(&rule),
+                "subject",
+                "body",
+            )
+            .await;
         })
     };
     crate::alert_pipeline::wait_for("the step to queue for the place", || async {

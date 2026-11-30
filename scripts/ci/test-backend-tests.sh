@@ -136,7 +136,7 @@ run "plain: a failing test (cargo exits 101) fails" plain 1 "FAILED (exit 101)" 
 # --- db tier
 fresh; db_prints "$(result ok "$db_floor" 0)"
 run "db: count equals the floor" db 0 "db: ${db_floor} passed (floor ${db_floor})"
-if [ "$(cat "$tmp/args")" = "test -p vezha-backend -p vezha-adapter-postgres --locked -- --ignored --test-threads 8 --skip real_keycloak --skip real_redis --skip mail_e2e" ]; then echo "ok   db: cargo was called with --ignored and --skip real_keycloak --skip real_redis --skip mail_e2e"; else echo "FAIL db cargo call: '$(cat "$tmp/args")'"; failures=$((failures + 1)); fi
+if [ "$(cat "$tmp/args")" = "test -p vezha-backend -p vezha-adapter-postgres --locked -- --ignored --test-threads 8 --skip real_keycloak --skip real_redis --skip real_nats --skip mail_e2e" ]; then echo "ok   db: cargo was called with --ignored and --skip real_keycloak --skip real_redis --skip real_nats --skip mail_e2e"; else echo "FAIL db cargo call: '$(cat "$tmp/args")'"; failures=$((failures + 1)); fi
 fresh; db_prints "$(result ok $((db_floor + 1)) 0)"
 run "db: ONE test above the floor fails (the floor lags)" db 1 "the floor lags"
 grep -qF "Set 'db $((db_floor + 1))' in" "$tmp/out" && echo "ok   db: the failure names the exact line to set" || { echo "FAIL db: the failure does not name the line to set"; failures=$((failures + 1)); }

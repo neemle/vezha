@@ -393,7 +393,7 @@ async fn the_evaluator_uses_an_edited_rule_at_once_after_the_hook_and_not_before
             &w.biz_pool,
             &w.met_pool,
             windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             &rules,
         )

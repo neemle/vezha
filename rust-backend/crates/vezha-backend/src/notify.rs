@@ -36,7 +36,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -176,7 +175,7 @@ struct Shared {
 /// Main notification dispatcher — runs forever.
 pub async fn run(
     business_pool: PgPool,
-    nats: async_nats::Client,
+    nats: crate::nats_calls::SharedBus,
     mailer: Arc<dyn Mailer>,
     telegram_bot_token: Option<String>,
 ) {
@@ -199,7 +198,7 @@ pub async fn run(
 pub(crate) async fn run_with(
     limits: DeliveryLimits,
     stats: Arc<DeliveryStats>,
-    nats: async_nats::Client,
+    nats: crate::nats_calls::SharedBus,
     mailer: Arc<dyn Mailer>,
     telegram_bot_token: Option<String>,
 ) {
@@ -221,13 +220,13 @@ pub(crate) async fn run_with_deps(
     stats: Arc<DeliveryStats>,
     sleeper: Sleeper,
     dead_letters: Option<PgPool>,
-    nats: async_nats::Client,
+    nats: crate::nats_calls::SharedBus,
     mailer: Arc<dyn Mailer>,
     telegram_bot_token: Option<String>,
 ) {
     info!("Notification dispatcher starting");
 
-    let sub = match nats.subscribe("vezha.notification.request").await {
+    let sub = match crate::nats_calls::subscribe_notification_request(&*nats).await {
         Ok(s) => s,
         Err(e) => {
             error!(%e, "[0x00060001] failed to subscribe to notification requests");

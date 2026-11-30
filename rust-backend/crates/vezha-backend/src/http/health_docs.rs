@@ -186,6 +186,8 @@ pub(crate) async fn serve_metrics(
     refresh_db_gauges(&state).await;
     // VEZHA-2 S1: the storage-health gauges of the metrics database (cached, bounded, absent without TimescaleDB)
     storage_health::refresh_gauges(&state).await;
+    // VEZHA-36 O1b (F3): the counters of the NATS bus, read from the adapter (registered only with a NATS bus)
+    state.metrics.nats.refresh();
 
     let body = state.metrics.encode();
     Ok((

@@ -683,11 +683,6 @@ fn concurrent_signers_stay_on_the_wall_clock_with_unique_nonces() {
     assert_eq!(nonces.len(), count, "two envelopes shared a nonce");
 }
 
-#[tokio::test]
-async fn an_unreadable_credentials_file_is_a_clear_error_without_secrets() {
-    let s = settings(&[("NATS_CREDS_FILE", "/nonexistent/vezha/nats.creds")]).unwrap();
-    let Err(err) = s.connect_options().await else {
-        panic!("an unreadable creds file must fail");
-    };
-    assert!(err.contains("NATS_CREDS_FILE"), "{err}");
-}
+// (VEZHA-36 O1b: `an_unreadable_credentials_file_is_a_clear_error_without_secrets` tested `NatsSettings::connect_options`, which moved to the
+// adapter with the connect: its test is `vezha-adapter-nats` `connect_tests::an_unreadable_creds_file_is_an_error_that_names_the_file_and_the_kind_and_no_secret`,
+// and the composition's answer is `bus_composition_tests::an_unusable_creds_file_disables_the_bus_and_the_log_names_the_file_and_no_secret`)

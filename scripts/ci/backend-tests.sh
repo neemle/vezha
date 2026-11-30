@@ -4,13 +4,16 @@
 #   backend-tests.sh [plain|db|all]        (default: all)
 #
 #   plain  `cargo test --workspace`: every test that needs no database (the `plain` line of the floor file)
-#   db     `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored --test-threads 8 --skip real_keycloak --skip real_redis --skip mail_e2e`: the #[ignore]d tier
+#   db     `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored --test-threads 8 --skip real_keycloak --skip real_redis --skip real_nats --skip mail_e2e`: the #[ignore]d tier
 #          (the `db` line; since VEZHA-35 PG0b the adapter crate's pool and integration tests are in it) against the disposable Postgres
 #          in VEZHA_TEST_DATABASE_URL. `--skip real_keycloak` (VEZHA-36 O3b): the backend's tests that need a REAL Keycloak
 #          (`identity_real_keycloak_tests`, #[ignore]d like the db tests but needing VEZHA_TEST_KEYCLOAK_URL, which this tier does not have)
 #          are the Keycloak runner's (`scripts/ci/adapter-keycloak-tests.sh`), in no floor. `--skip real_redis` (VEZHA-36 O2b): the same for the
 #          backend's tests that need a REAL Redis (`redis_golden_real_tests`: what the three Redis call sites leave on a real server),
-#          which are the Redis runner's (`scripts/ci/adapter-redis-tests.sh`), in no floor. `--skip mail_e2e` (VEZHA-36 O4b): the backend's end-to-end
+#          which are the Redis runner's (`scripts/ci/adapter-redis-tests.sh`), in no floor. `--skip real_nats` (VEZHA-36 O1b): the same for the
+#          backend's tests that need a REAL NATS server (`grpc_modes::nats_dispatch::o1b_real_tests`: the request site against an ingress node's
+#          listener, a browser frame, the config subscriber; keyed and unkeyed), which are the NATS runner's
+#          (`scripts/ci/adapter-nats-tests.sh`, which counts them), in no floor. `--skip mail_e2e` (VEZHA-36 O4b): the backend's end-to-end
 #          mail tests (`notify::mail_e2e_tests`: the two send paths through `Ports` into the SMTP adapter over real STARTTLS; sockets and `python3`,
 #          no database) are the SMTP runner's (`scripts/ci/adapter-smtp-tests.sh`, which counts them), in no floor
 #   all    plain, then db
@@ -196,7 +199,7 @@ if [ "$mode" = plain ] || [ "$mode" = all ]; then
   run_tier plain "${VEZHA_CI_PLAIN_TIMEOUT:-1200}" cargo test --workspace --locked
 fi
 if [ "$mode" = db ] || [ "$mode" = all ]; then
-  run_tier db "${VEZHA_CI_DB_TIMEOUT:-2400}" cargo test -p vezha-backend -p vezha-adapter-postgres --locked -- --ignored --test-threads 8 --skip real_keycloak --skip real_redis --skip mail_e2e
+  run_tier db "${VEZHA_CI_DB_TIMEOUT:-2400}" cargo test -p vezha-backend -p vezha-adapter-postgres --locked -- --ignored --test-threads 8 --skip real_keycloak --skip real_redis --skip real_nats --skip mail_e2e
 fi
 
 # --- snapshot drift ---------------------------------------------------------------------

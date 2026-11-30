@@ -44,8 +44,6 @@ fn keyed_handler_wrappers_read_the_installed_key() {
 mod child {
     use super::*;
 
-    use crate::nats_stub::message;
-
     /// `handle_nats_tunnel` and `handle_nats_command` (the production entry points of the two
     /// listeners) pass the PROCESS-WIDE key to the `_with` handlers: an unsigned message does
     /// nothing, a signed one is served, and the reply is signed for its reply subject.
@@ -60,26 +58,30 @@ mod child {
         let (tx, mut commands) = mpsc::channel(16);
         let _registration = rig.hub.register(server, tx).await;
 
+        // (VEZHA-36 O1b: the key is the BUS's now: each message goes through a real subscription of the bus the production composition
+        // builds (the process-wide sealer), and the handler runs on what survives)
+        use crate::nats_stub::deliver;
+
         // tunnel
         let subject = format!("vezha.tunnel.{server}.to-agent.sess-1.start-docker-exec");
-        handle_nats_tunnel(
-            &rig.hub,
-            server,
-            message(&subject, None, b"web".to_vec()),
-            &nats,
-        )
-        .await;
+        if let Some(msg) = deliver(&nats, &rig.stub, &subject, None, b"web").await {
+            handle_nats_tunnel(&rig.hub, server, msg, &nats).await;
+        }
         assert!(
             commands.try_recv().is_err(),
             "an unsigned message reached the agent"
         );
-        handle_nats_tunnel(
-            &rig.hub,
-            server,
-            message(&subject, None, peer().sign(&subject, b"web")),
+        if let Some(msg) = deliver(
             &nats,
+            &rig.stub,
+            &subject,
+            None,
+            &peer().sign(&subject, b"web"),
         )
-        .await;
+        .await
+        {
+            handle_nats_tunnel(&rig.hub, server, msg, &nats).await;
+        }
         assert!(
             commands.try_recv().is_ok(),
             "a signed message did not reach the agent"
@@ -89,28 +91,33 @@ mod child {
         let other = Uuid::new_v4();
         let cmd_subject = format!("vezha.cmd.{other}");
         let request = br#"{"command_type":5,"params":{}}"#.to_vec();
-        handle_nats_command(
-            &rig.hub,
-            other,
-            message(&cmd_subject, Some("_INBOX.unsigned"), request.clone()),
+        if let Some(msg) = deliver(
             &nats,
+            &rig.stub,
+            &cmd_subject,
+            Some("_INBOX.unsigned"),
+            &request,
         )
-        .await;
-        nats.flush().await.expect("flush");
+        .await
+        {
+            handle_nats_command(&rig.hub, other, msg, &nats).await;
+        }
+        crate::nats_stub::sync(&nats, &rig.stub).await;
         assert!(rig.stub.published_on("_INBOX.unsigned").is_empty());
         // a signed one is answered (no agent: an error answer), and the answer is signed for the inbox
-        handle_nats_command(
-            &rig.hub,
-            other,
-            message(
-                &cmd_subject,
-                Some("_INBOX.signed"),
-                peer().sign_reply(&cmd_subject, Some("_INBOX.signed"), &request),
-            ),
+        let signed = peer().sign_reply(&cmd_subject, Some("_INBOX.signed"), &request);
+        if let Some(msg) = deliver(
             &nats,
+            &rig.stub,
+            &cmd_subject,
+            Some("_INBOX.signed"),
+            &signed,
         )
-        .await;
-        nats.flush().await.expect("flush");
+        .await
+        {
+            handle_nats_command(&rig.hub, other, msg, &nats).await;
+        }
+        crate::nats_stub::sync(&nats, &rig.stub).await;
         wait_until("the signed answer", || {
             !rig.stub.published_on("_INBOX.signed").is_empty()
         })

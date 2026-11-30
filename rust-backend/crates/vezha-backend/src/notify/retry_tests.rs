@@ -98,7 +98,7 @@ async fn start(
         stats.clone(),
         sleeper,
         dead_letters,
-        client,
+        crate::nats_stub::bus_of(&client),
         crate::mail_stub::mailer_of(smtp),
         bot_token,
     ));

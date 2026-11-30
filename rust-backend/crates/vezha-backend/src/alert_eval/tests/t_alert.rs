@@ -164,7 +164,7 @@ async fn the_closing_of_an_incident_and_its_event_are_all_or_nothing() {
 
     // the event of the closing cannot be written: the incident stays open, nothing is announced
     let planted = plant_failure(&w.biz, "incident_events", "INSERT").await;
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &clear).await;
     planted.remove(&w.biz).await;
     assert_eq!(
         open_incidents(&w).await,
@@ -184,7 +184,7 @@ async fn the_closing_of_an_incident_and_its_event_are_all_or_nothing() {
     let alert_requests = notification_requests(&w).await;
 
     // the next message closes it, once, and announces after the commit
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &clear).await;
     assert_eq!(open_incidents(&w).await, 0);
     assert_eq!(
         w.count("SELECT count(*) FROM incident_events WHERE event_type = 'AutoResolved'")
@@ -289,7 +289,7 @@ async fn an_evaluator_parked_in_a_nats_publish_holds_no_connection_and_the_pools
             fire_incident(
                 &biz,
                 &met,
-                &nats,
+                &crate::nats_stub::bus_of(&nats),
                 &rule,
                 web,
                 cluster,
@@ -337,7 +337,7 @@ async fn an_evaluator_parked_in_a_nats_publish_holds_no_connection_and_the_pools
             fire_incident(
                 &biz,
                 &met,
-                &nats,
+                &crate::nats_stub::bus_of(&nats),
                 &rule,
                 web,
                 cluster,
@@ -419,7 +419,7 @@ async fn the_samples_of_an_incident_are_copied_with_both_pools_of_one_place() {
     fire_incident(
         &biz,
         &met,
-        &w.client,
+        &w.bus,
         &rule,
         web,
         w.id("cluster_id"),
@@ -479,12 +479,7 @@ async fn a_firing_cancelled_while_it_holds_the_cooldown_lock_leaves_no_lock_and_
             .get(0)
     };
     let task = {
-        let (biz, met, nats, rule) = (
-            biz.clone(),
-            w.met_pool.clone(),
-            w.client.clone(),
-            rule.clone(),
-        );
+        let (biz, met, nats, rule) = (biz.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
         let (web, cluster) = (w.id("server_id"), w.id("cluster_id"));
         tokio::spawn(async move {
             fire_incident(
@@ -580,12 +575,7 @@ async fn a_firing_cancelled_while_it_waits_for_the_lock_of_a_holder_leaves_the_h
 
     let biz = one_place(w._db.url(), "t-alert-biz").await;
     let task = {
-        let (biz, met, nats, rule) = (
-            biz.clone(),
-            w.met_pool.clone(),
-            w.client.clone(),
-            rule.clone(),
-        );
+        let (biz, met, nats, rule) = (biz.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
         let (web, cluster) = (w.id("server_id"), w.id("cluster_id"));
         tokio::spawn(async move {
             fire_incident(
@@ -699,14 +689,14 @@ fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
     // the notification: the lookups' connection is dropped before the first publish
     let notify = function_text(source, "async fn send_notification_requests(");
     let dropped = notify.find("drop(conn);").expect("drop");
-    let publish = notify.find(".publish(").expect("publish");
+    let publish = notify
+        .find("publish_notification_request(")
+        .expect("publish");
     assert!(dropped < publish);
     // the closing: the transaction block ends before the sample copies and the publish
     let resolve = function_text(source, "async fn resolve_stale_incidents(");
     let commit = resolve.find("tx.commit()").expect("commit");
-    let publish = resolve
-        .find("\"vezha.incident.resolved\"")
-        .expect("publish");
+    let publish = resolve.find("publish_incident_resolved(").expect("publish");
     assert!(commit < publish);
     // the two pools are never held together: the metrics connection is dropped before the
     // business one is asked for, in the loop and in the copy

@@ -135,13 +135,13 @@ name = "vezha-adapter-postgres"
 path = "rust-backend/crates/vezha-adapter-postgres"
 layer = "adapters"
 
-# VEZHA-36 O1a: the NATS adapter (`NatsEventBus`: the EventBus port over async-nats). The crate that may name `async-nats` next to the
-# backend, which still uses it at every call site until O1b moves them (then the backend's `async-nats` dependency is removed and the
-# guard's allowance for it with it). Edges: adapters -> application + domain only (closed set above), never the backend, never another
-# adapter. scripts/ci/check-adapter-nats-deps.sh is the closed dependency list (allowed crates, no MAC code, the lock, no other workspace
-# crate but the backend naming async-nats), run by check-ci-guards.sh in every Rust job. The `[[forbid]]` entries below keep the client
-# out of the domain and the application layers; they cannot say "adapters except this one" (the layer holds the backend's own
-# integration modules), so the guard is the rule for the other crates.
+# VEZHA-36 O1a: the NATS adapter (`NatsEventBus`: the EventBus port over async-nats). The only crate whose production code names
+# `async-nats`: since O1b the backend's call sites go through the port and the backend keeps the client as a `[dev-dependencies]` entry only
+# (its tests; check-adapter-nats-deps.sh refuses it anywhere else). Edges: adapters -> application + domain only (closed set above), never
+# the backend, never another adapter. scripts/ci/check-adapter-nats-deps.sh is the closed dependency list (allowed crates, no MAC code, the
+# lock, no other workspace crate but the backend (in [dev-dependencies]) naming async-nats), run by check-ci-guards.sh in every Rust job.
+# The `[[forbid]]` entries below keep the client out of the domain and the application layers; they cannot say "adapters except this one"
+# (the layer holds the backend's own integration modules), so the guard is the rule for the other crates.
 [[crate]]
 name = "vezha-adapter-nats"
 path = "rust-backend/crates/vezha-adapter-nats"
@@ -376,7 +376,12 @@ note = "tonic status text helpers"
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/nats_auth.rs"
 layer = "adapters"
-note = "NATS credentials / JWT minting (async_nats)"
+note = "the VZN1 message authentication (the envelope MAC, the replay memory, the process-wide key) handed to the NATS adapter as its `Sealer` (AuthSealer), and the NATS settings the composition root reads (since VEZHA-36 O1b the client's connect options are vezha-adapter-nats's; the layer is unchanged: a remap is a weakening the baseline guard asks the owner for)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-backend/src/nats_calls.rs"
+layer = "application"
+note = "VEZHA-36 O1b: one function per kind of NATS message over the EventBus port and the subject registry (it spells no subject); the SharedBus alias the evaluator, the notification worker and the handlers hold"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/nonce_cache.rs"
@@ -503,15 +508,39 @@ glob = "rust-backend/crates/vezha-application/src/**"
 layer = "application"
 note = "the application crate: ports (traits owned by the application), the unwired placeholder, RoutingGateway; testing/ = doubles + contract suites"
 
-# The NATS adapter crate (VEZHA-36 O1a): ONE production file, lib.rs, with two inline modules (the adapter, the error table). One file
-# because the checker reads `use crate::x` between two files of an adapter crate as a dependency between two adapter modules
-# (`same_layer = "deny"`: a `layer-edge` finding); VEZHA-35 PG0b teaches it that a single-layer crate is one module, and the split into
-# bus.rs / classify.rs (one entry each, as the Postgres adapter has) follows once that change is on the branch. A file a later slice adds
-# is an `unmapped-file` until it is decided here.
+# The NATS adapter crate (VEZHA-36 O1a, split into files by O1b): ONE entry per production file on purpose (a file a later slice adds is an
+# `unmapped-file` until it is decided here, as with the Postgres and Redis adapters). The crate is single-layer, so for `same_layer = "deny"`
+# its files are one module (tools/arch-check: `uniform` crates, VEZHA-35 PG0b): the inline modules of O1a (`bus`, `classify`) that had to stay
+# in lib.rs for that reason are files now.
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-nats/src/lib.rs"
 layer = "adapters"
-note = "NatsEventBus and NatsSubscription (publish / subscribe / request over async-nats, the seal policy through the Sealer, the skip of a message the port cannot represent) and the table from async-nats errors to the BusError of the port"
+note = "the crate root: the module list and the re-exports (VEZHA-36 O1b)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-nats/src/bus.rs"
+layer = "adapters"
+note = "NatsEventBus and NatsSubscription (publish / subscribe / request over async-nats, the seal policy through the Sealer, the skip of a message the port cannot represent, the counters)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-nats/src/classify.rs"
+layer = "adapters"
+note = "the table from the async-nats errors to the BusError of the port"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-nats/src/connect.rs"
+layer = "adapters"
+note = "the connect (VEZHA-36 O1b): the options (credentials, TLS), ONE bounded start-up wait (2.5 s) and the background retry with bounded pauses, the slow-consumer event, the redaction of the URL in what is logged"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-nats/src/disabled.rs"
+layer = "adapters"
+note = "DisabledBus: the bus of a deployment without NATS_URL (every call NotConfigured, is_configured false)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-nats/examples/qa_o1b_outage.rs"
+layer = "adapters"
+note = "VEZHA-36 O1b QA: the measurements of the bus against a real server (an outage, a flapping link, a long subject), run by hand with cargo run --example and never by a runner: an example is not a test target (a tests/ file would be run, in parallel, by adapter-nats-tests.sh)"
 
 # The Redis adapter crate (VEZHA-36 O2): ONE entry per production file on purpose (a file a later slice adds is an `unmapped-file` until it is
 # decided here, as with the Postgres adapter). The crate is single-layer, so for `same_layer = "deny"` its files are one module (tools/arch-check:

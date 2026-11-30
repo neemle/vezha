@@ -70,6 +70,8 @@ struct Shared {
     /// the "no responders" status message, as a real server does for a client that asked for it
     /// (the real client does, on a server that announces headers).
     no_responders: std::sync::atomic::AtomicBool,
+    /// The tasks of the accepted connections ([`NatsStub::go_away`] aborts them: the server "goes away").
+    conns: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 pub(crate) struct NatsStub {
@@ -256,10 +258,16 @@ impl NatsStub {
             port,
             max_payload,
             no_responders: std::sync::atomic::AtomicBool::new(false),
+            conns: Mutex::new(Vec::new()),
         });
         let accept_shared = shared.clone();
         let task = accept_loop(listener, move |stream| {
-            tokio::spawn(serve(accept_shared.clone(), stream));
+            let connection = tokio::spawn(serve(accept_shared.clone(), stream));
+            accept_shared
+                .conns
+                .lock()
+                .unwrap()
+                .push(connection.abort_handle());
         });
         NatsStub {
             shared,
@@ -273,6 +281,15 @@ impl NatsStub {
     /// unanswered.
     pub(crate) fn answer_no_responders(&self) {
         self.shared.no_responders.store(true, Ordering::SeqCst);
+    }
+
+    /// The server goes away (VEZHA-36 O1b integration, F3 of the O1b QA): the port is closed and every connection is cut, for good (the
+    /// stub cannot start again on its port). A client sees the loss at once, its state is `Disconnected` and it retries in vain.
+    pub(crate) fn go_away(&self) {
+        self._task.abort();
+        for connection in self.shared.conns.lock().unwrap().drain(..) {
+            connection.abort();
+        }
     }
 
     /// `nats://127.0.0.1:<port>`, the value of the backend's `NATS_URL`.
@@ -313,6 +330,11 @@ impl NatsStub {
         self.shared.deliver(subject, None, payload);
     }
 
+    /// [`NatsStub::inject`] with the reply subject the message carries (a command with its inbox).
+    pub(crate) fn inject_with_reply(&self, subject: &str, reply: Option<&str>, payload: &[u8]) {
+        self.shared.deliver(subject, reply, payload);
+    }
+
     /// The subjects the clients are subscribed to right now.
     pub(crate) fn subscriptions(&self) -> Vec<String> {
         self.shared
@@ -325,20 +347,196 @@ impl NatsStub {
     }
 }
 
-/// A message as the client library hands one to a subscriber (BERSERK stage 3: the one builder
-/// the VEZHA-210 handler tests share, so the handlers can be driven without a subscription).
-pub(crate) fn message(subject: &str, reply: Option<&str>, payload: Vec<u8>) -> async_nats::Message {
-    let length = payload.len();
-    async_nats::Message {
-        subject: subject.into(),
-        reply: reply.map(Into::into),
-        payload: payload.into(),
-        headers: None,
-        status: None,
-        description: None,
-        length,
-    }
+/// The bus a test hands to a call site, over a client the test made: what `compose_bus` builds in production but the connect
+/// (`NatsEventBus::with_sealer`, the process-wide sealer: the unkeyed-node rule is the sealer's, F1 of the O1a QA).
+pub(crate) fn bus_of(client: &async_nats::Client) -> crate::SharedBus {
+    std::sync::Arc::new(vezha_adapter_nats::NatsEventBus::with_sealer(
+        client.clone(),
+        std::sync::Arc::new(crate::nats_auth::adapter_sealer::AuthSealer::process_wide()),
+    ))
 }
+
+/// [`bus_of`] with an authentication of its own (`None`: an unkeyed node), for the tests that run a keyed and an unkeyed node in one
+/// process.
+pub(crate) fn bus_with_auth(
+    client: &async_nats::Client,
+    auth: Option<std::sync::Arc<crate::nats_auth::NatsAuth>>,
+) -> crate::SharedBus {
+    std::sync::Arc::new(vezha_adapter_nats::NatsEventBus::with_sealer(
+        client.clone(),
+        std::sync::Arc::new(crate::nats_auth::adapter_sealer::AuthSealer::with_auth(
+            auth,
+        )),
+    ))
+}
+
+/// How long `sync` and `deliver` wait for the STUB to see what the bus sent. The stub is on the loopback, so a healthy wait is a few
+/// milliseconds; the shared `alert_pipeline::wait_until` allows a minute (the evaluator's pipeline under load, VEZHA-228), and under a
+/// plant that stops the bus from sending (the mutation rounds of the O1b QA) 28 tests then ran for more than 60 s before they failed.
+/// Twenty seconds is far above any loaded host's round trip to a loopback socket and a third of the minute.
+const STUB_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn stub_wait(what: &str, mut condition: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < STUB_WAIT {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what} (the stub waits {STUB_WAIT:?})");
+}
+
+/// Publishes `marker` (a plain subject) through `bus`: the tests that wait for "everything published before the marker has reached the
+/// stub" (the messages of one connection reach it in order; the bus has no `flush`: `Client::flush` was only a socket flush anyway).
+pub(crate) async fn publish_marker(bus: &crate::SharedBus, marker: &str) {
+    bus.publish(
+        &vezha_application::Subject::new(marker).expect("a marker subject"),
+        bytes::Bytes::from_static(b"m"),
+    )
+    .await
+    .expect("publish the marker");
+}
+
+/// Everything `bus` published before this call has reached `stub` when this returns (a marker published after it has).
+pub(crate) async fn sync(bus: &crate::SharedBus, stub: &NatsStub) {
+    let marker = format!("vezha.marker.{}", uuid::Uuid::new_v4());
+    publish_marker(bus, &marker).await;
+    stub_wait("the marker to reach the stub", || {
+        stub.published().iter().any(|p| p.subject == marker)
+    })
+    .await;
+}
+
+/// Delivers ONE message, as the wire would carry it (`wire` is the payload bytes: an envelope or not), to `bus` through a REAL
+/// subscription on `subject` and returns what the bus handed to the subscriber, `None` when it dropped the message (a sealed subject
+/// that did not open, a subject the port cannot represent) or nothing arrived in 300 ms. The tests that used to hand a hand-made message
+/// to a handler that opened it itself (`handle_nats_command_with(auth, ..)`) go through this: the opening is the bus's now.
+pub(crate) async fn deliver(
+    bus: &crate::SharedBus,
+    stub: &NatsStub,
+    subject: &str,
+    reply: Option<&str>,
+    wire: &[u8],
+) -> Option<vezha_application::BusMessage> {
+    let mut sub = bus
+        .subscribe(&vezha_application::SubjectPattern::new(subject).expect("a subject"))
+        .await
+        .expect("subscribe");
+    // The SUBs of one connection reach the stub in order: a subscription on a subject nobody else uses, made AFTER the one under test,
+    // is seen by the stub only once the earlier one has been (the stub keeps stale subscriptions of closed connections for a while,
+    // so the subject under test cannot be waited for by name).
+    let probe = format!("o1b.probe.{}", uuid::Uuid::new_v4().simple());
+    let _probe_sub = bus
+        .subscribe(&vezha_application::SubjectPattern::new(probe.clone()).expect("a subject"))
+        .await
+        .expect("subscribe the probe");
+    stub_wait("the subscriptions", || {
+        stub.subscriptions().contains(&probe)
+    })
+    .await;
+    stub.inject_with_reply(subject, reply, wire);
+    let got = tokio::time::timeout(std::time::Duration::from_millis(300), sub.next())
+        .await
+        .ok()
+        .flatten();
+    let _ = sub.unsubscribe().await;
+    got
+}
+
+/// A bus that takes `room` publishes and then holds EVERY further call for ever (O1b integration, F3 of the O1b QA): what a CONNECTED
+/// client whose server stopped reading looks like to its callers (the client's queue is full and the next publish waits for room that
+/// never comes). It replaces the former model of these tests, a client that was never connected and held four commands: a bus that is not
+/// connected refuses at once now (`BusError::Down`, `tests/failfast_o1b.rs` of the adapter), so that client would no longer wedge anything.
+/// `subscribe` is refused (nothing in the tests that use it subscribes through it).
+pub(crate) fn wedged_bus(room: usize) -> crate::SharedBus {
+    struct Wedged {
+        room: std::sync::atomic::AtomicUsize,
+    }
+
+    // `EventBus` is an `async_trait` trait and this crate has no `async-trait` dependency of its own (tonic re-exports the macro, marked
+    // deprecated since 0.14): not worth a new dependency edge for one test double
+    #[expect(deprecated, reason = "tonic's re-export of the async_trait macro")]
+    #[tonic::async_trait]
+    impl vezha_application::EventBus for Wedged {
+        async fn publish(
+            &self,
+            _subject: &vezha_application::Subject,
+            _payload: bytes::Bytes,
+        ) -> Result<(), vezha_application::BusError> {
+            let took = self
+                .room
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |room| {
+                    room.checked_sub(1)
+                });
+            if took.is_ok() {
+                return Ok(());
+            }
+            std::future::pending().await
+        }
+
+        async fn request(
+            &self,
+            _subject: &vezha_application::Subject,
+            _payload: bytes::Bytes,
+            _timeout: std::time::Duration,
+        ) -> Result<bytes::Bytes, vezha_application::BusError> {
+            std::future::pending().await
+        }
+
+        async fn subscribe(
+            &self,
+            _pattern: &vezha_application::SubjectPattern,
+        ) -> Result<Box<dyn vezha_application::Subscription>, vezha_application::BusError> {
+            Err(vezha_application::BusError::SubscribeFailed(
+                "the wedged bus of the tests takes no subscription".to_string(),
+            ))
+        }
+    }
+
+    std::sync::Arc::new(Wedged {
+        room: std::sync::atomic::AtomicUsize::new(room),
+    })
+}
+
+/// Returns once `bus` refuses a publish as `Down` (the client has seen its server go away). Call it BEFORE pausing the clock.
+pub(crate) async fn wait_until_down(bus: &crate::SharedBus) {
+    let probe = vezha_application::Subject::new("vezha.marker.down-probe").expect("a subject");
+    for _ in 0..500 {
+        if matches!(
+            bus.publish(&probe, bytes::Bytes::new()).await,
+            Err(vezha_application::BusError::Down(_))
+        ) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the bus never saw its server go away");
+}
+
+/// The disabled bus (`NATS_URL` unset) as a `SharedBus`.
+pub(crate) fn disabled_bus() -> crate::SharedBus {
+    std::sync::Arc::new(vezha_adapter_nats::DisabledBus)
+}
+
+/// A bus connected to the stub, the way a test that needs only a handle makes one.
+pub(crate) async fn connect_bus(url: &str) -> crate::SharedBus {
+    bus_of(&async_nats::connect(url).await.expect("connect to the stub"))
+}
+
+/// `vezha.tunnel-mode.<session>.<server>` as text: what the production code builds through the registry
+/// (`Subjects::tunnel_mode`), for the tests that compare it with what a stub recorded.
+pub(crate) fn mode_subject(session: &str, server: uuid::Uuid) -> String {
+    vezha_application::Subjects::tunnel_mode(session, server)
+        .expect("a valid session")
+        .as_str()
+        .to_string()
+}
+
+/// The subjects the production code no longer spells (the registry builds them: `vezha_application::Subjects`); the tests that read
+/// what a call site published name them here.
+pub(crate) const PRESENCE_SUBJECT: &str = "vezha.alert-evaluator.presence";
+pub(crate) const RULES_CHANGED_SUBJECT: &str = "vezha.alert_rules.changed";
 
 #[cfg(test)]
 mod tests {

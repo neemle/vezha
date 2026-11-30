@@ -1072,21 +1072,15 @@ pub(crate) async fn upgrade_agent(
             .fire_command(server_id, 19, params)
             .await
             .map_err(hub_command_error)?;
-    } else if let Some(ref nats) = state.nats_client {
+    } else if let Some(nats) = state.nats() {
         let payload = serde_json::json!({
             "command_type": 19,
             "params": params,
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let subject = format!("vezha.cmd.{server_id}");
-        nats_auth::publish(nats, subject, bytes)
+        nats_calls::publish_cmd(&*nats, server_id, bytes)
             .await
-            .map_err(|e| {
-                agent_transport_error(
-                    codes::ERR_AGENT_RELAY_PUBLISH_FAILED,
-                    format!("NATS publish: {e}"),
-                )
-            })?;
+            .map_err(|e| relay_error(&e))?;
     } else {
         return Err(agent_transport_error(
             codes::ERR_AGENT_NOT_CONNECTED,
@@ -1182,8 +1176,8 @@ pub(crate) async fn execute_agent_command(
     if state.agent_hub.is_online(server_id).await {
         return execute_agent_command_local(state, server_id, cmd_type, params).await;
     }
-    if let Some(nats) = &state.nats_client {
-        return execute_command_via_nats(nats, server_id, cmd_type, params).await;
+    if let Some(nats) = state.nats() {
+        return execute_command_via_nats(&nats, server_id, cmd_type, params).await;
     }
     Err(agent_transport_error(
         codes::ERR_AGENT_NOT_CONNECTED,
@@ -1260,89 +1254,72 @@ pub(crate) fn agent_transport_error(code: u64, message: impl Into<String>) -> Ap
     ApiError::bad_gateway(code, message)
 }
 
+/// The command relay (VEZHA-36 O1b: ONE exchange through the `EventBus` port, `request`): the inbox is subscribed, flushed, the
+/// command published on `vezha.cmd.<id>` with the inbox as its reply subject (sealed for subject AND inbox when keyed) and the
+/// answer awaited, all under ONE absolute deadline of 30 s. The adapter keeps what the hand-rolled exchange did: the server's own
+/// "no responders" status (503, no payload) ends the wait at once and is read BEFORE a reply is opened; a reply that does not open
+/// (unsigned, forged, replayed) is dropped (one bounded warn, counted) and the wait goes on, so a stranger on the inbox cannot cut
+/// the real answer short (VEZHA-210); the inbox is unsubscribed on every exit. The answers are those of before ([`relay_error`]).
+/// `O1b DIFFERENCE`: the 30 s used to start after the publish; it covers subscribe, flush and publish now (a wedged connection can no
+/// longer hold the request past it: the old `flush` had no bound).
 pub(crate) async fn execute_command_via_nats(
-    nats: &async_nats::Client,
+    nats: &SharedBus,
     server_id: Uuid,
     cmd_type: i32,
     params: HashMap<String, String>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
-    let inbox = nats.new_inbox();
-    let mut sub = nats.subscribe(inbox.clone()).await.map_err(|e| {
-        agent_transport_error(
-            codes::ERR_AGENT_RELAY_SUBSCRIBE_FAILED,
-            format!("NATS subscribe: {e}"),
+    let payload = serde_json::json!({
+        "command_type": cmd_type,
+        "params": params,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let reply = nats
+        .request(
+            &vezha_application::Subjects::cmd(server_id),
+            bytes.into(),
+            StdDuration::from_secs(30),
         )
-    })?;
-
-    // Use a closure so that early-return errors still unsubscribe.
-    let result = async {
-        nats.flush().await.map_err(|e| {
-            agent_transport_error(
-                codes::ERR_AGENT_RELAY_FLUSH_FAILED,
-                format!("NATS flush: {e}"),
-            )
-        })?;
-        let payload = serde_json::json!({
-            "command_type": cmd_type,
-            "params": params,
-        });
-        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let subject = format!("vezha.cmd.{server_id}");
-        nats_auth::publish_with_reply(nats, subject, inbox, bytes)
-            .await
-            .map_err(|e| {
-                agent_transport_error(
-                    codes::ERR_AGENT_RELAY_PUBLISH_FAILED,
-                    format!("NATS publish: {e}"),
-                )
-            })?;
-        let deadline = tokio::time::Instant::now() + StdDuration::from_secs(30);
-        loop {
-            let result = tokio::time::timeout_at(deadline, sub.next()).await;
-            break match result {
-                Ok(Some(msg)) => {
-                    // VEZHA-151 fix batch: nobody listens on `vezha.cmd.{id}` (no node holds this
-                    // agent): the server answers the request itself with a status message (503,
-                    // no payload, "no responders"). It is not an agent's answer and is not signed,
-                    // so it is read BEFORE `nats_auth::open`, which would drop it and leave the
-                    // wait to run its 30 s out. The agent is not connected, at once.
-                    if is_no_responders(&msg) {
-                        break Err(agent_transport_error(
-                            codes::ERR_AGENT_NOT_CONNECTED,
-                            "Agent not connected",
-                        ));
-                    }
-                    // VEZHA-210: only a reply that verifies is the agent's answer; a forged or
-                    // unsigned one is dropped (one bounded warn) and the wait goes on, so a
-                    // stranger on the inbox cannot cut the real answer short
-                    match nats_auth::open(msg.subject.as_str(), &msg.payload) {
-                        Some(payload) => parse_nats_command_reply(payload),
-                        None => continue,
-                    }
-                }
-                // the reply subscription closed after the publish: the command may have run, the
-                // answer is lost (not "not connected": that is `0x000D0011` / `0x000D0012`)
-                Ok(None) => Err(agent_transport_error(
-                    codes::ERR_AGENT_RELAY_REPLY_LOST,
-                    "Agent reply lost",
-                )),
-                Err(_) => Err(ApiError::gateway_timeout(
-                    codes::ERR_AGENT_RELAY_TIMED_OUT,
-                    "Command timed out",
-                )),
-            };
-        }
-    }
-    .await;
-
-    let _ = sub.unsubscribe().await;
-    result
+        .await
+        .map_err(|e| relay_error(&e))?;
+    parse_nats_command_reply(&reply)
 }
 
-/// Whether `msg` is the server's "no responders" status (503 with no payload) for a request
-/// nobody is subscribed to.
-pub(crate) fn is_no_responders(msg: &async_nats::Message) -> bool {
-    msg.status.is_some_and(|status| status.as_u16() == 503) && msg.payload.is_empty()
+/// What a failed step of the relay is answered (the table of `## VEZHA-36 O1b`, "The relay codes"): the codes and texts are the ones
+/// of the hand-rolled exchange (`0x000D0009` subscribe, `0x000D000A` flush, `0x000D000B` publish, `0x000D0011` not connected,
+/// `0x000D0012` reply lost, the 504 wait), the text of a failed step is `NATS <step>: <the client's own words>`.
+pub(crate) fn relay_error(error: &vezha_application::BusError) -> ApiError {
+    use vezha_application::BusError;
+    match error {
+        BusError::NoResponders | BusError::NotConfigured => {
+            agent_transport_error(codes::ERR_AGENT_NOT_CONNECTED, "Agent not connected")
+        }
+        BusError::Timeout => {
+            ApiError::gateway_timeout(codes::ERR_AGENT_RELAY_TIMED_OUT, "Command timed out")
+        }
+        // the reply subscription closed after the publish: the command may have run, the answer is lost (not "not connected": that
+        // is `0x000D0011` / `0x000D0012`)
+        BusError::ReplyLost => {
+            agent_transport_error(codes::ERR_AGENT_RELAY_REPLY_LOST, "Agent reply lost")
+        }
+        BusError::SubscribeFailed(e) => agent_transport_error(
+            codes::ERR_AGENT_RELAY_SUBSCRIBE_FAILED,
+            format!("NATS subscribe: {e}"),
+        ),
+        BusError::FlushFailed(e) => agent_transport_error(
+            codes::ERR_AGENT_RELAY_FLUSH_FAILED,
+            format!("NATS flush: {e}"),
+        ),
+        BusError::PublishFailed(e) | BusError::PayloadTooLarge(e) | BusError::Down(e) => {
+            agent_transport_error(
+                codes::ERR_AGENT_RELAY_PUBLISH_FAILED,
+                format!("NATS publish: {e}"),
+            )
+        }
+        BusError::NotWired(e) => agent_transport_error(
+            codes::ERR_AGENT_RELAY_PUBLISH_FAILED,
+            format!("NATS publish: {e}"),
+        ),
+    }
 }
 
 pub(crate) fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiError> {

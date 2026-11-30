@@ -244,7 +244,7 @@ impl<'a> Visitor<'a> {
         let proto_package = value
             .strip_prefix("vezha.v")
             .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()));
-        if value.starts_with("vezha.") && !proto_package {
+        if value.starts_with("vezha.") && !proto_package && is_subject_shape(value) {
             self.push(
                 rules::INFRA_NATS,
                 line,
@@ -822,5 +822,52 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             Err(_) => self.scan_tokens(node.tokens.clone()),
         }
         self.macros.pop();
+    }
+}
+
+/// Whether a `"vezha."` literal has the SHAPE of a NATS subject (VEZHA-36 O1b QA): `vezha.<family>.<rest>`, at least two tokens after
+/// `vezha.` (every subject of the registry has: `vezha.cmd.<id>`, `vezha.telemetry.accepted`, a prefix such as `vezha.cmd.`). Two
+/// kinds of literal start with `vezha.` and are not subjects, and counted as findings (11 rows of the baseline) until now: the names
+/// of the `MODE` values (`vezha.businessapi`: one token after `vezha.`) and the advisory-lock names (`vezha.metrics.partitions`,
+/// `vezha.metrics.retention.<table>`: the `metrics` family is the database's, no subject has it).
+fn is_subject_shape(value: &str) -> bool {
+    let after = value.strip_prefix("vezha.").unwrap_or("");
+    after.split_once('.').is_some() && !after.starts_with("metrics.")
+}
+
+#[cfg(test)]
+mod subject_shape_tests {
+    use super::is_subject_shape;
+
+    #[test]
+    fn a_subject_has_a_family_and_a_rest_and_a_name_or_a_lock_has_not() {
+        for subject in [
+            "vezha.cmd.x",
+            "vezha.cmd.",
+            "vezha.cmd.{id}",
+            "vezha.tunnel-out.s.k",
+            "vezha.telemetry.accepted",
+            "vezha.alert_rules.changed",
+            "vezha.alert-evaluator.presence",
+            "vezha.incident.started",
+            "vezha.notification.request",
+            "vezha.config.",
+            "vezha.unknown.family",
+        ] {
+            assert!(is_subject_shape(subject), "{subject}");
+        }
+        for not_subject in [
+            "vezha.businessapi",
+            "vezha.enrollment",
+            "vezha.alertevaluator",
+            "vezha.dbmigrator",
+            "vezha.metrics.partitions",
+            "vezha.metrics.rollup",
+            "vezha.metrics.retention.{}",
+            "vezha.",
+            "vezha.x",
+        ] {
+            assert!(!is_subject_shape(not_subject), "{not_subject}");
+        }
     }
 }

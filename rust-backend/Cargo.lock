@@ -3696,6 +3696,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "vezha-adapter-keycloak",
+ "vezha-adapter-nats",
  "vezha-adapter-postgres",
  "vezha-adapter-redis",
  "vezha-adapter-smtp",

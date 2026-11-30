@@ -8,7 +8,8 @@ use super::*;
 use std::sync::atomic::{AtomicI64, Ordering};
 // the domain names only the tests use (the constants and the continuation rule moved to the domain crate, VEZHA-34 D3a2);
 // the children of this module take them with their `use super::*`
-use super::presence_watch::{PRESENCE_INTERVAL, PRESENCE_SUBJECT, spawn_presence_watch};
+use super::presence_watch::{PRESENCE_INTERVAL, spawn_presence_watch};
+use crate::nats_stub::PRESENCE_SUBJECT;
 use std::time::Duration;
 use vezha_domain::alerting_window::{
     CAP_SWEEP_INTERVAL_MS, DEFAULT_WINDOW_SAMPLES, PresenceTracker, RETENTION_MS, RETENTION_SECS,
@@ -1296,7 +1297,7 @@ async fn two_evaluators_on_one_nats_log_the_error_and_a_lone_one_does_not() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let nats = crate::nats_stub::NatsStub::start().await;
     let a = async_nats::connect(nats.url()).await.unwrap();
-    let alone = spawn_presence_watch(a);
+    let alone = spawn_presence_watch(crate::nats_stub::bus_of(&a));
     crate::alert_pipeline::wait_until("the first watch to beat", || {
         !nats.published_on(PRESENCE_SUBJECT).is_empty()
     })
@@ -1307,7 +1308,7 @@ async fn two_evaluators_on_one_nats_log_the_error_and_a_lone_one_does_not() {
         "a lone evaluator hears only itself"
     );
     let b = async_nats::connect(nats.url()).await.unwrap();
-    let second = spawn_presence_watch(b);
+    let second = spawn_presence_watch(crate::nats_stub::bus_of(&b));
     crate::alert_pipeline::wait_until("the error about a second evaluator", || {
         log.text().contains("another alert-evaluator is running")
     })
@@ -1326,7 +1327,7 @@ async fn a_dropped_presence_watch_ends_its_task_and_its_subscription() {
     let nats = crate::nats_stub::NatsStub::start().await;
     let subscribed = || nats.subscriptions().iter().any(|s| s == PRESENCE_SUBJECT);
     let client = async_nats::connect(nats.url()).await.unwrap();
-    let watch = spawn_presence_watch(client);
+    let watch = spawn_presence_watch(crate::nats_stub::bus_of(&client));
     crate::alert_pipeline::wait_until("the watch to subscribe", subscribed).await;
     crate::alert_pipeline::wait_until("the watch to beat", || {
         !nats.published_on(PRESENCE_SUBJECT).is_empty()
