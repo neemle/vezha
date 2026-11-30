@@ -1099,31 +1099,37 @@ fn qa_the_position_guard_sees_an_early_test_module_in_a_two_item_method_file() {
     }
 }
 
-/// VEZHA-37 G1h QA (G1H-Q4): the four warnings that changed target keep their WHOLE call (fields, order, message to
-/// the last word). The runtime pins of the dev check the new target and only a PREFIX of the stuck-stream and the
-/// publish-bound messages (`agent stream dropped: a send to it`, the first words of the other), so a change of the rest of
-/// the text, which an operator's alert on the stuck-stream drop may match, survived every test (plants E01 and E03 of
-/// this QA). The text of each call, whitespace squeezed to one space, is stated here once; a rewording is a decision with
-/// an edit here and a line in the release note.
+/// VEZHA-37 G1h QA (G1H-Q4): the four warnings that changed target keep their WHOLE call: the fields in their order,
+/// and the message to the last character. The runtime pins of the dev check the new target and only a PREFIX of the
+/// stuck-stream and the publish-bound messages, so a change of the rest of the text, which an operator's alert on the
+/// stuck-stream drop may match, survived every test (plants E01 and E03 of this QA). A first form of this test squeezed
+/// the whitespace of the whole call and was blind to E03 (one more space BEFORE the backslash of a continued literal:
+/// that space is part of the message): so the skeleton of a call (its literals replaced by `".."`, whitespace squeezed)
+/// and the EVALUATED message (a backslash at the end of a line takes the line break and the indentation after it away,
+/// nothing else) are compared apart. A rewording is a decision with an edit here and a line in the release note.
 #[test]
 fn qa_the_four_moved_warnings_keep_their_whole_call() {
     let files = grpc_modes_production_files();
-    for (path, call) in [
+    for (path, skeleton, message) in [
         (
             "grpc_modes/hub_commands.rs",
-            r#"warn!( %server_id, generation, timeout_ms = self.agent_send_timeout_ms.load(Ordering::Relaxed), "agent stream dropped: a send to it found its channel full for the whole bound (the \ agent answers the transport's pings and has stopped reading its stream)", )"#,
+            "warn!( %server_id, generation, timeout_ms = self.agent_send_timeout_ms.load(Ordering::Relaxed), \"..\", )",
+            "agent stream dropped: a send to it found its channel full for the whole bound (the agent answers the transport's pings and has stopped reading its stream)",
         ),
         (
             "grpc_modes/hub_commands.rs",
-            r#"warn!( %command_id, %from_server_id, expected = %expected, suppressed, "command_result from wrong server_id; dropping", )"#,
+            "warn!( %command_id, %from_server_id, expected = %expected, suppressed, \"..\", )",
+            "command_result from wrong server_id; dropping",
         ),
         (
             "grpc_modes/hub_types.rs",
-            r#"warn!( what, total, bound_ms = bound.as_millis() as u64, pause_ms = pause_for.as_millis() as u64, "a publish held the agent stream for the whole bound (the server is wedged or down); \ it is dropped and these publishes of the agent streams pause", )"#,
+            "warn!( what, total, bound_ms = bound.as_millis() as u64, pause_ms = pause_for.as_millis() as u64, \"..\", )",
+            "a publish held the agent stream for the whole bound (the server is wedged or down); it is dropped and these publishes of the agent streams pause",
         ),
         (
             "grpc_modes/tunnel_guard.rs",
-            r#"warn!( session_id = %session_id, "TunnelGuard dropped outside a tokio runtime; entry not removed", )"#,
+            "warn!( session_id = %session_id, \"..\", )",
+            "TunnelGuard dropped outside a tokio runtime; entry not removed",
         ),
     ] {
         let text = files
@@ -1131,11 +1137,91 @@ fn qa_the_four_moved_warnings_keep_their_whole_call() {
             .find(|(candidate, _)| *candidate == path)
             .unwrap_or_else(|| panic!("the corpus holds {path}"))
             .1;
-        let squeezed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let calls = warn_calls(text);
+        let found = calls
+            .iter()
+            .filter(|(call_skeleton, call_message)| {
+                call_skeleton == skeleton && call_message == message
+            })
+            .count();
         assert_eq!(
-            squeezed.matches(call).count(),
-            1,
-            "{path} does not hold exactly one `{call}`"
+            found, 1,
+            "{path} does not hold exactly one `{skeleton}` with the message {message:?}; its warn! calls: {calls:#?}"
         );
     }
+    // the reader on planted text: a continued literal keeps the space before its backslash and loses the break and the
+    // indentation after it; an escaped quote does not end the literal; the skeleton squeezes the code around it
+    let planted = "warn!(\n        a,\n        b = %c,\n        \"one \\\n         two \\\"three\\\"  four\",\n    );\nwarn!(x, \"y\");\n";
+    assert_eq!(
+        warn_calls(planted),
+        vec![
+            (
+                "warn!( a, b = %c, \"..\", )".to_string(),
+                "one two \\\"three\\\"  four".to_string()
+            ),
+            ("warn!(x, \"..\")".to_string(), "y".to_string()),
+        ]
+    );
+}
+
+/// Every `warn!(..)` call of `text` as (its code with the string literals replaced by `".."` and the whitespace squeezed
+/// to one space, the evaluated text of its LAST string literal): the literals are read with their escapes left as
+/// written (only the continuation of a line is evaluated), the parentheses are matched outside literals.
+fn warn_calls(text: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut calls = Vec::new();
+    let mut at = 0;
+    while let Some(found) = text[char_offset(&chars, at)..].find("warn!(") {
+        let start = at + text[char_offset(&chars, at)..][..found].chars().count();
+        let mut i = start + "warn!(".chars().count();
+        let mut depth = 1;
+        let mut code = String::from("warn!(");
+        let mut message = String::new();
+        while depth > 0 && i < chars.len() {
+            let c = chars[i];
+            if c == '"' {
+                let mut literal = String::new();
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && chars.get(i + 1) == Some(&'\n') {
+                        i += 2;
+                        while i < chars.len() && chars[i].is_whitespace() {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if chars[i] == '\\' {
+                        literal.push('\\');
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        literal.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                i += 1;
+                code.push_str("\"..\"");
+                message = literal;
+                continue;
+            }
+            if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+            }
+            code.push(c);
+            i += 1;
+        }
+        calls.push((
+            code.split_whitespace().collect::<Vec<_>>().join(" "),
+            message,
+        ));
+        at = i;
+    }
+    calls
+}
+
+/// The byte offset of the `n`th char of `chars` in the text they came from.
+fn char_offset(chars: &[char], n: usize) -> usize {
+    chars[..n].iter().map(|c| c.len_utf8()).sum()
 }
