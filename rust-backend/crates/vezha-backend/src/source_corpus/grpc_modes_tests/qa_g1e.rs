@@ -1065,3 +1065,198 @@ fn glob_reexport_lines(text: &str) -> Vec<String> {
     }
     found
 }
+
+/// VEZHA-37 G1i QA (G1I-Q2): the visibility of the root's own `mod` declarations. A `mod x;` line widened to
+/// `pub(crate) mod x;` (plant X4 of the G1i QA: `pub(crate) mod hub_tunnels;`) passed every test of the tree: the audits
+/// above pin the items, the words and the glob lines of the children, never the word on the declaration of the child
+/// itself. A module word is no reach of a METHOD (an inherent method is reached through its type), but it names the
+/// module's path to the whole crate, and the next cut that puts a free item into a method file would then make it a name
+/// of the crate. Exactly one child module of the root is wider than private (`identity_rotation`, `pub(crate)`, as it
+/// always was), and every method and type file of the AgentHub cut is a plain `mod` (a later cut adds its line here).
+#[test]
+fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
+    let mods: Vec<String> = visibility_of_items(production_of("grpc_modes.rs"))
+        .into_iter()
+        .filter(|entry| entry.contains(" mod "))
+        .collect();
+    let wider: Vec<&str> = mods
+        .iter()
+        .filter(|entry| !entry.starts_with("private mod "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        wider,
+        vec!["pub(crate) mod identity_rotation"],
+        "a child module of the root with a visibility word that is not the audited one; all: {mods:?}"
+    );
+    for child in [
+        "agent_frames",
+        "agent_stream",
+        "command_waiter_guard",
+        "enrolment",
+        "eviction",
+        "hub_commands",
+        "hub_ingest",
+        "hub_publish",
+        "hub_tunnels",
+        "hub_types",
+        "nats_dispatch",
+        "policy",
+        "policy_wire",
+        "services",
+        "tunnel_guard",
+        "util",
+    ] {
+        assert!(
+            mods.contains(&format!("private mod {child}")),
+            "`mod {child};` is not a plain private declaration of the root: {mods:?}"
+        );
+    }
+    // the reader on planted text: the word is seen on a declaration, a spaced one and one under an attribute
+    let planted = "mod a;\npub(crate) mod b;\npub mod c;\npub(super) mod d;\n#[cfg(test)]\npub(crate) mod e;\n";
+    assert_eq!(
+        visibility_of_items(planted),
+        vec![
+            "private mod a",
+            "pub mod c",
+            "pub(crate) mod b",
+            "pub(crate) mod e",
+            "pub(super) mod d"
+        ]
+    );
+}
+
+/// The ambient effects that the 11 methods of `hub_tunnels.rs` have never had and no other scan of the tree looks for
+/// (G1H-Q6 of the G1h QA: seven absence forms survive every gate; the G1i QA planted ten more and the same forms
+/// survived): the environment, the network, the file system, a child process, a thread or a task, a wall or monotonic
+/// clock, `unsafe`, a print, a swallowed `let _ =`. The text is read with comments and literals blanked, so a word in a
+/// message or a doc comment is no hit.
+fn ambient_effects(text: &str) -> Vec<&'static str> {
+    let blanked = blank_comments_and_literals(text);
+    [
+        "std::env",
+        "std::net",
+        "std::fs",
+        "std::process",
+        "std::thread",
+        "tokio::net",
+        "tokio::fs",
+        "tokio::process",
+        "tokio::spawn",
+        "tokio::task::spawn",
+        "task::spawn_blocking",
+        ".spawn(",
+        "block_on",
+        "SystemTime",
+        "Instant::now",
+        "unsafe",
+        "println!",
+        "eprintln!",
+        "dbg!",
+        "let _ =",
+    ]
+    .into_iter()
+    .filter(|word| blanked.contains(word))
+    .collect()
+}
+
+/// VEZHA-37 G1i QA (G1I-Q4): `grpc_modes/hub_tunnels.rs` holds code that touches nothing outside the hub: no environment
+/// read, network, file, process, thread, task, clock, `unsafe`, print or swallowed `let _ =`. The corpus scans of the tree
+/// know a few of these (`now_utc`, `Status::from_error`, the SQL and infra literals), and the plants of the G1i QA
+/// (`std::env::var`, `std::net::TcpStream`, `tokio::spawn`, `std::thread::sleep`, `let _ = std::fs::read`,
+/// `SystemTime::now`, `Instant::now`, `std::process::Command`, `eprintln!`, `unsafe`) passed all of them. The file has none
+/// today, so a hit is a decision. The blocks 5 and 6 of the split `impl AgentHub` (`d6` rest, trial of the G1i QA on the
+/// tree of main with O1b) hold six `Instant::now` (the monotonic clock of the send bound) and no other word of the list:
+/// when they join this file, `"Instant::now"` is removed from the list below with that reason.
+#[test]
+fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
+    assert_eq!(
+        ambient_effects(production_of("grpc_modes/hub_tunnels.rs")),
+        Vec::<&str>::new(),
+        "grpc_modes/hub_tunnels.rs touches something outside the hub"
+    );
+    // the reader on planted text: every form is found, a word in a literal or a comment is not
+    let planted = "fn f() { let _ = std::fs::read(\"x\"); std::env::var(\"A\"); tokio::spawn(async {}); \
+                   std::thread::sleep(d); SystemTime::now(); Instant::now(); unsafe { 1 }; eprintln!(\"x\"); \
+                   std::net::TcpStream::connect(a); std::process::Command::new(c); }";
+    let found = ambient_effects(planted);
+    for word in [
+        "let _ =",
+        "std::fs",
+        "std::env",
+        "tokio::spawn",
+        "std::thread",
+        "SystemTime",
+        "Instant::now",
+        "unsafe",
+        "eprintln!",
+        "std::net",
+        "std::process",
+    ] {
+        assert!(found.contains(&word), "`{word}` is not seen: {found:?}");
+    }
+    assert!(
+        ambient_effects("// std::env and \"std::net\" in a literal\nfn f() {}\n").is_empty(),
+        "a word in a comment or a literal is no hit"
+    );
+}
+
+/// The text between the braces of `head { .. }` in `text` (comments and literals blanked), `None` when `head` does not
+/// occur exactly once or the braces do not close.
+fn braced_body(text: &str, head: &str) -> Option<String> {
+    let blanked = blank_comments_and_literals(text);
+    if blanked.matches(head).count() != 1 {
+        return None;
+    }
+    let start = blanked.find(head)? + head.len();
+    let mut depth = 1;
+    for (offset, c) in blanked[start..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(blanked[start..start + offset].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// VEZHA-37 G1i QA (G1I-Q3): the fields of `struct AgentHub` have NO visibility word (private to `grpc_modes`: the method
+/// files are its descendants and see them, nothing else does). Every cut of the AgentHub split adds a child `impl AgentHub`
+/// that reads them, and a field made `pub(crate)` (plant X5 of the G1i QA) is no compile error and was in no list; the
+/// struct itself is `pub`, as it is. The `AgentHub` cut of step d8 moves the struct and its fields get `pub(super)` by
+/// the runbook's `sed` (the count checked): this test is then edited with it, to the exact list of those fields.
+#[test]
+fn qa_the_agent_hub_struct_keeps_its_fields_private() {
+    let root = production_of("grpc_modes.rs");
+    let body = braced_body(root, "pub struct AgentHub {")
+        .expect("the root holds exactly one `pub struct AgentHub {` with its closing brace");
+    assert_eq!(
+        visibility_word_lines(&body),
+        Vec::<String>::new(),
+        "a field of struct AgentHub carries a visibility word"
+    );
+    let fields = body
+        .lines()
+        .filter(|line| {
+            line.starts_with("    ")
+                && !line.starts_with("     ")
+                && line.contains(": ")
+                && line.trim_end().ends_with(',')
+        })
+        .count();
+    assert!(
+        fields >= 30,
+        "the reader found {fields} fields: it is not reading the struct (31 at G1i QA)"
+    );
+    // the reader on planted text
+    let planted = "pub struct AgentHub {\n    a: u8,\n    pub(crate) b: u8,\n    c: Vec<u8>,\n}\n";
+    let body = braced_body(planted, "pub struct AgentHub {").expect("the planted struct");
+    assert_eq!(visibility_word_lines(&body), vec!["pub(crate) b: u8,"]);
+    assert!(braced_body("pub struct AgentHub {\n a: u8,\n", "pub struct AgentHub {").is_none());
+    assert!(braced_body("x", "pub struct AgentHub {").is_none());
+}
