@@ -487,3 +487,11 @@ mod redis_golden_tests;
 
 #[cfg(test)]
 mod redis_golden_real_tests;
+
+/// VEZHA-36 O2b QA: the differential of the three call sites against the transcript of the code before O2b (the seam, the scripted server,
+/// the golden; see the header of the test file).
+#[cfg(test)]
+mod qa_o2b_seam;
+
+#[cfg(test)]
+mod qa_o2b_diff_tests;
