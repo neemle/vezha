@@ -345,3 +345,95 @@ fn the_attempt_bound_for_a_mail_outlasts_the_mailers_by_a_margin() {
         "the mailer is given `limits.delivery` as ITS bound"
     );
 }
+
+/// Where `needle` is written in the non-comment lines of the production sources (test modules, the stubs and the harnesses are not scanned).
+fn production_count(needle: &str) -> Vec<(String, usize)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, usize)>, needle: &str) {
+        for entry in std::fs::read_dir(dir).expect("read src") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(&path, out, needle);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let shown = path.to_string_lossy().replace('\\', "/");
+            let is_test = name.ends_with("_tests.rs")
+                || name == "tests.rs"
+                || name == "mail_stub.rs"
+                || name == "characterization.rs"
+                || shown.contains("/tests/");
+            if name.ends_with(".rs") && !is_test {
+                let n = std::fs::read_to_string(&path)
+                    .expect("read")
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .map(|l| l.matches(needle).count())
+                    .sum::<usize>();
+                if n > 0 {
+                    out.push((shown, n));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut out,
+        needle,
+    );
+    out
+}
+
+/// "Other modes build none": the dev's scan counts `compose_mailer(`, which the `notifications` mode does not call by name (it goes through
+/// `notification_mailer`), so a mailer built in another mode's arm (`let _ = notification_mailer(..)` in the alert evaluator: it would build an
+/// `SmtpMailer` and log `SMTP configured` in a process that never sends) passed every test (mutant B24 of this review). `notification_mailer(` is
+/// written exactly twice in production code: its definition and its ONE call, inside the `Notifications` arm of `spawn_aux_workers`.
+#[test]
+fn only_the_notifications_arm_calls_notification_mailer() {
+    let found = production_count("notification_mailer(");
+    let total: usize = found.iter().map(|(_, n)| *n).sum();
+    assert_eq!(total, 2, "the definition and one call: {found:?}");
+    assert!(
+        found
+            .iter()
+            .any(|(p, n)| p.ends_with("bootstrap/mail.rs") && *n == 1),
+        "{found:?}"
+    );
+    let modes = include_str!("../bootstrap/modes.rs");
+    let (before, arm) = modes
+        .split_once("ServiceMode::Notifications => {")
+        .expect("the Notifications arm of spawn_aux_workers");
+    // (the arm ends where the next `ServiceMode::` arm of the match begins, or at the wildcard)
+    let arm_end = arm.find("ServiceMode::").unwrap_or(arm.len());
+    assert!(
+        arm[..arm_end].contains("notification_mailer("),
+        "the call is in that arm"
+    );
+    // no other arm of the match (the arms before this one) builds a mailer either
+    assert!(
+        !before.contains("notification_mailer(") && !before.contains("compose_mailer("),
+        "a mode before the Notifications arm builds a mailer"
+    );
+}
+
+/// The two keys the per-address and per-domain caps of `send-otp` use read the stored text TRIMMED (Unicode white space included: a no-break
+/// space is trimmed by `str::trim` and refused by the sender's own untrimmed parse, which is why the keys trim first). Mutants B21 and B23 of
+/// this review (the key parses the untrimmed text) survived every test: a padded text read as "not a mailbox", so a padded copy of an address
+/// had a key of its own and the cap was open to it. The cases carry a display name and a `+tag`, where the parsed key and the fallback key differ.
+#[test]
+fn the_cap_keys_trim_unicode_white_space_round_a_stored_address() {
+    let plain = crate::http::notifications::email_verify_address_key("Ops+tag@Vezha.Test");
+    for pad in ["\u{a0}", "\u{2003}", "\u{3000}", " ", "\u{a0} \u{2003}"] {
+        let padded = format!("{pad}Some Name <Ops+tag@Vezha.Test>{pad}");
+        assert_eq!(
+            crate::verification_mail_guard::recipient_domain_key(&padded).as_deref(),
+            Some("vezha.test"),
+            "domain key of {padded:?}"
+        );
+        assert_eq!(
+            crate::http::notifications::email_verify_address_key(&padded),
+            plain,
+            "verify key of {padded:?}"
+        );
+    }
+}
