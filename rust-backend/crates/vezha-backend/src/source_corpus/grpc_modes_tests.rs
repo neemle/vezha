@@ -641,6 +641,17 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ("grpc_modes/hub_types.rs", "struct TunnelRelayCounters"),
         ("grpc_modes/hub_types.rs", "struct PublishGate"),
         ("grpc_modes/hub_types.rs", "struct ClosedBatchInFlight"),
+        // the items that waited for the O1b merge stand in `hub_types.rs` and the new `cleanup.rs` since G1j (step d1-rest)
+        ("grpc_modes/hub_types.rs", "struct Registration"),
+        (
+            "grpc_modes/hub_types.rs",
+            "fn tunnel_out_requires_owner_from(",
+        ),
+        ("grpc_modes/hub_types.rs", "async fn publish_closed_batch("),
+        ("grpc_modes/hub_types.rs", "fn log_session_id("),
+        ("grpc_modes/cleanup.rs", "pub(crate) struct StreamCleanup"),
+        ("grpc_modes/cleanup.rs", "struct CleanupParts"),
+        ("grpc_modes/cleanup.rs", "impl Drop for StreamCleanup"),
         ("grpc_modes/eviction.rs", "struct EvictionLog"),
         ("grpc_modes/eviction.rs", "enum FlapVerdict"),
         ("grpc_modes/eviction.rs", "fn session_evicted_message("),

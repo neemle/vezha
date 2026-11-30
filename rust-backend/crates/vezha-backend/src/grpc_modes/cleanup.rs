@@ -88,3 +88,6 @@ impl Drop for StreamCleanup {
         }
     }
 }
+
+#[cfg(test)]
+mod qa_g1j_cleanup_target_tests;

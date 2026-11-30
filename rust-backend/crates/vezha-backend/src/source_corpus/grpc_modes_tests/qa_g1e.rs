@@ -662,10 +662,11 @@ fn assert_type_file(path: &str, items: &[&str], words: &[&str]) {
     );
 }
 
-/// `grpc_modes/hub_types.rs`: 60 items, the value types, constants, error kinds and counters of the hub (all but the ones
-/// that wait for O1b: `Registration`, `tunnel_out_requires_owner_from`, `split_tunnel_out_subject`, `publish_closed_batch`;
-/// `log_session_id` also stayed, next to O1b's deleted function). 18 items, 44 fields and 7 methods got `pub(super)`
-/// from the compiler (69 words); every other word is one the item had in the root (`pub` 22, `pub(crate)` 33).
+/// `grpc_modes/hub_types.rs`: 64 items, the value types, constants, error kinds and counters of the hub: the 60 of G1h
+/// and, since G1j (step d1-rest), the four that waited for the O1b merge (`Registration`, `tunnel_out_requires_owner_from`,
+/// `log_session_id`, `publish_closed_batch`; `split_tunnel_out_subject` is in `nats_dispatch.rs` since O1b). 18 items, 44
+/// fields and 7 methods got `pub(super)` from the compiler in G1h (69 words), and 4 items and the 5 fields of `Registration`
+/// in G1j (9 more: 78); every other word is one the item had in the root (`pub` 22, `pub(crate)` 33): 133 in all.
 #[test]
 fn qa_the_hub_types_file_has_the_audited_visibility() {
     assert_type_file(
@@ -732,6 +733,11 @@ fn qa_the_hub_types_file_has_the_audited_visibility() {
             "pub(super) struct ClosedBatchInFlight",
             "private impl",
             "private impl",
+            // VEZHA-37 G1j (step d1-rest): the items that waited for the O1b merge
+            "pub(super) struct Registration",
+            "pub(super) fn tunnel_out_requires_owner_from",
+            "pub(super) fn log_session_id",
+            "pub(super) fn publish_closed_batch",
         ],
         &[
             "pub cancel: tokio_util::sync::CancellationToken,",
@@ -858,6 +864,43 @@ fn qa_the_hub_types_file_has_the_audited_visibility() {
             "pub(super) type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;",
             "pub(super) type CommandWaiter = (Uuid, StreamGeneration, oneshot::Sender<grpc::CommandResult>);",
             "pub(super) wake: Notify,",
+            // VEZHA-37 G1j (step d1-rest): `Registration` with its five fields (the fourth `generation` line above is its
+            // own), `tunnel_out_requires_owner_from`, `log_session_id`, `publish_closed_batch`: 9 words, all the compiler's
+            "pub(super) struct Registration {",
+            "pub(super) generation: StreamGeneration,",
+            "pub(super) tx: AgentTx,",
+            "pub(super) cancel: tokio_util::sync::CancellationToken,",
+            "pub(super) progress: Arc<AtomicU64>,",
+            "pub(super) nats: Option<crate::SharedBus>,",
+            "pub(super) fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {",
+            "pub(super) fn log_session_id(session_id: &str) -> String {",
+            "pub(super) async fn publish_closed_batch(",
+        ],
+    );
+}
+
+/// `grpc_modes/cleanup.rs` (VEZHA-37 G1j, step d1-rest): the stream cleanup guard and its parts, 5 items (`StreamCleanup`
+/// and `CleanupParts`, their three `impl` blocks: `CleanupParts` runs the cleanup, `StreamCleanup` makes and runs the guard,
+/// `Drop for StreamCleanup` runs it for a stream task that ended without it). `StreamCleanup` is `pub(crate)` (reached by
+/// its path `crate::grpc_modes::StreamCleanup` through the root's `pub(crate) use cleanup::*;`, as the stream service and the
+/// hub tests do), `CleanupParts` is private to the file; the three words are the ones the items had in the root, and the
+/// compiler named NO word for this file.
+#[test]
+fn qa_the_cleanup_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/cleanup.rs",
+        &[
+            "private use super",
+            "pub(crate) struct StreamCleanup",
+            "private struct CleanupParts",
+            "private impl",
+            "private impl",
+            "private impl",
+        ],
+        &[
+            "pub(crate) async fn run(mut self) -> bool {",
+            "pub(crate) fn new(",
+            "pub(crate) struct StreamCleanup {",
         ],
     );
 }
@@ -980,6 +1023,7 @@ fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
         sorted(vec![
             "#[cfg(test)] pub(crate) use policy_probes::*;",
             "pub(crate) use agent_stream::*;",
+            "pub(crate) use cleanup::*;",
             "pub(crate) use enrolment::*;",
             "pub(crate) use hub_types::*;",
             "pub(crate) use nats_dispatch::*;",

@@ -516,7 +516,17 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
                 "SweptTunnels",
                 "TunnelOutVerdict",
                 "ClosedBatchInFlight",
+                // VEZHA-37 G1j (step d1-rest): the four items that waited for the O1b merge
+                "Registration",
+                "tunnel_out_requires_owner_from",
+                "log_session_id",
+                "publish_closed_batch",
             ],
+        ),
+        // VEZHA-37 G1j (step d1-rest): the fourth glob of the hub's types, `pub(crate) use cleanup::*;`
+        (
+            "grpc_modes/cleanup.rs",
+            vec!["StreamCleanup", "CleanupParts"],
         ),
         (
             "grpc_modes/eviction.rs",
@@ -550,7 +560,8 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
             );
         }
         let count = match child {
-            "grpc_modes/hub_types.rs" => 49,
+            "grpc_modes/hub_types.rs" => 53,
+            "grpc_modes/cleanup.rs" => 2,
             "grpc_modes/eviction.rs" => 5,
             _ => 3,
         };
@@ -959,12 +970,17 @@ fn qa_the_hub_ingest_file_makes_no_event() {
 
 /// The type files of step d1 (VEZHA-37 G1h): `hub_types.rs` holds ONE event, the `warn!` of `PublishGate::run` (`a publish
 /// held the agent stream for the whole bound`), `tunnel_guard.rs` ONE, the `warn!` of the `Drop` of `TunnelGuard`
-/// (`TunnelGuard dropped outside a tokio runtime; entry not removed`), `eviction.rs` none, in no other form.
+/// (`TunnelGuard dropped outside a tokio runtime; entry not removed`), `eviction.rs` none, in no other form. Since G1j
+/// (step d1-rest) `hub_types.rs` holds THREE: the two `warn!` of `publish_closed_batch` (the closed messages of an ended
+/// agent stream failed, or took too long) came with it, and the new `cleanup.rs` ONE, the `warn!` of the `Drop` of
+/// `StreamCleanup` (`agent stream task ended without its cleanup`). (The name is the one of G1h: a renamed test is a
+/// removed and an added one in the sorted list.)
 #[test]
 fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
-    assert_no_event_but_the_listed_calls("grpc_modes/hub_types.rs", 0, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_types.rs", 0, 3, 0, 0);
     assert_no_event_but_the_listed_calls("grpc_modes/tunnel_guard.rs", 0, 1, 0, 0);
     assert_no_event_but_the_listed_calls("grpc_modes/eviction.rs", 0, 0, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/cleanup.rs", 0, 1, 0, 0);
 }
 
 /// `hub_commands.rs` (step d4): the two `warn!` calls of the release note, no other event in any form: `agent stream
@@ -1034,6 +1050,38 @@ fn qa_the_hub_registration_file_makes_no_event_but_the_seven_calls_of_the_releas
                 "agent stream ended after a newer stream replaced it (or after it was removed); the hub keeps the current registration",
             ),
         ],
+    );
+}
+
+/// VEZHA-37 G1j (step d1-rest): the three events that came with the items that waited for the O1b merge keep their WHOLE
+/// call, in the form of the tables above: the two `warn!` of `publish_closed_batch` (now in `hub_types.rs`) and the `warn!`
+/// of the `Drop` of `StreamCleanup` (now in `cleanup.rs`). The target of the cleanup's warning is pinned at runtime by
+/// `qa_g1j_cleanup_target_tests` (a guard dropped before its stream ended); the two closed-batch warnings need a NATS
+/// client that fails or stalls and stand on this table and on the file text test of `qa_g1h_types_target_tests`.
+#[test]
+fn qa_the_events_of_the_d1_rest_items_keep_their_whole_call() {
+    assert_events_keep_their_whole_call(
+        "grpc_modes/hub_types.rs",
+        &[
+            (
+                "warn!",
+                "warn!( %server_id, sessions = sessions.len(), \"..\", )",
+                "publishing the closed messages of an ended agent stream failed (NATS connection closed); the browser nodes of the rest give up on their own",
+            ),
+            (
+                "warn!",
+                "warn!( %server_id, sessions = sessions.len(), bound_secs = TUNNEL_CLOSED_PUBLISH_BOUND.as_secs(), \"..\", )",
+                "publishing the closed messages of an ended agent stream took too long; the browser nodes of the rest give up on their own",
+            ),
+        ],
+    );
+    assert_events_keep_their_whole_call(
+        "grpc_modes/cleanup.rs",
+        &[(
+            "warn!",
+            "warn!( %server_id, generation, \"..\", )",
+            "agent stream task ended without its cleanup (a panic, or the task was dropped): the drop guard runs it",
+        )],
     );
 }
 
