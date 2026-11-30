@@ -270,6 +270,8 @@ mod nats_o1b_golden_tests;
 #[cfg(test)]
 mod nats_qa_tests;
 #[cfg(test)]
+mod nats_start_golden_tests;
+#[cfg(test)]
 mod nats_registry_sealer_tests;
 #[cfg(test)]
 mod nats_stub;
