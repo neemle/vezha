@@ -44,12 +44,16 @@ enum Act {
 }
 
 type Script = std::sync::Arc<dyn Fn(&[Vec<u8>]) -> Act + Send + Sync>;
+/// A command as received: its arguments, as bytes.
+type Command = Vec<Vec<u8>>;
+/// The model's keyspace: key -> (value, the second it expires at).
+type Store = HashMap<Vec<u8>, (Vec<u8>, Option<u64>)>;
 
 struct St {
     script: Script,
-    cmds: std::sync::Mutex<Vec<Vec<Vec<u8>>>>,
+    cmds: std::sync::Mutex<Vec<Command>>,
     handshakes: std::sync::Mutex<Vec<String>>,
-    store: std::sync::Mutex<HashMap<Vec<u8>, (Vec<u8>, Option<u64>)>>,
+    store: std::sync::Mutex<Store>,
     clock: std::sync::atomic::AtomicU64,
     conns: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     accepted: std::sync::atomic::AtomicUsize,
@@ -153,7 +157,7 @@ impl Srv {
             .fetch_add(seconds, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn commands(&self) -> Vec<Vec<Vec<u8>>> {
+    fn commands(&self) -> Vec<Command> {
         self.st.cmds.lock().unwrap().clone()
     }
 }
@@ -322,7 +326,7 @@ fn show_arg(arg: &[u8]) -> String {
     }
 }
 
-fn show_cmds(cmds: &[Vec<Vec<u8>>]) -> String {
+fn show_cmds(cmds: &[Command]) -> String {
     let all: Vec<String> = cmds
         .iter()
         .map(|c| c.iter().map(|a| show_arg(a)).collect::<Vec<_>>().join(" "))
@@ -503,8 +507,8 @@ fn replies() -> Vec<(&'static str, Act)> {
 
 // ------------------------------------------------------------------------------------------------- the runners
 
-fn bound<F: std::future::Future>(f: F) -> impl std::future::Future<Output = Option<F::Output>> {
-    async { tokio::time::timeout(Duration::from_secs(12), f).await.ok() }
+async fn bound<F: std::future::Future>(f: F) -> Option<F::Output> {
+    tokio::time::timeout(Duration::from_secs(12), f).await.ok()
 }
 
 async fn write_case(id: &str, bytes: usize, act: Act) -> String {

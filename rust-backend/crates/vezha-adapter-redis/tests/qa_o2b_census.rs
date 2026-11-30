@@ -114,11 +114,11 @@ fn test_files(all: &BTreeSet<String>) -> BTreeSet<String> {
             if !out_of_line {
                 continue;
             }
-            if let Some(child) = child_of(&rel, &name, all) {
-                if gated || inside_test {
-                    tests.insert(child.clone());
-                    work.push((child, true));
-                }
+            if let Some(child) = child_of(&rel, &name, all)
+                && (gated || inside_test)
+            {
+                tests.insert(child.clone());
+                work.push((child, true));
             }
         }
     }
