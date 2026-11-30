@@ -103,7 +103,7 @@ impl Kind {
 struct RigState {
     hub: Arc<AgentHub>,
     server: Uuid,
-    nats: Option<async_nats::Client>,
+    nats: Option<crate::SharedBus>,
     relays_ended: Arc<AtomicUsize>,
 }
 
@@ -525,7 +525,7 @@ async fn relayed() -> Relayed {
     let http = SocketServer::start(router(RigState {
         hub: browser_hub.clone(),
         server,
-        nats: Some(async_nats::connect(stub.url()).await.expect("browser NATS")),
+        nats: Some(crate::nats_stub::connect_bus(&stub.url()).await),
         relays_ended: relays_ended.clone(),
     }))
     .await;

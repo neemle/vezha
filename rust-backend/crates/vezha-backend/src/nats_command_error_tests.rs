@@ -97,7 +97,7 @@ async fn client_without_reconnect(url: &str) -> async_nats::Client {
 type Outcome = Result<axum::Json<crate::CommandResultDto>, crate::ApiError>;
 
 async fn command(nats: &async_nats::Client, params: HashMap<String, String>) -> Outcome {
-    crate::execute_command_via_nats(nats, Uuid::new_v4(), 5, params).await
+    crate::execute_command_via_nats(&crate::nats_stub::bus_of(nats), Uuid::new_v4(), 5, params).await
 }
 
 fn failure(result: Outcome) -> crate::ApiError {
@@ -211,10 +211,15 @@ async fn ingress_node(
     hub: std::sync::Arc<crate::grpc_modes::AgentHub>,
     server: Uuid,
 ) -> tokio::task::JoinHandle<()> {
-    use futures_util::StreamExt;
+    // (VEZHA-36 O1b: the node's listener is a subscription of a bus, whose sealer opens the command, and the REAL handler
+    // `handle_nats_command` answers on the bus, the way the ingress mode does)
     let client = async_nats::connect(stub.url()).await.expect("connect");
+    let bus = crate::nats_stub::bus_of(&client);
     let subject = format!("vezha.cmd.{server}");
-    let mut sub = client.subscribe(subject.clone()).await.expect("subscribe");
+    let mut sub = bus
+        .subscribe(&vezha_application::SubjectPattern::new(subject.clone()).expect("a subject"))
+        .await
+        .expect("subscribe");
     client.flush().await.expect("flush");
     crate::alert_pipeline::wait_until("the ingress subscription", || {
         stub.subscriptions().contains(&subject)
@@ -222,7 +227,7 @@ async fn ingress_node(
     .await;
     tokio::spawn(async move {
         while let Some(msg) = sub.next().await {
-            crate::grpc_modes::handle_nats_command_with(None, &hub, server, msg, &client).await;
+            crate::grpc_modes::handle_nats_command(&hub, server, msg, &bus).await;
         }
     })
 }
@@ -231,7 +236,12 @@ async fn relayed(nats: &async_nats::Client, server: Uuid) -> crate::ApiError {
     failure(
         tokio::time::timeout(
             Duration::from_secs(40),
-            crate::execute_command_via_nats(nats, server, 14, HashMap::new()),
+            crate::execute_command_via_nats(
+                &crate::nats_stub::bus_of(nats),
+                server,
+                14,
+                HashMap::new(),
+            ),
         )
         .await
         .expect("the answer ends the wait"),
@@ -343,7 +353,7 @@ async fn the_reply_of_an_ingress_node_without_the_field_is_still_a_domain_failur
     });
     let business = async_nats::connect(stub.url()).await.expect("connect");
     let axum::Json(result) =
-        crate::execute_command_via_nats(&business, Uuid::new_v4(), 14, HashMap::new())
+        crate::execute_command_via_nats(&crate::nats_stub::bus_of(&business), Uuid::new_v4(), 14, HashMap::new())
             .await
             .expect("a reply with no `transport_error` is an answer, not a transport failure");
     assert!(!result.success);

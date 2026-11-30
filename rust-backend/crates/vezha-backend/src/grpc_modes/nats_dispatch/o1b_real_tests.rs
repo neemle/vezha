@@ -120,7 +120,7 @@ async fn real_nats_golden_a_request_reaches_the_command_listener_and_its_answer_
 #[ignore = "needs a real NATS server (VEZHA_TEST_NATS_URL)"]
 fn real_nats_golden_keyed_a_request_and_its_answer_cross_a_real_server_sealed() {
     run_child(
-        "grpc_modes::nats_dispatch::o1b_real_tests::child::keyed_request_and_answer",
+        "grpc_modes::nats_dispatch::o1b_real_tests::child::real_nats_keyed_request_and_answer",
         &[],
     );
 }
@@ -202,7 +202,7 @@ mod child {
     /// answers sealed for the inbox, and the requester takes it; an unkeyed raw responder's plain answer is ignored.
     #[tokio::test]
     #[ignore = "needs a real NATS server (VEZHA_TEST_NATS_URL), run in a child process by the parent test"]
-    async fn keyed_request_and_answer() {
+    async fn real_nats_keyed_request_and_answer() {
         if !child_prelude() {
             return;
         }

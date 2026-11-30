@@ -34,7 +34,7 @@ async fn fire(w: &World, group: &AlertRuleGroup) {
     fire_group_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         group,
         &[&breach],
         w.id("server_id"),

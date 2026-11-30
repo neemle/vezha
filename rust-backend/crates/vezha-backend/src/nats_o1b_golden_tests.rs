@@ -34,13 +34,15 @@ use crate::nats_stub::{NatsStub, Published};
 
 /// What the call sites hold and how a test makes it (the seam of the golden).
 pub(crate) mod seam {
+    use std::sync::Arc;
+
     use crate::grpc_modes::AgentHub;
     use crate::nats_auth::NatsAuth;
-    use crate::nats_stub::{NatsStub, message};
+    use crate::nats_stub::{NatsStub, bus_of, bus_with_auth, deliver, sync};
     use uuid::Uuid;
 
-    /// The handle the call sites take: today the client itself.
-    pub(crate) type Nats = async_nats::Client;
+    /// The handle the call sites take. O1b DIFFERENCE: the port (`Arc<dyn EventBus>` over the real client), before it the client.
+    pub(crate) type Nats = crate::SharedBus;
 
     /// A handle connected to the stub.
     pub(crate) async fn connect(stub: &NatsStub) -> Nats {
@@ -49,7 +51,7 @@ pub(crate) mod seam {
 
     /// A handle connected to the server at `url` (a stub, or the real server of the real-NATS tests).
     pub(crate) async fn connect_url(url: &str) -> Nats {
-        async_nats::connect(url).await.expect("connect to the server")
+        bus_of(&async_nats::connect(url).await.expect("connect to the server"))
     }
 
     /// The `Option` the listeners and the hub take.
@@ -57,38 +59,43 @@ pub(crate) mod seam {
         Some(nats.clone())
     }
 
-    /// The command listener's handler fed ONE message as the wire gave it (`wire` is the payload bytes, an envelope or not),
-    /// under the authentication `auth` (`None`: an unkeyed node).
+    /// The command listener fed ONE message as the wire gave it (`wire` is the payload bytes, an envelope or not), on a node with the
+    /// authentication `auth` (`None`: an unkeyed node). O1b DIFFERENCE: the message goes through a real subscription of a bus (which
+    /// opens or drops it) into `handle_nats_command`, as the listener loop does; before, the handler opened it itself.
     pub(crate) async fn drive_command(
-        auth: Option<&NatsAuth>,
+        auth: Option<Arc<NatsAuth>>,
         hub: &AgentHub,
         server: Uuid,
         subject: &str,
         reply: Option<&str>,
         wire: Vec<u8>,
-        nats: &Nats,
+        stub: &NatsStub,
     ) {
-        crate::grpc_modes::handle_nats_command_with(
-            auth,
-            hub,
-            server,
-            message(subject, reply, wire),
-            nats,
-        )
-        .await;
+        let client = async_nats::connect(stub.url()).await.expect("connect");
+        let bus = bus_with_auth(&client, auth);
+        if let Some(msg) = deliver(&bus, stub, subject, reply, &wire).await {
+            crate::grpc_modes::handle_nats_command(hub, server, msg, &bus).await;
+            // the answer is QUEUED by the bus: it has reached the stub when a marker published after it has (the client is dropped
+            // with this function, and a queued message of a dropped client is not promised)
+            sync(&bus, stub).await;
+        }
     }
 
-    /// The tunnel listener's handler fed ONE message as the wire gave it.
+    /// The tunnel listener fed ONE message as the wire gave it (the same way).
     pub(crate) async fn drive_tunnel(
-        auth: Option<&NatsAuth>,
+        auth: Option<Arc<NatsAuth>>,
         hub: &AgentHub,
         server: Uuid,
         subject: &str,
         wire: Vec<u8>,
-        nats: &Nats,
+        stub: &NatsStub,
     ) {
-        crate::grpc_modes::handle_nats_tunnel_with(auth, hub, server, message(subject, None, wire), nats)
-            .await;
+        let client = async_nats::connect(stub.url()).await.expect("connect");
+        let bus = bus_with_auth(&client, auth);
+        if let Some(msg) = deliver(&bus, stub, subject, None, &wire).await {
+            crate::grpc_modes::handle_nats_tunnel(hub, server, msg, &bus).await;
+            sync(&bus, stub).await;
+        }
     }
 }
 
@@ -190,8 +197,9 @@ async fn golden_the_stop_guard_publishes_an_empty_message_on_its_subject_when_dr
     let nats = seam::connect(&stub).await;
     let server = Uuid::new_v4();
     let subject = format!("vezha.tunnel.{server}.to-agent.sess-stop.stop-terminal");
-    drop(AgentStopOnDrop::nats(&nats, subject.clone()));
-    let mut disarmed = AgentStopOnDrop::nats(&nats, "vezha.tunnel.x.to-agent.sess-quiet.stop-terminal".to_string());
+    // (O1b DIFFERENCE, the seam: the guard takes the server, the session and the kind, and the registry builds the subject)
+    drop(AgentStopOnDrop::nats(&nats, server, "sess-stop", "stop-terminal"));
+    let mut disarmed = AgentStopOnDrop::nats(&nats, Uuid::new_v4(), "sess-quiet", "stop-terminal");
     disarmed.disarm();
     drop(disarmed);
     wait_published(&stub, "vezha.tunnel.", 1).await;
@@ -287,7 +295,7 @@ mod child {
             .await
         );
         assert!(handle_ws_text_to_nats(&nats, server, session, "terminal", &String::from_utf8(resize_json()).unwrap()).await);
-        crate::http::ws_terminal::AgentStopOnDrop::nats(&nats, format!("{base}.stop-terminal"));
+        crate::http::ws_terminal::AgentStopOnDrop::nats(&nats, server, session, "stop-terminal");
         wait_published(&stub, "vezha.tunnel.", 3).await;
         let sent = stub.published_on("vezha.tunnel.");
         let expect: [(&str, Vec<u8>); 3] = [
@@ -331,12 +339,15 @@ mod child {
 // the connect of a process, against what is at the other end (F1 of the Redis slice, for NATS)
 // ---------------------------------------------------------------------------------------------
 
-/// How long the CALLER is held by `connect_nats_with_backoff` with the production pauses, in VIRTUAL time (the pauses and the
-/// client's own timeouts run on the tokio clock; the sockets are real): the old code does not return before the four attempts and
-/// their pauses (1 + 2 + 5 + 10 s) are used up, whatever the other end does.
+/// How long the CALLER is held by the composition of the process's bus, in REAL time. The code before O1b (`connect_nats_with_backoff`,
+/// four attempts with pauses of 1, 2, 5 and 10 s after each) held it 18.0 s against a refused port, 19.0 s against an unresolvable
+/// host and 38.0 s against a blackholed address or a server that accepts and never answers (measured in real time on the old code;
+/// the virtual-time version of these golden tests, green on it, is in the commit `golden of the backend's NATS call sites`), and a
+/// server that came up later was never used. O1b DIFFERENCE, every number below: the composition returns after the first outcome or
+/// the bound of one attempt (2.5 s at most) with a bus that connects by itself.
 mod connect {
     use super::*;
-    use crate::bootstrap::config::{NATS_CONNECT_BACKOFF_SECS, connect_nats_with_backoff};
+    use crate::bootstrap::bus::compose_bus;
     use crate::nats_auth::NatsSettings;
     use std::sync::{Arc, Mutex};
     use tokio::net::{TcpListener, TcpSocket};
@@ -348,30 +359,25 @@ mod connect {
         }
     }
 
-    async fn virtual_took(url: String) -> (bool, Duration) {
-        let started = tokio::time::Instant::now();
-        let connected = connect_nats_with_backoff(&settings(url), &NATS_CONNECT_BACKOFF_SECS)
-            .await
-            .is_some();
-        (connected, started.elapsed())
+    /// `(a bus that is configured, how long the composition took)`.
+    async fn took(url: String) -> (bool, Duration) {
+        let started = std::time::Instant::now();
+        let composed = compose_bus(&settings(url)).await;
+        (composed.bus.is_configured(), started.elapsed())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn golden_a_refused_port_holds_the_start_for_all_the_pauses_and_ends_with_no_client() {
+    #[tokio::test]
+    async fn golden_a_refused_port_starts_at_once_with_a_bus_that_is_configured_and_not_connected() {
         let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
-        let (connected, took) = virtual_took(format!("nats://127.0.0.1:{port}")).await;
-        assert!(!connected);
-        // O1b DIFFERENCE: the bus is bound by one attempt and connects in the background
-        assert!(
-            took >= Duration::from_secs(18),
-            "refused: {took:?}: four attempts, then the pauses of 1, 2, 5 and 10 s"
-        );
+        let (configured, took) = took(format!("nats://127.0.0.1:{port}")).await;
+        assert!(configured, "a server that is down is not 'no NATS': the bus is there and retries");
+        assert!(took < Duration::from_millis(1500), "refused: {took:?} (before O1b: 18.0 s)");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn golden_a_server_that_accepts_and_never_answers_holds_the_start_for_the_attempts_and_the_pauses() {
+    #[tokio::test]
+    async fn golden_a_server_that_accepts_and_never_answers_starts_within_the_bound_of_one_attempt() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let held = Arc::new(Mutex::new(Vec::new()));
@@ -381,18 +387,17 @@ mod connect {
                 keep.lock().unwrap().push(stream);
             }
         });
-        let (connected, took) = virtual_took(format!("nats://{addr}")).await;
+        let (configured, took) = took(format!("nats://{addr}")).await;
         acceptor.abort();
-        assert!(!connected);
-        // O1b DIFFERENCE: the bus is bound by one attempt and connects in the background
+        assert!(configured);
         assert!(
-            took >= Duration::from_secs(18 + 4 * 5),
-            "mute: {took:?}: four handshakes of 5 s each, then the pauses (38 s)"
+            took >= Duration::from_millis(1900) && took < Duration::from_millis(3500),
+            "mute: {took:?} (before O1b: 38.0 s)"
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn golden_a_blackholed_address_holds_the_start_for_the_attempts_and_the_pauses() {
+    #[tokio::test]
+    async fn golden_a_blackholed_address_starts_within_the_bound_of_one_attempt() {
         // a listener whose accept queue is full: the next SYN is dropped (Linux)
         let socket = TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -409,31 +414,31 @@ mod connect {
                 fillers.push(stream);
             }
         }
-        let (connected, took) = virtual_took(format!("nats://{addr}")).await;
+        let (configured, took) = took(format!("nats://{addr}")).await;
         drop(fillers);
         drop(listener);
-        assert!(!connected);
-        // O1b DIFFERENCE: the bus is bound by one attempt and connects in the background
+        assert!(configured);
         assert!(
-            took >= Duration::from_secs(18),
-            "blackholed: {took:?}: four attempts bounded by the client's 5 s, then the pauses"
+            took >= Duration::from_millis(1900) && took < Duration::from_millis(3500),
+            "blackholed: {took:?} (before O1b: 38.0 s)"
         );
     }
 
     #[tokio::test]
-    async fn golden_no_url_is_no_client_at_once_and_a_server_that_is_there_is_a_client() {
+    async fn golden_no_url_is_a_disabled_bus_at_once_and_a_server_that_is_there_is_a_connected_one() {
         let started = std::time::Instant::now();
-        assert!(
-            connect_nats_with_backoff(&NatsSettings::default(), &NATS_CONNECT_BACKOFF_SECS)
-                .await
-                .is_none(),
-            "NATS_URL unset: no client"
-        );
+        let none = compose_bus(&NatsSettings::default()).await;
+        assert!(!none.bus.is_configured(), "NATS_URL unset: the disabled bus");
+        assert!(none.nats.is_none());
         assert!(started.elapsed() < Duration::from_secs(1));
         let stub = NatsStub::start().await;
         let started = std::time::Instant::now();
-        let client = connect_nats_with_backoff(&settings(stub.url()), &NATS_CONNECT_BACKOFF_SECS).await;
-        assert!(client.is_some(), "a server that is there: a client");
+        let composed = compose_bus(&settings(stub.url())).await;
+        assert!(composed.bus.is_configured(), "a server that is there: a bus");
+        assert!(
+            composed.nats.as_ref().is_some_and(|bus| bus.is_connected()),
+            "connected when the composition returns"
+        );
         assert!(started.elapsed() < Duration::from_secs(2), "no pause on a first-attempt success");
     }
 }

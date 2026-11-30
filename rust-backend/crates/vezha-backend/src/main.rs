@@ -256,6 +256,9 @@ mod metrics_t31_qa_tests;
 mod nats_auth;
 #[cfg(test)]
 mod nats_auth_tests;
+mod nats_calls;
+#[cfg(test)]
+mod bus_composition_tests;
 #[cfg(test)]
 mod nats_command_error_tests;
 #[cfg(test)]

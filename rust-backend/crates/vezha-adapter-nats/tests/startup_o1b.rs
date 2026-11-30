@@ -216,6 +216,80 @@ async fn a_server_that_starts_later_is_used_without_a_restart() {
     assert!(took < Duration::from_millis(2500), "{took:?}");
 }
 
+/// F2 of the O1a QA, in the plain tier: a server that floods the one subscription of a client with 90 000 messages (the client's
+/// channel holds 65 536 and drops the rest). The bus made by `connect` hears the client's `SlowConsumer` event, counts it and logs ONE
+/// warn; a bus built over somebody else's client could not (its real-server twin is `real_nats_startup.rs`).
+#[tokio::test]
+async fn a_subscription_that_overflows_is_counted_and_logged_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountWarns(Arc<AtomicUsize>);
+    impl tracing::Subscriber for CountWarns {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    let warns = Arc::new(AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(CountWarns(warns.clone()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let port = addr.port();
+                let (read, mut write) = stream.into_split();
+                let info = format!(
+                    "INFO {{\"server_id\":\"FLOOD\",\"server_name\":\"flood\",\"version\":\"2.10.0\",\"proto\":1,\"headers\":true,\"max_payload\":1048576,\"host\":\"127.0.0.1\",\"port\":{port}}}\r\n"
+                );
+                if write.write_all(info.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.starts_with("PING") {
+                        if write.write_all(b"PONG\r\n").await.is_err() {
+                            return;
+                        }
+                    } else if let Some(rest) = line.strip_prefix("SUB ") {
+                        // `SUB <subject> <sid>`: answer with a flood on that subscription
+                        let mut parts = rest.split(' ');
+                        let (subject, sid) = (parts.next().unwrap_or("x"), parts.next().unwrap_or("1"));
+                        let one = format!("MSG {subject} {sid} 1\r\nx\r\n");
+                        let flood = one.repeat(90_000);
+                        if write.write_all(flood.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let (bus, _) = connect(&format!("nats://{addr}")).await;
+    assert_eq!(bus.counters().slow_consumers, 0);
+    let _never_read = bus
+        .subscribe(&vezha_application::SubjectPattern::new("flood.subject").unwrap())
+        .await
+        .expect("subscribe");
+    let started = Instant::now();
+    while bus.counters().slow_consumers == 0 && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(bus.counters().slow_consumers > 0, "the loss was silent: the counter is 0");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(warns.load(Ordering::SeqCst), 1, "one warn for the whole flood");
+}
+
 #[tokio::test]
 async fn an_address_the_client_cannot_parse_is_an_error_at_once_and_names_no_value() {
     let started = Instant::now();

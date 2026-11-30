@@ -57,6 +57,7 @@ fn ports_over(settings: SmtpSettings) -> Arc<Ports> {
         identity,
         cache: crate::redis_stub::disabled_cache(),
         mailer: Arc::new(SmtpMailer::new(settings)),
+        bus: crate::nats_stub::disabled_bus(),
     })
 }
 
@@ -160,7 +161,7 @@ async fn mail_e2e_an_alert_mail_goes_through_the_worker_over_starttls() {
         stats.clone(),
         Sleeper::tokio(),
         None,
-        client,
+        crate::nats_stub::bus_of(&client),
         ports.mailer.clone(),
         None,
     ));

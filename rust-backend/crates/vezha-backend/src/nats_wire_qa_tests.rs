@@ -296,11 +296,13 @@ fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registr
     text.push_str(crate::source_corpus::MAIN);
     text.push_str(crate::source_corpus::GRPC_MODES_PRODUCTION);
     for file in [
+        // (`alert_pipeline.rs` is the TEST harness of the evaluator's pipeline: it names the telemetry subject for its stub)
         include_str!("alert_eval.rs"),
-        include_str!("alert_pipeline.rs"),
         include_str!("alert_window/presence_watch.rs"),
         include_str!("notify.rs"),
         include_str!("terminal_audit_mode.rs"),
+        include_str!("nats_calls.rs"),
+        include_str!("bootstrap/bus.rs"),
     ] {
         text.push_str(file);
     }
@@ -328,7 +330,8 @@ fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registr
         10,
         "ten families, eleven kinds (incident has two)"
     );
-    // not NATS subjects: the service-mode names of `ServiceMode::parse_mode_name`, the protobuf package of `include_proto!`
+    // not NATS subjects: the service-mode names of `ServiceMode::parse_mode_name`, the protobuf package of `include_proto!`, and the
+    // names of the database advisory locks of the metrics maintenance (`vezha.metrics.partitions`, `.rollup`, `.retention.<parent>`)
     let not_subjects: BTreeSet<String> = [
         "businessapi",
         "enrollment",
@@ -339,6 +342,7 @@ fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registr
         "auditexport",
         "dbmigrator",
         "v1",
+        "metrics",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -351,12 +355,34 @@ fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registr
         unknown.is_empty(),
         "a `\"vezha.<family>` literal the registry does not know (add a builder, a seal decision and a golden test): {unknown:?}; found {found:?}"
     );
-    // and the other way: every family of the registry is spelled somewhere (a family dropped from the code is noticed too)
-    for family in &known {
-        assert!(
-            found.contains(family) || family == "tunnel-mode",
-            "the registry has the family '{family}' but no literal of the source spells it (tunnel-mode is spelled by a prefix constant)"
-        );
+    // VEZHA-36 O1b (A2): NO file of the production source spells a family of the registry any more: the registry is the one place
+    // (`subjects/registry.rs`, the arch rule `infra-literal-nats` says the same for the layers; this is the census over the whole
+    // backend, the arch gate reads only the files it maps)
+    let spelled: Vec<&String> = found.iter().filter(|f| known.contains(*f)).collect();
+    assert!(
+        spelled.is_empty(),
+        "a production file spells a subject family of the registry (build it with `vezha_application::Subjects` in `nats_calls.rs`): {spelled:?}"
+    );
+    // and the callers: every kind of the registry is reached through a builder of `nats_calls.rs` (a kind nobody publishes or
+    // subscribes to any more is noticed: its seal decision is dead)
+    let callers = include_str!("nats_calls.rs");
+    for builder in [
+        "Subjects::cmd(",
+        "Subjects::config(",
+        "Subjects::tunnel_to_agent(",
+        "Subjects::tunnel_to_agent_all(",
+        "Subjects::tunnel_out(",
+        "Subjects::tunnel_out_session(",
+        "Subjects::tunnel_mode(",
+        "Subjects::tunnel_mode_session(",
+        "Subjects::telemetry_accepted(",
+        "Subjects::alert_rules_changed(",
+        "Subjects::presence(",
+        "Subjects::incident_started(",
+        "Subjects::incident_resolved(",
+        "Subjects::notification_request(",
+    ] {
+        assert!(callers.contains(builder), "nats_calls.rs never calls {builder}");
     }
     // the kinds list and the families agree in number
     assert_eq!(SubjectKind::ALL.len(), 11);

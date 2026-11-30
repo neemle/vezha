@@ -92,7 +92,7 @@ pub(crate) async fn ws_terminal(
     let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
-    let nats = state.nats_client.clone();
+    let nats = state.nats();
     let audit_input_policy = state.audit_input_policy;
     let unknown_mode_rows = state.metrics.unknown_mode_rows.clone();
     // The audit rows go to the cluster that OWNS the server (VEZHA-138): the typed lines of
@@ -207,7 +207,7 @@ pub(crate) async fn ws_vnc(
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
-    let nats = state.nats_client.clone();
+    let nats = state.nats();
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
     Ok(ws.on_upgrade(move |mut socket| async move {
@@ -332,7 +332,7 @@ pub(crate) async fn ws_docker_exec(
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let hub = state.agent_hub.clone();
-    let nats = state.nats_client.clone();
+    let nats = state.nats();
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let audited_id = audit_container_id(&container_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
@@ -367,7 +367,7 @@ pub(crate) async fn ws_docker_exec(
 
 pub(crate) async fn run_tunnel_session(
     hub: Arc<grpc_modes::AgentHub>,
-    nats: Option<async_nats::Client>,
+    nats: Option<SharedBus>,
     server_id: Uuid,
     socket: impl std::borrow::BorrowMut<WebSocket>,
     start_cmd: i32,
@@ -672,7 +672,7 @@ pub(crate) async fn handle_ws_text_to_local(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_tunnel_via_nats(
     hub: &grpc_modes::AgentHub,
-    nats: &async_nats::Client,
+    nats: &SharedBus,
     server_id: Uuid,
     socket: &mut WebSocket,
     kind: &str,
@@ -681,13 +681,11 @@ pub(crate) async fn run_tunnel_via_nats(
     start_payload: &[u8],
 ) {
     let session_id = Uuid::new_v4().to_string();
-    let out_subject = format!("vezha.tunnel-out.{session_id}.>");
-    let Ok(mut sub) = nats.subscribe(out_subject.clone()).await else {
+    let Ok(mut sub) = nats_calls::subscribe_tunnel_out(&**nats, &session_id).await else {
         let _ = socket.close().await;
         return;
     };
-    let start_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{start_kind}");
-    if nats_auth::publish(nats, start_subj, start_payload.to_vec())
+    if nats_calls::publish_to_agent(&**nats, server_id, &session_id, start_kind, start_payload.to_vec())
         .await
         .is_err()
     {
@@ -695,8 +693,7 @@ pub(crate) async fn run_tunnel_via_nats(
         let _ = socket.close().await;
         return;
     }
-    let stop_subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{stop_kind}");
-    let mut stop_guard = AgentStopOnDrop::nats(nats, stop_subj.clone());
+    let mut stop_guard = AgentStopOnDrop::nats(nats, server_id, &session_id, stop_kind);
     // counted by the dashboard until this function returns, however it ends (VEZHA-149)
     let _live_session = hub.track_remote_session(
         server_id,
@@ -710,10 +707,9 @@ pub(crate) async fn run_tunnel_via_nats(
         kind,
         socket,
         sub,
-        out_subject,
     )
     .await;
-    let _ = nats_auth::publish(nats, stop_subj, Vec::new()).await;
+    let _ = nats_calls::publish_to_agent(&**nats, server_id, &session_id, stop_kind, Vec::new()).await;
     stop_guard.disarm();
     if let Some(mut s) = final_sub {
         let _ = s.unsubscribe().await;
@@ -723,14 +719,13 @@ pub(crate) async fn run_tunnel_via_nats(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay_nats_loop(
     hub: &grpc_modes::AgentHub,
-    nats: &async_nats::Client,
+    nats: &SharedBus,
     server_id: Uuid,
     session_id: &str,
     kind: &str,
     socket: &mut WebSocket,
-    mut sub: async_nats::Subscriber,
-    out_subject: String,
-) -> Option<async_nats::Subscriber> {
+    mut sub: crate::nats_calls::BusSubscription,
+) -> Option<crate::nats_calls::BusSubscription> {
     // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
     ping_interval.tick().await;
@@ -752,8 +747,8 @@ pub(crate) async fn relay_nats_loop(
                 match msg {
                     Some(msg) => {
                         // VEZHA-174: see run_terminal_nats_with_audit
-                        // VEZHA-210: a frame that does not verify is dropped (one bounded warn)
-                        let Some(payload) = nats_auth::open(msg.subject.as_str(), &msg.payload) else { continue };
+                        // VEZHA-210: a frame that does not verify never gets here (the bus drops it, one bounded warn, counted)
+                        let payload = &msg.payload;
                         match hub.classify_tunnel_out(
                             msg.subject.as_str(), session_id, server_id, payload.len(),
                         ) {
@@ -782,7 +777,7 @@ pub(crate) async fn relay_nats_loop(
                         let delay = resub_backoff(resub_attempts);
                         resub_attempts += 1;
                         tokio::time::sleep(delay).await;
-                        match nats.subscribe(out_subject.clone()).await {
+                        match nats_calls::subscribe_tunnel_out(&**nats, session_id).await {
                             Ok(new_sub) => {
                                 sub = new_sub;
                                 last_rx_at = std::time::Instant::now();
@@ -805,7 +800,7 @@ pub(crate) async fn relay_nats_loop(
                     let delay = resub_backoff(resub_attempts);
                     resub_attempts += 1;
                     tokio::time::sleep(delay).await;
-                    match nats.subscribe(out_subject.clone()).await {
+                    match nats_calls::subscribe_tunnel_out(&**nats, session_id).await {
                         Ok(new_sub) => {
                             sub = new_sub;
                             last_rx_at = std::time::Instant::now();
@@ -841,7 +836,7 @@ pub(crate) fn resub_backoff(attempt: u32) -> std::time::Duration {
 }
 
 pub(crate) async fn handle_ws_to_nats(
-    nats: &async_nats::Client,
+    nats: &SharedBus,
     server_id: Uuid,
     session_id: &str,
     kind: &str,
@@ -858,8 +853,9 @@ pub(crate) async fn handle_ws_to_nats(
             } else {
                 kind
             };
-            let subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{suffix}");
-            nats_auth::publish(nats, subj, data.to_vec()).await.is_ok()
+            nats_calls::publish_to_agent(&**nats, server_id, session_id, suffix, data.to_vec())
+                .await
+                .is_ok()
         }
         Some(Ok(Message::Text(text))) => {
             handle_ws_text_to_nats(nats, server_id, session_id, kind, &text).await
@@ -870,7 +866,7 @@ pub(crate) async fn handle_ws_to_nats(
 }
 
 pub(crate) async fn handle_ws_text_to_nats(
-    nats: &async_nats::Client,
+    nats: &SharedBus,
     server_id: Uuid,
     session_id: &str,
     kind: &str,
@@ -879,21 +875,26 @@ pub(crate) async fn handle_ws_text_to_nats(
     if kind == "terminal" {
         if let Ok(r) = serde_json::from_str::<ResizeCommand>(text) {
             if r.action == "resize" {
-                let subj =
-                    format!("vezha.tunnel.{server_id}.to-agent.{session_id}.terminal-resize");
-                let _ = nats_auth::publish(nats, subj, text.as_bytes().to_vec()).await;
+                let _ = nats_calls::publish_to_agent(
+                    &**nats,
+                    server_id,
+                    session_id,
+                    "terminal-resize",
+                    text.as_bytes().to_vec(),
+                )
+                .await;
             }
         }
     } else {
-        let subj = format!("vezha.tunnel.{server_id}.to-agent.{session_id}.{kind}");
-        let _ = nats_auth::publish(nats, subj, text.as_bytes().to_vec()).await;
+        let _ = nats_calls::publish_to_agent(&**nats, server_id, session_id, kind, text.as_bytes().to_vec())
+            .await;
     }
     true
 }
 
 pub(crate) async fn run_docker_exec_session(
     hub: Arc<grpc_modes::AgentHub>,
-    nats: Option<async_nats::Client>,
+    nats: Option<SharedBus>,
     server_id: Uuid,
     container_id: String,
     socket: impl std::borrow::BorrowMut<WebSocket>,

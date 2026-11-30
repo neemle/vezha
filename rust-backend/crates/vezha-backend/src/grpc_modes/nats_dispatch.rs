@@ -47,7 +47,7 @@ pub(super) async fn publish_telemetry_to_redis(
 /// Serialises the protobuf sample as JSON with server_id and session metadata.
 pub(super) async fn publish_telemetry_to_nats(
     hub: &AgentHub,
-    nats: &Option<async_nats::Client>,
+    nats: &Option<crate::SharedBus>,
     server_id: Uuid,
     sample: &grpc::TelemetrySample,
 ) {
@@ -72,7 +72,7 @@ pub(super) async fn publish_telemetry_to_nats(
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop, the sample is stored
     hub.publish_to_nats_bounded("telemetry", async {
-        nats.publish("vezha.telemetry.accepted", bytes.into())
+        crate::nats_calls::publish_telemetry(&**nats, bytes)
             .await
             .is_ok()
     })
@@ -89,7 +89,7 @@ pub(super) async fn publish_telemetry_to_nats(
 /// change of subscription (rolling upgrade).
 pub(super) async fn relay_tunnel_to_nats(
     hub: &AgentHub,
-    nats: &Option<async_nats::Client>,
+    nats: &Option<crate::SharedBus>,
     (server_id, generation): (Uuid, StreamGeneration),
     session_id: &str,
     kind: &str,
@@ -103,11 +103,10 @@ pub(super) async fn relay_tunnel_to_nats(
     {
         return;
     }
-    let subject = format!("vezha.tunnel-out.{session_id}.{kind}.{server_id}");
     // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop; the frame is dropped
     if hub
         .publish_to_nats_bounded("tunnel frame", async {
-            crate::nats_auth::publish(nats, subject, data.to_vec())
+            crate::nats_calls::publish_tunnel_out(&**nats, session_id, kind, server_id, data.to_vec())
                 .await
                 .is_ok()
         })
@@ -120,7 +119,7 @@ pub(super) async fn relay_tunnel_to_nats(
 /// Runs in ingress mode: listens for command and tunnel requests from
 /// business-api via NATS, forwards them to the locally connected agent.
 pub(super) async fn run_nats_command_listener(
-    nats: Option<async_nats::Client>,
+    nats: Option<crate::SharedBus>,
     hub: Arc<AgentHub>,
     server_id: Uuid,
     cancel: tokio_util::sync::CancellationToken,
@@ -159,13 +158,12 @@ pub(super) async fn run_nats_command_listener(
 }
 
 async fn run_nats_cmd_sub(
-    nats: async_nats::Client,
+    nats: crate::SharedBus,
     hub: Arc<AgentHub>,
     server_id: Uuid,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let subject = format!("vezha.cmd.{server_id}");
-    let Ok(mut sub) = nats.subscribe(subject.clone()).await else {
+    let Ok((mut sub, subject)) = crate::nats_calls::subscribe_cmd(&*nats, server_id).await else {
         warn!(%server_id, "failed to subscribe to NATS cmd subject");
         return;
     };
@@ -185,17 +183,17 @@ async fn run_nats_cmd_sub(
 }
 
 async fn run_nats_tunnel_sub(
-    nats: async_nats::Client,
+    nats: crate::SharedBus,
     hub: Arc<AgentHub>,
     server_id: Uuid,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let subject = format!("vezha.tunnel.{server_id}.>");
-    let Ok(mut sub) = nats.subscribe(subject.clone()).await else {
+    let Ok((mut sub, subject)) = crate::nats_calls::subscribe_tunnel_to_agent(&*nats, server_id).await
+    else {
         warn!(%server_id, "failed to subscribe to NATS tunnel subject");
         return;
     };
-    info!(%server_id, %subject, "NATS tunnel relay active");
+    info!(%server_id, subject = %subject.as_str(), "NATS tunnel relay active");
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -212,13 +210,12 @@ async fn run_nats_tunnel_sub(
 /// Subscribe to `vezha.config.{server_id}` for config updates from business-api.
 /// Forwards as ConfigUpdate to the agent via gRPC.
 pub(super) async fn run_nats_config_sub(
-    nats: async_nats::Client,
+    nats: crate::SharedBus,
     hub: Arc<AgentHub>,
     server_id: Uuid,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let subject = format!("vezha.config.{server_id}");
-    let Ok(mut sub) = nats.subscribe(subject.clone()).await else {
+    let Ok((mut sub, subject)) = crate::nats_calls::subscribe_config(&*nats, server_id).await else {
         warn!(%server_id, "failed to subscribe to NATS config subject");
         return;
     };
@@ -228,12 +225,9 @@ pub(super) async fn run_nats_config_sub(
             _ = cancel.cancelled() => break,
             msg = sub.next() => {
                 let Some(msg) = msg else { break };
-                // VEZHA-210: a push that does not verify is dropped (one bounded warn)
-                let Some(body) = crate::nats_auth::open(msg.subject.as_str(), &msg.payload) else {
-                    continue;
-                };
+                // VEZHA-210: a push that does not verify never reaches here (the bus drops it, one bounded warn, and counts it)
                 // Parse the JSON payload: { "active_collectors": [10, 11, 12, 1, ...] }
-                if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(body) {
+                if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&msg.payload) {
                     let active: Vec<i32> = payload
                         .get("active_collectors")
                         .and_then(|v| v.as_array())
@@ -280,24 +274,17 @@ pub(super) async fn run_nats_config_sub(
     let _ = sub.unsubscribe().await;
 }
 
-pub(super) async fn handle_nats_command(
+/// The command listener's handler for ONE message of `vezha.cmd.<id>` (VEZHA-210, O1b): the bus has already OPENED it (with a key, a
+/// message that is not signed for this subject AND this reply subject, fresh and not seen before never gets here: the sealer drops
+/// it, one bounded warn, counted), so `msg.payload` is the body. The answer goes to the reply subject the command arrived with;
+/// it is SEALED for that subject because the registry seals every `_INBOX.*` subject (F5 of the O1a QA: before O1b the responder
+/// sealed whatever reply subject it was given; the only requester, `execute_command_via_nats`, uses the client's own `_INBOX`
+/// prefix and the connect options never set another).
+pub(crate) async fn handle_nats_command(
     hub: &AgentHub,
     server_id: Uuid,
-    msg: async_nats::Message,
-    nats: &async_nats::Client,
-) {
-    handle_nats_command_with(crate::nats_auth::global(), hub, server_id, msg, nats).await;
-}
-
-/// [`handle_nats_command`] with the message authentication given (VEZHA-210): with a key, a
-/// message that is not signed for this subject, fresh and not seen before never reaches the agent
-/// (dropped, one bounded warn); the reply is signed for the reply subject.
-pub(crate) async fn handle_nats_command_with(
-    auth: Option<&crate::nats_auth::NatsAuth>,
-    hub: &AgentHub,
-    server_id: Uuid,
-    msg: async_nats::Message,
-    nats: &async_nats::Client,
+    msg: vezha_application::BusMessage,
+    nats: &crate::SharedBus,
 ) {
     #[derive(serde::Deserialize)]
     struct CmdReq {
@@ -305,17 +292,7 @@ pub(crate) async fn handle_nats_command_with(
         #[serde(default)]
         params: HashMap<String, String>,
     }
-    // the reply subject the command arrived with is part of the MAC: a command re-published with
-    // another inbox (to redirect the answer) does not verify
-    let Some(body) = crate::nats_auth::open_reply_with(
-        auth,
-        msg.subject.as_str(),
-        msg.reply.as_ref().map(|r| r.as_str()),
-        &msg.payload,
-    ) else {
-        return;
-    };
-    let Ok(req) = serde_json::from_slice::<CmdReq>(body) else {
+    let Ok(req) = serde_json::from_slice::<CmdReq>(&msg.payload) else {
         return;
     };
     let result = hub
@@ -324,8 +301,8 @@ pub(crate) async fn handle_nats_command_with(
     let reply_json = command_reply_json(result);
     let bytes = serde_json::to_vec(&reply_json).unwrap_or_default();
     if let Some(reply_to) = msg.reply {
-        let body = crate::nats_auth::seal_with(auth, reply_to.as_str(), bytes);
-        let _ = nats.publish(reply_to, body).await;
+        // no reply subject of its own: the answer is a plain publish to the inbox
+        let _ = nats.publish(&reply_to, bytes.into()).await;
     }
 }
 
@@ -348,38 +325,24 @@ pub(crate) fn command_reply_json(result: Result<grpc::CommandResult, String>) ->
     }
 }
 
-pub(super) async fn handle_nats_tunnel(
+/// The tunnel listener's handler for ONE message of `vezha.tunnel.<id>.>` (VEZHA-210, O1b): the bus has already opened it (a tunnel
+/// message that does not verify opens, feeds or closes nothing: it never gets here). The subject is the registry's
+/// `vezha.tunnel.<server>.to-agent.<session>.<kind>`: EXACTLY six tokens. Before O1b a seventh and later token was accepted and
+/// ignored (`parts.len() >= 6`); no publisher builds one (the registry's builder makes six), and a seventh token is refused now
+/// (the decision of A9 of the O1a QA, pinned by `golden_the_tunnel_handler_...`, `O1b DIFFERENCE`).
+pub(crate) async fn handle_nats_tunnel(
     hub: &AgentHub,
     server_id: Uuid,
-    msg: async_nats::Message,
-    nats: &async_nats::Client,
+    msg: vezha_application::BusMessage,
+    _nats: &crate::SharedBus,
 ) {
-    handle_nats_tunnel_with(crate::nats_auth::global(), hub, server_id, msg, nats).await;
-}
-
-/// [`handle_nats_tunnel`] with the message authentication given (VEZHA-210): a tunnel message
-/// that does not verify opens, feeds or closes nothing.
-pub(crate) async fn handle_nats_tunnel_with(
-    auth: Option<&crate::nats_auth::NatsAuth>,
-    hub: &AgentHub,
-    server_id: Uuid,
-    msg: async_nats::Message,
-    _nats: &async_nats::Client,
-) {
-    let Some(body) = crate::nats_auth::open_with(auth, msg.subject.as_str(), &msg.payload) else {
+    let Some(vezha_application::TunnelToAgentSubject {
+        session, kind, ..
+    }) = vezha_application::Subjects::parse_tunnel_to_agent(&msg.subject)
+    else {
         return;
     };
-    // Subject: vezha.tunnel.{server_id}.to-agent.{session_id}.{kind}
-    let parts: Vec<&str> = msg.subject.as_str().split('.').collect();
-    if parts.len() < 6 {
-        return;
-    }
-    if parts[3] != "to-agent" {
-        return;
-    }
-    let session_id = parts[4];
-    let kind = parts[5];
-    dispatch_tunnel_action(hub, server_id, session_id, kind, body.to_vec()).await;
+    dispatch_tunnel_action(hub, server_id, &session, &kind, msg.payload.to_vec()).await;
 }
 
 pub(super) async fn dispatch_tunnel_action(

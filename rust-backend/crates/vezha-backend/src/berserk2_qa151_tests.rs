@@ -15,39 +15,16 @@
 //!   transport path hold neither the reply nor its text.
 
 use crate::grpc_modes::{COMMAND_WAITER_DROPPED, HubErrorKind, command_reply_json};
-use crate::nats_stub::{NatsStub, message};
-use crate::{execute_command_via_nats, is_no_responders, parse_nats_command_reply};
+use crate::nats_stub::NatsStub;
+use crate::{execute_command_via_nats, parse_nats_command_reply};
 use axum::http::StatusCode;
 use std::collections::HashMap;
 use std::time::Duration;
 use uuid::Uuid;
 
-fn with_status(status: Option<u16>, payload: &[u8]) -> async_nats::Message {
-    let mut msg = message("_INBOX.x", None, payload.to_vec());
-    msg.status = status.map(|s| async_nats::StatusCode::from_u16(s).expect("a status"));
-    msg
-}
-
-#[test]
-fn no_responders_is_a_503_with_an_empty_payload_and_nothing_else() {
-    assert!(is_no_responders(&with_status(Some(503), b"")));
-    // a 503 that carries a payload is somebody's answer, not the server's status
-    assert!(!is_no_responders(&with_status(
-        Some(503),
-        b"{\"success\":true}"
-    )));
-    assert!(!is_no_responders(&with_status(Some(503), b" ")));
-    // other statuses of the server (no body) are not "no responders"
-    for status in [100, 200, 404, 408, 409, 500, 502, 504] {
-        assert!(
-            !is_no_responders(&with_status(Some(status), b"")),
-            "{status}"
-        );
-    }
-    // an ordinary reply with an empty payload has no status
-    assert!(!is_no_responders(&with_status(None, b"")));
-    assert!(!is_no_responders(&with_status(None, b"{}")));
-}
+// (VEZHA-36 O1b: `no_responders_is_a_503_with_an_empty_payload_and_nothing_else` tested the backend's own `is_no_responders`; the rule is
+// the adapter's now and its table is `vezha-adapter-nats` `classify_tests::only_a_503_with_no_payload_is_no_responders`, extended with
+// every row of this test; the whole call over the stub's 503 is `nats_command_error_tests::a_request_nobody_listens_to_is_a_502_agent_not_connected_at_once`)
 
 #[tokio::test]
 async fn a_plain_reply_is_read_as_a_result_through_the_whole_call() {
@@ -58,7 +35,7 @@ async fn a_plain_reply_is_read_as_a_result_through_the_whole_call() {
     stub.respond("vezha.cmd.", |_| {
         Some(br#"{"success":true,"output":"fine","error":""}"#.to_vec())
     });
-    let nats = async_nats::connect(stub.url()).await.expect("connect");
+    let nats = crate::nats_stub::connect_bus(&stub.url()).await;
     let axum::Json(result) = tokio::time::timeout(
         Duration::from_secs(10),
         execute_command_via_nats(&nats, Uuid::new_v4(), 14, HashMap::new()),
@@ -319,7 +296,7 @@ async fn the_logs_and_the_answer_of_the_new_transport_paths_hold_no_reply_conten
     let mut answers = Vec::new();
     for reply in replies {
         let stub = NatsStub::start().await;
-        let nats = async_nats::connect(stub.url()).await.expect("connect");
+        let nats = crate::nats_stub::connect_bus(&stub.url()).await;
         stub.respond("vezha.cmd.", move |_| Some(reply.clone()));
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),

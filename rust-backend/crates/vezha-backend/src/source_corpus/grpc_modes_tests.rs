@@ -584,7 +584,7 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ),
         (
             "grpc_modes/nats_dispatch.rs",
-            "async fn handle_nats_command_with(",
+            "async fn handle_nats_command(",
         ),
         (
             "grpc_modes/nats_dispatch.rs",

@@ -80,7 +80,7 @@ impl Duplicate {
         session: &str,
         data: &[u8],
         action: i32,
-        nats: &Option<async_nats::Client>,
+        nats: &Option<crate::SharedBus>,
     ) {
         handle_agent_message(
             &self.hub,
@@ -260,7 +260,7 @@ async fn a_nats_session_takes_frames_only_from_the_stream_it_was_started_on() {
 async fn a_refused_duplicate_publishes_nothing_for_a_nats_session_and_the_owner_does() {
     let rig = duplicate().await;
     let stub = NatsStub::start().await;
-    let nats = Some(async_nats::connect(stub.url()).await.expect("connect"));
+    let nats = Some(crate::nats_stub::connect_bus(&stub.url()).await);
     assert_eq!(
         rig.hub.record_nats_session(rig.server, "n").await,
         NatsSessionRecord::Recorded
@@ -275,8 +275,7 @@ async fn a_refused_duplicate_publishes_nothing_for_a_nats_session_and_the_owner_
     // everything published before the marker has reached the stub
     let client = nats.as_ref().unwrap();
     let marker = format!("vezha.marker.{}", Uuid::new_v4());
-    client.publish(marker.clone(), "m".into()).await.unwrap();
-    client.flush().await.unwrap();
+    crate::nats_stub::publish_marker(client, &marker).await;
     wait_until("the marker to reach the stub", || {
         stub.published().iter().any(|p| p.subject == marker)
     })

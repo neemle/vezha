@@ -62,7 +62,7 @@ pub(super) async fn fire_groups(w: &World, rules: &[EvaluatorRule]) {
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         rules,
         &triggers,
         &telemetry,
@@ -88,7 +88,7 @@ pub(super) async fn resolve_with(w: &World, verdicts_of: &[(&EvaluatorRule, bool
         verdicts.record(rule.id, "default", *breached);
     }
     let telemetry = w.telemetry("server_id", 2, &[]);
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &verdicts).await;
 }
 
 pub(super) async fn open_incidents(w: &World) -> i64 {
@@ -206,7 +206,7 @@ async fn a_group_incident_publishes_incident_started_once_in_the_shape_of_a_rule
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &standalone,
         w.id("server_id"),
         w.id("cluster_id"),

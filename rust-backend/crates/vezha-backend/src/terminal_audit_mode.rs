@@ -47,9 +47,6 @@ pub(crate) const MARKER_MODE_UNKNOWN: &str = "[input not recorded: echo mode unk
 /// ... because the policy is `off`.
 pub(crate) const MARKER_POLICY: &str = "[input not recorded: policy]";
 
-/// The subject family that carries the echo mode of a session between nodes (a 1-byte body).
-pub(crate) const TUNNEL_MODE_PREFIX: &str = "vezha.tunnel-mode.";
-
 /// The echo mode of the PTY of a session as the agent reported it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum InputMode {
@@ -472,16 +469,8 @@ impl InputAudit {
     }
 }
 
-/// `vezha.tunnel-mode.<session>.<server id>`: where the node that holds the agent's stream
-/// publishes the mode of a session whose browser socket is on another node.
-pub(crate) fn mode_subject(session_id: &str, server_id: Uuid) -> String {
-    format!("{TUNNEL_MODE_PREFIX}{session_id}.{server_id}")
-}
-
-/// What the browser node subscribes to for its session.
-pub(crate) fn mode_subscription(session_id: &str) -> String {
-    format!("{TUNNEL_MODE_PREFIX}{session_id}.>")
-}
+// (the subject of the mode message and the subscription of the browser node are the registry's: `Subjects::tunnel_mode` and
+// `Subjects::tunnel_mode_session`, called through `nats_calls::publish_tunnel_mode` / `subscribe_tunnel_mode`; VEZHA-36 O1b)
 
 /// Why the browser node dropped a mode message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,16 +493,15 @@ pub(crate) fn admit_mode_message(
     expected_server: Uuid,
     payload: &[u8],
 ) -> Result<InputMode, ModeRefusal> {
-    let owner = subject
-        .strip_prefix(TUNNEL_MODE_PREFIX)
-        .and_then(|rest| rest.strip_prefix(session_id))
-        .and_then(|rest| rest.strip_prefix('.'))
+    // VEZHA-36 O1b: the shape is the registry's (`vezha.tunnel-mode.<session>.<server>`, the server in its one canonical spelling: no
+    // braces, no urn, no simple form), the session is the one this browser node opened
+    let (session, owner) = vezha_application::Subject::new(subject)
+        .ok()
+        .and_then(|subject| vezha_application::Subjects::parse_tunnel_mode(&subject))
         .ok_or(ModeRefusal::Subject)?;
-    // the one canonical spelling of a server id: no braces, no urn, no simple form
-    let owner = match Uuid::parse_str(owner) {
-        Ok(id) if id.hyphenated().to_string() == owner => id,
-        _ => return Err(ModeRefusal::Subject),
-    };
+    if session != session_id {
+        return Err(ModeRefusal::Subject);
+    }
     if owner != expected_server {
         return Err(ModeRefusal::WrongOwner);
     }

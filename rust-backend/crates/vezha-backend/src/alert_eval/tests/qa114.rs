@@ -7,7 +7,8 @@
 //! A child module of the evaluator tests.
 
 use crate::alert_eval::rule_cache::{RuleCache, global as global_cache, rules_through};
-use crate::alert_eval::{RULES_CHANGED_SUBJECT, announce_rules_changed, watch_rule_changes};
+use crate::alert_eval::{announce_rules_changed, watch_rule_changes};
+use crate::nats_stub::RULES_CHANGED_SUBJECT;
 use crate::alert_pipeline::wait_until;
 use crate::datetime;
 use crate::nats_stub::NatsStub;
@@ -52,7 +53,7 @@ async fn an_announcement_publishes_the_cluster_id_once_on_the_subject() {
     let stub = NatsStub::start().await;
     let client = async_nats::connect(stub.url()).await.unwrap();
     let cluster = Uuid::new_v4();
-    announce_rules_changed(Some(&client), cluster).await;
+    announce_rules_changed(Some(&crate::nats_stub::bus_of(&client)), cluster).await;
     wait_until("the announcement to reach the server", || {
         !stub.published_on(RULES_CHANGED_SUBJECT).is_empty()
     })
@@ -69,7 +70,7 @@ async fn an_announcement_of_another_process_drops_that_cluster_and_only_that_clu
     let evaluator = async_nats::connect(stub.url()).await.unwrap();
     let cache = Arc::new(RuleCache::new());
     let for_watcher = cache.clone();
-    let _watcher = watch_rule_changes(evaluator, move |cluster| for_watcher.invalidate(cluster));
+    let _watcher = watch_rule_changes(crate::nats_stub::bus_of(&evaluator), move |cluster| for_watcher.invalidate(cluster));
     wait_until("the watcher to subscribe", || {
         stub.subscriptions()
             .iter()
@@ -85,7 +86,7 @@ async fn an_announcement_of_another_process_drops_that_cluster_and_only_that_clu
 
     // the API's side: another client of the same server
     let api = async_nats::connect(stub.url()).await.unwrap();
-    announce_rules_changed(Some(&api), a).await;
+    announce_rules_changed(Some(&crate::nats_stub::bus_of(&api)), a).await;
     wait_until("the evaluator to drop A", || cache.clusters() == [b]).await;
 
     // a payload that is not a cluster id is ignored, the next valid one still works
@@ -100,7 +101,7 @@ async fn dropping_the_watcher_ends_its_task() {
     let evaluator = async_nats::connect(stub.url()).await.unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
-    let watcher = watch_rule_changes(evaluator, move |_| {
+    let watcher = watch_rule_changes(crate::nats_stub::bus_of(&evaluator), move |_| {
         counted.fetch_add(1, Ordering::SeqCst);
     });
     wait_until("the watcher to subscribe", || {

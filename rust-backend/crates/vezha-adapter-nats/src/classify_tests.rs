@@ -80,4 +80,12 @@ fn only_a_503_with_no_payload_is_no_responders() {
     assert!(!is_no_responders(Some(408), b""));
     assert!(!is_no_responders(Some(200), b""));
     assert!(!is_no_responders(None, b""));
+    // (VEZHA-36 O1b: the table of the backend's `berserk2_qa151_tests::no_responders_is_a_503_with_an_empty_payload_and_nothing_else`,
+    // which tested the backend's own copy of this rule, moved here with the rule)
+    assert!(!is_no_responders(Some(503), b"{\"success\":true}"));
+    assert!(!is_no_responders(Some(503), b" "));
+    for status in [100, 200, 404, 408, 409, 500, 502, 504] {
+        assert!(!is_no_responders(Some(status), b""), "{status}");
+    }
+    assert!(!is_no_responders(None, b"{}"));
 }

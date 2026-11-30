@@ -288,6 +288,7 @@ mod corpus_guard_tests {
             "metrics_rollup",
             "metrics_schema_partitioned",
             "nats_auth",
+            "nats_calls",
             "nonce_cache",
             "notify",
             "owner_standing",

@@ -44,7 +44,7 @@ impl Agent {
 struct Rig {
     hub: Arc<AgentHub>,
     stub: NatsStub,
-    nats: Option<async_nats::Client>,
+    nats: Option<crate::SharedBus>,
     a: Agent,
     b: Agent,
 }
@@ -63,7 +63,7 @@ async fn connect(hub: &Arc<AgentHub>) -> Agent {
 async fn rig() -> Rig {
     let hub = AgentHub::new();
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.expect("connect");
+    let nats = crate::nats_stub::connect_bus(&stub.url()).await;
     let a = connect(&hub).await;
     let b = connect(&hub).await;
     Rig {
@@ -127,8 +127,7 @@ impl Rig {
     async fn tunnel_out(&self) -> Vec<Published> {
         let nats = self.nats.as_ref().unwrap();
         let marker = format!("vezha.marker.{}", MARKERS.fetch_add(1, Ordering::SeqCst));
-        nats.publish(marker.clone(), "m".into()).await.unwrap();
-        nats.flush().await.unwrap();
+        crate::nats_stub::publish_marker(nats, &marker).await;
         wait_until("the marker to reach the stub", || {
             self.stub.published().iter().any(|p| p.subject == marker)
         })
@@ -508,7 +507,8 @@ fn the_relay_loops_ask_the_gate_and_the_publisher_asks_the_registry() {
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("relay_tunnel_to_nats");
     let check = body.find("route_agent_tunnel_frame(").expect("the check");
-    let publish = body.find("nats_auth::publish(").expect("the publish");
+    // (O1b: the publish is the registry's `tunnel_out` builder through `nats_calls`)
+    let publish = body.find("nats_calls::publish_tunnel_out(").expect("the publish");
     assert!(check < publish, "the publisher checks the session first");
-    assert_eq!(body.matches("nats_auth::publish(").count(), 1);
+    assert_eq!(body.matches("nats_calls::publish_tunnel_out(").count(), 1);
 }

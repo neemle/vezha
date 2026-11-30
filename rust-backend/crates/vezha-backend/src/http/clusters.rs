@@ -341,7 +341,7 @@ pub(crate) async fn delete_cluster(
     // the cluster's rules and groups went with it (ON DELETE CASCADE): drop its cache entry (VEZHA-114 QA)
     // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
     drop(_pool_guard);
-    alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
+    alert_eval::announce_rules_changed(state.nats().as_ref(), cluster_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

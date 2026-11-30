@@ -4776,7 +4776,7 @@ async fn a_browser_node_relays_its_web_stats_viewer_in_a_field_of_its_own() {
         let nats = crate::nats_stub::NatsStub::start().await;
         let client = async_nats::connect(nats.url()).await.expect("NATS client");
         let hub = AgentHub::new();
-        hub.set_nats_for_config(client.clone()).await;
+        hub.set_nats_for_config(crate::nats_stub::bus_of(&client)).await;
         let server = Uuid::new_v4();
         let subject = format!("vezha.config.{server}");
         let relayed = |n: usize| {

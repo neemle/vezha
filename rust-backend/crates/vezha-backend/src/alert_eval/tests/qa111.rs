@@ -253,7 +253,7 @@ async fn a_group_fired_with_no_breaching_rule_opens_nothing() {
     fire_group_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &group,
         &[],
         w.id("server_id"),
@@ -288,7 +288,7 @@ async fn a_hostile_server_name_and_a_non_finite_average_are_only_text_and_a_null
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rules,
         &triggers,
         &telemetry,

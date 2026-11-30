@@ -711,7 +711,7 @@ async fn a_group_incident_follows_the_same_selection() {
             fire_group_incident(
                 &w.biz_pool,
                 &w.met_pool,
-                &w.client,
+                &w.bus,
                 &group,
                 &[&breach],
                 w.id("server_id"),
@@ -924,7 +924,7 @@ async fn the_resolved_notice_follows_the_rules_recipient_and_selection() {
 
     let telemetry = w.telemetry("server_id", 1, &[]);
     let clear = all_rules_clear(&w).await;
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &clear).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &clear).await;
 
     assert_eq!(
         sent(&w).await,

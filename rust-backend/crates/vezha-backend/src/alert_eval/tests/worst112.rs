@@ -205,7 +205,7 @@ async fn evaluate_disk(w: &World, points: &[Point]) -> EvaluatorRule {
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             std::slice::from_ref(&rule),
         )
@@ -371,7 +371,7 @@ async fn a_group_reports_the_worst_breach_of_a_rule_with_several_label_sets() {
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             &rules,
         )

@@ -37,7 +37,7 @@ async fn tl_a_firing_racing_the_delete_of_its_cluster_never_deadlocks_and_leaves
         let firing = fire_incident(
             &biz,
             &met,
-            &w.client,
+            &w.bus,
             &rule,
             web,
             cluster,

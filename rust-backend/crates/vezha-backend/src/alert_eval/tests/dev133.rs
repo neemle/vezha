@@ -74,7 +74,7 @@ impl<'a> Feed<'a> {
             &self.w.biz_pool,
             &self.w.met_pool,
             &self.windows,
-            &self.w.client,
+            &self.w.bus,
             &telemetry,
             &self.rules,
         )

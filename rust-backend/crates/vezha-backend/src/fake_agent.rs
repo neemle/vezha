@@ -155,7 +155,7 @@ pub(crate) struct Ingress {
 #[derive(Default)]
 pub(crate) struct IngressOptions {
     pub(crate) geoip: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
-    pub(crate) nats: Option<async_nats::Client>,
+    pub(crate) nats: Option<crate::SharedBus>,
     /// A Redis connection (the test's [`crate::redis_stub::RedisStub`]): the ingress then also
     /// publishes every accepted telemetry sample with `SET` (VEZHA-175).
     pub(crate) redis: Option<crate::SharedCache>,

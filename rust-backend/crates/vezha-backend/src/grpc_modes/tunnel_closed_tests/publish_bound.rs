@@ -37,7 +37,7 @@ const PROMPT: Duration = Duration::from_millis(150);
 
 async fn wedged_rig() -> (Rig, Agent, String) {
     let mut rig = rig().await;
-    rig.nats = Some(wedged_client().await);
+    rig.nats = Some(crate::nats_stub::bus_of(&wedged_client().await));
     rig.hub.set_nats_publish_bound(BOUND);
     let agent = rig.connect().await;
     let session = session();
@@ -197,7 +197,7 @@ async fn a_healthy_nats_loses_nothing_and_keeps_order_and_is_never_paused() {
     for n in 0..300u16 {
         rig.frame(&agent, &session, &n.to_be_bytes()).await;
     }
-    rig.nats.as_ref().unwrap().flush().await.unwrap();
+    crate::nats_stub::sync(rig.nats.as_ref().unwrap(), &rig.stub).await;
     let prefix = format!("vezha.tunnel-out.{session}.terminal.");
     wait_until("the frames to reach the stub", || {
         rig.stub.published_on(&prefix).len() == 300
@@ -400,7 +400,7 @@ async fn a_redis_that_never_answers_the_telemetry_set_holds_the_agent_loop_for_o
         (stats.redis_publish_dropped, stats.nats_publish_dropped),
         (51, 0)
     );
-    rig.nats.as_ref().unwrap().flush().await.unwrap();
+    crate::nats_stub::sync(rig.nats.as_ref().unwrap(), &rig.stub).await;
     wait_until("every sample to reach NATS", || {
         rig.stub.published_on("vezha.telemetry.accepted").len() == 52
     })

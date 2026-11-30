@@ -23,6 +23,70 @@ pub struct VezhaMetrics {
     pub storage: crate::storage_health::StorageGauges,
     /// The MCP module's series (VEZHA-25, TL-V25-04): none until MCP counts something.
     pub mcp: McpMetrics,
+    /// What the event bus counted (VEZHA-36 O1b, F3 of the O1a QA): registered only when the process HAS a NATS bus.
+    pub nats: NatsMetrics,
+}
+
+/// The counters of the NATS adapter as `/metrics` series (VEZHA-36 O1b). They are NOT registered when the deployment has no NATS bus
+/// (`NATS_URL` unset): that scrape is the one of before O1b, headers included. With a bus they are read from the adapter at each
+/// scrape ([`NatsMetrics::refresh`]) and stored into the registry's counters, so the series are the adapter's own running totals:
+///
+/// * `vezha_nats_skipped_malformed_total`: messages whose subject or reply subject the port cannot represent (a peer published to
+///   `x.a.>`), skipped;
+/// * `vezha_nats_dropped_unopened_total`: messages of a sealed subject that did not open (unsigned, bad MAC, stale, replayed);
+/// * `vezha_nats_slow_consumer_total`: events of a subscription that lost messages because its channel was full.
+#[derive(Clone, Default)]
+pub struct NatsMetrics {
+    bus: Option<Arc<vezha_adapter_nats::NatsEventBus>>,
+    skipped_malformed: Counter<u64, AtomicU64>,
+    dropped_unopened: Counter<u64, AtomicU64>,
+    slow_consumers: Counter<u64, AtomicU64>,
+}
+
+impl NatsMetrics {
+    fn with_bus(bus: Option<Arc<vezha_adapter_nats::NatsEventBus>>) -> Self {
+        Self {
+            bus,
+            ..Self::default()
+        }
+    }
+
+    fn register(&self, registry: &mut Registry) {
+        if self.bus.is_none() {
+            return;
+        }
+        registry.register(
+            "vezha_nats_skipped_malformed",
+            "NATS messages skipped because their subject is not one the event bus can represent",
+            self.skipped_malformed.clone(),
+        );
+        registry.register(
+            "vezha_nats_dropped_unopened",
+            "NATS messages of a sealed subject dropped because they did not open (unsigned, bad signature, stale, replayed)",
+            self.dropped_unopened.clone(),
+        );
+        registry.register(
+            "vezha_nats_slow_consumer",
+            "Slow-consumer events of the NATS subscriptions: a subscription's channel was full and messages were dropped",
+            self.slow_consumers.clone(),
+        );
+    }
+
+    /// Stores the adapter's running totals into the series (called by the scrape before it encodes).
+    pub fn refresh(&self) {
+        if let Some(bus) = &self.bus {
+            let counters = bus.counters();
+            self.skipped_malformed
+                .inner()
+                .store(counters.skipped_malformed, std::sync::atomic::Ordering::Relaxed);
+            self.dropped_unopened
+                .inner()
+                .store(counters.dropped_unopened, std::sync::atomic::Ordering::Relaxed);
+            self.slow_consumers
+                .inner()
+                .store(counters.slow_consumers, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// Audit rows that could NOT be written (VEZHA-214): the pool had no connection or the insert
@@ -388,7 +452,18 @@ impl VezhaMetrics {
     /// The metrics of a state; `mcp_enabled` registers the families of [`McpMetrics`] (`MCP_ENABLED`). The
     /// handle exists either way: a state that counts on it while the families are not registered is
     /// counting into the void, which is what an MCP that is off does.
+    #[cfg(test)]
     pub fn new_with_mcp(ingest_mode_drops: IngestModeDrops, mcp_enabled: bool) -> Arc<Self> {
+        Self::new_with_bus(ingest_mode_drops, mcp_enabled, None)
+    }
+
+    /// [`Self::new_with_mcp`] for a process that holds a NATS bus (VEZHA-36 O1b): with `Some(bus)` the three `vezha_nats_*` counters are
+    /// registered and read from the adapter at each scrape; with `None` the scrape is the one of a deployment without NATS.
+    pub fn new_with_bus(
+        ingest_mode_drops: IngestModeDrops,
+        mcp_enabled: bool,
+        nats: Option<Arc<vezha_adapter_nats::NatsEventBus>>,
+    ) -> Arc<Self> {
         let mut registry = Registry::default();
 
         let connected_agents = Gauge::<i64, AtomicI64>::default();
@@ -449,8 +524,11 @@ impl VezhaMetrics {
         if mcp_enabled {
             mcp.register(&mut registry);
         }
+        let nats = NatsMetrics::with_bus(nats);
+        nats.register(&mut registry);
 
         Arc::new(Self {
+            nats,
             client_cert,
             unknown_mode_rows,
             registry,

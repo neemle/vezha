@@ -8,8 +8,8 @@ pub(crate) async fn run_business_api() -> Result<()> {
     let agent_hub = grpc_modes::AgentHub::new();
     let state = build_app_state(web_root, agent_hub.clone()).await?;
     // Set NATS client on hub for config relay (business-api → ingress)
-    if let Some(ref nats) = state.nats_client {
-        agent_hub.set_nats_for_config(nats.clone()).await;
+    if let Some(nats) = state.nats() {
+        agent_hub.set_nats_for_config(nats).await;
     }
     start_embedded_grpc(&state, agent_hub).await?;
     // Spawn a background task that reconciles app_users with Keycloak,

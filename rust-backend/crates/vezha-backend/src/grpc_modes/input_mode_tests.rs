@@ -14,7 +14,8 @@
 use super::*;
 use crate::alert_pipeline::wait_until;
 use crate::nats_stub::{NatsStub, Published};
-use crate::terminal_audit_mode::{InputMode, mode_subject};
+use crate::nats_stub::mode_subject;
+use crate::terminal_audit_mode::InputMode;
 
 const ECHO: i32 = grpc::TerminalInputMode::Echo as i32;
 const NO_ECHO: i32 = grpc::TerminalInputMode::NoEcho as i32;
@@ -55,7 +56,7 @@ fn frame(session: &str, data: &[u8], input_mode: i32) -> grpc::AgentToServer {
 async fn send(
     hub: &AgentHub,
     from: (Uuid, StreamGeneration),
-    nats: &Option<async_nats::Client>,
+    nats: &Option<crate::SharedBus>,
     message: grpc::AgentToServer,
 ) {
     handle_agent_message(
@@ -272,7 +273,7 @@ async fn a_session_that_does_not_exist_records_nothing_and_a_browser_has_no_way_
 struct Rig {
     hub: Arc<AgentHub>,
     stub: NatsStub,
-    nats: Option<async_nats::Client>,
+    nats: Option<crate::SharedBus>,
     a: Agent,
     b: Agent,
 }
@@ -280,7 +281,7 @@ struct Rig {
 async fn rig() -> Rig {
     let hub = AgentHub::new();
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.expect("connect");
+    let nats = crate::nats_stub::connect_bus(&stub.url()).await;
     let a = connect(&hub).await;
     let b = connect(&hub).await;
     Rig {
@@ -316,8 +317,7 @@ impl Rig {
             "vezha.marker.{}",
             MARKERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         );
-        nats.publish(marker.clone(), "m".into()).await.unwrap();
-        nats.flush().await.unwrap();
+        crate::nats_stub::publish_marker(nats, &marker).await;
         wait_until("the marker to reach the stub", || {
             self.stub.published().iter().any(|p| p.subject == marker)
         })

@@ -301,14 +301,14 @@ async fn app_with_stalled_nats(
         .await;
     let nats = app
         .state
-        .nats_client
-        .clone()
+        .nats()
         .expect("the instance connected to the stalled server");
-    // fill the client's queue until a publish has to wait
+    // fill the client's queue until a publish has to wait (VEZHA-36 O1b: through the bus the announcements go through)
     let payload = bytes::Bytes::from(vec![b'x'; 512 * 1024]);
+    let flood = vezha_application::Subject::new("qa.flood").unwrap();
     let mut stalled = false;
     for _ in 0..20_000 {
-        let publish = nats.publish("qa.flood", payload.clone());
+        let publish = nats.publish(&flood, payload.clone());
         if tokio::time::timeout(Duration::from_millis(150), publish)
             .await
             .is_err()

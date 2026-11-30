@@ -26,21 +26,22 @@ fn the_registry_builders_spell_what_the_backend_constants_and_functions_spell() 
         Subjects::telemetry_accepted().as_str(),
         crate::alert_pipeline::TELEMETRY_SUBJECT
     );
+    // (O1b: the backend no longer spells these: the constants are the test stub's, written out as the old code spelled them)
     assert_eq!(
         Subjects::alert_rules_changed().as_str(),
-        crate::alert_eval::RULES_CHANGED_SUBJECT
+        crate::nats_stub::RULES_CHANGED_SUBJECT
     );
     assert_eq!(
         Subjects::presence().as_str(),
-        crate::alert_window::presence_watch::PRESENCE_SUBJECT
+        crate::nats_stub::PRESENCE_SUBJECT
     );
     assert_eq!(
         Subjects::tunnel_mode(SESSION, server()).unwrap().as_str(),
-        crate::terminal_audit_mode::mode_subject(SESSION, server())
+        format!("vezha.tunnel-mode.{SESSION}.{}", server())
     );
     assert_eq!(
         Subjects::tunnel_mode_session(SESSION).unwrap().as_str(),
-        crate::terminal_audit_mode::mode_subscription(SESSION)
+        format!("vezha.tunnel-mode.{SESSION}.>")
     );
 }
 

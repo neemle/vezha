@@ -125,7 +125,7 @@ pub(crate) fn grpc_runtime_from_parts(
     agent_hub: Arc<grpc_modes::AgentHub>,
     geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     cache: SharedCache,
-    nats_client: Option<async_nats::Client>,
+    nats_client: Option<SharedBus>,
     enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
     ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
     lookup: &dyn Fn(&str) -> Option<String>,
@@ -164,7 +164,8 @@ pub(crate) async fn build_grpc_runtime_state(
     let geoip_reader = load_geoip_reader();
     let cache = cache_from_env().await;
     let nats_settings = load_nats_settings()?;
-    let nats_client = connect_nats_at(&nats_settings).await;
+    // the bus of the process (VEZHA-36 O1b: the process-wide sealer, the bounded start; `None` for no NATS, as before)
+    let nats_client = configured(&crate::bootstrap::bus::compose_bus(&nats_settings).await.bus);
     let state = grpc_runtime_from_parts(
         pool,
         agent_hub,
@@ -204,7 +205,7 @@ pub(crate) async fn start_embedded_grpc(
             agent_hub,
             state.geoip_reader.clone(),
             state.ports.cache.clone(),
-            state.nats_client.clone(),
+            state.nats(),
             None,
             Some(ingress_guard),
             &env_lookup,

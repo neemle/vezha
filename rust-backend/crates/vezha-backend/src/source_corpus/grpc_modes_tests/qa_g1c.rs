@@ -313,9 +313,9 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
         "publish_telemetry_to_redis",
         "publish_telemetry_to_nats",
         "run_nats_command_listener",
-        "handle_nats_command_with",
+        "handle_nats_command",
         "command_reply_json",
-        "handle_nats_tunnel_with",
+        "handle_nats_tunnel",
         "dispatch_tunnel_action",
         "dispatch_tunnel_command",
     ] {

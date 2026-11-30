@@ -283,7 +283,7 @@ async fn qa_d3a_a_holder_that_spells_the_lock_name_by_hand_excludes_the_evaluato
         let (biz, met, nats, rule) = (
             biz.clone(),
             w.met_pool.clone(),
-            w.client.clone(),
+            w.bus.clone(),
             rule.clone(),
         );
         async move {
@@ -317,7 +317,7 @@ async fn qa_d3a_a_holder_that_spells_the_lock_name_by_hand_excludes_the_evaluato
         let (biz, met, nats, rule) = (
             biz.clone(),
             w.met_pool.clone(),
-            w.client.clone(),
+            w.bus.clone(),
             rule.clone(),
         );
         async move {

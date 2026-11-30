@@ -701,7 +701,7 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
                 matches!(
                     cache_answer,
                     Err(vezha_application::CacheError::NotConfigured)
-                ) && state.nats_client.is_none(),
+                ) && state.nats().is_none(),
                 "Redis/NATS must be unset"
             );
             anyhow::ensure!(

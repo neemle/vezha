@@ -424,11 +424,20 @@ pub(crate) async fn assemble_app_state_with(
     let cache = cache_from_addr(redis_addr).await;
     // The mailer is composed ONCE, here (VEZHA-36 O4b): the SMTP adapter, or the disabled one when there is no relay.
     let mailer = crate::bootstrap::mail::compose_mailer(smtp);
+    // The event bus is composed ONCE here (VEZHA-36 O1b): a `NatsEventBus` over the process-wide sealer when `NATS_URL` names a server,
+    // a `DisabledBus` when it is unset. It never waits for NATS beyond the adapter's start-up bound (2.5 s), and the embedded gRPC
+    // ingress and the hub's config relay take it from `Ports`.
+    let composed_bus = crate::bootstrap::bus::compose_bus(&nats_auth::NatsSettings {
+        url: nats_url,
+        ..nats
+    })
+    .await;
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
         identity,
         cache,
         mailer,
+        bus: composed_bus.bus.clone(),
     });
     info!(
         issuer = %oidc.issuer_url,
@@ -449,20 +458,15 @@ pub(crate) async fn assemble_app_state_with(
     };
 
     let geoip_reader = geoip_path.and_then(load_geoip_reader_from);
-    let nats_client = match nats_url {
-        Some(url) => {
-            connect_nats_at(&nats_auth::NatsSettings {
-                url: Some(url),
-                ..nats
-            })
-            .await
-        }
-        None => None,
-    };
     // (the `vezha_mcp_*` families are registered only while MCP is on: with it off the scrape is the one of
     // before wave A, headers included)
-    let vezha_metrics =
-        metrics::VezhaMetrics::new_with_mcp(agent_hub.ingest_mode_drops(), mcp.enabled);
+    // (the counters of the bus - skipped, dropped, slow consumers - are registered only with a NATS bus and read from the adapter at
+    // each scrape: F3 of the O1a QA)
+    let vezha_metrics = metrics::VezhaMetrics::new_with_bus(
+        agent_hub.ingest_mode_drops(),
+        mcp.enabled,
+        composed_bus.nats,
+    );
     let mcp_metrics = vezha_metrics.mcp.clone();
 
     let agent_binary_checksums = compute_agent_binary_checksums_in(&agent_binary_dir);
@@ -501,7 +505,6 @@ pub(crate) async fn assemble_app_state_with(
         metrics_db,
         agent_hub,
         geoip_reader,
-        nats_client,
         metrics: vezha_metrics,
         agent_binary_checksums,
         agent_binary_dir,
@@ -808,74 +811,6 @@ pub(crate) fn load_nats_settings() -> Result<nats_auth::NatsSettings> {
     let settings = nats_auth::NatsSettings::from_lookup(&env_lookup).map_err(|e| anyhow!(e))?;
     nats_auth::install(&settings).map_err(|e| anyhow!(e))?;
     Ok(settings)
-}
-
-/// For the workers that start without a `Result` (they log and do not start on `None`).
-pub(crate) async fn connect_nats() -> Option<async_nats::Client> {
-    let settings = match load_nats_settings() {
-        Ok(settings) => settings,
-        Err(e) => {
-            error!(%e, "NATS configuration is unusable");
-            return None;
-        }
-    };
-    connect_nats_at(&settings).await
-}
-
-/// The pauses between the initial connect attempts of a NATS client.
-pub(crate) const NATS_CONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 5, 10];
-
-/// Logs a failed connect attempt WITHOUT the error value. The error's `Debug` and `Display` carry
-/// a source (an I/O, DNS or TLS error, and the client's parse errors) whose text this code does
-/// not control and which may one day quote the server URL, userinfo included; only the error
-/// KIND (a fixed description) is logged, with the URL stripped of its userinfo (VEZHA-210).
-pub(crate) fn warn_nats_connect_failed(
-    shown: &str,
-    backoff_secs: u64,
-    e: &async_nats::ConnectError,
-) {
-    warn!(error_kind = %e.kind(), url = %shown, backoff_secs, "NATS connect failed; retrying");
-}
-
-pub(crate) async fn connect_nats_at(
-    settings: &nats_auth::NatsSettings,
-) -> Option<async_nats::Client> {
-    connect_nats_with_backoff(settings, &NATS_CONNECT_BACKOFF_SECS).await
-}
-
-pub(crate) async fn connect_nats_with_backoff(
-    settings: &nats_auth::NatsSettings,
-    backoff: &[u64],
-) -> Option<async_nats::Client> {
-    let url = settings.url.clone()?;
-    // the URL may carry credentials: only the stripped form is ever logged (VEZHA-210)
-    let shown = nats_auth::strip_userinfo(&url);
-    let options = match settings.connect_options().await {
-        Ok(options) => options,
-        Err(e) => {
-            error!(%e, url = %shown, "NATS credentials or TLS settings are unusable; command relay disabled");
-            return None;
-        }
-    };
-    // Retry the initial connect a few times — NATS may be slower to
-    // come up than this binary during compose/k8s redeploys, and we
-    // don't want to silently disable command relay for the whole
-    // process lifetime over a transient startup race. async-nats
-    // itself auto-reconnects after a successful initial connect.
-    for &backoff_secs in backoff {
-        match options.clone().connect(url.as_str()).await {
-            Ok(client) => {
-                info!(url = %shown, "connected to NATS (auto-reconnecting)");
-                return Some(client);
-            }
-            Err(e) => {
-                warn_nats_connect_failed(&shown, backoff_secs, &e);
-                tokio::time::sleep(std::time::Duration::from_secs(backoff_secs)).await;
-            }
-        }
-    }
-    warn!(url = %shown, "NATS connect exhausted retries; command relay disabled");
-    None
 }
 
 pub(crate) fn normalize_pg_connection_string(raw: &str) -> Result<String> {

@@ -313,6 +313,11 @@ impl NatsStub {
         self.shared.deliver(subject, None, payload);
     }
 
+    /// [`NatsStub::inject`] with the reply subject the message carries (a command with its inbox).
+    pub(crate) fn inject_with_reply(&self, subject: &str, reply: Option<&str>, payload: &[u8]) {
+        self.shared.deliver(subject, reply, payload);
+    }
+
     /// The subjects the clients are subscribed to right now.
     pub(crate) fn subscriptions(&self) -> Vec<String> {
         self.shared
@@ -325,20 +330,122 @@ impl NatsStub {
     }
 }
 
-/// A message as the client library hands one to a subscriber (BERSERK stage 3: the one builder
-/// the VEZHA-210 handler tests share, so the handlers can be driven without a subscription).
-pub(crate) fn message(subject: &str, reply: Option<&str>, payload: Vec<u8>) -> async_nats::Message {
-    let length = payload.len();
-    async_nats::Message {
-        subject: subject.into(),
-        reply: reply.map(Into::into),
+/// A message as the bus hands one to a subscriber (BERSERK stage 3, VEZHA-36 O1b: the one builder the handler tests share, so the
+/// handlers can be driven without a subscription). The payload is what the bus gives: ALREADY OPENED (the handlers no longer open
+/// anything).
+pub(crate) fn message(
+    subject: &str,
+    reply: Option<&str>,
+    payload: Vec<u8>,
+) -> vezha_application::BusMessage {
+    vezha_application::BusMessage {
+        subject: vezha_application::Subject::new(subject).expect("a valid subject"),
+        reply: reply.map(|r| vezha_application::Subject::new(r).expect("a valid reply subject")),
         payload: payload.into(),
-        headers: None,
-        status: None,
-        description: None,
-        length,
     }
 }
+
+/// The bus a test hands to a call site, over a client the test made: what `compose_bus` builds in production but the connect
+/// (`NatsEventBus::with_sealer`, the process-wide sealer: the unkeyed-node rule is the sealer's, F1 of the O1a QA).
+pub(crate) fn bus_of(client: &async_nats::Client) -> crate::SharedBus {
+    std::sync::Arc::new(vezha_adapter_nats::NatsEventBus::with_sealer(
+        client.clone(),
+        std::sync::Arc::new(crate::nats_auth::adapter_sealer::AuthSealer::process_wide()),
+    ))
+}
+
+/// [`bus_of`] with an authentication of its own (`None`: an unkeyed node), for the tests that run a keyed and an unkeyed node in one
+/// process.
+pub(crate) fn bus_with_auth(
+    client: &async_nats::Client,
+    auth: Option<std::sync::Arc<crate::nats_auth::NatsAuth>>,
+) -> crate::SharedBus {
+    std::sync::Arc::new(vezha_adapter_nats::NatsEventBus::with_sealer(
+        client.clone(),
+        std::sync::Arc::new(crate::nats_auth::adapter_sealer::AuthSealer::with_auth(auth)),
+    ))
+}
+
+/// Publishes `marker` (a plain subject) through `bus`: the tests that wait for "everything published before the marker has reached the
+/// stub" (the messages of one connection reach it in order; the bus has no `flush`: `Client::flush` was only a socket flush anyway).
+pub(crate) async fn publish_marker(bus: &crate::SharedBus, marker: &str) {
+    bus.publish(
+        &vezha_application::Subject::new(marker).expect("a marker subject"),
+        bytes::Bytes::from_static(b"m"),
+    )
+    .await
+    .expect("publish the marker");
+}
+
+/// Everything `bus` published before this call has reached `stub` when this returns (a marker published after it has).
+pub(crate) async fn sync(bus: &crate::SharedBus, stub: &NatsStub) {
+    let marker = format!("vezha.marker.{}", uuid::Uuid::new_v4());
+    publish_marker(bus, &marker).await;
+    crate::alert_pipeline::wait_until("the marker to reach the stub", || {
+        stub.published().iter().any(|p| p.subject == marker)
+    })
+    .await;
+}
+
+/// Delivers ONE message, as the wire would carry it (`wire` is the payload bytes: an envelope or not), to `bus` through a REAL
+/// subscription on `subject` and returns what the bus handed to the subscriber, `None` when it dropped the message (a sealed subject
+/// that did not open, a subject the port cannot represent) or nothing arrived in 300 ms. The tests that used to hand a hand-made message
+/// to a handler that opened it itself (`handle_nats_command_with(auth, ..)`) go through this: the opening is the bus's now.
+pub(crate) async fn deliver(
+    bus: &crate::SharedBus,
+    stub: &NatsStub,
+    subject: &str,
+    reply: Option<&str>,
+    wire: &[u8],
+) -> Option<vezha_application::BusMessage> {
+    let mut sub = bus
+        .subscribe(&vezha_application::SubjectPattern::new(subject).expect("a subject"))
+        .await
+        .expect("subscribe");
+    // The SUBs of one connection reach the stub in order: a subscription on a subject nobody else uses, made AFTER the one under test,
+    // is seen by the stub only once the earlier one has been (the stub keeps stale subscriptions of closed connections for a while,
+    // so the subject under test cannot be waited for by name).
+    let probe = format!("o1b.probe.{}", uuid::Uuid::new_v4().simple());
+    let _probe_sub = bus
+        .subscribe(&vezha_application::SubjectPattern::new(probe.clone()).expect("a subject"))
+        .await
+        .expect("subscribe the probe");
+    crate::alert_pipeline::wait_until("the subscriptions", || {
+        stub.subscriptions().iter().any(|s| *s == probe)
+    })
+    .await;
+    stub.inject_with_reply(subject, reply, wire);
+    let got = tokio::time::timeout(std::time::Duration::from_millis(300), sub.next())
+        .await
+        .ok()
+        .flatten();
+    let _ = sub.unsubscribe().await;
+    got
+}
+
+/// The disabled bus (`NATS_URL` unset) as a `SharedBus`.
+pub(crate) fn disabled_bus() -> crate::SharedBus {
+    std::sync::Arc::new(vezha_adapter_nats::DisabledBus)
+}
+
+/// A bus connected to the stub, the way a test that needs only a handle makes one.
+pub(crate) async fn connect_bus(url: &str) -> crate::SharedBus {
+    bus_of(&async_nats::connect(url).await.expect("connect to the stub"))
+}
+
+/// `vezha.tunnel-mode.<session>.<server>` as text: what the production code builds through the registry
+/// (`Subjects::tunnel_mode`), for the tests that compare it with what a stub recorded.
+pub(crate) fn mode_subject(session: &str, server: uuid::Uuid) -> String {
+    vezha_application::Subjects::tunnel_mode(session, server)
+        .expect("a valid session")
+        .as_str()
+        .to_string()
+}
+
+/// The subjects the production code no longer spells (the registry builds them: `vezha_application::Subjects`); the tests that read
+/// what a call site published name them here.
+pub(crate) const PRESENCE_SUBJECT: &str = "vezha.alert-evaluator.presence";
+pub(crate) const RULES_CHANGED_SUBJECT: &str = "vezha.alert_rules.changed";
 
 #[cfg(test)]
 mod tests {

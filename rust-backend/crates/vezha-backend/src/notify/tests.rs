@@ -258,7 +258,7 @@ async fn start_worker(smtp: Option<SmtpConfig>, bot_token: Option<String>) -> Wo
         .expect("connect to the NATS stub");
     let task = tokio::spawn(run(
         pool,
-        client,
+        crate::nats_stub::bus_of(&client),
         crate::mail_stub::mailer_of(smtp),
         bot_token,
     ));
@@ -641,7 +641,7 @@ async fn start_bounded(
     let task = tokio::spawn(run_with(
         limits,
         stats.clone(),
-        client,
+        crate::nats_stub::bus_of(&client),
         crate::mail_stub::mailer_of(smtp),
         bot_token,
     ));
@@ -1509,7 +1509,7 @@ async fn a_flood_behind_a_hung_relay_is_held_in_a_bounded_buffer_not_in_spawned_
     let task = tokio::spawn(run_with(
         short_limits(5000, 300, 1),
         stats.clone(),
-        client,
+        crate::nats_stub::bus_of(&client),
         crate::mail_stub::mailer_of(Some(smtp_config(&mail))),
         None,
     ));
@@ -1619,7 +1619,7 @@ async fn when_the_subscription_ends_the_worker_waits_one_delivery_bound_at_most(
     let task = tokio::spawn(run_with(
         short_limits(5000, 800, 8),
         stats.clone(),
-        client.clone(),
+        crate::nats_stub::bus_of(&client),
         crate::mail_stub::mailer_of(Some(smtp_config(&mail))),
         None,
     ));

@@ -363,7 +363,7 @@ impl<'a> Driver<'a> {
                 &self.w.biz_pool,
                 &self.w.met_pool,
                 &self.windows,
-                &self.w.client,
+                &self.w.bus,
                 &telemetry,
                 &self.rules,
             )
@@ -564,7 +564,7 @@ async fn a_group_incident_names_only_the_group_whatever_the_order_of_the_rules_l
                 &w.biz_pool,
                 &w.met_pool,
                 &windows,
-                &w.client,
+                &w.bus,
                 &telemetry,
                 &rules,
             )

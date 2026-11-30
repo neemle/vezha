@@ -1,11 +1,17 @@
 //! The ingress handlers against the NATS message authentication (VEZHA-210, berserk run): with a
 //! key, an unsigned, wrongly signed, altered, stale or replayed command or tunnel message never
-//! reaches the agent; a correctly signed one works as before and its reply is signed. The key is
-//! passed to the `_with` handlers (the process-wide one is never installed by a test).
+//! reaches the agent; a correctly signed one works as before and its reply is signed.
+//!
+//! VEZHA-36 O1b (rewritten at the seam, every assertion kept): the authentication is the BUS's now (the sealer of the adapter opens
+//! the message before the handler sees it), so each message goes through a real subscription of a bus that holds the key under test
+//! (`seam::drive_command` / `seam::drive_tunnel`: the stub delivers the wire bytes, the bus opens or drops them, the handler runs on
+//! what survives). The key is an `Arc<NatsAuth>` shared by the bus and the test, so the replay memory and the `rejected()` counter the
+//! assertions read are the bus's own (the process-wide key is never installed by a test).
 
 use super::*;
 use crate::nats_auth::NatsAuth;
-use crate::nats_stub::{NatsStub, message};
+use crate::nats_o1b_golden_tests::seam;
+use crate::nats_stub::NatsStub;
 use crate::proto::v1 as grpc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -29,38 +35,36 @@ async fn commands_of(
     commands
 }
 
-/// One tunnel message through the handler: the commands the agent behind a fresh stream got.
+/// One tunnel message through the listener: the commands the agent behind a fresh stream got.
 async fn tunnel_commands(
-    auth: Option<&NatsAuth>,
+    auth: Option<Arc<NatsAuth>>,
     wire: impl Fn(&str) -> Vec<u8>,
 ) -> Vec<grpc::Command> {
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.unwrap();
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel(16);
     let _registration = hub.register(server, tx).await;
     let subject = format!("vezha.tunnel.{server}.to-agent.sess-1.start-docker-exec");
-    let msg = message(&subject, None, wire(&subject));
-    handle_nats_tunnel_with(auth, &hub, server, msg, &nats).await;
+    seam::drive_tunnel(auth, &hub, server, &subject, wire(&subject), &stub).await;
     commands_of(&mut rx).await
 }
 
 #[tokio::test]
 async fn a_signed_tunnel_message_reaches_the_agent_and_an_unsigned_one_does_not() {
-    let auth = NatsAuth::new(vec![3u8; 32]);
-    let signed = tunnel_commands(Some(&auth), |subject| auth.sign(subject, b"my-app_1.web")).await;
+    let auth = Arc::new(NatsAuth::new(vec![3u8; 32]));
+    let signed = tunnel_commands(Some(auth.clone()), |subject| auth.sign(subject, b"my-app_1.web")).await;
     assert_eq!(signed.len(), 1, "{signed:?}");
     assert_eq!(signed[0].params["container_id"], "my-app_1.web");
     // unsigned
-    let unsigned = tunnel_commands(Some(&auth), |_| b"my-app_1.web".to_vec()).await;
+    let unsigned = tunnel_commands(Some(auth.clone()), |_| b"my-app_1.web".to_vec()).await;
     assert!(unsigned.is_empty(), "{unsigned:?}");
     // wrong key
     let other = NatsAuth::new(vec![4u8; 32]);
-    let forged = tunnel_commands(Some(&auth), |subject| other.sign(subject, b"my-app_1.web")).await;
+    let forged = tunnel_commands(Some(auth.clone()), |subject| other.sign(subject, b"my-app_1.web")).await;
     assert!(forged.is_empty(), "{forged:?}");
     // signed for another subject (another session)
-    let moved = tunnel_commands(Some(&auth), |_| {
+    let moved = tunnel_commands(Some(auth.clone()), |_| {
         auth.sign(
             "vezha.tunnel.x.to-agent.sess-2.start-docker-exec",
             b"my-app_1.web",
@@ -69,7 +73,7 @@ async fn a_signed_tunnel_message_reaches_the_agent_and_an_unsigned_one_does_not(
     .await;
     assert!(moved.is_empty(), "{moved:?}");
     // stale
-    let stale = tunnel_commands(Some(&auth), |subject| {
+    let stale = tunnel_commands(Some(auth.clone()), |subject| {
         auth.sign_at(subject, b"my-app_1.web", now_ms() - 120_000, [5u8; 16])
     })
     .await;
@@ -85,9 +89,8 @@ async fn with_no_key_a_plain_tunnel_message_works_as_before() {
 
 #[tokio::test]
 async fn a_replayed_tunnel_message_is_dropped() {
-    let auth = NatsAuth::new(vec![3u8; 32]);
+    let auth = Arc::new(NatsAuth::new(vec![3u8; 32]));
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.unwrap();
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel(16);
@@ -95,8 +98,7 @@ async fn a_replayed_tunnel_message_is_dropped() {
     let subject = format!("vezha.tunnel.{server}.to-agent.sess-1.start-docker-exec");
     let wire = auth.sign(&subject, b"my-app_1.web");
     for _ in 0..3 {
-        let msg = message(&subject, None, wire.clone());
-        handle_nats_tunnel_with(Some(&auth), &hub, server, msg, &nats).await;
+        seam::drive_tunnel(Some(auth.clone()), &hub, server, &subject, wire.clone(), &stub).await;
     }
     assert_eq!(
         commands_of(&mut rx).await.len(),
@@ -105,36 +107,33 @@ async fn a_replayed_tunnel_message_is_dropped() {
     );
 }
 
-/// The reply the handler publishes for one command message, if any.
+/// The reply the listener publishes for one command message, if any.
 async fn command_reply(
-    auth: Option<&NatsAuth>,
+    auth: Option<Arc<NatsAuth>>,
     wire: impl Fn(&str, &str) -> Vec<u8>,
     times: usize,
 ) -> Vec<Vec<u8>> {
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.unwrap();
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let subject = format!("vezha.cmd.{server}");
-    let inbox = nats.new_inbox();
-    let mut sub = nats.subscribe(inbox.clone()).await.unwrap();
-    nats.flush().await.unwrap();
+    let inbox = format!("_INBOX.{}", Uuid::new_v4().simple());
     let body = wire(&subject, &inbox);
     for _ in 0..times {
-        let msg = message(&subject, Some(&inbox), body.clone());
-        handle_nats_command_with(auth, &hub, server, msg, &nats).await;
+        seam::drive_command(auth.clone(), &hub, server, &subject, Some(&inbox), body.clone(), &stub).await;
     }
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let mut replies = Vec::new();
-    while let Ok(Some(reply)) = tokio::time::timeout(Duration::from_millis(400), sub.next()).await {
+    for reply in stub.published_on(&inbox) {
         // the reply is signed for the inbox when a key is on
-        if let Some(auth) = auth {
+        if let Some(auth) = &auth {
             let opened = auth
-                .verify(reply.subject.as_str(), &reply.payload)
+                .verify(&reply.subject, &reply.payload)
                 .expect("the reply must be signed for the reply subject")
                 .to_vec();
             replies.push(opened);
         } else {
-            replies.push(reply.payload.to_vec());
+            replies.push(reply.payload.clone());
         }
     }
     replies
@@ -144,9 +143,9 @@ const COMMAND: &[u8] = br#"{"command_type":1,"params":{}}"#;
 
 #[tokio::test]
 async fn a_signed_command_is_answered_with_a_signed_reply() {
-    let auth = NatsAuth::new(vec![3u8; 32]);
+    let auth = Arc::new(NatsAuth::new(vec![3u8; 32]));
     let replies = command_reply(
-        Some(&auth),
+        Some(auth.clone()),
         |subject, inbox| auth.sign_reply(subject, Some(inbox), COMMAND),
         1,
     )
@@ -159,16 +158,16 @@ async fn a_signed_command_is_answered_with_a_signed_reply() {
 
 #[tokio::test]
 async fn an_unsigned_wrongly_signed_or_stale_command_gets_no_answer_and_reaches_no_agent() {
-    let auth = NatsAuth::new(vec![3u8; 32]);
+    let auth = Arc::new(NatsAuth::new(vec![3u8; 32]));
     assert!(
-        command_reply(Some(&auth), |_, _| COMMAND.to_vec(), 1)
+        command_reply(Some(auth.clone()), |_, _| COMMAND.to_vec(), 1)
             .await
             .is_empty()
     );
     let other = NatsAuth::new(vec![4u8; 32]);
     assert!(
         command_reply(
-            Some(&auth),
+            Some(auth.clone()),
             |subject, inbox| other.sign_reply(subject, Some(inbox), COMMAND),
             1
         )
@@ -177,7 +176,7 @@ async fn an_unsigned_wrongly_signed_or_stale_command_gets_no_answer_and_reaches_
     );
     assert!(
         command_reply(
-            Some(&auth),
+            Some(auth.clone()),
             |subject, inbox| auth.sign_at_reply(
                 subject,
                 Some(inbox),
@@ -194,9 +193,9 @@ async fn an_unsigned_wrongly_signed_or_stale_command_gets_no_answer_and_reaches_
 
 #[tokio::test]
 async fn a_replayed_command_is_answered_once() {
-    let auth = NatsAuth::new(vec![3u8; 32]);
+    let auth = Arc::new(NatsAuth::new(vec![3u8; 32]));
     let replies = command_reply(
-        Some(&auth),
+        Some(auth.clone()),
         |subject, inbox| auth.sign_reply(subject, Some(inbox), COMMAND),
         3,
     )
@@ -215,10 +214,10 @@ async fn with_no_key_a_plain_command_is_answered_plain() {
 /// without a reply and delivered with one, is refused and never answered.
 #[tokio::test]
 async fn a_command_republished_with_another_reply_subject_is_refused() {
-    let auth = NatsAuth::new(vec![3u8; 32]);
+    let auth = Arc::new(NatsAuth::new(vec![3u8; 32]));
     assert!(
         command_reply(
-            Some(&auth),
+            Some(auth.clone()),
             |subject, _| auth.sign_reply(subject, Some("_INBOX.attacker"), COMMAND),
             1
         )
@@ -227,13 +226,13 @@ async fn a_command_republished_with_another_reply_subject_is_refused() {
         "a command signed for another reply subject was answered"
     );
     assert!(
-        command_reply(Some(&auth), |subject, _| auth.sign(subject, COMMAND), 1)
+        command_reply(Some(auth.clone()), |subject, _| auth.sign(subject, COMMAND), 1)
             .await
             .is_empty(),
         "a command signed without a reply subject was answered on one"
     );
     let ok = command_reply(
-        Some(&auth),
+        Some(auth.clone()),
         |subject, inbox| auth.sign_reply(subject, Some(inbox), COMMAND),
         1,
     )
@@ -245,32 +244,16 @@ async fn a_command_republished_with_another_reply_subject_is_refused() {
 /// header stripped) does not verify; with its own reply it does.
 #[tokio::test]
 async fn a_command_signed_with_a_reply_subject_is_refused_without_one() {
-    let auth = NatsAuth::new(vec![3u8; 32]);
+    let auth = Arc::new(NatsAuth::new(vec![3u8; 32]));
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.unwrap();
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let subject = format!("vezha.cmd.{server}");
     let wire = auth.sign_reply(&subject, Some("_INBOX.x"), COMMAND);
-    handle_nats_command_with(
-        Some(&auth),
-        &hub,
-        server,
-        message(&subject, None, wire.clone()),
-        &nats,
-    )
-    .await;
+    seam::drive_command(Some(auth.clone()), &hub, server, &subject, None, wire.clone(), &stub).await;
     assert_eq!(auth.rejected(), 1, "the stripped reply header was accepted");
-    handle_nats_command_with(
-        Some(&auth),
-        &hub,
-        server,
-        message(&subject, Some("_INBOX.x"), wire),
-        &nats,
-    )
-    .await;
+    seam::drive_command(Some(auth.clone()), &hub, server, &subject, Some("_INBOX.x"), wire, &stub).await;
     assert_eq!(auth.rejected(), 1);
-    nats.flush().await.unwrap();
     crate::alert_pipeline::wait_until("the answer to the genuine command", || {
         !stub.published_on("_INBOX.x").is_empty()
     })
@@ -285,7 +268,6 @@ async fn a_command_signed_with_a_reply_subject_is_refused_without_one() {
 async fn an_unkeyed_receiver_drops_a_signed_message_instead_of_delivering_the_envelope() {
     let sender = NatsAuth::new(vec![3u8; 32]);
     let stub = NatsStub::start().await;
-    let nats = async_nats::connect(stub.url()).await.unwrap();
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let (tx, mut rx) = mpsc::channel(16);
@@ -294,7 +276,7 @@ async fn an_unkeyed_receiver_drops_a_signed_message_instead_of_delivering_the_en
     for kind in ["terminal-data", "terminal-resize", "vnc"] {
         let subject = format!("vezha.tunnel.{server}.to-agent.sess-1.{kind}");
         let wire = sender.sign(&subject, b"ls -la\n");
-        handle_nats_tunnel_with(None, &hub, server, message(&subject, None, wire), &nats).await;
+        seam::drive_tunnel(None, &hub, server, &subject, wire, &stub).await;
     }
     let mut reached = Vec::new();
     while let Ok(Ok(message)) = rx.try_recv() {
@@ -306,14 +288,7 @@ async fn an_unkeyed_receiver_drops_a_signed_message_instead_of_delivering_the_en
     );
     // the plain message of an unkeyed peer still works
     let plain = format!("vezha.tunnel.{server}.to-agent.sess-1.terminal-data");
-    handle_nats_tunnel_with(
-        None,
-        &hub,
-        server,
-        message(&plain, None, b"ls -la\n".to_vec()),
-        &nats,
-    )
-    .await;
+    seam::drive_tunnel(None, &hub, server, &plain, b"ls -la\n".to_vec(), &stub).await;
     let Ok(Ok(delivered)) = rx.try_recv() else {
         panic!("the plain terminal input of an unkeyed peer was not delivered");
     };
@@ -325,10 +300,9 @@ async fn an_unkeyed_receiver_drops_a_signed_message_instead_of_delivering_the_en
     }
 
     // a signed command is not answered (no JSON parse of the envelope either)
-    let inbox = nats.new_inbox();
+    let inbox = format!("_INBOX.{}", Uuid::new_v4().simple());
     let cmd = format!("vezha.cmd.{server}");
     let wire = sender.sign_reply(&cmd, Some(&inbox), br#"{"command_type":1,"params":{}}"#);
-    handle_nats_command_with(None, &hub, server, message(&cmd, Some(&inbox), wire), &nats).await;
-    nats.flush().await.unwrap();
+    seam::drive_command(None, &hub, server, &cmd, Some(&inbox), wire, &stub).await;
     assert!(stub.published_on(&inbox).is_empty());
 }

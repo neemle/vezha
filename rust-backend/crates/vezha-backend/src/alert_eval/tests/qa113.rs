@@ -273,7 +273,7 @@ async fn an_incident_whose_age_cannot_be_read_or_lies_in_the_future_stays_open()
     let mut verdicts = Verdicts::default();
     verdicts.record(rule.id, "default", false);
     let telemetry = w.telemetry("server_id", 1, &[]);
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &verdicts).await;
 
     let ended: Vec<Uuid> = w
         .biz
@@ -329,7 +329,7 @@ async fn a_stored_cooldown_of_zero_negative_or_huge_resolves_on_the_clamped_wind
         let mut verdicts = Verdicts::default();
         verdicts.record(rule.id, "default", false);
         let telemetry = w.telemetry("server_id", 1, &[]);
-        resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
+        resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &verdicts).await;
         assert_eq!(
             w.count(OPEN).await,
             1,
@@ -343,7 +343,7 @@ async fn a_stored_cooldown_of_zero_negative_or_huge_resolves_on_the_clamped_wind
             )
             .await
             .unwrap();
-        resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
+        resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &verdicts).await;
         assert_eq!(
             w.count(OPEN).await,
             if closed_at_80 { 0 } else { 1 },

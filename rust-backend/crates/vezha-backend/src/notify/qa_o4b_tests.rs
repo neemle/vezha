@@ -121,7 +121,7 @@ fn qa_trace_child() {
                 stats.clone(),
                 Sleeper::new(|_| Box::pin(tokio::task::yield_now())),
                 None,
-                client,
+                crate::nats_stub::bus_of(&client),
                 config(&stub).mailer(),
                 None,
             ));
@@ -274,7 +274,7 @@ async fn a_runtime_blocked_past_both_bounds_still_reports_the_delivery() {
         stats.clone(),
         sleeper,
         None,
-        client,
+        crate::nats_stub::bus_of(&client),
         config(&stub).mailer(),
         None,
     ));

@@ -507,7 +507,7 @@ pub(crate) async fn create_alert_rule(
     // the evaluator of this node sees the new rule at once (VEZHA-114)
     // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
     drop(_pool_guard);
-    alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule.cluster_id).await;
+    alert_eval::announce_rules_changed(state.nats().as_ref(), rule.cluster_id).await;
 
     let response = alert_rule_to_response(&rule);
     Ok((StatusCode::CREATED, Json(response)))
@@ -737,7 +737,7 @@ pub(crate) async fn update_alert_rule(
     // rule belongs to.
     drop(_pool_guard);
     if wrote {
-        alert_eval::announce_rules_changed(state.nats_client.as_ref(), existing_rule.cluster_id)
+        alert_eval::announce_rules_changed(state.nats().as_ref(), existing_rule.cluster_id)
             .await;
     }
 
@@ -787,7 +787,7 @@ pub(crate) async fn delete_alert_rule(
     // the evaluator of this node stops using the rule at once (VEZHA-114)
     // (VEZHA-33 S1, step (f): the connection is given back before the NATS publish)
     drop(_pool_guard);
-    alert_eval::announce_rules_changed(state.nats_client.as_ref(), rule_cluster).await;
+    alert_eval::announce_rules_changed(state.nats().as_ref(), rule_cluster).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1591,7 +1591,7 @@ pub(crate) async fn create_alert_rule_group(
     // VEZHA-33 D1 QA fix (finding 2): the read-backs are done, the connection goes back to the
     // pool BEFORE the NATS publish (up to 2 s when the client's queue is full).
     drop(_pool_guard);
-    alert_eval::announce_rules_changed(state.nats_client.as_ref(), cluster_id).await;
+    alert_eval::announce_rules_changed(state.nats().as_ref(), cluster_id).await;
 
     Ok((
         StatusCode::CREATED,
@@ -1676,7 +1676,7 @@ pub(crate) async fn update_alert_rule_group(
     // pool BEFORE the NATS publish (up to 2 s when the client's queue is full).
     drop(_pool_guard);
     alert_eval::announce_rules_changed(
-        state.nats_client.as_ref(),
+        state.nats().as_ref(),
         row.get::<_, Uuid>("cluster_id"),
     )
     .await;
@@ -1777,6 +1777,6 @@ pub(crate) async fn delete_alert_rule_group(
         .await
         .map_err(|e| db_error("failed to commit the group delete", e))?;
     drop(_pool_guard);
-    alert_eval::announce_rules_changed(state.nats_client.as_ref(), group_cluster).await;
+    alert_eval::announce_rules_changed(state.nats().as_ref(), group_cluster).await;
     Ok(StatusCode::NO_CONTENT)
 }

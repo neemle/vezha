@@ -10,6 +10,11 @@ use super::*;
 
 #[test]
 fn d3a2_the_presence_subject_and_beat_interval_of_the_runner_are_unchanged() {
+    // (O1b: the runner no longer spells the subject; the registry builds the same string the runner published on before)
+    assert_eq!(
+        vezha_application::Subjects::presence().as_str(),
+        PRESENCE_SUBJECT
+    );
     assert_eq!(PRESENCE_SUBJECT, "vezha.alert-evaluator.presence");
     assert_eq!(PRESENCE_INTERVAL, Duration::from_secs(10));
 }

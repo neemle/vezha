@@ -15,7 +15,7 @@ async fn send(w: &World, windows: &ClusterWindows, rules: &[EvaluatorRule], seq:
         &w.biz_pool,
         &w.met_pool,
         windows,
-        &w.client,
+        &w.bus,
         &telemetry,
         rules,
     )

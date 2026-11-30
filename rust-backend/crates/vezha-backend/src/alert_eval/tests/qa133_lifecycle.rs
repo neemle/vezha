@@ -21,7 +21,7 @@ async fn send(
         &w.biz_pool,
         &w.met_pool,
         windows,
-        &w.client,
+        &w.bus,
         &telemetry,
         rules,
     )

@@ -1281,7 +1281,10 @@ struct World {
     biz_pool: PgPool,
     met_pool: PgPool,
     nats: NatsStub,
+    /// The raw client of the world (the marker of `published`, the stalled-server tests).
     client: async_nats::Client,
+    /// The bus over the SAME connection (VEZHA-36 O1b): what the evaluator functions take.
+    bus: crate::SharedBus,
 }
 
 /// The cluster fixture of suite 2 with its incidents and alert rules removed
@@ -1318,6 +1321,7 @@ async fn world() -> World {
     let client = async_nats::connect(nats.url())
         .await
         .expect("connect to the NATS stub");
+    let bus = crate::nats_stub::bus_of(&client);
     World {
         _db: db,
         _metrics: metrics,
@@ -1328,6 +1332,7 @@ async fn world() -> World {
         met_pool,
         nats,
         client,
+        bus,
     }
 }
 
@@ -1544,7 +1549,7 @@ async fn firing_an_incident_writes_the_row_the_event_the_snapshots_and_the_messa
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rule,
         web,
         w.id("cluster_id"),
@@ -1684,7 +1689,7 @@ async fn a_warning_stores_the_warning_threshold_and_the_alias_names_the_server()
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rule,
         db_server,
         w.id("cluster_id"),
@@ -1720,7 +1725,7 @@ async fn fire(w: &World, rule: &EvaluatorRule, server: Uuid, dim: &str) {
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         rule,
         server,
         w.id("cluster_id"),
@@ -1905,7 +1910,7 @@ async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             rules,
         )
@@ -1934,7 +1939,7 @@ async fn through_evaluate_one_label_set_per_message_fires_and_each_label_set_has
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             rules,
         )
@@ -1972,7 +1977,7 @@ async fn through_evaluate_two_breaching_rules_of_one_server_both_open_an_inciden
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             &rules,
         )
@@ -2037,7 +2042,7 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -2074,7 +2079,7 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -2097,7 +2102,7 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -2174,7 +2179,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rule,
         web,
         cluster,
@@ -2197,7 +2202,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
                 fire_incident(
                     &w.biz_pool,
                     &w.met_pool,
-                    &w.client,
+                    &w.bus,
                     &rule,
                     web,
                     cluster,
@@ -2220,7 +2225,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rule,
         web,
         cluster,
@@ -2275,7 +2280,7 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -2288,7 +2293,7 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -2366,7 +2371,7 @@ async fn a_group_fires_only_when_every_rule_of_it_triggered_and_reports_the_wors
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -2407,7 +2412,7 @@ async fn a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_3
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -2432,7 +2437,7 @@ async fn a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_3
     // the group is still triggering (its rule breaches on this message) ...
     let mut verdicts = Verdicts::default();
     verdicts.record(cpu.id, "default", true);
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &verdicts).await;
     // ... and the incident is closed anyway
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL")
@@ -2443,7 +2448,7 @@ async fn a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_3
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -2476,7 +2481,7 @@ async fn a_group_whose_row_is_missing_never_fires_and_neither_do_its_rules() {
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             &rules,
         )
@@ -2520,7 +2525,7 @@ async fn a_rule_matching_several_label_sets_reports_the_worst_breaching_one_not_
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             std::slice::from_ref(&rule),
         )
@@ -2567,7 +2572,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             std::slice::from_ref(&filtered),
         )
@@ -2598,7 +2603,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             std::slice::from_ref(&filtered),
         )
@@ -2633,7 +2638,7 @@ async fn a_filtered_rule_ignores_other_label_sets_and_a_broken_filter_matches_no
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             std::slice::from_ref(&filtered),
         )
@@ -2715,7 +2720,7 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
     verdicts.record(busy.id, "default", true);
     verdicts.record(rule.id, "default", false);
     verdicts.record(quick.id, "default", false);
-    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.client, &telemetry, &verdicts).await;
+    resolve_stale_incidents(&w.biz_pool, &w.met_pool, &w.bus, &telemetry, &verdicts).await;
 
     let ended: Vec<Uuid> = w
         .biz
@@ -3099,7 +3104,7 @@ async fn a_rule_that_has_no_enabled_level_or_no_matching_metric_creates_nothing(
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             &rules,
         )
@@ -3126,7 +3131,7 @@ async fn evaluate_keeps_a_window_of_ten_samples_per_series() {
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             std::slice::from_ref(&rule),
         )
@@ -3160,7 +3165,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rule,
         web,
         cluster,
@@ -3180,7 +3185,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
                     fire_incident(
                         &w.biz_pool,
                         &w.met_pool,
-                        &w.client,
+                        &w.bus,
                         &rule,
                         web,
                         cluster,
@@ -3200,7 +3205,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
             fire_incident(
                 &w.biz_pool,
                 &w.met_pool,
-                &w.client,
+                &w.bus,
                 &rule,
                 web,
                 cluster,
@@ -3237,7 +3242,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -3254,7 +3259,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -3275,7 +3280,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     evaluate_groups(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &all,
         &triggers,
         &telemetry,
@@ -3300,7 +3305,7 @@ async fn the_samples_copied_for_an_incident_cover_the_cooldown_but_at_least_sixt
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
-        &w.client,
+        &w.bus,
         &rule,
         web,
         w.id("cluster_id"),
@@ -3340,7 +3345,7 @@ async fn a_still_breaching_incident_stays_open_while_the_window_is_warming_up_af
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &telemetry,
             &rules,
         )
@@ -3367,7 +3372,7 @@ async fn a_still_breaching_incident_stays_open_while_the_window_is_warming_up_af
         &w.biz_pool,
         &w.met_pool,
         &windows,
-        &w.client,
+        &w.bus,
         &reconnected,
         &rules,
     )
@@ -3784,7 +3789,7 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &run(&w, seq),
             &rules,
         )
@@ -3808,7 +3813,7 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &run(&w, seq),
             &rules,
         )
@@ -3841,7 +3846,7 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
             &w.biz_pool,
             &w.met_pool,
             &windows,
-            &w.client,
+            &w.bus,
             &run(&w, seq),
             &rules,
         )

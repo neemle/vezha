@@ -16,10 +16,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::terminal_audit_mode::{
     AuditRow, InputAudit, InputMode, InputPolicy, MARKER_ECHO_OFF, MARKER_MODE_UNKNOWN,
-    MARKER_POLICY, ModeRefusal, RedactReason, admit_mode_message, len_class, mode_subject,
-    policy_from_lookup, policy_from_value,
+    MARKER_POLICY, ModeRefusal, RedactReason, admit_mode_message, len_class, policy_from_lookup,
+    policy_from_value,
 };
 use super::*;
+use crate::nats_stub::mode_subject;
 
 const ECHO: u8 = 1;
 const NO_ECHO: u8 = 2;
@@ -1058,9 +1059,13 @@ fn a_mode_message_of_another_server_or_session_or_shape_is_refused() {
 
 #[test]
 fn the_browser_node_subscribes_to_its_session_on_the_mode_family_only() {
-    use crate::terminal_audit_mode::{TUNNEL_MODE_PREFIX, mode_subscription};
-    assert_eq!(TUNNEL_MODE_PREFIX, "vezha.tunnel-mode.");
-    assert_eq!(mode_subscription("abc"), "vezha.tunnel-mode.abc.>");
+    // (O1b: the family's spelling is the registry's; the browser node subscribes through `nats_calls::subscribe_tunnel_mode`)
+    assert_eq!(
+        vezha_application::Subjects::tunnel_mode_session("abc")
+            .unwrap()
+            .as_str(),
+        "vezha.tunnel-mode.abc.>"
+    );
     // the wiring of the NATS relay: subscribed before the start message, to the mode family,
     // never to the tunnel-out family's mode
     let main = crate::source_corpus::MAIN;
@@ -1069,7 +1074,7 @@ fn the_browser_node_subscribes_to_its_session_on_the_mode_family_only() {
         .nth(1)
         .and_then(|rest| rest.split("// ───── Tunnel session helpers").next())
         .expect("the relay function");
-    let subscribe_at = nats.find("terminal_audit_mode::mode_subscription").unwrap();
+    let subscribe_at = nats.find("nats_calls::subscribe_tunnel_mode").unwrap();
     let start_at = nats.find("start-terminal").unwrap();
     assert!(
         subscribe_at < start_at,

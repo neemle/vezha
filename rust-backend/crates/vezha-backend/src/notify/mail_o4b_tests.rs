@@ -114,7 +114,7 @@ async fn a_port_that_was_never_wired_is_one_loud_permanent_failure_and_is_not_re
         stats.clone(),
         sleeper,
         None,
-        client,
+        crate::nats_stub::bus_of(&client),
         unwired,
         None,
     ));

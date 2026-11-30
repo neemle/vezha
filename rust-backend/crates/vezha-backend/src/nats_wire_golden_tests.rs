@@ -208,89 +208,54 @@ fn a_keyed_node_drops_an_unsigned_message() {
 }
 
 // ---- the subject formats
+//
+// VEZHA-36 O1b: the three tests that COUNTED the inline `format!("vezha....")` literals of the production source (`the_inline_subject_
+// formats_of_the_production_source_are_these_and_this_many`, `the_named_subject_constants_and_builders_are_these`,
+// `the_incident_and_notification_subjects_are_written_where_they_are_published`) went with the last literal (A2 of the O1a QA: "the count
+// test is removed WITH the last literal"): the production source spells no subject now. What they pinned lives in
+// `nats_registry_sealer_tests` (the registry builders against the strings the old code spelled, the golden messages' own subjects) and
+// in `nats_wire_qa_tests::qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registry_or_is_not_a_subject` (no
+// literal of a registry family in any production file, every kind reached through `nats_calls.rs`).
 
-/// The production sources the formats live in: the main family (`MAIN`: http, bootstrap, ..), the gRPC modules (the G1 cut moves
-/// code between their files, the corpus follows it), and the evaluator / notification worker files that are in neither.
-fn production_text() -> String {
-    let mut text = String::new();
-    text.push_str(crate::source_corpus::MAIN);
-    text.push_str(crate::source_corpus::GRPC_MODES_PRODUCTION);
-    for file in [
-        include_str!("alert_eval.rs"),
-        include_str!("alert_pipeline.rs"),
-        include_str!("alert_window/presence_watch.rs"),
-        include_str!("notify.rs"),
-        include_str!("terminal_audit_mode.rs"),
-    ] {
-        text.push_str(file);
-    }
-    text
-}
-
-fn count(text: &str, needle: &str) -> usize {
-    text.matches(needle).count()
-}
-
+/// The subjects the production code spelled before O1b, as the golden strings of the wire: each builder of the registry makes the
+/// string the removed formats made (the table is the census of `## VEZHA-36 O1a QA and TL review`: 3 / 2 / 1 / 2 / 2 / 9 formats).
 #[test]
-fn the_inline_subject_formats_of_the_production_source_are_these_and_this_many() {
-    let text = production_text();
-    // (the format as it is written in the source, how many times)
-    let formats: [(&str, usize); 8] = [
-        ("format!(\"vezha.cmd.{server_id}\")", 3),
-        ("format!(\"vezha.config.{server_id}\")", 2),
-        ("format!(\"vezha.tunnel.{server_id}.>\")", 1),
-        (
-            "format!(\"vezha.tunnel-out.{session_id}.{kind}.{server_id}\")",
-            2,
-        ),
-        ("format!(\"vezha.tunnel-out.{session_id}.>\")", 2),
-        // the browser to agent frames: start, stop, data, resize, and the kind variables
-        ("\"vezha.tunnel.{server_id}.to-agent.{session_id}.", 9),
-        ("\"vezha.telemetry.accepted\"", 3),
-        ("\"vezha.alert_rules.changed\"", 1),
-    ];
-    for (format, expected) in formats {
-        assert_eq!(count(&text, format), expected, "the format {format}");
-    }
-}
-
-#[test]
-fn the_named_subject_constants_and_builders_are_these() {
-    assert_eq!(
-        crate::alert_eval::RULES_CHANGED_SUBJECT,
-        "vezha.alert_rules.changed"
-    );
-    assert_eq!(
-        crate::alert_pipeline::TELEMETRY_SUBJECT,
-        "vezha.telemetry.accepted"
-    );
-    assert_eq!(
-        crate::alert_window::presence_watch::PRESENCE_SUBJECT,
-        "vezha.alert-evaluator.presence"
-    );
-    assert_eq!(
-        crate::terminal_audit_mode::TUNNEL_MODE_PREFIX,
-        "vezha.tunnel-mode."
-    );
+fn the_registry_builds_the_strings_the_removed_inline_formats_spelled() {
+    use vezha_application::Subjects;
     let server: uuid::Uuid = SERVER.parse().expect("a uuid");
+    assert_eq!(Subjects::cmd(server).as_str(), format!("vezha.cmd.{server}"));
+    assert_eq!(Subjects::config(server).as_str(), format!("vezha.config.{server}"));
     assert_eq!(
-        crate::terminal_audit_mode::mode_subject(SESSION, server),
+        Subjects::tunnel_to_agent_all(server).as_str(),
+        format!("vezha.tunnel.{server}.>")
+    );
+    assert_eq!(
+        Subjects::tunnel_out(SESSION, "terminal", server).unwrap().as_str(),
+        format!("vezha.tunnel-out.{SESSION}.terminal.{server}")
+    );
+    assert_eq!(
+        Subjects::tunnel_out_session(SESSION).unwrap().as_str(),
+        format!("vezha.tunnel-out.{SESSION}.>")
+    );
+    for kind in ["start-terminal", "stop-terminal", "terminal-data", "terminal-resize", "vnc", "start-vnc", "stop-vnc", "start-docker-exec", "stop-docker-exec"] {
+        assert_eq!(
+            Subjects::tunnel_to_agent(server, SESSION, kind).unwrap().as_str(),
+            format!("vezha.tunnel.{server}.to-agent.{SESSION}.{kind}")
+        );
+    }
+    assert_eq!(Subjects::telemetry_accepted().as_str(), "vezha.telemetry.accepted");
+    assert_eq!(Subjects::alert_rules_changed().as_str(), "vezha.alert_rules.changed");
+    assert_eq!(Subjects::presence().as_str(), "vezha.alert-evaluator.presence");
+    assert_eq!(Subjects::incident_started().as_str(), "vezha.incident.started");
+    assert_eq!(Subjects::incident_resolved().as_str(), "vezha.incident.resolved");
+    assert_eq!(Subjects::notification_request().as_str(), "vezha.notification.request");
+    assert_eq!(
+        Subjects::tunnel_mode(SESSION, server).unwrap().as_str(),
         format!("vezha.tunnel-mode.{SESSION}.{SERVER}")
     );
     assert_eq!(
-        crate::terminal_audit_mode::mode_subscription(SESSION),
+        Subjects::tunnel_mode_session(SESSION).unwrap().as_str(),
         format!("vezha.tunnel-mode.{SESSION}.>")
     );
 }
 
-#[test]
-fn the_incident_and_notification_subjects_are_written_where_they_are_published() {
-    let text = production_text();
-    for (subject, expected) in [
-        ("\"vezha.incident.started\"", 1),
-        ("\"vezha.incident.resolved\"", 1),
-        ("\"vezha.notification.request\"", 2),
-    ] {
-        assert_eq!(count(&text, subject), expected, "{subject}");
-    }
-}

@@ -298,7 +298,7 @@ pub(super) async fn run_agent_loop(
     mut inbound: tonic::Streaming<grpc::AgentToServer>,
     to_agent: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     cache: crate::SharedCache,
-    nats: Option<async_nats::Client>,
+    nats: Option<crate::SharedBus>,
     pool: crate::PgPool,
 ) {
     // The validation state of THIS stream (VEZHA-172): a reconnect is a new stream and starts
@@ -407,7 +407,7 @@ pub(super) async fn handle_agent_message(
     generation: StreamGeneration,
     msg: grpc::AgentToServer,
     cache: &crate::SharedCache,
-    nats: &Option<async_nats::Client>,
+    nats: &Option<crate::SharedBus>,
 ) {
     // No catch-all arm below (VEZHA-173): a frame kind added to the proto must be decided here,
     // and one nothing uses is COUNTED, never silently dropped.
@@ -526,7 +526,7 @@ pub(super) async fn handle_agent_message(
 /// still counted as one that named no session, as every frame was.
 async fn relay_agent_tunnel_frame(
     hub: &AgentHub,
-    nats: &Option<async_nats::Client>,
+    nats: &Option<crate::SharedBus>,
     (server_id, generation): (Uuid, StreamGeneration),
     session_id: &str,
     kind: &str,
@@ -558,7 +558,7 @@ async fn relay_agent_tunnel_frame(
 /// change) publishes nothing.
 async fn note_terminal_input_mode(
     hub: &AgentHub,
-    nats: &Option<async_nats::Client>,
+    nats: &Option<crate::SharedBus>,
     (server_id, generation): (Uuid, StreamGeneration),
     session_id: &str,
     input_mode: i32,
@@ -571,11 +571,10 @@ async fn note_terminal_input_mode(
         return;
     };
     let Some(nats) = nats else { return };
-    let subject = crate::terminal_audit_mode::mode_subject(session_id, server_id);
     // bounded (VEZHA-171): a wedged NATS must not hold the agent's loop
     let published = hub
         .publish_to_nats_bounded("tunnel input mode", async {
-            crate::nats_auth::publish(nats, subject, vec![changed.as_u8()])
+            crate::nats_calls::publish_tunnel_mode(&**nats, session_id, server_id, vec![changed.as_u8()])
                 .await
                 .is_ok()
         })
@@ -593,15 +592,14 @@ async fn note_terminal_input_mode(
 /// reports no mode (every fielded agent) causes no message at all. Returns how many were published.
 pub(crate) async fn republish_input_modes(
     hub: &AgentHub,
-    nats: &async_nats::Client,
+    nats: &crate::SharedBus,
     server_id: Uuid,
 ) -> usize {
     let mut published = 0;
     for (session_id, mode) in hub.known_input_modes(server_id).await {
-        let subject = crate::terminal_audit_mode::mode_subject(&session_id, server_id);
         let sent = hub
             .publish_to_nats_bounded("tunnel input mode repeat", async {
-                crate::nats_auth::publish(nats, subject, vec![mode.as_u8()])
+                crate::nats_calls::publish_tunnel_mode(&**nats, &session_id, server_id, vec![mode.as_u8()])
                     .await
                     .is_ok()
             })
@@ -614,7 +612,7 @@ pub(crate) async fn republish_input_modes(
 /// The ticker of [`republish_input_modes`] for one agent (started with the agent's NATS listener,
 /// ends with it): every `every`, until `cancel`.
 pub(super) async fn run_mode_republisher(
-    nats: async_nats::Client,
+    nats: crate::SharedBus,
     hub: Arc<AgentHub>,
     server_id: Uuid,
     every: StdDuration,
