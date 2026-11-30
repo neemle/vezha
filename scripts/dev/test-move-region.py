@@ -101,7 +101,7 @@ LEX = {
     "macro_calls": ('    fn t(&self) {\n        let _a = format!("{{}}{}", 1);\n        let _b = vec!{1, 2};\n        let _c = matches!(1, 1 | 2);\n    }', ["t"]),
     "attr_braces": ('    #[cfg(any(feature = "}", test))]\n    #[allow(clippy::all)]\n    fn t(&self) {}', ["t"]),
     "doc_code_fence": ("    /// ```\n    /// fn x() { } }\n    /// let c = '{';\n    /// ```\n    fn t(&self) {}", ["t"]),
-    "unicode": ('    fn t(&self) -> (&str, char, char) {\n        ("日本語 } é \U0001F600", \'é\', \'\U0001F600\')\n    }', ["t"]),
+    "unicode": ('    fn t(&self) -> (&str, char, char) {\n        ("\N{CJK UNIFIED IDEOGRAPH-65E5}\N{CJK UNIFIED IDEOGRAPH-672C} } \N{LATIN SMALL LETTER E WITH ACUTE} \U0001F600", \'\N{LATIN SMALL LETTER E WITH ACUTE}\', \'\U0001F600\')\n    }', ["t"]),
     "byte_strings": ('    fn t(&self) {\n        let _a = b"}";\n        let _b = b\'}\';\n        let _c = br#"}"#;\n    }', ["t"]),
     "escaped_quote": ('    fn t(&self) -> &str {\n        "\\"}"\n    }', ["t"]),
     "char_escapes": ("    fn t(&self) {\n        let _a = '\\'';\n        let _b = '\\\\';\n        let _c = '\\u{7d}';\n    }", ["t"]),
