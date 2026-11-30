@@ -127,3 +127,6 @@ pub(crate) async fn worker_bus() -> Option<SharedBus> {
     };
     configured(&compose_bus(&settings).await.bus)
 }
+
+#[cfg(test)]
+mod qa_mut_tests;

@@ -234,9 +234,19 @@ fn assert_no_secret(logged: &str, path: &str) {
     // (`async_nats::connection`, "write operation: CONNECT connect_info=ConnectInfo { .. user: Some(..), pass: Some(\"XXXXXXXX\") .. }":
     // the client's `Debug` masks the password, the token, the JWT and the signature, and shows the user and the nkey's public key).
     // A user name is not a secret and the line is TRACE only; it is reported as a LOW finding in `## VEZHA-36 O1b QA and TL review`.
+    //
+    // And the client's TRACE line of every message it READS, `async_nats::connection` "read operation completed op=Message {..
+    // payload: b".." }": the payload of every received message, at TRACE. That is the library's line; the adapter cannot stop it
+    // (the subscriber of THIS test has no filter), the BACKEND's log filter pins `async_nats` at `info` so that no `RUST_LOG` can
+    // bring it into a log (`log_filter_tests::the_real_nats_client_logs_no_payload_whatever_rust_log_says`). Everything else the
+    // adapter and the client log must be free of the payload marker.
     let logged: String = logged
         .lines()
-        .filter(|l| !(l.contains("async_nats::connection") && l.contains("write operation: CONNECT")))
+        .filter(|l| {
+            !(l.contains("async_nats::connection")
+                && (l.contains("write operation: CONNECT")
+                    || l.contains("read operation completed")))
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let logged = logged.as_str();

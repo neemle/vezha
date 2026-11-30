@@ -116,6 +116,8 @@ mod browser_socket;
 mod bus_composition_tests;
 #[cfg(test)]
 mod qa_o1b_tests;
+#[cfg(test)]
+mod qa_o1b_mut_tests;
 mod ca;
 mod channel_config;
 #[cfg(test)]

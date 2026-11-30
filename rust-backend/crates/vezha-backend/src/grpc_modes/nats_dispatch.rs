@@ -493,6 +493,10 @@ mod qa_o2b_real_diff_tests;
 #[cfg(test)]
 mod o1b_golden_tests;
 
+/// VEZHA-36 O1b QA (mutation round): what the tunnel consumer hands the agent for each frame kind.
+#[cfg(test)]
+mod qa_o1b_mut_tests;
+
 /// The same sites against a REAL server end to end (ignored; `real_nats` in the names: run by scripts/ci/adapter-nats-tests.sh).
 #[cfg(test)]
 mod o1b_real_tests;
