@@ -44182,3 +44182,261 @@ placed between "Unit tests (no database)" and "Start disposable Postgres". Measu
 * **Host**: the private scratchpad sub-directory (`o4bq`: job scripts, the two `git archive` tarballs of the trees, the section drafts) deleted file by file with `Remove-Item -LiteralPath`. `C:` had 164 GB free at the start and **102 GB at the end**: the engine's virtual disk grew by about 62 GB (the targets of the trees, 90 GiB at the peak) and does not shrink by itself after `cargo clean` (the space is free INSIDE the volume `vezha165-target`, not given back to `C:`); the stop line was 30 GB.
 * **Hook-blocked, redone another way (not worked around)**: a heredoc handed to a command that also named `git`, `git` next to other commands in one call, `sleep` as a foreground command (until-loops in a script and `Monitor` instead), a command word that was a variable (`$exe`: redone with the literal path), a `pgrep -f` pattern that matched its own shell (the shell was killed, nothing else). No `rm -rf`, no recursive or wildcard `rm`, no `docker rm -f`, no `docker volume rm`, no `git restore` / `checkout --`, no branch deletion, no history rewrite was attempted. Hook-blocked leftovers: none.
 * **Not proven**: a real MTA (Postfix, Exim, a provider) and a real provider's STARTTLS (the relays are the adapter's scripted one, the dev's stub and two of this review's own, one with OpenSSL); the behaviour of a relay that rejects a `To:` line over 998 octets (D2: the old code's long line was accepted by a lenient relay only); how many stored channels have such a name (section 15.1: production data); the worker's retry timing on a real clock under load (the golden uses a recording sleeper; the differential used short real bounds); `docker`-based `test-db-capacity`; GitHub CI (quota).
+
+## VEZHA-36 O2b and O4b integration and fix batch
+
+Integration of `run8-o2b-qa` (tip `81fdb1e1`: VEZHA-36 O2b, the backend's three Redis call sites on `vezha-adapter-redis` through the `CacheStore` port, QA APPROVE WITH NOTES; measured on its own base plain 3371 / db 2023 / arch 6344 in 200 / clippy 124 in 36) and `run8-o4b-qa` (tip `a838b5d3`: VEZHA-36 O4b, the two mail send paths on `vezha-adapter-smtp` through the `Mailer` port, QA APPROVE WITH NOTES; measured on its base `61b37da8` plain 3378 / db 2024 / arch 7122 in 198 / clippy 124 in 36) into `refactor/backend-hexagonal` `f7852206` (G1e and its QA merged: plain 3347 / db 2023 / agent 786 / rdp 81 / clippy 124 in 36 / arch 6347 in 202), the three fixes the orchestrator decided (F-J, F-F, F-G) and the verification of the merged tree. Branch `run8-int15`, cut from `f7852206`; the two merges are separate merge commits, O2b first. Nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched (`stack/DEPLOY.md` is an owner file: its gaps are in section 9, not edited). Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no `--amend`. GitHub CI is unavailable (quota): everything is proven in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, job scripts mounted read-only from a private scratchpad sub-directory (`i15`), explicit `PATH`, `CARGO_HOME=/cargo-home`, offline, `--locked`, the work copy `/w` from `git archive` with a throw-away repository, ONE tree target `/target/r8i15` for the tiers, the gates, the runners and the plants (the plants ran in `/w` itself, each file put back by `cp` from a copy taken before and touched, then compared), `/target/r8i15-rel` (release build) and `/target/r8i15-main` (the lists of main, removed after). Postgres `r8i15-pg` (`start-postgres.sh`, network `vezha165-net`), Redis `r8i15-redis` (`redis:7-alpine`), `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1` (db tier only).
+
+Commits (all on `run8-int15`, oldest first):
+
+| commit | what |
+|---|---|
+| `764fedb1` | merge of `run8-o2b-qa` (section 1) |
+| `3790edb7` | merge of `run8-o4b-qa` (section 1) |
+| `4146db8b` | F-G: `check-adapter-redis-deps.sh` refuses the backend's `redis` entry in a `[target.*]` dev-dependencies table too; 3 red self-test cases and 1 green control (183 -> 187 cases) |
+| `aee39baf` | merge fix: the two O4b test seams that build `BusinessAdapters` name the O2b `cache` (a disabled one) |
+| `5e892a28`, `f64f0867` | F-J: `read_telemetry_from_redis` maps the port's miss back to the empty sample; the O2b F5 pins flipped; `rustfmt:` (whitespace only) |
+| `8f18e147` | merge fix: the Redis census pins the `BusinessAdapters` literal with both fields |
+| `6b498976` | `baseline:` the floors, plain 3419 and db 2024, measured |
+| `962998df`, `9db730e9` | census: every use of `cache_from_addr(` / `cache_from_env(` is counted (a mutant of the list survived the O2b QA's census); `rustfmt:` |
+| (this section) | `TESTING.md` |
+
+No `baseline:` commit for arch or clippy (the merged baselines are what the gates accept: section 5).
+
+### 1. The two merges, the conflicts and the resolutions
+
+`git merge-base HEAD run8-o2b-qa` is `693a6685` (the O2b branch descends from the G1e dev tip, so it already carries the G1e dev section); `git merge-base HEAD run8-o4b-qa` is `61b37da8` (main before G1e).
+
+**Merge 1, `run8-o2b-qa` (`764fedb1`)**: conflicts in two files only, as the QA's trial said.
+
+| file | conflict | resolution |
+|---|---|---|
+| `ci/baselines/test-floor.txt` | main `plain 3347`, the QA `plain 3371` | main's pair kept as a placeholder; BOTH floors measured at the end (section 3), never summed |
+| `rust-backend/TESTING.md` | both sides appended sections after the same base; git interleaved them in three hunks (main's G1e QA and TL review, the QA's O2b and O2b QA sections) | the file is main's text unchanged (the G1e dev section is one line longer on main than the copy the O2b side carries) plus the O2b side's two sections from `## VEZHA-36 O2b` to the end, one blank line between: pure addition (`git diff HEAD~1 HEAD` has no removed line) |
+| `rust-backend/crates/vezha-backend/src/README.md`, the sources, `Cargo.toml`, `Cargo.lock`, `ci/arch/*`, `ci.yml`, `check-ci-guards.sh`, the runner scripts | auto-merged / not touched by main | none |
+
+**Merge 2, `run8-o4b-qa` (`3790edb7`)**: nine conflicted files.
+
+| file | conflict | resolution |
+|---|---|---|
+| `rust-backend/crates/vezha-backend/src/app_state.rs` | three hunks: the field of `BusinessAdapters`, its exhaustive destructure in `business_ports`, the `Ports { .. }` literal | `cache` (O2b) then `mailer` (O4b) in all three; the doc comment of each field kept |
+| `rust-backend/crates/vezha-backend/src/bootstrap/config.rs` | `assemble_app_state_with`: the cache is built, the mailer is composed, the literal is filled | `let cache = cache_from_addr(redis_addr).await;`, then `let mailer = compose_mailer(smtp);`, then ONE literal `BusinessAdapters { favorites, identity, cache, mailer }` (the first attempt at the textual edit left `mailer` twice and no `compose_mailer` line; found on reading the diff against HEAD before the commit, not by the compiler) |
+| `rust-backend/crates/vezha-backend/Cargo.toml` | the two adapters' path dependencies and their comments | both kept (`vezha-adapter-redis`, `vezha-adapter-smtp`); the dev-dependencies of both sides (`redis`; `rustls`, `tokio-rustls`) were not in the conflict and are all there |
+| `rust-backend/Cargo.lock` | the dependency list of `vezha-backend`: `vezha-adapter-redis` and `vezha-adapter-smtp` | both, in the lock's order; `--locked` builds prove it (nothing else in the lock changed; the lock has no `lettre` edge from the backend any more) |
+| `scripts/ci/backend-tests.sh`, `scripts/ci/test-backend-tests.sh`, `ci/README.md` | the db tier's command: `--skip real_redis` (O2b) against `--skip mail_e2e` (O4b); the comment, the pinned argument line of the self-test, the table row | ONE command that skips all three words: `--skip real_keycloak --skip real_redis --skip mail_e2e`, in the script, in its self-test and in the README row; the comment names the runner that owns each group |
+| `ci/baselines/test-floor.txt` | main 3347 / 2023, O4b 3378 / 2024 | main's pair as a placeholder; measured |
+| `rust-backend/TESTING.md` | both sides appended | all kept (the O4b and O4b QA sections after the O2b ones) |
+
+No conflict (so none to resolve) in `check-ci-guards.sh`, `ci.yml` (each guard line and self-test step was added by an earlier slice: item 13b for Redis, 13c for SMTP, thirteen self-test steps), `scripts/ci/adapter-redis-tests.sh` and `scripts/ci/adapter-smtp-tests.sh` (each side touched one), `ci/arch/architecture.toml` and `ci/arch/baseline.txt` (auto-merged), the sources of the two slices (disjoint). `git grep -n '^<<<<<<<\|^>>>>>>>'` finds nothing.
+
+**Two semantic conflicts that git could not see, found by building** (each its own commit):
+
+| defect | found by | commit |
+|---|---|---|
+| two O4b test seams (`mail_composition_tests.rs`, `notify/mail_e2e_tests.rs`) build `BusinessAdapters { favorites, identity, mailer }` with the literal of before O2b: `E0063 missing field cache` | `cargo check --workspace --all-targets --locked` on the merged tree | `aee39baf`: `cache: crate::redis_stub::disabled_cache()` |
+| `vezha-adapter-redis/tests/backend_census.rs::the_modes_that_hold_the_cache_are_exactly_these` pins the SQUASHED text of the literal (`BusinessAdapters { favorites, identity, cache, }`) | the first plain tier (red after 303 s: the only failure; the tier stops at the first red binary) | `8f18e147`: the pin names `cache, mailer,` |
+
+The second one is the lesson for O1b: a census that reads a literal is an edit site of every slice that adds a port (section 10).
+
+### 2. The fix batch: each fix with the test that fails before and passes after
+
+The tests were written first and run on the unfixed tree.
+
+| fix | change | tests, BEFORE | tests, AFTER |
+|---|---|---|---|
+| **F-J** (`5e892a28`): the live telemetry pages behave as before O2b | `http/telemetry_live.rs::read_telemetry_from_redis`, the CALL SITE (the adapter keeps `None` for a miss, the port's contract; the frontend is untouched): the port's `Ok(None)` is decoded as the empty value, i.e. the empty sample, exactly what a nil reply read as a `Vec<u8>` was; an `Err` (an error, a cache not configured), a value that is not a sample and a read that does not answer within `TELEMETRY_REDIS_TIMEOUT` stay `None`. So the live stream of a server with no sample anywhere sends the EMPTY EVENT again: `data: {"seq":0,"timestamp":<now>,"metrics":[],"processGroups":[],"processEntries":[],"services":[],"containers":[]}`, byte for byte the frame of the old code (F5 is invisible to clients, the six live pages clear their lists as they always did), and the REST readers of the same sample (`get_telemetry_sample`: services, containers, the stats) see the empty sample as before | `golden_a_miss_reads_as_the_empty_sample_as_before_o2b_f_j` (flipped and renamed), `golden_the_live_stream_for_a_server_with_no_sample_anywhere_is_the_empty_event_with_a_cache_and_the_no_data_comment_without_one` (flipped and renamed: the event's JSON, the timestamp within a minute of now, the exact old frame, one `GET`; and the comment for no cache and for a Redis that fails), and the QA's differential `qa_o2b_diff_the_call_sites_against_the_old_transcript` with the three `KNOWN` lines of the miss (`R.miss`, `R.reply-nil`, `S.miss`) REMOVED: **3 FAILED** (`left: None`; `: no data`; `3 differences from the transcript of the code before O2b: an UNLISTED difference`). Against a real Redis: `real_redis_golden_the_telemetry_read_hits_a_sample_and_a_miss_is_the_empty_sample` (renamed, still `real_redis`-named) and `qa_o2b_real_redis_differential_against_the_old_transcript` with its two `KNOWN` lines (`RR.miss`, `RS.miss`) removed | the three plain ones pass (16 passed with the redaction suite); the two real ones pass in the Redis runner (section 4): every line of both differentials equals the transcript of the code BEFORE O2b again, nothing is listed as a difference. The adapter's own pins (`model_redis`: "a miss is None") are unchanged and green. Mutant M-Fj (the mapping back to `stored?`) is red on the three plain tests |
+| **F-G** (`4146db8b`): the Redis dependency guard | `check-adapter-redis-deps.sh`: the dependency-table iterator reports whether a table sits under `[target.<cfg>]`; the backend's `redis` entry is refused in a `[target.*]` dev table (the message says "not in a [target.*] table"); `[target.*.dependencies]` was refused already ("only in [dev-dependencies]") and stays | the self-test with 4 new cases (`[target.'cfg(unix)'.dev-dependencies]`, a plain triple, the client under another name there, and a green control: another crate in that table): **3 of 187 FAILED** (exit 0 where the plant must be red) | `test-adapter-redis-deps: OK, 187 cases`; the script on the real tree OK; mutant S-G (the rule off) is red on the same three |
+| **F-F** (decision: do it if small, else queue): `vezha_cache_connected` and a refusals counter | **NOT done, queued, and the reason is structural, not size**: the two processes that hold the replay guard (`MODE=enrollment`, `MODE=ingress`) are gRPC-only servers (`run_enrollment_server`, `run_ingress_server`) and serve NO `/metrics` and no HTTP at all (`grpc_modes/identity_rotation.rs` says so in two places, and logs its counters instead); the `/metrics` registry (`metrics::VezhaMetrics`) lives in `AppState`, i.e. in `business-api` alone, where the cache holds only the telemetry write and read. A gauge or counter registered "where the existing metrics are" would therefore be exported by the one process that does NOT refuse renewals. Giving enrollment and ingress a metrics listener is a new HTTP surface, a new port and stack and firewall changes (an owner decision, not a patch); the type-erased `SharedCache` also has no `is_connected()` (it is on the concrete `RedisCache`), so the gauge needs the composition to keep a second handle. What already exists: the replay guard logs every fail-closed refusal with its running total (`redis_fail_closed`, `nonce_cache.rs`), and the adapter logs the connect failures at 1, 2, 4, 8 ... | - | queued (section 9), with the design: a periodic structured log line of the counters in the two gRPC modes, like the rotation counters, or a metrics listener if the owner wants a scrape |
+| **hardening** (`962998df`): the census | found by this batch's own mutant list: a SECOND cache built as `cache_from_addr(redis_addr.clone()).await` (one more argument spelling) matched neither literal text of `the_modes_that_hold_the_cache_are_exactly_these` and the census stayed green (**M-cache-twice SURVIVED, both census binaries green**, the class the O2b QA named in F-B for `RedisCache::connect`, not closed for the two builders). The test now also counts every use of `cache_from_addr(` (3: its definition, the business API's call, the call inside `cache_from_env`) and of `cache_from_env(` (2: its definition and the one build of enrollment and ingress) in the production code, whatever the arguments | the planted `.clone()` duplicate: green | red: `left: 4, right: 3`; the clean tree: green (7 passed) |
+
+Not done, by decision (iv): the owner items and the QAs' other queues (section 9).
+
+### 3. Floors, MEASURED on the merged tree (never summed)
+
+| tier | main `f7852206` | O2b QA on its base | O4b QA on its base | measured on the merged tree | cross-check (not the source) |
+|---|---|---|---|---|---|
+| plain | 3347 | 3371 | 3378 (base 3333) | **3419 passed**, 0 failed, **2198 ignored**, 61 test binaries, 197 s (first run `FLOOR_SLACK=99` with the floor at the placeholder 3347; the floor then set to the measured value). The container was OFF every network for the plain runs (`docker network disconnect`; `/proc/net/dev` lists `lo` only; 0 `VEZHA_TEST_*` variables: both printed by the job script first) | main 3347 + the O2b side's 27 (3371 - 3344, its base held G1e's 11 pins) + the O4b side's 45 (3378 - 3333) = 3419: agrees. Also `-- --list`: 5521 - 2174 ignored = 3347 on main and 5617 - 2198 = 3419 on the tip (section 6) |
+| db | 2023 | 2023 | 2024 | **2024 passed**, 0 failed, 16 test binaries, **1255 s**, ONCE, `FLOOR_SLACK=0`, `--test-threads 8` (the script's own), `VEZHA_CI_DB_TIMEOUT=7200`, Postgres `r8i15-pg`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`: "db: 2024 passed (floor 2024) in 16 test binaries", "snapshots unchanged" | main 2023 + the one db test of O4b (`send_otp_without_a_relay_answers_before_it_reads_the_channel_or_counts_a_send`) = 2024: agrees |
+| agent / agent-windows-rdp | 786 / 81 | - | - | untouched | no file of `agent/`, `proto/` or the exported tree changes |
+
+`ci/baselines/test-floor.txt`: `plain 3419`, `db 2024`, ONE commit for both (`6b498976`). The plain tier was run again on the final tree at `FLOOR_SLACK=0` (section 5, last row).
+
+**Both db skips, verified**: the db command skips by SUBSTRING of the test path. Of the 2039 ignored tests of `vezha-backend` and `vezha-adapter-postgres`, `--skip real_keycloak` matches exactly **4** (the O3b ones), `--skip real_redis` exactly **5** (`qa_o2b_real_diff_tests` 2, `redis_golden_real_tests` 3) and `--skip mail_e2e` exactly **6** (`notify::mail_e2e_tests`), 15 in all with no overlap; 2039 - 15 = **2024**, the number the tier ran. No other test is skipped silently, and none of the batch's own tests carries any of the three words. Without the skips the db tier would run them: the same 11 filtered (`real_redis mail_e2e`, no Redis server in the environment) = 4 FAILED (the four real-Redis ones that need `VEZHA_TEST_REDIS_URL`) and 6 `mail_e2e` PASSED (they need no database, only sockets and `python3`), so even the green ones would push the count 6 above the floor ("the floor lags" at `FLOOR_SLACK=0`).
+
+### 4. The real-service runners, once each on the final tree
+
+| runner | result |
+|---|---|
+| `scripts/ci/adapter-redis-tests.sh` against `redis:7-alpine` (`r8i15-redis`, no command, no password, `REDIS_TEST_THREADS=4`) | **green, 87 s** including the build of the runner's test targets: "adapter-redis-tests: OK: **30** real-Redis tests passed (all 30 listed)" and "OK: **5** real-Redis tests of the backend passed (all 5 listed)": that includes F-J on a real server (the golden `real_redis_golden_..._a_miss_is_the_empty_sample` and the QA's differential against the OLD transcript with no `KNOWN` line left) |
+| `scripts/ci/adapter-smtp-tests.sh` (`SMTP_TEST_THREADS=4`, `python3` 3.13 for the independent relay), both phases | **green, 35 s**: "adapter-smtp-tests: OK: **82** socket tests of the adapter passed (all 82 listed)" and "OK: **6** backend end-to-end mail tests passed (all 6 listed)" |
+
+The containers were stopped by name (`--rm`).
+
+### 5. Gates, on the merged final tree
+
+| gate | result |
+|---|---|
+| `cargo fmt --all --check`, `scripts/ci/fmt-gate.sh backend` | first run on the batch: the F-J golden (one line) and the census closure were not formatted; fixed in two `rustfmt:` commits; then OK, OK |
+| `cargo check --workspace --all-targets --locked` | exit 0 (103 s cold on the merged tree; 16 s on the final); the first run found the E0063 of section 1 |
+| `scripts/ci/clippy-gate.sh backend` (no slack) | **124 in 36**, baseline 124 in 36: "OK: nothing new relative to the baseline", no slack. **No `baseline:` commit for clippy** (the merge of the two baselines is what the gate accepts; the batch's test code adds no warning) |
+| `scripts/ci/arch-gate.sh` (ratchet, no slack) | **6344 in 200**, baseline 6344 in 200: OK, delta 0. **No `baseline:` commit for arch.** Derived exactly from main's 6347 in 202: the O2b side removes the two `infra-literal-redis` rows (`grpc_modes/nats_dispatch.rs`, `http/telemetry_live.rs`: -2 in 2 groups) and shrinks the `grpc_modes.rs` file-size entry by one line (5171 -> 5170: -1) = 6344 in 200; the O4b side moves rows between rules in the two files that parse an address (`forbidden-crate-use` -> `layer-edge`: `channel_config.rs` 1, `verification_mail_guard.rs` 5 and 4 swap) and changes no total (its own claim: 7122 in 198 on its base, delta 0). The merged `ci/arch/baseline.txt` is the sum of the two diffs and the script says "OK" with no slack. Self-tests: `test-arch-gate.sh` "all checks passed", `-qa2` "25 ok, 0 known gap(s), 0 failure(s)", `-tl` "12 ok", `-qa` "51 ok, 7 known gap(s), 0 failure(s)" |
+| `scripts/ci/check-ci-guards.sh` | **10 runs of 10 green** ("3 guard steps, 6 setup-rust.sh steps and 6 audit / waiver-scope / architecture-gate calls unconditional and 13 self-test steps (item 15)") |
+| dependency guards: domain, application, adapter-postgres, -nats, -redis, -keycloak, -smtp | all OK, and `--cargo-tree` of the seven all OK |
+| self-tests | `test-domain-deps.sh` 196 cases, `-application-` 206, `-adapter-postgres-` 113, `-nats-` 104, **`-redis-` 187** (183 + the 4 of F-G), `-keycloak-` 188, `-smtp-` 234, `test-toolchain-pin.sh`, `test-baseline-guard.sh`, `test-check-rust-version.sh`, `test-start-postgres.sh`, `test-ci-paths.sh`, `test-ci-guard-calls.sh`, `test-conformance-changes.sh`, `test-agent-tests.sh`, `test-backend-tests.sh`, `test-unused-deps.sh`, `test-audit-gate.sh`, `-qa`, `test-waiver-scope.sh`, `test-verify-action-pins.sh`, `test-export-standalone.sh`: **all rc 0** |
+| `scripts/ci/export-standalone.sh --check-only` (the throw-away repository) | OK: 321 files, structure and floors in step |
+| `cargo tree --locked --workspace --target all -e all -i chrono` / `aws-lc-rs` / `openssl-sys` / `native-tls` / `pq-sys` | every one "did not match any packages" (empty) |
+| `cargo tree -i lettre` | one dependent: `vezha-adapter-smtp` (the backend reaches it only through the adapter; the manifests naming `lettre` are the workspace's and the adapter's) |
+| `cargo tree -i redis` | the production graph (`-e normal,build`): `vezha-adapter-redis` <- `vezha-backend`; the dev graph adds `vezha-backend` as a `[dev-dependencies]` dependent: the backend names the client only in its tests, as the guard requires |
+| `cargo build --release -p vezha-backend --locked` | exit 0, 164 s, binary **32 873 968** bytes (for reference: 32 653 688 at the O3b integration; +220 280 bytes for the two adapters' code, the absolute numbers move with the build path) |
+| the plain tier on the final tree, `FLOOR_SLACK=0`, no network | **3419 passed (floor 3419)**, 0 failed, 2198 ignored, 61 test binaries, "snapshots unchanged", **194 s** at `FLOOR_SLACK=0`, `VEZHA_CI_PLAIN_TIMEOUT=3600`, the container OFF every network (`/proc/net/dev`: `lo`), 0 `VEZHA_TEST_*` variables, after the census hardening and both `rustfmt:` commits (the tree of this section but for `TESTING.md`) |
+| not run | GitHub CI (quota), the production musl image, `check-conformance-changes.sh` against a real merge base, `audit-gate.sh` (no dependency change: the lock only gains the two edges), `test-export-standalone-qa.sh` and `test-db-capacity.sh` (red in a container on main already, see the G1d integration) |
+
+### 6. The sorted test lists, main against the tip
+
+`cargo test --workspace --locked -- --list` and `-- --list --ignored`, `: test` lines, `LC_ALL=C sort`, `comm`; main `f7852206` in `/wmain` with a target of its own (removed after).
+
+| list | main | tip | only on main | only on the tip |
+|---|---|---|---|---|
+| `-- --list` | 5521 | 5617 | **31** | 127 |
+| `-- --list --ignored` | 2174 | 2198 | **2** | 26 |
+
+The 31 names only on main are exactly the removals and renames both QAs verified: the O2b side's 23 (the backend's three Redis command pins, the three key-literal pins, `the_connect_of_the_backend_is_the_one_the_adapter_reproduces`, `the_modes_that_hold_a_redis_connection_are_exactly_these`, `the_variable_is_redis_connection_and_unset_means_no_cache`, `the_telemetry_read_is_get_key_read_as_a_vec_of_bytes`, the seven loop-of-four `connect_tests`, the connect tests of the adapter that the bounded attempt replaced, `qa_a_secret_shaped_code_word_is_bounded_to_24_upper_case_characters` and `the_callers_bounds_are_two_seconds_two_seconds_and_half_a_second`, each replaced by a named successor) and the O4b side's 8 (`a_relay_that_never_answers_the_quit_makes_a_delivered_mail_a_timeout_as_today`, `an_empty_host_is_still_a_configured_relay_as_today`, the four scrub tests of `http_characterization_alerts_tests` with `redact_mail_address`, the two `notify::tests` renamed). The 2 ignored removals are `nothing_listening_is_none_with_a_bounded_attempt` and the first of the O4b eight. The 127 names only on the tip are the two slices' tests, none of them a name of main: the O2b side's (the golden of the three call sites, the differential and its real-Redis twin, `connect_tests`, `startup_o2b`, the census tests, the secrets tests) and the O4b side's (the mail golden 17, `mail_composition_tests`, `notify::mail_o4b_tests`, `notify::qa_o4b_tests`, `notify::mail_e2e_tests`, the adapter's `address_tests`, the QA's decision (a) socket tests, the db test `send_otp_without_a_relay...`), read one by one in the list; the 26 ignored ones are the real-Redis tests (5 of the backend, 4 start-up / reconnect of the adapter), the 6 `mail_e2e`, the adapter's socket tests of decision (a) and the db test. The F-J tests are renames of names that exist only on the O2b side, so they are in neither column. The two QAs counted their removals as 23 and 8: 31 in all, the same 31 as here. The per-slice ADDED counts of the QAs are not summed (each measured a different base and counted its own pins), but the plain arithmetic is exact: added 127 - 26 ignored = 101 plain, removed 31 - 2 ignored = 29, net +72 = the 27 + 45 of section 3; and the counts agree with the floors: 5521 - 2174 = 3347 (main's floor), 5617 - 2198 = 3419 (the measured one).
+
+### 7. Mutants over the final result (fourteen plants, all red; one survived first and was closed)
+
+Source plants in `/w` by `plant.pl` (an exact once-replacement that REFUSES a text that does not occur exactly once, so a plant that changed nothing cannot print "survived"; a plant that does not compile is reported as INVALID, never as killed), each file put back by `cp` and touched, and compared. The first version of the two `--skip` plants was refused by `plant.pl` (the text is also in the header comment) and redone with the line ending.
+
+| # | plant | killed by |
+|---|---|---|
+| M1 | **F-J mapping removed** (`let bytes = stored.unwrap_or_default();` -> `stored?`) | the three plain tests of F-J (3 FAILED) |
+| M2 | **F-A: the telemetry write's bound back at 2 s** (`REDIS_PUBLISH_BOUND` `from_millis(1500)` -> 2000) | `backend_census::the_callers_bounds_are_two_seconds_a_second_and_a_half_and_half_a_second` (1 FAILED of 7) |
+| M3 | **replay guard over a disabled cache** (`ReplayGuard::new(Arc::new(DisabledCache))` in `GrpcRuntimeState::new`) | `qa_o2b_the_runtime_state_builds_its_replay_guard_over_the_cache_it_is_given` (1 FAILED) |
+| M4 | **cache built twice** (a second `cache_from_addr(redis_addr.clone())` in `assemble_app_state_with`) | first run: **SURVIVED** (the census counted the literal spelling); after the hardening of section 2: `the_modes_that_hold_the_cache_are_exactly_these` (`left: 4, right: 3`) |
+| M5 | **mailer built twice** (a second `compose_mailer(smtp.clone())` in `assemble_app_state_with`) | `mail_composition_tests::the_mailer_is_composed_in_one_place_and_the_smtp_variables_are_read_in_one_place` (1 FAILED) |
+| M6 | **F-G reverted** (the target dev rule off) | `test-adapter-redis-deps.sh`: the 3 red cases FAILED (rc 1) |
+| M7 | **`--skip real_redis` dropped** from the db command | `test-backend-tests.sh`: "FAIL db cargo call" (rc 1); and the consequence on a real run, section 3 (4 real-Redis tests fail without a server) |
+| M8 | **`--skip mail_e2e` dropped** | `test-backend-tests.sh`: "FAIL db cargo call" (rc 1); the 6 e2e tests would raise the passed count above the floor |
+| M9 | floor one above (`plain 3420`), the recorded real output of the measured plain tier replayed by a shim `cargo`, `FLOOR_SLACK=0` | `backend-tests.sh` rc 1: "plain tier passed 3419 tests, below the committed floor of 3420" (the control at 3419: rc 0) |
+| M10 | floor one below (`plain 3418`) | rc 1: "Tests were added without raising the floor ... Set 'plain 3419'" |
+| M11 | arch baseline stale, a count too high (`grpc_modes.rs` file-size 5170 -> 5171) | `arch-gate.sh` rc 1: "1 group(s) are better than the baseline records ... (5171 -> 5170)" |
+| M12 | arch baseline stale the other way (the `channel_config.rs` `layer-edge` row deleted) | rc 1: "1 group(s) are new or got worse ... +1 layer-edge (0 -> 1)" |
+| M13 | clippy baseline stale (`collapsible_if` of `bootstrap/config.rs` 1 -> 2) | `clippy-gate.sh backend` rc 1: "1 group(s) are better than the baseline records ... (2 -> 1)"; the control after the restore: 124 in 36, OK |
+| M14 | one guard pin removed (the step `Redis adapter dependency guard self-test` of `ci.yml`) | `check-ci-guards.sh` rc 1: "no step of job lint-rust calls `bash scripts/ci/test-adapter-redis-deps.sh` ... (item 15)" |
+
+Every plant was restored and the control after it ran green (`git diff --quiet` of the plant's file in the throw-away repository).
+
+### 8. Release note: what a user or an operator sees that differs from before the two slices
+
+**O2b (Redis)**
+* **Start-up**: a process (`business-api`, `enrollment`, `ingress`) no longer waits for Redis. It listens within about 2.5 s of the database even when Redis is down, unreachable or mute (before: the Redis client retried inside the call, 473 s per attempt on a refused port, 1415 s blackholed, for ever on a mute server, and the process listened to nothing meanwhile). The cache then answers "unavailable" and keeps trying in the background (attempts of 2 s, pauses growing from 2 s); the log says `Redis connect failed; the cache answers unavailable and keeps trying in the background` once, then at the 2nd, 4th, 8th ... failure, and `connected to Redis (auto-reconnecting)` when it succeeds; a Redis that comes back is used with no restart (about 4 s).
+* **The telemetry write** keeps its bound of **1.5 s** (the O2b dev had made it 2 s; fixed by the QA, F-A, with a census pin of the value and its order to the other two bounds); the telemetry read keeps 2 s and the hello nonce claim 0.5 s.
+* **Redis error vocabulary**: a Redis failure is logged and answered in a fixed vocabulary (`cache unavailable: the server answered with the error ERR`, the I/O failure kinds), never the client's own text, a key, an address or part of the server's reply (the code word of an error is an allow-list of the codes Redis defines); the telemetry write's failure warning is gated to ONE line per 30 s per hub with the count it held back (it was one per failed write).
+* **A miss on the telemetry read** (F5 of the O2 QA): the port says `None`; **this batch maps it back at the call site**, so the live pages, the stream and the REST readers behave exactly as before (the empty event with `seq` 0, no metrics, the time of now). The `: no data` comment still goes out when there is NO Redis or the read fails, as before.
+* **Replay guard**: unchanged in what it admits; a replica that never reaches Redis keeps refusing renewals (fail closed for the open path as before; `admit_closed`: a decision the QA accepted). No new metric (F-F queued).
+* The same real server is what the three call sites leave their keys on: `SET vezha:telemetry:{server} <protobuf> EX 30`, `GET` of it, `SET vezha:hello-nonce:{server}:{digest} 1 NX EX n`: byte for byte as before (pinned by the golden and by the differential against the OLD code on a real Redis).
+
+**O4b (SMTP)**
+* **No duplicate after the relay's `250`**: a relay that takes the message (the `250` to the end of the data) and then stalls or never answers the `QUIT` is a DELIVERY: no retry of the alert mail (it was sent three times), `send-otp` succeeds (it answered a 500 for a mail that arrived). Everything before the `250` is still a failure; a relay that read the whole message and never answered the end of the data is still a timeout and still retried (at-least-once, R1 below).
+* **A blank `SMTP_HOST=` is unset** (and so is a blank or all-quotes `SMTP_FROM`), in both processes: `send-otp` answers the 500 `0x00060009` and the worker drops the e-mail (it was: every send failed `0x00FF000C` and was retried three times). `stack.yml` passes `SMTP_HOST: ${VEZHA_SMTP_HOST}`, which is blank when the variable is unset.
+* **The alert subject is cut at 989 octets** at a character boundary (it was sent as it was, and a relay or lettre refused an over-long header); the worker's quoted `SMTP_FROM` works now as the business API's always did.
+* **Fixed failure texts**: no subject, body or address in any log line; the failure is a class word (`smtp_permanent`, `timeout`, `network`, ...) and a fixed text (`failed to send email: the relay refused the mail for good (550)`), not lettre's text scrubbed of the address; two log lines per failed alert as before, two instead of one per failed `send-otp`. What `send-otp` answers (code and `MAIL_FAILURE_TEXT`) never changed. The `notifications` process now logs `SMTP configured` / `SMTP env vars not configured` at start.
+* **A recipient whose `To:` line would pass 998 octets is refused at channel creation** (a display name of about 990 octets, which the route accepted and the sender refused at every send: a dead letter; reproduced on the old code as well: a lenient relay took the long line). Rows already stored like that are queued (section 9).
+* TLS is still required (STARTTLS), the EHLO identity, a handshake failure read as `network` and retried, and empty credentials against a relay with no `AUTH` are today's behaviour, unchanged (owner decisions F1-F3, queued).
+
+**This batch**: F-J (a miss on the telemetry read is the empty sample again, so O2b's one user-visible change on the live pages is gone), F-G (a guard, nothing at run time).
+
+### 9. Residual queue (none blocks; owner in brackets)
+
+| id | what | note |
+|---|---|---|
+| F-F | observability of the replay layer: `vezha_cache_connected` and a counter of fail-closed refusals | NOT done here: enrollment and ingress serve no `/metrics` (section 2); options: a periodic structured log line of the counters in those two gRPC modes (like the rotation counters, no new surface), or a metrics listener (new port, stack change). Needs the owner's pick; plus one line in `stack/DEPLOY.md` [owner, next Redis slice] |
+| F-K, B9 | `stack.yml` passes `REDIS_CONNECTION` to all seven services and has no Redis healthcheck; the real-Redis runner is wired in no workflow | the job below (`### CI job proposals for the owner (quota)`) [workflow / stack owner] |
+| R6 | the SMTP socket tier is wired in no workflow | the step below [workflow] |
+| live-stack | with the `redis` service at 0 replicas, `MODE=ingress`, `enrollment` and `business-api` must start and listen within about 2.5 s of the database; `scale redis=1` is followed by `connected to Redis` within about 4 s | the O2b QA's check, the stack owner's, once [owner] |
+| DEPLOY.md | the lines the QAs and the O3b batch listed (N10: the service-account client and its five `realm-management` roles, a `NO_PROXY` line, an external issuer without a trailing `/`; the Redis start-up behaviour of the live-stack check) | an owner file, not edited [owner] |
+| 15.1 | rows already stored with an over-long display name (`SELECT count(*) FROM notification_channels WHERE type = 'Email' AND length(config_json) > 990`) | decide: a trimming migration or leave them dead-lettered [owner] |
+| 15.2 | bound the group name where `alert_rule_groups` is created (the alert subject is cut, the body still carries the whole name) | a route test with a 3000-character name [dev] |
+| 15.3 | pin `lettre` (`=0.11.24`) in the workspace entry, or wire R6 first: the adapter relies on `AsyncSmtpConnection::send` / `abort` of one patch release | [owner] |
+| 15.4 | `async_nats` at TRACE logs the notification worker's payloads (subject, body, recipient): make sure no production filter enables it for the `notifications` process | the default `RUST_LOG` of `stack.yml`; a test on the filter if it is built [owner / ops] |
+| R1 | a relay that read the whole message and never answered the end of the data is retried: a duplicate alert mail (old behaviour); a `Message-ID` the relay can dedupe on would shrink it | a decision first [owner] |
+| F1-F3 (O4) | a TLS handshake failure is `network` and retried; the EHLO identity is `[127.0.0.1]`; empty credentials against a relay with no `AUTH` | today's behaviour, owner decisions [owner] |
+| R8 / QA-8 | two backend modules carry an application -> adapters `layer-edge` for the address parser | the parser cannot move to the domain as a small change [dev] |
+| F-D (O2b) | the outer attempt bound and the background task that ends are killed only by a hang or not at all (M10, M16) | an assertion-based test of `keep_trying`, a mute double in OPEN mode [next Redis slice] |
+| F-E, F-H, F-I | "a call during an outage fails at once" is true for a refused port, not for an address that stops answering (every call waits 2.0 s); a key built from pieces escapes the arch literal rows; the write warning is gated per hub | doc / none [dev] |
+| census class | `backend_census.rs` and the other source censuses read TEXT: this batch closed the two builders' spelling hole (M4); a mailer, a `RedisCache` or a bus built through a path no pattern names stays a hole by nature | prefer a census by declaration, as `qa_o2b_census.rs` does [dev] |
+| B13 | split the baseline-governance step of `ci.yml` | the integrator's old item [workflow] |
+| N11 | `oidc_stub.rs::IdentityRig::build` builds its own `Ports` literal, not through `business_ports` | a slice that makes an identity handler read another port extends it [O1b] |
+
+The frontend note F-J of the O2b QA (a list page keeps its last values when a server's sample is gone, with nothing marking it stale) is moot for Redis now: the empty event clears the lists as before. A deployment with NO Redis still sends the `: no data` comment and has always kept the last values: a client timer that marks a list stale after N s of silence remains the frontend owner's call [frontend].
+
+### 10. The merge points of O1b, now simpler
+
+The O2b QA listed six places where the NATS slice conflicts with the cache; the O3b integration section 8 gave the rules for `business_ports`. After this branch `BusinessAdapters { favorites, identity, cache, mailer }` is one struct in one order, and the four sites that name its fields are:
+
+1. `app_state.rs`: the struct, the exhaustive destructure in `business_ports` and the `Ports { .. }` literal: add the field in the three places, after `mailer`;
+2. `bootstrap/config.rs::assemble_app_state_with`: the line that builds the bus (next to `cache_from_addr(redis_addr).await` and `compose_mailer(smtp)`) and the one-line literal;
+3. **`vezha-adapter-redis/tests/backend_census.rs`**, line 310: it pins the SQUASHED text of the literal (`... identity, cache, mailer, });`): it must gain the new field in the same position (this is the red test of section 1: a slice that adds a port and does not edit it fails the plain tier);
+4. the two test seams that build the literal by hand: `mail_composition_tests.rs` (about line 346) and `notify/mail_e2e_tests.rs` (about line 55): each needs `bus: ...` next to `cache: crate::redis_stub::disabled_cache()` (a suggestion, not done here: one `#[cfg(test)]` helper that fills every port the test is not about would make the next slice edit one place).
+
+Unchanged and still the O2b QA's list: the `nats` parameter next to `cache` in `run_agent_loop` / `handle_agent_message` / `GrpcRuntimeState::new` (31 test call sites), `bootstrap/enrolment_ingress.rs`, the `#[cfg(test)] mod` declarations at the tail of `nats_dispatch.rs` (keep them all), the floors and baselines (MEASURE on the merged tree, never sum), `TESTING.md` (append-only: keep both), `ci/README.md`. The textual conflicts between the three adapters' slices are all "keep both lines"; the semantic ones are the census pin (3) and the seams (4), both found only by building and running, as here.
+
+### CI job proposals for the owner (quota)
+
+The two proposals of the QAs, verbatim, for the workflow edit that cannot be run here (GitHub CI quota). The integrator did not edit `ci.yml`; `bash scripts/ci/check-ci-guards.sh` and `test-ci-guard-calls.sh` must be green before either goes in (this batch measured both runners on the final tree: Redis 87 s including the build, SMTP 35 s).
+
+#### B9, the real-Redis job (from `## VEZHA-36 O2b QA and TL review`, section 11)
+
+**B9, the CI job for the real-Redis runner, written out (a workflow edit that cannot be run here: GitHub CI quota).** Add to `.github/workflows/ci.yml`, next to `test-backend` (the pins are those of the file: copy the `uses:` lines of `test-backend`, they are checked by `check-ci-guards.sh` / `test-verify-action-pins.sh`):
+
+```yaml
+  test-redis:
+    name: Real-Redis tests (adapter + call sites)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      redis:
+        image: redis:7-alpine            # the image stack/stack.yml pins; no command:, no maxmemory, no password
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      VEZHA_TEST_REDIS_URL: redis://127.0.0.1:6379     # a DISPOSABLE server: the adapter's tests FLUSH databases 1 and 2
+      REDIS_TEST_THREADS: "4"
+    steps:
+      - uses: actions/checkout@<the pin of test-backend>
+        with: { persist-credentials: false }
+      - name: Install pinned Rust toolchain
+        timeout-minutes: 10
+        run: bash scripts/ci/setup-rust.sh
+      - uses: Swatinem/rust-cache@<the pin of test-backend>
+        with: { workspaces: rust-backend, key: redis-real, cache-on-failure: true, save-if: "${{ github.ref == 'refs/heads/main' }}" }
+      - name: Real-Redis tests
+        timeout-minutes: 15
+        run: bash scripts/ci/adapter-redis-tests.sh
+```
+
+The runner already fails unless "passed" equals "listed" for the adapter's tests (`--ignored`, every file of `tests/`) and for the backend's (`--ignored real_redis`), so there is no floor line to keep; the job needs no Postgres. Two things to watch: the backend's `real_redis` tests run at `--test-threads 4` in one binary against ONE server, so they must keep using fresh server ids and never touch the server's configuration (the QA fault test is guarded by `QA_O2B_FAULTS` for that reason), and the job should be listed in `ci/README.md`. Without the job nothing but the people who run the runner by hand exercises 35 real-Redis tests (the adapter's 30, four of them the start-up / reconnect ones, and the backend's 5: the dev's 3 and the QA's differential and fault guard).
+
+#### R6, the SMTP socket tier (from `## VEZHA-36 O4b QA and TL review`, section 14)
+
+The runner `scripts/ci/adapter-smtp-tests.sh` is green and counted (below) but wired nowhere (GitHub CI quota); a regression in the adapter, the TLS stack or a lettre patch is invisible to every workflow until it is. One step in the existing `test-backend` job, after the plain tier (the plain tier has compiled the same test targets, so the `rust-cache` of that job serves most of the build; the runner builds with `-p`, whose feature unification differs from the workspace build, so some dependency crates compile again, a few minutes at worst, then re-runs the ignored tests; it needs no database, no network and no secret, only `python3` (3.8 or newer: `ubuntu-latest` has it) for the independent relay):
+
+```yaml
+      - name: SMTP socket tests (the adapter's, and the backend's end-to-end mail tests)
+        timeout-minutes: 15
+        env:
+          SMTP_TEST_THREADS: "4"
+          SMTP_TEST_TIMEOUT: "600"
+        run: bash scripts/ci/adapter-smtp-tests.sh
+```
+
+placed between "Unit tests (no database)" and "Start disposable Postgres". Measured in an 8-CPU container once warm: **22 to 24 s per run** quiet (both phases: 82 adapter socket tests and 6 backend end-to-end tests), 39 to 45 s with 24 busy loops on those 8 CPUs; the cold compile is what the step's `rust-cache` is for, so 15 minutes is 20x the loaded run and the 4x rule is met many times over; the runner fails by itself on a count mismatch (passed != listed, per phase), so a filter or a `#[ignore]` mistake cannot make it green. Before it goes in: `bash scripts/ci/check-ci-guards.sh` and `bash scripts/ci/test-ci-guard-calls.sh` (the step must carry `timeout-minutes`, and the item-15 list of split steps is for the guard self-tests, not for this one), and a line in `ci/README.md` next to the Postgres tier. The run must fail closed when `python3` is missing (it does: the QA tests panic with one clear message). Not a separate job: it would repeat the toolchain install and a cold build for a half-minute run.
+
+### 11. Leftovers and cleanup
+
+* **Containers**: `r8i15-w` (work: both tiers, the two runners, the gates, the lists, the plants; stopped, then removed by name with a plain `docker rm`), `r8i15-pg` (Postgres, `--rm`, stopped) and `r8i15-redis` (`--rm`, stopped). `docker ps -a` lists no `r8i15-*` container; the only other containers are the G1f QA's (`r8g1fq-*`), which are not mine and were not touched. No `docker rm -f`, no volume or builder prune; the network `vezha165-net` and the volumes `vezha165-target` and `vezha-shared-cargo` belong to the shared setup (the work container was disconnected from the network for the two plain runs and the floor run, and connected again for the db tier and the runners, by `docker network disconnect` / `connect`).
+* **Targets**: `cargo clean --target-dir` of `/target/r8i15` (25.9 GiB), `-rel` (1.0) and `-main` (4.5, removed right after the lists of main, with its profile set to no debug info): about 31 GiB removed; the 110 loose log, list and marker files `/target/r8i15-*` deleted by name from a list written by a script (a listing of `/target`, then one `rm -f --` line per name; no wildcard `rm`), and the one shim directory (`rm` of its file, then a plain `rmdir`); `ls /target | grep -c r8i15` is 0. The work copies (`/w`, `/wmain`) lived in the container's file system and went with it.
+* **Host**: the private scratchpad sub-directory (`i15`: job scripts, `plant.pl`, the `git archive` tarballs of the tip and of main, the section drafts) was deleted file by file with `Remove-Item -LiteralPath` after this section was committed; nothing of it is in the repository. `C:` had 101.7 GB free at the end of the run (the stop line is 40 GB; it never moved by more than the VHD's own growth: the Docker data lives in the engine's disk).
+* **Hook-blocked leftovers: none.** Refused by the guard and redone another way (not worked around): commands that named `git` next to another command in one line (the worktree guard: "too complex to verify": split into plain, separate commands, or the work moved into script files); a command whose heredoc held Perl lines starting with `$` and a `sed` script ending in `$/` (the CRR-3 "unresolved indirection": redone with the editor tools and script files); and a `ls -d /target/r8i15*` next to an `rmdir` (the CRR-3 "recursive or wildcard deletion": redone as two plain commands with no wildcard). No history rewrite, no `git commit --amend`, no `docker rm -f`, no `docker volume rm`, no `docker builder prune`, no recursive or wildcard `rm`, no `git restore` or `checkout --` (the plants were put back by `cp` from a copy, then compared), no branch deletion, no `git stash drop`.
+* **Not run**: GitHub CI (quota), the production musl image, `check-conformance-changes.sh` against a real merge base, `audit-gate.sh` (no dependency change), `test-export-standalone-qa.sh` and `test-db-capacity.sh` (red in a container on main already). The db tier was run once (before the census commits, which touch one adapter test file and no database test); the plain tier, the gates and the guards were run again on the final code tree, and `check-ci-guards.sh` x10, `export-standalone.sh --check-only`, `fmt-gate.sh`, `arch-gate.sh` and `test-ci-guard-calls.sh` once more on the tree with this section.
+* **One thing that did not behave as the orchestrator's list expected** (reported plainly): the O2b and O4b branches did NOT conflict in `check-ci-guards.sh` and `ci.yml` (neither side touched them: the guard lines and self-test steps came with the earlier O2 and O4 slices) nor in `adapter-redis-tests.sh` and `adapter-smtp-tests.sh` (each side touched only its own); the real conflicts were the nine files of the O4b merge, and the two defects git could not see (section 1).
