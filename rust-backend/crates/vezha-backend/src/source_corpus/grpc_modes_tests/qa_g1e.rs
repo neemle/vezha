@@ -1022,6 +1022,7 @@ fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
         found,
         sorted(vec![
             "#[cfg(test)] pub(crate) use policy_probes::*;",
+            "pub(crate) use agent_hub::*;",
             "pub(crate) use agent_stream::*;",
             "pub(crate) use cleanup::*;",
             "pub(crate) use enrolment::*;",
@@ -1091,6 +1092,7 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
     );
     for child in [
         "agent_frames",
+        "agent_hub",
         "agent_stream",
         "cleanup",
         "command_waiter_guard",
@@ -1199,7 +1201,9 @@ fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
 /// `std::process::Command`, `eprintln!`, `unsafe`) passed every other scan.
 #[test]
 fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
-    let audited: [(&str, &[(&str, usize)]); 4] = [
+    let audited: [(&str, &[(&str, usize)]); 5] = [
+        // VEZHA-37 G1k (step d8): the struct of the hub and its companions hold none of the words (they are declarations)
+        ("grpc_modes/agent_hub.rs", &[]),
         ("grpc_modes/hub_tunnels.rs", &[("Instant::now", 6)]),
         (
             "grpc_modes/hub_config.rs",
@@ -1294,33 +1298,83 @@ fn braced_body(text: &str, head: &str) -> Option<String> {
     None
 }
 
-/// VEZHA-37 G1i QA (G1I-Q3): the fields of `struct AgentHub` have NO visibility word (private to `grpc_modes`: the method
-/// files are its descendants and see them, nothing else does). Every cut of the AgentHub split adds a child `impl AgentHub`
-/// that reads them, and a field made `pub(crate)` (plant X5 of the G1i QA) is no compile error and was in no list; the
-/// struct itself is `pub`, as it is. The `AgentHub` cut of step d8 moves the struct and its fields get `pub(super)` by
-/// the runbook's `sed` (the count checked): this test is then edited with it, to the exact list of those fields.
+/// VEZHA-37 G1i QA (G1I-Q3), re-pointed by G1k (step d8): the fields of `struct AgentHub` are `pub(super)` (private to
+/// `grpc_modes`: the method files are its siblings and the word is what lets them see the fields; nothing outside
+/// `grpc_modes` does). Before d8 the struct stood in the root and its fields had no word (every descendant saw them); d8 moved
+/// the struct to `grpc_modes/agent_hub.rs` and the runbook's `sed` gave all 31 fields `pub(super)` (every one is needed: the
+/// struct literal of `with_flap_limit` in `hub_config.rs` names them all). A field made `pub(crate)` (plant X5 of the G1i
+/// QA) or `pub` is no compile error and is in no other list: this one names the 31 fields, in declaration order, with their
+/// word, and the struct itself is `pub`, as it always was. The test keeps its name (the list of tests only grows).
 #[test]
 fn qa_the_agent_hub_struct_keeps_its_fields_private() {
-    let root = production_of("grpc_modes.rs");
-    let body = braced_body(root, "pub struct AgentHub {")
-        .expect("the root holds exactly one `pub struct AgentHub {` with its closing brace");
-    assert_eq!(
-        visibility_word_lines(&body),
-        Vec::<String>::new(),
-        "a field of struct AgentHub carries a visibility word"
+    let text = production_of("grpc_modes/agent_hub.rs");
+    let body = braced_body(text, "pub struct AgentHub {").expect(
+        "grpc_modes/agent_hub.rs holds exactly one `pub struct AgentHub {` with its closing brace",
     );
-    let fields = body
+    // the fields: the lines at the first indentation level of the body that are no comment and no attribute (a type that
+    // wraps continues at a deeper level), each with the word `pub(super)` and its own name, in order
+    let heads: Vec<String> = body
         .lines()
         .filter(|line| {
             line.starts_with("    ")
                 && !line.starts_with("     ")
-                && line.contains(": ")
-                && line.trim_end().ends_with(',')
+                && !line.trim().is_empty()
+                && !line.trim().starts_with("#[")
         })
-        .count();
-    assert!(
-        fields >= 30,
-        "the reader found {fields} fields: it is not reading the struct (31 at G1i QA)"
+        .map(|line| {
+            let line = line.trim();
+            assert!(
+                line.starts_with("pub(super) "),
+                "a field of struct AgentHub is not `pub(super)`: {line}"
+            );
+            line["pub(super) ".len()..]
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            "connections",
+            "next_generation",
+            "latest_telemetry",
+            "command_waiters",
+            "tunnel_senders",
+            "nats_sessions",
+            "remote_sessions",
+            "next_remote_session",
+            "tunnel_relay",
+            "telemetry_ingest",
+            "ingest_mode_drops",
+            "ingest_gates",
+            "agent_frames",
+            "tunnel_out_requires_owner",
+            "nats_relays",
+            "license_days",
+            "viewer_counts",
+            "stop_debounce",
+            "nats_for_config",
+            "cluster_collectors",
+            "remote_on_demand",
+            "eviction_log",
+            "tunnel_send_timeout_ms",
+            "agent_send_timeout_ms",
+            "nats_publish_gate",
+            "redis_publish_gate",
+            "redis_publish_failed_log",
+            "stream_cleanups",
+            "panic_on_telemetry",
+            "store_gate",
+            "tunnel_gates",
+        ],
+        "the fields of struct AgentHub are not the audited 31, each `pub(super)`"
+    );
+    assert_eq!(
+        visibility_word_lines(&body).len(),
+        31,
+        "a field of struct AgentHub has a second visibility word, or a line that is no field starts with one"
     );
     // the reader on planted text
     let planted = "pub struct AgentHub {\n    a: u8,\n    pub(crate) b: u8,\n    c: Vec<u8>,\n}\n";
@@ -1328,4 +1382,69 @@ fn qa_the_agent_hub_struct_keeps_its_fields_private() {
     assert_eq!(visibility_word_lines(&body), vec!["pub(crate) b: u8,"]);
     assert!(braced_body("pub struct AgentHub {\n a: u8,\n", "pub struct AgentHub {").is_none());
     assert!(braced_body("x", "pub struct AgentHub {").is_none());
+}
+
+/// `grpc_modes/agent_hub.rs` (VEZHA-37 G1k, step d8): the struct of the hub with its 31 fields and the three types that stood
+/// beside it (`TunnelStep` and `TunnelGate`, both `#[cfg(test)]`, and `RemoteOnDemand`), five items and one `impl`
+/// (`TunnelGate`), reached through the root's `pub(crate) use agent_hub::*;`. The words: the 31 fields of the hub are
+/// `pub(super)` (the runbook's `sed`), so are the 2 fields of the gate and the item and the 2 fields of `RemoteOnDemand` (the
+/// compiler's words: the NATS dispatch builds one, the tunnel tests read the gate's permits); the struct, the enum, the
+/// gate and its two methods keep the word they had in the root (`pub`, `pub(crate)`). Nothing is wider than the root's
+/// `pub(crate)` glob lets it be, and nothing is private that another file reads (41 words in all).
+#[test]
+fn qa_the_agent_hub_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/agent_hub.rs",
+        &[
+            "private use super",
+            "pub struct AgentHub",
+            "pub(crate) enum TunnelStep",
+            "pub(crate) struct TunnelGate",
+            "private impl",
+            "pub(super) struct RemoteOnDemand",
+        ],
+        &[
+            "pub struct AgentHub {",
+            "pub(super) connections: RwLock<HashMap<Uuid, Registration>>,",
+            "pub(super) next_generation: AtomicU64,",
+            "pub(super) latest_telemetry: RwLock<HashMap<Uuid, grpc::TelemetrySample>>,",
+            "pub(super) command_waiters: Arc<RwLock<HashMap<String, CommandWaiter>>>,",
+            "pub(super) tunnel_senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,",
+            "pub(super) nats_sessions: RwLock<HashMap<String, NatsSession>>,",
+            "pub(super) remote_sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,",
+            "pub(super) next_remote_session: AtomicU64,",
+            "pub(super) tunnel_relay: TunnelRelayCounters,",
+            "pub(super) telemetry_ingest: TelemetryIngestCounters,",
+            "pub(super) ingest_mode_drops: crate::metrics::IngestModeDrops,",
+            "pub(super) ingest_gates: std::sync::Mutex<HashMap<Uuid, (StreamGeneration, Arc<IngestGate>)>>,",
+            "pub(super) agent_frames: Arc<AgentFrameCounters>,",
+            "pub(super) tunnel_out_requires_owner: AtomicBool,",
+            "pub(super) nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,",
+            "pub(super) license_days: RwLock<HashMap<Uuid, f64>>,",
+            "pub(super) viewer_counts: RwLock<HashMap<Uuid, Arc<ViewerCounts>>>,",
+            "pub(super) stop_debounce:",
+            "pub(super) nats_for_config: RwLock<Option<crate::SharedBus>>,",
+            "pub(super) cluster_collectors: RwLock<HashMap<Uuid, Vec<String>>>,",
+            "pub(super) remote_on_demand: RwLock<HashMap<Uuid, RemoteOnDemand>>,",
+            "pub(super) eviction_log: Mutex<EvictionLog>,",
+            "pub(super) tunnel_send_timeout_ms: AtomicU64,",
+            "pub(super) agent_send_timeout_ms: AtomicU64,",
+            "pub(super) nats_publish_gate: PublishGate,",
+            "pub(super) redis_publish_gate: PublishGate,",
+            "pub(super) redis_publish_failed_log: crate::log_gate::IntervalGate, // one warning per 30 s for a failed telemetry SET (VEZHA-36 O2b)",
+            "pub(super) stream_cleanups: AtomicU64,",
+            "pub(super) panic_on_telemetry: AtomicBool,",
+            "pub(super) store_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,",
+            "pub(super) tunnel_gates: Mutex<Vec<(TunnelStep, Arc<TunnelGate>)>>,",
+            "pub(crate) enum TunnelStep {",
+            "pub(crate) struct TunnelGate {",
+            "pub(super) reached: Notify,",
+            "pub(super) release: Notify,",
+            "pub(crate) async fn reached(&self) {",
+            "pub(crate) fn release(&self) {",
+            "pub(super) struct RemoteOnDemand {",
+            "pub(super) process_entry_limit: i32,",
+            "pub(super) active_features: Vec<i32>,",
+        ],
+    );
 }

@@ -542,6 +542,12 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
             "grpc_modes/tunnel_guard.rs",
             vec!["TunnelHandle", "TunnelGuard", "remove_own_entry"],
         ),
+        // VEZHA-37 G1k (step d8): the sixth glob of the hub's types, `pub(crate) use agent_hub::*;`: the struct of the hub, the
+        // test-only step enum and gate, and the on-demand settings (a root item of one of these names would replace it)
+        (
+            "grpc_modes/agent_hub.rs",
+            vec!["AgentHub", "TunnelStep", "TunnelGate", "RemoteOnDemand"],
+        ),
     ] {
         assert!(
             children.iter().any(|found| found == child),
@@ -563,6 +569,7 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
             "grpc_modes/hub_types.rs" => 53,
             "grpc_modes/cleanup.rs" => 2,
             "grpc_modes/eviction.rs" => 5,
+            "grpc_modes/agent_hub.rs" => 4,
             _ => 3,
         };
         assert_eq!(names.len(), count, "the names read from {child}: {names:?}");
@@ -981,6 +988,8 @@ fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/tunnel_guard.rs", 0, 1, 0, 0);
     assert_no_event_but_the_listed_calls("grpc_modes/eviction.rs", 0, 0, 0, 0);
     assert_no_event_but_the_listed_calls("grpc_modes/cleanup.rs", 0, 1, 0, 0);
+    // VEZHA-37 G1k (step d8): the struct of the hub and its three companions make no event
+    assert_no_event_but_the_listed_calls("grpc_modes/agent_hub.rs", 0, 0, 0, 0);
 }
 
 /// `hub_commands.rs` (step d4): the two `warn!` calls of the release note, no other event in any form: `agent stream

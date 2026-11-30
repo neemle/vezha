@@ -142,6 +142,8 @@ fn qa_the_word_pub_occurs_in_the_hub_child_files_exactly_as_audited() {
         ("grpc_modes/cleanup.rs", 3),
         ("grpc_modes/eviction.rs", 15),
         ("grpc_modes/tunnel_guard.rs", 23),
+        // VEZHA-37 G1k (step d8): the hub's struct with its 31 `pub(super)` fields, the gate and `RemoteOnDemand` (41 words)
+        ("grpc_modes/agent_hub.rs", 41),
     ] {
         let text = grpc_modes_production_files()
             .into_iter()

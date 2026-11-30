@@ -652,6 +652,13 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ("grpc_modes/cleanup.rs", "pub(crate) struct StreamCleanup"),
         ("grpc_modes/cleanup.rs", "struct CleanupParts"),
         ("grpc_modes/cleanup.rs", "impl Drop for StreamCleanup"),
+        // the struct of the hub with its 31 fields, the test-only step enum and gate and the on-demand settings stand in
+        // `grpc_modes/agent_hub.rs` since G1k (step d8)
+        ("grpc_modes/agent_hub.rs", "pub struct AgentHub {"),
+        ("grpc_modes/agent_hub.rs", "pub(crate) enum TunnelStep {"),
+        ("grpc_modes/agent_hub.rs", "pub(crate) struct TunnelGate {"),
+        ("grpc_modes/agent_hub.rs", "impl TunnelGate {"),
+        ("grpc_modes/agent_hub.rs", "struct RemoteOnDemand {"),
         ("grpc_modes/eviction.rs", "struct EvictionLog"),
         ("grpc_modes/eviction.rs", "enum FlapVerdict"),
         ("grpc_modes/eviction.rs", "fn session_evicted_message("),

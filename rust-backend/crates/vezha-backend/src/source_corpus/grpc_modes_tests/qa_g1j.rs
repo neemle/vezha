@@ -21,8 +21,9 @@ fn production_of(path: &str) -> &'static str {
 }
 
 /// Every production file of the AgentHub cut and the root, the files a subject or a key prefix must never appear in.
-const CUT_FILES: [&str; 11] = [
+const CUT_FILES: [&str; 12] = [
     "grpc_modes.rs",
+    "grpc_modes/agent_hub.rs",
     "grpc_modes/hub_publish.rs",
     "grpc_modes/hub_ingest.rs",
     "grpc_modes/hub_commands.rs",
