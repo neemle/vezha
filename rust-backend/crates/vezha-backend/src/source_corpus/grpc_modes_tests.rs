@@ -450,8 +450,11 @@ fn no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code()
     );
     for file in checked {
         let items = top_level_items(file.text);
+        // two is the least a real file has: the glob import of the root and one item (a method file of the AgentHub cut,
+        // VEZHA-37 G1h, is `use super::*;` and its `impl AgentHub` blocks, `hub_publish.rs` exactly one); a scanner that
+        // reads none or one item of a file is broken
         assert!(
-            items.len() >= 3,
+            items.len() >= 2,
             "{}: the item scan found {} items, the scanner is broken",
             file.path,
             items.len()
@@ -610,6 +613,51 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         (
             "grpc_modes/services.rs",
             "type AgentStreamStream = AgentStreamResponse;",
+        ),
+        // the publish-bound methods of `AgentHub` (the group `publish` of the AgentHub cut) stand in
+        // `grpc_modes/hub_publish.rs` since G1h (step d2)
+        (
+            "grpc_modes/hub_publish.rs",
+            "async fn publish_to_nats_bounded(",
+        ),
+        (
+            "grpc_modes/hub_publish.rs",
+            "async fn publish_to_redis_bounded(",
+        ),
+        ("grpc_modes/hub_publish.rs", "fn set_nats_publish_bound("),
+        ("grpc_modes/hub_publish.rs", "fn set_redis_publish_bound("),
+        // the ingest group (the telemetry store, the reads, the ingest gates) stands in `grpc_modes/hub_ingest.rs` since
+        // G1h (step d3)
+        ("grpc_modes/hub_ingest.rs", "async fn store_telemetry("),
+        ("grpc_modes/hub_ingest.rs", "async fn latest_telemetry("),
+        ("grpc_modes/hub_ingest.rs", "fn bind_ingest_gate("),
+        ("grpc_modes/hub_ingest.rs", "fn ingest_drop_reason("),
+        ("grpc_modes/hub_ingest.rs", "fn panic_on_next_telemetry("),
+        // the value types, constants and counters of the hub stand in `grpc_modes/hub_types.rs`, the eviction log and the
+        // flap verdict in `grpc_modes/eviction.rs`, the tunnel handle and guard in `grpc_modes/tunnel_guard.rs` since G1h
+        // (step d1)
+        ("grpc_modes/hub_types.rs", "pub struct ViewerCounts"),
+        ("grpc_modes/hub_types.rs", "enum HubErrorKind"),
+        ("grpc_modes/hub_types.rs", "struct TunnelRelayCounters"),
+        ("grpc_modes/hub_types.rs", "struct PublishGate"),
+        ("grpc_modes/hub_types.rs", "struct ClosedBatchInFlight"),
+        ("grpc_modes/eviction.rs", "struct EvictionLog"),
+        ("grpc_modes/eviction.rs", "enum FlapVerdict"),
+        ("grpc_modes/eviction.rs", "fn session_evicted_message("),
+        ("grpc_modes/eviction.rs", "fn stop_message("),
+        ("grpc_modes/tunnel_guard.rs", "struct TunnelHandle"),
+        ("grpc_modes/tunnel_guard.rs", "pub struct TunnelGuard"),
+        ("grpc_modes/tunnel_guard.rs", "fn remove_own_entry("),
+        ("grpc_modes/tunnel_guard.rs", "impl Drop for TunnelGuard"),
+        // the command group (send, fire, the bounded sends, the waiters) stands in `grpc_modes/hub_commands.rs` since G1h
+        // (step d4)
+        ("grpc_modes/hub_commands.rs", "async fn send_command("),
+        ("grpc_modes/hub_commands.rs", "async fn send_bounded("),
+        ("grpc_modes/hub_commands.rs", "async fn evict_stuck_stream("),
+        ("grpc_modes/hub_commands.rs", "async fn await_result("),
+        (
+            "grpc_modes/hub_commands.rs",
+            "async fn deliver_command_result(",
         ),
         // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b), the agent
         // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root since G1f is the

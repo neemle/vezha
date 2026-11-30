@@ -93,7 +93,15 @@ fn use_statements(blanked: &str) -> Vec<String> {
     let mut rest = blanked;
     while let Some(at) = rest.find("use ") {
         let line_start = rest[..at].rfind('\n').map_or(0, |n| n + 1);
-        let before = rest[line_start..at].trim();
+        let mut before = rest[line_start..at].trim();
+        // VEZHA-37 G1h QA (F-G1H-1): attributes on the same line (`#[cfg(test)] use other::Name;`) are not text before
+        // the statement: the named import of a glob name written that way was no statement for this reader
+        while before.starts_with("#[") {
+            match before.find(']') {
+                Some(end) => before = before[end + 1..].trim_start(),
+                None => break,
+            }
+        }
         let is_statement = before.is_empty()
             || before == "pub"
             || (before.starts_with("pub(") && before.ends_with(')'));
@@ -246,8 +254,20 @@ fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, Strin
                 continue;
             }
             let own = defined_names(text);
+            // VEZHA-37 G1h: a direct child of the root that says `use super::NAME;` imports what the ROOT calls NAME:
+            // the glob's item itself (the old `use super::CommandWaiter;` of `command_waiter_guard.rs` reads the alias
+            // type that moved to `hub_types.rs` that way), never another item; an item of that name in the root, which
+            // would make it another one, is the root's own check in this loop. Only that exact one-name form is
+            // exempt (`use super::{NAME, ..}`, `use other::NAME;` and an alias are still reported), and not in the root.
+            let direct_child = path.matches('/').count() == 1;
             let mut imported: Vec<String> = Vec::new();
             for statement in use_statements(&blank_comments_and_literals(text)) {
+                let through_the_root = statement.strip_prefix("super::").is_some_and(|name| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                if direct_child && through_the_root {
+                    continue;
+                }
                 imported.extend(use_leaves(&statement));
             }
             for name in &names {
@@ -461,6 +481,86 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
         "only {} names read: {names:?}",
         names.len()
     );
+    // VEZHA-37 G1h (step d1 of the AgentHub cut): three more globs of the root, `pub(crate) use hub_types::*;`, a plain
+    // `use eviction::*;` and `pub(crate) use tunnel_guard::*;`: found from the root's text like the others, their names
+    // read (49, 5 and 3: every type, constant and function of the files, the `impl` blocks have none), among them the
+    // ones a root-level item of the same name would silently replace
+    for (child, expected) in [
+        (
+            "grpc_modes/hub_types.rs",
+            vec![
+                "AgentTx",
+                "ViewerCounts",
+                "StreamGeneration",
+                "StreamRegistration",
+                "EVICTION_FLAP_MAX",
+                "AGENT_STUCK_ERROR",
+                "HubErrorKind",
+                "CommandWaiter",
+                "TunnelEntry",
+                "TunnelKind",
+                "LiveSessionCounts",
+                "RemoteSession",
+                "RemoteSessionGuard",
+                "NatsSession",
+                "NatsSessionRecord",
+                "TunnelFrameRoute",
+                "RefusalLogGate",
+                "TunnelRelayCounters",
+                "PublishPause",
+                "PublishGate",
+                "TunnelRelayStats",
+                "tunnel_out_requires_owner_from_env",
+                "StallSignal",
+                "ClosedTunnel",
+                "SweptTunnels",
+                "TunnelOutVerdict",
+                "ClosedBatchInFlight",
+            ],
+        ),
+        (
+            "grpc_modes/eviction.rs",
+            vec![
+                "EvictionLog",
+                "RefusedStream",
+                "FlapVerdict",
+                "session_evicted_message",
+                "stop_message",
+            ],
+        ),
+        (
+            "grpc_modes/tunnel_guard.rs",
+            vec!["TunnelHandle", "TunnelGuard", "remove_own_entry"],
+        ),
+    ] {
+        assert!(
+            children.iter().any(|found| found == child),
+            "{child} is not a glob-exported child the check covers: {children:?}"
+        );
+        let text = files
+            .iter()
+            .find(|(path, _)| *path == child)
+            .unwrap_or_else(|| panic!("the corpus holds {child}"))
+            .1;
+        let names = defined_names(text);
+        for name in &expected {
+            assert!(
+                names.iter().any(|n| n == name),
+                "{name} of {child} is not read as defined"
+            );
+        }
+        let count = match child {
+            "grpc_modes/hub_types.rs" => 49,
+            "grpc_modes/eviction.rs" => 5,
+            _ => 3,
+        };
+        assert_eq!(names.len(), count, "the names read from {child}: {names:?}");
+    }
+    assert!(
+        children.len() >= 8,
+        "the root has {} glob-exported children: {children:?}",
+        children.len()
+    );
 }
 
 /// The checker on planted text: a local item, a named import, a name in a group and an alias, in the root and in a
@@ -500,6 +600,38 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
         "`self as` renames the parent: the alias is the name imported"
     );
     assert_eq!(run("use a::b::*;", "").len(), 0, "another glob is no name");
+    // VEZHA-37 G1h: `use super::NAME;` of a direct child is the glob's own item through the root (exempt); the group
+    // form, another path, an alias, the root itself and a root item of that name are still reported
+    assert_eq!(
+        run("", "use super::Kept;\nfn mine() {}\n").len(),
+        0,
+        "`use super::NAME;` in a sibling is the glob's item"
+    );
+    assert_eq!(
+        run("", "use super::{Kept, other};\n").len(),
+        1,
+        "the group form is not exempt"
+    );
+    assert_eq!(
+        run("", "use other_module::Kept;\n").len(),
+        1,
+        "another path is not exempt"
+    );
+    assert_eq!(
+        run("", "use super::other as Kept;\n").len(),
+        1,
+        "an alias is not exempt"
+    );
+    assert_eq!(
+        run("use super::Kept;", "").len(),
+        1,
+        "the root's own import is not exempt"
+    );
+    assert_eq!(
+        run("struct Kept;", "use super::Kept;\n").len(),
+        1,
+        "a root item of the glob's name is found by the item check, `use super::Kept;` or not"
+    );
     // VEZHA-37 G1d: two glob-exported children (enrolment and nats_dispatch in the real tree): a name defined in
     // BOTH is met from each side (a compile error only where it is used, not where it is declared), and two children
     // with distinct names are clean
@@ -759,4 +891,337 @@ fn qa_the_agent_stream_file_makes_no_event_but_the_five_calls_of_the_release_not
 #[test]
 fn qa_the_services_file_makes_no_event_but_the_five_calls_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/services.rs", 2, 1, 2, 0);
+}
+
+/// The method files of the AgentHub cut (VEZHA-37 G1h): the `impl AgentHub` blocks of a group, no free item. The
+/// root re-exports none of them by a glob (there is no name to export): `mod hub_x;` and nothing else.
+const HUB_METHOD_FILES: [&str; 3] = [
+    "grpc_modes/hub_publish.rs",
+    "grpc_modes/hub_ingest.rs",
+    "grpc_modes/hub_commands.rs",
+];
+
+/// The glob shadow guard above works from the names a glob-exported child defines. A method file defines NONE: its
+/// production text is `use super::*;` and `impl AgentHub` blocks, so a free `fn`, `const`, `struct` or `enum` in it
+/// (`fn parse_uuid() {}` replaces the `util` function of that name for the whole file, silently: a local item beats a glob
+/// import) is not a name any guard reads. This one refuses every top-level item that is not the glob import or an
+/// `impl AgentHub` block, and a root that re-exports the file by a glob.
+#[test]
+fn qa_the_hub_method_files_define_no_name_and_the_root_does_not_glob_them() {
+    let files = grpc_modes_production_files();
+    let globbed = glob_exported_children(&files).expect("the root has glob re-exports");
+    for path in HUB_METHOD_FILES {
+        let text = files
+            .iter()
+            .find(|(candidate, _)| *candidate == path)
+            .unwrap_or_else(|| panic!("the corpus holds {path}"))
+            .1;
+        let heads: Vec<String> = top_level_items(text)
+            .into_iter()
+            .filter(|item| {
+                !(item.head == "use super::*;" || item.head.starts_with("impl AgentHub {"))
+            })
+            .map(|item| format!("line {}: {}", item.line, item.head))
+            .collect();
+        assert_eq!(
+            heads,
+            Vec::<String>::new(),
+            "{path} holds an item that is neither `use super::*;` nor an `impl AgentHub` block"
+        );
+        assert_eq!(defined_names(text), Vec::<String>::new(), "{path}");
+        assert!(
+            text.starts_with("use super::*;\n"),
+            "{path} opens with the glob import of the root"
+        );
+        assert!(
+            !globbed.iter().any(|child| child == path),
+            "the root re-exports {path} by a glob: it has no name to export"
+        );
+    }
+}
+
+/// The events of the method files of the hub cut. `hub_publish.rs`: none (the four methods are the bounds of the NATS
+/// and Redis publishes; the `warn!` of the bound's expiry is in `PublishGate::run`, which stays with the types).
+#[test]
+fn qa_the_hub_publish_file_makes_no_event() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_publish.rs", 0, 0, 0, 0);
+}
+
+/// `hub_ingest.rs` (step d3): the store, the reads and the ingest gates make no event either (the drops are COUNTED,
+/// `ingest_mode_drops`), so this step adds nothing to the tracing release note.
+#[test]
+fn qa_the_hub_ingest_file_makes_no_event() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_ingest.rs", 0, 0, 0, 0);
+}
+
+/// The type files of step d1 (VEZHA-37 G1h): `hub_types.rs` holds ONE event, the `warn!` of `PublishGate::run` (`a publish
+/// held the agent stream for the whole bound`), `tunnel_guard.rs` ONE, the `warn!` of the `Drop` of `TunnelGuard`
+/// (`TunnelGuard dropped outside a tokio runtime; entry not removed`), `eviction.rs` none, in no other form.
+#[test]
+fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_types.rs", 0, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/tunnel_guard.rs", 0, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/eviction.rs", 0, 0, 0, 0);
+}
+
+/// `hub_commands.rs` (step d4): the two `warn!` calls of the release note, no other event in any form: `agent stream
+/// dropped: a send to it found its channel full for the whole bound` (`evict_stuck_stream`) and `command_result from wrong
+/// server_id; dropping` (`deliver_command_result`).
+#[test]
+fn qa_the_hub_commands_file_makes_no_event_but_the_two_warnings_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_commands.rs", 0, 2, 0, 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// VEZHA-37 G1h QA: the exemption of `use super::NAME;` and the position guard, attacked on planted text
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The exemption of the shadow guard (a direct child of the root that says exactly `use super::NAME;` imports what the
+/// root calls NAME, the glob's own item) is as narrow as it was stated, and the `use` reader sees a statement whose line
+/// starts with an attribute. Every form below is a planted sibling of a glob-exported child `kid`:
+///
+/// * exempt: the one-name form, spaced, re-exported, under an attribute on its own line or on the same line;
+/// * reported: one level down (`grpc_modes/sib/deep.rs`: there `super` is the sibling, a module of its own), in the
+///   root, the group form, the spaced path `super :: NAME`, an absolute path, another module's name, and a local item
+///   of the glob's name next to the exempt import (the item check is not turned off by the import);
+/// * the attribute on the same line (`#[cfg(test)] use other::NAME;`) is a named import like any other (before this
+///   QA the reader did not see it as a statement at all).
+#[test]
+fn qa_the_one_name_use_super_exemption_is_the_direct_child_form_and_nothing_else() {
+    let kid = "use super::*;\n\npub(crate) struct Kept;\npub(super) fn shared_name() {}\n";
+    let run = |path: &str, text: &str| {
+        let root = "mod kid;\npub(crate) use kid::*;\nfn other() {}\n";
+        let view: Vec<(&str, &str)> = vec![
+            ("grpc_modes.rs", root),
+            ("grpc_modes/kid.rs", kid),
+            (path, text),
+        ];
+        glob_names_met_elsewhere(&view).expect("a glob is there")
+    };
+    for text in [
+        "use super::Kept;\n",
+        "use  super::Kept ;\n",
+        "pub(crate) use super::Kept;\n",
+        "#[cfg(test)]\nuse super::Kept;\n",
+        "#[cfg(test)] use super::Kept;\n",
+        "use super::Kept;\nuse super::shared_name;\n",
+    ] {
+        assert_eq!(
+            run("grpc_modes/sib.rs", text),
+            Vec::<String>::new(),
+            "the exempt form of a direct child: {text:?}"
+        );
+    }
+    for (path, text, why) in [
+        (
+            "grpc_modes/sib/deep.rs",
+            "use super::Kept;\n",
+            "a grandchild (its `super` is `sib`)",
+        ),
+        (
+            "grpc_modes.rs",
+            "use super::Kept;\n",
+            "the root (its `super` is the crate root)",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use super::{Kept};\n",
+            "the group form",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use super :: Kept;\n",
+            "a spaced path (only the exact form is exempt)",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use crate::grpc_modes::Kept;\n",
+            "an absolute path",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use other::Kept;\n",
+            "another module's name",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "#[cfg(test)] use other::Kept;\n",
+            "a named import under an attribute on the same line",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "#[cfg(test)]\nuse other::Kept;\n",
+            "a named import under an attribute on the line above",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use super::Kept;\nstruct Kept;\n",
+            "a local item of the name next to the exempt import",
+        ),
+        (
+            "grpc_modes/sib.rs",
+            "use super::shared_name;\nfn shared_name() {}\n",
+            "a local fn of the name next to the exempt import",
+        ),
+    ] {
+        assert_eq!(
+            run(path, text).len(),
+            1,
+            "{why}: {path} with {text:?} must be reported exactly once"
+        );
+    }
+}
+
+/// The position guard on planted text (VEZHA-37 G1h lowered its floor from three items to two): a method file of the
+/// hub cut with ONE `impl` and an early test module, in the spellings of a test module, is found; and the same file
+/// without it is clean, so the guard is not red for want of a floor.
+#[test]
+fn qa_the_position_guard_sees_an_early_test_module_in_a_two_item_method_file() {
+    let clean = "use super::*;\n\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n";
+    assert_eq!(top_level_items(clean).len(), 2, "the floor case: two items");
+    assert_eq!(
+        production_code_after_a_test_module(clean),
+        Vec::<String>::new()
+    );
+    for early in [
+        "use super::*;\n\n#[cfg(test)]\nmod early {}\n\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n",
+        "use super::*;\n\n#[cfg(test)]\nmod early;\n\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n",
+        "use super::*;\n\n#[cfg(test)] mod early {}\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n",
+        "#[cfg(test)]\nmod early {}\nimpl AgentHub {\n    pub(super) fn one(&self) {}\n}\n",
+    ] {
+        let after = production_code_after_a_test_module(early);
+        assert_eq!(
+            after.len(),
+            1,
+            "the impl below an early test module must be found: {early:?} gave {after:?}"
+        );
+        assert!(after[0].contains("impl AgentHub"), "{after:?}");
+    }
+}
+
+/// VEZHA-37 G1h QA (G1H-Q4): the four warnings that changed target keep their WHOLE call: the fields in their order,
+/// and the message to the last character. The runtime pins of the dev check the new target and only a PREFIX of the
+/// stuck-stream and the publish-bound messages, so a change of the rest of the text, which an operator's alert on the
+/// stuck-stream drop may match, survived every test (plants E01 and E03 of this QA). A first form of this test squeezed
+/// the whitespace of the whole call and was blind to E03 (one more space BEFORE the backslash of a continued literal:
+/// that space is part of the message): so the skeleton of a call (its literals replaced by `".."`, whitespace squeezed)
+/// and the EVALUATED message (a backslash at the end of a line takes the line break and the indentation after it away,
+/// nothing else) are compared apart. A rewording is a decision with an edit here and a line in the release note.
+#[test]
+fn qa_the_four_moved_warnings_keep_their_whole_call() {
+    let files = grpc_modes_production_files();
+    for (path, skeleton, message) in [
+        (
+            "grpc_modes/hub_commands.rs",
+            "warn!( %server_id, generation, timeout_ms = self.agent_send_timeout_ms.load(Ordering::Relaxed), \"..\", )",
+            "agent stream dropped: a send to it found its channel full for the whole bound (the agent answers the transport's pings and has stopped reading its stream)",
+        ),
+        (
+            "grpc_modes/hub_commands.rs",
+            "warn!( %command_id, %from_server_id, expected = %expected, suppressed, \"..\", )",
+            "command_result from wrong server_id; dropping",
+        ),
+        (
+            "grpc_modes/hub_types.rs",
+            "warn!( what, total, bound_ms = bound.as_millis() as u64, pause_ms = pause_for.as_millis() as u64, \"..\", )",
+            "a publish held the agent stream for the whole bound (the server is wedged or down); it is dropped and these publishes of the agent streams pause",
+        ),
+        (
+            "grpc_modes/tunnel_guard.rs",
+            "warn!( session_id = %session_id, \"..\", )",
+            "TunnelGuard dropped outside a tokio runtime; entry not removed",
+        ),
+    ] {
+        let text = files
+            .iter()
+            .find(|(candidate, _)| *candidate == path)
+            .unwrap_or_else(|| panic!("the corpus holds {path}"))
+            .1;
+        let calls = warn_calls(text);
+        let found = calls
+            .iter()
+            .filter(|(call_skeleton, call_message)| {
+                call_skeleton == skeleton && call_message == message
+            })
+            .count();
+        assert_eq!(
+            found, 1,
+            "{path} does not hold exactly one `{skeleton}` with the message {message:?}; its warn! calls: {calls:#?}"
+        );
+    }
+    // the reader on planted text: a continued literal keeps the space before its backslash and loses the break and the
+    // indentation after it; an escaped quote does not end the literal; the skeleton squeezes the code around it
+    let planted = "warn!(\n        a,\n        b = %c,\n        \"one \\\n         two \\\"three\\\"  four\",\n    );\nwarn!(x, \"y\");\n";
+    assert_eq!(
+        warn_calls(planted),
+        vec![
+            (
+                "warn!( a, b = %c, \"..\", )".to_string(),
+                "one two \\\"three\\\"  four".to_string()
+            ),
+            ("warn!(x, \"..\")".to_string(), "y".to_string()),
+        ]
+    );
+}
+
+/// Every `warn!(..)` call of `text` as (its code with the string literals replaced by `".."` and the whitespace squeezed
+/// to one space, the evaluated text of its LAST string literal): the literals are read with their escapes left as
+/// written (only the continuation of a line is evaluated), the parentheses are matched outside literals.
+fn warn_calls(text: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut calls = Vec::new();
+    let mut at = 0;
+    while let Some(found) = text[char_offset(&chars, at)..].find("warn!(") {
+        let start = at + text[char_offset(&chars, at)..][..found].chars().count();
+        let mut i = start + "warn!(".chars().count();
+        let mut depth = 1;
+        let mut code = String::from("warn!(");
+        let mut message = String::new();
+        while depth > 0 && i < chars.len() {
+            let c = chars[i];
+            if c == '"' {
+                let mut literal = String::new();
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && chars.get(i + 1) == Some(&'\n') {
+                        i += 2;
+                        while i < chars.len() && chars[i].is_whitespace() {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if chars[i] == '\\' {
+                        literal.push('\\');
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        literal.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                i += 1;
+                code.push_str("\"..\"");
+                message = literal;
+                continue;
+            }
+            if c == '(' {
+                depth += 1;
+            } else if c == ')' {
+                depth -= 1;
+            }
+            code.push(c);
+            i += 1;
+        }
+        calls.push((
+            code.split_whitespace().collect::<Vec<_>>().join(" "),
+            message,
+        ));
+        at = i;
+    }
+    calls
+}
+
+/// The byte offset of the `n`th char of `chars` in the text they came from.
+fn char_offset(chars: &[char], n: usize) -> usize {
+    chars[..n].iter().map(|c| c.len_utf8()).sum()
 }

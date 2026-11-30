@@ -277,3 +277,575 @@ fn qa_the_visibility_reader_sees_every_form_and_skips_nothing() {
         ])
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// VEZHA-37 G1h: the METHOD files of the AgentHub cut (`grpc_modes/hub_*.rs`)
+//
+// A child that holds only `impl AgentHub` blocks has no top-level name, so the root needs no glob for it (`mod hub_x;`
+// and nothing else) and the glob guards above see nothing of it. What a widening of one of its methods reaches is not a
+// glob re-export either, but the same thing in effect: a method `pub(super)` is visible to `grpc_modes` and every
+// descendant (what the private method of the one big impl reached before the cut), `pub(crate)` to the whole crate and
+// `pub` to the crate's users. The compiler names the words that are too narrow and nothing names one that is too wide
+// (plants V1 to V6 of G1e), so each of these files states its audited members: the top-level items, every line that
+// begins with a visibility word (the `pub(super)` words the compiler named, and the `pub(crate)` test-only setters that
+// were already there), and the name of every `fn` in it (a method added, removed, moved in or duplicated is a decision).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The name of every `fn` in `source` (comments and literals blanked first: a `fn` in a doc comment is no member),
+/// sorted, a method or a nested function alike.
+fn fn_names(source: &str) -> Vec<String> {
+    let blanked = blank_comments_and_literals(source);
+    let bytes = blanked.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut names: Vec<String> = blanked
+        .match_indices("fn ")
+        .filter(|(at, _)| *at == 0 || !word(bytes[*at - 1]))
+        .map(|(at, _)| {
+            blanked[at + 3..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Every line of `text` that begins (after its indentation) with the WORD `pub` (`pub fn`, `pub(super) x`; not a
+/// parameter or a binding named `publish`), trimmed, sorted.
+fn visibility_word_lines(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = text
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| {
+            line.strip_prefix("pub")
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        })
+        .map(str::to_string)
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// One method file of the hub cut: `use super::*;` and `impl_blocks` blocks of `impl AgentHub`, nothing else at the top
+/// level; exactly `words` (sorted below) as the lines that begin with a visibility word; exactly `methods` as the `fn`s.
+fn assert_hub_method_file(path: &str, impl_blocks: usize, words: &[&str], methods: &[&str]) {
+    let text = production_of(path);
+    let mut items = vec!["private use super".to_string()];
+    items.extend(std::iter::repeat_n("private impl".to_string(), impl_blocks));
+    items.sort();
+    assert_eq!(
+        visibility_of_items(text),
+        items,
+        "the top-level items of {path} are not the audited ones"
+    );
+    assert_eq!(
+        visibility_word_lines(text),
+        sorted(words.to_vec()),
+        "the visibility words of {path} are not the audited ones"
+    );
+    assert_eq!(
+        fn_names(text),
+        sorted(methods.to_vec()),
+        "the functions of {path} are not the audited ones"
+    );
+}
+
+/// `grpc_modes/hub_publish.rs` (step d2): the four publish-bound methods. The two `pub(super)` words are the compiler's
+/// (the inbound loop of `agent_stream.rs` and the ingest path call them); the two setters are `pub(crate)` and test-only
+/// (`#[cfg(test)]`), as they were in the root.
+#[test]
+fn qa_the_hub_publish_file_has_the_audited_members_and_visibility() {
+    assert_hub_method_file(
+        "grpc_modes/hub_publish.rs",
+        1,
+        &[
+            "pub(super) async fn publish_to_nats_bounded(",
+            "pub(super) async fn publish_to_redis_bounded(",
+            "pub(crate) fn set_nats_publish_bound(&self, bound: StdDuration) {",
+            "pub(crate) fn set_redis_publish_bound(&self, bound: StdDuration) {",
+        ],
+        &[
+            "publish_to_nats_bounded",
+            "publish_to_redis_bounded",
+            "set_nats_publish_bound",
+            "set_redis_publish_bound",
+        ],
+    );
+}
+
+/// `grpc_modes/hub_ingest.rs` (step d3): fourteen methods in four `impl AgentHub` blocks, every one with a visibility
+/// word. Three are the compiler's `pub(super)` (`bind_ingest_gate`, `unbind_ingest_gate`, `ingest_drop_reason`, called
+/// by the stream's task in `agent_stream.rs` and by `register_relaying`), four are `pub` (the reads and the telemetry
+/// store, as before the cut) and seven `pub(crate)` (two reads, `ip_mismatch_ignored_of` for the admin servers list and
+/// `ingest_mode_drops` for the metrics, and five `#[cfg(test)]` helpers: the store gate and its release, the gate
+/// counter, the ingest statistics, the panic hook).
+#[test]
+fn qa_the_hub_ingest_file_has_the_audited_members_and_visibility() {
+    assert_hub_method_file(
+        "grpc_modes/hub_ingest.rs",
+        4,
+        &[
+            "pub async fn is_online(&self, server_id: Uuid) -> bool {",
+            "pub async fn connected_count(&self) -> usize {",
+            "pub async fn store_telemetry(",
+            "pub(crate) fn gate_stores(&self) -> Arc<tokio::sync::Notify> {",
+            "pub(crate) fn ungate_stores(&self) {",
+            "pub async fn latest_telemetry(&self, sid: Uuid) -> Option<grpc::TelemetrySample> {",
+            "pub(super) fn bind_ingest_gate(",
+            "pub(super) fn unbind_ingest_gate(&self, sid: Uuid, generation: StreamGeneration) {",
+            "pub(super) fn ingest_drop_reason(",
+            "pub(crate) fn ip_mismatch_ignored_of(&self, server_id: Uuid) -> bool {",
+            "pub(crate) fn ingest_mode_drops(&self) -> crate::metrics::IngestModeDrops {",
+            "pub(crate) fn ingest_gates_len(&self) -> usize {",
+            "pub(crate) fn telemetry_ingest_stats(&self) -> TelemetryIngestStats {",
+            "pub(crate) fn panic_on_next_telemetry(&self) {",
+        ],
+        &[
+            "is_online",
+            "connected_count",
+            "store_telemetry",
+            "gate_stores",
+            "ungate_stores",
+            "latest_telemetry",
+            "bind_ingest_gate",
+            "unbind_ingest_gate",
+            "ingest_drop_reason",
+            "ip_mismatch_ignored_of",
+            "ingest_mode_drops",
+            "ingest_gates_len",
+            "telemetry_ingest_stats",
+            "panic_on_next_telemetry",
+        ],
+    );
+}
+
+/// `grpc_modes/hub_commands.rs` (step d4): fourteen methods in three `impl AgentHub` blocks. Five are the compiler's
+/// `pub(super)` words (`send_payload` and `send_bounded` for the tunnel senders and the stream task, `sender_of`,
+/// `fail_command_waiters` for the stream cleanup, `deliver_command_result` for the inbound loop of `agent_stream.rs`),
+/// three are `pub` (the commands the HTTP handlers and the NATS listener send), three `pub(crate)` (the send bound and
+/// two `#[cfg(test)]` helpers) and three stay private to the file: `send_to_agent`, `evict_stuck_stream` and
+/// `await_result` (nothing outside the file calls them: no word was needed and none was added).
+#[test]
+fn qa_the_hub_commands_file_has_the_audited_members_and_visibility() {
+    assert_hub_method_file(
+        "grpc_modes/hub_commands.rs",
+        3,
+        &[
+            "pub async fn send_command(",
+            "pub async fn fire_command(",
+            "pub async fn fire_command_on_tunnel(",
+            "pub(super) async fn send_payload(",
+            "pub(super) async fn send_bounded(",
+            "pub(crate) fn agent_send_timeout(&self) -> StdDuration {",
+            "pub(crate) fn set_agent_send_timeout(&self, bound: StdDuration) {",
+            "pub(crate) async fn agent_channel_room(&self, server_id: Uuid) -> Option<usize> {",
+            "pub(super) async fn sender_of(&self, server_id: Uuid) -> Option<(StreamGeneration, AgentTx)> {",
+            "pub(super) async fn fail_command_waiters(",
+            "pub(super) async fn deliver_command_result(",
+        ],
+        &[
+            "send_command",
+            "fire_command",
+            "fire_command_on_tunnel",
+            "send_payload",
+            "send_to_agent",
+            "send_bounded",
+            "agent_send_timeout",
+            "set_agent_send_timeout",
+            "agent_channel_room",
+            "evict_stuck_stream",
+            "sender_of",
+            "fail_command_waiters",
+            "await_result",
+            "deliver_command_result",
+        ],
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// VEZHA-37 G1h, step d1 (the types that do not wait for O1b): `grpc_modes/hub_types.rs`, `eviction.rs`, `tunnel_guard.rs`
+//
+// Unlike the method files these define names, so the root reads them through a glob: `pub(crate) use hub_types::*;` and
+// `pub(crate) use tunnel_guard::*;` (both hold `pub` / `pub(crate)` names the rest of the crate reaches by their path
+// `crate::grpc_modes::..`), a plain `use eviction::*;` (every name `pub(super)`: a `pub(crate)` glob would re-export
+// nothing and warn). The top-level items AND every visibility word of the three files are audited: the words the compiler
+// named (items, fields, methods), and the `pub` / `pub(crate)` words the items already had in the root.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The audited top-level items and visibility words of one type file of the cut.
+fn assert_type_file(path: &str, items: &[&str], words: &[&str]) {
+    let text = production_of(path);
+    assert_eq!(
+        visibility_of_items(text),
+        sorted(items.to_vec()),
+        "the top-level items of {path} are not the audited ones"
+    );
+    assert_eq!(
+        visibility_word_lines(text),
+        sorted(words.to_vec()),
+        "the visibility words of {path} are not the audited ones"
+    );
+}
+
+/// `grpc_modes/hub_types.rs`: 60 items, the value types, constants, error kinds and counters of the hub (all but the ones
+/// that wait for O1b: `Registration`, `tunnel_out_requires_owner_from`, `split_tunnel_out_subject`, `publish_closed_batch`;
+/// `log_session_id` also stayed, next to O1b's deleted function). 18 items, 44 fields and 7 methods got `pub(super)`
+/// from the compiler (69 words); every other word is one the item had in the root (`pub` 22, `pub(crate)` 33).
+#[test]
+fn qa_the_hub_types_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/hub_types.rs",
+        &[
+            "private use super",
+            "pub(super) type AgentTx",
+            "pub struct ViewerCounts",
+            "private impl",
+            "pub type StreamGeneration",
+            "pub struct StreamRegistration",
+            "pub(crate) const EVICTION_FLAP_MAX",
+            "pub(crate) const EVICTION_FLAP_WINDOW",
+            "pub(crate) const EVICTION_SEND_TIMEOUT",
+            "pub(crate) const TUNNEL_SEND_TIMEOUT",
+            "pub(crate) const AGENT_SEND_TIMEOUT",
+            "pub(crate) const AGENT_STUCK_ERROR",
+            "pub(crate) const NATS_PUBLISH_BOUND",
+            "pub(crate) const REDIS_PUBLISH_BOUND",
+            "private const PUBLISH_PAUSE_MAX_FACTOR",
+            "pub(crate) const COMMAND_WAITER_DROPPED",
+            "pub(crate) const HUB_NOT_CONNECTED",
+            "pub(crate) const HUB_SEND_FAILED",
+            "pub(crate) const HUB_COMMAND_TIMED_OUT",
+            "pub(crate) enum HubErrorKind",
+            "private impl",
+            "pub(super) type CommandWaiter",
+            "pub(crate) const SESSION_EVICTED_REASON",
+            "pub(crate) const SESSION_EVICTED_OWNER_ENDED_REASON",
+            "pub(super) struct TunnelEntry",
+            "pub(crate) enum TunnelKind",
+            "private impl",
+            "pub(crate) struct LiveSessionCounts",
+            "private impl",
+            "pub(super) struct RemoteSession",
+            "pub(crate) struct RemoteSessionGuard",
+            "private impl",
+            "pub(super) struct NatsSession",
+            "pub(super) const INPUT_MODE_UNPUBLISHED",
+            "pub(super) const INPUT_MODE_REPUBLISH_INTERVAL",
+            "pub(crate) enum NatsSessionRecord",
+            "pub(crate) enum TunnelFrameRoute",
+            "pub(super) const NATS_SESSION_ID_MAX",
+            "pub(super) const NATS_SESSIONS_PER_SERVER_MAX",
+            "pub(crate) const TUNNEL_OUT_CLOSED_KIND",
+            "pub(crate) const TUNNEL_OUT_ENDED_KIND",
+            "pub(crate) const SESSION_ENDED_CLOSE_REASON",
+            "pub(super) const TUNNEL_CLOSED_PUBLISH_BOUND",
+            "private const REFUSAL_LOG_INTERVAL_MS",
+            "pub(super) struct RefusalLogGate",
+            "private impl",
+            "private impl",
+            "pub(super) struct TunnelRelayCounters",
+            "private struct PublishPause",
+            "pub(super) struct PublishGate",
+            "private impl",
+            "pub(crate) struct TunnelRelayStats",
+            "pub(super) fn tunnel_out_requires_owner_from_env",
+            "pub(super) struct StallSignal",
+            "private impl",
+            "pub(super) struct ClosedTunnel",
+            "pub(super) struct SweptTunnels",
+            "pub(crate) enum TunnelOutVerdict",
+            "pub(super) struct ClosedBatchInFlight",
+            "private impl",
+            "private impl",
+        ],
+        &[
+            "pub cancel: tokio_util::sync::CancellationToken,",
+            "pub closed_published: u64,",
+            "pub containers: AtomicU32,",
+            "pub generation: StreamGeneration,",
+            "pub nats_publish_dropped: u64,",
+            "pub out_closed_unattributed_ignored: u64,",
+            "pub out_legacy_accepted: u64,",
+            "pub out_malformed: u64,",
+            "pub out_unattributed_refused: u64,",
+            "pub out_wrong_owner: u64,",
+            "pub processes: AtomicU32,",
+            "pub published: u64,",
+            "pub redis_publish_dropped: u64,",
+            "pub refused_foreign: u64,",
+            "pub refused_unknown: u64,",
+            "pub services: AtomicU32,",
+            "pub stalled_closed: u64,",
+            "pub start_refused: u64,",
+            "pub struct StreamRegistration {",
+            "pub struct ViewerCounts {",
+            "pub type StreamGeneration = u64;",
+            "pub web_stats: AtomicU32,",
+            "pub(crate) const AGENT_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(30);",
+            "pub(crate) const AGENT_STUCK_ERROR: &str =",
+            "pub(crate) const COMMAND_WAITER_DROPPED: &str = \"Command waiter dropped\";",
+            "pub(crate) const EVICTION_FLAP_MAX: usize = 3;",
+            "pub(crate) const EVICTION_FLAP_WINDOW: StdDuration = StdDuration::from_secs(60);",
+            "pub(crate) const EVICTION_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);",
+            "pub(crate) const HUB_COMMAND_TIMED_OUT: &str = \"Command timed out\";",
+            "pub(crate) const HUB_NOT_CONNECTED: &str = \"Agent not connected\";",
+            "pub(crate) const HUB_SEND_FAILED: &str = \"Send to agent failed\";",
+            "pub(crate) const NATS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);",
+            "pub(crate) const REDIS_PUBLISH_BOUND: StdDuration = StdDuration::from_millis(1500);",
+            "pub(crate) const SESSION_ENDED_CLOSE_REASON: &str = \"the session ended\";",
+            "pub(crate) const SESSION_EVICTED_OWNER_ENDED_REASON: &str =",
+            "pub(crate) const SESSION_EVICTED_REASON: &str =",
+            "pub(crate) const TUNNEL_OUT_CLOSED_KIND: &str = \"closed\";",
+            "pub(crate) const TUNNEL_OUT_ENDED_KIND: &str = \"ended\";",
+            "pub(crate) const TUNNEL_SEND_TIMEOUT: StdDuration = StdDuration::from_secs(5);",
+            "pub(crate) docker_exec: i64,",
+            "pub(crate) enum HubErrorKind {",
+            "pub(crate) enum NatsSessionRecord {",
+            "pub(crate) enum TunnelFrameRoute {",
+            "pub(crate) enum TunnelKind {",
+            "pub(crate) enum TunnelOutVerdict {",
+            "pub(crate) fn classify(error: &str) -> Self {",
+            "pub(crate) fn from_nats_stop_kind(stop_kind: &str) -> Self {",
+            "pub(crate) fn from_stop_cmd(stop_cmd: Option<i32>) -> Self {",
+            "pub(crate) fn from_wire(word: &str) -> Self {",
+            "pub(crate) fn wire(self) -> &'static str {",
+            "pub(crate) struct LiveSessionCounts {",
+            "pub(crate) struct RemoteSessionGuard {",
+            "pub(crate) struct TunnelRelayStats {",
+            "pub(crate) terminals: i64,",
+            "pub(crate) vnc: i64,",
+            "pub(super) async fn run(",
+            "pub(super) bound_ms: AtomicU64,",
+            "pub(super) closed: AtomicBool,",
+            "pub(super) closed: Vec<ClosedTunnel>,",
+            "pub(super) closed_batches_in_flight: Arc<AtomicU64>,",
+            "pub(super) closed_published: Arc<AtomicU64>,",
+            "pub(super) const INPUT_MODE_REPUBLISH_INTERVAL: StdDuration = StdDuration::from_secs(5);",
+            "pub(super) const INPUT_MODE_UNPUBLISHED: u8 = u8::MAX;",
+            "pub(super) const NATS_SESSIONS_PER_SERVER_MAX: usize = 512;",
+            "pub(super) const NATS_SESSION_ID_MAX: usize = 128;",
+            "pub(super) const TUNNEL_CLOSED_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);",
+            "pub(super) fn add(&mut self, kind: TunnelKind) {",
+            "pub(super) fn new() -> Self {",
+            "pub(super) fn new(bound: StdDuration) -> Self {",
+            "pub(super) fn permit(&self, now: std::time::Instant) -> Option<u64> {",
+            "pub(super) fn signal(&self) {",
+            "pub(super) fn start(counter: &Arc<AtomicU64>) -> Self {",
+            "pub(super) fn tunnel_out_requires_owner_from_env() -> bool {",
+            "pub(super) gate: crate::log_gate::AtomicGate,",
+            "pub(super) generation: StreamGeneration,",
+            "pub(super) generation: StreamGeneration,",
+            "pub(super) generation: StreamGeneration,",
+            "pub(super) id: u64,",
+            "pub(super) input_mode: Arc<AtomicU8>,",
+            "pub(super) input_mode: AtomicU8,",
+            "pub(super) kind: TunnelKind,",
+            "pub(super) kind: TunnelKind,",
+            "pub(super) log_foreign: RefusalLogGate,",
+            "pub(super) log_out: RefusalLogGate,",
+            "pub(super) log_start: RefusalLogGate,",
+            "pub(super) nats_publish_dropped: AtomicU64,",
+            "pub(super) nats_sessions: Vec<String>,",
+            "pub(super) origin: std::time::Instant,",
+            "pub(super) out_closed_unattributed_ignored: AtomicU64,",
+            "pub(super) out_legacy_accepted: AtomicU64,",
+            "pub(super) out_malformed: AtomicU64,",
+            "pub(super) out_unattributed_refused: AtomicU64,",
+            "pub(super) out_wrong_owner: AtomicU64,",
+            "pub(super) published: AtomicU64,",
+            "pub(super) redis_publish_dropped: AtomicU64,",
+            "pub(super) refused_foreign: AtomicU64,",
+            "pub(super) refused_unknown: AtomicU64,",
+            "pub(super) reported_mode: AtomicU8,",
+            "pub(super) server_id: Uuid,",
+            "pub(super) server_id: Uuid,",
+            "pub(super) server_id: Uuid,",
+            "pub(super) session_id: String,",
+            "pub(super) session_over: AtomicBool,",
+            "pub(super) sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,",
+            "pub(super) stall: Arc<StallSignal>,",
+            "pub(super) stalled_closed: AtomicU64,",
+            "pub(super) start_refused: AtomicU64,",
+            "pub(super) stop_cmd: Option<i32>,",
+            "pub(super) stop_cmd: Option<i32>,",
+            "pub(super) stream_ended: Arc<AtomicBool>,",
+            "pub(super) struct ClosedBatchInFlight(Arc<AtomicU64>);",
+            "pub(super) struct ClosedTunnel {",
+            "pub(super) struct NatsSession {",
+            "pub(super) struct PublishGate {",
+            "pub(super) struct RefusalLogGate {",
+            "pub(super) struct RemoteSession {",
+            "pub(super) struct StallSignal {",
+            "pub(super) struct SweptTunnels {",
+            "pub(super) struct TunnelEntry {",
+            "pub(super) struct TunnelRelayCounters {",
+            "pub(super) tx: mpsc::Sender<Vec<u8>>,",
+            "pub(super) type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;",
+            "pub(super) type CommandWaiter = (Uuid, StreamGeneration, oneshot::Sender<grpc::CommandResult>);",
+            "pub(super) wake: Notify,",
+        ],
+    );
+}
+
+/// `grpc_modes/eviction.rs`: the eviction log, the refused-stream record, the flap verdict and the two stop messages (7
+/// items); every name is `pub(super)` (5 items, 5 fields, 5 methods: 15 words, all the compiler's), so the glob of the
+/// root is a plain `use eviction::*;`.
+#[test]
+fn qa_the_eviction_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/eviction.rs",
+        &[
+            "private use super",
+            "pub(super) struct EvictionLog",
+            "pub(super) struct RefusedStream",
+            "private impl",
+            "private impl",
+            "pub(super) enum FlapVerdict",
+            "pub(super) fn session_evicted_message",
+            "pub(super) fn stop_message",
+        ],
+        &[
+            "pub(super) by_server: HashMap<Uuid, VecDeque<tokio::time::Instant>>,",
+            "pub(super) cancel: tokio_util::sync::CancellationToken,",
+            "pub(super) enum FlapVerdict {",
+            "pub(super) fn admit(",
+            "pub(super) fn new(max: usize) -> Self {",
+            "pub(super) fn remember_refused(&mut self, server_id: Uuid, stream: RefusedStream) {",
+            "pub(super) fn session_evicted_message(reason: &str) -> grpc::ServerToAgent {",
+            "pub(super) fn settle_refused(",
+            "pub(super) fn stop_message(stop_cmd: i32, session_id: &str) -> grpc::ServerToAgent {",
+            "pub(super) fn sweep(&mut self, now: tokio::time::Instant) {",
+            "pub(super) generation: StreamGeneration,",
+            "pub(super) refused: HashMap<Uuid, Vec<RefusedStream>>,",
+            "pub(super) struct EvictionLog {",
+            "pub(super) struct RefusedStream {",
+            "pub(super) tx: mpsc::WeakSender<Result<grpc::ServerToAgent, Status>>,",
+        ],
+    );
+}
+
+/// `grpc_modes/tunnel_guard.rs`: the tunnel handle, the guard that removes its own entry, `remove_own_entry` and the
+/// `Drop` (6 items). `TunnelGuard` is `pub` (reached by its path `crate::grpc_modes::TunnelGuard` through the root's
+/// `pub(crate) use tunnel_guard::*;`, as `http/ws.rs` and the hub tests do), the handle is `pub(super)`; 16 words are the
+/// compiler's (1 item, 14 fields, `TunnelHandle::of`), the other 7 the guard's own (`stalled`, four `pub fn` readers, the
+/// struct head and `input_mode`).
+#[test]
+fn qa_the_tunnel_guard_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/tunnel_guard.rs",
+        &[
+            "private use super",
+            "pub(super) struct TunnelHandle",
+            "private impl",
+            "pub struct TunnelGuard",
+            "private impl",
+            "private fn remove_own_entry",
+            "private impl",
+        ],
+        &[
+            "pub async fn stalled(&self) {",
+            "pub fn agent_ended_session(&self) -> bool {",
+            "pub fn agent_stream_ended(&self) -> bool {",
+            "pub fn closed_for_stall(&self) -> bool {",
+            "pub fn generation(&self) -> Option<StreamGeneration> {",
+            "pub struct TunnelGuard {",
+            "pub(crate) fn input_mode(&self) -> Arc<AtomicU8> {",
+            "pub(super) fn of(session_id: &str, tunnel: &TunnelEntry) -> Self {",
+            "pub(super) free: usize,",
+            "pub(super) generation: Option<StreamGeneration>,",
+            "pub(super) generation: StreamGeneration,",
+            "pub(super) input_mode: Arc<AtomicU8>,",
+            "pub(super) own: Arc<AtomicBool>,",
+            "pub(super) senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,",
+            "pub(super) server_id: Uuid,",
+            "pub(super) session_id: String,",
+            "pub(super) session_id: String,",
+            "pub(super) stall: Arc<StallSignal>,",
+            "pub(super) stall: Arc<StallSignal>,",
+            "pub(super) stop_cmd: Option<i32>,",
+            "pub(super) stream_ended: Arc<AtomicBool>,",
+            "pub(super) struct TunnelHandle {",
+            "pub(super) tx: mpsc::Sender<Vec<u8>>,",
+        ],
+    );
+}
+
+/// The method-file reader on planted text: a nested function and a method both count, a `fn` in a comment, a string or a
+/// longer word does not, and a visibility word anywhere at the start of a line is seen.
+#[test]
+fn qa_the_hub_method_reader_sees_every_fn_and_skips_comments() {
+    let text = "use super::*;\n\
+                impl AgentHub {\n\
+                \x20   /// fn in_a_doc() {}\n\
+                \x20   pub(super) async fn a(&self) { fn nested() {} }\n\
+                \x20   const fn b() {}\n\
+                \x20   fn not_a_fn_name() { let s = \"fn in_a_string() {}\"; let _ = s; }\n\
+                }\n";
+    assert_eq!(fn_names(text), vec!["a", "b", "nested", "not_a_fn_name"]);
+    assert_eq!(fn_names("// fn x() {}\n"), Vec::<String>::new());
+    assert_eq!(
+        visibility_of_items(text),
+        sorted(vec!["private impl", "private use super"])
+    );
+}
+
+/// VEZHA-37 G1h QA (G1H-Q2): the visibility of the root's own glob lines. The audits above pin every item and word of the
+/// children, but a glob re-export takes the lower of its own visibility and the item's, and nothing pinned the root's
+/// lines themselves: `pub(crate) use hub_types::*;` made `pub use` and the plain `use eviction::*;` made
+/// `pub(crate) use` both passed every test of the tree (plants V05 and V09 of this QA; in a binary crate neither reaches
+/// anything more today, in a library crate or after one `pub(crate)` item in `eviction.rs` they would). Every
+/// `use child::*;` line of the root, with its visibility word and the `#[cfg(test)]` above it, is a decision with a
+/// line here (a later cut that adds a glob adds its line).
+#[test]
+fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
+    let mut found = glob_reexport_lines(production_of("grpc_modes.rs"));
+    found.sort();
+    assert_eq!(
+        found,
+        sorted(vec![
+            "#[cfg(test)] pub(crate) use policy_probes::*;",
+            "pub(crate) use agent_stream::*;",
+            "pub(crate) use enrolment::*;",
+            "pub(crate) use hub_types::*;",
+            "pub(crate) use nats_dispatch::*;",
+            "pub(crate) use services::*;",
+            "pub(crate) use tunnel_guard::*;",
+            "use eviction::*;",
+            "use util::*;",
+        ]),
+        "the glob re-exports of the root are not the audited ones (a visibility word on one is a widening no compiler names)"
+    );
+    // the reader on planted text: the word, the attribute above and a `use` that is no glob
+    let planted = "#[cfg(test)]\npub(crate) use a::*;\npub use b::*;\nuse c::*;\nuse d::E;\n// pub use f::*;\n";
+    assert_eq!(
+        glob_reexport_lines(planted),
+        vec![
+            "#[cfg(test)] pub(crate) use a::*;",
+            "pub use b::*;",
+            "use c::*;"
+        ]
+    );
+}
+
+/// Every `use path::*;` line of `text` (comments and literals blanked), with its visibility word as written and a
+/// `#[cfg(test)] ` prefix when that attribute is the line above it, in file order.
+fn glob_reexport_lines(text: &str) -> Vec<String> {
+    let blanked = blank_comments_and_literals(text);
+    let mut found: Vec<String> = Vec::new();
+    let mut previous = "";
+    for line in blanked.lines().map(str::trim) {
+        if line.ends_with("::*;") && (line.starts_with("use ") || line.starts_with("pub")) {
+            let test_only = if previous == "#[cfg(test)]" {
+                "#[cfg(test)] "
+            } else {
+                ""
+            };
+            found.push(format!("{test_only}{line}"));
+        }
+        previous = line;
+    }
+    found
+}

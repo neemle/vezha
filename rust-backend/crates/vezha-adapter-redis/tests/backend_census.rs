@@ -182,7 +182,12 @@ fn the_callers_bounds_are_two_seconds_a_second_and_a_half_and_half_a_second() {
     // connection timeouts and the backstop). At 2 s and 2 s the adapter's error won the tie inside the PublishGate's `timeout`, the gate
     // saw a failed publish and never paused: a Redis that answers nothing held the agent loop 2 s for EVERY sample (before O2b: one bound,
     // then the pause)
-    let publish_ms = number_after("grpc_modes.rs", "REDIS_PUBLISH_BOUND:", "from_millis(");
+    // (the constant stands in `grpc_modes/hub_types.rs` since VEZHA-37 G1h, step d1)
+    let publish_ms = number_after(
+        "grpc_modes/hub_types.rs",
+        "REDIS_PUBLISH_BOUND:",
+        "from_millis(",
+    );
     assert_eq!(publish_ms, 1500);
     assert_eq!(
         number_after("nonce_cache.rs", "REDIS_BOUND:", "from_millis("),
