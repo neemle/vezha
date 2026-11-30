@@ -35,10 +35,16 @@ fn qa_connect_config_hands_every_credential_form_to_the_adapter_piece_for_piece(
             password: "the-password".into()
         }
     );
-    let token = connect_config(&settings(&url, NatsCredentials::Token("the-token".into())), url.clone());
+    let token = connect_config(
+        &settings(&url, NatsCredentials::Token("the-token".into())),
+        url.clone(),
+    );
     assert_eq!(token.credentials, BusCredentials::Token("the-token".into()));
     let creds = connect_config(
-        &settings(&url, NatsCredentials::CredsFile(PathBuf::from("/run/secrets/n.creds"))),
+        &settings(
+            &url,
+            NatsCredentials::CredsFile(PathBuf::from("/run/secrets/n.creds")),
+        ),
         url.clone(),
     );
     assert_eq!(
@@ -62,7 +68,10 @@ fn qa_connect_config_carries_the_ca_file_and_requires_tls_by_the_flag_or_the_sch
     with.tls_ca_file = Some(PathBuf::from("/etc/ssl/nats-ca.pem"));
     with.tls_required_flag = true;
     let config = connect_config(&with, url.clone());
-    assert_eq!(config.tls_ca_file, Some(PathBuf::from("/etc/ssl/nats-ca.pem")));
+    assert_eq!(
+        config.tls_ca_file,
+        Some(PathBuf::from("/etc/ssl/nats-ca.pem"))
+    );
     assert!(config.require_tls, "NATS_TLS_REQUIRED reaches the adapter");
     // a tls:// URL requires TLS with no flag
     let tls_url = "tls://h:4222".to_string();

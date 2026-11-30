@@ -90,12 +90,7 @@ async fn model(mode: Mode) -> Model {
     }
 }
 
-async fn serve(
-    stream: TcpStream,
-    port: u16,
-    mode: Mode,
-    connect_lines: Arc<Mutex<Vec<String>>>,
-) {
+async fn serve(stream: TcpStream, port: u16, mode: Mode, connect_lines: Arc<Mutex<Vec<String>>>) {
     let (read, mut write) = stream.into_split();
     let info = format!(
         "INFO {{\"server_id\":\"MODEL\",\"server_name\":\"model\",\"version\":\"2.10.0\",\"proto\":1,\"headers\":true,\"max_payload\":1048576,\"host\":\"127.0.0.1\",\"port\":{port}}}\r\n"
@@ -125,9 +120,7 @@ async fn serve(
         if text.starts_with("CONNECT") {
             connect_lines.lock().unwrap().push(text.clone());
             if mode == Mode::AuthViolation {
-                let _ = write
-                    .write_all(b"-ERR 'Authorization Violation'\r\n")
-                    .await;
+                let _ = write.write_all(b"-ERR 'Authorization Violation'\r\n").await;
                 return;
             }
         } else if text.starts_with("PING") {
@@ -151,13 +144,12 @@ async fn serve(
             let body = PAYLOAD;
             match mode {
                 Mode::Flood(n) => {
-                    let subject = "vezha.tunnel-out.flood.data.00000000-0000-0000-0000-000000000001";
+                    let subject =
+                        "vezha.tunnel-out.flood.data.00000000-0000-0000-0000-000000000001";
                     let mut burst = String::new();
                     for _ in 0..n {
-                        burst.push_str(&format!(
-                            "MSG {subject} {sid} {}\r\n{body}\r\n",
-                            body.len()
-                        ));
+                        burst
+                            .push_str(&format!("MSG {subject} {sid} {}\r\n{body}\r\n", body.len()));
                     }
                     if write.write_all(burst.as_bytes()).await.is_err() {
                         return;
@@ -366,7 +358,10 @@ async fn trace_publish_error_request_timeout_and_a_good_publish_log_no_secret() 
     // a publish the client refuses (larger than max_payload): the payload holds the marker
     let big = Bytes::from(format!("{PAYLOAD}{}", "x".repeat(2 * 1024 * 1024)));
     let refused = bus.publish(&subject, big).await;
-    assert!(matches!(refused, Err(BusError::PayloadTooLarge(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(BusError::PayloadTooLarge(_))),
+        "{refused:?}"
+    );
     // a request nobody answers
     let outcome = bus
         .request(
@@ -397,7 +392,10 @@ async fn trace_a_flood_of_malformed_messages_logs_no_secret_and_no_payload() {
         .unwrap();
     // every message is refused by the port: the subscription yields nothing
     let got = tokio::time::timeout(Duration::from_millis(800), sub.next()).await;
-    assert!(got.is_err(), "a malformed message reached the subscriber: {got:?}");
+    assert!(
+        got.is_err(),
+        "a malformed message reached the subscriber: {got:?}"
+    );
     assert!(
         bus.counters().skipped_malformed >= 1000,
         "{:?}",

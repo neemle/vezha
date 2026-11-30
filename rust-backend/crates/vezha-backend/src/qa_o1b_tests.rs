@@ -21,14 +21,20 @@ const VECTORS: &[(&str, &str)] = &[
     ("u-S:p-S@h:4222", "h:4222"),
     ("u-S@h", "h"),
     ("nats://u-S:p-S@[::1]:4222", "nats://[::1]:4222"),
-    ("nats://u-S:p-S@[2001:db8::1]:4222", "nats://[2001:db8::1]:4222"),
+    (
+        "nats://u-S:p-S@[2001:db8::1]:4222",
+        "nats://[2001:db8::1]:4222",
+    ),
     ("nats://[::1]:4222", "nats://[::1]:4222"),
     ("  nats://u-S:p-S@h:4222  ", "nats://h:4222"),
     (
         "nats://u-S:p-S@h1:4222,nats://u2-S:p2-S@h2:4222",
         "nats://h1:4222,nats://h2:4222",
     ),
-    ("nats://h1:4222, tls://u-S:p-S@h2", "nats://h1:4222,tls://h2"),
+    (
+        "nats://h1:4222, tls://u-S:p-S@h2",
+        "nats://h1:4222,tls://h2",
+    ),
     ("nats://u-S:p-S@h:4222,", "nats://h:4222,"),
     ("", ""),
     ("nats://", "nats://"),
@@ -58,10 +64,22 @@ const VECTORS: &[(&str, &str)] = &[
 
 #[test]
 fn the_backends_strip_userinfo_is_the_adapters_on_45_shapes() {
-    assert_eq!(VECTORS.len(), 44, "the adapter's table has one more row: the 10 000 character user info");
+    assert_eq!(
+        VECTORS.len(),
+        44,
+        "the adapter's table has one more row: the 10 000 character user info"
+    );
     for (input, expected) in VECTORS {
-        assert_eq!(crate::nats_auth::strip_userinfo(input), *expected, "backend copy, {input:?}");
-        assert_eq!(vezha_adapter_nats::strip_userinfo(input), *expected, "adapter copy, {input:?}");
+        assert_eq!(
+            crate::nats_auth::strip_userinfo(input),
+            *expected,
+            "backend copy, {input:?}"
+        );
+        assert_eq!(
+            vezha_adapter_nats::strip_userinfo(input),
+            *expected,
+            "adapter copy, {input:?}"
+        );
     }
     let long = format!("nats://{}:{}@h", "x".repeat(5000), "x".repeat(5000));
     assert_eq!(crate::nats_auth::strip_userinfo(&long), "nats://h");
@@ -93,24 +111,62 @@ fn the_subject_builders_refuse_hostile_pieces() {
         "a>b".into(),
         "a.>".into(),
         "a.*".into(),
-        "\u{a0}".into(),    // no-break space
-        "\u{2028}".into(),  // line separator
-        "a\u{85}b".into(),  // next line (a control character)
+        "\u{a0}".into(),      // no-break space
+        "\u{2028}".into(),    // line separator
+        "a\u{85}b".into(),    // next line (a control character)
         "a\u{1b}[31m".into(), // an escape
     ];
     for piece in &refused {
-        assert!(Subjects::tunnel_to_agent(server, piece, "k").is_err(), "session {piece:?}");
-        assert!(Subjects::tunnel_to_agent(server, "s", piece).is_err(), "kind {piece:?}");
-        assert!(Subjects::tunnel_out(piece, "k", server).is_err(), "out session {piece:?}");
-        assert!(Subjects::tunnel_out("s", piece, server).is_err(), "out kind {piece:?}");
-        assert!(Subjects::tunnel_mode(piece, server).is_err(), "mode {piece:?}");
-        assert!(Subjects::tunnel_out_session(piece).is_err(), "pattern {piece:?}");
-        assert!(Subjects::tunnel_mode_session(piece).is_err(), "pattern {piece:?}");
+        assert!(
+            Subjects::tunnel_to_agent(server, piece, "k").is_err(),
+            "session {piece:?}"
+        );
+        assert!(
+            Subjects::tunnel_to_agent(server, "s", piece).is_err(),
+            "kind {piece:?}"
+        );
+        assert!(
+            Subjects::tunnel_out(piece, "k", server).is_err(),
+            "out session {piece:?}"
+        );
+        assert!(
+            Subjects::tunnel_out("s", piece, server).is_err(),
+            "out kind {piece:?}"
+        );
+        assert!(
+            Subjects::tunnel_mode(piece, server).is_err(),
+            "mode {piece:?}"
+        );
+        assert!(
+            Subjects::tunnel_out_session(piece).is_err(),
+            "pattern {piece:?}"
+        );
+        assert!(
+            Subjects::tunnel_mode_session(piece).is_err(),
+            "pattern {piece:?}"
+        );
     }
     // what is accepted is one token and stays in its family (so it is sealed, whatever it holds)
-    for piece in ["сессия", "a-b_c", "A", "0", "a\u{200b}b", "😀", "a:b", "a%2eb", "a/b", "a\\b", "'a'", "\"a\""] {
+    for piece in [
+        "сессия",
+        "a-b_c",
+        "A",
+        "0",
+        "a\u{200b}b",
+        "😀",
+        "a:b",
+        "a%2eb",
+        "a/b",
+        "a\\b",
+        "'a'",
+        "\"a\"",
+    ] {
         let subject = Subjects::tunnel_to_agent(server, piece, "k").expect(piece);
-        assert_eq!(subject.as_str().split('.').count(), 6, "{piece:?}: {subject}");
+        assert_eq!(
+            subject.as_str().split('.').count(),
+            6,
+            "{piece:?}: {subject}"
+        );
         assert_eq!(Subjects::seal_of(&subject), Seal::Sealed);
         assert!(Subject::new(subject.as_str()).is_ok());
     }
@@ -123,7 +179,8 @@ fn the_subject_builders_refuse_hostile_pieces() {
 #[test]
 fn qa_pin_a_very_long_session_id_is_accepted_by_the_builder_today() {
     let long = "s".repeat(10_000);
-    let subject = Subjects::tunnel_out(&long, "terminal-data", Uuid::from_u128(1)).expect("no length rule today");
+    let subject = Subjects::tunnel_out(&long, "terminal-data", Uuid::from_u128(1))
+        .expect("no length rule today");
     assert!(subject.as_str().len() > 4096);
 }
 
@@ -145,12 +202,23 @@ fn the_tunnel_parse_is_exactly_six_tokens() {
             assert!(!ok, "{text}");
             continue;
         };
-        assert_eq!(Subjects::parse_tunnel_to_agent(&subject).is_some(), ok, "{text}");
+        assert_eq!(
+            Subjects::parse_tunnel_to_agent(&subject).is_some(),
+            ok,
+            "{text}"
+        );
     }
     // a server id that is not the canonical spelling (upper case, simple form) is refused too
-    for server in [id.simple().to_string(), id.to_string().to_uppercase(), id.braced().to_string()] {
+    for server in [
+        id.simple().to_string(),
+        id.to_string().to_uppercase(),
+        id.braced().to_string(),
+    ] {
         if let Ok(subject) = Subject::new(format!("vezha.tunnel.{server}.to-agent.s.k")) {
-            assert!(Subjects::parse_tunnel_to_agent(&subject).is_none(), "{server}");
+            assert!(
+                Subjects::parse_tunnel_to_agent(&subject).is_none(),
+                "{server}"
+            );
         }
     }
 }

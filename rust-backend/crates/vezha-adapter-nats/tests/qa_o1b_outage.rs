@@ -20,7 +20,12 @@ fn server_url() -> String {
 }
 
 fn server_hostport() -> String {
-    server_url().split("://").last().unwrap().trim_end_matches('/').to_string()
+    server_url()
+        .split("://")
+        .last()
+        .unwrap()
+        .trim_end_matches('/')
+        .to_string()
 }
 
 struct NoSeal;
@@ -153,7 +158,9 @@ fn process_numbers() -> (u64, usize, u64) {
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
-    let fds = std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0);
+    let fds = std::fs::read_dir("/proc/self/fd")
+        .map(|d| d.count())
+        .unwrap_or(0);
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let after = stat.rsplit(')').next().unwrap_or("");
     let f: Vec<&str> = after.split_whitespace().collect();
@@ -195,7 +202,11 @@ impl tracing::Subscriber for Capture {
         if *event.metadata().level() <= tracing::Level::INFO {
             counts.info_and_above += 1;
             if counts.sample.len() < 12 {
-                let mut text = format!("{} {}: ", event.metadata().level(), event.metadata().target());
+                let mut text = format!(
+                    "{} {}: ",
+                    event.metadata().level(),
+                    event.metadata().target()
+                );
                 event.record(&mut Visit(&mut text));
                 counts.sample.push(text);
             }
@@ -220,7 +231,13 @@ fn counter() -> (Arc<Mutex<Counts>>, ()) {
     (counts, ())
 }
 
-async fn raw_collect(subject: &str) -> (async_nats::Client, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+async fn raw_collect(
+    subject: &str,
+) -> (
+    async_nats::Client,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
     let raw = async_nats::connect(server_url()).await.unwrap();
     let mut sub = raw.subscribe(subject.to_string()).await.unwrap();
     let got = Arc::new(AtomicUsize::new(0));
@@ -246,7 +263,9 @@ async fn qa_measure_publishers_while_the_server_is_gone() {
     let (_raw, got, _task) = raw_collect("qa.outage.>").await;
     let subject = Subject::new("qa.outage.x").unwrap();
     // sanity: a publish while up arrives
-    bus.publish(&subject, Bytes::from_static(b"up")).await.unwrap();
+    bus.publish(&subject, Bytes::from_static(b"up"))
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(got.load(Ordering::SeqCst), 1);
     got.store(0, Ordering::SeqCst);
@@ -265,11 +284,21 @@ async fn qa_measure_publishers_while_the_server_is_gone() {
     let mut tasks = Vec::new();
     for _ in 0..500 {
         let (bus, subject, payload) = (bus.clone(), subject.clone(), payload.clone());
-        let (ok, timed_out, failed, slowest) = (ok.clone(), timed_out.clone(), failed.clone(), slowest.clone());
+        let (ok, timed_out, failed, slowest) = (
+            ok.clone(),
+            timed_out.clone(),
+            failed.clone(),
+            slowest.clone(),
+        );
         tasks.push(tokio::spawn(async move {
             while Instant::now() < stop_at {
                 let started = Instant::now();
-                match tokio::time::timeout(Duration::from_millis(100), bus.publish(&subject, payload.clone())).await {
+                match tokio::time::timeout(
+                    Duration::from_millis(100),
+                    bus.publish(&subject, payload.clone()),
+                )
+                .await
+                {
                     Ok(Ok(())) => {
                         ok.fetch_add(1, Ordering::SeqCst);
                     }
@@ -321,7 +350,9 @@ async fn qa_measure_publishers_while_the_server_is_gone() {
         let (bus, subject, payload) = (bus.clone(), subject.clone(), payload.clone());
         let (ok2, to2) = (ok2.clone(), to2.clone());
         inflight.push(tokio::spawn(async move {
-            match tokio::time::timeout(Duration::from_millis(100), bus.publish(&subject, payload)).await {
+            match tokio::time::timeout(Duration::from_millis(100), bus.publish(&subject, payload))
+                .await
+            {
                 Ok(Ok(())) => {
                     ok2.fetch_add(1, Ordering::SeqCst);
                 }
@@ -356,7 +387,9 @@ async fn qa_measure_publishers_while_the_server_is_gone() {
         total_ok as i64 - got.load(Ordering::SeqCst) as i64
     );
     // the bus is usable again
-    bus.publish(&subject, Bytes::from_static(b"again")).await.unwrap();
+    bus.publish(&subject, Bytes::from_static(b"again"))
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(got.load(Ordering::SeqCst) >= 1);
     // no unbounded growth: well under 200 MiB over the baseline
@@ -386,7 +419,12 @@ async fn qa_measure_a_flapping_link_for_a_minute() {
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             while Instant::now() < end {
                 tick.tick().await;
-                match tokio::time::timeout(Duration::from_millis(300), bus.publish(&subject, Bytes::from_static(b"flap"))).await {
+                match tokio::time::timeout(
+                    Duration::from_millis(300),
+                    bus.publish(&subject, Bytes::from_static(b"flap")),
+                )
+                .await
+                {
                     Ok(Ok(())) => ok.fetch_add(1, Ordering::SeqCst),
                     _ => bad.fetch_add(1, Ordering::SeqCst),
                 };

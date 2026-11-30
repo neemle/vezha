@@ -114,10 +114,6 @@ mod bootstrap;
 mod browser_socket;
 #[cfg(test)]
 mod bus_composition_tests;
-#[cfg(test)]
-mod qa_o1b_tests;
-#[cfg(test)]
-mod qa_o1b_mut_tests;
 mod ca;
 mod channel_config;
 #[cfg(test)]
@@ -296,6 +292,10 @@ mod path_rejection_qa_tests;
 #[cfg(test)]
 mod pg1_wiring_tests;
 mod pg_pool;
+#[cfg(test)]
+mod qa_o1b_mut_tests;
+#[cfg(test)]
+mod qa_o1b_tests;
 #[cfg(test)]
 mod qa_o3b_diff_tests;
 #[cfg(test)]

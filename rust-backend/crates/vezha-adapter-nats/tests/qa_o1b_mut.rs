@@ -95,17 +95,17 @@ async fn serve(stream: TcpStream, port: u16, mode: Mode) {
                 REQUEST_PUB_SEEN.store(true, Ordering::SeqCst);
                 std::future::pending::<()>().await;
             }
-        } else if text.starts_with("SUB") {
-            if let Mode::Flood(n) = mode {
-                let sid = text.split_whitespace().last().unwrap_or("1").to_string();
-                let subject = format!("vezha.tunnel-out.{}.a*b", "s".repeat(300));
-                let mut burst = String::new();
-                for _ in 0..n {
-                    burst.push_str(&format!("MSG {subject} {sid} 2\r\nxx\r\n"));
-                }
-                if write.write_all(burst.as_bytes()).await.is_err() {
-                    return;
-                }
+        } else if text.starts_with("SUB")
+            && let Mode::Flood(n) = mode
+        {
+            let sid = text.split_whitespace().last().unwrap_or("1").to_string();
+            let subject = format!("vezha.tunnel-out.{}.a*b", "s".repeat(300));
+            let mut burst = String::new();
+            for _ in 0..n {
+                burst.push_str(&format!("MSG {subject} {sid} 2\r\nxx\r\n"));
+            }
+            if write.write_all(burst.as_bytes()).await.is_err() {
+                return;
             }
         }
     }
@@ -268,7 +268,10 @@ async fn qa_a_flood_of_malformed_messages_warns_once_and_shows_a_bounded_subject
         .await
         .unwrap();
     let got = tokio::time::timeout(Duration::from_millis(800), sub.next()).await;
-    assert!(got.is_err(), "a malformed message reached the subscriber: {got:?}");
+    assert!(
+        got.is_err(),
+        "a malformed message reached the subscriber: {got:?}"
+    );
     assert!(
         bus.counters().skipped_malformed >= 400,
         "{:?}",
@@ -279,7 +282,12 @@ async fn qa_a_flood_of_malformed_messages_warns_once_and_shows_a_bounded_subject
         .lines()
         .filter(|l| l.contains("skipped a NATS message the event bus cannot represent"))
         .collect();
-    assert_eq!(warns.len(), 1, "one warn for the flood, not {}", warns.len());
+    assert_eq!(
+        warns.len(),
+        1,
+        "one warn for the flood, not {}",
+        warns.len()
+    );
     assert!(
         warns[0].contains("vezha.tunnel-out.sss"),
         "the warn does not name the subject: {}",
