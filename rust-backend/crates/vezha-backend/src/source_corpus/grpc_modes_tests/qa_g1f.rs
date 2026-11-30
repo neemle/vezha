@@ -117,6 +117,36 @@ fn qa_the_word_pub_occurs_twelve_times_in_the_services_file_in_any_position() {
     );
 }
 
+/// VEZHA-37 G1h: the same count for the method files of the AgentHub cut (`grpc_modes/hub_*.rs`), wherever the word
+/// stands (the line reader of `qa_g1e` sees it only at the start of a line): the visibility words of each audited list.
+/// `hub_publish.rs`: the two `pub(super)` methods and the two `pub(crate)` test-only setters (4). `hub_ingest.rs`: all
+/// fourteen methods carry a word (3 `pub(super)`, 4 `pub`, 7 `pub(crate)`). `hub_commands.rs`: eleven of its fourteen (5
+/// `pub(super)`, 3 `pub`, 3 `pub(crate)`; `send_to_agent`, `evict_stuck_stream` and `await_result` are private). The three
+/// type files of step d1: `hub_types.rs` 124 (69 `pub(super)`, 33 `pub(crate)`, 22 `pub`), `eviction.rs` 15 (all
+/// `pub(super)`), `tunnel_guard.rs` 23 (16 `pub(super)`, 1 `pub(crate)`, 6 `pub`).
+#[test]
+fn qa_the_word_pub_occurs_in_the_hub_child_files_exactly_as_audited() {
+    for (path, expected) in [
+        ("grpc_modes/hub_publish.rs", 4),
+        ("grpc_modes/hub_ingest.rs", 14),
+        ("grpc_modes/hub_commands.rs", 11),
+        ("grpc_modes/hub_types.rs", 124),
+        ("grpc_modes/eviction.rs", 15),
+        ("grpc_modes/tunnel_guard.rs", 23),
+    ] {
+        let text = grpc_modes_production_files()
+            .into_iter()
+            .find(|(candidate, _)| *candidate == path)
+            .unwrap_or_else(|| panic!("the corpus holds {path}"))
+            .1;
+        assert_eq!(
+            pub_words(&blank_comments_and_literals(text)),
+            expected,
+            "a visibility word of {path} that the audit does not list (or one less)"
+        );
+    }
+}
+
 /// The counter on planted text: every position, no false hit in a comment, a literal or a longer word.
 #[test]
 fn qa_the_pub_word_counter_sees_every_position_and_nothing_else() {

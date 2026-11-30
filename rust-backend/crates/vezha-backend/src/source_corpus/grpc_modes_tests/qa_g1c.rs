@@ -246,8 +246,20 @@ fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, Strin
                 continue;
             }
             let own = defined_names(text);
+            // VEZHA-37 G1h: a direct child of the root that says `use super::NAME;` imports what the ROOT calls NAME:
+            // the glob's item itself (the old `use super::CommandWaiter;` of `command_waiter_guard.rs` reads the alias
+            // type that moved to `hub_types.rs` that way), never another item; an item of that name in the root, which
+            // would make it another one, is the root's own check in this loop. Only that exact one-name form is
+            // exempt (`use super::{NAME, ..}`, `use other::NAME;` and an alias are still reported), and not in the root.
+            let direct_child = path.matches('/').count() == 1;
             let mut imported: Vec<String> = Vec::new();
             for statement in use_statements(&blank_comments_and_literals(text)) {
+                let through_the_root = statement.strip_prefix("super::").is_some_and(|name| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                if direct_child && through_the_root {
+                    continue;
+                }
                 imported.extend(use_leaves(&statement));
             }
             for name in &names {
@@ -461,6 +473,86 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
         "only {} names read: {names:?}",
         names.len()
     );
+    // VEZHA-37 G1h (step d1 of the AgentHub cut): three more globs of the root, `pub(crate) use hub_types::*;`, a plain
+    // `use eviction::*;` and `pub(crate) use tunnel_guard::*;`: found from the root's text like the others, their names
+    // read (49, 5 and 3: every type, constant and function of the files, the `impl` blocks have none), among them the
+    // ones a root-level item of the same name would silently replace
+    for (child, expected) in [
+        (
+            "grpc_modes/hub_types.rs",
+            vec![
+                "AgentTx",
+                "ViewerCounts",
+                "StreamGeneration",
+                "StreamRegistration",
+                "EVICTION_FLAP_MAX",
+                "AGENT_STUCK_ERROR",
+                "HubErrorKind",
+                "CommandWaiter",
+                "TunnelEntry",
+                "TunnelKind",
+                "LiveSessionCounts",
+                "RemoteSession",
+                "RemoteSessionGuard",
+                "NatsSession",
+                "NatsSessionRecord",
+                "TunnelFrameRoute",
+                "RefusalLogGate",
+                "TunnelRelayCounters",
+                "PublishPause",
+                "PublishGate",
+                "TunnelRelayStats",
+                "tunnel_out_requires_owner_from_env",
+                "StallSignal",
+                "ClosedTunnel",
+                "SweptTunnels",
+                "TunnelOutVerdict",
+                "ClosedBatchInFlight",
+            ],
+        ),
+        (
+            "grpc_modes/eviction.rs",
+            vec![
+                "EvictionLog",
+                "RefusedStream",
+                "FlapVerdict",
+                "session_evicted_message",
+                "stop_message",
+            ],
+        ),
+        (
+            "grpc_modes/tunnel_guard.rs",
+            vec!["TunnelHandle", "TunnelGuard", "remove_own_entry"],
+        ),
+    ] {
+        assert!(
+            children.iter().any(|found| found == child),
+            "{child} is not a glob-exported child the check covers: {children:?}"
+        );
+        let text = files
+            .iter()
+            .find(|(path, _)| *path == child)
+            .unwrap_or_else(|| panic!("the corpus holds {child}"))
+            .1;
+        let names = defined_names(text);
+        for name in &expected {
+            assert!(
+                names.iter().any(|n| n == name),
+                "{name} of {child} is not read as defined"
+            );
+        }
+        let count = match child {
+            "grpc_modes/hub_types.rs" => 49,
+            "grpc_modes/eviction.rs" => 5,
+            _ => 3,
+        };
+        assert_eq!(names.len(), count, "the names read from {child}: {names:?}");
+    }
+    assert!(
+        children.len() >= 8,
+        "the root has {} glob-exported children: {children:?}",
+        children.len()
+    );
 }
 
 /// The checker on planted text: a local item, a named import, a name in a group and an alias, in the root and in a
@@ -500,6 +592,38 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
         "`self as` renames the parent: the alias is the name imported"
     );
     assert_eq!(run("use a::b::*;", "").len(), 0, "another glob is no name");
+    // VEZHA-37 G1h: `use super::NAME;` of a direct child is the glob's own item through the root (exempt); the group
+    // form, another path, an alias, the root itself and a root item of that name are still reported
+    assert_eq!(
+        run("", "use super::Kept;\nfn mine() {}\n").len(),
+        0,
+        "`use super::NAME;` in a sibling is the glob's item"
+    );
+    assert_eq!(
+        run("", "use super::{Kept, other};\n").len(),
+        1,
+        "the group form is not exempt"
+    );
+    assert_eq!(
+        run("", "use other_module::Kept;\n").len(),
+        1,
+        "another path is not exempt"
+    );
+    assert_eq!(
+        run("", "use super::other as Kept;\n").len(),
+        1,
+        "an alias is not exempt"
+    );
+    assert_eq!(
+        run("use super::Kept;", "").len(),
+        1,
+        "the root's own import is not exempt"
+    );
+    assert_eq!(
+        run("struct Kept;", "use super::Kept;\n").len(),
+        1,
+        "a root item of the glob's name is found by the item check, `use super::Kept;` or not"
+    );
     // VEZHA-37 G1d: two glob-exported children (enrolment and nats_dispatch in the real tree): a name defined in
     // BOTH is met from each side (a compile error only where it is used, not where it is declared), and two children
     // with distinct names are clean
@@ -759,4 +883,83 @@ fn qa_the_agent_stream_file_makes_no_event_but_the_five_calls_of_the_release_not
 #[test]
 fn qa_the_services_file_makes_no_event_but_the_five_calls_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/services.rs", 2, 1, 2, 0);
+}
+
+/// The method files of the AgentHub cut (VEZHA-37 G1h): the `impl AgentHub` blocks of a group, no free item. The
+/// root re-exports none of them by a glob (there is no name to export): `mod hub_x;` and nothing else.
+const HUB_METHOD_FILES: [&str; 3] = [
+    "grpc_modes/hub_publish.rs",
+    "grpc_modes/hub_ingest.rs",
+    "grpc_modes/hub_commands.rs",
+];
+
+/// The glob shadow guard above works from the names a glob-exported child defines. A method file defines NONE: its
+/// production text is `use super::*;` and `impl AgentHub` blocks, so a free `fn`, `const`, `struct` or `enum` in it
+/// (`fn parse_uuid() {}` replaces the `util` function of that name for the whole file, silently: a local item beats a glob
+/// import) is not a name any guard reads. This one refuses every top-level item that is not the glob import or an
+/// `impl AgentHub` block, and a root that re-exports the file by a glob.
+#[test]
+fn qa_the_hub_method_files_define_no_name_and_the_root_does_not_glob_them() {
+    let files = grpc_modes_production_files();
+    let globbed = glob_exported_children(&files).expect("the root has glob re-exports");
+    for path in HUB_METHOD_FILES {
+        let text = files
+            .iter()
+            .find(|(candidate, _)| *candidate == path)
+            .unwrap_or_else(|| panic!("the corpus holds {path}"))
+            .1;
+        let heads: Vec<String> = top_level_items(text)
+            .into_iter()
+            .filter(|item| {
+                !(item.head == "use super::*;" || item.head.starts_with("impl AgentHub {"))
+            })
+            .map(|item| format!("line {}: {}", item.line, item.head))
+            .collect();
+        assert_eq!(
+            heads,
+            Vec::<String>::new(),
+            "{path} holds an item that is neither `use super::*;` nor an `impl AgentHub` block"
+        );
+        assert_eq!(defined_names(text), Vec::<String>::new(), "{path}");
+        assert!(
+            text.starts_with("use super::*;\n"),
+            "{path} opens with the glob import of the root"
+        );
+        assert!(
+            !globbed.iter().any(|child| child == path),
+            "the root re-exports {path} by a glob: it has no name to export"
+        );
+    }
+}
+
+/// The events of the method files of the hub cut. `hub_publish.rs`: none (the four methods are the bounds of the NATS
+/// and Redis publishes; the `warn!` of the bound's expiry is in `PublishGate::run`, which stays with the types).
+#[test]
+fn qa_the_hub_publish_file_makes_no_event() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_publish.rs", 0, 0, 0, 0);
+}
+
+/// `hub_ingest.rs` (step d3): the store, the reads and the ingest gates make no event either (the drops are COUNTED,
+/// `ingest_mode_drops`), so this step adds nothing to the tracing release note.
+#[test]
+fn qa_the_hub_ingest_file_makes_no_event() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_ingest.rs", 0, 0, 0, 0);
+}
+
+/// The type files of step d1 (VEZHA-37 G1h): `hub_types.rs` holds ONE event, the `warn!` of `PublishGate::run` (`a publish
+/// held the agent stream for the whole bound`), `tunnel_guard.rs` ONE, the `warn!` of the `Drop` of `TunnelGuard`
+/// (`TunnelGuard dropped outside a tokio runtime; entry not removed`), `eviction.rs` none, in no other form.
+#[test]
+fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_types.rs", 0, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/tunnel_guard.rs", 0, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/eviction.rs", 0, 0, 0, 0);
+}
+
+/// `hub_commands.rs` (step d4): the two `warn!` calls of the release note, no other event in any form: `agent stream
+/// dropped: a send to it found its channel full for the whole bound` (`evict_stuck_stream`) and `command_result from wrong
+/// server_id; dropping` (`deliver_command_result`).
+#[test]
+fn qa_the_hub_commands_file_makes_no_event_but_the_two_warnings_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_commands.rs", 0, 2, 0, 0);
 }
