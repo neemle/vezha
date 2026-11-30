@@ -991,8 +991,9 @@ fn ambient_effects(text: &str) -> Vec<&'static str> {
 /// know a few of these (`now_utc`, `Status::from_error`, the SQL and infra literals), and the plants of the G1i QA
 /// (`std::env::var`, `std::net::TcpStream`, `tokio::spawn`, `std::thread::sleep`, `let _ = std::fs::read`,
 /// `SystemTime::now`, `Instant::now`, `std::process::Command`, `eprintln!`, `unsafe`) passed all of them. The file has none
-/// today, so a hit is a decision. The blocks 5 and 6 of the split `impl AgentHub` (`d6` rest) hold the tunnel senders, and
-/// with them a spawn: when they join this file, the entry of this list that they need is removed with a reason.
+/// today, so a hit is a decision. The blocks 5 and 6 of the split `impl AgentHub` (`d6` rest, trial of the G1i QA on the
+/// tree of main with O1b) hold six `Instant::now` (the monotonic clock of the send bound) and no other word of the list:
+/// when they join this file, `"Instant::now"` is removed from the list below with that reason.
 #[test]
 fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
     assert_eq!(
