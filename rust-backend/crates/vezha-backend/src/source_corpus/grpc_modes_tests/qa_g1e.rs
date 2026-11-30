@@ -467,12 +467,14 @@ fn qa_the_hub_commands_file_has_the_audited_members_and_visibility() {
 
 /// `grpc_modes/hub_tunnels.rs` (VEZHA-37 G1i, step d6a: the tunnels blocks that the O1b work does not touch, and G1j, step
 /// d6b: the rest of the group, among them `admit_tunnel_out` and `end_session_of_agent`, which O1b edited): 32 methods in
-/// five `impl AgentHub` blocks. Two are the compiler's `pub(super)` words (`close_stalled_tunnel`, called by the tunnel
-/// delivery twice, and the test-only `pass_tunnel_gate`, called by the tunnel steps and by `hub_commands.rs`), 24 are
-/// `pub(crate)` and four `pub` exactly as they were in the root (the dashboard counters, the remote session tracker, the
-/// senders and registrations, the NATS session record, the relay gates, the input-mode notes, the send bound, and the
-/// `#[cfg(test)]` helpers) and two stay private to the file: `count_live_sessions` and `companions_with_queued_frames`
-/// (nothing outside the file calls them: no word was needed and none was added; d6b needed no compiler word at all).
+/// five `impl AgentHub` blocks. One is the compiler's `pub(super)` word (the test-only `pass_tunnel_gate`, called by the
+/// tunnel steps and by `hub_commands.rs`), 24 are `pub(crate)` and four `pub` exactly as they were in the root (the
+/// dashboard counters, the remote session tracker, the senders and registrations, the NATS session record, the relay
+/// gates, the input-mode notes, the send bound, and the `#[cfg(test)]` helpers) and three stay private to the file:
+/// `count_live_sessions`, `companions_with_queued_frames` and, since VEZHA-37 G1k (G1J-Q3 of the G1j QA), `close_stalled_tunnel`
+/// (nothing outside the file calls them: no word was needed; `close_stalled_tunnel` carried a `pub(super)` word of the G1i
+/// cut that the move of its two callers into this file (d6b) made useless, and the d8 slice narrowed it: the compiler
+/// accepts the private form).
 #[test]
 fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
     assert_hub_method_file(
@@ -508,7 +510,6 @@ fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
             "pub(crate) async fn hold_tunnel_registry(&self) -> impl Send + '_ {",
             "pub(crate) fn gate_tunnel_step(&self, step: TunnelStep) -> Arc<TunnelGate> {",
             "pub(super) async fn pass_tunnel_gate(&self, step: TunnelStep) {",
-            "pub(super) async fn close_stalled_tunnel(&self, server_id: Uuid, stalled: TunnelHandle) {",
         ],
         &[
             "live_session_counts",
