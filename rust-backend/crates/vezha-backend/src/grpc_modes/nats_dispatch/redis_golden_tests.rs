@@ -342,7 +342,8 @@ async fn golden_the_live_stream_for_a_server_with_no_sample_anywhere_is_the_empt
     // when a server's sample is gone, as it always was. The adapter keeps its own answer (a miss is `None`); the CALL SITE maps it
     assert!(text.starts_with("data: {"), "F-J: {text}");
     let json: serde_json::Value =
-        serde_json::from_str(text.trim_start_matches("data: ").trim_end()).expect("the event is JSON");
+        serde_json::from_str(text.trim_start_matches("data: ").trim_end())
+            .expect("the event is JSON");
     assert_eq!(json["seq"], 0, "{text}");
     assert_eq!(json["metrics"], serde_json::json!([]), "{text}");
     assert_eq!(json["processGroups"], serde_json::json!([]), "{text}");
