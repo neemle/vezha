@@ -414,6 +414,53 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
         "only {} names read: {names:?}",
         names.len()
     );
+    // VEZHA-37 G1f (cut c): the services child is reached by `pub(crate) use services::*;` (the two server runners and
+    // the five size constants keep their crate paths), a fifth glob of the root: found from the root's text like the
+    // others, its fourteen names read (the six size constants, the two runners, the status scrub and its wrapper, the
+    // two services, the stream response type and the unreadable-request text), among them the ones a root-level item of
+    // the same name would silently replace
+    assert!(
+        children
+            .iter()
+            .any(|found| found == "grpc_modes/services.rs"),
+        "grpc_modes/services.rs is not a glob-exported child the check covers: {children:?}"
+    );
+    assert!(
+        children.len() >= 5,
+        "the root has {} glob-exported children: {children:?}",
+        children.len()
+    );
+    let services = files
+        .iter()
+        .find(|(path, _)| *path == "grpc_modes/services.rs")
+        .expect("the services child");
+    let names = defined_names(services.1);
+    for name in [
+        "AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE",
+        "AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE",
+        "TUNNEL_FRAME_MAX_BYTES",
+        "TUNNEL_FRAME_ENVELOPE_BYTES",
+        "ENROLLMENT_MAX_DECODING_MESSAGE_SIZE",
+        "ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE",
+        "run_enrollment_server",
+        "UNREADABLE_REQUEST_TEXT",
+        "scrub_decode_status",
+        "ScrubDecodeStatus",
+        "run_ingress_server",
+        "EnrollmentGrpcService",
+        "AgentControlGrpcService",
+        "AgentStreamResponse",
+    ] {
+        assert!(
+            names.iter().any(|n| n == name),
+            "{name} is not read as defined"
+        );
+    }
+    assert!(
+        names.len() >= 14,
+        "only {} names read: {names:?}",
+        names.len()
+    );
 }
 
 /// The checker on planted text: a local item, a named import, a name in a group and an alias, in the root and in a
@@ -703,4 +750,13 @@ fn qa_the_util_file_makes_no_event_but_the_two_calls_of_the_release_note() {
 #[test]
 fn qa_the_agent_stream_file_makes_no_event_but_the_five_calls_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/agent_stream.rs", 0, 3, 2, 0);
+}
+
+/// The events of the services child (VEZHA-37 G1f, cut c): the five calls of the G1f release note, `info!` two (the
+/// start of the enrollment server and of the ingress server), `warn!` one (the unreadable request the status scrub
+/// replaces the text of) and `error!` two (the failed certificate mint and the failed persist of an identity secret), in
+/// no other form.
+#[test]
+fn qa_the_services_file_makes_no_event_but_the_five_calls_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/services.rs", 2, 1, 2, 0);
 }

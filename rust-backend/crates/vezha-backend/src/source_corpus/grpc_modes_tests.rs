@@ -257,7 +257,7 @@ fn the_production_text_cuts_every_file_at_its_own_first_test_module() {
     // the root loses only its trailing test modules (the declarations and, since VEZHA-37 G1b, the inline `proof_work` seam:
     // about 2.1 kB together), and the cut is where it should be
     let root = &files[0];
-    assert!(root.production.contains("Ok(wrap_stream(rx))"));
+    assert!(root.production.contains("enum TokenFate"));
     assert!(
         root.text.len() - root.production.len() < 3000,
         "the root's test tail is {} bytes: production code was cut off with it",
@@ -552,7 +552,8 @@ fn the_position_guard_sees_a_test_module_above_production_code_and_only_that() {
 /// cluster stands in `grpc_modes/policy.rs` since VEZHA-37 G1b, the enrolment and identity cluster in
 /// `grpc_modes/enrolment.rs` since G1c, the NATS and Redis dispatch cluster in `grpc_modes/nats_dispatch.rs`
 /// since G1d, the utilities and database-error helpers in `grpc_modes/util.rs` and the agent stream helpers and loop
-/// in `grpc_modes/agent_stream.rs` since G1e).
+/// in `grpc_modes/agent_stream.rs` since G1e, the two gRPC services and their server runners in
+/// `grpc_modes/services.rs` since G1f).
 #[test]
 fn the_corpus_holds_the_code_the_scans_look_for() {
     let files = grpc_modes_files();
@@ -590,11 +591,31 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
             "grpc_modes/nats_dispatch.rs",
             "async fn dispatch_tunnel_command(",
         ),
-        ("grpc_modes.rs", "pub async fn run_ingress_server<F>("),
+        // the two gRPC services and their server runners stand in `grpc_modes/services.rs` since G1f (cut c)
+        (
+            "grpc_modes/services.rs",
+            "pub async fn run_ingress_server<F>(",
+        ),
+        (
+            "grpc_modes/services.rs",
+            "pub async fn run_enrollment_server<F>(",
+        ),
+        ("grpc_modes/services.rs", "fn scrub_decode_status<B>("),
+        ("grpc_modes/services.rs", "async fn do_join_with_otp("),
+        ("grpc_modes/services.rs", "async fn do_reconnect_with_otp("),
+        ("grpc_modes/services.rs", "async fn mint_cert("),
+        ("grpc_modes/services.rs", "async fn agent_stream("),
+        // the stream RPC's response type: unique in the file (the old root tail `Ok(wrap_stream(rx))` is the text of
+        // two returns of `agent_stream`, so it is no anchor of its own any more)
+        (
+            "grpc_modes/services.rs",
+            "type AgentStreamStream = AgentStreamResponse;",
+        ),
         // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b), the agent
-        // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root is the tail of its
-        // production code, the answer of the stream RPC
-        ("grpc_modes.rs", "Ok(wrap_stream(rx))"),
+        // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root since G1f is the
+        // tail of its production code, the failure verdict of the bootstrap token (the last production item the
+        // root keeps until `GrpcRuntimeState` and `AgentHub` leave)
+        ("grpc_modes.rs", "enum TokenFate"),
         ("grpc_modes/agent_stream.rs", "fn check_tunnel_frame_size("),
         ("grpc_modes/agent_stream.rs", "async fn resolve_admission("),
         ("grpc_modes/agent_stream.rs", "async fn run_agent_loop("),
@@ -766,3 +787,6 @@ mod qa_g1c;
 
 #[cfg(test)]
 mod qa_g1e;
+
+#[cfg(test)]
+mod qa_g1f;

@@ -7,6 +7,10 @@
 //! so an item made `pub(crate)` in the child IS then a name of the whole crate (`crate::grpc_modes::handle_agent_message`),
 //! a reach the code had never had (before the cut every one of these was private to the root and its descendants). This
 //! test states the audited visibility of every top-level item of the two files, so a change of it is a decision.
+//!
+//! VEZHA-37 G1f (cut c) extends it to `grpc_modes/services.rs` (`pub(crate) use services::*;`): the top-level items AND the
+//! members below them (the `state` field and the two `do_*_with_otp` methods of `EnrollmentGrpcService`, which the
+//! head-only reader cannot see).
 
 use super::*;
 
@@ -166,7 +170,81 @@ fn qa_the_agent_stream_file_has_the_audited_visibility() {
     );
 }
 
-/// The reader of the two tests above, on planted text: it sees every visibility form, an attribute above the head, the
+/// `grpc_modes/services.rs` (VEZHA-37 G1f, cut c), the top-level items: the five message-size constants other files read
+/// are `pub(crate)` and the two server runners are `pub` (their crate paths through the root's `pub(crate) use
+/// services::*;` for `main.rs`, `bootstrap/` and the corpus), `EnrollmentGrpcService` and `AgentStreamResponse` are
+/// `pub(super)` (the root's tests build the one and name the other), everything else is private to the file: the envelope
+/// constant, the unreadable-request text, the status scrub and its wrapper, `AgentControlGrpcService`, and the six `impl`
+/// blocks (a trait `impl` has no visibility of its own). The glob is `pub(crate)`: an item made `pub(crate)` here is a name
+/// of the whole crate, a reach the code never had (before the cut every one of them was private to the root).
+#[test]
+fn qa_the_services_file_has_the_audited_visibility() {
+    let expected = sorted(vec![
+        "private use super",
+        "pub(crate) const AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE",
+        "pub(crate) const AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE",
+        "pub(crate) const TUNNEL_FRAME_MAX_BYTES",
+        "private const TUNNEL_FRAME_ENVELOPE_BYTES",
+        "pub(crate) const ENROLLMENT_MAX_DECODING_MESSAGE_SIZE",
+        "pub(crate) const ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE",
+        "pub fn run_enrollment_server",
+        "private const UNREADABLE_REQUEST_TEXT",
+        "private fn scrub_decode_status",
+        "private struct ScrubDecodeStatus",
+        "private impl",
+        "private impl",
+        "pub fn run_ingress_server",
+        "pub(super) struct EnrollmentGrpcService",
+        "private impl",
+        "private impl",
+        "private impl",
+        "private struct AgentControlGrpcService",
+        "pub(super) type AgentStreamResponse",
+        "private impl",
+    ]);
+    assert_eq!(
+        visibility_of_items(production_of("grpc_modes/services.rs")),
+        expected,
+        "the visibility of grpc_modes/services.rs is not the audited one"
+    );
+}
+
+/// `grpc_modes/services.rs`, below the top level: the reader above sees heads only, so the fields and methods are read
+/// here. Every line of the production text that begins with a visibility word is listed: the nine of the top level, and
+/// the three inside `EnrollmentGrpcService` (its `state` field, `do_join_with_otp` and `do_reconnect_with_otp`: the
+/// fields and methods the root's test children read). `AgentControlGrpcService` keeps its field private, and no method
+/// of an `impl` has a visibility word but those two (the trait methods cannot have one).
+#[test]
+fn qa_the_services_file_gives_only_the_audited_members_a_visibility_word() {
+    let text = production_of("grpc_modes/services.rs");
+    let mut found: Vec<&str> = text
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("pub"))
+        .collect();
+    found.sort_unstable();
+    let mut expected = vec![
+        "pub async fn run_enrollment_server<F>(",
+        "pub async fn run_ingress_server<F>(",
+        "pub(crate) const AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;",
+        "pub(crate) const AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024;",
+        "pub(crate) const ENROLLMENT_MAX_DECODING_MESSAGE_SIZE: usize = 1024 * 1024;",
+        "pub(crate) const ENROLLMENT_MAX_ENCODING_MESSAGE_SIZE: usize = 1024 * 1024;",
+        "pub(crate) const TUNNEL_FRAME_MAX_BYTES: usize =",
+        "pub(super) async fn do_join_with_otp(",
+        "pub(super) async fn do_reconnect_with_otp(",
+        "pub(super) state: Arc<GrpcRuntimeState>,",
+        "pub(super) struct EnrollmentGrpcService {",
+        "pub(super) type AgentStreamResponse =",
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        found, expected,
+        "the visibility words of grpc_modes/services.rs are not the audited ones"
+    );
+}
+
+/// The reader of the visibility tests above, on planted text: it sees every visibility form, an attribute above the head, the
 /// qualifiers, a `pub use` and an item it cannot name (read as `?`, so it fails the comparison and is never skipped).
 #[test]
 fn qa_the_visibility_reader_sees_every_form_and_skips_nothing() {
