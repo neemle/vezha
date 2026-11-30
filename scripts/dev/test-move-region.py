@@ -165,6 +165,83 @@ for _name, (_trap, _names) in LEX.items():
     setattr(Lexer, "test_lex_" + _name, _make_lex(_trap, _names))
 
 
+def _make_lex_tidy(trap, names):
+    def test(self):
+        text = wrap(trap)
+        expect = ["before"] + names + ["after"]
+        n = len(expect)
+        for bits in range(1, 2 ** (n - 1)):
+            ats = [expect[i + 1] for i in range(n - 1) if bits >> i & 1]
+            new, _ = mr.split_impl_text(text, "impl A", ats=ats, tidy=True)
+            for seg in new.split("impl A {\n")[1:]:
+                self.assertFalse(seg.startswith("\n"), "a blank line opens a block")
+            back, _ = mr.merge_text(new, "impl A", tidy=True)
+            self.assertEqual(back, text)
+
+    return test
+
+
+class Tidy(Tmp):
+    def test_tidy_output_has_the_rustfmt_shape(self):
+        new, inf = mr.split_impl_text(BASE2, "impl A", ats=["b"], tidy=True)
+        self.assertEqual(new, "impl A {\n    fn a(&self) {}\n}\n\nimpl A {\n    fn b(&self) {}\n\n    fn c(&self) {}\n}\n\nfn tail() {}\n")
+        self.assertEqual(mr.merge_text(new, "impl A", tidy=True)[0], BASE2)
+
+    def test_the_default_keeps_the_blank_line_and_the_tidy_inverse_is_not_the_exact_one(self):
+        exact, _ = mr.split_impl_text(BASE2, "impl A", ats=["b"])
+        self.assertIn("impl A {\n\n    fn b", exact)
+        tidy, _ = mr.split_impl_text(BASE2, "impl A", ats=["b"], tidy=True)
+        self.assertNotEqual(mr.merge_text(tidy, "impl A")[0], BASE2)  # the exact inverse of a tidy split adds no blank line
+
+    def test_no_blank_line_between_the_methods(self):
+        text = make("impl A", ["    fn a(&self) {}\n    fn b(&self) {}\n    fn c(&self) {}"])
+        new, _ = mr.split_impl_text(text, "impl A", every=True, tidy=True)
+        self.assertIn("    fn a(&self) {}\n}\nimpl A {\n    fn b(&self) {}\n}\nimpl A {\n    fn c", new)
+        self.assertEqual(mr.merge_text(new, "impl A", tidy=True)[0], text)
+
+    def test_two_blank_lines_between_the_methods(self):
+        text = "impl A {\n    fn a(&self) {}\n\n\n    fn b(&self) {}\n}\n"
+        new, _ = mr.split_impl_text(text, "impl A", ats=["b"], tidy=True)
+        self.assertIn("}\n\n\nimpl A {\n    fn b", new)
+        self.assertEqual(mr.merge_text(new, "impl A", tidy=True)[0], text)
+
+    def test_whitespace_only_blank_line_is_refused(self):
+        text = "impl A {\n    fn a(&self) {}\n    \n    fn b(&self) {}\n}\n"
+        with self.assertRaises(mr.Refusal) as cm:
+            mr.split_impl_text(text, "impl A", ats=["b"], tidy=True)
+        self.assertIn("whitespace-only", str(cm.exception))
+        mr.split_impl_text(text, "impl A", ats=["b"])  # the exact split takes it
+
+    def test_crlf(self):
+        text = BASE2.replace("\n", "\r\n")
+        new, _ = mr.split_impl_text(text, "impl A", every=True, tidy=True)
+        self.assertEqual(new.replace("\r\n", "").count("\n"), 0)
+        self.assertEqual(mr.merge_text(new, "impl A", tidy=True)[0], text)
+
+    def test_regroup_with_order(self):
+        text = make("impl A", ["    fn a(&self) {}", "    fn b(&self) {}", "    // c\n    fn c(&self) {}", "    fn d(&self) {}"])
+        new, inf = mr.split_impl_text(text, "impl A", groups=[("x", ["a", "c"]), ("y", ["b", "d"])], regroup=True, tidy=True)
+        self.assertEqual(mr.merge_text(new, "impl A", order=inf["order"], tidy=True)[0], text)
+
+    def test_what_rustfmt_does_to_a_tidy_split_is_nothing(self):
+        # a tidy block opens with the member itself: nothing for rustfmt to remove
+        new, _ = mr.split_impl_text(BASE2, "impl A", every=True, tidy=True)
+        self.assertNotIn("{\n\n", new)
+
+    def test_cli_flags_and_summary(self):
+        path = self.put("src.rs", BASE2)
+        rc, out, err = run_cli(["split-impl", "--src", path, "--impl", "impl A", "--every", "--tidy"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("tidy=true", out)
+        rc, out, err = run_cli(["merge-impl", "--src", path, "--impl", "impl A", "--tidy"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.raw(path), BASE2.encode())
+
+
+for _name, (_trap, _names) in LEX.items():
+    setattr(Tidy, "test_tidy_lex_" + _name, _make_lex_tidy(_trap, _names))
+
+
 class LexerExtra(Tmp):
     def test_head_with_generics_and_where(self):
         head = "impl<'a, T: Clone> Foo<'a, T>\nwhere\n    T: Send + 'a,"

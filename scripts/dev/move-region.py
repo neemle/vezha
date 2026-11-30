@@ -45,7 +45,11 @@ and docs above it not part of it) or `impl:Type`; a trailing `#n` / `--nth n` pi
                   in the head, an unknown / twice-listed / unlisted name are REFUSALS: exit 2, NOTHING written. The
                   result is verified before the atomic write (temp file + os.replace): the blocks hold exactly the
                   planned members, the head and closing are verbatim, no other item changed, verify-methods says 0
-                  differing and merge-impl gives back the ORIGINAL BYTES. A second run with the same spec meets
+                  differing and merge-impl gives back the ORIGINAL BYTES. A unit keeps the blank lines that open it,
+                  so a new block starts with a blank line after `{`, which rustfmt removes: --tidy moves those blank
+                  lines into the gap between the blocks instead (`}` EOL*(n+1) `<head>{`), the result is
+                  rustfmt-clean and merge-impl --tidy is its exact inverse (a whitespace-only blank line refuses).
+                  A second run with the same spec meets
                   several blocks of the head and is a refusal (say --nth); the second run never changes the file.
   merge-impl    --src FILE --impl HEAD [--nth K] [--count N] [--order FILE | --order-names a,b,c] [--dry-run]
                   the inverse: the run of ADJACENT blocks (exactly one blank line between, same head text, same closing)
@@ -946,7 +950,7 @@ def build_blocks(blk, labels, regroup):
     return order
 
 
-def split_impl_text(text, sel, groups=None, rest=None, ats=None, every=False, regroup=False, nth=None):
+def split_impl_text(text, sel, groups=None, rest=None, ats=None, every=False, regroup=False, nth=None, tidy=False):
     """-> (new_text, info). Pure: raises Refusal, never writes."""
     sel, nth = split_sel(sel, nth)
     if regroup and (ats or every):
@@ -972,33 +976,50 @@ def split_impl_text(text, sel, groups=None, rest=None, ats=None, every=False, re
     prefix = blk["prefix"]
     closing = blk["closing"]
 
+    def unit_texts(idxs):
+        return [text[members[i]["ustart"]:members[i]["uend"]] for i in idxs]
+
     def body_of(idxs):
-        return "".join(text[members[i]["ustart"]:members[i]["uend"]] for i in idxs)
+        return "".join(unit_texts(idxs))
 
     pieces = []
+    bodies = []
     for bi, (lab, idxs) in enumerate(blocks):
+        parts = unit_texts(idxs)
         if bi == 0:
             pieces.append(blk["head_text"])
         else:
-            pieces.append(eol + eol + prefix + "{" + eol)
-        pieces.append(body_of(idxs))
+            n = 1
+            if tidy:
+                # the blank lines that open the unit become the gap between the blocks (rustfmt drops a blank line
+                # after `{`): `}` EOL*(n+1) `<head>{`; merge-impl --tidy puts them back
+                n = 0
+                while parts[0].startswith(eol, n * len(eol)):
+                    n += 1
+                parts[0] = parts[0][n * len(eol):]
+                if re.match(r"[ \t]*\r?\n", parts[0]):
+                    refuse("--tidy: the member %s (line %d) starts with a whitespace-only or odd-terminator line" %
+                           (members[idxs[0]]["name"], members[idxs[0]]["line"]))
+            pieces.append(eol * (n + 1) + prefix + "{" + eol)
+        bodies.append("".join(parts))
+        pieces.append(bodies[-1])
         pieces.append(closing)
     new_text = text[:blk["start"]] + "".join(pieces) + text[blk["end"]:]
     orig_order = [mm["name"] for mm in members]
     inf = {
         "blocks": [{"label": lab, "methods": [members[i]["name"] for i in idxs],
-                    "lines": (body_of(idxs) + closing).count("\n") + prefix.count("\n") + 2}
-                   for lab, idxs in blocks],
+                    "lines": (bodies[bi] + closing).count("\n") + prefix.count("\n") + 2}
+                   for bi, (lab, idxs) in enumerate(blocks)],
         "members": len(members), "groups": len({lab for lab, _ in blocks}), "first_block": cands.index(lb) + 1,
         "order": orig_order, "lines_before": text[blk["start"]:blk["end"]].count("\n") + 1,
         "lines_after": "".join(pieces).count("\n") + 1, "regroup": regroup,
     }
     # ---- verification of the result, before anything is written
-    verify_split_result(text, new_text, sel, lb, blk, blocks, members, regroup, inf)
+    verify_split_result(text, new_text, sel, lb, blk, blocks, members, regroup, inf, tidy)
     return new_text, inf
 
 
-def verify_split_result(text, new_text, sel, lb, blk, blocks, members, regroup, inf):
+def verify_split_result(text, new_text, sel, lb, blk, blocks, members, regroup, inf, tidy=False):
     k = len(blocks)
     items2, m2, info2, cands2 = select_impl_blocks(new_text, sel)
     start_idx = lb["index"]
@@ -1025,19 +1046,19 @@ def verify_split_result(text, new_text, sel, lb, blk, blocks, members, regroup, 
     if diff["differing"]:
         refuse("self-check: verify-methods differs: %s" % "; ".join(diff["lines"][:3]))
     order = inf["order"] if regroup else None
-    back, _ = merge_text(new_text, sel, nth=cands2.index(run[0]) + 1, count=k, order=order)
+    back, _ = merge_text(new_text, sel, nth=cands2.index(run[0]) + 1, count=k, order=order, tidy=tidy)
     if back != text:
         refuse("self-check: split then merge does not give the original bytes back")
 
 
-def merge_text(text, sel, nth=None, count=None, order=None):
+def merge_text(text, sel, nth=None, count=None, order=None, tidy=False):
     """-> (new_text, info): the run of adjacent blocks of one head joined into one block."""
     sel, nth = split_sel(sel, nth)
     items, m, info, cands = select_impl_blocks(text, sel)
     blocks = [analyse_impl(text, m, info, c) for c in cands]
     if nth is None:
         # exactly one run, else refuse
-        runs = _runs(text, blocks)
+        runs = _runs(text, blocks, tidy)
         if len(runs) != 1:
             refuse("%d runs of adjacent blocks match %r (starting at blocks %s): say --nth K" %
                    (len(runs), sel, ", ".join(str(r[0] + 1) for r in runs)))
@@ -1048,7 +1069,7 @@ def merge_text(text, sel, nth=None, count=None, order=None):
         i0 = nth - 1
     run = [i0]
     while run[-1] + 1 < len(blocks) and (count is None or len(run) < count):
-        if not _adjacent(text, blocks[run[-1]], blocks[run[-1] + 1]):
+        if not _adjacent(text, blocks[run[-1]], blocks[run[-1] + 1], tidy):
             break
         run.append(run[-1] + 1)
     if count is not None and len(run) != count:
@@ -1062,9 +1083,13 @@ def merge_text(text, sel, nth=None, count=None, order=None):
         if b["layout"]:
             refuse("line %d: %s" % (b["first"], "; ".join(b["layout"])))
     units = []
-    for b in rb:
-        for mm in b["members"]:
-            units.append((mm["name"], text[mm["ustart"]:mm["uend"]]))
+    for j, b in enumerate(rb):
+        for q, mm in enumerate(b["members"]):
+            t = text[mm["ustart"]:mm["uend"]]
+            if tidy and j > 0 and q == 0:
+                gap = text[rb[j - 1]["end"]:b["start"]]
+                t = b["eol"] * (len(gap) // len(b["eol"]) - 1) + t  # the blank lines split-impl --tidy moved into the gap
+            units.append((mm["name"], t))
     if order is not None:
         names = [u[0] for u in units]
         if len(set(names)) != len(names):
@@ -1080,15 +1105,19 @@ def merge_text(text, sel, nth=None, count=None, order=None):
     return new_text, {"blocks": len(run), "members": len(units), "first_block": i0 + 1, "reordered": order is not None}
 
 
-def _adjacent(text, a, b):
-    return (b["index"] == a["index"] + 1 and a["eol"] != "" and text[a["end"]:b["start"]] == a["eol"] * 2
-            and a["prefix"] == b["prefix"] and a["closing"] == b["closing"] and a["eol"] == b["eol"])
+def _adjacent(text, a, b, tidy=False):
+    if b["index"] != a["index"] + 1 or a["eol"] == "":
+        return False
+    gap = text[a["end"]:b["start"]]
+    n_eol = len(gap) // len(a["eol"])
+    gap_ok = (n_eol >= 1 and gap == a["eol"] * n_eol) if tidy else gap == a["eol"] * 2
+    return gap_ok and a["prefix"] == b["prefix"] and a["closing"] == b["closing"] and a["eol"] == b["eol"]
 
 
-def _runs(text, blocks):
+def _runs(text, blocks, tidy=False):
     runs = []
     for i, b in enumerate(blocks):
-        if i > 0 and _adjacent(text, blocks[i - 1], b):
+        if i > 0 and _adjacent(text, blocks[i - 1], b, tidy):
             runs[-1].append(i)
         else:
             runs.append([i])
@@ -1366,7 +1395,7 @@ def cmd_split_impl(a):
         merged.setdefault(g, []).extend(toks)
     groups = list(merged.items())
     new_text, inf = split_impl_text(text, sel, groups=groups, rest=rest, ats=a.at, every=a.every,
-                                    regroup=a.regroup, nth=a.nth)
+                                    regroup=a.regroup, nth=a.nth, tidy=a.tidy)
     print("split-impl: %s: %s -> %d blocks, %d members, %d groups, %d -> %d lines" % (
         a.src, sel, len(inf["blocks"]), inf["members"], inf["groups"], inf["lines_before"], inf["lines_after"]))
     for i, b in enumerate(inf["blocks"], 1):
@@ -1374,9 +1403,10 @@ def cmd_split_impl(a):
             i, b["label"], len(b["methods"]), b["lines"], ", ".join(b["methods"][:4]),
             " ..." if len(b["methods"]) > 4 else ""))
     summary = ("SUMMARY split-impl status=ok file=%s impl=%r mode=%s blocks=%d members=%d groups=%d first_block=%d "
-               "lines_before=%d lines_after=%d verify=ok roundtrip=ok%s" % (
+               "lines_before=%d lines_after=%d tidy=%s verify=ok roundtrip=ok%s" % (
                    a.src, sel, "regroup" if a.regroup else "runs", len(inf["blocks"]), inf["members"], inf["groups"],
-                   inf["first_block"], inf["lines_before"], inf["lines_after"], " dry-run" if a.dry_run else ""))
+                   inf["first_block"], inf["lines_before"], inf["lines_after"], str(a.tidy).lower(),
+                   " dry-run" if a.dry_run else ""))
     if not a.dry_run:
         try:
             atomic_write(path, new_text)
@@ -1399,7 +1429,7 @@ def cmd_merge_impl(a):
     path = os.path.join(a.src_dir, a.src)
     text = read(path)
     sel = impl_sel(a)
-    new_text, inf = merge_text(text, sel, nth=a.nth, count=a.count, order=read_order(a))
+    new_text, inf = merge_text(text, sel, nth=a.nth, count=a.count, order=read_order(a), tidy=a.tidy)
     print("merge-impl: %s: %s -> %d blocks joined into one, %d members, order %s" % (
         a.src, sel, inf["blocks"], inf["members"], "restored from the list" if inf["reordered"] else "as found"))
     if not a.dry_run:
@@ -1551,6 +1581,8 @@ def main():
     p.add_argument("--every", action="store_true", help="one block per member")
     p.add_argument("--regroup", action="store_true", help="one block per group (members move: needs --order-out)")
     p.add_argument("--order-out", help="with --regroup: write the original member order here (merge-impl --order)")
+    p.add_argument("--tidy", action="store_true", help="rustfmt-clean blocks: the blank lines that open a unit become the gap "
+                   "between the blocks (rustfmt drops a blank line after `{`); the inverse is merge-impl --tidy")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_split_impl)
     p = sub.add_parser("merge-impl", help="the inverse of split-impl: join adjacent blocks of one head")
@@ -1560,6 +1592,7 @@ def main():
     p.add_argument("--count", type=int, help="join exactly this many adjacent blocks")
     p.add_argument("--order", help="file with the member names in the original order")
     p.add_argument("--order-names", help="the same, comma separated")
+    p.add_argument("--tidy", action="store_true", help="the inverse of split-impl --tidy (also right for a file rustfmt has formatted)")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_merge_impl)
     p = sub.add_parser("set-vis", help="put a visibility word in front of named members (the compiler-driven words of a slice)")
