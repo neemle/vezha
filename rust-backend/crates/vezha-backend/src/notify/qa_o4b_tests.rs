@@ -419,12 +419,12 @@ fn only_the_notifications_arm_calls_notification_mailer() {
 /// The two keys the per-address and per-domain caps of `send-otp` use read the stored text TRIMMED (Unicode white space included: a no-break
 /// space is trimmed by `str::trim` and refused by the sender's own untrimmed parse, which is why the keys trim first). Mutants B21 and B23 of
 /// this review (the key parses the untrimmed text) survived every test: a padded text read as "not a mailbox", so a padded copy of an address
-/// had a key of its own and the cap was open to it. The cases carry a display name and a `+tag`, where the parsed key and the fallback key differ.
+/// had a key of its own and the cap was open to it. The cases carry a `+tag`, where the parsed key and the fallback key (the lower-cased text) differ; a display name would not do (lettre ignores white space after the `>`).
 #[test]
 fn the_cap_keys_trim_unicode_white_space_round_a_stored_address() {
     let plain = crate::http::notifications::email_verify_address_key("Ops+tag@Vezha.Test");
     for pad in ["\u{a0}", "\u{2003}", "\u{3000}", " ", "\u{a0} \u{2003}"] {
-        let padded = format!("{pad}Some Name <Ops+tag@Vezha.Test>{pad}");
+        let padded = format!("{pad}Ops+tag@Vezha.Test{pad}");
         assert_eq!(
             crate::verification_mail_guard::recipient_domain_key(&padded).as_deref(),
             Some("vezha.test"),
