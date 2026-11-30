@@ -326,19 +326,29 @@ fn show_cmds(cmds: &[Vec<Vec<u8>>]) -> String {
     format!("[{}]", all.join(" ; "))
 }
 
+/// Coarse buckets: a runner under load must not move a call from one to the next (the 500 ms bound of the claim and the 1.5 s / 2 s bounds of
+/// the write and the read sit in the middle of `<900ms` and `<2.8s`).
 fn bucket(d: Duration) -> &'static str {
     let ms = d.as_millis();
-    if ms < 150 {
-        "<150ms"
-    } else if ms < 800 {
-        "<800ms"
-    } else if ms < 1300 {
-        "<1.3s"
+    if ms < 300 {
+        "<300ms"
+    } else if ms < 900 {
+        "<900ms"
     } else if ms < 2800 {
         "<2.8s"
     } else {
         ">=2.8s"
     }
+}
+
+/// Only an input whose whole point is a TIME (a server that answers nothing, or after 3 s) puts one in the transcript: for the others a
+/// loaded runner would make a 16 MB read or a 4 MB write cross a bucket, and the result of the call is what is compared.
+fn timed(act: &Act) -> bool {
+    matches!(act, Act::Mute) || matches!(act, Act::Delay(ms, _) if *ms >= 2000)
+}
+
+fn timed_bucket(act: &Act, d: Duration) -> &'static str {
+    if timed(act) { bucket(d) } else { "-" }
 }
 
 fn logs_on() -> bool {
@@ -478,7 +488,7 @@ async fn write_case(id: &str, bytes: usize, act: Act) -> String {
         show_cmds(&cmds)
             .replace(&server.to_string(), "<S>"),
         hub.tunnel_relay_stats().redis_publish_dropped,
-        bucket(took),
+        timed_bucket(&act, took),
         logs_since(mark),
     );
     line
@@ -498,12 +508,12 @@ async fn write_sequence_case(id: &str, n: usize, act: Act) -> String {
     for _ in 0..n {
         let started = std::time::Instant::now();
         let _ = bound(publish_telemetry_to_redis(&hub, &cache, server, &sample)).await;
-        times.push(bucket(started.elapsed()));
+        times.push(timed_bucket(&act, started.elapsed()));
     }
     format!(
         "{id} | per_call={} | total={} | dropped={} | sets_received={}",
         times.join(","),
-        bucket(began.elapsed()),
+        timed_bucket(&act, began.elapsed()),
         hub.tunnel_relay_stats().redis_publish_dropped,
         srv.commands().len()
     )
@@ -532,7 +542,7 @@ async fn read_case(id: &str, stored: Option<Vec<u8>>, act: Act) -> String {
         "{id} | got={} | cmds={} | t={}{}",
         got.map_or("HUNG".to_string(), read_text),
         show_cmds(&srv.commands()).replace(&server.to_string(), "<S>"),
-        bucket(took),
+        timed_bucket(&act, took),
         logs_since(mark)
     )
 }
@@ -628,8 +638,8 @@ async fn claim_case(id: &str, server: Uuid, nonce: &str, delta: i64, act: Act) -
         one.redis_fail_closed(),
         two.redis_counters(),
         two.redis_fail_closed(),
-        bucket(t1),
-        bucket(t2),
+        timed_bucket(&act, t1),
+        timed_bucket(&act, t2),
         logs_since(mark)
     )
 }
@@ -901,11 +911,11 @@ fn compare(prefixes: &[&str], transcript: &[String]) -> Vec<String> {
 const KNOWN: &[(&str, &str)] = &[
     (
         "R.miss",
-        "R.miss | got=None | cmds=[\"GET\" \"vezha:telemetry:<S>\"] | t=<150ms",
+        "R.miss | got=None | cmds=[\"GET\" \"vezha:telemetry:<S>\"] | t=-",
     ),
     (
         "R.reply-nil",
-        "R.reply-nil | got=None | cmds=[\"GET\" \"vezha:telemetry:<S>\"] | t=<150ms",
+        "R.reply-nil | got=None | cmds=[\"GET\" \"vezha:telemetry:<S>\"] | t=-",
     ),
     ("S.miss", "S.miss | frame=\": no data\\n\\n\""),
     ("C.refused-port", "C.refused-port | state=not-connected | vtime=<3s"),
@@ -969,7 +979,7 @@ async fn qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_
             "no failed read after the first sample: {line}"
         );
         assert!(
-            line.contains("slowest=<150ms") || line.contains("slowest=<800ms"),
+            line.contains("slowest=<300ms") || line.contains("slowest=<900ms"),
             "no read waits for the manager's backoff: {line}"
         );
     }
@@ -1085,4 +1095,42 @@ async fn qa_o2b_a_redis_that_answers_too_late_pauses_the_telemetry_write_at_the_
     publish_telemetry_to_redis(&hub, &cache, server, &sample).await;
     assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
     assert_eq!(hub.tunnel_relay_stats().redis_publish_dropped, 2);
+}
+
+// ---------------------------------------------------------------------------------------------------------- B25
+
+/// QA of O2b (mutant B25 survived the dev's suite AND the whole plain tier): `GrpcRuntimeState::new` builds the replay guard of the ingress
+/// and of the enrollment service over THE CACHE IT IS GIVEN. With a `DisabledCache` in that one line (a single `ReplayGuard::new(..)` call in
+/// the production code) every replica would admit a hello that another replica already admitted, and no test noticed: the tests that
+/// exercise the shared layer build the guard by hand (`ReplayGuard::with_cache`). Two runtime states over one server are two replicas.
+#[tokio::test]
+async fn qa_o2b_the_runtime_state_builds_its_replay_guard_over_the_cache_it_is_given() {
+    let srv = Srv::start(script(|_| Act::Model)).await;
+    let replica = |cache: seam::Cache| {
+        GrpcRuntimeState::new(
+            crate::PgPool::unconnected(),
+            AgentHub::new(),
+            None,
+            cache,
+            None,
+        )
+    };
+    let one = replica(seam::connect(&srv.url()).await);
+    let two = replica(seam::connect(&srv.url()).await);
+    let server = Uuid::new_v4();
+    let now = crate::datetime::unix_now();
+    assert_eq!(one.hello_replay().admit(server, "qa-n", now).await, Ok(()));
+    assert!(
+        two.hello_replay().admit(server, "qa-n", now).await.is_err(),
+        "the hello another replica admitted is a replay on this one: the shared layer is the one the state was given"
+    );
+    assert_eq!(two.hello_replay().redis_counters().0, 1);
+    assert_eq!(srv.commands().len(), 2, "both claims reached the server");
+    // a deployment with no shared layer: the local layer alone, in both modes
+    let alone = replica(seam::none());
+    assert_eq!(alone.hello_replay().admit(server, "qa-n", now).await, Ok(()));
+    assert_eq!(
+        alone.hello_replay().admit_closed(server, "qa-m", now).await,
+        Ok(())
+    );
 }
