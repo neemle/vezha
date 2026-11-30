@@ -321,8 +321,10 @@ async fn a_protocol_relative_location_to_another_host_is_not_followed_and_a_rela
     // `//127.0.0.2:P/x` is resolved against the scheme of the request: another HOST on the very port of the provider
     // (the pair is made by a helper that retries when `127.0.0.1` already holds the stranger's port: QA of G1e)
     let (provider, stranger) = Server::stranger_and_provider_on_one_port(
-        || |_: &common::Request| {
-            Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
+        || {
+            |_: &common::Request| {
+                Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
+            }
         },
         |stranger: &Server| {
             let port = stranger.addr.port();

@@ -123,8 +123,10 @@ async fn provider_and_stranger_on_one_port(status: u16) -> (Server, Server) {
     // the pair is made by a helper that retries when `127.0.0.1` already holds the stranger's port (QA of G1e: a bare `bind` here
     // failed once with "Address already in use" under the load of a shared host)
     let (provider, stranger) = Server::stranger_and_provider_on_one_port(
-        || |_: &common::Request| {
-            Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
+        || {
+            |_: &common::Request| {
+                Reply::ok_json(&json!({"access_token": "stolen", "sub": "s", "id": "x"}))
+            }
         },
         |stranger: &Server| redirecting(status, format!("{}/stolen", stranger.origin())),
     )
