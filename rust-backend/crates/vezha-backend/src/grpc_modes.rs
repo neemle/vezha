@@ -40,6 +40,7 @@ mod command_waiter_guard;
 use command_waiter_guard::CommandWaiterGuard;
 mod enrolment;
 pub(crate) use enrolment::*;
+mod hub_publish;
 pub(crate) mod identity_rotation;
 mod nats_dispatch;
 pub(crate) use nats_dispatch::*;
@@ -3423,50 +3424,6 @@ impl AgentHub {
     pub(crate) fn set_tunnel_send_timeout(&self, bound: StdDuration) {
         let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
         self.tunnel_send_timeout_ms.store(millis, Ordering::Relaxed);
-    }
-}
-
-impl AgentHub {
-    /// Runs one NATS publish of an agent's inbound loop with the bound and the pause of
-    /// [`PublishGate::run`] (VEZHA-171): `publish` resolves to whether the client took the message
-    /// (the client's send is cancel safe, a cancelled one queues nothing).
-    async fn publish_to_nats_bounded(
-        &self,
-        what: &'static str,
-        publish: impl Future<Output = bool>,
-    ) -> bool {
-        self.nats_publish_gate
-            .run(&self.tunnel_relay.nats_publish_dropped, what, publish)
-            .await
-    }
-
-    /// The `SET` of a telemetry sample into Redis, bounded the same way (VEZHA-171).
-    async fn publish_to_redis_bounded(&self, publish: impl Future<Output = bool>) -> bool {
-        self.redis_publish_gate
-            .run(
-                &self.tunnel_relay.redis_publish_dropped,
-                "telemetry to Redis",
-                publish,
-            )
-            .await
-    }
-
-    /// TEST ONLY (VEZHA-171): the bound of one NATS publish of an agent's inbound loop.
-    #[cfg(test)]
-    pub(crate) fn set_nats_publish_bound(&self, bound: StdDuration) {
-        let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
-        self.nats_publish_gate
-            .bound_ms
-            .store(millis, Ordering::Relaxed);
-    }
-
-    /// TEST ONLY (VEZHA-171): the bound of one telemetry `SET` into Redis.
-    #[cfg(test)]
-    pub(crate) fn set_redis_publish_bound(&self, bound: StdDuration) {
-        let millis = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
-        self.redis_publish_gate
-            .bound_ms
-            .store(millis, Ordering::Relaxed);
     }
 }
 
