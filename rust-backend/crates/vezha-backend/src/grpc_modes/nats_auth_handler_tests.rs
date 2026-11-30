@@ -212,6 +212,19 @@ async fn an_unsigned_wrongly_signed_or_stale_command_gets_no_answer_and_reaches_
         .await
         .is_empty()
     );
+    // F10 of the O1b QA (VEZHA-36 O1b integration): the three `is_empty()` above are also true when NOTHING arrived at all (`deliver`
+    // returns `None` for a message the bus dropped AND for one that did not come within its 300 ms, as on a starved host). The bus
+    // counts every message it refuses to open, so the test says that the three were REJECTED, not merely unanswered: exactly three, one
+    // per case.
+    crate::alert_pipeline::wait_until("the three rejections to be counted", || {
+        auth.rejected() >= 3
+    })
+    .await;
+    assert_eq!(
+        auth.rejected(),
+        3,
+        "the unsigned, the wrongly signed and the stale command were each dropped by the authentication, once"
+    );
 }
 
 #[tokio::test]

@@ -330,8 +330,10 @@ fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registr
         10,
         "ten families, eleven kinds (incident has two)"
     );
-    // not NATS subjects: the service-mode names of `ServiceMode::parse_mode_name`, the protobuf package of `include_proto!`, and the
-    // names of the database advisory locks of the metrics maintenance (`vezha.metrics.partitions`, `.rollup`, `.retention.<parent>`)
+    // not NATS subjects: the service-mode names of `ServiceMode::parse_mode_name` and the protobuf package of `include_proto!`. (F10 of
+    // the O1b QA: a `"metrics"` entry stood here for the names of the database advisory locks of the metrics maintenance,
+    // `vezha.metrics.partitions` / `.rollup` / `.retention.<parent>`; those files are NOT in the corpus above, so the entry was dead, and a
+    // dead entry would have hidden a future `vezha.metrics.*` NATS subject spelled in a file that IS in the corpus.)
     let not_subjects: BTreeSet<String> = [
         "businessapi",
         "enrollment",
@@ -342,7 +344,6 @@ fn qa_every_family_of_a_vezha_literal_in_the_production_source_is_in_the_registr
         "auditexport",
         "dbmigrator",
         "v1",
-        "metrics",
     ]
     .iter()
     .map(|s| s.to_string())
