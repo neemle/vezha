@@ -5,7 +5,8 @@ import subprocess
 import sys
 import time
 
-ROOT = '/wm/rust-backend/crates/'
+MUT = os.environ.get('MUT_ROOT', '/wm')
+ROOT = MUT + '/rust-backend/crates/'
 AD = ROOT + 'vezha-adapter-smtp/src/'
 BE = ROOT + 'vezha-backend/src/'
 AP = ROOT + 'vezha-application/src/'
@@ -78,10 +79,21 @@ m('B21-domain-key-untrimmed', BE + 'verification_mail_guard.rs', 'parse_mailbox(
 m('B22-mailable-no-parse', BE + 'channel_config.rs', '        && vezha_adapter_smtp::parse_mailbox(address).is_some()\n', '', BACKEND_CMD)
 m('B23-verify-key-untrimmed', BE + 'http/notifications.rs', 'match vezha_adapter_smtp::parse_mailbox(trimmed) {', 'match vezha_adapter_smtp::parse_mailbox(address) {', BACKEND_CMD)
 
+m('B24-alert-evaluator-builds-a-mailer', BE + 'bootstrap/modes.rs', 'info!("AlertEvaluator worker spawned");', 'let _m = crate::bootstrap::mail::notification_mailer(&env_lookup);\n            info!("AlertEvaluator worker spawned");', BACKEND_CMD)
+m('B25-compose-mailer-in-assemble-twice-via-ports', BE + 'bootstrap/config.rs', 'compose_mailer(smtp);\n    let ports', 'compose_mailer(smtp.clone());\n    let _again = crate::bootstrap::mail::compose_mailer(smtp);\n    let ports', BACKEND_CMD)
+
+m('A21-starttls-error-swallowed', AD + 'mailer.rs', 'connection.starttls(params, &hello).await?;', 'let _ = connection.starttls(params, &hello).await;', ADAPTER_CMD)
+m('A22-starttls-never-awaited', AD + 'mailer.rs', 'connection.starttls(params, &hello).await?;', 'let _ = connection.starttls(params, &hello);', ADAPTER_CMD)
+m('A23-send-error-swallowed', AD + 'mailer.rs', 'connection.send(envelope, bytes).await?;', 'connection.send(envelope, bytes).await.ok();', ADAPTER_CMD)
+m('A24-auth-error-swallowed', AD + 'mailer.rs', "            .await?;\n        connection.send(envelope, bytes)", "            .await\n            .ok();\n        connection.send(envelope, bytes)", ADAPTER_CMD)
+m('D01-d2-probe-removed-adapter-tests', AD + 'address.rs', 'build_checked(PROBE_FROM, &probe).ok()?;', 'let _ = &probe;', 'cargo test -p vezha-adapter-smtp --locked --offline --lib -- --test-threads 6')
+m('D02-d2-probe-removed-backend-tests', AD + 'address.rs', 'build_checked(PROBE_FROM, &probe).ok()?;', 'let _ = &probe;', 'cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --test-threads 6 channel_config')
+m('D03-d2-probe-uses-a-different-subject-long', AD + 'address.rs', 'subject: "s".to_string(),\n        body: "b".to_string(),\n    };\n    build_checked', 'subject: "s".to_string(),\n        body: "b".to_string(),\n    };\n    let probe = Mail { to: text.trim().to_string(), ..probe };\n    build_checked', 'cargo test -p vezha-adapter-smtp --locked --offline --lib -- --test-threads 6')
+
 only = sys.argv[1] if len(sys.argv) > 1 else 'all'
 results = []
 for id_, file, old, new, cmd in M:
-    if only != 'all' and not id_.startswith(only):
+    if only != 'all' and not any(id_.startswith(p) for p in only.split(',')):
         continue
     text = open(file, encoding='utf-8').read()
     if text.count(old) != 1:
@@ -100,7 +112,7 @@ for id_, file, old, new, cmd in M:
     open(file, 'w', encoding='utf-8').write(mutated)
     t0 = time.time()
     try:
-        p = subprocess.run(['bash', '-c', 'cd /wm/rust-backend && ' + cmd], capture_output=True, text=True, timeout=2400)
+        p = subprocess.run(['bash', '-c', 'cd ' + MUT + '/rust-backend && ' + cmd], capture_output=True, text=True, timeout=2400)
         out = p.stdout + p.stderr
         rc = p.returncode
     except subprocess.TimeoutExpired:

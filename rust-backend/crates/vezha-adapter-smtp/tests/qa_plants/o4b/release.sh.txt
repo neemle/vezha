@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
+OUT=/tmp/o4bq-release.txt
+: > $OUT
+( cd /wref/rust-backend && CARGO_TARGET_DIR=/target/r8o4bq-relmain cargo build --release -p vezha-backend --locked --offline > /tmp/o4bq-relmain.log 2>&1; echo "main rc=$?" >> $OUT ) &
+( cd /wg/rust-backend && CARGO_TARGET_DIR=/target/r8o4bq-rel cargo build --release -p vezha-backend --locked --offline > /tmp/o4bq-rel.log 2>&1; echo "tip rc=$?" >> $OUT ) &
+wait
+ls -l /target/r8o4bq-relmain/release/vezha-backend /target/r8o4bq-rel/release/vezha-backend >> $OUT
+for t in relmain rel; do
+  b=/target/r8o4bq-$t/release/vezha-backend
+  nm -C -S --size-sort $b > /tmp/o4bq-nm-$t.txt 2>/dev/null
+  echo "== $t symbols: $(wc -l < /tmp/o4bq-nm-$t.txt)  plaintext_loopback_for_tests: $(strings -a $b | grep -c plaintext_loopback_for_tests)  SmtpMailer: $(grep -c SmtpMailer /tmp/o4bq-nm-$t.txt)  DisabledMailer: $(grep -c DisabledMailer /tmp/o4bq-nm-$t.txt)  parse_mailbox: $(grep -c parse_mailbox /tmp/o4bq-nm-$t.txt)  send_email_classified: $(grep -c send_email_classified /tmp/o4bq-nm-$t.txt)  redact_mail_address: $(grep -c redact_mail_address /tmp/o4bq-nm-$t.txt)  AsyncSmtpConnection: $(grep -c AsyncSmtpConnection /tmp/o4bq-nm-$t.txt)  AsyncSmtpTransport: $(grep -c AsyncSmtpTransport /tmp/o4bq-nm-$t.txt)" >> $OUT
+done
+python3 - >> $OUT <<'EOF'
+import re, collections
+def load(t):
+    sizes = collections.Counter()
+    for line in open('/tmp/o4bq-nm-%s.txt' % t):
+        parts = line.rstrip('\n').split(' ', 3)
+        if len(parts) < 4:
+            continue
+        try:
+            size = int(parts[1], 16)
+        except ValueError:
+            continue
+        name = parts[3]
+        m = re.match(r'^[<\[&(]*\s*(?:dyn |impl |mut )?([A-Za-z_][A-Za-z0-9_]*)::', name)
+        crate = m.group(1) if m else '(other)'
+        sizes[crate] += size
+    return sizes
+a, b = load('relmain'), load('rel')
+rows = sorted(set(a) | set(b), key=lambda c: b[c] - a[c], reverse=True)
+print('crate-prefix size delta (tip - main), bytes of symbols by leading path segment')
+for c in rows[:14]:
+    print('  %-32s main %9d  tip %9d  delta %+d' % (c, a[c], b[c], b[c] - a[c]))
+print('  ...')
+for c in rows[-6:]:
+    print('  %-32s main %9d  tip %9d  delta %+d' % (c, a[c], b[c], b[c] - a[c]))
+print('total symbol bytes main %d tip %d delta %+d' % (sum(a.values()), sum(b.values()), sum(b.values()) - sum(a.values())))
+EOF
+cd /wref/rust-backend && echo "== cargo tree -i lettre (main)" >> $OUT && CARGO_TARGET_DIR=/target/r8o4bq-relmain cargo tree -p vezha-backend --locked --offline -i lettre >> $OUT 2>&1
+cd /wg/rust-backend && echo "== cargo tree -i lettre (tip)" >> $OUT && CARGO_TARGET_DIR=/target/r8o4bq-rel cargo tree -p vezha-backend --locked --offline -i lettre >> $OUT 2>&1
+for t in main:/wref tip:/wg; do
+  n=${t%%:*}; d=${t##*:}
+  cd $d/rust-backend
+  cargo tree -p vezha-backend --locked --offline -e normal,build --prefix none 2>/dev/null | sed 's/ (.*//' | sort -u > /tmp/o4bq-tree-$n.txt
+  cargo tree -p vezha-backend --locked --offline -e features -i lettre 2>/dev/null | head -12 > /tmp/o4bq-feat-$n.txt
+done
+echo "== dependency set diff (normal,build) main vs tip" >> $OUT
+diff /tmp/o4bq-tree-main.txt /tmp/o4bq-tree-tip.txt >> $OUT && echo "(identical)" >> $OUT
+echo "== lettre features main vs tip" >> $OUT
+diff /tmp/o4bq-feat-main.txt /tmp/o4bq-feat-tip.txt >> $OUT && echo "(identical)" >> $OUT
+head -3 /tmp/o4bq-feat-tip.txt >> $OUT
+echo "== banned crates (tip, workspace, all edges)" >> $OUT
+for c in chrono aws-lc-rs aws-lc-sys openssl openssl-sys native-tls pq-sys boring; do
+  echo "$c: $(cargo tree --locked --offline --workspace -e all -i $c 2>&1 | head -1)" >> $OUT
+done
+echo DONE >> $OUT

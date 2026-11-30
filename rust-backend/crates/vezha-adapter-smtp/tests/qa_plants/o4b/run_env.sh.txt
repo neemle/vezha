@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
+cat /j/seam_old.rs /j/diff_body.rs > /wref/rust-backend/crates/vezha-backend/src/notify/qa_o4b_diff_tests.rs
+cat /j/seam_new.rs /j/diff_body.rs > /w/rust-backend/crates/vezha-backend/src/notify/qa_o4b_diff_tests.rs
+for TREE in old new; do
+  if [ "$TREE" = old ]; then SRC=/wref; export CARGO_TARGET_DIR=/target/r8o4bq-ref; else SRC=/w; export CARGO_TARGET_DIR=/target/r8o4bq; fi
+  cd $SRC/rust-backend
+  QA_ENV_OUT=/tmp/o4bq-env-$TREE.jsonl cargo test -p vezha-backend --locked --offline -- --exact notify::qa_o4b_diff_tests::qa_diff_env 2>&1 | grep -E "^test |panicked|^error" | head -5
+done
+python3 - <<'EOF'
+import json, collections
+o=[json.loads(l) for l in open('/tmp/o4bq-env-old.jsonl')]
+n=[json.loads(l) for l in open('/tmp/o4bq-env-new.jsonl')]
+assert len(o)==len(n)
+cats=collections.Counter()
+ex={}
+for a,b in zip(o,n):
+    assert (a['host'],a['from'],a['port'])==(b['host'],b['from'],b['port'])
+    for who in ('business_api','worker'):
+        if a[who]!=b[who]:
+            blank = (a['host'] is not None and a['host'].strip()=='') or (a['from'] is not None and a['from'].strip('"').strip()=='')
+            quote = who=='worker' and a['from'] and a['from']!=a['from'].strip('"')
+            cat = 'blank-host-or-sender' if blank else ('worker-quote' if quote else 'OTHER')
+            cats[(who,cat)]+=1
+            ex.setdefault((who,cat),[]).append((a['host'],a['from'],a['port'],a[who],b[who]))
+print('combinations', len(o))
+print('old reader1 == old reader2:', sum(1 for a in o if a['business_api']==a['worker']), 'differ:', sum(1 for a in o if a['business_api']!=a['worker']))
+for k,v in sorted(cats.items()):
+    print(k, v)
+    for e in ex[k][:4]: print('   e.g.', e)
+EOF

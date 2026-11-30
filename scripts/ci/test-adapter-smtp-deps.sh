@@ -674,6 +674,25 @@ check "ClientId through a brace import" red "says 'ClientId'"
 reset
 printf 'fn t() { let _ = SmtpTransport::builder_dangerous("h"); }\n' >>"$d/src/mailer.rs"
 check "the blocking transport" red "SmtpTransport"
+# (VEZHA-36 O4b QA) a second door in ANOTHER file: the shape rule reads src/mailer.rs only
+reset
+printf 'async fn t(h: &str, hello: &lettre::transport::smtp::extension::ClientId) { let _ = lettre::transport::smtp::client::AsyncSmtpConnection::connect_tokio1((h, 25u16), None, hello, None, None).await; }\n' >>"$d/src/address.rs"
+check "a plain connection of lettre in another file of src/" red "driven in src/mailer.rs only"
+reset
+printf 'fn t(h: &str, hello: &lettre::transport::smtp::extension::ClientId) { let _ = lettre::transport::smtp::client::SmtpConnection::connect((h, 25u16), None, hello, None, None); }\n' >>"$d/src/classify.rs"
+check "the blocking connection of lettre in another file" red "driven in src/mailer.rs only"
+reset
+printf 'macro_rules! c { ($t:ty, $x:expr) => { <$t>::connect_tokio1(("h", 25u16), None, $x, None, None) } }\n' >>"$d/src/address.rs"
+check "connect_tokio1 reached through a macro over any type (the type is never named)" red "driven in src/mailer.rs only"
+reset
+printf 'async fn t<T: lettre::AsyncTransport + Sync>(t: &T, e: &lettre::address::Envelope, b: &[u8]) { let _ = t.send_raw(e, b).await; }\n' >>"$d/src/message.rs"
+check "send_raw reintroduced in another file" red "driven in src/mailer.rs only"
+reset
+printf 'async fn t(h: &str, hello: &ClientId) { let _ = AsyncSmtpConnection::connect_tokio1((h, 25u16), None, hello, None, None).await; }\n' >"$d/tests/qa_second_door.rs"
+check "a connection of lettre in a test file of the crate" red "driven in src/mailer.rs only"
+reset
+printf '// AsyncSmtpConnection::connect_tokio1 and send_raw: a comment may name them\nfn t() {}\n' >>"$d/src/message.rs"
+check "the connection names in a comment of another file" green
 
 # ---- exit 2: the script cannot do its job
 reset

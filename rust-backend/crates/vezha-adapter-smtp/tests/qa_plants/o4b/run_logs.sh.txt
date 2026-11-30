@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true NO_PROXY=127.0.0.1,localhost
+cat /j/seam_old.rs /j/diff_body.rs > /wref/rust-backend/crates/vezha-backend/src/notify/qa_o4b_diff_tests.rs
+cat /j/seam_new.rs /j/diff_body.rs > /w/rust-backend/crates/vezha-backend/src/notify/qa_o4b_diff_tests.rs
+for TREE in old new; do
+  if [ "$TREE" = old ]; then SRC=/wref; export CARGO_TARGET_DIR=/target/r8o4bq-ref; BASE=45000; else SRC=/w; export CARGO_TARGET_DIR=/target/r8o4bq; BASE=46000; fi
+  STATE=/tmp/o4bq-logstate-$TREE
+  mkdir -p $STATE; rm -f $STATE/ready $STATE/transcripts.jsonl
+  python3 /j/qa_diff_relay.py $STATE $BASE > /dev/null 2>&1 &
+  RP=$!
+  for i in $(seq 1 50); do [ -f $STATE/ready ] && break; sleep 0.2; done
+  cd $SRC/rust-backend
+  QA_LOG_STATE=$STATE cargo test -p vezha-backend --locked --offline -- --exact notify::qa_o4b_diff_tests::qa_diff_logs --nocapture > /tmp/o4bq-logs-$TREE.txt 2>&1
+  kill $RP 2>/dev/null
+done
+for TREE in old new; do
+  echo "##### $TREE"
+  grep -E "^(===|otp ->|alert ->)|^(TRACE|DEBUG|INFO|WARN|ERROR) vezha_" /tmp/o4bq-logs-$TREE.txt
+done

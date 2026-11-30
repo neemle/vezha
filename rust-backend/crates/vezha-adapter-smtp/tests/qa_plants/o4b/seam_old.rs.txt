@@ -35,6 +35,50 @@ async fn s_alert(cfg: &Cfg, to: &str, subject: &str, body: &str, total: Duration
     }
 }
 
+/// The two OLD readers of `SMTP_*`, copied verbatim from 61b37da8 (`bootstrap/config.rs` AppConfig::from_lookup: business-api; `bootstrap/modes.rs`
+/// spawn_aux_workers, `notifications` arm): what each makes of (host, from, port), as "none" or "host|port|from".
+fn s_env(host: Option<&str>, from: Option<&str>, port: Option<&str>) -> (String, String) {
+    let lookup = |k: &str| -> Option<String> {
+        match k {
+            "SMTP_HOST" => host.map(str::to_string),
+            "SMTP_FROM" => from.map(str::to_string),
+            "SMTP_PORT" => port.map(str::to_string),
+            _ => None,
+        }
+    };
+    // reader 1 (AppConfig::from_lookup)
+    let smtp = match (lookup("SMTP_HOST"), lookup("SMTP_FROM")) {
+        (Some(host), Some(from)) => Some(crate::SmtpConfig {
+            host,
+            port: lookup("SMTP_PORT").and_then(|p| p.parse().ok()).unwrap_or(587),
+            user: lookup("SMTP_USER").unwrap_or_default(),
+            pass: lookup("SMTP_PASS").unwrap_or_default(),
+            from: from.trim_matches('"').to_string(),
+        }),
+        _ => None,
+    };
+    let r1 = match smtp {
+        Some(c) => format!("{}|{}|{}", c.host, c.port, c.from),
+        None => "none".to_string(),
+    };
+    // reader 2 (the notifications mode)
+    let smtp_config = match (lookup("SMTP_HOST"), lookup("SMTP_FROM")) {
+        (Some(host), Some(from)) => Some(crate::SmtpConfig {
+            host,
+            port: lookup("SMTP_PORT").and_then(|p| p.parse().ok()).unwrap_or(587),
+            user: lookup("SMTP_USER").unwrap_or_default(),
+            pass: lookup("SMTP_PASS").unwrap_or_default(),
+            from,
+        }),
+        _ => None,
+    };
+    let r2 = match smtp_config {
+        Some(c) => format!("{}|{}|{}", c.host, c.port, c.from),
+        None => "none".to_string(),
+    };
+    (r1, r2)
+}
+
 async fn s_worker(
     limits: DeliveryLimits,
     stats: Arc<DeliveryStats>,

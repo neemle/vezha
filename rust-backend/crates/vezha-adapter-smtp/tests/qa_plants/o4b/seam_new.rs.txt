@@ -53,6 +53,23 @@ async fn s_alert(cfg: &Cfg, to: &str, subject: &str, body: &str, total: Duration
     }
 }
 
+/// The ONE reader of `SMTP_*` (`bootstrap::mail::smtp_settings_from_lookup`), used by both processes: "none" or "host|port|from".
+fn s_env(host: Option<&str>, from: Option<&str>, port: Option<&str>) -> (String, String) {
+    let lookup = |k: &str| -> Option<String> {
+        match k {
+            "SMTP_HOST" => host.map(str::to_string),
+            "SMTP_FROM" => from.map(str::to_string),
+            "SMTP_PORT" => port.map(str::to_string),
+            _ => None,
+        }
+    };
+    let one = match crate::bootstrap::mail::smtp_settings_from_lookup(&lookup) {
+        Some(s) => format!("{}|{}|{}", s.host(), s.port(), s.sender()),
+        None => "none".to_string(),
+    };
+    (one.clone(), one)
+}
+
 async fn s_worker(
     limits: DeliveryLimits,
     stats: Arc<DeliveryStats>,

@@ -183,6 +183,67 @@ async fn qa_diff_run() {
     }
 }
 
+/// The log lines of both facades for five relay behaviours (TRACE, the lines of the crates of this repository), printed to stderr.
+#[test]
+fn qa_diff_logs() {
+    let Ok(state) = std::env::var("QA_LOG_STATE") else {
+        return;
+    };
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::TRACE)
+        .init();
+    let ports: std::collections::HashMap<String, u16> =
+        serde_json::from_str(&std::fs::read_to_string(format!("{state}/ports.json")).unwrap())
+            .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for mode in ["accept", "rcpt550quote", "data554", "hang", "ok_quit_stall", "ok_above_bound"] {
+            std::fs::write(format!("{state}/case.txt"), format!("L-{mode}")).unwrap();
+            let cfg = cfg_of("127.0.0.1", ports[mode], "Vezha <alerts@vezha.test>", None);
+            eprintln!("=== {mode}");
+            let to = "\"Smith, J\" <qa.person@vezha.test>";
+            let subject = "Alert: cpu.total Critical threshold";
+            let body = "Server web-01: cpu avg=97 code 424242";
+            let r = tokio::time::timeout(
+                Duration::from_secs(20),
+                crate::TEST_SMTP_DIALOGUE_TIMEOUT.scope(Duration::from_millis(1500), s_otp(&cfg, to, subject, body)),
+            )
+            .await;
+            eprintln!("otp -> {r:?}");
+            let r = s_alert(&cfg, to, subject, body, Duration::from_millis(1500)).await;
+            eprintln!("alert -> {r}");
+        }
+        eprintln!("=== done");
+    });
+}
+
+/// The two readers of `SMTP_*` (old tree: both, copied verbatim; new tree: the one) over the product of the interesting values.
+#[test]
+fn qa_diff_env() {
+    let Ok(out_path) = std::env::var("QA_ENV_OUT") else {
+        return;
+    };
+    let hosts: [Option<&str>; 7] = [None, Some(""), Some(" "), Some("smtp.example.com"), Some(" smtp.example.com "), Some("\"smtp.example.com\""), Some("smtp.example.com:587")];
+    let froms: [Option<&str>; 11] = [None, Some(""), Some(" "), Some("\"\""), Some("\"A <a@b.c>\""), Some("'a@b.c'"), Some("A <a@b.c>"), Some("\"\" "), Some(" \"a@b.c\" "), Some("\"A <a@b.c>"), Some("a@b.c\"")];
+    let ports: [Option<&str>; 9] = [None, Some(""), Some("abc"), Some("465"), Some(" 587"), Some("70000"), Some("0"), Some("-1"), Some("2525")];
+    let mut out = std::fs::File::create(out_path).unwrap();
+    for h in hosts {
+        for f in froms {
+            for p in ports {
+                let (a, b) = s_env(h, f, p);
+                let row = serde_json::json!({ "host": h, "from": f, "port": p, "business_api": a, "worker": b });
+                writeln!(out, "{row}").unwrap();
+            }
+        }
+    }
+}
+
 /// The address checks of the backend (the three that read a mailbox), for the strings of QA_ADDR_CASES (a JSON array of strings).
 #[tokio::test]
 async fn qa_diff_addr() {

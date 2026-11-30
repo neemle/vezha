@@ -416,6 +416,11 @@ for path in source_files(crate_dir):
     for needle, why in SOURCE_BANNED:
         if needle in code:
             violation(f"{rel} says '{needle}': {why}")
+    # (VEZHA-36 O4b QA) the connection is driven in src/mailer.rs ONLY, and the shape rule below reads that one file: a second place that connects
+    # (plain, or with TLS parameters, or through the blocking `SmtpConnection`) or sends a finished message raw would be a second door that no
+    # rule reads. `send_raw` is the call of the transport this crate no longer uses.
+    if os.path.relpath(path, crate_dir).replace(os.sep, "/") != "src/mailer.rs" and re.search(r"\b(?:Async)?SmtpConnection\b|\bconnect_(?:tokio1|asyncstd1)\b|\bsend_raw\b", code):
+        violation(f"{rel} names a lettre connection (`SmtpConnection`, `connect_tokio1`) or `send_raw`: the connection is driven in src/mailer.rs only, where its shape is pinned")
     # (VEZHA-36 O4b) `ClientId`: the EHLO identity is lettre's default (finding F2, an owner decision), so the type is named only to import it and to
     # write `ClientId::default()`; `ClientId::new`, a domain or an address literal is a decision somebody must see
     judged = re.sub(r"\buse\s+lettre::transport::smtp::extension::ClientId\s*;", "", code)
