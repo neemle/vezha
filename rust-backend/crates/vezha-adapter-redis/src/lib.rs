@@ -9,7 +9,7 @@
 //! What lives here and nowhere else: the key families (`keys`: `vezha:telemetry:{server}`, `vezha:hello-nonce:{server}:{hex}`), the
 //! three commands and their arguments (`cache`), the classification of the client's errors (`classify`), the connect with its
 //! start-up backoff (`connect`) and the cache of a deployment that has none (`disabled`). What stays with the CALLERS: the bounds
-//! around a call (`TELEMETRY_REDIS_TIMEOUT` 2 s, `REDIS_PUBLISH_BOUND` 2 s, `REDIS_BOUND` 500 ms: the adapter has a backstop of its
+//! around a call (`TELEMETRY_REDIS_TIMEOUT` 2 s, `REDIS_PUBLISH_BOUND` 1.5 s, `REDIS_BOUND` 500 ms: the adapter has a backstop of its
 //! own), the fail-open / fail-closed choice and the pause of the hello's shared layer, the counters, and what a miss or an error
 //! means for an answer.
 //!

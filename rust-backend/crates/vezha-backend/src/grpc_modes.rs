@@ -178,8 +178,8 @@ pub(crate) const AGENT_STUCK_ERROR: &str =
 /// bound in turn, and a short blip costs the telemetry of one bound only. Lowered per hub by
 /// tests (`AgentHub::set_nats_publish_bound`).
 pub(crate) const NATS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
-/// The same bound for the telemetry `SET` into Redis (VEZHA-171); lowered per hub by tests (`AgentHub::set_redis_publish_bound`).
-pub(crate) const REDIS_PUBLISH_BOUND: StdDuration = StdDuration::from_secs(2);
+/// The bound of the telemetry `SET` into Redis (VEZHA-171), STRICTLY shorter than the Redis adapter's 2 s (the manager's response and connection timeouts and its backstop): at equal lengths `tokio::time::timeout` polls the inner call before its own clock, the adapter's error wins the tie and the gate sees a failed publish, not a timed-out one, so a Redis that answers nothing would cost the loop this bound for EVERY sample with no pause (QA of O2b, F-A). Lowered per hub by tests (`AgentHub::set_redis_publish_bound`).
+pub(crate) const REDIS_PUBLISH_BOUND: StdDuration = StdDuration::from_millis(1500);
 /// The longest pause, in bounds, after publishes timed out one after the other (a fully wedged
 /// server costs a loop at most one bound in five).
 const PUBLISH_PAUSE_MAX_FACTOR: u32 = 4;

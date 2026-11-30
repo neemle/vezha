@@ -22,7 +22,7 @@
 //!   time that overflows its millisecond clock): never an error, never a panic, whatever `Duration` is passed.
 //! * **The bound.** The client's default `ConnectionManager` has no response timeout (a manager built by `connect` has the policy's 2 s, but a
 //!   cache over a manager of the caller's own, `RedisCache::new`, may not): a Redis that accepts a command and never answers would hold the
-//!   caller for ever. The callers keep their own, shorter bounds around a port call (2 s for the telemetry read and write, 500 ms for
+//!   caller for ever. The callers keep their own, shorter bounds around a port call (2 s for the telemetry read, 1.5 s for the write: shorter than the adapter's, or the PublishGate never sees a timeout, QA of O2b F-A; 500 ms for
 //!   a hello's claim: `TELEMETRY_REDIS_TIMEOUT`, `REDIS_PUBLISH_BOUND`, `REDIS_BOUND`); this adapter adds a BACKSTOP of its own,
 //!   [`DEFAULT_COMMAND_TIMEOUT`] (2 s, the longest of those), so that no port call can hang whatever its caller does. A command that
 //!   does not answer in time is `Unavailable`, the same answer as one that failed. [`RedisCache::with_timeout`] changes it.

@@ -169,7 +169,7 @@ fn the_backends_production_code_names_no_redis_client_no_command_and_no_key() {
 // --------------------------------------------------------------------------------------------------------- bounds
 
 #[test]
-fn the_callers_bounds_are_two_seconds_two_seconds_and_half_a_second() {
+fn the_callers_bounds_are_two_seconds_a_second_and_a_half_and_half_a_second() {
     assert_eq!(
         number_after(
             "http/telemetry_live.rs",
@@ -178,16 +178,23 @@ fn the_callers_bounds_are_two_seconds_two_seconds_and_half_a_second() {
         ),
         2
     );
-    assert_eq!(
-        number_after("grpc_modes.rs", "REDIS_PUBLISH_BOUND:", "from_secs("),
-        2
-    );
+    // VEZHA-36 O2b QA, F-A: the telemetry write's bound is 1.5 s, STRICTLY shorter than the adapter's 2 s (the manager's response and
+    // connection timeouts and the backstop). At 2 s and 2 s the adapter's error won the tie inside the PublishGate's `timeout`, the gate
+    // saw a failed publish and never paused: a Redis that answers nothing held the agent loop 2 s for EVERY sample (before O2b: one bound,
+    // then the pause)
+    let publish_ms = number_after("grpc_modes.rs", "REDIS_PUBLISH_BOUND:", "from_millis(");
+    assert_eq!(publish_ms, 1500);
     assert_eq!(
         number_after("nonce_cache.rs", "REDIS_BOUND:", "from_millis("),
         500
     );
-    // the adapter's backstop is the longest of them: it never fires before a caller's own bound
+    // the adapter's backstop is the longest of them: it never fires before a caller's own bound (the read's bound ties with it, which is
+    // harmless: a read has no pause machinery, an error and a timeout are both "no sample")
     assert_eq!(DEFAULT_COMMAND_TIMEOUT.as_millis(), 2000);
+    assert!(
+        u128::from(publish_ms) < DEFAULT_COMMAND_TIMEOUT.as_millis(),
+        "the gate's bound must be shorter than the adapter's, or the gate never sees a timeout"
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------ connection
