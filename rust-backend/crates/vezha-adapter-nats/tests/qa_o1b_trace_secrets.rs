@@ -18,9 +18,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use vezha_adapter_nats::{ConnectPolicy, NatsConnect, NatsCredentials, NatsEventBus};
-use vezha_application::{
-    BusError, EventBus, Sealer, Subject, SubjectPattern, Subjects, Subscription,
-};
+use vezha_application::{BusError, EventBus, Sealer, Subject, SubjectPattern, Subjects};
 
 const URL_USER: &str = "URL-USER-LEAK";
 const URL_PASS: &str = "URL-PASS-LEAK/+@:x";
