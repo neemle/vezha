@@ -696,3 +696,6 @@ impl Drop for ClosedBatchInFlight {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
+#[cfg(test)]
+mod qa_g1h_types_target_tests;

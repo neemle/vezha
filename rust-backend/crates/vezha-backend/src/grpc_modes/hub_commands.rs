@@ -363,3 +363,6 @@ impl AgentHub {
         }
     }
 }
+
+#[cfg(test)]
+mod qa_g1h_commands_target_tests;
