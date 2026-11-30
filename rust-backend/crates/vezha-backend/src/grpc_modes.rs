@@ -1,3 +1,15 @@
+//! The root of the gRPC modes (ingress, enrolment, the agent hub).
+//!
+//! VEZHA-37 G1 split this file, which once held the whole of it, into children; since the last cut (G1k, step d8) the root
+//! holds no item and no production event of its own: its `mod` lines name the children, the globs below re-export the
+//! names the rest of the crate reaches as `crate::grpc_modes::NAME` (`agent_hub`: `AgentHub`; `runtime_state`:
+//! `GrpcRuntimeState` and the bootstrap-token block; `hub_types`, `cleanup`, `tunnel_guard`, `services`, `enrolment`,
+//! `nats_dispatch`, `agent_stream`), and the `use` lines are the shared prelude every child reads with `use super::*;`
+//! (a later step may move each child's imports into the child). What stays below the production part is the
+//! `#[cfg(test)]` module declarations and two test seams: `proof_work` and `emit_root_target_probe`, the one event
+//! whose log target is the root's own (`policy/qa_g1b_target_tests.rs`). See `src/README.md` for the corpus and the
+//! runbook of a cut.
+
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
