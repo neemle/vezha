@@ -1457,6 +1457,8 @@ fn env_notes(suite: &Suite, env: Env) -> Vec<String> {
                 MailMode::TryLater => "answers the recipient with a temporary failure (451)",
                 MailMode::Drop => "closes the connection without a greeting",
                 MailMode::Hang => "accepts the connection and never answers",
+                MailMode::StallAtQuit => "takes the message and never answers the QUIT",
+                MailMode::SilentAfterData => "takes the message and never answers the end of the data",
             }
         )],
         Env::NatsPayloadCap => vec![

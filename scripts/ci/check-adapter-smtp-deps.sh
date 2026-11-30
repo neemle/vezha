@@ -4,8 +4,8 @@
 #   check-adapter-smtp-deps.sh [--cargo-tree]
 #
 # rust-backend/crates/vezha-adapter-smtp implements the Mailer port of vezha-application over lettre. It is the ONE adapter crate that may name the
-# mail client, next to the backend crate, which still uses it at every call site until VEZHA-36 O4b moves them (the ratchet: when O4b has removed
-# the backend's last `lettre` use, the backend's dependency goes and so does the allowance for it in rule 5 below). This script is the closed list;
+# mail client (the backend crate had the allowance until VEZHA-36 O4b: it sends no mail any more and the address parser it needed is the adapter's
+# `parse_mailbox`, so the backend names no mail library and rule 5 below allows none but the adapter). This script is the closed list;
 # the arch gate's `[[forbid]]` keeps the client out of the domain and application layers and cannot say "adapters except this crate", so the other
 # crates are covered here.
 #
@@ -29,19 +29,22 @@
 #   4. no build script (`build =` key, `build.rs`), NO `[patch]` / `[replace]` at all in the workspace manifest, no `[source]` / `[patch]` /
 #      `[replace]` / `[registries]` table in ANY `.cargo/config(.toml)` cargo can read from where it runs: the repository root, rust-backend/ and
 #      each crate directory;
-#   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `lettre` in any table, under any name, except `vezha-backend` (see the
-#      ratchet above) and the adapter itself; and only `vezha-backend` may name `vezha-adapter-smtp` (an adapter never depends on another adapter,
+#   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `lettre` in any table, under any name, except the adapter itself (the backend
+#      had the allowance until VEZHA-36 O4b, which exports the address parser from the adapter); and only `vezha-backend` may name `vezha-adapter-smtp` (an adapter never depends on another adapter,
 #      the application and the domain never on an adapter);
 #   6. the SOURCE of the crate (`src/`, `tests/`, `benches/`, `examples/`, every `.rs` file), outside the comment lines: nothing that turns the
 #      security of the dialogue down or moves it from today's (a certificate or host-name check switched off, STARTTLS made optional or replaced by
 #      implicit TLS, another authentication mechanism, a certificate store other than the default, a TLS version floor, a changed EHLO identity,
-#      the connection URL parser); `builder_dangerous` only in src/mailer.rs (the one place the transport is built); no `unsafe`; no environment, file
+#      the connection URL parser); no lettre transport at all (`AsyncSmtpTransport`, `starttls_relay`, `builder_dangerous`: since O4b the dialogue is driven with
+#      lettre's `AsyncSmtpConnection` in src/mailer.rs, whose shape is pinned: ONE `connect_tokio1` with `None, None` for the TLS parameters and the local address,
+#      ONE `.starttls(` inside `if let Mode::StartTls(..) = mode`, `Mode::Plain` built once behind `is_loopback_host`, `.auth(` only with `DEFAULT_MECHANISMS`;
+#      `ClientId` only as `ClientId::default()`); no `unsafe`; no environment, file
 #      or process access in `src/` (the composition root passes the settings in); and every `tracing` call of `src/` names no field but `class`:
 #      the adapter logs a word, never an address, a subject, a credential or a relay's text; the settings type has no derived `Debug` (it holds the
 #      password); and no other crate's non-test source names `plaintext_loopback_for_tests` (the loopback switch that turns TLS off is for tests);
 #   7. Cargo.lock: the entry of vezha-adapter-smtp lists only allowed dependencies; no package of the lock is one of the banned C / forbidden crates
 #      (chrono, aws-lc-rs / aws-lc-sys, openssl, openssl-sys, native-tls, boring: the lock-wide bans of audit-gate and the musl image); no other
-#      WORKSPACE package of the lock depends on lettre except `vezha-backend` and the adapter; every package of the lock comes from the crates.io
+#      WORKSPACE package of the lock depends on lettre except the adapter; every package of the lock comes from the crates.io
 #      registry (a workspace member has no source); exactly ONE `lettre` package.
 #   Not a skip: a manifest named vezha-adapter-smtp in another directory of rust-backend/crates (the adapter moved out of the path this script reads)
 #   is a failure, the "no adapter crate" skip is for the partial copies of the other self-tests only.
@@ -112,9 +115,10 @@ LOCAL_FEATURES = {
     ("dev", "tokio"): {"time", "macros", "rt", "rt-multi-thread", "net", "io-util", "sync"},
     ("dev", "vezha-application"): {"test-support"},
 }
-# only the backend (until O4b has moved the last call site) and the adapter may name the client; only the backend may name the adapter
+# only the adapter may name the client (the backend named it until VEZHA-36 O4b, to parse an address: the parser is `vezha_adapter_smtp::parse_mailbox` now);
+# only the backend may name the adapter
 CLIENT = "lettre"
-CLIENT_USERS = {"vezha-backend", ME}
+CLIENT_USERS = {ME}
 ADAPTER_USERS = {"vezha-backend"}
 # the closed feature set of the client, the defaults off: rustls (ring, bundled webpki roots), the SMTP client, the builder
 CLIENT_FEATURES = {"tokio1-rustls-tls", "smtp-transport", "builder"}
@@ -177,8 +181,13 @@ SOURCE_BANNED = [
     (".authentication(", "the mechanisms are lettre's default list (PLAIN, LOGIN)"),
     ("Xoauth2", "no XOAUTH2: the credentials are the configured user and password"),
     ("hello_name", "the EHLO identity is lettre's default, as today"),
-    ("ClientId", "the EHLO identity is lettre's default, as today"),
+    # (`ClientId` is judged by the rule below: it may be named only as `ClientId::default()` since O4b drives lettre's connection itself)
     ("allow_partial_recipients", "one recipient: a refused recipient fails the send"),
+    # (VEZHA-36 O4b) the dialogue is driven with lettre's `AsyncSmtpConnection` in src/mailer.rs; a transport (`AsyncSmtpTransport`, `SmtpTransport`) is a second door
+    # with a TLS mode of its own, and `starttls_relay` / `builder_dangerous` are the doors the transport had
+    ("SmtpTransport", "the dialogue is driven with lettre's connection in src/mailer.rs; a transport is a second door with its own TLS mode"),
+    ("starttls_relay(", "no transport: the connection is driven in src/mailer.rs (connect, STARTTLS required, auth, send)"),
+    ("builder_dangerous", "no transport builder: the connection is driven in src/mailer.rs"),
     ("AsyncSmtpTransport::relay", "implicit TLS on port 465 is not today's mode"),
     ("::relay(", "implicit TLS on port 465 is not today's mode"),
 ]
@@ -384,12 +393,13 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
             package = effective(name, spec, ws_deps)[0]
             for candidate in {norm(name), norm(package)}:
                 if candidate == CLIENT and crate_name not in CLIENT_USERS:
-                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend (until VEZHA-36 O4b) and {ME} may depend on the mail client")
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only {ME} may depend on the mail client (the backend names no mail library since VEZHA-36 O4b: its address parser is `vezha_adapter_smtp::parse_mailbox`)")
                 if candidate == ME and crate_name not in ADAPTER_USERS:
                     violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend may depend on the SMTP adapter (an adapter never depends on another adapter)")
             # (the QA of O4) cargo UNIFIES the features of a package across the workspace: a feature the BACKEND's entry adds (`pool`, `hostname`,
             # `native-tls`, `tracing`) is a feature of the very lettre the adapter links, though the adapter's own entry and the workspace entry are
-            # the closed set. The backend's entry is exactly `{ workspace = true }`.
+            # the closed set. (Since O4b no crate but the adapter may name the client at all, so this holds the line should that ever be allowed again:
+            # such an entry is exactly `{ workspace = true }`.)
             if norm(package) == CLIENT and crate_name in CLIENT_USERS and crate_name != ME:
                 local = spec if isinstance(spec, dict) else {"version": spec}
                 if set(local) != {"workspace"} or local.get("workspace") is not True:
@@ -406,8 +416,17 @@ for path in source_files(crate_dir):
     for needle, why in SOURCE_BANNED:
         if needle in code:
             violation(f"{rel} says '{needle}': {why}")
-    if "builder_dangerous" in code and os.path.relpath(path, crate_dir).replace(os.sep, "/") != "src/mailer.rs":
-        violation(f"{rel} says 'builder_dangerous': the transport is built in src/mailer.rs only (the one place the TLS mode is decided)")
+    # (VEZHA-36 O4b QA) the connection is driven in src/mailer.rs ONLY, and the shape rule below reads that one file: a second place that connects
+    # (plain, or with TLS parameters, or through the blocking `SmtpConnection`) or sends a finished message raw would be a second door that no
+    # rule reads. `send_raw` is the call of the transport this crate no longer uses.
+    if os.path.relpath(path, crate_dir).replace(os.sep, "/") != "src/mailer.rs" and re.search(r"\b(?:Async)?SmtpConnection\b|\bconnect_(?:tokio1|asyncstd1)\b|\bsend_raw\b", code):
+        violation(f"{rel} names a lettre connection (`SmtpConnection`, `connect_tokio1`) or `send_raw`: the connection is driven in src/mailer.rs only, where its shape is pinned")
+    # (VEZHA-36 O4b) `ClientId`: the EHLO identity is lettre's default (finding F2, an owner decision), so the type is named only to import it and to
+    # write `ClientId::default()`; `ClientId::new`, a domain or an address literal is a decision somebody must see
+    judged = re.sub(r"\buse\s+lettre::transport::smtp::extension::ClientId\s*;", "", code)
+    judged = re.sub(r"\bClientId\s*::\s*default\s*\(\s*\)", "", judged)
+    if re.search(r"\bClientId\b", judged):
+        violation(f"{rel} says 'ClientId' other than as `ClientId::default()`: the EHLO identity is lettre's default, as today (an owner decision, finding F2)")
     if re.search(r"\bunsafe\b", code):
         violation(f"{rel} says 'unsafe': the crate has no unsafe code")
     # (the QA of O4) the transport mode spelled through an import that hides the name the list above looks for: `Tls as T` / `Tls::{self, Wrapper}` /
@@ -445,8 +464,52 @@ for path in source_files(crate_dir):
         if re.search(r"\bcfg!\s*\(|#\s*\[\s*cfg_attr\b|#\s*!?\s*\[\s*cfg\s*\((?!\s*test\s*\))", code):
             violation(f"{rel}: conditional compilation other than #[cfg(test)]: a build that differs from the tested one (a debug-build plaintext path) is how TLS is turned off quietly")
         if os.path.relpath(path, crate_dir).replace(os.sep, "/") == "src/mailer.rs":
-            if code.count("builder_dangerous") != 2 or len(re.findall(r"\.tls\s*\(", code)) != 1 or code.count("starttls_relay") != 1:
-                violation(f"{rel}: the transport shape changed: exactly two `builder_dangerous` (extra-root and loopback), one `.tls(` and one `starttls_relay` are the reviewed modes; a new transport is a new mode of the relay (update this rule with the review)")
+            # (VEZHA-36 O4b) the shape of the dialogue is the one place a build could quietly turn TLS off: ONE `connect_tokio1` whose TLS-parameters and local-address
+            # arguments are the literal `None` (implicit TLS is not today's mode), ONE `.starttls(` inside `if let Mode::StartTls(..) = mode`, the plain mode
+            # (`Mode::Plain`) built exactly once and only behind the loopback check, and `.auth(` always with lettre's default mechanisms
+            shape_ok = True
+            connects = list(re.finditer(r"\bconnect_tokio1\s*\(", code))
+            if len(connects) != 1:
+                shape_ok = False
+            else:
+                depth, i, args, cur = 1, connects[0].end(), [], ""
+                while i < len(code) and depth:
+                    ch = code[i]
+                    depth += {"(": 1, ")": -1, "[": 1, "]": -1, "{": 1, "}": -1}.get(ch, 0)
+                    if depth == 1 and ch == ",":
+                        args.append(cur.strip())
+                        cur = ""
+                    elif depth:
+                        cur += ch
+                    i += 1
+                if cur.strip():
+                    args.append(cur.strip())
+                if len(args) != 5 or args[3] != "None" or args[4] != "None":
+                    shape_ok = False
+            # (VEZHA-36 O4b QA) the STARTTLS call is the whole body of that `if let`, is AWAITED and its error is PROPAGATED (`.await?;`): a call whose error is swallowed
+            # (`.await.ok()`, `let _ =`) or that is never polled (no `.await`) satisfied the older, shorter pattern and sends the credentials and the mail in clear
+            if len(re.findall(r"\.\s*starttls\s*\(", code)) != 1 or not re.search(r"if\s+let\s+Mode::StartTls\s*\(\s*\w+\s*\)\s*=\s*mode\s*\{\s*\w+\s*\.\s*starttls\s*\([^;{}]*\)\s*\.\s*await\s*\?\s*;\s*\}", code):
+                shape_ok = False
+            if code.count("Mode::Plain") != 1 or not re.search(r"is_loopback_host\s*\([^)]*\)\s*\{\s*Ok\s*\(\s*Mode::Plain\s*\)", code):
+                shape_ok = False
+            for auth in re.finditer(r"\.\s*auth\s*\(", code):
+                if not re.match(r"\s*DEFAULT_MECHANISMS\s*,", code[auth.end():]):
+                    shape_ok = False
+                # ... and the credentials' answer is propagated too (a swallowed login error sends the mail on an unauthenticated session)
+                depth, i = 1, auth.end()
+                while i < len(code) and depth:
+                    depth += {"(": 1, ")": -1}.get(code[i], 0)
+                    i += 1
+                if not re.match(r"\s*\.\s*await\s*\?\s*;", code[i:]):
+                    shape_ok = False
+            # decision (a): the `accepted` flag is set the instant `send` has returned `Ok` (not before, not never), and the QUIT's grace is a few seconds
+            if not re.search(r"\.\s*send\s*\(\s*envelope\s*,\s*bytes\s*\)\s*\.\s*await\s*\?\s*;\s*accepted\s*\.\s*store\s*\(\s*true\s*,", code):
+                shape_ok = False
+            grace = re.search(r"const\s+QUIT_GRACE\s*:\s*Duration\s*=\s*Duration::from_secs\s*\(\s*(\d+)\s*\)\s*;", code)
+            if not grace or not 1 <= int(grace.group(1)) <= 5:
+                shape_ok = False
+            if not shape_ok:
+                violation(f"{rel}: the transport shape changed: exactly one `connect_tokio1` with no TLS parameters and no local address (`None, None`), one `.starttls(` inside `if let Mode::StartTls(..) = mode`, `Mode::Plain` built once and only behind `is_loopback_host`, `.auth(` only with `DEFAULT_MECHANISMS`, the STARTTLS and AUTH calls awaited with their errors propagated (`.await?;`), `accepted` set right after `send(..).await?` and a QUIT grace of 1 to 5 seconds are the reviewed shape; a new mode of the relay is a decision (update this rule with the review)")
         # a `*_tests` / `tests` module declared without #[cfg(test)] would compile its (unscanned: they are exempt as test files) code into the crate
         for m in re.finditer(r"(#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w*_tests|tests)\s*;", code):
             if not m.group(1):
@@ -537,7 +600,7 @@ for p in packages:
     for dep in p.get("dependencies") or []:
         dname = norm(dep.split(" ")[0])
         if dname == CLIENT and p["name"] not in CLIENT_USERS:
-            violation(f"Cargo.lock: the workspace package '{p['name']}' depends on '{CLIENT}': only vezha-backend and {ME} may")
+            violation(f"Cargo.lock: the workspace package '{p['name']}' depends on '{CLIENT}': only {ME} may (the mail client)")
         if dname == ME and p["name"] not in ADAPTER_USERS:
             violation(f"Cargo.lock: the workspace package '{p['name']}' depends on '{ME}': only vezha-backend may")
 

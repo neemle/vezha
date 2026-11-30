@@ -32,7 +32,7 @@
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/ca.rs
 2 raw-sql-call rust-backend/crates/vezha-backend/src/ca.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/ca.rs
-1 forbidden-crate-use rust-backend/crates/vezha-backend/src/channel_config.rs
+1 layer-edge rust-backend/crates/vezha-backend/src/channel_config.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/client_cert_header.rs
 2 raw-sql-call rust-backend/crates/vezha-backend/src/client_cert_header.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/client_cert_header.rs
@@ -194,8 +194,8 @@
 1 infra-literal-nats rust-backend/crates/vezha-backend/src/terminal_audit_mode.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/terminal_audit_mode.rs
 3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
-5 forbidden-crate-use rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
-4 layer-edge rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
+4 forbidden-crate-use rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
+5 layer-edge rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 3 raw-sql-call rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 3 raw-sql-literal rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 1 forbidden-crate rust-backend/crates/vezha-domain/Cargo.toml

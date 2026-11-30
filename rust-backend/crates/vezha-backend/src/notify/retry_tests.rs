@@ -15,12 +15,13 @@ use uuid::Uuid;
 use super::incident_link::{self, DEFAULT_INCIDENT_LINK_BASE, incident_url_on};
 use super::retry::{self, DeadLetter, FailureClass, RetryPolicy, Sleeper};
 use super::{DeliveryLimits, DeliveryStats, run_with_deps};
+use crate::PgPool;
 use crate::alert_pipeline::wait_until;
+use crate::mail_stub::SmtpConfig;
 use crate::mail_stub::{MailMode, SmtpStub};
 use crate::nats_stub::NatsStub;
 use crate::pg_test_harness::TestDb;
 use crate::telegram_stub::{TelegramMode, TelegramStub};
-use crate::{PgPool, SmtpConfig};
 
 const SUBJECT: &str = "vezha.notification.request";
 
@@ -98,7 +99,7 @@ async fn start(
         sleeper,
         dead_letters,
         client,
-        smtp,
+        crate::mail_stub::mailer_of(smtp),
         bot_token,
     ));
     wait_until("the worker to subscribe", || {

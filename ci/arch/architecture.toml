@@ -613,7 +613,12 @@ note = "the class of a failed send (today's order of lettre's error kinds) and i
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-smtp/src/mailer.rs"
 layer = "adapters"
-note = "SmtpMailer (the transport, the credentials, the connect and total bounds, one connection per send) and DisabledMailer (NotConfigured)"
+note = "SmtpMailer (lettre's connection driven directly: connect, STARTTLS required, auth, send, the QUIT with a grace of its own; the credentials, the connect and total bounds, one connection per send) and DisabledMailer (NotConfigured)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-smtp/src/address.rs"
+layer = "adapters"
+note = "parse_mailbox: the sender's own address parser (lettre's Mailbox), exported so that the backend names no mail library (VEZHA-36 O4b)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/datetime.rs"

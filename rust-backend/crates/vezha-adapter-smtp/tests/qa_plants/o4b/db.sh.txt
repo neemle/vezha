@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# db.sh: the database tier once (8 threads inside the script, bound 7200 s, FLOOR_SLACK=0) against r8o4bq-pg
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/target/r8o4bq-db NO_PROXY=127.0.0.1,localhost,r8o4bq-pg
+export VEZHA_TEST_DATABASE_URL=postgres://postgres@r8o4bq-pg:5432/postgres VEZHA_TEST_DATABASE_ALLOW_REMOTE=1
+LOG=/tmp/o4bq-db.log
+date > $LOG
+cd /wf
+FLOOR_SLACK=${FLOOR_SLACK:-0} VEZHA_CI_DB_TIMEOUT=7200 bash scripts/ci/backend-tests.sh db >> $LOG 2>&1
+echo "rc=$?" >> $LOG
+date >> $LOG

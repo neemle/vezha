@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# gates.sh <tree>: every dependency guard and every self-test of scripts/ci on a tree, rc and the last line of each
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
+TREE=${1:-/wg}
+OUT=${2:-/tmp/o4bq-gates.txt}
+cd "$TREE" || exit 2
+: > "$OUT"
+run() {
+  local name=$1; shift
+  local t0=$(date +%s)
+  local log=/tmp/o4bq-gate-$(echo "$name" | tr ' /' '__').log
+  timeout 1500 "$@" > "$log" 2>&1
+  local rc=$?
+  echo "rc=$rc $(( $(date +%s) - t0 ))s  $name :: $(grep -v '^$' "$log" | tail -1 | cut -c1-120)" >> "$OUT"
+}
+for g in adapter-postgres-deps adapter-nats-deps adapter-redis-deps adapter-keycloak-deps adapter-smtp-deps application-deps domain-deps; do
+  run "check-$g" bash scripts/ci/check-$g.sh
+done
+run "check-adapter-smtp-deps --cargo-tree" bash scripts/ci/check-adapter-smtp-deps.sh --cargo-tree
+run "check-adapter-keycloak-deps --cargo-tree" bash scripts/ci/check-adapter-keycloak-deps.sh --cargo-tree
+run "check-rust-version" bash scripts/ci/check-rust-version.sh
+run "check-toolchain-pin" bash scripts/ci/check-toolchain-pin.sh
+run "check-waiver-scope" bash scripts/ci/check-waiver-scope.sh
+for t in test-domain-deps test-application-deps test-adapter-postgres-deps test-adapter-nats-deps test-adapter-redis-deps test-adapter-keycloak-deps test-adapter-smtp-deps test-toolchain-pin test-baseline-guard test-check-rust-version test-start-postgres test-ci-paths test-ci-guard-calls test-conformance-changes test-agent-tests test-backend-tests test-unused-deps test-audit-gate test-audit-gate-qa test-waiver-scope test-verify-action-pins test-arch-gate test-arch-gate-qa test-arch-gate-qa2 test-arch-gate-tl test-db-capacity; do
+  run "$t" bash scripts/ci/$t.sh
+done
+echo DONE >> "$OUT"

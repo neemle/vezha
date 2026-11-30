@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# lists.sh <tip|main>: the sorted list of every test (ignored ones included) of the workspace: `cargo test --workspace -- --list`
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
+if [ "$1" = tip ]; then
+  cd /wf/rust-backend && export CARGO_TARGET_DIR=/target/r8o4bq-plain
+else
+  mkdir -p /wmain && cd /wmain && tar -xf /j/ref.tar && find /wmain -name '*.rs' -exec touch {} + && cd /wmain/rust-backend && export CARGO_TARGET_DIR=/target/r8o4bq-reflist
+fi
+cargo test --workspace --locked --offline -- --list 2>/dev/null | grep ': test$' | sort > /tmp/o4bq-list-$1.txt
+wc -l < /tmp/o4bq-list-$1.txt > /tmp/o4bq-list-$1.count
+echo DONE >> /tmp/o4bq-list-$1.count

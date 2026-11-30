@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# runner_burn.sh <label-prefix> <n>: the SMTP runner n times under 24 busy loops (3x the CPU quota of the container)
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/target/r8o4bq-run NO_PROXY=127.0.0.1,localhost
+OUT=/tmp/o4bq-runner2.txt
+: > $OUT
+cd /wf
+bash scripts/ci/adapter-smtp-tests.sh > /tmp/o4bq-runner2-warm.log 2>&1
+echo "warm rc=$?" >> $OUT
+pids=""
+for i in $(seq 1 24); do python3 -c 'while True: pass' & pids="$pids $!"; done
+for i in $(seq 1 ${2:-3}); do
+  t0=$(date +%s)
+  bash scripts/ci/adapter-smtp-tests.sh > /tmp/o4bq-runner2-$1$i.log 2>&1
+  rc=$?
+  echo "$1$i rc=$rc $(( $(date +%s) - t0 ))s :: $(grep -E 'adapter-smtp-tests: (OK|FAIL)' /tmp/o4bq-runner2-$1$i.log | cut -c1-100 | tr '\n' '|') $(grep -E '^test .* FAILED' /tmp/o4bq-runner2-$1$i.log | head -2 | tr '\n' ' ')" >> $OUT
+done
+kill $pids 2>/dev/null
+echo DONE >> $OUT

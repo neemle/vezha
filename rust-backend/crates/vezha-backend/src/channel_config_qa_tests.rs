@@ -1,25 +1,51 @@
-//! QA attack on the VEZHA-127 channel validation: the address check against what `send_email`
+//! QA attack on the VEZHA-127 channel validation: the address check against what the mail sender
 //! really does, the Telegram chat ids against what `notify` reads, legacy rows and the body cap.
 
 use super::channel_config::is_mailable_address;
 
-/// What `send_email_within` does with the stored text, up to the network: the untrimmed mailbox
-/// parse of `to`, then the message build (the envelope is derived from the headers there). Returns
-/// the formatted message when the sender gets that far.
+/// What the SMTP adapter does with the stored text, END TO END (VEZHA-36 O4b: the oracle used to be a `lettre` message built here; the
+/// backend names no mail library now, so the oracle is the real `SmtpMailer` sending to the in-process relay): the untrimmed mailbox parse
+/// of `to`, the message build and its checks, the dialogue. Returns the message the relay received (headers, blank line, body) when the
+/// sender gets that far, `None` when it refuses the address before any connection.
 fn sender_message(to: &str) -> Option<Vec<u8>> {
-    use lettre::message::header::ContentType;
-    let from: lettre::message::Mailbox = "Vezha <noreply@vezha.test>".parse().unwrap();
-    let to: lettre::message::Mailbox = to.parse().ok()?;
-    let message = lettre::Message::builder()
-        .from(from)
-        .to(to)
-        .subject("subject")
-        .header(ContentType::TEXT_PLAIN)
-        .body("body".to_string())
-        .ok()?;
-    // the envelope the SMTP transport would use
-    let _ = message.envelope();
-    Some(message.formatted())
+    use vezha_application::{Mail, MailError, MailLimits, MailStage};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        // (a relay that takes an internationalised address: the corpus has IDN recipients, which need SMTPUTF8)
+        let stub = crate::mail_stub::SmtpStub::start_with_smtputf8().await;
+        let mailer = crate::mail_stub::SmtpConfig {
+            host: stub.host().to_string(),
+            port: stub.port(),
+            user: "u".to_string(),
+            pass: "p".to_string(),
+            from: "Vezha <noreply@vezha.test>".to_string(),
+        }
+        .mailer();
+        let mail = Mail {
+            to: to.to_string(),
+            subject: "subject".to_string(),
+            body: "body".to_string(),
+        };
+        let limits = MailLimits {
+            connect_timeout: std::time::Duration::from_secs(2),
+            total_timeout: std::time::Duration::from_secs(5),
+        };
+        match mailer.send(&mail, limits).await {
+            Ok(()) => stub
+                .messages()
+                .into_iter()
+                .next()
+                .map(|message| message.data.into_bytes()),
+            Err(MailError::Failed {
+                stage: MailStage::InvalidFrom | MailStage::InvalidTo | MailStage::BuildMessage,
+                ..
+            }) => None,
+            Err(other) => panic!("the relay should have taken {to:?}: {other:?}"),
+        }
+    })
 }
 
 fn corpus() -> Vec<String> {
@@ -191,6 +217,9 @@ fn every_accepted_address_is_one_the_sender_builds_a_message_for() {
             continue;
         }
         accepted_count += 1;
+        // (VEZHA-36 O4b QA, D2: the adapter REFUSES a header line over 998 octets (`BuildMessage`, `0x00FF000A` for `send-otp`), where lettre wrote
+        // the long `To:` line and the relay decided. The dev's version of this test let a text whose `To:` line passes the limit through as a
+        // known exception; `parse_mailbox` now says no to such a text, so NOTHING the check accepts is refused by the sender any more.)
         let formatted = sender_message(address)
             .unwrap_or_else(|| panic!("accepted but the sender fails on it: {}", show(address)));
         let names = header_names(&formatted);
@@ -219,6 +248,47 @@ fn every_accepted_address_is_one_the_sender_builds_a_message_for() {
         }
     }
     assert!(accepted_count > 40, "{accepted_count}");
+    // D2 (VEZHA-36 O4b QA): the corpus holds display names whose `To:` line passes 998 octets; the check refuses every one of them now
+    // (a name of one unbroken word, which the header writer cannot fold; a name with blanks is folded and sent)
+    let over_long: Vec<&String> = corpus
+        .iter()
+        .filter(|a| {
+            "To: ".len() + a.len() > 998
+                && a.strip_suffix(" <a@x.test>")
+                    .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c == 'N'))
+        })
+        .collect();
+    assert!(
+        !over_long.is_empty(),
+        "the corpus has an over-long display name"
+    );
+    for address in &over_long {
+        assert!(
+            !is_mailable_address(address),
+            "an over-long display name is stored: {}",
+            show(address)
+        );
+    }
+}
+
+/// D2 through the route's own validation: a display name that makes the `To:` line pass 998 octets is refused when the channel is created
+/// (`invalid email address`), not stored and refused at every send (the worker would dead-letter the alert, `send-otp` would answer 500).
+#[test]
+fn a_display_name_that_the_sender_cannot_send_is_refused_when_the_channel_is_created() {
+    use super::channel_config::{Refusal, validate_new_channel};
+    let long = format!("{} <ops@vezha.test>", "N".repeat(1000));
+    assert_eq!(
+        validate_new_channel("Email", Some(&long), "").err(),
+        Some(Refusal::EmailAddress)
+    );
+    let as_config = serde_json::json!({ "email": long }).to_string();
+    assert_eq!(
+        validate_new_channel("Email", None, &as_config).err(),
+        Some(Refusal::EmailConfig)
+    );
+    // the longest one the sender sends is stored, and is mailable
+    let fine = format!("{} <ops@vezha.test>", "N".repeat(900));
+    assert!(validate_new_channel("Email", Some(&fine), "").is_ok());
 }
 
 /// Differential, the other way: nothing the sender reads and the old check accepted is refused,
@@ -300,8 +370,15 @@ fn the_realistic_shapes_the_sender_reads_stay_accepted() {
 #[test]
 fn the_cap_is_exact_on_the_config_built_from_the_address_field() {
     use super::channel_config::{MAX_CONFIG_JSON_BYTES, Refusal, validate_new_channel};
-    // "<N...>" <a@x.test> : two quotes that the config escapes, 10 + 2 bytes of JSON around
-    let address = |fill: usize| format!("\"{}\" <a@x.test>", "N".repeat(fill));
+    // "<N N N...>" <a@x.test> : two quotes that the config escapes, 10 + 2 bytes of JSON around. The name has a blank at every other
+    // position (VEZHA-36 O4b QA, D2: a long name WITHOUT blanks makes a `To:` line past 998 octets that the sender refuses and the
+    // check therefore refuses too; the header writer folds a name with blanks)
+    let address = |fill: usize| {
+        let name: String = (0..fill)
+            .map(|i| if i % 2 == 1 { ' ' } else { 'N' })
+            .collect();
+        format!("\"{name}\" <a@x.test>")
+    };
     let built_len = |fill: usize| {
         serde_json::json!({ "email": address(fill) })
             .to_string()

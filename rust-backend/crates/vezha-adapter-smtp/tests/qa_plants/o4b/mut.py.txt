@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""mut.py <only-prefix-or-all>: one edit per run in /wm, the named tests, restore. Prints a table."""
+import os
+import subprocess
+import sys
+import time
+
+MUT = os.environ.get('MUT_ROOT', '/wm')
+ROOT = MUT + '/rust-backend/crates/'
+AD = ROOT + 'vezha-adapter-smtp/src/'
+BE = ROOT + 'vezha-backend/src/'
+AP = ROOT + 'vezha-application/src/'
+
+ADAPTER_CMD = 'cargo test -p vezha-adapter-smtp --locked --offline --lib --tests -- --include-ignored --test-threads 6'
+APP_CMD = 'cargo test -p vezha-application --locked --offline --lib -- --test-threads 6'
+BACKEND_CMD = ('cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --test-threads 6 '
+               'notify:: mail_composition_tests channel_config verification_mail_guard app_config_tests '
+               'http_characterization_alerts_tests enrolment_otp_tests')
+BACKEND_E2E = ('cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --include-ignored --test-threads 4 '
+               'notify::mail_e2e_tests::')
+
+M = []
+
+
+def m(id_, file, old, new, cmd):
+    M.append((id_, file, old, new, cmd))
+
+
+# ---- adapter
+m('A01-accepted-never-set', AD + 'mailer.rs', 'accepted.store(true, Ordering::SeqCst);', 'let _ = accepted;', ADAPTER_CMD)
+m('A02-quit-grace-unbounded', AD + 'mailer.rs', 'tokio::time::timeout(QUIT_GRACE, connection.abort())', 'tokio::time::timeout(Duration::from_secs(3600), connection.abort())', ADAPTER_CMD)
+m('A03-accepted-before-send', AD + 'mailer.rs', 'connection.send(envelope, bytes).await?;\n        accepted.store(true, Ordering::SeqCst);', 'accepted.store(true, Ordering::SeqCst);\n        connection.send(envelope, bytes).await?;', ADAPTER_CMD)
+m('A04-outer-arm-off', AD + 'mailer.rs', 'Err(_) if accepted.load(Ordering::SeqCst) => {', 'Err(_) if false && accepted.load(Ordering::SeqCst) => {', ADAPTER_CMD)
+m('A05-auth-before-tls', AD + 'mailer.rs',
+  '        if let Mode::StartTls(params) = mode {\n            connection.starttls(params, &hello).await?;\n        }\n        connection\n            .auth(\n                DEFAULT_MECHANISMS,\n                &Credentials::new(s.user.clone(), s.pass.clone()),\n            )\n            .await?;',
+  '        connection\n            .auth(\n                DEFAULT_MECHANISMS,\n                &Credentials::new(s.user.clone(), s.pass.clone()),\n            )\n            .await?;\n        if let Mode::StartTls(params) = mode {\n            connection.starttls(params, &hello).await?;\n        }', ADAPTER_CMD)
+m('A06-starttls-skipped', AD + 'mailer.rs', 'if let Mode::StartTls(params) = mode {\n            connection.starttls(params, &hello).await?;\n        }', 'if let Mode::StartTls(_params) = mode {}', ADAPTER_CMD)
+m('A07-credentials-swapped', AD + 'mailer.rs', 'Credentials::new(s.user.clone(), s.pass.clone())', 'Credentials::new(s.pass.clone(), s.user.clone())', ADAPTER_CMD)
+m('A08-total-bound-dropped', AD + 'mailer.rs', 'limits.total_timeout,\n            self.send_within', 'Duration::from_secs(3600),\n            self.send_within', ADAPTER_CMD)
+m('A09-class-order', AD + 'classify.rs', 'if self.permanent {', 'if self.transient {', ADAPTER_CMD)
+m('A10-loopback-check-off', AD + 'mailer.rs', 'if config::is_loopback_host(&s.host) {', 'if true {', ADAPTER_CMD)
+m('A11-blank-host-configured', AD + 'config.rs', 'let host = host.filter(|h| !h.trim().is_empty())?;', 'let host = host?;', ADAPTER_CMD)
+m('A12-blank-sender-configured', AD + 'config.rs', 'if from.trim().is_empty() {', 'if false {', ADAPTER_CMD)
+m('A13-quoted-from-kept', AD + 'config.rs', "let from = from.trim_matches('\"');", 'let from = from.as_str();', ADAPTER_CMD)
+m('A14a-bcc-added', AD + 'message.rs', '        .to(to)\n', '        .to(to.clone())\n        .bcc(to)\n', ADAPTER_CMD)
+m('A14b-bcc-added-and-verify-blind', AD + 'message.rs', '        .to(to)\n', '        .to(to.clone())\n        .bcc(to)\n', ADAPTER_CMD)  # second edit below
+m('A15-max-line-1998', AD + 'message.rs', 'pub(crate) const MAX_LINE: usize = 998;', 'pub(crate) const MAX_LINE: usize = 1998;', ADAPTER_CMD)
+m('A16-recipient-in-failure-log', AD + 'mailer.rs', 'tracing::warn!(class = class.as_str(), "mail relay: the send failed");', 'tracing::warn!(class = class.as_str(), to = %mail.to, "mail relay: the send failed");', ADAPTER_CMD)
+m('A17-pass-in-debug', AD + 'config.rs', '.field("pass", &"<redacted>")', '.field("pass", &self.pass)', ADAPTER_CMD)
+m('A18-parse-mailbox-trims', AD + 'address.rs', 'let mailbox: Mailbox = text.parse().ok()?;', 'let mailbox: Mailbox = text.trim().parse().ok()?;', ADAPTER_CMD)
+m('A19-ehlo-twice-eof', AD + 'mailer.rs', 'let hello = ClientId::default();', 'let hello = ClientId::Domain("evil.test".to_string());', ADAPTER_CMD)
+m('A20-no-quit-sent', AD + 'mailer.rs', 'tokio::time::timeout(QUIT_GRACE, connection.abort())\n            .await\n            .is_err()', 'tokio::time::timeout(QUIT_GRACE, async { drop(connection) })\n            .await\n            .is_err()', ADAPTER_CMD)
+# ---- application
+m('P01-mail-debug-body', AP + 'mailer.rs', '.field("body_len", &self.body.len())', '.field("body", &self.body)', APP_CMD)
+# ---- backend: facade
+m('B01-truncation-off', BE + 'integration/mail.rs', 'if subject.len() <= MAX_SUBJECT_OCTETS {', 'if true {', BACKEND_CMD)
+m('B02-truncation-990', BE + 'integration/mail.rs', 'pub(crate) const MAX_SUBJECT_OCTETS: usize = 989;', 'pub(crate) const MAX_SUBJECT_OCTETS: usize = 990;', BACKEND_CMD)
+m('B03-truncation-mid-char', BE + 'integration/mail.rs', '    while !subject.is_char_boundary(end) {\n        end -= 1;\n    }\n', '', BACKEND_CMD)
+m('B04-table-build-vs-setup', BE + 'integration/mail.rs', 'MailStage::BuildMessage => 0x00FF000A,', 'MailStage::BuildMessage => 0x00FF000B,', BACKEND_CMD)
+m('B05-table-not-configured-code', BE + 'integration/mail.rs', 'MailError::NotConfigured => ApiError::internal(0x00060009, "SMTP not configured"),', 'MailError::NotConfigured => ApiError::internal(0x0006000A, "SMTP not configured"),', BACKEND_CMD)
+m('B06-subject-in-sent-log', BE + 'integration/mail.rs', 'info!(recipient_domain = %mail_log_recipient(to), "email sent");', 'info!(recipient_domain = %mail_log_recipient(to), subject = %subject, "email sent");', BACKEND_CMD)
+m('B07-address-in-failure-log', BE + 'integration/mail.rs', 'recipient_domain = %mail_log_recipient(to),\n            code = format_args', 'recipient_domain = %to,\n            code = format_args', BACKEND_CMD)
+m('B08-bounds-swapped', BE + 'integration/mail.rs', 'connect_timeout: SMTP_CONNECT_TIMEOUT,\n        total_timeout: smtp_dialogue_timeout(),', 'connect_timeout: smtp_dialogue_timeout(),\n        total_timeout: SMTP_CONNECT_TIMEOUT,', BACKEND_CMD)
+m('B09-mail-for-no-cut', BE + 'integration/mail.rs', 'subject: truncate_subject(subject).to_string(),', 'subject: subject.to_string(),', BACKEND_CMD)
+# ---- backend: worker
+m('B10-prepare-no-is_configured', BE + 'notify.rs', 'if !mailer.is_configured() {', 'if false {', BACKEND_CMD)
+m('B11-notwired-is-network', BE + 'notify.rs', 'MailError::NotWired(_) | MailError::NotConfigured => FailureClass::InvalidRequest,', 'MailError::NotWired(_) | MailError::NotConfigured => FailureClass::Network,', BACKEND_CMD)
+m('B12-backstop-zero', BE + 'notify.rs', 'const MAIL_ATTEMPT_BACKSTOP: Duration = Duration::from_secs(1);', 'const MAIL_ATTEMPT_BACKSTOP: Duration = Duration::from_secs(0);', BACKEND_CMD)
+m('B13-worker-limits-swapped', BE + 'notify.rs', 'connect_timeout: limits.smtp_connect,\n                    total_timeout: limits.delivery,', 'connect_timeout: limits.delivery,\n                    total_timeout: limits.smtp_connect,', BACKEND_CMD)
+m('B14-bound-not-counted', BE + 'notify.rs', 'if failed.bound_hit {', 'if false {', BACKEND_CMD)
+m('B15-worker-logs-subject', BE + 'notify.rs', '                        recipient_domain = %domain,\n                        %user_id,\n                        stage = ?stage,', '                        recipient_domain = %domain,\n                        %user_id,\n                        subject = %subject,\n                        stage = ?stage,', BACKEND_CMD)
+m('B16-worker-logs-address', BE + 'notify.rs', 'info!(recipient_domain = %domain, "email sent");', 'info!(recipient_domain = %domain, to = %email, "email sent");', BACKEND_CMD)
+m('B17-outer-backstop-not-added', BE + 'notify.rs', 'Delivery::Email { .. } => limits.delivery.saturating_add(MAIL_ATTEMPT_BACKSTOP),', 'Delivery::Email { .. } => limits.delivery,', BACKEND_CMD)
+# ---- backend: composition
+m('B18-mailer-twice', BE + 'bootstrap/config.rs', 'let mailer = crate::bootstrap::mail::compose_mailer(smtp);', 'let _extra = crate::bootstrap::mail::compose_mailer(smtp.clone());\n    let mailer = crate::bootstrap::mail::compose_mailer(smtp);', BACKEND_CMD)
+m('B19-notifications-no-mailer', BE + 'bootstrap/modes.rs', 'let mailer = crate::bootstrap::mail::notification_mailer(&env_lookup);', 'let mailer = crate::bootstrap::mail::compose_mailer(None);', BACKEND_CMD)
+m('B20-port-read-from-user', BE + 'bootstrap/mail.rs', 'lookup("SMTP_PORT"),', 'lookup("SMTP_USER"),', BACKEND_CMD)
+m('B21-domain-key-untrimmed', BE + 'verification_mail_guard.rs', 'parse_mailbox(address.trim())?', 'parse_mailbox(address)?', BACKEND_CMD)
+m('B22-mailable-no-parse', BE + 'channel_config.rs', '        && vezha_adapter_smtp::parse_mailbox(address).is_some()\n', '', BACKEND_CMD)
+m('B23-verify-key-untrimmed', BE + 'http/notifications.rs', 'match vezha_adapter_smtp::parse_mailbox(trimmed) {', 'match vezha_adapter_smtp::parse_mailbox(address) {', BACKEND_CMD)
+
+m('B24-alert-evaluator-builds-a-mailer', BE + 'bootstrap/modes.rs', 'info!("AlertEvaluator worker spawned");', 'let _m = crate::bootstrap::mail::notification_mailer(&env_lookup);\n            info!("AlertEvaluator worker spawned");', BACKEND_CMD)
+m('B25-compose-mailer-in-assemble-twice-via-ports', BE + 'bootstrap/config.rs', 'compose_mailer(smtp);\n    let ports', 'compose_mailer(smtp.clone());\n    let _again = crate::bootstrap::mail::compose_mailer(smtp);\n    let ports', BACKEND_CMD)
+
+m('A21-starttls-error-swallowed', AD + 'mailer.rs', 'connection.starttls(params, &hello).await?;', 'let _ = connection.starttls(params, &hello).await;', ADAPTER_CMD)
+m('A22-starttls-never-awaited', AD + 'mailer.rs', 'connection.starttls(params, &hello).await?;', 'let _ = connection.starttls(params, &hello);', ADAPTER_CMD)
+m('A23-send-error-swallowed', AD + 'mailer.rs', 'connection.send(envelope, bytes).await?;', 'connection.send(envelope, bytes).await.ok();', ADAPTER_CMD)
+m('A24-auth-error-swallowed', AD + 'mailer.rs', "            .await?;\n        connection.send(envelope, bytes)", "            .await\n            .ok();\n        connection.send(envelope, bytes)", ADAPTER_CMD)
+m('D01-d2-probe-removed-adapter-tests', AD + 'address.rs', 'build_checked(PROBE_FROM, &probe).ok()?;', 'let _ = &probe;', 'cargo test -p vezha-adapter-smtp --locked --offline --lib -- --test-threads 6')
+m('D02-d2-probe-removed-backend-tests', AD + 'address.rs', 'build_checked(PROBE_FROM, &probe).ok()?;', 'let _ = &probe;', 'cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --test-threads 6 channel_config')
+m('D03-d2-probe-uses-a-different-subject-long', AD + 'address.rs', 'subject: "s".to_string(),\n        body: "b".to_string(),\n    };\n    build_checked', 'subject: "s".to_string(),\n        body: "b".to_string(),\n    };\n    let probe = Mail { to: text.trim().to_string(), ..probe };\n    build_checked', 'cargo test -p vezha-adapter-smtp --locked --offline --lib -- --test-threads 6')
+
+m('B14b-bound-not-counted', BE + 'notify.rs', 'let total = shared.stats.timed_out.fetch_add(1, Ordering::Relaxed) + 1;\n                        error!(\n                            recipient_domain', 'let total = 0u64;\n                        error!(\n                            recipient_domain', BACKEND_CMD)
+DB_CMD ='cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --ignored --test-threads 4 send_otp_without'
+m('B26-send-otp-no-is_configured-db', BE + 'http/notifications.rs', 'if !state.ports.mailer.is_configured() {', 'if false {', DB_CMD)
+
+only = sys.argv[1] if len(sys.argv) > 1 else 'all'
+results = []
+for id_, file, old, new, cmd in M:
+    if only != 'all' and not any(id_.startswith(p) for p in only.split(',')):
+        continue
+    text = open(file, encoding='utf-8').read()
+    if text.count(old) != 1:
+        print('SKIP %s: pattern found %d times' % (id_, text.count(old)), flush=True)
+        results.append((id_, 'NOPATTERN', 0))
+        continue
+    mutated = text.replace(old, new)
+    extra = None
+    if id_.startswith('A14b'):
+        vf = AD + 'message.rs'
+        vtext = mutated
+        o2 = '        if !HEADERS.contains(&name.as_str()) || seen.contains(&name) {\n            return Err(BuildFailure::BuildMessage);\n        }\n        seen.push(name);\n    }\n    if seen.len() != HEADERS.len() {\n        return Err(BuildFailure::BuildMessage);\n    }'
+        n2 = '        seen.push(name);\n    }'
+        assert vtext.count(o2) == 1, 'A14b verify pattern'
+        mutated = vtext.replace(o2, n2)
+    open(file, 'w', encoding='utf-8').write(mutated)
+    t0 = time.time()
+    try:
+        p = subprocess.run(['bash', '-c', 'cd ' + MUT + '/rust-backend && ' + cmd], capture_output=True, text=True, timeout=2400)
+        out = p.stdout + p.stderr
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        out, rc = 'TIMEOUT', 124
+    finally:
+        open(file, 'w', encoding='utf-8').write(text)
+    dt = int(time.time() - t0)
+    failed = [l for l in out.splitlines() if l.startswith('test ') and l.endswith('FAILED')]
+    if 'error[' in out or 'could not compile' in out:
+        verdict = 'BUILD-ERROR'
+    elif rc != 0:
+        verdict = 'KILLED'
+    else:
+        verdict = 'SURVIVED'
+    print('%s %s (%ds) failed=%d %s' % (id_, verdict, dt, len(failed), '; '.join(f[5:-9] for f in failed[:4])), flush=True)
+    if verdict in ('BUILD-ERROR',):
+        print('\n'.join(out.splitlines()[-25:]), flush=True)
+    results.append((id_, verdict, dt))
+print('SUMMARY', sum(1 for r in results if r[1] == 'KILLED'), 'killed', sum(1 for r in results if r[1] == 'SURVIVED'), 'survived', sum(1 for r in results if r[1] not in ('KILLED', 'SURVIVED')), 'other')

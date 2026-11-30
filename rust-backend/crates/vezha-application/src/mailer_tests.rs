@@ -19,6 +19,32 @@ const LIMITS: MailLimits = MailLimits {
     total_timeout: Duration::from_secs(9),
 };
 
+/// VEZHA-36 O4b (QA-F6): a mail printed with `{:?}` (a log line, a panic, an assertion) carries lengths only: the recipient is a third
+/// party's address and the body of a verification mail is its one-time code.
+#[test]
+fn a_mail_never_prints_its_recipient_subject_or_body() {
+    let mail = Mail {
+        to: "victim.person@example.test".to_string(),
+        subject: "Vezha Email Verification".to_string(),
+        body: "Your Vezha verification code is: 481516".to_string(),
+    };
+    for shown in [format!("{mail:?}"), format!("{mail:#?}")] {
+        for secret in [
+            "victim",
+            "example.test",
+            "Verification",
+            "481516",
+            "code is",
+        ] {
+            assert!(!shown.contains(secret), "{secret} reached {shown}");
+        }
+        assert!(shown.contains("to_len: 26"), "{shown}");
+        assert!(shown.contains("body_len: 39"), "{shown}");
+    }
+    let wrapped = Some(mail.clone());
+    assert!(!format!("{wrapped:?}").contains("481516"));
+}
+
 #[test]
 fn the_double_passes_the_mailer_contract() {
     let mailer = RecordingMailer::new();

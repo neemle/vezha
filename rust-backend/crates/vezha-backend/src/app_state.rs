@@ -5,15 +5,6 @@
 use crate::*;
 
 #[derive(Clone)]
-pub(crate) struct SmtpConfig {
-    pub(crate) host: String,
-    pub(crate) port: u16,
-    pub(crate) user: String,
-    pub(crate) pass: String,
-    pub(crate) from: String,
-}
-
-#[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) web_root: PathBuf,
     pub(crate) oidc: Arc<OidcConfig>,
@@ -23,7 +14,6 @@ pub(crate) struct AppState {
     pub(crate) geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     pub(crate) nats_client: Option<async_nats::Client>,
     pub(crate) metrics: Arc<metrics::VezhaMetrics>,
-    pub(crate) smtp_config: Option<SmtpConfig>,
     /// SHA256 (hex lowercase) and byte size of each agent binary in
     /// the downloads directory, keyed by file name.
     pub(crate) agent_binary_checksums: HashMap<String, (String, u64)>,
@@ -100,6 +90,9 @@ pub(crate) struct BusinessAdapters {
     /// The cache of the process (VEZHA-36 O2b): a `RedisCache` when `REDIS_CONNECTION` names a server, a `DisabledCache` when it is
     /// unset. Built ONCE by [`cache_from_addr`](crate::bootstrap::config::cache_from_addr); the embedded gRPC ingress shares it.
     pub(crate) cache: SharedCache,
+    /// The mailer (VEZHA-36 O4b): the SMTP adapter or the disabled one, composed ONCE from `SMTP_*` by `bootstrap::mail::compose_mailer` (the
+    /// `notifications` process composes its own, the same way: it builds no `Ports`).
+    pub(crate) mailer: Arc<dyn vezha_application::Mailer>,
 }
 
 /// The cache port as the call sites hold it: one per process, shared by the HTTP side, the replay guard and the agent loops.
@@ -116,12 +109,14 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         favorites,
         identity,
         cache,
+        mailer,
     } = adapters;
     Arc::new(vezha_application::Ports {
         favorites,
         identity_admin: identity.clone(),
         token_verifier: identity,
         cache,
+        mailer,
         ..vezha_application::Ports::unwired(Arc::new(BackendClock))
     })
 }

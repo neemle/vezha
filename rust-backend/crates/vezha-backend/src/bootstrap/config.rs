@@ -51,7 +51,8 @@ pub(crate) struct AppConfig {
     pub(crate) nats_url: Option<String>,
     /// The NATS key, credentials and TLS settings (VEZHA-210); `nats.url` repeats `nats_url`.
     pub(crate) nats: nats_auth::NatsSettings,
-    pub(crate) smtp: Option<SmtpConfig>,
+    /// `SMTP_*` as the adapter reads them (`SmtpSettings::from_values`): `None` for no mail relay (a blank host or sender included).
+    pub(crate) smtp: Option<vezha_adapter_smtp::SmtpSettings>,
     pub(crate) geoip_path: Option<String>,
     pub(crate) agent_binary_dir: PathBuf,
     /// `PUBLIC_BASE_URL`, validated and normalised (see [`parse_public_base_url`]); `None` when
@@ -155,19 +156,8 @@ impl AppConfig {
     /// before any connection is attempted, exactly as before.
     pub(crate) fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self> {
         let oidc = OidcSettings::from_lookup(lookup)?;
-        let smtp = match (lookup("SMTP_HOST"), lookup("SMTP_FROM")) {
-            (Some(host), Some(from)) => Some(SmtpConfig {
-                host,
-                port: lookup("SMTP_PORT")
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or(587),
-                user: lookup("SMTP_USER").unwrap_or_default(),
-                pass: lookup("SMTP_PASS").unwrap_or_default(),
-                // Docker env files don't strip quotes, so trim them
-                from: from.trim_matches('"').to_string(),
-            }),
-            _ => None,
-        };
+        // (VEZHA-36 O4b: the ONE reader; the quotes of an env file are dropped and a blank host or sender is no relay, in the adapter)
+        let smtp = crate::bootstrap::mail::smtp_settings_from_lookup(lookup);
         let public_base_url = match first_present(lookup, &["PUBLIC_BASE_URL"]) {
             Some(raw) => Some(
                 parse_public_base_url(&raw)
@@ -432,10 +422,13 @@ pub(crate) async fn assemble_app_state_with(
     // The cache is built ONCE here (VEZHA-36 O2b): a `RedisCache` when `REDIS_CONNECTION` names a server, a `DisabledCache` when it is
     // unset. It never waits for Redis (see `cache_from_addr`), and the embedded gRPC ingress takes it from `Ports`.
     let cache = cache_from_addr(redis_addr).await;
+    // The mailer is composed ONCE, here (VEZHA-36 O4b): the SMTP adapter, or the disabled one when there is no relay.
+    let mailer = crate::bootstrap::mail::compose_mailer(smtp);
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
         identity,
         cache,
+        mailer,
     });
     info!(
         issuer = %oidc.issuer_url,
@@ -471,17 +464,6 @@ pub(crate) async fn assemble_app_state_with(
     let vezha_metrics =
         metrics::VezhaMetrics::new_with_mcp(agent_hub.ingest_mode_drops(), mcp.enabled);
     let mcp_metrics = vezha_metrics.mcp.clone();
-
-    let smtp_config = match smtp {
-        Some(cfg) => {
-            info!(host = %cfg.host, from = %cfg.from, "SMTP configured");
-            Some(cfg)
-        }
-        None => {
-            warn!("SMTP env vars not configured; email sending disabled");
-            None
-        }
-    };
 
     let agent_binary_checksums = compute_agent_binary_checksums_in(&agent_binary_dir);
     for (name, (sha, size)) in &agent_binary_checksums {
@@ -521,7 +503,6 @@ pub(crate) async fn assemble_app_state_with(
         geoip_reader,
         nats_client,
         metrics: vezha_metrics,
-        smtp_config,
         agent_binary_checksums,
         agent_binary_dir,
         public_base_url,

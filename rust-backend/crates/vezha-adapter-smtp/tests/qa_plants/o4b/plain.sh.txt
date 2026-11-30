@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# plain.sh: the plain tier exactly as CI runs it, in the container with NO network (lo only) and no VEZHA_TEST_* variable
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/target/r8o4bq-plain
+LOG=/tmp/o4bq-plain.log
+{
+  echo "interfaces: $(ls /sys/class/net | tr '\n' ' ')"
+  echo "VEZHA_TEST_* variables: $(env | grep -c '^VEZHA_TEST_')"
+  date
+} > $LOG
+cd /wf
+FLOOR_SLACK=${FLOOR_SLACK:-0} VEZHA_CI_PLAIN_TIMEOUT=3600 bash scripts/ci/backend-tests.sh plain >> $LOG 2>&1
+echo "rc=$?" >> $LOG
+date >> $LOG

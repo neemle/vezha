@@ -51,6 +51,9 @@ pub(crate) use crate::bootstrap::utility::*;
 pub(crate) use crate::bootstrap::enrolment_ingress::*;
 
 #[allow(unused_imports)]
+pub(crate) use crate::bootstrap::mail::*;
+
+#[allow(unused_imports)]
 pub(crate) use crate::bootstrap::business_api::*;
 
 #[allow(unused_imports)]

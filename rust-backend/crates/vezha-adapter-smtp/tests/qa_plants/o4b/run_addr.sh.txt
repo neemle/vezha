@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
+for TREE in old new; do
+  if [ "$TREE" = old ]; then SRC=/wref; export CARGO_TARGET_DIR=/target/r8o4bq-ref; else SRC=/w; export CARGO_TARGET_DIR=/target/r8o4bq; fi
+  cd $SRC/rust-backend
+  QA_ADDR_CASES=/tmp/o4bq-addr.json QA_ADDR_OUT=/tmp/o4bq-addr-$TREE.jsonl cargo test -p vezha-backend --locked --offline -- --exact notify::qa_o4b_diff_tests::qa_diff_addr 2>&1 | grep -E "test result|panicked|error" | head -5
+done
+python3 - <<'EOF'
+import json
+o=[json.loads(l) for l in open('/tmp/o4bq-addr-old.jsonl')]
+n=[json.loads(l) for l in open('/tmp/o4bq-addr-new.jsonl')]
+assert len(o)==len(n)
+d=[(a,b) for a,b in zip(o,n) if a!=b]
+print('addresses', len(o), 'identical', len(o)-len(d), 'differ', len(d))
+for a,b in d:
+    print('DIFF', json.dumps(a, ensure_ascii=False)[:300], '=>', json.dumps(b, ensure_ascii=False)[:300])
+acc=sum(1 for a in n if a['mailable'])
+print('mailable (new)', acc, 'domain_key some', sum(1 for a in n if a['domain_key']))
+EOF

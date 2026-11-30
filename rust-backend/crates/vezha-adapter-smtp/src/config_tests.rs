@@ -74,11 +74,37 @@ fn the_user_and_the_password_are_empty_when_unset_and_the_sender_loses_its_quote
     assert_eq!(s.from, "Vezha \"the\" <a@b.test>");
 }
 
+/// VEZHA-36 O4b (QA-F5; the test of O4 `an_empty_host_is_still_a_configured_relay_as_today` is FLIPPED): `stack.yml` passes
+/// `SMTP_HOST: ${VEZHA_SMTP_HOST}`, so a deployment without mail has `SMTP_HOST` SET AND EMPTY. That is no relay (the mailer is the
+/// disabled one: `send-otp` answers `0x00060009`, the worker drops the mail), not a relay with no name that fails every send.
 #[test]
-fn an_empty_host_is_still_a_configured_relay_as_today() {
-    // `SMTP_HOST=` (set, empty) is `Some("")` in AppConfig::from_lookup: mail is "on" and every send fails at the relay setup
-    let s = values(Some(""), Some("a@b.test"), None, None, None).expect("configured");
-    assert_eq!(s.host(), "");
+fn a_blank_host_or_sender_is_no_relay() {
+    for blank in ["", " ", "\t", "  \t "] {
+        assert!(
+            values(Some(blank), Some("a@b.test"), None, None, None).is_none(),
+            "host {blank:?}"
+        );
+        assert!(
+            values(Some("mail.test"), Some(blank), None, None, None).is_none(),
+            "sender {blank:?}"
+        );
+    }
+    // the quotes of an env file are dropped before the blank test: a sender that is only quotes is blank too
+    for quoted in ["\"\"", "\" \"", "\""] {
+        assert!(
+            values(Some("mail.test"), Some(quoted), None, None, None).is_none(),
+            "sender {quoted:?}"
+        );
+    }
+    // everything else is still a relay, the text kept as it was written
+    let s = values(Some("mail.test"), Some("\"a@b.test\""), None, None, None).expect("configured");
+    assert_eq!(s.host(), "mail.test");
+    let s = values(Some(" mail.test "), Some("a@b.test"), None, None, None).expect("configured");
+    assert_eq!(
+        s.host(),
+        " mail.test ",
+        "a host with blanks round it is not rewritten here"
+    );
 }
 
 #[test]

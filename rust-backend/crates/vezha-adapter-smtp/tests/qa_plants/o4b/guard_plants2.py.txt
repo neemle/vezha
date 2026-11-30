@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+import subprocess
+ROOT = '/wg'
+AD = ROOT + '/rust-backend/crates/vezha-adapter-smtp/'
+M = AD + 'src/mailer.rs'
+
+
+def guard():
+    p = subprocess.run(['bash', '-c', 'cd %s && bash scripts/ci/check-adapter-smtp-deps.sh' % ROOT], capture_output=True, text=True)
+    return p.returncode, (p.stdout + p.stderr).strip().splitlines()[-1][:150]
+
+
+orig = open(M).read()
+P = [
+    ('P10b starttls error swallowed with .ok() (shape regex satisfied)', 'connection.starttls(params, &hello).await?;', 'connection.starttls(params, &hello).await.ok();'),
+    ('P10c starttls not awaited, no let (shape regex satisfied)', 'connection.starttls(params, &hello).await?;', 'connection.starttls(params, &hello);'),
+    ('P10d auth error swallowed (the auth shape rule only reads the mechanism list)', '            .await?;\n        connection.send(envelope, bytes)', '            .await\n            .ok();\n        connection.send(envelope, bytes)'),
+    ('P10e quit grace made huge', 'const QUIT_GRACE: Duration = Duration::from_secs(2);', 'const QUIT_GRACE: Duration = Duration::from_secs(3600);'),
+]
+for name, a, b in P:
+    assert orig.count(a) == 1, name
+    open(M, 'w').write(orig.replace(a, b))
+    try:
+        rc, tail = guard()
+    finally:
+        open(M, 'w').write(orig)
+    print('%-80s rc=%d %s' % (name, rc, ('RED ' + tail) if rc else 'GREEN'), flush=True)
