@@ -938,8 +938,7 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
         );
     }
     // the reader on planted text: the word is seen on a declaration, a spaced one and one under an attribute
-    let planted =
-        "mod a;\npub(crate) mod b;\npub mod c;\npub(super) mod d;\n#[cfg(test)]\npub(crate) mod e;\n";
+    let planted = "mod a;\npub(crate) mod b;\npub mod c;\npub(super) mod d;\n#[cfg(test)]\npub(crate) mod e;\n";
     assert_eq!(
         visibility_of_items(planted),
         vec![
