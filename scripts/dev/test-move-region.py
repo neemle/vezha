@@ -299,7 +299,7 @@ class Refusals(Tmp):
 
     def test_trait_impl(self):
         text = make("impl Tr for A", ["    fn a(&self) {}", "    fn b(&self) {}"])
-        self.refused(text, ["--at", "b"], "trait impl", sel="impl Tr for A")
+        self.refused(text, ["--at", "b"], "it cannot be split", sel="impl Tr for A")
 
     def test_macro_invocation_member(self):
         text = make("impl A", ["    fn a(&self) {}", "    gen_methods!(x, y);", "    fn b(&self) {}"])
