@@ -1,8 +1,10 @@
 //! VEZHA-36 O1b QA: MEASUREMENTS of the bus against a REAL NATS server through a stoppable TCP proxy (the technique of
 //! `real_nats_startup.rs`): a publisher storm while the server is gone, a paced publisher through a long outage, a link that
-//! flaps for a minute, and a subject longer than the server's control line. Every test is `#[ignore]`d and prints its numbers with
-//! the prefix `QA-O1B` (`cargo test -p vezha-adapter-nats --test qa_o1b_outage -- --ignored --nocapture --test-threads 1`, with
-//! `VEZHA_TEST_NATS_URL` set to a DISPOSABLE server). They are measurements with loose bounds, not part of the runner script.
+//! flaps for a minute, and a subject longer than the server's control line. An EXAMPLE, not a test, on purpose: the real-NATS runner
+//! (`scripts/ci/adapter-nats-tests.sh`) runs every `--tests` target with `--ignored` in parallel against one server, and a 500-task
+//! storm and a minute of flapping are measurements with loose bounds, not gates. Run one scenario at a time against a DISPOSABLE
+//! server: `VEZHA_TEST_NATS_URL=nats://host:4222 cargo run -p vezha-adapter-nats --example qa_o1b_outage -- storm|flap|longsubject`
+//! (a failed bound is a panic; the numbers are printed with the prefix `QA-O1B`).
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -252,8 +254,6 @@ async fn raw_collect(
 }
 
 /// 500 concurrent publishers while the server is gone, for 5 s, each publish bounded by 100 ms; then 1000 per second for 20 s.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "QA measurement: needs VEZHA_TEST_NATS_URL (disposable server)"]
 async fn qa_measure_publishers_while_the_server_is_gone() {
     let (_counts, _guard) = counter();
     let mut proxy = Proxy::reserve().await;
@@ -397,8 +397,6 @@ async fn qa_measure_publishers_while_the_server_is_gone() {
 }
 
 /// The link flaps (1 s up, 1 s down) for 60 s under a paced publisher of 100 per second, each publish bounded by 300 ms.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "QA measurement (62 s): needs VEZHA_TEST_NATS_URL (disposable server)"]
 async fn qa_measure_a_flapping_link_for_a_minute() {
     let (counts, _guard) = counter();
     let mut proxy = Proxy::reserve().await;
@@ -468,8 +466,22 @@ async fn qa_measure_a_flapping_link_for_a_minute() {
 
 /// A subject longer than the server's control line (4096 bytes): what the server does to the connection, and whether the bus
 /// (and a subscription made before) survive it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "QA measurement: needs VEZHA_TEST_NATS_URL (disposable server)"]
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn main() {
+    // one scenario per run: `storm`, `flap` (62 s) or `longsubject`; the numbers are printed with the prefix `QA-O1B`
+    match std::env::args().nth(1).as_deref() {
+        Some("storm") => qa_measure_publishers_while_the_server_is_gone().await,
+        Some("flap") => qa_measure_a_flapping_link_for_a_minute().await,
+        Some("longsubject") => qa_measure_a_subject_longer_than_the_control_line().await,
+        other => {
+            eprintln!(
+                "usage: qa_o1b_outage storm|flap|longsubject (got {other:?}); needs VEZHA_TEST_NATS_URL"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
 async fn qa_measure_a_subject_longer_than_the_control_line() {
     let bus = bus_over(&server_url()).await;
     wait_connected(&bus, Duration::from_secs(5)).await;
