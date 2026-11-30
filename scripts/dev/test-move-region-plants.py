@@ -18,7 +18,7 @@ TEST = os.path.join(HERE, "test-move-region.py")
 
 PLANTS = [
     # the ten of the slice brief
-    ("P01 lexer ignores raw strings", 'elif c in "rbc" and re.match(', 'elif False and c in "rbc" and re.match('),
+    ("P01 lexer ignores raw strings", 'elif c in "rbc" and STRING_PREFIX.match(text, i)', 'elif False and c in "rbc" and STRING_PREFIX.match(text, i)'),
     ("P02 lexer treats ' as a string start", "        elif c == '\"':", "        elif c in ('\"', \"'\"):"),
     ("P03 lexer ignores doc comments", '        if c == "/" and i + 1 < n and text[i + 1] == "/":',
      '        if c == "/" and i + 1 < n and text[i + 1] == "/" and text[i + 2:i + 3] != "/":'),
@@ -60,6 +60,88 @@ PLANTS = [
      "                parts[0] = parts[0]\n"),
     ("P25 a whitespace-only blank line is accepted by --tidy", '                if re.match(r"[ \\t]*\\r?\\n", parts[0]):',
      "                if False:"),
+    # the plants of the G1g QA review: tool mutants the first 206 cases let SURVIVE (M05..M12, M24) and one per fix F1..F9
+    ('P26 comments and blank lines between methods attach to the PREVIOUS method',
+     '        uend = e if shared else incl\n',
+     '        uend = e if shared else incl\n        if not shared:\n            while uend < limit:\n                nl2 = text.find("\\n", uend)\n                nl2 = limit if nl2 < 0 or nl2 + 1 > limit else nl2 + 1\n                if m[uend:nl2].strip():\n                    break\n                uend = nl2\n'),
+    ('P27 the head key drops the where clause',
+     '"head": norm_ws(text[p:op]) if op >= 0 else "",',
+     '"head": norm_ws(re.split(r"\\bwhere\\b", text[p:op])[0]) if op >= 0 else "",'),
+    ('P28 atomic_write adds a final newline',
+     '            fh.write(text)\n            fh.flush()',
+     '            fh.write(text if text.endswith("\\n") else text + "\\n")\n            fh.flush()'),
+    ('P29 the temp file is created in the system temp dir, not beside the target',
+     'suffix=".tmp", dir=d)',
+     'suffix=".tmp", dir=tempfile.gettempdir())'),
+    ('P30 verify-methods ignores `async`',
+     '    raw = raw.replace("\\r\\n", "\\n")\n    info = {}',
+     '    raw = re.sub(r"\\basync\\s+", "", raw.replace("\\r\\n", "\\n"))\n    info = {}'),
+    ('P31 verify-methods ignores the generics of a fn',
+     '    raw = raw.replace("\\r\\n", "\\n")\n    info = {}',
+     '    raw = re.sub(r"(fn \\w+)<[^<>]*>", r"\\1", raw.replace("\\r\\n", "\\n"))\n    info = {}'),
+    ('P32 the order check compares the names only (not the impl head)',
+     '        sb = [(r["head"], r["name"]) for r in before]\n        sa = [(r["head"], r["name"]) for r in after]',
+     '        sb = [r["name"] for r in before]\n        sa = [r["name"] for r in after]'),
+    ('P33 pub(crate) and pub(super) are equal in the strict mode',
+     '        return (r["head"], r["name"], norm_member(r["raw"], loose, drop_vis=vis_drop))',
+     '        return (r["head"], r["name"], norm_member(r["raw"], loose, drop_vis=vis_drop).replace("pub(super)", "pub(crate)"))'),
+    ('P34 only the first 80 characters of a member are compared',
+     '        return (r["head"], r["name"], norm_member(r["raw"], loose, drop_vis=vis_drop))',
+     '        return (r["head"], r["name"], norm_member(r["raw"], loose, drop_vis=vis_drop)[:80])'),
+    ('P35 the last method of a block is not compared (a range off by one)',
+     '        recs.append({"head": head,',
+     '        if i == len(blk["members"]) - 1 and len(blk["members"]) > 3:\n            continue\n        recs.append({"head": head,'),
+    ('P36 --regroup places the groups alphabetically',
+     '    return order\n\n\ndef split_impl_text',
+     '    if regroup:\n        order.sort(key=lambda o: o[0])\n    return order\n\n\ndef split_impl_text'),
+    ('P37 BOM / shebang are not skipped (QA F4)',
+     '    p = 1 if text.startswith("\\ufeff") else 0',
+     '    p = 0'),
+    ('P38 impl attributes are not part of the verify key (QA F5)',
+     '    attrs = prefix_attrs(blk["prefix"])',
+     '    attrs = ""'),
+    ('P39 whitespace inside a literal is normalised again (QA F1)',
+     '        if not il and ch.isspace() and mc.isspace():',
+     '        if ch.isspace() and mc.isspace():'),
+    ('P40 a symlink is replaced, not followed (QA F6)',
+     '    path = os.path.realpath(path)\n',
+     ''),
+    ('P41 the source-changed check is off (QA F6)',
+     '            if now != expect:',
+     '            if False:'),
+    ('P42 unicode identifiers are cut at the first non-ASCII letter (QA F2)',
+     '(?:r#)?(?P<name>[^\\W\\d]\\w*)"  # unicode',
+     '(?:r#)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)"  # unicode'),
+    ('P43 raw strings with more than 5 hashes are not lexed (QA F3)',
+     'STRING_PREFIX = re.compile(r\'(?:br|rb|r|b|c|cr)(#*)"\')',
+     'STRING_PREFIX = re.compile(r\'(?:br|rb|r|b|c|cr)(#{0,5})"\')'),
+    ('P44 the mover writes the SOURCE before the destination (QA F8)',
+     '    write(dest_path, out, expect=existing if os.path.exists(dest_path) else None)\n    write(src_path, new_text, expect=text)\n',
+     '    write(src_path, new_text, expect=text)\n    write(dest_path, out, expect=existing if os.path.exists(dest_path) else None)\n'),
+    ('P45 verify-methods compares two empty states as equal (QA F9)',
+     '    if not b:\n        refuse("the BEFORE state',
+     '    if False:\n        refuse("the BEFORE state'),
+    ('P46 --expect-methods is ignored (QA F9)',
+     'if a.expect_methods is not None and (len(b)',
+     'if False and (len(b)'),
+    ('P47 an internal error exits 1 (a verify-methods difference) (QA F7)',
+     '        sys.exit(3)',
+     '        sys.exit(1)'),
+    ('P48 a non-UTF-8 file is a traceback again (QA F7)',
+     '        raise Refusal("%s is not valid UTF-8 (%s)" % (path, ex.reason))',
+     '        raise'),
+    ('P49 the order file is written AFTER the source (QA F6)',
+     '        try:\n            if a.order_out:\n                atomic_write(a.order_out, "\\n".join(inf["order"]) + "\\n")\n        except OSError as ex:\n            refuse("write failed: %s (nothing was written)" % ex)\n',
+     '        pass\n'),
+    ("P50 the new file made by the mover keeps mkstemp's 0600 (QA F6)",
+     '                os.chmod(tmp, 0o666 & ~um)',
+     '                pass'),
+    ("P51 an `extern \"C\"` item is not recognised again (QA F11)",
+     'extern(?:\\s+\\"_*\\")?|default)\\s+)*)"  # the mask turns',
+     'extern(?:\\s+_+)?|default)\\s+)*)"  # the mask turns'),
+    ("P52 an unclassifiable item that swallows an impl is not refused (QA F11)",
+     'if it["kind"] == "other" and re.search(r"\\bimpl\\b", m[it["start"]:it["end"]]):',
+     'if False:'),
 ]
 
 
@@ -77,16 +159,22 @@ def main():
     print("clean tool:  %s  [exit %d]" % (line, rc))
     bad = 0 if rc == 0 else 1
     with tempfile.TemporaryDirectory(prefix="mrplants-") as td:
-        for name, old, new in PLANTS:
+        todo = []
+        for k, (name, old, new) in enumerate(PLANTS):
             n = src.count(old)
             if n != 1:
                 print("%-70s ERROR: the plant's old text occurs %d times" % (name, n))
                 bad += 1
                 continue
-            path = os.path.join(td, "plant.py")
+            path = os.path.join(td, "plant%d.py" % k)
             with open(path, "w", encoding="utf-8", newline="") as fh:
                 fh.write(src.replace(old, new))
-            rc, line, failed = run(path)
+            todo.append((name, path))
+        # PLANT_JOBS=8 runs the plants side by side (the default is one at a time: the cases spawn processes)
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=int(os.environ.get("PLANT_JOBS", "1"))) as pool:
+            results = list(pool.map(lambda nm_p: run(nm_p[1]), todo))
+        for (name, path), (rc, line, failed) in zip(todo, results):
             red = rc != 0
             print("%-70s %s  %s  first: %s" % (name, "RED  " if red else "GREEN (SURVIVED)", line.split(" tool=")[0], ", ".join(failed[:3])))
             if not red:
