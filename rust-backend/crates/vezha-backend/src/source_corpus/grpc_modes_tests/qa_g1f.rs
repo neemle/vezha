@@ -165,6 +165,14 @@ fn qa_the_services_file_reaches_for_the_environment_clock_network_and_tasks_only
         ("spawn_blocking", 0),
         ("Status::", 0),
         ("Status {", 0),
+        // the certificate mint path: ONE mint, ONE draw of the identity secret, ONE take of the bootstrap token and ONE CA
+        // read per enrolment mint (plant M1, a second `mint_agent_cert` in the same call, was green in both tiers)
+        ("mint_agent_cert(", 1),
+        ("rand::rng()", 1),
+        ("fill_bytes(", 1),
+        ("consume_bootstrap_token(", 1),
+        ("issue_bootstrap_token(", 2),
+        (".ca()", 1),
     ] {
         assert_eq!(
             count(needle),
