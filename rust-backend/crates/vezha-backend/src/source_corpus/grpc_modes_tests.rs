@@ -696,6 +696,16 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
             "grpc_modes/hub_tunnels.rs",
             "async fn companions_with_queued_frames(",
         ),
+        // the config group (the constructors, the viewer counts, the config push, the NATS relay and licence-day setters)
+        // stands in `grpc_modes/hub_config.rs` since G1j (step d5)
+        ("grpc_modes/hub_config.rs", "fn with_flap_limit("),
+        ("grpc_modes/hub_config.rs", "async fn increment_viewers("),
+        (
+            "grpc_modes/hub_config.rs",
+            "async fn push_collection_config(",
+        ),
+        ("grpc_modes/hub_config.rs", "async fn ensure_nats_relay("),
+        ("grpc_modes/hub_config.rs", "async fn stop_nats_relay("),
         // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b), the agent
         // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root since G1f is the
         // tail of its production code, the failure verdict of the bootstrap token (the last production item the

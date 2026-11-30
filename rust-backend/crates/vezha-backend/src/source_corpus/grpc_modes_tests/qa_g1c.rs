@@ -895,11 +895,12 @@ fn qa_the_services_file_makes_no_event_but_the_five_calls_of_the_release_note() 
 
 /// The method files of the AgentHub cut (VEZHA-37 G1h): the `impl AgentHub` blocks of a group, no free item. The
 /// root re-exports none of them by a glob (there is no name to export): `mod hub_x;` and nothing else.
-const HUB_METHOD_FILES: [&str; 4] = [
+const HUB_METHOD_FILES: [&str; 5] = [
     "grpc_modes/hub_publish.rs",
     "grpc_modes/hub_ingest.rs",
     "grpc_modes/hub_commands.rs",
     "grpc_modes/hub_tunnels.rs",
+    "grpc_modes/hub_config.rs",
 ];
 
 /// The glob shadow guard above works from the names a glob-exported child defines. A method file defines NONE: its
@@ -981,6 +982,23 @@ fn qa_the_hub_commands_file_makes_no_event_but_the_two_warnings_of_the_release_n
 #[test]
 fn qa_the_hub_tunnels_file_makes_no_event_but_the_one_warning_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/hub_tunnels.rs", 0, 11, 0, 1);
+}
+
+/// `hub_config.rs` (step d5 of the AgentHub cut, VEZHA-37 G1j): the config group holds ONE event, the `info!` of
+/// `stop_nats_relay` (`NATS relay fully removed`), in no other form. It is below the level of the process-wide warning
+/// capture, so its target is pinned by the whole-call table of this file (a `target:` override changes the skeleton of the
+/// call) and not by a runtime pin.
+#[test]
+fn qa_the_hub_config_file_makes_no_event_but_the_one_info_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_config.rs", 0, 0, 1, 0);
+    assert_events_keep_their_whole_call(
+        "grpc_modes/hub_config.rs",
+        &[(
+            "info!",
+            "info!(%server_id, \"..\")",
+            "NATS relay fully removed",
+        )],
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -547,6 +547,48 @@ fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
     );
 }
 
+/// `grpc_modes/hub_config.rs` (VEZHA-37 G1j, step d5): the config group, 13 methods in two `impl AgentHub` blocks: the
+/// constructors (`new`, the test-only `new_with_flap_limit` and the private `with_flap_limit` that both call), the viewer
+/// counts (`get_viewer_counts` private to the file, `increment_viewers`, `decrement_viewers`), the config push
+/// (`push_collection_config`: the compiler's one `pub(super)` word, named by the tunnel tests of the tree, 4 `E0624` in
+/// the test target; the O1b edit of its NATS call travelled with it) and the NATS relay and licence-day setters.
+/// Nine words are `pub` and one `pub(crate)` exactly as in the root.
+#[test]
+fn qa_the_hub_config_file_has_the_audited_members_and_visibility() {
+    assert_hub_method_file(
+        "grpc_modes/hub_config.rs",
+        2,
+        &[
+            "pub fn new() -> Arc<Self> {",
+            "pub async fn increment_viewers(",
+            "pub async fn decrement_viewers(self: &Arc<Self>, server_id: Uuid, feature: &'static str) {",
+            "pub(super) async fn push_collection_config(&self, server_id: Uuid) {",
+            "pub async fn set_cluster_collectors(&self, server_id: Uuid, collectors: Vec<String>) {",
+            "pub async fn set_nats_for_config(&self, nats: crate::SharedBus) {",
+            "pub async fn set_license_days(&self, server_id: Uuid, days: f64) {",
+            "pub async fn get_license_days(&self, server_id: Uuid) -> Option<f64> {",
+            "pub async fn ensure_nats_relay(",
+            "pub async fn stop_nats_relay(&self, server_id: Uuid) {",
+            "pub(crate) fn new_with_flap_limit(max: usize) -> Arc<Self> {",
+        ],
+        &[
+            "new",
+            "with_flap_limit",
+            "get_viewer_counts",
+            "increment_viewers",
+            "decrement_viewers",
+            "push_collection_config",
+            "set_cluster_collectors",
+            "set_nats_for_config",
+            "set_license_days",
+            "get_license_days",
+            "ensure_nats_relay",
+            "stop_nats_relay",
+            "new_with_flap_limit",
+        ],
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // VEZHA-37 G1h, step d1 (the types that do not wait for O1b): `grpc_modes/hub_types.rs`, `eviction.rs`, `tunnel_guard.rs`
 //
