@@ -302,42 +302,13 @@ async fn a_storm_of_publishes_while_down_neither_blocks_nor_queues_anything() {
     model.stop();
 }
 
+/// Every refusal of an outage is counted, whatever its payload and however many there are. (That the outage is logged as ONE warn a
+/// minute is `connect_tests::a_refused_message_is_counted_every_time_and_logged_once_in_the_window`, a unit test: a thread-local
+/// `tracing` capture in THIS file saw 0 warns in two runs out of three under load, because `tracing` computes the interest of a callsite
+/// from the dispatcher of the thread that reaches it FIRST while only one dispatcher exists, and the other tests of this file reach the
+/// same callsite from threads that have none; a unit test whose own thread is the only one to reach it has no such race.)
 #[tokio::test]
-async fn the_refusals_are_logged_as_one_warn_for_the_whole_outage_and_counted_every_time() {
-    use tracing::field::{Field, Visit};
-    struct DownWarns(Arc<AtomicUsize>);
-    struct Text(String);
-    impl Visit for Text {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
-            }
-        }
-    }
-    impl tracing::Subscriber for DownWarns {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            if *event.metadata().level() != tracing::Level::WARN {
-                return;
-            }
-            let mut text = Text(String::new());
-            event.record(&mut text);
-            if text.0.contains("was refused at once") {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-    let warns = Arc::new(AtomicUsize::new(0));
-    let _guard = tracing::subscriber::set_default(DownWarns(warns.clone()));
+async fn the_refusals_of_an_outage_are_counted_every_time() {
     let (bus, _port) = down_bus().await;
     for n in 0..1000 {
         let outcome = bus
@@ -346,11 +317,6 @@ async fn the_refusals_are_logged_as_one_warn_for_the_whole_outage_and_counted_ev
         assert!(is_down(&outcome));
     }
     assert_eq!(bus.counters().dropped_down, 1000, "counted every time");
-    assert_eq!(
-        warns.load(Ordering::SeqCst),
-        1,
-        "ONE warn for the outage (the rest is counted)"
-    );
 }
 
 /// A request whose connection drops while it WAITS (the publish went out, the server cuts the connection before answering) ends at its

@@ -76,6 +76,29 @@ fn a_slow_consumer_event_is_counted_every_time_and_logged_once_in_the_window() {
     );
 }
 
+/// F3 of the O1b QA (VEZHA-36 O1b integration): the publishes and requests a bus refuses while it is down are counted EVERY time and
+/// the outage is ONE warn a minute (an hour of one telemetry sample a second would be 3600 lines). Only this test reaches the callsite
+/// of that warn in this binary, so the thread-local capture is not exposed to the callsite-interest race of `tracing` that made the same
+/// assertion flaky in an integration test file with several tests that refuse (`tests/failfast_o1b.rs`).
+#[test]
+fn a_refused_message_is_counted_every_time_and_logged_once_in_the_window() {
+    let warns = Arc::new(AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(CountWarns(warns.clone()));
+    let stats = LinkStats::new();
+    assert_eq!(stats.dropped_down(), 0);
+    for n in 0..1000 {
+        stats.note_dropped_down(if n % 2 == 0 { "publish" } else { "request" });
+    }
+    assert_eq!(stats.dropped_down(), 1000, "every refusal is counted");
+    assert_eq!(
+        warns.load(Ordering::SeqCst),
+        1,
+        "one warn for the 1000 refusals (at most one a minute, the rest is held back and reported in the next one)"
+    );
+    // the slow-consumer series is another counter
+    assert_eq!(stats.slow_consumers(), 0);
+}
+
 #[test]
 fn the_other_events_count_nothing_and_say_nothing_and_set_the_flags_the_start_up_reads() {
     let warns = Arc::new(AtomicUsize::new(0));
