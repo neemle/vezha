@@ -370,6 +370,23 @@ pub(crate) fn bus_with_auth(
     ))
 }
 
+/// How long `sync` and `deliver` wait for the STUB to see what the bus sent. The stub is on the loopback, so a healthy wait is a few
+/// milliseconds; the shared `alert_pipeline::wait_until` allows a minute (the evaluator's pipeline under load, VEZHA-228), and under a
+/// plant that stops the bus from sending (the mutation rounds of the O1b QA) 28 tests then ran for more than 60 s before they failed.
+/// Twenty seconds is far above any loaded host's round trip to a loopback socket and a third of the minute.
+const STUB_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn stub_wait(what: &str, mut condition: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < STUB_WAIT {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what} (the stub waits {STUB_WAIT:?})");
+}
+
 /// Publishes `marker` (a plain subject) through `bus`: the tests that wait for "everything published before the marker has reached the
 /// stub" (the messages of one connection reach it in order; the bus has no `flush`: `Client::flush` was only a socket flush anyway).
 pub(crate) async fn publish_marker(bus: &crate::SharedBus, marker: &str) {
@@ -385,7 +402,7 @@ pub(crate) async fn publish_marker(bus: &crate::SharedBus, marker: &str) {
 pub(crate) async fn sync(bus: &crate::SharedBus, stub: &NatsStub) {
     let marker = format!("vezha.marker.{}", uuid::Uuid::new_v4());
     publish_marker(bus, &marker).await;
-    crate::alert_pipeline::wait_until("the marker to reach the stub", || {
+    stub_wait("the marker to reach the stub", || {
         stub.published().iter().any(|p| p.subject == marker)
     })
     .await;
@@ -414,7 +431,7 @@ pub(crate) async fn deliver(
         .subscribe(&vezha_application::SubjectPattern::new(probe.clone()).expect("a subject"))
         .await
         .expect("subscribe the probe");
-    crate::alert_pipeline::wait_until("the subscriptions", || {
+    stub_wait("the subscriptions", || {
         stub.subscriptions().contains(&probe)
     })
     .await;
