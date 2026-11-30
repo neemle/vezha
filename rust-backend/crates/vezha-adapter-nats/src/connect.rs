@@ -17,8 +17,10 @@
 //! and the first PONG). The start-up waits for the FIRST outcome only: connected, or the first attempt failed (a refused port is at
 //! once, a blackholed address or a mute server after `attempt_timeout`), at most [`ConnectPolicy::start_wait`] (the attempt bound plus
 //! a margin), so the process starts within that bound whatever is at the other end and the bus recovers by itself when the server is
-//! there. A publish or a subscribe made while the client is not connected waits for room in the client's command queue exactly as
-//! it does during a reconnect (the call sites bound those waits; `NATS_PUBLISH_BOUND`, the 2 s of the rule announcement).
+//! there. A publish or a request made while the client is not connected (`Pending` before the first connection, `Disconnected` after a
+//! loss) is refused AT ONCE with `BusError::Down` and counted (F3 of the O1b QA; it used to be queued in the client's 2048 slots and
+//! then to block, a request waited its whole deadline); a subscribe is still queued (the client re-establishes it when it reconnects,
+//! and the listeners that start with NATS down must not give up) but waits at most `SUBSCRIBE_DOWN_BOUND` for room in the queue.
 //!
 //! What is NOT retried and is reported at once as an error: an address the client cannot parse, and credentials or TLS material it
 //! cannot use (an unreadable `.creds` file). Those are configuration, not a server that is late.
@@ -142,6 +144,9 @@ impl ConnectPolicy {
 
 /// At most one warn per this long about slow consumers (the rest is counted and reported in the next warn).
 const SLOW_WARN_WINDOW_MS: u64 = 60_000;
+/// At most one warn per this long about the publishes and requests refused because the bus is down (the rest is counted and reported in
+/// the next warn): an outage of an hour with a telemetry sample a second would otherwise write 3600 lines.
+const DOWN_WARN_WINDOW_MS: u64 = 60_000;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -150,10 +155,12 @@ fn now_ms() -> u64 {
 }
 
 /// What the connection's event callback sees and the bus reports: the slow consumers (F2), whether the client has connected, whether the
-/// first attempt has failed.
+/// first attempt has failed, and (F3 of the O1b QA) the messages refused because the bus was down.
 pub(crate) struct LinkStats {
     slow_consumers: AtomicU64,
     slow_gate: AtomicGate,
+    dropped_down: AtomicU64,
+    down_gate: AtomicGate,
     connected_once: AtomicBool,
     attempt_failed: AtomicBool,
 }
@@ -163,6 +170,8 @@ impl LinkStats {
         Self {
             slow_consumers: AtomicU64::new(0),
             slow_gate: AtomicGate::new(),
+            dropped_down: AtomicU64::new(0),
+            down_gate: AtomicGate::new(),
             connected_once: AtomicBool::new(false),
             attempt_failed: AtomicBool::new(false),
         }
@@ -189,6 +198,23 @@ impl LinkStats {
                 subscription = sid,
                 suppressed_since_last = held_back,
                 "a NATS subscription is a slow consumer: its channel is full and the messages that did not fit were DROPPED (at most one such warn a minute; the count is vezha_nats_slow_consumer_total)"
+            );
+        }
+    }
+
+    pub(crate) fn dropped_down(&self) -> u64 {
+        self.dropped_down.load(Ordering::Relaxed)
+    }
+
+    /// A publish or a request refused because the bus is not connected (nothing was queued): counted EVERY time, logged as ONE warn a
+    /// minute with the number held back (`what` is a fixed word of the adapter, never a subject or a payload).
+    pub(crate) fn note_dropped_down(&self, what: &'static str) {
+        self.dropped_down.fetch_add(1, Ordering::Relaxed);
+        if let Some(held_back) = self.down_gate.admit(now_ms(), DOWN_WARN_WINDOW_MS) {
+            warn!(
+                what,
+                suppressed_since_last = held_back,
+                "the NATS bus is not connected: a {what} was refused at once and NOT queued (at most one such warn a minute; the count is vezha_nats_publish_dropped_down_total)"
             );
         }
     }

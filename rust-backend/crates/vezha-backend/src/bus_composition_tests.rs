@@ -308,6 +308,7 @@ async fn the_counters_of_the_bus_reach_the_scrape_and_only_with_a_nats_bus() {
         "vezha_nats_skipped_malformed",
         "vezha_nats_dropped_unopened",
         "vezha_nats_slow_consumer",
+        "vezha_nats_publish_dropped_down",
     ] {
         assert!(
             body.contains(&format!("# TYPE {family} counter")),
@@ -358,6 +359,10 @@ async fn the_counters_of_the_bus_reach_the_scrape_and_only_with_a_nats_bus() {
         "{body}"
     );
     assert!(body.contains("vezha_nats_slow_consumer_total 0"), "{body}");
+    assert!(
+        body.contains("vezha_nats_publish_dropped_down_total 0"),
+        "{body}"
+    );
 }
 
 /// The scrape handler refreshes the NATS series before it encodes (the series are the adapter's totals at the scrape), and the business

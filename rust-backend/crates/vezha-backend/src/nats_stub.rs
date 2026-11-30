@@ -70,6 +70,8 @@ struct Shared {
     /// the "no responders" status message, as a real server does for a client that asked for it
     /// (the real client does, on a server that announces headers).
     no_responders: std::sync::atomic::AtomicBool,
+    /// The tasks of the accepted connections ([`NatsStub::go_away`] aborts them: the server "goes away").
+    conns: Mutex<Vec<tokio::task::AbortHandle>>,
 }
 
 pub(crate) struct NatsStub {
@@ -256,10 +258,16 @@ impl NatsStub {
             port,
             max_payload,
             no_responders: std::sync::atomic::AtomicBool::new(false),
+            conns: Mutex::new(Vec::new()),
         });
         let accept_shared = shared.clone();
         let task = accept_loop(listener, move |stream| {
-            tokio::spawn(serve(accept_shared.clone(), stream));
+            let connection = tokio::spawn(serve(accept_shared.clone(), stream));
+            accept_shared
+                .conns
+                .lock()
+                .unwrap()
+                .push(connection.abort_handle());
         });
         NatsStub {
             shared,
@@ -273,6 +281,15 @@ impl NatsStub {
     /// unanswered.
     pub(crate) fn answer_no_responders(&self) {
         self.shared.no_responders.store(true, Ordering::SeqCst);
+    }
+
+    /// The server goes away (VEZHA-36 O1b integration, F3 of the O1b QA): the port is closed and every connection is cut, for good (the
+    /// stub cannot start again on its port). A client sees the loss at once, its state is `Disconnected` and it retries in vain.
+    pub(crate) fn go_away(&self) {
+        self._task.abort();
+        for connection in self.shared.conns.lock().unwrap().drain(..) {
+            connection.abort();
+        }
     }
 
     /// `nats://127.0.0.1:<port>`, the value of the backend's `NATS_URL`.
@@ -408,6 +425,71 @@ pub(crate) async fn deliver(
         .flatten();
     let _ = sub.unsubscribe().await;
     got
+}
+
+/// A bus that takes `room` publishes and then holds EVERY further call for ever (O1b integration, F3 of the O1b QA): what a CONNECTED
+/// client whose server stopped reading looks like to its callers (the client's queue is full and the next publish waits for room that
+/// never comes). It replaces the former model of these tests, a client that was never connected and held four commands: a bus that is not
+/// connected refuses at once now (`BusError::Down`, `tests/failfast_o1b.rs` of the adapter), so that client would no longer wedge anything.
+/// `subscribe` is refused (nothing in the tests that use it subscribes through it).
+pub(crate) fn wedged_bus(room: usize) -> crate::SharedBus {
+    struct Wedged {
+        room: std::sync::atomic::AtomicUsize,
+    }
+
+    #[tonic::async_trait]
+    impl vezha_application::EventBus for Wedged {
+        async fn publish(
+            &self,
+            _subject: &vezha_application::Subject,
+            _payload: bytes::Bytes,
+        ) -> Result<(), vezha_application::BusError> {
+            let took = self
+                .room
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |room| room.checked_sub(1));
+            if took.is_ok() {
+                return Ok(());
+            }
+            std::future::pending().await
+        }
+
+        async fn request(
+            &self,
+            _subject: &vezha_application::Subject,
+            _payload: bytes::Bytes,
+            _timeout: std::time::Duration,
+        ) -> Result<bytes::Bytes, vezha_application::BusError> {
+            std::future::pending().await
+        }
+
+        async fn subscribe(
+            &self,
+            _pattern: &vezha_application::SubjectPattern,
+        ) -> Result<Box<dyn vezha_application::Subscription>, vezha_application::BusError> {
+            Err(vezha_application::BusError::SubscribeFailed(
+                "the wedged bus of the tests takes no subscription".to_string(),
+            ))
+        }
+    }
+
+    std::sync::Arc::new(Wedged {
+        room: std::sync::atomic::AtomicUsize::new(room),
+    })
+}
+
+/// Returns once `bus` refuses a publish as `Down` (the client has seen its server go away). Call it BEFORE pausing the clock.
+pub(crate) async fn wait_until_down(bus: &crate::SharedBus) {
+    let probe = vezha_application::Subject::new("vezha.marker.down-probe").expect("a subject");
+    for _ in 0..500 {
+        if matches!(
+            bus.publish(&probe, bytes::Bytes::new()).await,
+            Err(vezha_application::BusError::Down(_))
+        ) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the bus never saw its server go away");
 }
 
 /// The disabled bus (`NATS_URL` unset) as a `SharedBus`.

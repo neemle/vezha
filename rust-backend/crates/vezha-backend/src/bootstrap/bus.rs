@@ -47,6 +47,7 @@ impl ComposedBus {
                     skipped_malformed: counters.skipped_malformed,
                     dropped_unopened: counters.dropped_unopened,
                     slow_consumers: counters.slow_consumers,
+                    publish_dropped_down: counters.dropped_down,
                 }
             });
             source

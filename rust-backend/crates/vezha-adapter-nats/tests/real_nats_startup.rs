@@ -20,7 +20,7 @@ use futures_util::StreamExt;
 use tokio::net::TcpStream;
 use uuid::Uuid;
 use vezha_adapter_nats::{ConnectPolicy, NatsConnect, NatsEventBus};
-use vezha_application::{EventBus, Sealer, Subject, SubjectPattern};
+use vezha_application::{BusError, EventBus, Sealer, Subject, SubjectPattern};
 
 const NEEDS: &str =
     "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)";
@@ -140,6 +140,17 @@ async fn wait_connected(bus: &NatsEventBus, within: Duration) -> Duration {
     panic!("the bus was not connected within {within:?}");
 }
 
+async fn wait_not_connected(bus: &NatsEventBus, within: Duration) {
+    let started = Instant::now();
+    while started.elapsed() < within {
+        if !bus.is_connected() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the bus did not see the loss of its connection within {within:?}");
+}
+
 fn fresh(tag: &str) -> String {
     format!("contract.{tag}.{}", Uuid::new_v4().simple())
 }
@@ -242,40 +253,67 @@ async fn real_nats_a_server_that_restarts_mid_run_is_used_again_and_the_subscrip
         b"before"
     );
 
-    // the outage: port closed, every connection cut, for 3 s; a publish every 250 ms must never block
+    // the outage: port closed, every connection cut, for 3 s. F3 of the O1b QA: once the bus has seen the loss (an instant: the server
+    // closes the sockets) a publish is REFUSED at once with `Down` (before: queued in the client's 2048 slots, and blocked when they were
+    // full), counted, and never delivered; a subscribe made meanwhile is queued (the client re-establishes it)
     proxy.stop();
+    wait_not_connected(&bus, Duration::from_secs(3)).await;
     let outage = Instant::now();
     let mut slowest = Duration::ZERO;
+    let mut refused = 0u64;
+    let during = Subject::new(fresh("during")).unwrap();
+    let mut queued_sub = None;
     while outage.elapsed() < Duration::from_secs(3) {
         let started = Instant::now();
-        tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             Duration::from_secs(1),
             bus.publish(&subject, Bytes::from_static(b"lost")),
         )
         .await
-        .expect("a publish during the outage blocked for a second")
-        .expect("queued");
+        .expect("a publish during the outage blocked for a second");
+        assert!(
+            matches!(outcome, Err(BusError::Down(_))),
+            "a publish on a bus that is down is refused at once: {outcome:?}"
+        );
+        refused += 1;
         slowest = slowest.max(started.elapsed());
+        if queued_sub.is_none() {
+            queued_sub = Some(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    bus.subscribe(&SubjectPattern::exact(&during)),
+                )
+                .await
+                .expect("a subscribe during the outage blocked")
+                .expect("a subscribe is queued while the bus is down"),
+            );
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(!bus.is_connected(), "the outage was not seen");
+    assert_eq!(bus.counters().dropped_down, refused);
     proxy.start().await;
     let returned = Instant::now();
     let usable = wait_connected(&bus, Duration::from_secs(8)).await;
     eprintln!(
-        "real_nats_startup: restart mid-run: slowest publish during the outage {slowest:?}, connected {usable:?} after the return ({:?})",
+        "real_nats_startup: restart mid-run: {refused} publishes refused during the outage, slowest {slowest:?}, connected {usable:?} after the return ({:?})",
         returned.elapsed()
     );
     assert!(usable < Duration::from_secs(3), "{usable:?}");
-    assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+    assert!(slowest < Duration::from_millis(50), "{slowest:?}");
 
-    // the subscription made BEFORE the outage hears a message published AFTER it (the client resubscribes), the queued messages of the
-    // outage are not necessarily delivered (core NATS), so the test looks for its own marker
+    // the subscription made BEFORE the outage hears a message published AFTER it (the client resubscribes) and NEVER one of the refused
+    // publishes (nothing was queued: before F3 the first 2048 of them were delivered on the return); the one made DURING it hears too
     let marker = Bytes::from_static(b"after");
     let mut heard = false;
     for _ in 0..20 {
         bus.publish(&subject, marker.clone()).await.unwrap();
         while let Some(message) = next_within(&mut sub, Duration::from_millis(250)).await {
+            assert_ne!(
+                message.payload.as_ref(),
+                b"lost",
+                "a publish that was refused was delivered"
+            );
             if message.payload == marker {
                 heard = true;
                 break;
@@ -289,6 +327,102 @@ async fn real_nats_a_server_that_restarts_mid_run_is_used_again_and_the_subscrip
         heard,
         "the subscription did not come back after the restart"
     );
+    let mut queued_sub = queued_sub.expect("subscribed during the outage");
+    let mut heard_queued = false;
+    for _ in 0..20 {
+        bus.publish(&during, marker.clone()).await.unwrap();
+        if next_within(&mut queued_sub, Duration::from_millis(250))
+            .await
+            .is_some_and(|message| message.payload == marker)
+        {
+            heard_queued = true;
+            break;
+        }
+    }
+    assert!(
+        heard_queued,
+        "a subscribe made while the bus was down was lost"
+    );
+    proxy.stop();
+}
+
+/// F3 of the O1b QA, the storm of the QA's section 5 against the REAL server (the plain version is `tests/failfast_o1b.rs`): with the
+/// server cut, 5000 concurrent publishes (2.4 times the client's 2048 slots) are ALL refused as `Down` within a couple of seconds, the
+/// slowest within a fraction of a second (before: 2048 queued, the rest blocked), the bus counts every one, and when the server returns
+/// NONE of them is delivered (before: the 2048 queued ones arrived, in order, long after they were made) while the bus works again.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
+async fn real_nats_a_storm_of_publishes_while_the_server_is_cut_is_refused_at_once_and_nothing_is_delivered_on_the_return() {
+    let mut proxy = Proxy::reserve().await;
+    proxy.start().await;
+    let (bus, _) = connect(&proxy.url()).await;
+    assert!(bus.is_connected());
+    let prefix = fresh("storm");
+    let subject = Subject::new(format!("{prefix}.x")).unwrap();
+    // a raw subscriber on a connection of its own (straight to the server, not through the proxy) counts what arrives
+    let raw = async_nats::connect(server_url()).await.unwrap();
+    let mut counted = raw.subscribe(format!("{prefix}.>")).await.unwrap();
+    raw.flush().await.unwrap();
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let tally = delivered.clone();
+    tokio::spawn(async move {
+        while counted.next().await.is_some() {
+            tally.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    bus.publish(&subject, Bytes::from_static(b"up")).await.unwrap();
+    let started = Instant::now();
+    while delivered.load(Ordering::SeqCst) < 1 && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(delivered.load(Ordering::SeqCst), 1, "a publish while up arrives");
+
+    proxy.stop();
+    wait_not_connected(&bus, Duration::from_secs(3)).await;
+    let began = Instant::now();
+    let outcomes = tokio::time::timeout(
+        Duration::from_secs(5),
+        futures_util::future::join_all((0..5000).map(|n| {
+            let (bus, subject) = (&bus, subject.clone());
+            async move {
+                let call = Instant::now();
+                let outcome = bus.publish(&subject, Bytes::from(format!("storm {n}"))).await;
+                (outcome, call.elapsed())
+            }
+        })),
+    )
+    .await
+    .expect("the storm blocked: a publish on a bus that is down waited");
+    let took = began.elapsed();
+    let slowest = outcomes.iter().map(|(_, took)| *took).max().unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .all(|(outcome, _)| matches!(outcome, Err(BusError::Down(_)))),
+        "every publish of the storm is refused as Down"
+    );
+    assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+    assert_eq!(bus.counters().dropped_down, 5000);
+    eprintln!(
+        "real_nats_startup: storm: 5000 publishes refused in {took:?} in all, slowest {slowest:?}, counted {}",
+        bus.counters().dropped_down
+    );
+
+    proxy.start().await;
+    let usable = wait_connected(&bus, Duration::from_secs(8)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        delivered.load(Ordering::SeqCst),
+        1,
+        "a publish of the outage was delivered on the return (only the one of the beginning is)"
+    );
+    bus.publish(&subject, Bytes::from_static(b"again")).await.unwrap();
+    let again = Instant::now();
+    while delivered.load(Ordering::SeqCst) < 2 && again.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(delivered.load(Ordering::SeqCst), 2, "the bus works again");
+    eprintln!("real_nats_startup: storm: connected {usable:?} after the return, nothing of the storm delivered");
     proxy.stop();
 }
 

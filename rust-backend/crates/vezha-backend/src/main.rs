@@ -262,6 +262,8 @@ mod nats_calls;
 #[cfg(test)]
 mod nats_command_error_tests;
 #[cfg(test)]
+mod nats_failfast_tests;
+#[cfg(test)]
 mod nats_keyed_tests;
 #[cfg(test)]
 mod nats_o1b_golden_tests;

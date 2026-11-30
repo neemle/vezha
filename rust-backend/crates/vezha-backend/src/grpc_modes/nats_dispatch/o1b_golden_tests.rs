@@ -73,6 +73,61 @@ async fn golden_the_telemetry_sample_is_published_plain_as_the_json_the_evaluato
     assert_eq!(stub.published_on("vezha.telemetry.accepted").len(), 1);
 }
 
+/// O1b integration, F3 of the O1b QA: the telemetry publish of an agent's inbound loop while NATS is DOWN. The bus refuses it at once
+/// (`Down`: nothing queued, nothing waited), so the loop is never held (before: the client's 2048 slots filled and every later publish
+/// waited the whole `NATS_PUBLISH_BOUND` of 2 s, then paused the publishes of the hub), the refusals are COUNTED by the adapter
+/// (`vezha_nats_publish_dropped_down_total`) and the hub's own gate sees no wedged server (`nats_publish_dropped` stays 0: no pause
+/// starts, so the first sample after the server's return is published, not skipped).
+#[tokio::test]
+async fn golden_the_telemetry_publish_while_nats_is_down_is_dropped_counted_and_blocks_nothing() {
+    let stub = NatsStub::start().await;
+    let client = async_nats::connect(stub.url()).await.expect("connect");
+    let adapter = std::sync::Arc::new(vezha_adapter_nats::NatsEventBus::with_sealer(
+        client,
+        std::sync::Arc::new(crate::nats_auth::adapter_sealer::AuthSealer::process_wide()),
+    ));
+    let bus: crate::SharedBus = adapter.clone();
+    stub.go_away();
+    crate::nats_stub::wait_until_down(&bus).await;
+    let already = adapter.counters().dropped_down;
+    let hub = AgentHub::new();
+    let server = server_of("0b1b2b3b-4b5b-4b6b-8b7b-8b9bab0bcb0b");
+    let sample = grpc::TelemetrySample {
+        server_id: server.to_string(),
+        session_id: "sess-down".to_string(),
+        seq: 1,
+        metrics: vec![grpc::MetricPoint {
+            metric_key: "cpu.total_pct".to_string(),
+            labels: HashMap::new(),
+            value: 1.0,
+        }],
+        ..Default::default()
+    };
+    let started = std::time::Instant::now();
+    let mut slowest = std::time::Duration::ZERO;
+    for _ in 0..2000 {
+        let call = std::time::Instant::now();
+        publish_telemetry_to_nats(&hub, &Some(bus.clone()), server, &sample).await;
+        slowest = slowest.max(call.elapsed());
+    }
+    let took = started.elapsed();
+    eprintln!("nats_failfast: 2000 telemetry publishes with NATS down: {took:?} in all, slowest {slowest:?}");
+    assert!(
+        took < std::time::Duration::from_secs(2) && slowest < std::time::Duration::from_millis(250),
+        "the loop was held: {took:?} in all, slowest {slowest:?} (before: 2 s each once the client's queue was full)"
+    );
+    assert_eq!(
+        adapter.counters().dropped_down - already,
+        2000,
+        "every dropped sample is counted"
+    );
+    assert_eq!(
+        hub.tunnel_relay_stats().nats_publish_dropped,
+        0,
+        "a refusal is not a wedged server: the hub's gate starts no pause"
+    );
+}
+
 #[tokio::test]
 async fn golden_the_command_handler_answers_on_the_reply_subject_plain_when_unkeyed_and_sealed_for_the_inbox_when_keyed()
  {

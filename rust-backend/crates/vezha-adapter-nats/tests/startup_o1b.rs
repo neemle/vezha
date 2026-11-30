@@ -332,22 +332,21 @@ async fn an_address_the_client_cannot_parse_is_an_error_at_once_and_names_no_val
 }
 
 #[tokio::test]
-async fn a_bus_with_no_connection_publishes_into_the_queue_and_a_request_ends_at_its_deadline() {
-    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = free.local_addr().unwrap().port();
-    drop(free);
-    let (bus, _) = connect(&format!("nats://127.0.0.1:{port}")).await;
+async fn a_bus_with_no_connection_refuses_a_publish_and_a_request_at_once() {
+    // O1b integration, F3 of the O1b QA: this test pinned the OLD behaviour (a publish queued in the client's slots, a request ended at
+    // its own deadline after 0.6 s); both are refused AT ONCE now (`tests/failfast_o1b.rs` has the rest: the count, the one warn, the
+    // storm, the return of the server)
+    let port = common::Port::reserve();
+    let (bus, _) = connect(&port.url()).await;
     let subject = Subject::new("vezha.telemetry.accepted").unwrap();
-    // the client queues the message for the connection to come (as during a reconnect): the call returns
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        bus.publish(&subject, bytes::Bytes::from_static(b"x")),
-    )
-    .await
-    .expect("a publish is queued, it does not wait for the connection")
-    .expect("queued");
-    // a request needs the connection (its flush): it ends at its own deadline, not before and not much after
     let started = Instant::now();
+    let published = bus
+        .publish(&subject, bytes::Bytes::from_static(b"x"))
+        .await;
+    assert!(
+        matches!(published, Err(BusError::Down(_))),
+        "a publish on a bus that is down is refused: {published:?}"
+    );
     let outcome = bus
         .request(
             &subject,
@@ -355,12 +354,9 @@ async fn a_bus_with_no_connection_publishes_into_the_queue_and_a_request_ends_at
             Duration::from_millis(600),
         )
         .await;
-    assert_eq!(outcome, Err(BusError::Timeout));
+    assert!(matches!(outcome, Err(BusError::Down(_))), "{outcome:?}");
     let took = started.elapsed();
-    assert!(
-        took >= Duration::from_millis(550) && took < Duration::from_millis(1600),
-        "{took:?}"
-    );
+    assert!(took < Duration::from_millis(300), "{took:?}");
 }
 
 /// The deadline of a request is ABSOLUTE and covers the wait for the answer too: a server that takes the subscribe, the flush and the

@@ -108,8 +108,15 @@ fn failure(result: Outcome) -> crate::ApiError {
     }
 }
 
+/// O1b integration, F3 of the O1b QA (`O1b DIFFERENCE`): this test was `a_client_that_cannot_subscribe_fails_with_0x000d0009`. A client
+/// that is gone for good (its server closed the socket and it gave up) is a bus that is NOT CONNECTED, and a request on a bus that is not
+/// connected is refused at once as `Down` before it subscribes anything: the relay answers 502 `0x000D000B` "NATS publish: not
+/// connected ..." (the publish-failed row of the table), where it answered 502 `0x000D0009` "NATS subscribe: ..." from the subscribe
+/// that the closed client refused. The status is the same 502, at once; the code of the subscribe row is pinned by the table test
+/// `nats_failfast_tests::the_relay_error_table_keeps_the_code_of_every_step`, and no production client is ever closed for good
+/// (`max_reconnects(None)`).
 #[tokio::test]
-async fn a_client_that_cannot_subscribe_fails_with_0x000d0009() {
+async fn a_client_that_is_gone_for_good_is_a_502_at_once_with_0x000d000b() {
     let url = scripted_nats(Script {
         close_after_pongs: Some(1),
         ..Script::default()
@@ -126,14 +133,16 @@ async fn a_client_that_cannot_subscribe_fails_with_0x000d0009() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(gone, "the client never closed");
+    let started = std::time::Instant::now();
     let error = failure(command(&nats, HashMap::new()).await);
-    assert_eq!(error.code, 0x000D0009, "{}", error.message);
+    assert_eq!(error.code, 0x000D000B, "{}", error.message);
     assert_eq!(error.status, axum::http::StatusCode::BAD_GATEWAY);
     assert!(
-        error.message.starts_with("NATS subscribe"),
+        error.message.starts_with("NATS publish: not connected"),
         "{}",
         error.message
     );
+    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test]

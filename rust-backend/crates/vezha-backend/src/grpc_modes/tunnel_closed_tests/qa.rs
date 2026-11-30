@@ -5,16 +5,10 @@
 
 use super::*;
 
-/// A NATS client that is never connected and holds four commands at most: after four publishes the
-/// fifth waits for room that never comes (a wedged connection with a full client buffer).
-async fn wedged_client() -> async_nats::Client {
-    async_nats::ConnectOptions::new()
-        .retry_on_initial_connect()
-        .client_capacity(4)
-        .connect("nats://127.0.0.1:1")
-        .await
-        .expect("a client that retries in the background")
-}
+/// The room of the wedged bus: after four publishes the fifth waits for room that never comes (a wedged connection with a full client
+/// buffer). O1b integration (F3 of the O1b QA): this was a client that was never connected and held four commands; a bus that is not
+/// connected refuses at once now, so the wedge is the bus of `nats_stub::wedged_bus` (a connected client whose server stopped reading).
+const ROOM: usize = 4;
 
 /// A NATS client whose connection is gone for good: every publish fails.
 async fn failing_client(stub: &NatsStub) -> async_nats::Client {
@@ -130,7 +124,7 @@ async fn a_wedged_nats_connection_does_not_delay_the_cleanup_and_the_batch_is_bo
     // does not wait on NATS at all (VEZHA-240 TL; QA found it waited up to 2 s inline), and the
     // task itself gives up within its bound.
     let mut rig = rig().await;
-    rig.nats = Some(crate::nats_stub::bus_of(&wedged_client().await));
+    rig.nats = Some(crate::nats_stub::wedged_bus(ROOM));
     let a = rig.connect().await;
     for _ in 0..NATS_SESSIONS_PER_SERVER_MAX {
         rig.ask(&a, &session(), "start-terminal").await;
@@ -180,7 +174,7 @@ async fn a_wedged_nats_connection_does_not_delay_the_cleanup_and_the_batch_is_bo
 async fn a_registration_replacing_a_stream_does_not_wait_for_a_wedged_nats() {
     // (and so the agent's Welcome, which is sent once the stream is registered, is not delayed)
     let mut rig = rig().await;
-    rig.nats = Some(crate::nats_stub::bus_of(&wedged_client().await));
+    rig.nats = Some(crate::nats_stub::wedged_bus(ROOM));
     let old = rig.connect().await;
     for _ in 0..40 {
         rig.ask(&old, &session(), "start-terminal").await;
@@ -213,7 +207,7 @@ async fn while_the_closed_messages_wait_for_nats_no_hub_lock_is_held() {
     // the publish of one server's batch is stuck (a wedged NATS): the hub keeps serving everything
     // else (the batch task holds no registry, it was handed the session ids)
     let mut rig = rig().await;
-    rig.nats = Some(crate::nats_stub::bus_of(&wedged_client().await));
+    rig.nats = Some(crate::nats_stub::wedged_bus(ROOM));
     let (a, other) = (rig.connect().await, rig.connect().await);
     for _ in 0..40 {
         rig.ask(&a, &session(), "start-terminal").await;

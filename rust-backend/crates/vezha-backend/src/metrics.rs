@@ -34,13 +34,15 @@ pub struct VezhaMetrics {
 /// * `vezha_nats_skipped_malformed_total`: messages whose subject or reply subject the port cannot represent (a peer published to
 ///   `x.a.>`), skipped;
 /// * `vezha_nats_dropped_unopened_total`: messages of a sealed subject that did not open (unsigned, bad MAC, stale, replayed);
-/// * `vezha_nats_slow_consumer_total`: events of a subscription that lost messages because its channel was full.
+/// * `vezha_nats_slow_consumer_total`: events of a subscription that lost messages because its channel was full;
+/// * `vezha_nats_publish_dropped_down_total`: publishes and requests refused at once because the bus was not connected (F3 of the O1b QA).
 #[derive(Clone, Default)]
 pub struct NatsMetrics {
     source: Option<NatsTotalsSource>,
     skipped_malformed: Counter<u64, AtomicU64>,
     dropped_unopened: Counter<u64, AtomicU64>,
     slow_consumers: Counter<u64, AtomicU64>,
+    publish_dropped_down: Counter<u64, AtomicU64>,
 }
 
 /// The totals of the NATS bus at one moment (what the scrape stores into the series).
@@ -49,6 +51,7 @@ pub struct NatsTotals {
     pub skipped_malformed: u64,
     pub dropped_unopened: u64,
     pub slow_consumers: u64,
+    pub publish_dropped_down: u64,
 }
 
 /// Where the totals come from: a closure the composition root builds over the adapter (this module may not name an adapter crate: the
@@ -82,6 +85,11 @@ impl NatsMetrics {
             "Slow-consumer events of the NATS subscriptions: a subscription's channel was full and messages were dropped",
             self.slow_consumers.clone(),
         );
+        registry.register(
+            "vezha_nats_publish_dropped_down",
+            "NATS publishes and requests refused at once because the event bus was not connected to the server (nothing was queued)",
+            self.publish_dropped_down.clone(),
+        );
     }
 
     /// Stores the adapter's running totals into the series (called by the scrape before it encodes).
@@ -98,6 +106,10 @@ impl NatsMetrics {
             );
             self.slow_consumers.inner().store(
                 counters.slow_consumers,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.publish_dropped_down.inner().store(
+                counters.publish_dropped_down,
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
@@ -472,7 +484,7 @@ impl VezhaMetrics {
         Self::new_with_bus(ingest_mode_drops, mcp_enabled, None)
     }
 
-    /// [`Self::new_with_mcp`] for a process that holds a NATS bus (VEZHA-36 O1b): with `Some(bus)` the three `vezha_nats_*` counters are
+    /// [`Self::new_with_mcp`] for a process that holds a NATS bus (VEZHA-36 O1b): with `Some(bus)` the four `vezha_nats_*` counters are
     /// registered and read from the adapter at each scrape; with `None` the scrape is the one of a deployment without NATS.
     pub fn new_with_bus(
         ingest_mode_drops: IngestModeDrops,

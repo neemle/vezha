@@ -337,6 +337,20 @@ async fn qa_measure_publishers_while_the_server_is_gone() {
         cpu1 - cpu0
     );
 
+    // F3 of the O1b QA (fixed in the O1b integration): with the server gone a publish is REFUSED at once (`Down`), never queued in the
+    // client's 2048 slots and never waiting (before: 2048 `Ok` and 24 567 timeouts at 100 ms, slowest 105 ms)
+    assert_eq!(ok.load(Ordering::SeqCst), 0, "a publish was queued");
+    assert_eq!(timed_out.load(Ordering::SeqCst), 0, "a publish waited");
+    assert_eq!(
+        failed.load(Ordering::SeqCst) as u64,
+        bus.counters().dropped_down,
+        "every refusal is counted"
+    );
+    assert!(
+        *slowest.lock().unwrap() < Duration::from_millis(100),
+        "the slowest publish of the storm waited"
+    );
+
     // phase 2: paced 1000/s for 20 s
     let ok2 = Arc::new(AtomicUsize::new(0));
     let to2 = Arc::new(AtomicUsize::new(0));
@@ -385,6 +399,16 @@ async fn qa_measure_publishers_while_the_server_is_gone() {
         total_ok,
         got.load(Ordering::SeqCst),
         total_ok as i64 - got.load(Ordering::SeqCst) as i64
+    );
+    // nothing was queued, so nothing of the outage arrives (before F3: 2048 messages, in order)
+    assert_eq!(
+        got.load(Ordering::SeqCst),
+        0,
+        "a message of the outage was delivered"
+    );
+    eprintln!(
+        "QA-O1B refusals counted by the bus: {}",
+        bus.counters().dropped_down
     );
     // the bus is usable again
     bus.publish(&subject, Bytes::from_static(b"again"))

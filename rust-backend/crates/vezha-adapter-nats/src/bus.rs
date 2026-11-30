@@ -5,7 +5,10 @@
 //! * `publish`: the registry says whether the subject is sealed; a sealed payload goes through the injected [`Sealer`]
 //!   (the backend's `nats_auth`), a plain one is not touched. The call returns when the client has QUEUED the message (as
 //!   `Client::publish` does today); it does not flush. [`NatsEventBus::flush`] is there for a shutdown that must not lose the
-//!   queue.
+//!   queue. **While the client is not connected the call is refused at once with `BusError::Down`** (counted in
+//!   [`BusCounters::dropped_down`], one throttled warn a minute): a message queued for a server that may not come back for minutes
+//!   is stale, and the queue (2048 slots) would fill and block every later caller (F3 of the O1b QA). `request` is refused the same
+//!   way; `subscribe` is queued (a standing interest the client re-establishes) with a short bound.
 //! * `subscribe`: the pattern goes to the server as it is (NATS matches it, with its own rules: the port's `SubjectPattern::matches`
 //!   is the same rule, and the real-NATS contract run proves they agree). A [`NatsSubscription`] turns each raw message into a
 //!   `BusMessage`: a subject or reply subject the port cannot represent, and a sealed message that does not open, are SKIPPED and
@@ -50,6 +53,13 @@ const LONGEST_REQUEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// How long an explicit unsubscribe after a request may take: past it the subscriber is dropped (its drop sends the
 /// unsubscribe best-effort), so a wedged connection cannot hold a request past its deadline.
 const UNSUBSCRIBE_GRACE: Duration = Duration::from_secs(1);
+/// The longest a `subscribe` made while the bus is NOT connected waits for room in the client's command queue (2048 slots). A
+/// subscription is a standing interest the client re-establishes when it reconnects, so it is queued and not refused (the listeners
+/// that start with NATS down must not give up); past this the queue is full and the call ends with `BusError::Down` instead of blocking
+/// with the queue.
+const SUBSCRIBE_DOWN_BOUND: Duration = Duration::from_secs(1);
+/// The text of the refusal of a publish or a request while the bus is not connected. No subject, no address, no payload.
+const DOWN_TEXT: &str = "not connected to the NATS server (the message was refused, not queued)";
 /// At most one warn per this long per kind of drop (the rest is counted and reported in the next warn).
 const WARN_WINDOW_MS: u64 = 60_000;
 /// The most of a subject a log line shows (a peer names it).
@@ -111,6 +121,9 @@ pub struct BusCounters {
     /// the client sends one each time a message does not fit). Only a bus made by [`NatsEventBus::connect`] sees the events (it
     /// owns the connect options); a bus built over a client somebody else made reports 0 (F2 of the O1a QA).
     pub slow_consumers: u64,
+    /// Publishes and requests REFUSED because the bus was not connected (F3 of the O1b QA: `BusError::Down` at once, nothing queued).
+    /// Counted for every bus (also one built over somebody else's client: the state is the client's).
+    pub dropped_down: u64,
 }
 
 fn now_ms() -> u64 {
@@ -158,8 +171,9 @@ impl Intake {
         BusCounters {
             skipped_malformed: self.skipped_malformed.load(Ordering::Relaxed),
             dropped_unopened: self.dropped_unopened.load(Ordering::Relaxed),
-            // the connection's, not the intake's: `NatsEventBus::counters` fills it in
+            // the connection's, not the intake's: `NatsEventBus::counters` fills them in
             slow_consumers: 0,
+            dropped_down: 0,
         }
     }
 
@@ -403,8 +417,22 @@ impl NatsEventBus {
     pub fn counters(&self) -> BusCounters {
         BusCounters {
             slow_consumers: self.link.slow_consumers(),
+            dropped_down: self.link.dropped_down(),
             ..self.intake.counters()
         }
+    }
+
+    /// F3 of the O1b QA: while the client is not connected a publish or a request is refused AT ONCE (`Down`, counted, one throttled
+    /// warn a minute) instead of being queued in the client's 2048 slots and then blocking, or waiting its whole deadline. The client's
+    /// state is `Pending` before its first connection and `Disconnected` from the moment it sees the connection go until the
+    /// reconnect has completed; a connection that is dead without the client having noticed (a cut cable: the client's ping interval
+    /// finds it) is still `Connected`, and then the one absolute deadline of the call decides, as before.
+    fn refuse_when_down(&self, what: &'static str) -> Result<(), BusError> {
+        if self.is_connected() {
+            return Ok(());
+        }
+        self.link.note_dropped_down(what);
+        Err(BusError::Down(DOWN_TEXT.to_string()))
     }
 
     /// Waits until everything published so far has been written to the socket (`async-nats` 0.53: the client's own writer is
@@ -462,6 +490,7 @@ impl NatsEventBus {
 #[async_trait]
 impl EventBus for NatsEventBus {
     async fn publish(&self, subject: &Subject, payload: Bytes) -> Result<(), BusError> {
+        self.refuse_when_down("publish")?;
         let wire = self.intake.seal(subject, None, payload);
         self.client
             .publish(subject.as_str().to_owned(), wire)
@@ -475,16 +504,27 @@ impl EventBus for NatsEventBus {
         payload: Bytes,
         timeout: Duration,
     ) -> Result<Bytes, BusError> {
+        self.refuse_when_down("request")?;
         let deadline = deadline_after(timeout);
         self.request_steps(subject, payload, deadline).await
     }
 
     async fn subscribe(&self, pattern: &SubjectPattern) -> Result<Box<dyn Subscription>, BusError> {
-        let subscriber = self
-            .client
-            .subscribe(pattern.as_str().to_owned())
-            .await
-            .map_err(|e| classify::subscribe_error(&e))?;
+        let subscribing = async {
+            self.client
+                .subscribe(pattern.as_str().to_owned())
+                .await
+                .map_err(|e| classify::subscribe_error(&e))
+        };
+        // queued while the bus is down (the client re-establishes it), but never waiting for a full queue for ever
+        let subscriber = if self.is_connected() {
+            subscribing.await?
+        } else {
+            match timeout(SUBSCRIBE_DOWN_BOUND, subscribing).await {
+                Ok(outcome) => outcome?,
+                Err(_) => return Err(BusError::Down(DOWN_TEXT.to_string())),
+            }
+        };
         Ok(Box::new(NatsSubscription::new(
             Box::new(NatsSource(subscriber)),
             self.intake.clone(),

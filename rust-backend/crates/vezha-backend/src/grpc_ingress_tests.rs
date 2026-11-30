@@ -10423,17 +10423,13 @@ async fn a_wedged_nats_connection_does_not_hold_the_agents_inbound_loop() {
     // telemetry stored, no command result, no cleanup at the end of the stream. The publish is
     // bounded now (dropped, counted, the NATS publishes pause) and the loop goes on.
     let world = World::create().await;
-    let wedged = async_nats::ConnectOptions::new()
-        .retry_on_initial_connect()
-        .client_capacity(4)
-        .connect("nats://127.0.0.1:1")
-        .await
-        .expect("a client that retries in the background");
+    // O1b integration (F3 of the O1b QA): the wedge is a bus that takes four publishes and holds the rest (`nats_stub::wedged_bus`); a
+    // client that was never connected refuses at once now (`BusError::Down`) and would wedge nothing
     let ingress = Ingress::start_with(
         &world.app.state,
         IngressOptions {
             geoip: None,
-            nats: Some(crate::nats_stub::bus_of(&wedged)),
+            nats: Some(crate::nats_stub::wedged_bus(4)),
             redis: None,
         },
     )
