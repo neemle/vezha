@@ -365,3 +365,33 @@ async fn a_bus_with_no_connection_publishes_into_the_queue_and_a_request_ends_at
         "{took:?}"
     );
 }
+
+/// The deadline of a request is ABSOLUTE and covers the wait for the answer too: a server that takes the subscribe, the flush and the
+/// publish and never answers ends the request at its own deadline (`Timeout`), not at the end of a fresh wait. The call is bounded by the
+/// test, so a bus that waited longer FAILS here instead of hanging the tier.
+#[tokio::test]
+async fn a_request_nobody_answers_ends_at_its_deadline_and_not_after() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = model_server(listener, Arc::new(Mutex::new(0)));
+    let (bus, _) = connect(&format!("nats://{addr}")).await;
+    assert!(bus.is_connected());
+    let subject = Subject::new("vezha.cmd.11111111-2222-3333-4444-555555555555").unwrap();
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        bus.request(
+            &subject,
+            bytes::Bytes::from_static(b"x"),
+            Duration::from_millis(700),
+        ),
+    )
+    .await
+    .expect("the request outlived its own deadline by seconds: the wait has a deadline of its own");
+    assert_eq!(outcome, Err(BusError::Timeout));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(650) && took < Duration::from_millis(2000),
+        "{took:?}"
+    );
+}
