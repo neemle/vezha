@@ -39,9 +39,7 @@
 1 unmapped-file rust-backend/crates/vezha-backend/src/enrolment_code.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/enrolment_guard.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/enrolment_guard.rs
-6 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes.rs
-3 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes.rs
-3 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes.rs
+1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/agent_frames.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/agent_frames.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/agent_frames.rs
@@ -58,6 +56,9 @@
 7 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
 5 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
+5 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/runtime_state.rs
+3 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/runtime_state.rs
+3 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/runtime_state.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/services.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/services.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/util.rs
