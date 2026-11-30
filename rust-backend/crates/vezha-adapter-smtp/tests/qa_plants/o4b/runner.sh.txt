@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# runner.sh: the SMTP runner (both phases) 3x quiet and 3x under CPU burners; one line per run
+export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/target/r8o4bq-run NO_PROXY=127.0.0.1,localhost
+OUT=/tmp/o4bq-runner.txt
+: > $OUT
+cd /wf
+one() {
+  local label=$1
+  local t0=$(date +%s)
+  bash scripts/ci/adapter-smtp-tests.sh > /tmp/o4bq-runner-$label.log 2>&1
+  local rc=$?
+  echo "$label rc=$rc $(( $(date +%s) - t0 ))s :: $(grep -E 'adapter-smtp-tests: (OK|FAIL)' /tmp/o4bq-runner-$label.log | cut -c1-110 | tr '\n' '|')" >> $OUT
+}
+# warm the build once (not timed)
+bash scripts/ci/adapter-smtp-tests.sh > /tmp/o4bq-runner-warm.log 2>&1
+echo "warm rc=$? $(grep -E 'adapter-smtp-tests: (OK|FAIL)' /tmp/o4bq-runner-warm.log | cut -c1-110 | tr '\n' '|')" >> $OUT
+for i in 1 2 3; do one quiet$i; done
+# burners: 24 busy loops (more than the cores of the container's quota)
+pids=""
+for i in $(seq 1 24); do python3 -c 'while True: pass' & pids="$pids $!"; done
+for i in 1 2 3; do one burn$i; done
+kill $pids 2>/dev/null
+echo DONE >> $OUT

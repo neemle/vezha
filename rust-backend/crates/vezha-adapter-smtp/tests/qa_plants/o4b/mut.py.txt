@@ -90,6 +90,10 @@ m('D01-d2-probe-removed-adapter-tests', AD + 'address.rs', 'build_checked(PROBE_
 m('D02-d2-probe-removed-backend-tests', AD + 'address.rs', 'build_checked(PROBE_FROM, &probe).ok()?;', 'let _ = &probe;', 'cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --test-threads 6 channel_config')
 m('D03-d2-probe-uses-a-different-subject-long', AD + 'address.rs', 'subject: "s".to_string(),\n        body: "b".to_string(),\n    };\n    build_checked', 'subject: "s".to_string(),\n        body: "b".to_string(),\n    };\n    let probe = Mail { to: text.trim().to_string(), ..probe };\n    build_checked', 'cargo test -p vezha-adapter-smtp --locked --offline --lib -- --test-threads 6')
 
+m('B14b-bound-not-counted', BE + 'notify.rs', 'let total = shared.stats.timed_out.fetch_add(1, Ordering::Relaxed) + 1;\n                        error!(\n                            recipient_domain', 'let total = 0u64;\n                        error!(\n                            recipient_domain', BACKEND_CMD)
+DB_CMD ='cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --ignored --test-threads 4 send_otp_without'
+m('B26-send-otp-no-is_configured-db', BE + 'http/notifications.rs', 'if !state.ports.mailer.is_configured() {', 'if false {', DB_CMD)
+
 only = sys.argv[1] if len(sys.argv) > 1 else 'all'
 results = []
 for id_, file, old, new, cmd in M:

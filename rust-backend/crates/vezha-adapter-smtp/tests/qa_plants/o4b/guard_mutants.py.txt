@@ -11,7 +11,13 @@ MUT = [
     ('GM3 send_raw dropped from the rule', '|\\bsend_raw\\b"', '"'),
     ('GM4 test files exempt', 'if os.path.relpath(path, crate_dir).replace(os.sep, "/") != "src/mailer.rs" and re.search(r"\\b(?:Async)?SmtpConnection', 'if in_src and os.path.relpath(path, crate_dir).replace(os.sep, "/") != "src/mailer.rs" and re.search(r"\\b(?:Async)?SmtpConnection'),
     ('GM5 sync SmtpConnection not matched', '\\b(?:Async)?SmtpConnection\\b', '\\bAsyncSmtpConnection\\b'),
+    ('GM6 starttls await? requirement dropped', '\\.\\s*await\\s*\\?\\s*;\\s*\\}", code):', '[^;{}]*;\\s*\\}", code):'),
+    ('GM7 auth await? requirement dropped', 'if not re.match(r"\\s*\\.\\s*await\\s*\\?\\s*;", code[i:]):', 'if False:'),
+    ('GM8 accepted-order rule dropped', 'if not re.search(r"\\.\\s*send\\s*\\(\\s*envelope', 'if False and not re.search(r"\\.\\s*send\\s*\\(\\s*envelope'),
+    ('GM9 grace rule dropped', 'if not grace or not 1 <= int(grace.group(1)) <= 5:', 'if False:'),
 ]
+if __import__('sys').argv[1:]:
+    MUT = [m for m in MUT if m[0].split()[0] in __import__('sys').argv[1:]]
 for name, old, new in MUT:
     if text.count(old) != 1:
         print(name, 'PATTERN', text.count(old))

@@ -3,9 +3,8 @@ export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/b
 export CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
 OUT=/tmp/o4bq-release.txt
 : > $OUT
-( cd /wref/rust-backend && CARGO_TARGET_DIR=/target/r8o4bq-relmain cargo build --release -p vezha-backend --locked --offline > /tmp/o4bq-relmain.log 2>&1; echo "main rc=$?" >> $OUT ) &
-( cd /wg/rust-backend && CARGO_TARGET_DIR=/target/r8o4bq-rel cargo build --release -p vezha-backend --locked --offline > /tmp/o4bq-rel.log 2>&1; echo "tip rc=$?" >> $OUT ) &
-wait
+( cd /wref/rust-backend && CARGO_TARGET_DIR=/target/r8o4bq-relmain cargo build --release -p vezha-backend --locked --offline > /tmp/o4bq-relmain.log 2>&1; echo "main rc=$?" >> $OUT )
+( cd /wf/rust-backend && CARGO_TARGET_DIR=/target/r8o4bq-rel cargo build --release -p vezha-backend --locked --offline > /tmp/o4bq-rel.log 2>&1; echo "tip rc=$?" >> $OUT )
 ls -l /target/r8o4bq-relmain/release/vezha-backend /target/r8o4bq-rel/release/vezha-backend >> $OUT
 for t in relmain rel; do
   b=/target/r8o4bq-$t/release/vezha-backend
@@ -40,8 +39,8 @@ for c in rows[-6:]:
 print('total symbol bytes main %d tip %d delta %+d' % (sum(a.values()), sum(b.values()), sum(b.values()) - sum(a.values())))
 EOF
 cd /wref/rust-backend && echo "== cargo tree -i lettre (main)" >> $OUT && CARGO_TARGET_DIR=/target/r8o4bq-relmain cargo tree -p vezha-backend --locked --offline -i lettre >> $OUT 2>&1
-cd /wg/rust-backend && echo "== cargo tree -i lettre (tip)" >> $OUT && CARGO_TARGET_DIR=/target/r8o4bq-rel cargo tree -p vezha-backend --locked --offline -i lettre >> $OUT 2>&1
-for t in main:/wref tip:/wg; do
+cd /wf/rust-backend && echo "== cargo tree -i lettre (tip)" >> $OUT && CARGO_TARGET_DIR=/target/r8o4bq-rel cargo tree -p vezha-backend --locked --offline -i lettre >> $OUT 2>&1
+for t in main:/wref tip:/wf; do
   n=${t%%:*}; d=${t##*:}
   cd $d/rust-backend
   cargo tree -p vezha-backend --locked --offline -e normal,build --prefix none 2>/dev/null | sed 's/ (.*//' | sort -u > /tmp/o4bq-tree-$n.txt
