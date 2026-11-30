@@ -486,15 +486,30 @@ for path in source_files(crate_dir):
                     args.append(cur.strip())
                 if len(args) != 5 or args[3] != "None" or args[4] != "None":
                     shape_ok = False
-            if len(re.findall(r"\.\s*starttls\s*\(", code)) != 1 or not re.search(r"if\s+let\s+Mode::StartTls\s*\(\s*\w+\s*\)\s*=\s*mode\s*\{\s*\w+\s*\.\s*starttls\s*\(", code):
+            # (VEZHA-36 O4b QA) the STARTTLS call is the whole body of that `if let`, is AWAITED and its error is PROPAGATED (`.await?;`): a call whose error is swallowed
+            # (`.await.ok()`, `let _ =`) or that is never polled (no `.await`) satisfied the older, shorter pattern and sends the credentials and the mail in clear
+            if len(re.findall(r"\.\s*starttls\s*\(", code)) != 1 or not re.search(r"if\s+let\s+Mode::StartTls\s*\(\s*\w+\s*\)\s*=\s*mode\s*\{\s*\w+\s*\.\s*starttls\s*\([^;{}]*\)\s*\.\s*await\s*\?\s*;\s*\}", code):
                 shape_ok = False
             if code.count("Mode::Plain") != 1 or not re.search(r"is_loopback_host\s*\([^)]*\)\s*\{\s*Ok\s*\(\s*Mode::Plain\s*\)", code):
                 shape_ok = False
             for auth in re.finditer(r"\.\s*auth\s*\(", code):
                 if not re.match(r"\s*DEFAULT_MECHANISMS\s*,", code[auth.end():]):
                     shape_ok = False
+                # ... and the credentials' answer is propagated too (a swallowed login error sends the mail on an unauthenticated session)
+                depth, i = 1, auth.end()
+                while i < len(code) and depth:
+                    depth += {"(": 1, ")": -1}.get(code[i], 0)
+                    i += 1
+                if not re.match(r"\s*\.\s*await\s*\?\s*;", code[i:]):
+                    shape_ok = False
+            # decision (a): the `accepted` flag is set the instant `send` has returned `Ok` (not before, not never), and the QUIT's grace is a few seconds
+            if not re.search(r"\.\s*send\s*\(\s*envelope\s*,\s*bytes\s*\)\s*\.\s*await\s*\?\s*;\s*accepted\s*\.\s*store\s*\(\s*true\s*,", code):
+                shape_ok = False
+            grace = re.search(r"const\s+QUIT_GRACE\s*:\s*Duration\s*=\s*Duration::from_secs\s*\(\s*(\d+)\s*\)\s*;", code)
+            if not grace or not 1 <= int(grace.group(1)) <= 5:
+                shape_ok = False
             if not shape_ok:
-                violation(f"{rel}: the transport shape changed: exactly one `connect_tokio1` with no TLS parameters and no local address (`None, None`), one `.starttls(` inside `if let Mode::StartTls(..) = mode`, `Mode::Plain` built once and only behind `is_loopback_host`, and `.auth(` only with `DEFAULT_MECHANISMS` are the reviewed shape; a new mode of the relay is a decision (update this rule with the review)")
+                violation(f"{rel}: the transport shape changed: exactly one `connect_tokio1` with no TLS parameters and no local address (`None, None`), one `.starttls(` inside `if let Mode::StartTls(..) = mode`, `Mode::Plain` built once and only behind `is_loopback_host`, `.auth(` only with `DEFAULT_MECHANISMS`, the STARTTLS and AUTH calls awaited with their errors propagated (`.await?;`), `accepted` set right after `send(..).await?` and a QUIT grace of 1 to 5 seconds are the reviewed shape; a new mode of the relay is a decision (update this rule with the review)")
         # a `*_tests` / `tests` module declared without #[cfg(test)] would compile its (unscanned: they are exempt as test files) code into the crate
         for m in re.finditer(r"(#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w*_tests|tests)\s*;", code):
             if not m.group(1):

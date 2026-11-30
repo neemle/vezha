@@ -995,7 +995,7 @@ connection in `src/mailer.rs` (ONE `connect_tokio1` whose TLS-parameters and loc
 another crate's file may name the loopback switch only when cargo builds it for tests only (a crate-level `tests/` target or a module declared under
 `#[cfg(test)]`, whatever its name). `check-ci-guards.sh` runs it (item 13c) in every Rust job and item 14 holds its row; `check-adapter-smtp-deps.sh --cargo-tree` is the
 same rule against the resolved graph (it also compares the features cargo resolves for `lettre` in the adapter's and the backend's graph);
-`scripts/ci/test-adapter-smtp-deps.sh` is its self-test (228 planted evasions on a copy; one of the thirteen split steps of `ci.yml`, item 15 holds it). The
+`scripts/ci/test-adapter-smtp-deps.sh` is its self-test (234 planted evasions on a copy; one of the thirteen split steps of `ci.yml`, item 15 holds it). The
 adapter's tests that open a socket (`tests/*.rs`, against a recording SMTP server the tests start themselves and, in `qa_o4_*.rs`, against an independent
 python relay, `tests/fixtures/qa_relay.py`, with `python3` on PATH) are `#[ignore]`d and run by `scripts/ci/adapter-smtp-tests.sh`, which fails unless the
 number that passed is the number the binaries list; since O4b the same runner also runs the backend's end-to-end mail tests (`notify::mail_e2e_tests` of

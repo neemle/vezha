@@ -674,6 +674,25 @@ check "ClientId through a brace import" red "says 'ClientId'"
 reset
 printf 'fn t() { let _ = SmtpTransport::builder_dangerous("h"); }\n' >>"$d/src/mailer.rs"
 check "the blocking transport" red "SmtpTransport"
+# (VEZHA-36 O4b QA) the calls of the dialogue are AWAITED and their errors PROPAGATED: a swallowed or never polled STARTTLS sends the credentials in clear
+reset
+sed -i 's|connection.starttls(params, &hello).await?;|connection.starttls(params, \&hello).await.ok();|' "$d/src/mailer.rs"
+check "STARTTLS with its error swallowed (.await.ok())" red "transport shape"
+reset
+sed -i 's|connection.starttls(params, &hello).await?;|connection.starttls(params, \&hello);|' "$d/src/mailer.rs"
+check "STARTTLS never awaited" red "transport shape"
+reset
+python3 -c 'import sys; p = sys.argv[1]; s = open(p).read(); a = "            .await?;\n        connection.send(envelope, bytes)"; assert a in s; open(p, "w").write(s.replace(a, "            .await\n            .ok();\n        connection.send(envelope, bytes)"))' "$d/src/mailer.rs"
+check "AUTH with its error swallowed" red "transport shape"
+reset
+python3 -c 'import sys; p = sys.argv[1]; s = open(p).read(); a = "connection.send(envelope, bytes).await?;\n        accepted.store(true, Ordering::SeqCst);"; assert a in s; open(p, "w").write(s.replace(a, "accepted.store(true, Ordering::SeqCst);\n        connection.send(envelope, bytes).await?;"))' "$d/src/mailer.rs"
+check "the accepted flag set BEFORE the send (decision (a))" red "transport shape"
+reset
+sed -i 's|Duration::from_secs(2);|Duration::from_secs(3600);|' "$d/src/mailer.rs"
+check "a QUIT grace of an hour" red "transport shape"
+reset
+sed -i 's|Duration::from_secs(2);|Duration::from_secs(5);|' "$d/src/mailer.rs"
+check "a QUIT grace of five seconds stays legal" green
 # (VEZHA-36 O4b QA) a second door in ANOTHER file: the shape rule reads src/mailer.rs only
 reset
 printf 'async fn t(h: &str, hello: &lettre::transport::smtp::extension::ClientId) { let _ = lettre::transport::smtp::client::AsyncSmtpConnection::connect_tokio1((h, 25u16), None, hello, None, None).await; }\n' >>"$d/src/address.rs"
