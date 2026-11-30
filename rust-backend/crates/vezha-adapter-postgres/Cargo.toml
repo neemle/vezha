@@ -15,8 +15,9 @@ license.workspace = true
 # ci/baselines/banned-crates.txt). TLS: none, as the backend today (`NoTls`; the connection string says `sslmode=disable`).
 #
 # The crate holds the pool, the error mapping and the transaction helper (PG0b) and, since PG1, the declared tables
-# (`src/schema.rs`) and the first repository, the process favourites (`src/favorites.rs`), which implements the application's
-# `ProcessFavorites` port.
+# (`src/schema.rs`) and the repositories: the process favourites (`src/favorites.rs`, PG1) and, since PG2a, the cluster
+# directory (`src/clusters.rs`), which implement the application's `ProcessFavorites` and `ClusterDirectory` ports; `PgRepositories`
+# (`src/repositories.rs`) builds them over ONE pool.
 
 [dependencies]
 diesel = { version = "=2.4.0", default-features = false, features = ["postgres_backend", "time", "uuid", "serde_json", "32-column-tables"] }
