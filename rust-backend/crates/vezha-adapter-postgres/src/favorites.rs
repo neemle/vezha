@@ -5,7 +5,7 @@
 //!
 //! | method | before (backend, tokio-postgres) | here (diesel DSL) |
 //! |---|---|---|
-//! | `cluster_owner` | `SELECT owner_id FROM clusters WHERE id = $1` | `clusters.find(id).select(owner_id)`, `optional` |
+//! | `cluster_owner` | `SELECT owner_id FROM clusters WHERE id = $1` | moved to the cluster directory at PG2a (`clusters.rs`, `PgClusterDirectory::owner`): a read of another aggregate |
 //! | `list` | `SELECT id, user_id, cluster_id, cmdline_pattern, display_name, created_at FROM process_favorites WHERE cluster_id = $1 ORDER BY created_at ASC` | the same, one filter, one `order(created_at.asc())` |
 //! | `create` | the duplicate `SELECT id .. WHERE cluster_id = $1 AND cmdline_pattern = $2 LIMIT 1`, then ONE statement: `WITH ins AS (INSERT .. ON CONFLICT DO NOTHING RETURNING ..), audit AS (INSERT INTO audit_log .. SELECT .. FROM ins) SELECT count(*) FROM ins`, then `SELECT .. FROM process_favorites WHERE id = $1` | ONE transaction: the same duplicate select, the insert (`on_conflict_do_nothing()`, no conflict target: it works with or without the unique index, VEZHA-135) with `RETURNING` of the whole row (the third statement is no longer needed), and, only when the insert wrote a row, the audit insert |
 //! | `ownership` | `SELECT pf.user_id, pf.cluster_id FROM process_favorites pf WHERE pf.id = $1` | `find(id).select((user_id, cluster_id))`, `optional` |
@@ -37,11 +37,11 @@ use vezha_application::{
 };
 use vezha_domain::datetime::{self, Timestamp};
 
+use crate::call::{checkout, finish};
 use crate::config::PgConfig;
 use crate::error::RepoError;
-use crate::gate::CallerClass;
-use crate::pool::{Conn, PgPool, PooledConn};
-use crate::schema::{audit_log, clusters, process_favorites};
+use crate::pool::{Conn, PgPool};
+use crate::schema::{audit_log, process_favorites};
 use crate::tx::{TxOptions, set_local_timeouts};
 
 /// A stored favourite as the database returns it.
@@ -133,40 +133,12 @@ impl PgProcessFavorites {
     pub fn lazy(config: &PgConfig) -> Result<Self, RepoError> {
         Ok(Self::new(PgPool::build(config)?))
     }
-
-    /// A connection for a standard caller, refused as the port's error.
-    async fn connection(&self) -> Result<PooledConn, PortError> {
-        self.pool
-            .get_as(CallerClass::Standard)
-            .await
-            .map_err(PortError::from)
-    }
-}
-
-/// Ends a call: a connection that the error says is unusable (closed, an aborted transaction) is thrown away, not given back
-/// to the pool; the error leaves as the port's.
-fn finish<T>(mut conn: PooledConn, result: Result<T, RepoError>) -> Result<T, PortError> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            if error.condemns_the_connection() {
-                conn.condemn();
-            }
-            Err(error.into())
-        }
-    }
 }
 
 #[async_trait]
 impl ProcessFavorites for PgProcessFavorites {
-    async fn cluster_owner(&self, cluster: Uuid) -> Result<Option<Uuid>, PortError> {
-        let mut conn = self.connection().await?;
-        let result = owner_of(&mut conn, cluster).await;
-        finish(conn, result)
-    }
-
     async fn list(&self, cluster: Uuid) -> Result<Vec<ProcessFavorite>, PortError> {
-        let mut conn = self.connection().await?;
+        let mut conn = checkout(&self.pool).await?;
         let result = favorites_of(&mut conn, cluster).await;
         finish(conn, result)
     }
@@ -176,13 +148,13 @@ impl ProcessFavorites for PgProcessFavorites {
         new: NewProcessFavorite,
         client_ip: Option<&str>,
     ) -> Result<CreateOutcome, PortError> {
-        let mut conn = self.connection().await?;
+        let mut conn = checkout(&self.pool).await?;
         let result = create_favorite(&mut conn, &new, client_ip).await;
         finish(conn, result)
     }
 
     async fn ownership(&self, favorite: Uuid) -> Result<Option<FavoriteOwnership>, PortError> {
-        let mut conn = self.connection().await?;
+        let mut conn = checkout(&self.pool).await?;
         let result = ownership_of(&mut conn, favorite).await;
         finish(conn, result)
     }
@@ -193,19 +165,10 @@ impl ProcessFavorites for PgProcessFavorites {
         actor: Uuid,
         client_ip: Option<&str>,
     ) -> Result<bool, PortError> {
-        let mut conn = self.connection().await?;
+        let mut conn = checkout(&self.pool).await?;
         let result = delete_favorite(&mut conn, favorite, actor, client_ip).await;
         finish(conn, result)
     }
-}
-
-async fn owner_of(conn: &mut Conn, cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
-    Ok(clusters::table
-        .find(cluster)
-        .select(clusters::owner_id)
-        .first::<Uuid>(conn)
-        .await
-        .optional()?)
 }
 
 async fn favorites_of(conn: &mut Conn, cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {

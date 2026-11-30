@@ -20,11 +20,11 @@ use diesel::sql_types::{BigInt, Text};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use uuid::Uuid;
 use vezha_adapter_postgres::{
-    PgConfig, PgProcessFavorites, RepoError as AdapterError, Unavailable,
+    PgConfig, PgProcessFavorites, PgRepositories, RepoError as AdapterError, Unavailable,
 };
 use vezha_application::testing::FavoritesFixture;
 use vezha_application::{
-    CreateOutcome, NewProcessFavorite, ProcessFavorites, RepoError as PortError,
+    ClusterDirectory, CreateOutcome, NewProcessFavorite, ProcessFavorites, RepoError as PortError,
 };
 
 const SECRET: &str = "hunter2-qa-secret";
@@ -293,7 +293,7 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
     // the fixture holds its own connection and so does `admin`: the baseline the pools are counted against
     let base = sessions(&mut admin, &name).await;
 
-    let lazy = PgProcessFavorites::lazy(&db.config(4)).unwrap();
+    let lazy = PgRepositories::lazy(&db.config(4)).unwrap();
     assert_eq!(
         sessions(&mut admin, &name).await,
         base,
@@ -301,15 +301,16 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
     );
     drop(lazy);
 
-    let connected = Arc::new(PgProcessFavorites::connect(&db.config(4)).await.unwrap());
+    let connected = Arc::new(PgRepositories::connect(&db.config(4)).await.unwrap());
     assert_eq!(
         sessions(&mut admin, &name).await,
         base + 1,
         "connect opens exactly one connection"
     );
-    // a sequential caller reuses it
+    // a sequential caller reuses it, whichever repository it calls (PG2a: ONE pool for all of them, not one each)
     for _ in 0..5 {
-        connected.cluster_owner(cluster).await.unwrap();
+        connected.clusters.owner(cluster).await.unwrap();
+        connected.favorites.list(cluster).await.unwrap();
     }
     assert_eq!(sessions(&mut admin, &name).await, base + 1);
 
@@ -319,8 +320,8 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
         let repository = connected.clone();
         tasks.push(tokio::spawn(async move {
             for _ in 0..10 {
-                repository.cluster_owner(cluster).await.unwrap();
-                repository.list(cluster).await.unwrap();
+                repository.clusters.owner(cluster).await.unwrap();
+                repository.favorites.list(cluster).await.unwrap();
             }
         }));
     }
@@ -419,7 +420,7 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
         .await
         .expect("the first connection fits");
     // hold it: a second pool (a second replica) cannot connect
-    let held = first.cluster_owner(Uuid::new_v4()).await;
+    let held = first.list(Uuid::new_v4()).await;
     assert!(held.is_ok(), "{held:?}");
     let second = PgProcessFavorites::connect(&config).await;
     let error = second
@@ -444,7 +445,7 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
     // through the port: the same error is `Unavailable` (the handler's 503), NOT a 500
     let lazy = PgProcessFavorites::lazy(&config).unwrap();
     // `first` still holds the only connection of the role while it is idle in ITS pool
-    let refused = lazy.cluster_owner(Uuid::new_v4()).await.unwrap_err();
+    let refused = lazy.list(Uuid::new_v4()).await.unwrap_err();
     assert!(refused.is_unavailable(), "{refused:?}");
     eprintln!("qa 53300 through the port: {refused}");
 }
@@ -477,9 +478,8 @@ async fn qa_53400_a_statement_time_resource_error_is_unavailable_through_the_por
         ))
         .await
         .unwrap();
-    let repository = PgProcessFavorites::new(
-        vezha_adapter_postgres::PgPool::build(&common::config(&role.url(), 2)).unwrap(),
-    );
+    let pool = vezha_adapter_postgres::PgPool::build(&common::config(&role.url(), 2)).unwrap();
+    let repository = PgProcessFavorites::new(pool.clone());
     let error = repository.list(cluster).await.unwrap_err();
     eprintln!("qa 53400 through the port: {error:?}");
     assert!(
@@ -489,7 +489,13 @@ async fn qa_53400_a_statement_time_resource_error_is_unavailable_through_the_por
     // the text of the error holds no row of the table
     assert!(!format!("{error}").contains("pppp"), "{error}");
     // the connection is still usable afterwards (the error did not condemn it) and a small statement runs
-    assert!(repository.cluster_owner(cluster).await.is_ok());
+    // (the small statement is the cluster directory's: the same pool, the same role)
+    assert!(
+        vezha_adapter_postgres::PgClusterDirectory::new(pool)
+            .owner(cluster)
+            .await
+            .is_ok()
+    );
 }
 
 // ---- the transaction of `create` ------------------------------------------------------------------------------------------------

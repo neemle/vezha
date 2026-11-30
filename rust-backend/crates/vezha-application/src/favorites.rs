@@ -6,9 +6,8 @@
 //!
 //! Enumerated from the routes (`http/favorites.rs`, before the move), one method per statement group the handlers ran:
 //!
-//! * [`ProcessFavorites::cluster_owner`]: `SELECT owner_id FROM clusters WHERE id = $1`, the lookup every route makes first
-//!   (the not-found answer and the owner the access check compares with). It belongs to the clusters port of a later
-//!   slice; it is here until that port exists, so that the favourites handlers run no SQL of their own;
+//! * the lookup every route makes first, `SELECT owner_id FROM clusters WHERE id = $1`, was a method of this port until PG2a
+//!   (`cluster_owner`: a read of another aggregate); it is [`crate::ClusterDirectory::owner`] now;
 //! * [`ProcessFavorites::list`]: the favourites of a cluster, `ORDER BY created_at ASC`;
 //! * [`ProcessFavorites::create`]: the duplicate check, the insert and its audit row (one unit: both or neither), the row
 //!   as stored;
@@ -97,9 +96,6 @@ pub enum CreateOutcome {
 /// The process favourites of the clusters.
 #[async_trait]
 pub trait ProcessFavorites: Send + Sync {
-    /// The owner of `cluster`; `None` when there is no such cluster.
-    async fn cluster_owner(&self, cluster: Uuid) -> Result<Option<Uuid>, RepoError>;
-
     /// The favourites of `cluster`, oldest first; empty for a cluster without any or without existing.
     async fn list(&self, cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError>;
 

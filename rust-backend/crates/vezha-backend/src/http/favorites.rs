@@ -4,6 +4,9 @@
 // authentication, the cluster access and role gates (their statements move with the clusters slice), the request and response
 // shapes and the status codes. The audit row of a create and of a delete is written by the repository in the same transaction
 // as the write (VEZHA-106), not by a second call from here.
+// VEZHA-35 PG2a: the owner of the cluster every route asks for first is read through the clusters port (`state.ports.clusters`,
+// `ClusterDirectory::owner`), no longer through the favourites port; a failure of either port is answered by `repo_api_error`:
+// no connection, a lock that could not be taken and a unit the database asks to run again are the 503 with `Retry-After`.
 
 use crate::*;
 use vezha_application::{CreateOutcome, NewProcessFavorite, ProcessFavorite};
@@ -36,8 +39,10 @@ pub(crate) async fn list_process_favorites(
     let cluster_id = parse_uuid(&cluster_id)?;
 
     let favorites = &state.ports.favorites;
-    let owner_id = favorites
-        .cluster_owner(cluster_id)
+    let owner_id = state
+        .ports
+        .clusters
+        .owner(cluster_id)
         .await
         .map_err(|e| repo_api_error("failed to load cluster", e))?
         .ok_or_else(|| ApiError::not_found(0x000F0001, "cluster not found"))?;
@@ -126,8 +131,10 @@ pub(crate) async fn create_process_favorite(
     let cluster_id = parse_uuid(&cluster_id)?;
 
     let favorites = &state.ports.favorites;
-    if favorites
-        .cluster_owner(cluster_id)
+    if state
+        .ports
+        .clusters
+        .owner(cluster_id)
         .await
         .map_err(|e| repo_api_error("failed to load cluster", e))?
         .is_none()

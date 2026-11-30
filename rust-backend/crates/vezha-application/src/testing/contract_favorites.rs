@@ -140,30 +140,9 @@ pub async fn port_contract_process_favorites(
 }
 
 async fn lookups(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
-    let (owner, other) = (fx.user().await, fx.user().await);
-    let (cluster, other_cluster) = (fx.cluster(owner).await, fx.cluster(other).await);
+    let owner = fx.user().await;
+    let cluster = fx.cluster(owner).await;
 
-    assert_eq!(
-        port.cluster_owner(cluster)
-            .await
-            .expect("process favorites: cluster_owner"),
-        Some(owner),
-        "process favorites: the owner of a cluster is the user it was made for"
-    );
-    assert_eq!(
-        port.cluster_owner(other_cluster)
-            .await
-            .expect("process favorites: cluster_owner"),
-        Some(other),
-        "process favorites: each cluster has its own owner"
-    );
-    assert_eq!(
-        port.cluster_owner(fx.id().await)
-            .await
-            .expect("process favorites: cluster_owner"),
-        None,
-        "process favorites: no cluster, no owner"
-    );
     assert!(
         listed(port, cluster).await.is_empty(),
         "process favorites: a cluster without favourites lists none"
@@ -593,12 +572,6 @@ async fn cascade(port: &dyn ProcessFavorites, fx: &dyn FavoritesFixture) {
     assert!(
         listed(port, cluster).await.is_empty(),
         "process favorites: a deleted cluster takes its favourites with it"
-    );
-    assert_eq!(
-        port.cluster_owner(cluster)
-            .await
-            .expect("process favorites: cluster_owner"),
-        None
     );
     for gone in [a.id, b.id] {
         assert_eq!(

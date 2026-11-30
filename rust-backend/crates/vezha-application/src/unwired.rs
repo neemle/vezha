@@ -14,6 +14,7 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::cache::{CacheError, CacheStore, NonceClaim};
+use crate::clusters::ClusterDirectory;
 use crate::error::NotWired;
 use crate::event_bus::{BusError, EventBus, Subscription};
 use crate::favorites::{
@@ -212,14 +213,14 @@ impl AgentGateway for Unwired {
 }
 
 #[async_trait]
-impl ProcessFavorites for Unwired {
-    async fn cluster_owner(&self, _cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
-        Err(RepoError::NotWired(nw(
-            "process_favorites",
-            "cluster_owner",
-        )))
+impl ClusterDirectory for Unwired {
+    async fn owner(&self, _cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_directory", "owner")))
     }
+}
 
+#[async_trait]
+impl ProcessFavorites for Unwired {
     async fn list(&self, _cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {
         Err(RepoError::NotWired(nw("process_favorites", "list")))
     }

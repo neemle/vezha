@@ -122,6 +122,18 @@ impl FavoritesDb {
         Arc::new(PgProcessFavorites::new(self.pool(max_size)))
     }
 
+    /// The cluster directory on a pool of this database.
+    pub fn directory(&self, max_size: usize) -> Arc<vezha_adapter_postgres::PgClusterDirectory> {
+        Arc::new(vezha_adapter_postgres::PgClusterDirectory::new(
+            self.pool(max_size),
+        ))
+    }
+
+    /// The fixture of the cluster directory's contract over this database.
+    pub async fn cluster_fixture(&self) -> RealClusterFixture {
+        RealClusterFixture::new(self.fixture().await)
+    }
+
     /// A connection of the test's own (to plant a trigger, to read what the repository wrote).
     pub async fn connection(&self) -> AsyncPgConnection {
         AsyncPgConnection::establish(&self.url)
@@ -249,5 +261,65 @@ impl FavoritesFixture for RealFavoritesFixture {
     async fn settle(&self) {
         // `created_at` is the database's `now()` (microseconds): a later transaction has a later one after any pause
         tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+/// The fixture of the cluster directory's contract suite over the real table: the favourites fixture's users, clusters and
+/// deletions (one connection, one way of making a user), plus the two things the directory's contract adds, a cluster with every
+/// optional column filled and a hand-over.
+pub struct RealClusterFixture {
+    inner: RealFavoritesFixture,
+}
+
+impl RealClusterFixture {
+    pub fn new(inner: RealFavoritesFixture) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl vezha_application::testing::ClusterFixture for RealClusterFixture {
+    async fn id(&self) -> Uuid {
+        FavoritesFixture::id(&self.inner).await
+    }
+
+    async fn user(&self) -> Uuid {
+        FavoritesFixture::user(&self.inner).await
+    }
+
+    async fn cluster(&self, owner: Uuid) -> Uuid {
+        FavoritesFixture::cluster(&self.inner, owner).await
+    }
+
+    async fn full_cluster(&self, owner: Uuid) -> Uuid {
+        let id = Uuid::new_v4();
+        let mut conn = self.inner.conn.lock().await;
+        diesel::insert_into(clusters::table)
+            .values((
+                clusters::id.eq(id),
+                clusters::owner_id.eq(owner),
+                clusters::name.eq("pg2a full"),
+                clusters::offline_threshold_seconds.eq(600),
+                clusters::metric_window_config_json.eq(Some("{}")),
+                clusters::selected_charts_json.eq(Some("[\"cpu\"]")),
+                clusters::enabled_collectors_json.eq(Some("[\"cpu\",\"mem\"]")),
+            ))
+            .execute(&mut *conn)
+            .await
+            .expect("insert a full cluster");
+        id
+    }
+
+    async fn change_owner(&self, cluster: Uuid, owner: Uuid) {
+        let mut conn = self.inner.conn.lock().await;
+        diesel::update(clusters::table.filter(clusters::id.eq(cluster)))
+            .set(clusters::owner_id.eq(owner))
+            .execute(&mut *conn)
+            .await
+            .expect("hand a cluster over");
+    }
+
+    async fn remove_cluster(&self, cluster: Uuid) {
+        FavoritesFixture::remove_cluster(&self.inner, cluster).await;
     }
 }

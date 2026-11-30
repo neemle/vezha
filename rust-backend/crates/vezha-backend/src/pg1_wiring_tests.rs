@@ -98,12 +98,12 @@ fn the_repository_pool_is_built_from_the_business_string_and_refuses_what_it_can
 fn the_repository_pool_is_built_without_dialling_and_still_refuses_tls_at_construction() {
     let started = std::time::Instant::now();
     assert!(
-        crate::bootstrap::config::open_process_favorites("postgres://nobody@127.0.0.1:1/none", 10)
+        crate::bootstrap::config::open_pg_adapters("postgres://nobody@127.0.0.1:1/none", 10)
             .is_ok()
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     for raw in [dotnet("SSL Mode=Require"), dotnet("SSL=true")] {
-        let shown = crate::bootstrap::config::open_process_favorites(&raw, 10)
+        let shown = crate::bootstrap::config::open_pg_adapters(&raw, 10)
             .err()
             .map(|e| format!("{e:#}"))
             .expect("refused at the construction");
@@ -122,7 +122,7 @@ async fn the_state_carries_the_adapter_for_the_favourites_port() {
         .state
         .ports
         .favorites
-        .cluster_owner(uuid::Uuid::nil())
+        .list(uuid::Uuid::nil())
         .await
         .expect_err("nothing listens");
     match &error {
@@ -151,24 +151,66 @@ async fn the_state_carries_the_adapter_for_the_favourites_port() {
     ));
 }
 
-/// `repo_api_error`: `Unavailable` is the pool's 503, everything else the fixed 500 of the route; a text of the error never reaches the
-/// answer.
+/// VEZHA-35 PG2a: the cluster directory of the state is the adapter too (a typed refusal of the pool with the cause, not `NotWired`),
+/// and it is on the SAME pool as the favourites repository: the pool of a state that never connects is built once, so one
+/// failed connect is told to the caller of the other repository as well (the held-off pool answers both).
+#[tokio::test]
+async fn the_state_carries_the_adapter_for_the_cluster_directory_on_the_pool_of_the_favourites() {
+    let app = crate::http_harness::TestApp::unconnected().await;
+    let error = app
+        .state
+        .ports
+        .clusters
+        .owner(uuid::Uuid::nil())
+        .await
+        .expect_err("nothing listens");
+    match &error {
+        RepoError::Unavailable(why) => assert!(why.contains("connect"), "{why}"),
+        other => panic!("the adapter's refusal, not {other:?}"),
+    }
+    // the favourites repository shares the pool: the pool was held off by the failed connect of the call above (3 s), and says so to
+    // this caller too without dialling; a pool of its own would dial for itself and say that the connect failed
+    let other = app
+        .state
+        .ports
+        .favorites
+        .list(uuid::Uuid::nil())
+        .await
+        .expect_err("nothing listens");
+    match &other {
+        RepoError::Unavailable(why) => assert!(why.contains("held off"), "{why}"),
+        wrong => panic!("the shared pool's hold-off, not {wrong:?}"),
+    }
+}
+
+/// `repo_api_error` (VEZHA-35 PG2a: F-4 and F-5 of the PG1 QA): a call that could not run NOW and may be repeated is the pool's 503
+/// `0x00090001` with a `Retry-After` (`Unavailable` and a lock that could not be taken: 5 s, the unit the database asks to run again: 1 s);
+/// everything else the fixed 500 of the route, with no `Retry-After`; a text of the error never reaches the answer.
 #[test]
-fn a_repository_failure_becomes_the_pools_503_or_the_routes_fixed_500() {
+fn a_repository_failure_becomes_the_pools_503_with_a_retry_after_or_the_routes_fixed_500() {
     let secret = "BOUND-VALUE";
-    let unavailable = repo_api_error(
-        "failed to list favorites",
-        RepoError::Unavailable(format!("held off after a recent connect failure: {secret}")),
-    );
-    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(unavailable.code, 0x0009_0001);
-    assert_eq!(unavailable.message, "database temporarily unavailable");
+    for (error, retry_after) in [
+        (
+            RepoError::Unavailable(format!("held off after a recent connect failure: {secret}")),
+            5,
+        ),
+        (RepoError::LockNotAvailable, 5),
+        (RepoError::Retryable, 1),
+    ] {
+        let answer = repo_api_error("failed to list favorites", error.clone());
+        assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{error:?}");
+        assert_eq!(answer.code, 0x0009_0001, "{error:?}");
+        assert_eq!(
+            answer.message, "database temporarily unavailable",
+            "{error:?}"
+        );
+        assert_eq!(answer.retry_after_secs(), Some(retry_after), "{error:?}");
+        assert!(!format!("{answer:?}").contains(secret), "{error:?}");
+    }
 
     for error in [
         RepoError::ConnectionLost,
         RepoError::Timeout,
-        RepoError::LockNotAvailable,
-        RepoError::Retryable,
         RepoError::Conflict {
             constraint: Some(secret.into()),
         },
@@ -191,6 +233,7 @@ fn a_repository_failure_becomes_the_pools_503_or_the_routes_fixed_500() {
             "{error:?}"
         );
         assert_eq!(answer.code, 0x00FF_0002, "{error:?}");
+        assert_eq!(answer.retry_after_secs(), None, "{error:?}");
         assert_eq!(answer.message, "failed to list favorites", "{error:?}");
         assert!(!format!("{answer:?}").contains(secret), "{error:?}");
     }

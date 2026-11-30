@@ -313,7 +313,7 @@ fn the_modes_that_hold_the_cache_are_exactly_these() {
         "the business API builds ONE cache"
     );
     // (VEZHA-36 O1b added the `bus` field: the NATS bus composed once beside the cache)
-    assert!(config.contains(&squash("let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters { favorites, identity, cache, mailer, bus: composed_bus.bus.clone(), });")));
+    assert!(config.contains(&squash("let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters { favorites, clusters, identity, cache, mailer, bus: composed_bus.bus.clone(), });")));
     // The integration batch (VEZHA-36 O2b and O4b): the two texts above are the SPELLING of the two calls. A second cache built with another
     // spelling of the same call (`cache_from_addr(redis_addr.clone()).await`, a binding in between) matched neither and the census stayed
     // green (a plant of the integration's mutant list survived). So every use of the two builders in the production code is counted whatever

@@ -255,17 +255,17 @@ pub(crate) async fn build_app_state_with_clock(
     // be that warning too, and a deployment that wrote `Encrypt=true` there lost its endpoint quietly.
     refuse_tls_metrics_connection(config.metrics_db_url.as_deref())?;
     let business_db = open_business_pool(&business_connection).await?;
-    // VEZHA-35 PG1: the process favourites repository (the Postgres adapter, on a pool of its own next to the in-tree one). The
-    // pool is lazy (QA F-2): no connection of its own until the first favourites call, the in-tree pool above has just proved the
-    // database reachable. A connection string that asks for TLS this build cannot give is refused here as well (QA F2). The
-    // backend holds the repository as the application's port: it never names the adapter's pool.
-    let favorites = open_process_favorites(&business_connection, business_db.stats().max_size)?;
+    // VEZHA-35 PG1 / PG2a: the Postgres repositories (the process favourites and the cluster directory), on ONE pool of their own next
+    // to the in-tree one. The pool is lazy (PG1 QA F-2): no connection of its own until the first call of either repository, the
+    // in-tree pool above has just proved the database reachable. A connection string that asks for TLS this build cannot give is
+    // refused here as well (QA F2). The backend holds each repository as the application's port: it never names the adapter's pool.
+    let repositories = open_pg_adapters(&business_connection, business_db.stats().max_size)?;
     assemble_app_state_with(
         config,
         web_root,
         agent_hub,
         business_db,
-        favorites,
+        repositories,
         jwks_clock,
     )
     .await
@@ -285,12 +285,13 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
     }
 }
 
-/// The most connections the repositories' pool may open (VEZHA-35 PG1). Two pools of one process share one Postgres
+/// The most connections the repositories' pool may open (VEZHA-35 PG1, PG2a). Two pools of one process share one Postgres
 /// (`max_connections`, the rule of `PoolConfig::default_max_size`: the sum of the sizes over all replicas stays at 70 or below), and
 /// until PG2 moves the rest of the statements the repositories carry the favourites routes only, a handful of calls a minute:
-/// the pool is lazy and grows on demand, and this is its ceiling (the adapter has no idle timeout: once a favourites call has
-/// opened them, up to this many connections stay, until PG2 makes the in-tree pool and this one a single pool; see TESTING.md). The size of the in-tree pool is the other ceiling
-/// (`DB_POOL_MAX_SIZE` makes both smaller).
+/// the pool is lazy and grows on demand, and this is its ceiling FOR ALL THE REPOSITORIES TOGETHER (PG2a: the favourites and the
+/// cluster directory share ONE pool, so this is the count per process, not per repository; the adapter has no idle timeout: once a
+/// call has opened them, up to this many connections stay, until the in-tree pool and this one are a single pool; see TESTING.md).
+/// The size of the in-tree pool is the other ceiling (`DB_POOL_MAX_SIZE` makes both smaller).
 pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 4;
 
 /// The adapter's configuration from the business connection string: the in-tree string, the in-tree bounds, at most
@@ -307,19 +308,27 @@ pub(crate) fn repository_pool_config(
     .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))
 }
 
-/// The process favourites repository on a pool of its own, held as the application's port. The pool is LAZY (PG1 QA F-2, closed at
-/// the PG1 integration): it dials nothing until the first favourites call, as the old code did (the favourites routes took their
+/// The Postgres repositories of the business API, each held as the application's port (the composition root names the adapter here
+/// and nowhere else): the process favourites (VEZHA-35 PG1) and the cluster directory (PG2a).
+pub(crate) struct PgPorts {
+    pub(crate) favorites: Arc<dyn vezha_application::ProcessFavorites>,
+    pub(crate) clusters: Arc<dyn vezha_application::ClusterDirectory>,
+}
+
+/// The Postgres repositories on ONE pool of their own (PG2a: `PgRepositories` builds the pool once and gives every repository a clone
+/// of it; before, the one repository had its own), held as the application's ports. The pool is LAZY (PG1 QA F-2, closed at the PG1
+/// integration): it dials nothing until the first call of any repository, as the old code did (the favourites routes took their
 /// connection from the in-tree business pool, which the start had already proved reachable; the repository's pool added one
 /// connection at start and kept up to four forever, per business-api replica). A string the adapter cannot honour (TLS) is
 /// still refused HERE, at construction, naming the key (QA F2): `repository_pool_config` is the adapter's own configuration check.
-pub(crate) fn open_process_favorites(
-    connection: &str,
-    business_pool_size: usize,
-) -> Result<Arc<dyn vezha_application::ProcessFavorites>> {
+pub(crate) fn open_pg_adapters(connection: &str, business_pool_size: usize) -> Result<PgPorts> {
     let config = repository_pool_config(connection, business_pool_size)?;
-    let repository = vezha_adapter_postgres::PgProcessFavorites::lazy(&config)
+    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&config)
         .map_err(|e| anyhow!("the repository pool cannot be built: {e}"))?;
-    Ok(Arc::new(repository))
+    Ok(PgPorts {
+        favorites: Arc::new(repositories.favorites),
+        clusters: Arc::new(repositories.clusters),
+    })
 }
 
 /// VEZHA-33 T-START: the pool, then the phases of `startup` (schema, legacy-user sync) in
@@ -369,31 +378,27 @@ pub(crate) async fn assemble_app_state(
     } else {
         business_db.conn_str.as_str()
     };
-    let favorites = vezha_adapter_postgres::PgProcessFavorites::lazy(&repository_pool_config(
-        connection,
-        business_db.stats().max_size,
-    )?)
-    .map_err(|e| anyhow!("the repository pool cannot be built: {e}"))?;
+    let repositories = open_pg_adapters(connection, business_db.stats().max_size)?;
     assemble_app_state_with(
         config,
         web_root,
         agent_hub,
         business_db,
-        Arc::new(favorites),
+        repositories,
         jwks_clock,
     )
     .await
 }
 
-/// The state of the process around the in-tree pool and the favourites repository (the production start opened the latter
-/// with a lazy pool, [`open_process_favorites`]). `jwks_clock` is where the identity adapter's key-set cache reads its ages from:
+/// The state of the process around the in-tree pool and the Postgres repositories (the production start opened the latter
+/// with a lazy pool, [`open_pg_adapters`]). `jwks_clock` is where the identity adapter's key-set cache reads its ages from:
 /// the system clock in the production start, one a test moves in the harness.
 pub(crate) async fn assemble_app_state_with(
     config: AppConfig,
     web_root: PathBuf,
     agent_hub: Arc<grpc_modes::AgentHub>,
     business_db: PgPool,
-    favorites: Arc<dyn vezha_application::ProcessFavorites>,
+    repositories: PgPorts,
     jwks_clock: Arc<dyn vezha_adapter_keycloak::JwksClock>,
 ) -> Result<Arc<AppState>> {
     let AppConfig {
@@ -432,8 +437,13 @@ pub(crate) async fn assemble_app_state_with(
         ..nats
     })
     .await;
+    let PgPorts {
+        favorites,
+        clusters,
+    } = repositories;
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
+        clusters,
         identity,
         cache,
         mailer,
