@@ -336,7 +336,7 @@ note = "the mock agent binary used by the end-to-end stack"
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/grpc_modes.rs"
 layer = "backend"
-note = "gRPC ingress, hub, tunnels (5.2k lines after the policy cluster left for grpc_modes/policy.rs, the enrolment and identity cluster for grpc_modes/enrolment.rs, the NATS and Redis dispatch for grpc_modes/nats_dispatch.rs, the utilities and database-error helpers for grpc_modes/util.rs and the agent stream helpers and loop for grpc_modes/agent_stream.rs; the rest of its split is slice G1)"
+note = "gRPC ingress, hub, tunnels (4.4k lines after the policy cluster left for grpc_modes/policy.rs, the enrolment and identity cluster for grpc_modes/enrolment.rs, the NATS and Redis dispatch for grpc_modes/nats_dispatch.rs, the utilities and database-error helpers for grpc_modes/util.rs, the agent stream helpers and loop for grpc_modes/agent_stream.rs and the two gRPC services with their server runners for grpc_modes/services.rs; the rest of its split is slice G1)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/grpc_modes/**"
