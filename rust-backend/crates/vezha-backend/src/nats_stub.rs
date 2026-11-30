@@ -454,6 +454,9 @@ pub(crate) fn wedged_bus(room: usize) -> crate::SharedBus {
         room: std::sync::atomic::AtomicUsize,
     }
 
+    // `EventBus` is an `async_trait` trait and this crate has no `async-trait` dependency of its own (tonic re-exports the macro, marked
+    // deprecated since 0.14): not worth a new dependency edge for one test double
+    #[expect(deprecated, reason = "tonic's re-export of the async_trait macro")]
     #[tonic::async_trait]
     impl vezha_application::EventBus for Wedged {
         async fn publish(
