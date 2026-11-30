@@ -670,6 +670,32 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
             "grpc_modes/hub_tunnels.rs",
             "async fn close_stalled_tunnel(",
         ),
+        // the rest of the tunnels group (the senders, the tunnel registration, the NATS session record, the relay gates
+        // `admit_tunnel_out` and `classify_tunnel_out`, the delivery, the input-mode notes, `end_session_of_agent`) stands in
+        // the same file since G1j (step d6b)
+        ("grpc_modes/hub_tunnels.rs", "async fn send_terminal_data("),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn register_tunnel_with_stop(",
+        ),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn route_agent_tunnel_frame(",
+        ),
+        ("grpc_modes/hub_tunnels.rs", "fn admit_tunnel_out("),
+        ("grpc_modes/hub_tunnels.rs", "fn classify_tunnel_out("),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn deliver_tunnel_data_from(",
+        ),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn end_session_of_agent(",
+        ),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn companions_with_queued_frames(",
+        ),
         // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b), the agent
         // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root since G1f is the
         // tail of its production code, the failure verdict of the bootstrap token (the last production item the

@@ -465,20 +465,40 @@ fn qa_the_hub_commands_file_has_the_audited_members_and_visibility() {
     );
 }
 
-/// `grpc_modes/hub_tunnels.rs` (VEZHA-37 G1i, step d6a: the tunnels blocks that the O1b work does not touch): eleven
-/// methods in three `impl AgentHub` blocks. Two are the compiler's `pub(super)` words (`close_stalled_tunnel`, called by
-/// the tunnel delivery of the root twice, and the test-only `pass_tunnel_gate`, called by the root's tunnel steps and by
-/// `hub_commands.rs`), eight are `pub(crate)` exactly as they were in the root (the dashboard counters, the remote session
-/// tracker, and five `#[cfg(test)]` helpers: the registry views and the tunnel gate arming) and one stays private to the
-/// file: `count_live_sessions` (nothing outside the block calls it: no word was needed and none was added).
-/// The tunnels blocks 7 and 8 (`admit_tunnel_out`, `end_session_of_agent`, which O1b edits) join this file after the O1b
-/// merge: their methods and words are lines of this list then.
+/// `grpc_modes/hub_tunnels.rs` (VEZHA-37 G1i, step d6a: the tunnels blocks that the O1b work does not touch, and G1j, step
+/// d6b: the rest of the group, among them `admit_tunnel_out` and `end_session_of_agent`, which O1b edited): 32 methods in
+/// five `impl AgentHub` blocks. Two are the compiler's `pub(super)` words (`close_stalled_tunnel`, called by the tunnel
+/// delivery twice, and the test-only `pass_tunnel_gate`, called by the tunnel steps and by `hub_commands.rs`), 24 are
+/// `pub(crate)` and four `pub` exactly as they were in the root (the dashboard counters, the remote session tracker, the
+/// senders and registrations, the NATS session record, the relay gates, the input-mode notes, the send bound, and the
+/// `#[cfg(test)]` helpers) and two stay private to the file: `count_live_sessions` and `companions_with_queued_frames`
+/// (nothing outside the file calls them: no word was needed and none was added; d6b needed no compiler word at all).
 #[test]
 fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
     assert_hub_method_file(
         "grpc_modes/hub_tunnels.rs",
-        3,
+        5,
         &[
+            "pub async fn send_terminal_data(",
+            "pub async fn send_vnc_data(",
+            "pub async fn register_tunnel_guarded(",
+            "pub async fn register_tunnel_with_stop(",
+            "pub(crate) async fn record_nats_session(",
+            "pub(crate) async fn forget_nats_session(&self, server_id: Uuid, session_id: &str) {",
+            "pub(crate) async fn nats_session_count(&self) -> usize {",
+            "pub(crate) async fn route_agent_tunnel_frame(",
+            "pub(crate) fn admit_tunnel_out(",
+            "pub(crate) fn classify_tunnel_out(",
+            "pub(crate) fn set_tunnel_out_requires_owner(&self, required: bool) {",
+            "pub(crate) fn tunnel_relay_stats(&self) -> TunnelRelayStats {",
+            "pub(crate) async fn deliver_tunnel_data_from(",
+            "pub(crate) async fn note_input_mode(",
+            "pub(crate) async fn known_input_modes(",
+            "pub(crate) async fn forget_published_input_mode(&self, session_id: &str, server_id: Uuid) {",
+            "pub(crate) async fn deliver_tunnel_data(",
+            "pub(crate) async fn end_session_of_agent(",
+            "pub(crate) fn tunnel_send_timeout(&self) -> StdDuration {",
+            "pub(crate) fn set_tunnel_send_timeout(&self, bound: StdDuration) {",
             "pub(crate) async fn live_session_counts(&self) -> LiveSessionCounts {",
             "pub(crate) async fn live_session_counts_of(&self, server_id: Uuid) -> LiveSessionCounts {",
             "pub(crate) fn track_remote_session(",
@@ -502,6 +522,27 @@ fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
             "gate_tunnel_step",
             "pass_tunnel_gate",
             "close_stalled_tunnel",
+            "send_terminal_data",
+            "send_vnc_data",
+            "register_tunnel_guarded",
+            "register_tunnel_with_stop",
+            "record_nats_session",
+            "forget_nats_session",
+            "nats_session_count",
+            "route_agent_tunnel_frame",
+            "admit_tunnel_out",
+            "classify_tunnel_out",
+            "set_tunnel_out_requires_owner",
+            "tunnel_relay_stats",
+            "deliver_tunnel_data_from",
+            "note_input_mode",
+            "known_input_modes",
+            "forget_published_input_mode",
+            "deliver_tunnel_data",
+            "end_session_of_agent",
+            "companions_with_queued_frames",
+            "tunnel_send_timeout",
+            "set_tunnel_send_timeout",
         ],
     );
 }

@@ -973,13 +973,14 @@ fn qa_the_hub_commands_file_makes_no_event_but_the_two_warnings_of_the_release_n
     assert_no_event_but_the_listed_calls("grpc_modes/hub_commands.rs", 0, 2, 0, 0);
 }
 
-/// `hub_tunnels.rs` (step d6a of the AgentHub cut, VEZHA-37 G1i): the free tunnels blocks (the live session counts, the
-/// remote session tracker, the test-only registry views and tunnel gates, `close_stalled_tunnel`) hold ONE event, the
-/// `warn!` of `close_stalled_tunnel` (`tunnel closed: its consumer did not read for the whole bound while its channel was
-/// full`), in no other form.
+/// `hub_tunnels.rs` (step d6a of the AgentHub cut, VEZHA-37 G1i, and d6b, G1j): the whole tunnels group holds twelve events,
+/// eleven `warn!` (the stalled close of d6a, the tunnel registered with no stream, the two refusals of an agent's tunnel
+/// frame, the five refusals of a `tunnel-out` message, the two drops of a `tunnel_data` frame) and one `debug!` (the
+/// frame that names no session of the agent), in no other form: the list is the release note of G1i and G1j. (The name
+/// is the one of G1i, kept: a renamed test is a removed and an added one in the sorted list.)
 #[test]
 fn qa_the_hub_tunnels_file_makes_no_event_but_the_one_warning_of_the_release_note() {
-    assert_no_event_but_the_listed_calls("grpc_modes/hub_tunnels.rs", 0, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_tunnels.rs", 0, 11, 0, 1);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1203,18 +1204,117 @@ fn qa_the_moved_tunnel_warning_keeps_its_whole_call() {
     );
 }
 
+/// The events of `path` named in `events` (macro, skeleton, message), each found EXACTLY ONCE with its whole call: the
+/// fields in their order and the message to the last character (the skeleton and the evaluated message of `event_calls`
+/// are compared apart). One helper for every cut of the hub that moves events: a table is the release note of a cut.
+fn assert_events_keep_their_whole_call(path: &str, events: &[(&str, &str, &str)]) {
+    let files = grpc_modes_production_files();
+    let text = files
+        .iter()
+        .find(|(candidate, _)| *candidate == path)
+        .unwrap_or_else(|| panic!("the corpus holds {path}"))
+        .1;
+    for (mac, skeleton, message) in events {
+        let calls = event_calls(text, &format!("{mac}("));
+        let found = calls
+            .iter()
+            .filter(|(call_skeleton, call_message)| {
+                call_skeleton == skeleton && call_message == message
+            })
+            .count();
+        assert_eq!(
+            found, 1,
+            "{path} does not hold exactly one `{skeleton}` with the message {message:?}; its {mac} calls: {calls:#?}"
+        );
+    }
+}
+
+/// VEZHA-37 G1j (step d6b): the eleven events of the tunnels blocks that were appended to `hub_tunnels.rs` (the tunnel
+/// registered with no stream, the two refusals and the one `debug!` of an agent's tunnel frame, the five refusals of a
+/// `tunnel-out` message, the two drops of a `tunnel_data` frame) keep their WHOLE call, in the form of the five above. The
+/// runtime pin of their target is `qa_g1j_tunnels_target_tests`; the `debug!` has none (the process-wide capture is at
+/// WARN) and stands on this test and on the file text test of the pin file.
+#[test]
+fn qa_the_moved_tunnel_events_of_the_rest_of_the_group_keep_their_whole_call() {
+    assert_events_keep_their_whole_call(
+        "grpc_modes/hub_tunnels.rs",
+        &[
+            (
+                "warn!",
+                "warn!( %server_id, %session_id, \"..\", )",
+                "tunnel registered while no agent stream is registered for the server; not recorded",
+            ),
+            (
+                "warn!",
+                "warn!( %from_server_id, from_generation, session_generation = generation, kind, payload_len, suppressed, session_id = ?log_session_id(session_id), \"..\", )",
+                "tunnel frame from a stream that does not own the session; not published on NATS",
+            ),
+            (
+                "warn!",
+                "warn!( %from_server_id, owner = %owner, kind, payload_len, total, suppressed, session_id = ?log_session_id(session_id), \"..\", )",
+                "tunnel frame names a session of another server; not published on NATS",
+            ),
+            (
+                "debug!",
+                "debug!( %from_server_id, kind, payload_len, total, session_id = ?log_session_id(session_id), \"..\", )",
+                "tunnel frame names no session opened for this agent; not published on NATS",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out message with a malformed subject; not relayed to the browser",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out message names no owner and owners are required; not relayed to the browser",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, claimed_owner = %owner_id, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out message names another server than the session's; not relayed to the browser",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out message names an owner that is not a server id; not relayed to the browser",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out closed message names no owner; ignored (closing needs the owner)",
+            ),
+            (
+                "warn!",
+                "warn!( %session_id, %from_server_id, from_generation, session_generation = tunnel.generation, suppressed, \"..\", )",
+                "tunnel_data from a stream that does not own the session; dropping",
+            ),
+            (
+                "warn!",
+                "warn!( %session_id, %from_server_id, expected = %tunnel.server_id, suppressed, \"..\", )",
+                "tunnel_data from wrong server_id; dropping",
+            ),
+        ],
+    );
+}
+
 /// Every `warn!(..)` call of `text` as (its code with the string literals replaced by `".."` and the whitespace squeezed
 /// to one space, the evaluated text of its LAST string literal): the literals are read with their escapes left as
 /// written (only the continuation of a line is evaluated), the parentheses are matched outside literals.
 fn warn_calls(text: &str) -> Vec<(String, String)> {
+    event_calls(text, "warn!(")
+}
+
+/// [`warn_calls`] for any event macro (`opener` is the macro name, its `!` and the opening parenthesis: `debug!(`).
+fn event_calls(text: &str, opener: &str) -> Vec<(String, String)> {
     let chars: Vec<char> = text.chars().collect();
     let mut calls = Vec::new();
     let mut at = 0;
-    while let Some(found) = text[char_offset(&chars, at)..].find("warn!(") {
+    while let Some(found) = text[char_offset(&chars, at)..].find(opener) {
         let start = at + text[char_offset(&chars, at)..][..found].chars().count();
-        let mut i = start + "warn!(".chars().count();
+        let mut i = start + opener.chars().count();
         let mut depth = 1;
-        let mut code = String::from("warn!(");
+        let mut code = String::from(opener);
         let mut message = String::new();
         while depth > 0 && i < chars.len() {
             let c = chars[i];

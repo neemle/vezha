@@ -151,8 +151,9 @@ fn qa_a_directive_on_the_tunnels_child_alone_reaches_only_its_event() {
     );
 }
 
-/// The release note lists the events of this file: one `warn!`, no `info!`, `error!`, `debug!` or `trace!`, no span, no
-/// `#[instrument]`, no `target:` override. A new event is a new line of the note.
+/// The release note lists the events of this file: eleven `warn!` (the stalled close of G1i, ten of G1j's d6b) and one
+/// `debug!`, no `info!`, `error!` or `trace!`, no span, no `#[instrument]`, no `target:` override. A new event is a new line
+/// of the note. (The name is the one of G1i: a renamed test is a removed and an added one in the sorted list.)
 #[test]
 fn qa_the_hub_tunnels_file_holds_the_one_event_of_the_release_note() {
     let production = crate::source_corpus::grpc_modes_production_files()
@@ -161,16 +162,15 @@ fn qa_the_hub_tunnels_file_holds_the_one_event_of_the_release_note() {
         .expect("the corpus holds grpc_modes/hub_tunnels.rs")
         .1;
     let count = |needle: &str| production.matches(needle).count();
-    assert_eq!(count("warn!("), 1, "the warn! event");
+    assert_eq!(count("warn!("), 11, "the warn! events");
+    assert_eq!(count("debug!("), 1, "the debug! event");
     for forbidden in [
         "error!(",
         "info!(",
-        "debug!(",
         "trace!(",
         "span!(",
         "#[instrument",
         ".instrument(",
-        "target:",
         "tracing::",
     ] {
         assert_eq!(
@@ -178,5 +178,217 @@ fn qa_the_hub_tunnels_file_holds_the_one_event_of_the_release_note() {
             0,
             "`{forbidden}` in grpc_modes/hub_tunnels.rs changes the events of the release note"
         );
+    }
+    // no `target:` override of an event: the one `target:` of the file is the parameter of `companions_with_queued_frames`
+    // (G1j d6b), which is no event argument
+    let targets: Vec<&str> = production
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.contains("target:"))
+        .collect();
+    assert_eq!(
+        targets,
+        vec!["target: &TunnelHandle,"],
+        "a `target:` in grpc_modes/hub_tunnels.rs that is not the audited parameter changes the events of the release note"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// VEZHA-37 G1j (step d6b): the warnings of the blocks appended to this file
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The one line of the process-wide warning capture that names `marker` (the span of the probe carries it) must be a
+/// WARN with the target of this file and `message`, and must not carry the old target of the root.
+fn assert_has_the_hub_tunnels_target(marker: uuid::Uuid, message: &str) {
+    let lines = lines_naming(&marker.to_string());
+    assert_eq!(
+        lines.len(),
+        1,
+        "one warning names {marker} ({message}): {lines:#?}"
+    );
+    let line = &lines[0];
+    assert!(line.starts_with("WARN "), "the event is a warning: {line}");
+    assert!(
+        line.contains(&format!(
+            "}}: vezha_backend::grpc_modes::hub_tunnels: {message}"
+        )),
+        "the moved warning names the new module and keeps its text: {line}"
+    );
+    assert!(
+        !line.contains(&format!("vezha_backend::grpc_modes: {message}")),
+        "the old target is not the target of the moved event: {line}"
+    );
+}
+
+/// The ten warnings of the appended blocks, each on the REAL method that logs it, a fresh hub per case (the refusal log
+/// gates let the first line of an interval through): the tunnel registered with no stream, the two refusals of an agent's
+/// tunnel frame that name a recorded session, the five refusals of a `tunnel-out` message and the two drops of a
+/// `tunnel_data` frame. The `debug!` of the group (a frame that names no session of the agent) is below the capture's
+/// level and is pinned by the whole-call test of the corpus and the file text test below.
+#[tokio::test]
+async fn qa_the_moved_warnings_of_the_rest_of_the_tunnels_group_have_the_hub_tunnels_target() {
+    // the process-wide capture must stand BEFORE the first event of the test (see `capture_warnings`)
+    capture_warnings();
+    let server = uuid::Uuid::new_v4();
+    let other = uuid::Uuid::new_v4();
+    let probe = |marker: uuid::Uuid| tracing::warn_span!("g1j_tunnels_probe", %marker);
+
+    // a tunnel registered for a server that has no stream
+    {
+        let hub = AgentHub::new();
+        let marker = uuid::Uuid::new_v4();
+        let (tx, _consumer) = mpsc::channel::<Vec<u8>>(1);
+        let _guard = hub
+            .register_tunnel_with_stop(server, "g1j-no-stream".to_string(), tx, None)
+            .instrument(probe(marker))
+            .await;
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel registered while no agent stream is registered for the server; not recorded",
+        );
+    }
+
+    // the frames an agent's stream relays for a session recorded for `server` on its generation
+    {
+        let hub = AgentHub::new();
+        let (stream_tx, _stream_rx) = mpsc::channel(16);
+        let registration = hub.register(server, stream_tx).await;
+        assert!(matches!(
+            hub.record_nats_session(server, "g1j-nats").await,
+            NatsSessionRecord::Recorded
+        ));
+        let marker = uuid::Uuid::new_v4();
+        let route = hub
+            .route_agent_tunnel_frame(
+                "g1j-nats",
+                server,
+                registration.generation + 1,
+                "terminal-data",
+                5,
+            )
+            .instrument(probe(marker))
+            .await;
+        assert!(matches!(route, TunnelFrameRoute::Refused));
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel frame from a stream that does not own the session; not published on NATS",
+        );
+        let marker = uuid::Uuid::new_v4();
+        let route = hub
+            .route_agent_tunnel_frame(
+                "g1j-nats",
+                other,
+                registration.generation,
+                "terminal-data",
+                5,
+            )
+            .instrument(probe(marker))
+            .await;
+        assert!(matches!(route, TunnelFrameRoute::Refused));
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel frame names a session of another server; not published on NATS",
+        );
+    }
+
+    // the `tunnel-out` messages the browser node's consumer admits or refuses
+    let session = "g1j-out";
+    let admit = |hub: &AgentHub, subject: String, marker: uuid::Uuid| {
+        probe(marker).in_scope(|| hub.admit_tunnel_out(&subject, session, server, 3))
+    };
+    {
+        let hub = AgentHub::new();
+        let marker = uuid::Uuid::new_v4();
+        assert!(!admit(&hub, format!("vezha.tunnel-out.{session}"), marker));
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel-out message with a malformed subject; not relayed to the browser",
+        );
+    }
+    {
+        let hub = AgentHub::new();
+        hub.set_tunnel_out_requires_owner(true);
+        let marker = uuid::Uuid::new_v4();
+        assert!(!admit(
+            &hub,
+            format!("vezha.tunnel-out.{session}.terminal-data"),
+            marker
+        ));
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel-out message names no owner and owners are required; not relayed to the browser",
+        );
+    }
+    {
+        let hub = AgentHub::new();
+        let marker = uuid::Uuid::new_v4();
+        assert!(!admit(
+            &hub,
+            format!("vezha.tunnel-out.{session}.terminal-data.{other}"),
+            marker
+        ));
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel-out message names another server than the session's; not relayed to the browser",
+        );
+    }
+    {
+        let hub = AgentHub::new();
+        let marker = uuid::Uuid::new_v4();
+        assert!(!admit(
+            &hub,
+            format!("vezha.tunnel-out.{session}.terminal-data.not-a-server"),
+            marker
+        ));
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel-out message names an owner that is not a server id; not relayed to the browser",
+        );
+    }
+    {
+        let hub = AgentHub::new();
+        let marker = uuid::Uuid::new_v4();
+        let verdict = probe(marker).in_scope(|| {
+            hub.classify_tunnel_out(
+                &format!("vezha.tunnel-out.{session}.closed"),
+                session,
+                server,
+                0,
+            )
+        });
+        assert!(matches!(verdict, TunnelOutVerdict::Refused));
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel-out closed message names no owner; ignored (closing needs the owner)",
+        );
+    }
+
+    // the `tunnel_data` frames of an agent's stream for a session registered on `server`'s generation
+    {
+        let hub = AgentHub::new();
+        let (stream_tx, _stream_rx) = mpsc::channel(16);
+        let registration = hub.register(server, stream_tx).await;
+        let (tx, _consumer) = mpsc::channel::<Vec<u8>>(4);
+        let _guard = hub
+            .register_tunnel_with_stop(server, "g1j-data".to_string(), tx, None)
+            .await;
+        let marker = uuid::Uuid::new_v4();
+        hub.deliver_tunnel_data_from(
+            "g1j-data",
+            b"x".to_vec(),
+            server,
+            registration.generation + 1,
+        )
+        .instrument(probe(marker))
+        .await;
+        assert_has_the_hub_tunnels_target(
+            marker,
+            "tunnel_data from a stream that does not own the session; dropping",
+        );
+        let marker = uuid::Uuid::new_v4();
+        hub.deliver_tunnel_data_from("g1j-data", b"x".to_vec(), other, registration.generation)
+            .instrument(probe(marker))
+            .await;
+        assert_has_the_hub_tunnels_target(marker, "tunnel_data from wrong server_id; dropping");
     }
 }
