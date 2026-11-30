@@ -1,7 +1,7 @@
 //! VEZHA-36 O2b QA: a DIFFERENTIAL of the three Redis call sites (the telemetry write, the telemetry read and the live stream's
 //! `build_sse_event`, the hello nonce claim) and of the connect, over a scripted RESP server of the QA's own.
 //!
-//! The same text is run on the OLD code (main `3665737b`: the call sites hold `Option<ConnectionManager>`; `qa_o2b_seam.rs` is the only
+//! The same text is run on the OLD code (main `3665737b`: the call sites hold `Option<ConnectionManager>`; `qa_o2b_diff_seam_tests.rs` is the only
 //! file that differs) and on the tip (the call sites hold the cache port). Every input prints ONE transcript line: what the call site
 //! returned, the commands the server received (arguments as text when they are printable and short, else length and SHA-256), the
 //! counters and the time taken in coarse buckets. `qa_o2b_diff_golden.txt` is the transcript of the OLD code; on the tip the test
@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::qa_o2b_seam as seam;
+use super::qa_o2b_diff_seam_tests as seam;
 
 // ------------------------------------------------------------------------------------------ the scripted server
 
@@ -155,10 +155,6 @@ impl Srv {
 
     fn commands(&self) -> Vec<Vec<Vec<u8>>> {
         self.st.cmds.lock().unwrap().clone()
-    }
-
-    fn accepted(&self) -> usize {
-        self.st.accepted.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -695,7 +691,7 @@ async fn reconnect_case(id: &str, cut: bool, down_ms: u64) -> String {
     let mut slowest = Duration::ZERO;
     let mut first_ok_after_return = None;
     let began = std::time::Instant::now();
-    for _ in 0..20 {
+    for _ in 0..32 {
         let started = std::time::Instant::now();
         let got = bound(crate::read_telemetry_from_redis(&cache, server))
             .await
@@ -951,7 +947,7 @@ async fn qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_
     let healthy = reconnect_case("X.healthy", false, 0).await;
     let cut = reconnect_case("X.cut-server-stays-up", true, 0).await;
     let down = reconnect_case("X.cut-and-down-1200ms", true, 1200).await;
-    let long = reconnect_case("X.cut-and-down-4s", true, 4000).await;
+    let long = reconnect_case("X.cut-and-down-3s", true, 3000).await;
     write_out(".reconnect", &[healthy.clone(), cut.clone(), down.clone(), long.clone()]);
     let answers = |line: &str| {
         line.split(" | ")
@@ -959,9 +955,9 @@ async fn qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_
             .unwrap_or("")
             .to_string()
     };
-    assert_eq!(answers(&healthy), "S".repeat(20), "{healthy}");
+    assert_eq!(answers(&healthy), "S".repeat(32), "{healthy}");
     // one read hit the cut connection; the next one is a sample
-    assert_eq!(answers(&cut), format!("-{}", "S".repeat(19)), "{cut}");
+    assert_eq!(answers(&cut), format!("-{}", "S".repeat(31)), "{cut}");
     // 1.2 s down = at most six 250 ms reads fail (plus the one that hit the cut), then samples to the end
     for (line, most) in [(&down, 8usize), (&long, 20)] {
         let a = answers(line);
