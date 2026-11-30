@@ -193,18 +193,9 @@ fn a_piece_longer_than_128_characters_is_refused_by_every_builder_and_128_is_fin
             Subjects::tunnel_to_agent(server(), "s", piece),
             Err(refused)
         );
-        assert_eq!(
-            Subjects::tunnel_out(piece, "k", server()),
-            Err(refused)
-        );
-        assert_eq!(
-            Subjects::tunnel_out("s", piece, server()),
-            Err(refused)
-        );
-        assert_eq!(
-            Subjects::tunnel_mode(piece, server()),
-            Err(refused)
-        );
+        assert_eq!(Subjects::tunnel_out(piece, "k", server()), Err(refused));
+        assert_eq!(Subjects::tunnel_out("s", piece, server()), Err(refused));
+        assert_eq!(Subjects::tunnel_mode(piece, server()), Err(refused));
         assert_eq!(
             Subjects::tunnel_out_session(piece).map(|p| p.to_string()),
             Err(refused)

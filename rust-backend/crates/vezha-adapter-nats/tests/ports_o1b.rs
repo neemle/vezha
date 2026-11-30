@@ -30,7 +30,10 @@ async fn the_hazard_is_real_a_client_can_connect_to_its_own_port() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = probe.local_addr().unwrap();
     drop(probe);
-    assert!(addr.port() >= ephemeral_low(), "{addr}: the OS gave a port outside its own range");
+    assert!(
+        addr.port() >= ephemeral_low(),
+        "{addr}: the OS gave a port outside its own range"
+    );
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_reuseaddr(true).unwrap();
     socket.bind(addr).unwrap();
@@ -44,8 +47,13 @@ async fn the_hazard_is_real_a_client_can_connect_to_its_own_port() {
     stream.write_all(b"echo?").await.unwrap();
     let mut back = [0u8; 5];
     stream.read_exact(&mut back).await.unwrap();
-    assert_eq!(&back, b"echo?", "a client connected to its own port reads its own bytes");
-    eprintln!("ports_o1b: a client bound to {addr} connected to ITSELF and read its own bytes back");
+    assert_eq!(
+        &back, b"echo?",
+        "a client connected to its own port reads its own bytes"
+    );
+    eprintln!(
+        "ports_o1b: a client bound to {addr} connected to ITSELF and read its own bytes back"
+    );
 }
 
 /// The pin: a port of the helper is below the ephemeral range (so no client's source port can be that number), unique among the ports
@@ -82,7 +90,9 @@ async fn a_held_port_listens_and_a_stopped_server_binds_it_again_at_once() {
     let mut port = Port::reserve();
     let addr = port.addr();
     let listener = port.listen();
-    let mut client = TcpStream::connect(addr).await.expect("the listener accepts");
+    let mut client = TcpStream::connect(addr)
+        .await
+        .expect("the listener accepts");
     let (mut served, _) = listener.accept().await.unwrap();
     client.write_all(b"ping").await.unwrap();
     let mut buf = [0u8; 4];

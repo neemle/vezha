@@ -340,9 +340,7 @@ async fn a_bus_with_no_connection_refuses_a_publish_and_a_request_at_once() {
     let (bus, _) = connect(&port.url()).await;
     let subject = Subject::new("vezha.telemetry.accepted").unwrap();
     let started = Instant::now();
-    let published = bus
-        .publish(&subject, bytes::Bytes::from_static(b"x"))
-        .await;
+    let published = bus.publish(&subject, bytes::Bytes::from_static(b"x")).await;
     assert!(
         matches!(published, Err(BusError::Down(_))),
         "a publish on a bus that is down is refused: {published:?}"

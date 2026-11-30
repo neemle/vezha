@@ -234,7 +234,11 @@ impl CutProxy {
     fn hold() -> CutProxy {
         let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
             .ok()
-            .and_then(|text| text.split_whitespace().next().and_then(|n| n.parse::<u16>().ok()))
+            .and_then(|text| {
+                text.split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u16>().ok())
+            })
             .unwrap_or(32_768);
         let (first, last) = (16_000u16, 29_999u16.min(low.saturating_sub(1)).max(16_001));
         let span = u32::from(last - first) + 1;

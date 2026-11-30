@@ -352,7 +352,8 @@ async fn real_nats_a_server_that_restarts_mid_run_is_used_again_and_the_subscrip
 /// NONE of them is delivered (before: the 2048 queued ones arrived, in order, long after they were made) while the bus works again.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_NATS_URL (disposable NATS server, see rust-backend/TESTING.md)"]
-async fn real_nats_a_storm_of_publishes_while_the_server_is_cut_is_refused_at_once_and_nothing_is_delivered_on_the_return() {
+async fn real_nats_a_storm_of_publishes_while_the_server_is_cut_is_refused_at_once_and_nothing_is_delivered_on_the_return()
+ {
     let mut proxy = Proxy::reserve().await;
     proxy.start().await;
     let (bus, _) = connect(&proxy.url()).await;
@@ -370,12 +371,18 @@ async fn real_nats_a_storm_of_publishes_while_the_server_is_cut_is_refused_at_on
             tally.fetch_add(1, Ordering::SeqCst);
         }
     });
-    bus.publish(&subject, Bytes::from_static(b"up")).await.unwrap();
+    bus.publish(&subject, Bytes::from_static(b"up"))
+        .await
+        .unwrap();
     let started = Instant::now();
     while delivered.load(Ordering::SeqCst) < 1 && started.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(delivered.load(Ordering::SeqCst), 1, "a publish while up arrives");
+    assert_eq!(
+        delivered.load(Ordering::SeqCst),
+        1,
+        "a publish while up arrives"
+    );
 
     proxy.stop();
     wait_not_connected(&bus, Duration::from_secs(3)).await;
@@ -386,7 +393,9 @@ async fn real_nats_a_storm_of_publishes_while_the_server_is_cut_is_refused_at_on
             let (bus, subject) = (&bus, subject.clone());
             async move {
                 let call = Instant::now();
-                let outcome = bus.publish(&subject, Bytes::from(format!("storm {n}"))).await;
+                let outcome = bus
+                    .publish(&subject, Bytes::from(format!("storm {n}")))
+                    .await;
                 (outcome, call.elapsed())
             }
         })),
@@ -416,13 +425,17 @@ async fn real_nats_a_storm_of_publishes_while_the_server_is_cut_is_refused_at_on
         1,
         "a publish of the outage was delivered on the return (only the one of the beginning is)"
     );
-    bus.publish(&subject, Bytes::from_static(b"again")).await.unwrap();
+    bus.publish(&subject, Bytes::from_static(b"again"))
+        .await
+        .unwrap();
     let again = Instant::now();
     while delivered.load(Ordering::SeqCst) < 2 && again.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(delivered.load(Ordering::SeqCst), 2, "the bus works again");
-    eprintln!("real_nats_startup: storm: connected {usable:?} after the return, nothing of the storm delivered");
+    eprintln!(
+        "real_nats_startup: storm: connected {usable:?} after the return, nothing of the storm delivered"
+    );
     proxy.stop();
 }
 

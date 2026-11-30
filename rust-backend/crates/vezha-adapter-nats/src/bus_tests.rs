@@ -305,7 +305,8 @@ async fn a_sealed_subject_is_opened_with_its_reply_subject_and_a_message_that_do
 /// tunnel-mode) and then arrived WITH one (a peer or a server that adds a reply subject: nothing in the system publishes these subjects
 /// with a reply) used to be opened and is now dropped and counted. Harmless today, written down so that it is a decision and not a surprise.
 #[tokio::test]
-async fn a_message_sealed_without_a_reply_subject_that_arrives_with_one_is_dropped_and_counted_on_every_sealed_family() {
+async fn a_message_sealed_without_a_reply_subject_that_arrives_with_one_is_dropped_and_counted_on_every_sealed_family()
+ {
     let sealed: [(&str, Subject); 5] = [
         ("config", Subjects::config(id())),
         (

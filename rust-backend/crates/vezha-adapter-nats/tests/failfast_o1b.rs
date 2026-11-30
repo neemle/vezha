@@ -152,7 +152,10 @@ async fn a_bus_that_never_connected_refuses_a_publish_and_a_request_at_once_and_
     let published = bus.publish(&telemetry(), Bytes::from_static(b"x")).await;
     let published_in = started.elapsed();
     assert!(is_down(&published), "{published:?}");
-    assert!(published_in < Duration::from_millis(100), "{published_in:?}");
+    assert!(
+        published_in < Duration::from_millis(100),
+        "{published_in:?}"
+    );
 
     // a request with the relay's 30 s deadline: the answer is immediate, the deadline is not waited for
     let started = Instant::now();
@@ -168,7 +171,10 @@ async fn a_bus_that_never_connected_refuses_a_publish_and_a_request_at_once_and_
         matches!(&requested, Err(BusError::Down(text)) if text.contains("not connected")),
         "{requested:?}"
     );
-    assert!(requested_in < Duration::from_millis(100), "{requested_in:?}");
+    assert!(
+        requested_in < Duration::from_millis(100),
+        "{requested_in:?}"
+    );
     let counters = bus.counters();
     assert_eq!(counters.dropped_down, 2, "one publish and one request");
     assert_eq!(
@@ -195,9 +201,11 @@ async fn a_bus_whose_server_goes_away_refuses_at_once_and_is_used_again_when_it_
     bus.publish(&telemetry(), Bytes::from_static(b"before"))
         .await
         .expect("connected: published");
-    wait_for("the server sees the publish", Duration::from_secs(3), || {
-        model.pubs() == 1
-    })
+    wait_for(
+        "the server sees the publish",
+        Duration::from_secs(3),
+        || model.pubs() == 1,
+    )
     .await;
     assert_eq!(bus.counters().dropped_down, 0);
 
@@ -243,7 +251,11 @@ async fn a_bus_whose_server_goes_away_refuses_at_once_and_is_used_again_when_it_
     // what was refused during the outage was never queued: the returned server got the one publish made AFTER the return (plus the
     // refused ones of the polling loop, which are refusals and not messages)
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(back.pubs(), 1, "only the message published after the return");
+    assert_eq!(
+        back.pubs(),
+        1,
+        "only the message published after the return"
+    );
     back.stop();
 }
 
@@ -275,7 +287,9 @@ async fn a_storm_of_publishes_while_down_neither_blocks_nor_queues_anything() {
     );
     assert!(slowest < Duration::from_millis(500), "{slowest:?}");
     assert_eq!(bus.counters().dropped_down, 5000);
-    eprintln!("failfast_o1b: storm: 5000 publishes refused in {took:?} in all, slowest {slowest:?}");
+    eprintln!(
+        "failfast_o1b: storm: 5000 publishes refused in {took:?} in all, slowest {slowest:?}"
+    );
 
     // nothing was queued: a server that comes up now receives none of them (before: 2048 of them, in order)
     let mut model = Model::start(port.listen(), false);
@@ -326,7 +340,9 @@ async fn the_refusals_are_logged_as_one_warn_for_the_whole_outage_and_counted_ev
     let _guard = tracing::subscriber::set_default(DownWarns(warns.clone()));
     let (bus, _port) = down_bus().await;
     for n in 0..1000 {
-        let outcome = bus.publish(&telemetry(), Bytes::from(vec![b'x'; n % 7])).await;
+        let outcome = bus
+            .publish(&telemetry(), Bytes::from(vec![b'x'; n % 7]))
+            .await;
         assert!(is_down(&outcome));
     }
     assert_eq!(bus.counters().dropped_down, 1000, "counted every time");

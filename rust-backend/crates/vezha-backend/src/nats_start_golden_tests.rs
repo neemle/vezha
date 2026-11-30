@@ -74,7 +74,8 @@ const RELAYS: [Relay; 3] = [
 const STEP: Duration = Duration::from_secs(10);
 
 #[tokio::test]
-async fn every_start_site_of_the_browser_nodes_relay_publishes_one_start_on_the_to_agent_subject_with_its_session_and_its_kind() {
+async fn every_start_site_of_the_browser_nodes_relay_publishes_one_start_on_the_to_agent_subject_with_its_session_and_its_kind()
+ {
     for relay in RELAYS {
         let what = relay.path;
         let stub = NatsStub::start().await;
@@ -99,7 +100,11 @@ async fn every_start_site_of_the_browser_nodes_relay_publishes_one_start_on_the_
         })
         .await;
         let published = stub.published_on(&to_agent);
-        assert_eq!(published.len(), 1, "{what}: exactly one start: {published:?}");
+        assert_eq!(
+            published.len(),
+            1,
+            "{what}: exactly one start: {published:?}"
+        );
         let start = &published[0];
         let tokens: Vec<&str> = start.subject.split('.').collect();
         assert_eq!(tokens.len(), 6, "{what}: six tokens: {}", start.subject);
@@ -115,7 +120,10 @@ async fn every_start_site_of_the_browser_nodes_relay_publishes_one_start_on_the_
         );
         assert_eq!(tokens[5], relay.start, "{what}: the kind of the start");
         assert_eq!(start.reply, None, "{what}: a start wants no reply");
-        assert_eq!(start.payload, relay.start_payload, "{what}: the start payload");
+        assert_eq!(
+            start.payload, relay.start_payload,
+            "{what}: the start payload"
+        );
 
         // what the session subscribed to (before the start: the mode of the first frame is heard)
         let out_pattern = format!("vezha.tunnel-out.{session}.>");
@@ -148,7 +156,9 @@ async fn every_start_site_of_the_browser_nodes_relay_publishes_one_start_on_the_
             &format!("vezha.tunnel-out.{session}.terminal-data.{server}"),
             b"from the agent",
         );
-        let frame = ws.expect_data(&format!("{what}: a frame of the agent"), STEP).await;
+        let frame = ws
+            .expect_data(&format!("{what}: a frame of the agent"), STEP)
+            .await;
         assert_eq!(
             frame,
             WsEvent::Binary(b"from the agent".to_vec()),
@@ -157,13 +167,13 @@ async fn every_start_site_of_the_browser_nodes_relay_publishes_one_start_on_the_
 
         // the browser's keystrokes
         ws.send_binary(b"ls\n").await;
-        wait_until("the data frame", || {
-            stub.published_on(&to_agent).len() >= 2
-        })
-        .await;
+        wait_until("the data frame", || stub.published_on(&to_agent).len() >= 2).await;
 
         // the end of the session: the browser closes, the relay publishes the stop
-        assert!(ws.send_close(1000, "bye").await, "{what}: the close frame was sent");
+        assert!(
+            ws.send_close(1000, "bye").await,
+            "{what}: the close frame was sent"
+        );
         within("the relay to return", STEP, async {
             while relays_ended.load(std::sync::atomic::Ordering::SeqCst) < 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -186,7 +196,10 @@ async fn every_start_site_of_the_browser_nodes_relay_publishes_one_start_on_the_
                 relay.start_payload.to_vec(),
             ),
             (
-                format!("vezha.tunnel.{server}.to-agent.{session}.{}", relay.data_kind),
+                format!(
+                    "vezha.tunnel.{server}.to-agent.{session}.{}",
+                    relay.data_kind
+                ),
                 b"ls\n".to_vec(),
             ),
             (

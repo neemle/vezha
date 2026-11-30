@@ -53,8 +53,7 @@ async fn a_command_relayed_while_nats_is_down_is_a_502_at_once_not_a_504_after_3
     tokio::time::pause();
     let virtual_start = tokio::time::Instant::now();
     let real_start = Instant::now();
-    let outcome =
-        crate::execute_command_via_nats(&bus, Uuid::new_v4(), 5, HashMap::new()).await;
+    let outcome = crate::execute_command_via_nats(&bus, Uuid::new_v4(), 5, HashMap::new()).await;
     let Err(error) = outcome else {
         panic!("a command relayed with NATS down must fail")
     };

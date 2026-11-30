@@ -111,7 +111,9 @@ async fn golden_the_telemetry_publish_while_nats_is_down_is_dropped_counted_and_
         slowest = slowest.max(call.elapsed());
     }
     let took = started.elapsed();
-    eprintln!("nats_failfast: 2000 telemetry publishes with NATS down: {took:?} in all, slowest {slowest:?}");
+    eprintln!(
+        "nats_failfast: 2000 telemetry publishes with NATS down: {took:?} in all, slowest {slowest:?}"
+    );
     assert!(
         took < std::time::Duration::from_secs(2) && slowest < std::time::Duration::from_millis(250),
         "the loop was held: {took:?} in all, slowest {slowest:?} (before: 2 s each once the client's queue was full)"

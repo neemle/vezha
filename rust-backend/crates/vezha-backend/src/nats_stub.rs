@@ -463,7 +463,9 @@ pub(crate) fn wedged_bus(room: usize) -> crate::SharedBus {
         ) -> Result<(), vezha_application::BusError> {
             let took = self
                 .room
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |room| room.checked_sub(1));
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |room| {
+                    room.checked_sub(1)
+                });
             if took.is_ok() {
                 return Ok(());
             }
