@@ -172,16 +172,96 @@ fn the_subject_builders_refuse_hostile_pieces() {
     }
 }
 
-/// A subject with no length limit is a registry gap: `Subject::new` and the builders accept a token of any length, and a NATS server
-/// closes a connection whose control line passes 4096 bytes (`-ERR 'Maximum Control Line Exceeded'`). The assertion pins what is TRUE
-/// today (a 10 000 character session id is accepted by the builder) so that a fix has to move it; see the finding in
-/// `## VEZHA-36 O1b QA and TL review` (F-LONG).
-#[test]
-fn qa_pin_a_very_long_session_id_is_accepted_by_the_builder_today() {
+/// F4 of the O1b QA, FIXED in the O1b integration: a subject with no length limit was a registry gap (the builders accepted a token of
+/// any length, and a NATS server closes a connection whose control line passes 4096 bytes, `-ERR 'Maximum Control Line Exceeded'`).
+/// This was `qa_pin_a_very_long_session_id_is_accepted_by_the_builder_today` (it pinned that a 10 000 character session id was
+/// accepted, "so that a fix has to move it"); now a piece of one token is at most 128 characters, the builders refuse a longer one, and
+/// through the call sites' facades (`nats_calls`) the refusal is the failed publish / subscribe that every refused subject already is,
+/// and NOTHING reaches the server (the in-process stub records every publish and every subscription).
+#[tokio::test]
+async fn qa_a_very_long_session_id_is_refused_by_the_builders_and_never_reaches_the_server() {
     let long = "s".repeat(10_000);
-    let subject = Subjects::tunnel_out(&long, "terminal-data", Uuid::from_u128(1))
-        .expect("no length rule today");
-    assert!(subject.as_str().len() > 4096);
+    assert_eq!(
+        Subjects::tunnel_out(&long, "terminal-data", Uuid::from_u128(1)),
+        Err(vezha_application::SubjectError::TokenTooLong)
+    );
+    let stub = crate::nats_stub::NatsStub::start().await;
+    let bus = crate::nats_stub::connect_bus(&stub.url()).await;
+    let server = Uuid::from_u128(1);
+    for (name, outcome) in [
+        (
+            "publish_to_agent",
+            crate::nats_calls::publish_to_agent(&*bus, server, &long, "k", Vec::new()).await,
+        ),
+        (
+            "publish_to_agent (kind)",
+            crate::nats_calls::publish_to_agent(&*bus, server, "s", &long, Vec::new()).await,
+        ),
+        (
+            "publish_tunnel_out",
+            crate::nats_calls::publish_tunnel_out(&*bus, &long, "k", server, Vec::new()).await,
+        ),
+        (
+            "publish_tunnel_mode",
+            crate::nats_calls::publish_tunnel_mode(&*bus, &long, server, Vec::new()).await,
+        ),
+    ] {
+        assert!(
+            matches!(&outcome, Err(vezha_application::BusError::PublishFailed(text)) if text.contains("the subject is refused")),
+            "{name}: {outcome:?}"
+        );
+    }
+    for (name, outcome) in [
+        (
+            "subscribe_tunnel_out",
+            crate::nats_calls::subscribe_tunnel_out(&*bus, &long)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "subscribe_tunnel_mode",
+            crate::nats_calls::subscribe_tunnel_mode(&*bus, &long)
+                .await
+                .map(|_| ()),
+        ),
+    ] {
+        assert!(
+            matches!(&outcome, Err(vezha_application::BusError::SubscribeFailed(text)) if text.contains("the subject is refused")),
+            "{name}: {outcome:?}"
+        );
+    }
+    // a marker published after them has reached the stub: everything earlier on this connection has (a refused one never left)
+    crate::nats_stub::sync(&bus, &stub).await;
+    assert!(
+        stub.published()
+            .iter()
+            .all(|p| p.subject.starts_with("vezha.marker.")),
+        "a 10 000 character subject reached the server: {:?}",
+        stub.published()
+            .iter()
+            .map(|p| p.subject.len())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        stub.subscriptions().iter().all(|s| s.len() < 200),
+        "a long subscription reached the server"
+    );
+    // the boundary: 128 characters are fine and do reach it
+    let ok = "s".repeat(128);
+    crate::nats_calls::publish_tunnel_mode(&*bus, &ok, server, Vec::new())
+        .await
+        .expect("128 characters are a token");
+    crate::nats_stub::sync(&bus, &stub).await;
+    assert!(
+        stub.published()
+            .iter()
+            .any(|p| p.subject.starts_with("vezha.tunnel-mode.sss")),
+        "{:?}",
+        stub.published()
+            .iter()
+            .map(|p| p.subject.len())
+            .collect::<Vec<_>>()
+    );
 }
 
 /// The six-token rule: the registry's parse takes `vezha.tunnel.<server>.to-agent.<session>.<kind>` and nothing longer or shorter;

@@ -162,6 +162,64 @@ fn the_pieces_of_one_token_are_one_token() {
     let _ = SubjectPattern::new(Subjects::tunnel_to_agent_all(server()).as_str()).unwrap();
 }
 
+/// F4 of the O1b QA (VEZHA-36 O1b integration): a piece that goes into one token is at most 128 CHARACTERS (not bytes: 128 two-byte
+/// letters are fine, they are still far below the server's 4096-byte control line). The 128th passes, the 129th is refused by EVERY
+/// builder that takes a piece (the five of them, the two patterns), and the refusal is the one the builders already have: an
+/// `Err(SubjectError)`, nothing built.
+#[test]
+fn a_piece_longer_than_128_characters_is_refused_by_every_builder_and_128_is_fine() {
+    use crate::subjects::registry::ONE_TOKEN_MAX_CHARS;
+    assert_eq!(ONE_TOKEN_MAX_CHARS, 128);
+    let longest = "s".repeat(128);
+    let wide = "ж".repeat(128);
+    let too_long = "s".repeat(129);
+    let way_too_long = "s".repeat(5000);
+    for piece in [&longest, &wide] {
+        Subjects::tunnel_to_agent(server(), piece, "k").unwrap();
+        Subjects::tunnel_to_agent(server(), "s", piece).unwrap();
+        Subjects::tunnel_out(piece, "k", server()).unwrap();
+        Subjects::tunnel_out("s", piece, server()).unwrap();
+        Subjects::tunnel_mode(piece, server()).unwrap();
+        Subjects::tunnel_out_session(piece).unwrap();
+        Subjects::tunnel_mode_session(piece).unwrap();
+    }
+    for piece in [&too_long, &way_too_long] {
+        let refused = SubjectError::TokenTooLong;
+        assert_eq!(
+            Subjects::tunnel_to_agent(server(), piece, "k"),
+            Err(refused)
+        );
+        assert_eq!(
+            Subjects::tunnel_to_agent(server(), "s", piece),
+            Err(refused)
+        );
+        assert_eq!(
+            Subjects::tunnel_out(piece, "k", server()),
+            Err(refused)
+        );
+        assert_eq!(
+            Subjects::tunnel_out("s", piece, server()),
+            Err(refused)
+        );
+        assert_eq!(
+            Subjects::tunnel_mode(piece, server()),
+            Err(refused)
+        );
+        assert_eq!(
+            Subjects::tunnel_out_session(piece).map(|p| p.to_string()),
+            Err(refused)
+        );
+        assert_eq!(
+            Subjects::tunnel_mode_session(piece).map(|p| p.to_string()),
+            Err(refused)
+        );
+    }
+    assert_eq!(
+        SubjectError::TokenTooLong.to_string(),
+        "a piece of a subject is longer than 128 characters"
+    );
+}
+
 /// One sample subject per kind.
 fn sample(kind: SubjectKind) -> Subject {
     match kind {
