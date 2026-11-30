@@ -301,7 +301,7 @@ async fn the_counters_of_the_bus_reach_the_scrape_and_only_with_a_nats_bus() {
     let metrics = crate::metrics::VezhaMetrics::new_with_bus(
         Default::default(),
         false,
-        composed.nats.clone(),
+        composed.totals_source(),
     );
     let body = metrics.encode();
     for family in [

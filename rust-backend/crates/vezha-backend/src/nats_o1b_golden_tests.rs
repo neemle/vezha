@@ -222,6 +222,50 @@ async fn golden_the_browser_side_publishes_its_frames_on_the_to_agent_subjects_u
     );
 }
 
+/// O1b NEW (a difference the migration introduces, `## VEZHA-36 O1a QA and TL review` F11): the registry refuses a session id or a frame
+/// kind with a dot, a wildcard or whitespace, where `format!` would have published it. Every value the call sites pass is made by the
+/// server (a UUID) or a constant, so this is unreachable; the facade turns the refusal into a failed publish (the loop's own failure
+/// path: the socket ends) and nothing goes on the wire.
+#[tokio::test]
+async fn o1b_a_session_or_kind_the_registry_refuses_is_a_failed_publish_and_nothing_goes_out() {
+    let stub = NatsStub::start().await;
+    let nats = seam::connect(&stub).await;
+    let server = Uuid::new_v4();
+    use crate::http::ws::{handle_ws_text_to_nats, handle_ws_to_nats};
+    for (session, kind) in [
+        ("a.b", "terminal"),
+        ("a*", "terminal"),
+        ("a>", "terminal"),
+        ("a b", "terminal"),
+        ("", "terminal"),
+        ("sess", "vnc.x"),
+        ("sess", "v*"),
+    ] {
+        let refused = !handle_ws_to_nats(
+            &nats,
+            server,
+            session,
+            kind,
+            Some(Ok(Message::Binary(b"x".to_vec().into()))),
+        )
+        .await;
+        // (a "terminal" binary frame is published as terminal-data whatever the kind; the session is what is refused there)
+        let published_kind = kind == "terminal" || kind == "vnc.x" || kind == "v*";
+        assert!(
+            refused || !published_kind,
+            "{session:?} / {kind:?}: a refused subject must end the loop (the publish failed)"
+        );
+        // a text frame is `let _ =`: the loop goes on, nothing is published
+        assert!(handle_ws_text_to_nats(&nats, server, session, kind, "t").await);
+    }
+    crate::nats_stub::sync(&nats, &stub).await;
+    assert!(
+        stub.published_on("vezha.tunnel.").is_empty(),
+        "a refused subject reached the wire: {:?}",
+        stub.published_on("vezha.tunnel.")
+    );
+}
+
 #[tokio::test]
 async fn golden_the_stop_guard_publishes_an_empty_message_on_its_subject_when_dropped_and_none_when_disarmed()
  {

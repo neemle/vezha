@@ -330,21 +330,6 @@ impl NatsStub {
     }
 }
 
-/// A message as the bus hands one to a subscriber (BERSERK stage 3, VEZHA-36 O1b: the one builder the handler tests share, so the
-/// handlers can be driven without a subscription). The payload is what the bus gives: ALREADY OPENED (the handlers no longer open
-/// anything).
-pub(crate) fn message(
-    subject: &str,
-    reply: Option<&str>,
-    payload: Vec<u8>,
-) -> vezha_application::BusMessage {
-    vezha_application::BusMessage {
-        subject: vezha_application::Subject::new(subject).expect("a valid subject"),
-        reply: reply.map(|r| vezha_application::Subject::new(r).expect("a valid reply subject")),
-        payload: payload.into(),
-    }
-}
-
 /// The bus a test hands to a call site, over a client the test made: what `compose_bus` builds in production but the connect
 /// (`NatsEventBus::with_sealer`, the process-wide sealer: the unkeyed-node rule is the sealer's, F1 of the O1a QA).
 pub(crate) fn bus_of(client: &async_nats::Client) -> crate::SharedBus {
@@ -413,7 +398,7 @@ pub(crate) async fn deliver(
         .await
         .expect("subscribe the probe");
     crate::alert_pipeline::wait_until("the subscriptions", || {
-        stub.subscriptions().iter().any(|s| *s == probe)
+        stub.subscriptions().contains(&probe)
     })
     .await;
     stub.inject_with_reply(subject, reply, wire);
