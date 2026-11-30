@@ -50,6 +50,16 @@ PLANTS = [
     ("P19 a range may run backwards", '                if ia > ib:\n                    refuse("range', '                if False:\n                    refuse("range'),
     ("P20 an overlap of groups is not refused", '                if label[i] is not None:\n                    refuse("method %r is listed twice',
      '                if False:\n                    refuse("method %r is listed twice'),
+    ("P21 set-vis overwrites another visibility word without --replace", '            if not replace:\n                refuse("member %s already has',
+     '            if False:\n                refuse("member %s already has'),
+    ("P22 methods --blocks-of numbers the blocks from 0", 'picked.append("impl:%s#%d" % (lb["name"], same.index(lb) + 1))',
+     'picked.append("impl:%s#%d" % (lb["name"], same.index(lb)))'),
+    ("P23 the tidy inverse restores one blank line whatever the gap", 't = b["eol"] * (len(gap) // len(b["eol"]) - 1) + t',
+     't = b["eol"] + t'),
+    ("P24 the tidy split leaves the blank lines in the unit", "                parts[0] = parts[0][n * len(eol):]\n",
+     "                parts[0] = parts[0]\n"),
+    ("P25 a whitespace-only blank line is accepted by --tidy", '                if re.match(r"[ \\t]*\\r?\\n", parts[0]):',
+     "                if False:"),
 ]
 
 
