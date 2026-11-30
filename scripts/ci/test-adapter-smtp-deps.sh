@@ -323,7 +323,7 @@ reset
 add_line "$backend" dependencies 'lettre = { workspace = true }'
 check "the backend naming lettre (the allowance is gone: its address parser is the adapter's)" red "mail client"
 reset
-printf '\n[dev-dependencies]\nlettre = { workspace = true }\n' >>"$backend"
+add_line "$backend" dev-dependencies 'lettre = { workspace = true }'
 check "the backend naming lettre in a dev table" red "mail client"
 reset
 lock_add_dep vezha-backend lettre
