@@ -495,3 +495,7 @@ mod qa_o2b_diff_seam_tests;
 
 #[cfg(test)]
 mod qa_o2b_diff_tests;
+
+/// The same against a REAL Redis (ignored; `real_redis` in the names: run by scripts/ci/adapter-redis-tests.sh).
+#[cfg(test)]
+mod qa_o2b_real_diff_tests;
