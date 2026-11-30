@@ -316,7 +316,9 @@ fn the_modes_that_hold_the_cache_are_exactly_these() {
     let all = production_files();
     let uses = |needle: &str| -> usize {
         let needle = squash(needle);
-        all.iter().map(|(_, text)| text.matches(&needle).count()).sum()
+        all.iter()
+            .map(|(_, text)| text.matches(&needle).count())
+            .sum()
     };
     assert_eq!(
         uses("cache_from_addr("),
