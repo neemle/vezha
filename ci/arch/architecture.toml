@@ -537,6 +537,11 @@ glob = "rust-backend/crates/vezha-adapter-nats/src/disabled.rs"
 layer = "adapters"
 note = "DisabledBus: the bus of a deployment without NATS_URL (every call NotConfigured, is_configured false)"
 
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-nats/examples/qa_o1b_outage.rs"
+layer = "adapters"
+note = "VEZHA-36 O1b QA: the measurements of the bus against a real server (an outage, a flapping link, a long subject), run by hand with cargo run --example and never by a runner: an example is not a test target (a tests/ file would be run, in parallel, by adapter-nats-tests.sh)"
+
 # The Redis adapter crate (VEZHA-36 O2): ONE entry per production file on purpose (a file a later slice adds is an `unmapped-file` until it is
 # decided here, as with the Postgres adapter). The crate is single-layer, so for `same_layer = "deny"` its files are one module (tools/arch-check:
 # `uniform` crates, VEZHA-35 PG0b). The `"vezha:` key literals are in keys.rs only (and the tests, which have no layer): `infra-literal-redis`
