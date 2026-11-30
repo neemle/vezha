@@ -28,10 +28,7 @@ fn function_without_whitespace(source: &str, head: &str) -> String {
         .unwrap_or_else(|| panic!("`{head}` is not in the text"));
     let tail = &source[from..];
     let end = tail.find("\n}\n").expect("the end of the function") + 2;
-    tail[..end]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect()
+    tail[..end].chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 fn no_whitespace(text: &str) -> String {
