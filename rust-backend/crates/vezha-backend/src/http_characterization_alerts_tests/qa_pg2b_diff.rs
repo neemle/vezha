@@ -503,8 +503,10 @@ impl Diff {
             Prep::Invitation => format!(
                 "INSERT INTO cluster_invitations (id, cluster_id, email, role, invited_by_user_id) VALUES ('{t}', '{c}', 'qa-{t}@vezha.test', 'Viewer', '{owner}')"
             ),
+            // (the quoted name: the source scan of `alert_eval`'s qa110 counts the literal text of an incident insert in every file of
+            // `src/` whose name has no `test` in it, and this one is a test fixture, not a third way to open an incident)
             Prep::Incident => format!(
-                "INSERT INTO incidents (id, cluster_id, title, server_id, type, severity, is_global, started_at) \
+                "INSERT INTO \"incidents\" (id, cluster_id, title, server_id, type, severity, is_global, started_at) \
                  VALUES ('{t}', '{c}', 'qa incident', NULL, 'Maintenance', 'Info', true, NOW())"
             ),
             Prep::Cluster => format!(

@@ -39,9 +39,7 @@ const FILES: [&str; 9] = [
 const BEGINS: [&str; 3] = [".begin()", ".begin_with(", ".transaction()"];
 
 fn source(file: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join(file);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(file);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .replace("\r\n", "\n")
@@ -96,7 +94,10 @@ fn qa_no_handler_asks_an_access_helper_inside_an_open_transaction() {
         "an access helper is called after a transaction was opened in: {after_a_begin:?}"
     );
     // the scan sees the handlers (the 47-odd call sites of the slice): a scan that finds none is a scan that broke
-    assert!(calls >= 40, "the scan found only {calls} calls of the helpers");
+    assert!(
+        calls >= 40,
+        "the scan found only {calls} calls of the helpers"
+    );
 }
 
 /// The scan really sees a call after a `begin()`: the same functions, on a text that has one.

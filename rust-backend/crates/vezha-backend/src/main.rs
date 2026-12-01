@@ -299,8 +299,6 @@ mod pg1_wiring_tests;
 mod pg2b_access_port_tests;
 #[cfg(test)]
 mod pg2b_small_fixes_tests;
-#[cfg(test)]
-mod qa_pg2b_scan_tests;
 mod pg_pool;
 #[cfg(test)]
 mod qa_o1b_mut_tests;
@@ -312,6 +310,8 @@ mod qa_o3b_diff_tests;
 mod qa_o3b_real_diff_tests;
 #[cfg(test)]
 mod qa_o3b_wiring_tests;
+#[cfg(test)]
+mod qa_pg2b_scan_tests;
 #[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]
