@@ -474,7 +474,7 @@ pub(crate) async fn lookup_server_cluster(
 /// connection, a lock, the server out of resources), and for any other failure the fixed 500 this lookup always answered
 /// (`0x00030023`, "database error"; the failure itself goes to the log through [`repo_api_error`]).
 fn server_lookup_failed(err: vezha_application::RepoError) -> ApiError {
-    let api = repo_api_error("db error looking up server", err);
+    let api = repo_api_error("failed to look up a server's cluster", err);
     if api.status == StatusCode::INTERNAL_SERVER_ERROR {
         ApiError::internal(0x00030023, "database error")
     } else {
