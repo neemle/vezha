@@ -49054,3 +49054,314 @@ Not in the table: two earlier old runs taken while the plant batches were runnin
 * **Target directories**: `cargo clean --target-dir` of the seven (`tip-t`, `char-t`, `qa-t`, `floor-t`, `final-t`, `floor-arch`, `final-arch`; 3.5, 3.4, 2.7, 4.0, 4.0 GiB and 67 MiB twice): gone. **Left (policy: no recursive `rm`)**, 188 MB in `/target/r8s1qa/`: the source trees `char` (the old tree with the probe added: not a commit), `tip`, `plant`, `qa`, `qaplant`, `floor`, `final` (7.6 to 41 MB each) and `logs` (308 KB); safe to delete as a whole by the owner. `C:` had 104 GB free before and 103 GB after (the stop line is 40 GB).
 * **Temp files**: the scripts, plant definitions, outputs and the section drafts of the private scratchpad directory `s1qa` were deleted by explicit name.
 * **Hook interventions** (none worked around): a Python here-document, a here-document appended to a Rust file, a `git archive` piped to `docker` in one line and a `docker run` whose `bash -c` text named `git` were refused as "too complex to verify": redone with the file tools, script files in the scratchpad and plain separate commands; two foreground `sleep` commands were refused (until-loops in background commands instead). **Hook-blocked leftovers: the seven source trees and the `logs` directory above.**
+
+## VEZHA-208 S1b
+
+Ticket VEZHA-208 "Netdata", slice S1b of the plan in the ticket's "GAP ANALYSIS AND PLAN" comment (criterion 8, "at least 60 default host keys; platform gaps degrade silently"): the **host-metric breadth** of the agent, on top of the `Collector` port and the `PlatformProbe` of S1, and the fix of the S1 QA's open note F-1 (the restart race of the background collectors). **New collectors, not a change of the old ones**: the five host collectors of S1 (cpu, memory, network, disk, filesystem) and their output are as they were (pinned first, section 2); the seven collectors of this slice add keys beside them. No proto change (ingest takes any key), no change to `stack/`, `rust-backend/crates` or `frontend/`. Branch `run8-agent-s1b`, cut from `run8-agent-s1-qa` (`77fb4eba`: S0, S0 QA, S1, S1 QA; none of it is in `main` yet).
+
+### 1. What S1 left (verified before the first edit)
+
+* `PlatformProbe` had eight readings; `sensors()` answered an empty list on every platform; `CoreTimes` carried user, nice, system, idle, iowait, irq, softirq, steal and a `total` that sums every column including the guest ones, but no guest column; the `cpu` collector read `iowait` and `total` only. `KernelCounters` (the per-OS part behind the probe) had two methods.
+* **`cpu.iowait_pct` is not "the iowait of now".** The collector computes `iowait / total * 100` from the cumulative counters of `/proc/stat`, i.e. the share since boot: on a machine that has been up a week it moves in the second decimal. It is kept byte-for-byte (the pin of section 2 holds it) and the new `cpu.iowait_now_pct` is the share of the last interval. A consumer that wants "CPU waiting for disk now" must use the new key; the S13a catalog entry of the old one should say "since boot" (its description in `descriptors.rs` does).
+* The golden list of the public export (`ci/public-export/expected-files.txt`) on this branch was missing every file of S0 and S1 (their branches did not regenerate it; the last integrator found the same drift on the merged tree): section 12.
+* The footprint of the unchanged tip on this machine today: 3.5 % of one core (the 18 runs of section 9, mean; 2.6 to 4.4), 35.7 to 38.2 MB, 65 threads, 6 576 to 6 673 points in 60 s. The S1 QA measured 3.32 % on an emptier day; the host was busy with other containers throughout (load average 7 to 24 on 24 cores), so every difference below is measured against the old binary run in alternation, not against a number from another day.
+
+### 2. Characterization first
+
+`adapters/collectors/pin_tests.rs`, committed first (`de1fec96`) and run on the unchanged tree: the exact points of the five host collectors over one scripted machine, as text (`key{labels} value`, labels sorted, one point a line: `cpu.total_pct{} 50`, `net.tx_kib_s{iface=eth0} 0.5`, `fs.free_mib{mount=/data} 200` with the reserved-blocks cap, `disk.read_kib_s{device=sda} 300`, nothing on the first disk reading), and the inventory of the 17 native host keys with their label names in sample order. It sits beside the 28 golden tests (the shape of a whole sample against the real machine) and `tests.rs` (each formula with round numbers). The 28 golden tests, the pin and every test that was green on `77fb4eba` are green on the final tree; the only existing assertion that changed is `the_native_registry_holds_every_native_collector_switched_off` (11 collectors, now 18: `..._every_default_collector_...`, with the order pinned), because the registry of a stream now holds the breadth too; `native()` itself still lists the eleven and `the_natives_run_every_second_with_no_budget...` still holds for them.
+
+### 3. The collectors
+
+`adapters/collectors/host_breadth()` lists seven collectors over the same `PlatformProbe`; `default_collectors()` (what `native_registry` registers) puts them right after the five host collectors and before the ssl scan, so the system metrics stay first and the web points last (the order the backend's byte cut relies on: `telemetry_ingest.rs`). Cadence, timeout, budget and gating are in one file, `spec.rs`.
+
+| id | every | first run | gating (`CollectionFeature`) | budget | caps | keys |
+|---|---|---|---|---|---|---|
+| `cpu_detail` | 1 s | at once | Cpu | 64 | none (aggregate) | 19: CPU states, load, interrupts, forks, task counts |
+| `memory_detail` | 1 s | at once | Memory | 64 | none | 27: breakdown, huge pages, swap, paging |
+| `network_detail` | 1 s | at once | Network | 256 | 32 interfaces | 6 per interface |
+| `disk_detail` | 1 s | at once | DiskIo | 320 | 32 devices | 9 per device |
+| `network_state` | 10 s | spread over 5 s | Network | 160 | 32 links, 16 socket protocols | 23: TCP states, sockets, protocol counters, link speed |
+| `inodes` | 10 s | spread over 5 s | Filesystem | 192 | 64 mounts | 3 per mount |
+| `system` | 10 s | spread over 5 s | none (always on) | 256 | 64 sensors, 32 fans, 8 supplies | 11: uptime, entropy, file handles, PSI, sensors, fans, batteries |
+
+All seven: timeout 5 s (they read local files; a stuck `statvfs` is given up on once and is then reported busy until it ends, the scheduler's rule), every platform (the probe decides; on macOS and Windows every collector runs and says nothing: one `spawn_blocking` a second each for the four fast ones, no data). `system` has no feature because no `CollectionFeature` covers uptime, PSI or sensors and the contract may not change in this slice: a cluster that lists features cannot switch it off (it costs 90 microseconds every ten seconds). The four fast ones follow the family they extend: a feature list that holds only `Cpu` switches on `cpu_detail` and `system` (test `the_backend_feature_list_switches_the_breadth_with_its_family`).
+
+Decisions behind the table:
+
+* **One collector per family, not one per key**, so that a 1 s sample costs four worker tasks more, not forty (the S1 QA measured the cost of a task: 11 threads).
+* **Per-interface, per-device, per-mount, per-sensor series are capped** in name order (`capped()` in `rate.rs`: sort, take the first N; the same entities win every run, so a series does not blink), with one warning log the first time a family is cut. The budget of each collector is at or above its caps' worst case (`network_detail`: 32 interfaces times 6 series = 192 against 256; `disk_detail`: 32 times 9 = 288 against 320; `inodes`: 64 times 3 = 192 against 192; `system`: 64 + 32 + 16 + 18 pressure + 5 = 135 against 256; `network_state`: about 80 against 160), so the scheduler's cut is a guard that the test `the_largest_run_of_each_collector_is_inside_its_budget` shows never triggers, and a budget cut (which keeps the first points, i.e. cuts the last devices) is not the rule. A Docker or Kubernetes host with hundreds of `veth` interfaces reports 32 of them; the five natives of S1 keep their unlimited output (changing it is not this slice's).
+* **Label values are bounded** to 128 characters (the backend's `MAX_LABEL_VALUE_CHARS`), cut at a character boundary; a non-finite value is never emitted (the backend counts it as malformed and drops it); `tcp.connections` reports all 11 states on every run, zeros included, so that a state that empties is a 0 and not a gap in a chart or a "no data" for an alert rule.
+* **`tcp.connections{state}` and `psi.some_pct{resource,window}` are labelled keys, `cpu.*_pct` are one key per state**: the first two are dimensions of one chart in the frontend catalog (a pattern or a label filter, and the alert rules have a dimension filter), the CPU states follow `cpu.iowait_pct` of S1, which is a key per state. Counted as keys the table is shorter than it would be with a key per TCP state; section 10 reports both keys and series.
+
+### 4. The keys (`HOST_METRICS` in `adapters/collectors/descriptors.rs`: ONE table, 115 rows)
+
+Every key the host collectors emit has a row: `unit` (one of 14: `percent mib kib kib_s mbit_s seconds milliseconds count per_second celsius rpm bits load boolean`), `kind` (`Gauge`: a level; `Rate`: a per-second rate the agent computed from a cumulative counter over the measured time; `Counter` exists in the enum for the collectors of S2 that read counters from a scrape and is used by none today: the agent sends rates so that a chart and a threshold need no differencing), `group` (one of 17), the label names (sorted), a description and the collector. The test `every_emitted_key_has_a_descriptor_with_its_labels_and_its_collector` runs all twelve collectors over a full and a container-like fixture and fails for an emitted (key, label names) without a row or with another collector; `every_descriptor_is_emitted_by_a_full_host` fails for a row nothing emits; `the_table_is_well_formed` pins the vocabulary (key `namespace.name`, lower case, at most 64 bytes; a `Rate` key ends in `_s` or `_iops`). `cargo test qa_probe_catalog -- --ignored --nocapture` prints the table as JSON lines (`CATALOG {...}`) for the generator of the frontend catalog (S13a's `MetricCatalog` takes key or pattern, label, unit, kind, group, default chart, alertable, description: everything but the last two is here).
+
+| key | collector | unit | kind | group | labels | description |
+|---|---|---|---|---|---|---|
+| `cpu.total_pct` | cpu | percent | Gauge | cpu |  | CPU in use, average over all cores. |
+| `cpu.core_pct` | cpu | percent | Gauge | cpu | "core" | CPU in use on one core. |
+| `cpu.iowait_pct` | cpu | percent | Gauge | cpu |  | Share of CPU time spent waiting for I/O since boot, averaged over the cores. It is a ratio of two counters since boot: it hardly moves on a machine that has been up a while; see cpu.iowait_now_pct. |
+| `cpu.core_iowait_pct` | cpu | percent | Gauge | cpu | "core" | The same since-boot iowait share, per core. |
+| `mem.ram_used_mib` | memory | mib | Gauge | memory |  | RAM in use (total minus available). |
+| `mem.ram_total_mib` | memory | mib | Gauge | memory |  | Installed RAM. |
+| `mem.free_mib` | memory | mib | Gauge | memory |  | RAM not in use (total minus used). |
+| `mem.free_pct` | memory | percent | Gauge | memory |  | RAM not in use, as a share of the total. |
+| `net.rx_kib_s` | network | kib_s | Rate | network | "iface" | Bytes received on an interface in the last second. |
+| `net.tx_kib_s` | network | kib_s | Rate | network | "iface" | Bytes sent on an interface in the last second. |
+| `disk.read_iops` | disk | per_second | Rate | disk | "device" | Read requests completed in the last second. |
+| `disk.write_iops` | disk | per_second | Rate | disk | "device" | Write requests completed in the last second. |
+| `disk.read_kib_s` | disk | kib_s | Rate | disk | "device" | Data read from a device in the last second. |
+| `disk.write_kib_s` | disk | kib_s | Rate | disk | "device" | Data written to a device in the last second. |
+| `fs.total_mib` | filesystem | mib | Gauge | filesystem | "mount" | Size of a mounted filesystem. |
+| `fs.free_mib` | filesystem | mib | Gauge | filesystem | "mount" | Space available to unprivileged users on a filesystem. |
+| `fs.free_pct` | filesystem | percent | Gauge | filesystem | "mount" | Available space as a share of the size. |
+| `cpu.user_pct` | cpu_detail | percent | Gauge | cpu |  | Share of the CPU time of the last interval spent in user mode, guest time excluded. |
+| `cpu.nice_pct` | cpu_detail | percent | Gauge | cpu |  | Share spent in user mode at a lowered priority (nice), guest time excluded. |
+| `cpu.system_pct` | cpu_detail | percent | Gauge | cpu |  | Share spent in kernel mode, interrupt handling excluded. |
+| `cpu.idle_pct` | cpu_detail | percent | Gauge | cpu |  | Share spent idle. |
+| `cpu.iowait_now_pct` | cpu_detail | percent | Gauge | cpu |  | Share spent idle with a request on a disk outstanding, in the last interval. |
+| `cpu.irq_pct` | cpu_detail | percent | Gauge | cpu |  | Share spent servicing hardware interrupts. |
+| `cpu.softirq_pct` | cpu_detail | percent | Gauge | cpu |  | Share spent servicing software interrupts. |
+| `cpu.steal_pct` | cpu_detail | percent | Gauge | cpu |  | Share the hypervisor ran something else while this machine had work (virtual machines). |
+| `cpu.guest_pct` | cpu_detail | percent | Gauge | cpu |  | Share spent running virtual CPUs of guests (guest and guest_nice). |
+| `load.avg_1m` | cpu_detail | load | Gauge | load |  | Load average over 1 minute: runnable plus uninterruptible tasks. |
+| `load.avg_5m` | cpu_detail | load | Gauge | load |  | Load average over 5 minutes. |
+| `load.avg_15m` | cpu_detail | load | Gauge | load |  | Load average over 15 minutes. |
+| `sys.context_switches_s` | cpu_detail | per_second | Rate | system |  | Context switches per second. |
+| `sys.interrupts_s` | cpu_detail | per_second | Rate | system |  | Hardware interrupts per second. |
+| `sys.softirqs_s` | cpu_detail | per_second | Rate | system |  | Software interrupts per second. |
+| `proc.running` | cpu_detail | count | Gauge | processes |  | Tasks in the running state. |
+| `proc.blocked` | cpu_detail | count | Gauge | processes |  | Tasks blocked waiting for I/O. |
+| `proc.tasks_total` | cpu_detail | count | Gauge | processes |  | Kernel scheduling entities that exist (threads and processes). |
+| `proc.forks_s` | cpu_detail | per_second | Rate | processes |  | Processes and threads created per second. |
+| `mem.available_mib` | memory_detail | mib | Gauge | memory |  | Memory available for new work without swapping (the kernel's estimate). |
+| `mem.available_pct` | memory_detail | percent | Gauge | memory |  | Available memory as a share of the total. |
+| `mem.buffers_mib` | memory_detail | mib | Gauge | memory |  | Memory in block-device buffers. |
+| `mem.cached_mib` | memory_detail | mib | Gauge | memory |  | Memory in the page cache. |
+| `mem.slab_mib` | memory_detail | mib | Gauge | memory |  | Memory in kernel slab caches. |
+| `mem.slab_reclaimable_mib` | memory_detail | mib | Gauge | memory |  | The part of the slab the kernel can reclaim. |
+| `mem.slab_unreclaimable_mib` | memory_detail | mib | Gauge | memory |  | The part of the slab that cannot be reclaimed. |
+| `mem.dirty_mib` | memory_detail | mib | Gauge | memory |  | Memory waiting to be written back to disk. |
+| `mem.writeback_mib` | memory_detail | mib | Gauge | memory |  | Memory being written back to disk now. |
+| `mem.shmem_mib` | memory_detail | mib | Gauge | memory |  | Shared memory and tmpfs. |
+| `mem.mapped_mib` | memory_detail | mib | Gauge | memory |  | Files mapped into the address space of processes. |
+| `mem.anon_mib` | memory_detail | mib | Gauge | memory |  | Memory of processes that is not backed by a file. |
+| `mem.committed_mib` | memory_detail | mib | Gauge | memory |  | Memory promised to processes (the sum of what they asked for). |
+| `mem.hugepages_total` | memory_detail | count | Gauge | memory |  | Huge pages reserved (only on hosts that reserve any). |
+| `mem.hugepages_free` | memory_detail | count | Gauge | memory |  | Huge pages reserved and not in use. |
+| `mem.hugepages_total_mib` | memory_detail | mib | Gauge | memory |  | Memory held by the reserved huge pages. |
+| `swap.total_mib` | memory_detail | mib | Gauge | swap |  | Swap space (0 on a host without swap). |
+| `swap.free_mib` | memory_detail | mib | Gauge | swap |  | Swap space not in use. |
+| `swap.used_mib` | memory_detail | mib | Gauge | swap |  | Swap space in use. |
+| `swap.used_pct` | memory_detail | percent | Gauge | swap |  | Swap in use as a share of the swap space. |
+| `swap.in_kib_s` | memory_detail | kib_s | Rate | swap |  | Data read back from swap per second. |
+| `swap.out_kib_s` | memory_detail | kib_s | Rate | swap |  | Data written out to swap per second. |
+| `vm.page_faults_s` | memory_detail | per_second | Rate | vm |  | Page faults per second (minor and major). |
+| `vm.major_faults_s` | memory_detail | per_second | Rate | vm |  | Page faults that needed disk I/O, per second. |
+| `vm.paged_in_kib_s` | memory_detail | kib_s | Rate | vm |  | Data paged in from block devices per second. |
+| `vm.paged_out_kib_s` | memory_detail | kib_s | Rate | vm |  | Data paged out to block devices per second. |
+| `vm.oom_kills_s` | memory_detail | per_second | Rate | vm |  | Processes killed by the out-of-memory killer, per second. |
+| `net.rx_packets_s` | network_detail | per_second | Rate | network | "iface" | Packets received per second. |
+| `net.tx_packets_s` | network_detail | per_second | Rate | network | "iface" | Packets sent per second. |
+| `net.rx_errors_s` | network_detail | per_second | Rate | network | "iface" | Receive errors per second. |
+| `net.tx_errors_s` | network_detail | per_second | Rate | network | "iface" | Transmit errors per second. |
+| `net.rx_drops_s` | network_detail | per_second | Rate | network | "iface" | Received packets dropped per second. |
+| `net.tx_drops_s` | network_detail | per_second | Rate | network | "iface" | Packets to send that were dropped, per second. |
+| `disk.util_pct` | disk_detail | percent | Gauge | disk | "device" | Share of the last interval the device had a request in flight (iostat %util). |
+| `disk.await_ms` | disk_detail | milliseconds | Gauge | disk | "device" | Mean time a request took, queue included (iostat await). |
+| `disk.read_await_ms` | disk_detail | milliseconds | Gauge | disk | "device" | Mean time a read request took. |
+| `disk.write_await_ms` | disk_detail | milliseconds | Gauge | disk | "device" | Mean time a write request took. |
+| `disk.avg_queue` | disk_detail | count | Gauge | disk | "device" | Mean number of requests in the queue (iostat aqu-sz). |
+| `disk.inflight` | disk_detail | count | Gauge | disk | "device" | Requests in flight now. |
+| `disk.read_merged_s` | disk_detail | per_second | Rate | disk | "device" | Read requests merged with an adjacent one, per second. |
+| `disk.write_merged_s` | disk_detail | per_second | Rate | disk | "device" | Write requests merged with an adjacent one, per second. |
+| `disk.io_errors_s` | disk_detail | per_second | Rate | disk | "device" | I/O errors counted by the driver, per second (where the driver counts them). |
+| `tcp.connections` | network_state | count | Gauge | tcp | "state" | TCP sockets in one state: established, syn_sent, syn_recv, fin_wait1, fin_wait2, time_wait, close, close_wait, last_ack, listen, closing. |
+| `sock.total` | network_state | count | Gauge | sockets |  | Sockets in use on the host. |
+| `sock.in_use` | network_state | count | Gauge | sockets | "proto" | Sockets in use by protocol (tcp, udp, udplite, raw, frag and the IPv6 forms). |
+| `sock.tcp_orphans` | network_state | count | Gauge | sockets |  | TCP sockets no process holds any more. |
+| `sock.tcp_allocated` | network_state | count | Gauge | sockets |  | TCP sockets allocated. |
+| `sock.tcp_mem_kib` | network_state | kib | Gauge | sockets |  | Memory held by TCP sockets. |
+| `sock.udp_mem_kib` | network_state | kib | Gauge | sockets |  | Memory held by UDP sockets. |
+| `tcp.retrans_segs_s` | network_state | per_second | Rate | tcp |  | TCP segments retransmitted per second. |
+| `tcp.active_opens_s` | network_state | per_second | Rate | tcp |  | Connections this host opened per second. |
+| `tcp.passive_opens_s` | network_state | per_second | Rate | tcp |  | Connections this host accepted per second. |
+| `tcp.attempt_fails_s` | network_state | per_second | Rate | tcp |  | Failed connection attempts per second. |
+| `tcp.estab_resets_s` | network_state | per_second | Rate | tcp |  | Established connections reset per second. |
+| `tcp.in_errors_s` | network_state | per_second | Rate | tcp |  | TCP segments received in error per second. |
+| `tcp.out_resets_s` | network_state | per_second | Rate | tcp |  | TCP reset segments sent per second. |
+| `udp.in_datagrams_s` | network_state | per_second | Rate | udp |  | UDP datagrams received per second. |
+| `udp.out_datagrams_s` | network_state | per_second | Rate | udp |  | UDP datagrams sent per second. |
+| `udp.in_errors_s` | network_state | per_second | Rate | udp |  | UDP datagrams received in error per second. |
+| `udp.no_ports_s` | network_state | per_second | Rate | udp |  | UDP datagrams for a port nobody listens on, per second. |
+| `udp.rcvbuf_errors_s` | network_state | per_second | Rate | udp |  | UDP datagrams lost to a full receive buffer, per second. |
+| `udp.sndbuf_errors_s` | network_state | per_second | Rate | udp |  | UDP datagrams not sent for a full send buffer, per second. |
+| `ip.in_discards_s` | network_state | per_second | Rate | ip |  | IP packets discarded on receive per second (no error in them). |
+| `ip.out_discards_s` | network_state | per_second | Rate | ip |  | IP packets discarded on send per second. |
+| `net.speed_mbit` | network_state | mbit_s | Gauge | network | "iface" | Negotiated link speed of an interface that has one. |
+| `fs.inodes_total` | inodes | count | Gauge | filesystem | "mount" | Inodes of a filesystem. |
+| `fs.inodes_free` | inodes | count | Gauge | filesystem | "mount" | Inodes not in use. |
+| `fs.inodes_used_pct` | inodes | percent | Gauge | filesystem | "mount" | Inodes in use as a share of all of them. |
+| `sys.uptime_s` | system | seconds | Gauge | system |  | Seconds since boot. |
+| `sys.entropy_bits` | system | bits | Gauge | system |  | Bits in the kernel's entropy pool. |
+| `sys.fd_allocated` | system | count | Gauge | system |  | File handles allocated, system-wide. |
+| `sys.fd_max` | system | count | Gauge | system |  | The system-wide limit of file handles. |
+| `sys.fd_used_pct` | system | percent | Gauge | system |  | File handles allocated as a share of the limit. |
+| `psi.some_pct` | system | percent | Gauge | pressure | "resource", "window" | Share of time at least one task was stalled on cpu, memory or io, averaged over 10, 60 and 300 seconds (pressure stall information). |
+| `psi.full_pct` | system | percent | Gauge | pressure | "resource", "window" | Share of time all tasks were stalled on memory or io (and cpu on newer kernels). |
+| `sensor.temp_celsius` | system | celsius | Gauge | sensors | "chip", "label" | Temperature of a hardware sensor. |
+| `sensor.fan_rpm` | system | rpm | Gauge | sensors | "chip", "label" | Fan speed. |
+| `power.battery_pct` | system | percent | Gauge | power | "supply" | Battery charge. |
+| `power.ac_online` | system | boolean | Gauge | power | "supply" | 1 when a mains adapter is plugged in. |
+
+### 5. The platform side (`adapters/platform/linux/`): files, fixtures, hostile input
+
+`PlatformProbe` gains 18 readings (`ports/platform.rs`: plain data, raw as the kernel counts; every one has the default answer "nothing", so a platform without the source is silent without a line of code, and `KernelCounters`, the per-OS part behind the probe, has the same defaults: `stub::NoCounters` and therefore macOS and Windows needed no change). `HostProbe` forwards each one (a method it forgot to forward would answer the default for ever and no collector would see it: `the_probe_forwards_every_source_of_the_breadth_to_the_adapter` gives an adapter an answer for all 18 and checks them one by one). `ProcfsCounters` reads from a procfs root and a sysfs root it is given.
+
+| reading | file | what the parser does |
+|---|---|---|
+| `load_average`, `uptime` | `/proc/loadavg`, `/proc/uptime` | all three averages and `running/tasks` required; a negative average is 0; `nan`, `inf`, `1e999` are no number |
+| `memory_detail` | `/proc/meminfo` | 19 keys, kB to bytes (saturating); the huge-page counts are pages, not kB; a cut line keeps the lines before it |
+| `system_counters` | `/proc/stat` (the non-`cpu` lines) | `ctxt`, `intr` and `softirq` (the totals), `processes`, `procs_running`, `procs_blocked` |
+| `vm_counters` | `/proc/vmstat` | 7 of its 150 lines (the key is matched before the value is parsed); the page size comes from `sysconf` once |
+| `disk_detail` | `/proc/diskstats`, `/sys/block/<dev>/device/ioerr_cnt` | 14 columns required (kernels before 4.18 have 14, the newer ones 18 to 20); a line whose counters do not ALL parse is dropped, not half-read (the S1 parser reads a bad counter as 0: kept for `disk_counters`, which is pinned); the device filter is the S1 one (`is_real_device`); `ioerr_cnt` is hex and a device name is one path component (`""`, `.`, `..`, `/` refused) |
+| `net_counters`, `net_links` | `/proc/net/dev`, `/sys/class/net/<if>/speed` | 12 numbers required; the name may be glued to the first counter (`eth1:1`); speed `-1` or text is no speed |
+| `tcp_states` | `/proc/net/tcp`, `tcp6` | streamed as BYTES line by line, only the state column looked at (no allocation per line, no UTF-8 requirement), at most 1 000 000 lines per table; state codes 1 to 11 |
+| `socket_stats`, `snmp_counters` | `/proc/net/sockstat`, `sockstat6`, `/proc/net/snmp` | at most 16 socket protocols; snmp is read by pairs of header and value lines and only 15 counters are taken |
+| `pressure` | `/proc/pressure/{cpu,memory,io}` | `some` required, `full` optional (the CPU of a kernel before 5.13 has none); a line without all three averages is no reading; clamped to 0 to 100 |
+| `entropy_bits`, `file_handles` | `/proc/sys/kernel/random/entropy_avail`, `/proc/sys/fs/file-nr` | one number; `allocated unused max` |
+| `sensors`, `fans` | `/sys/class/hwmon/hwmon*/{temp,fan}N_input` (+ `_label`, `name`) | millidegrees to degrees; a temperature outside -100 to 300 is no sensor (the -273 and 255 of chips with nothing behind them); `temp_input` with no number is neither |
+| `power_supplies` | `/sys/class/power_supply/*` | `Battery` and `Mains` only; capacity 0 to 100, `online` 0 or 1 |
+| `inode_usage` | `statvfs(mount)` (`nix`) | a filesystem with no inode table (btrfs, some FUSE) answers 0: nothing to say; free is capped at total |
+
+Hostile input, all tested (`linux/breadth_tests.rs`, 24 tests): a file that is not UTF-8 is read lossily, not refused; a number over `u64::MAX` is a missing field (`u64::MAX` itself is carried, and kB times 1024 saturates); `+5`, `-1` are no unsigned number; `nan`/`inf` never leave a parser as a float; a truncated line skips that line; every fixture goes through **eight hostile numbers in every numeric position** (`18446744073709551615`, `...616`, a 32-digit one, `-1`, `+5`, `1e999`, `nan`, `inf`) and through a **seeded mutation fuzz**: 4 000 damaged copies of each of 12 fixtures (a cut at a random byte, a deleted range, a duplicated line, a flipped byte, an inserted `nan`, `-1`, `inf`, NUL, `:`, `\xff\xfe`, a blank line pair, the first number at a random place replaced by a 23-digit one; one to four of them per copy), each given to all 13 parsers: no panic, and the floats that come out are finite and the pressure in range. Names that are not ASCII (`sdé€`, `ёth0`, `线路`) are carried whole (the partition rule of `is_real_device` slices with `get`, which is why `sdé` does not panic); a missing source (empty roots, roots that are not directories, a procfs under `hidepid`) answers `None` or an empty list from every one of the 18 methods; `the_real_procfs_gives_plausible_readings_where_it_has_the_file` reads this machine's own `/proc`.
+
+### 6. Rates, resets and time
+
+* **Measured time, not the interval** (finding F-10 of the S1 QA): the collectors take a `Clock` (the scheduler's monotonic clock in production, a hand-moved one in the tests) and divide by the seconds between their two readings: 2 000 context switches over 2.5 s are 800 a second (`system_rates_divide_by_the_time_between_the_readings`). A collector asked twice within 100 ms (`MIN_SPAN`) has no rate and keeps the older reading as the baseline; two readings more than 300 s apart (`MAX_SPAN`: the collector was switched off, the machine slept) are a new baseline and no point, not a rate "of now".
+* **A counter that went backwards is a reset, not a wrap**: `growth(before, now)` is `now.checked_sub(before)`, `None` on a decrease, and the point (or the interface, device or core) is left out of that run. The 64-bit counters of a 64-bit kernel do not wrap in the lifetime of a machine; a driver reload, a recreated `veth` or a hot-plugged disk resets one. The S1 `disk` collector keeps its `wrapping_sub` (it is byte-pinned; a reset of a counter there is a spike of about 1.8e19 operations in one point: an open note for the QA, not changed here; `disk_detail` does not have it). 32-bit kernels (counters that really wrap at 2^32) are not handled: a wrap there is read as a reset and costs one missing point per wrap.
+* **CPU states** are the growth of the per-core counters summed over the cores both readings have (a core that went offline, came back or was reset adds nothing; a counter that is not finite drops the core). Guest time is inside `user` and `nice` in the kernel's accounting, so it is not in the denominator and is taken out of the two it is in: `cpu.user_pct = (user - guest) / whole`, `cpu.guest_pct = (guest + guest_nice) / whole`; the nine shares sum to 100 (`cpu_states_are_the_share_of_the_cpu_time_of_the_interval`: round numbers over two cores, 25 + 3 + 10 + 45 + 7.5 + 0.5 + 1 + 1 + 7). `percent()` is `part * 100 / whole`, clamped (the product first: `part / whole * 100` is off by one rounding for whole numbers).
+* **Disk**: iostat's arithmetic (`%util` = busy milliseconds over elapsed milliseconds, clamped to 100; `await` = milliseconds of the completed requests over their number, 0 when none completed, and the read and write halves; `aqu-sz` = weighted queue milliseconds over elapsed); a device whose counters went backwards is left out of that run; an empty reading (the file unreadable once) neither reports nor forgets the baseline.
+
+### 7. Volume
+
+On this container (24 cores, `--network none`, five host disks listed by `/proc/diskstats`, seven filesystems) the default collectors send **75 distinct keys and 191 points on an ordinary second, 104 keys and 255 points on the second a slow collector runs, 107 keys and 276 series over 25 seconds** (`qa_probe_key_count`, section 10); the unchanged tree sent 100 points on the first second and 73 to 94 after it (S1 QA). At the caps of every family the breadth adds at most 1 312 points to a sample (the sum of the budgets, 64 + 64 + 256 + 320 + 160 + 192 + 256, and the slow three only on one second in ten; the natives add 2 per core, 4 per memory, 2 per interface, 4 per disk, 3 per mount). The backend keeps 10 000 points and 900 000 bytes of a sample (`MAX_METRICS_PER_SAMPLE`, `NATS_METRICS_BUDGET_BYTES`): at about 150 bytes a point (70 + key + labels) that is room for 6 000 points; a 512-core host with every collector at its cap is 1 024 + 1 312 + about 400 = 2 700. **The metric rows of the database roughly double**: the backend writes one `metric_samples` row per point, so 191 points a second are 16.5 million rows a day per host where the unchanged agent sent 8 million (73 to 100 points a second). That is the plan's volume warning, and it belongs to S12 (tiers and series budgets in storage), which this slice does not touch; the fast families (`cpu_detail`, `memory_detail`, `network_detail`, `disk_detail`: 94 of the 191 points on this host) are the ones to slow down first (their cadence is one constant in `spec.rs`).
+
+### 8. F-1 of the S1 QA: the restart race
+
+`adapters/collectors/run.rs` (the commit `f04e781e`). Before: the process thread and the docker task of `processes`, the container task and the service thread each had ONE run flag for the life of their collector; a collector switched on, off and on again inside the sleep of its worker (the viewer of a page leaves and another arrives) set the flag to `true` before the old worker woke, and the old worker went on beside the new one for good. Now: `RunControl::start` makes a fresh flag and a `RunToken` (the flag and the number of the run); `stop` lowers that flag for good and then runs the clear of the cache while no run can start; a worker writes into the cache only while ITS flag is up, checked under the cache's lock (a worker in the middle of a slow read when it was stopped cannot put its answer back after the clear: `a_stopped_worker_cannot_put_its_answer_back_after_the_cache_was_emptied`), and on the way out it empties the cache only if no newer run has started (`an_old_worker_on_its_way_out_does_not_empty_what_the_new_worker_wrote`). The periods and budgets of the loops are as they were; the S1 QA's text pin of the loops (`qa_each_background_worker_waits_and_stops_by_its_named_constant`) changed for one line (the service worker sleeps `refresh`, a field whose default is `SERVICES_REFRESH`, so that a test can run it at 200 ms).
+
+**Before / after** (`restart_tests.rs`, the test written first): on the tree with the old `services.rs` overlaid (a copy, not committed), `a_restart_within_the_sleep_of_the_worker_leaves_one_worker_not_two` fails with **2 workers** asking the probe after the restart and `the_worker_after_a_restart_is_alive_and_the_stale_one_is_gone` with **2 askers** (the threads are told apart by `ThreadId`: a count of calls would depend on timing, a count of threads does not); on the fixed tree both pass, in every full run of the suite since. The S1 QA's probe `qa_probe_a_restart_within_the_period_leaves_two_service_workers` (25 s) was not re-run: it measured the same thing with the real 10 s period.
+
+### 9. Footprint of the sampling loop (criterion 15), before and after
+
+Same probe as the S1 QA (`qa_probe_footprint`: the real `sampling::run` with a sink that counts and drops, every collector switched on as in a stream, 8 s of warm-up, then **60 s** of the process's `utime + stime` and `VmRSS`), the same kind of binary (the DEBUG test binary: the numbers of a release build are lower), one container at a time, `--network none`. "Before" is the tree of the pin commit (`de1fec96`, i.e. the unchanged `77fb4eba` plus a test file), "after" the tip. **The host was busy with other people's containers throughout (load average 7 to 24 on 24 cores), so no single run means much: they were taken in alternation, one binary after the other, in three batches, so that the load moves both the same** (an ABBA order in the last two, because the load of the first batch rose from 8 to 23 and "after" always ran second).
+
+| batch | runs of each | CPU, before (mean, range) | CPU, after | difference |
+|---|---|---|---|---|
+| 1: alternating pairs | 8 | 3.61 % (2.87 to 4.35) | 4.42 % (3.35 to 5.22) | **+0.81 points** |
+| 2: ABBA, 3 quads (the parse of `/proc/vmstat` by then matches the key before the value) | 6 | 3.21 % (2.57 to 3.50) | 3.91 % (3.03 to 4.37) | **+0.70** |
+| 3: ABBA, 2 quads, resident size split into anonymous and file-backed | 4 | 3.74 % (3.18 to 4.58) | 4.51 % (3.75 to 5.03) | **+0.77** |
+| all | 18 | 3.51 % | 4.27 % | **+0.76 points of one core** |
+
+* **CPU +0.76 points** (a fifth more) on 18 runs of each, inside the budget of +1 point but not by a wide margin on a loaded host; the S1 QA's own difference for the registry was +0.5. The points per 60 s go from 6 576 to 13 477 (6 673 / 13 668 in the runs that caught 61 samples): **two times the points** at 191 a second instead of 97.
+* **Memory**: the heap (`RssAnon` of batch 3) is **9.2 to 9.5 MB before, 10.0 to 10.4 MB after: +0.8 MB**; the file-backed part (the touched pages of the debug test binary and the libraries) is 28.1 to 28.5 MB before and 33.4 to 33.8 MB after, **+5.3 MB**, which is page cache of the mapped code of a 424 MB binary and mostly the cost of more machine code in a debug build, not memory the agent allocated. The total resident size: **+4.5 MB** over the 12 runs of batches 1 and 2 (37.0 to 41.5 MB) and **+6.1 MB** in batch 3 (37.6 to 43.8 MB): the budget of +5 MB is met by the heap by a wide margin and by the total in one batch of three; I report it as borderline, not as met. (`MALLOC_ARENA_MAX=2` takes 1.7 MB off: the workers' arenas.)
+* **Threads**: 65 before, 68 to 71 after (+3 to +6: the blocking pool that runs the four more collectors of every second).
+* **What the work itself costs** (`qa_probe_collect_cost`: 500 runs of each collector over the real probe, wall time, debug build, on a calm minute): `cpu_detail` 271 microseconds (mean; p99 647), `memory_detail` 480 (before the vmstat change; p99 764), `network_detail` 39, `disk_detail` 369 (five disks), then every ten seconds `network_state` 4 960, `inodes` 1 012, `system` 90; the natives of S1 for comparison: `cpu` 341, `memory` 71, `network` 63, `disk` 298, `filesystem` 1 064. The four fast collectors are 1.2 ms a second and the three slow ones 6 ms in ten: **0.18 % of one core in all**. So about a quarter of the measured difference is the work and the rest is the price of a second round of workers woken every second and of twice as many points to build, merge and drop (a hash map of labels per point); no single collector is costly, and none was given a slower interval for it. The knob exists and is one constant (`spec.rs`): at 2 s the four fast collectors would take half of it (and cost the per-second resolution of 94 of the 191 points).
+* The first batch ran on the tree before the parse of `/proc/vmstat` was reordered (the key is matched first and the value of only 7 of its 150 lines is parsed; the effect was not re-measured on a calm machine, the second cost probe ran while the host was loaded and gave 2 to 4 times every figure above); batches 2 and 3 are after it.
+
+### 10. The number of host keys (criterion 8: at least 60)
+
+`qa_probe_key_count` runs the real registry (`native_registry`), the real scheduler and the real probe for 25 seconds (a slow collector runs once in ten, its first run spread over five) and counts the distinct `metric_key`s of what the samples carry. On this container (24 cores, `--network none`, five host disks, seven filesystems):
+
+| | distinct keys | points |
+|---|---|---|
+| the unchanged agent (S1 QA, the same machine) | 17 host keys + ssl and web when there is something to report | 73 to 100 a sample |
+| an ordinary second now (the four fast collectors) | **75** | 191 |
+| the second a slow collector runs | **104** | 255 |
+| the whole 25 s | **107 keys, 276 distinct series** | |
+
+**107 distinct host keys: criterion 8 is met on a typical Linux container, by 47.** The honest reading of the count: 107 of the 115 described keys; the 8 missing here depend on hardware this machine does not show (`mem.hugepages_total`, `_free`, `_total_mib`: no huge pages reserved; `net.speed_mbit`: only `lo` under `--network none`; `sensor.temp_celsius`, `sensor.fan_rpm`, `power.battery_pct`, `power.ac_online`: no hwmon, no battery). PSI (`psi.some_pct`, `psi.full_pct`, 9 series each) and the driver error count (`disk.io_errors_s`, 5 devices) ARE present here and were read for real. No sample holds all 107 (the 30 or so keys of the three slow collectors are one sample in ten): per sample the count is 75 or 104. `tcp.connections` (11 series) and `psi.*` (9 series each) are one key each; counted as a key per label value the total would be the 276 series. The fixture test `a_typical_container_reports_at_least_sixty_distinct_host_keys_and_a_full_host_more` pins the floor of 60 against a scripted container with none of the hardware-dependent sources (104 keys) and a full host (all 115). The plan's own estimate of the agent before this ("about 25 metric keys") was 17 host keys.
+
+### 11. Plants
+
+Single-text substitutions in a copy of the tip (`plants.py`: one at a time, the file restored after each, `cargo test --bin vezha-agent -- adapters:: ports::` after it, a copy of the tree in its own target directory, image `vezha165-live:1`, `--network none`). The control (the unmutated copy) is green: **159 passed, 0 failed, 6 ignored**. **38 plants** on the arithmetic, the parsers, the caps, the cadence, the run control and the order of the registry: **35 were killed at once, 3 survived**; each survivor was a real hole of the tests (not an equivalent mutant) and is killed after two new tests and one extended one (the control after them: 161 / 0). The tests that kill each plant are the ones of this slice, not the QA's: there has been no QA of S1b yet, and the plants are the author's, so they say what the author thought to test and nothing about what he did not; the S1 QA's lesson (60 plants, 11 survivors of the author's tests) is the reason for running them.
+
+| id | plant | file | result | the first test that fails |
+|---|---|---|---|---|
+| P01 | cpu: steal left out of the whole | adapters/collectors/cpu_detail.rs | KILLED, 1 red | cpu_states_are_the_share_of_the_cpu_time_of_the_interval |
+| P02 | cpu: guest not taken out of user | adapters/collectors/cpu_detail.rs | KILLED, 1 red | cpu_states_are_the_share_of_the_cpu_time_of_the_interval |
+| P03 | counter delta wraps instead of refusing a reset | adapters/collectors/rate.rs | KILLED, 3 red | a_disk_whose_counters_went_backwards_is_left_out_that_run_and_io_errors_are_a_rate |
+| P04 | rate divided by one second whatever was measured | adapters/collectors/rate.rs | KILLED, 6 red | a_disk_whose_counters_went_backwards_is_left_out_that_run_and_io_errors_are_a_rate |
+| P05 | disk util on seconds not milliseconds | adapters/collectors/disk_detail.rs | KILLED, 1 red | disk_utilisation_await_and_queue_are_iostats_arithmetic |
+| P06 | disk await counts reads only | adapters/collectors/disk_detail.rs | KILLED, 1 red | disk_utilisation_await_and_queue_are_iostats_arithmetic |
+| P07 | disk cap 32 to 33 | adapters/collectors/disk_detail.rs | KILLED, 1 red | an_empty_disk_list_keeps_the_baseline_and_a_flood_of_devices_is_capped |
+| P08 | interface cap 32 to 33 | adapters/collectors/network_detail.rs | KILLED, 1 red | network_detail_reports_at_most_32_interfaces_in_name_order |
+| P09 | mounts cap 64 to 65 | adapters/collectors/inodes.rs | KILLED, 2 red | inodes_are_capped_at_64_mounts |
+| P10 | sensors cap 64 to 65 | adapters/collectors/system.rs | KILLED, 1 red | the_host_state_caps_its_sensors_fans_and_supplies |
+| P11 | net/dev tx drops read from the wrong column | adapters/platform/linux/network.rs | KILLED, 1 red | packet_counters_of_proc_net_dev |
+| P12 | tcp state index off by one | adapters/platform/linux/network.rs | KILLED, 3 red | tcp_lines_that_are_not_sockets_count_nothing |
+| P13 | meminfo kB not multiplied | adapters/platform/linux/system.rs | KILLED, 3 red | a_file_that_is_not_utf8_is_read_not_refused |
+| P14 | swap used reported as the free | adapters/collectors/memory_detail.rs | KILLED, 2 red | a_host_without_swap_reports_zeros_and_a_kernel_without_memavailable_reports_none_of_it |
+| P15 | huge pages shown when zero | adapters/collectors/memory_detail.rs | KILLED, 1 red | memory_breakdown_and_swap_in_mib |
+| P16 | psi percentages not clamped | adapters/platform/linux/sensors.rs | KILLED, 2 red | pressure_lines |
+| P17 | hwmon millidegrees not divided | adapters/platform/linux/sensors.rs | KILLED, 2 red | a_hwmon_tree_with_odd_files_is_read_without_a_panic |
+| P18 | inode used share from the free count | adapters/collectors/inodes.rs | KILLED, 1 red | inodes_per_real_mount_once_in_mount_order |
+| P19 | run control: stop leaves the flag up | adapters/collectors/run.rs | KILLED, 5 red | a_run_starts_once_and_a_restart_gets_a_fresh_flag |
+| P20 | cache write ignores the flag of the run | adapters/collectors/run.rs | KILLED, 1 red | a_stopped_worker_cannot_put_its_answer_back_after_the_cache_was_emptied |
+| P21 | worker clears the cache even when a newer run owns it | adapters/collectors/run.rs | KILLED, 1 red | an_old_worker_on_its_way_out_does_not_empty_what_the_new_worker_wrote |
+| P22 | slow collectors run every second | adapters/collectors/spec.rs | KILLED, 1 red | the_breadth_collectors_have_their_cadence_budget_and_feature |
+| P23 | series budget of the disk collector dropped to 8 | adapters/collectors/disk_detail.rs | KILLED, 3 red | an_empty_disk_list_keeps_the_baseline_and_a_flood_of_devices_is_capped |
+| P24 | breadth registered after ssl instead of before | adapters/collectors/mod.rs | KILLED, 2 red | the_default_collectors_put_the_breadth_after_the_host_five_and_before_the_rest |
+| P25 | percent not clamped | adapters/collectors/rate.rs | KILLED, 1 red | an_idle_disk_has_zero_await_and_a_busy_one_never_exceeds_a_hundred_percent |
+| P26 | label not bounded | adapters/collectors/rate.rs | KILLED, 1 red | a_label_value_is_bounded_and_a_non_ascii_name_is_carried |
+| P28 | two readings closer than the minimum span replace the baseline | adapters/collectors/rate.rs | KILLED, 1 red | two_readings_closer_than_a_tenth_of_a_second_are_one_and_a_gap_over_five_minutes_is_a_new_start |
+| P29 | a gap over five minutes is still a rate | adapters/collectors/rate.rs | KILLED, 1 red | two_readings_closer_than_a_tenth_of_a_second_are_one_and_a_gap_over_five_minutes_is_a_new_start |
+| P30 | non-finite values emitted | adapters/collectors/rate.rs | KILLED, 1 red | no_collector_emits_a_value_that_is_not_finite |
+| P31 | tcp states only the ones that are non-zero | adapters/collectors/network_state.rs | KILLED, 1 red | tcp_states_are_all_eleven_every_time_zeros_included |
+| P32 | the cap on link speeds counts the interfaces with no speed | adapters/collectors/network_state.rs | **SURVIVED**; killed after the new test, 1 red | the_links_without_a_speed_do_not_take_the_places_of_the_ones_with_one |
+| P33 | loadavg 15m reported as 5m | adapters/collectors/cpu_detail.rs | KILLED, 2 red | load_and_task_counts_need_no_previous_reading |
+| P34 | swap traffic ignores the page size | adapters/collectors/memory_detail.rs | KILLED, 1 red | swap_traffic_and_paging_are_rates_in_kib_at_the_page_size_of_the_kernel |
+| P35 | sockstat memory ignores the page size | adapters/platform/linux/network.rs | KILLED, 1 red | socket_counts_of_sockstat_and_sockstat6 |
+| P36 | io errors read as decimal | adapters/platform/linux/diskstat.rs | **SURVIVED** (the fixtures held `0x3` and `0x1`, the same in both bases); killed after the cases `0x1f`, `0xA`, `0x10`, 1 red | a_device_name_is_never_a_path_into_the_sysfs |
+| P37 | file handles percent against the wrong total | adapters/collectors/system.rs | KILLED, 1 red | uptime_entropy_file_handles_pressure_sensors_and_supplies |
+| P38 | psi full emitted under some | adapters/collectors/system.rs | KILLED, 3 red | a_typical_container_reports_at_least_sixty_distinct_host_keys_and_a_full_host_more |
+| P39 | one counter of a disk (`io_ms`) is a saturating difference, not a refusal | adapters/collectors/disk_detail.rs | **SURVIVED** (the test lowered all counters at once); killed after the new test, 1 red | any_one_counter_that_goes_backwards_drops_the_device_and_the_interface |
+
+### 12. The guard, the floors, the export
+
+* **Guard** (`scripts/ci/check-agent-ports.sh`, commit `62beb1fb`): **3d** the twelve host collectors and their helpers (`rate`, `spec`, `descriptors`) name no operating-system API (`std::fs`, `tokio::fs`, `std::process`, `tokio::process`, `std::net`, `tokio::net`, `sysinfo`, `libc`, `nix`, `reqwest`, `hyper`) and no subsystem of the agent; **3e** `impl Collector for` is written in `adapters/collectors` only and `impl PlatformProbe for` in `adapters/platform` only (the doubles and the test files excepted), and `ports/` has no other implementation. The statics rule (3b, S1) already covered every new file of `adapters/collectors` and `adapters/platform`; the new tests files are `*_tests.rs` and declared under `#[cfg(test)]` (3c). **Self-test: 289 cases (233 before; 56 new: every file of the list with `std::fs`, each API, each subsystem name, a body, a brace import, the names in a comment and a string, the files NOT in the list, and for 3e the places a collector or a probe may and may not be written, a generic impl, a comment, a string and two traits whose names only end in `Collector`), all as expected; 409 s wall in the container on the loaded host** (the S1 QA measured 141 to 158 s for 233 cases on a calmer one, so the step's 15 minutes still holds, with less margin than before; the QA's advice to split by rule at about 400 cases stands, and it is the next change that adds 50 cases). The guard's own mutation run (the 16 mutants of S0, the QA of S1) was not repeated: not verified.
+* **Floors, on a fresh copy of the tip** (`gate.sh`: the repository without `.git` and `target`, own target directory, image `vezha165-live:1`, `--network none`, one container after the other): agent tests **979 passed, 0 failed, 12 ignored** summed over 6 test binaries (`agent-tests.sh`: 105 s on a warm target directory, 341 s on a cold one; the floor was 910, **raised to 979 in both copies of the file**: +69 tests, all in the files of this slice; the three new probes are among the 12 ignored); clippy **23 in 17** = the baseline, no slack (the first run on this tree flagged `type_complexity` in a test and `unnecessary_lazy_evaluations` in `rate.rs`: fixed, not baselined); rustfmt **1133 in 23** = the baseline, no slack (the first run flagged two files that were clean, `collectors/mod.rs` and `platform/tests.rs`: fixed); arch gate **1081 in 189** = the baseline; `check-agent-ports.sh` OK (13 port files, 55 adapter files). `check-ci-guards.sh` OK (the guard steps, the self-test steps and the jobs of `ci.yml` intact; its check of the conformance changes is skipped on a copy that is not a git work tree, and `proto/` is untouched). `export-standalone.sh --check-only` on a clone of the tip OK (396 files, the structure, the two floor copies and the golden list agree). Backend: untouched (`git diff 77fb4eba` has no file under `rust-backend/crates`, `proto/`, `stack/`, no lock or manifest; the only `rust-backend` file is this document); the backend floors 3623 / 2071 were not re-run.
+* **Public export**: `ci/public-export/expected-files.txt` regenerated with `export-standalone.sh --update-manifest` (it needs `python3`, which the host has not: run in a container on a scratch clone of the tip): **+80 lines, -5**. 20 of the added lines are files of this slice; the other 60 are the files of S0 and S1 that the golden list of this branch never had (their branches did not regenerate it, the same drift the last integrator found on the merged tree; the integrator will regenerate again after the merge, and will find this diff is a subset of what it makes). The 5 removed lines are `agent/src/metrics/{cpu,disk,filesystem,memory,network}.rs`, which S1 moved. The overlay copy of the floor (`ci/public-export/repo-files/test-floor.txt`) said `agent 786` on this branch (S0 QA's `824` was only on the integration tree): both copies now say the same number.
+* **Windows and macOS were not compiled** (the image has the Linux target only). By reading: everything platform-specific is behind `KernelCounters`, which has the defaults of "nothing"; `macos.rs` and `windows.rs` are one function returning `NoCounters` (compiled and tested on Linux); the Linux adapter, `nix::sys::statvfs` and `libc::sysconf` are inside `adapters/platform/linux*`, which is only compiled on Linux (`#[cfg(target_os = "linux")]` on the `mod` of `mod.rs`); the collectors name no `cfg`. The first push's `Agent tests (Windows)` job and the macOS build are the check.
+
+### 13. Findings and decisions
+
+* **F-1 of the S1 QA: fixed** (section 8). The two other open notes of the S1 QA are NOT in this slice: the hook order (two concurrent callers of the registry could run the on/off hooks opposite to the state changes: still one caller; the advice stands, a `Mutex<()>` around `apply_features`, `set_enabled` and `disable_all` before S2 adds a second caller) and "a slow collector holds back the whole sample up to its timeout" (the new collectors have 5 s, not 10 or 60, and a hung run is reported busy and not waited for again, so a stuck `statvfs` costs at most one late sample). `run_stream` wiring: still untested.
+* **N-1 (the since-boot iowait)**: section 1. Not changed (pinned); `cpu.iowait_now_pct` added; the catalog should say "since boot" on the old key.
+* **N-2 (a reset of a counter in the S1 `disk` collector)**: `wrapping_sub` turns a reset into a point of about 1.8e19; pinned by `disk_has_no_points_on_the_first_reading...` only for the first-run and the growth, so changing it is a decision for the QA, not for a slice that promised the natives byte-identical.
+* **N-3 (volume)**: section 7: the points of a sample double (191 against 97 on this host); the slow families are one second in ten. The rows of `metric_samples` double with them until S12.
+* **N-4 (`system` has no feature)**: uptime, PSI, sensors and file handles are always on; the contract has no `CollectionFeature` for them. A feature is a proto value plus the backend's list: S12 or S2.
+* **N-5 (a free decision, taken)**: the breadth is registered in `native_registry`, whose name now covers eighteen collectors; the guard allows `stream.rs` to name that function only, so a second composition point would have needed a guard change as well. The alternative (a new function `default_registry`) would have been three more lines in the guard and its self-test for a name.
+* **N-6 (the `Counter` kind)**: in the enum, used by none; the dead-code allow on it says why.
+
+### 14. Not verified
+
+* `cfg(windows)` and macOS (section 12). Real hardware sources: hwmon, fans, batteries, huge pages, a link speed and PSI `full` for the CPU were read from FIXTURES only (this machine has none of them; PSI and the driver error count were read for real). A 32-bit kernel's wrapping counters (read as a reset: one missing point). A stale NFS mount under `statvfs` (the timeout path is the scheduler's, tested in S1; not exercised with a real hang). The footprint of a RELEASE build (the numbers are of the debug test binary, as in S1 QA). The guard's mutation run. The real loop with a live gRPC server (`run_stream`). The cost of `/proc/net/tcp` with 100 000 sockets (bounded by 1 000 000 lines, never run with that many).
+
+### 15. Handover
+
+1. **S2 (declarative engine)**: the helpers of `adapters/collectors/rate.rs` (`Previous`, `growth`, `per_second`, `percent`, `Points`, `capped`) and the cadence classes of `spec.rs` (`fast`, `slow`) are `pub(super)` to `adapters/collectors`, where the engine's collector will sit: a definition that reads counters can use them as they are (rates on measured time, a reset is not a wrap, finite values only, label values bounded, a budget and a cap). The `Counter` kind of `MetricKind` is there for a scrape that hands over cumulative values. Application collectors: 10 s or slower, a budget each, as the S1 handover says; the breadth's budgets (64 to 320) are the scale.
+2. **S13a / the catalog**: feed `MetricCatalog` from `HOST_METRICS` (`cargo test qa_probe_catalog -- --ignored --nocapture` prints one JSON object per key: key, unit, kind, group, labels, description, collector). Notes for the generator: `tcp.connections{state}` and `psi.some_pct` / `psi.full_pct{resource,window}` are single keys with label dimensions (a chart per key, a series per label set); the 14 units of `UNITS` are a vocabulary (`percent mib kib kib_s mbit_s seconds milliseconds count per_second celsius rpm bits load boolean`) to map to the catalog's; `Rate` keys are per-second values the agent already differenced (`_s`, `_kib_s`, `_iops`), not counters; `cpu.iowait_pct` is since boot (use `cpu.iowait_now_pct` as "iowait"); `power.ac_online` is 0 or 1. Which of the 115 are worth an alert (the plan's stock pack of S11): `load.avg_*`, `mem.available_pct`, `swap.used_pct`, `swap.in_kib_s`, `fs.inodes_used_pct`, `disk.util_pct`, `disk.await_ms`, `net.*_errors_s` and `_drops_s`, `tcp.connections{state=time_wait|close_wait}`, `tcp.retrans_segs_s`, `psi.some_pct`, `sys.fd_used_pct`, `vm.oom_kills_s`, `sensor.temp_celsius`: all scalar or labelled numbers that an existing rule with a dimension filter can name. Alert thresholds are integers today, so the rates below one a second (`vm.oom_kills_s`, `net.*_drops_s` on a quiet interface) need the fractional thresholds of criterion 12 (S11) to be useful.
+3. **S12 (storage)**: the volume of section 7. The breadth's fast families are the first candidates for a coarser cadence or a shorter retention; the cadence is one constant each in `spec.rs`.
+4. **Where this stops**: no cgroup (container limits and usage), no per-CPU interrupts or softirqs, no GPU, IPMI, SNMP, no `/proc/pressure` totals (as rates), no NUMA, no NTP or clock offset (out of scope by the ticket). The probe is the place to add them: a method with the default answer "nothing", its parser in `adapters/platform/linux/`, a fixture and the fuzz corpus line, a collector or a family of an existing one, a row in the table.
+5. **The registry still has no lock around its state changes** (S1 QA's F-7): add one before a second caller exists.
+
+### 16. Housekeeping
+
+* **Commits** on `run8-agent-s1b` (author Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing of `.claude/`): `de1fec96` characterization (pin_tests), `f04e781e` F-1 (run control and the restart tests), `569ded0b` the breadth (probe, parsers, seven collectors, descriptors), `62beb1fb` the guard (3d, 3e, 56 cases), `26d39bcd` the probes and the vmstat reorder, `c9b63a3c` the three plants' tests, `b9327277` the floors (910 to 979) and the golden list of the export, and the commit of this document.
+* **Containers**: every one a `docker run --rm --network none` of `vezha165-live:1` with `CARGO_HOME=/cargo-home`, one after the other, unnamed; none of the host's other containers was touched. No `docker rm -f`, no volume or builder prune. The two shared volumes were written under `/target/r8s1b/` only. The source of every run was a COPY (`cp -a` of the worktree mounted read-only into a directory of the volume, every `.rs` touched), never the working tree; `rustfmt` ran in place on the new files (and on `platform/tests.rs`) through a read-write mount of the worktree, which is the one exception.
+* **Target directories**: `cargo clean --target-dir` of `t` (3.9 GB: the tests and the probes), `gt` (4.0 GB: the gates) and `tp` (2.7 GB: the plants): gone; the four kept test binaries of the footprint runs (424 MB each) deleted by name. **Left (policy: no recursive `rm`), 68 MB under `/target/r8s1b/` in the volume `vezha165-target`: the source copies `src`, `c0` (the archive of the pin commit), `full` (the fresh copy of the repository of the gates) and `plant`; safe to delete as a whole by the owner.** `C:` had 102 GB free before and after (the stop line is 40 GB).
+* **Temp files**: the logs, plant definitions, tables and the section drafts of S1b in the private scratchpad were deleted by explicit name; two scratch clones of the repository (`clone`, `clone2`, made to regenerate and check the golden list of the export in a container: the host has no `python3`) and the script directory `s` are **hook-blocked leftovers** in the scratchpad.
+* **Hook interventions** (none worked around): commands with a command substitution or a backtick in the text (a `sed` expression with a backtick, an `echo "$(wc ...)"`) were refused as "unresolved indirection": redone with script files and plain commands; a `git checkout --` of one file in the scratch clone was refused (a fresh clone instead); foreground waits longer than three minutes were moved to the background by the harness (until-loops in background commands). The worktree itself was on the harness's branch `worktree-agent-a964a90f99f82624f`, cut from `main`; `git switch -c run8-agent-s1b run8-agent-s1-qa` moved it to the new branch (nothing was lost: the tree was clean), and that harness branch is as it was.
