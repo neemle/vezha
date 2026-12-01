@@ -1,8 +1,8 @@
 //! QA of S9a: the legacy policy against a model of the `incidents` table that was written from `alert_eval.rs`
 //! (`in_cooldown`, `fire_incident`, `fire_group_incident`, `resolve_stale_incidents`) and from `alerting.rs`
 //! (`effective_cooldown_secs`, `is_past_resolve_window`), not from the author's tests. The streams come from a
-//! generator of its own: several keys (two dimensions of one rule, a second rule, an AND-group), a cooldown per key that
-//! changes in the middle of a stream, gaps from zero to several days, severities, clears, ticks and acknowledgements.
+//! generator of its own: several keys (two dimensions of one rule, a second rule, an AND-group), a cooldown per key
+//! that changes in the middle of a stream, gaps from zero to several days, severities, clears, ticks and acks.
 use super::*;
 use std::collections::BTreeMap;
 use uuid::Uuid;

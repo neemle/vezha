@@ -117,6 +117,11 @@ fn held_sweep_case(breach_at: Secs, seed: u64) {
     for at in tick_schedule(&mut rng, breach_at, end + 300) {
         run.at(at, Event::Tick);
     }
+    held_sweep_verdict(&run, breach_at, seed);
+}
+
+fn held_sweep_verdict(run: &Run, breach_at: Secs, seed: u64) {
+    let (start, end) = (1_000, 2_000);
     let alert = run.times_of(NoticeKind::Alert, &chan(1));
     let escalation = run.times_of(NoticeKind::Escalation, &chan(2));
     assert_eq!(
@@ -263,6 +268,53 @@ fn an_acknowledgement_that_arrives_after_a_step_fell_due_cancels_it_when_the_cal
     run.at(5_000, ack(1));
     assert!(run.times_of(NoticeKind::Escalation, &chan(2)).is_empty());
     assert_eq!(run.wake, None);
+}
+
+#[test]
+fn an_acknowledged_alert_found_in_a_group_at_the_flush_is_not_sent_even_from_a_stored_state() {
+    let mut route = escalating(100);
+    route.grouping = Some(Grouping {
+        group_by: Vec::new(),
+        wait_secs: 30,
+    });
+    let mut run = Run::new(PolicySet::routed(vec![route]));
+    run.at(0, breach(1, Severity::Warning));
+    let held = run.state.alerts.values_mut().next().unwrap();
+    held.acked = Some(Ack {
+        by: AckSource::User(uuid(7)),
+        at: 5,
+    });
+    run.at(30, Event::Tick);
+    run.at(10_000, Event::Tick);
+    assert!(run.sends.is_empty(), "{:?}", run.sends);
+}
+
+#[test]
+fn the_notified_list_of_an_alert_holds_each_target_once_however_many_repeats_go_out() {
+    let mut route = escalating(60);
+    route.repeat = Some(Repeat {
+        every_secs: 60,
+        max_repeats: 50,
+    });
+    let mut run = Run::new(PolicySet::routed(vec![route]));
+    run.at(0, breach(1, Severity::Warning));
+    (1..=60).for_each(|minute| run.at(minute * 60, Event::Tick));
+    assert_eq!(run.times_of(NoticeKind::Repeat, &chan(2)).len(), 50);
+    assert_eq!(run.state.alerts.values().next().unwrap().notified.len(), 2);
+}
+
+#[test]
+fn the_flap_history_keeps_exactly_256_transitions_the_newest_ones() {
+    let config = FlapConfig {
+        window_secs: 1_000_000,
+        max_transitions: 3,
+    };
+    let mut history = Vec::new();
+    for at in 0..300 {
+        super::flap::record_transition(&mut history, &config, at);
+    }
+    assert_eq!(history.len(), 256);
+    assert_eq!((history[0], history[255]), (44, 299));
 }
 
 fn duplicated_routes() -> PolicySet {

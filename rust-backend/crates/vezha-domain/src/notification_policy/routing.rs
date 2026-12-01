@@ -193,10 +193,10 @@ impl Route {
     }
 }
 
-/// The routes an alert takes, in order. See the module text for the order and the stop rule. A route id counts once: the
-/// first route of the list that has it is the route, a later one with the same id is ignored (the dispatcher finds a
-/// route by its id, so two routes of one id would run one chain under the other's rules and could leave a chain waiting
-/// in a group for good).
+/// The routes an alert takes, in order. See the module text for the order and the stop rule. A route id counts once:
+/// the first route of the list that has it is the route, a later one with the same id is ignored (the dispatcher
+/// finds a route by its id, so two routes of one id would run one chain under the other's rules and could leave a
+/// chain waiting in a group for good).
 pub fn select_routes<'a>(
     routes: &'a [Route],
     key: &AlertKey,

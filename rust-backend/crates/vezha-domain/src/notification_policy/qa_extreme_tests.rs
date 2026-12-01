@@ -219,6 +219,18 @@ fn the_cost_of_an_evaluation_on_thousands_of_alerts_is_measured_on_request() {
     let state = timed("open 10000 alerts, 3 routes (owned)", || {
         open_many(&policy, 10_000)
     });
+    measure_one_event_and_storage(&policy, &state);
+    let mut many = busy_policy(5_000);
+    many.routes.iter_mut().enumerate().for_each(|(n, route)| {
+        route.continue_matching = false;
+        route.scope.rule = Some(uuid(10 + n as u128));
+    });
+    timed("open 1000 alerts, 5000 routes, one matches", || {
+        open_many(&many, 1_000)
+    });
+}
+
+fn measure_one_event_and_storage(policy: &PolicySet, state: &PolicyState) {
     let event = Event::Breach(Alert {
         key: AlertKey {
             cluster: uuid(1),
@@ -231,24 +243,16 @@ fn the_cost_of_an_evaluation_on_thousands_of_alerts_is_measured_on_request() {
         flapping: false,
     });
     timed("one evaluate (clones the state), 10000 alerts", || {
-        evaluate(&policy, &state, &event, 11_001)
+        evaluate(policy, state, &event, 11_001)
     });
     timed("one evaluate_owned (and the clone), 10000 alerts", || {
-        evaluate_owned(&policy, state.clone(), &event, 11_001)
+        evaluate_owned(policy, state.clone(), &event, 11_001)
     });
     let text = timed("serialise 10000 alerts", || {
-        serde_json::to_string(&state).unwrap()
+        serde_json::to_string(state).unwrap()
     });
     eprintln!("QA-MEASURE json bytes: {}", text.len());
     timed("deserialise 10000 alerts", || {
         serde_json::from_str::<PolicyState>(&text).unwrap()
-    });
-    let mut many = busy_policy(5_000);
-    many.routes.iter_mut().enumerate().for_each(|(n, route)| {
-        route.continue_matching = false;
-        route.scope.rule = Some(uuid(10 + n as u128));
-    });
-    timed("open 1000 alerts, 5000 routes, one matches", || {
-        open_many(&many, 1_000)
     });
 }
