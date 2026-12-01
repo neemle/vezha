@@ -276,9 +276,66 @@ fn new_favorite(user: Uuid, cluster: Uuid, pattern: &str, name: &str) -> NewProc
     }
 }
 
-/// `connect` opens exactly ONE connection (the start of a process), `lazy` opens none, a burst never goes over `max_size`, and
-/// every connection the burst opened STAYS open when it is over (no idle timeout in the pool): a business-api process holds
-/// 1..=min(4, in-tree size) connections for the repository for its whole life.
+/// What a set of repositories on ONE pool of four does to the server, counted in `pg_stat_activity`: ten calls in sequence, five of
+/// each repository, hold ONE connection (not one per repository), and a crowd of 24 callers on both never takes it over four (sampled
+/// while the crowd runs); what the crowd opened stays open (no idle timeout in the pool). Returns `(peak, idle after the crowd)`.
+async fn exercise_the_shared_pool(
+    repositories: &Arc<PgRepositories>,
+    admin: &mut AsyncPgConnection,
+    name: &str,
+    base: i64,
+    cluster: Uuid,
+) -> (i64, i64) {
+    // a sequential caller reuses its connection, whichever repository it calls (PG2a: ONE pool for all of them, not one each)
+    for _ in 0..5 {
+        repositories.clusters.owner(cluster).await.unwrap();
+        repositories.favorites.list(cluster).await.unwrap();
+    }
+    assert_eq!(
+        sessions(admin, name).await,
+        base + 1,
+        "ten calls in sequence, five of each repository: one connection"
+    );
+
+    // a burst of 24 callers on a pool of 4: at most 4, ever (sampled while they run)
+    let mut tasks = Vec::new();
+    for _ in 0..24 {
+        let repositories = repositories.clone();
+        tasks.push(tokio::spawn(async move {
+            for _ in 0..10 {
+                repositories.clusters.owner(cluster).await.unwrap();
+                repositories.favorites.list(cluster).await.unwrap();
+            }
+        }));
+    }
+    let mut peak = 0;
+    for _ in 0..40 {
+        peak = peak.max(sessions(admin, name).await - base);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert!(peak <= 4, "never over the pool's size: peak {peak}");
+    let after = sessions(admin, name).await - base;
+    assert!(
+        (1..=4).contains(&after),
+        "the connections of the burst stay open after it: {after}"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        sessions(admin, name).await - base,
+        after,
+        "no idle timeout: nothing closes them"
+    );
+    (peak, after)
+}
+
+/// `connect` opens exactly ONE connection (the start of a process), `lazy` opens none, and both repositories of either constructor
+/// are on ONE pool: a burst never goes over `max_size` for the two together, and every connection the burst opened STAYS open when
+/// it is over (no idle timeout in the pool): a business-api process holds 1..=min(4, in-tree size) connections for ALL its
+/// repositories for its whole life. The checks run on `lazy` (the constructor the production start uses: `open_pg_adapters`) and on
+/// `connect` alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_and_never_exceeds_its_size()
@@ -293,59 +350,41 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
     // the fixture holds its own connection and so does `admin`: the baseline the pools are counted against
     let base = sessions(&mut admin, &name).await;
 
-    let lazy = PgRepositories::lazy(&db.config(4)).unwrap();
+    // `lazy`: nothing at construction, then the shared pool's accounting
+    let lazy = Arc::new(PgRepositories::lazy(&db.config(4)).unwrap());
     assert_eq!(
         sessions(&mut admin, &name).await,
         base,
         "lazy opens nothing"
     );
+    let (lazy_peak, lazy_idle) =
+        exercise_the_shared_pool(&lazy, &mut admin, &name, base, cluster).await;
+    // the pool's connections end with it (the repositories are the only holders)
     drop(lazy);
+    for _ in 0..50 {
+        if sessions(&mut admin, &name).await == base {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        sessions(&mut admin, &name).await,
+        base,
+        "the connections of the dropped repositories are closed"
+    );
 
+    // `connect`: one connection at construction, then the same accounting
     let connected = Arc::new(PgRepositories::connect(&db.config(4)).await.unwrap());
     assert_eq!(
         sessions(&mut admin, &name).await,
         base + 1,
         "connect opens exactly one connection"
     );
-    // a sequential caller reuses it, whichever repository it calls (PG2a: ONE pool for all of them, not one each)
-    for _ in 0..5 {
-        connected.clusters.owner(cluster).await.unwrap();
-        connected.favorites.list(cluster).await.unwrap();
-    }
-    assert_eq!(sessions(&mut admin, &name).await, base + 1);
-
-    // a burst of 24 callers on a pool of 4: at most 4, ever (sampled while they run)
-    let mut tasks = Vec::new();
-    for _ in 0..24 {
-        let repository = connected.clone();
-        tasks.push(tokio::spawn(async move {
-            for _ in 0..10 {
-                repository.clusters.owner(cluster).await.unwrap();
-                repository.favorites.list(cluster).await.unwrap();
-            }
-        }));
-    }
-    let mut peak = 0;
-    for _ in 0..40 {
-        peak = peak.max(sessions(&mut admin, &name).await - base);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    for t in tasks {
-        t.await.unwrap();
-    }
-    assert!(peak <= 4, "never over the pool's size: peak {peak}");
-    let after = sessions(&mut admin, &name).await - base;
-    assert!(
-        (1..=4).contains(&after),
-        "the connections of the burst stay open after it: {after}"
+    let (peak, after) =
+        exercise_the_shared_pool(&connected, &mut admin, &name, base, cluster).await;
+    eprintln!(
+        "qa pool accounting: lazy 0 -> peak {lazy_peak}, idle {lazy_idle}; connect 1, peak {peak}, idle after the burst {after}"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        sessions(&mut admin, &name).await - base,
-        after,
-        "no idle timeout: nothing closes them"
-    );
-    eprintln!("qa pool accounting: connect 1, peak {peak}, idle after the burst {after}");
 }
 
 // ---- F4 on a real server: the codes the dev could not provoke ------------------------------------------------------------------
