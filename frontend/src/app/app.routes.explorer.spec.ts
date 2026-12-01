@@ -10,7 +10,9 @@ describe('metric explorer routes (VEZHA-208 S13a)', () => {
     expect(bare?.canActivate).toEqual([authGuard]);
   });
 
-  it('lazy-loads the same page for both', async () => {
+  // QA F-6: the first dynamic import of the page compiles the whole explorer; it took 7 to 8 s on
+  // a loaded machine and the default 5 s timeout failed the test (a flaky red, not a defect)
+  it('lazy-loads the same page for both', { timeout: 60_000 }, async () => {
     expect(perServer?.component).toBeUndefined();
     const a = await (perServer?.loadComponent as () => Promise<unknown>)();
     const b = await (bare?.loadComponent as () => Promise<unknown>)();
