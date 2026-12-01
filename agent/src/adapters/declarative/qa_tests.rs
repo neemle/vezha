@@ -1854,6 +1854,86 @@ fn qa_the_statsd_listener_is_loopback_only_and_a_second_one_cannot_take_its_port
 }
 
 #[test]
+fn qa_only_the_machine_itself_is_loopback_for_a_token_over_plain_http() {
+    for (url, loopback) in [
+        ("http://localhost/", true),
+        ("http://LOCALHOST:9/", true),
+        ("http://127.0.0.1/", true),
+        ("http://127.1.2.3:80/", true),
+        ("http://[::1]:9100/", true),
+        ("http://notlocalhost/", false),
+        ("http://xlocalhost:9/", false),
+        ("http://localhost.example.com/", false),
+        ("http://example.localhost.com/", false),
+        ("http://[::ffff:127.0.0.1]/", false),
+        ("http://10.0.0.1/", false),
+        ("http://203.0.113.5/", false),
+    ] {
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert_eq!(super::net::is_loopback(&parsed), loopback, "{url}");
+    }
+}
+
+#[test]
+fn qa_a_set_member_is_at_most_128_bytes() {
+    let line = |n: usize| format!("app.users:{}|s", "m".repeat(n));
+    let mut bad = 0;
+    assert_eq!(
+        statsd::parse_packet(line(128).as_bytes(), &mut bad).len(),
+        1
+    );
+    assert!(statsd::parse_packet(line(129).as_bytes(), &mut bad).is_empty());
+    assert_eq!(bad, 1);
+}
+
+#[test]
+fn qa_a_timer_percentile_takes_its_rank_by_the_ceiling() {
+    let src = StatsdSource::new(&plan(
+        STATSD_DEF,
+        "enabled = true\nlisten = \"127.0.0.1:0\"\n",
+    ))
+    .unwrap();
+    let mut agg = Aggregator::new(10);
+    for value in 1..=7 {
+        agg.ingest(statsd::Event {
+            name: "app.latency".to_string(),
+            kind: statsd::Kind::Timer,
+            value: f64::from(value),
+            delta: false,
+            member: None,
+            tags: Vec::new(),
+        });
+    }
+    let mut em = Emitter::new("statsdapp", "inst", 50);
+    src.map(&agg.drain(), 1.0, &mut em);
+    let points = em.into_points();
+    let p90 = points
+        .iter()
+        .find(|p| p.metric_key == "app.statsdapp.latency_p90")
+        .expect("the p90 point");
+    // 7 values: rank ceil(0.9 x 7) = 7 -> 7 (a floor would give the 6th)
+    assert_eq!(p90.value, 7.0);
+}
+
+#[test]
+fn qa_values_that_are_not_finite_are_counted_in_dropped_series() {
+    let stub = Stub::text(
+        "room_temperature{room=\"a\"} NaN\nroom_temperature{room=\"b\"} 3\nroom_temperature{room=\"c\"} +Inf\n",
+    );
+    let c = collector(
+        SCRAPE_DEF,
+        &format!("enabled = true\ntarget = \"{}\"\n", stub.url("/metrics")),
+    );
+    let rows = run_once(&c);
+    assert_eq!(value_of(&rows, "app.app1.temp", "room=b"), Some(3.0));
+    assert_eq!(
+        value_of(&rows, "app.app1.dropped_series", ""),
+        Some(2.0),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn qa_a_timer_keeps_at_most_512_values_and_its_count_and_sum_stay_exact() {
     let mut agg = Aggregator::new(10);
     let event = |value: f64| statsd::Event {
