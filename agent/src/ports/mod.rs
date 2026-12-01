@@ -37,8 +37,8 @@ pub mod scheduler;
 #[cfg(test)]
 pub mod doubles;
 #[cfg(test)]
+mod qa_scheduler_tests;
+#[cfg(test)]
 mod registry_tests;
 #[cfg(test)]
 mod scheduler_tests;
-#[cfg(test)]
-mod qa_scheduler_tests;

@@ -224,7 +224,12 @@ fn dump(n: u64, s: &Samples) {
     for m in &s.metrics {
         let mut labels: Vec<String> = m.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
         labels.sort();
-        println!("QA-DUMP {n} {} {{{}}} {}", m.metric_key, labels.join(","), m.value);
+        println!(
+            "QA-DUMP {n} {} {{{}}} {}",
+            m.metric_key,
+            labels.join(","),
+            m.value
+        );
     }
     println!(
         "QA-DUMP {n} counts groups={} entries={} services={} containers={} web={} stream_web={} discovery={}",

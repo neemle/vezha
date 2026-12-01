@@ -152,8 +152,8 @@ impl Scheduler {
             // the very next tick whatever the phase between its grid and the loop's (without the
             // bound a tick that came a few ms early, 750 ms after a wrap of the grid, skipped the
             // collector: QA of S1, measured by `qa_probe_skipped_ticks_of_a_one_second_collector`)
-            schedule.next_due = advance(schedule.next_due, horizon, interval)
-                .min(now.saturating_add(interval));
+            schedule.next_due =
+                advance(schedule.next_due, horizon, interval).min(now.saturating_add(interval));
             due.push(Due { spec, collector });
         }
         due
