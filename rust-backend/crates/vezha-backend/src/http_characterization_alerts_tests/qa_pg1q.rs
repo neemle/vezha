@@ -18,7 +18,7 @@ use crate::auth_db_outage_tests::LogBuffer;
 
 const SECRET: &str = "hunter2-qa-secret-pattern";
 
-/// Who calls `open_process_favorites` / `build_app_state`: the business API only. A mode that never builds the state opens no
+/// Who calls `open_pg_adapters` / `build_app_state`: the business API only. A mode that never builds the state opens no
 /// connection for the repository, whatever it does with the favourites (it serves no such route).
 #[test]
 fn qa_only_the_business_api_builds_the_state_and_so_the_repository_pool() {
@@ -32,20 +32,25 @@ fn qa_only_the_business_api_builds_the_state_and_so_the_repository_pool() {
     );
     for (file, text) in [("modes.rs", modes), ("enrolment_ingress.rs", enrolment)] {
         assert!(
-            !text.contains("build_app_state") && !text.contains("open_process_favorites"),
+            !text.contains("build_app_state") && !text.contains("open_pg_adapters"),
             "{file} builds the state or opens the repository pool: its mode would hold connections the review did not count"
         );
     }
-    // inside config.rs the production call is ONE: the start of the state
+    // inside config.rs the production call is ONE: the start of the state (and the `cfg(test)` assembly of the harness, which builds the
+    // same adapters over a pool of its own: PG2a made it call this function instead of building a repository itself)
     let calls: Vec<&str> = config
         .lines()
-        .filter(|l| l.contains("open_process_favorites(") && !l.trim_start().starts_with("//"))
+        .filter(|l| l.contains("open_pg_adapters(") && !l.trim_start().starts_with("//"))
         .collect();
-    assert_eq!(calls.len(), 2, "the definition and the one call: {calls:?}");
+    assert_eq!(
+        calls.len(),
+        3,
+        "the definition, the one call and the harness assembly: {calls:?}"
+    );
     // and no other production file calls either
     let corpus = crate::source_corpus::MAIN;
     assert_eq!(
-        corpus.matches("open_process_favorites(").count(),
+        corpus.matches("open_pg_adapters(").count(),
         calls.len(),
         "no other file of the main family opens the repository pool"
     );

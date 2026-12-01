@@ -11,7 +11,9 @@ use crate::ports::Ports;
 pub mod bus;
 pub mod cache;
 pub mod clock;
+pub mod clusters;
 pub mod contract;
+pub mod contract_clusters;
 pub mod contract_favorites;
 pub mod contract_kinds;
 pub mod contract_qa;
@@ -26,10 +28,12 @@ pub mod queue;
 pub use bus::InMemoryBus;
 pub use cache::InMemoryCache;
 pub use clock::ManualClock;
+pub use clusters::InMemoryClusters;
 pub use contract::{
     port_contract_agent_gateway, port_contract_cache, port_contract_clock, port_contract_event_bus,
     port_contract_identity_admin, port_contract_mailer, port_contract_token_verifier,
 };
+pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};
 pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_kinds::port_contract_event_bus_kinds;
 pub use contract_qa::{Wait, port_contract_cache_expiry, port_contract_event_bus_edges};
@@ -60,19 +64,23 @@ pub struct Doubles {
     pub agents: Arc<InMemoryAgents>,
     /// The process favourites (Persistence).
     pub favorites: Arc<InMemoryFavorites>,
+    /// The clusters (Persistence): the registry the favourites double reads its clusters from.
+    pub clusters: Arc<InMemoryClusters>,
 }
 
 impl Doubles {
     /// Fresh doubles, the clock at 2027-01-01T00:00:00Z.
     pub fn new() -> Self {
         let clock = Arc::new(ManualClock::at_unix(1_798_761_600));
+        let clusters = Arc::new(InMemoryClusters::new());
         Doubles {
             bus: Arc::new(InMemoryBus::with_clock(clock.clone())),
             cache: Arc::new(InMemoryCache::new(clock.clone())),
             identity: Arc::new(InMemoryIdentity::with_clock(clock.clone())),
             mailer: Arc::new(RecordingMailer::new()),
             agents: Arc::new(InMemoryAgents::new()),
-            favorites: Arc::new(InMemoryFavorites::new(clock.clone())),
+            favorites: Arc::new(InMemoryFavorites::over(clock.clone(), clusters.clone())),
+            clusters,
             clock,
         }
     }
@@ -88,6 +96,7 @@ impl Doubles {
             mailer: self.mailer.clone(),
             agents: self.agents.clone(),
             favorites: self.favorites.clone(),
+            clusters: self.clusters.clone(),
         }
     }
 }

@@ -15,7 +15,7 @@ use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use uuid::Uuid;
 use vezha_adapter_postgres::schema::clusters;
-use vezha_application::ProcessFavorites;
+use vezha_application::ClusterDirectory;
 use vezha_application::testing::FavoritesFixture;
 
 const CALLS: u32 = 400;
@@ -29,7 +29,7 @@ async fn qa_f3_the_cost_of_a_verified_checkout_for_a_repository_call() {
     let owner = fixture.user().await;
     let cluster = fixture.cluster(owner).await;
     let pool = db.pool(2);
-    let repository = vezha_adapter_postgres::PgProcessFavorites::new(pool.clone());
+    let repository = vezha_adapter_postgres::PgClusterDirectory::new(pool.clone());
 
     // a connection held for the whole series: the bare statement, no checkout
     let mut held = pool.get().await.unwrap();
@@ -56,14 +56,11 @@ async fn qa_f3_the_cost_of_a_verified_checkout_for_a_repository_call() {
 
     // the same statement through the repository: a checkout (verified) per call
     for _ in 0..50 {
-        let _ = repository.cluster_owner(cluster).await.unwrap();
+        let _ = repository.owner(cluster).await.unwrap();
     }
     let started = Instant::now();
     for _ in 0..CALLS {
-        assert_eq!(
-            repository.cluster_owner(cluster).await.unwrap(),
-            Some(owner)
-        );
+        assert_eq!(repository.owner(cluster).await.unwrap(), Some(owner));
     }
     let port_total = started.elapsed();
 

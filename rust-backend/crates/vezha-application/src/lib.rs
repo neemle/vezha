@@ -19,6 +19,7 @@
 
 pub mod cache;
 pub mod clock;
+pub mod clusters;
 pub mod error;
 pub mod event_bus;
 pub mod favorites;
@@ -33,6 +34,7 @@ mod unwired;
 
 pub use cache::{CacheError, CacheStore, NonceClaim};
 pub use clock::Clock;
+pub use clusters::ClusterDirectory;
 pub use error::NotWired;
 pub use event_bus::{BusError, BusMessage, EventBus, Subscription};
 pub use favorites::{
@@ -62,6 +64,8 @@ pub mod testing;
 
 #[cfg(test)]
 mod cache_tests;
+#[cfg(test)]
+mod clusters_tests;
 #[cfg(test)]
 mod event_bus_tests;
 #[cfg(test)]

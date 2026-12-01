@@ -99,6 +99,8 @@ impl vezha_application::Clock for BackendClock {
 pub(crate) struct BusinessAdapters {
     /// The process favourites over the Postgres adapter.
     pub(crate) favorites: Arc<dyn vezha_application::ProcessFavorites>,
+    /// The cluster directory over the Postgres adapter (VEZHA-35 PG2a), on the SAME pool as `favorites`.
+    pub(crate) clusters: Arc<dyn vezha_application::ClusterDirectory>,
     /// The ONE Keycloak adapter that sits behind both identity ports.
     pub(crate) identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
     /// The cache of the process (VEZHA-36 O2b): a `RedisCache` when `REDIS_CONNECTION` names a server, a `DisabledCache` when it is
@@ -130,6 +132,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
     // (an exhaustive destructure: a field a later slice adds to `BusinessAdapters` that is not put into `Ports` here does not compile)
     let BusinessAdapters {
         favorites,
+        clusters,
         identity,
         cache,
         mailer,
@@ -137,6 +140,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
     } = adapters;
     Arc::new(vezha_application::Ports {
         favorites,
+        clusters,
         identity_admin: identity.clone(),
         token_verifier: identity,
         cache,

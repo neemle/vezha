@@ -325,6 +325,12 @@ impl PooledConn {
         self.condemned = true;
     }
 
+    /// Takes back a [`condemn`](Self::condemn): the connection may go back to the pool (a call that handed it out condemned until it
+    /// had ended cleanly, see `call.rs`). A deadline set by [`set_deadline`](Self::set_deadline) still closes it when it is past.
+    pub fn absolve(&mut self) {
+        self.condemned = false;
+    }
+
     /// The deadline of the enclosing bound: a connection dropped at or after it is closed, not recycled.
     pub fn set_deadline(&mut self, deadline: TokioInstant) {
         self.deadline = Some(deadline);

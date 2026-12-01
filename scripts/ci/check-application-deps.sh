@@ -30,7 +30,7 @@
 #      block, nested) and the contents of string, raw string and character literals are blanked, so a trailing comment or a
 #      string that says "redis is down" is not a hit and a string that opens `/*` does not hide the rest of the file;
 #      whitespace around `::` is removed (`std :: net`) and a `use` spread over lines is read as one: no runtime or client crate
-#      name (tokio*, async_nats, redis, lettre, reqwest, jsonwebtoken, sea_orm, sea_query, sqlx, postgres_types, axum, tonic,
+#      name (tokio*, async_nats, redis, lettre, reqwest, jsonwebtoken, sea_orm, sea_query, sqlx, postgres_types, axum, tonic, diesel*, deadpool*, bb8, r2d2, rusqlite, mongodb, postgres,
 #      hyper, anyhow, rustls, ...), no `extern crate`, no std::net / fs / process / env / os, no std::io::stdin / stdout /
 #      stderr (a `use std::{..}` group included), no alias of std (`use std as s`), no `include!` / `include_str!` /
 #      `include_bytes!` and no `#[path = ..]` (code or text from another file), no std::thread outside src/testing/exec.rs, no
@@ -213,7 +213,7 @@ if [ "$mode" = static ]; then
   # 6. the source
   srcdir="$(dirname "$manifest")/src"
   if [ -d "$srcdir" ]; then
-    crates='tokio[A-Za-z0-9_]*|async_nats|async-nats|redis|lettre|reqwest|jsonwebtoken|sea_orm|sea_query|sqlx|postgres_types|axum|tonic|hyper|anyhow|rustls'
+    crates='tokio[A-Za-z0-9_]*|async_nats|async-nats|redis|lettre|reqwest|jsonwebtoken|sea_orm|sea_query|sqlx|postgres_types|axum|tonic|hyper|anyhow|rustls|diesel(_[A-Za-z0-9_]+)?|deadpool(_[A-Za-z0-9_]+)?|bb8|r2d2|rusqlite|mongodb|postgres'
     patterns=(
       "(^|[^A-Za-z0-9_])($crates)([^A-Za-z0-9_]|\$)|a runtime or integration crate"
       "(^|[^A-Za-z0-9_])extern[[:space:]]+crate([^A-Za-z0-9_]|\$)|extern crate"

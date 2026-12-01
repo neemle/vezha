@@ -771,37 +771,62 @@ fn the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_us
             "after the start the server holds the in-tree pool's connections and none for the repository"
         );
 
-        // the first favourites call opens one connection of the repository's pool; a sequential caller keeps it
+        // the first call of EITHER repository opens one connection of the repositories' pool; a sequential caller keeps it, whichever
+        // repository it calls next (PG2a: the favourites and the cluster directory are on ONE pool: two pools would hold two)
         for _ in 0..5 {
             let owner = state
                 .ports
-                .favorites
-                .cluster_owner(uuid::Uuid::nil())
+                .clusters
+                .owner(uuid::Uuid::nil())
                 .await
                 .unwrap();
             assert!(owner.is_none());
+            let listed = state
+                .ports
+                .favorites
+                .list(uuid::Uuid::nil())
+                .await
+                .unwrap();
+            assert!(listed.is_empty());
         }
         assert_eq!(
             server_side().await,
             in_tree + 1,
-            "one call (and four more in sequence): one connection of its own"
+            "ten calls in sequence, five of each repository: one connection of its own, not one per repository"
         );
 
-        // a crowd never goes over the repository pool's size
+        // a crowd of both kinds never goes over the pool's size ONCE (not once per repository): sampled while it runs
         let mut jobs = Vec::new();
-        for _ in 0..24 {
-            let favorites = state.ports.favorites.clone();
+        for i in 0..24 {
+            let state = state.clone();
             jobs.push(tokio::spawn(async move {
-                favorites.cluster_owner(uuid::Uuid::nil()).await.unwrap();
+                for _ in 0..20 {
+                    if i % 2 == 0 {
+                        state.ports.clusters.owner(uuid::Uuid::nil()).await.unwrap();
+                    } else {
+                        state.ports.favorites.list(uuid::Uuid::nil()).await.unwrap();
+                    }
+                }
             }));
+        }
+        let mut peak = 0;
+        while !jobs.iter().all(|job| job.is_finished()) {
+            peak = peak.max(server_side().await);
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         for job in jobs {
             job.await.unwrap();
         }
         let after = server_side().await;
+        peak = peak.max(after);
+        let ceiling = in_tree + crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE;
         assert!(
-            after > in_tree && after <= in_tree + crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
-            "{after} connections on the server, {in_tree} of them the in-tree pool's"
+            after > in_tree && after <= ceiling && peak <= ceiling,
+            "{after} connections on the server after the crowd, peak {peak}, {in_tree} of them the in-tree pool's: at most {ceiling}"
+        );
+        eprintln!(
+            "pg2a pool accounting: in-tree {in_tree}, after the start {in_tree}, after ten sequential calls {}, peak under the crowd {peak}, after it {after}",
+            in_tree + 1
         );
     });
 }

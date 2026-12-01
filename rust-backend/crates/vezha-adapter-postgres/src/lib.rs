@@ -6,21 +6,25 @@
 //! What is here: the configuration ([`PgConfig`]), the pool with the semantics the in-tree `PgPool` pinned ([`PgPool`],
 //! [`PooledConn`], the single-flight [`ConnectGate`]), the error mapping ([`RepoError`]; the port's error is the application
 //! crate's, `From<RepoError>` maps onto it), the per-transaction timeouts ([`set_local_timeouts`]), the declared tables
-//! ([`schema`]) and the first repository, [`PgProcessFavorites`] (PG1), the implementation of the application's
-//! `ProcessFavorites` port. The backend builds the pool and the repository in its composition root and holds the repository as
-//! the port; no other code names this crate.
+//! ([`schema`]) and the repositories: [`PgProcessFavorites`] (PG1) and [`PgClusterDirectory`] (PG2a), the implementations of the
+//! application's `ProcessFavorites` and `ClusterDirectory` ports, built together over ONE pool by [`PgRepositories`]. The backend
+//! builds them in its composition root and holds each as its port; no other code names this crate.
 //!
 //! No raw driver error leaves the crate (QA F6): the public functions answer [`RepoError`], and the repositories answer the
 //! port's error.
 
+mod call;
+pub mod clusters;
 pub mod config;
 pub mod error;
 pub mod favorites;
 pub mod gate;
 pub mod pool;
+pub mod repositories;
 pub mod schema;
 pub mod tx;
 
+pub use clusters::PgClusterDirectory;
 pub use config::{
     ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string,
     refuse_tls_requirement_in, resolve_max_size,
@@ -29,4 +33,5 @@ pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits};
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
+pub use repositories::PgRepositories;
 pub use tx::{TxOptions, set_config, set_local_timeouts};

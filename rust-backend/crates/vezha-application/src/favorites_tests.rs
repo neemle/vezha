@@ -79,10 +79,6 @@ fn every_unwired_favourites_call_names_itself_and_the_operation() {
     };
     block_on(async {
         let id = Uuid::nil();
-        assert_eq!(
-            ports.favorites.cluster_owner(id).await,
-            Err(nw("cluster_owner"))
-        );
         assert_eq!(ports.favorites.list(id).await, Err(nw("list")));
         let new = NewProcessFavorite {
             id,
@@ -117,10 +113,6 @@ fn a_scripted_failure_fails_every_call_and_changes_nothing() {
             display_name: "n".into(),
         };
         favorites.fail_with(Some(RepoError::Unavailable("down".into())));
-        assert!(matches!(
-            favorites.cluster_owner(cluster).await,
-            Err(RepoError::Unavailable(_))
-        ));
         assert!(matches!(
             favorites.list(cluster).await,
             Err(RepoError::Unavailable(_))
@@ -248,10 +240,6 @@ impl Flawed {
 
 #[async_trait]
 impl ProcessFavorites for Flawed {
-    async fn cluster_owner(&self, cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
-        self.inner.cluster_owner(cluster).await
-    }
-
     async fn list(&self, cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {
         let mut rows = self.inner.list(cluster).await?;
         if self.is(Flaw::NewestFirst) {

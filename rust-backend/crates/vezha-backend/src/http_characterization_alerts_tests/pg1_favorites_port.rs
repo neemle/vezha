@@ -7,6 +7,10 @@
 //! body. The real repository does the rest of the traffic (the suites around this one); here ONE method of it is replaced by a failing
 //! one, on the real router over the real database, route by route and error class by error class.
 //!
+//! PG2a changed two things: the first read of every route is the CLUSTER DIRECTORY's (`state.ports.clusters`), no longer a method of the
+//! favourites port, and the 503 is not the pool's alone any more: a lock that could not be taken (`LockNotAvailable`) is the same 503 with
+//! `Retry-After: 5`, a unit the database asks to run again (`Retryable`) the same 503 with `Retry-After: 1` (PG1 QA, F-4 and F-5).
+//!
 //! The one text that differs from before the move, stated: the duplicate check, the insert and the read-back of a create were three
 //! statements with three texts (`failed to check duplicate`, `failed to create favorite`, `failed to load favorite`); the port
 //! call is one, and its failure is `failed to create favorite`.
@@ -16,8 +20,8 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use uuid::Uuid;
 use vezha_application::{
-    CreateOutcome, FavoriteOwnership, NewProcessFavorite, ProcessFavorite, ProcessFavorites,
-    RepoError,
+    ClusterDirectory, CreateOutcome, FavoriteOwnership, NewProcessFavorite, ProcessFavorite,
+    ProcessFavorites, RepoError,
 };
 
 use super::{
@@ -29,6 +33,18 @@ use crate::characterization::status_code_text;
 const FAVORITES: &str = "/api/clusters/{cluster_id}/process-favorites";
 const FAVORITE_BODY: &str =
     r#"{"clusterId":"{cluster_id}","cmdlinePattern":"pg1 port pattern","displayName":"port"}"#;
+
+/// A clusters port that fails every call with `error` (the one method it has).
+struct FailingClusters {
+    error: RepoError,
+}
+
+#[tonic::async_trait]
+impl ClusterDirectory for FailingClusters {
+    async fn owner(&self, _cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
+        Err(self.error.clone())
+    }
+}
 
 /// The real repository with ONE method failing with `error`.
 struct Failing {
@@ -49,11 +65,6 @@ impl Failing {
 
 #[tonic::async_trait]
 impl ProcessFavorites for Failing {
-    async fn cluster_owner(&self, cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
-        self.fails("cluster_owner")?;
-        self.inner.cluster_owner(cluster).await
-    }
-
     async fn list(&self, cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {
         self.fails("list")?;
         self.inner.list(cluster).await
@@ -89,6 +100,18 @@ fn with_favorites(built: &mut Built, favorites: Arc<dyn ProcessFavorites>) {
     let mut state = (*built.app.state).clone();
     state.ports = Arc::new(vezha_application::Ports {
         favorites,
+        ..(*state.ports).clone()
+    });
+    let state = Arc::new(state);
+    built.app.router = crate::build_router(state.clone(), false);
+    built.app.state = state;
+}
+
+/// The same, with `clusters` as the clusters port.
+fn with_clusters(built: &mut Built, clusters: Arc<dyn ClusterDirectory>) {
+    let mut state = (*built.app.state).clone();
+    state.ports = Arc::new(vezha_application::Ports {
+        clusters,
         ..(*state.ports).clone()
     });
     let state = Arc::new(state);
@@ -134,11 +157,12 @@ fn every_error() -> Vec<(&'static str, RepoError)> {
     ]
 }
 
-/// `route -> (the method that fails, the fixed text of the 500)`.
+/// `route -> (the method that fails, the fixed text of the 500)`. `clusters` is the cluster directory (PG2a: the first read of every
+/// route left the favourites port), the others are methods of the favourites port.
 const ROUTES: [(&str, &str, &str, &str); 6] = [
-    ("GET", "list", "cluster_owner", "failed to load cluster"),
+    ("GET", "list", "clusters", "failed to load cluster"),
     ("GET", "list", "list", "failed to list favorites"),
-    ("POST", "create", "cluster_owner", "failed to load cluster"),
+    ("POST", "create", "clusters", "failed to load cluster"),
     ("POST", "create", "create", "failed to create favorite"),
     ("DELETE", "delete", "ownership", "failed to load favorite"),
     ("DELETE", "delete", "delete", "failed to delete favorite"),
@@ -156,6 +180,7 @@ async fn a_failing_repository_is_the_pools_503_or_the_fixed_500_on_every_route()
     )
     .await;
     let real = built.app.state.ports.favorites.clone();
+    let real_clusters = built.app.state.ports.clusters.clone();
 
     for (method, route, failing, message) in ROUTES {
         let path = match route {
@@ -164,12 +189,24 @@ async fn a_failing_repository_is_the_pools_503_or_the_fixed_500_on_every_route()
         };
         let body = (method == "POST").then_some(FAVORITE_BODY);
         for (name, error) in every_error() {
-            let favorites = Arc::new(Failing {
-                inner: real.clone(),
-                method: failing,
-                error: error.clone(),
-            });
-            with_favorites(&mut built, favorites);
+            if failing == "clusters" {
+                with_clusters(
+                    &mut built,
+                    Arc::new(FailingClusters {
+                        error: error.clone(),
+                    }),
+                );
+            } else {
+                with_clusters(&mut built, real_clusters.clone());
+                with_favorites(
+                    &mut built,
+                    Arc::new(Failing {
+                        inner: real.clone(),
+                        method: failing,
+                        error: error.clone(),
+                    }),
+                );
+            }
             let response = call(&built, Some(Who::Owner), method, &path, body).await;
             let answer = status_code_text(&response);
             let context = format!(
@@ -177,18 +214,28 @@ async fn a_failing_repository_is_the_pools_503_or_the_fixed_500_on_every_route()
                 response.text()
             );
             assert!(!response.text().contains(SECRET), "{context}");
-            if matches!(error, RepoError::Unavailable(_)) {
-                assert_eq!(
-                    (answer.0, answer.1.as_str()),
-                    (StatusCode::SERVICE_UNAVAILABLE, "0x00090001"),
+            // PG2a (F-4, F-5 of the PG1 QA): a call that could not run now and may be repeated is the pool's 503 with a Retry-After
+            // (no connection, or a lock that could not be taken: 5 s; the unit the database asks to run again: 1 s); every other
+            // failure is the fixed 500 with none
+            let retry_after = match error {
+                RepoError::Unavailable(_) | RepoError::LockNotAvailable => Some("5"),
+                RepoError::Retryable => Some("1"),
+                _ => None,
+            };
+            match retry_after {
+                Some(seconds) => assert_eq!(
+                    (answer.0, answer.1.as_str(), response.header("retry-after")),
+                    (StatusCode::SERVICE_UNAVAILABLE, "0x00090001", Some(seconds)),
                     "{context}"
-                );
-            } else {
-                assert_eq!(
-                    (answer.0, answer.1.as_str(), answer.2.as_str()),
-                    (StatusCode::INTERNAL_SERVER_ERROR, "0x00FF0002", message),
-                    "{context}"
-                );
+                ),
+                None => {
+                    assert_eq!(
+                        (answer.0, answer.1.as_str(), answer.2.as_str()),
+                        (StatusCode::INTERNAL_SERVER_ERROR, "0x00FF0002", message),
+                        "{context}"
+                    );
+                    assert_eq!(response.header("retry-after"), None, "{context}");
+                }
             }
         }
     }
@@ -219,9 +266,6 @@ async fn a_duplicate_and_a_missing_favourite_are_the_routes_own_answers() {
     }
     #[tonic::async_trait]
     impl ProcessFavorites for Scripted {
-        async fn cluster_owner(&self, c: Uuid) -> Result<Option<Uuid>, RepoError> {
-            self.inner.cluster_owner(c).await
-        }
         async fn list(&self, c: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {
             self.inner.list(c).await
         }

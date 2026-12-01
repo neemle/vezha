@@ -43,20 +43,52 @@ pub(crate) fn db_error(message: &str, err: tokio_postgres::Error) -> ApiError {
     ApiError::internal(0x00FF0002, message)
 }
 
-/// The answer to a failed call of a persistence PORT (VEZHA-35 PG1), the counterpart of [`db_error`] for the repositories: no
-/// connection could be had (`RepoError::Unavailable`: the pool is full, a reconnect failed a moment ago or just now) is the pool's
-/// 503 of `PgPool::get` (code `0x00090001`, `Retry-After`), exactly what the routes answered before they moved onto a
-/// repository; every other failure is the fixed 500 `0x00FF0002` with the route's own `message`, which is all a caller ever
-/// sees. The error's text goes to the log: a `RepoError` holds the SQLSTATE, a constraint or column NAME and the driver's
-/// error kind, never a bound value or the server's detail (the adapter builds it from the SQLSTATE and tests that no secret
-/// reaches it), so it may be logged as it is.
+/// The `Retry-After` (seconds) of the 503 for a unit of work the database asks to be run again (`RepoError::Retryable`: SQLSTATE
+/// 40001, a serialization failure, or 40P01, a deadlock victim; the whole unit was rolled back, nothing was written). The conflict
+/// is over as soon as the competing transaction ends, which is a matter of milliseconds: one second is the least `Retry-After`
+/// can say (it is whole seconds) and the right order. The other 503s of this function carry the platform's
+/// [`SERVICE_UNAVAILABLE_RETRY_AFTER_SECS`] (5 s: the pool's hold-off bound, and the `lock_timeout` of a write, which is 5 s too:
+/// a lock that could not be had in 5 s is held by something that is not about to finish).
+pub(crate) const RETRYABLE_RETRY_AFTER_SECS: u64 = 1;
+
+/// The answer to a failed call of a persistence PORT (VEZHA-35 PG1, PG2a), the counterpart of [`db_error`] for the repositories.
+///
+/// A call that could not run NOW, and may be repeated later, is the pool's 503 (code `0x00090001`, "database temporarily
+/// unavailable", the one code of this kind) with a `Retry-After`:
+///
+/// | the port's error | the cause | status | `Retry-After` |
+/// |---|---|---|---|
+/// | `Unavailable` | no connection could be had (pool full, a reconnect failed a moment ago or just now, held off), or the server is out of connections, memory or disk (SQLSTATE class 53: 53100, 53200, 53300, 53400) | 503 | 5 s |
+/// | `LockNotAvailable` | a lock could not be taken in `lock_timeout` (5 s, SQLSTATE 55P03) | 503 | 5 s |
+/// | `Retryable` | a serialization failure or a deadlock victim (40001, 40P01), the unit was rolled back | 503 | 1 s |
+/// | every other | the statement failed (`Timeout` 57014, `ConnectionLost` whose outcome is unknown, a constraint, a syntax or a data error, a bug) | 500 `0x00FF0002` | none |
+///
+/// The first row is what the routes answered before they moved onto a repository; the second and the third (PG1 QA F-4, F-5) used
+/// to be the fixed 500 (the first one after 5.0 s of waiting for the lock: the old code waited 7.3 s and then created the row).
+/// The 500 carries the route's own `message`, which is all a caller ever sees. The error's text goes to the log: a `RepoError`
+/// holds the SQLSTATE, a constraint or column NAME and the driver's error kind, never a bound value or the server's detail (the
+/// adapter builds it from the SQLSTATE and tests that no secret reaches it), so it may be logged as it is.
 pub(crate) fn repo_api_error(message: &str, err: vezha_application::RepoError) -> ApiError {
-    if err.is_unavailable() {
-        tracing::debug!(error = %err, "{message}: no database connection");
-        return ApiError::pool_unavailable();
+    use vezha_application::RepoError as Failure;
+    match err {
+        Failure::Unavailable(_) => {
+            tracing::debug!(error = %err, "{message}: no database connection");
+            ApiError::pool_unavailable()
+        }
+        Failure::LockNotAvailable => {
+            warn!(error = %err, "{message}: the database is busy (a lock could not be taken), the answer is a 503");
+            ApiError::pool_unavailable()
+                .with_retry_after(super::api_error::SERVICE_UNAVAILABLE_RETRY_AFTER_SECS)
+        }
+        Failure::Retryable => {
+            warn!(error = %err, "{message}: the database asked for the unit of work to be run again, the answer is a 503");
+            ApiError::pool_unavailable().with_retry_after(RETRYABLE_RETRY_AFTER_SECS)
+        }
+        other => {
+            error!(error = %other, "{message}");
+            ApiError::internal(0x00FF0002, message)
+        }
     }
-    error!(error = %err, "{message}");
-    ApiError::internal(0x00FF0002, message)
 }
 
 pub(crate) fn is_unique_violation(err: &tokio_postgres::Error) -> bool {

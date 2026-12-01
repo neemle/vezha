@@ -5,13 +5,14 @@
 //! The double also plays the [`FavoritesFixture`] of the contract suite for itself: it is the fixture of the in-memory
 //! run, the adapter's tests bring one over the real database.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::clock::ManualClock;
+use super::clusters::InMemoryClusters;
 use super::contract_favorites::{AuditEntry, FavoritesFixture};
 use crate::clock::Clock;
 use crate::favorites::{
@@ -24,8 +25,6 @@ use crate::repo::RepoError;
 #[derive(Default)]
 struct State {
     users: HashSet<Uuid>,
-    /// cluster -> owner
-    clusters: HashMap<Uuid, Uuid>,
     /// in insertion order
     favorites: Vec<ProcessFavorite>,
     /// `(cluster, entry)` in write order
@@ -38,16 +37,30 @@ struct State {
 /// The in-memory process favourites.
 pub struct InMemoryFavorites {
     clock: Arc<ManualClock>,
+    /// the clusters: the same registry the cluster directory double answers from (one table, two ports)
+    clusters: Arc<InMemoryClusters>,
     state: Mutex<State>,
 }
 
 impl InMemoryFavorites {
-    /// An empty store stamping rows with `clock`.
+    /// An empty store stamping rows with `clock`, over a registry of clusters of its own.
     pub fn new(clock: Arc<ManualClock>) -> Self {
+        Self::over(clock, Arc::new(InMemoryClusters::new()))
+    }
+
+    /// An empty store stamping rows with `clock`, over `clusters` (the registry the cluster directory double answers from: a
+    /// cluster the one knows is a cluster to the other, as the `clusters` table is one table to both adapters).
+    pub fn over(clock: Arc<ManualClock>, clusters: Arc<InMemoryClusters>) -> Self {
         InMemoryFavorites {
             clock,
+            clusters,
             state: Mutex::new(State::default()),
         }
+    }
+
+    /// The clusters this store checks the foreign key of `cluster_id` against.
+    pub fn clusters(&self) -> &Arc<InMemoryClusters> {
+        &self.clusters
     }
 
     /// Adds a user (the foreign key of `user_id`).
@@ -57,7 +70,7 @@ impl InMemoryFavorites {
 
     /// Adds a cluster owned by `owner` (the foreign key of `cluster_id`).
     pub fn add_cluster(&self, cluster: Uuid, owner: Uuid) {
-        self.lock().clusters.insert(cluster, owner);
+        self.clusters.add_cluster(cluster, owner);
     }
 
     /// `Some(error)`: every call fails with it until called again with `None`; nothing is changed by a failing call.
@@ -96,10 +109,6 @@ fn audit_name(name: &str) -> String {
 
 #[async_trait]
 impl ProcessFavorites for InMemoryFavorites {
-    async fn cluster_owner(&self, cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
-        Ok(self.up()?.clusters.get(&cluster).copied())
-    }
-
     async fn list(&self, cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {
         let state = self.up()?;
         let mut rows: Vec<ProcessFavorite> = state
@@ -119,7 +128,7 @@ impl ProcessFavorites for InMemoryFavorites {
         client_ip: Option<&str>,
     ) -> Result<CreateOutcome, RepoError> {
         let mut state = self.up()?;
-        if !state.clusters.contains_key(&new.cluster_id) {
+        if !self.clusters.contains(new.cluster_id) {
             return Err(RepoError::Reference {
                 constraint: Some("process_favorites_cluster_id_fkey".into()),
             });
@@ -210,14 +219,13 @@ impl FavoritesFixture for InMemoryFavorites {
     }
 
     async fn cluster(&self, owner: Uuid) -> Uuid {
-        let cluster = self.next_id(2);
-        self.add_cluster(cluster, owner);
-        cluster
+        // the registry issues the ids of clusters (its own counter: no id of another fixture over the same registry collides)
+        self.clusters.new_cluster(owner)
     }
 
     async fn remove_cluster(&self, cluster: Uuid) {
+        self.clusters.remove(cluster);
         let mut state = self.lock();
-        state.clusters.remove(&cluster);
         state.favorites.retain(|f| f.cluster_id != cluster);
         state.audit.retain(|(c, _)| *c != cluster);
     }
@@ -238,6 +246,6 @@ impl FavoritesFixture for InMemoryFavorites {
 
 /// Ids for the double's fixture: this crate has no random source, so a counter laid into the low bytes of a `Uuid`, with the
 /// kind of object in the high half, keeps users and clusters apart.
-fn counter_id(kind: u64, counter: usize) -> Uuid {
+pub(super) fn counter_id(kind: u64, counter: usize) -> Uuid {
     Uuid::from_u128((u128::from((0x7e57_u64 << 48) | kind) << 64) | counter as u128)
 }

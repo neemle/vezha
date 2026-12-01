@@ -422,6 +422,21 @@ layer = "adapters"
 note = "PgProcessFavorites: the application's ProcessFavorites port on diesel (VEZHA-35 PG1), the first repository: no raw SQL, a write and its audit row in one transaction"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/clusters.rs"
+layer = "adapters"
+note = "PgClusterDirectory: the application's ClusterDirectory port on diesel (VEZHA-35 PG2a): the owner of a cluster, moved off the favourites repository; no raw SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/call.rs"
+layer = "adapters"
+note = "what every repository does around its statements: the checkout of a standard-class connection (handed out condemned: a call dropped half way closes it instead of returning it to the pool inside a transaction) and the end of a call (let the connection live, or condemn one the error says is unusable, hand the error over as the port's) (VEZHA-35 PG2a, QA F-2)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/repositories.rs"
+layer = "adapters"
+note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
 layer = "adapters"
 note = "the table! declarations of the tables the repositories touch (clusters, process_favorites, audit_log), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1)"

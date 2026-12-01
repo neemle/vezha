@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::cache::CacheStore;
 use crate::clock::Clock;
+use crate::clusters::ClusterDirectory;
 use crate::event_bus::EventBus;
 use crate::favorites::ProcessFavorites;
 use crate::gateway::AgentGateway;
@@ -35,6 +36,8 @@ pub struct Ports {
     pub agents: Arc<dyn AgentGateway>,
     /// The process favourites (Postgres): the first persistence port (VEZHA-35 PG1).
     pub favorites: Arc<dyn ProcessFavorites>,
+    /// The clusters, as far as the moved routes read them (Postgres, VEZHA-35 PG2a): the owner of a cluster.
+    pub clusters: Arc<dyn ClusterDirectory>,
 }
 
 impl Ports {
@@ -53,7 +56,8 @@ impl Ports {
             token_verifier: unwired.clone(),
             mailer: unwired.clone(),
             agents: unwired.clone(),
-            favorites: unwired,
+            favorites: unwired.clone(),
+            clusters: unwired,
         }
     }
 }
