@@ -86,6 +86,11 @@ export class ServerDetailComponent implements OnInit {
     if (s) void this.router.navigate(['/clusters', s.clusterId, 'servers', s.id, 'historical']);
   }
 
+  navigateToExplorer(): void {
+    const s = this.server();
+    if (s) void this.router.navigate(['/clusters', s.clusterId, 'servers', s.id, 'explorer']);
+  }
+
   hasLicense720(): boolean {
     const s = this.server();
     if (!s) return false;

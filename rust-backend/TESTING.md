@@ -51114,3 +51114,275 @@ plus small separate ports for the CRUD of routes and silences (`RouteRepo`, `Sil
 **Hazards met.** The shared hook blocked one `rm -f` of a file of mine (read as recursive or wildcard deletion): no file was removed that way; the extract of the fresh copy used `docker exec -i ... tar -x` with `MSYS_NO_PATHCONV=1`, and `docker exec ... pkill -f` kills the shell that carries it (use the pid). A first measurement of 5 000 routes that all continue matching built 5 000 chains per alert and ran for minutes: the measurement was redesigned (one route in 5 000 matches).
 
 **Cleanup.** Container `r8s9aqa-w` (`--rm`, stopped by name with `docker stop`); the targets `/target/qa9a-dev`, `/target/qa9a-rel`, `/target/qa9a-plant/t`, `/target/qa9a-lint`, `/target/qa9a-clippy` and `/target/qa9a-fresh/t` were emptied with `cargo clean --target-dir` (about 16 GB); `C:` has 103 GB free. LEFT, because removing them needs a recursive delete that the hook refuses (named here): on the volume `vezha165-target` the text copies `/target/qa9a-plant/src` (33 MB) and `/target/qa9a-fresh/src` (56 MB, the fresh archive of `23e492ff`) and, from the author, `/target/r8s9a-plant/rust-backend`; in the session scratchpad the directory `s9a/junk-T-colon` (the author's stray copy, 3 230 files) and my own scratch `qa/` (the lint program with its `Cargo.lock`, the plant runners and their result files, the gate logs: nothing of the repository). No volume, builder, image or other agent's container or target was touched.
+
+
+## VEZHA-208 S13a
+
+Frontend only: the metric catalog and the generic metric explorer (acceptance criteria 5 and 14, first part). Branch `run8-fe-s13a` (the harness worktree `worktree-agent-ace5125f755056055`): cut from `7a5f20c2`, the tip the brief names (the local ref `main` of this clone is 1441 commits behind it, so the branch was made by fast-forwarding `7a5f20c2` to `ci-frontend` `24152f6d`; the two CI fixes (the cross-spawn lockfile bump and the clipboard test-isolation fix) are inherited unchanged, nothing of them was rewritten). Five commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing pushed, `rust-backend/`, `agent/`, `proto/` and `stack/` untouched (read only).
+
+### 1. What was built
+
+* **Catalog** (`core/models/metric-catalog.{model,seed}.ts`, `core/utils/metric-matcher.ts`, `core/services/metric-catalog.service.ts`): a typed `MetricCatalog` service. An entry matches an exact `key` or a glob `pattern` (`*` only) and carries label, unit, kind (gauge, counter, rate), group, default chart (line, bar, area), alertable flag, description and the label dimension a rule's filter uses. Seed: the 25 keys the agent emits (read from `agent/src/metrics`: cpu 4, memory 4, network 2, disk 4, filesystem 3, ssl 1, web 7), the backend's `license.days_until_expiry`, the 5 process keys of the alert rules, ten family globs (`cpu.core*`, `net.*`, `fs.*`, `web.*`, ...), and the 14 curated live-view charts. A key no entry matches is described by inference from its name (`_pct`, `_mib`, `_kib_s`, `_per_min`, `_per_sec`, `_days`, `_ms`, ... give the unit; rate units give `rate`; `_total` and `_count` give `counter`; the first dotted segment gives the group; the rest is humanized), so the output of a collector the UI has never heard of renders with a sensible unit and group. The fields of all matching entries are merged, the most specific winning a field (an exact entry inherits the dimension of its family glob). `register()` adds entries at run time (data, not a component edit), rejects an invalid one with its index and a reason and keeps the rest; a registered entry overrides the seeded entry it equals.
+* **Consumers** read the catalog: the live view and the historical view (`resolveChartGroups`), the cluster form's chart checkboxes, and the alert rule metric picker (groups, option labels, the process groups and the dimension-filter hint). `CHART_GROUPS` stays exported as a static copy of the seeded catalog for code outside the injector and for the spec that pins it.
+* **BR-012**: untouched on the server (`VALID_CHART_IDS`, 14 ids). The UI sends the same ids; `cluster-detail.component.chart-ids.spec.ts` holds a literal copy of the server list and fails if the form could send an id outside it. The chart ids are an API contract, so the curated list is fixed by the server and not extensible from the UI (a registered descriptor never adds a chart id; a spec asserts it).
+* **Explorer** (`features/metric-explorer/`): lazy routes `clusters/:clusterId/servers/:serverId/explorer` and `explorer`; an entry in the server page's Monitor menu next to Historical (the sidebar was NOT touched: it would change two existing counts of `sidebar.component.spec.ts`, 7 items and 12 rendered, and the brief names "next to historical view"; `/explorer` is reachable by address and its cluster and server pickers send the user on to the per-server route). Four small components, each in its own folder (page, metric picker, chart, series table), plus pure modules (`explorer-series`, `explorer-state`, `chart-config`, `csv-export`).
+
+### 2. What the explorer can and cannot show
+
+* **Can**: every metric key present in the history answer of the chosen window, grouped, labelled and unit-typed by the catalog (an unlisted key by inference, flagged "not in catalog"); up to 12 series overlaid, one axis per unit (percent on 0 to 100); a legend toggle (real buttons, `aria-pressed`); an optional min to max band; per series min, mean of averages, max and last; CSV of the visible series (time, then avg, min, max per key); range presets 1 h, 6 h, 24 h, 7 d, 30 d, 90 d or custom days cut to the server's span (`metrics-range`), a preset longer than the history is disabled; resolution auto or 1, 2, 5, 10, 15, 30, 60 min (divisors of 60); the range, the resolution and the metrics in the URL (rule 501.2.5).
+* **API limits honoured**: the history route clamps `intervalMinutes` to 1..60 (`http/metrics_routes.rs`); the UI never sends a value outside it (a spec plants 90 and fails). The route answers every key for the WHOLE window in one JSON array, so the explorer refuses a resolution finer than 2200 buckets per series (about 66 000 rows at 30 keys; the 90 days of history fit at 60 min, 2160 buckets) and raises it instead, saying so ("The resolution was raised to N min").
+* **Cannot**: (1) **list keys without loading**: there is no key-list route (`router.rs` has `metrics-range`, `historical-metrics`, `historical-metrics-stream` and the Prometheus text routes only), so the keys are those of the loaded window; a key the server stopped reporting before the window is not listed, and the picker says so in a note. (2) **per-label series**: the history route groups by `(bucket, metric_key)` and averages the labels (`SUM(avg_val * sample_count) / SUM(sample_count)`), so disks, interfaces and cores arrive as one series per metric, not one per device; the note says so. (3) **per-second history**: the finest bucket is the 1 minute aggregate (`metric_samples_1m`, 90 days); per-second charts need the storage tiers of slice S12. (4) **fleet view and saved dashboards** (S13b, S13c): they need server ports that do not exist. (5) **the alert picker lists catalog entries only**: a new collector appears in it when its descriptor is registered (or seeded); there is no per-cluster key list to build it from (the same missing route).
+
+### 3. Evidence
+
+Frontend suite, in a `node:24` container (`--rm`, the worktree mounted read only and copied inside, `npm ci`, `npm run test:ci`, `npm run build`; nothing written into the repository), sequential containers:
+
+| | test files | tests passed | skipped | build |
+|---|---|---|---|---|
+| before (tip `24152f6d` = `7a5f20c2` + `ci-frontend`) | 108 | 1626 | 1 | exit 0 |
+| after (tip of the branch) | 126 | 1950 | 1 | exit 0 |
+| difference | +18 | +324 | 0 | |
+
+No test was removed; all 18 files are new. One existing assertion was changed on purpose, as its own comment asks: `app.routes.spec.ts` counts the lazy routes, 33 becomes 35 (the two explorer routes). The 324 new tests: `chart-groups.characterization` 7 and `alert-rule-list.metric-picker.characterization` 4 (11, see below), `metric-catalog.seed` 6, `metric-matcher` 45, `chart-group-builder` 6, `metric-catalog.service` 48, `cluster-detail.component.chart-ids` 4, `explorer-series` 20, `explorer-state` 37, `chart-config` 18, `csv-export` 24, `explorer-i18n` 7, `explorer-chart` 7, `series-table` 11, `metric-picker` 14, `metric-explorer.component` 59, `app.routes.explorer` 5, `server-detail.component.explorer` 2.
+
+**Characterization first** (the order the brief asks): the two characterization specs were written against the OLD code and run green there (11 tests, a filtered run on the unchanged tree) in their own commit `852b6b4c`, before any catalog code existed. They are a hand-written literal copy of what users see (the 14 chart groups with ids, titles, colours, keys, axes, fill, order, the default selection and the resolve rules; the picker's 9 groups with their 26 host keys and 5 process keys and every label, with and without favourite processes, and the filter hints), not derived from the code under test. They are byte-identical in the later commits and green on the refactored tree (a filtered run of 13 files, 255 tests, then the whole suite).
+
+**Plants** (one deliberate defect at a time in a copy of the tree, the specs that should catch it run alone): 18 planted, 18 killed, 0 survived, none left in the tree.
+
+| plant | killed by |
+|---|---|
+| CSV: `@` dropped from the formula-lead set | 2 cases |
+| CSV: a negative number gets the apostrophe | 3 |
+| CSV: quotes not doubled | 3 |
+| no cap on buckets per series | 6 (state and page) |
+| a resolution of 90 min (above the API's 60) | 3 |
+| the URL reader accepts any key (markup, spaces) | 3 |
+| a picker label changed (`Receive rate (KiB/s)`) | 4 (characterization and catalog) |
+| a BR-012 chart id renamed (`disk_throughput`) | 5 (characterization and the chart-ids spec) |
+| percent axis loses its 100 | 3 |
+| matcher: the least specific match wins | 5 |
+| a gap in a series becomes a zero | 1 |
+| the server left behind is not cancelled | 1 |
+| a stale server list fills the picker | 1 |
+| every axis draws its grid | 1 |
+| the legend toggle loses `aria-pressed` | 1 |
+| no limit of 12 series | 1 |
+| an unreadable key is written to the URL | 1 |
+| an explorer key removed from `en.json` | 1 |
+
+**CSV**: text cells that begin with `=`, `+`, `-`, `@`, tab or CR get an apostrophe before quoting (`=HYPERLINK("http://evil","x")` becomes `"'=HYPERLINK(""http://evil"",""x"")"`); numbers are written from numbers, so `-5` keeps its minus; a metric key is agent-controlled text, so the header is where the injection could come from. RFC 4180 quoting, CRLF line ends, a file name restricted to `A-Za-z0-9._-` and 80 characters.
+
+**Looked at in a browser** (not only in jsdom): `ng serve` in a container against a stand-in backend (a small node script serving fixed clusters, servers, `metrics-range` and generated `historical-metrics` for 26 keys including `=cmd|calc` and three unlisted `mysql.*` keys, with gaps; it is not in the repository). Light and dark, at 1024 and at 375 px wide: dual and triple axes, the band, the legend toggle (strikethrough as well as colour), gaps drawn as gaps, the table scrolling in its own region on a phone, no page-level horizontal scroll, the metric list over the results below 1280 px. Keyboard: Tab from the search box reaches Clear, then each checkbox, Space ticks one, the count is announced and the URL follows. That session found two things the specs did not: the two-column layout was too tight below 1280 px (the table broke keys letter by letter; fixed: stacked layout, a minimum width for the series column, a shorter metric list when stacked), and a metric key the reader would drop was still written to the URL (fixed, with a spec and a plant). The page spec had already caught a stray space before the colon in the title. The explorer's download button was not clicked in the live browser (the hand-off is a token and is spec-tested with a recorder and with stubbed `URL`/anchor).
+
+**Accessibility** (rule 902), structural assertions in the specs, not an automated scan (no axe in the repository): every control has a `<label for>` (verified in the browser that `nzId` puts the id on the select's input), groups are `fieldset`/`legend`, the toolbar is a named `group`, the chart canvas is `role="img"` with a generated text alternative and the table of the same numbers follows it (caption, `scope`), buttons are `type="button"` with names, nothing has a positive `tabindex`, loading is a `status`, failures an `alert`, the selection count `aria-live="polite"`, a hidden series is struck through (not colour alone), focus outlines are set. **i18n** (rule 903): every string is in `en.json` under `explorer.*` (a spec checks both directions: no missing key, no dead key, the `{{param}}` names); the other 58 languages carry no explorer text and fall back to English like most of their keys already do (`fallbackLang: 'en'`); `explorer-i18n.spec.ts` checks `en.json` only. The chart's own date labels use the viewer's locale.
+
+### 4. Not verified
+
+* **No live backend.** Nothing here ran against `rust-backend`: the response size and latency of `historical-metrics` at 2200 buckets and the real number of keys per server (about 30 today, more after the collector work) are estimates from the SQL, not measurements; if a server reports far more keys the 2200 cap should become a cap on rows (buckets times keys), which needs the key count and so the missing key-list route.
+* The stand-in backend proves the page, not the contract: field names and the `from`/`to` semantics were read from `metrics_routes.rs` and the existing `HistoricalMetricsResponse` model.
+* Not tested: Safari and Firefox (Chromium engine only, in the browser pane); a screen reader; an automated WCAG scan; the 58 other locales; RTL.
+* Chart.js itself is replaced by a recorder in jsdom (no canvas); the configuration it receives is asserted, the drawing was looked at in the browser only.
+
+### 5. Handover
+
+1. **S13b (fleet view) and S13c (saved dashboards) need backend ports**: a fleet view needs one query over many servers (today one request per server), saved dashboards need a store (a `DashboardRepo` port and routes). The explorer's state is already a URL (`range`, `res`, repeated `m`), which is the natural body of a saved dashboard panel.
+2. **A key-list route** (`GET .../metric-keys?from&to`, from `metric_samples_1m`, `SELECT DISTINCT metric_key`) removes the load-to-discover limit, lets the alert picker offer every key a cluster's servers report, and makes the row cap exact; it also needs the labels (distinct label values per key) for per-label series, which the history route cannot give today. Small, on the history port of VEZHA-37/38.
+3. **Per-second history needs S12** (the `MetricStore` port and the tiers): the explorer's resolution list is data (`RESOLUTIONS`), the API clamp is the only thing to lift; a per-second window must be bounded much tighter than 2200 buckets.
+4. **A new collector needs no UI edit**: its keys render by inference at once; its metadata is a descriptor handed to `MetricCatalog.register` (a future definition-pack or `CollectorCatalog` endpoint can feed it at start-up), and until then it can be added as a line of `metric-catalog.seed.ts`. The picker of the alert form lists registered exact-key entries.
+5. **Sidebar entry**: add `{ labelKey: 'nav.explorer', route: '/explorer', icon: 'line-chart' }` to `ALL_NAV_ITEMS` and bump the two counts in `sidebar.component.spec.ts` (7 to 8, 12 to 13) when the owner wants the page on the main menu; the label would need a key in `nav` of `en.json`.
+6. **Other locales**: the `explorer.*` block (about 70 keys) is for the translators; until then the pages show English.
+
+### 6. Leftovers and cleanup
+
+* Containers: every one ran with `--rm` and exited; the long-lived one (`r8fe13a-ui`, the dev server) was stopped by name. No volume, image or builder was removed.
+* Temporary files (scratchpad): the container scripts, the stand-in backend, the plant runner and its log, the npm cache directory (bind-mounted for speed), deleted by explicit name; nothing in the repository.
+* The browser pane's own storage for `localhost:4200` had `vezha_theme` set for the dark-mode look; it was removed again.
+
+
+## VEZHA-208 S13a QA and TL review
+
+Independent QA and TL review of the S13a slice (frontend only): branch `run8-fe-s13a` (tip `ce85cf7a`, five commits on `7a5f20c2` + `ci-frontend` `24152f6d`). Review branch: `run8-fe-s13a-qa`, cut from that tip, commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing pushed, `rust-backend/` (read only), `agent/`, `proto/`, `stack/` and `.claude/` untouched. The author's section `## VEZHA-208 S13a` was read, not trusted: every claim below was re-derived on the code, in a `node:24` container (`--rm`, trees from `git archive`, mounted read only and copied inside, one npm cache) and, for the page, in the Browser pane against a stand-in backend.
+
+**Verdict: APPROVE WITH NOTES.** The refactor changes nothing a user can see (a byte-identical differential, section 1); the explorer is correct and safe against hostile keys and links (sections 2 and 3); the author's 18 plants were killed, but 93 plants of mine left **8 real survivors** in the author's specs (all closed here with 5 new spec files and 3 edited ones) and 2 equivalent ones; 7 defects or weaknesses were found and fixed (F-2 to F-7, one performance, one security hardening, one accessibility, one flaky test, one line-ending churn, the test gaps); and **acceptance criterion 5 is only partly met** (F-1): the catalog drives the charts and the alert picker, but BR-012 is still the server's hard-coded list of 14 ids with a copy in a frontend spec.
+
+### 1. No visible change for existing metrics (differential, old tree vs new tree)
+
+* **Method**: ONE dump spec (`qa-dump.spec.ts`, not committed, scratchpad) was run unchanged on the OLD tree (`24152f6d`) and on the author's tip. It prints, as JSON: `CHART_GROUPS` (14 groups: ids, titles, colours, metric keys, `aggregate`, axes, `fill`, `chartType`), `DEFAULT_CHART_IDS`, `resolveChartGroups` for null, undefined, [], a mixed list with `bogus`, `__proto__`, `constructor`, `toString` and duplicates, and for all 14 ids; the alert picker `metricGroups()` with no favourites and with three favourites (one named `<img src=x onerror=alert(1)>`, one with an empty name and pattern); `getDimensionFilterHint` and `isProcessMetric`/`isSslMetric` for 55 keys (prefix edges: case, trailing dot, whitespace, `proc.cpu_pct::cmdline`, unlisted families). **Result: the two 26 597-byte outputs are byte-identical** (`cmp`). The order of the groups, the labels, the units and axes (`suggestedMin 0`, `suggestedMax 100` for percent), the picker options and their labels, the option order and the hints are the same.
+* **The 14 ids the cluster form sends**: read from `VALID_CHART_IDS` in `rust-backend/crates/vezha-backend/src/http/support.rs` (14 entries: cpu, cpu_cores, cpu_iowait, mem, mem_pct, net, net_ifaces, disk_throughput, disk_iops, fs, fs_pct, fs_mounts, ssl, license) and compared with the 14 ids of the old and new `CHART_GROUPS`: the same set (the UI order differs from the server's list, as it always did). The author's `cluster-detail.component.chart-ids.spec.ts` holds the same literal list and drives the form's own `toggleChart`/`saveChartSelection` (checked: 4 tests green; it does NOT render the checkboxes, see F-7).
+* **The 11 characterization specs** (`chart-groups.characterization` 7, `alert-rule-list.metric-picker.characterization` 4): copied unchanged onto the old tree and run there, then on the tip: **11 of 11 green on both**.
+* **Live view and historical view**: their only changes are the source of the groups (`catalog.resolveChartGroups(...)` for `resolveChartGroups(...)`): 11 changed lines in the historical view, 8 in the live view, read in full. The rendering inputs (the `ChartGroupDef` lists) are the ones the dump proves identical. Not looked at in a browser (they need the websocket and the SSE stream, not in my stand-in backend): said honestly in section 6.
+* **Seed vs agent**: the 31 keys of the seed are exactly the 25 keys the agent emits (`agent/src`, read), the backend's `license.days_until_expiry` and the 5 process keys; none missing.
+
+### 2. Explorer correctness
+
+* **API contract** (read in `http/metrics_routes.rs`, `dto/metrics.rs`, `vezha-domain/src/datetime.rs`): `intervalMinutes` is clamped to 1..60 (the UI sends 1, 2, 5, 10, 15, 30 or 60 only); `from` and `to` are BOTH needed for a window (with one of them the route answers the whole history; the UI always sends both, `toISOString()` with milliseconds, which `parse_rfc3339` reads); `bucket <= to` is inclusive; the rows are grouped by `(coarse bucket, metric_key)`, so labels are averaged (the author's "cannot show per-label series" is right); camelCase names match `HistoricalHostMetricDto`. Pre-existing and out of scope: `row.get("avg_val")` is a non-null `f64` while `SUM / NULLIF(...)` can be NULL (a bucket with `sample_count` 0); the UI would draw it as a gap if it ever arrived.
+* **Bucket math and the 2200 cap**: `bucketCount = ceil(window / resolution)`; the cap allows exactly 2200 and refuses 2201; auto picks the finest resolution with at most 500 buckets (else 60); a window longer than 91.7 days cannot meet the cap and is sent at 60 minutes, flagged as raised. 90 days at 60 minutes is 2160 buckets (the whole retention fits). Boundary cases are now pinned (`explorer-qa.spec.ts`): the author's plant on `<=` vs `<` of the auto target survived.
+* **Multi-series unit axes**: one axis per unit, the first left, the others right and without grid, percent from 0 to 100, bars and areas by catalog default; the band is `fill: '+1'` to the min dataset. Looked at in a real browser with a bundle of the page's own `buildChartConfig` and Chart.js 4 (3 units, 6 series, band, light and dark): axes, titles, gaps and band are drawn as described; the tooltip filter hides a band dataset by the suffix ` max`/` min` of its label, so a key that itself ends in ` max` or ` min` loses its tooltip (F-9, cosmetic).
+* **Stale responses and teardown** (new `metric-explorer.component.qa.spec.ts`, 10 tests): the newest load wins when an older one answers last; a server change cancels the load in flight; the late answer of the old server is dropped even when the new server has no history and so starts no load of its own; destroying the page cancels the server, range and history requests, destroys every chart and writes nothing late; one chart alive after four toggles. Green on the author's code; 2 of these cases exist because plants survived (section 4).
+* **URL state with hostile input** (new `explorer-qa.spec.ts`, 65 tests): the reader accepts only `[A-Za-z0-9_.:-]`, at most 200 characters and at most 12 keys; markup, script text, `=cmd|calc`, fullwidth `=`, leading or trailing space, newline, NUL, Cyrillic, a right-to-left override, 201 characters, `..%2F..`, `a/b`, quotes and `;` are all refused and the plain keys next to them kept; `__proto__`, `constructor` and `toString` are valid keys, become plain Map entries, describe as unknown and pollute nothing; parse(write(state)) equals the state; a history key the reader would refuse is never written to the address; 50 000 long `m` parameters parse in 150 ms; every bad `range`, `res` and custom day falls back to its default. `Number()` reads `0x0A`, `1e1` and ` 10 ` as 10, so those spellings select the 10 minute resolution; harmless (a member of the list either way).
+* **Empty, error and loading states**: the author's 59 page tests cover them; in the browser: loading spinner as a `status`, the cold dev-server start showed the "Loading the server" state, the raised-resolution notice reads "The resolution was raised to 30 min..." and the request that went out had `intervalMinutes=30` (stand-in backend log).
+* **Large series, measured** (node 24, this loaded machine; and Chart.js in the Browser pane): `buildDataset` 106 ms for 2200 buckets x 30 keys (66 000 rows), 248 ms for 10 000 x 12 (120 000 rows), 647 ms for 600 000 rows; `seriesStats` 4 to 36 ms; `buildCsv` of 12 series 90 to 310 ms (1.2 s at 50 000 buckets); `describeMetric` for 20 000 keys 128 ms; a hostile 200 000 character key against every seeded glob 14 ms (no catastrophic backtracking: the seeded globs have one star). **But building the Chart.js configuration took 245 to 342 ms at 2200 buckets and 1.5 to 1.6 s at 10 000, on every series toggle**: the axis labels called `Date.toLocaleString` per bucket (F-4, fixed: 8 to 35 ms).
+* **Leaks**: the page and the chart component unsubscribe and destroy (spec above, plants C1/C12/C13 killed); a removed series leaves its colour entry in a Map (never read again, bounded by the keys ever selected: equivalent, plant C11). The picker renders every key as a DOM checkbox with no virtualisation; at the 30 keys of today it is nothing, at several hundred it will be slow (handover).
+
+### 3. Security
+
+* **CSV formula injection**: the author's guard tested the FIRST character only (`= + - @ TAB CR`). A key such as `" =cmd"` (leading space), a zero-width character before `=`, a leading line feed, or a fullwidth `=` `+` `-` `@` (U+FF1D, FF0B, FF0D, FF20) was written unprefixed. **Hardened (F-2)**: the test now skips leading white space and zero-width characters and also knows LF and the fullwidth forms; the character classes are `\u` escapes (the first QA commit stored the characters themselves, invisible in the source: found by a grep for non-ASCII in my own commits and fixed in the next one). Verified on the author's tip: 15 of the 65 QA cases are red there, all green now. Checked and fine: numbers are written from numbers (`-5` keeps its minus), RFC 4180 doubling of quotes, quoting of comma, quote, CR and LF, a quoted form `"=cmd"` is written `"""=cmd"""` (a leading quote is not a formula), an embedded line break stays inside one quoted cell, lines end with CRLF, the time column is ISO text. There is no BOM: Excel on Windows will read a non-ASCII key as ANSI (the keys of the agent are ASCII; noted, not a security matter). The file name is `[A-Za-z0-9._-]`, 80 characters, never starts with a dot (specs on `../../x`, a backslash, a colon, NUL, a bidi override, `=cmd`).
+* **XSS**: no `innerHTML`, `bypassSecurityTrust*`, `outerHTML`, `insertAdjacent*`, `eval` or `document.write` in the explorer, the catalog or the matcher (grep). Keys and labels appear only through interpolation (`{{ }}`), `[attr.aria-label]` and `[title]` (attribute values) and as Chart.js dataset labels (canvas text). New page spec: with eight hostile keys ticked (script, `"><img onerror>`, `=cmd|calc`, `@SUM`, `__proto__`, `constructor`, Cyrillic, 3000 characters) no `script` or `img` element exists, no attribute starts with `on`, the text is shown literally and the canvas label carries the text without leaving its attribute. In the browser with the real page: the same keys from the stand-in backend, `window.alert` replaced by a counter: **0 calls**, 0 injected elements. A favourite process named `<img src=x onerror=alert(1)>` stays plain text in the alert picker (spec).
+* **URL**: only the range, the resolution and valid keys are read or written; no token, cookie or secret is in the address, a spec, a log or a `console` call (grep: no `console.*`, no storage use in the explorer or the catalog). Pre-existing, not S13a: `ServerService.basePath` builds `/api/clusters/${clusterId}/servers/${serverId}` from route parameters without `encodeURIComponent` (a decoded `%2F` in the address becomes a path segment of a GET to the user's own authenticated API); the explorer passes its two inputs straight through like the historical view does.
+* **`register()`**: only data, validated (`descriptorProblem`); an invalid entry is rejected with its index; nothing calls it today.
+
+### 4. Plants
+
+82 single-site defects against the author's tip (plus 4 control plants, one per batch, and a clean run per batch), then 11 more in later rounds (4 on the author's code, 7 on my own changes), run one at a time in a copy of the tree with only the specs of the plant's area (include globs per batch: core, explorer pure modules, explorer page, consumers). Result on the author's code: **8 real survivors**, 2 equivalent, 7 compile errors (not valid plants: redone as variants that compile). The first run of the explorer batch was disturbed by a flaky spec (F-6): every run of that group failed the lazy-load spec of the routes by timeout, so a plant whose ONLY red was that spec is counted as a survivor and was re-run on a tree without it. A second disturbance was mine: two of my plant runs shared a tree with a manual run and two of my specs had a mock that returned `undefined` on a fourth load (an unhandled error made a clean control "red"): found because the control was red, fixed, the whole round re-run.
+
+Real survivors of the author's specs (all now killed by QA specs): **B3** (auto resolution target `<=` vs `<`), **C2** (the page's destroy does not cancel the server request), **C3** (a second `load()` does not cancel the first: the stale-answer race), **C4** (a server change leaves a load alive when the new server starts none), **D0** (the cluster form's rendered chart list emptied: the S13a template change `chartGroups` to `chartGroups()` was verified by nothing), **D4** (the fallback `resolveChartGroups(null)` line of the historical view; no spec of the view looked at its chart groups at all, so the selected-path line beside it was unguarded too), **D5** (the filter hint of a trimmed key: the characterization pins 9 keys of 55), **D8** (the live view dropping bar charts like the historical view). Equivalent: **B7** (`from >= to` of a custom range: whole-day bounds are never equal), **C11** (a stale colour entry).
+
+| plant | defect | result on the author's specs (failed tests); afterwards |
+|---|---|---|
+| A0-control | CONTROL: isMetricKey always true | compile error; control redone as R3-A0: killed (38 tests) |
+| A1 | isMetricKey length bound off by one | killed (1) |
+| A2 | isMetricKey admits a space | killed (2) |
+| A3 | glob: dot no longer escaped | killed (2) |
+| A4 | exact entry no longer most specific | killed (6) |
+| A5 | later registration no longer overrides an equal entry | killed (2) |
+| A6 | inferUnit kib_s returns mib | killed (1) |
+| A7 | count_min no longer a rate | killed (1) |
+| A8 | known true for a glob-only match | killed (1) |
+| A9 | alertable defaults to false | killed (38) |
+| A10 | descriptor with key AND pattern accepted | killed (2) |
+| A11 | picker lists non-alertable keys | killed (1) |
+| A12 | search: any word instead of every word | killed (1) |
+| A13 | register counts rejected as accepted | killed (1) |
+| A14 | filter hint fallback changed | killed (2) |
+| A15 | picker hint shown for every dimension | killed (3) |
+| A16 | ssl chart no longer a bar | killed (3) |
+| A17 | y axis starts at 1 | killed (4) |
+| A18 | default chart ids changed | killed (4) |
+| A19 | favourite process key separator | killed (2) |
+| A20 | generic process group before host groups | killed (2) |
+| A21 | cluster form lists only the first 13 charts | killed (2) |
+| B0-control | CONTROL: resolution list gains 120 | killed (3) |
+| B1 | bucket cap 2200 -> 22000 | killed (6) |
+| B2 | bucketCount ceil -> floor | killed (1) |
+| B3 | auto target boundary < instead of <= | SURVIVED; killed by the QA boundary spec |
+| B4 | raised resolution not flagged adjusted | killed (3) |
+| B5 | preset boundary > -> >= | killed (2) |
+| B6 | Feb 31 accepted (calendar check off) | killed (3) |
+| B7 | one-day custom range rejected (from >= to) | SURVIVED; equivalent (whole-day bounds are never equal) |
+| B8 | URL keys: 13th key admitted | killed (1) |
+| B9 | URL keys: duplicates kept | killed (1) |
+| B10 | URL: unknown res value accepted | killed (1) |
+| B11 | URL write: default range written, others not | killed (3) |
+| B12 | URL read: unknown custom days kept | killed (1) |
+| B13 | preset window counted from now not newest data | killed (4) |
+| B14 | Infinity accepted as a value | killed (1) |
+| B15 | times sorted descending | killed (4) |
+| B16 | stats: last is the first value | killed (2) |
+| B17 | formatValue: 2 digits always | compile error; retest killed |
+| B18 | row with empty metric key kept | killed (1) |
+| B19 | CSV: = not hardened | killed (5) |
+| B20 | CSV: tab not hardened | killed (1) |
+| B21 | CSV: CR not hardened | killed (1) |
+| B22 | CSV: + not hardened | killed (2) |
+| B23 | CSV: line break does not force quoting | killed (1) |
+| B24 | CSV: comma does not force quoting | killed (3) |
+| B25 | CSV: lines end with LF | killed (7) |
+| B26 | CSV: NaN/Infinity written as text | killed (1) |
+| B27 | file name keeps slashes | killed (1) |
+| B28 | right axes draw grid | killed (1) |
+| B29 | second unit on the left too | killed (1) |
+| B30 | tooltip keeps the band datasets | compile error; retest killed |
+| B31 | bar series also gets a band | killed (1) |
+| B32 | gaps bridged (spanGaps true) for the avg line | killed (1) |
+| B33 | palette reuse wrong: nextColor ignores used | killed (2) |
+| B34 | axis title shown for empty symbol | killed (1) |
+| C0-control | CONTROL: MAX_SERIES ignored on add | killed (2) |
+| C1 | destroy leaves the load subscription | killed (2) |
+| C2 | destroy leaves the meta subscription | SURVIVED (the only red was the flaky lazy-load timeout); killed by the QA page spec |
+| C3 | load does not cancel the previous load | SURVIVED (flaky timeout only); killed by the QA page spec |
+| C4 | openServer keeps the previous load alive | SURVIVED (flaky timeout only); killed by the QA page spec |
+| C5 | 403 reported as not found | killed (5) |
+| C6 | CSV exports hidden series too | killed (2) |
+| C7 | URL push adds history entries | killed (2) |
+| C8 | default pick: cpu only | killed (7) |
+| C9 | range failure blocks the page (no catchError) | compile error; retest killed |
+| C10 | request uses the chosen resolution not the resolved one | killed (5) |
+| C11 | colour map not cleaned on remove | SURVIVED (flaky timeout only); equivalent (a stale colour entry is never read) |
+| C12 | chart not destroyed with the component | killed (2) |
+| C13 | old chart kept when the data changes | killed (3) |
+| C14 | legend toggle aria-pressed inverted | killed (1) |
+| C15 | remove button loses its name | killed (2) |
+| C16 | inferred badge shown for known keys | killed (2) |
+| C17 | checkbox not disabled at the limit | killed (3) |
+| C18 | search ignores the query | killed (2) |
+| C19 | load button enabled while loading | killed (3) |
+| C20 | explorer menu goes to historical | killed (2) |
+| D0-control | CONTROL: chart checkbox list emptied | compile error; retest SURVIVED; killed by the QA rendered-list spec |
+| D1 | live view: selected charts ignored | killed (1) |
+| D2 | live view: fallback uses empty selection | killed (1) |
+| D3 | historical: bar charts not filtered (selected path) | compile error; retest killed |
+| D4 | historical: fallback keeps only bars | SURVIVED; killed by the QA historical-view spec |
+| D5 | filter hint delegated with a prefix | SURVIVED; killed by the QA hint table |
+| D6 | process label dropped the "(process)" suffix | killed (2) |
+| D7 | resolve keeps unknown ids as undefined | compile error; retest killed |
+| R1-B3b / R2-D4b / R2-D5b | cap boundary `<`, historical selected path drops the first chart, hint of a lower-cased key | later round, killed |
+| R2-D8 | live view without bar charts | SURVIVED; killed by the new live-view case |
+| Q1 to Q4, Q6, Q7 (own code) | fullwidth `=`, leading white space, LF, zero-width lead, toggle name flips, formatter without minute | killed |
+| Q5 (own code) | formatter in 12-hour time | SURVIVED my first spec; killed by the formatter spec |
+
+Rounds 2 and 3 (against the QA tip, the tree with the QA specs in it): R1-B3b (cap boundary `<` vs `<=`): killed; R1-B17, R1-B30, R1-C9, R2-D3, R2-D7 (the compile-error variants, rewritten): killed; R2-D4b (historical selected path drops the first chart), R2-D5b (hint of a lower-cased key): killed; **R2-D8 (live view without bars): SURVIVED, killed by a new live-view case**; S1-C2 and S1-C4 killed after the two page specs; S1-C11 survives (equivalent). Plants on my own changes: Q1 (fullwidth `=`), Q2 (leading white space), Q3 (LF), Q4 (zero-width), Q6 (toggle name flips again), Q7 (formatter drops the minute): killed; **Q5 (formatter in 12-hour time) SURVIVED my first spec** (the author's only asserted `/15/`), killed by a spec that compares the formatter with `Date.toLocaleString` and asserts `13:30`. Controls: a clean run per batch (green; the explorer page batch was red once, from the flaky timeout of F-6); control plants A0 (redone as R3-A0: killed by 38 tests), B0, C0 killed, D0 compile error then survived (D0 above). Total: 93 plants, 8 real survivors on the author's code, 1 on mine, all killed.
+
+### 5. Quality
+
+* **Accessibility** (looked at in the real page and read in the templates): every control has a `label for`; groups are `fieldset`/`legend`; the toolbar a named `group`; loading is a `status`, failures an `alert`; the chart is `role="img"` with a generated text alternative and the table of the same numbers follows it; Tab order in the browser: search box, Clear selection, then each checkbox in list order (one stop per key before the table (22 keys in the stand-in): no skip link, noted); focus outlines are set with `--vzh-accent`. **F-5 (fixed)**: the legend toggle was `aria-pressed` AND flipped its accessible name between "Hide X on the chart" and "Show X on the chart", which a screen reader reads as "Hide X, pressed" (the opposite of the state); it now keeps one name ("Show X on the chart") and the state is in `aria-pressed`; the unused `hideSeries` string is gone. Contrast: the page uses the app's tokens; `--vzh-text-secondary` is `rgba(0,0,0,0.45)` in the light theme, about 3.4:1 on white by calculation (below 4.5:1 for the small hint text); an existing token used app-wide, not changed here, not measured with a tool. No automated WCAG scan exists in the repository and none was run.
+* **Responsive** (Browser pane, real page, stand-in backend): 1440, 1024 and 768 px: two columns at 1440 and 1024 (653 px grid), one column at 768; 375 px: stacked, the series table scrolls inside its own region (client 293, scroll 520) with a 200 character key selected, and **no element overflows the page** at 375, 768 or 1024 (a script walked every element and ignored those inside a scroll container; the pane reports an `innerWidth` of 523 at the 375 emulation, an emulation quirk: the layout, main and page containers all measured 375). Light and dark looked at (dark at 1024).
+* **i18n**: `en.json` only. With `vezha_language=uk` the page shows English text everywhere (no raw `explorer.*` key anywhere on it) because `fallbackLang: 'en'`; the menu around it is Ukrainian. The catalog's group and metric labels (`CPU`, `Total average (%)`) are English strings in code in every language, as the alert picker's always were. The 58 other locale files carry no `explorer` block (about 70 keys for the translators).
+* **Console**: no error or warning on the page during the session (the pane's console read after load, after 6 selections, a 30 day load and a language switch).
+* **Bundle** (production build, old tree vs author's tip vs QA tip): initial total 824.74 kB (old) vs 825.19 kB (both); `main` 37.57 vs 38.02 kB; the new lazy chunk `metric-explorer-component` 39.46 kB raw (10.83 kB estimated transfer; 39.47 and 10.86 on the QA tip); `alert-rule-list-component` 37.96 to 35.74 kB; total JavaScript in `dist` 3 315 343 to 3 365 094 bytes (+49.8 kB, +1.5 %) and 3 365 106 on the QA tip; `en.json` 38 947 to 42 573 bytes. The build had the same warnings (canvg/jspdf CommonJS) on all three.
+
+### 6. Floors (in `node:24`, `--rm`, sequential; `npm ci && npm run test:ci && npm run build`; `npm audit`)
+
+| tree | test files | tests passed | skipped | build | initial total | audit |
+|---|---|---|---|---|---|---|
+| old: `24152f6d` (`7a5f20c2` + `ci-frontend`) | 108 | 1626 | 1 | exit 0 | 824.74 kB | 10 moderate, exit 1 |
+| author's tip `ce85cf7a` | 126 | 1950 | 1 | exit 0 | 825.19 kB | the same 10 (diff of the reports is empty) |
+| QA tip `run8-fe-s13a-qa` | 131 | 2090 | 1 | exit 0 | 825.19 kB | the same 10 |
+
+The author's numbers (1626 to 1950, 126 files) are confirmed. The QA tip adds 5 files and 140 tests (explorer QA 68, page QA 10, historical groups 4, hint table 56, rendered cluster checkboxes 1, live view +1, plus edited assertions in the series table spec and a timeout in the routes spec). `package.json` and `package-lock.json` are unchanged by S13a and by this review; the 10 moderate advisories (glob, minimatch chain through `@angular/cli`) need the breaking `@angular/cli` 22.3 bump, as on `ci-frontend`. A first full run of the QA tip had 1 red: my own page QA spec timed out at 5 s in the full suite on a loaded machine (fixed with a 60 s timeout, a second full run green: the table row above). Test wall time: about 55 to 60 s per full run here.
+
+Not done, honestly: the live view and the historical view were not opened in a browser (no websocket or SSE stand-in); the Safari and Firefox engines, a screen reader and an automated WCAG scan were not used; no live backend (the stand-in answers the contract read from `metrics_routes.rs`, the real response size and latency at 2200 buckets are still estimates); the Chart.js timings are of a bundle of the page's own config builder in the pane, not of the full Angular page (the page's measured part is the label fix); F-8 was found by reading and not reproduced in the browser.
+
+### 7. Findings
+
+* **F-1 (medium, open, for the owner and S13b/S12)**: acceptance criterion 5 says "Catalog-driven UI (charts, alert picker, BR-012 from the catalog)". Delivered: charts and the alert picker. BR-012 is still the server's hard-coded `VALID_CHART_IDS` (14 ids) and the frontend can only pin a copy of it in a spec; the catalog cannot add a chart id, and a new collector's chart is not offered in the cluster form. Closing it needs a backend slice (derive the id list from one source the frontend can read, or accept metric-key based charts) and is not frontend work. Until then the criterion is "partly met" and should not be recorded as closed.
+* **F-2 (low security hardening, fixed)**: the CSV formula guard looked at the first character only. Fixed in `csv-export.ts`, 65 QA cases.
+* **F-3 (info, fixed)**: the S13a commit converted `historical-view.component.ts` from CRLF to LF as a whole (1442 lines of diff for an 11 line change); restored to CRLF, the diff against the old tree is 5 insertions and 6 deletions again (the repository has 4 CRLF sources in `frontend/src` again, 3 at the S13a tip).
+* **F-4 (medium performance, fixed)**: `formatBucket` built an Intl formatter per label (0.5 ms each here): 245 to 342 ms of main thread time per chart rebuild at 2200 buckets, 1.5 to 1.6 s at 10 000, repeated on every series toggle; one cached `Intl.DateTimeFormat`: 8 to 35 ms, same text (spec compares it with `toLocaleString`). Measured in the Browser pane, author's bundle vs QA bundle.
+* **F-5 (low accessibility, fixed)**: the legend toggle's name flipped under `aria-pressed`.
+* **F-6 (low, flaky tests, fixed)**: `app.routes.explorer.spec.ts` "lazy-loads the same page for both" needs 5 to 15 s for the first import of the page on a loaded machine and failed its 5 s default in every run of a group of specs (green in the full suite); given a 60 s timeout. The same class hit one of my own specs once.
+* **F-7 (medium, test gaps, fixed)**: 8 real survivors of the author's specs (section 4): the rendered chart list of the cluster form, the groups of the historical view (both paths), the live view keeping bars, the hint table beyond 9 keys, the page's cancellation of the server request, the stale-answer race of a second `load()`, a stale load kept alive by a server without history, and the auto-resolution boundary.
+* **F-8 (low, open, by reading only)**: `syncUrl()` writes the CURRENT range and resolution controls, not those of the loaded window: choose "30 days", do not press Load, tick another metric, and the address says `range=30d` while the chart still shows 6 hours; a copied link then opens a different window than the one the user was looking at.
+* **F-9 (cosmetic, open)**: the tooltip filter hides band datasets by the label suffix ` max`/` min`; a history key that itself ends that way (keys from the history are shown whatever they hold) has no tooltip. A tag on the dataset would be exact.
+* **F-10 (info, open)**: no sidebar entry (known and deliberate: the author kept the sidebar spec counts), the Monitor menu entry reuses the `line-chart` icon of Live View, the picker lists every key as a DOM checkbox (no virtualisation), the chart is rebuilt on every toggle (0.15 to 0.4 s at the cap on this machine), the cap is per series and not per row (a server with 300 keys would answer 660 000 rows at 2200 buckets).
+* **F-11 (info)**: a CRLF file (`historical-view.component.ts`) defeats single-line `find` strings of a plant runner: noted for whoever runs plants on it.
+
+### 8. Commits of this review (branch `run8-fe-s13a-qa`)
+
+`44dc3197` CRLF restored; `0d2f97ad` CSV guard and the QA spec for URL, caps, CSV and matcher; `46cd3510` cached label formatter; `cc468433` legend toggle name; `7fed069b` page QA spec; `e5f1089b` routes spec timeout; `2430930e` boundary specs and mock fix; `4807a013` historical groups spec; `ec1fc4d7` hint table spec; `9c2ca345` two page specs for surviving plants; `83253c26` CSV classes as escapes; `470a627b` rendered chart checkboxes, formatter spec, escapes in the QA specs; `d53b03d6` live view keeps bars; `1f0020a3` page QA spec timeout; and the commit that adds this section.
+
+### 9. Handover for S13b (fleet view), S13c (saved dashboards) and S12
+
+1. **Fleet view needs a multi-server read**: the explorer asks one server per page; a fleet view over N servers would be N requests of up to 66 000 rows. Add a row budget (buckets x keys x servers) instead of the per-series cap, and a key-list route (`SELECT DISTINCT metric_key` from `metric_samples_1m`), which also removes the "keys are those of the loaded window" limit and lets the catalog flag unknown keys before loading.
+2. **Saved dashboards**: the explorer state is already a URL (`range`, `res`, repeated `m`, at most 12 keys of `[A-Za-z0-9_.:-]`, at most 200 characters); a panel can store exactly that string. Fix F-8 first (the written range must be the loaded one) and decide how a custom range of local days is stored (a link means different instants in other time zones: store instants).
+3. **BR-012 (F-1)**: a backend slice must make the chart-id list data the frontend can read (or move to metric-key based charts); the frontend spec that holds a literal copy of the server list must then be replaced by a contract test against that source.
+4. **Performance before more series**: reuse `formatBucket`'s cached formatter; consider Chart.js decimation and not rebuilding the chart on each toggle (update datasets in place) before raising 12 series or the 2200 cap; virtualise the picker list before hundreds of keys.
+5. **S12 (per-second history)**: `RESOLUTIONS` and the 2200 cap are data in `explorer-state.ts`; the API clamp (1 to 60) is on the server; a per-second window must be bounded far tighter than 2200 buckets and needs the row budget of item 1.
+6. **Tests**: new specs that import the explorer page need a generous timeout (F-6); a plant runner must not share a tree between runs, must treat a red control as a stop, and must not count a flaky red as a kill; `historical-view.component.ts` is CRLF.
+7. **i18n and a11y**: the `explorer.*` block (about 70 keys) for the translators; the catalog's labels are code strings (a label key per descriptor is the way to translate them); consider a skip link for the 20-odd checkboxes and the secondary text colour token (3.4:1).
+8. **Criterion 5 and 14** stay open on the owner's list: 5 partly (F-1), 14 only its first part (the explorer).
+
+### 10. Leftovers and cleanup
+
+* Containers: every one ran with `--rm`; the long-lived ones (`qa13a-w`, `qa13a-ui`, `qa13a-srv`) were stopped by name (`docker stop`), none removed by force, no volume touched. The dev server and the stand-in backend (`stub.js`, scratchpad, not in the repository) ran in `qa13a-ui`.
+* The browser pane: `vezha_user_profile`, `vezha_theme` and `vezha_language` set for the look were removed again from the `localhost:4200` storage; viewport emulation cleared.
+* Scratchpad (this session's, under `scratchpad/qa13a`): trees from `git archive` (`oldtree`, `newtree`, `qatree`, `qatree2`), the npm cache directory, logs, the plant runner and its sets, the dump spec, the bench scripts and the stand-in backend; deleted by explicit file name where the hook allows; what a hook refused is listed in the report to the orchestrator. The author's `scratchpad/npmcache` is not in this session's scratchpad and was not touched.
