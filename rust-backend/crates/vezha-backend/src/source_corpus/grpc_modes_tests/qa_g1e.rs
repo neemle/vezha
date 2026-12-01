@@ -1024,11 +1024,11 @@ fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
         sorted(vec![
             "pub(crate) use enrolment::*;",
             "pub(crate) use hub_types::*;",
-            "pub(crate) use nats_dispatch::*;",
-            "pub(crate) use services::*;",
             "use agent_hub::*;",
             "use agent_stream::*;",
             "use eviction::*;",
+            "use nats_dispatch::*;",
+            "use services::*;",
             "use runtime_state::*;",
             "use tunnel_guard::*;",
             "use util::*;",

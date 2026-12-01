@@ -64,7 +64,9 @@ mod hub_tunnels;
 mod hub_types;
 pub(crate) mod identity_rotation;
 mod nats_dispatch;
-pub(crate) use nats_dispatch::*;
+use nats_dispatch::*;
+#[cfg(test)]
+pub(crate) use nats_dispatch::{command_reply_json, handle_nats_command, handle_nats_tunnel};
 mod policy;
 mod policy_wire;
 mod runtime_state;
@@ -100,7 +102,13 @@ pub(crate) use policy_probes::{
 use policy_wire::{wire_ignore_reason, wire_ingest_mode, wire_ip_mismatch_policy};
 pub(crate) use runtime_state::GrpcRuntimeState;
 use runtime_state::*;
-pub(crate) use services::*;
+use services::*;
+#[cfg(test)]
+pub(crate) use services::{
+    AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE, AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE,
+    ENROLLMENT_MAX_DECODING_MESSAGE_SIZE, TUNNEL_FRAME_MAX_BYTES,
+};
+pub(crate) use services::{run_enrollment_server, run_ingress_server};
 pub(crate) use tunnel_guard::TunnelGuard;
 use tunnel_guard::*;
 use util::*;
