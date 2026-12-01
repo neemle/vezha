@@ -1699,6 +1699,38 @@ fn qa_the_expression_of_a_metric_is_at_most_1024_bytes_and_every_direction_mark_
 }
 
 #[test]
+fn qa_a_rejected_table_names_the_class_and_never_a_value_of_the_file() {
+    use super::loader;
+    const SECRET: &str = "S3CR3T-VALUE-7731";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("collectors")).unwrap();
+    std::fs::write(
+        dir.path().join("collectors/a.toml"),
+        "schema = 1\nid = \"a\"\nname = \"d\"\n[source]\nkind = \"statsd\"\n[metrics.m]\nexpr = \"a.b\"\n",
+    )
+    .unwrap();
+    // a value of the wrong type in each table: the serde message of the library quotes it
+    let tables = format!(
+        "[collectors.a]\nenabled = \"{SECRET}\"\n\
+         [collectors.b]\ndefinition = \"a\"\ninterval_secs = \"{SECRET}\"\n\
+         [collectors.c]\ndefinition = \"a\"\nlisten = 5\nseries_budget = \"{SECRET}\"\n\
+         [collectors.d]\ndefinition = \"a\"\nauth = {{ kind = \"bearer\", token_file = 7 }}\n\
+         [collectors.e]\ndefinition = \"a\"\ntargets = [{{ name = \"{SECRET}\", address = 1 }}]\n\
+         [collectors.g]\ndefinition = \"a\"\nauth = {{ kind = \"{SECRET}\" }}\n"
+    );
+    std::fs::write(dir.path().join("agent.toml"), tables).unwrap();
+    let loaded = loader::load(&QaStore(dir));
+    assert_eq!(loaded.rejected.len(), 6, "{:?}", loaded.rejected);
+    assert!(loaded.collectors.is_empty());
+    for r in &loaded.rejected {
+        assert!(
+            !r.reason.contains(SECRET) && !r.subject.contains(SECRET),
+            "a value of the file in a rejection: {r:?}"
+        );
+    }
+}
+
+#[test]
 fn qa_the_total_budget_of_the_enabled_collectors_may_be_exactly_9000_and_no_more() {
     use super::loader;
     let load = |second: usize| {
@@ -1819,6 +1851,30 @@ fn qa_the_statsd_listener_is_loopback_only_and_a_second_one_cannot_take_its_port
     let mut em = Emitter::new("statsdapp", "inst", 50);
     assert_eq!(second.run(&mut em, Instant::now()).unwrap_err().0, "bind");
     first.stop();
+}
+
+#[test]
+fn qa_a_timer_keeps_at_most_512_values_and_its_count_and_sum_stay_exact() {
+    let mut agg = Aggregator::new(10);
+    let event = |value: f64| statsd::Event {
+        name: "app.latency".to_string(),
+        kind: statsd::Kind::Timer,
+        value,
+        delta: false,
+        member: None,
+        tags: Vec::new(),
+    };
+    for _ in 0..512 {
+        agg.ingest(event(1.0));
+    }
+    for _ in 0..88 {
+        agg.ingest(event(1000.0));
+    }
+    let views = agg.drain();
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].timer.len(), statsd::TIMER_VALUES_CAP);
+    assert_eq!(views[0].timer_count, 600);
+    assert_eq!(views[0].timer_sum, 512.0 + 88_000.0);
 }
 
 #[test]
