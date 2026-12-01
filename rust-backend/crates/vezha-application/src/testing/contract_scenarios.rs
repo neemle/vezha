@@ -415,9 +415,8 @@ pub async fn port_contract_agent_gateway_tunnel(
     })
     .await
     .expect("gateway: a frame of the largest size is taken");
-    let refused = b
-        .tx
-        .send(TunnelFrame {
+    let refused =
+        b.tx.send(TunnelFrame {
             kind: FrameKind::TerminalData,
             payload: Bytes::from(vec![7u8; TUNNEL_FRAME_MAX_BYTES + 1]),
         })

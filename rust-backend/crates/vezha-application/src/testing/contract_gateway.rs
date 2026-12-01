@@ -266,7 +266,8 @@ pub async fn port_contract_agent_gateway_session(
         // ONE stop in all for an ending this side caused or the gateway's own cut of a stalled consumer; for the endings of the
         // agent's side none from a local link (the stream's end took the sessions with it) and ONE from a relay, whose loop
         // publishes a stop after every end (decision Q6 of VEZHA-36 O5b: the behaviour of today is kept)
-        let stops = usize::from(reason == TunnelEnd::Stalled || agent.stop_follows_agent_side_end());
+        let stops =
+            usize::from(reason == TunnelEnd::Stalled || agent.stop_follows_agent_side_end());
         assert_eq!(
             agent.stops_received(&session(&name)).await,
             stops,

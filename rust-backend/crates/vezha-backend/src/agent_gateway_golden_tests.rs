@@ -67,14 +67,26 @@ fn answer_rows() -> Vec<String> {
     let texts: Vec<(&str, String)> = vec![
         ("not connected", "Agent not connected".into()),
         ("the stuck agent", AGENT_STUCK_ERROR.to_string()),
-        ("not connected with a tail", "Agent not connected: custom".into()),
-        ("a text that only contains it", "the Agent not connected".into()),
+        (
+            "not connected with a tail",
+            "Agent not connected: custom".into(),
+        ),
+        (
+            "a text that only contains it",
+            "the Agent not connected".into(),
+        ),
         ("timed out", "Command timed out".into()),
         ("timed out with a full stop", "Command timed out.".into()),
         ("send failed", "Send to agent failed".into()),
         ("waiter dropped", COMMAND_WAITER_DROPPED.to_string()),
-        ("the moved tunnel", "The agent stream that owns the tunnel has ended".into()),
-        ("an oversized frame", "Tunnel frame too large: 5 bytes, at most 4".into()),
+        (
+            "the moved tunnel",
+            "The agent stream that owns the tunnel has ended".into(),
+        ),
+        (
+            "an oversized frame",
+            "Tunnel frame too large: 5 bytes, at most 4".into(),
+        ),
         ("the stuck text with a tail", stuck_with_tail),
         ("an empty text", String::new()),
         ("another case", "agent not connected".into()),
@@ -207,12 +219,19 @@ fn answer_rows() -> Vec<String> {
     }
     // a very large text is carried as it is
     let big = "x".repeat(70_000);
-    let body = format!(r#"{{"success":false,"output":"","error":"{big}","transport_error":"send_failed"}}"#);
+    let body = format!(
+        r#"{{"success":false,"output":"","error":"{big}","transport_error":"send_failed"}}"#
+    );
     let answer = parse_nats_command_reply(body.as_bytes());
     rows.push(format!(
         "relay reply / a 70000 byte text => {}",
         match &answer {
-            Err(error) => format!("{} {:#010X} len={}", error.status.as_u16(), error.code, error.message.len()),
+            Err(error) => format!(
+                "{} {:#010X} len={}",
+                error.status.as_u16(),
+                error.code,
+                error.message.len()
+            ),
             Ok(_) => "ok".into(),
         }
     ));
@@ -403,12 +422,21 @@ async fn routing_rows() -> Vec<String> {
         let server = Uuid::new_v4();
         for (name, params) in [
             ("no parameters", HashMap::new()),
-            ("one parameter", HashMap::from([("k".to_string(), "v \"q\" &?#".to_string())])),
+            (
+                "one parameter",
+                HashMap::from([("k".to_string(), "v \"q\" &?#".to_string())]),
+            ),
         ] {
             let answer = execute_command_via_nats(&bus, server, 14, params).await;
-            rows.push(format!("relay wire / {name} => answer {}", outcome_row(&answer)));
+            rows.push(format!(
+                "relay wire / {name} => answer {}",
+                outcome_row(&answer)
+            ));
         }
-        rows.push(format!("relay wire / the requests => {}", published_row(&stub, server)));
+        rows.push(format!(
+            "relay wire / the requests => {}",
+            published_row(&stub, server)
+        ));
     }
 
     // 8. the relay's own wait of 30 s ends: 504 with the relay's code (a silent bus on the paused clock)

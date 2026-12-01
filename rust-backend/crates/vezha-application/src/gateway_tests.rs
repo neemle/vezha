@@ -933,7 +933,11 @@ fn a_frame_over_the_limit_is_refused_as_that_frame_on_both_shapes_and_the_tunnel
                 kind: FrameKind::Vnc,
                 payload: Bytes::from(vec![1u8; TUNNEL_FRAME_MAX_BYTES]),
             };
-            tunnel.tx.send(largest).await.expect("the largest frame is taken");
+            tunnel
+                .tx
+                .send(largest)
+                .await
+                .expect("the largest frame is taken");
             let over = TunnelFrame {
                 kind: FrameKind::Vnc,
                 payload: Bytes::from(vec![1u8; TUNNEL_FRAME_MAX_BYTES + 1]),
@@ -941,8 +945,16 @@ fn a_frame_over_the_limit_is_refused_as_that_frame_on_both_shapes_and_the_tunnel
             let err = tunnel.tx.send(over).await.expect_err("one byte over");
             assert_eq!(err.kind, GatewayErrorKind::Other, "{name}");
             assert_eq!(err.route, route, "{name}");
-            assert!(err.message.starts_with("Tunnel frame too large"), "{name}: {}", err.message);
-            tunnel.tx.send(frame("vnc", b"next")).await.expect("the tunnel stays open");
+            assert!(
+                err.message.starts_with("Tunnel frame too large"),
+                "{name}: {}",
+                err.message
+            );
+            tunnel
+                .tx
+                .send(frame("vnc", b"next"))
+                .await
+                .expect("the tunnel stays open");
             tunnel.tx.close().await.unwrap();
         }
     });
@@ -956,10 +968,24 @@ fn a_relay_sends_one_stop_after_every_end_and_a_local_link_only_after_the_ends_t
     relay.connect(ONLINE);
     block_on(async {
         for (name, gateway, agents_end, relay_shape) in [
-            ("local", &*local as &dyn AgentGateway, &*local as &dyn AgentEnd, false),
-            ("relay", &relay as &dyn AgentGateway, &relay as &dyn AgentEnd, true),
+            (
+                "local",
+                &*local as &dyn AgentGateway,
+                &*local as &dyn AgentEnd,
+                false,
+            ),
+            (
+                "relay",
+                &relay as &dyn AgentGateway,
+                &relay as &dyn AgentEnd,
+                true,
+            ),
         ] {
-            assert_eq!(agents_end.stop_follows_agent_side_end(), relay_shape, "{name}");
+            assert_eq!(
+                agents_end.stop_follows_agent_side_end(),
+                relay_shape,
+                "{name}"
+            );
             for reason in [TunnelEnd::AgentStreamEnded, TunnelEnd::AgentEndedSession] {
                 let s = session(&format!("{name}-{reason:?}"));
                 let tunnel = gateway

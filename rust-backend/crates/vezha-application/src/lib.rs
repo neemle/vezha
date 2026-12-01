@@ -44,8 +44,8 @@ pub use favorites::{
 };
 pub use gateway::{
     AgentGateway, Command, CommandReply, FrameKind, GatewayError, GatewayErrorKind, InputMode,
-    LiveSessionCounts, Route, RoutingGateway, SessionId, TUNNEL_FRAME_MAX_BYTES, Tunnel,
-    TunnelEnd, TunnelFrame, TunnelKind, TunnelRx, TunnelTx, TunnelWatch,
+    LiveSessionCounts, Route, RoutingGateway, SessionId, TUNNEL_FRAME_MAX_BYTES, Tunnel, TunnelEnd,
+    TunnelFrame, TunnelKind, TunnelRx, TunnelTx, TunnelWatch,
 };
 pub use identity::{
     AdminToken, AdminVerdict, IdentityAccount, IdentityAdmin, IdentityError, IdentityErrorKind,
