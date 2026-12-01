@@ -106,6 +106,8 @@ pub fn native_registry(probe: Arc<dyn PlatformProbe>) -> Arc<CollectorRegistry> 
 #[cfg(test)]
 mod golden_tests;
 #[cfg(test)]
+mod pin_tests;
+#[cfg(test)]
 mod qa_tests;
 #[cfg(test)]
 mod tests;
