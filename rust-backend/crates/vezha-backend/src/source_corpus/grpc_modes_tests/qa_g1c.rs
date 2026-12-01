@@ -1416,6 +1416,9 @@ fn assert_events_keep_their_whole_call(path: &str, events: &[(&str, &str, &str)]
         .find(|(candidate, _)| *candidate == path)
         .unwrap_or_else(|| panic!("the corpus holds {path}"))
         .1;
+    // every row is read before the verdict (VEZHA-37 G1k: the first failing row of a loop hid the rest, so a plant that
+    // changed two events of one table could only be attributed to the first; the G1j QA's ambient scan has the same form)
+    let mut missing = Vec::new();
     for (mac, skeleton, message) in events {
         let calls = event_calls(text, &format!("{mac}("));
         let found = calls
@@ -1424,11 +1427,16 @@ fn assert_events_keep_their_whole_call(path: &str, events: &[(&str, &str, &str)]
                 call_skeleton == skeleton && call_message == message
             })
             .count();
-        assert_eq!(
-            found, 1,
-            "{path} does not hold exactly one `{skeleton}` with the message {message:?}; its {mac} calls: {calls:#?}"
-        );
+        if found != 1 {
+            missing.push(format!(
+                "{path} holds {found} (not exactly one) `{skeleton}` with the message {message:?}; its {mac} calls: {calls:?}"
+            ));
+        }
     }
+    assert!(
+        missing.is_empty(),
+        "events of {path} that do not keep their whole call: {missing:#?}"
+    );
 }
 
 /// VEZHA-37 G1j (step d6b): the eleven events of the tunnels blocks that were appended to `hub_tunnels.rs` (the tunnel

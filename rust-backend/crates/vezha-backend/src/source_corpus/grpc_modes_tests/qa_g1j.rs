@@ -68,6 +68,17 @@ fn subject_or_key_forms(text: &str) -> Vec<&'static str> {
 /// in `runtime_state.rs` since G1k: that file is read for the exact four forms it holds, the root and every other file for
 /// none).
 fn sql_forms(text: &str) -> Vec<&'static str> {
+    sql_form_counts(text)
+        .into_iter()
+        .map(|(form, _)| form)
+        .collect()
+}
+
+/// [`sql_forms`] with the number of times each form occurs (a form that does not occur is left out). VEZHA-37 G1k: the
+/// bootstrap-token statements of `runtime_state.rs` are pinned by COUNT, not by form (a second `"DELETE ` literal added to
+/// that file survived the plain tier when only the set of forms was read: plant L10 of the G1k plants; the arch gate's
+/// `raw-sql-literal 3 -> 4` was its only killer).
+fn sql_form_counts(text: &str) -> Vec<(&'static str, usize)> {
     [
         "\"SELECT ",
         "\"INSERT ",
@@ -78,7 +89,10 @@ fn sql_forms(text: &str) -> Vec<&'static str> {
         "r#\"SELECT ",
     ]
     .into_iter()
-    .filter(|form| text.contains(form))
+    .filter_map(|form| {
+        let n = text.matches(form).count();
+        (n > 0).then_some((form, n))
+    })
     .collect()
 }
 
@@ -93,10 +107,16 @@ fn qa_no_file_of_the_agent_hub_cut_spells_a_subject_or_a_key_prefix() {
         if path == "grpc_modes/runtime_state.rs" {
             // VEZHA-37 G1k (step d8): the bootstrap-token block holds the statements of the bootstrap tokens (the issue `WITH ..
             // INSERT`, the test-only ageing `UPDATE`, the take `DELETE`, the put-back `INSERT`: 3 in production, the arch
-            // gate's `raw-sql-literal` 3): exactly these four forms and no other statement. It was the root's until d8.
+            // gate's `raw-sql-literal` 3): exactly these four statements (one literal of each form) and no other. It was the
+            // root's until d8.
             assert_eq!(
-                sql_forms(&text),
-                ["\"INSERT ", "\"UPDATE ", "\"DELETE ", "\"WITH "],
+                sql_form_counts(&text),
+                [
+                    ("\"INSERT ", 1),
+                    ("\"UPDATE ", 1),
+                    ("\"DELETE ", 1),
+                    ("\"WITH ", 1)
+                ],
                 "the SQL statements of grpc_modes/runtime_state.rs are not the audited four"
             );
         } else {
