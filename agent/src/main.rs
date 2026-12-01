@@ -1,14 +1,18 @@
+mod adapters;
 mod clock;
 mod config;
 mod enrol;
+mod events;
 mod grpc;
 mod integrity;
 mod mcp;
 mod metrics;
-mod events;
+mod ports;
 mod process;
+#[cfg(test)]
+mod qa8_tests;
+mod sampling;
 mod service;
-mod vnc;
 mod terminal;
 mod tls;
 mod upgrade;
@@ -16,9 +20,9 @@ mod upgrade;
 mod vezha61b_tests;
 #[cfg(test)]
 mod vezha61bq_tests;
+mod vnc;
 mod wake_lock;
-#[cfg(test)]
-mod qa8_tests;
+mod wire;
 
 // On Windows, replace the System allocator with mimalloc to avoid the
 // "fatal runtime error: the System allocator may not use TLS with

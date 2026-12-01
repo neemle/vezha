@@ -206,6 +206,14 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/ci/test-adapter-smtp-deps.sh
 
+      # VEZHA-208 S0: the self-test of the host agent's ports-and-adapters guard (planted violations of ports/, adapters/ and grpc/stream.rs;
+      # check-ci-guards.sh item 14 holds the line, item 15 the step). 126 cases (97 of the slice and 29 of its QA round) measured 86 CPU
+      # seconds (user 41 + sys 45, 66 s wall) in a container (rust-backend/TESTING.md, `## VEZHA-208 S0 QA and TL review`), so 5 minutes
+      # is 3.5x, above the 3x rule.
+      - name: Agent ports dependency guard self-test
+        timeout-minutes: 5
+        run: bash scripts/ci/test-agent-ports.sh
+
       - name: Conformance guard self-test
         timeout-minutes: 3
         run: bash scripts/ci/test-conformance-changes.sh

@@ -8,15 +8,11 @@ use super::super::proto::{
     agent_to_server, server_to_agent, AgentToServer, Command, CommandResult, CommandType,
     ServerToAgent,
 };
-use super::{build_hello, serve_messages, HelloFacts, StreamSession};
+use super::test_support::real_session;
+use super::{build_hello, serve_messages, HelloFacts};
 use crate::config::AgentConfig;
 use crate::mcp::McpFsConfig;
-use crate::metrics::CollectorManager;
-use crate::terminal::TerminalManager;
-use crate::vnc::VncManager;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, AtomicU32};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn command(command_type: i32, id: &str) -> Result<ServerToAgent, tonic::Status> {
@@ -45,19 +41,7 @@ async fn results_of(
         })
         .count();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentToServer>(64);
-    let session = StreamSession {
-        tx: tx.clone(),
-        terminal_mgr: TerminalManager::new(tx.clone()),
-        vnc_mgr: VncManager::new(tx),
-        shared_topn: Arc::new(AtomicU32::new(10)),
-        shared_entry_limit: Arc::new(AtomicU32::new(200)),
-        shared_ingest: Arc::new(AtomicI32::new(0)),
-        shared_watches: Arc::new(Mutex::new(Vec::new())),
-        shared_favorites: Arc::new(Mutex::new(Vec::new())),
-        shared_active_features: Arc::new(Mutex::new(Vec::new())),
-        collector_mgr: Arc::new(CollectorManager::new()),
-        mcp_fs,
-    };
+    let (session, _) = real_session(tx, mcp_fs);
     let mut stream = tokio_stream::iter(items);
     tokio::time::timeout(Duration::from_secs(1), serve_messages(&mut stream, session))
         .await

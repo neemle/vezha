@@ -1196,6 +1196,21 @@ if [ -f "$smtp_adapter_manifest" ]; then
   fi
 fi
 
+# 13d. (VEZHA-208 S0) the ports-and-adapters rule of the host agent: agent/src/ports imports nothing from adapters, the transport (grpc) or any
+# subsystem, only the contract messages (crate::wire); adapters do not import grpc; grpc/stream.rs does not call the command families (docker,
+# forensics, directory watches, file commands, upgrade, terminal / VNC sessions) and dispatches through the CommandExecutor port
+# (scripts/ci/check-agent-ports.sh has the rule; it reads the TEXT of the sources). A tree with the agent's sources (agent/src/main.rs) runs it,
+# and a tree that has lost agent/src/ports fails in the script (rule 1: the layer exists); the throw-away copies of the other self-tests have
+# no agent sources and skip it, the script missing while the sources exist fails.
+agent_ports_script=scripts/ci/check-agent-ports.sh
+if [ -f agent/src/main.rs ] || [ -d agent/src/ports ]; then
+  if [ ! -f "$agent_ports_script" ]; then
+    report "$agent_ports_script is missing (the ports-and-adapters rule of the host agent was not checked)"
+  elif ! agent_ports_out=$(bash "$agent_ports_script" 2>&1); then
+    report "the host agent breaks its ports-and-adapters rule: $(printf '%s\n' "$agent_ports_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 # 14. (VEZHA-36 O1a QA, the harness gap the PG0b integrator found) the guards of items 9 to 13 cannot be switched off in silence. Each of
 # them is a block of THIS script that runs a guard script when its crate exists; every self-test of the guards runs on a partial copy
 # that has no crate, so a block that was deleted, a call replaced by `true`, a guard script that was deleted with its crate, or a
@@ -1207,7 +1222,7 @@ fi
 # blocks would skip them). Limits, as for the rest of this script: one commit that removes a guard AND its row here together is not
 # caught (review is), and a self-test line that sits in a workflow step carrying `if:` / `continue-on-error` is not noticed.
 
-guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh redis_adapter_script:check-adapter-redis-deps.sh:test-adapter-redis-deps.sh keycloak_adapter_script:check-adapter-keycloak-deps.sh:test-adapter-keycloak-deps.sh smtp_adapter_script:check-adapter-smtp-deps.sh:test-adapter-smtp-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
+guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh redis_adapter_script:check-adapter-redis-deps.sh:test-adapter-redis-deps.sh keycloak_adapter_script:check-adapter-keycloak-deps.sh:test-adapter-keycloak-deps.sh smtp_adapter_script:check-adapter-smtp-deps.sh:test-adapter-smtp-deps.sh agent_ports_script:check-agent-ports.sh:test-agent-ports.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
 guard_text=$(grep -v '^[[:space:]]*#' "$root/scripts/ci/check-ci-guards.sh" || true)
 for row in $guard_table; do
   g_var=${row%%:*}
@@ -1233,7 +1248,7 @@ for row in $guard_table; do
     report "$workflow has no plain step line 'bash scripts/ci/${g_test}' (item 14: the self-test of $g_check is not run)"
   fi
 done
-for g_file in scripts/ci/check-*-deps.sh; do
+for g_file in scripts/ci/check-*-deps.sh scripts/ci/check-*-ports.sh; do
   [ -f "$g_file" ] || continue
   case " $guard_table " in
     *":${g_file##*/}:"*) ;;
@@ -1253,7 +1268,7 @@ selftest_steps=0
 if [ -f "$workflow" ]; then
   for st in test-baseline-guard.sh test-check-rust-version.sh test-start-postgres.sh test-ci-paths.sh test-ci-guard-calls.sh \
     test-domain-deps.sh test-application-deps.sh test-adapter-postgres-deps.sh test-adapter-nats-deps.sh test-adapter-redis-deps.sh \
-    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-conformance-changes.sh; do
+    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-agent-ports.sh test-conformance-changes.sh; do
     if call_ok lint-rust "$st"; then
       selftest_steps=$((selftest_steps + 1))
     else

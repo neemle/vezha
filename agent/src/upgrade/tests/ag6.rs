@@ -31,12 +31,18 @@ fn a_hostile_version_is_not_echoed_raw_into_the_success_result() {
 
 #[test]
 fn the_command_handler_has_no_raw_version_echo_left() {
-    // Source pin: the success text of `UpgradeAgent` in `grpc/stream.rs` is built by the escaping
-    // helper, and no other `Upgrading to` text is formatted there or in `upgrade.rs`.
+    // Source pin: the success text of `UpgradeAgent` is built by the escaping helper, and no other
+    // `Upgrading to` text is formatted in the command handler (`adapters/commands/upgrade.rs`, where
+    // the dispatch of `grpc/stream.rs` moved in VEZHA-208 S0), in `grpc/stream.rs` or in `upgrade.rs`.
     let stream = include_str!("../../grpc/stream.rs");
+    let handler = include_str!("../../adapters/commands/upgrade.rs");
     assert!(
-        stream.contains("crate::upgrade::upgrade_started_output(&ver)"),
+        handler.contains("crate::upgrade::upgrade_started_output(&ver)"),
         "the UpgradeAgent success result must use upgrade_started_output"
+    );
+    assert!(
+        !handler.contains("Upgrading to"),
+        "adapters/commands/upgrade.rs formats a raw `Upgrading to` text"
     );
     assert!(
         !stream.contains("Upgrading to"),
