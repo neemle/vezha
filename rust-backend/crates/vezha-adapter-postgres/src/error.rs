@@ -158,6 +158,8 @@ impl From<RepoError> for vezha_application::RepoError {
             RepoError::LockNotAvailable => Port::LockNotAvailable,
             RepoError::Retryable(_) => Port::Retryable,
             RepoError::Unavailable(Unavailable::Closed) => Port::ConnectionLost,
+            // class 53 at statement time (VEZHA-35 PG2b, PG2a QA F-3): the one "unavailable" an operator must see
+            RepoError::Unavailable(Unavailable::Overloaded) => Port::Overloaded,
             RepoError::Unavailable(why) => Port::Unavailable(why.to_string()),
             RepoError::Internal(text) => Port::Internal(text),
         }
@@ -709,13 +711,18 @@ mod tests {
             Unavailable::Exhausted,
             Unavailable::HeldOff(None),
             Unavailable::Connect(Some("refused".into())),
-            Unavailable::Overloaded,
         ] {
             assert!(
                 matches!(map(RepoError::Unavailable(why)), Port::Unavailable(_)),
                 "no connection is the port's Unavailable"
             );
         }
+        // class 53 is the port's `Overloaded` (PG2b, PG2a QA F-3): the one the HTTP layer logs at warn
+        assert_eq!(
+            map(RepoError::Unavailable(Unavailable::Overloaded)),
+            Port::Overloaded
+        );
+        assert!(map(RepoError::Unavailable(Unavailable::Overloaded)).is_unavailable());
         assert_eq!(
             map(RepoError::Internal("x".into())),
             Port::Internal("x".into())

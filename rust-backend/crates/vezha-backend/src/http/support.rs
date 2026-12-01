@@ -69,10 +69,40 @@ pub(crate) const RETRYABLE_RETRY_AFTER_SECS: u64 = 1;
 /// holds the SQLSTATE, a constraint or column NAME and the driver's error kind, never a bound value or the server's detail (the
 /// adapter builds it from the SQLSTATE and tests that no secret reaches it), so it may be logged as it is.
 pub(crate) fn repo_api_error(message: &str, err: vezha_application::RepoError) -> ApiError {
+    repo_api_error_gated(message, err, &OVERLOADED_LOG_GATE, Instant::now())
+}
+
+/// At most one "the database is out of resources" warning per this long per process (PG2a QA F-3; the other warnings of the
+/// platform's gates are 10 s to 10 min, the telemetry one is 30 s).
+pub(crate) const OVERLOADED_LOG_INTERVAL: StdDuration = StdDuration::from_secs(30);
+
+/// The gate of that warning: one per process, so a full disk that fails every request is one line per 30 s, with the count held back.
+static OVERLOADED_LOG_GATE: crate::log_gate::IntervalGate =
+    crate::log_gate::IntervalGate::new(OVERLOADED_LOG_INTERVAL);
+
+/// [`repo_api_error`] with the gate and the clock of the class-53 warning given (the seam of the tests: the production gate is one per
+/// process, shared by every test that runs in it).
+///
+/// A server that is out of connections, memory or disk (SQLSTATE class 53 at statement time, the port's `Overloaded`) is the one
+/// "unavailable" an operator must SEE, so it is a `warn` (before PG2b it was the `debug` of every other no-connection cause, and a full
+/// disk said nothing at the default level); the pool's own refusals (full, held off, connect failed) are expected noise and stay at
+/// `debug`. The answer is the same 503 with `Retry-After: 5` either way.
+pub(crate) fn repo_api_error_gated(
+    message: &str,
+    err: vezha_application::RepoError,
+    overloaded_gate: &crate::log_gate::IntervalGate,
+    now: Instant,
+) -> ApiError {
     use vezha_application::RepoError as Failure;
     match err {
         Failure::Unavailable(_) => {
             tracing::debug!(error = %err, "{message}: no database connection");
+            ApiError::pool_unavailable()
+        }
+        Failure::Overloaded => {
+            if let Some(held_back) = overloaded_gate.due(now) {
+                warn!(error = %err, held_back, "{message}: the database server is out of resources (connections, memory or disk), the answer is a 503");
+            }
             ApiError::pool_unavailable()
         }
         Failure::LockNotAvailable => {

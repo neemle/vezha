@@ -26,6 +26,11 @@ pub enum RepoError {
     /// No connection could be had; nothing ran. The text names the reason (pool exhausted, held off, connect failed),
     /// never a connection string.
     Unavailable(String),
+    /// The server ran out of connections, memory or disk under the statement (SQLSTATE class 53: 53000, 53100, 53200, 53300, 53400):
+    /// the statement did not complete and the unit of work is rolled back, so it may be retried later, like [`RepoError::Unavailable`]
+    /// (the HTTP layer answers both with the same 503). It is a variant of its own (VEZHA-35 PG2b, PG2a QA F-3) because it is the one
+    /// "unavailable" an operator must SEE (a full disk): the pool's own refusals are expected noise of a busy database and stay quiet.
+    Overloaded,
     /// The connection was closed or cut under the statement (or its transaction state became unusable).
     ConnectionLost,
     /// The server gave up on the statement (`statement_timeout`, a cancelled statement).
@@ -62,9 +67,9 @@ impl RepoError {
         matches!(self, Self::Timeout | Self::LockNotAvailable)
     }
 
-    /// Is this a failure to GET a connection (nothing ran)?
+    /// Is this a failure to GET a connection, or the server's refusal for lack of resources (nothing the caller may count on ran)?
     pub fn is_unavailable(&self) -> bool {
-        matches!(self, Self::Unavailable(_))
+        matches!(self, Self::Unavailable(_) | Self::Overloaded)
     }
 }
 
@@ -72,6 +77,7 @@ impl fmt::Display for RepoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(why) => write!(f, "database unavailable ({why})"),
+            Self::Overloaded => f.write_str("database unavailable (server out of resources)"),
             Self::ConnectionLost => {
                 f.write_str("the database connection was lost under the statement")
             }

@@ -296,16 +296,47 @@ pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 4;
 
 /// The adapter's configuration from the business connection string: the in-tree string, the in-tree bounds, at most
 /// [`REPOSITORY_POOL_MAX_SIZE`] (and at most the in-tree pool's size) connections. A string the adapter cannot honour (it asks for
-/// TLS) is a start-up error that names the key and no value.
+/// TLS) is a start-up error that names the key and no value. With the production statement bound ([`REPOSITORY_STATEMENT_TIMEOUT`]).
 pub(crate) fn repository_pool_config(
     connection: &str,
     business_pool_size: usize,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
-    vezha_adapter_postgres::PgConfig::new(
+    repository_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
+}
+
+/// The server-side `statement_timeout` of EVERY connection of the repositories' pool (VEZHA-35 PG2b, PG2a QA F-1): the one bound of a
+/// repository READ, which runs in no transaction and so has no `lock_timeout` or `SET LOCAL` of its own. Without it a read waited for
+/// ever behind an `ACCESS EXCLUSIVE` lock on its table (a migration, a `TRUNCATE`), and four such reads held the whole pool of the
+/// repositories. It is the in-tree pool's own bound for a statement of a transaction (`TxOptions::default`, 15 s). A statement that
+/// reaches it ends with SQLSTATE 57014, the port's `Timeout`, which a route answers with its fixed 500 (a retry would meet the same
+/// load: `## VEZHA-35 PG2a`, section 2).
+pub(crate) const REPOSITORY_STATEMENT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+/// [`repository_pool_config`] with the statement bound given: the seam of the tests that cannot sleep for 15 s.
+///
+/// A connection string that already sets `options` (the driver's way to pass a server setting) cannot take the bound too: the adapter
+/// refuses to add a second `options`. That must not stop a start that worked before the bound existed, so such a string is used as it
+/// is, with a warning that the repositories have no bound of their own then.
+pub(crate) fn repository_pool_config_with(
+    connection: &str,
+    business_pool_size: usize,
+    statement_timeout: std::time::Duration,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    let config = vezha_adapter_postgres::PgConfig::new(
         connection,
         business_pool_size.min(REPOSITORY_POOL_MAX_SIZE),
     )
-    .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))
+    .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?;
+    let bounded = config.clone().with_statement_timeout(statement_timeout);
+    if bounded.dial_string().is_ok() {
+        return Ok(bounded);
+    }
+    warn!(
+        "the business database connection string sets `options`: the repositories' pool runs without its own statement_timeout \
+         (a repository read waits for a table lock for as long as the lock is held)"
+    );
+    Ok(config)
 }
 
 /// The Postgres repositories of the business API, each held as the application's port (the composition root names the adapter here
@@ -322,7 +353,24 @@ pub(crate) struct PgPorts {
 /// connection at start and kept up to four forever, per business-api replica). A string the adapter cannot honour (TLS) is
 /// still refused HERE, at construction, naming the key (QA F2): `repository_pool_config` is the adapter's own configuration check.
 pub(crate) fn open_pg_adapters(connection: &str, business_pool_size: usize) -> Result<PgPorts> {
-    let config = repository_pool_config(connection, business_pool_size)?;
+    open_pg_adapters_on(repository_pool_config(connection, business_pool_size)?)
+}
+
+/// [`open_pg_adapters`] with the statement bound given (the seam of the tests that cannot sleep for 15 s).
+#[cfg(test)]
+pub(crate) fn open_pg_adapters_with(
+    connection: &str,
+    business_pool_size: usize,
+    statement_timeout: std::time::Duration,
+) -> Result<PgPorts> {
+    open_pg_adapters_on(repository_pool_config_with(
+        connection,
+        business_pool_size,
+        statement_timeout,
+    )?)
+}
+
+fn open_pg_adapters_on(config: vezha_adapter_postgres::PgConfig) -> Result<PgPorts> {
     let repositories = vezha_adapter_postgres::PgRepositories::lazy(&config)
         .map_err(|e| anyhow!("the repository pool cannot be built: {e}"))?;
     Ok(PgPorts {

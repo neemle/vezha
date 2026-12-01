@@ -38,7 +38,6 @@ use vezha_application::{
 use vezha_domain::datetime::{self, Timestamp};
 
 use crate::call::{checkout, finish};
-use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::pool::{Conn, PgPool};
 use crate::schema::{audit_log, process_favorites};
@@ -97,7 +96,7 @@ impl FavoriteRow {
 
 /// The domain's instant for a `timestamptz` the driver decoded (microseconds, UTC). A value outside the domain's range
 /// (year beyond 262142) cannot be a favourite's `created_at`: it is reported, not clamped.
-fn to_timestamp(at: OffsetDateTime) -> Result<Timestamp, RepoError> {
+pub(crate) fn to_timestamp(at: OffsetDateTime) -> Result<Timestamp, RepoError> {
     datetime::from_unix(at.unix_timestamp(), at.nanosecond())
         .ok_or_else(|| RepoError::Internal("a timestamp outside the supported range".into()))
 }
@@ -116,22 +115,12 @@ pub struct PgProcessFavorites {
 }
 
 impl PgProcessFavorites {
-    /// The repository over `pool` (the pool is cheap to clone and shared with whatever else uses it).
+    /// The repository over `pool` (the pool is cheap to clone and shared with whatever else uses it: a process builds ONE, see
+    /// [`crate::PgRepositories`]). There is no constructor here that builds a pool of its own (PG2a QA F-4: `connect` and `lazy`
+    /// were, and a second pool for a second repository was one call away; they are gone, the pool is built by
+    /// `PgRepositories::connect` / `lazy` only).
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
-    }
-
-    /// The repository on a NEW pool built from `config`, with its first connection open: the start of a process that cannot
-    /// reach its database through it fails, with the reason (QA F5). The composition root holds the result as the port and never
-    /// names the pool.
-    pub async fn connect(config: &PgConfig) -> Result<Self, RepoError> {
-        Ok(Self::new(PgPool::connect(config).await?))
-    }
-
-    /// The repository on a new pool built from `config` WITHOUT dialling: the first call connects (the tests that put a pool of
-    /// their own under the state, a fault endpoint or one that never connects, go to the same place).
-    pub fn lazy(config: &PgConfig) -> Result<Self, RepoError> {
-        Ok(Self::new(PgPool::build(config)?))
     }
 }
 

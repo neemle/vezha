@@ -1,0 +1,175 @@
+//! VEZHA-35 PG2b: the small fixes the PG2a QA left for this slice (plain tier: no database).
+//!
+//! * F-1: the repositories' pool carries a server-side `statement_timeout` of 15 s (a repository READ runs in no transaction, so this
+//!   is its only bound; the database tier pins what it does to a read behind an `ACCESS EXCLUSIVE` lock);
+//! * F-3: class 53 at statement time (the server is out of disk, memory or connections) is logged at `warn`, once per 30 s per process
+//!   (the pool's own refusals stay quiet at `debug`).
+
+use std::time::{Duration, Instant};
+
+use vezha_application::RepoError;
+
+use crate::auth_db_outage_tests::LogBuffer;
+use crate::bootstrap::config::{
+    REPOSITORY_STATEMENT_TIMEOUT, open_pg_adapters, repository_pool_config,
+    repository_pool_config_with,
+};
+use crate::http::support::{OVERLOADED_LOG_INTERVAL, repo_api_error, repo_api_error_gated};
+use crate::log_gate::IntervalGate;
+
+const PASSWORD: &str = "S3cr3tPw";
+
+fn dotnet(extra: &str) -> String {
+    format!("Host=db;Database=vz;Username=app;Password={PASSWORD};{extra}")
+}
+
+/// F-1: the bound travels in the connection string the pool dials (the startup packet: no SQL), in the URL form and in the key/value
+/// form alike; a different bound is a seam of the tests only.
+#[test]
+fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
+    assert_eq!(REPOSITORY_STATEMENT_TIMEOUT, Duration::from_secs(15));
+    let url = repository_pool_config("postgres://u@h/d", 10).unwrap();
+    assert_eq!(url.statement_timeout, Some(REPOSITORY_STATEMENT_TIMEOUT));
+    assert_eq!(
+        url.dial_string().unwrap(),
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000"
+    );
+    let key_value = repository_pool_config(&dotnet("SSL Mode=Disable"), 10).unwrap();
+    let dialled = key_value.dial_string().unwrap();
+    assert!(
+        dialled.ends_with(" options='-c statement_timeout=15000'"),
+        "{dialled}"
+    );
+    let short = repository_pool_config_with("postgres://u@h/d", 4, Duration::from_secs(1)).unwrap();
+    assert!(
+        short
+            .dial_string()
+            .unwrap()
+            .ends_with("statement_timeout%3D1000")
+    );
+}
+
+/// A string that already sets `options` cannot take the bound (the adapter refuses a second `options`); a start that worked before
+/// the bound existed must still work: the string is used as it is and the pool is built.
+#[test]
+fn a_connection_string_that_sets_options_still_builds_the_pool_without_the_bound() {
+    for raw in [
+        "postgres://u@h/d?options=-c%20work_mem%3D1MB",
+        "postgres://u@h/d?sslmode=disable&options=-c%20search_path%3Dpublic",
+    ] {
+        let config = repository_pool_config(raw, 10).expect(raw);
+        assert_eq!(config.statement_timeout, None, "{raw}");
+        assert_eq!(config.dial_string().unwrap(), raw);
+        assert!(open_pg_adapters(raw, 10).is_ok(), "{raw}");
+    }
+}
+
+/// Everything logged at any level on this thread.
+fn capture() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    let buffer = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buffer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    (buffer, tracing::subscriber::set_default(subscriber))
+}
+
+fn lines_with(buffer: &LogBuffer, needle: &str) -> Vec<String> {
+    buffer
+        .text()
+        .lines()
+        .filter(|line| line.contains(needle))
+        .map(str::to_string)
+        .collect()
+}
+
+/// F-3: the server is out of resources (class 53 at statement time) is a `warn` line, and the answer stays the pool's 503 with
+/// `Retry-After: 5`. Before this slice the line was `debug` ("no database connection"): at the default level nothing said the
+/// database ran out of disk.
+#[test]
+fn a_database_that_is_out_of_resources_is_logged_at_warn_and_answered_with_the_503() {
+    let (buffer, _guard) = capture();
+    let gate = IntervalGate::new(OVERLOADED_LOG_INTERVAL);
+    let answer = repo_api_error_gated(
+        "failed to list favorites",
+        RepoError::Overloaded,
+        &gate,
+        Instant::now(),
+    );
+    assert_eq!(answer.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.code, 0x0009_0001);
+    assert_eq!(answer.retry_after_secs(), Some(5));
+    let lines = lines_with(&buffer, "out of resources");
+    assert_eq!(lines.len(), 1, "{}", buffer.text());
+    assert!(lines[0].contains("WARN"), "{}", lines[0]);
+    assert!(
+        lines[0].contains("failed to list favorites"),
+        "{}",
+        lines[0]
+    );
+}
+
+/// The warning is rate limited: one line per 30 s per process, and the next one says how many it held back.
+#[test]
+fn the_out_of_resources_warning_is_one_line_per_thirty_seconds_with_the_count_it_held_back() {
+    assert_eq!(OVERLOADED_LOG_INTERVAL, Duration::from_secs(30));
+    let (buffer, _guard) = capture();
+    let gate = IntervalGate::new(OVERLOADED_LOG_INTERVAL);
+    let start = Instant::now();
+    for at in [0, 1, 10, 29] {
+        let answer = repo_api_error_gated(
+            "failed to list favorites",
+            RepoError::Overloaded,
+            &gate,
+            start + Duration::from_secs(at),
+        );
+        // the answer is the 503 every time: only the line is held back
+        assert_eq!(answer.retry_after_secs(), Some(5), "at {at} s");
+    }
+    assert_eq!(lines_with(&buffer, "out of resources").len(), 1);
+    let _ = repo_api_error_gated(
+        "failed to list favorites",
+        RepoError::Overloaded,
+        &gate,
+        start + Duration::from_secs(30),
+    );
+    let lines = lines_with(&buffer, "out of resources");
+    assert_eq!(lines.len(), 2, "{}", buffer.text());
+    assert!(lines[1].contains("held_back=3"), "{}", lines[1]);
+}
+
+/// The other `Unavailable` causes (the pool is full, a reconnect failed a moment ago, held off) stay at `debug`: they are expected
+/// noise of a busy or restarting database, and the 503 says it.
+#[test]
+fn the_pools_own_refusals_stay_quiet_at_the_default_level() {
+    let (buffer, _guard) = capture();
+    let gate = IntervalGate::new(OVERLOADED_LOG_INTERVAL);
+    let answer = repo_api_error_gated(
+        "failed to list favorites",
+        RepoError::Unavailable("held off after a recent connect failure".into()),
+        &gate,
+        Instant::now(),
+    );
+    assert_eq!(answer.retry_after_secs(), Some(5));
+    let lines = lines_with(&buffer, "no database connection");
+    assert_eq!(lines.len(), 1, "{}", buffer.text());
+    assert!(lines[0].contains("DEBUG"), "{}", lines[0]);
+    assert!(lines_with(&buffer, "WARN").is_empty(), "{}", buffer.text());
+}
+
+/// The production entry point is the same function over the process's own gate: two class-53 failures in a row are at most one
+/// line (whatever the other tests of this process have logged before: the gate is one per process).
+#[test]
+fn the_production_entry_point_is_gated_by_one_gate_per_process() {
+    let (buffer, _guard) = capture();
+    for _ in 0..2 {
+        let answer = repo_api_error("failed to create favorite", RepoError::Overloaded);
+        assert_eq!(answer.retry_after_secs(), Some(5));
+    }
+    assert!(
+        lines_with(&buffer, "out of resources").len() <= 1,
+        "{}",
+        buffer.text()
+    );
+}

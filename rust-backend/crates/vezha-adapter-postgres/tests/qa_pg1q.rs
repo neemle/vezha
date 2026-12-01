@@ -455,13 +455,16 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
     let url = role.url();
     let mut config = common::config(&url, 4);
     config.reconnect_backoff = Duration::ZERO;
-    let first = PgProcessFavorites::connect(&config)
+    // PG2b (PG2a QA F-4): the repositories are built on their pool by `PgRepositories` only (`PgProcessFavorites::connect` and
+    // `::lazy`, which built a pool of their own, are gone)
+    let first = PgRepositories::connect(&config)
         .await
-        .expect("the first connection fits");
+        .expect("the first connection fits")
+        .favorites;
     // hold it: a second pool (a second replica) cannot connect
     let held = first.list(Uuid::new_v4()).await;
     assert!(held.is_ok(), "{held:?}");
-    let second = PgProcessFavorites::connect(&config).await;
+    let second = PgRepositories::connect(&config).await;
     let error = second
         .err()
         .expect("the second connection is refused by the role's limit");
@@ -482,7 +485,7 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
         "{text}"
     );
     // through the port: the same error is `Unavailable` (the handler's 503), NOT a 500
-    let lazy = PgProcessFavorites::lazy(&config).unwrap();
+    let lazy = PgRepositories::lazy(&config).unwrap().favorites;
     // `first` still holds the only connection of the role while it is idle in ITS pool
     let refused = lazy.list(Uuid::new_v4()).await.unwrap_err();
     assert!(refused.is_unavailable(), "{refused:?}");

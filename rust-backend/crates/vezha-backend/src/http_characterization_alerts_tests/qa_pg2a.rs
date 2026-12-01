@@ -12,7 +12,7 @@
 //! | `qa_sixteen_identical_creates_*` | 16 identical creates around a table lock that is released early, then one held past the `lock_timeout` | one favourite, one audit row, the rest 409 or 503, and a retry of every 503 ends in 409 |
 //! | `qa_a_client_that_gives_up_*` | the client's future is dropped while the create waits for a lock | what the server and the pool are left with, and what the retry answers |
 //! | `qa_writes_that_wait_for_a_lock_*` | eight writes wait for a lock with the pool of four | a read behind them is a 503 at the acquire bound, not a hang |
-//! | `qa_the_owner_lookup_*` | `ACCESS EXCLUSIVE` on `clusters` for 17 s | the lookup has no bound of its own (no `lock_timeout`, no `statement_timeout`): finding F-1 |
+//! | `qa_the_owner_lookup_*` | `ACCESS EXCLUSIVE` on `clusters` for 17 s | finding F-1: the lookup had no bound of its own (200 after 17 s); since PG2b it is the 500 after the pool's 15 s `statement_timeout` |
 
 use std::time::{Duration, Instant};
 
@@ -797,10 +797,11 @@ async fn qa_writes_that_wait_for_a_lock_make_a_read_behind_them_a_503_at_the_acq
 /// the list is still waiting after the 5 s of a write's `lock_timeout` AND after the 15 s of a transaction's `statement_timeout`, and is
 /// served when the lock is released (the old code behaved the same on the favourites port: PG1 QA, L2). A client that gave up has its
 /// connection held until the lock goes; four such requests hold the whole pool of both repositories (every other call is then the pool's 503).
-/// The day the pool is given a `statement_timeout` this test flips to the 500 after that bound.
+/// VEZHA-35 PG2b closed F-1: the pool is given the `statement_timeout` of 15 s, so this test (it was `..._has_no_bound_of_its_own`, 200
+/// after 17 s) is the 500 `failed to load cluster` after 15 s, with no `Retry-After` (57014 stays the fixed 500, `## VEZHA-35 PG2a` section 2).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_the_owner_lookup_under_an_exclusive_lock_on_clusters_has_no_bound_of_its_own() {
+async fn qa_the_owner_lookup_under_an_exclusive_lock_on_clusters_ends_at_the_statement_timeout() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let holder = probe(&built, "qa-holder").await;
@@ -814,19 +815,36 @@ async fn qa_the_owner_lookup_under_an_exclusive_lock_on_clusters_has_no_bound_of
         holder.batch_execute("ROLLBACK").await.unwrap();
     };
     let (listed, ()) = tokio::join!(
-        call(&built, Some(Who::Owner), "GET", FAVORITES, None),
+        async {
+            let listed = call(&built, Some(Who::Owner), "GET", FAVORITES, None).await;
+            (listed, started.elapsed())
+        },
         release
     );
-    let took = started.elapsed();
+    let (listed, took) = listed;
     eprintln!(
         "qa: the owner lookup under ACCESS EXCLUSIVE on clusters held for 17 s: {} after {took:?}",
         listed.status
     );
-    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
-    assert!(
-        took >= Duration::from_secs(16),
-        "no lock_timeout (5 s) and no statement_timeout (15 s) ended the lookup: {took:?}"
+    // PG2b (F-1 closed): the pool's `statement_timeout` of 15 s ends the lookup (57014, the port's `Timeout`): the route's fixed 500
+    assert_eq!(
+        status_code_text(&listed),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "0x00FF0002".to_string(),
+            "failed to load cluster".to_string()
+        ),
+        "{}",
+        listed.text()
     );
+    assert_eq!(listed.header("retry-after"), None);
+    assert!(
+        took >= Duration::from_secs(14) && took < Duration::from_secs(17),
+        "the statement_timeout (15 s) ended the lookup, not the release of the lock (17 s): {took:?}"
+    );
+    // the connection is not left held: the same request is served once the lock is gone
+    let again = call(&built, Some(Who::Owner), "GET", FAVORITES, None).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
 }
 
 // ── plain tier: what the production source of the process may and may not say ──────────────────────────────────────────────

@@ -295,6 +295,8 @@ mod path_rejection;
 mod path_rejection_qa_tests;
 #[cfg(test)]
 mod pg1_wiring_tests;
+#[cfg(test)]
+mod pg2b_small_fixes_tests;
 mod pg_pool;
 #[cfg(test)]
 mod qa_o1b_mut_tests;

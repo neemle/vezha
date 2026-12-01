@@ -146,6 +146,13 @@ fn the_error_texts_hold_what_they_were_given_and_nothing_else() {
     assert!(!RepoError::is_timeout(&RepoError::Retryable));
     assert!(RepoError::Unavailable("pool exhausted".into()).is_unavailable());
     assert!(!RepoError::ConnectionLost.is_unavailable());
+    // PG2b (PG2a QA F-3): a server out of resources is unavailable too, and says so in its text
+    assert!(RepoError::Overloaded.is_unavailable());
+    assert!(!RepoError::Overloaded.is_timeout());
+    assert_eq!(
+        RepoError::Overloaded.to_string(),
+        "database unavailable (server out of resources)"
+    );
     assert_eq!(
         RepoError::Conflict {
             constraint: Some("c".into())
