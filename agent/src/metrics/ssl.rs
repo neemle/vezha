@@ -11,23 +11,36 @@ struct SslCache {
     scanned_at: Instant,
 }
 
-static CACHE: Mutex<Option<SslCache>> = Mutex::new(None);
-
 const RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 
-pub fn collect_ssl_metrics() -> Vec<MetricPoint> {
-    let mut guard = CACHE.lock().unwrap();
-    if let Some(ref cache) = *guard {
-        if cache.scanned_at.elapsed() < RESCAN_INTERVAL {
-            return cache.metrics.clone();
-        }
+/// The certificate scanner and its cache of the last scan (VEZHA-208 S1: it was a process-wide
+/// static, `collect_ssl_metrics()`; the collector adapter owns the instance now).
+#[derive(Default)]
+pub struct SslScanner {
+    cache: Mutex<Option<SslCache>>,
+}
+
+impl SslScanner {
+    pub fn new() -> Self {
+        Self::default()
     }
-    let metrics = scan_all_certificates();
-    *guard = Some(SslCache {
-        metrics: metrics.clone(),
-        scanned_at: Instant::now(),
-    });
-    metrics
+
+    /// The certificates' days until expiry; a scan (that runs `nginx -T` and reads files) at most once
+    /// a minute, the cached points in between.
+    pub fn collect(&self) -> Vec<MetricPoint> {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cache) = *guard {
+            if cache.scanned_at.elapsed() < RESCAN_INTERVAL {
+                return cache.metrics.clone();
+            }
+        }
+        let metrics = scan_all_certificates();
+        *guard = Some(SslCache {
+            metrics: metrics.clone(),
+            scanned_at: Instant::now(),
+        });
+        metrics
+    }
 }
 
 fn scan_all_certificates() -> Vec<MetricPoint> {

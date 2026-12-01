@@ -37,9 +37,22 @@ use regex::Regex;
 use crate::clock::{self, Timestamp};
 use crate::grpc::proto::{StreamWebEntry, WebOffenderIp, WebServerDiscovery};
 
-/// Cached per-cycle output read by `collect_telemetry_sample`.
-pub static STREAM_WEB_SNAPSHOTS: Mutex<Vec<StreamWebEntry>> = Mutex::new(Vec::new());
+/// The cache of the per-cycle output the Stream Web worker publishes into and the web collector
+/// reads (VEZHA-208 S1: it was a process-wide static; the collector adapter owns it now).
+pub type SnapshotCache = Arc<Mutex<Vec<StreamWebEntry>>>;
+
+/// The capability flags of the always-on discovery loop of `main`. Process-wide on purpose: the loop
+/// lives as long as the process, outside every stream and every collector registry (a registry is
+/// made for each stream); the web collector reads it through [`discovery`].
 pub static STREAM_WEB_DISCOVERY: Mutex<Option<WebServerDiscovery>> = Mutex::new(None);
+
+/// The latest discovery result (`None` until the first round of the loop has finished).
+pub fn discovery() -> Option<WebServerDiscovery> {
+    STREAM_WEB_DISCOVERY
+        .lock()
+        .map(|d| d.clone())
+        .unwrap_or(None)
+}
 
 /// Minimum errors an IP must accumulate in a window to appear in the
 /// offender list — cooldown against one-off 404s spawning series.
@@ -164,10 +177,6 @@ async fn refresh_discovery() {
 /// hammer the Docker socket.
 const DISCOVERY_CADENCE_SECS: u64 = 60;
 
-/// Number of the latest run of the collector. A thread that is still asleep when the next run
-/// starts exits late, and its exit must not wipe the snapshots of that newer run (VEZHA-155).
-static RUN_GENERATION: AtomicU64 = AtomicU64::new(0);
-
 /// Clear `snapshots` on the exit of run `mine`, unless a newer run has started since.
 fn clear_snapshots_if_latest_run(
     snapshots: &Mutex<Vec<StreamWebEntry>>,
@@ -181,8 +190,15 @@ fn clear_snapshots_if_latest_run(
     }
 }
 
-pub fn spawn_stream_web_collector(running: Arc<AtomicBool>) {
-    let generation = RUN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+/// Start a run of the Stream Web worker: it publishes into `snapshots` until `running` is cleared.
+/// `generations` counts the runs that were started on this cache: a thread that is still asleep when the
+/// next run starts exits late, and its exit must not wipe the snapshots of that newer run (VEZHA-155).
+pub fn spawn_stream_web_collector(
+    running: Arc<AtomicBool>,
+    snapshots: SnapshotCache,
+    generations: Arc<AtomicU64>,
+) {
+    let generation = generations.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -194,9 +210,10 @@ pub fn spawn_stream_web_collector(running: Arc<AtomicBool>) {
                 return;
             }
         };
+        let published = snapshots.clone();
         rt.block_on(async move {
             tracing::info!("stream-web data collector started");
-            let mut state = StreamWebState::new();
+            let mut state = StreamWebState::new(published);
             while running.load(Ordering::Relaxed) {
                 state.reconcile().await;
                 state.poll_and_snapshot().await;
@@ -209,7 +226,7 @@ pub fn spawn_stream_web_collector(running: Arc<AtomicBool>) {
         // loop, not this on-demand data collector — leaving them alone
         // keeps the UI sub-nav stable across collector restarts. A run that was restarted under
         // it leaves the snapshots to the newer run.
-        clear_snapshots_if_latest_run(&STREAM_WEB_SNAPSHOTS, &RUN_GENERATION, generation);
+        clear_snapshots_if_latest_run(&snapshots, &generations, generation);
     });
 }
 
@@ -234,11 +251,14 @@ struct StreamWebState {
     /// Key = stable identity (see module docs). Value = per-container state.
     containers: HashMap<String, ContainerEntry>,
     clf_re: Regex,
+    /// Where each cycle's snapshots are published.
+    snapshots: SnapshotCache,
 }
 
 impl StreamWebState {
-    fn new() -> Self {
+    fn new(snapshots: SnapshotCache) -> Self {
         Self {
+            snapshots,
             containers: HashMap::new(),
             // Groups: 1=ip 2=time 3=method 4=path 5=status 6=bytes
             clf_re: Regex::new(
@@ -344,7 +364,7 @@ impl StreamWebState {
         }
 
         // Publish atomically.
-        if let Ok(mut s) = STREAM_WEB_SNAPSHOTS.lock() {
+        if let Ok(mut s) = self.snapshots.lock() {
             *s = snapshots;
         }
     }
@@ -693,10 +713,12 @@ mod tests {
     /// Every start of the collector takes a new, higher generation.
     #[test]
     fn every_start_takes_a_new_generation() {
-        let before = RUN_GENERATION.load(Ordering::SeqCst);
+        // (the counter belongs to the caller now: a collector instance, here the test)
+        let generations = Arc::new(AtomicU64::new(0));
+        let snapshots: SnapshotCache = Arc::new(Mutex::new(Vec::new()));
         let flag = Arc::new(AtomicBool::new(false)); // false: the thread's loop ends at once
-        spawn_stream_web_collector(flag.clone());
-        spawn_stream_web_collector(flag);
-        assert!(RUN_GENERATION.load(Ordering::SeqCst) >= before + 2);
+        spawn_stream_web_collector(flag.clone(), snapshots.clone(), generations.clone());
+        spawn_stream_web_collector(flag, snapshots, generations.clone());
+        assert_eq!(generations.load(Ordering::SeqCst), 2);
     }
 }

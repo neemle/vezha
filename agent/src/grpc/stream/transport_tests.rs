@@ -18,6 +18,11 @@ use super::super::renewal::{HelloSecret, RenewalApi};
 use super::{build_channel, run_stream, stream_tls};
 use crate::config::AgentConfig;
 
+/// The probe `run_stream` is given (these tests are refused before any collector runs).
+fn host_probe() -> std::sync::Arc<dyn crate::ports::platform::PlatformProbe> {
+    std::sync::Arc::new(crate::ports::doubles::ScriptedProbe::default())
+}
+
 struct Probe {
     listener: std::net::TcpListener,
     port: u16,
@@ -107,7 +112,7 @@ async fn the_stream_channel_refuses_plain_http_without_the_flag_before_any_conne
             err.contains("allow_insecure_transport"),
             "{endpoint} {ingress}: {err}"
         );
-        let err = bound(run_stream(&cfg, HelloSecret::Current))
+        let err = bound(run_stream(&cfg, HelloSecret::Current, host_probe()))
             .await
             .err()
             .unwrap_or_else(|| panic!("{endpoint} {ingress}: streamed"));
@@ -149,7 +154,9 @@ async fn weird_urls_are_refused_even_with_the_flag() {
             }
             let cfg = config("https://e.example", e, flag);
             assert!(
-                bound(run_stream(&cfg, HelloSecret::Current)).await.is_err(),
+                bound(run_stream(&cfg, HelloSecret::Current, host_probe()))
+                    .await
+                    .is_err(),
                 "{e:?} flag={flag}"
             );
         }

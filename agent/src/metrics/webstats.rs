@@ -15,8 +15,9 @@ use uuid::Uuid;
 use crate::clock::{self, Timestamp};
 use crate::grpc::proto::{WebStatsEntry, WebTopUrl};
 
-/// Cached web stats entries, read by build_sample().
-pub static WEB_STATS_CACHE: Mutex<Vec<WebStatsEntry>> = Mutex::new(Vec::new());
+/// The cache the web stats worker publishes into and the web collector reads (VEZHA-208 S1: it was a
+/// process-wide static; the collector adapter owns it now and hands it to the worker).
+pub type WebStatsCache = Arc<Mutex<Vec<WebStatsEntry>>>;
 
 /// Parsed access log line.
 struct LogEntry {
@@ -160,8 +161,8 @@ fn make_top_url(path: &str, stats: &UrlStats) -> WebTopUrl {
 }
 
 /// Spawn the web stats collector background thread.
-/// Discovers nginx/apache access logs, tails them, and updates the cache.
-pub fn spawn_web_stats_collector(running: Arc<AtomicBool>) {
+/// Discovers nginx/apache access logs, tails them, and updates `cache`.
+pub fn spawn_web_stats_collector(running: Arc<AtomicBool>, cache: WebStatsCache) {
     std::thread::spawn(move || {
         // Skip on Windows
         if cfg!(windows) {
@@ -245,7 +246,7 @@ pub fn spawn_web_stats_collector(running: Arc<AtomicBool>) {
             }
 
             if !entries.is_empty() {
-                if let Ok(mut cache) = WEB_STATS_CACHE.lock() {
+                if let Ok(mut cache) = cache.lock() {
                     *cache = entries;
                 }
             }
@@ -254,7 +255,7 @@ pub fn spawn_web_stats_collector(running: Arc<AtomicBool>) {
         }
 
         // Clear cache on exit
-        if let Ok(mut c) = WEB_STATS_CACHE.lock() {
+        if let Ok(mut c) = cache.lock() {
             c.clear();
         }
         tracing::info!("Web stats collector stopped");

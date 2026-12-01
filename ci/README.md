@@ -1288,18 +1288,25 @@ Locally, in a Linux container with this repository as a git checkout:
 `bash scripts/ci/export-standalone.sh [--keep DIR] [--check-only]`; `scripts/ci/test-export-standalone.sh` is the
 self-test of the structural checks (planted broken allow-list, overlay and floor).
 
-## Agent ports and adapters (VEZHA-208 S0)
+## Agent ports and adapters (VEZHA-208 S0, S1)
 
-The host agent is one crate, so its layers are directories of `agent/src`: `ports/` (the traits the rest is written against),
-`adapters/` (their implementations: the command handlers behind `CommandExecutor`, the `ChannelSink` behind `MetricSink`), `wire.rs` (the
-generated contract messages, the only thing the ports speak) and `grpc/` (the transport, which calls the ports). `scripts/ci/check-agent-ports.sh`
+The host agent is one crate, so its layers are directories of `agent/src`: `ports/` (the traits the rest is written against: the command
+and metric ports of S0, the `Collector` port with its registry and scheduler, the `PlatformProbe` and the `ConfigStore` of S1),
+`adapters/` (their implementations: the command handlers behind `CommandExecutor`, the `ChannelSink` behind `MetricSink`, the native
+collectors, the platform probe per OS, the clock and the configuration store of S1), `wire.rs` (the generated contract messages, the only
+thing the ports speak) and `grpc/` (the transport, which calls the ports). `scripts/ci/check-agent-ports.sh`
 is the rule, in the text of the sources (bash and awk, no Python): `ports/` names only `crate::ports` and `crate::wire` and no `tonic`,
-`tokio::net`, `std::net`, `hyper`, `reqwest`, no `#[path]` / `include!`, no process-wide state; `adapters/` never names `crate::grpc`;
-`grpc/stream.rs` (production text, no inline `#[cfg(test)]` item) calls none of the command families, of `crate::mcp` only `capabilities`,
-no `CommandType::`, and names `CommandExecutor`. `check-ci-guards.sh` item 13d runs it in every Rust job when the tree has the agent's
-sources, item 14 keeps its block, call, scripts and `ci.yml` line in place and item 15 holds the step `Agent ports dependency guard
-self-test` (`test-agent-ports.sh`: planted violations of each rule, and the harmless shapes that must stay green). A new subsystem the
-stream must not call is a word in the list of rule 4; a new port file is a row in rule 1.
+`tokio::net`, `std::net`, `hyper`, `reqwest`, no `#[path]` / `include!`, no process-wide state; `adapters/` never names `crate::grpc`, and
+`adapters/collectors` and `adapters/platform` hold no process-wide state either (a collector owns its caches; `tests.rs` / `*_tests.rs` files
+are test code, exempt on the condition that they are declared under `#[cfg(test)]`); `grpc/stream.rs` (production text, no inline
+`#[cfg(test)]` item) calls none of the command families or the collectors (no `crate::metrics`), of `crate::mcp` only `capabilities`, of
+`crate::adapters` only the composition points (`commands::build`, `commands::fs::arm`, `collectors::native_registry`, `platform::HostProbe`,
+`sink::ChannelSink`, `scheduling::MonotonicClock`, `config::FileConfigStore`), no `CommandType` (alias or not), and names `CommandExecutor`;
+`sampling.rs` names only `crate::ports` and `crate::wire`; `wire.rs` is the generated include and nothing else. `check-ci-guards.sh`
+item 13d runs it in every Rust job when the tree has the agent's sources, item 14 keeps its block, call, scripts and `ci.yml` line in place
+and item 15 holds the step `Agent ports dependency guard self-test` (`test-agent-ports.sh`: planted violations of each rule, and the harmless
+shapes that must stay green; `AGENT_PORTS_FILTER=<regex on the case name>` runs only the matching cases, which is how the guard is run
+against mutants of itself). A new subsystem the stream must not call is a word in the list of rule 4; a new port file is a row in rule 1.
 
 ## Running the scripts locally
 

@@ -4,20 +4,22 @@
 //! `seq` counts ticks from 1, a heartbeat on every tenth tick outside `Active`, an unknown mode is
 //! `Ignore`, a closed channel ends the loop, a full channel holds it).
 
-use super::{run, LoopKnobs, SampleRequest};
+use super::{run, LoopKnobs};
+use crate::adapters::scheduling::MonotonicClock;
 use crate::adapters::sink::ChannelSink;
-use crate::ports::doubles::RecordingSink;
+use crate::ports::collector::{CollectCtx, CollectorSpec, Platform, Samples};
+use crate::ports::doubles::{RecordingSink, ScriptedCollector};
 use crate::ports::metric::MetricFrame;
-use crate::wire::{
-    agent_to_server, AgentToServer, HeartbeatEvent, IngestMode, ProcessWatch, TelemetrySample,
-};
+use crate::ports::registry::CollectorRegistry;
+use crate::ports::scheduler::Scheduler;
+use crate::wire::{agent_to_server, AgentToServer, HeartbeatEvent, IngestMode, ProcessWatch};
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// What the sampler saw, one entry per sample taken.
-type Seen = Arc<Mutex<Vec<(u64, usize, usize, Vec<String>, Vec<i32>, usize)>>>;
+/// What the collector saw, one entry per sample taken: (seq, top-N, entry limit, favourites, watches).
+type Seen = Arc<Mutex<Vec<(u64, usize, usize, Vec<String>, usize)>>>;
 
 struct Harness {
     knobs: LoopKnobs,
@@ -33,36 +35,43 @@ fn knobs(mode: IngestMode) -> LoopKnobs {
         watches: Arc::new(Mutex::new(Vec::new())),
         entry_limit: Arc::new(AtomicU32::new(200)),
         favorites: Arc::new(Mutex::new(Vec::new())),
-        features: Arc::new(Mutex::new(Vec::new())),
     }
+}
+
+/// A scheduler over a registry holding one collector, `probe`, that is always on, runs every tick
+/// and writes down the context it is given; the registry is returned so that a test can add more.
+fn probe_scheduler(seen: &Seen) -> (Arc<CollectorRegistry>, Scheduler) {
+    let recorder = seen.clone();
+    let registry = Arc::new(CollectorRegistry::new(Platform::Linux));
+    registry.register(Arc::new(ScriptedCollector::new(
+        CollectorSpec::native("probe", None),
+        move |ctx: &CollectCtx| {
+            recorder.lock().unwrap().push((
+                ctx.seq,
+                ctx.topn,
+                ctx.entry_limit,
+                ctx.favorites.clone(),
+                ctx.watches.len(),
+            ));
+            Samples::default()
+        },
+    )));
+    registry.apply_features(&[]);
+    let scheduler = Scheduler::new(registry.clone(), Arc::new(MonotonicClock::new()));
+    (registry, scheduler)
 }
 
 fn start(mode: IngestMode, capacity: usize) -> Harness {
     let knobs = knobs(mode);
     let (tx, rx) = mpsc::channel(capacity);
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
-    let recorder = seen.clone();
+    let (_registry, scheduler) = probe_scheduler(&seen);
     let task = tokio::spawn(run(
         Arc::new(ChannelSink::new(tx)),
         "srv-1".to_string(),
         "sess-1".to_string(),
         knobs.clone(),
-        move |request: &SampleRequest<'_>| {
-            assert_eq!(request.server_id, "srv-1");
-            assert_eq!(request.session_id, "sess-1");
-            recorder.lock().unwrap().push((
-                request.seq,
-                request.topn,
-                request.entry_limit,
-                request.favorites.to_vec(),
-                request.features.to_vec(),
-                request.watches.len(),
-            ));
-            TelemetrySample {
-                seq: request.seq,
-                ..Default::default()
-            }
-        },
+        scheduler,
     ));
     Harness {
         knobs,
@@ -173,7 +182,8 @@ async fn the_mode_is_read_again_on_every_tick() {
 }
 
 /// The knobs reach the sampler as they are at the tick: the top-N size, the process entry limit, the
-/// favourite patterns, the active features and the watches (each read afresh on every sample).
+/// favourite patterns and the watches (each read afresh on every sample). (The active features were a
+/// knob of the S0 loop; since S1 they are the state of the collector registry: the next test.)
 #[tokio::test(start_paused = true)]
 async fn the_sampler_gets_the_knobs_as_they_are_at_the_tick() {
     let h = start(IngestMode::Active, 64);
@@ -181,7 +191,6 @@ async fn the_sampler_gets_the_knobs_as_they_are_at_the_tick() {
     h.knobs.topn.store(7, Ordering::Relaxed);
     h.knobs.entry_limit.store(33, Ordering::Relaxed);
     *h.knobs.favorites.lock().unwrap() = vec!["nginx".to_string(), "postgres".to_string()];
-    *h.knobs.features.lock().unwrap() = vec![1, 3];
     *h.knobs.watches.lock().unwrap() = vec![ProcessWatch {
         watch_id: "w".into(),
         ..Default::default()
@@ -189,7 +198,7 @@ async fn the_sampler_gets_the_knobs_as_they_are_at_the_tick() {
     tokio::time::sleep(Duration::from_millis(1000)).await; // tick 2 at t = 1 s
     let seen = h.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0], (1, 10, 200, vec![], vec![], 0));
+    assert_eq!(seen[0], (1, 10, 200, vec![], 0));
     assert_eq!(
         seen[1],
         (
@@ -197,11 +206,66 @@ async fn the_sampler_gets_the_knobs_as_they_are_at_the_tick() {
             7,
             33,
             vec!["nginx".to_string(), "postgres".to_string()],
-            vec![1, 3],
             1
         )
     );
     h.task.abort();
+}
+
+/// Which collectors run is the registry's state, read on every tick: a collector that a feature list
+/// switches off is not run (and does not appear in the sample) from the next tick, and runs again,
+/// at once, when it is switched on.
+#[tokio::test(start_paused = true)]
+async fn the_features_of_the_registry_decide_which_collectors_the_loop_runs() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let (registry, scheduler) = probe_scheduler(&seen);
+    let cpu = Arc::new(ScriptedCollector::with_points(
+        CollectorSpec::native("cpu", Some(10)),
+        1,
+    ));
+    let memory = Arc::new(ScriptedCollector::with_points(
+        CollectorSpec::native("memory", Some(11)),
+        1,
+    ));
+    registry.register(cpu.clone());
+    registry.register(memory.clone());
+    registry.apply_features(&[10]);
+    let task = tokio::spawn(run(
+        Arc::new(ChannelSink::new(tx)),
+        "srv-1".to_string(),
+        "sess-1".to_string(),
+        knobs(IngestMode::Active),
+        scheduler,
+    ));
+    let metric_keys = |rx: &mut mpsc::Receiver<AgentToServer>| {
+        let mut out = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            match frame.payload {
+                Some(agent_to_server::Payload::Telemetry(s)) => out.push(
+                    s.metrics
+                        .iter()
+                        .map(|m| m.metric_key.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+        out
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await; // ticks 1, 2
+    assert_eq!(metric_keys(&mut rx), vec![vec!["m.cpu"], vec!["m.cpu"]]);
+    registry.apply_features(&[11]);
+    tokio::time::sleep(Duration::from_secs(2)).await; // ticks 3, 4
+    assert_eq!(
+        metric_keys(&mut rx),
+        vec![vec!["m.memory"], vec!["m.memory"]]
+    );
+    registry.apply_features(&[]); // an empty list is everything
+    tokio::time::sleep(Duration::from_secs(1)).await; // tick 5
+    assert_eq!(metric_keys(&mut rx), vec![vec!["m.cpu", "m.memory"]]);
+    assert_eq!((cpu.runs(), memory.runs()), (3, 3));
+    task.abort();
 }
 
 /// A closed channel ends the loop: at the next sample in `Active` mode, at the next heartbeat
@@ -252,16 +316,13 @@ async fn a_full_channel_holds_the_loop_without_dropping_a_frame() {
 async fn the_loop_publishes_telemetry_and_heartbeat_frames_to_the_sink() {
     let sink = Arc::new(RecordingSink::new());
     let active = knobs(IngestMode::Active);
+    let (_registry, scheduler) = probe_scheduler(&Arc::new(Mutex::new(Vec::new())));
     let task = tokio::spawn(run(
         sink.clone(),
         "srv-1".to_string(),
         "sess-1".to_string(),
         active.clone(),
-        |request: &SampleRequest<'_>| TelemetrySample {
-            seq: request.seq,
-            server_id: request.server_id.to_string(),
-            ..Default::default()
-        },
+        scheduler,
     ));
     tokio::time::sleep(Duration::from_millis(2500)).await;
     active
@@ -297,15 +358,13 @@ async fn the_loop_publishes_telemetry_and_heartbeat_frames_to_the_sink() {
 #[tokio::test(start_paused = true)]
 async fn a_sink_that_closes_ends_the_loop_at_the_first_refused_frame() {
     let sink = Arc::new(RecordingSink::closing_after(2));
+    let (_registry, scheduler) = probe_scheduler(&Arc::new(Mutex::new(Vec::new())));
     let task = tokio::spawn(run(
         sink.clone(),
         "srv-1".to_string(),
         "sess-1".to_string(),
         knobs(IngestMode::Active),
-        |request: &SampleRequest<'_>| TelemetrySample {
-            seq: request.seq,
-            ..Default::default()
-        },
+        scheduler,
     ));
     tokio::time::timeout(Duration::from_secs(30), task)
         .await

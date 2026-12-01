@@ -5,8 +5,6 @@
 2 clippy::lines_filter_map_ok src/integrity.rs
 1 clippy::manual_pattern_char_comparison src/integrity.rs
 1 clippy::redundant_closure src/integrity.rs
-1 clippy::manual_is_multiple_of src/metrics/mod.rs
-1 clippy::too_many_arguments src/metrics/mod.rs
 1 clippy::implicit_saturating_sub src/metrics/ssl.rs
 1 clippy::single_match src/metrics/streamweb.rs
 3 clippy::doc_lazy_continuation src/metrics/webstats.rs
