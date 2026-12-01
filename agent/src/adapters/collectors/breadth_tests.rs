@@ -1738,6 +1738,105 @@ fn a_typical_container_reports_at_least_sixty_distinct_host_keys_and_a_full_host
     }
 }
 
+/// How many distinct metric keys the default collectors send on THIS machine: the real registry, the real
+/// scheduler and the real probe for `QA_KEYS_SECS` seconds (default 25: a slow collector runs every 10 s
+/// with its first run spread over 5). Prints the distinct keys per sample (the fast ones are in every
+/// sample, the slow ones in one of ten) and in all, with their series. A probe: it asserts nothing about
+/// the machine (`cargo test qa_probe_key_count -- --ignored --nocapture`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a probe: measures this machine, run by hand"]
+async fn qa_probe_key_count() {
+    use crate::adapters::platform::HostProbe;
+    use crate::adapters::scheduling::MonotonicClock;
+    use crate::ports::scheduler::Scheduler;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let registry = super::native_registry(Arc::new(HostProbe::native()));
+    registry.apply_features(&[]);
+    let mut scheduler = Scheduler::new(registry.clone(), Arc::new(MonotonicClock::new()));
+    let secs: u64 = std::env::var("QA_KEYS_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(25);
+    let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut per_sample = Vec::new();
+    for n in 0..secs {
+        let (samples, report) = scheduler.collect(CollectCtx::default()).await;
+        let keys: BTreeSet<&str> = samples
+            .metrics
+            .iter()
+            .map(|p| p.metric_key.as_str())
+            .collect();
+        per_sample.push((keys.len(), samples.metrics.len()));
+        for p in &samples.metrics {
+            let mut labels: Vec<String> =
+                p.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            labels.sort();
+            all.entry(p.metric_key.clone())
+                .or_default()
+                .insert(labels.join(","));
+        }
+        if n == 0 || !report.timed_out.is_empty() || !report.failed.is_empty() {
+            println!(
+                "QA-KEYS sample {n}: ran {:?} timed_out {:?} failed {:?}",
+                report.ran, report.timed_out, report.failed
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+    let series: usize = all.values().map(|s| s.len()).sum();
+    println!(
+        "QA-KEYS distinct keys in {secs} s: {}, distinct series: {series}",
+        all.len()
+    );
+    println!("QA-KEYS per sample (distinct keys, points): {per_sample:?}");
+    for (key, labels) in &all {
+        println!("QA-KEYS {key} series={}", labels.len());
+    }
+    registry.disable_all();
+}
+
+/// What one run of each host collector costs on THIS machine, in microseconds of wall time, over the real
+/// probe: 500 runs after 20 of warm-up, the mean and the 99th percentile. (`cargo test qa_probe_collect_cost
+/// -- --ignored --nocapture`; a debug build, like the footprint probe.)
+#[test]
+#[ignore = "a probe: measures this machine, run by hand"]
+fn qa_probe_collect_cost() {
+    use crate::adapters::platform::HostProbe;
+    let probe: Arc<dyn PlatformProbe> = Arc::new(HostProbe::native());
+    let clock = Arc::new(FakeClock::new());
+    let mut collectors: Vec<Arc<dyn Collector>> = vec![
+        Arc::new(CpuCollector::new(probe.clone())),
+        Arc::new(MemoryCollector::new(probe.clone())),
+        Arc::new(NetworkCollector::new(probe.clone())),
+        Arc::new(DiskCollector::new(probe.clone())),
+        Arc::new(FilesystemCollector::new(probe.clone())),
+    ];
+    collectors.extend(host_breadth(probe, clock.clone()));
+    for c in &collectors {
+        let mut micros = Vec::new();
+        let mut points = 0;
+        for i in 0..520 {
+            clock.advance(Duration::from_secs(1));
+            let t = std::time::Instant::now();
+            let out = c.collect(&CollectCtx::default());
+            if i >= 20 {
+                micros.push(t.elapsed().as_micros() as u64);
+                points = out.metrics.len();
+            }
+        }
+        micros.sort_unstable();
+        let mean = micros.iter().sum::<u64>() as f64 / micros.len() as f64;
+        println!(
+            "QA-COST {:<16} mean {:>8.1} us  p99 {:>7} us  points {}",
+            c.describe().id,
+            mean,
+            micros[micros.len() * 99 / 100],
+            points
+        );
+    }
+}
+
 /// The table as JSON lines, for the frontend's catalog (`cargo test qa_probe_catalog -- --ignored
 /// --nocapture`): one object per key with its unit, kind, group, labels, description and collector.
 #[test]

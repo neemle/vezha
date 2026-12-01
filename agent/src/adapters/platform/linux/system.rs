@@ -70,7 +70,9 @@ pub(super) fn parse_vmstat(text: &str, page_size_kib: u64) -> Option<VmCounters>
     let mut any = false;
     for line in text.lines() {
         let mut fields = line.split_whitespace();
-        let (Some(key), Some(value)) = (fields.next(), fields.next().and_then(parse_u64)) else {
+        // the key first: the file has 150 lines and seven of them are ours, so the other 140 are
+        // not parsed
+        let Some(key) = fields.next() else {
             continue;
         };
         let slot = match key {
@@ -82,6 +84,9 @@ pub(super) fn parse_vmstat(text: &str, page_size_kib: u64) -> Option<VmCounters>
             "pgmajfault" => &mut found.major_faults,
             "oom_kill" => &mut found.oom_kills,
             _ => continue,
+        };
+        let Some(value) = fields.next().and_then(parse_u64) else {
+            continue;
         };
         *slot = Some(value);
         any = true;
