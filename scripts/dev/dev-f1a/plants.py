@@ -69,6 +69,8 @@ PLANTS = [
      [(ROOT, 'use util::*;', 'pub(super) use util::*;')], 'test'),
     ('P21', 'a name of a glob child defined in a method file (`COMMAND_WAITER_DROPPED` as a local const, hub_commands)',
      [(HUB_COMMANDS, 'use super::*;', 'use super::*;\n\n#[allow(dead_code)]\nconst COMMAND_WAITER_DROPPED: &str = "x";')], 'test'),
+    ('P22', 'the production import of the cleanup guard removed (`#[cfg(not(test))] use cleanup::StreamCleanup;`)',
+     [(ROOT, '#[cfg(not(test))]\nuse cleanup::StreamCleanup;', '')], 'compile'),
 ]
 
 
