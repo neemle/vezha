@@ -176,6 +176,14 @@ mod policy_probes;
 #[cfg(test)]
 mod policy_wire_tests;
 
+/// Test seam (VEZHA-37 G1k, step d8): no production event stays in the root, so the log target of the root itself
+/// (`vezha_backend::grpc_modes`) is pinned on this one `warn!` (`policy/qa_g1b_target_tests.rs`). It stands above the
+/// inline `proof_work` module: an item below an inline test module is clippy's `items_after_test_module`.
+#[cfg(test)]
+pub(crate) fn emit_root_target_probe(marker: Uuid) {
+    warn!(%marker, "grpc root target probe");
+}
+
 /// Test seam (VEZHA-176 QA): counts, per thread, the proof computations and comparisons of
 /// [`check_identity_proof`] and remembers the key of the last computation, so that a test can
 /// assert that every refusal branch did the work and used a key, instead of reading the source.
@@ -210,11 +218,4 @@ pub(crate) mod proof_work {
     pub(crate) fn take() -> ProofWork {
         WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
     }
-}
-
-/// Test seam (VEZHA-37 G1k, step d8): no production event stays in the root, so the log target of the root itself
-/// (`vezha_backend::grpc_modes`) is pinned on this one `warn!` (`policy/qa_g1b_target_tests.rs`).
-#[cfg(test)]
-pub(crate) fn emit_root_target_probe(marker: Uuid) {
-    warn!(%marker, "grpc root target probe");
 }
