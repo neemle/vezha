@@ -10,6 +10,7 @@ use crate::ports::Ports;
 
 pub mod bus;
 pub mod cache;
+pub mod channel_repo;
 pub mod clock;
 pub mod clusters;
 pub mod contract;
@@ -17,6 +18,7 @@ pub mod contract_cluster_access;
 pub mod contract_clusters;
 pub mod contract_favorites;
 pub mod contract_kinds;
+pub mod contract_notification;
 pub mod contract_qa;
 pub mod contract_scenarios;
 pub mod exec;
@@ -24,10 +26,12 @@ pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod mailer;
+pub mod notification;
 pub mod queue;
 
 pub use bus::InMemoryBus;
 pub use cache::InMemoryCache;
+pub use channel_repo::{InMemoryChannels, port_contract_channel_repo};
 pub use clock::ManualClock;
 pub use clusters::InMemoryClusters;
 pub use contract::{
@@ -38,6 +42,11 @@ pub use contract_cluster_access::{AccessFixture, port_contract_cluster_access};
 pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};
 pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_kinds::port_contract_event_bus_kinds;
+pub use contract_notification::{
+    CONTRACT_LIMITS, hostile_messages, port_contract_notification_channel,
+    port_contract_notification_channel_delivery, port_contract_notification_channel_failure,
+    sample_message,
+};
 pub use contract_qa::{Wait, port_contract_cache_expiry, port_contract_event_bus_edges};
 pub use contract_scenarios::{
     port_contract_agent_gateway_tunnel, port_contract_event_bus_timeout,
@@ -49,6 +58,7 @@ pub use favorites::InMemoryFavorites;
 pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
 pub use mailer::RecordingMailer;
+pub use notification::{RecordingChannel, unavailable_error};
 
 /// The concrete doubles behind a [`Ports`], for the test to script and inspect.
 pub struct Doubles {

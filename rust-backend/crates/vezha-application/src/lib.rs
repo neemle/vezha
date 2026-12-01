@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod channel_repo;
 pub mod clock;
 pub mod cluster_access;
 pub mod clusters;
@@ -27,6 +28,7 @@ pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod mailer;
+pub mod notification;
 pub mod ports;
 pub mod repo;
 pub mod sealer;
@@ -34,6 +36,7 @@ pub mod subjects;
 mod unwired;
 
 pub use cache::{CacheError, CacheStore, NonceClaim};
+pub use channel_repo::{ChannelRepo, NewChannel, StoredChannel};
 pub use clock::Clock;
 pub use cluster_access::{ClusterAccess, ClusterOwner};
 pub use clusters::ClusterDirectory;
@@ -52,6 +55,10 @@ pub use identity::{
     UserProfile,
 };
 pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
+pub use notification::{
+    ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, Delivery, DuplicateKind,
+    MessageLink, NotificationChannel, NotificationMessage, SendLimits, Severity,
+};
 pub use ports::Ports;
 pub use repo::RepoError;
 pub use sealer::Sealer;
@@ -67,6 +74,8 @@ pub mod testing;
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]
+mod channel_repo_tests;
+#[cfg(test)]
 mod cluster_access_tests;
 #[cfg(test)]
 mod clusters_tests;
@@ -80,6 +89,8 @@ mod gateway_tests;
 mod identity_tests;
 #[cfg(test)]
 mod mailer_tests;
+#[cfg(test)]
+mod notification_tests;
 #[cfg(test)]
 mod ports_tests;
 #[cfg(test)]
