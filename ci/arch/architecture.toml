@@ -434,6 +434,21 @@ layer = "adapters"
 note = "PgProcessFavorites: the application's ProcessFavorites port on diesel (VEZHA-35 PG1), the first repository: no raw SQL, a write and its audit row in one transaction"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/channels.rs"
+layer = "adapters"
+note = "PgChannels: the application's ChannelRepo port on diesel (VEZHA-208 S7b-1): the channels of a cluster with their secrets sealed through the SecretCipher port, the legacy personal rows read and never written, optimistic concurrency, the limit per cluster, a write and its audit row in one transaction; no raw SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/channel_json.rs"
+layer = "adapters"
+note = "the JSON texts of the channel tables (config_json, secrets_sealed) and the lowercase kind a legacy type maps to (VEZHA-208 S7b-1)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/deliveries.rs"
+layer = "adapters"
+note = "PgChannels as the application's DeliveryLog port (VEZHA-208 S7b-1): the append-only log of the delivery attempts, bounds applied again at the boundary, the prune by age; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/clusters.rs"
 layer = "adapters"
 note = "PgClusterDirectory: the application's ClusterDirectory port on diesel (VEZHA-35 PG2a): the owner of a cluster, moved off the favourites repository; no raw SQL"
@@ -451,12 +466,12 @@ note = "what every repository does around its statements: the checkout of a stan
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/repositories.rs"
 layer = "adapters"
-note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a)"
+note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a); since VEZHA-208 S7b-1 also PgNotificationRepositories, the channel repository and the delivery log on a pool of their own (the bulkhead rule)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
 layer = "adapters"
-note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b)"
+note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, notification_channels, notification_deliveries, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b, VEZHA-208 S7b-1)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"

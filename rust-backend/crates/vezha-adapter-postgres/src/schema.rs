@@ -81,6 +81,58 @@ diesel::table! {
 }
 
 diesel::table! {
+    /// The notification channels: the legacy personal ones (`kind` NULL: Email, Telegram; one row per user) and, since VEZHA-208
+    /// S7b-1, the channels of a cluster (`kind` set: the secrets live sealed in `secrets_sealed`, never in `config_json`). The
+    /// columns an `ALTER TABLE .. ADD COLUMN` added are last, in the order the baseline adds them.
+    notification_channels (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        #[sql_name = "type"]
+        type_ -> Text,
+        config_json -> Text,
+        created_at -> Timestamptz,
+        display_name -> Nullable<Text>,
+        verified -> Bool,
+        verify_failures -> Int4,
+        verify_locked_until -> Nullable<Timestamptz>,
+        cluster_id -> Nullable<Uuid>,
+        kind -> Nullable<Text>,
+        secrets_sealed -> Nullable<Text>,
+        enabled -> Bool,
+        min_severity -> Text,
+        retry_max_attempts -> Int4,
+        retry_backoff_seconds -> Int4,
+        created_by -> Nullable<Uuid>,
+        updated_by -> Nullable<Uuid>,
+        updated_at -> Nullable<Timestamptz>,
+        version -> Int8,
+    }
+}
+
+diesel::table! {
+    /// The delivery log: one row per attempt to deliver a notification through a channel (`created_at` is the instant the use case
+    /// stamped, not the database's).
+    notification_deliveries (id) {
+        id -> Int8,
+        channel_id -> Uuid,
+        cluster_id -> Nullable<Uuid>,
+        message_id -> Uuid,
+        dedupe_key -> Text,
+        severity -> Text,
+        origin -> Text,
+        actor_id -> Nullable<Uuid>,
+        attempt -> Int4,
+        outcome -> Text,
+        retryable -> Bool,
+        retry_after_seconds -> Nullable<Int4>,
+        http_status_class -> Nullable<Int2>,
+        latency_ms -> Int4,
+        error_text -> Nullable<Text>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     /// The process favourites of a cluster.
     process_favorites (id) {
         id -> Uuid,
@@ -97,5 +149,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     audit_log,
     cluster_members,
     clusters,
+    notification_channels,
+    notification_deliveries,
     process_favorites
 );
