@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
@@ -9,7 +8,7 @@ use uuid::Uuid;
 use super::proto::{
     agent_control_client::AgentControlClient,
     agent_to_server, server_to_agent,
-    AgentToServer, Hello, HeartbeatEvent, IngestMode,
+    AgentToServer, Hello,
     CommandResult, CommandType, ProcessWatch, TerminalAction,
 };
 use crate::config::AgentConfig;
@@ -366,81 +365,37 @@ async fn run_stream(
     }
 
     // Spawn telemetry/heartbeat sender
-    let tx_clone = tx.clone();
-    let server_id = config.server_id.clone();
-    let sid = session_id.clone();
-    let topn_handle = Arc::clone(&shared_topn);
-    let ingest_handle = Arc::clone(&shared_ingest);
-    let watches_handle = Arc::clone(&shared_watches);
-    let entry_limit_handle = Arc::clone(&shared_entry_limit);
-    let favorites_handle = Arc::clone(&shared_favorites);
     let shared_active_features: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(
         welcome.metric_config.as_ref()
             .map(|c| c.active_collectors.clone())
             .unwrap_or_default(),
     ));
-    let features_handle = Arc::clone(&shared_active_features);
-
-    tokio::spawn(async move {
-        let mut seq: u64 = 0;
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        loop {
-            interval.tick().await;
-            seq += 1;
-
-            let mode = IngestMode::try_from(ingest_handle.load(Ordering::Relaxed))
-                .unwrap_or(IngestMode::Ignore);
-
-            if mode == IngestMode::Active {
-                let topn = topn_handle.load(Ordering::Relaxed) as usize;
-                let entry_limit = entry_limit_handle.load(Ordering::Relaxed) as usize;
-                let active_watches = {
-                    let guard = watches_handle.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.clone()
-                };
-                let active_favorites = {
-                    let guard = favorites_handle.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.clone()
-                };
-                let active_features = {
-                    let guard = features_handle.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.clone()
-                };
-                let sample = metrics::collect_telemetry_sample(
-                    &server_id, &sid, seq, topn, &active_watches,
-                    entry_limit, &active_favorites, &active_features,
-                );
-
-                if tx_clone
-                    .send(AgentToServer {
-                        payload: Some(agent_to_server::Payload::Telemetry(sample)),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            } else if seq % 10 == 0 {
-                // Heartbeat every 10 seconds in IGNORE mode
-                if tx_clone
-                    .send(AgentToServer {
-                        payload: Some(agent_to_server::Payload::Heartbeat(HeartbeatEvent {
-                            server_id: server_id.clone(),
-                            session_id: sid.clone(),
-                            seq,
-                            timestamp: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
-                        })),
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }
-    });
+    let knobs = crate::sampling::LoopKnobs {
+        topn: Arc::clone(&shared_topn),
+        ingest: Arc::clone(&shared_ingest),
+        watches: Arc::clone(&shared_watches),
+        entry_limit: Arc::clone(&shared_entry_limit),
+        favorites: Arc::clone(&shared_favorites),
+        features: Arc::clone(&shared_active_features),
+    };
+    tokio::spawn(crate::sampling::run(
+        tx.clone(),
+        config.server_id.clone(),
+        session_id.clone(),
+        knobs,
+        |request| {
+            metrics::collect_telemetry_sample(
+                request.server_id,
+                request.session_id,
+                request.seq,
+                request.topn,
+                request.watches,
+                request.entry_limit,
+                request.favorites,
+                request.features,
+            )
+        },
+    ));
 
     // Spawn event watcher
     let tx_events = tx.clone();
