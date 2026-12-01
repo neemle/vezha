@@ -30,31 +30,14 @@ use super::super::proto::{
 use super::super::reconnect::StreamEnd;
 use super::{serve_messages, StreamSession};
 use crate::mcp::McpFsConfig;
-use crate::metrics::CollectorManager;
-use crate::terminal::TerminalManager;
-use crate::vnc::VncManager;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, AtomicU32};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// The one function that knows how a `StreamSession` is built (VEZHA-208 S0 re-points only this).
 fn session(tx: mpsc::Sender<AgentToServer>, mcp_fs: McpFsConfig) -> StreamSession {
-    StreamSession {
-        tx: tx.clone(),
-        terminal_mgr: TerminalManager::new(tx.clone()),
-        vnc_mgr: VncManager::new(tx),
-        shared_topn: Arc::new(AtomicU32::new(10)),
-        shared_entry_limit: Arc::new(AtomicU32::new(200)),
-        shared_ingest: Arc::new(AtomicI32::new(0)),
-        shared_watches: Arc::new(Mutex::new(Vec::new())),
-        shared_favorites: Arc::new(Mutex::new(Vec::new())),
-        shared_active_features: Arc::new(Mutex::new(Vec::new())),
-        collector_mgr: Arc::new(CollectorManager::new()),
-        mcp_fs,
-    }
+    super::test_support::real_session(tx, mcp_fs).0
 }
 
 type Item = Result<ServerToAgent, tonic::Status>;
@@ -719,7 +702,7 @@ async fn a_terminal_session_runs_a_shell_until_it_is_stopped() {
         feed.send(terminal_data(
             "t-1",
             TerminalAction::Data,
-            b"echo gold$((6*7))\n",
+            b"echo gold$((6*7)); stty size\n",
         ))
         .await
         .unwrap();
@@ -729,7 +712,8 @@ async fn a_terminal_session_runs_a_shell_until_it_is_stopped() {
                 if let Some(agent_to_server::Payload::TerminalData(t)) = frame.payload {
                     assert_eq!(t.session_id, "t-1");
                     seen.push_str(&String::from_utf8_lossy(&t.data));
-                    if seen.contains("gold42") {
+                    // the answer of the shell, and the size the resize frame gave the PTY (rows, then columns)
+                    if seen.contains("gold42") && seen.contains("30 100") {
                         return true;
                     }
                 }
@@ -740,7 +724,7 @@ async fn a_terminal_session_runs_a_shell_until_it_is_stopped() {
         .unwrap_or(false);
         assert!(
             found,
-            "the shell's answer came back as terminal data: {seen:?}"
+            "the shell's answer and the resized PTY came back as terminal data: {seen:?}"
         );
         feed.send(command(
             CommandType::TerminalStop,

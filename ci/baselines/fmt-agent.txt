@@ -4,7 +4,7 @@
 36 rustfmt src/events/mod.rs
 26 rustfmt src/events/storage.rs
 16 rustfmt src/grpc/client.rs
-277 rustfmt src/grpc/stream.rs
+36 rustfmt src/grpc/stream.rs
 146 rustfmt src/integrity.rs
 31 rustfmt src/main.rs
 4 rustfmt src/metrics/cpu.rs

@@ -1,3 +1,4 @@
+mod adapters;
 mod clock;
 mod config;
 mod enrol;
@@ -6,6 +7,7 @@ mod grpc;
 mod integrity;
 mod mcp;
 mod metrics;
+mod ports;
 mod process;
 #[cfg(test)]
 mod qa8_tests;

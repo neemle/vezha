@@ -5,6 +5,9 @@
 //! `Ignore`, a closed channel ends the loop, a full channel holds it).
 
 use super::{run, LoopKnobs, SampleRequest};
+use crate::adapters::sink::ChannelSink;
+use crate::ports::doubles::RecordingSink;
+use crate::ports::metric::MetricFrame;
 use crate::wire::{
     agent_to_server, AgentToServer, HeartbeatEvent, IngestMode, ProcessWatch, TelemetrySample,
 };
@@ -40,7 +43,7 @@ fn start(mode: IngestMode, capacity: usize) -> Harness {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let recorder = seen.clone();
     let task = tokio::spawn(run(
-        tx,
+        Arc::new(ChannelSink::new(tx)),
         "srv-1".to_string(),
         "sess-1".to_string(),
         knobs.clone(),
@@ -239,4 +242,74 @@ async fn a_full_channel_holds_the_loop_without_dropping_a_frame() {
     }
     assert_eq!(got, vec![1, 2, 3]);
     h.task.abort();
+}
+
+// ── the loop against the MetricSink double ──────────────────────────────────────────────────────
+
+/// The loop knows only the port: against a recording sink, `Active` publishes telemetry frames and
+/// `Ignore` heartbeats, nothing else, and what the sampler returned is what the sink gets.
+#[tokio::test(start_paused = true)]
+async fn the_loop_publishes_telemetry_and_heartbeat_frames_to_the_sink() {
+    let sink = Arc::new(RecordingSink::new());
+    let active = knobs(IngestMode::Active);
+    let task = tokio::spawn(run(
+        sink.clone(),
+        "srv-1".to_string(),
+        "sess-1".to_string(),
+        active.clone(),
+        |request: &SampleRequest<'_>| TelemetrySample {
+            seq: request.seq,
+            server_id: request.server_id.to_string(),
+            ..Default::default()
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    active
+        .ingest
+        .store(IngestMode::Ignore as i32, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(8)).await; // ticks 4 to 10 (t = 3..=9 s): the beat at 10
+    task.abort();
+    let frames = sink.taken();
+    let kinds: Vec<(&str, u64)> = frames
+        .iter()
+        .map(|f| match f {
+            MetricFrame::Telemetry(s) => ("telemetry", s.seq),
+            MetricFrame::Heartbeat(h) => ("heartbeat", h.seq),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("telemetry", 1),
+            ("telemetry", 2),
+            ("telemetry", 3),
+            ("heartbeat", 10)
+        ]
+    );
+    match &frames[0] {
+        MetricFrame::Telemetry(s) => assert_eq!(s.server_id, "srv-1"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A sink that closes ends the loop at the first frame it refuses (not one tick later), and the
+/// loop does not publish again after that.
+#[tokio::test(start_paused = true)]
+async fn a_sink_that_closes_ends_the_loop_at_the_first_refused_frame() {
+    let sink = Arc::new(RecordingSink::closing_after(2));
+    let task = tokio::spawn(run(
+        sink.clone(),
+        "srv-1".to_string(),
+        "sess-1".to_string(),
+        knobs(IngestMode::Active),
+        |request: &SampleRequest<'_>| TelemetrySample {
+            seq: request.seq,
+            ..Default::default()
+        },
+    ));
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the loop ended")
+        .expect("without a panic");
+    assert_eq!(sink.taken().len(), 2);
 }

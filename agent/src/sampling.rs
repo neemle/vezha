@@ -1,21 +1,18 @@
 //! The 1 Hz sampling loop of a stream (VEZHA-208 S0): what `run_stream` spawned inline, as a function
-//! of its own.
+//! of its own, writing to the `MetricSink` port.
 //!
 //! Every second it reads the ingest mode the backend set. In `Active` mode it takes one telemetry
 //! sample (the sampler is a closure the caller gives: today `metrics::collect_telemetry_sample`) and
-//! sends it; in any other mode it sends a heartbeat every tenth second. It ends when the outbound
-//! channel is closed. The knobs are shared cells that the message loop updates (`PolicyUpdate`,
+//! publishes it; in any other mode it publishes a heartbeat every tenth second. It ends when the
+//! sink is closed. The knobs are shared cells that the message loop updates (`PolicyUpdate`,
 //! `ConfigUpdate`) and this loop reads on every tick.
 
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-
-use crate::wire::{
-    agent_to_server, AgentToServer, HeartbeatEvent, IngestMode, ProcessWatch, TelemetrySample,
-};
+use crate::ports::metric::{MetricFrame, MetricSink};
+use crate::wire::{HeartbeatEvent, IngestMode, ProcessWatch, TelemetrySample};
 
 /// The cells the message loop writes and this loop reads.
 #[derive(Clone)]
@@ -40,9 +37,9 @@ pub struct SampleRequest<'a> {
     pub features: &'a [i32],
 }
 
-/// Run the loop until the channel is closed.
+/// Run the loop until the sink is closed.
 pub async fn run(
-    tx: mpsc::Sender<AgentToServer>,
+    sink: Arc<dyn MetricSink>,
     server_id: String,
     session_id: String,
     knobs: LoopKnobs,
@@ -85,10 +82,8 @@ pub async fn run(
                 features: &active_features,
             });
 
-            if tx
-                .send(AgentToServer {
-                    payload: Some(agent_to_server::Payload::Telemetry(sample)),
-                })
+            if sink
+                .publish(MetricFrame::Telemetry(Box::new(sample)))
                 .await
                 .is_err()
             {
@@ -96,18 +91,13 @@ pub async fn run(
             }
         } else if seq.is_multiple_of(10) {
             // Heartbeat every 10 seconds in IGNORE mode
-            if tx
-                .send(AgentToServer {
-                    payload: Some(agent_to_server::Payload::Heartbeat(HeartbeatEvent {
-                        server_id: server_id.clone(),
-                        session_id: session_id.clone(),
-                        seq,
-                        timestamp: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
-                    })),
-                })
-                .await
-                .is_err()
-            {
+            let beat = HeartbeatEvent {
+                server_id: server_id.clone(),
+                session_id: session_id.clone(),
+                seq,
+                timestamp: Some(prost_types::Timestamp::from(std::time::SystemTime::now())),
+            };
+            if sink.publish(MetricFrame::Heartbeat(beat)).await.is_err() {
                 break;
             }
         }
