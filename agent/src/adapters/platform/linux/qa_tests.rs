@@ -109,7 +109,7 @@ fn damage(r: &mut Rng, text: &str) -> Vec<u8> {
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     for _ in 0..1 + r.below(5) {
         match r.below(9) {
-            0 | 1 | 2 => {
+            0..=2 => {
                 if !lines.is_empty() {
                     let i = r.below(lines.len());
                     let mut toks: Vec<String> =

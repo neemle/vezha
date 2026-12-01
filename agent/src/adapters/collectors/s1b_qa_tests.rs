@@ -1340,7 +1340,9 @@ fn qa_the_span_bounds_are_inclusive_at_both_ends() {
     assert!((secs - 300.0).abs() < 1e-9);
     // one nanosecond past it: a new baseline and no rate
     let t2 = t1 + MAX_SPAN;
-    assert!(p.exchange(t2 + MAX_SPAN + Duration::from_nanos(1), 4).is_none());
+    assert!(p
+        .exchange(t2 + MAX_SPAN + Duration::from_nanos(1), 4)
+        .is_none());
     // and 99.999999 ms after that: too close, no rate (the baseline stays)
     assert!(p.exchange(t2 + MAX_SPAN + MIN_SPAN, 5).is_none());
 }
