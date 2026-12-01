@@ -35,18 +35,10 @@ import {
 } from '../../core/models/alert-rule.model';
 import { Cluster, ClusterMember } from '../../core/models/cluster.model';
 import { NotificationChannel } from '../../core/models/notification.model';
+import { MetricPickerGroup } from '../../core/models/metric-catalog.model';
+import { MetricCatalog } from '../../core/services/metric-catalog.service';
 import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
 import { ALERT_OBJECT_CREATE_ROLES } from '../../core/utils/server-roles';
-
-interface MetricOption {
-  key: string;
-  label: string;
-}
-
-interface MetricGroup {
-  label: string;
-  metrics: MetricOption[];
-}
 
 interface RuleFormState {
   clusterId: string;
@@ -95,6 +87,7 @@ export class AlertRuleListComponent implements OnInit {
   private readonly authService = inject(AuthService);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
+  private readonly catalog = inject(MetricCatalog);
   private readonly destroyRef = inject(DestroyRef);
 
   readonly rules = signal<AlertRule[]>([]);
@@ -221,104 +214,25 @@ export class AlertRuleListComponent implements OnInit {
     return result;
   }
 
-  private static readonly HOST_METRIC_GROUPS: MetricGroup[] = [
-    {
-      label: 'CPU',
-      metrics: [
-        { key: 'cpu.total_pct', label: 'Total average (%)' },
-        { key: 'cpu.core_pct', label: 'Per-core usage (%)' },
-        { key: 'cpu.iowait_pct', label: 'I/O wait (%)' },
-        { key: 'cpu.core_iowait_pct', label: 'Per-core I/O wait (%)' },
-      ],
-    },
-    {
-      label: 'Memory',
-      metrics: [
-        { key: 'mem.ram_used_mib', label: 'RAM used (MiB)' },
-        { key: 'mem.ram_total_mib', label: 'RAM total (MiB)' },
-        { key: 'mem.free_mib', label: 'RAM free (MiB)' },
-        { key: 'mem.free_pct', label: 'RAM free (%)' },
-      ],
-    },
-    {
-      label: 'Network',
-      metrics: [
-        { key: 'net.rx_kib_s', label: 'Receive rate (KiB/s) — filter: {"iface":"eth0"}' },
-        { key: 'net.tx_kib_s', label: 'Transmit rate (KiB/s) — filter: {"iface":"eth0"}' },
-      ],
-    },
-    {
-      label: 'Disk',
-      metrics: [
-        { key: 'disk.read_iops', label: 'Read IOPS — filter: {"device":"sda"}' },
-        { key: 'disk.write_iops', label: 'Write IOPS — filter: {"device":"sda"}' },
-        { key: 'disk.read_kib_s', label: 'Read throughput (KiB/s)' },
-        { key: 'disk.write_kib_s', label: 'Write throughput (KiB/s)' },
-      ],
-    },
-    {
-      label: 'Filesystem',
-      metrics: [
-        { key: 'fs.total_mib', label: 'Total space (MiB) — filter: {"mount":"/"}' },
-        { key: 'fs.free_mib', label: 'Free space (MiB) — filter: {"mount":"/"}' },
-        { key: 'fs.free_pct', label: 'Free space (%) — filter: {"mount":"/"}' },
-      ],
-    },
-    {
-      label: 'SSL',
-      metrics: [
-        { key: 'ssl.days_until_expiry', label: 'Days until expiry (all certs)' },
-      ],
-    },
-    {
-      label: 'Web (720+)',
-      metrics: [
-        { key: 'web.requests_per_min', label: 'Requests per minute' },
-        { key: 'web.requests_per_sec', label: 'Requests per second' },
-        { key: 'web.error_rate_pct', label: 'Error rate (%)' },
-        { key: 'web.2xx_per_min', label: '2xx responses per minute' },
-        { key: 'web.3xx_per_min', label: '3xx responses per minute' },
-        { key: 'web.4xx_per_min', label: '4xx responses per minute' },
-        { key: 'web.5xx_per_min', label: '5xx responses per minute' },
-      ],
-    },
-    {
-      label: 'License',
-      metrics: [
-        { key: 'license.days_until_expiry', label: 'Days until expiry' },
-      ],
-    },
-  ];
-
-  private static readonly PROCESS_METRICS: MetricOption[] = [
-    { key: 'proc.cpu_pct', label: 'CPU (%)' },
-    { key: 'proc.rss_mib', label: 'RSS (MiB)' },
-    { key: 'proc.iowait_ticks', label: 'I/O wait (ticks/s, Linux)' },
-    { key: 'proc.read_kib_s', label: 'Disk read (KiB/s)' },
-    { key: 'proc.write_kib_s', label: 'Disk write (KiB/s)' },
-  ];
-
-  readonly metricGroups = computed<MetricGroup[]>(() => {
-    const favs = this.favorites();
-    const favGroups: MetricGroup[] = favs.map((f) => ({
+  /**
+   * The metric picker (VEZHA-208 S13a): the host groups come from the metric catalog, then a
+   * group per favourite process, then the generic process group (a favourite's rule filters by
+   * its command line, the generic one by the dimension filter).
+   */
+  readonly metricGroups = computed<MetricPickerGroup[]>(() => {
+    const processMetrics = this.catalog.processMetrics();
+    const favGroups: MetricPickerGroup[] = this.favorites().map((f) => ({
       label: `${f.displayName} (process)`,
-      metrics: AlertRuleListComponent.PROCESS_METRICS.map((m) => ({
+      metrics: processMetrics.map((m) => ({
         key: `${m.key}::${f.cmdlinePattern}`,
         label: `${f.displayName} ${m.label}`,
       })),
     }));
-    const genericGroup: MetricGroup = {
+    const genericGroup: MetricPickerGroup = {
       label: 'Process — other (720+)',
-      metrics: AlertRuleListComponent.PROCESS_METRICS.map((m) => ({
-        key: m.key,
-        label: m.label,
-      })),
+      metrics: processMetrics.map((m) => ({ key: m.key, label: m.label })),
     };
-    return [
-      ...AlertRuleListComponent.HOST_METRIC_GROUPS,
-      ...favGroups,
-      genericGroup,
-    ];
+    return [...this.catalog.alertPickerGroups(), ...favGroups, genericGroup];
   });
 
   groupFormState = { clusterId: '', name: '', cooldownSeconds: 300 };
@@ -339,12 +253,7 @@ export class AlertRuleListComponent implements OnInit {
   }
 
   getDimensionFilterHint(metricKey: string): string {
-    if (metricKey.startsWith('fs.')) return 'e.g. {"mount":"/"}';
-    if (metricKey.startsWith('net.')) return 'e.g. {"iface":"eth0"}';
-    if (metricKey.startsWith('disk.')) return 'e.g. {"device":"sda"}';
-    if (metricKey.startsWith('cpu.core')) return 'e.g. {"core":"0"}';
-    if (metricKey.startsWith('web.')) return 'e.g. {"vhost":"example.com"}';
-    return 'e.g. {"exe":"/usr/sbin/mysqld"}';
+    return this.catalog.dimensionFilterHint(metricKey);
   }
 
   getMemberName(userId: string): string {

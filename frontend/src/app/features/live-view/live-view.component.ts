@@ -24,7 +24,8 @@ import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { ThemeService } from '../../core/services/theme.service';
 import { Server } from '../../core/models/server.model';
-import { ChartGroupDef, resolveChartGroups } from '../../core/models/chart-groups';
+import { ChartGroupDef } from '../../core/models/chart-groups';
+import { MetricCatalog } from '../../core/services/metric-catalog.service';
 
 Chart.register(...registerables);
 
@@ -77,6 +78,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   private readonly serverService = inject(ServerService);
   private readonly clusterService = inject(ClusterService);
   private readonly themeService = inject(ThemeService);
+  private readonly catalog = inject(MetricCatalog);
   private readonly zone = inject(NgZone);
 
   readonly clusterId = input.required<string>();
@@ -145,7 +147,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
         this.clusterService.getById(server.clusterId).subscribe({
           next: (cluster) => {
             this.maxPoints.set(10 * cluster.offlineThresholdSeconds);
-            this.activeGroups.set(resolveChartGroups(cluster.selectedCharts));
+            this.activeGroups.set(this.catalog.resolveChartGroups(cluster.selectedCharts));
 
             setTimeout(() => {
               this.initCharts();
@@ -156,7 +158,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
           },
           error: () => {
             // Fallback to defaults if cluster fetch fails
-            this.activeGroups.set(resolveChartGroups(null));
+            this.activeGroups.set(this.catalog.resolveChartGroups(null));
             setTimeout(() => {
               this.initCharts();
               if (server.ingestMode === 'Active') {
