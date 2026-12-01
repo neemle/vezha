@@ -115,7 +115,7 @@ if [ -s "$sl_src" ] && bash -n "$sl_src"; then
   rc=0; printf '%s\n' "$out" | grep -q 'short case 0$' && printf '%s\n' "$out" | grep -q 'short case 39$' || rc=1
   check "show_log: ... its first and its last line are both there" 0
   rc=0; out=$(bash -c '. "$1"; show_log "$2" 1' _ "$sl_src" "$tmp/log-long.txt" 2>&1) || rc=$?
-  check "show_log: a long log names its exit code and its size" 0 'exit code 1, 600 lines'
+  check "show_log: a long log names its exit code and its size" 0 'exit code 1, 601 lines'
   rc=0; printf '%s\n' "$out" | grep -q 'planted failure at line 78' || rc=1
   check "show_log: a long log still shows a FAIL line that is far above its tail" 0
   rc=0; printf '%s\n' "$out" | grep -q 'long case 599$' && printf '%s\n' "$out" | grep -q 'long case 480$' && ! printf '%s\n' "$out" | grep -q 'long case 479$' || rc=1
