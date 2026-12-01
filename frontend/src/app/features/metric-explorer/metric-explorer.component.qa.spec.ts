@@ -218,6 +218,30 @@ describe('MetricExplorerComponent (QA)', () => {
       expect(slow.observed).toBe(false);
     });
 
+    it('drops the late answer of the old server when the new one has no history and so starts no load of its own', async () => {
+      const slow = new Subject<HistoricalMetricsResponse>();
+      serverSvc['getHistoricalMetrics'].mockReset().mockReturnValueOnce(of(history(rows(['cpu.total_pct'])))).mockReturnValueOnce(slow).mockReturnValue(NEVER);
+      await open();
+      fixture.componentInstance.load();
+      serverSvc['getMetricsRange'].mockReturnValue(of({ earliest: null, latest: null }));
+      fixture.componentRef.setInput('serverId', 's2');
+      await settle();
+      expect(slow.observed).toBe(false);
+      slow.next(history(rows(['old.server_key'])));
+      await settle();
+      expect(fixture.componentInstance.availableKeys()).toEqual([]);
+      expect(fixture.componentInstance.dataset()).toBeNull();
+    });
+
+    it('cancels the server and range requests in flight when the page is destroyed', async () => {
+      const meta = new Subject<Server>();
+      serverSvc['getById'].mockReturnValue(meta);
+      await open();
+      expect(meta.observed).toBe(true);
+      fixture.destroy();
+      expect(meta.observed).toBe(false);
+    });
+
     it('leaves no subscription, no chart and no late write behind when the page is destroyed', async () => {
       const slow = new Subject<HistoricalMetricsResponse>();
       serverSvc['getHistoricalMetrics'].mockReset().mockReturnValueOnce(of(history(rows(['cpu.total_pct'])))).mockReturnValueOnce(slow).mockReturnValue(NEVER);
