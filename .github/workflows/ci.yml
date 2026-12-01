@@ -206,6 +206,12 @@ jobs:
         timeout-minutes: 5
         run: bash scripts/ci/test-adapter-smtp-deps.sh
 
+      # VEZHA-208 S7a: the self-test of the HTTP notification adapter's dependency and safety guard (item 15 of check-ci-guards.sh holds the step;
+      # the timeout is set from the measurement in rust-backend/TESTING.md, section VEZHA-208 S7a, with the 3x rule).
+      - name: Notify HTTP adapter dependency guard self-test
+        timeout-minutes: 5
+        run: bash scripts/ci/test-adapter-notify-http-deps.sh
+
       - name: Conformance guard self-test
         timeout-minutes: 3
         run: bash scripts/ci/test-conformance-changes.sh
