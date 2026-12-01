@@ -22,6 +22,9 @@ use crate::client_tests::{
 use crate::ssrf::{BlockClass, Cidr, HttpPolicy, check_url, classify_ip};
 use crate::stub::{Reply, Stub};
 
+/// The tests that install a capturing tracing subscriber (this file's and `client_tests`') hold this one at a time.
+pub(crate) static CAPTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Want {
     Refused,
@@ -949,6 +952,7 @@ async fn qa_slowloris_header_floods_and_endless_informational_answers() {
 #[tokio::test]
 async fn qa_no_canary_in_any_error_debug_or_trace_log_on_any_failure_path_of_any_channel() {
     const CANARY: &str = "CANARY7f3a91";
+    let _serial = CAPTURE_LOCK.lock().await;
     let capture = Capture(Arc::new(Mutex::new(Vec::new())));
     let subscriber = tracing_subscriber::fmt()
         .with_writer({
@@ -1267,5 +1271,161 @@ async fn qa_template_hostile_values_cannot_change_the_shape_of_the_document() {
         stub.requests().len(),
         9,
         "every hostile message was delivered"
+    );
+}
+
+#[tokio::test]
+async fn qa_documented_limits_hold_at_the_edge_for_pagerduty_and_twilio() {
+    // two plants (the PagerDuty dedup_key 255 -> 256, the Twilio body 600 -> 6000) survived the author's suite
+    let stub = Stub::always(Reply::ok("{}")).await;
+    let channels = all_channels_at(
+        Arc::new(HttpClient::new(HttpPolicy::local_test())),
+        Arc::new(ManualClock::at_unix(1_798_761_600)),
+        &endpoints(&stub),
+    );
+    let pagerduty = channels
+        .iter()
+        .find(|c| c.kind() == "pagerduty")
+        .expect("pagerduty")
+        .clone();
+    let twilio = channels
+        .iter()
+        .find(|c| c.kind() == "twilio")
+        .expect("twilio")
+        .clone();
+    let fx = fixtures(&stub);
+    let config_of = |kind: &str| {
+        fx.iter()
+            .find(|f| f.kind == kind)
+            .expect("fixture")
+            .valid
+            .clone()
+    };
+    for len in [254usize, 255, 256, 257] {
+        let mut m = sample_message(Severity::Critical);
+        m.dedupe_key = "k".repeat(len);
+        pagerduty
+            .send(&config_of("pagerduty"), &m, limits())
+            .await
+            .expect("delivered");
+        let sent = stub.requests().pop().expect("request");
+        let v: serde_json::Value = serde_json::from_slice(&sent.body).expect("json");
+        let key = v["dedup_key"].as_str().expect("dedup_key");
+        // PagerDuty's limit is 255 characters: a key that fits is kept, a longer one becomes its 64-character hash
+        assert_eq!(key.len(), if len <= 255 { len } else { 64 }, "key of {len}");
+    }
+    let mut m = sample_message(Severity::Critical);
+    m.body = "x".repeat(5000);
+    twilio
+        .send(&config_of("twilio"), &m, limits())
+        .await
+        .expect("delivered");
+    let sent = stub.requests().pop().expect("request");
+    let url = Url::parse(&format!("http://x/?{}", sent.text())).expect("form");
+    let body = url
+        .query_pairs()
+        .find(|(k, _)| k == "Body")
+        .expect("Body")
+        .1
+        .to_string();
+    assert!(
+        body.chars().count() <= 600,
+        "{} characters",
+        body.chars().count()
+    );
+    assert!(body.chars().count() >= 590, "cut, not emptied");
+}
+
+#[tokio::test]
+async fn qa_the_cap_is_exact_for_a_body_without_a_declared_length() {
+    // a plant that let ONE byte past the cap while streaming survived the author's suite (declared lengths are checked first, and the
+    // endless body trips any cap): the cap is exact for an undeclared body, read to the end of the connection and chunked
+    let cap = HttpPolicy::strict().max_response_bytes();
+    let client = HttpClient::new(HttpPolicy::local_test());
+    for (len, fits) in [
+        (cap - 1, true),
+        (cap, true),
+        (cap + 1, false),
+        (cap + 2, false),
+    ] {
+        for chunked in [false, true] {
+            let (addr, _, _t) = raw_server(move |mut s| {
+                Box::pin(async move {
+                    let _ = read_head(&mut s).await;
+                    let body = vec![b'q'; len];
+                    if chunked {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                            .await;
+                        for piece in body.chunks(1000) {
+                            let _ = s.write_all(format!("{:x}\r\n", piece.len()).as_bytes()).await;
+                            let _ = s.write_all(piece).await;
+                            let _ = s.write_all(b"\r\n").await;
+                        }
+                        let _ = s.write_all(b"0\r\n\r\n").await;
+                    } else {
+                        let _ = s
+                            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = s.write_all(&body).await;
+                    }
+                    let _ = s.shutdown().await;
+                })
+            })
+            .await;
+            let got = client
+                .exchange(post(local_url(addr, "/")), quick(3000))
+                .await;
+            if fits {
+                assert_eq!(
+                    got.expect("fits").body.len(),
+                    len,
+                    "len {len} chunked {chunked}"
+                );
+            } else {
+                assert_eq!(
+                    got.expect_err("over the cap").kind,
+                    ChannelErrorKind::ResponseTooLarge,
+                    "len {len} chunked {chunked}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qa_webhook_signature_known_answers_from_an_independent_implementation() {
+    // computed with Python's hmac / hashlib (outside this code base): HMAC-SHA256 over "<timestamp>.<body>", hex
+    use crate::channels::webhook::sign;
+    let cases: &[(&str, i64, &[u8], &str)] = &[
+        (
+            "0123456789abcdef0123456789abcdef",
+            1_798_761_600,
+            br#"{"a":1}"#,
+            "7507f7ae780b6afbae756a89ff7fa004c41cb167082005263548246ce8aa151b",
+        ),
+        (
+            "kkkkkkkkkkkkkkkk",
+            0,
+            b"",
+            "ebac77380a421376b9a6f1792d4339f5d34a256efbdcfd07f7a4f92fa274ab29",
+        ),
+        (
+            "s\u{e9}cret-not-asciis\u{e9}cret-not-ascii",
+            1,
+            b"x\ny",
+            "b926b4ea3d836719a7dc287d8da2bc2e083dc81b885948762d9c773af0a225a5",
+        ),
+    ];
+    for (key, ts, body, hex) in cases {
+        assert_eq!(
+            sign(key, *ts, body).expect("a signature"),
+            format!("sha256={hex}")
+        );
+    }
+    // the timestamp is part of the message: the same body at another moment signs differently
+    assert_ne!(
+        sign("kkkkkkkkkkkkkkkk", 1, b"x").expect("sig"),
+        sign("kkkkkkkkkkkkkkkk", 2, b"x").expect("sig")
     );
 }

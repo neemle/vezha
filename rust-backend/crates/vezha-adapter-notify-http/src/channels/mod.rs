@@ -30,7 +30,7 @@ mod pushover;
 mod rocketchat;
 mod slack;
 mod twilio;
-mod webhook;
+pub(crate) mod webhook;
 
 #[cfg(test)]
 mod tests;

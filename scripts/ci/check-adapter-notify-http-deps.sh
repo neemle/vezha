@@ -417,8 +417,21 @@ for path, code in src_code.items():
     for m in re.finditer(r"(#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w*_tests|tests|stub)\s*;", code):
         if not m.group(1):
             violation(f"{rel}: the module {m.group(2)} is declared without #[cfg(test)]: it would be compiled into the crate and skip this scan as a test file")
+    # QA (VEZHA-208 S7a): an INLINE module with a test-looking name (`mod x_tests { mod real; }`) loads `src/x_tests/real.rs`, which the file-name rule
+    # above would exempt as a test file, into the production build
+    for m in re.finditer(r"(#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*)?(?:pub(?:\([^)]*\))?\s+)?\bmod\s+(\w*_tests|tests|stub)\s*\{", code):
+        if not m.group(1):
+            violation(f"{rel}: the inline module {m.group(2)} is declared without #[cfg(test)]: the files under it would be compiled into the crate and skip this scan as test files")
     if is_test_file:
         continue
+    # QA: an alias or a glob import hides the names the rules above look for (`use reqwest::redirect::Policy as P;` then `P::limited(5)`;
+    # `use std::*;` then `process::Command`); the crate spells every name it uses
+    if re.search(r"\breqwest\s*::[^;]*\bas\s+\w+", code):
+        violation(f"{rel}: a `use reqwest::.. as ..` alias hides the client's names from the rules of this check (write the name as it is)")
+    if re.search(r"\btype\s+\w+\s*=\s*(?:reqwest\s*::\s*)?Client(?:Builder)?\b", code):
+        violation(f"{rel}: a type alias of the HTTP client hides `Client::builder()` from the one-client rule (the one client is built in src/client.rs by its own name)")
+    if re.search(r"\buse\s+(?:::)?(?:std|core|tokio|reqwest)\s*::\s*(?:\*|\{[^}]*\*[^}]*\})", code) or re.search(r"\buse\s+(?:::)?(?:std|core|tokio|reqwest)\s*::[^;]*::\s*\*\s*;", code):
+        violation(f"{rel}: a glob import of std / tokio / reqwest hides the names the rules of this check look for (name what is used)")
     for needle in ("std::env", "env::var", "std::fs", "std::process", "tokio::fs", "tokio::process", "std::io::stderr", "std::io::stdout", "stderr()", "stdout()"):
         if needle in code:
             violation(f"{rel} says '{needle}': the adapter reads no environment, file or process of its own and writes no stream of its own (the composition root passes the policy in)")
@@ -426,7 +439,7 @@ for path, code in src_code.items():
         violation(f"{rel}: a brace import of std::fs / env / process hides the name this check looks for")
     if "tokio::net" in code and inner != "src/resolver.rs":
         violation(f"{rel} says 'tokio::net': the system name lookup is src/resolver.rs's alone")
-    for needle in ("println!", "eprintln!", "dbg!"):
+    for needle in ("println!", "eprintln!", "dbg!", "print!", "eprint!"):
         if needle in code:
             violation(f"{rel} says '{needle}': the adapter logs through tracing, and the one call is pinned")
     if re.search(r"\b\w*span\s*!", code) or re.search(r"#\s*\[\s*(?:tracing\s*::\s*)?instrument\b", code):

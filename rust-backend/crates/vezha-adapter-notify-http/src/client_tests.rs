@@ -758,6 +758,9 @@ impl io::Write for Capture {
 
 #[tokio::test]
 async fn a_failed_delivery_logs_a_class_and_a_status_and_no_secret_no_url_no_reply_text() {
+    // QA: the two log-capturing tests run one at a time (tracing's global callsite-interest bookkeeping lost the capture of one of
+    // them now and then when both ran in parallel: 1 run in 10 of the whole crate failed here)
+    let _serial = crate::qa_tests::CAPTURE_LOCK.lock().await;
     let stub = Stub::scripted(echoing()).await;
     let capture = Capture(Arc::new(Mutex::new(Vec::new())));
     let subscriber = tracing_subscriber::fmt()
@@ -769,6 +772,7 @@ async fn a_failed_delivery_logs_a_class_and_a_status_and_no_secret_no_url_no_rep
         .without_time()
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
 
     let client = Arc::new(HttpClient::new(HttpPolicy::local_test()));
     let channels = all_channels_at(

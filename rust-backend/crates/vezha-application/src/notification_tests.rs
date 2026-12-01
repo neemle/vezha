@@ -90,6 +90,25 @@ fn a_send_with_an_invalid_config_sends_nothing_and_a_queued_failure_is_one_shot(
         block_on(c.send(&valid(), &m, CONTRACT_LIMITS)).is_ok(),
         "the failure was one shot"
     );
+
+    // several queued failures come out first in first out (a plant that took the LAST one survived the first version of this test)
+    c.fail_next(unavailable_error());
+    c.fail_next(ChannelError::new(ChannelErrorKind::Rejected, "second"));
+    let kinds: Vec<_> = (0..3)
+        .map(|_| {
+            block_on(c.send(&valid(), &m, CONTRACT_LIMITS))
+                .err()
+                .map(|e| e.kind)
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            Some(ChannelErrorKind::Unavailable),
+            Some(ChannelErrorKind::Rejected),
+            None
+        ]
+    );
 }
 
 #[test]
@@ -213,6 +232,12 @@ fn the_registry_finds_by_kind_and_refuses_two_of_one_kind() {
         "an exact match: the spelling is the caller's"
     );
     assert!(registry.get("gamma").is_none());
+    assert!(
+        registry.get("betax").is_none()
+            && registry.get("bet").is_none()
+            && registry.get("").is_none(),
+        "a kind is matched whole, not by prefix"
+    );
     let twin: Arc<dyn NotificationChannel> = Arc::new(RecordingChannel::new("alpha", &["y"]));
     let err = ChannelRegistry::new(vec![a, twin])
         .err()
@@ -244,6 +269,8 @@ enum Flaw {
     BadKind,
     /// a reply body in the detail.
     LongDetail,
+    /// a send with an invalid config fails with another class than the validation says (the suite must compare them).
+    SendFailsDifferently,
 }
 
 #[async_trait]
@@ -280,6 +307,9 @@ impl NotificationChannel for Mutant {
                     format!("could not reach {}", config.get("url").unwrap_or("")),
                 ));
             }
+            Flaw::SendFailsDifferently if self.inner.validate_config(config).is_err() => {
+                return Err(ChannelError::new(ChannelErrorKind::Rejected, "x"));
+            }
             Flaw::RefusesLongBody if message.body.len() > 100_000 => {
                 return Err(ChannelError::new(ChannelErrorKind::Rejected, "too long"));
             }
@@ -308,6 +338,7 @@ fn the_validation_suite_fails_on_a_channel_that_does_not_validate_or_names_itsel
         Flaw::SendSkipsValidation,
         Flaw::AcceptsAnything,
         Flaw::BadKind,
+        Flaw::SendFailsDifferently,
     ] {
         let m = mutant(flaw);
         let said =

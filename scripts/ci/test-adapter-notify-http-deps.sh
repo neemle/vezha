@@ -406,6 +406,32 @@ reset
 printf 'fn t() { println!("x"); }\n' >>"$client"
 check "println in src" red "println!"
 reset
+printf 'fn t(u: &str) { print!("{u}"); }\n' >>"$client"
+check "print! in src (QA: only println!, eprintln! and dbg! were listed)" red "print!"
+reset
+printf 'fn t(u: &str) { eprint!("{u}"); }\n' >>"$client"
+check "eprint! in src" red "eprint!"
+reset
+printf 'use reqwest::redirect::Policy as P;\nfn t() { let _ = P::limited(9); }\n' >>"$client"
+check "a reqwest alias that hides Policy::limited (QA)" red "alias"
+reset
+printf 'use std::*;\nfn t() { let _ = process::Command::new("curl"); }\n' >>"$client"
+check "a glob import of std that hides process:: (QA)" red "glob import"
+reset
+printf 'type C = reqwest::Client;\nfn second() -> reqwest::Result<reqwest::Client> { C::builder().build() }\n' >>"$d/src/resolver.rs"
+check "a type alias of the client that hides a second Client::builder() (QA)" red "type alias"
+reset
+printf 'use tokio::net::*;\n' >>"$client"
+check "a glob import of tokio::net (QA)" red "glob import"
+reset
+printf 'mod real_tests {\n    pub(crate) mod real;\n}\n' >>"$client"
+mkdir -p "$d/src/real_tests"
+printf 'pub(crate) fn f() { let _ = std::process::Command::new("curl"); }\n' >"$d/src/real_tests/real.rs"
+check "an inline *_tests module declared without #[cfg(test)] whose file would skip the scan (QA)" red "inline module"
+reset
+printf '#[cfg(test)]\nmod inline_tests {\n    fn t() {}\n}\n' >>"$client"
+check "an inline *_tests module WITH #[cfg(test)] stays green (QA)" green
+reset
 printf 'fn t() { dbg!(1); }\n' >>"$client"
 check "dbg in src" red "dbg!"
 reset
