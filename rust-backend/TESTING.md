@@ -48566,3 +48566,150 @@ Wiring (same style as the adapter guards): `check-ci-guards.sh` item **13d** run
 * **Target directories**: `/target/r8agent-s0` (4.1 GB), `/target/r8agent-s0-old` (the old tree, 2.8 GB), `/target/r8agent-s0-arch` (65 MB): `cargo clean` of each, all gone. C: had 103 GB free at the end (the stop line is 40 GB).
 * **Temp files**: the job scripts, logs, section parts and the `.rs` assembly files of the scratchpad and three files in the shell's `/tmp` were deleted by explicit name. **Left (policy: no recursive `rm`)**: the scratchpad directory `s0/old/` (a `git archive` of `105e59ab`, `agent/` and `proto/`, about 1000 small files) under `C:\Users\pavel\AppData\Local\Temp\claude\2c2457fd28d076a8\c83bae05-aded-4ba2-8995-a79dbd2234be\scratchpad\s0\`: outside the repository, not tracked, safe to delete as a whole by the owner.
 * **Hook-blocked, and how it was met (none worked around)**: Bash commands with a heredoc into `cat`, a `sed` or `for` with a `$` in a quoted expression, and loops over the worktree ("command word is unresolved indirection", "too complex to verify"): redone with the file tools, a script file in the scratchpad, or plain separate commands.
+
+## VEZHA-208 S0 QA and TL review
+
+Independent QA and TL review of S0 (the section above) by a reviewer who did not write it. Reviewed: tip `4b939105` (six commits `105e59ab`..`4b939105` on `7a5f20c2`). **The branch named in the brief, `worktree-agent-a485b8588a63603dc`, still points at `7a5f20c2` (it is the harness branch of that worktree); the six commits are on `run8-agent-s0`, which that worktree has checked out.** This review is on `run8-agent-s0-qa`, cut from `4b939105`, commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing pushed, nothing under `stack/` or `.claude/`, no tracker ticket: `cbdc1342` (the guard), `c2676cf0` (the tests, the probe, `container_action`), the commit with the floor, and the one with this section. No port shape was changed (`ports/` is untouched); the one change to a handler is the small function `docker::container_action` (F-2).
+
+**Verdict: APPROVE WITH NOTES.** The pure-move claim holds (section 1: the 31 arms, the answers, the order of the sends, the spawns, the end of the stream; the only differences are one debug log line and a helper). The golden file is a valid characterization (same file, green on the old tree and on the tip) but weaker than its name: 5 of 10 plants on the OLD code survive it. The S0 tests as delivered let **20 of 43** independent plants of the new code live (the author reports 17 of 18 killed): 16 of 22 in the handlers, 4 in the wiring of `run_stream`. The QA round kills 13 of the 20 with seven tests (section 4); what stays alive is `run_stream`'s own wiring, `fs::arm`, the VNC input action and one equivalent mutant (F-3). The guard had nine shapes of violation it did not see and a self-test that failed one case in about 3000 matches: fixed (F-9, F-10). Two pre-existing defects the author named are real but small (F-5, F-6). The notes are the handover (section 9): do F-3 first in S1.
+
+### 1. The pure-move audit (old `stream.rs` at `7a5f20c2` against the new modules)
+
+Compared region by region (the old `serve_messages`, lines 496 to 979, against `adapters/commands/*`, `grpc/stream.rs`, `sampling.rs`):
+
+| Old arm (lines) | Types | Old outcome | New home | New outcome | Same? |
+|---|---|---|---|---|---|
+| 566-595 | TerminalStart/Stop, VncStart/Stop (`session_id` else command id; VNC `quality` 50, `fps` 10) | in line, no result | `session.rs` | `Done` | yes (`session_id_of` is `get().cloned().unwrap_or(command_id)`: an empty parameter stays empty, as before) |
+| 656-670 | DockerExecStart/Stop (`container_id` else "") | in line | `session.rs` | `Done` | yes |
+| 596-627, 628-655, 671-693 | DockerContainerStart/Stop/Restart, Logs (`tail` 1000), ImagePrune | spawn, send from the task; `success` / `error` | `docker.rs` | `Deferred(Some(..))`, `succeeded` / `failed` | yes (`Container {action} successful`, `e.to_string()`) |
+| 694-746 | UpgradeAgent | spawn; the parameters read before the spawn | `upgrade.rs` | `Deferred`, parameters read in `handle` | yes (the `warn!` text moved verbatim) |
+| 747-831 | WebForensicStart/Status/Fetch/Delete | spawn (Start, Fetch also `spawn_blocking`), `success=true`, the JSON as output | `forensics.rs` | `Deferred` | yes (`days` 7, `max_bytes` 256 KiB) |
+| 832-918 | DirWatchList/Get/Delete/ResetBaseline, DirSnapshotList/RunNow, DirDiffStatus/Delete | in line (`send_cmd_json`) | `dirwatch.rs` | `Reply` | yes |
+| 842-858, 879-891, 897-913 | DirWatchSet, DirDiffStart, DirDiffFetch | spawn + `spawn_blocking`; a join error is `{"error": ..}` | `dirwatch.rs` | `Deferred`, `join_error` | yes |
+| 919-939 | FsList/Stat/Read, McpProbe | spawn; `handle_command_async(&startup, cmd)`, nothing sent for `None` | `fs.rs` | `Deferred(Option)` | yes |
+| 940 | the other 8 types and any unknown value | `_ => {}`, no answer | no handler claims it | `Unhandled`, no answer | yes |
+| 943-963 | TerminalData (Data, Resize rows 24 / cols 80), VncData (Input) | in line | `SessionHandler::session_frame` | in line | yes |
+| 964-978 | SessionEvicted; the end of the stream | `stop_all` of terminal then VNC, `Evicted` / `Closed` | `commands.stop_all()` (the registry runs the handlers in order, only `session` acts) | same order | yes |
+
+The 31 claimed types are exactly the 31 match arms of the old code (counted from the old text, not from the author's table). **Differences found, all judged harmless:** (a) the registry logs `command routed` (family, id) at DEBUG; the INFO line `Command received` is the old one; (b) `fs::arm` is `follow` then `pin_startup`, the old order and place (before `serve_messages`); (c) `seq % 10 == 0` is `seq.is_multiple_of(10)`; (d) `main.rs` lists the modules in rustfmt order; (e) `grpc::proto` is `pub(crate) use crate::wire as proto` (every path of the transport and of the `cfg(windows)` code resolves as before); (f) the test builders start the ingest cell at `Active`, the old golden builder at 0 (the loop only stores into it).
+**Reply against Deferred.** A `Reply` is sent before the next frame is read, a `Deferred` is spawned before it, both exactly where the old arms did it, so per command nothing changed; a reply cannot be dropped (`Done` / `Unhandled` / `None` are the only silent outcomes and each is a test) or reordered by the split (plants B1, B2, B7 and B0 below). Replies of different commands may arrive in any order when one is deferred, as before; the golden table sorts them by id and does not pin this, `executor_tests` do. **Non-`Send` futures.** Proved, not assumed: at `7a5f20c2` a compile probe that requires `serve_messages(..)` to be `Send` fails ("future returned by `serve_messages` is not `Send` .. `Box<dyn Error>` used across an await"); the only caller awaits it in a `select!` (`main.rs`), nothing spawns it. `LocalBoxFuture` for the command port adds no restriction the old loop did not have; the deferred work and the metric port are `Send` because they are spawned. Sound.
+
+### 2. Golden integrity
+
+* **Same file, byte-compared.** The tip's `dispatch_golden_tests.rs` against `105e59ab`: the differences are the `session()` builder and its imports, the `stty size` line and the `late9` assertion (the two later assertions), nothing else.
+* **Run against the old code.** The final golden file with the old `session()` put back, in a `git archive` of `105e59ab` (the old production `stream.rs`): **9 of 9, three runs**; on the tip 9 of 9 (a full 817 run, below). The first version of the file (`105e59ab` as committed): 9 of 9 on the old tree.
+* **Plants on the old tree (10 plus a control, golden filter only).** Killed: `tail` renamed, `from_ts` read from `to_ts`, `TerminalStop` starting a session, `FsRead` unclaimed, terminal resize rows and columns swapped. **Survived: a container Stop run as start, `DirWatchDelete` calling the getter, the forensic `days` default 7 to 8, no VNC `stop_all` on eviction, VNC input handled for every action but Input.** The table cannot tell two functions that refuse an input in the same words and observes no default; that is the reason for the QA tests of section 4. (The same plants on the new code live in the table below: the characterization is as strong as it was on the old code, no stronger.)
+* **Tautologies.** None in the assertions (each needs a real answer). Over-claims: `an_eviction_stops_the_registered_sessions_without_a_notice` cannot observe the stop (it checks that `Started` came and `Stopped` did not); `image_prune_is_answered..` returns at once on a host with a container engine, i.e. on the hosted `ubuntu-latest` runner, where it counts as a pass and runs nothing; the results are sorted by command id, so order is not pinned there.
+
+### 3. The plants (single-line mutations, one at a time, the whole agent suite each, `RUST_TEST_THREADS=6`, four copies of the tip with own target directories; negative control = the unmutated tree, positive controls = a plant known to die)
+
+Controls: the unmutated tree 817 of 817 in each of the four batches (and 824 of 824 with the QA tests); positive controls `B0` (a `Deferred` never spawned: 8 tests red, in three batches) and `C0` (the sample interval 2 s: 6 red). First round on `4b939105` (43 plants, `C10` did not compile and was redone as `C10b`); second round on the QA tree (the survivors, and `A23`).
+
+| id | mutation | round 1 (S0 tests) | round 2 (with the QA tests) |
+|---|---|---|---|
+| B0 | a `Deferred` is dropped, never spawned (control) | killed (8) | killed (8) |
+| B1 | a `Reply` is sent twice | killed (golden table, silent types, 3 executor tests) | |
+| B2 | a `Deferred` is awaited in line | killed (`executor_tests::deferred_work_runs_apart..`) | |
+| B3 | no `stop_all` when the stream closes | killed (`executor_tests`) | |
+| B4 | no `stop_all` on eviction | killed (`executor_tests`) | |
+| B6 | terminal data frames dropped | killed (golden terminal, `executor_tests`) | |
+| B7 | an unhandled command answered with an empty result | killed (golden silent, `executor_tests`, `mcp_tests`) | |
+| B8 | `run_stream`'s sampler closure swaps `topn` and `entry_limit` | **survived** | survived (F-3) |
+| B9 | `run_stream` wires the entry-limit knob to the top-N cell | **survived** | survived (F-3) |
+| B10 | `run_stream` never starts the sampling loop | **survived** | survived (F-3) |
+| B11 | `run_stream` does not call `fs::arm` | **survived** | survived (F-3) |
+| A1 | `VncStop` stops a terminal session | killed (golden VNC test) | |
+| A2 | `DockerExecStop` stops a VNC session | **survived** | killed (`qa_docker_exec_stop_ends_a_terminal_session`) |
+| A3 | a container Stop is run as start | **survived** | killed (`qa_a_container_command_asks_the_engine..`) |
+| A4 | the docker handler no longer claims `DockerImagePrune` | killed (3 tests) | |
+| A5 | logs `tail` default 1000 to 500 | **survived** | killed (`qa_the_defaults..`) |
+| A6 | forensic `days` default 7 to 8 | **survived** | killed |
+| A7 | forensic `max_bytes` default 256 KiB to 256000 | **survived** | killed |
+| A8 | `DirWatchDelete` calls the getter | **survived** | killed (`qa_the_in_line_integrity_commands..`) |
+| A9 | `DirSnapshotRunNow` calls the snapshot list | **survived** | killed (same test) |
+| A10 | `DirDiffFetch` ignores the offset | **survived** | killed (`qa_the_parameters_of_the_upgrade..`) |
+| A11 | `DirWatchSet` swaps includes and excludes | **survived** | killed (same) |
+| A12 | the upgrade reads the checksum from the signature parameter | **survived** | killed (same) |
+| A13 | `fs::arm` does not follow `agent.toml` | **survived** | survived (F-3, not testable: process-wide state) |
+| A14 | docker exec reads `container` instead of `container_id` | **survived** | killed (`qa_a_valid_container_id..`, runs where no engine is; the pin of the same name in `qa_the_parameters..` covers a host that has one) |
+| A15 | VNC `fps` default 10 to 11 | **survived** | killed (`qa_the_defaults..`) |
+| A16 | VNC input handled for every action but Input | **survived** | survived (needs a desktop) |
+| A17 | `SessionHandler::stop_all` without the VNC half | **survived** | killed (`qa_stop_all_ends_the_terminal_and_the_vnc_sessions`) |
+| A18 | terminal resize swaps rows and columns | killed (golden `stty size`) | |
+| A19 | the forensics handler not registered | killed (4 tests) | |
+| A20 | `failed()` answers `success = true` | killed (4 tests) | |
+| A21 | `json_result` drops the document | killed (4 tests) | |
+| A22 | the registry searches in reverse (equivalent: each type has one claimant) | survived | survived (expected) |
+| A23 | `SessionHandler::stop_all` without the terminal half (new) | | killed (the stop_all test) |
+| C0 | sample interval 1 s to 2 s (control) | killed (6) | |
+| C1 | heartbeat every 11th tick | killed | |
+| C2 | `seq` starts at 2 | killed | |
+| C3 | an unknown mode read as `Active` | killed | |
+| C4 | top-N read from the entry-limit cell | killed (1: `the_sampler_gets_the_knobs..`) | |
+| C5 | the loop ends on a successful publish | killed (7) | |
+| C6 | the sink drops backpressure (`try_send`: a full channel ends the loop) | killed (1: `a_full_channel_holds_the_loop..`) | |
+| C7 | a heartbeat on every tick outside `Active` | killed | |
+| C8 | the heartbeat carries the session id as server id | killed (1) | |
+| C9 | the sampler gets no watches | killed (1) | |
+| C10b | the sampler gets no favourites | | killed |
+
+Tally: **round 1: 43 plants, 23 killed, 20 survived** (one of them equivalent); round 2: 13 of the 20 killed, 7 left: `A13`, `A16`, `A22` (equivalent), `B8` to `B11` (all re-run; `A14` was also run on the final tree with `DOCKER_HOST` set, which makes the run-time test skip itself: the pin test kills it). The sampling loop and the loop of `serve_messages` are well tested; the handlers' parameters and the wiring of `run_stream` were not.
+
+### 4. What the QA tests are (`adapters/commands/qa_tests.rs`, 7 tests; `grpc/stream/qa_probe_tests.rs`, 2 ignored probes)
+
+`qa_the_in_line_integrity_commands_call_the_function_of_their_name` (a well-formed id of a watch that does not exist makes `get`, `delete`, `reset` and `run_now` answer differently, the refused id of the golden table did not), `qa_a_container_command_asks_the_engine_for_the_action_of_its_name` (the mapping is now `docker::container_action`, a function of its own, three words), `qa_a_valid_container_id_reaches_the_subsystem_under_its_parameter_name` (skips itself where a container engine may be, like the golden prune test), `qa_stop_all_ends_the_terminal_and_the_vnc_sessions` and `qa_docker_exec_stop_ends_a_terminal_session` (real shell and VNC session through the registry, Unix), and two **text pins** of handler sources (`qa_the_defaults_of_the_optional_parameters..`, `qa_the_parameters_of_the_upgrade_and_the_watch_commands..`), in the manner of `upgrade/tests/ag6.rs`: the defaults, the wire names and the argument order of the upgrade, the watch set and the diff fetch cannot be observed without a daemon, a download, a desktop or a scan. They are weaker than a behaviour test and say so; a change of a default has to be made in the pin on purpose.
+
+### 5. The guard (`check-agent-ports.sh`, `test-agent-ports.sh`)
+
+* **Time.** The self-test of the author (97 cases): 44 s wall, 56 CPU s on the volume while four other builds ran; the 5 minutes of the step are 5.4x. With 126 cases (after this review): **66 s wall, 86 CPU s (user 41 + sys 45)** in a container on the volume, so the 5 minutes are 3.5x the CPU time and 4.5x the wall time, above the 3x rule (on a bind mount of the worktree, with four builds running, the same run took 2 min 51 s wall).
+* **Wiring.** `ci.yml` has the step "Agent ports dependency guard self-test" (`timeout-minutes: 5`, plain line `bash scripts/ci/test-agent-ports.sh`); `check-ci-guards.sh` OK (14 self-test steps of item 15, the new item 13d silent; its conformance check says SKIPPED in the container, which is not a git work tree, as before); the diff of `ci.yml` is that one step, **no `paths:` / `paths-ignore:` / `branches:` was added to any trigger** (the triggers are `push` on `**` without tags and `pull_request`, as before). `test-ci-guard-calls.sh`: 180 cases, 157 planted failures red, 0 unexpected (5 min 1 s on a loaded host); `test-toolchain-pin.sh`: 254 cases as expected (6 min 14 s).
+* **Holes** (38 probes, 5 of them controls, one violation each appended to a copy of the layer and run in the container's `mawk`, like CI: 26 were not caught as delivered, 20 of those are caught now, the 6 left are scope, or not a violation, see below). Not caught by the guard as delivered, **fixed in `cbdc1342`**: a `//` or `/*` inside a string literal (`"http://x"` hid the rest of the line, `"/*"` hid the rest of the FILE, in all three rules); a raw string `r#"//"#`; `use crate::*;` in ports, adapters and `stream.rs` (the subsystems are then named bare); `use super::process::docker;` in `ports/mod.rs` and `use super::grpc::..` in `adapters/mod.rs` (`super` is the crate root there; the guard only looked for `super::super`); `use tokio::{net::..}` / `std::{.., net::..}`; `use tonic as t;`; `#[cfg_attr(.., path = ..)]`; `#[path]` in `stream.rs`; a symlinked `.rs` file (`find -type f` skipped it). The comment stripper is now a character scanner (strings, raw strings, char literals, lifetimes, nested block comments); 29 new self-test cases (126), including the harmless shapes that must stay green. **Left (the guard says so in its header now; a `once_cell::Lazy` local was a probe of mine that is no violation without a `static`, which is refused):** `sampling.rs` and `wire.rs` are only checked for existence (a `crate::grpc` in the sampling loop is not seen: S1 puts the collectors there, extend rule 3 to it); `stream.rs` may name an adapter module other than the registry (`crate::adapters::commands::docker::DockerHandler`); `use ..::CommandType as X` hides the `CommandType::` check; `crate::wire` is generated into the same file as the gRPC client, so "no tonic in ports/" is true of the text and not of the dependency.
+* **F-10, a flake in the self-test.** `check()` used `printf '%s' "$out" | grep -qF -- "$needle"` under `set -o pipefail`: `grep -q` leaves at the first match, the `printf` still writing the second line gets SIGPIPE, the pipeline is a failure and the case "FAIL"s although the guard behaved. Measured on a trivial input: **1 in 3000** matches; the self-test has about 100 such checks, and one run on the loaded builder did fail a case that passed 25 of 25 times on its own. Fixed here with a here-string. **The same line is in seven sibling self-tests** (`test-domain-deps.sh`, `test-application-deps.sh`, `test-adapter-{postgres,nats,redis,keycloak,smtp}-deps.sh`): pre-existing, not touched here, a one-line follow-up for each.
+
+### 6. Floors, measured on fresh copies (`git archive` into an empty directory, every `.rs` touched after the copy, own target directory, image `vezha165-live:1`, Rust 1.100.0, `--network none`, `CARGO_HOME=/cargo-home`)
+
+| What | Result |
+|---|---|
+| agent tests, tip `4b939105` (`agent-tests.sh`, the gate) | **817 passed**, 0 failed, 1 ignored, 6 binaries, 349 s: the floor of `test-floor.txt` (817) |
+| agent tests, `c2676cf0` (the QA tests in) | **824 passed**, 0 failed, 3 ignored (the one that was there and the two probes), 6 binaries, 360 s: 7 above the floor, which the gate asks to raise (`agent 824` in `ci/baselines/test-floor.txt`, in the commit after it) |
+| agent clippy (`clippy-gate.sh agent`) | **25 in 19** (lint, file) groups = the baseline, no slack (226 s; the author's number, reproduced) |
+| agent rustfmt (`fmt-gate.sh agent`) | **1360 in 28** = the baseline, no slack (the new files, the QA ones included, are rustfmt-clean) |
+| arch gate (`arch-gate.sh`) | **1081 in 189** = the baseline, no slack |
+| backend plain tier | **untouched, not re-run**: `git diff 7a5f20c2 4b939105` has no file under `rust-backend/crates`, no lock, no manifest, no `proto/`, no `stack/`; the only `rust-backend` file is this document; the floor stays 3623 / 2071 |
+| `check-ci-guards.sh`, `check-agent-ports.sh`, `test-agent-ports.sh` (final tree) | OK, OK, OK (126 cases); `test-agent-tests.sh` (the self-test of the agent gate, against the new floor file) all cases as expected |
+
+### 7. Findings
+
+* **F-1 (verified, no action).** The move is pure: section 1.
+* **F-2 (MEDIUM, test gap, fixed).** 16 of 22 handler plants survived the S0 tests (section 3). Fixed by the QA tests (13 killed). One code change: the Start / Stop / Restart word mapping is `docker::container_action(CommandType) -> &'static str` instead of an inline `match`, the only way to pin a destructive mapping without a Docker daemon; the handler calls it, nothing else moved.
+* **F-3 (MEDIUM, open, for S1).** `run_stream` has no test and its wiring is the one place a plant lives (`B8` to `B11`, `A13`): the argument order of the sampler closure, which shared cell goes into which `LoopKnobs` field, whether the loop is started, whether `fs::arm` is called. The same four lines were untested before S0 (they were inline), so this is not a regression, but S0's own pitch was a testable seam. S1 should extract `fn loop_knobs(welcome, config) -> (LoopKnobs, ..)` and the sampler adapter into functions of their own and test them; `fs::arm` mutates process-wide state (`mcp::live`, `pin_startup`) and needs the S1 `ConfigStore` first.
+* **F-4 (INFO).** The golden file is as strong as the old code's observable behaviour allows, which is less than its name: section 2. Its README line "pins which command type is answered" is true; "pins how the wire parameters reach the subsystem" is true for the names that a refusal exposes.
+* **F-5 (LOW, pre-existing, real; no action in S0, a decision).** The eight command types the agent never answers. Verified at `7a5f20c2` (the same `_ => {}`) **and in the backend: no production code sends them.** `RESTART_SERVICE` / `START_SERVICE` / `STOP_SERVICE` (1, 10, 11) are cut off before the agent by `SERVICE_CONTROL_NOT_IMPLEMENTED = true` in `http/server_ops.rs` (VEZHA-198: the HTTP call answers 501 at once instead of waiting 30 s); `EXEC_SHELL`, `SSH_KEY_*`, `CERT_RENEW` (2, 5, 6, 7) appear only in `wire_conformance_tests.rs`. The author's "the backend waits 30 s per command" is true of the agent in isolation, not of the system today. Recommendation: leave the silence pinned; when the flag is flipped for service control, implement it (not an `unsupported_command` answer that the new flag would then have to undo); an `unsupported` answer for 2, 5, 6, 7 is a one-arm change if the backend ever starts sending them.
+* **F-6 (LOW to MEDIUM, pre-existing, real, open; measured).** A transport error ends `serve_messages` at the `?` without `stop_all` (the same line at `7a5f20c2`). **Measured** (`qa_probe_tests.rs`, real shell through the real handlers): after a clean close the shell is gone in 0.3 ms; after a transport error it lives until the idle sweeper of the terminal manager sees the closed channel, **59.99 s**. Not a permanent leak (the sweeper holds the sessions map until its next 60 s tick, then drops it and `PtySession::drop` kills the child), but a live shell with no one on it for up to a minute after every connection loss, on every host. The fix is three lines (`stop_all`, then return the error) and one assertion of `executor_tests` that flips from "not on an error" to "on an error"; it is not made here because it changes a behaviour the author pinned on purpose in a slice that is meant to move code only. Recommended for S1, with the probe (`cargo test qa_probe -- --ignored --nocapture --test-threads 1`; B then ends at once).
+* **F-7 (verified).** The non-`Send` decision: section 1.
+* **F-8 (verified).** Reply against Deferred: section 1.
+* **F-9 (MEDIUM, fixed).** Nine shapes the guard did not see: section 5.
+* **F-10 (MEDIUM for CI stability, fixed here, open in seven siblings).** The SIGPIPE flake: section 5.
+* **F-11 (LOW, fixed).** The comment of the new step in `ci.yml` said "97 cases measured 84 CPU seconds"; it says 126 cases and 86 CPU seconds now (a comment only: the step, its bound and its line are as they were; `check-ci-guards.sh` re-run).
+* **F-12 (INFO).** The branch of the brief is the harness branch: review and merge `run8-agent-s0` (plus `run8-agent-s0-qa` on top of it).
+
+### 8. What I did not verify
+
+* **`cfg(windows)` and macOS code was not compiled** (the image has the Linux target only; `--network none`; no `cargo check --target`). By reading: the new modules have no `cfg(target_os)` block; the only OS-gated items are tests (`#[cfg(unix)]` terminal tests, the Linux-only probe, `cfg!(windows)` in the prune test); every `grpc::proto` path resolves through the re-export. The `Agent tests (Windows)` job is skipped on pull requests and the macOS / Windows build jobs run only when the pull request touches the agent: **a push of the branch is the only real check of those two**.
+* `run_stream` itself (a live gRPC server), `DockerImagePrune` and valid container ids against a real engine, the upgrade against a download.
+* `actionlint`, and the self-tests in a real GitHub run.
+
+### 9. Handover for S1
+
+1. **First:** F-3 (the testable wiring of `run_stream`: knobs from the Welcome, the sampler adapter, `fs::arm` behind a port) and F-6 (stop the sessions on a transport error, flip the assertion, keep the probe).
+2. **Ports as they stand are fine for S1.** `Outcome::{Unhandled, Done, Reply, Deferred}` and `CommandExecutor` need no change for collectors, which are not commands; `MetricSink` is `Send` and is what a collector registry publishes to. The command port is `LocalBoxFuture` because `terminal/mod.rs` holds a `Box<dyn Error>` (not `Send`) across an await: if S1 ever needs to call the executor from a spawned task, change that module to `Box<dyn Error + Send + Sync>` first (the compile probe of section 1 shows the exact error).
+3. **Keep green:** the golden file, `executor_tests`, `adapters::commands::tests` and `qa_tests`, `sampling::tests`, the text pins of `ag6.rs`, `qa23_tests.rs`, `vezha61bq_tests.rs`, and the guard (126 cases). The QA tests' pins fail on purpose when a default or a wire name changes.
+4. **Guard:** extend rule 3 to `sampling.rs` (and to every collector module) when the collector port lands; decide whether `stream.rs` may name an adapter other than the registry; copy the here-string fix into the seven sibling self-tests.
+5. **Do not forget:** the `Agent tests (Windows)` job and the macOS build never ran this slice: push the branch before the merge and read both.
+
+### 10. Leftovers and cleanup
+
+* **Containers** (all `docker run --rm`, names `r8s0qa-*`; `docker ps -a` lists none of them): the tip tests, four plant workers (twice), the golden runs on the old tree, the guard probes, the self-tests of the guard and of `check-ci-guards.sh`, the floors. No `docker rm -f`, no volume or builder prune. The `vezha-shared-cargo` and `vezha165-target` volumes are shared and were only written under `/target/r8s0qa/`.
+* **Target directories**: `cargo clean --target-dir` of each of the eleven (`tip-t`, `g1-t`, `w1-t` to `w4-t`, `qa-t`, `fin-t`, `fin-c`, `fin-a`; 3.4 GiB each for the test builds): all removed. **Left (policy: no recursive `rm`)**: the nine source trees `/target/r8s0qa/{base,tip,g1,w1,w2,w3,w4,qa,fin}` (56 MB each, `git archive` extractions, plus the empty `*-t` directories), 500 MB in the `vezha165-target` volume, safe to delete as a whole by the owner. `C:` had 103 GB free before and after (the stop line is 40 GB).
+* **Temp files**: the tarballs, scripts, plant definitions, logs and result files of the private scratchpad directory `s0qa` were deleted file by file (`Remove-Item -LiteralPath`), then the empty directories; the probe is kept in the repository on purpose (`qa_probe_tests.rs`, ignored), the plants are described in section 3 and are not committed (the 45 definitions are single-line text substitutions, listed there).
+* **Hook interventions** (none worked around): a Bash command that wrote a heredoc into a file next to a `$(..)` loop, one that defined a shell function, and one that named `git` inside text handed to `docker` were refused as "too complex to verify": redone as script files written with the file tools and plain separate commands; a `sed` whose text contained the word `rm -rf` (in a path-free edit of my own script) was refused by the recursive-deletion guard (CRR-3) and redone with the edit tool. **Hook-blocked leftovers: the nine source trees above.**
