@@ -46,6 +46,7 @@ agent/src/adapters/collectors/qa_tests.rs
 agent/src/adapters/collectors/rate.rs
 agent/src/adapters/collectors/restart_tests.rs
 agent/src/adapters/collectors/run.rs
+agent/src/adapters/collectors/s1b_qa_tests.rs
 agent/src/adapters/collectors/services.rs
 agent/src/adapters/collectors/spec.rs
 agent/src/adapters/collectors/ssl.rs
@@ -67,6 +68,7 @@ agent/src/adapters/platform/linux.rs
 agent/src/adapters/platform/linux/breadth_tests.rs
 agent/src/adapters/platform/linux/diskstat.rs
 agent/src/adapters/platform/linux/network.rs
+agent/src/adapters/platform/linux/qa_tests.rs
 agent/src/adapters/platform/linux/sensors.rs
 agent/src/adapters/platform/linux/system.rs
 agent/src/adapters/platform/linux/tests.rs
