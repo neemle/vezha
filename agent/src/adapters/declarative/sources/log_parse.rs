@@ -61,6 +61,8 @@ struct Tail {
     skipping: bool,
     /// Lines skipped for length since the start.
     long_lines: u64,
+    /// Lines whose series did not fit the series cap since the previous run.
+    dropped: u64,
     last_run: Option<Instant>,
     totals: Vec<Totals>,
 }
@@ -109,7 +111,10 @@ impl LogSource {
             let labels = metric.labels_of(&caps);
             let totals = &mut tail.totals[i];
             if !totals.value.contains_key(&labels) && totals.value.len() >= self.series_cap {
-                continue; // a series over the budget: dropped
+                // a series over the budget: dropped, and counted (the `dropped_series` point of the
+                // run shows it: a label a remote party can vary fills the cap, QA round F-4)
+                tail.dropped += 1;
+                continue;
             }
             match metric.kind {
                 MetricKind::Gauge => {
@@ -295,6 +300,7 @@ impl Source for LogSource {
             }
             totals.interval.clear();
         }
+        em.dropped += std::mem::take(&mut tail.dropped) as usize;
         Ok(())
     }
 

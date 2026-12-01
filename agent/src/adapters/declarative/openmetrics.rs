@@ -232,7 +232,12 @@ pub fn parse(input: &[u8], limits: &Limits) -> Parsed {
             let mut words = comment.split_whitespace();
             if words.next() == Some("TYPE") {
                 if let (Some(name), Some(kind)) = (words.next(), words.next()) {
-                    builder.declare(name, kind_of(kind));
+                    // the families the TYPE lines declare are bounded like the samples: a body of
+                    // nothing but TYPE lines would take memory in proportion to its size (the operator
+                    // may allow 32 MiB), about 150 bytes a family (QA round, F-3)
+                    if builder.families.len() < limits.max_samples {
+                        builder.declare(name, kind_of(kind));
+                    }
                 }
             }
             continue;

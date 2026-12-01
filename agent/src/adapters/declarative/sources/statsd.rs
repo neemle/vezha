@@ -109,7 +109,8 @@ fn parse_line(line: &str, out: &mut Vec<Event>) -> bool {
                 _ => return false,
             }
         } else if let Some(t) = extra.strip_prefix('#') {
-            for tag in t.split(',').take(MAX_TAGS) {
+            // MAX_TAGS tags a line, however many `|#` sections it has (QA round F-6)
+            for tag in t.split(',').take(MAX_TAGS.saturating_sub(tags.len())) {
                 let (k, v) = tag.split_once(':').unwrap_or((tag, "true"));
                 if !k.is_empty() {
                     tags.push((k.to_string(), v.to_string()));
@@ -143,6 +144,11 @@ fn parse_line(line: &str, out: &mut Vec<Event>) -> bool {
             }
             if kind == Kind::Counter {
                 v /= rate;
+                // `@1e-308` scales a finite value to infinity: refused here, like an infinite value
+                // (QA round F-7: it would have poisoned the series for as long as it lived)
+                if !v.is_finite() {
+                    return false;
+                }
             }
             Event {
                 name: name.to_string(),
@@ -307,19 +313,19 @@ impl Aggregator {
         s.last_seen = self.seq;
         match event.kind {
             Kind::Counter => {
-                s.counter_total += event.value;
-                s.counter_interval += event.value;
+                add_finite(&mut s.counter_total, event.value);
+                add_finite(&mut s.counter_interval, event.value);
             }
             Kind::Gauge => {
                 if event.delta {
-                    s.gauge += event.value;
+                    add_finite(&mut s.gauge, event.value);
                 } else {
                     s.gauge = event.value;
                 }
             }
             Kind::Timer => {
                 s.timer_count += 1;
-                s.timer_sum += event.value;
+                add_finite(&mut s.timer_sum, event.value);
                 if s.timer.len() < TIMER_VALUES_CAP {
                     s.timer.push(event.value);
                 }
@@ -361,6 +367,15 @@ impl Aggregator {
         self.series
             .retain(|_, s| seq.saturating_sub(s.last_seen) <= IDLE_RUNS_BEFORE_FORGET);
         views
+    }
+}
+
+/// `total += value`, unless the sum would not be a finite number: two values of 1e308 must not turn a
+/// series into infinity for good (an infinite total is never emitted, and nothing brings it back).
+fn add_finite(total: &mut f64, value: f64) {
+    let sum = *total + value;
+    if sum.is_finite() {
+        *total = sum;
     }
 }
 

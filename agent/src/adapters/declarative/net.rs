@@ -104,10 +104,27 @@ pub fn is_loopback(url: &Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Open a file the operator named for reading, and only if it is a regular file. A FIFO opened for
+/// reading blocks until a writer comes (a secret file or a `/proc` file that is a FIFO would hold the
+/// worker thread for ever), so the open is non-blocking on Unix and the type is judged on the open file,
+/// not on a path that may change between a check and the open. A device, a directory or a socket is
+/// refused. `None` for any failure.
+pub fn open_regular_file(path: &str) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
 /// The secret in a file of the local configuration: at most 4 KiB, text, one line (the trailing line
 /// end is dropped), not empty, no control characters. The class `auth` on any failure.
 pub fn read_secret(path: &str) -> Result<String, NetError> {
-    let file = std::fs::File::open(path).map_err(|_| NetError("auth"))?;
+    let file = open_regular_file(path).ok_or(NetError("auth"))?;
     let mut bytes = Vec::new();
     file.take(MAX_SECRET_BYTES as u64 + 1)
         .read_to_end(&mut bytes)

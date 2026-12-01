@@ -26,6 +26,7 @@ use super::regex_metric::RegexMetric;
 use super::{Source, SourceError};
 use crate::adapters::declarative::binding::Plan;
 use crate::adapters::declarative::emit::{aggregate, apply_kind, Emitter, Groups, RateTracker};
+use crate::adapters::declarative::net::open_regular_file;
 
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 /// The most matches of one pattern read from a file.
@@ -46,13 +47,20 @@ const DENIED_PROC_FIRST: [&str; 13] = [
     "sysrq-trigger",
     "sched_debug",
 ];
-const DENIED_SYS_PREFIXES: [&str; 6] = [
+const DENIED_SYS_PREFIXES: [&str; 10] = [
     "/sys/kernel/debug",
     "/sys/kernel/security",
     "/sys/kernel/tracing",
     "/sys/firmware",
     "/sys/fs/bpf",
     "/sys/fs/selinux",
+    // QA round F-5: the identity of the machine (the serial number and the UUID of the board, the
+    // chassis and the product are root-only files of sysfs; `/sys/class/dmi` is a link to the second
+    // path) and the kernel's own addresses (`vmcoreinfo` holds the KASLR offset, `notes` the build id)
+    "/sys/class/dmi",
+    "/sys/devices/virtual/dmi",
+    "/sys/kernel/vmcoreinfo",
+    "/sys/kernel/notes",
 ];
 
 /// The rule for a path that a definition names.
@@ -88,7 +96,14 @@ pub fn check_definition_path(path: &str) -> Result<(), String> {
 /// The path a definition's file really has (after symbolic links) must still be under `/proc/` or
 /// `/sys/`: a link there that leads elsewhere does not turn the file into any other.
 pub fn real_path_allowed(real: &str) -> bool {
-    real.starts_with("/proc/") || real.starts_with("/sys/")
+    if real.starts_with("/sys/") {
+        // a link inside /sys (`/sys/class/dmi/id` is one) that leads to a part the rule refuses
+        // by name is refused where it lands (QA round F-5)
+        return !DENIED_SYS_PREFIXES
+            .iter()
+            .any(|p| real == *p || real.starts_with(&format!("{p}/")));
+    }
+    real.starts_with("/proc/")
 }
 
 pub struct FileSource {
@@ -161,10 +176,8 @@ impl Source for FileSource {
                 return Err(SourceError("file"));
             }
         }
-        let file = std::fs::File::open(&self.path).map_err(|_| SourceError("file"))?;
-        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
-            return Err(SourceError("file"));
-        }
+        // a regular file only, opened without blocking (a FIFO named by the operator must not hold the worker)
+        let file = open_regular_file(&self.path).ok_or(SourceError("file"))?;
         let mut bytes = Vec::new();
         file.take(MAX_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)

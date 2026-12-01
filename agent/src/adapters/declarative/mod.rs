@@ -61,6 +61,8 @@ mod log_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
 mod scrape_tests;
 #[cfg(test)]
 mod security_tests;
