@@ -39,6 +39,20 @@ fn rebuild_the_repositories(built: &mut Built) {
     built.app.state = state;
 }
 
+/// The two measurements that hold the server for long (22 s of table lock with eight retrying writers; 64 concurrent writers for 8 s)
+/// run only when `QA_PG2B_MEASURE` is set: in the parallel database tier (8 threads, `max_connections` 100) they take connections other
+/// tests need (the first full run of the tier failed one of them with "too many clients already", and each of them holds the pool of
+/// the test and of the repositories for the whole run). The numbers of TESTING.md are from runs with the variable set, one at a time.
+fn measuring() -> bool {
+    if std::env::var("QA_PG2B_MEASURE").is_ok() {
+        return true;
+    }
+    eprintln!(
+        "QA: a measurement; set QA_PG2B_MEASURE=1 and run it alone (it would starve the parallel database tier)"
+    );
+    false
+}
+
 /// What one kind of probe saw: the status of each request and how long it took, with the moment it started.
 #[derive(Default)]
 struct Seen {
@@ -120,6 +134,9 @@ async fn probe_loop(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_sustained_slow_writers_and_the_access_reads_of_unrelated_routes() {
+    if !measuring() {
+        return;
+    }
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     rebuild_the_repositories(&mut built);
@@ -257,6 +274,9 @@ async fn qa_sustained_slow_writers_and_the_access_reads_of_unrelated_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a_crowd_of_fast_favourite_creates_and_the_reads_of_another_user() {
+    if !measuring() {
+        return;
+    }
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     rebuild_the_repositories(&mut built);
