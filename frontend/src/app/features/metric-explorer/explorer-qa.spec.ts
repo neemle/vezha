@@ -6,6 +6,7 @@ import {
   MAX_SERIES,
   RESOLUTIONS,
   allowedResolutions,
+  autoResolution,
   bucketCount,
   parseExplorerParams,
   resolveResolution,
@@ -161,6 +162,24 @@ describe('QA: the bucket cap and the API span', () => {
     // a window longer than 91 days cannot meet the cap: the request goes out at 60 minutes anyway
     expect(resolveResolution('auto', 365 * DAY).minutes).toBe(60);
     expect(resolveResolution(5, 365 * DAY)).toEqual({ minutes: 60, adjusted: true });
+  });
+});
+
+describe('QA: the boundaries of the bucket limits (plants B3 and a cap boundary the author never planted)', () => {
+  const MIN = 60_000;
+
+  it('auto takes the finest resolution whose bucket count is AT MOST the target of 500', () => {
+    expect(autoResolution(500 * MIN)).toBe(1); // exactly 500 buckets at 1 min
+    expect(autoResolution(501 * MIN)).toBe(2);
+    expect(autoResolution(1000 * MIN)).toBe(2); // exactly 500 at 2 min
+    expect(autoResolution(1001 * MIN)).toBe(5);
+  });
+
+  it('allows a resolution whose bucket count is exactly the cap, and refuses one bucket more', () => {
+    expect(bucketCount(2200 * 60 * MIN, 60)).toBe(MAX_BUCKETS_PER_SERIES);
+    expect(allowedResolutions(2200 * 60 * MIN)).toEqual([60]);
+    expect(allowedResolutions((2200 * 60 + 1) * MIN)).toEqual([]);
+    expect(allowedResolutions(2200 * 30 * MIN)).toEqual([30, 60]);
   });
 });
 

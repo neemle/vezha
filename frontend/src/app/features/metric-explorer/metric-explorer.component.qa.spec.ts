@@ -2,7 +2,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideZonelessChangeDetection } from '@angular/core';
 import { provideAnimationsAsync } from '@angular/platform-browser/animations/async';
 import { ActivatedRoute, Router, convertToParamMap, provideRouter } from '@angular/router';
-import { Subject, of } from 'rxjs';
+import { NEVER, Subject, of } from 'rxjs';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import en from '../../../../public/assets/i18n/en.json';
 import { ClusterService } from '../../core/api/cluster.service';
@@ -194,7 +194,7 @@ describe('MetricExplorerComponent (QA)', () => {
     it('shows the newest load when an older one answers last', async () => {
       const first = new Subject<HistoricalMetricsResponse>();
       const second = new Subject<HistoricalMetricsResponse>();
-      serverSvc['getHistoricalMetrics'].mockReset().mockReturnValueOnce(of(history(rows(['cpu.total_pct'])))).mockReturnValueOnce(first).mockReturnValueOnce(second);
+      serverSvc['getHistoricalMetrics'].mockReset().mockReturnValueOnce(of(history(rows(['cpu.total_pct'])))).mockReturnValueOnce(first).mockReturnValueOnce(second).mockReturnValue(NEVER);
       await open();
       const page = fixture.componentInstance;
       page.load();
@@ -209,7 +209,7 @@ describe('MetricExplorerComponent (QA)', () => {
 
     it('drops the answer of a window when the server is changed meanwhile', async () => {
       const slow = new Subject<HistoricalMetricsResponse>();
-      serverSvc['getHistoricalMetrics'].mockReset().mockReturnValueOnce(of(history(rows(['cpu.total_pct'])))).mockReturnValueOnce(slow);
+      serverSvc['getHistoricalMetrics'].mockReset().mockReturnValueOnce(of(history(rows(['cpu.total_pct'])))).mockReturnValueOnce(slow).mockReturnValue(NEVER);
       await open();
       fixture.componentInstance.load();
       expect(slow.observed).toBe(true);
@@ -220,7 +220,7 @@ describe('MetricExplorerComponent (QA)', () => {
 
     it('leaves no subscription, no chart and no late write behind when the page is destroyed', async () => {
       const slow = new Subject<HistoricalMetricsResponse>();
-      serverSvc['getHistoricalMetrics'].mockReset().mockReturnValueOnce(of(history(rows(['cpu.total_pct'])))).mockReturnValueOnce(slow);
+      serverSvc['getHistoricalMetrics'].mockReset().mockReturnValueOnce(of(history(rows(['cpu.total_pct'])))).mockReturnValueOnce(slow).mockReturnValue(NEVER);
       await open();
       fixture.componentInstance.load();
       expect(slow.observed).toBe(true);
