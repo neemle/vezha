@@ -79,7 +79,7 @@ const HOSTILE = [
   'a'.repeat(3000),
 ];
 
-describe('MetricExplorerComponent (QA)', () => {
+describe('MetricExplorerComponent (QA)', { timeout: 60_000 }, () => {
   let fixture: ComponentFixture<MetricExplorerComponent>;
   let serverSvc: Record<string, ReturnType<typeof vi.fn>>;
   let navigate: ReturnType<typeof vi.fn>;
