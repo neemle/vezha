@@ -328,10 +328,19 @@ pub(crate) async fn server_role_rank_with(
     }
     // one bounded lookup of this request, through the access port (VEZHA-35 PG2b: no connection of the in-tree pool is held for it,
     // and none across any external call: VEZHA-33 S1 discipline)
-    let rank = get_caller_cluster_role_db(state, cluster_id, auth)
-        .await?
-        .unwrap_or(u8::MAX);
+    let rank = rank_of_a_caller_with_no_role_last(
+        get_caller_cluster_role_db(state, cluster_id, auth).await?,
+    );
     Ok((cluster_id, rank))
+}
+
+/// The rank of a caller the role ladder found NO role for: the last one, `u8::MAX`, which no gate's `max_rank` admits (PG2b QA F-5). It
+/// is reachable in the race the check and the write of every route have (the membership gate of `verify_server_access_with` let the
+/// caller in, and the member row was removed before the role was read): the caller is then an outsider for the role gate, never an
+/// Owner (the plant `unwrap_or(1)` survived 72 tests before this function and its tests existed). The rank that [`cluster_role_rank`]
+/// gives an unrecognised role is the same value.
+pub(crate) fn rank_of_a_caller_with_no_role_last(role: Option<u8>) -> u8 {
+    role.unwrap_or(u8::MAX)
 }
 
 pub(crate) async fn get_server_cluster_id(
@@ -771,7 +780,7 @@ pub(crate) const OTP_MINT_MIN_ROLE: &str = "Admin";
 /// Whether a caller with this cluster rank (`None`: no role found, which counts as the
 /// lowest) may mint a join or reconnect OTP. The one comparison of both routes.
 pub(crate) fn caller_may_mint_otp(caller_rank: Option<u8>) -> bool {
-    caller_rank.unwrap_or(u8::MAX) <= cluster_role_rank(OTP_MINT_MIN_ROLE)
+    rank_of_a_caller_with_no_role_last(caller_rank) <= cluster_role_rank(OTP_MINT_MIN_ROLE)
 }
 
 /// The 403 of a caller whose role is below [`OTP_MINT_MIN_ROLE`]. `code` is the route's
@@ -810,7 +819,7 @@ pub(crate) const CLUSTER_OBJECT_CREATE_MIN_ROLE: &str = "Manager";
 /// and is an outsider) may create a rule, a group or a favorite. The one comparison of the
 /// three routes.
 pub(crate) fn caller_may_create_cluster_objects(caller_rank: Option<u8>) -> bool {
-    caller_rank.unwrap_or(u8::MAX) <= cluster_role_rank(CLUSTER_OBJECT_CREATE_MIN_ROLE)
+    rank_of_a_caller_with_no_role_last(caller_rank) <= cluster_role_rank(CLUSTER_OBJECT_CREATE_MIN_ROLE)
 }
 
 /// The resource a role gate guards (VEZHA-226): the id is the one the gate already holds
@@ -859,7 +868,7 @@ pub(crate) async fn cluster_hidden_from_caller_db(
         .owner(cluster_id)
         .await
         .map_err(access_read_failed("failed to check cluster owner standing"))?
-        .is_some_and(|owner| owner.standing.state.hides_cluster_from_members()))
+        .is_some_and(|owner| owner.state.hides_cluster_from_members()))
 }
 
 /// Returns the caller's cluster role rank via DB lookup.
@@ -891,7 +900,7 @@ pub(crate) async fn get_caller_cluster_role_db(
     if auth.is_admin {
         return Ok(Some(cluster_role_rank("Owner")));
     }
-    if owner.standing.state.hides_cluster_from_members() {
+    if owner.state.hides_cluster_from_members() {
         return Ok(None);
     }
     if owner.id == auth.user_id {

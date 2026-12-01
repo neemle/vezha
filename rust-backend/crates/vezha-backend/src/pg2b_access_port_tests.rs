@@ -22,12 +22,13 @@ use std::sync::{Arc, Mutex};
 use axum::http::StatusCode;
 use uuid::Uuid;
 use vezha_application::{ClusterAccess, ClusterDirectory, ClusterOwner, Ports, RepoError};
-use vezha_domain::access::{OwnerStanding, OwnerState, cluster_role_rank};
+use vezha_domain::access::{OwnerState, cluster_role_rank};
 
 use crate::AppState;
 use crate::http::access::{
-    cluster_hidden_from_caller_db, get_caller_cluster_role_db, get_member_role_db,
-    has_cluster_access_db, require_may_modify_cluster_object_db,
+    caller_may_create_cluster_objects, caller_may_mint_otp, cluster_hidden_from_caller_db,
+    get_caller_cluster_role_db, get_member_role_db, has_cluster_access_db,
+    rank_of_a_caller_with_no_role_last, require_may_modify_cluster_object_db,
 };
 use crate::http::auth_support::AuthContext;
 
@@ -77,6 +78,11 @@ impl ClusterAccess for Script {
         self.record("holds_grant");
         self.facts.lock().unwrap().grant.clone()
     }
+
+    async fn server_cluster(&self, _server: Uuid) -> Result<Option<Uuid>, RepoError> {
+        self.record("server_cluster");
+        Ok(Some(CLUSTER))
+    }
 }
 
 /// The directory of the same script: the owner's id only (the lookups of the handlers).
@@ -98,13 +104,7 @@ const CALLER: Uuid = Uuid::from_u128(0xC0);
 const CLUSTER: Uuid = Uuid::from_u128(0xCC);
 
 fn owner_with(state: OwnerState) -> Result<Option<ClusterOwner>, RepoError> {
-    Ok(Some(ClusterOwner {
-        id: OWNER,
-        standing: OwnerStanding {
-            state,
-            is_admin: false,
-        },
-    }))
+    Ok(Some(ClusterOwner { id: OWNER, state }))
 }
 
 fn facts(owner: Result<Option<ClusterOwner>, RepoError>) -> Facts {
@@ -163,10 +163,7 @@ async fn the_role_ladder_reads_its_facts_in_the_old_order_and_stops_where_the_ol
         let mut f = facts(owner_with(OwnerState::Active));
         f.owner = Ok(Some(ClusterOwner {
             id: CALLER,
-            standing: OwnerStanding {
-                state: OwnerState::Active,
-                is_admin: false,
-            },
+            state: OwnerState::Active,
         }));
         f
     };
@@ -776,4 +773,21 @@ async fn the_owner_read_of_a_membership_change_is_a_500_for_a_cluster_that_vanis
             );
         }
     }
+}
+
+/// PG2b QA F-5 (the plant `unwrap_or(1)` of `server_role_rank_with` survived 72 tests): a caller the role ladder found NO role for ranks
+/// LAST, which no gate admits, never as an Owner. (The race that reaches it, a member row removed between the membership gate and the
+/// role read, is scripted in `a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_last` once the gate reads through the
+/// port; this pins the rule and its two sister predicates.)
+#[test]
+fn a_caller_with_no_role_ranks_last_and_passes_no_gate() {
+    assert_eq!(rank_of_a_caller_with_no_role_last(None), u8::MAX);
+    for rank in [1u8, 2, 3, 4] {
+        assert_eq!(rank_of_a_caller_with_no_role_last(Some(rank)), rank);
+    }
+    assert!(rank_of_a_caller_with_no_role_last(None) > cluster_role_rank("Viewer"));
+    assert!(!caller_may_mint_otp(None));
+    assert!(!caller_may_create_cluster_objects(None));
+    assert!(caller_may_mint_otp(rank("Admin")));
+    assert!(caller_may_create_cluster_objects(rank("Manager")));
 }

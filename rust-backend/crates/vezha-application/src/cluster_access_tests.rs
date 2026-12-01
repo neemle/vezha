@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use uuid::Uuid;
-use vezha_domain::access::{OwnerStanding, OwnerState};
+use vezha_domain::access::OwnerState;
 
 use crate::cluster_access::{ClusterAccess, ClusterOwner};
 use crate::clusters::ClusterDirectory;
@@ -123,10 +123,7 @@ fn the_directory_and_the_access_port_share_their_clusters() {
                 .unwrap(),
             Some(ClusterOwner {
                 id: owner,
-                standing: OwnerStanding {
-                    state: OwnerState::Active,
-                    is_admin: false
-                }
+                state: OwnerState::Active,
             })
         );
         doubles.clusters.set_standing(owner, OwnerState::Deleted);
@@ -135,7 +132,6 @@ fn the_directory_and_the_access_port_share_their_clusters() {
                 .await
                 .unwrap()
                 .unwrap()
-                .standing
                 .state,
             OwnerState::Deleted,
             "the mark is the account's: every cluster of the owner reads it"
@@ -225,6 +221,20 @@ enum Flaw {
     GrantIgnoresTheCluster,
     /// In a crowd the answers go to the next caller.
     CrowdMixesAnswers,
+    /// A server's cluster is the server's own id.
+    ServerIsItsOwnCluster,
+    /// A server that is not there belongs to a cluster.
+    UnknownServerHasACluster,
+    /// The id of a cluster (or of a user) answers as a server of itself.
+    AClusterIdIsAServer,
+    /// The cluster of a server is remembered from the first read (a move is not seen).
+    AMoveIsNotSeen,
+    /// A server outlives its cluster.
+    ServersSurviveTheirCluster,
+    /// A server that was deleted is still in its cluster.
+    ADeletedServerIsStillThere,
+    /// In a crowd the cluster of one server is answered to the next caller.
+    ServerCrowdMixesAnswers,
 }
 
 struct Flawed {
@@ -244,6 +254,12 @@ struct Flawed {
     owners: Mutex<HashMap<Uuid, Uuid>>,
     table: Mutex<bool>,
     slot: Mutex<Option<(Uuid, Uuid)>>,
+    /// every server ever added, with the cluster it was added to
+    servers_ever: Mutex<HashMap<Uuid, Uuid>>,
+    /// the servers the fixture deleted
+    servers_deleted: Mutex<Vec<Uuid>>,
+    /// server -> the cluster the first read gave
+    first_server: Mutex<HashMap<Uuid, Option<Uuid>>>,
 }
 
 impl Flawed {
@@ -259,6 +275,9 @@ impl Flawed {
             owners: Mutex::default(),
             table: Mutex::new(false),
             slot: Mutex::default(),
+            servers_ever: Mutex::default(),
+            servers_deleted: Mutex::default(),
+            first_server: Mutex::default(),
         }
     }
 
@@ -274,10 +293,7 @@ impl ClusterAccess for Flawed {
         match (self.flaw, found) {
             (Flaw::UnknownHasAnOwner, None) => Ok(Some(ClusterOwner {
                 id: Uuid::nil(),
-                standing: OwnerStanding {
-                    state: OwnerState::Active,
-                    is_admin: false,
-                },
+                state: OwnerState::Active,
             })),
             (Flaw::OwnerIsTheCluster, Some(mut owner)) => {
                 owner.id = cluster;
@@ -285,11 +301,11 @@ impl ClusterAccess for Flawed {
             }
             (Flaw::StandingIsRemembered, Some(mut owner)) => {
                 let mut first = self.first_standing.lock().unwrap();
-                owner.standing.state = *first.entry(cluster).or_insert(owner.standing.state);
+                owner.state = *first.entry(cluster).or_insert(owner.state);
                 Ok(Some(owner))
             }
             (Flaw::AlwaysActive, Some(mut owner)) => {
-                owner.standing.state = OwnerState::Active;
+                owner.state = OwnerState::Active;
                 Ok(Some(owner))
             }
             (Flaw::MembersMarksCount, Some(mut owner)) => {
@@ -298,7 +314,7 @@ impl ClusterAccess for Flawed {
                         *of == cluster && self.marked_members.lock().unwrap().contains(user)
                     })
                 {
-                    owner.standing.state = OwnerState::Deleted;
+                    owner.state = OwnerState::Deleted;
                 }
                 Ok(Some(owner))
             }
@@ -398,6 +414,41 @@ impl ClusterAccess for Flawed {
         }
         self.inner.holds_grant(cluster, user).await
     }
+
+    async fn server_cluster(&self, server: Uuid) -> Result<Option<Uuid>, RepoError> {
+        let found = self.inner.server_cluster(server).await?;
+        match (self.flaw, found) {
+            (Flaw::ServerIsItsOwnCluster, Some(_)) => Ok(Some(server)),
+            (Flaw::UnknownServerHasACluster, None) => Ok(Some(Uuid::nil())),
+            (Flaw::AClusterIdIsAServer, None) if self.owners.lock().unwrap().contains_key(&server) => {
+                Ok(Some(server))
+            }
+            (Flaw::AClusterIdIsAServer, None) if self.owners.lock().unwrap().values().any(|o| *o == server) => {
+                Ok(Some(server))
+            }
+            (Flaw::AMoveIsNotSeen, found) => {
+                Ok(*self.first_server.lock().unwrap().entry(server).or_insert(found))
+            }
+            (Flaw::ServersSurviveTheirCluster, None) => {
+                let cluster = self.servers_ever.lock().unwrap().get(&server).copied();
+                Ok(cluster.filter(|c| self.removed.lock().unwrap().contains(c)))
+            }
+            (Flaw::ADeletedServerIsStillThere, None) => {
+                Ok(self.servers_ever.lock().unwrap().get(&server).copied())
+            }
+            (Flaw::ServerCrowdMixesAnswers, found) => {
+                *self.slot.lock().unwrap() = Some((server, Uuid::nil()));
+                crate::testing::yield_now().await;
+                let asked = self.slot.lock().unwrap().map_or(server, |(s, _)| s);
+                if asked == server {
+                    Ok(found)
+                } else {
+                    self.inner.server_cluster(asked).await
+                }
+            }
+            (_, found) => Ok(found),
+        }
+    }
 }
 
 #[async_trait]
@@ -464,6 +515,22 @@ impl AccessFixture for Flawed {
         self.grants_ever.lock().unwrap().push((cluster, user));
         self.inner.grant(cluster, user);
     }
+
+    async fn server(&self, cluster: Uuid) -> Uuid {
+        let server = self.inner.new_server(cluster);
+        self.servers_ever.lock().unwrap().insert(server, cluster);
+        server
+    }
+
+    async fn move_server(&self, server: Uuid, cluster: Uuid) {
+        self.servers_ever.lock().unwrap().insert(server, cluster);
+        self.inner.move_server(server, cluster);
+    }
+
+    async fn remove_server(&self, server: Uuid) {
+        self.servers_deleted.lock().unwrap().push(server);
+        self.inner.remove_server(server);
+    }
 }
 
 fn red(flaw: Flaw) -> String {
@@ -505,4 +572,15 @@ fn the_contract_is_red_on_a_grant_that_is_nobodys_or_everybodys_or_outlives_its_
 #[test]
 fn the_contract_is_red_on_an_answer_that_goes_to_the_wrong_caller_of_a_crowd() {
     assert!(red(Flaw::CrowdMixesAnswers).contains("in a crowd"));
+}
+
+#[test]
+fn the_contract_is_red_on_a_server_in_the_wrong_cluster_or_one_that_is_not_there() {
+    assert!(red(Flaw::ServerIsItsOwnCluster).contains("each to its own"));
+    assert!(red(Flaw::UnknownServerHasACluster).contains("no server, no cluster"));
+    assert!(red(Flaw::AClusterIdIsAServer).contains("is no server"));
+    assert!(red(Flaw::AMoveIsNotSeen).contains("moved is read in its new cluster at once"));
+    assert!(red(Flaw::ServersSurviveTheirCluster).contains("go with their cluster"));
+    assert!(red(Flaw::ADeletedServerIsStillThere).contains("a deleted server has no cluster"));
+    assert!(red(Flaw::ServerCrowdMixesAnswers).contains("in a crowd"));
 }

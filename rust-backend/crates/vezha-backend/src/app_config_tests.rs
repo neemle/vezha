@@ -730,10 +730,11 @@ fn app_state_from_explicit_config_builds_against_a_supplied_database() {
 }
 
 /// VEZHA-35 PG1 QA F-2, counted on the SERVER (`pg_stat_activity`): after the start the repository pool holds NO connection of
-/// its own (the server's count is the in-tree pool's, which the start opened and warmed), the first favourites call opens ONE, a
-/// sequential caller keeps using that one, and 24 callers at once open at most `REPOSITORY_POOL_MAX_SIZE`. The old code took the
-/// favourites' connections from the in-tree pool (no connection of its own); the repository pool used to add one at the start and
-/// keep up to four for as long as the process ran. (The adapter has no idle timeout: the residual after use is PG2's P1.)
+/// its own (the server's count is the in-tree pool's, which the start opened and warmed), the first favourites call opens ONE and the
+/// first call of the cluster directory another (PG2c-1: two pools), a sequential caller keeps using those, and 24 callers at once open
+/// at most `REPOSITORY_POOL_MAX_SIZE` + `FAVORITES_POOL_MAX_SIZE`. The old code took the favourites' connections from the in-tree pool
+/// (no connection of its own); the repository pool used to add one at the start and keep up to four for as long as the process ran.
+/// (The adapter has no idle timeout: the residual after use is PG2's P1.)
 #[test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 fn the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_uses_it() {
@@ -771,8 +772,9 @@ fn the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_us
             "after the start the server holds the in-tree pool's connections and none for the repository"
         );
 
-        // the first call of EITHER repository opens one connection of the repositories' pool; a sequential caller keeps it, whichever
-        // repository it calls next (PG2a: the favourites and the cluster directory are on ONE pool: two pools would hold two)
+        // the first call of a repository opens one connection of ITS pool; a sequential caller keeps it, whichever other repository it
+        // calls next, as long as that one is on the same pool (PG2c-1: the cluster directory on the directory pool, the favourites on
+        // their own: one connection EACH, two in all, not one per repository on a shared pool as at PG2a)
         for _ in 0..5 {
             let owner = state
                 .ports
@@ -791,11 +793,11 @@ fn the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_us
         }
         assert_eq!(
             server_side().await,
-            in_tree + 1,
-            "ten calls in sequence, five of each repository: one connection of its own, not one per repository"
+            in_tree + 2,
+            "ten calls in sequence, five of each repository: one connection per pool (the favourites' and the directory's), two in all"
         );
 
-        // a crowd of both kinds never goes over the pool's size ONCE (not once per repository): sampled while it runs
+        // a crowd of both kinds never goes over the two pools' sizes (4 + 2, not once per repository): sampled while it runs
         let mut jobs = Vec::new();
         for i in 0..24 {
             let state = state.clone();
@@ -819,14 +821,16 @@ fn the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_us
         }
         let after = server_side().await;
         peak = peak.max(after);
-        let ceiling = in_tree + crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE;
+        let ceiling = in_tree
+            + crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE
+            + crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE;
         assert!(
-            after > in_tree && after <= ceiling && peak <= ceiling,
+            after >= in_tree + 2 && after <= ceiling && peak <= ceiling,
             "{after} connections on the server after the crowd, peak {peak}, {in_tree} of them the in-tree pool's: at most {ceiling}"
         );
         eprintln!(
             "pg2a pool accounting: in-tree {in_tree}, after the start {in_tree}, after ten sequential calls {}, peak under the crowd {peak}, after it {after}",
-            in_tree + 1
+            in_tree + 2
         );
     });
 }

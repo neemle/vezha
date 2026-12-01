@@ -77,12 +77,17 @@ async fn qa_the_statements_the_access_repository_runs() {
         owner_sql.contains("\"clusters\".\"id\" = $1"),
         "{owner_sql}"
     );
-    for column in ["deleted_at", "blocked_at", "platform_paused", "is_admin"] {
+    for column in ["deleted_at", "blocked_at", "platform_paused"] {
         assert!(
             owner_sql.contains(&format!("\"app_users\".\"{column}\"")),
             "{column}: {owner_sql}"
         );
     }
+    // PG2c-1 (PG2b QA F-8): the maker's stored platform-admin flag is not read: nothing consumed it
+    assert!(
+        !owner_sql.contains("is_admin"),
+        "the owner read asks for the maker's admin flag nobody uses: {owner_sql}"
+    );
     // member_role: the pair, both halves, the role column and nothing else
     assert!(
         role_sql.contains("\"cluster_members\".\"cluster_id\" = $1"),
@@ -207,12 +212,11 @@ async fn qa_an_owner_whose_account_row_is_gone_is_missing_and_hides_nothing() {
         .unwrap()
         .expect("the cluster is still there");
     assert_eq!(found.id, owner);
-    assert_eq!(found.standing.state, OwnerState::Missing);
+    assert_eq!(found.state, OwnerState::Missing);
     assert!(
-        !found.standing.state.hides_cluster_from_members(),
+        !found.state.hides_cluster_from_members(),
         "a missing owner row is not a deleted owner"
     );
-    assert!(!found.standing.is_admin);
 }
 
 /// A mark the domain cannot hold is an error of the port, never a panic and never an access decision.
@@ -261,7 +265,7 @@ async fn qa_a_mark_beyond_the_domains_range_is_an_error_of_the_port_not_a_panic(
     }
     // and the same rows are read again once the mark is off
     assert_eq!(
-        access.owner(cluster).await.unwrap().unwrap().standing.state,
+        access.owner(cluster).await.unwrap().unwrap().state,
         OwnerState::Active
     );
 }

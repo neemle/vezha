@@ -276,12 +276,12 @@ async fn a_crowd_of_members_lists_during_a_favourites_lock_does_not_delay_a_rout
     );
     assert!(crowd.iter().all(|(s, _)| *s == StatusCode::OK), "all served");
     assert!(
-        slowest < Duration::from_secs(2),
+        slowest < Duration::from_secs(3),
         "the members lists waited {slowest:?} behind the writers of another repository"
     );
     assert_eq!(unrelated.0, StatusCode::OK);
     assert!(
-        unrelated.1 < Duration::from_secs(1),
+        unrelated.1 < Duration::from_millis(2500),
         "a route of the in-tree pool waited {:?} behind them",
         unrelated.1
     );

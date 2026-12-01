@@ -149,7 +149,7 @@ impl Drop for Role {
     }
 }
 
-/// The repositories of the state over the role's connection string (the composition root's own constructor: one pool, lazy).
+/// The repositories of the state over the role's connection string (the composition root's own constructor: two pools, lazy).
 fn use_role(built: &mut Built, role: &Role) {
     let ports = crate::bootstrap::config::open_pg_adapters(&role.url(), 4).expect("the adapters");
     let mut state = (*built.app.state).clone();

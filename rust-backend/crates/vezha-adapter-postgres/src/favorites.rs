@@ -115,7 +115,7 @@ pub struct PgProcessFavorites {
 }
 
 impl PgProcessFavorites {
-    /// The repository over `pool` (the pool is cheap to clone and shared with whatever else uses it: a process builds ONE, see
+    /// The repository over `pool` (the pool is cheap to clone and shared with whatever else uses it: a process builds the favourites pool once, see
     /// [`crate::PgRepositories`]). There is no constructor here that builds a pool of its own (PG2a QA F-4: `connect` and `lazy`
     /// were, and a second pool for a second repository was one call away; they are gone, the pool is built by
     /// `PgRepositories::connect` / `lazy` only).
