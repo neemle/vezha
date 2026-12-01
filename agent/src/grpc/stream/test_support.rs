@@ -18,6 +18,19 @@ pub(super) fn session_with(
     tx: mpsc::Sender<AgentToServer>,
     commands: Arc<dyn CommandExecutor>,
 ) -> (StreamSession, Arc<AtomicI32>) {
+    session_with_collectors(
+        tx,
+        commands,
+        Arc::new(CollectorRegistry::new(Platform::current())),
+    )
+}
+
+/// The same over a registry of the test's own.
+pub(super) fn session_with_collectors(
+    tx: mpsc::Sender<AgentToServer>,
+    commands: Arc<dyn CommandExecutor>,
+    collectors: Arc<CollectorRegistry>,
+) -> (StreamSession, Arc<AtomicI32>) {
     let ingest = Arc::new(AtomicI32::new(
         super::super::proto::IngestMode::Active as i32,
     ));
@@ -31,7 +44,7 @@ pub(super) fn session_with(
             entry_limit: Arc::new(AtomicU32::new(200)),
             favorites: Arc::new(Mutex::new(Vec::new())),
         },
-        collectors: Arc::new(CollectorRegistry::new(Platform::current())),
+        collectors,
     };
     (session, ingest)
 }

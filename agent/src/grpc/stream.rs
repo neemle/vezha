@@ -750,3 +750,6 @@ mod qa_probe_tests;
 
 #[cfg(test)]
 mod knobs_tests;
+
+#[cfg(test)]
+mod collectors_tests;
