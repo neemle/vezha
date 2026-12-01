@@ -30,6 +30,10 @@ describe('McpTokensCardComponent (VEZHA-25 A6)', () => {
   let fixture: ComponentFixture<McpTokensCardComponent>;
   let clipboard: { writeText: ReturnType<typeof vi.fn> };
   let consoleSpies: ReturnType<typeof vi.spyOn>[];
+  // The Angular unit-test runner shares one jsdom between the spec files of a worker
+  // (isolate: false), so a navigator.clipboard left behind here, non-writable as
+  // defineProperty makes it, breaks the next spec file that assigns its own.
+  let originalClipboard: PropertyDescriptor | undefined;
 
   const OWNER: MyRole = { role: 'Owner', isPlatformAdmin: false };
   const ADMIN: MyRole = { role: 'Admin', isPlatformAdmin: false };
@@ -185,6 +189,7 @@ describe('McpTokensCardComponent (VEZHA-25 A6)', () => {
     serverApi = { getByCluster: vi.fn().mockReturnValue(of(servers)) };
     message = { success: vi.fn(), error: vi.fn() };
     clipboard = { writeText: vi.fn().mockResolvedValue(undefined) };
+    originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
     Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
     consoleSpies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) =>
       vi.spyOn(console, m).mockImplementation(() => undefined),
@@ -193,6 +198,8 @@ describe('McpTokensCardComponent (VEZHA-25 A6)', () => {
 
   afterEach(() => {
     consoleSpies.forEach((s) => s.mockRestore());
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    else Reflect.deleteProperty(navigator, 'clipboard');
     window.localStorage.clear();
     window.sessionStorage.clear();
   });

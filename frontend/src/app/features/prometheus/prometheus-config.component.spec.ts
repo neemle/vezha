@@ -160,14 +160,23 @@ describe('PrometheusConfigComponent', () => {
     const writeTextSpy = vi
       .fn()
       .mockReturnValue(Promise.resolve(undefined));
-    Object.assign(navigator, {
-      clipboard: { writeText: writeTextSpy },
+    // defineProperty, not assignment: the runner shares one jsdom across the spec files of a
+    // worker, so navigator.clipboard may already exist as a read-only property (assigning to it
+    // threw "Cannot assign to read only property 'clipboard'"). It is put back afterwards.
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
     });
+    try {
+      component.copyUrl();
 
-    component.copyUrl();
-
-    expect(writeTextSpy).toHaveBeenCalled();
-    expect(messageSpy.success).toHaveBeenCalledWith('URL copied to clipboard');
+      expect(writeTextSpy).toHaveBeenCalledWith(component.scrapeUrl());
+      expect(messageSpy.success).toHaveBeenCalledWith('URL copied to clipboard');
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
   });
 
   it('should start with metricsLoading false', () => {
