@@ -306,4 +306,6 @@ pub(super) fn parse_disk_counters(text: &str) -> Vec<DiskCounters> {
 #[cfg(test)]
 mod breadth_tests;
 #[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
 mod tests;

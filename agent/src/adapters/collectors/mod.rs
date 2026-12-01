@@ -178,4 +178,6 @@ mod qa_tests;
 #[cfg(test)]
 mod restart_tests;
 #[cfg(test)]
+mod s1b_qa_tests;
+#[cfg(test)]
 mod tests;

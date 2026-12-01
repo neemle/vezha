@@ -8,7 +8,7 @@
 //! one second after the last run, so these divide by the time MEASURED between the two readings on the
 //! collector's own clock (finding F-10 of the S1 QA).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -87,10 +87,14 @@ pub(super) fn percent(part: f64, whole: f64) -> f64 {
 }
 
 /// The metric points of one run. A value that is not a finite number is not emitted (the backend
-/// counts it as malformed and drops it); a label value is bounded.
+/// counts it as malformed and drops it); a label value is bounded; a series (key and label values) is
+/// emitted ONCE per run: two entities whose bounded names are the same (two mounts that share their
+/// first 128 characters, two chips of one name) would otherwise be one series sent twice in one sample,
+/// two rows the rollup averages (S1b QA, F-2). The first one wins.
 #[derive(Default)]
 pub(super) struct Points {
     points: Vec<MetricPoint>,
+    seen: HashSet<String>,
 }
 
 impl Points {
@@ -110,6 +114,20 @@ impl Points {
             .iter()
             .map(|(k, v)| ((*k).to_string(), bounded(v)))
             .collect();
+        if !labels.is_empty() {
+            let mut id = String::from(key);
+            let mut names: Vec<&String> = labels.keys().collect();
+            names.sort();
+            for name in names {
+                id.push('\u{0}');
+                id.push_str(name);
+                id.push('=');
+                id.push_str(&labels[name]);
+            }
+            if !self.seen.insert(id) {
+                return;
+            }
+        }
         self.points.push(MetricPoint {
             metric_key: key.to_string(),
             labels,

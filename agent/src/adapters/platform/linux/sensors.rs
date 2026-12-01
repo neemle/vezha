@@ -72,6 +72,44 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
+/// The series name of each chip. Two chips of one name (the two `coretemp` of a dual-socket board, two NVMe
+/// drives, each `nvme` with a `Composite`) would send the same (chip, label) series twice in one sample
+/// (S1b QA, F-2): chips that share a name are told apart by the device they sit on (the last component of
+/// the `device` link: `coretemp.1`, `0000:01:00.0`), and, where that is missing or still shared, by their
+/// `hwmonN` directory (not stable across boots, so the last resort). A chip with a name of its own keeps it.
+fn chip_names(root: &Path, dirs: &[String], names: &[String]) -> Vec<String> {
+    use std::collections::HashMap;
+    let shared = |list: &[String]| {
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for n in list {
+            *count.entry(n.as_str()).or_default() += 1;
+        }
+        list.iter()
+            .map(|n| count[n.as_str()] > 1)
+            .collect::<Vec<bool>>()
+    };
+    let device = |dir: &str| {
+        std::fs::read_link(root.join(dir).join("device"))
+            .ok()
+            .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+            .filter(|s| !s.is_empty())
+    };
+    let mut out: Vec<String> = names.to_vec();
+    for (i, again) in shared(names).into_iter().enumerate() {
+        if again {
+            if let Some(dev) = device(&dirs[i]) {
+                out[i] = format!("{}-{dev}", names[i]);
+            }
+        }
+    }
+    for (i, again) in shared(&out.clone()).into_iter().enumerate() {
+        if again {
+            out[i] = format!("{}-{}", names[i], dirs[i]);
+        }
+    }
+    out
+}
+
 /// The temperature and fan inputs of every `hwmon*` under `sys_class` (`/sys/class`), chips in name
 /// order. `temp<N>_input` is in millidegrees Celsius and `fan<N>_input` in RPM; the label is the
 /// `_label` file or `temp<N>` / `fan<N>`. A file that does not hold a number is skipped.
@@ -79,14 +117,21 @@ pub(super) fn read_hwmon(sys_class: &Path) -> (Vec<SensorReading>, Vec<FanReadin
     let mut temps = Vec::new();
     let mut fans = Vec::new();
     let root = sys_class.join("hwmon");
-    for dir_name in entries(&root) {
-        if !dir_name.starts_with("hwmon") {
-            continue;
-        }
+    let dirs: Vec<String> = entries(&root)
+        .into_iter()
+        .filter(|d| d.starts_with("hwmon"))
+        .collect();
+    let names: Vec<String> = dirs
+        .iter()
+        .map(|d| {
+            read_line(&root.join(d).join("name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| d.clone())
+        })
+        .collect();
+    let chips = chip_names(&root, &dirs, &names);
+    for (dir_name, chip) in dirs.into_iter().zip(chips) {
         let dir = root.join(&dir_name);
-        let chip = read_line(&dir.join("name"))
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| dir_name.clone());
         for file in entries(&dir) {
             let Some(stem) = file.strip_suffix("_input") else {
                 continue;
