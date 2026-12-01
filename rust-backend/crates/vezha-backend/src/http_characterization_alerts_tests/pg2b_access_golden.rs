@@ -163,7 +163,9 @@ impl Golden {
             .text()
             .lines()
             // (the `client_ip` warning of a request with no peer address is one line per process: not a thing of the route)
-            .filter(|line| line.contains("vezha_backend") && !line.contains("vezha_backend::client_ip"))
+            .filter(|line| {
+                line.contains("vezha_backend") && !line.contains("vezha_backend::client_ip")
+            })
             .map(|line| self.show(line))
             .collect();
         logs.sort();
@@ -173,9 +175,9 @@ impl Golden {
         // long: every member of a cluster, every row of the audit)
         let body = self.show(&response.text());
         let shown_body = if status.is_success() && body.len() > 240 {
-            let hash = body
-                .bytes()
-                .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+            let hash = body.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
             format!(
                 "{} bytes, fnv {hash:016x}, {}...",
                 body.len(),
@@ -207,10 +209,7 @@ impl Golden {
                     .replace("{m}", &stranger)
                     .trim_end_matches('/')
                     .to_string();
-                let body = body.map(|b| {
-                    b.replace("{c}", cluster)
-                        .replace("{n}", &format!("{n}"))
-                });
+                let body = body.map(|b| b.replace("{c}", cluster).replace("{n}", &format!("{n}")));
                 let label = format!("{name} / {route} / {caller}");
                 self.request(built, &label, who, method, &path, body.as_deref())
                     .await;
@@ -263,7 +262,10 @@ async fn the_access_paths_answer_the_same_before_and_after_the_access_port() {
     };
     let fixture = built.fixture.as_ref().expect("a database app");
     for (id, label) in &fixture.labels {
-        golden.name(&id.to_string(), label.trim_matches(|c| c == '<' || c == '>'));
+        golden.name(
+            &id.to_string(),
+            label.trim_matches(|c| c == '<' || c == '>'),
+        );
     }
     let owner = world_id(&built, "owner_user_id");
     let admin = world_id(&built, "admin_user_id");
@@ -300,9 +302,13 @@ async fn the_access_paths_answer_the_same_before_and_after_the_access_port() {
         .await;
     let dead = golden.insert_cluster("of-a-ghost", &ghost, false).await;
     golden.add_members(&dead, &admin, &manager, &viewer).await;
-    golden.scenario(&built, "a cluster of a live owner", &dead).await;
     golden
-        .sql(&format!("UPDATE app_users SET blocked_at = NOW() WHERE id = '{ghost}'"))
+        .scenario(&built, "a cluster of a live owner", &dead)
+        .await;
+    golden
+        .sql(&format!(
+            "UPDATE app_users SET blocked_at = NOW() WHERE id = '{ghost}'"
+        ))
         .await;
     golden
         .scenario(&built, "a cluster of a blocked owner", &dead)
@@ -316,7 +322,9 @@ async fn the_access_paths_answer_the_same_before_and_after_the_access_port() {
         .scenario(&built, "a cluster of a deleted owner", &dead)
         .await;
     golden
-        .sql(&format!("UPDATE app_users SET deleted_at = NULL WHERE id = '{ghost}'"))
+        .sql(&format!(
+            "UPDATE app_users SET deleted_at = NULL WHERE id = '{ghost}'"
+        ))
         .await;
     golden
         .scenario(&built, "a cluster of an owner that is back", &dead)
@@ -324,19 +332,19 @@ async fn the_access_paths_answer_the_same_before_and_after_the_access_port() {
 
     // 5. a cluster that changes hands: the manager is its maker from now on, the outsider is not
     let heir = golden.insert_cluster("handed-over", &outsider, false).await;
+    golden.scenario(&built, "before the hand-over", &heir).await;
     golden
-        .scenario(&built, "before the hand-over", &heir)
-        .await;
-    golden
-        .sql(&format!("UPDATE clusters SET owner_id = '{manager}' WHERE id = '{heir}'"))
+        .sql(&format!(
+            "UPDATE clusters SET owner_id = '{manager}' WHERE id = '{heir}'"
+        ))
         .await;
     golden.scenario(&built, "after the hand-over", &heir).await;
     golden
-        .sql(&format!("UPDATE clusters SET owner_id = '{outsider}' WHERE id = '{heir}'"))
+        .sql(&format!(
+            "UPDATE clusters SET owner_id = '{outsider}' WHERE id = '{heir}'"
+        ))
         .await;
-    golden
-        .scenario(&built, "after the hand-back", &heir)
-        .await;
+    golden.scenario(&built, "after the hand-back", &heir).await;
 
     // 6. the legacy grants table: absent first (the baseline), then present with the viewer holding a grant on a cluster of another maker
     let grants = golden.insert_cluster("grants", &owner, false).await;
@@ -350,30 +358,54 @@ async fn the_access_paths_answer_the_same_before_and_after_the_access_port() {
         ))
         .await;
     golden
-        .scenario(&built, "a cluster, the grants table with two holders", &grants)
+        .scenario(
+            &built,
+            "a cluster, the grants table with two holders",
+            &grants,
+        )
         .await;
     golden
         .sql(&format!("INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ('{grants}', '{viewer}', 'Viewer')"))
         .await;
     golden
-        .scenario(&built, "a grant holder that is also a Viewer member", &grants)
+        .scenario(
+            &built,
+            "a grant holder that is also a Viewer member",
+            &grants,
+        )
         .await;
     golden.sql("DROP TABLE cluster_access_grants").await;
 
     // 7. the delete of a cluster: a fresh cluster of the owner, with members, for every caller; and one nobody has
     let _ = writeln!(golden.text, "\n=== the delete of a cluster");
     for (caller, who) in CALLERS {
-        let fresh = golden.insert_cluster(&format!("delete-{caller}"), &owner, false).await;
+        let fresh = golden
+            .insert_cluster(&format!("delete-{caller}"), &owner, false)
+            .await;
         golden.add_members(&fresh, &admin, &manager, &viewer).await;
         let label = format!("delete / {caller}");
         golden
-            .request(&built, &label, who, "DELETE", &format!("/api/clusters/{fresh}"), None)
+            .request(
+                &built,
+                &label,
+                who,
+                "DELETE",
+                &format!("/api/clusters/{fresh}"),
+                None,
+            )
             .await;
     }
     for (caller, who) in CALLERS {
         let label = format!("delete of an unknown cluster / {caller}");
         golden
-            .request(&built, &label, who, "DELETE", &format!("/api/clusters/{nobody}"), None)
+            .request(
+                &built,
+                &label,
+                who,
+                "DELETE",
+                &format!("/api/clusters/{nobody}"),
+                None,
+            )
             .await;
     }
     // the owner of a cluster that has a server cannot delete it: the conflict comes after the lookup
@@ -397,7 +429,8 @@ async fn the_access_paths_answer_the_same_before_and_after_the_access_port() {
         std::fs::write(&out, &golden.text).expect("write the transcript");
         return;
     }
-    let expected = std::fs::read_to_string(GOLDEN_FILE).unwrap_or_else(|e| panic!("{GOLDEN_FILE}: {e}"));
+    let expected =
+        std::fs::read_to_string(GOLDEN_FILE).unwrap_or_else(|e| panic!("{GOLDEN_FILE}: {e}"));
     if expected != golden.text {
         let differing: Vec<String> = expected
             .lines()
