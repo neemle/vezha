@@ -182,7 +182,7 @@ pub struct TunnelFrame {
 #[async_trait]
 pub trait TunnelTx: Send + Sync {
     /// Sends a frame towards the agent. The bounds of today, which the port leaves to each implementation (VEZHA-36 O5a QA,
-    /// F-5): a LOCAL link refuses a frame over `TUNNEL_FRAME_MAX_BYTES` (just under the 4 MiB the agent decodes; text "Tunnel
+    /// F-5): a LOCAL link refuses a frame over `TUNNEL_FRAME_MAX_BYTES` (a limit below the 4 MiB the agent decodes; text "Tunnel
     /// frame too large", [`GatewayErrorKind::Other`]) and waits up to 30 s for room in the agent's channel like any send; a
     /// RELAY publishes it (a frame over the bus's payload limit is [`GatewayErrorKind::RelayPublishFailed`]) and the ingress
     /// node drops an oversized one silently, so the same frame ends a data session on one and is ignored on the other. The
