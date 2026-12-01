@@ -8,6 +8,17 @@ use super::{failed, param, param_or, succeeded};
 
 pub struct DockerHandler;
 
+/// The Docker Engine action a start / stop / restart command asks for (a function of its own so
+/// that a test can pin the three words: the engine cannot be asked without a daemon, and a Stop
+/// that ran as a start answered as before in every S0 test, QA F-2).
+pub(super) fn container_action(command_type: CommandType) -> &'static str {
+    match command_type {
+        CommandType::DockerContainerStart => "start",
+        CommandType::DockerContainerStop => "stop",
+        _ => "restart",
+    }
+}
+
 impl CommandHandler for DockerHandler {
     fn family(&self) -> &'static str {
         "docker"
@@ -31,11 +42,7 @@ impl CommandHandler for DockerHandler {
                 kind @ (CommandType::DockerContainerStart
                 | CommandType::DockerContainerStop
                 | CommandType::DockerContainerRestart) => {
-                    let action = match kind {
-                        CommandType::DockerContainerStart => "start",
-                        CommandType::DockerContainerStop => "stop",
-                        _ => "restart",
-                    };
+                    let action = container_action(kind);
                     let container_id = param(&command, "container_id");
                     Outcome::Deferred(Box::pin(async move {
                         Some(

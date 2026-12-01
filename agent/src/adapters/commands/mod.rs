@@ -34,6 +34,8 @@ pub mod session;
 pub mod upgrade;
 
 #[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
 mod tests;
 
 /// The handlers of every family, behind the port. `tx` is the outbound channel of the stream: only

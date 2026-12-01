@@ -740,3 +740,6 @@ mod mcp_tests;
 
 #[cfg(test)]
 mod dispatch_golden_tests;
+
+#[cfg(test)]
+mod qa_probe_tests;
