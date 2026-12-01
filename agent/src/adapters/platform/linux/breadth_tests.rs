@@ -818,6 +818,27 @@ fn a_device_name_is_never_a_path_into_the_sysfs() {
     // a value that is not hex
     write(sys.path(), "block/sdb/device/ioerr_cnt", "zz\n");
     assert_eq!(read_io_errors(&sys.path().join("block"), "sdb"), None);
+    // the count is HEXADECIMAL: `0x1f` is 31 and `0xA` is 10 (a digit-only value reads the same in
+    // either base, which is why the fixtures above could not tell them apart: plant P36 of S1b)
+    for (text, want) in [
+        ("0x1f", Some(31)),
+        ("0xA", Some(10)),
+        ("0x10", Some(16)),
+        ("0x0", Some(0)),
+        ("0xffffffff", Some(0xffff_ffff)),
+        ("0x10000000000000000", None),
+    ] {
+        write(
+            sys.path(),
+            "block/sdc/device/ioerr_cnt",
+            &format!("{text}\n"),
+        );
+        assert_eq!(
+            read_io_errors(&sys.path().join("block"), "sdc"),
+            want,
+            "{text}"
+        );
+    }
 }
 
 #[test]

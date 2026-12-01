@@ -24,7 +24,8 @@ pub const MAX_FANS: usize = 32;
 /// The batteries and adapters one run reports.
 pub const MAX_SUPPLIES: usize = 8;
 
-/// 64 temperatures, 32 fans, 16 supply series, 5 PSI lines of 3 windows, 5 scalars: 132 at the caps.
+/// 64 temperatures, 32 fans, 16 supply series, 6 PSI lines of 3 windows (the CPU has a `full` line on a
+/// kernel from 5.13), 5 scalars: 135 at the caps.
 const SERIES_BUDGET: usize = 256;
 
 pub struct SystemCollector {

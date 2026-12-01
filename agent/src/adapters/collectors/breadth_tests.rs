@@ -766,6 +766,87 @@ fn an_empty_disk_list_keeps_the_baseline_and_a_flood_of_devices_is_capped() {
     );
 }
 
+/// ONE counter that went backwards is enough to leave its device or interface out of the run: a reset of
+/// the driver resets all of its counters, and a difference that is not a number of events is not a
+/// point (plant P39 of S1b: a saturating difference on one counter survived the test that lowered them
+/// all at once).
+#[test]
+fn any_one_counter_that_goes_backwards_drops_the_device_and_the_interface() {
+    type DiskBreak = (&'static str, fn(&mut DiskDetail));
+    let disk_breaks: [DiskBreak; 8] = [
+        ("reads_completed", |d| d.reads_completed = 1),
+        ("reads_merged", |d| d.reads_merged = 1),
+        ("read_ms", |d| d.read_ms = 1),
+        ("writes_completed", |d| d.writes_completed = 1),
+        ("writes_merged", |d| d.writes_merged = 1),
+        ("write_ms", |d| d.write_ms = 1),
+        ("io_ms", |d| d.io_ms = 1),
+        ("weighted_io_ms", |d| d.weighted_io_ms = 1),
+    ];
+    for (name, lower) in disk_breaks {
+        let r = Rig::new();
+        let c = DiskDetailCollector::new(r.p(), r.c());
+        set(&r.probe.disks, vec![disk("sda", 10), disk("sdb", 10)]);
+        run(&c);
+        r.tick(1.0);
+        let mut sda = disk("sda", 11);
+        lower(&mut sda);
+        set(&r.probe.disks, vec![sda, disk("sdb", 11)]);
+        let p = run(&c);
+        assert!(
+            p.iter().all(|m| m.labels["device"] == "sdb") && !p.is_empty(),
+            "{name} went backwards on sda: {:?}",
+            text(&p)
+        );
+    }
+
+    type NetBreak = (&'static str, fn(&mut NetCounters));
+    let net_breaks: [NetBreak; 6] = [
+        ("rx_packets", |n| n.rx_packets = 1),
+        ("rx_errors", |n| n.rx_errors = 0),
+        ("rx_drops", |n| n.rx_drops = 0),
+        ("tx_packets", |n| n.tx_packets = 1),
+        ("tx_errors", |n| n.tx_errors = 0),
+        ("tx_drops", |n| n.tx_drops = 0),
+    ];
+    for (name, lower) in net_breaks {
+        let r = Rig::new();
+        let c = NetworkDetailCollector::new(r.p(), r.c());
+        set(&r.probe.nets, vec![nic("a0", 10_000), nic("b0", 10_000)]);
+        run(&c);
+        r.tick(1.0);
+        let mut a0 = nic("a0", 11_000);
+        lower(&mut a0);
+        set(&r.probe.nets, vec![a0, nic("b0", 11_000)]);
+        let p = run(&c);
+        assert!(
+            p.iter().all(|m| m.labels["iface"] == "b0") && !p.is_empty(),
+            "{name} went backwards on a0: {:?}",
+            text(&p)
+        );
+    }
+}
+
+/// The cap on link speeds counts the interfaces that HAVE a speed: forty virtual interfaces with none,
+/// sorted before the one real one, must not take its place (plant P32 of S1b).
+#[test]
+fn the_links_without_a_speed_do_not_take_the_places_of_the_ones_with_one() {
+    let r = Rig::new();
+    let c = NetworkStateCollector::new(r.p(), r.c());
+    let mut links: Vec<NetLink> = (0..40)
+        .map(|i| NetLink {
+            name: format!("aveth{i:02}"),
+            speed_mbit: None,
+        })
+        .collect();
+    links.push(NetLink {
+        name: "zeth0".into(),
+        speed_mbit: Some(1000),
+    });
+    set(&r.probe.links, links);
+    assert_eq!(text(&run(&c)), vec!["net.speed_mbit{iface=zeth0} 1000"]);
+}
+
 // ── network_state ───────────────────────────────────────────────────────────────────────────────
 
 #[test]
