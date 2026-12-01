@@ -297,7 +297,7 @@ async fn qa_nothing_is_nothing_with_the_legacy_table_present() {
 /// owner read would leave a deleted owner's cluster un-hidden: the VEZHA-81 rule failing OPEN), not "no role", not "a grant". Three
 /// failures that do not come from the connection: the legacy table of a schema that lacks a column (not the undefined-TABLE case that
 /// means "no grant"), a renamed role column, a renamed mark of the account. The statements are the cached ones of the earlier calls (the
-/// server re-analyses them, and the call fails). No column or table name is in the error text. (Test database only.)
+/// server re-analyses them, and the call fails). No bound value is in the error text. (Test database only.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision() {
@@ -364,15 +364,13 @@ async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision(
             "{what}: a failing statement must be an error, not an answer"
         ));
         assert!(error.contains("Internal"), "{what}: {error}");
-        for name in [
-            "qa_renamed",
-            "cluster_members",
-            "app_users",
-            "cluster_access_grants",
-        ] {
+        // class 42 (a statement that names something that is not there) says so, with the server's message (a name of the schema:
+        // PG1 QA F-1, on purpose); the bound values (the two ids) are never in the text
+        assert!(error.contains("42703"), "{what}: {error}");
+        for bound in [cluster.to_string(), member.to_string()] {
             assert!(
-                !error.contains(name),
-                "{what}: the error text names `{name}`: {error}"
+                !error.contains(&bound),
+                "{what}: the error text holds a bound value: {error}"
             );
         }
     }
