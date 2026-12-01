@@ -1581,7 +1581,7 @@ fn qa_a_statsd_series_cannot_be_turned_infinite_by_a_rate_or_by_a_sum() {
 fn qa_a_pattern_that_is_slow_on_a_line_is_switched_off_after_its_strikes_and_the_others_go_on() {
     // `([a-z]{1000}){2,}x` is inside every limit of the engine and takes 1.2 s on ONE 16 KiB line of
     // letters in a release build (13 KB/s); the breaker bounds a hostile pattern or a hostile line to
-    // a few slow matches. Here: 3000-character lines, a breaker of 5 ms and 2 strikes.
+    // a few slow matches. Here: 6000-character lines, a breaker of 50 ms and 2 strikes (a trivial pattern must not be tripped by a stall of this host: 1100 tests run at once).
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("a.log");
     std::fs::write(&path, "").unwrap();
@@ -1590,8 +1590,8 @@ fn qa_a_pattern_that_is_slow_on_a_line_is_switched_off_after_its_strikes_and_the
         "enabled = true\nfile = \"{}\"\nfrom_start = true\n",
         path.display()
     );
-    let src = LogSource::with_breaker(&plan(def, &binding), Duration::from_millis(5), 2).unwrap();
-    let long = "a".repeat(3000);
+    let src = LogSource::with_breaker(&plan(def, &binding), Duration::from_millis(50), 2).unwrap();
+    let long = "a".repeat(6000);
     let lines: String = (0..6).map(|i| format!("{long} ERROR {i}\n")).collect();
     std::fs::write(&path, lines).unwrap();
     let (_guard, logs) = capture_logs();
@@ -1616,20 +1616,24 @@ fn qa_a_pattern_that_is_slow_on_a_file_is_switched_off_after_its_strikes() {
     std::fs::write(&path, "").unwrap();
     let def = "schema = 1\nid = \"fp\"\nname = \"F\"\nseries_budget = 10\n[source]\nkind = \"file_parse\"\n[metrics.slow]\nexpr = '(?P<value>[a-z]{1000}{2,})x'\n[metrics.fast]\nexpr = '(?m)^(?P<value>\\d+) fast'\n";
     let binding = format!("enabled = true\nfile = \"{}\"\n", path.display());
-    let src = FileSource::with_breaker(&plan(def, &binding), Duration::from_millis(5), 1).unwrap();
+    let src = FileSource::with_breaker(&plan(def, &binding), Duration::from_millis(50), 2).unwrap();
     let (_guard, logs) = capture_logs();
-    let content = format!("{}\n7 fast\n", "a".repeat(3000));
-    let mut em = Emitter::new("fp", "inst", 10);
-    src.map(&content, &mut em, Instant::now());
-    let rows: Vec<_> = em.into_points().iter().map(row).collect();
-    assert_eq!(value_of(&rows, "app.fp.fast", ""), Some(7.0), "{rows:?}");
-    // the second pass does not run the slow pattern again: no second line in the log
-    let mut em = Emitter::new("fp", "inst", 10);
-    src.map("5 fast\n", &mut em, Instant::now());
-    let rows: Vec<_> = em.into_points().iter().map(row).collect();
-    assert_eq!(value_of(&rows, "app.fp.fast", ""), Some(5.0));
+    let content = format!("{}\n7 fast\n", "a".repeat(6000));
+    // the first two passes are two strikes (the slow pattern is switched off at the second, with one
+    // line in the log); the fast pattern gives its value in every pass
+    for pass in 0..3 {
+        let mut em = Emitter::new("fp", "inst", 10);
+        src.map(&content, &mut em, Instant::now());
+        let rows: Vec<_> = em.into_points().iter().map(row).collect();
+        assert_eq!(
+            value_of(&rows, "app.fp.fast", ""),
+            Some(7.0),
+            "pass {pass}: {rows:?}"
+        );
+    }
     let text = logs.text();
     assert_eq!(text.matches("switched off").count(), 1, "{text}");
+    assert!(text.contains("slow"), "{text}");
 }
 
 #[test]
