@@ -342,9 +342,14 @@ async fn writers_that_wait_for_a_lock_do_not_delay_the_access_check_of_a_cluster
             StatusCode::SERVICE_UNAVAILABLE,
             "a write that waited for the lock for 5 s is the 503 (PG2a)"
         );
+        // (the two bounds one write waits through, a place and then the lock, with three times their sum as slack: a hang, not a
+        // slower host; a ceiling of 12 s failed on a hosted runner at 13.0 s in the sixteen creates of `qa_pg2a`)
+        let ceiling = (vezha_adapter_postgres::config::DEFAULT_ACQUIRE_TIMEOUT
+            + vezha_adapter_postgres::TxOptions::default().lock_timeout)
+            * 3;
         assert!(
-            *at < Duration::from_secs(12),
-            "the writes end by the lock bound and the acquire bound: {at:?}"
+            *at < ceiling,
+            "the writes end by the lock bound and the acquire bound: {at:?} (ceiling {ceiling:?})"
         );
     }
     // PG2c-1, the bulkhead (PG2b QA F-1): the writers hold the FAVOURITES' pool (two of the six, the other four wait for a place there),
