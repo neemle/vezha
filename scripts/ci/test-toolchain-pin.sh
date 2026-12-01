@@ -469,6 +469,16 @@ meta_says "plain step line 'bash scripts/ci/test-agent-ports.sh'" "item 14: the 
 fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-agent-ports.sh$|\1# bash scripts/ci/test-agent-ports.sh|'; meta "item 14: the agent ports self-test line commented out" 1
 fresh; edit $cg 's|agent_ports_script:check-agent-ports.sh:test-agent-ports.sh ||'; meta "item 14: the agent ports row removed from the table" 1
 meta_says 'check-agent-ports.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted agent ports guard is named"
+fresh; edit $cg '/^notify_http_adapter_manifest=/,/^fi$/d'; meta "item 14: the block of the HTTP notification adapter guard deleted from check-ci-guards.sh" 1
+meta_says 'notify_http_adapter_script=scripts/ci/check-adapter-notify-http-deps.sh at column 0' "item 14: the deleted HTTP notification block is named"
+fresh; edit $cg 's|bash "\$notify_http_adapter_script"|true "$notify_http_adapter_script"|'; meta "item 14: the call of the HTTP notification adapter guard replaced by true" 1
+meta_says 'no call bash .\$notify_http_adapter_script. within 14 lines' "item 14: the replaced HTTP notification call is named"
+fresh; rm "$tmp/t/scripts/ci/check-adapter-notify-http-deps.sh";            meta "item 14: the HTTP notification adapter guard script deleted" 1
+meta_says 'scripts/ci/check-adapter-notify-http-deps.sh is missing' "item 14: the missing HTTP notification guard is named"
+fresh; rm "$tmp/t/scripts/ci/test-adapter-notify-http-deps.sh";             meta "item 14: the self-test of the HTTP notification adapter guard deleted" 1
+fresh; edit $ci '/bash scripts\/ci\/test-adapter-notify-http-deps.sh/d';    meta "item 14: the self-test line of the HTTP notification adapter guard deleted from ci.yml" 1
+meta_says "plain step line 'bash scripts/ci/test-adapter-notify-http-deps.sh'" "item 14: the missing HTTP notification self-test line is named"
+fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-adapter-notify-http-deps.sh$|\1# bash scripts/ci/test-adapter-notify-http-deps.sh|'; meta "item 14: the HTTP notification self-test line commented out" 1
 fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-adapter-postgres-deps.sh$|\1bash scripts/ci/test-adapter-postgres-deps.sh \|\| true|'; meta "item 14: the Postgres self-test line made non-fatal" 1
 fresh; edit $ci '/bash scripts\/ci\/test-conformance-changes.sh/d';            meta "item 14: the self-test line of the conformance guard deleted from ci.yml" 1
 # --- VEZHA-36 O2 / O3 integration, item 15: the self-tests of the CI scripts are one step each (split from one `run: |` step) ----------------
@@ -480,7 +490,9 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
   'Application dependency guard self-test:test-application-deps.sh' 'Postgres adapter dependency guard self-test:test-adapter-postgres-deps.sh' \
   'NATS adapter dependency guard self-test:test-adapter-nats-deps.sh' 'Redis adapter dependency guard self-test:test-adapter-redis-deps.sh' \
   'Keycloak adapter dependency guard self-test:test-adapter-keycloak-deps.sh' 'SMTP adapter dependency guard self-test:test-adapter-smtp-deps.sh' \
-  'Agent ports dependency guard self-test:test-agent-ports.sh' 'Conformance guard self-test:test-conformance-changes.sh'; do
+  'Agent ports dependency guard self-test:test-agent-ports.sh' \
+  'Notify HTTP adapter dependency guard self-test:test-adapter-notify-http-deps.sh' \
+  'Conformance guard self-test:test-conformance-changes.sh'; do
   st_name=${st%%:*}; st_script=${st#*:}; st_esc=${st_script//./\\.}
   fresh; edit $ci "/^      - name: ${st_name}/,/^        run: bash scripts\/ci\/${st_esc}\$/d"; meta "item 15: the whole step of $st_script deleted from ci.yml" 1
   meta_says "no step of job lint-rust calls .bash scripts/ci/${st_esc}." "item 15: the deleted step of $st_script is named"

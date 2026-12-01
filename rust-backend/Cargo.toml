@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vezha-backend", "crates/mock-agent", "crates/vezha-domain", "crates/vezha-application", "crates/vezha-adapter-postgres", "crates/vezha-adapter-nats", "crates/vezha-adapter-redis", "crates/vezha-adapter-keycloak", "crates/vezha-adapter-smtp"]
+members = ["crates/vezha-backend", "crates/mock-agent", "crates/vezha-domain", "crates/vezha-application", "crates/vezha-adapter-postgres", "crates/vezha-adapter-nats", "crates/vezha-adapter-redis", "crates/vezha-adapter-keycloak", "crates/vezha-adapter-smtp", "crates/vezha-adapter-notify-http"]
 resolver = "2"
 
 [workspace.package]

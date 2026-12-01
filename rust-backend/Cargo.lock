@@ -3595,6 +3595,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vezha-adapter-notify-http"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "hmac 0.12.1",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "vezha-application",
+ "vezha-domain",
+]
+
+[[package]]
 name = "vezha-adapter-postgres"
 version = "0.1.0"
 dependencies = [
