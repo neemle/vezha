@@ -746,7 +746,7 @@ async fn qa_response_cap_chunked_lying_lengths_and_compression() {
             let _ = read_head(&mut s).await;
             let mut out =
                 b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_vec();
-            out.extend(std::iter::repeat(b'z').take(200_000));
+            out.extend(std::iter::repeat_n(b'z', 200_000));
             let _ = s.write_all(&out).await;
         })
     })
