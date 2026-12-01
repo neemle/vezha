@@ -11,8 +11,8 @@ use crate::testing::{
     port_contract_agent_gateway_tunnel,
 };
 use crate::{
-    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, InputMode, Route,
-    RoutingGateway, SessionId, TunnelEnd, TunnelFrame, TunnelKind,
+    AgentGateway, Command, CommandReply, FrameKind, GatewayError, GatewayErrorKind, InputMode,
+    Route, RoutingGateway, SessionId, TUNNEL_FRAME_MAX_BYTES, TunnelEnd, TunnelFrame, TunnelKind,
 };
 
 const ONLINE: Uuid = Uuid::from_u128(1);
@@ -32,7 +32,7 @@ fn session(text: &str) -> SessionId {
 
 fn frame(kind: &str, payload: &'static [u8]) -> TunnelFrame {
     TunnelFrame {
-        kind: kind.to_string(),
+        kind: FrameKind::parse(kind).expect("a frame kind of the closed set"),
         payload: Bytes::from_static(payload),
     }
 }
@@ -882,5 +882,100 @@ fn two_tunnels_wait_for_their_own_frames() {
             join2(async { (a.rx.recv().await, b.rx.recv().await) }, feed).await;
         assert_eq!(got_a, Ok(frame("terminal-data", b"for a")));
         assert_eq!(got_b, Ok(frame("terminal-data", b"for b")));
+    });
+}
+
+// ---- VEZHA-36 O5b: the closed frame kinds (Q7), the one frame-size limit (Q7) and the stop rule per shape (Q6) ----
+
+#[test]
+fn a_frame_kind_is_a_closed_set_whose_words_are_the_subject_suffixes() {
+    for (kind, word) in [
+        (FrameKind::TerminalData, "terminal-data"),
+        (FrameKind::TerminalResize, "terminal-resize"),
+        (FrameKind::Vnc, "vnc"),
+    ] {
+        assert_eq!(kind.as_str(), word);
+        assert_eq!(FrameKind::parse(word), Some(kind));
+    }
+    // a start, a stop, a marker, another case and a padded word are not frames: on a relay they would be something else at the ingress node
+    for word in [
+        "start-terminal",
+        "stop-terminal",
+        "start-docker-exec",
+        "closed",
+        "ended",
+        "Terminal-Data",
+        "terminal-data ",
+        "vnc.x",
+        "",
+    ] {
+        assert_eq!(FrameKind::parse(word), None, "{word:?}");
+    }
+    assert_eq!(TUNNEL_FRAME_MAX_BYTES, 4 * 1024 * 1024 - 4 * 1024);
+}
+
+#[test]
+fn a_frame_over_the_limit_is_refused_as_that_frame_on_both_shapes_and_the_tunnel_stays_open() {
+    let local = agents();
+    let relay = InMemoryAgents::relay();
+    relay.connect(ONLINE);
+    block_on(async {
+        for (name, gateway, route) in [
+            ("local", &*local as &dyn AgentGateway, Route::Local),
+            ("relay", &relay as &dyn AgentGateway, Route::Relay),
+        ] {
+            let tunnel = gateway
+                .open_tunnel(ONLINE, session(name), TunnelKind::Terminal, Bytes::new())
+                .await
+                .map_err(|e| e.to_string())
+                .expect("open");
+            let largest = TunnelFrame {
+                kind: FrameKind::Vnc,
+                payload: Bytes::from(vec![1u8; TUNNEL_FRAME_MAX_BYTES]),
+            };
+            tunnel.tx.send(largest).await.expect("the largest frame is taken");
+            let over = TunnelFrame {
+                kind: FrameKind::Vnc,
+                payload: Bytes::from(vec![1u8; TUNNEL_FRAME_MAX_BYTES + 1]),
+            };
+            let err = tunnel.tx.send(over).await.expect_err("one byte over");
+            assert_eq!(err.kind, GatewayErrorKind::Other, "{name}");
+            assert_eq!(err.route, route, "{name}");
+            assert!(err.message.starts_with("Tunnel frame too large"), "{name}: {}", err.message);
+            tunnel.tx.send(frame("vnc", b"next")).await.expect("the tunnel stays open");
+            tunnel.tx.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_relay_sends_one_stop_after_every_end_and_a_local_link_only_after_the_ends_this_side_causes() {
+    // the stop rule of `TunnelTx::close` (decision Q6 of O5b): the relay keeps publishing the stop after the markers of the agent's side
+    let local = agents();
+    let relay = InMemoryAgents::relay();
+    relay.connect(ONLINE);
+    block_on(async {
+        for (name, gateway, agents_end, relay_shape) in [
+            ("local", &*local as &dyn AgentGateway, &*local as &dyn AgentEnd, false),
+            ("relay", &relay as &dyn AgentGateway, &relay as &dyn AgentEnd, true),
+        ] {
+            assert_eq!(agents_end.stop_follows_agent_side_end(), relay_shape, "{name}");
+            for reason in [TunnelEnd::AgentStreamEnded, TunnelEnd::AgentEndedSession] {
+                let s = session(&format!("{name}-{reason:?}"));
+                let tunnel = gateway
+                    .open_tunnel(ONLINE, s.clone(), TunnelKind::Terminal, Bytes::new())
+                    .await
+                    .map_err(|e| e.to_string())
+                    .expect("open");
+                agents_end.end(&s, reason).await;
+                tunnel.tx.close().await.unwrap();
+                tunnel.tx.close().await.unwrap();
+                assert_eq!(
+                    agents_end.stops_received(&s).await,
+                    usize::from(relay_shape),
+                    "{name} {reason:?}"
+                );
+            }
+        }
     });
 }

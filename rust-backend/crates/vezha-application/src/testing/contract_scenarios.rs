@@ -26,7 +26,10 @@ use super::contract_qa::Wait;
 use super::exec::{join2, yield_now};
 use super::gateway::AgentEnd;
 use crate::event_bus::{BusError, EventBus};
-use crate::gateway::{AgentGateway, SessionId, TunnelEnd, TunnelFrame, TunnelKind};
+use crate::gateway::{
+    AgentGateway, FrameKind, GatewayErrorKind, SessionId, TUNNEL_FRAME_MAX_BYTES, TunnelEnd,
+    TunnelFrame, TunnelKind,
+};
 use crate::identity::{
     AdminVerdict, IdentityAdmin, IdentityErrorKind, IdentityStep, NewIdentityUser, TokenGrant,
     TokenVerifier,
@@ -335,7 +338,7 @@ pub async fn port_contract_mailer_hostile_input(
 
 fn frame(kind: &str, payload: &'static [u8]) -> TunnelFrame {
     TunnelFrame {
-        kind: kind.to_string(),
+        kind: FrameKind::parse(kind).expect("the contract names a frame kind of the closed set"),
         payload: Bytes::from_static(payload),
     }
 }
@@ -403,6 +406,38 @@ pub async fn port_contract_agent_gateway_tunnel(
         Ok(frame("terminal-data", b"out-b")),
         "gateway: a tunnel does not receive the frames of another"
     );
+
+    // the size of a frame, ONE rule on every shape (VEZHA-36 O5b, Q7): the largest frame is taken, one byte more is refused, and the
+    // refusal is of that frame: the tunnel stays open for the next one
+    b.tx.send(TunnelFrame {
+        kind: FrameKind::TerminalData,
+        payload: Bytes::from(vec![7u8; TUNNEL_FRAME_MAX_BYTES]),
+    })
+    .await
+    .expect("gateway: a frame of the largest size is taken");
+    let refused = b
+        .tx
+        .send(TunnelFrame {
+            kind: FrameKind::TerminalData,
+            payload: Bytes::from(vec![7u8; TUNNEL_FRAME_MAX_BYTES + 1]),
+        })
+        .await
+        .expect_err("gateway: a frame one byte over the limit is refused");
+    assert_eq!(
+        refused.kind,
+        GatewayErrorKind::Other,
+        "gateway: a frame over the limit is refused as Other (text `Tunnel frame too large`), not as a failure of the way to the agent"
+    );
+    b.tx.send(frame("terminal-data", b"after"))
+        .await
+        .expect("gateway: the refusal is of the frame, the tunnel stays open");
+    let seen = agent.frames_received(&session("b")).await;
+    assert_eq!(
+        seen.len(),
+        3,
+        "gateway: the largest frame and the one after it reached the agent, the refused one did not"
+    );
+    assert_eq!(seen[1].payload.len(), TUNNEL_FRAME_MAX_BYTES);
 
     // closed from the browser side: a plain end, sticky, and no send after it
     a.tx.close().await.expect("gateway: close the tunnel");

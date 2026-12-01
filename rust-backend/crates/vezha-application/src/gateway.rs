@@ -168,42 +168,88 @@ pub enum TunnelKind {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(pub String);
 
-/// One frame of a tunnel. `kind` is the suffix of the subject it travels on today (`terminal-data`, `terminal-resize`,
-/// `vnc`, ...), opaque here.
+/// The kinds of frame a browser and an agent exchange through a tunnel: a CLOSED set (VEZHA-36 O5b, decision Q7; before it the
+/// kind was an open string). The words are the suffixes of the subjects the frames travel on over the bus
+/// ([`FrameKind::as_str`]): a relay publishes them as they are, a local link maps them to the hub's calls. The start and the stop
+/// of a session are NOT frames (they are the port's: [`AgentGateway::open_tunnel`], [`TunnelTx::close`]), so a kind that spells
+/// `start-terminal` or `stop-terminal` cannot be made, which an open string allowed (a frame of such a kind was not a frame at the
+/// ingress dispatcher but a start or a stop: O5a QA, F-5a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameKind {
+    /// What a terminal (or `docker exec`) session reads and writes: bytes of the PTY.
+    TerminalData,
+    /// The browser tells the PTY its new size (JSON text).
+    TerminalResize,
+    /// The VNC / remote-desktop traffic.
+    Vnc,
+}
+
+impl FrameKind {
+    /// The subject suffix of today (`terminal-data`, `terminal-resize`, `vnc`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrameKind::TerminalData => "terminal-data",
+            FrameKind::TerminalResize => "terminal-resize",
+            FrameKind::Vnc => "vnc",
+        }
+    }
+
+    /// The kind a subject suffix names; any other word (a start, a stop, a marker, a typo, another case) is `None`.
+    pub fn parse(word: &str) -> Option<FrameKind> {
+        match word {
+            "terminal-data" => Some(FrameKind::TerminalData),
+            "terminal-resize" => Some(FrameKind::TerminalResize),
+            "vnc" => Some(FrameKind::Vnc),
+            _ => None,
+        }
+    }
+}
+
+/// The largest payload of a frame, on every implementation: 4 MiB less 4 KiB, which is what the agent can decode (it reads
+/// messages of 4 MiB; the hub's `TUNNEL_FRAME_MAX_BYTES` is this very number and a test of the backend pins that they are equal).
+/// [`TunnelTx::send`] refuses a larger one (VEZHA-36 O5b, decision Q7: one rule on both shapes; before it a local link refused
+/// it and a relay published it, and the ingress node dropped it silently).
+pub const TUNNEL_FRAME_MAX_BYTES: usize = 4 * 1024 * 1024 - 4 * 1024;
+
+/// One frame of a tunnel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TunnelFrame {
     /// The frame kind.
-    pub kind: String,
-    /// The bytes.
+    pub kind: FrameKind,
+    /// The bytes (at most [`TUNNEL_FRAME_MAX_BYTES`] when sent towards the agent).
     pub payload: Bytes,
 }
 
 /// The browser-to-agent half of an open tunnel.
 #[async_trait]
 pub trait TunnelTx: Send + Sync {
-    /// Sends a frame towards the agent. The bounds of today, which the port leaves to each implementation (VEZHA-36 O5a QA,
-    /// F-5): a LOCAL link refuses a frame over `TUNNEL_FRAME_MAX_BYTES` (a limit below the 4 MiB the agent decodes; text "Tunnel
-    /// frame too large", [`GatewayErrorKind::Other`]) and waits up to 30 s for room in the agent's channel like any send; a
-    /// RELAY publishes it (a frame over the bus's payload limit is [`GatewayErrorKind::RelayPublishFailed`]) and the ingress
-    /// node drops an oversized one silently, so the same frame ends a data session on one and is ignored on the other. The
-    /// frame kinds of today are `terminal-data`, `terminal-resize` and `vnc`; on a relay the kind is a subject token, so a kind
-    /// such as `stop-terminal` would not be a frame but a stop (the callers of today never pass one).
+    /// Sends a frame towards the agent. A payload over [`TUNNEL_FRAME_MAX_BYTES`] is refused on EVERY implementation, as
+    /// [`GatewayErrorKind::Other`] with the text `Tunnel frame too large: ...`, and the refusal is of that frame (the tunnel
+    /// stays open; the caller ends the session on a refused DATA frame and ignores a refused resize, as today). VEZHA-36 O5b,
+    /// decision Q7: before it only a local link refused it, a relay published it and the ingress node dropped an oversized one
+    /// silently (O5a QA, F-5b), so the same frame ended a data session on one shape and was ignored on the other. Besides that the
+    /// bounds of today are the implementation's: a LOCAL link waits up to 30 s for room in the agent's channel like any send; a
+    /// RELAY's frame over the bus's payload limit is [`GatewayErrorKind::RelayPublishFailed`]. The kind of a frame is one of the
+    /// closed [`FrameKind`] set, so the port cannot be asked to send a start or a stop as a frame.
     async fn send(&self, frame: TunnelFrame) -> Result<(), GatewayError>;
     /// Tells the agent to stop the session (the `stop-*` message) and ends the tunnel; later sends fail. Dropping the half
     /// without calling this ends the session as well (the `AgentStopOnDrop` guard of today).
     ///
-    /// OPEN FOR O5c (VEZHA-36 O5a QA, F-1): the rule below is the port's, and it is what the local link does today
-    /// (`agent_stream_ended()` gates the stop). The RELAY of today does not follow it: `run_terminal_nats_with_audit` and
-    /// `run_tunnel_via_nats` publish the stop after EVERY end of their loop, also after the `closed` (stream ended) and `ended`
-    /// (agent ended it) markers, and the ingress node hands a stop to whichever stream is registered NOW
-    /// (`dispatch_tunnel_command`). The agent ignores a stop for a session it does not run (`stop_session`), so it is harmless
-    /// today; a relay that keeps publishing it fails the contract line, one that suppresses it is a stated difference.
+    /// The STOP RULE, which differs by shape on purpose (VEZHA-36 O5b, decision Q6; the O5a QA marked it open as F-1): the
+    /// behaviour of today is KEPT on both.
     ///
-    /// EXACTLY ONE stop reaches the agent for a session this side ends ([`TunnelEnd::Closed`]); NONE for a session that
-    /// already ended on the agent's side ([`TunnelEnd::AgentStreamEnded`]: the agent stopped its sessions with the stream, and
-    /// a stop sent now goes to whichever stream is registered NOW, which never ran this one; [`TunnelEnd::AgentEndedSession`]:
-    /// it ended itself), and none ADDED to the one the gateway queued itself when it cut a stalled consumer
-    /// ([`TunnelEnd::Stalled`], `close_stalled_tunnel`). A second `close` is a no-op.
+    /// * A LOCAL link: EXACTLY ONE stop reaches the agent for a session this side ends ([`TunnelEnd::Closed`]); NONE for a
+    ///   session that already ended on the agent's side ([`TunnelEnd::AgentStreamEnded`]: the agent stopped its sessions with
+    ///   the stream, and a stop sent now goes to whichever stream is registered NOW, which never ran this one;
+    ///   [`TunnelEnd::AgentEndedSession`]: it ended itself), and none ADDED to the one the gateway queued itself when it cut a
+    ///   stalled consumer ([`TunnelEnd::Stalled`], `close_stalled_tunnel`). `agent_stream_ended()` gates it today.
+    /// * A RELAY: the loop of today (`run_terminal_nats_with_audit`, `run_tunnel_via_nats`) publishes the stop after EVERY end,
+    ///   also after the `closed` (the agent's stream ended) and `ended` (the agent ended it) markers and after the end of the
+    ///   re-subscribe ([`TunnelEnd::Lost`]); the ingress node hands it to whichever stream is registered NOW
+    ///   (`dispatch_tunnel_command`). The agent ignores a stop for a session it does not run (`stop_session` of the terminal and
+    ///   the VNC managers), and the ids are fresh UUIDs, so it is harmless, and it is kept: ONE stop per tunnel on every end.
+    ///
+    /// On both a second `close` is a no-op.
     async fn close(&self) -> Result<(), GatewayError>;
 }
 

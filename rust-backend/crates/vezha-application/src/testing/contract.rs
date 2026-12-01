@@ -507,6 +507,18 @@ pub async fn port_contract_mailer(mailer: &dyn Mailer, to: &str) {
 
 /// The gateway. `online` is a server whose agent the harness has connected (and answers any command); `offline` one it has not.
 pub async fn port_contract_agent_gateway(gateway: &dyn AgentGateway, online: Uuid, offline: Uuid) {
+    port_contract_agent_gateway_online(gateway, online, offline).await;
+    port_contract_agent_gateway_tunnel_count(gateway, online).await;
+}
+
+/// The COMMAND half of [`port_contract_agent_gateway`] (VEZHA-36 O5b: an implementation that has no tunnels yet, the real
+/// `LocalAgentLink` and relay before O5c, runs this one and not the other): a connected agent is online and answers a command,
+/// an agent that is not connected is not online and a command to it is `Offline` or `NoResponders`.
+pub async fn port_contract_agent_gateway_online(
+    gateway: &dyn AgentGateway,
+    online: Uuid,
+    offline: Uuid,
+) {
     assert!(
         gateway.is_online(online).await,
         "gateway: a connected agent is online"
@@ -535,6 +547,10 @@ pub async fn port_contract_agent_gateway(gateway: &dyn AgentGateway, online: Uui
     );
 
     // (what a fire and a tunnel to an absent agent do depends on the implementation: `port_contract_agent_gateway_absent`)
+}
+
+/// The TUNNEL half of [`port_contract_agent_gateway`]: an open tunnel to a connected agent is counted, a closed one is not.
+pub async fn port_contract_agent_gateway_tunnel_count(gateway: &dyn AgentGateway, online: Uuid) {
     let before = gateway.live_session_counts(Some(online)).await;
     let tunnel = gateway
         .open_tunnel(
