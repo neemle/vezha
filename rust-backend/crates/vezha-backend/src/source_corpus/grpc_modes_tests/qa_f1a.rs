@@ -16,91 +16,135 @@
 
 use super::*;
 
-fn production_of(path: &str) -> &'static str {
-    grpc_modes_production_files()
-        .into_iter()
-        .find(|(candidate, _)| *candidate == path)
-        .unwrap_or_else(|| panic!("the corpus holds {path}"))
-        .1
+/// The WHOLE text of the root (VEZHA-37 F1a QA, F1A-Q1): the production cut of the corpus ends at the first test module
+/// (line 152 of the root), so a `pub use` written below it, among the test modules and seams, was outside the text this
+/// guard read.
+pub(super) fn whole_root() -> &'static str {
+    grpc_modes_file("grpc_modes.rs")
 }
 
 /// The statements of a root text that carry a visibility word, one row per name: `[#[cfg(test)] ]<visibility>
 /// <path>::<name>`, sorted. A glob reads `<path>::*`; an `as` alias reads `<name> as <alias>`; comments and literals are
 /// blanked; an attribute other than `#[cfg(test)]` is ignored (it changes no reach).
-fn surface_rows(text: &str) -> Vec<String> {
+///
+/// VEZHA-37 F1a QA: the reader is token-based, not line-based, so no layout of a statement hides it (a statement over several
+/// lines, `use` and its path on different lines, two statements on one line, any spacing in `pub ( crate )`, trailing commas,
+/// NESTED braces `a::{b, c::{d, e}}`, which flatten to `a::b`, `a::c::d`, `a::c::e`). Every `#[cfg(..)]` above the
+/// statement is part of the row (`#[cfg(not(test))] pub(crate) use ..` is not the row of the same name without it); other
+/// attributes change no reach and are ignored. It reads the WHOLE root, below the first test module too
+/// (`qa_f1a_review.rs`: a re-export under the test modules was invisible to the production cut).
+pub(super) fn surface_rows(text: &str) -> Vec<String> {
     let blanked = blank_comments_and_literals(text);
-    let lines: Vec<&str> = blanked.lines().collect();
+    let word_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut rows: Vec<String> = Vec::new();
-    let mut test_only = false;
-    let mut at = 0;
-    while at < lines.len() {
-        let mut line = lines[at].trim();
-        // the attributes on this line and the lines above it
-        while line.starts_with("#[") {
-            let Some(end) = line.find(']') else { break };
-            if &line[..=end] == "#[cfg(test)]" {
-                test_only = true;
-            }
-            line = line[end + 1..].trim_start();
-        }
-        if line.is_empty() {
-            at += 1;
+    let mut from = 0;
+    while let Some(found) = blanked[from..].find("use") {
+        let at = from + found;
+        from = at + 3;
+        let before = blanked[..at].chars().next_back();
+        let after = blanked[at + 3..].chars().next();
+        if before.is_some_and(word_char) || after.is_some_and(word_char) {
             continue;
         }
-        let (visibility, after_visibility) = match line.strip_prefix("pub") {
-            Some(rest) => {
-                let rest = rest.trim_start();
-                match rest.strip_prefix('(') {
-                    Some(inner) => match inner.split_once(')') {
-                        Some((word, tail)) => (format!("pub({})", word.trim()), tail.trim_start()),
-                        None => ("pub(".to_string(), inner),
-                    },
-                    None => ("pub".to_string(), rest),
-                }
-            }
-            None => (String::new(), line),
+        let Some(end) = blanked[at + 3..].find(';') else {
+            continue;
         };
-        if let Some(body_start) = after_visibility.strip_prefix("use ") {
-            // the statement runs to its `;`, over as many lines as it takes
-            let mut statement = body_start.to_string();
-            while !statement.contains(';') && at + 1 < lines.len() {
-                at += 1;
-                statement.push(' ');
-                statement.push_str(lines[at].trim());
-            }
-            if !visibility.is_empty() {
-                let body = statement.split(';').next().unwrap_or("").trim();
-                let prefix = if test_only { "#[cfg(test)] " } else { "" };
-                for (path, name) in use_rows(body) {
-                    rows.push(format!("{prefix}{visibility} {path}::{name}"));
+        let body = &blanked[at + 3..at + 3 + end];
+        // walk back from the `use`: the visibility word, then the attributes
+        let mut head = blanked[..at].trim_end();
+        let mut visibility = String::new();
+        if head.ends_with(')') {
+            if let Some(open) = head.rfind('(') {
+                let before_paren = head[..open].trim_end();
+                if before_paren.ends_with("pub")
+                    && !before_paren[..before_paren.len() - 3]
+                        .chars()
+                        .next_back()
+                        .is_some_and(word_char)
+                {
+                    let inner: Vec<&str> =
+                        head[open + 1..head.len() - 1].split_whitespace().collect();
+                    visibility = format!("pub({})", inner.join(" "));
+                    head = before_paren[..before_paren.len() - 3].trim_end();
                 }
             }
+        } else if head.ends_with("pub")
+            && !head[..head.len() - 3]
+                .chars()
+                .next_back()
+                .is_some_and(word_char)
+        {
+            visibility = "pub".to_string();
+            head = head[..head.len() - 3].trim_end();
         }
-        test_only = false;
-        at += 1;
+        if visibility.is_empty() {
+            continue;
+        }
+        let mut cfgs: Vec<String> = Vec::new();
+        while head.ends_with(']') {
+            let Some(open) = head.rfind("#[") else { break };
+            let attribute: String = head[open + 2..head.len() - 1]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if attribute.starts_with("cfg(") {
+                cfgs.push(format!("#[{attribute}]"));
+            }
+            head = head[..open].trim_end();
+        }
+        cfgs.reverse();
+        let prefix: String = cfgs.iter().map(|cfg| format!("{cfg} ")).collect();
+        for (path, name) in use_rows(body) {
+            rows.push(format!("{prefix}{visibility} {path}::{name}"));
+        }
     }
     rows.sort();
     rows
 }
 
 /// `(path, name)` for each name a `use` body brings in: `a::b::C` is `("a::b", "C")`, `a::{B, c::D}` is `("a", "B")` and
-/// `("a", "c::D")` (a nested path stays one word, so a list that nests is not one of the audited forms), `a::*` is
-/// `("a", "*")`.
+/// `("a::c", "D")`, nested to any depth, `a::*` is `("a", "*")`, `a::B as C` is `("a", "B as C")`.
 fn use_rows(body: &str) -> Vec<(String, String)> {
-    let body = body.trim();
-    if let Some(open) = body.find('{') {
-        let path = body[..open].trim_end().trim_end_matches("::").to_string();
-        let close = body.rfind('}').unwrap_or(body.len());
-        return body[open + 1..close]
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(|name| (path.clone(), name.to_string()))
-            .collect();
+    let mut out = Vec::new();
+    flatten_use_tree(body, "", &mut out);
+    out
+}
+
+fn flatten_use_tree(tree: &str, prefix: &str, out: &mut Vec<(String, String)>) {
+    let tree = tree.trim();
+    if tree.is_empty() {
+        return;
     }
-    match body.rsplit_once("::") {
-        Some((path, name)) => vec![(path.trim().to_string(), name.trim().to_string())],
-        None => vec![(String::new(), body.to_string())],
+    let join = |path: &str| -> String {
+        let path = path.trim().trim_end_matches("::").trim();
+        match (prefix.is_empty(), path.is_empty()) {
+            (true, _) => path.to_string(),
+            (false, true) => prefix.to_string(),
+            (false, false) => format!("{prefix}::{path}"),
+        }
+    };
+    if let Some(open) = tree.find('{') {
+        let inner_prefix = join(&tree[..open]);
+        let close = tree.rfind('}').unwrap_or(tree.len());
+        let inner = &tree[open + 1..close];
+        let (mut depth, mut start) = (0usize, 0usize);
+        for (i, c) in inner.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    flatten_use_tree(&inner[start..i], &inner_prefix, out);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        flatten_use_tree(&inner[start..], &inner_prefix, out);
+        return;
+    }
+    match tree.rsplit_once("::") {
+        Some((path, name)) => out.push((join(path), name.trim().to_string())),
+        None => out.push((prefix.to_string(), tree.to_string())),
     }
 }
 
@@ -190,7 +234,7 @@ fn audited_sorted() -> Vec<String> {
 /// The crate-facing export surface of `grpc_modes.rs` is exactly the audited list, names and visibility words.
 #[test]
 fn qa_the_crate_facing_export_surface_of_grpc_modes_is_exactly_the_audited_list() {
-    let found = surface_rows(production_of("grpc_modes.rs"));
+    let found = surface_rows(whole_root());
     let expected = audited_sorted();
     let missing: Vec<&String> = expected.iter().filter(|row| !found.contains(row)).collect();
     let extra: Vec<&String> = found.iter().filter(|row| !expected.contains(row)).collect();
@@ -208,7 +252,7 @@ fn qa_the_crate_facing_export_surface_of_grpc_modes_is_exactly_the_audited_list(
 /// `pub(crate)`.
 #[test]
 fn qa_the_surface_of_grpc_modes_has_no_name_wider_than_pub_crate() {
-    for row in surface_rows(production_of("grpc_modes.rs")) {
+    for row in surface_rows(whole_root()) {
         let words = row.trim_start_matches("#[cfg(test)] ");
         assert!(
             words.starts_with("pub(crate) "),
@@ -225,7 +269,7 @@ fn qa_the_surface_of_grpc_modes_has_no_name_wider_than_pub_crate() {
 fn qa_every_name_the_root_lists_is_a_pub_crate_item_of_its_child() {
     let files = grpc_modes_production_files();
     let mut seen = 0;
-    for row in surface_rows(production_of("grpc_modes.rs")) {
+    for row in surface_rows(whole_root()) {
         let test_row = row.starts_with("#[cfg(test)] ");
         let words = row.trim_start_matches("#[cfg(test)] ");
         let Some((_, path_and_name)) = words.split_once(' ') else {
