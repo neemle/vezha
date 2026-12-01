@@ -167,6 +167,16 @@ for case_ in \
   'hyper|use hyper::Body;' \
   'anyhow|use anyhow::Result;' \
   'rustls|use rustls::ClientConfig;' \
+  'diesel (a driver named in the port source, PG2a QA G2)|use diesel::prelude::*;' \
+  'diesel_async|use diesel_async::RunQueryDsl;' \
+  'diesel in a path|fn zz() -> diesel::result::Error { todo!() }' \
+  'deadpool|use deadpool::managed::Pool;' \
+  'deadpool_postgres|use deadpool_postgres::Pool;' \
+  'bb8|use bb8::Pool;' \
+  'r2d2|use r2d2::Pool;' \
+  'rusqlite|use rusqlite::Connection;' \
+  'postgres (the synchronous client)|use postgres::Client;' \
+  'mongodb|use mongodb::Client;' \
   'a path through a client crate|fn zz() -> reqwest::Client { todo!() }' \
   'std::net|use std::net::TcpStream;' \
   'std::net in a path|fn zz() { let _ = std::net::TcpStream::connect("x"); }' \
@@ -298,6 +308,8 @@ reset; src_add x clock.rs 'use std::time::Duration;';                           
 reset; src_add x clock.rs 'use std::sync::{Mutex, atomic::AtomicU64};';                                     check "std::sync group use" green
 reset; src_add x clock.rs 'pub fn operand_of(x: u32) -> u32 { x } // operand::';                           check "a word that ends in rand" green
 reset; src_add x clock.rs 'pub fn sleeper() {} pub fn instantly() {} pub fn thread_id() {}';                check "words that merely contain sleep / instant / thread" green
+reset; src_add x clock.rs 'pub fn postgres_like() {} pub struct DieselEngine; pub fn deadpooled() {} pub fn vezha_adapter_postgres() {}'; check "words that merely contain postgres / diesel / deadpool" green
+reset; src_add x clock.rs 'pub const M: &str = "diesel, deadpool, postgres and r2d2 are named in a string"; // use diesel::prelude::*;'; check "a driver named in a string or a comment is not code" green
 reset; src_add x clock.rs 'pub const UNSAFE_CODE: &str = "forbid(unsafe_code)";';                            check "unsafe_code as an identifier part" green
 # F13: the three false positives of the QA, and the lexer shapes behind them
 reset; src_add x clock.rs 'pub fn zz() {} // the sleep of the relay, std::net, tokio and Instant::now()';  check "a trailing comment after code is exempt" green
