@@ -1,33 +1,124 @@
-//! The channel repository double (VEZHA-208 S7a) and the small contract suite its port declares. No adapter implements the port
-//! yet (S7b): the suite is run against the double only, and is the text an adapter has to pass when it arrives.
+//! The channel repository and delivery log double (VEZHA-208 S7b-1): the rules of [`ChannelRepo`] and [`DeliveryLog`] over plain
+//! collections, with the same sealing as the real adapter (it calls the same [`seal_config`] / [`open_config`]), the same audit rows and
+//! the same bounds. A user and a cluster are made by the test (the real tables have foreign keys to them), the clock stamps the rows
+//! (the real column is the database's), and `fail_with` scripts a failing store.
+//!
+//! The double also plays the [`ChannelFixture`] of the contract suite for itself.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use uuid::Uuid;
+use vezha_domain::datetime::Timestamp;
 
-use crate::channel_repo::{ChannelRepo, NewChannel, StoredChannel};
+use super::clock::ManualClock;
+use super::contract_channel_repo::{ChannelAuditEntry, ChannelFixture, RawChannel};
+use crate::channel_repo::{
+    AUDIT_CREATE_CHANNEL, AUDIT_DELETE_CHANNEL, AUDIT_RESOURCE_NOTIFICATION_CHANNEL,
+    AUDIT_UPDATE_CHANNEL, ChannelCreateOutcome, ChannelRepo, ChannelScope, ChannelStoreError,
+    ChannelUpdate, ChannelUpdateOutcome, MAX_CHANNELS_PER_CLUSTER, MinSeverity, NewChannel,
+    OpenChannel, RetryPolicy, StoredChannel, audit_name, changed_fields, open_config, seal_config,
+};
 use crate::clock::Clock;
+use crate::delivery_log::{
+    DeliveryLog, DeliveryOrigin, DeliveryRecord, MAX_LIST_LIMIT, NewDelivery, clip_dedupe_key,
+    safe_error_text,
+};
+use crate::notification::{ChannelConfig, ChannelRegistry};
 use crate::repo::RepoError;
+use crate::secret_cipher::SecretCipher;
+
+/// A stored row, as the table would hold it.
+#[derive(Clone)]
+struct Row {
+    id: Uuid,
+    cluster: Option<Uuid>,
+    user: Uuid,
+    channel_type: String,
+    kind: Option<String>,
+    display_name: Option<String>,
+    plain: ChannelConfig,
+    sealed: BTreeMap<String, String>,
+    enabled: bool,
+    min_severity: MinSeverity,
+    retry: RetryPolicy,
+    verified: bool,
+    created_by: Option<Uuid>,
+    updated_by: Option<Uuid>,
+    created_at: Timestamp,
+    updated_at: Option<Timestamp>,
+    version: i64,
+}
+
+impl Row {
+    fn legacy(&self) -> bool {
+        self.kind.is_none()
+    }
+
+    fn stored(&self) -> StoredChannel {
+        StoredChannel {
+            id: self.id,
+            scope: match self.cluster {
+                Some(cluster) => ChannelScope::Cluster(cluster),
+                None => ChannelScope::Personal(self.user),
+            },
+            kind: self
+                .kind
+                .clone()
+                .unwrap_or_else(|| self.channel_type.to_ascii_lowercase()),
+            legacy: self.legacy(),
+            display_name: self.display_name.clone(),
+            config: self.plain.clone(),
+            secrets_set: self.sealed.keys().cloned().collect::<BTreeSet<_>>(),
+            enabled: self.enabled,
+            min_severity: self.min_severity,
+            retry: self.retry,
+            verified: self.verified,
+            created_by: self.created_by,
+            updated_by: self.updated_by,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            version: self.version,
+        }
+    }
+}
 
 #[derive(Default)]
 struct State {
+    users: BTreeSet<Uuid>,
+    clusters: BTreeSet<Uuid>,
     /// in insertion order
-    rows: Vec<StoredChannel>,
+    rows: Vec<Row>,
+    /// `(cluster, entry)` in write order
+    audit: Vec<(Uuid, ChannelAuditEntry)>,
+    deliveries: Vec<DeliveryRecord>,
+    next_delivery: i64,
     failing: Option<RepoError>,
+    /// ids the fixture has handed out
+    issued: u128,
 }
 
-/// The in-memory channels.
+/// The in-memory channels and delivery log.
 pub struct InMemoryChannels {
-    clock: Arc<dyn Clock>,
+    clock: Arc<ManualClock>,
+    registry: Arc<ChannelRegistry>,
+    cipher: Arc<dyn SecretCipher>,
     state: Mutex<State>,
 }
 
 impl InMemoryChannels {
-    /// An empty store stamping rows with `clock` (the real column is the database's clock).
-    pub fn new(clock: Arc<dyn Clock>) -> Self {
+    /// An empty store stamping rows with `clock`, sealing with `cipher` the secret fields `registry` names.
+    pub fn new(
+        clock: Arc<ManualClock>,
+        registry: Arc<ChannelRegistry>,
+        cipher: Arc<dyn SecretCipher>,
+    ) -> Self {
         InMemoryChannels {
             clock,
+            registry,
+            cipher,
             state: Mutex::new(State::default()),
         }
     }
@@ -35,6 +126,21 @@ impl InMemoryChannels {
     /// `Some(error)`: every call fails with it until called again with `None`; nothing is changed by a failing call.
     pub fn fail_with(&self, error: Option<RepoError>) {
         self.lock().failing = error;
+    }
+
+    /// The cluster channels `user` created (for the tests that build a flawed repository over the double).
+    pub fn cluster_rows_created_by(&self, user: Uuid) -> Vec<StoredChannel> {
+        self.lock()
+            .rows
+            .iter()
+            .filter(|r| r.created_by == Some(user))
+            .map(Row::stored)
+            .collect()
+    }
+
+    /// How many delivery rows are stored.
+    pub fn deliveries_stored(&self) -> usize {
+        self.lock().deliveries.len()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -48,154 +154,406 @@ impl InMemoryChannels {
             None => Ok(state),
         }
     }
+
+    fn open_row(&self, row: &Row) -> Result<OpenChannel, ChannelStoreError> {
+        let config = open_config(self.cipher.as_ref(), row.id, &row.plain, &row.sealed)?;
+        Ok(OpenChannel {
+            channel: row.stored(),
+            config,
+        })
+    }
+}
+
+/// The audit row of a channel action, as the real table would hold it (`changed` is only for an update).
+fn audit_entry(
+    actor: Uuid,
+    action: &str,
+    resource: Uuid,
+    name: Option<String>,
+    kind: &str,
+    changed: Option<Vec<&'static str>>,
+    ip: Option<&str>,
+) -> ChannelAuditEntry {
+    let changed_text = changed
+        .as_ref()
+        .map(|c| format!(",changed={c:?}"))
+        .unwrap_or_default();
+    ChannelAuditEntry {
+        actor_id: actor,
+        action: action.to_string(),
+        resource_type: AUDIT_RESOURCE_NOTIFICATION_CHANNEL.to_string(),
+        resource_id: Some(resource),
+        metadata_text: format!("name={name:?},kind={kind:?}{changed_text}"),
+        name,
+        kind: Some(kind.to_string()),
+        changed: changed
+            .unwrap_or_default()
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        client_ip: ip.map(str::to_string),
+    }
+}
+
+fn by_age(rows: &mut [StoredChannel]) {
+    rows.sort_by_key(|c| (c.created_at, c.id));
 }
 
 #[async_trait]
 impl ChannelRepo for InMemoryChannels {
-    async fn list_for_user(&self, user: Uuid) -> Result<Vec<StoredChannel>, RepoError> {
+    async fn list_for_cluster(
+        &self,
+        cluster: Uuid,
+    ) -> Result<Vec<StoredChannel>, ChannelStoreError> {
         let state = self.up()?;
         let mut rows: Vec<StoredChannel> = state
             .rows
             .iter()
-            .filter(|c| c.user_id == user)
-            .cloned()
+            .filter(|r| r.cluster == Some(cluster))
+            .map(Row::stored)
             .collect();
-        // oldest first; equal dates keep their insertion order (the sort is stable)
-        rows.sort_by_key(|c| c.created_at);
+        by_age(&mut rows);
         Ok(rows)
     }
 
-    async fn get(&self, id: Uuid) -> Result<Option<StoredChannel>, RepoError> {
-        Ok(self.up()?.rows.iter().find(|c| c.id == id).cloned())
+    async fn list_for_user(&self, user: Uuid) -> Result<Vec<StoredChannel>, ChannelStoreError> {
+        let state = self.up()?;
+        let mut rows: Vec<StoredChannel> = state
+            .rows
+            .iter()
+            .filter(|r| r.legacy() && r.user == user)
+            .map(Row::stored)
+            .collect();
+        by_age(&mut rows);
+        Ok(rows)
     }
 
-    async fn create(&self, new: NewChannel) -> Result<StoredChannel, RepoError> {
+    async fn get(&self, id: Uuid) -> Result<Option<StoredChannel>, ChannelStoreError> {
+        Ok(self.up()?.rows.iter().find(|r| r.id == id).map(Row::stored))
+    }
+
+    async fn open(&self, id: Uuid) -> Result<Option<OpenChannel>, ChannelStoreError> {
+        let state = self.up()?;
+        state
+            .rows
+            .iter()
+            .find(|r| r.id == id)
+            .map(|row| self.open_row(row))
+            .transpose()
+    }
+
+    async fn create(
+        &self,
+        new: NewChannel,
+        client_ip: Option<&str>,
+    ) -> Result<ChannelCreateOutcome, ChannelStoreError> {
+        let split = seal_config(
+            &self.registry,
+            self.cipher.as_ref(),
+            new.id,
+            &new.kind,
+            &new.config,
+        )?;
         let mut state = self.up()?;
-        if state.rows.iter().any(|c| c.id == new.id) {
+        if !state.clusters.contains(&new.cluster_id) {
+            return Err(RepoError::Reference {
+                constraint: Some("notification_channels_cluster_id_fkey".into()),
+            }
+            .into());
+        }
+        if state
+            .rows
+            .iter()
+            .filter(|r| r.cluster == Some(new.cluster_id))
+            .count()
+            >= MAX_CHANNELS_PER_CLUSTER
+        {
+            return Ok(ChannelCreateOutcome::LimitReached);
+        }
+        if state.rows.iter().any(|r| r.id == new.id) {
             return Err(RepoError::Conflict {
                 constraint: Some("notification_channels_pkey".into()),
-            });
+            }
+            .into());
         }
-        let row = StoredChannel {
+        let row = Row {
             id: new.id,
-            user_id: new.user_id,
-            kind: new.kind,
-            config_json: new.config_json,
+            cluster: Some(new.cluster_id),
+            user: new.created_by,
+            channel_type: new.kind.clone(),
+            kind: Some(new.kind.clone()),
             display_name: new.display_name,
+            plain: split.plain,
+            sealed: split.sealed,
+            enabled: new.enabled,
+            min_severity: new.min_severity,
+            retry: new.retry,
             verified: false,
+            created_by: Some(new.created_by),
+            updated_by: None,
             created_at: self.clock.now(),
+            updated_at: None,
+            version: 1,
         };
-        state.rows.push(row.clone());
-        Ok(row)
+        let stored = row.stored();
+        let entry = audit_entry(
+            new.created_by,
+            AUDIT_CREATE_CHANNEL,
+            new.id,
+            audit_name(row.display_name.as_deref()),
+            &new.kind,
+            None,
+            client_ip,
+        );
+        state.audit.push((new.cluster_id, entry));
+        state.rows.push(row);
+        Ok(ChannelCreateOutcome::Created(stored))
     }
 
-    async fn delete(&self, id: Uuid) -> Result<bool, RepoError> {
+    async fn update(
+        &self,
+        id: Uuid,
+        update: ChannelUpdate,
+        client_ip: Option<&str>,
+    ) -> Result<ChannelUpdateOutcome, ChannelStoreError> {
         let mut state = self.up()?;
-        let before = state.rows.len();
-        state.rows.retain(|c| c.id != id);
-        Ok(state.rows.len() != before)
+        let Some(at) = state
+            .rows
+            .iter()
+            .position(|r| r.id == id && !r.legacy() && r.cluster.is_some())
+        else {
+            return Ok(ChannelUpdateOutcome::NotFound);
+        };
+        let current = state.rows[at].version;
+        if current != update.expected_version {
+            return Ok(ChannelUpdateOutcome::VersionConflict { current });
+        }
+        let kind = state.rows[at].kind.clone().unwrap_or_default();
+        let old = self.open_row(&state.rows[at])?;
+        let secret_fields = self
+            .registry
+            .get(&kind)
+            .ok_or(ChannelStoreError::UnknownKind)?
+            .secret_fields();
+        let changed = changed_fields(secret_fields, &old, &update);
+        let split = seal_config(
+            &self.registry,
+            self.cipher.as_ref(),
+            id,
+            &kind,
+            &update.config,
+        )?;
+        let now = self.clock.now();
+        let cluster = state.rows[at].cluster.unwrap_or_default();
+        let row = &mut state.rows[at];
+        row.display_name = update.display_name;
+        row.plain = split.plain;
+        row.sealed = split.sealed;
+        row.enabled = update.enabled;
+        row.min_severity = update.min_severity;
+        row.retry = update.retry;
+        row.updated_by = Some(update.updated_by);
+        row.updated_at = Some(now);
+        row.version += 1;
+        let stored = row.stored();
+        let name = audit_name(row.display_name.as_deref());
+        let entry = audit_entry(
+            update.updated_by,
+            AUDIT_UPDATE_CHANNEL,
+            id,
+            name,
+            &kind,
+            Some(changed),
+            client_ip,
+        );
+        state.audit.push((cluster, entry));
+        Ok(ChannelUpdateOutcome::Updated(stored))
+    }
+
+    async fn delete(
+        &self,
+        id: Uuid,
+        actor: Uuid,
+        client_ip: Option<&str>,
+    ) -> Result<bool, ChannelStoreError> {
+        let mut state = self.up()?;
+        let Some(at) = state
+            .rows
+            .iter()
+            .position(|r| r.id == id && !r.legacy() && r.cluster.is_some())
+        else {
+            return Ok(false);
+        };
+        let row = state.rows.remove(at);
+        let entry = audit_entry(
+            actor,
+            AUDIT_DELETE_CHANNEL,
+            id,
+            audit_name(row.display_name.as_deref()),
+            row.kind.as_deref().unwrap_or_default(),
+            None,
+            client_ip,
+        );
+        state.audit.push((row.cluster.unwrap_or_default(), entry));
+        Ok(true)
     }
 }
 
-fn new_channel(id: u128, user: Uuid, kind: &str) -> NewChannel {
-    NewChannel {
-        id: Uuid::from_u128(id),
-        user_id: user,
-        kind: kind.to_string(),
-        config_json: "{\"k\":\"v\"}".to_string(),
-        display_name: Some(format!("channel {id}")),
+#[async_trait]
+impl DeliveryLog for InMemoryChannels {
+    async fn append(&self, entry: NewDelivery) -> Result<i64, RepoError> {
+        let mut state = self.up()?;
+        state.next_delivery += 1;
+        let id = state.next_delivery;
+        let mut entry = entry;
+        entry.dedupe_key = clip_dedupe_key(&entry.dedupe_key);
+        entry.error_text = entry
+            .error_text
+            .as_deref()
+            .and_then(|text| safe_error_text(text, &[]));
+        entry.retry_after = entry.retry_after.map(|d| Duration::from_secs(d.as_secs()));
+        state.deliveries.push(DeliveryRecord { id, entry });
+        Ok(id)
+    }
+
+    async fn list(
+        &self,
+        channel: Uuid,
+        before_id: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<DeliveryRecord>, RepoError> {
+        let state = self.up()?;
+        let mut rows: Vec<DeliveryRecord> = state
+            .deliveries
+            .iter()
+            .filter(|r| r.entry.channel_id == channel && before_id.is_none_or(|b| r.id < b))
+            .cloned()
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.id));
+        rows.truncate(limit.clamp(1, MAX_LIST_LIMIT) as usize);
+        Ok(rows)
+    }
+
+    async fn count_since(
+        &self,
+        channel: Uuid,
+        origin: DeliveryOrigin,
+        since: Timestamp,
+    ) -> Result<u32, RepoError> {
+        let state = self.up()?;
+        let count = state
+            .deliveries
+            .iter()
+            .filter(|r| {
+                r.entry.channel_id == channel && r.entry.origin == origin && r.entry.at >= since
+            })
+            .count();
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    async fn prune(&self, before: Timestamp, limit: u32) -> Result<u64, RepoError> {
+        let mut state = self.up()?;
+        let mut candidates: Vec<(Timestamp, i64)> = state
+            .deliveries
+            .iter()
+            .filter(|r| r.entry.at < before)
+            .map(|r| (r.entry.at, r.id))
+            .collect();
+        candidates.sort();
+        candidates.truncate(limit as usize);
+        let doomed: BTreeSet<i64> = candidates.into_iter().map(|(_, id)| id).collect();
+        state.deliveries.retain(|r| !doomed.contains(&r.id));
+        Ok(doomed.len() as u64)
     }
 }
 
-/// The channel repository. `settle` lets time pass so that a row stored after the call has a later `created_at` than one stored
-/// before it (the real database's clock moves by itself; the double's is the test's).
-pub async fn port_contract_channel_repo<F>(
-    repo: &dyn ChannelRepo,
-    user: Uuid,
-    other_user: Uuid,
-    settle: F,
-) where
-    F: Fn(),
-{
-    assert!(
-        repo.list_for_user(user)
-            .await
-            .expect("channels: list")
-            .is_empty(),
-        "channels: a user with no channel has an empty list"
-    );
-    assert_eq!(
-        repo.get(Uuid::from_u128(0xdead))
-            .await
-            .expect("channels: get"),
-        None,
-        "channels: no such channel is None"
-    );
-
-    let first = repo
-        .create(new_channel(1, user, "Email"))
-        .await
-        .expect("channels: create");
-    assert_eq!(
-        (first.id, first.user_id, first.kind.as_str(), first.verified),
-        (Uuid::from_u128(1), user, "Email", false),
-        "channels: a created channel is stored as given, not verified"
-    );
-    settle();
-    repo.create(new_channel(2, user, "slack"))
-        .await
-        .expect("channels: create a second");
-    repo.create(new_channel(3, other_user, "ntfy"))
-        .await
-        .expect("channels: create another user's");
-
-    let listed = repo.list_for_user(user).await.expect("channels: list");
-    assert_eq!(
-        listed.iter().map(|c| c.id).collect::<Vec<_>>(),
-        vec![Uuid::from_u128(1), Uuid::from_u128(2)],
-        "channels: the list holds the user's channels only, oldest first"
-    );
-    assert_eq!(
-        repo.get(Uuid::from_u128(3))
-            .await
-            .expect("channels: get")
-            .map(|c| c.user_id),
-        Some(other_user),
-        "channels: get finds a channel of any user"
-    );
-
-    match repo.create(new_channel(1, user, "Telegram")).await {
-        Err(RepoError::Conflict { .. }) => {}
-        other => panic!("channels: an id that exists is a Conflict, got {other:?}"),
+#[async_trait]
+impl ChannelFixture for InMemoryChannels {
+    async fn id(&self) -> Uuid {
+        let mut state = self.lock();
+        state.issued += 1;
+        Uuid::from_u128(0xc4a0_0000_0000_0000_0000_0000_0000_0000 + state.issued)
     }
-    assert_eq!(
-        repo.get(Uuid::from_u128(1))
-            .await
-            .expect("channels: get")
-            .map(|c| c.kind),
-        Some("Email".to_string()),
-        "channels: a refused create writes nothing"
-    );
 
-    assert!(
-        repo.delete(Uuid::from_u128(1))
-            .await
-            .expect("channels: delete"),
-        "channels: deleting a channel says so"
-    );
-    assert!(
-        !repo
-            .delete(Uuid::from_u128(1))
-            .await
-            .expect("channels: delete again"),
-        "channels: deleting it again is false, not an error"
-    );
-    assert_eq!(
-        repo.list_for_user(user)
-            .await
-            .expect("channels: list")
-            .len(),
-        1,
-        "channels: the deleted channel is gone"
-    );
+    async fn user(&self) -> Uuid {
+        let id = self.id().await;
+        self.lock().users.insert(id);
+        id
+    }
+
+    async fn cluster(&self, _owner: Uuid) -> Uuid {
+        let id = self.id().await;
+        self.lock().clusters.insert(id);
+        id
+    }
+
+    async fn remove_cluster(&self, cluster: Uuid) {
+        let mut state = self.lock();
+        state.clusters.remove(&cluster);
+        state.rows.retain(|r| r.cluster != Some(cluster));
+        state.audit.retain(|(c, _)| *c != cluster);
+    }
+
+    async fn audit(&self, cluster: Uuid) -> Vec<ChannelAuditEntry> {
+        self.lock()
+            .audit
+            .iter()
+            .filter(|(c, _)| *c == cluster)
+            .map(|(_, e)| e.clone())
+            .collect()
+    }
+
+    async fn raw(&self, id: Uuid) -> Option<RawChannel> {
+        self.lock()
+            .rows
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| RawChannel {
+                channel_type: r.channel_type.clone(),
+                kind: r.kind.clone(),
+                config_text: r
+                    .plain
+                    .names()
+                    .map(|n| format!("\"{n}\":\"{}\"", r.plain.get(n).unwrap_or_default()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                sealed: r.sealed.clone(),
+            })
+    }
+
+    async fn add_legacy(
+        &self,
+        user: Uuid,
+        legacy_type: &str,
+        _config_json: &str,
+        config: ChannelConfig,
+        verified: bool,
+    ) -> Uuid {
+        let id = self.id().await;
+        let now = self.clock.now();
+        self.lock().rows.push(Row {
+            id,
+            cluster: None,
+            user,
+            channel_type: legacy_type.to_string(),
+            kind: None,
+            display_name: None,
+            plain: config,
+            sealed: BTreeMap::new(),
+            enabled: true,
+            min_severity: MinSeverity::Warning,
+            retry: RetryPolicy::DEFAULT,
+            verified,
+            created_by: None,
+            updated_by: None,
+            created_at: now,
+            updated_at: None,
+            version: 1,
+        });
+        id
+    }
+
+    async fn settle(&self) {
+        self.clock.advance_seconds(1);
+    }
 }

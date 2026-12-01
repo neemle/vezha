@@ -19,9 +19,11 @@
 
 pub mod cache;
 pub mod channel_repo;
+pub mod channels;
 pub mod clock;
 pub mod cluster_access;
 pub mod clusters;
+pub mod delivery_log;
 pub mod error;
 pub mod event_bus;
 pub mod favorites;
@@ -32,14 +34,24 @@ pub mod notification;
 pub mod ports;
 pub mod repo;
 pub mod sealer;
+pub mod secret_cipher;
 pub mod subjects;
 mod unwired;
 
 pub use cache::{CacheError, CacheStore, NonceClaim};
-pub use channel_repo::{ChannelRepo, NewChannel, StoredChannel};
+pub use channel_repo::{
+    ChannelCreateOutcome, ChannelRepo, ChannelScope, ChannelStoreError, ChannelUpdate,
+    ChannelUpdateOutcome, MinSeverity, NewChannel, OpenChannel, REDACTED_SECRET, RetryPolicy,
+    StoredChannel,
+};
+pub use channels::{
+    ChannelService, ChannelServiceError, ChannelView, CreateChannel, GiveUp, RetryDecision,
+    SendOutcome, SendReport, SendThrough, SkipReason, TestSend, TestSendReport, UpdateChannel,
+};
 pub use clock::Clock;
 pub use cluster_access::{ClusterAccess, ClusterOwner};
 pub use clusters::ClusterDirectory;
+pub use delivery_log::{DeliveryLog, DeliveryOrigin, DeliveryRecord, NewDelivery};
 pub use error::NotWired;
 pub use event_bus::{BusError, BusMessage, EventBus, Subscription};
 pub use favorites::{
@@ -62,6 +74,7 @@ pub use notification::{
 pub use ports::Ports;
 pub use repo::RepoError;
 pub use sealer::Sealer;
+pub use secret_cipher::{DisabledSecretCipher, SecretCipher, SecretError};
 pub use subjects::{
     Seal, Subject, SubjectError, SubjectKind, SubjectPattern, Subjects, TunnelOutSubject,
     TunnelToAgentSubject,
@@ -76,9 +89,13 @@ mod cache_tests;
 #[cfg(test)]
 mod channel_repo_tests;
 #[cfg(test)]
+mod channels_tests;
+#[cfg(test)]
 mod cluster_access_tests;
 #[cfg(test)]
 mod clusters_tests;
+#[cfg(test)]
+mod delivery_log_tests;
 #[cfg(test)]
 mod event_bus_tests;
 #[cfg(test)]
