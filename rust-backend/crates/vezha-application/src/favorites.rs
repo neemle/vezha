@@ -6,7 +6,7 @@
 //!
 //! Enumerated from the routes (`http/favorites.rs`, before the move), one method per statement group the handlers ran:
 //!
-//! * the lookup every route makes first, `SELECT owner_id FROM clusters WHERE id = $1`, was a method of this port until PG2a
+//! * the lookup the list and the create routes make first, `SELECT owner_id FROM clusters WHERE id = $1`, was a method of this port until PG2a
 //!   (`cluster_owner`: a read of another aggregate); it is [`crate::ClusterDirectory::owner`] now;
 //! * [`ProcessFavorites::list`]: the favourites of a cluster, `ORDER BY created_at ASC`;
 //! * [`ProcessFavorites::create`]: the duplicate check, the insert and its audit row (one unit: both or neither), the row

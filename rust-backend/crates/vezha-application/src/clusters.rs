@@ -4,8 +4,9 @@
 //! Classification (rulebook 201.1): Persistence, authoritative: a failed call is an error the caller shows, never "there is no
 //! such cluster".
 //!
-//! One method, [`ClusterDirectory::owner`]: `SELECT owner_id FROM clusters WHERE id = $1`, the lookup every favourites route makes
-//! first (the not-found answer, and the maker the access check compares the caller with). It sat on the favourites port
+//! One method, [`ClusterDirectory::owner`]: `SELECT owner_id FROM clusters WHERE id = $1`, the lookup the list and the create routes make
+//! first (the not-found answer, and the maker the access check compares the caller with; the delete route reads the favourite's own
+//! ownership instead). It sat on the favourites port
 //! (`ProcessFavorites::cluster_owner`, PG1) until a clusters port existed: a read of another aggregate has no place in the port of
 //! the favourites (PG1 QA, F-12). The same statement is written out by other handlers still (`http/alerts.rs`, `http/clusters.rs`);
 //! they move onto this port with their own slices, which add the methods they need.
