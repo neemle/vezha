@@ -257,10 +257,14 @@ fn the_production_text_cuts_every_file_at_its_own_first_test_module() {
     // the root loses only its trailing test modules (the declarations and, since VEZHA-37 G1b, the inline `proof_work` seam:
     // about 2.1 kB together), and the cut is where it should be
     // (VEZHA-37 G1k, step d8: the root's production text is its `mod` and `use` lines since the last two cuts, so the
-    // anchors are the glob of the runtime state that left with `enum TokenFate` and the last glob of the list, `use util::*;`;
+    // anchors are the re-export of the runtime state that left with `enum TokenFate` (since VEZHA-37 F1a `pub(crate) use
+    // runtime_state::GrpcRuntimeState;`, once a glob) and the last glob of the list, `use util::*;`;
     // the file's own tail holds the test modules and the test seam)
     let root = &files[0];
-    assert!(root.production.contains("pub(crate) use runtime_state::*;"));
+    assert!(
+        root.production
+            .contains("pub(crate) use runtime_state::GrpcRuntimeState;")
+    );
     assert!(root.production.contains("\nuse util::*;\n"));
     assert!(
         root.text.len() - root.production.len() < 3000,
@@ -753,9 +757,13 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); since G1k (step d8) the runtime state, the
         // bounded database helpers and the bootstrap-token block (up to the failure verdict `enum TokenFate`, the last
         // production item the root kept) stand in `grpc_modes/runtime_state.rs` and the root holds no item of its own: its
-        // anchors are its two glob lines
-        ("grpc_modes.rs", "pub(crate) use runtime_state::*;"),
-        ("grpc_modes.rs", "pub(crate) use agent_hub::*;"),
+        // anchors are two of its re-export lines (since VEZHA-37 F1a the explicit `GrpcRuntimeState` and `AgentHub`
+        // lines, once two globs)
+        (
+            "grpc_modes.rs",
+            "pub(crate) use runtime_state::GrpcRuntimeState;",
+        ),
+        ("grpc_modes.rs", "pub(crate) use agent_hub::AgentHub;"),
         (
             "grpc_modes/runtime_state.rs",
             "pub struct GrpcRuntimeState {",
@@ -946,3 +954,9 @@ mod qa_g1f;
 
 #[cfg(test)]
 mod qa_g1j;
+
+#[cfg(test)]
+mod qa_f1a;
+
+#[cfg(test)]
+mod qa_f1a_review;
