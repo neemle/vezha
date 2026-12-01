@@ -292,3 +292,98 @@ async fn qa_nothing_is_nothing_with_the_legacy_table_present() {
     assert_eq!(access.holds_grant(two, theirs).await, Ok(false));
     assert_eq!(access.holds_grant(one, mine).await, Ok(false));
 }
+
+/// A statement that FAILS is an error of the port, in each of the three reads, and never an answer: not "no such cluster" (a swallowed
+/// owner read would leave a deleted owner's cluster un-hidden: the VEZHA-81 rule failing OPEN), not "no role", not "a grant". Three
+/// failures that do not come from the connection: the legacy table of a schema that lacks a column (not the undefined-TABLE case that
+/// means "no grant"), a renamed role column, a renamed mark of the account. The statements are the cached ones of the earlier calls (the
+/// server re-analyses them, and the call fails). No column or table name is in the error text. (Test database only.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.access_fixture().await;
+    let access = db.access(2);
+    let owner = ClusterFixture::user(&fixture).await;
+    let member = ClusterFixture::user(&fixture).await;
+    let cluster = ClusterFixture::cluster(&fixture, owner).await;
+    fixture.set_member(cluster, member, "Viewer").await;
+    // the three reads work first (the statements are cached by the pool's connections)
+    assert!(access.owner(cluster).await.unwrap().is_some());
+    assert_eq!(
+        access
+            .member_role(cluster, member)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Viewer")
+    );
+    assert_eq!(access.holds_grant(cluster, member).await, Ok(false));
+    let mut admin = db.connection().await;
+
+    admin
+        .batch_execute("CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL)")
+        .await
+        .unwrap();
+    let grant = access.holds_grant(cluster, member).await;
+    fixture.grants_table(false).await;
+
+    admin
+        .batch_execute("ALTER TABLE cluster_members RENAME COLUMN role TO role_qa_renamed")
+        .await
+        .unwrap();
+    let role = access.member_role(cluster, member).await;
+    admin
+        .batch_execute("ALTER TABLE cluster_members RENAME COLUMN role_qa_renamed TO role")
+        .await
+        .unwrap();
+
+    admin
+        .batch_execute("ALTER TABLE app_users RENAME COLUMN blocked_at TO blocked_at_qa_renamed")
+        .await
+        .unwrap();
+    let standing = access.owner(cluster).await;
+    admin
+        .batch_execute("ALTER TABLE app_users RENAME COLUMN blocked_at_qa_renamed TO blocked_at")
+        .await
+        .unwrap();
+
+    for (what, result) in [
+        (
+            "holds_grant",
+            grant.map(|_| ()).map_err(|e| format!("{e:?}")),
+        ),
+        (
+            "member_role",
+            role.map(|_| ()).map_err(|e| format!("{e:?}")),
+        ),
+        ("owner", standing.map(|_| ()).map_err(|e| format!("{e:?}"))),
+    ] {
+        let error = result.expect_err(&format!(
+            "{what}: a failing statement must be an error, not an answer"
+        ));
+        assert!(error.contains("Internal"), "{what}: {error}");
+        for name in [
+            "qa_renamed",
+            "cluster_members",
+            "app_users",
+            "cluster_access_grants",
+        ] {
+            assert!(
+                !error.contains(name),
+                "{what}: the error text names `{name}`: {error}"
+            );
+        }
+    }
+    // and the same calls are served again once the schema is back
+    assert!(access.owner(cluster).await.unwrap().is_some());
+    assert_eq!(
+        access
+            .member_role(cluster, member)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Viewer")
+    );
+}

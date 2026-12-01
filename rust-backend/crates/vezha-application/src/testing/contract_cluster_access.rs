@@ -218,6 +218,16 @@ async fn members(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
         Some("admin"),
         "cluster access: the role is returned with the case it was stored in"
     );
+    // PG2b QA: padding, a line break and the empty text are part of the text: nothing is trimmed on the way out (a double that trims
+    // passed this suite before; the ladder ranks only the four exact texts, so a trimmed ` Admin` would be a privilege)
+    for odd in [" Admin", "Admin ", "Admin\n", "ADMIN", ""] {
+        fx.set_member(cluster, manager, odd).await;
+        assert_eq!(
+            role_of(port, cluster, manager).await.as_deref(),
+            Some(odd),
+            "cluster access: the role text {odd:?} is returned exactly as stored"
+        );
+    }
 }
 
 async fn removal(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
