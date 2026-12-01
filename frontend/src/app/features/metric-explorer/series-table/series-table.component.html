@@ -18,8 +18,8 @@
           <th scope="row">
             <button type="button" class="legend-toggle"
                     [attr.aria-pressed]="row.visible"
-                    [attr.aria-label]="(row.visible ? 'explorer.hideSeries' : 'explorer.showSeries') | translate: { key: row.key }"
-                    [title]="(row.visible ? 'explorer.hideSeries' : 'explorer.showSeries') | translate: { key: row.key }"
+                    [attr.aria-label]="'explorer.showSeries' | translate: { key: row.key }"
+                    [title]="'explorer.showSeries' | translate: { key: row.key }"
                     (click)="toggled.emit(row.key)">
               <span class="swatch" [style.background-color]="row.color" aria-hidden="true"></span>
               <span class="series-text">

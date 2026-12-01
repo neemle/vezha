@@ -114,9 +114,13 @@ describe('SeriesTableComponent', () => {
 
     it('names the toggle and the remove button by series, with the state in aria-pressed', () => {
       const toggle = el().querySelector('.legend-toggle') as HTMLButtonElement;
-      expect(toggle.getAttribute('aria-label')).toBe('Hide cpu.total_pct on the chart');
+      // QA F-5: the name stays the same in both states (an aria-pressed toggle whose name flips
+      // between "Hide" and "Show" reads as "Hide X, pressed" and says the opposite of its state)
+      expect(toggle.getAttribute('aria-label')).toBe('Show cpu.total_pct on the chart');
+      expect(toggle.getAttribute('aria-pressed')).toBe('true');
       const hidden = el().querySelectorAll('.legend-toggle')[1];
       expect(hidden.getAttribute('aria-label')).toBe('Show net.rx_kib_s on the chart');
+      expect(hidden.getAttribute('aria-pressed')).toBe('false');
       expect((el().querySelector('.remove') as HTMLElement).getAttribute('aria-label')).toBe('Remove cpu.total_pct');
     });
 

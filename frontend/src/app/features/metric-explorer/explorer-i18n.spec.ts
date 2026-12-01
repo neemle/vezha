@@ -39,7 +39,6 @@ const PARAMS: Record<string, string[]> = {
   'explorer.chartLabel': ['count', 'keys'],
   'explorer.selectedCount': ['count', 'max'],
   'explorer.maxReached': ['max'],
-  'explorer.hideSeries': ['key'],
   'explorer.showSeries': ['key'],
   'explorer.removeSeries': ['key'],
 };
