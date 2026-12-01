@@ -4,6 +4,11 @@
 //! `PgRepositories::lazy` the composition root uses, with the sizes the test asks for.
 
 use std::sync::Arc;
+
+/// The seven measurements take the database tier one at a time (PG2c-1 QA): each opens two pools, a lock holder, a sampler and, in the
+/// lock tests, leaves the server-side sessions of dropped calls behind, so seven of them beside the tier's eight threads can fill a server
+/// of `max_connections` 100 (a "too many clients" in the second full tier of the QA, in another test).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -225,6 +230,7 @@ async fn tick(built: &Built) -> (StatusCode, Duration) {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa2c1_a_lock_on_the_favourites_leaves_the_gate_reads_fast() {
     assert_clean_environment();
+    let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     rewire(&mut built, 4, 2);
     let url = built.app.db.as_ref().expect("db").url().to_string();
@@ -393,6 +399,7 @@ async fn qa2c1_a_lock_on_the_favourites_leaves_the_gate_reads_fast() {
 async fn qa2c1_a_lock_on_the_member_rows_leaves_the_favourites_repository_fast_and_refuses_with_a_503()
  {
     assert_clean_environment();
+    let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     rewire(&mut built, 4, 2);
     let url = built.app.db.as_ref().expect("db").url().to_string();
@@ -530,6 +537,7 @@ async fn qa2c1_a_lock_on_the_member_rows_leaves_the_favourites_repository_fast_a
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa2c1_the_size_of_the_directory_pool_and_a_crowd_of_gate_calls() {
     assert_clean_environment();
+    let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let crowd: usize = std::env::var("QA2C1_CROWD")
         .ok()
@@ -633,6 +641,7 @@ async fn qa2c1_the_size_of_the_directory_pool_and_a_crowd_of_gate_calls() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa2c1_the_connections_under_a_mixed_crowd_stay_within_the_two_pools() {
     assert_clean_environment();
+    let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     rewire(&mut built, 4, 2);
     let url = built.app.db.as_ref().expect("db").url().to_string();
@@ -677,6 +686,7 @@ async fn qa2c1_the_connections_under_a_mixed_crowd_stay_within_the_two_pools() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa2c1_dropped_access_calls_leave_no_connection_in_a_transaction() {
     assert_clean_environment();
+    let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     rewire(&mut built, 4, 2);
     let url = built.app.db.as_ref().expect("db").url().to_string();
@@ -743,6 +753,7 @@ async fn qa2c1_dropped_access_calls_leave_no_connection_in_a_transaction() {
 async fn qa2c1_a_lock_timeout_on_the_directory_pool_ends_the_wait_in_seconds_with_a_503_and_leaves_no_orphan()
  {
     assert_clean_environment();
+    let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let _repositories = rewire_with(
         &mut built,
@@ -838,6 +849,7 @@ async fn qa2c1_a_lock_timeout_on_the_directory_pool_ends_the_wait_in_seconds_wit
 async fn qa2c1_the_pools_refusal_is_a_503_for_a_route_and_a_deny_for_a_membership_gate_within_the_bound()
  {
     assert_clean_environment();
+    let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let repositories = rewire(&mut built, 4, 2);
     for path in [
