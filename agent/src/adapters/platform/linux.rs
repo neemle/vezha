@@ -3,27 +3,184 @@
 //! functions of the text, so that a fixture of either file is a test; the files are read from a
 //! root directory (`/proc`), so that a test can give a directory of its own.
 
+use std::io::BufReader;
 use std::path::PathBuf;
 
 use super::KernelCounters;
-use crate::ports::platform::{CoreTimes, DiskCounters};
+use crate::ports::platform::{
+    CoreTimes, DiskCounters, DiskDetail, FanReading, FileHandles, InodeUsage, LoadAverage,
+    MemoryDetail, NetCounters, NetLink, PowerSupply, PressureReading, SensorReading, SnmpCounters,
+    SocketStats, SystemCounters, TcpStates, Uptime, VmCounters,
+};
+
+// the parsers of the host-metric breadth (VEZHA-208 S1b), one module per family of files
+mod diskstat;
+mod network;
+mod sensors;
+mod system;
+mod text;
 
 pub(super) fn native_counters() -> Box<dyn KernelCounters> {
     Box::new(ProcfsCounters::at("/proc"))
 }
 
-/// Reads the counters from the procfs at `root`.
+/// Reads the counters from the procfs at `root` (and the sysfs at `sys`).
 pub(super) struct ProcfsCounters {
     root: PathBuf,
+    sys: PathBuf,
+    page_size_kib: u64,
 }
 
 impl ProcfsCounters {
     pub(super) fn at(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self::with_roots(root, "/sys")
+    }
+
+    /// A procfs and a sysfs of their own (a test gives directories it filled).
+    pub(super) fn with_roots(root: impl Into<PathBuf>, sys: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            sys: sys.into(),
+            page_size_kib: text::page_size_kib(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_page_size_kib(mut self, kib: u64) -> Self {
+        self.page_size_kib = kib;
+        self
+    }
+
+    fn proc_text(&self, relative: &str) -> Option<String> {
+        text::read_lossy(&self.root.join(relative))
     }
 }
 
 impl KernelCounters for ProcfsCounters {
+    fn load_average(&self) -> Option<LoadAverage> {
+        system::parse_loadavg(&self.proc_text("loadavg")?)
+    }
+
+    fn uptime(&self) -> Option<Uptime> {
+        system::parse_uptime(&self.proc_text("uptime")?)
+    }
+
+    fn memory_detail(&self) -> Option<MemoryDetail> {
+        system::parse_meminfo(&self.proc_text("meminfo")?)
+    }
+
+    fn system_counters(&self) -> Option<SystemCounters> {
+        system::parse_system_counters(&self.proc_text("stat")?)
+    }
+
+    fn vm_counters(&self) -> Option<VmCounters> {
+        system::parse_vmstat(&self.proc_text("vmstat")?, self.page_size_kib)
+    }
+
+    fn disk_detail(&self) -> Vec<DiskDetail> {
+        let Some(text) = self.proc_text("diskstats") else {
+            return Vec::new();
+        };
+        let mut devices = diskstat::parse_disk_detail(&text, is_real_device);
+        let sys_block = self.sys.join("block");
+        for d in &mut devices {
+            d.io_errors = diskstat::read_io_errors(&sys_block, &d.device);
+        }
+        devices
+    }
+
+    fn net_counters(&self) -> Vec<NetCounters> {
+        self.proc_text("net/dev")
+            .map(|t| network::parse_net_dev(&t))
+            .unwrap_or_default()
+    }
+
+    fn net_links(&self) -> Vec<NetLink> {
+        let sys_net = self.sys.join("class").join("net");
+        let Ok(dir) = std::fs::read_dir(&sys_net) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = dir
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|name| network::read_link(&sys_net, name))
+            .collect()
+    }
+
+    fn tcp_states(&self) -> Option<TcpStates> {
+        let mut states = TcpStates::default();
+        let mut opened = false;
+        for table in ["net/tcp", "net/tcp6"] {
+            if let Ok(file) = std::fs::File::open(self.root.join(table)) {
+                opened = true;
+                let reader = BufReader::with_capacity(64 * 1024, file);
+                network::count_tcp_states(reader, &mut states, network::TCP_LINE_LIMIT);
+            }
+        }
+        opened.then_some(states)
+    }
+
+    fn socket_stats(&self) -> Option<SocketStats> {
+        let v4 = self.proc_text("net/sockstat");
+        let v6 = self.proc_text("net/sockstat6");
+        if v4.is_none() && v6.is_none() {
+            return None;
+        }
+        network::parse_sockstat(
+            v4.as_deref().unwrap_or(""),
+            v6.as_deref().unwrap_or(""),
+            self.page_size_kib,
+        )
+    }
+
+    fn snmp_counters(&self) -> Option<SnmpCounters> {
+        network::parse_snmp(&self.proc_text("net/snmp")?)
+    }
+
+    fn pressure(&self) -> Vec<PressureReading> {
+        ["cpu", "memory", "io"]
+            .into_iter()
+            .filter_map(|resource| {
+                let text = self.proc_text(&format!("pressure/{resource}"))?;
+                sensors::parse_pressure(resource, &text)
+            })
+            .collect()
+    }
+
+    fn entropy_bits(&self) -> Option<u64> {
+        system::parse_single_u64(&self.proc_text("sys/kernel/random/entropy_avail")?)
+    }
+
+    fn file_handles(&self) -> Option<FileHandles> {
+        system::parse_file_nr(&self.proc_text("sys/fs/file-nr")?)
+    }
+
+    fn sensors(&self) -> Vec<SensorReading> {
+        sensors::read_hwmon(&self.sys.join("class")).0
+    }
+
+    fn fans(&self) -> Vec<FanReading> {
+        sensors::read_hwmon(&self.sys.join("class")).1
+    }
+
+    fn power_supplies(&self) -> Vec<PowerSupply> {
+        sensors::read_power_supplies(&self.sys.join("class"))
+    }
+
+    fn inode_usage(&self, mount: &str) -> Option<InodeUsage> {
+        let stat = nix::sys::statvfs::statvfs(std::path::Path::new(mount)).ok()?;
+        let total = stat.files() as u64;
+        // a filesystem with no inode table (btrfs, some FUSE ones) reports 0: nothing to say
+        (total > 0).then(|| InodeUsage {
+            total,
+            free: (stat.files_free() as u64).min(total),
+        })
+    }
+
     fn cpu_times(&self) -> Vec<CoreTimes> {
         match std::fs::read_to_string(self.root.join("stat")) {
             Ok(text) => parse_cpu_times(&text),
@@ -86,6 +243,8 @@ pub(super) fn parse_cpu_times(text: &str) -> Vec<CoreTimes> {
             softirq: at(6),
             steal: at(7),
             total,
+            guest: at(8),
+            guest_nice: at(9),
         });
     }
     results
@@ -144,5 +303,7 @@ pub(super) fn parse_disk_counters(text: &str) -> Vec<DiskCounters> {
     devices
 }
 
+#[cfg(test)]
+mod breadth_tests;
 #[cfg(test)]
 mod tests;

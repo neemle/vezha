@@ -94,12 +94,40 @@ fn the_natives_run_every_second_with_no_budget_and_no_jitter_on_every_platform()
     }
 }
 
+/// S1b: the registry of a stream holds the 11 natives of S1 and the 7 collectors of the host-metric
+/// breadth (18). The natives keep their order, and the breadth sits after the five host collectors and
+/// before the ssl scan, so the system metrics stay first in the sample and the web points last.
 #[test]
-fn the_native_registry_holds_every_native_collector_switched_off() {
+fn the_native_registry_holds_every_default_collector_switched_off() {
     let registry = native_registry(probe());
     let snapshot = registry.snapshot();
-    assert_eq!(snapshot.len(), 11);
+    assert_eq!(snapshot.len(), 18);
     assert!(snapshot.iter().all(|(_, on)| !on));
+    let ids: Vec<&str> = snapshot.iter().map(|(s, _)| s.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "cpu",
+            "memory",
+            "network",
+            "disk",
+            "filesystem",
+            // the breadth of S1b
+            "cpu_detail",
+            "memory_detail",
+            "network_detail",
+            "disk_detail",
+            "network_state",
+            "inodes",
+            "system",
+            "ssl",
+            "processes",
+            "containers",
+            "services",
+            "web_stats",
+            "stream_web",
+        ]
+    );
 }
 
 // ── cpu ─────────────────────────────────────────────────────────────────────────────────────────
