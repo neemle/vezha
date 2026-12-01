@@ -532,9 +532,17 @@ async fn qa_sixteen_identical_creates_around_a_lock_make_one_favourite_and_one_a
             "a create under a lock held past the lock_timeout",
         );
     }
+    // The longest a create can honestly take is a place in the pool (the acquire bound) and then the lock (the `lock_timeout`), the
+    // two bounds ONE request waits through (PG2a F-5: about 10 s, not 5). The ceiling is those two configured bounds with three times
+    // their sum as slack: it fails a request that waits for ever (a hang, a bound that stopped working), not a slower runner (a hosted
+    // runner measured 13.0 s here: a ceiling of 12 s was a statement about the host's speed; the behaviour is the status of every
+    // answer above and the footprint below).
+    let configured = vezha_adapter_postgres::config::DEFAULT_ACQUIRE_TIMEOUT
+        + vezha_adapter_postgres::TxOptions::default().lock_timeout;
+    let ceiling = configured * 3;
     assert!(
-        waited < Duration::from_secs(12),
-        "{waited:?}: the pool's bound, not a hang"
+        waited < ceiling,
+        "{waited:?}: not within {ceiling:?} (the acquire bound and the lock_timeout, {configured:?}, with three times that as slack): a hang, not the pool's bound"
     );
     assert_eq!(
         footprint(&built).await,
