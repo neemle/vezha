@@ -808,6 +808,69 @@ async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outa
         .await;
     let mut state = (*app.state).clone();
     state.session_unanswered_tick_limit = 3;
+    // VEZHA-35 PG2c-1: the membership read of a tick is a call of the access port on the repositories' own pool, not a statement on the
+    // in-tree pool. "The tick has finished" was "no connection of the in-tree pool is held"; it is now also "no call of the port is in
+    // flight": the port is wrapped in a counter whose guard spans the whole call (the checkout, the statement, the reply), so, like the
+    // held connection, it cannot read zero while a reply is still on its way. (Without it the test saw the demotion tick as finished
+    // while its membership read was still waiting, the black hole swallowed it, and the count of unanswered ticks was off by one:
+    // the first full database tier of this slice failed this test 8 times of 8.)
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct InFlight(Arc<std::sync::atomic::AtomicUsize>);
+    impl InFlight {
+        fn enter(counter: &Arc<std::sync::atomic::AtomicUsize>) -> InFlight {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            InFlight(counter.clone())
+        }
+    }
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    struct CountingAccess {
+        inner: Arc<dyn vezha_application::ClusterAccess>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    #[tonic::async_trait]
+    impl vezha_application::ClusterAccess for CountingAccess {
+        async fn owner(
+            &self,
+            cluster: Uuid,
+        ) -> Result<Option<vezha_application::ClusterOwner>, vezha_application::RepoError> {
+            let _call = InFlight::enter(&self.in_flight);
+            self.inner.owner(cluster).await
+        }
+        async fn member_role(
+            &self,
+            cluster: Uuid,
+            user: Uuid,
+        ) -> Result<Option<String>, vezha_application::RepoError> {
+            let _call = InFlight::enter(&self.in_flight);
+            self.inner.member_role(cluster, user).await
+        }
+        async fn holds_grant(
+            &self,
+            cluster: Uuid,
+            user: Uuid,
+        ) -> Result<bool, vezha_application::RepoError> {
+            let _call = InFlight::enter(&self.in_flight);
+            self.inner.holds_grant(cluster, user).await
+        }
+        async fn server_cluster(
+            &self,
+            server: Uuid,
+        ) -> Result<Option<Uuid>, vezha_application::RepoError> {
+            let _call = InFlight::enter(&self.in_flight);
+            self.inner.server_cluster(server).await
+        }
+    }
+    state.ports = Arc::new(vezha_application::Ports {
+        cluster_access: Arc::new(CountingAccess {
+            inner: state.ports.cluster_access.clone(),
+            in_flight: in_flight.clone(),
+        }),
+        ..(*state.ports).clone()
+    });
     let state = Arc::new(state);
     let (viewer, bystander) = (users["viewer_admin"], users["bystander"]);
     let stream_of = |user: Uuid| {
@@ -860,7 +923,8 @@ async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outa
     .await;
     let mut settled = 0;
     for _ in 0..500 {
-        let idle = state.business_db.stats().in_use == 0;
+        let idle = state.business_db.stats().in_use == 0
+            && in_flight.load(std::sync::atomic::Ordering::SeqCst) == 0;
         settled = if idle { settled + 1 } else { 0 };
         // twice in a row, a poll apart: belt and braces over the argument above
         if settled == 2 {
