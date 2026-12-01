@@ -225,3 +225,105 @@ async fn a_crowd_of_requests_through_the_access_helpers_holds_at_most_four_repos
         "pg2b pool accounting (a crowd of {total} requests through the access helpers): peak {peak} repository connections"
     );
 }
+
+/// THE COST OF ONE POOL, measured (PG2a QA F-5 extended): the favourites WRITES that wait for a table lock hold a connection of the
+/// repositories' pool for the `lock_timeout` (5 s), and the access check of EVERY cluster route now asks the same pool. Six creates wait
+/// behind a `SHARE ROW EXCLUSIVE` lock on `process_favorites` (four hold the four connections, two wait for one); a members list of a
+/// Viewer, which touches no favourite, arrives behind them. It is answered when a connection is free, which is when the writers give up
+/// (about 5 s), or by the pool's 503 `Retry-After: 5` at its own 5 s acquire bound: never a hang, never a 500. Before PG2b that read took
+/// its access check from the in-tree pool and was not delayed by a lock on another table at all. Printed, and bounded; the decision
+/// whether the repositories' pool must be larger than four now that every cluster route asks it is the owner's (TESTING.md, PG2b).
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn writers_that_wait_for_a_lock_delay_the_access_check_of_a_cluster_route_by_at_most_the_acquire_bound()
+ {
+    assert_clean_environment();
+    let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    name_the_repositories_sessions(&mut built);
+    let holder = crate::connect_postgres(
+        built.app.db.as_ref().expect("a database").url(),
+        "pg2b-lock-holder",
+    )
+    .await
+    .expect("a probe");
+    holder
+        .batch_execute("BEGIN; LOCK TABLE process_favorites IN SHARE ROW EXCLUSIVE MODE")
+        .await
+        .expect("the table lock");
+    let started = std::time::Instant::now();
+    let creates = (0..6).map(|i| {
+        let body = format!(
+            r#"{{"clusterId":"{{cluster_id}}","cmdlinePattern":"pg2b lock {i}","displayName":"pg2b"}}"#
+        );
+        let built = &built;
+        async move {
+            let response = call(
+                built,
+                Some(Who::Owner),
+                "POST",
+                "/api/clusters/{cluster_id}/process-favorites",
+                Some(&body),
+            )
+            .await;
+            (response.status, started.elapsed())
+        }
+    });
+    let read = async {
+        // behind the writers: they have taken their connections by now
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let asked = std::time::Instant::now();
+        let response = call(
+            &built,
+            Some(Who::Viewer),
+            "GET",
+            "/api/clusters/{cluster_id}/members",
+            None,
+        )
+        .await;
+        (response, asked.elapsed())
+    };
+    let (writes, (read, took)) = tokio::join!(futures_util::future::join_all(creates), read);
+    holder.batch_execute("ROLLBACK").await.expect("release");
+    eprintln!(
+        "pg2b pool cost: six creates {:?}, the members list of a Viewer behind them: {} after {took:?}",
+        writes
+            .iter()
+            .map(|(status, at)| format!("{} at {at:.1?}", status.as_u16()))
+            .collect::<Vec<_>>(),
+        read.status
+    );
+    for (status, at) in &writes {
+        assert_eq!(
+            *status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a write that waited for the lock for 5 s is the 503 (PG2a)"
+        );
+        assert!(
+            *at < Duration::from_secs(12),
+            "the writes end by the lock bound and the acquire bound: {at:?}"
+        );
+    }
+    assert!(
+        read.status == StatusCode::OK || read.status == StatusCode::SERVICE_UNAVAILABLE,
+        "served or the pool's 503, never a 500: {} {}",
+        read.status,
+        read.text()
+    );
+    if read.status == StatusCode::SERVICE_UNAVAILABLE {
+        assert_eq!(read.header("retry-after"), Some("5"));
+    }
+    assert!(
+        took > Duration::from_secs(3) && took < Duration::from_secs(6) + Duration::from_millis(500),
+        "behind four writers that hold the pool for the lock bound (5 s): {took:?}"
+    );
+    // when the writers are gone the same read is served at once
+    let again = call(
+        &built,
+        Some(Who::Viewer),
+        "GET",
+        "/api/clusters/{cluster_id}/members",
+        None,
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+}
