@@ -35,11 +35,11 @@ pub(crate) async fn get_audit_by_cluster(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00070002, "cluster access denied"));
     }
-    let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth)
+    let caller_rank = get_caller_cluster_role_db(&state, cluster.id, &auth)
         .await?
         .unwrap_or(u8::MAX);
     if caller_rank > cluster_role_rank("Admin") {

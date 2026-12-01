@@ -1,7 +1,8 @@
 // VEZHA-37: process favorites (slice H8).
 // VEZHA-35 PG1: the persistence of the favourites left this file: the handlers call the `ProcessFavorites` port
 // (`state.ports.favorites`, implemented by the Postgres adapter) and hold no SQL. What stays here is the HTTP side: the
-// authentication, the cluster access and role gates (their statements move with the clusters slice), the request and response
+// authentication, the cluster access and role gates (VEZHA-35 PG2b: they read through the access port, `state.ports.cluster_access`, and
+// this file holds no handle of the in-tree pool any more), the request and response
 // shapes and the status codes. The audit row of a create and of a delete is written by the repository in the same transaction
 // as the write (VEZHA-106), not by a second call from here.
 // VEZHA-35 PG2a: the owner of the cluster the list and the create routes ask for first is read through the clusters port (`state.ports.clusters`,
@@ -47,23 +48,18 @@ pub(crate) async fn list_process_favorites(
         .map_err(|e| repo_api_error("failed to load cluster", e))?
         .ok_or_else(|| ApiError::not_found(0x000F0001, "cluster not found"))?;
 
-    // the access gates still read through the in-tree pool (they move with the clusters slice); the connection is given
-    // back before the repository is called, so a request never holds one of each
-    let full_command_lines = {
-        let pool = &state.business_db;
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
-        if !has_access {
-            return Err(ApiError::forbidden(0x000F0002, "cluster access denied"));
-        }
-        // VEZHA-215: a favourite stored before the fix may hold a FULL command line (the page used
-        // to save `cmdline || exe || name`), and the list is read by every member. Below
-        // `FULL_COMMAND_LINE_MIN_ROLE` such a pattern is shown as its executable only.
-        get_caller_cluster_role_db(client, cluster_id, &auth)
-            .await?
-            .is_some_and(|rank| rank <= cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE))
-    };
+    // the access gates read through the access port (PG2b), on the same pool as the repositories: the route holds no connection of the
+    // in-tree pool
+    let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x000F0002, "cluster access denied"));
+    }
+    // VEZHA-215: a favourite stored before the fix may hold a FULL command line (the page used
+    // to save `cmdline || exe || name`), and the list is read by every member. Below
+    // `FULL_COMMAND_LINE_MIN_ROLE` such a pattern is shown as its executable only.
+    let full_command_lines = get_caller_cluster_role_db(&state, cluster_id, &auth)
+        .await?
+        .is_some_and(|rank| rank <= cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE));
 
     let listed = favorites
         .list(cluster_id)
@@ -142,12 +138,7 @@ pub(crate) async fn create_process_favorite(
         return Err(ApiError::not_found(0x000F0004, "cluster not found"));
     }
     // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
-    let caller_rank = {
-        let pool = &state.business_db;
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        get_caller_cluster_role_db(client, cluster_id, &auth).await?
-    };
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth).await?;
     if !caller_may_create_cluster_objects(caller_rank) {
         return Err(refuse_role(
             &auth,
@@ -209,16 +200,11 @@ pub(crate) async fn delete_process_favorite(
     require_object_in_path_cluster(&path_cluster, fav_cluster, || {
         ApiError::not_found(0x000F0008, "favorite not found")
     })?;
-    {
-        // VEZHA-125: the one ownership rule of rules, groups and favorites
-        let pool = &state.business_db;
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        require_may_modify_cluster_object_db(client, fav_cluster, fav_user_id, &auth, || {
-            ApiError::forbidden(codes::ERR_FAVORITE_DELETE_DENIED, "favorite delete denied")
-        })
-        .await?;
-    }
+    // VEZHA-125: the one ownership rule of rules, groups and favorites
+    require_may_modify_cluster_object_db(&state, fav_cluster, fav_user_id, &auth, || {
+        ApiError::forbidden(codes::ERR_FAVORITE_DELETE_DENIED, "favorite delete denied")
+    })
+    .await?;
 
     // VEZHA-106: the delete and its audit row are one transaction; a delete that finds nothing (a parallel delete got there
     // first) is the same 204 and writes no audit row

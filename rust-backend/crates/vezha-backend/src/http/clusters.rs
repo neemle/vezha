@@ -210,30 +210,26 @@ pub(crate) async fn update_cluster(
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_row = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
+    let owner_id = state
+        .ports
+        .clusters
+        .owner(cluster_id)
         .await
-        .map_err(|err| db_error("failed to load cluster owner", err))?;
-    let owner_id = owner_row
-        .map(|row| row.get::<_, Uuid>("owner_id"))
+        .map_err(|err| repo_api_error("failed to load cluster owner", err))?
         .ok_or_else(|| ApiError::not_found(0x00020007, "cluster not found"))?;
 
     if owner_id != auth.user_id && !auth.is_admin {
         // Check if user is a cluster-level Admin member (VEZHA-81: not of a deleted
         // owner's cluster: the answer below is the non-member's)
-        let owner_hides_cluster = cluster_hidden_from_caller_db(client, cluster_id, &auth).await?;
+        let owner_hides_cluster = cluster_hidden_from_caller_db(&state, cluster_id, &auth).await?;
         let is_cluster_admin = !owner_hides_cluster
-            && client
-                .query_opt(
-                    "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2 AND role = 'Admin'",
-                    &[&cluster_id, &auth.user_id],
-                )
+            && state
+                .ports
+                .cluster_access
+                .member_role(cluster_id, auth.user_id)
                 .await
-                .map_err(|e| db_error("failed to check cluster membership", e))?
-                .is_some();
+                .map_err(|e| repo_api_error("failed to check cluster membership", e))?
+                .is_some_and(|role| role == "Admin");
         if !is_cluster_admin {
             return Err(refuse_role(
                 &auth,
@@ -296,15 +292,12 @@ pub(crate) async fn delete_cluster(
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_row = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
+    let owner_id = state
+        .ports
+        .clusters
+        .owner(cluster_id)
         .await
-        .map_err(|err| db_error("failed to load cluster owner for delete", err))?;
-    let owner_id = owner_row
-        .map(|row| row.get::<_, Uuid>("owner_id"))
+        .map_err(|err| repo_api_error("failed to load cluster owner for delete", err))?
         .ok_or_else(|| ApiError::not_found(0x0002000B, "cluster not found"))?;
     if owner_id != auth.user_id {
         return Err(refuse_role(
@@ -362,7 +355,7 @@ pub(crate) async fn add_cluster_member(
 
     let pool = &state.business_db;
     let mut conn = pool.get().await?;
-    let caller_rank = get_caller_cluster_role_db(&conn, cluster_id, &auth)
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020012, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
@@ -454,6 +447,26 @@ pub(crate) async fn add_cluster_member(
     }
 }
 
+/// The owner of the cluster a membership change (remove a member, change a role) is about, read AFTER the caller's role was resolved:
+/// the cluster is there (that role came from it). A cluster deleted between the two reads is the fixed 500 `failed to load cluster
+/// owner` (what the `query_one` of this read made of "no row" before PG2b), not a 404: the request had already passed the cluster's
+/// own 404.
+pub(crate) async fn cluster_owner_for_membership_change(
+    state: &AppState,
+    cluster_id: Uuid,
+) -> Result<Uuid, ApiError> {
+    state
+        .ports
+        .clusters
+        .owner(cluster_id)
+        .await
+        .map_err(|e| repo_api_error("failed to load cluster owner", e))?
+        .ok_or_else(|| {
+            error!("failed to load cluster owner: the cluster was deleted while the request was running");
+            ApiError::internal(0x00FF0002, "failed to load cluster owner")
+        })
+}
+
 pub(crate) async fn remove_cluster_member(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -466,7 +479,7 @@ pub(crate) async fn remove_cluster_member(
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x0002001C, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
@@ -481,14 +494,7 @@ pub(crate) async fn remove_cluster_member(
     }
 
     // Check if target is the owner
-    let owner_id: Uuid = client
-        .query_one(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load cluster owner", e))?
-        .get("owner_id");
+    let owner_id = cluster_owner_for_membership_change(&state, cluster_id).await?;
     if user_id == owner_id {
         return Err(refuse_role(
             &auth,
@@ -556,7 +562,7 @@ pub(crate) async fn update_member_role(
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020028, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
@@ -571,14 +577,7 @@ pub(crate) async fn update_member_role(
     }
 
     // Cannot change the owner's role
-    let owner_id: Uuid = client
-        .query_one(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load cluster owner", e))?
-        .get("owner_id");
+    let owner_id = cluster_owner_for_membership_change(&state, cluster_id).await?;
     if user_id == owner_id {
         return Err(refuse_role(
             &auth,
@@ -674,13 +673,13 @@ pub(crate) async fn generate_join_otp(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0003000C, "cluster access denied"));
     }
     // VEZHA-197: membership is not enough to enrol a server (see `OTP_MINT_MIN_ROLE`);
     // checked before any code is generated or stored.
-    let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
+    let caller_rank = get_caller_cluster_role_db(&state, cluster.id, &auth).await?;
     if !caller_may_mint_otp(caller_rank) {
         return Err(otp_role_denied(
             &auth,
@@ -777,7 +776,7 @@ pub(crate) async fn generate_reconnect_otp(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00030011, "server access denied"));
     }
@@ -785,7 +784,7 @@ pub(crate) async fn generate_reconnect_otp(
     // its identity secret (see `OTP_MINT_MIN_ROLE`). The role is the caller's role in the
     // cluster of the SERVER (`cluster`, loaded from the server row), never the path's
     // {cluster_id}, which must be the server's own (VEZHA-145). Checked before any code is generated.
-    let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
+    let caller_rank = get_caller_cluster_role_db(&state, cluster.id, &auth).await?;
     if !caller_may_mint_otp(caller_rank) {
         return Err(otp_role_denied(
             &auth,
@@ -848,22 +847,18 @@ pub(crate) async fn get_cluster_my_role(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
+    // (PG2b: the owner, the owner's standing and the member row are read through the clusters and the access ports; the route holds no
+    // connection of the in-tree pool)
+    let owner_id = state
+        .ports
+        .clusters
+        .owner(cluster_id)
         .await
-        .map_err(|e| db_error("failed to load cluster", e))?;
-    let owner_id = cluster_row
-        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .map_err(|e| repo_api_error("failed to load cluster", e))?
         .ok_or_else(|| ApiError::not_found(0x00020035, "cluster not found"))?;
 
     // VEZHA-81: a deleted owner's cluster answers as to a non-member
-    if cluster_hidden_from_caller_db(client, cluster_id, &auth).await? {
+    if cluster_hidden_from_caller_db(&state, cluster_id, &auth).await? {
         return Err(ApiError::forbidden(
             codes::ERR_CLUSTER_ACCESS_DENIED,
             "cluster access denied",
@@ -875,15 +870,12 @@ pub(crate) async fn get_cluster_my_role(
             is_platform_admin: auth.is_admin,
         }));
     }
-    let member_row = client
-        .query_opt(
-            "SELECT role FROM cluster_members \
-             WHERE cluster_id = $1 AND user_id = $2",
-            &[&cluster_id, &auth.user_id],
-        )
+    let role = state
+        .ports
+        .cluster_access
+        .member_role(cluster_id, auth.user_id)
         .await
-        .map_err(|e| db_error("failed to load member role", e))?;
-    let role = member_row.map(|r| r.get::<_, String>("role"));
+        .map_err(|e| repo_api_error("failed to load member role", e))?;
     if role.is_none() && !auth.is_admin {
         return Err(ApiError::forbidden(
             codes::ERR_CLUSTER_ACCESS_DENIED,
@@ -907,17 +899,14 @@ pub(crate) async fn list_cluster_members(
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
+    let owner_id = state
+        .ports
+        .clusters
+        .owner(cluster_id)
         .await
-        .map_err(|e| db_error("failed to load cluster", e))?;
-    let owner_id = cluster_row
-        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .map_err(|e| repo_api_error("failed to load cluster", e))?
         .ok_or_else(|| ApiError::not_found(0x00020039, "cluster not found"))?;
-    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0002003A, "cluster access denied"));
     }
@@ -968,7 +957,7 @@ pub(crate) async fn list_cluster_invitations(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x0002003D, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
@@ -1024,7 +1013,7 @@ pub(crate) async fn update_cluster_invitation(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020041, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
@@ -1083,7 +1072,7 @@ pub(crate) async fn cancel_cluster_invitation(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth)
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020046, "cluster not found"))?;
     if caller_rank > cluster_role_rank("Admin") {
@@ -1143,7 +1132,7 @@ pub(crate) async fn get_cluster_stats(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0004001D, "cluster access denied"));
     }

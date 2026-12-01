@@ -487,7 +487,7 @@ pub(crate) async fn list_server_license_assignments(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
 
     let rows = client
         .query(
@@ -602,7 +602,7 @@ pub(crate) async fn assign_license_to_server(
 
     let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
     // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
     require_license_of_cluster_owner_db(client, server_id, license_id, &auth).await?;
 
@@ -676,7 +676,7 @@ pub(crate) async fn get_server_license_log(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
 
     // Check if daily_license_logs table exists
     if !table_exists(client, "daily_license_logs").await? {

@@ -418,7 +418,7 @@ pub(crate) async fn create_alert_rule(
     let cluster = cluster_from_row(&cluster_row);
 
     // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
-    let caller_rank = get_caller_cluster_role_db(client, cluster.id, &auth).await?;
+    let caller_rank = get_caller_cluster_role_db(&state, cluster.id, &auth).await?;
     if !caller_may_create_cluster_objects(caller_rank) {
         return Err(refuse_role(
             &auth,
@@ -577,7 +577,7 @@ pub(crate) async fn update_alert_rule(
 
     // VEZHA-125: the one ownership rule of rules, groups and favorites
     require_may_modify_cluster_object_db(
-        client,
+        &state,
         existing_rule.cluster_id,
         existing_rule.user_id,
         &auth,
@@ -770,7 +770,7 @@ pub(crate) async fn delete_alert_rule(
     })?;
 
     // VEZHA-125: the one ownership rule of rules, groups and favorites
-    require_may_modify_cluster_object_db(client, rule_cluster, owner_id, &auth, || {
+    require_may_modify_cluster_object_db(&state, rule_cluster, owner_id, &auth, || {
         ApiError::forbidden(0x0005000A, "alert rule delete denied")
     })
     .await?;
@@ -815,7 +815,7 @@ pub(crate) async fn list_alert_rules_by_cluster(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0005000E, "cluster access denied"));
     }
@@ -868,7 +868,7 @@ pub(crate) async fn list_incidents_by_cluster(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let role = get_member_role_db(client, cluster.id, cluster.owner_id, &auth)
+    let role = get_member_role_db(&state, cluster.id, cluster.owner_id, &auth)
         .await?
         .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
 
@@ -962,7 +962,7 @@ pub(crate) async fn get_incident(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00040007, "incident access denied"));
     }
@@ -970,7 +970,7 @@ pub(crate) async fn get_incident(
     incident_visibility::ensure_incident_visible(
         client,
         &incident,
-        cluster.owner_id,
+        get_member_role_db(&state, incident.cluster_id, cluster.owner_id, &auth).await?,
         &auth,
         0x00040005,
         0x00040007,
@@ -1020,7 +1020,7 @@ pub(crate) async fn get_incident_events(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0004000D, "incident access denied"));
     }
@@ -1028,7 +1028,7 @@ pub(crate) async fn get_incident_events(
     incident_visibility::ensure_incident_visible(
         client,
         &incident,
-        cluster.owner_id,
+        get_member_role_db(&state, incident.cluster_id, cluster.owner_id, &auth).await?,
         &auth,
         0x0004000B,
         0x0004000D,
@@ -1095,7 +1095,7 @@ pub(crate) async fn get_incident_metric_snapshots(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00040014, "incident access denied"));
     }
@@ -1103,7 +1103,7 @@ pub(crate) async fn get_incident_metric_snapshots(
     incident_visibility::ensure_incident_visible(
         client,
         &incident,
-        cluster.owner_id,
+        get_member_role_db(&state, incident.cluster_id, cluster.owner_id, &auth).await?,
         &auth,
         0x00040012,
         0x00040014,
@@ -1285,7 +1285,7 @@ pub(crate) async fn acknowledge_incident(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let role = get_member_role_db(client, cluster.id, cluster.owner_id, &auth)
+    let role = get_member_role_db(&state, cluster.id, cluster.owner_id, &auth)
         .await?
         .ok_or_else(|| ApiError::forbidden(0x00040017, "cluster access denied"))?;
 
@@ -1336,7 +1336,7 @@ pub(crate) async fn acknowledge_incident(
     incident_visibility::ensure_incident_visible(
         client,
         &incident,
-        cluster.owner_id,
+        get_member_role_db(&state, incident.cluster_id, cluster.owner_id, &auth).await?,
         &auth,
         0x00040018,
         0x00040017,
@@ -1416,17 +1416,14 @@ pub(crate) async fn list_alert_rule_groups(
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
+    let owner_id = state
+        .ports
+        .clusters
+        .owner(cluster_id)
         .await
-        .map_err(|e| db_error("failed to load cluster", e))?;
-    let owner_id = cluster_row
-        .map(|r| r.get::<_, Uuid>("owner_id"))
+        .map_err(|e| repo_api_error("failed to load cluster", e))?
         .ok_or_else(|| ApiError::not_found(0x00050011, "cluster not found"))?;
-    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00050012, "cluster access denied"));
     }
@@ -1492,7 +1489,7 @@ pub(crate) async fn get_alert_rule_group(
     require_object_in_path_cluster(&path_cluster, cluster_id, || {
         ApiError::not_found(0x00050014, "group not found")
     })?;
-    let has_access = has_cluster_access_db(client, cluster_id, owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00050015, "cluster access denied"));
     }
@@ -1524,19 +1521,18 @@ pub(crate) async fn create_alert_rule_group(
     let pool = &state.business_db;
 
     let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_row = client
-        .query_opt(
-            "SELECT owner_id FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
+    if state
+        .ports
+        .clusters
+        .owner(cluster_id)
         .await
-        .map_err(|e| db_error("failed to load cluster", e))?;
-    if owner_row.is_none() {
+        .map_err(|e| repo_api_error("failed to load cluster", e))?
+        .is_none()
+    {
         return Err(ApiError::not_found(0x00050017, "cluster not found"));
     }
     // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
-    let caller_rank = get_caller_cluster_role_db(client, cluster_id, &auth).await?;
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth).await?;
     if !caller_may_create_cluster_objects(caller_rank) {
         return Err(refuse_role(
             &auth,
@@ -1639,7 +1635,7 @@ pub(crate) async fn update_alert_rule_group(
     // answered `rules: []` so that they could not read the nested rules); a caller without
     // access is refused before anything is written.
     require_may_modify_cluster_object_db(
-        client,
+        &state,
         meta.get::<_, Uuid>("cluster_id"),
         group_user_id,
         &auth,
@@ -1717,7 +1713,7 @@ pub(crate) async fn delete_alert_rule_group(
         ApiError::not_found(0x0005001D, "group not found")
     })?;
     // VEZHA-125: the one ownership rule of rules, groups and favorites
-    require_may_modify_cluster_object_db(client, group_cluster, group_user_id, &auth, || {
+    require_may_modify_cluster_object_db(&state, group_cluster, group_user_id, &auth, || {
         ApiError::forbidden(codes::ERR_GROUP_DELETE_DENIED, "group delete denied")
     })
     .await?;

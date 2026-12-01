@@ -164,6 +164,11 @@ fn reads_membership(code: &str) -> bool {
         || code.contains("JOIN cluster_members")
         || code.contains("cluster_access_grants")
         || code.contains(".cluster_members")
+        // VEZHA-35 PG2b: the member rows and the legacy grants are read through the access port now (`ClusterAccess::member_role`,
+        // `::holds_grant`): a function that asks either is reading membership as much as one that names the table, and must ask
+        // the owner's standing too (the helpers of `http/access.rs` and the two routes that still read a member row themselves)
+        || code.contains(".member_role(")
+        || code.contains(".holds_grant(")
 }
 
 /// The test-support modules (they INSERT clusters, members and grants as fixtures; no request or
@@ -677,14 +682,14 @@ async fn assert_every_helper(world: &World, deleted: bool, label: &str) {
         };
         let at = format!("{who}, owner {label}");
         assert_eq!(
-            get_caller_cluster_role_db(db, world.cluster, auth)
+            get_caller_cluster_role_db(&world.state, world.cluster, auth)
                 .await
                 .unwrap(),
             want,
             "{at}: get_caller_cluster_role_db"
         );
         assert_eq!(
-            has_cluster_access_db(db, world.cluster, world.owner, auth)
+            has_cluster_access_db(&world.state, world.cluster, world.owner, auth)
                 .await
                 .unwrap(),
             want.is_some(),
@@ -692,7 +697,7 @@ async fn assert_every_helper(world: &World, deleted: bool, label: &str) {
         );
         // the member-role read: a grant holder has no member row (None before and after), the
         // owner and a platform admin read as Admin
-        let role = get_member_role_db(db, world.cluster, world.owner, auth)
+        let role = get_member_role_db(&world.state, world.cluster, world.owner, auth)
             .await
             .unwrap();
         let want_role = match (*who, want) {

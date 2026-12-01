@@ -156,6 +156,7 @@ fn use_role(built: &mut Built, role: &Role) {
     state.ports = std::sync::Arc::new(vezha_application::Ports {
         favorites: ports.favorites,
         clusters: ports.clusters,
+        cluster_access: ports.cluster_access,
         ..(*state.ports).clone()
     });
     let state = std::sync::Arc::new(state);
@@ -866,6 +867,7 @@ fn qa_no_production_file_builds_a_repository_or_a_pool_for_one_but_the_compositi
         "PgRepositories::new(",
         "PgProcessFavorites::",
         "PgClusterDirectory::",
+        "PgClusterAccess::",
         "vezha_adapter_postgres::PgPool",
         "vezha_adapter_postgres::pool::",
     ] {

@@ -1490,9 +1490,15 @@ async fn db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree() {
                 let admitted = reject_if_blocked_or_deleted(world.state(), &user)
                     .await
                     .is_ok()
-                    && require_server_cluster_admin_db(&world.client, None, world.server(), &auth)
-                        .await
-                        .is_ok();
+                    && require_server_cluster_admin_db(
+                        world.state(),
+                        &world.client,
+                        None,
+                        world.server(),
+                        &auth,
+                    )
+                    .await
+                    .is_ok();
                 // (BERSERK fix batch 2: the history stream has its own recheck, which is the
                 // Admin gate alone; `RemoteControl` also asks the paused / licence gate)
                 let recheck = SessionRecheck::AdminHistory {

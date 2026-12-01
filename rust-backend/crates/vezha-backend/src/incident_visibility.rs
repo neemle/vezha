@@ -11,9 +11,7 @@
 //! is on the incident's rule or rule group, not on the cluster; rule in `rust-backend/TESTING.md`),
 //! an Admin, the Owner and a platform admin everything.
 
-use uuid::Uuid;
-
-use crate::{ApiError, AuthContext, db_error, get_member_role_db};
+use crate::{ApiError, AuthContext, db_error};
 use vezha_domain::entities::Incident;
 
 // VEZHA-34 D4: the view itself (`IncidentVisibility`, `for_role`, `bound_user`: the ladder of who sees which incidents) is
@@ -80,17 +78,19 @@ pub(crate) fn incident_not_found(code: u64) -> ApiError {
 /// there is no role to filter by), so the by-id read refuses them the same way, with
 /// `forbidden_code` (the route's own 403 for a caller without access), whatever the incident
 /// (global, hidden or not): nothing about the incident is told to them.
+///
+/// `role` is the caller's member role in the incident's cluster as [`crate::get_member_role_db`] reads it (the caller asks it, through the
+/// access port, right before this check: VEZHA-35 PG2b; this module holds no handle of the application state): `None` is the caller
+/// without a member role.
 pub(crate) async fn ensure_incident_visible(
     client: &tokio_postgres::Client,
     incident: &Incident,
-    cluster_owner_id: Uuid,
+    role: Option<String>,
     auth: &AuthContext,
     not_found_code: u64,
     forbidden_code: u64,
 ) -> Result<(), ApiError> {
-    let role = get_member_role_db(client, incident.cluster_id, cluster_owner_id, auth)
-        .await?
-        .ok_or_else(|| ApiError::forbidden(forbidden_code, "incident access denied"))?;
+    let role = role.ok_or_else(|| ApiError::forbidden(forbidden_code, "incident access denied"))?;
     let visibility = IncidentVisibility::for_role(&role, auth.user_id);
     if visibility == IncidentVisibility::All {
         return Ok(());
@@ -124,6 +124,7 @@ pub(crate) use vezha_domain::access::IncidentVisibility;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn the_ladder_is_the_lists_own() {

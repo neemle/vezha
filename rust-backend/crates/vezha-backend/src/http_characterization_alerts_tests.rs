@@ -93,6 +93,7 @@ mod pg1_favorites_port;
 mod pg2a_clusters_golden;
 mod pg2a_wire_status;
 mod pg2b_access_golden;
+mod pg2b_pool;
 mod pg2b_small_fixes;
 mod qa_pg1q;
 mod qa_pg2a;

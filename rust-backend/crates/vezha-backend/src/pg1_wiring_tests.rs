@@ -196,6 +196,8 @@ fn a_repository_failure_becomes_the_pools_503_with_a_retry_after_or_the_routes_f
         ),
         (RepoError::LockNotAvailable, 5),
         (RepoError::Retryable, 1),
+        // PG2b (F-3): the server out of resources is the same 503 (and a warning in the log: `pg2b_small_fixes_tests`)
+        (RepoError::Overloaded, 5),
     ] {
         let answer = repo_api_error("failed to list favorites", error.clone());
         assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{error:?}");

@@ -377,6 +377,7 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
     state.ports = std::sync::Arc::new(vezha_application::Ports {
         favorites: ports.favorites,
         clusters: ports.clusters,
+        cluster_access: ports.cluster_access,
         ..(*state.ports).clone()
     });
     let state = std::sync::Arc::new(state);

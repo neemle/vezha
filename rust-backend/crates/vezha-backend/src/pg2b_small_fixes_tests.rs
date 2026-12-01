@@ -64,6 +64,67 @@ fn a_connection_string_that_sets_options_still_builds_the_pool_without_the_bound
     }
 }
 
+/// PG2b: the cluster access port of the state is the adapter too (a typed refusal of the pool with the cause, not `NotWired`), and the
+/// three repositories are on ONE pool: after the first failed connect (the call of the access port) the pool is held off and says so
+/// to a caller of every other repository without dialling; a pool of its own would dial for itself and say that the connect failed.
+#[tokio::test]
+async fn the_state_carries_the_adapter_for_the_cluster_access_port_on_the_one_pool_of_the_repositories()
+ {
+    let app = crate::http_harness::TestApp::unconnected().await;
+    let (cluster, user) = (uuid::Uuid::nil(), uuid::Uuid::nil());
+    let first = app
+        .state
+        .ports
+        .cluster_access
+        .owner(cluster)
+        .await
+        .expect_err("nothing listens");
+    match &first {
+        RepoError::Unavailable(why) => assert!(why.contains("connect"), "{why}"),
+        other => panic!("the adapter's refusal, not {other:?}"),
+    }
+    let held_off = |error: RepoError, who: &str| match error {
+        RepoError::Unavailable(why) => assert!(why.contains("held off"), "{who}: {why}"),
+        wrong => panic!("{who}: the shared pool's hold-off, not {wrong:?}"),
+    };
+    held_off(
+        app.state
+            .ports
+            .cluster_access
+            .member_role(cluster, user)
+            .await
+            .expect_err("nothing listens"),
+        "member_role",
+    );
+    held_off(
+        app.state
+            .ports
+            .cluster_access
+            .holds_grant(cluster, user)
+            .await
+            .expect_err("nothing listens"),
+        "holds_grant",
+    );
+    held_off(
+        app.state
+            .ports
+            .clusters
+            .owner(cluster)
+            .await
+            .expect_err("nothing listens"),
+        "the cluster directory",
+    );
+    held_off(
+        app.state
+            .ports
+            .favorites
+            .list(cluster)
+            .await
+            .expect_err("nothing listens"),
+        "the favourites",
+    );
+}
+
 /// Everything logged at any level on this thread.
 fn capture() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
     let buffer = LogBuffer::default();

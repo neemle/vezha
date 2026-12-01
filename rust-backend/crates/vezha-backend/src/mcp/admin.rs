@@ -107,7 +107,7 @@ pub(crate) async fn admin_gate(
     let db = state.business_db.get().await?;
     let resource = GateResource::Cluster(cluster_id);
     let admin_rank = cluster_role_rank("Admin");
-    let rank = get_caller_cluster_role_db(&db, cluster_id, auth).await?;
+    let rank = get_caller_cluster_role_db(state, cluster_id, auth).await?;
     if rank.unwrap_or(u8::MAX) > admin_rank {
         return Err(refuse_role(
             auth,

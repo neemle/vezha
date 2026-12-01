@@ -27,7 +27,7 @@ pub(crate) async fn list_servers_by_cluster(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00030002, "cluster access denied"));
     }
@@ -87,7 +87,7 @@ pub(crate) async fn get_server(
     };
     let cluster = cluster_from_row(&cluster_row);
 
-    let has_access = has_cluster_access_db(client, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00030007, "server access denied"));
     }
@@ -132,7 +132,7 @@ pub(crate) async fn update_server(
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
 
     // Build nullable alias for SQL
     let alias_param: Option<&str> = match &alias_value {
@@ -209,7 +209,7 @@ pub(crate) async fn pause_server(
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
     let row = client
         .query_opt(
             "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
@@ -302,7 +302,7 @@ pub(crate) async fn delete_server(
 
     let pool = &state.business_db;
     let mut conn = pool.get().await?;
-    require_server_cluster_admin_db(&conn, Some(&cluster_id), server_id, &auth).await?;
+    require_server_cluster_admin_db(&state, &conn, Some(&cluster_id), server_id, &auth).await?;
 
     let mut tx = conn
         .begin()

@@ -1326,7 +1326,26 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
 
 /// Handlers that look at the caller's cluster role and refuse nobody for it: they decide what an
 /// answer contains, not whether it is given.
-const READS_THE_ROLE_ONLY: [(&str, &str); 3] = [
+const READS_THE_ROLE_ONLY: [(&str, &str); 7] = [
+    // VEZHA-35 PG2b: the four by-id incident routes asked `ensure_incident_visible` for the role inside it (the read was in
+    // `incident_visibility.rs`); the role is read through the access port by the handler now and handed to it, so the read is in their
+    // bodies. They refuse with the incident routes' own 403 / 404 (the ladder of who sees which incident), as before.
+    (
+        "get_incident",
+        "reads the member role for the incident visibility ladder (VEZHA-123); the refusal is the route's own incident 403 / 404 of `ensure_incident_visible`",
+    ),
+    (
+        "get_incident_events",
+        "as get_incident: the role feeds the visibility ladder of `ensure_incident_visible`",
+    ),
+    (
+        "get_incident_metric_snapshots",
+        "as get_incident: the role feeds the visibility ladder of `ensure_incident_visible`",
+    ),
+    (
+        "acknowledge_incident",
+        "as get_incident (VEZHA-124): the role feeds the visibility ladder of `ensure_incident_visible`",
+    ),
     (
         "require_may_modify_cluster_object_db",
         "the ownership gate of VEZHA-125: the creator or a cluster Admin / Owner; it refuses with the family's own ownership 403 (listed under NOT_A_ROLE_GATE as ownership), not as a role refusal",

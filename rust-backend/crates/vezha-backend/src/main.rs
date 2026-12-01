@@ -296,6 +296,8 @@ mod path_rejection_qa_tests;
 #[cfg(test)]
 mod pg1_wiring_tests;
 #[cfg(test)]
+mod pg2b_access_port_tests;
+#[cfg(test)]
 mod pg2b_small_fixes_tests;
 mod pg_pool;
 #[cfg(test)]

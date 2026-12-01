@@ -987,7 +987,8 @@ pub(crate) async fn upgrade_agent(
         let pool = &state.business_db;
         let client_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*client_guard;
-        require_server_cluster_admin_db(client, Some(&cluster_id), server_id, &auth).await?;
+        require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth)
+            .await?;
         let row_opt = client
             .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
             .await

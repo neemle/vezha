@@ -50,7 +50,8 @@ pub(crate) async fn get_metrics_range(
 
     let biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*biz_guard;
-    require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+    require_server_cluster_admin_db(&state, biz_client, Some(&cluster_id), server_uuid, &auth)
+        .await?;
     // VEZHA-33 D3 QA F4: the business connection is held for the gate only.
     drop(biz_guard);
 
@@ -90,7 +91,8 @@ pub(crate) async fn get_historical_metrics(
 
     let biz_guard = biz_pool.get().await?;
     let biz_client: &tokio_postgres::Client = &*biz_guard;
-    require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+    require_server_cluster_admin_db(&state, biz_client, Some(&cluster_id), server_uuid, &auth)
+        .await?;
     // VEZHA-33 D3 QA F4: the business connection is held for the gate only.
     drop(biz_guard);
 
@@ -340,7 +342,8 @@ pub(crate) async fn stream_historical_metrics(
     {
         let biz_guard = biz_pool.get().await?;
         let biz_client: &tokio_postgres::Client = &*biz_guard;
-        require_server_cluster_admin_db(biz_client, Some(&cluster_id), server_uuid, &auth).await?;
+        require_server_cluster_admin_db(&state, biz_client, Some(&cluster_id), server_uuid, &auth)
+            .await?;
     }
     // VEZHA-22 (G): one of the user's `STREAM_MAX_PER_USER` slots (see `stream_live_telemetry`).
     let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
@@ -730,7 +733,7 @@ pub(crate) async fn get_prometheus_server_metrics(
         let biz_client: &tokio_postgres::Client = &*biz_guard;
         // Verify user can access this server (skip for static token — already admin)
         if !auth.is_admin || auth.user_id != Uuid::nil() {
-            require_server_cluster_admin_db(&biz_client, None, server_uuid, &auth).await?;
+            require_server_cluster_admin_db(&state, &biz_client, None, server_uuid, &auth).await?;
         }
 
         let srow = biz_client
