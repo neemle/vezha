@@ -84,6 +84,30 @@ const ROUTES: [(&str, &str, &str, Option<&str>); 16] = [
     ),
 ];
 
+/// The client address of a request is the harness's process-wide counter (`10.0.N.M`: every test of the process draws from it), so it
+/// differs from one run to the next in a parallel tier: the audit rows that carry it print `<ip>` instead.
+fn scrub_addresses(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("10.0.") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 5..];
+        let numbers = tail
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(tail.len());
+        let address = &tail[..numbers];
+        if address.split('.').count() == 2 && address.split('.').all(|n| !n.is_empty()) {
+            out.push_str("<ip>");
+            rest = &tail[numbers..];
+        } else {
+            out.push_str("10.0.");
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 struct Golden {
     text: String,
     /// `(id, name)`: every id the transcript may print, by the name it is shown under.
@@ -102,7 +126,7 @@ impl Golden {
         for (id, name) in &self.names {
             shown = shown.replace(id, &format!("<{name}>"));
         }
-        let mut shown = scrub(&shown);
+        let mut shown = scrub_addresses(&scrub(&shown));
         // the code of a join OTP is random
         while let Some(at) = shown.find("\"otp\":\"") {
             let start = at + "\"otp\":\"".len();

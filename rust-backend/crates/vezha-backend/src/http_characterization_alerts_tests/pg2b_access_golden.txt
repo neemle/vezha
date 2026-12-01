@@ -1247,11 +1247,11 @@ a cluster of a blocked owner / invitations / outsider | 404 Not Found | retry-af
     rows: 6 clusters, 19 members, 44 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
 a cluster of a blocked owner / audit / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 6 clusters, 19 members, 44 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
-a cluster of a blocked owner / audit / platform-admin | 200 OK | retry-after=- | body=1778 bytes, fnv d2391c00f8fa14fa, {"total":8,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.2.25","metadata":{},"resour...
+a cluster of a blocked owner / audit / platform-admin | 200 OK | retry-after=- | body=1741 bytes, fnv 5f63da430e517551, {"total":8,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId"...
     rows: 6 clusters, 19 members, 44 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
 a cluster of a blocked owner / audit / owner | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 6 clusters, 19 members, 44 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
-a cluster of a blocked owner / audit / cluster-admin | 200 OK | retry-after=- | body=1778 bytes, fnv d2391c00f8fa14fa, {"total":8,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.2.25","metadata":{},"resour...
+a cluster of a blocked owner / audit / cluster-admin | 200 OK | retry-after=- | body=1741 bytes, fnv 5f63da430e517551, {"total":8,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId"...
     rows: 6 clusters, 19 members, 44 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
 a cluster of a blocked owner / audit / manager | 403 Forbidden | retry-after=- | body={"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
     rows: 6 clusters, 19 members, 44 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
@@ -1491,7 +1491,7 @@ a cluster of a deleted owner / invitations / outsider | 404 Not Found | retry-af
     rows: 6 clusters, 19 members, 52 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 654|golden 94
 a cluster of a deleted owner / audit / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 6 clusters, 19 members, 52 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 654|golden 94
-a cluster of a deleted owner / audit / platform-admin | 200 OK | retry-after=- | body=3524 bytes, fnv ac198634e5ffc6db, {"total":16,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.2.137","metadata":{},"reso...
+a cluster of a deleted owner / audit / platform-admin | 200 OK | retry-after=- | body=3439 bytes, fnv 29f2ccebd00c648b, {"total":16,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId...
     rows: 6 clusters, 19 members, 52 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 654|golden 94
 a cluster of a deleted owner / audit / owner | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 6 clusters, 19 members, 52 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 654|golden 94
@@ -1734,11 +1734,11 @@ a cluster of an owner that is back / invitations / outsider | 404 Not Found | re
     rows: 6 clusters, 19 members, 55 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
 a cluster of an owner that is back / audit / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 6 clusters, 19 members, 55 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
-a cluster of an owner that is back / audit / platform-admin | 200 OK | retry-after=- | body=4160 bytes, fnv c4308ef42d11d5b6, {"total":19,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"root@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.2.247","metadata":{},"resourceId":"...
+a cluster of an owner that is back / audit / platform-admin | 200 OK | retry-after=- | body=4057 bytes, fnv 58704e4f419f8e9d, {"total":19,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"root@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<of-a-...
     rows: 6 clusters, 19 members, 55 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
 a cluster of an owner that is back / audit / owner | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 6 clusters, 19 members, 55 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
-a cluster of an owner that is back / audit / cluster-admin | 200 OK | retry-after=- | body=4160 bytes, fnv c4308ef42d11d5b6, {"total":19,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"root@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.2.247","metadata":{},"resourceId":"...
+a cluster of an owner that is back / audit / cluster-admin | 200 OK | retry-after=- | body=4057 bytes, fnv 58704e4f419f8e9d, {"total":19,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"root@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<of-a-...
     rows: 6 clusters, 19 members, 55 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
 a cluster of an owner that is back / audit / manager | 403 Forbidden | retry-after=- | body={"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
     rows: 6 clusters, 19 members, 55 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
@@ -2216,13 +2216,13 @@ after the hand-over / invitations / outsider | 404 Not Found | retry-after=- | b
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
 after the hand-over / audit / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
-after the hand-over / audit / platform-admin | 200 OK | retry-after=- | body=1330 bytes, fnv 6adb6611e936dc3b, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.3.220","metadata":{},"resourceId...
+after the hand-over / audit / platform-admin | 200 OK | retry-after=- | body=1294 bytes, fnv 673f44b212f782f6, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<ha...
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
 after the hand-over / audit / owner | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
 after the hand-over / audit / cluster-admin | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
-after the hand-over / audit / manager | 200 OK | retry-after=- | body=1330 bytes, fnv 6adb6611e936dc3b, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.3.220","metadata":{},"resourceId...
+after the hand-over / audit / manager | 200 OK | retry-after=- | body=1294 bytes, fnv 673f44b212f782f6, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<ha...
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
 after the hand-over / audit / viewer | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
@@ -2454,7 +2454,7 @@ after the hand-back / invitations / outsider | 200 OK | retry-after=- | body=[]
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
 after the hand-back / audit / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
-after the hand-back / audit / platform-admin | 200 OK | retry-after=- | body=2610 bytes, fnv 2224adabe95d4b0b, {"total":12,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"manager@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.4.74","metadata":{},"resourceId"...
+after the hand-back / audit / platform-admin | 200 OK | retry-after=- | body=2544 bytes, fnv 2bc5808aca17d65f, {"total":12,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"manager@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<ha...
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
 after the hand-back / audit / owner | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
@@ -2464,7 +2464,7 @@ after the hand-back / audit / manager | 403 Forbidden | retry-after=- | body={"c
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
 after the hand-back / audit / viewer | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
-after the hand-back / audit / outsider | 200 OK | retry-after=- | body=2610 bytes, fnv 2224adabe95d4b0b, {"total":12,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"manager@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.4.74","metadata":{},"resourceId"...
+after the hand-back / audit / outsider | 200 OK | retry-after=- | body=2544 bytes, fnv 2bc5808aca17d65f, {"total":12,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"manager@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<ha...
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
 after the hand-back / servers / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
@@ -2930,17 +2930,17 @@ a cluster, the grants table with two holders / invitations / outsider | 200 OK |
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
 a cluster, the grants table with two holders / audit / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
-a cluster, the grants table with two holders / audit / platform-admin | 200 OK | retry-after=- | body=1307 bytes, fnv 04ec3cf3b6e7f8b8, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"owner@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.5.40","metadata":{},"resourceId":"<...
+a cluster, the grants table with two holders / audit / platform-admin | 200 OK | retry-after=- | body=1277 bytes, fnv 6fffff6a7b4126a2, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"owner@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<grant...
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
-a cluster, the grants table with two holders / audit / owner | 200 OK | retry-after=- | body=1307 bytes, fnv 04ec3cf3b6e7f8b8, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"owner@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.5.40","metadata":{},"resourceId":"<...
+a cluster, the grants table with two holders / audit / owner | 200 OK | retry-after=- | body=1277 bytes, fnv 6fffff6a7b4126a2, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"owner@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<grant...
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
 a cluster, the grants table with two holders / audit / cluster-admin | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
 a cluster, the grants table with two holders / audit / manager | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
-a cluster, the grants table with two holders / audit / viewer | 200 OK | retry-after=- | body=1307 bytes, fnv 04ec3cf3b6e7f8b8, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"owner@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.5.40","metadata":{},"resourceId":"<...
+a cluster, the grants table with two holders / audit / viewer | 200 OK | retry-after=- | body=1277 bytes, fnv 6fffff6a7b4126a2, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"owner@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<grant...
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
-a cluster, the grants table with two holders / audit / outsider | 200 OK | retry-after=- | body=1307 bytes, fnv 04ec3cf3b6e7f8b8, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"owner@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.5.40","metadata":{},"resourceId":"<...
+a cluster, the grants table with two holders / audit / outsider | 200 OK | retry-after=- | body=1277 bytes, fnv 6fffff6a7b4126a2, {"total":6,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"owner@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<grant...
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
 a cluster, the grants table with two holders / servers / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
@@ -3165,9 +3165,9 @@ a grant holder that is also a Viewer member / invitations / outsider | 200 OK | 
     rows: 8 clusters, 20 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
 a grant holder that is also a Viewer member / audit / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 20 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
-a grant holder that is also a Viewer member / audit / platform-admin | 200 OK | retry-after=- | body=3861 bytes, fnv b9caa633be410a7d, {"total":18,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.5.156","metadata":{},"resourceI...
+a grant holder that is also a Viewer member / audit / platform-admin | 200 OK | retry-after=- | body=3759 bytes, fnv 4722b601a6e1dce5, {"total":18,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<g...
     rows: 8 clusters, 20 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
-a grant holder that is also a Viewer member / audit / owner | 200 OK | retry-after=- | body=3861 bytes, fnv b9caa633be410a7d, {"total":18,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.5.156","metadata":{},"resourceI...
+a grant holder that is also a Viewer member / audit / owner | 200 OK | retry-after=- | body=3759 bytes, fnv 4722b601a6e1dce5, {"total":18,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<g...
     rows: 8 clusters, 20 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
 a grant holder that is also a Viewer member / audit / cluster-admin | 403 Forbidden | retry-after=- | body={"code":"0x00070002","error":"cluster access denied"}
     rows: 8 clusters, 20 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
@@ -3176,7 +3176,7 @@ a grant holder that is also a Viewer member / audit / manager | 403 Forbidden | 
 a grant holder that is also a Viewer member / audit / viewer | 403 Forbidden | retry-after=- | body={"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
     rows: 8 clusters, 20 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<viewer> resource_kind=cluster resource_id=<grants> required_role=Admin caller_role=Viewer code=0x00070005 suppressed_since_last_line=0
-a grant holder that is also a Viewer member / audit / outsider | 200 OK | retry-after=- | body=3861 bytes, fnv b9caa633be410a7d, {"total":18,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"10.0.5.156","metadata":{},"resourceI...
+a grant holder that is also a Viewer member / audit / outsider | 200 OK | retry-after=- | body=3759 bytes, fnv 4722b601a6e1dce5, {"total":18,"page":1,"pageSize":50,"items":[{"action":"JoinOtpGenerate","actorId":"outsider@vezha.test","actorType":"User","createdAt":"<time>","id":"<uuid>","ip":"<ip>","metadata":{},"resourceId":"<g...
     rows: 8 clusters, 20 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
 a grant holder that is also a Viewer member / servers / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 20 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
