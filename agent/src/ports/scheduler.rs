@@ -6,8 +6,9 @@
 //!
 //! * **interval**: fixed rate from the first run. A collector that is late does not shift the grid;
 //!   if whole periods were missed (the loop was not sampling: the ingest mode was not `Active`) the
-//!   missed runs are skipped, never replayed. A collector that was switched off starts afresh when it
-//!   is switched on again (its first run is immediate, plus its jitter);
+//!   missed runs are skipped, never replayed; the next run is never more than one period after this
+//!   one (so a collector of the loop's own period is due on every tick). A collector that was switched
+//!   off starts afresh when it is switched on again (its first run is immediate, plus its jitter);
 //! * **jitter**: the first run of a collector is delayed by a deterministic offset in `0..jitter`
 //!   (a hash of its id), so that many collectors of the same period do not fire together;
 //! * **timeout**: a run takes place on a worker thread (`spawn_blocking`) and the scheduler waits for
@@ -37,8 +38,6 @@ const EARLY_SLACK: Duration = Duration::from_millis(250);
 
 struct Schedule {
     next_due: Duration,
-    /// Set while a run of this collector is on a worker thread (also after the scheduler gave up on it).
-    busy: Arc<AtomicBool>,
     /// The last run was over budget (a warning is logged when it becomes true, not on every run).
     over_budget: bool,
 }
@@ -68,6 +67,11 @@ pub struct Scheduler {
     registry: Arc<CollectorRegistry>,
     clock: Arc<dyn Clock>,
     schedules: HashMap<String, Schedule>,
+    /// Per collector id: set while a run of the collector is on a worker thread (also after the
+    /// scheduler gave up on it). Kept apart from the schedule, which a switched-off collector
+    /// forgets: a collector that the backend switches off and on again while its old run is still
+    /// going must not be started a second time beside it (QA of S1).
+    busy: HashMap<String, Arc<AtomicBool>>,
 }
 
 /// Clears the busy flag when the run ends, however it ends (a panic included).
@@ -115,6 +119,7 @@ impl Scheduler {
             registry,
             clock,
             schedules: HashMap::new(),
+            busy: HashMap::new(),
         }
     }
 
@@ -134,7 +139,6 @@ impl Scheduler {
                 .entry(spec.id.clone())
                 .or_insert_with(|| Schedule {
                     next_due: now + start_offset(&spec),
-                    busy: Arc::new(AtomicBool::new(false)),
                     over_budget: false,
                 });
             // due up to EARLY_SLACK before its grid point: the loop ticks on its own period, a hair
@@ -143,7 +147,13 @@ impl Scheduler {
             if schedule.next_due > horizon {
                 continue;
             }
-            schedule.next_due = advance(schedule.next_due, horizon, interval);
+            // never more than one period from this run: the grid may lead the loop by the slack at
+            // most, so a collector of the loop's own period (the natives' second) is due again on
+            // the very next tick whatever the phase between its grid and the loop's (without the
+            // bound a tick that came a few ms early, 750 ms after a wrap of the grid, skipped the
+            // collector: QA of S1, measured by `qa_probe_skipped_ticks_of_a_one_second_collector`)
+            schedule.next_due = advance(schedule.next_due, horizon, interval)
+                .min(now.saturating_add(interval));
             due.push(Due { spec, collector });
         }
         due
@@ -156,10 +166,7 @@ impl Scheduler {
         let mut report = RunReport::default();
         let mut running = Vec::new();
         for Due { spec, collector } in due {
-            let Some(schedule) = self.schedules.get(&spec.id) else {
-                continue;
-            };
-            let busy = Arc::clone(&schedule.busy);
+            let busy = Arc::clone(self.busy.entry(spec.id.clone()).or_default());
             if busy.swap(true, Ordering::AcqRel) {
                 tracing::debug!(collector = %spec.id, "still running: skipped");
                 report.skipped_busy.push(spec.id);

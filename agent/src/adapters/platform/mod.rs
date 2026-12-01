@@ -146,4 +146,6 @@ impl PlatformProbe for HostProbe {
 }
 
 #[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
 mod tests;

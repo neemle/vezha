@@ -40,3 +40,5 @@ pub mod doubles;
 mod registry_tests;
 #[cfg(test)]
 mod scheduler_tests;
+#[cfg(test)]
+mod qa_scheduler_tests;

@@ -82,7 +82,8 @@ fn a_collector_is_due_a_little_before_its_grid_point_and_the_grid_does_not_move(
     assert_eq!(rig.due_at(Duration::ZERO), vec!["a"]);
     // the loop's tick came a hair early: still the run of t = 1 s
     assert_eq!(rig.due_at(ms(800)), vec!["a"]);
-    // and the next grid point is 2 s, not 1.8 s
+    // and the next run is not due at 1.5 s: it is the grid point of 2 s, or at the very latest a
+    // period after this early run (1.8 s; the QA of S1 bounds the grid by the run, see `due`)
     assert!(rig.due_at(ms(1500)).is_empty());
     assert_eq!(rig.due_at(ms(1900)), vec!["a"]);
     assert!(rig.due_at(ms(2500)).is_empty());
