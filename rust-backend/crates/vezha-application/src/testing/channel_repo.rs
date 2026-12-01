@@ -307,7 +307,7 @@ impl ChannelRepo for InMemoryChannels {
         );
         state.audit.push((new.cluster_id, entry));
         state.rows.push(row);
-        Ok(ChannelCreateOutcome::Created(stored))
+        Ok(ChannelCreateOutcome::Created(Box::new(stored)))
     }
 
     async fn update(
@@ -367,7 +367,7 @@ impl ChannelRepo for InMemoryChannels {
             client_ip,
         );
         state.audit.push((cluster, entry));
-        Ok(ChannelUpdateOutcome::Updated(stored))
+        Ok(ChannelUpdateOutcome::Updated(Box::new(stored)))
     }
 
     async fn delete(

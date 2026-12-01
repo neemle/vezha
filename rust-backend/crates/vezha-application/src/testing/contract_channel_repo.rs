@@ -192,7 +192,7 @@ async fn created(repo: &dyn ChannelRepo, new: NewChannel, ip: Option<&str>) -> S
         .await
         .unwrap_or_else(|e| panic!("channels: create {id} failed: {e}"))
     {
-        ChannelCreateOutcome::Created(row) => row,
+        ChannelCreateOutcome::Created(row) => *row,
         ChannelCreateOutcome::LimitReached => panic!("channels: create {id} hit the limit"),
     }
 }
@@ -863,9 +863,17 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
 
     // paging
     let page1 = log.list(ch, None, 2).await.expect("list");
-    assert_eq!(page1.iter().map(|r| r.id).collect::<Vec<_>>(), vec![d2, d1]);
+    assert_eq!(
+        page1.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![d2, d1],
+        "log: a page holds the newest rows"
+    );
     let page2 = log.list(ch, Some(d1), 2).await.expect("list");
-    assert_eq!(page2.iter().map(|r| r.id).collect::<Vec<_>>(), vec![c, b]);
+    assert_eq!(
+        page2.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![c, b],
+        "log: the next page continues below `before_id`"
+    );
     assert_eq!(
         log.list(ch, None, 0).await.expect("list").len(),
         1,
@@ -894,7 +902,8 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
     };
     assert_eq!(
         row(long_id).dedupe_key.chars().count(),
-        MAX_DEDUPE_KEY_CHARACTERS
+        MAX_DEDUPE_KEY_CHARACTERS,
+        "log: a dedupe key is cut to {MAX_DEDUPE_KEY_CHARACTERS} characters"
     );
     let text = row(long_id).error_text.expect("a text");
     assert!(
@@ -939,6 +948,11 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
             .expect("append");
     }
     let count = |origin, seconds| log.count_since(counter, origin, at(seconds));
+    assert_eq!(
+        count(DeliveryOrigin::Test, -1).await,
+        Ok(3),
+        "log: the origins are counted apart"
+    );
     assert_eq!(
         count(DeliveryOrigin::Test, 0).await,
         Ok(3),

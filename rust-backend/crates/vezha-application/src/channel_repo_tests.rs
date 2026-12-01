@@ -271,7 +271,7 @@ impl ChannelRepo for FlawedRepo {
             && out == ChannelUpdateOutcome::NotFound
             && let Some(row) = self.inner.get(id).await?
         {
-            return Ok(ChannelUpdateOutcome::Updated(row));
+            return Ok(ChannelUpdateOutcome::Updated(Box::new(row)));
         }
         Ok(out)
     }

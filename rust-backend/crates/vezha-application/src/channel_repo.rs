@@ -242,7 +242,7 @@ pub struct ChannelUpdate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChannelCreateOutcome {
     /// Stored (and its audit row written); the row as stored.
-    Created(StoredChannel),
+    Created(Box<StoredChannel>),
     /// The cluster already has [`MAX_CHANNELS_PER_CLUSTER`]: nothing was written.
     LimitReached,
 }
@@ -251,7 +251,7 @@ pub enum ChannelCreateOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChannelUpdateOutcome {
     /// Stored (version bumped, audit row written); the row as stored.
-    Updated(StoredChannel),
+    Updated(Box<StoredChannel>),
     /// The channel is at another version than the caller read: nothing was written.
     VersionConflict {
         /// The version it is at.

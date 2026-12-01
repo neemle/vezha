@@ -322,7 +322,7 @@ impl ChannelRepo for PgChannels {
         let mut conn = checkout(&self.pool).await?;
         let result = create_channel(&mut conn, &new, &split, client_ip).await;
         match end(conn, result)? {
-            Some(row) => Ok(ChannelCreateOutcome::Created(row.into_stored()?)),
+            Some(row) => Ok(ChannelCreateOutcome::Created(Box::new(row.into_stored()?))),
             None => Ok(ChannelCreateOutcome::LimitReached),
         }
     }
@@ -344,7 +344,9 @@ impl ChannelRepo for PgChannels {
         )
         .await;
         match end(conn, result)? {
-            UpdateRows::Updated(row) => Ok(ChannelUpdateOutcome::Updated(row.into_stored()?)),
+            UpdateRows::Updated(row) => {
+                Ok(ChannelUpdateOutcome::Updated(Box::new(row.into_stored()?)))
+            }
             UpdateRows::Conflict(current) => Ok(ChannelUpdateOutcome::VersionConflict { current }),
             UpdateRows::NotFound => Ok(ChannelUpdateOutcome::NotFound),
         }
@@ -480,7 +482,7 @@ async fn create_channel(
 
 /// What an update came to, before the row is turned into the port's view.
 enum UpdateRows {
-    Updated(ChannelRow),
+    Updated(Box<ChannelRow>),
     Conflict(i64),
     NotFound,
 }
@@ -566,7 +568,7 @@ async fn update_channel(
             })
             .execute(tx)
             .await?;
-        Ok(UpdateRows::Updated(stored))
+        Ok(UpdateRows::Updated(Box::new(stored)))
     })
     .await
 }
