@@ -99,6 +99,21 @@ fn every_unwired_port_names_itself_and_the_operation() {
         );
         let err = ports
             .agents
+            .fire_command(
+                server,
+                Command {
+                    kind: 19,
+                    params: HashMap::new(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind,
+            GatewayErrorKind::NotWired(nw("agent_gateway", "fire_command"))
+        );
+        let err = ports
+            .agents
             .open_tunnel(
                 server,
                 SessionId("s".to_string()),

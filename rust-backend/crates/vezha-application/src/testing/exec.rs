@@ -136,6 +136,14 @@ pub async fn yield_now() {
     .await;
 }
 
+/// Polls `future` once with a waker that does nothing and reports whether it is still pending, then drops it. For a contract
+/// line of the form "this has not happened (yet)" about a future that completes only when something is done to the double.
+pub fn is_pending<F: Future>(future: F) -> bool {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut future = pin!(future);
+    future.as_mut().poll(&mut cx).is_pending()
+}
+
 fn poll_once<F: Future>(mut f: Pin<&mut F>, slot: &mut Option<F::Output>, cx: &mut Context<'_>) {
     if slot.is_none()
         && let Poll::Ready(v) = f.as_mut().poll(cx)

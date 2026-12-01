@@ -5,12 +5,14 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::testing::{
-    InMemoryAgents, block_on, join2, port_contract_agent_gateway,
+    AbsentAgent, AgentEnd, InMemoryAgents, block_on, is_pending, join2,
+    port_contract_agent_gateway, port_contract_agent_gateway_absent,
+    port_contract_agent_gateway_commands, port_contract_agent_gateway_session,
     port_contract_agent_gateway_tunnel,
 };
 use crate::{
-    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, Route, RoutingGateway,
-    SessionId, TunnelEnd, TunnelFrame, TunnelKind,
+    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, InputMode, Route,
+    RoutingGateway, SessionId, TunnelEnd, TunnelFrame, TunnelKind,
 };
 
 const ONLINE: Uuid = Uuid::from_u128(1);
@@ -54,6 +56,55 @@ fn the_routing_gateway_passes_the_gateway_contract_over_two_doubles() {
     let routing = RoutingGateway::new(local, Some(relay));
     // OFFLINE is on neither side: the relay's double says NoResponders, like a relay whose bus has no responder
     block_on(port_contract_agent_gateway(&routing, ONLINE, OFFLINE));
+    // ... and a fire and a tunnel to it are published into the void by the relay behind the routing gateway
+    block_on(port_contract_agent_gateway_absent(
+        &routing,
+        OFFLINE,
+        AbsentAgent::RelaysIntoTheVoid,
+    ));
+}
+
+#[test]
+fn the_absent_agent_contract_runs_on_every_shape_with_its_own_policy() {
+    // a local link, and the routing gateway with no relay: refused, all three
+    block_on(port_contract_agent_gateway_absent(
+        &*agents(),
+        OFFLINE,
+        AbsentAgent::Refuses,
+    ));
+    block_on(port_contract_agent_gateway_absent(
+        &RoutingGateway::new(agents(), None),
+        OFFLINE,
+        AbsentAgent::Refuses,
+    ));
+    // a relay: a command learns "no responders", a fire and a tunnel go into the void
+    block_on(port_contract_agent_gateway_absent(
+        &InMemoryAgents::relay(),
+        OFFLINE,
+        AbsentAgent::RelaysIntoTheVoid,
+    ));
+}
+
+#[test]
+fn the_command_contract_runs_on_the_local_double_and_through_the_routing_gateway() {
+    let local = agents();
+    block_on(port_contract_agent_gateway_commands(
+        &*local, &*local, ONLINE,
+    ));
+    // the same through the routing gateway, once for an agent here and once for an agent behind the relay
+    let relay = Arc::new(InMemoryAgents::relay());
+    relay.connect(REMOTE);
+    let routing = RoutingGateway::new(local.clone(), Some(relay.clone()));
+    block_on(port_contract_agent_gateway_commands(
+        &routing, &*local, ONLINE,
+    ));
+    block_on(port_contract_agent_gateway_commands(
+        &routing, &*relay, REMOTE,
+    ));
+    // and on a relay alone
+    block_on(port_contract_agent_gateway_commands(
+        &*relay, &*relay, REMOTE,
+    ));
 }
 
 #[test]
@@ -414,14 +465,19 @@ fn a_relay_nobody_answers_for_is_no_responders_and_a_remote_hub_that_says_not_co
             "only the kind tells the codes apart"
         );
         assert!(none.kind.is_not_connected() && remote.kind.is_not_connected());
-        // tunnels: the same answer for nobody
-        let tunnel = routing
+        // tunnels: NOT the same answer. O5a finding G2: a relay cannot refuse a tunnel (`run_tunnel_via_nats` subscribes and
+        // publishes the start, and a publish on a subject nobody listens on succeeds), so it opens, counted and silent; the O0
+        // double said `NoResponders` here, which a real relay can never say
+        let void = routing
             .open_tunnel(OFFLINE, session("t"), TunnelKind::Terminal, Bytes::new())
             .await
-            .err()
-            .unwrap();
-        assert_eq!(tunnel.kind, GatewayErrorKind::NoResponders);
-        assert_eq!(tunnel.route, Route::Relay);
+            .map_err(|e| e.to_string())
+            .expect("a relay opens a tunnel to an agent nobody holds");
+        assert_eq!(
+            routing.live_session_counts(Some(OFFLINE)).await.terminals,
+            1
+        );
+        drop(void);
         // no relay: no way to reach it is NoResponders as well (the facade's 0x000D0011)
         let alone = RoutingGateway::new(agents(), None);
         let err = alone.send_command(OFFLINE, command(1)).await.unwrap_err();
@@ -515,8 +571,14 @@ fn the_tunnel_contract_runs_on_the_local_double_and_on_the_relay_double() {
         block_on(port_contract_agent_gateway_tunnel(
             &*gateway, &*gateway, ONLINE, name,
         ));
+        block_on(port_contract_agent_gateway_session(
+            &*gateway,
+            &*gateway,
+            ONLINE,
+            &format!("{name}-session"),
+        ));
     }
-    // the same suite through the routing gateway (local first), with the relay behind it
+    // the same suites through the routing gateway (local first), with the relay behind it
     let local = agents();
     let relay = Arc::new(InMemoryAgents::relay());
     relay.connect(ONLINE);
@@ -524,6 +586,280 @@ fn the_tunnel_contract_runs_on_the_local_double_and_on_the_relay_double() {
     block_on(port_contract_agent_gateway_tunnel(
         &routing, &*local, ONLINE, "routing",
     ));
+    block_on(port_contract_agent_gateway_session(
+        &routing,
+        &*local,
+        ONLINE,
+        "routing-session",
+    ));
+}
+
+#[test]
+fn a_relay_has_no_stalled_ending_and_says_so() {
+    assert_eq!(
+        InMemoryAgents::relay().supported_ends(),
+        [TunnelEnd::AgentEndedSession, TunnelEnd::AgentStreamEnded]
+    );
+    assert_eq!(
+        InMemoryAgents::new().supported_ends(),
+        [
+            TunnelEnd::AgentEndedSession,
+            TunnelEnd::AgentStreamEnded,
+            TunnelEnd::Stalled
+        ]
+    );
+}
+
+#[test]
+fn fire_command_is_routed_like_the_upgrade_route_today() {
+    // `if hub.is_online { hub.fire_command } else if let Some(nats) { publish_cmd } else { 0x000D0011 }` (server_ops.rs 1070)
+    let local = agents();
+    let relay = Arc::new(InMemoryAgents::relay());
+    relay.connect(REMOTE);
+    let routing = RoutingGateway::new(local.clone(), Some(relay.clone()));
+    block_on(async {
+        routing.fire_command(ONLINE, command(19)).await.unwrap();
+        assert_eq!(local.fired().len(), 1);
+        assert!(relay.fired().is_empty(), "here: the relay is not asked");
+
+        routing.fire_command(REMOTE, command(19)).await.unwrap();
+        assert_eq!(relay.fired().len(), 1);
+        assert_eq!(local.fired().len(), 1);
+
+        // nobody holds it: the publish still succeeds, the upgrade route answers 202 today
+        routing.fire_command(OFFLINE, command(19)).await.unwrap();
+        assert_eq!(relay.fired().len(), 2);
+        assert!(
+            relay.commands().is_empty() && local.commands().is_empty(),
+            "a fire is not a command that waits"
+        );
+
+        let alone = RoutingGateway::new(local.clone(), None);
+        let err = alone.fire_command(OFFLINE, command(19)).await.unwrap_err();
+        assert_eq!(
+            err,
+            GatewayError::no_responders(Route::Unrouted, "Agent not connected"),
+            "no relay and not here: the 0x000D0011 of the upgrade route"
+        );
+        // a local link refuses an agent that is not connected: the hub's own error, 0x000D0012
+        let err = local.fire_command(OFFLINE, command(19)).await.unwrap_err();
+        assert_eq!(
+            err,
+            GatewayError::offline(Route::Local, "Agent not connected")
+        );
+    });
+}
+
+#[test]
+fn a_command_that_reached_the_agent_is_seen_by_it_whichever_call_sent_it() {
+    let agents = agents();
+    block_on(async {
+        agents.send_command(ONLINE, command(1)).await.unwrap();
+        agents.fire_command(ONLINE, command(2)).await.unwrap();
+        assert!(agents.send_command(OFFLINE, command(3)).await.is_err());
+        assert!(agents.fire_command(OFFLINE, command(4)).await.is_err());
+        let kinds: Vec<i32> = agents
+            .commands_received(ONLINE)
+            .await
+            .iter()
+            .map(|c| c.kind)
+            .collect();
+        assert_eq!(kinds, [1, 2]);
+        assert!(
+            agents.commands_received(OFFLINE).await.is_empty(),
+            "a refused command reached nobody"
+        );
+    });
+}
+
+#[test]
+fn one_stop_for_a_session_this_side_ends_and_none_for_one_the_agent_ended() {
+    let agents = agents();
+    block_on(async {
+        let open = |name: &'static str| {
+            agents.open_tunnel(ONLINE, session(name), TunnelKind::Terminal, Bytes::new())
+        };
+        // closed: one, and not two
+        let t = open("closed").await.unwrap();
+        t.tx.close().await.unwrap();
+        t.tx.close().await.unwrap();
+        assert_eq!(agents.stops_sent(&session("closed")), 1);
+        // dropped without a close: the `AgentStopOnDrop` of today, one
+        let t = open("dropped").await.unwrap();
+        drop(t);
+        assert_eq!(agents.stops_sent(&session("dropped")), 1);
+        // the agent's stream ended: none, even when the browser side then closes
+        let t = open("stream").await.unwrap();
+        agents.end_stream(&session("stream"));
+        t.tx.close().await.unwrap();
+        assert_eq!(agents.stops_sent(&session("stream")), 0);
+        // the agent ended it: none
+        let t = open("agent").await.unwrap();
+        agents.end_from_agent(&session("agent"));
+        drop(t);
+        assert_eq!(agents.stops_sent(&session("agent")), 0);
+        // the gateway cut a stalled consumer: its own stop, and the close adds none
+        let t = open("stall").await.unwrap();
+        agents.stall(&session("stall"));
+        assert_eq!(agents.stops_sent(&session("stall")), 1);
+        t.tx.close().await.unwrap();
+        assert_eq!(agents.stops_sent(&session("stall")), 1);
+        // the relay lost the way: its loop publishes the stop on the way out, once
+        let t = open("lost").await.unwrap();
+        agents.lose(&session("lost"));
+        t.tx.close().await.unwrap();
+        assert_eq!(agents.stops_sent(&session("lost")), 1);
+    });
+}
+
+#[test]
+fn a_lost_way_is_an_ending_of_its_own() {
+    let relay = InMemoryAgents::relay();
+    relay.connect(ONLINE);
+    block_on(async {
+        let mut t = relay
+            .open_tunnel(ONLINE, session("l"), TunnelKind::Terminal, Bytes::new())
+            .await
+            .unwrap();
+        relay.push_from_agent(&session("l"), frame("terminal-data", b"before"));
+        relay.lose(&session("l"));
+        assert_eq!(t.rx.recv().await, Ok(frame("terminal-data", b"before")));
+        assert_eq!(t.rx.recv().await, Err(TunnelEnd::Lost));
+        assert_eq!(t.rx.recv().await, Err(TunnelEnd::Lost));
+        assert_eq!(relay.live_session_counts(None).await.terminals, 0);
+    });
+}
+
+#[test]
+fn a_tunnel_to_an_agent_nobody_holds_through_a_relay_is_silent_and_the_agent_never_sees_it() {
+    let relay = InMemoryAgents::relay();
+    block_on(async {
+        let mut t = relay
+            .open_tunnel(
+                OFFLINE,
+                session("v"),
+                TunnelKind::DockerExec,
+                Bytes::from_static(b"abcd"),
+            )
+            .await
+            .unwrap();
+        t.tx.send(frame("terminal-data", b"x")).await.unwrap();
+        assert!(is_pending(t.rx.recv()));
+        assert_eq!(relay.frames_received(&session("v")).await, []);
+        assert_eq!(relay.tunnel_started(&session("v")).await, None);
+        t.tx.close().await.unwrap();
+        assert_eq!(
+            relay.stops_received(&session("v")).await,
+            0,
+            "the agent was never reached: it was sent no stop"
+        );
+        // the agent connects later: a tunnel opened before does not become reached
+        relay.connect(OFFLINE);
+        assert_eq!(relay.tunnel_started(&session("v")).await, None);
+    });
+}
+
+#[test]
+fn the_input_mode_is_a_byte_of_the_audit_cell_and_any_other_value_is_unknown() {
+    for (mode, byte) in [
+        (InputMode::Unknown, 0u8),
+        (InputMode::Echo, 1),
+        (InputMode::NoEcho, 2),
+    ] {
+        assert_eq!(mode.as_byte(), byte);
+        assert_eq!(InputMode::from_byte(byte), mode);
+    }
+    for byte in [3u8, 7, 255] {
+        assert_eq!(InputMode::from_byte(byte), InputMode::Unknown);
+    }
+    assert_eq!(InputMode::default(), InputMode::Unknown);
+}
+
+#[test]
+fn the_stall_wake_resolves_when_the_consumer_is_cut_and_wakes_a_task_that_waits_for_it() {
+    let agents = agents();
+    block_on(async {
+        let tunnel = agents
+            .open_tunnel(ONLINE, session("s"), TunnelKind::Terminal, Bytes::new())
+            .await
+            .unwrap();
+        // the relay loop of the backend: a send to the browser that never finishes, raced against the wake
+        let stuck_send = std::future::pending::<()>();
+        let cut = async {
+            agents.stall(&session("s"));
+        };
+        let watch = tunnel.watch.clone();
+        let (outcome, ()) = join2(
+            async {
+                let mut stuck_send = std::pin::pin!(stuck_send);
+                std::future::poll_fn(|cx| {
+                    use std::future::Future;
+                    if stuck_send.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready("sent");
+                    }
+                    let mut wake = std::pin::pin!(watch.stalled());
+                    match wake.as_mut().poll(cx) {
+                        std::task::Poll::Ready(()) => std::task::Poll::Ready("stalled"),
+                        std::task::Poll::Pending => std::task::Poll::Pending,
+                    }
+                })
+                .await
+            },
+            cut,
+        )
+        .await;
+        assert_eq!(outcome, "stalled");
+    });
+}
+
+#[test]
+fn the_input_mode_is_the_agents_report_for_an_open_session_only() {
+    let agents = agents();
+    block_on(async {
+        let t = agents
+            .open_tunnel(ONLINE, session("m"), TunnelKind::Terminal, Bytes::new())
+            .await
+            .unwrap();
+        agents
+            .report_input_mode(&session("m"), InputMode::NoEcho)
+            .await;
+        assert_eq!(t.watch.input_mode(), InputMode::NoEcho);
+        // a report for a session nobody opened is ignored, as the hub ignores one that no stream owns
+        agents
+            .report_input_mode(&session("nobody"), InputMode::Echo)
+            .await;
+        assert_eq!(agents.stops_sent(&session("nobody")), 0);
+        t.tx.close().await.unwrap();
+        agents
+            .report_input_mode(&session("m"), InputMode::Echo)
+            .await;
+        assert_eq!(
+            t.watch.input_mode(),
+            InputMode::NoEcho,
+            "a session that ended takes no further report"
+        );
+    });
+}
+
+#[test]
+fn the_two_kinds_of_a_lost_answer_stay_apart() {
+    // O5a finding G1: the hub's dropped waiter (0x000D0008, text `Command waiter dropped`) and the relay's lost reply
+    // (0x000D0014, `Agent reply lost`) are two kinds; with one kind the facade had to read the text to choose a code
+    assert_ne!(GatewayErrorKind::WaiterDropped, GatewayErrorKind::ReplyLost);
+    assert!(!GatewayErrorKind::WaiterDropped.is_not_connected());
+    assert!(!GatewayErrorKind::ReplyLost.is_not_connected());
+    let agents = agents();
+    agents.script_reply(
+        ONLINE,
+        Err(GatewayError {
+            kind: GatewayErrorKind::WaiterDropped,
+            route: Route::Local,
+            message: "Command waiter dropped".to_string(),
+        }),
+    );
+    let err = block_on(agents.send_command(ONLINE, command(1))).unwrap_err();
+    assert_eq!(err.kind, GatewayErrorKind::WaiterDropped);
+    assert_eq!(err.message, "Command waiter dropped");
 }
 
 #[test]

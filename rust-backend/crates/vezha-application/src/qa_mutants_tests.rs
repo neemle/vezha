@@ -488,6 +488,9 @@ impl AgentGateway for Leaky {
     async fn send_command(&self, s: Uuid, c: Command) -> Result<CommandReply, GatewayError> {
         self.inner.send_command(s, c).await
     }
+    async fn fire_command(&self, s: Uuid, c: Command) -> Result<(), GatewayError> {
+        self.inner.fire_command(s, c).await
+    }
     async fn open_tunnel(
         &self,
         s: Uuid,

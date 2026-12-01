@@ -3,13 +3,19 @@
 //! test scripts a `Timeout` error where it wants one.
 //!
 //! Two shapes of the same double: [`InMemoryAgents::new`] is a LOCAL link (the hub: the agents are connected to this node,
-//! `is_online` tells, an absent agent is `Offline` via `Route::Local`) and [`InMemoryAgents::relay`] is a RELAY (the bus: it
-//! cannot know who is connected, `is_online` is always false, an agent nobody holds is `NoResponders` via `Route::Relay`, its
-//! tunnels are the relayed sessions `live_session_counts` reports for this node). [`crate::RoutingGateway`] over the two is the
-//! policy of `execute_agent_command`.
+//! `is_online` tells, an absent agent is `Offline` via `Route::Local` for a command, a fire and a tunnel alike) and
+//! [`InMemoryAgents::relay`] is a RELAY (the bus: it cannot know who is connected, `is_online` is always false; a COMMAND to
+//! an agent nobody holds is `NoResponders` via `Route::Relay`, because a request learns of "no responders", but a FIRE and a
+//! TUNNEL to it succeed: a publish on a subject nobody listens on does, and the tunnel then never carries a frame; its tunnels
+//! are the relayed sessions `live_session_counts` reports for this node). [`crate::RoutingGateway`] over the two is the policy
+//! of `execute_agent_command`.
+//!
+//! The agent's side of the double (what it received, the stops it was sent, what it ends a session with) is [`AgentEnd`], the
+//! trait a contract suite plays the agent through: an adapter's harness implements it over its stub agent.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Poll, Waker};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -17,8 +23,9 @@ use uuid::Uuid;
 
 use super::queue::Queue;
 use crate::gateway::{
-    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, LiveSessionCounts, Route,
-    SessionId, Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelRx, TunnelTx,
+    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, InputMode,
+    LiveSessionCounts, Route, SessionId, Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelRx,
+    TunnelTx, TunnelWatch,
 };
 
 /// Why a tunnel ended, set once: the first reason wins (a later close or disconnect does not rewrite it).
@@ -28,10 +35,17 @@ struct TunnelRecord {
     server: Uuid,
     kind: TunnelKind,
     start: Bytes,
+    /// Whether the agent was held by this gateway's side when the tunnel was opened: a relay tunnel to an agent nobody holds is
+    /// open, counted and silent, and the agent never saw its start, its frames or its stop.
+    reached: bool,
     sent: Vec<TunnelFrame>,
     to_browser: Arc<Queue<TunnelFrame>>,
     end: EndCell,
     open: bool,
+    /// The stop messages the agent was sent for the session.
+    stops: usize,
+    mode: InputMode,
+    stall_wakers: Vec<Waker>,
 }
 
 impl TunnelRecord {
@@ -43,6 +57,16 @@ impl TunnelRecord {
             .get_or_insert(reason);
         self.open = false;
         self.to_browser.close();
+        for waker in self.stall_wakers.drain(..) {
+            waker.wake();
+        }
+    }
+
+    fn ended_for_stall(&self) -> bool {
+        matches!(
+            *self.end.lock().unwrap_or_else(PoisonError::into_inner),
+            Some(TunnelEnd::Stalled)
+        )
     }
 }
 
@@ -50,7 +74,12 @@ impl TunnelRecord {
 struct State {
     online: HashSet<Uuid>,
     replies: HashMap<Uuid, VecDeque<Result<CommandReply, GatewayError>>>,
+    /// Every `send_command`, in order, whether it reached an agent or was refused.
     commands: Vec<(Uuid, Command)>,
+    /// Every `fire_command`, in order, whether it reached an agent or was refused.
+    fired: Vec<(Uuid, Command)>,
+    /// What reached an ONLINE agent, from either call, in order.
+    delivered: Vec<(Uuid, Command)>,
     tunnels: HashMap<SessionId, TunnelRecord>,
 }
 
@@ -82,7 +111,8 @@ impl InMemoryAgents {
     }
 
     /// A relay (the bus): `connect` means "some node holds this agent"; the relay itself never knows (`is_online` is always
-    /// false), an agent nobody holds is `NoResponders` via `Route::Relay`, and the tunnels it opened are the sessions it counts.
+    /// false), a command to an agent nobody holds is `NoResponders` via `Route::Relay`, a fire and a tunnel to it succeed
+    /// into the void, and the tunnels it opened are the sessions it counts.
     pub fn relay() -> Self {
         InMemoryAgents {
             shared: Shared::default(),
@@ -125,9 +155,14 @@ impl InMemoryAgents {
             .push_back(reply);
     }
 
-    /// Every command that reached an online agent or was refused, in order.
+    /// Every `send_command` that reached an online agent or was refused, in order.
     pub fn commands(&self) -> Vec<(Uuid, Command)> {
         lock(&self.shared).commands.clone()
+    }
+
+    /// Every `fire_command` that reached an online agent, was refused or (on a relay) was published into the void, in order.
+    pub fn fired(&self) -> Vec<(Uuid, Command)> {
+        lock(&self.shared).fired.clone()
     }
 
     /// What the browser side of `session` sent so far.
@@ -155,6 +190,14 @@ impl InMemoryAgents {
             .is_some_and(|t| t.open)
     }
 
+    /// How many stop messages the agent was sent for `session`.
+    pub fn stops_sent(&self, session: &SessionId) -> usize {
+        lock(&self.shared)
+            .tunnels
+            .get(session)
+            .map_or(0, |t| t.stops)
+    }
+
     /// The agent sends `frame` into `session`; `false` when there is no such open tunnel.
     pub fn push_from_agent(&self, session: &SessionId, frame: TunnelFrame) -> bool {
         lock(&self.shared)
@@ -170,15 +213,32 @@ impl InMemoryAgents {
     }
 
     /// The gateway cuts `session` because its consumer stopped reading: the browser side reads what is queued, then
-    /// `Err(`[`TunnelEnd::Stalled`]`)`.
+    /// `Err(`[`TunnelEnd::Stalled`]`)`, [`TunnelWatch::stalled`] resolves, and the agent is sent the stop of the session (the
+    /// gateway queues it itself, `close_stalled_tunnel`). Only a local link does this: a relay never cuts a consumer.
     pub fn stall(&self, session: &SessionId) {
-        self.end_with(session, TunnelEnd::Stalled);
+        if let Some(tunnel) = lock(&self.shared).tunnels.get_mut(session) {
+            if tunnel.open && tunnel.reached {
+                tunnel.stops += 1;
+            }
+            tunnel.finish(TunnelEnd::Stalled);
+        }
     }
 
     /// The agent's stream of `session` ends (or is replaced), the agent itself stays connected: the browser side reads what is
     /// queued, then `Err(`[`TunnelEnd::AgentStreamEnded`]`)`.
     pub fn end_stream(&self, session: &SessionId) {
         self.end_with(session, TunnelEnd::AgentStreamEnded);
+    }
+
+    /// A relay loses the way to the agent for good (its re-subscribe failed or was given up): the browser side reads what is
+    /// queued, then `Err(`[`TunnelEnd::Lost`]`)`, and the relay publishes its stop on the way out.
+    pub fn lose(&self, session: &SessionId) {
+        if let Some(tunnel) = lock(&self.shared).tunnels.get_mut(session) {
+            if tunnel.open && tunnel.reached {
+                tunnel.stops += 1;
+            }
+            tunnel.finish(TunnelEnd::Lost);
+        }
     }
 
     fn end_with(&self, session: &SessionId, reason: TunnelEnd) {
@@ -188,8 +248,8 @@ impl InMemoryAgents {
     }
 }
 
-/// The agent's side of a tunnel, as a contract suite plays it. [`InMemoryAgents`] implements it directly; the harness of an
-/// adapter implements it over its stub agent (the node that holds the agent's stream).
+/// The agent's side of a tunnel (and of the commands), as a contract suite plays it. [`InMemoryAgents`] implements it directly;
+/// the harness of an adapter implements it over its stub agent (the node that holds the agent's stream).
 #[async_trait]
 pub trait AgentEnd: Send + Sync {
     /// The frames `session`'s agent has received from the browser so far, in order.
@@ -200,12 +260,29 @@ pub trait AgentEnd: Send + Sync {
     /// [`TunnelEnd::AgentStreamEnded`] (its stream goes away) or [`TunnelEnd::Stalled`] (the gateway cuts a consumer that does
     /// not read). [`TunnelEnd::Closed`] is made from the browser side, by `TunnelTx::close`.
     async fn end(&self, session: &SessionId, reason: TunnelEnd);
+    /// The commands `server`'s agent has received so far, in order, whichever call sent them (`send_command` or
+    /// `fire_command`: the agent cannot tell them apart on the wire). The start and stop of a session are NOT in it.
+    async fn commands_received(&self, server: Uuid) -> Vec<Command>;
+    /// How many stop messages `session`'s agent has received.
+    async fn stops_received(&self, session: &SessionId) -> usize;
+    /// The kind and the start payload `session`'s agent was started with (`None` when it never saw a start).
+    async fn tunnel_started(&self, session: &SessionId) -> Option<(TunnelKind, Bytes)>;
+    /// The agent reports the echo mode of `session`'s PTY.
+    async fn report_input_mode(&self, session: &SessionId, mode: InputMode);
+    /// The endings this implementation can produce from the agent's side, for [`AgentEnd::end`]: a local link has all three; a
+    /// relay has no [`TunnelEnd::Stalled`] (it never cuts a consumer). A contract line runs for each of these only.
+    fn supported_ends(&self) -> Vec<TunnelEnd>;
 }
 
 #[async_trait]
 impl AgentEnd for InMemoryAgents {
     async fn frames_received(&self, session: &SessionId) -> Vec<TunnelFrame> {
-        self.frames_sent(session)
+        lock(&self.shared)
+            .tunnels
+            .get(session)
+            .filter(|t| t.reached)
+            .map(|t| t.sent.clone())
+            .unwrap_or_default()
     }
 
     async fn send_to_browser(&self, session: &SessionId, frame: TunnelFrame) {
@@ -216,7 +293,48 @@ impl AgentEnd for InMemoryAgents {
     }
 
     async fn end(&self, session: &SessionId, reason: TunnelEnd) {
-        self.end_with(session, reason);
+        match reason {
+            TunnelEnd::Stalled => self.stall(session),
+            reason => self.end_with(session, reason),
+        }
+    }
+
+    async fn commands_received(&self, server: Uuid) -> Vec<Command> {
+        lock(&self.shared)
+            .delivered
+            .iter()
+            .filter(|(s, _)| *s == server)
+            .map(|(_, c)| c.clone())
+            .collect()
+    }
+
+    async fn stops_received(&self, session: &SessionId) -> usize {
+        self.stops_sent(session)
+    }
+
+    async fn tunnel_started(&self, session: &SessionId) -> Option<(TunnelKind, Bytes)> {
+        lock(&self.shared)
+            .tunnels
+            .get(session)
+            .filter(|t| t.reached)
+            .map(|t| (t.kind, t.start.clone()))
+    }
+
+    async fn report_input_mode(&self, session: &SessionId, mode: InputMode) {
+        if let Some(tunnel) = lock(&self.shared).tunnels.get_mut(session)
+            && tunnel.open
+            && tunnel.reached
+        {
+            tunnel.mode = mode;
+        }
+    }
+
+    fn supported_ends(&self) -> Vec<TunnelEnd> {
+        let mut ends = vec![TunnelEnd::AgentEndedSession, TunnelEnd::AgentStreamEnded];
+        if self.route != Route::Relay {
+            ends.push(TunnelEnd::Stalled);
+        }
+        ends
     }
 }
 
@@ -235,10 +353,15 @@ impl DoubleTx {
         }
     }
 
+    /// This side ends the tunnel: ONE stop for the agent, and only for a session still open (a session the agent's side ended
+    /// needs none, one the gateway cut for a stall was stopped by the gateway).
     fn end(&self) {
         if let Some(tunnel) = lock(&self.shared).tunnels.get_mut(&self.session)
             && tunnel.open
         {
+            if tunnel.reached {
+                tunnel.stops += 1;
+            }
             tunnel.finish(TunnelEnd::Closed);
         }
     }
@@ -288,6 +411,39 @@ impl TunnelRx for DoubleRx {
     }
 }
 
+struct DoubleWatch {
+    shared: Shared,
+    session: SessionId,
+}
+
+#[async_trait]
+impl TunnelWatch for DoubleWatch {
+    async fn stalled(&self) {
+        std::future::poll_fn(|cx| {
+            let mut state = lock(&self.shared);
+            match state.tunnels.get_mut(&self.session) {
+                Some(tunnel) if tunnel.ended_for_stall() => Poll::Ready(()),
+                Some(tunnel) => {
+                    if !tunnel.stall_wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                        tunnel.stall_wakers.push(cx.waker().clone());
+                    }
+                    Poll::Pending
+                }
+                None => Poll::Pending,
+            }
+        })
+        .await;
+    }
+
+    fn input_mode(&self) -> InputMode {
+        lock(&self.shared)
+            .tunnels
+            .get(&self.session)
+            .map(|t| t.mode)
+            .unwrap_or_default()
+    }
+}
+
 #[async_trait]
 impl AgentGateway for InMemoryAgents {
     async fn send_command(
@@ -296,10 +452,11 @@ impl AgentGateway for InMemoryAgents {
         command: Command,
     ) -> Result<CommandReply, GatewayError> {
         let mut state = lock(&self.shared);
-        state.commands.push((server, command));
+        state.commands.push((server, command.clone()));
         if !state.online.contains(&server) {
             return Err(self.absent());
         }
+        state.delivered.push((server, command));
         state
             .replies
             .get_mut(&server)
@@ -313,6 +470,20 @@ impl AgentGateway for InMemoryAgents {
             })
     }
 
+    async fn fire_command(&self, server: Uuid, command: Command) -> Result<(), GatewayError> {
+        let mut state = lock(&self.shared);
+        state.fired.push((server, command.clone()));
+        if state.online.contains(&server) {
+            state.delivered.push((server, command));
+            Ok(())
+        } else if self.route == Route::Relay {
+            // published on a subject nobody listens on: the publish succeeds
+            Ok(())
+        } else {
+            Err(self.absent())
+        }
+    }
+
     async fn open_tunnel(
         &self,
         server: Uuid,
@@ -321,7 +492,8 @@ impl AgentGateway for InMemoryAgents {
         start: Bytes,
     ) -> Result<Tunnel, GatewayError> {
         let mut state = lock(&self.shared);
-        if !state.online.contains(&server) {
+        let reached = state.online.contains(&server);
+        if !reached && self.route != Route::Relay {
             return Err(self.absent());
         }
         if state.tunnels.get(&session).is_some_and(|t| t.open) {
@@ -339,20 +511,28 @@ impl AgentGateway for InMemoryAgents {
                 server,
                 kind,
                 start,
+                reached,
                 sent: Vec::new(),
                 to_browser: queue.clone(),
                 end: end.clone(),
                 open: true,
+                stops: 0,
+                mode: InputMode::Unknown,
+                stall_wakers: Vec::new(),
             },
         );
         Ok(Tunnel {
             session: session.clone(),
             tx: Box::new(DoubleTx {
                 shared: self.shared.clone(),
-                session,
+                session: session.clone(),
                 route: self.route,
             }),
             rx: Box::new(DoubleRx { queue, end }),
+            watch: Arc::new(DoubleWatch {
+                shared: self.shared.clone(),
+                session,
+            }),
         })
     }
 
