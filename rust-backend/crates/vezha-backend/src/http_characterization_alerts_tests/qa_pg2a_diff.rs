@@ -21,7 +21,7 @@ use super::{
 use crate::auth_db_outage_tests::LogBuffer;
 
 /// Every UUID and every RFC 3339 time replaced, so two runs on two databases print the same.
-fn scrub(text: &str) -> String {
+pub(super) fn scrub(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
