@@ -626,6 +626,27 @@ mod tests {
         }
     }
 
+    /// VEZHA-208 S2: the `[collectors.<id>]` tables of the declarative collectors live in `agent.toml`
+    /// but are read by their own loader (`adapters::declarative`), not by this struct: a file with them,
+    /// good or bad, still loads here, so an optional table can never stop the agent from starting.
+    #[test]
+    fn collector_tables_do_not_stop_agent_toml_from_loading() {
+        for tables in [
+            "[collectors.web]\nenabled = true\ntarget = \"http://127.0.0.1:9\"\n",
+            "[collectors.web]\nenable = true\nbogus = [1, 2, 3]\n",
+            "[collectors]\nweb = 5\n",
+        ] {
+            let text = format!("{OLD_HTTPS}\n{tables}");
+            let cfg = parse(&text);
+            assert_eq!(cfg.server_id, "srv-1", "{tables}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let text = format!("{OLD_HTTPS}\n[collectors.web]\nenabled = true\n");
+        std::fs::write(&path, text).unwrap();
+        assert!(AgentConfig::load(path.to_str().unwrap()).is_ok());
+    }
+
     #[test]
     fn the_flag_round_trips_through_the_file() {
         let dir = tempfile::tempdir().unwrap();

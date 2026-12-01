@@ -78,6 +78,10 @@ impl CollectorRegistry {
             entries
                 .iter_mut()
                 .filter_map(|e| {
+                    // what the backend asks for does not reach a collector the operator alone switches
+                    if e.spec.local_only {
+                        return None;
+                    }
                     let want = match e.spec.feature {
                         None => true,
                         Some(f) => all || set.contains(&f),
@@ -100,9 +104,8 @@ impl CollectorRegistry {
     }
 
     /// Switch one collector on or off by id. `false` = no such collector. A collector that is
-    /// already in the state asked for is not told again. (No caller yet outside the tests: S2's
-    /// declarative collectors are switched by their definition, not by a backend feature.)
-    #[allow(dead_code)]
+    /// already in the state asked for is not told again. (The caller outside the tests: the declarative
+    /// collectors of S2, which the operator's local configuration switches, not a backend feature.)
     pub fn set_enabled(&self, id: &str, on: bool) -> bool {
         let change = {
             let mut entries = self.entries();
