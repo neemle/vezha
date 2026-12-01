@@ -447,27 +447,20 @@ pub(crate) async fn lookup_server_cluster(
     server_id: Uuid,
     path_cluster: Option<&str>,
 ) -> Result<Uuid, ApiError> {
-    // one small bounded lookup of this request; the connection goes back at the end of the
-    // function, before any external call of the handler (VEZHA-33 S1 discipline)
-    let _pool_guard = state.business_db.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let row = client
-        .query_opt(
-            "SELECT cluster_id FROM servers WHERE id = $1",
-            &[&server_id],
-        )
+    // one small bounded lookup of this request, through the access port (VEZHA-35 PG2c-1: no connection of the in-tree pool is held for
+    // it, and none across any external call of the handler: VEZHA-33 S1 discipline)
+    let Some(cluster_id) = state
+        .ports
+        .cluster_access
+        .server_cluster(server_id)
         .await
-        .map_err(|e| {
-            error!(error = %error_chain(&e), "db error looking up server");
-            ApiError::internal(0x00030023, "database error")
-        })?;
-    let Some(record) = row else {
+        .map_err(server_lookup_failed)?
+    else {
         return Err(ApiError::not_found(
             codes::ERR_SERVER_NOT_FOUND,
             "Server not found",
         ));
     };
-    let cluster_id: Uuid = record.get("cluster_id");
     if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
         return Err(ApiError::not_found(
             codes::ERR_SERVER_NOT_FOUND,
@@ -475,6 +468,18 @@ pub(crate) async fn lookup_server_cluster(
         ));
     }
     Ok(cluster_id)
+}
+
+/// A failed read of a server's cluster: the pool's 503 (with its `Retry-After`) for the classes the wire table of PG2a names (no
+/// connection, a lock, the server out of resources), and for any other failure the fixed 500 this lookup always answered
+/// (`0x00030023`, "database error"; the failure itself goes to the log through [`repo_api_error`]).
+fn server_lookup_failed(err: vezha_application::RepoError) -> ApiError {
+    let api = repo_api_error("db error looking up server", err);
+    if api.status == StatusCode::INTERNAL_SERVER_ERROR {
+        ApiError::internal(0x00030023, "database error")
+    } else {
+        api
+    }
 }
 
 /// What a gate does with a lookup that FAILS (no database connection, a query error), as
@@ -498,9 +503,23 @@ impl LookupFailure {
         }
     }
 
-    pub(crate) fn query_failed(self, err: &tokio_postgres::Error) -> Result<(), ApiError> {
+    /// A membership read of the access port that FAILED (VEZHA-35 PG2c-1; it read the failure of a statement of the request's connection
+    /// before): `Deny` carries on as if nothing was found, `Surface` gives the failure up. What it gives up is what it always was: the
+    /// pool's own 503 (with its `Retry-After`) for a connection that could not be had and, as for every access read that moved at PG2b
+    /// (D1: the classes of the wire table), for a lock that could not be taken or a unit to run again; the fixed 500
+    /// `ERR_MEMBERSHIP_LOOKUP_FAILED` ("database error", the failure in the log at `warn`) for a statement that failed.
+    pub(crate) fn read_failed(self, err: vezha_application::RepoError) -> Result<(), ApiError> {
         if self == LookupFailure::Surface {
-            warn!(error = %error_chain(err), "cluster membership lookup failed");
+            if err.is_unavailable()
+                || matches!(
+                    err,
+                    vezha_application::RepoError::LockNotAvailable
+                        | vezha_application::RepoError::Retryable
+                )
+            {
+                return Err(repo_api_error("cluster membership lookup failed", err));
+            }
+            warn!(error = %err, "cluster membership lookup failed");
         }
         self.fold(ApiError::internal(
             ERR_MEMBERSHIP_LOOKUP_FAILED,
@@ -519,71 +538,46 @@ pub(crate) async fn has_cluster_membership_with(
     auth: &AuthContext,
     on_failure: LookupFailure,
 ) -> Result<bool, ApiError> {
-    let pool = &state.business_db;
-    let client = match pool.get().await {
-        Ok(g) => g,
-        Err(err) => return on_failure.fold(err).map(|()| false),
-    };
-    // VEZHA-81: a deleted owner's cluster is the non-member answer (the one read of
-    // `get_caller_cluster_role_db`); a failed read is no access under `Deny` (fail closed)
-    // and a 500 under `Surface`.
-    match owner_standing::cluster_hidden_from_caller(&client, cluster_id, auth.is_admin).await {
-        Ok(true) => return Ok(false),
-        Ok(false) => {}
+    // VEZHA-35 PG2c-1: the facts are read through the access port (the directory pool: no connection of the in-tree pool is held for
+    // the lookup, and none across any other call). Three of the four statements the helper ran are the port's three methods now:
+    // the hidden-owner read and the owner read were two statements of one table, they are ONE `owner` call; the member row and the
+    // grant (a `UNION ALL` with an undefined-table fallback to the member row alone) are `member_role` and `holds_grant`, the port
+    // answering "no grant" for a deployment without the legacy table, as the fallback did.
+    //
+    // VEZHA-81: a deleted owner's cluster is the non-member answer (the one read of `get_caller_cluster_role_db`); a failed read is no
+    // access under `Deny` (fail closed) and the failure under `Surface`. A platform admin is never refused by the rule, and a cluster
+    // that is not there is not "hidden" (the member and grant reads then find nothing).
+    let access = &state.ports.cluster_access;
+    match access.owner(cluster_id).await {
+        Ok(Some(owner)) => {
+            if !auth.is_admin && owner.state.hides_cluster_from_members() {
+                return Ok(false);
+            }
+            if owner.id == auth.user_id {
+                return Ok(true);
+            }
+        }
+        Ok(None) => {}
         Err(err) => {
-            on_failure.query_failed(&err)?;
+            on_failure.read_failed(err)?;
             return Ok(false);
         }
-    }
-    let is_owner = match client
-        .query_opt(
-            "SELECT 1 FROM clusters WHERE id = $1 AND owner_id = $2",
-            &[&cluster_id, &auth.user_id],
-        )
-        .await
-    {
-        Ok(row) => row.is_some(),
-        Err(err) => {
-            on_failure.query_failed(&err)?;
-            false
-        }
-    };
-    if is_owner {
-        return Ok(true);
     }
     // TASK-039-J — also accept `cluster_access_grants` rows.
     // Per product intent ("if user is added to cluster they can act
     // as owner"), grants are equivalent to full membership for
     // every per-server endpoint (terminal, VNC, integrity,
     // metrics, etc). Mirrors `has_cluster_access_db`.
-    let access = client
-        .query_opt(
-            "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2 \
-             UNION ALL \
-             SELECT 1 FROM cluster_access_grants WHERE cluster_id = $1 AND user_id = $2 \
-             LIMIT 1",
-            &[&cluster_id, &auth.user_id],
-        )
-        .await;
-    match access {
-        Ok(row) => Ok(row.is_some()),
-        // `cluster_access_grants` is optional in the schema (older
-        // deployments may not have run the grants migration yet).
-        // Fall back to the membership-only check so we don't
-        // 500 on a legit member.
-        Err(err) if is_undefined_table(&err) => {
-            match client
-                .query_opt(
-                    "SELECT 1 FROM cluster_members WHERE cluster_id = $1 AND user_id = $2",
-                    &[&cluster_id, &auth.user_id],
-                )
-                .await
-            {
-                Ok(row) => Ok(row.is_some()),
-                Err(err) => on_failure.query_failed(&err).map(|()| false),
-            }
-        }
-        Err(err) => on_failure.query_failed(&err).map(|()| false),
+    match access.member_role(cluster_id, auth.user_id).await {
+        Ok(Some(_)) => return Ok(true),
+        Ok(None) => {}
+        Err(err) => return on_failure.read_failed(err).map(|()| false),
+    }
+    // `cluster_access_grants` is optional in the schema (older deployments may not have run the grants migration yet): the port
+    // answers `false` for a deployment without it, so a legit member (found above) is never a 500.
+    match access.holds_grant(cluster_id, auth.user_id).await {
+        Ok(held) => Ok(held),
+        Err(err) => on_failure.read_failed(err).map(|()| false),
     }
 }
 
@@ -671,22 +665,21 @@ pub(crate) async fn get_member_role_db(
 /// answers like an unknown server (VEZHA-145), before the caller's role is looked at.
 pub(crate) async fn require_server_cluster_admin_db(
     state: &AppState,
-    client: &tokio_postgres::Client,
+    _client: &tokio_postgres::Client,
     path_cluster: Option<&str>,
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
-    let row = client
-        .query_opt(
-            "SELECT s.cluster_id, c.owner_id \
-             FROM servers s JOIN clusters c ON c.id = s.cluster_id \
-             WHERE s.id = $1",
-            &[&server_id],
-        )
+    // VEZHA-35 PG2c-1: the server's cluster through the access port (it was `servers JOIN clusters` on the caller's connection, which
+    // read `owner_id` and never used it; the foreign key gives every server its cluster row). The connection the callers still pass
+    // is theirs for their own statements: this gate reads nothing on it any more (the 13 call sites are the next slices').
+    let cluster_id = state
+        .ports
+        .cluster_access
+        .server_cluster(server_id)
         .await
-        .map_err(|e| db_error("failed to load server", e))?
+        .map_err(access_read_failed("failed to load server"))?
         .ok_or_else(|| ApiError::not_found(0x00FF0003, "server not found"))?;
-    let cluster_id: Uuid = row.get("cluster_id");
     if path_cluster.is_some_and(|path| !path_cluster_owns_server(path, cluster_id)) {
         return Err(ApiError::not_found(0x00FF0003, "server not found"));
     }
@@ -819,7 +812,8 @@ pub(crate) const CLUSTER_OBJECT_CREATE_MIN_ROLE: &str = "Manager";
 /// and is an outsider) may create a rule, a group or a favorite. The one comparison of the
 /// three routes.
 pub(crate) fn caller_may_create_cluster_objects(caller_rank: Option<u8>) -> bool {
-    rank_of_a_caller_with_no_role_last(caller_rank) <= cluster_role_rank(CLUSTER_OBJECT_CREATE_MIN_ROLE)
+    rank_of_a_caller_with_no_role_last(caller_rank)
+        <= cluster_role_rank(CLUSTER_OBJECT_CREATE_MIN_ROLE)
 }
 
 /// The resource a role gate guards (VEZHA-226): the id is the one the gate already holds
