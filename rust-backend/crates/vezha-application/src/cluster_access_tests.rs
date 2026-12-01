@@ -420,15 +420,22 @@ impl ClusterAccess for Flawed {
         match (self.flaw, found) {
             (Flaw::ServerIsItsOwnCluster, Some(_)) => Ok(Some(server)),
             (Flaw::UnknownServerHasACluster, None) => Ok(Some(Uuid::nil())),
-            (Flaw::AClusterIdIsAServer, None) if self.owners.lock().unwrap().contains_key(&server) => {
+            (Flaw::AClusterIdIsAServer, None)
+                if self.owners.lock().unwrap().contains_key(&server) =>
+            {
                 Ok(Some(server))
             }
-            (Flaw::AClusterIdIsAServer, None) if self.owners.lock().unwrap().values().any(|o| *o == server) => {
+            (Flaw::AClusterIdIsAServer, None)
+                if self.owners.lock().unwrap().values().any(|o| *o == server) =>
+            {
                 Ok(Some(server))
             }
-            (Flaw::AMoveIsNotSeen, found) => {
-                Ok(*self.first_server.lock().unwrap().entry(server).or_insert(found))
-            }
+            (Flaw::AMoveIsNotSeen, found) => Ok(*self
+                .first_server
+                .lock()
+                .unwrap()
+                .entry(server)
+                .or_insert(found)),
             (Flaw::ServersSurviveTheirCluster, None) => {
                 let cluster = self.servers_ever.lock().unwrap().get(&server).copied();
                 Ok(cluster.filter(|c| self.removed.lock().unwrap().contains(c)))

@@ -108,7 +108,8 @@ fn the_favourites_have_a_pool_of_their_own_and_the_reads_of_the_routes_are_not_o
     );
     assert!(
         squeezed.contains("PgPool::build(directory)?,PgPool::build(favorites)?")
-            && squeezed.contains("PgPool::connect(directory).await?,PgPool::connect(favorites).await?"),
+            && squeezed
+                .contains("PgPool::connect(directory).await?,PgPool::connect(favorites).await?"),
         "lazy and connect build the directory pool from `directory` and the favourites pool from `favorites`"
     );
 }

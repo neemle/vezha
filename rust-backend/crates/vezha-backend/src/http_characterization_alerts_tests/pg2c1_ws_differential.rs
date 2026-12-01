@@ -54,8 +54,14 @@ const CALLERS: [(&str, Option<Who>, &str); 9] = [
 const ROUTES: [(&str, &str); 4] = [
     ("terminal", "/api/clusters/{c}/servers/{s}/terminal"),
     ("vnc", "/api/clusters/{c}/servers/{s}/vnc"),
-    ("exec", "/api/clusters/{c}/servers/{s}/docker/containers/abc/exec"),
-    ("live-telemetry", "/api/clusters/{c}/servers/{s}/live-telemetry"),
+    (
+        "exec",
+        "/api/clusters/{c}/servers/{s}/docker/containers/abc/exec",
+    ),
+    (
+        "live-telemetry",
+        "/api/clusters/{c}/servers/{s}/live-telemetry",
+    ),
 ];
 
 fn id(built: &Built, key: &str) -> String {
@@ -199,7 +205,10 @@ fn refusal(body: &[u8]) -> String {
             value.get("code").and_then(|c| c.as_str()).unwrap_or("-"),
             value.get("error").and_then(|c| c.as_str()).unwrap_or("-")
         ),
-        Err(_) => format!("body {:?}", String::from_utf8_lossy(&body[..body.len().min(60)])),
+        Err(_) => format!(
+            "body {:?}",
+            String::from_utf8_lossy(&body[..body.len().min(60)])
+        ),
     }
 }
 
@@ -413,7 +422,10 @@ async fn the_websocket_gates_and_the_session_recheck_decide_the_same_before_and_
                 .unwrap_or_else(|e| panic!("undo {}: {e}", situation.label));
         }
     }
-    eprintln!("pg2c1 ws differential: {requests} requests and ticks, {} lines", out.lines().count());
+    eprintln!(
+        "pg2c1 ws differential: {requests} requests and ticks, {} lines",
+        out.lines().count()
+    );
 
     if let Ok(path) = std::env::var("PG2C1_WS_MATRIX_OUT") {
         std::fs::write(&path, &out).expect("write the transcript");
