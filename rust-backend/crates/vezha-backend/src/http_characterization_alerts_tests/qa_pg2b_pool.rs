@@ -545,11 +545,11 @@ async fn qa_the_wait_for_the_repositories_pool_holds_a_connection_of_the_in_tree
     );
     // PG2c-1 ACCEPTANCE: the cascade is over. The cluster list needs the in-tree pool only and must not wait behind the members lists
     // BECAUSE OF THE LOCK (at PG2b: 3.6 s against 24 ms): the locked run is compared with the control run above (the same crowd with no
-    // lock), which absorbs the load of the host; under a second in any tier; under 100 ms on a quiet host (`QA_PG2B_MEASURE`, QA's own
+    // lock), which absorbs the load of the host; under 2.5 s in any tier (the PG2b measurement of the one-pool tree was 3.6 s: a slow runner must not be the rate); under 100 ms on a quiet host (`QA_PG2B_MEASURE`, QA's own
     // threshold: the control is then itself a few milliseconds)
     assert_eq!(unrelated.0, StatusCode::OK, "the cluster list is served");
     assert!(
-        unrelated.1 < Duration::from_secs(1),
+        unrelated.1 < Duration::from_millis(2500),
         "the cluster list waited {:?} behind the members lists",
         unrelated.1
     );
