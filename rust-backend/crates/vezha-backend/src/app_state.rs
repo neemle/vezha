@@ -63,8 +63,9 @@ pub(crate) struct AppState {
     /// The outbound ports of the application (VEZHA-36 O0): the agent gateway, the event bus, the cache, the identity provider,
     /// the mailer, the clock and (VEZHA-35 PG1) the process favourites, as trait objects. ONE field: a later slice appends a
     /// field to `Ports` and replaces its placeholder in [`business_ports`]; it never touches this struct. The favourites port
-    /// is the first one a call site reads (`http/favorites.rs`); the other ports are still the placeholders of
-    /// [`vezha_application::Ports::unwired`] until slices O1..O5.
+    /// is the first one a call site reads (`http/favorites.rs`); since VEZHA-36 O5b the agent commands (`execute_agent_command`, the
+    /// agent upgrade) go through `ports.agents`, the routing gateway over the hub and, with a bus, the relay; the agent TUNNELS (the
+    /// `http/ws*.rs` sessions) still use the hub and `ports.bus` directly until O5c, and `open_tunnel` answers `NotWired`.
     pub(crate) ports: Arc<vezha_application::Ports>,
 }
 
@@ -115,6 +116,32 @@ pub(crate) struct BusinessAdapters {
     /// `DisabledBus` when it is unset. Built ONCE by [`compose_bus`](crate::bootstrap::bus::compose_bus); the embedded gRPC ingress and
     /// the config relay of the hub take it from `Ports`.
     pub(crate) bus: SharedBus,
+    /// The agent hub of the process (VEZHA-36 O5b): the one the gRPC ingress embedded in the process registers the agents' streams on.
+    /// [`business_ports`] builds the agent gateway over it (the local link) and over `bus` (the relay, only when the deployment has
+    /// a bus): the routing gateway `Ports::agents`, local first, else the relay, else "not connected".
+    pub(crate) agent_hub: Arc<grpc_modes::AgentHub>,
+}
+
+#[cfg(test)]
+impl BusinessAdapters {
+    /// The adapters of a test that wires ONE port for real (the mailer, the identity provider): the persistence ports not wired, a
+    /// disabled cache and bus, and a hub of its own that holds no agent.
+    pub(crate) fn for_tests(
+        identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
+        mailer: Arc<dyn vezha_application::Mailer>,
+    ) -> BusinessAdapters {
+        let unwired = unwired_ports();
+        BusinessAdapters {
+            favorites: unwired.favorites.clone(),
+            clusters: unwired.clusters.clone(),
+            cluster_access: unwired.cluster_access.clone(),
+            identity,
+            cache: crate::redis_stub::disabled_cache(),
+            mailer,
+            bus: crate::nats_stub::disabled_bus(),
+            agent_hub: grpc_modes::AgentHub::new(),
+        }
+    }
 }
 
 /// The cache port as the call sites hold it: one per process, shared by the HTTP side, the replay guard and the agent loops.
@@ -140,6 +167,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         cache,
         mailer,
         bus,
+        agent_hub,
     } = adapters;
     Arc::new(vezha_application::Ports {
         favorites,
@@ -149,9 +177,28 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         token_verifier: identity,
         cache,
         mailer,
+        agents: agent_gateway(agent_hub, &bus),
         bus,
         ..vezha_application::Ports::unwired(Arc::new(BackendClock))
     })
+}
+
+/// The agent gateway of the process (VEZHA-36 O5b): the routing gateway over the local link (the hub of this process) and, when the
+/// deployment has a bus (`NATS_URL` set and usable: [`configured`]), the relay over it. The policy of `execute_agent_command` of
+/// before, as a value: the hub when the agent is connected to THIS node, else the relay, else "Agent not connected" (single node).
+/// Whether there is a bus does not change while the process runs (the disabled bus is a type, a connected one stays configured
+/// while it retries), so deciding it here, once, is what `state.nats()` at each call decided.
+pub(crate) fn agent_gateway(
+    agent_hub: Arc<grpc_modes::AgentHub>,
+    bus: &SharedBus,
+) -> Arc<dyn vezha_application::AgentGateway> {
+    let local: Arc<dyn vezha_application::AgentGateway> =
+        Arc::new(grpc_modes::LocalAgentLink::new(agent_hub));
+    let relay = configured(bus).map(|bus| {
+        Arc::new(crate::agent_relay::RelayAgentLink::new(bus))
+            as Arc<dyn vezha_application::AgentGateway>
+    });
+    Arc::new(vezha_application::RoutingGateway::new(local, relay))
 }
 
 /// Ports with EVERY port not wired (the tests of the placeholders).

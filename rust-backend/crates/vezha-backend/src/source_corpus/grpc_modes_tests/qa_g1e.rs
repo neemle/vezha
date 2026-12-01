@@ -791,8 +791,6 @@ fn qa_the_hub_types_file_has_the_audited_visibility() {
             "pub(crate) fn classify(error: &str) -> Self {",
             "pub(crate) fn from_nats_stop_kind(stop_kind: &str) -> Self {",
             "pub(crate) fn from_stop_cmd(stop_cmd: Option<i32>) -> Self {",
-            "pub(crate) fn from_wire(word: &str) -> Self {",
-            "pub(crate) fn wire(self) -> &'static str {",
             "pub(crate) struct LiveSessionCounts {",
             "pub(crate) struct RemoteSessionGuard {",
             "pub(crate) struct TunnelRelayStats {",

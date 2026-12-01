@@ -148,8 +148,9 @@ pub(crate) const HUB_COMMAND_TIMED_OUT: &str = "Command timed out";
 /// What a hub error (`AgentHub::send_command`) says, as a kind (VEZHA-151 fix batch): the one place
 /// that reads the texts above, shared by the local answer (`hub_command_error`) and by the NATS
 /// relay, where the ingress node tells the business node the kind in the reply
-/// (`transport_error`, see [`HubErrorKind::wire`]) so a hub failure is not mistaken for a command
-/// the agent ran and failed.
+/// (`transport_error`, the words of `agent_relay::wire`: since VEZHA-36 O5b they are the wire's, over
+/// the port's `GatewayErrorKind`, and this enum only reads the hub's texts: `local_link::hub_error`)
+/// so a hub failure is not mistaken for a command the agent ran and failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HubErrorKind {
     /// No agent is registered, or it stopped reading and was dropped ([`AGENT_STUCK_ERROR`]).
@@ -176,29 +177,6 @@ impl HubErrorKind {
             Self::WaiterDropped
         } else {
             Self::Other
-        }
-    }
-
-    /// The word the relay reply carries in `transport_error`. An unknown hub text travels as
-    /// `send_failed` (the local answer of that text is the same 502 `0x000D0008`).
-    pub(crate) fn wire(self) -> &'static str {
-        match self {
-            Self::NotConnected => "not_connected",
-            Self::TimedOut => "timeout",
-            Self::SendFailed | Self::Other => "send_failed",
-            Self::WaiterDropped => "waiter_dropped",
-        }
-    }
-
-    /// The kind a `transport_error` word names; a word this version does not know is [`Self::Other`]
-    /// (still a transport failure: the sender said so).
-    pub(crate) fn from_wire(word: &str) -> Self {
-        match word {
-            "not_connected" => Self::NotConnected,
-            "timeout" => Self::TimedOut,
-            "send_failed" => Self::SendFailed,
-            "waiter_dropped" => Self::WaiterDropped,
-            _ => Self::Other,
         }
     }
 }

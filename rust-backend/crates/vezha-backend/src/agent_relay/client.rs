@@ -1,0 +1,134 @@
+//! VEZHA-36 O5b: the relay client, the second implementation of the agent gateway port: it reaches an agent whose connection is on
+//! ANOTHER node, through the event bus. Today's `execute_command_via_nats` and the publish of the agent upgrade, moved behind the
+//! port; the ingress node that holds the agent answers them (`grpc_modes::nats_dispatch`, the same wire: [`super::wire`]).
+//!
+//! * `send_command`: ONE `request` on `vezha.cmd.<server>` (the subject comes from the registry, `Subjects::cmd`), 30 s over
+//!   subscribe, flush, publish and the wait; a server with nobody listening answers at once ("no responders").
+//! * `fire_command`: ONE publish of the SAME request on the same subject (no reply subject: the ingress node runs it as a command
+//!   with a waiter and drops the answer; O-1 of the O5a QA: a new "fire" message would be ignored by an older ingress node).
+//! * `open_tunnel`: not wired until O5c (the tunnels move with `http/ws*.rs`); `is_online` is `false` (a relay never knows);
+//!   `live_session_counts` is zero until the relay opens tunnels of its own (the relayed sessions of today are still counted by
+//!   the hub's `track_remote_session`, which the routing gateway's local half reports, so the sum is what it was).
+//!
+//! No backend type appears here, only the application's port types and the bus port. A failed step of the bus is ONE
+//! [`GatewayError`] by [`bus_error`], whose text is the text the backend has always answered (`NATS subscribe: ...`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use uuid::Uuid;
+use vezha_application::{
+    AgentGateway, BusError, Command, CommandReply, EventBus, GatewayError, GatewayErrorKind,
+    LiveSessionCounts, NotWired, Route, SessionId, Subjects, Tunnel, TunnelKind,
+};
+
+use super::wire;
+
+/// The one deadline of a relayed command: subscribe, flush, publish and the wait for the reply (O1b: the 30 s used to start after the
+/// publish, and the old `flush` had no bound).
+pub(crate) const RELAY_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What a failed step of the bus is, as the gateway says it: the text and the kind of the answer the backend has always given
+/// (the table of `## VEZHA-36 O1b`, "The relay codes": subscribe `0x000D0009`, flush `0x000D000A`, publish `0x000D000B`, no agent
+/// `0x000D0011`, the lost reply `0x000D0014`, the relay's own wait `0x000D0015`). The facade maps the kind to the code
+/// (`http/agent_answer.rs`, the one table).
+pub(crate) fn bus_error(error: &BusError) -> GatewayError {
+    let (kind, message) = match error {
+        BusError::NoResponders | BusError::NotConfigured => (
+            GatewayErrorKind::NoResponders,
+            "Agent not connected".to_string(),
+        ),
+        BusError::Timeout => (GatewayErrorKind::Timeout, "Command timed out".to_string()),
+        // the reply subscription closed after the publish: the command may have run, the answer is lost (not "not connected")
+        BusError::ReplyLost => (GatewayErrorKind::ReplyLost, "Agent reply lost".to_string()),
+        BusError::SubscribeFailed(e) => (
+            GatewayErrorKind::RelaySubscribeFailed,
+            format!("NATS subscribe: {e}"),
+        ),
+        BusError::FlushFailed(e) => (
+            GatewayErrorKind::RelayFlushFailed,
+            format!("NATS flush: {e}"),
+        ),
+        BusError::PublishFailed(e) | BusError::PayloadTooLarge(e) | BusError::Down(e) => (
+            GatewayErrorKind::RelayPublishFailed,
+            format!("NATS publish: {e}"),
+        ),
+        BusError::NotWired(e) => (
+            GatewayErrorKind::RelayPublishFailed,
+            format!("NATS publish: {e}"),
+        ),
+    };
+    GatewayError {
+        kind,
+        route: Route::Relay,
+        message,
+    }
+}
+
+/// The relay over the event bus.
+pub(crate) struct RelayAgentLink {
+    bus: Arc<dyn EventBus>,
+    timeout: Duration,
+}
+
+impl RelayAgentLink {
+    pub(crate) fn new(bus: Arc<dyn EventBus>) -> Self {
+        RelayAgentLink {
+            bus,
+            timeout: RELAY_COMMAND_TIMEOUT,
+        }
+    }
+}
+
+#[async_trait]
+impl AgentGateway for RelayAgentLink {
+    async fn send_command(
+        &self,
+        server: Uuid,
+        command: Command,
+    ) -> Result<CommandReply, GatewayError> {
+        let reply = self
+            .bus
+            .request(
+                &Subjects::cmd(server),
+                wire::encode_request(&command),
+                self.timeout,
+            )
+            .await
+            .map_err(|e| bus_error(&e))?;
+        wire::decode_reply(&reply)
+    }
+
+    async fn fire_command(&self, server: Uuid, command: Command) -> Result<(), GatewayError> {
+        crate::nats_calls::publish_cmd(&*self.bus, server, wire::encode_request(&command))
+            .await
+            .map_err(|e| bus_error(&e))
+    }
+
+    async fn open_tunnel(
+        &self,
+        _server: Uuid,
+        _session: SessionId,
+        _kind: TunnelKind,
+        _start: Bytes,
+    ) -> Result<Tunnel, GatewayError> {
+        Err(GatewayError {
+            kind: GatewayErrorKind::NotWired(NotWired {
+                port: "agent_gateway",
+                operation: "open_tunnel",
+            }),
+            route: Route::Relay,
+            message: String::new(),
+        })
+    }
+
+    async fn is_online(&self, _server: Uuid) -> bool {
+        false
+    }
+
+    async fn live_session_counts(&self, _server: Option<Uuid>) -> LiveSessionCounts {
+        LiveSessionCounts::default()
+    }
+}

@@ -48,20 +48,19 @@ fn the_hub_error_texts_are_read_through_the_shared_constants() {
         HubErrorKind::classify("is not connected"),
         HubErrorKind::Other
     );
-    // the words of the wire round trip, an unknown word is `Other`
+    // the words of the wire round trip, an unknown word is `Other` (VEZHA-36 O5b: the words are the relay wire's, over the port's kinds)
+    use crate::agent_relay::wire::{kind_of_word, transport_word};
+    use vezha_application::GatewayErrorKind as Kind;
     for kind in [
-        HubErrorKind::NotConnected,
-        HubErrorKind::TimedOut,
-        HubErrorKind::SendFailed,
-        HubErrorKind::WaiterDropped,
+        Kind::Offline,
+        Kind::Timeout,
+        Kind::SendFailed,
+        Kind::WaiterDropped,
     ] {
-        assert_eq!(HubErrorKind::from_wire(kind.wire()), kind);
+        assert_eq!(kind_of_word(transport_word(kind)), kind);
     }
-    assert_eq!(
-        HubErrorKind::from_wire("from_the_future"),
-        HubErrorKind::Other
-    );
-    assert_eq!(HubErrorKind::Other.wire(), "send_failed");
+    assert_eq!(kind_of_word("from_the_future"), Kind::Other);
+    assert_eq!(transport_word(Kind::Other), "send_failed");
 }
 
 #[test]

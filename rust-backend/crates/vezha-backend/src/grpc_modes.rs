@@ -83,6 +83,10 @@ mod hub_registration;
 mod hub_tunnels;
 mod hub_types;
 pub(crate) mod identity_rotation;
+mod local_link;
+pub(crate) use local_link::LocalAgentLink;
+#[cfg(test)]
+pub(crate) use local_link::hub_error;
 mod nats_dispatch;
 use nats_dispatch::*;
 #[cfg(test)]

@@ -5,6 +5,8 @@ use vezha_domain::integrity_input;
 use vezha_domain::licensing::{LicenceLookup, TotalGateRefusal, decide_total_gate};
 use vezha_domain::validation::{self, MAX_CONTAINER_ID_LEN, MAX_SERVICE_NAME_LEN};
 
+use crate::http::agent_answer::gateway_error_answer;
+
 // ───── Docker and service parameters (VEZHA-196) ─────
 //
 // The container id, the service name and `tail` come out of the URL (percent-decoded by the
@@ -1062,32 +1064,19 @@ pub(crate) async fn upgrade_agent(
 
     // Fire the command — don't wait for a result. After the upgrade, the
     // agent will exit and reconnect with the new version.
-    // Try direct hub first, then NATS relay (agent may be on ingress, not business-api).
+    // The gateway sends it on the hub's stream when the agent is here, else publishes it for the node that holds it (the agent may
+    // be on ingress, not business-api); VEZHA-36 O5b: `ports.agents.fire_command`, the routing gateway of the composition root.
     // The transport answers are those of `execute_agent_command` (VEZHA-151): the same status,
     // code and text for no agent (502 `0x000D0011`), a hub that cannot send (`hub_command_error`)
     // and a failed NATS publish (502 `0x000D000B`); the upgrade had its own `0x000D0010`,
-    // `0x000D000F` and a 500 `0x000D0007` for the same three.
-    if state.agent_hub.is_online(server_id).await {
-        state
-            .agent_hub
-            .fire_command(server_id, 19, params)
-            .await
-            .map_err(hub_command_error)?;
-    } else if let Some(nats) = state.nats() {
-        let payload = serde_json::json!({
-            "command_type": 19,
-            "params": params,
-        });
-        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        nats_calls::publish_cmd(&*nats, server_id, bytes)
-            .await
-            .map_err(|e| relay_error(&e))?;
-    } else {
-        return Err(agent_transport_error(
-            codes::ERR_AGENT_NOT_CONNECTED,
-            "Agent not connected",
-        ));
-    }
+    // `0x000D000F` and a 500 `0x000D0007` for the same three. A publish says nothing about who holds the agent: the
+    // route answers 202 for an agent nobody holds (kept).
+    state
+        .ports
+        .agents
+        .fire_command(server_id, vezha_application::Command { kind: 19, params })
+        .await
+        .map_err(|e| gateway_error_answer(&e))?;
 
     Ok((
         StatusCode::ACCEPTED,
@@ -1168,49 +1157,45 @@ pub(crate) fn external_base_url_from_headers(headers: &HeaderMap) -> String {
     format!("{proto}://{host}")
 }
 
+/// Sends a command to the agent of `server_id` and waits for its result: `ports.agents.send_command` (VEZHA-36 O5b), the routing gateway of
+/// the composition root, which is what this function was: the hub when the agent is connected to THIS node (the check and the call are two
+/// steps, and a hub that lost the agent in between answers 502 `0x000D0012`: it does NOT fall back to the relay), else the relay over the
+/// bus, else 502 `0x000D0011` "Agent not connected" (no bus, not here). A failure is answered by [`gateway_error_answer`], the one table.
 pub(crate) async fn execute_agent_command(
     state: &AppState,
     server_id: Uuid,
     cmd_type: i32,
     params: HashMap<String, String>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
-    if state.agent_hub.is_online(server_id).await {
-        return execute_agent_command_local(state, server_id, cmd_type, params).await;
-    }
-    if let Some(nats) = state.nats() {
-        return execute_command_via_nats(&nats, server_id, cmd_type, params).await;
-    }
-    Err(agent_transport_error(
-        codes::ERR_AGENT_NOT_CONNECTED,
-        "Agent not connected",
-    ))
+    let reply = state
+        .ports
+        .agents
+        .send_command(
+            server_id,
+            vezha_application::Command {
+                kind: cmd_type,
+                params,
+            },
+        )
+        .await
+        .map_err(|e| gateway_error_answer(&e))?;
+    Ok(Json(command_result_dto(reply)))
 }
 
-pub(crate) async fn execute_agent_command_local(
-    state: &AppState,
-    server_id: Uuid,
-    cmd_type: i32,
-    params: HashMap<String, String>,
-) -> Result<Json<CommandResultDto>, ApiError> {
-    let result = state
-        .agent_hub
-        .send_command(server_id, cmd_type, params)
-        .await;
-    match result {
-        Ok(r) => Ok(Json(CommandResultDto {
-            success: r.success,
-            output: if r.output.is_empty() {
-                None
-            } else {
-                Some(r.output)
-            },
-            error: if r.error.is_empty() {
-                None
-            } else {
-                Some(r.error)
-            },
-        })),
-        Err(e) => Err(hub_command_error(e)),
+/// What the agent answered, as the API says it: an empty text is `None`.
+fn command_result_dto(reply: vezha_application::CommandReply) -> CommandResultDto {
+    CommandResultDto {
+        success: reply.success,
+        output: if reply.output.is_empty() {
+            None
+        } else {
+            Some(reply.output)
+        },
+        error: if reply.error.is_empty() {
+            None
+        } else {
+            Some(reply.error)
+        },
     }
 }
 
@@ -1221,32 +1206,12 @@ pub(crate) async fn execute_agent_command_local(
 /// VEZHA-151, the NATS relay already answered its lost reply as a 502). The code and the text
 /// are untouched, so the VEZHA-211 outcome classifier (`unknown_outcome_reason`, it reads the
 /// code and the text) is unaffected.
+///
+/// A thin delegate since VEZHA-36 O5b (tests only: production goes through the gateway): the hub's text becomes a `GatewayError`
+/// by the local link's one function, and [`gateway_error_answer`] answers it.
+#[cfg(test)]
 pub(crate) fn hub_command_error(e: String) -> ApiError {
-    let kind = grpc_modes::HubErrorKind::classify(&e);
-    hub_error_answer(kind, e, codes::ERR_AGENT_COMMAND_TIMED_OUT)
-}
-
-/// The answer for a hub error of the kind `kind` with the text `message`: the local hub's
-/// (`hub_command_error`, the 30 s wait is `0x000D0013`) and the ingress node's, which reaches the
-/// business node through the NATS relay as `transport_error` (`parse_nats_command_reply`, the wait
-/// is `0x000D0015` there, the code of the relay's own wait). One mapping, so a hub failure is
-/// the same answer whether the agent is on this node or behind the relay. The text is the hub's,
-/// untouched: the VEZHA-211 classifier (`unknown_outcome_reason`) reads code and text.
-pub(crate) fn hub_error_answer(
-    kind: grpc_modes::HubErrorKind,
-    message: String,
-    timeout_code: u64,
-) -> ApiError {
-    use grpc_modes::HubErrorKind;
-    match kind {
-        HubErrorKind::NotConnected => {
-            agent_transport_error(codes::ERR_AGENT_HUB_NOT_CONNECTED, message)
-        }
-        HubErrorKind::TimedOut => ApiError::gateway_timeout(timeout_code, message),
-        HubErrorKind::SendFailed | HubErrorKind::WaiterDropped | HubErrorKind::Other => {
-            agent_transport_error(codes::ERR_AGENT_SEND_FAILED, message)
-        }
-    }
+    gateway_error_answer(&grpc_modes::hub_error(e))
 }
 
 /// A transport failure toward an agent (VEZHA-151): 502, with the code and the text of the call
@@ -1255,129 +1220,49 @@ pub(crate) fn agent_transport_error(code: u64, message: impl Into<String>) -> Ap
     ApiError::bad_gateway(code, message)
 }
 
-/// The command relay (VEZHA-36 O1b: ONE exchange through the `EventBus` port, `request`): the inbox is subscribed, flushed, the
-/// command published on `vezha.cmd.<id>` with the inbox as its reply subject (sealed for subject AND inbox when keyed) and the
-/// answer awaited, all under ONE absolute deadline of 30 s. The adapter keeps what the hand-rolled exchange did: the server's own
-/// "no responders" status (503, no payload) ends the wait at once and is read BEFORE a reply is opened; a reply that does not open
-/// (unsigned, forged, replayed) is dropped (one bounded warn, counted) and the wait goes on, so a stranger on the inbox cannot cut
-/// the real answer short (VEZHA-210); the inbox is unsubscribed on every exit. The answers are those of before ([`relay_error`]).
-/// `O1b DIFFERENCE`: the 30 s used to start after the publish; it covers subscribe, flush and publish now (a wedged connection can no
-/// longer hold the request past it: the old `flush` had no bound).
+/// The command relay as it was called before VEZHA-36 O5b, over a bus the caller hands in: ONE exchange through the `EventBus` port
+/// (`request`), 30 s over subscribe, flush, publish and the wait, the answers those of the one table ([`gateway_error_answer`]). Since
+/// O5b the exchange itself is `RelayAgentLink::send_command` (`agent_relay`), which the routing gateway composed by the root calls
+/// (production never reaches this function; it is the entry the tests of the relay's failure paths, written over a bus of their own,
+/// keep using: the same code path as production, one function above it).
+#[cfg(test)]
 pub(crate) async fn execute_command_via_nats(
     nats: &SharedBus,
     server_id: Uuid,
     cmd_type: i32,
     params: HashMap<String, String>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
-    let payload = serde_json::json!({
-        "command_type": cmd_type,
-        "params": params,
-    });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let reply = nats
-        .request(
-            &vezha_application::Subjects::cmd(server_id),
-            bytes.into(),
-            StdDuration::from_secs(30),
-        )
-        .await
-        .map_err(|e| relay_error(&e))?;
-    parse_nats_command_reply(&reply)
+    let relay = crate::agent_relay::RelayAgentLink::new(nats.clone());
+    let reply = vezha_application::AgentGateway::send_command(
+        &relay,
+        server_id,
+        vezha_application::Command {
+            kind: cmd_type,
+            params,
+        },
+    )
+    .await
+    .map_err(|e| gateway_error_answer(&e))?;
+    Ok(Json(command_result_dto(reply)))
 }
 
 /// What a failed step of the relay is answered (the table of `## VEZHA-36 O1b`, "The relay codes"): the codes and texts are the ones
 /// of the hand-rolled exchange (`0x000D0009` subscribe, `0x000D000A` flush, `0x000D000B` publish, `0x000D0011` not connected,
 /// `0x000D0012` reply lost, the 504 wait), the text of a failed step is `NATS <step>: <the client's own words>`.
+/// A thin delegate since VEZHA-36 O5b (tests only): `agent_relay::bus_error` makes the `GatewayError`, [`gateway_error_answer`] answers.
+#[cfg(test)]
 pub(crate) fn relay_error(error: &vezha_application::BusError) -> ApiError {
-    use vezha_application::BusError;
-    match error {
-        BusError::NoResponders | BusError::NotConfigured => {
-            agent_transport_error(codes::ERR_AGENT_NOT_CONNECTED, "Agent not connected")
-        }
-        BusError::Timeout => {
-            ApiError::gateway_timeout(codes::ERR_AGENT_RELAY_TIMED_OUT, "Command timed out")
-        }
-        // the reply subscription closed after the publish: the command may have run, the answer is lost (not "not connected": that
-        // is `0x000D0011` / `0x000D0012`)
-        BusError::ReplyLost => {
-            agent_transport_error(codes::ERR_AGENT_RELAY_REPLY_LOST, "Agent reply lost")
-        }
-        BusError::SubscribeFailed(e) => agent_transport_error(
-            codes::ERR_AGENT_RELAY_SUBSCRIBE_FAILED,
-            format!("NATS subscribe: {e}"),
-        ),
-        BusError::FlushFailed(e) => agent_transport_error(
-            codes::ERR_AGENT_RELAY_FLUSH_FAILED,
-            format!("NATS flush: {e}"),
-        ),
-        BusError::PublishFailed(e) | BusError::PayloadTooLarge(e) | BusError::Down(e) => {
-            agent_transport_error(
-                codes::ERR_AGENT_RELAY_PUBLISH_FAILED,
-                format!("NATS publish: {e}"),
-            )
-        }
-        BusError::NotWired(e) => agent_transport_error(
-            codes::ERR_AGENT_RELAY_PUBLISH_FAILED,
-            format!("NATS publish: {e}"),
-        ),
-    }
+    gateway_error_answer(&crate::agent_relay::bus_error(error))
 }
 
+/// What an ingress node's reply says (VEZHA-151 fix batch: `transport_error` when the hub failed to carry the command; an older ingress
+/// node does not send it, and its `success: false` stays a domain failure). A thin delegate since VEZHA-36 O5b (tests only): the wire
+/// is `agent_relay::wire::decode_reply`, the answer [`gateway_error_answer`].
+#[cfg(test)]
 pub(crate) fn parse_nats_command_reply(data: &[u8]) -> Result<Json<CommandResultDto>, ApiError> {
-    #[derive(Deserialize)]
-    struct R {
-        success: bool,
-        output: String,
-        error: String,
-        /// VEZHA-151 fix batch: set by an ingress node when the hub failed to carry the command
-        /// (`grpc_modes::command_reply_json`); an older ingress node does not send it, and its
-        /// `success: false` stays a domain failure.
-        #[serde(default)]
-        transport_error: Option<String>,
-    }
-    let r: R = serde_json::from_slice(data).map_err(|e| {
-        // never `{e}` itself: a serde type error quotes the offending VALUE of the reply
-        // (`invalid type: string "..."`), and the answer goes to the HTTP caller
-        agent_transport_error(
-            0x00FF000D,
-            format!(
-                "bad NATS result: invalid reply ({:?} error at line {} column {})",
-                e.classify(),
-                e.line(),
-                e.column()
-            ),
-        )
-    })?;
-    if let Some(word) = r.transport_error {
-        // the same answers as the local hub's errors; the lost reply keeps the hub's text, which
-        // the audit classifier reads, whatever the sender put in `error`
-        let kind = grpc_modes::HubErrorKind::from_wire(&word);
-        let message = if kind == grpc_modes::HubErrorKind::WaiterDropped {
-            grpc_modes::COMMAND_WAITER_DROPPED.to_string()
-        } else if r.error.is_empty() {
-            word
-        } else {
-            r.error
-        };
-        return Err(hub_error_answer(
-            kind,
-            message,
-            codes::ERR_AGENT_RELAY_TIMED_OUT,
-        ));
-    }
-    Ok(Json(CommandResultDto {
-        success: r.success,
-        output: if r.output.is_empty() {
-            None
-        } else {
-            Some(r.output)
-        },
-        error: if r.error.is_empty() {
-            None
-        } else {
-            Some(r.error)
-        },
-    }))
+    crate::agent_relay::wire::decode_reply(data)
+        .map(|reply| Json(command_result_dto(reply)))
+        .map_err(|e| gateway_error_answer(&e))
 }
 
 /// Whether the agent DID what an integrity / forensic write asked for.

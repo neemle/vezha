@@ -135,7 +135,6 @@ pub(crate) const ALLOWED_WITHOUT_ROW: &[(&str, &str)] = &[
 /// began with it, so a new handler called `run_terminal_restart` was never looked at).
 const INFRASTRUCTURE: &[&str] = &[
     "execute_agent_command",
-    "execute_agent_command_local",
     "execute_command_via_nats",
     "run_agent_json_command",
     "run_agent_json_command_audited",

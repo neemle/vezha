@@ -259,6 +259,8 @@ mod corpus_guard_tests {
         const OUTSIDE_THE_CORPUS: &[&str] = &[
             "abuse_limits",
             "admin_server_sort",
+            // VEZHA-36 O5b: the relay of the agent gateway (a client over the bus and its wire; no handler, no hub access)
+            "agent_relay",
             "alert_eval",
             "alert_window",
             "audit_retention",

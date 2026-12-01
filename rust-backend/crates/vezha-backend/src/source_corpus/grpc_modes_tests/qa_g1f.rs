@@ -138,7 +138,8 @@ fn qa_the_word_pub_occurs_in_the_hub_child_files_exactly_as_audited() {
         ("grpc_modes/hub_tunnels.rs", 29),
         ("grpc_modes/hub_config.rs", 11),
         ("grpc_modes/hub_registration.rs", 12),
-        ("grpc_modes/hub_types.rs", 133),
+        // (131 since VEZHA-36 O5b: `HubErrorKind::wire` and `from_wire` moved to the relay wire, over the port's kinds)
+        ("grpc_modes/hub_types.rs", 131),
         ("grpc_modes/cleanup.rs", 3),
         ("grpc_modes/eviction.rs", 15),
         ("grpc_modes/tunnel_guard.rs", 23),

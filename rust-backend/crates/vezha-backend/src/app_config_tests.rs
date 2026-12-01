@@ -918,9 +918,11 @@ async fn the_unwired_ports_fail_with_the_name_of_the_port() {
 /// The real assembly (`build_app_state_from`, the only place an `AppState` is built; the harness goes through it) carries the
 /// ports, so a state without them cannot exist.
 #[tokio::test]
-async fn the_app_state_of_the_test_harness_carries_unwired_ports() {
-    use vezha_application::{Command, GatewayErrorKind, NotWired};
+async fn the_app_state_of_the_test_harness_carries_the_agent_gateway_of_the_composition_root() {
+    use vezha_application::{Command, GatewayErrorKind, Route};
     let app = crate::http_harness::TestApp::unconnected().await;
+    // (VEZHA-36 O5b: the agent gateway is wired: the routing gateway over the hub of the process, and no relay without a bus, so an
+    // agent that is not on this node is `NoResponders` via `Unrouted`, 502 `0x000D0011`; the tunnels stay not wired until O5c)
     let err = app
         .state
         .ports
@@ -935,10 +937,11 @@ async fn the_app_state_of_the_test_harness_carries_unwired_ports() {
         .await
         .unwrap_err();
     assert_eq!(
-        err.kind,
-        GatewayErrorKind::NotWired(NotWired {
-            port: "agent_gateway",
-            operation: "send_command"
-        })
+        (err.kind, err.route, err.message.as_str()),
+        (
+            GatewayErrorKind::NoResponders,
+            Route::Unrouted,
+            "Agent not connected"
+        )
     );
 }

@@ -1,5 +1,6 @@
 // VEZHA-37: the inbound HTTP adapters of the business API, one module per domain (slices H1 to H10).
 pub(crate) mod access;
+pub(crate) mod agent_answer;
 pub(crate) mod alerts;
 pub(crate) mod api_error;
 pub(crate) mod audit;
