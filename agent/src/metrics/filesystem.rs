@@ -82,3 +82,65 @@ pub fn collect_filesystem_metrics() -> Vec<MetricPoint> {
 
     metrics
 }
+
+/// Characterization (VEZHA-208 S1): which mounts the filesystem collector leaves out.
+#[cfg(test)]
+mod tests {
+    use super::should_skip;
+
+    #[test]
+    fn virtual_filesystems_and_system_mounts_are_skipped() {
+        for fs in [
+            "tmpfs",
+            "devtmpfs",
+            "overlay",
+            "squashfs",
+            "fuse.snapfuse",
+            "nsfs",
+            "proc",
+            "sysfs",
+            "cgroup",
+            "cgroup2",
+            "devpts",
+            "securityfs",
+            "pstore",
+            "efivarfs",
+            "bpf",
+            "tracefs",
+            "debugfs",
+            "hugetlbfs",
+            "mqueue",
+            "configfs",
+            "fusectl",
+            "ramfs",
+            "autofs",
+        ] {
+            assert!(should_skip("/data", fs), "{fs}");
+        }
+        // the type is compared without case
+        assert!(should_skip("/data", "TMPFS"));
+        for mount in [
+            "/boot",
+            "/boot/efi",
+            "/snap/core",
+            "/sys/fs",
+            "/proc/x",
+            "/dev/shm",
+            "/run/user/1000",
+            "/var/lib/docker/overlay2",
+        ] {
+            assert!(should_skip(mount, "ext4"), "{mount}");
+        }
+        for (mount, fs) in [
+            ("/", "ext4"),
+            ("/home", "xfs"),
+            ("/mnt/data", "btrfs"),
+            ("C:\\", "NTFS"),
+            ("/var/lib", "ext4"),
+        ] {
+            assert!(!should_skip(mount, fs), "{mount} {fs}");
+        }
+        // a prefix match, not a path match: /bootleg starts with /boot
+        assert!(should_skip("/bootleg", "ext4"));
+    }
+}

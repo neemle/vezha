@@ -170,6 +170,40 @@ mod linux {
 
         metrics
     }
+
+    /// Characterization (VEZHA-208 S1): which `/proc/diskstats` names count as a device. The
+    /// quirks are the old behaviour and stay (an `xvd` and an `mmcblk` partition are kept).
+    #[cfg(test)]
+    mod tests {
+        use super::is_real_device;
+
+        #[test]
+        fn the_device_filter_keeps_whole_disks_and_drops_virtual_ones_and_partitions() {
+            for kept in [
+                "sda", "sdb", "vda", "xvda", "hda", "nvme0n1", "nvme1n2", "mmcblk0",
+            ] {
+                assert!(is_real_device(kept), "{kept} is a device");
+            }
+            for dropped in [
+                "loop0",
+                "loop12",
+                "ram0",
+                "dm-0",
+                "dm-12",
+                "sda1",
+                "sdb12",
+                "vda1",
+                "hda3",
+                "nvme0n1p1",
+                "nvme0n1p12",
+            ] {
+                assert!(!is_real_device(dropped), "{dropped} is not a device");
+            }
+            // quirks of the heuristic, kept as they are: the partition suffix is cut at byte 3
+            assert!(is_real_device("xvda1"));
+            assert!(is_real_device("mmcblk0p1"));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

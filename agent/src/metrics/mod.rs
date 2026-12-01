@@ -475,6 +475,9 @@ fn read_web_stats() -> Vec<WebStatsEntry> {
 }
 
 #[cfg(test)]
+mod golden_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
