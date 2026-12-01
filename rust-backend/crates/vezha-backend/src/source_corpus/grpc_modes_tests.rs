@@ -260,7 +260,10 @@ fn the_production_text_cuts_every_file_at_its_own_first_test_module() {
     // anchors are the glob of the runtime state that left with `enum TokenFate` and the last glob of the list, `use util::*;`;
     // the file's own tail holds the test modules and the test seam)
     let root = &files[0];
-    assert!(root.production.contains("pub(crate) use runtime_state::*;"));
+    assert!(
+        root.production
+            .contains("pub(crate) use runtime_state::GrpcRuntimeState;")
+    );
     assert!(root.production.contains("\nuse util::*;\n"));
     assert!(
         root.text.len() - root.production.len() < 3000,
@@ -754,8 +757,11 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         // bounded database helpers and the bootstrap-token block (up to the failure verdict `enum TokenFate`, the last
         // production item the root kept) stand in `grpc_modes/runtime_state.rs` and the root holds no item of its own: its
         // anchors are its two glob lines
-        ("grpc_modes.rs", "pub(crate) use runtime_state::*;"),
-        ("grpc_modes.rs", "pub(crate) use agent_hub::*;"),
+        (
+            "grpc_modes.rs",
+            "pub(crate) use runtime_state::GrpcRuntimeState;",
+        ),
+        ("grpc_modes.rs", "pub(crate) use agent_hub::AgentHub;"),
         (
             "grpc_modes/runtime_state.rs",
             "pub struct GrpcRuntimeState {",
@@ -946,3 +952,6 @@ mod qa_g1f;
 
 #[cfg(test)]
 mod qa_g1j;
+
+#[cfg(test)]
+mod qa_f1a;

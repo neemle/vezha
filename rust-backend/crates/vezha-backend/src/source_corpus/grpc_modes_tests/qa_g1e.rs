@@ -1022,17 +1022,15 @@ fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
     assert_eq!(
         found,
         sorted(vec![
-            "#[cfg(test)] pub(crate) use policy_probes::*;",
-            "pub(crate) use agent_hub::*;",
-            "pub(crate) use agent_stream::*;",
-            "pub(crate) use cleanup::*;",
             "pub(crate) use enrolment::*;",
             "pub(crate) use hub_types::*;",
             "pub(crate) use nats_dispatch::*;",
-            "pub(crate) use runtime_state::*;",
             "pub(crate) use services::*;",
-            "pub(crate) use tunnel_guard::*;",
+            "use agent_hub::*;",
+            "use agent_stream::*;",
             "use eviction::*;",
+            "use runtime_state::*;",
+            "use tunnel_guard::*;",
             "use util::*;",
         ]),
         "the glob re-exports of the root are not the audited ones (a visibility word on one is a widening no compiler names)"

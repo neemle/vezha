@@ -74,9 +74,15 @@ mod util;
 #[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
-pub(crate) use agent_hub::*;
-pub(crate) use agent_stream::*;
-pub(crate) use cleanup::*;
+pub(crate) use agent_hub::AgentHub;
+#[cfg(test)]
+pub(crate) use agent_hub::TunnelStep;
+use agent_hub::*;
+use agent_stream::*;
+#[cfg(test)]
+pub(crate) use cleanup::StreamCleanup;
+#[cfg(not(test))]
+use cleanup::StreamCleanup;
 use eviction::*;
 pub(crate) use hub_types::*;
 use policy::run_policy_loop;
@@ -88,11 +94,15 @@ use policy::{
 pub(crate) use policy::{ServerPolicy, compute_license_days, pin_writes_tried, send_policy_update};
 pub(crate) use policy::{load_licence_of_server, resolve_hello_policy, settle_hello_pin};
 #[cfg(test)]
-pub(crate) use policy_probes::*;
+pub(crate) use policy_probes::{
+    check_geo_blocks_probe, lookup_geo_place_probe, resolve_server_policy_probe,
+};
 use policy_wire::{wire_ignore_reason, wire_ingest_mode, wire_ip_mismatch_policy};
-pub(crate) use runtime_state::*;
+pub(crate) use runtime_state::GrpcRuntimeState;
+use runtime_state::*;
 pub(crate) use services::*;
-pub(crate) use tunnel_guard::*;
+pub(crate) use tunnel_guard::TunnelGuard;
+use tunnel_guard::*;
 use util::*;
 
 // (TASK-039-A) The hardcoded DEV_CLIENT_CERT_PEM / DEV_CLIENT_KEY_PEM
