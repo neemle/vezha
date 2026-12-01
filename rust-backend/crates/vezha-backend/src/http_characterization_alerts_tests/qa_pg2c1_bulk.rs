@@ -129,7 +129,7 @@ fn pct(samples: &mut [Duration], p: f64) -> Duration {
     samples[((samples.len() - 1) as f64 * p) as usize]
 }
 
-fn summary(label: &str, samples: &mut Vec<(StatusCode, Duration)>) {
+fn summary(label: &str, samples: &mut [(StatusCode, Duration)]) {
     let mut times: Vec<Duration> = samples.iter().map(|(_, t)| *t).collect();
     let mut by_status: std::collections::BTreeMap<u16, usize> = Default::default();
     for (s, _) in samples.iter() {

@@ -88,7 +88,6 @@ struct Situation {
     label: &'static str,
     set: &'static str,
     undo: &'static str,
-    path_cluster: &'static str,
     path_server: &'static str,
 }
 
@@ -103,21 +102,18 @@ const SITUATIONS: [Situation; 16] = [
         label: "fixture",
         set: "",
         undo: "",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
         label: "grants-wrong-column",
         set: BAD_COL,
         undo: DROP_GRANTS,
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
         label: "grants-wrong-type",
         set: BAD_TYPE,
         undo: DROP_GRANTS,
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
@@ -126,7 +122,6 @@ const SITUATIONS: [Situation; 16] = [
               CREATE TEMP TABLE qa_saved_member AS SELECT * FROM cluster_members WHERE cluster_id = '{c}' AND user_id = '{v}'; \
               DELETE FROM cluster_members WHERE cluster_id = '{c}' AND user_id = '{v}'",
         undo: "INSERT INTO cluster_members SELECT * FROM qa_saved_member; DROP TABLE qa_saved_member; DROP TABLE cluster_access_grants",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
@@ -134,7 +129,6 @@ const SITUATIONS: [Situation; 16] = [
         set: "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, uid UUID NOT NULL); \
               UPDATE app_users SET deleted_at = NOW() WHERE id = '{o}'",
         undo: "UPDATE app_users SET deleted_at = NULL WHERE id = '{o}'; DROP TABLE cluster_access_grants",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
@@ -142,7 +136,6 @@ const SITUATIONS: [Situation; 16] = [
         set: "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, uid UUID NOT NULL); \
               UPDATE cluster_members SET role = '' WHERE cluster_id = '{c}' AND user_id = '{v}'",
         undo: "UPDATE cluster_members SET role = 'Viewer' WHERE cluster_id = '{c}' AND user_id = '{v}'; DROP TABLE cluster_access_grants",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
@@ -150,7 +143,6 @@ const SITUATIONS: [Situation; 16] = [
         set: "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
               INSERT INTO cluster_access_grants VALUES ('{c}', '{x}')",
         undo: DROP_GRANTS,
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
@@ -158,49 +150,42 @@ const SITUATIONS: [Situation; 16] = [
         set: "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL); \
               INSERT INTO cluster_access_grants VALUES ('{c}', '{x}'); UPDATE app_users SET deleted_at = NOW() WHERE id = '{o}'",
         undo: "UPDATE app_users SET deleted_at = NULL WHERE id = '{o}'; DROP TABLE cluster_access_grants",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
         label: "members-table-missing",
         set: "ALTER TABLE cluster_members RENAME TO qa_cm_gone",
         undo: "ALTER TABLE qa_cm_gone RENAME TO cluster_members",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
         label: "servers-table-missing",
         set: "ALTER TABLE servers RENAME TO qa_servers_gone",
         undo: "ALTER TABLE qa_servers_gone RENAME TO servers",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
         label: "clusters-table-missing",
         set: "ALTER TABLE clusters RENAME TO qa_clusters_gone",
         undo: "ALTER TABLE qa_clusters_gone RENAME TO clusters",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
         label: "maker-deleted-at-infinity",
         set: "UPDATE app_users SET deleted_at = 'infinity'::timestamptz WHERE id = '{o}'",
         undo: "UPDATE app_users SET deleted_at = NULL WHERE id = '{o}'",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
         label: "maker-blocked-at-infinity",
         set: "UPDATE app_users SET blocked_at = 'infinity'::timestamptz WHERE id = '{o}'",
         undo: "UPDATE app_users SET blocked_at = NULL WHERE id = '{o}'",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
         label: "maker-deleted-and-the-viewer-is-the-maker",
         set: "UPDATE clusters SET owner_id = '{v}' WHERE id = '{c}'; UPDATE app_users SET deleted_at = NOW() WHERE id = '{v}'",
         undo: "UPDATE app_users SET deleted_at = NULL WHERE id = '{v}'; UPDATE clusters SET owner_id = '{o}' WHERE id = '{c}'",
-        path_cluster: "c",
         path_server: "s",
     },
     Situation {
@@ -209,7 +194,6 @@ const SITUATIONS: [Situation; 16] = [
               CREATE TEMP TABLE qa_saved_member AS SELECT * FROM cluster_members WHERE cluster_id = '{c}' AND user_id = '{v}'; \
               DELETE FROM cluster_members WHERE cluster_id = '{c}' AND user_id = '{v}'",
         undo: "INSERT INTO cluster_members SELECT * FROM qa_saved_member; DROP TABLE qa_saved_member; DROP TABLE cluster_access_grants",
-        path_cluster: "c",
         path_server: "s",
     },
     // LAST: nothing puts a deleted server back
@@ -217,7 +201,6 @@ const SITUATIONS: [Situation; 16] = [
         label: "server-deleted",
         set: "DELETE FROM servers WHERE id = '{s}'",
         undo: "",
-        path_cluster: "c",
         path_server: "s",
     },
 ];
