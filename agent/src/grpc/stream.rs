@@ -9,27 +9,42 @@ use super::proto::{
     agent_control_client::AgentControlClient,
     agent_to_server, server_to_agent,
     AgentToServer, Hello,
-    CommandResult, ProcessWatch,
+    CommandResult,
 };
 use crate::config::AgentConfig;
-use crate::metrics;
 use crate::events;
 use crate::ports::command::{CommandExecutor, Outcome, SessionFrame};
+use crate::ports::config::ConfigStore;
 use crate::ports::metric::MetricSink;
+use crate::ports::platform::PlatformProbe;
+use crate::ports::registry::CollectorRegistry;
+use crate::ports::scheduler::Scheduler;
+use crate::sampling::LoopKnobs;
 
 pub async fn run_agent_loop(config: AgentConfig) -> Result<(), Box<dyn std::error::Error>> {
     // One attempt = the certificate check, then one stream to its end. The pacing between attempts
     // (VEZHA-250) lives in `reconnect`: a pure policy plus the loop with an injectable clock.
     let config = &config;
-    let attempt = || async move {
-        check_cert_renewal(config).await;
-        connect_once(&AgentConfig::data_dir(), |secret| {
-            run_stream(config, secret)
-        })
-        .await
+    // The probe of this host lives as long as the process: its library handles (the previous reading
+    // of the CPU, the interfaces) go on across a reconnect, as the process-wide handles they replace did.
+    let probe: Arc<dyn PlatformProbe> = Arc::new(crate::adapters::platform::HostProbe::native());
+    let attempt = || {
+        let probe = Arc::clone(&probe);
+        async move {
+            check_cert_renewal(config).await;
+            connect_once(&config_store().data_dir(), |secret| {
+                run_stream(config, secret, Arc::clone(&probe))
+            })
+            .await
+        }
     };
     let jitter = || rand::Rng::random::<f64>(&mut rand::rng());
     match super::reconnect::reconnect_loop(attempt, jitter).await {}
+}
+
+/// Where the agent keeps its files (the platform paths of `crate::config`).
+fn config_store() -> crate::adapters::config::FileConfigStore {
+    crate::adapters::config::FileConfigStore
 }
 
 /// One connection attempt as the loop makes it: `open` is one stream (the Hello signed with the
@@ -62,7 +77,7 @@ async fn try_renew_cert(config: &AgentConfig) -> Result<(), Box<dyn std::error::
     let api = super::client::EnrollmentApi { config };
     super::renewal::renewal_check(
         &api,
-        &AgentConfig::data_dir(),
+        &config_store().data_dir(),
         &config.server_id,
         crate::clock::unix_now(),
         std::time::Instant::now(),
@@ -230,6 +245,7 @@ const MAX_PROCESS_ENTRIES: u32 = 2000;
 async fn run_stream(
     config: &AgentConfig,
     hello_secret: super::renewal::HelloSecret,
+    probe: Arc<dyn PlatformProbe>,
 ) -> Result<super::reconnect::StreamEnd, Box<dyn std::error::Error>> {
     let ingress_url = if config.ingress_endpoint.is_empty() {
         &config.endpoint
@@ -265,7 +281,7 @@ async fn run_stream(
         &config.server_id,
         &session_id,
         &hello_secret,
-        &AgentConfig::data_dir(),
+        &config_store().data_dir(),
     );
 
     let hello = build_hello(
@@ -298,7 +314,7 @@ async fn run_stream(
     handle_welcome(
         &welcome,
         &hello_secret,
-        &AgentConfig::data_dir(),
+        &config_store().data_dir(),
         crate::clock::unix_now(),
     )?;
 
@@ -309,93 +325,29 @@ async fn run_stream(
         welcome.effective_license()
     );
 
-    // Shared TOPN size: updated by ConfigUpdate, read by telemetry loop
-    let initial_topn = welcome
-        .metric_config
-        .as_ref()
-        .map(|c| c.topn_size as u32)
-        .filter(|&v| v > 0)
-        .unwrap_or(config.topn_size as u32);
-    let shared_topn = Arc::new(AtomicU32::new(initial_topn));
-
-    // Shared process entry limit: 0 means "use default"
-    let initial_entry_limit = welcome
-        .metric_config
-        .as_ref()
-        .map(|c| c.process_entry_limit as u32)
-        .filter(|&v| v > 0)
-        .unwrap_or(200)
-        .min(MAX_PROCESS_ENTRIES);
-    let shared_entry_limit = Arc::new(AtomicU32::new(initial_entry_limit));
-
-    // Shared ingest mode: updated by PolicyUpdate, read by telemetry loop
-    let shared_ingest = Arc::new(AtomicI32::new(initial_ingest as i32));
-
-    // Shared watches: updated by ConfigUpdate, read by telemetry loop
-    let initial_watches = welcome
-        .metric_config
-        .as_ref()
-        .map(|c| c.watches.clone())
-        .unwrap_or_default();
-    let shared_watches: Arc<Mutex<Vec<ProcessWatch>>> =
-        Arc::new(Mutex::new(initial_watches));
-
-    // Shared favorite cmdline patterns: updated by ConfigUpdate
-    let initial_favorites = welcome
-        .metric_config
-        .as_ref()
-        .map(|c| c.favorite_cmdlines.clone())
-        .unwrap_or_default();
-    let shared_favorites: Arc<Mutex<Vec<String>>> =
-        Arc::new(Mutex::new(initial_favorites));
+    // The cells the telemetry loop reads and the message loop updates (ConfigUpdate, PolicyUpdate)
+    let knobs = initial_knobs(&welcome, config.topn_size as u32);
 
     // The handlers of every command family (terminal and VNC sessions, docker, forensics,
     // directory watches, file commands, upgrade) behind the CommandExecutor port
     let commands = crate::adapters::commands::build(tx.clone(), config.mcp_fs.clone());
 
-    // Create collector manager for on-demand collection
-    let collector_mgr = Arc::new(metrics::CollectorManager::new());
-
-    // Apply initial config (start all collectors by default)
-    if let Some(ref cfg) = welcome.metric_config {
-        collector_mgr.apply_active_collectors(&cfg.active_collectors);
-    } else {
-        // No config = start everything
-        collector_mgr.apply_active_collectors(&[]);
-    }
+    // The collectors of this stream, behind the Collector port, and which of them the backend wants
+    // (no config = start everything: an empty list)
+    let collectors = crate::adapters::collectors::native_registry(probe);
+    collectors.apply_features(&initial_features(&welcome));
 
     // Spawn telemetry/heartbeat sender
-    let shared_active_features: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(
-        welcome.metric_config.as_ref()
-            .map(|c| c.active_collectors.clone())
-            .unwrap_or_default(),
-    ));
-    let knobs = crate::sampling::LoopKnobs {
-        topn: Arc::clone(&shared_topn),
-        ingest: Arc::clone(&shared_ingest),
-        watches: Arc::clone(&shared_watches),
-        entry_limit: Arc::clone(&shared_entry_limit),
-        favorites: Arc::clone(&shared_favorites),
-        features: Arc::clone(&shared_active_features),
-    };
     let sink: Arc<dyn MetricSink> = Arc::new(crate::adapters::sink::ChannelSink::new(tx.clone()));
     tokio::spawn(crate::sampling::run(
         sink,
         config.server_id.clone(),
         session_id.clone(),
-        knobs,
-        |request| {
-            metrics::collect_telemetry_sample(
-                request.server_id,
-                request.session_id,
-                request.seq,
-                request.topn,
-                request.watches,
-                request.entry_limit,
-                request.favorites,
-                request.features,
-            )
-        },
+        knobs.clone(),
+        Scheduler::new(
+            Arc::clone(&collectors),
+            Arc::new(crate::adapters::scheduling::MonotonicClock::new()),
+        ),
     ));
 
     // Spawn event watcher
@@ -408,22 +360,62 @@ async fn run_stream(
 
     // The file commands follow `agent.toml` as it is now, never wider than the configuration this
     // agent started with (VEZHA-25 A2, R3), and the host roots are pinned (VEZHA-25 QA-F1)
-    crate::adapters::commands::fs::arm(&config.mcp_fs, AgentConfig::active_config_path());
+    crate::adapters::commands::fs::arm(&config.mcp_fs, config_store().config_path());
     serve_messages(
         &mut stream,
         StreamSession {
             tx,
             commands,
-            shared_topn,
-            shared_entry_limit,
-            shared_ingest,
-            shared_watches,
-            shared_favorites,
-            shared_active_features,
-            collector_mgr,
+            knobs,
+            collectors,
         },
     )
     .await
+}
+
+/// The cells the telemetry loop reads and the message loop writes, as the Welcome sets them: the
+/// top-N size (the agent's own setting when the backend sends none), the process entry limit (0 or
+/// none: 200, never above `MAX_PROCESS_ENTRIES`), the ingest mode, the watches and the favourite
+/// command lines. A function of its own so that the wiring of each cell is a test (QA of VEZHA-208 S0,
+/// F-3: a swapped cell was not caught by any test).
+fn initial_knobs(welcome: &super::proto::Welcome, configured_topn: u32) -> LoopKnobs {
+    let metric_config = welcome.metric_config.as_ref();
+    // Shared TOPN size: updated by ConfigUpdate, read by telemetry loop
+    let topn = metric_config
+        .map(|c| c.topn_size as u32)
+        .filter(|&v| v > 0)
+        .unwrap_or(configured_topn);
+    // Shared process entry limit: 0 means "use default"
+    let entry_limit = metric_config
+        .map(|c| c.process_entry_limit as u32)
+        .filter(|&v| v > 0)
+        .unwrap_or(200)
+        .min(MAX_PROCESS_ENTRIES);
+    LoopKnobs {
+        topn: Arc::new(AtomicU32::new(topn)),
+        // Shared ingest mode: updated by PolicyUpdate, read by telemetry loop
+        ingest: Arc::new(AtomicI32::new(welcome.ingest_mode() as i32)),
+        // Shared watches: updated by ConfigUpdate, read by telemetry loop
+        watches: Arc::new(Mutex::new(
+            metric_config.map(|c| c.watches.clone()).unwrap_or_default(),
+        )),
+        entry_limit: Arc::new(AtomicU32::new(entry_limit)),
+        // Shared favorite cmdline patterns: updated by ConfigUpdate
+        favorites: Arc::new(Mutex::new(
+            metric_config
+                .map(|c| c.favorite_cmdlines.clone())
+                .unwrap_or_default(),
+        )),
+    }
+}
+
+/// The collection features the Welcome asks for; none (or no config) = every collector.
+fn initial_features(welcome: &super::proto::Welcome) -> Vec<i32> {
+    welcome
+        .metric_config
+        .as_ref()
+        .map(|c| c.active_collectors.clone())
+        .unwrap_or_default()
 }
 
 /// What the message loop of one stream works on: everything `run_stream` set up before it.
@@ -431,13 +423,21 @@ struct StreamSession {
     tx: mpsc::Sender<AgentToServer>,
     /// Where the commands and the session frames of the backend go (the handlers of every family).
     commands: Arc<dyn CommandExecutor>,
-    shared_topn: Arc<AtomicU32>,
-    shared_entry_limit: Arc<AtomicU32>,
-    shared_ingest: Arc<AtomicI32>,
-    shared_watches: Arc<Mutex<Vec<ProcessWatch>>>,
-    shared_favorites: Arc<Mutex<Vec<String>>>,
-    shared_active_features: Arc<Mutex<Vec<i32>>>,
-    collector_mgr: Arc<metrics::CollectorManager>,
+    /// The cells shared with the telemetry loop.
+    knobs: LoopKnobs,
+    /// The collectors of the stream: a ConfigUpdate switches them on and off.
+    collectors: Arc<CollectorRegistry>,
+}
+
+/// Switches every collector off when the message loop of a stream ends, however it ends (the end of
+/// the stream, an error, the future being dropped): a stream that is over must not leave collector
+/// threads behind (what dropping the old `CollectorManager` did).
+struct StopCollectors(Arc<CollectorRegistry>);
+
+impl Drop for StopCollectors {
+    fn drop(&mut self) {
+        self.0.disable_all();
+    }
 }
 
 /// Process the server-to-agent messages of one stream until it ends. Generic over the message
@@ -453,14 +453,10 @@ where
     let StreamSession {
         tx,
         commands,
-        shared_topn,
-        shared_entry_limit,
-        shared_ingest,
-        shared_watches,
-        shared_favorites,
-        shared_active_features,
-        collector_mgr,
+        knobs,
+        collectors,
     } = session;
+    let _stop_collectors = StopCollectors(Arc::clone(&collectors));
 
     // Process server-to-agent messages
     while let Some(msg) = tokio_stream::StreamExt::next(stream).await.transpose()? {
@@ -468,29 +464,29 @@ where
             Some(server_to_agent::Payload::PolicyUpdate(update)) => {
                 let new_mode = update.ingest_mode();
                 tracing::info!("Policy update: ingest_mode={:?}", new_mode);
-                shared_ingest.store(new_mode as i32, Ordering::Relaxed);
+                knobs.ingest.store(new_mode as i32, Ordering::Relaxed);
             }
             Some(server_to_agent::Payload::ConfigUpdate(update)) => {
                 tracing::info!("Config update received");
                 if let Some(cfg) = update.metric_config {
                     let new_topn = cfg.topn_size as u32;
                     tracing::info!("TOPN size updated: {}", new_topn);
-                    shared_topn.store(new_topn, Ordering::Relaxed);
+                    knobs.topn.store(new_topn, Ordering::Relaxed);
 
                     let new_limit = (cfg.process_entry_limit as u32).min(MAX_PROCESS_ENTRIES);
-                    shared_entry_limit.store(new_limit, Ordering::Relaxed);
+                    knobs.entry_limit.store(new_limit, Ordering::Relaxed);
                     tracing::info!("Process entry limit updated: {}", new_limit);
 
                     let watch_count = cfg.watches.len();
                     {
-                        let mut guard = shared_watches.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = knobs.watches.lock().unwrap_or_else(|e| e.into_inner());
                         *guard = cfg.watches;
                     }
                     tracing::info!("Watches updated: {} active", watch_count);
 
                     let fav_count = cfg.favorite_cmdlines.len();
                     {
-                        let mut guard = shared_favorites.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = knobs.favorites.lock().unwrap_or_else(|e| e.into_inner());
                         *guard = cfg.favorite_cmdlines;
                     }
                     tracing::info!("Favorite cmdlines updated: {} patterns", fav_count);
@@ -500,12 +496,7 @@ where
                         "Active collectors updated: {:?}",
                         cfg.active_collectors,
                     );
-                    collector_mgr.apply_active_collectors(&cfg.active_collectors);
-                    {
-                        let mut guard = shared_active_features.lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *guard = cfg.active_collectors;
-                    }
+                    collectors.apply_features(&cfg.active_collectors);
                 }
             }
             Some(server_to_agent::Payload::Command(cmd)) => {
@@ -743,3 +734,6 @@ mod dispatch_golden_tests;
 
 #[cfg(test)]
 mod qa_probe_tests;
+
+#[cfg(test)]
+mod knobs_tests;

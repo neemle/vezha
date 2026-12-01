@@ -1,23 +1,37 @@
 //! Characterization of the telemetry sample the agent produces (VEZHA-208 S1, written BEFORE the
-//! collectors were moved behind a port, and run green on the unchanged tree of S0).
+//! collectors were moved behind a port, and run green on the unchanged tree of S0; it lived in
+//! `metrics/golden_tests.rs` then).
 //!
 //! What is pinned: which metric keys a sample carries and in which order, their labels and units,
 //! what each `CollectionFeature` switches on and off (in the sample and in the background
 //! collectors), how the process / container / service / web data of the caches is turned into the
 //! fields of the sample (top-N, watches, favourites, the entry limit, the web-stats metric points),
-//! and which collectors run for which feature list (`apply_active_collectors`).
+//! and which collectors run for which feature list (the old `apply_active_collectors`).
 //!
 //! The file is written against a seam of its own (`Rig`, `take`, `seed_*`): the only code here that
 //! names the production API. When S1 moved the collectors behind the registry only the seam was
-//! rewritten, the assertions below it were not touched.
+//! rewritten (and the one test of the background cadences, which now reads constants instead of the
+//! text of the old module); every other assertion below it is the one that ran on the old tree.
 //!
 //! The host-dependent facts (the cores, the memory total) are read from the procfs of the machine
 //! the test runs on and compared to what the agent reports: the sample is not compared to a number
-//! that the test made up. The tests share process-wide state (the caches), so they take `SERIAL`.
+//! that the test made up. The tests take `SERIAL` (the discovery flags are still process-wide).
 
-use super::*;
-use crate::grpc::proto::{ProcessGroupSample, ProcessWatch, WebServerDiscovery};
-use crate::wire::{StreamWebEntry, WebStatsEntry};
+use super::{process, services, NativeSet};
+use crate::adapters::platform::HostProbe;
+use crate::metrics::streamweb;
+use crate::ports::collector::{CollectCtx, Collector, CollectorSpec, Platform, Samples};
+use crate::ports::doubles::FakeClock;
+use crate::ports::registry::CollectorRegistry;
+use crate::ports::scheduler::Scheduler;
+use crate::sampling::assemble;
+use crate::wire::{
+    CollectionFeature, ContainerInfo, MetricPoint, ProcessEntry, ProcessGroupSample, ProcessWatch,
+    ServiceInfo, StreamWebEntry, TelemetrySample, WebServerDiscovery, WebStatsEntry,
+};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -27,8 +41,23 @@ static SERIAL: AsyncMutex<()> = AsyncMutex::const_new(());
 // The seam: everything that names the collectors' API.
 // ---------------------------------------------------------------------------------------------
 
+/// A collector as the registry sees it, told nothing: its background workers do not start, so a test
+/// can seed the caches and read them back through the sample.
+struct Quiet(Arc<dyn Collector>);
+
+impl Collector for Quiet {
+    fn describe(&self) -> CollectorSpec {
+        self.0.describe()
+    }
+
+    fn collect(&self, ctx: &CollectCtx) -> Samples {
+        self.0.collect(ctx)
+    }
+}
+
 struct Rig {
-    mgr: CollectorManager,
+    set: NativeSet,
+    registry: Arc<CollectorRegistry>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -56,46 +85,62 @@ const ALL: Running = Running {
 };
 
 impl Rig {
+    /// The native collectors in a registry, told nothing (see `Quiet`).
     fn new() -> Self {
-        Self {
-            mgr: CollectorManager::new(),
+        Self::build(true)
+    }
+
+    /// The native collectors in a registry that starts their workers, as in a stream.
+    fn live() -> Self {
+        Self::build(false)
+    }
+
+    fn build(quiet: bool) -> Self {
+        let set = NativeSet::new(Arc::new(HostProbe::native()));
+        let registry = Arc::new(CollectorRegistry::new(Platform::current()));
+        for collector in set.collectors() {
+            if quiet {
+                registry.register(Arc::new(Quiet(collector)));
+            } else {
+                registry.register(collector);
+            }
         }
+        Self { set, registry }
     }
 
     fn apply(&self, features: &[i32]) {
-        self.mgr.apply_active_collectors(features);
+        self.registry.apply_features(features);
     }
 
     fn running(&self) -> Running {
+        let (processes, docker) = self.set.processes.is_running();
         Running {
-            processes: self.mgr.process_running.load(Ordering::Relaxed),
-            docker: self.mgr.docker_running.load(Ordering::Relaxed),
-            containers: self.mgr.container_running.load(Ordering::Relaxed),
-            services: self.mgr.service_running.load(Ordering::Relaxed),
-            web: self.mgr.web_stats_flag_guard().load(Ordering::Relaxed),
+            processes,
+            docker,
+            containers: self.set.containers.is_running(),
+            services: self.set.services.is_running(),
+            web: self.set.web_stats.run_flag().load(Ordering::Relaxed),
         }
     }
 
     /// Drop the rig and say what was still running.
     fn running_after_drop(self) -> Running {
-        let flags = (
-            self.mgr.process_running.clone(),
-            self.mgr.docker_running.clone(),
-            self.mgr.container_running.clone(),
-            self.mgr.service_running.clone(),
-            self.mgr.web_stats_flag_guard().clone(),
-        );
-        drop(self);
+        let Rig { set, registry } = self;
+        let web_flag = set.web_stats.run_flag();
+        drop(registry);
+        let (processes, docker) = set.processes.is_running();
         Running {
-            processes: flags.0.load(Ordering::Relaxed),
-            docker: flags.1.load(Ordering::Relaxed),
-            containers: flags.2.load(Ordering::Relaxed),
-            services: flags.3.load(Ordering::Relaxed),
-            web: flags.4.load(Ordering::Relaxed),
+            processes,
+            docker,
+            containers: set.containers.is_running(),
+            services: set.services.is_running(),
+            web: web_flag.load(Ordering::Relaxed),
         }
     }
 
-    /// One sample, the way the loop asks for it.
+    /// One sample, the way the loop asks for it: the registry decides which collectors are on, the
+    /// scheduler (on a clock that stands still, so every enabled collector is due) lists them, they
+    /// are run in line and the outputs assembled.
     fn take_with(
         &self,
         features: &[i32],
@@ -104,16 +149,20 @@ impl Rig {
         entry_limit: usize,
         favorites: &[String],
     ) -> TelemetrySample {
-        collect_telemetry_sample(
-            "srv",
-            "sess",
-            7,
+        self.registry.apply_features(features);
+        let mut scheduler = Scheduler::new(self.registry.clone(), Arc::new(FakeClock::new()));
+        let ctx = CollectCtx {
+            seq: 7,
             topn,
-            watches,
             entry_limit,
-            favorites,
-            features,
-        )
+            watches: watches.to_vec(),
+            favorites: favorites.to_vec(),
+        };
+        let mut samples = Samples::default();
+        for due in scheduler.due() {
+            samples.merge(due.collector.collect(&ctx));
+        }
+        assemble("srv", "sess", 7, samples)
     }
 
     fn take(&self, features: &[i32]) -> TelemetrySample {
@@ -121,25 +170,25 @@ impl Rig {
     }
 
     fn seed_host_groups(&self, groups: Vec<ProcessGroupSample>) {
-        *HOST_PROCESS_CACHE.lock().unwrap() = groups;
+        *self.set.processes.caches().0.lock().unwrap() = groups;
     }
     fn seed_docker_groups(&self, groups: Vec<ProcessGroupSample>) {
-        *DOCKER_PROCESS_CACHE.lock().unwrap() = groups;
+        *self.set.processes.caches().1.lock().unwrap() = groups;
     }
     fn seed_entries(&self, entries: Vec<ProcessEntry>) {
-        *HOST_PROCESS_ENTRY_CACHE.lock().unwrap() = entries;
+        *self.set.processes.caches().2.lock().unwrap() = entries;
     }
     fn seed_containers(&self, containers: Vec<ContainerInfo>) {
-        *CONTAINER_INFO_CACHE.lock().unwrap() = containers;
+        *self.set.containers.cache().lock().unwrap() = containers;
     }
     fn seed_services(&self, services: Vec<ServiceInfo>) {
-        *SERVICE_INFO_CACHE.lock().unwrap() = services;
+        *self.set.services.cache().lock().unwrap() = services;
     }
     fn seed_web_stats(&self, entries: Vec<WebStatsEntry>) {
-        *webstats::WEB_STATS_CACHE.lock().unwrap() = entries;
+        *self.set.web_stats.web_stats_cache().lock().unwrap() = entries;
     }
     fn seed_stream_web(&self, entries: Vec<StreamWebEntry>) {
-        *streamweb::STREAM_WEB_SNAPSHOTS.lock().unwrap() = entries;
+        *self.set.web_stats.stream_web_cache().lock().unwrap() = entries;
     }
     fn seed_discovery(&self, discovery: Option<WebServerDiscovery>) {
         *streamweb::STREAM_WEB_DISCOVERY.lock().unwrap() = discovery;
@@ -151,15 +200,17 @@ impl Rig {
     /// Everything the caches hold, as counts: (host groups, docker groups, entries, containers,
     /// services, web stats, stream web).
     fn cache_sizes(&self) -> [usize; 7] {
-        [
-            HOST_PROCESS_CACHE.lock().unwrap().len(),
-            DOCKER_PROCESS_CACHE.lock().unwrap().len(),
-            HOST_PROCESS_ENTRY_CACHE.lock().unwrap().len(),
-            CONTAINER_INFO_CACHE.lock().unwrap().len(),
-            SERVICE_INFO_CACHE.lock().unwrap().len(),
-            webstats::WEB_STATS_CACHE.lock().unwrap().len(),
-            streamweb::STREAM_WEB_SNAPSHOTS.lock().unwrap().len(),
-        ]
+        let (host, docker, entries) = self.set.processes.caches();
+        let (host, docker, entries) = (
+            host.lock().unwrap().len(),
+            docker.lock().unwrap().len(),
+            entries.lock().unwrap().len(),
+        );
+        let containers = self.set.containers.cache().lock().unwrap().len();
+        let services = self.set.services.cache().lock().unwrap().len();
+        let web = self.set.web_stats.web_stats_cache().lock().unwrap().len();
+        let stream_web = self.set.web_stats.stream_web_cache().lock().unwrap().len();
+        [host, docker, entries, containers, services, web, stream_web]
     }
 }
 
@@ -561,9 +612,9 @@ fn seed_process_world(rig: &Rig) {
     }]);
 }
 
-/// Seed the world and take a sample at once. The old collectors keep process-wide caches and the
-/// threads of a collector that was stopped clear them when they wake (up to a minute later), so a
-/// test seeds right before it reads and never lets a slow collector run in between.
+/// Seed the world and take a sample at once. (On the old tree the caches were process-wide and the
+/// threads of a collector that had been stopped cleared them when they woke, up to a minute later, so
+/// a test seeded right before it read; the caches belong to the rig now, the habit stayed.)
 fn take_world(
     rig: &Rig,
     features: &[i32],
@@ -819,7 +870,7 @@ async fn stream_web_and_its_discovery_are_read_whatever_the_features_are() {
 #[tokio::test]
 async fn the_collectors_run_for_the_features_in_the_list_and_an_empty_list_runs_them_all() {
     let _serial = SERIAL.lock().await;
-    let rig = Rig::new();
+    let rig = Rig::live();
     assert_eq!(rig.running(), NONE);
 
     rig.apply(&[]);
@@ -877,7 +928,7 @@ async fn the_collectors_run_for_the_features_in_the_list_and_an_empty_list_runs_
 #[tokio::test]
 async fn stopping_a_collector_empties_its_cache_and_the_discovery_stays() {
     let _serial = SERIAL.lock().await;
-    let rig = Rig::new();
+    let rig = Rig::live();
     clear_caches(&rig);
     rig.apply(&[]);
     // the first rounds of the live collectors are over before the caches are filled by the test
@@ -912,40 +963,37 @@ async fn stopping_a_collector_empties_its_cache_and_the_discovery_stays() {
     clear_caches(&Rig::new());
 }
 
-/// The cadences and limits of the background collectors, read from the code (a refresh period is
-/// not observable without waiting for it): host processes every 2 s (a fresh `System` every 30th
-/// round, 500 entries), docker groups and container infos every 2 s with a 5 s budget, services
-/// every 10 s, the web collectors every 500 ms / 60 s.
+/// The cadences and limits of the background collectors (a refresh period is not observable without
+/// waiting for it): host processes every 2 s (a fresh `System` every 30th round, 500 entries), docker
+/// groups and container infos every 2 s with a 5 s budget, services every 10 s. On the old tree this
+/// test counted the literals in the text of `metrics/mod.rs`; the constants have names now, and
+/// the values are the same.
 #[test]
 fn the_background_cadences_are_the_ones_of_the_old_collectors() {
-    let text = include_str!("mod.rs");
-    let production = text.split("#[cfg(test)]").next().unwrap();
-    let count = |needle: &str| production.matches(needle).count();
     assert_eq!(
-        count("std::thread::sleep(Duration::from_secs(2))"),
-        1,
+        process::HOST_REFRESH,
+        Duration::from_secs(2),
         "host process period"
     );
     assert_eq!(
-        count("tokio::time::sleep(Duration::from_secs(2))"),
-        2,
-        "docker periods"
+        process::DOCKER_REFRESH,
+        Duration::from_secs(2),
+        "docker period"
     );
-    assert_eq!(count("Duration::from_millis(5000)"), 2, "docker budgets");
     assert_eq!(
-        count("std::thread::sleep(Duration::from_secs(10))"),
-        1,
+        process::DOCKER_BUDGET,
+        Duration::from_millis(5000),
+        "docker budget"
+    );
+    assert_eq!(
+        services::SERVICES_REFRESH,
+        Duration::from_secs(10),
         "service period"
     );
     assert_eq!(
-        count("cycle % 30 == 0"),
-        1,
+        process::FULL_REFRESH_EVERY,
+        30,
         "a fresh System every 30th round"
     );
-    assert_eq!(count("let max_entries = 500_usize;"), 1, "entries kept");
-    assert_eq!(
-        count("let refresh_secs = 2.0_f64;"),
-        1,
-        "refresh seconds of the io rate"
-    );
+    assert_eq!(process::MAX_ENTRIES, 500, "entries kept");
 }
