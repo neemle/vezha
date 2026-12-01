@@ -60,7 +60,9 @@ check() {
   run
   if [ "$want" = green ]; then
     if [ "$rc" -eq 0 ]; then echo "ok   green: $name"; else echo "FAIL green: $name (exit $rc): $(printf '%s' "$out" | head -n 3)"; fail=$((fail + 1)); fi
-  elif [ "$rc" -eq 1 ] && { [ -z "$needle" ] || printf '%s' "$out" | grep -qF -- "$needle"; }; then
+  # (a here-string, not `printf | grep -q`: under pipefail `grep -q` leaves at the first match and the printf that is still writing the
+  # second line gets SIGPIPE, which failed one case in about 3000 matches, QA F-10 of VEZHA-208 S0)
+  elif [ "$rc" -eq 1 ] && { [ -z "$needle" ] || grep -qF -- "$needle" <<<"$out"; }; then
     echo "ok   red:   $name"
   else
     echo "FAIL red:   $name (exit $rc, needle '$needle'): $(printf '%s' "$out" | head -n 3)"
@@ -173,6 +175,55 @@ reset; plant grpc/stream.rs '#[cfg(test)]
 mod tests_that_name_a_subsystem;'; check "harmless: tests are in stream/*.rs, not scanned as production" green
 # a subsystem named from a stream/ test file is not stream.rs production
 reset; mkdir -p "$src/grpc/stream"; printf 'use crate::process::docker;\nuse crate::vnc::VncManager;\n' >"$src/grpc/stream/dispatch_tests.rs"; check "harmless: a test file under stream/ names subsystems" green
+
+# ── the QA round (VEZHA-208 S0 QA, F-9): shapes that were not seen before the scanner was made a character scanner and the glob, ──
+# ── `super` of a mod.rs, brace-net, `use tonic as`, cfg_attr(path) and symlink rules were added ────────────────────────────────────
+# a `//` or `/*` inside a string literal is part of the string, not a comment that hides the rest of the line or of the file
+reset; plant ports/command.rs 'fn f() { let _u = "http://x"; let _g = crate::process::docker::docker_logs; }'; check "QA: a // in a string, then a banned path on the same line (ports)" red "rule 2"
+reset; plant adapters/commands/docker.rs 'fn f() { let _u = "http://x"; let _g = crate::grpc::reconnect::StreamEnd::Closed; }'; check "QA: a // in a string, then crate::grpc (adapters)" red "rule 3"
+reset; plant grpc/stream.rs 'fn f() { let _u = "http://x"; let _g = crate::process::docker::docker_logs; }'; check "QA: a // in a string, then a subsystem (stream.rs)" red "rule 4"
+reset; plant ports/command.rs 'fn f() { let _s = "/*"; }
+use crate::process::docker;
+static X: u8 = 1;'; check "QA: a \"/*\" string does not swallow the lines after it (ports)" red "rule 2"
+reset; plant adapters/commands/docker.rs 'fn f() { let _s = "/*"; }
+use crate::grpc::reconnect::StreamEnd;'; check "QA: a \"/*\" string does not swallow the lines after it (adapters)" red "rule 3"
+reset; plant grpc/stream.rs 'fn f() { let _s = "/*"; }
+use crate::process::docker;'; check "QA: a \"/*\" string does not swallow the lines after it (stream.rs)" red "rule 4"
+reset; plant adapters/commands/docker.rs 'fn f() { let _r = r#"//"#; let _g = crate::grpc::reconnect::StreamEnd::Closed; }'; check "QA: a raw string with //, then crate::grpc" red "rule 3"
+reset; plant adapters/commands/docker.rs 'fn f() { let _c = '"'"'"'"'"'; let _g = crate::grpc::reconnect::StreamEnd::Closed; }'; check "QA: a char literal of a double quote does not open a string" red "rule 3"
+# the glob import and `super` of a mod.rs (the crate root there)
+reset; plant ports/command.rs 'use crate::*;
+fn f() { let _ = process::docker::docker_logs; }'; check "QA: use crate::* in ports/" red "glob import"
+reset; plant adapters/commands/docker.rs 'use crate::*;
+fn f() { let _ = grpc::reconnect::StreamEnd::Closed; }'; check "QA: use crate::* in an adapter" red "glob import"
+reset; plant grpc/stream.rs 'use crate::*;
+fn f() { let _ = process::docker::docker_logs; }'; check "QA: use crate::* in stream.rs" red "glob import"
+reset; plant ports/mod.rs 'use super::process::docker;'; check "QA: ports/mod.rs reaches a subsystem by super::" red "crate root"
+reset; plant ports/mod.rs 'use super::*;'; check "QA: ports/mod.rs glob-imports super" red "crate root"
+reset; plant adapters/mod.rs 'use super::grpc::reconnect::StreamEnd;'; check "QA: adapters/mod.rs reaches grpc by super::" red "rule 3"
+reset; plant adapters/mod.rs 'use super::*;'; check "QA: adapters/mod.rs glob-imports super" red "crate root"
+# network and transport types spelled in other ways
+reset; plant ports/command.rs 'use tokio::{net::TcpStream, sync::mpsc};'; check "QA: tokio::{net::..} in ports/" red "transport or network"
+reset; plant ports/command.rs 'use std::{collections::HashMap, net::IpAddr};'; check "QA: std::{.., net::..} in ports/" red "transport or network"
+reset; plant ports/command.rs 'use tonic as t;'; check "QA: use tonic as t in ports/" red "transport or network"
+# a module pulled in by a path attribute behind cfg_attr, and a symlinked file
+reset; plant ports/mod.rs '#[cfg_attr(all(), path = "../grpc/reconnect.rs")]
+mod g;'; check "QA: cfg_attr(path) in ports/" red "#[path]"
+reset; plant adapters/mod.rs '#[cfg_attr(all(), path = "../grpc/reconnect.rs")]
+mod g;'; check "QA: cfg_attr(path) in adapters/" red "rule 3"
+reset; plant grpc/stream.rs '#[path = "../process/docker.rs"]
+mod d;'; check "QA: #[path] in stream.rs production" red "rule 4"
+reset; printf 'use crate::process::docker;\n' >"$src/leak.rs"; ln -s ../leak.rs "$src/ports/leak.rs"; check "QA: a symlinked file in ports/ is scanned" red "ports/leak.rs"
+# harmless: what the scanner must still not mind
+reset; plant ports/command.rs 'const URL: &str = "http://example.test/*glob*/ crate::grpc";'; check "QA harmless: // and /* in a string, with a banned path in it" green
+reset; plant ports/command.rs 'const RAW: &str = r#"crate::grpc::proto "quoted" tonic::Status static"#;'; check "QA harmless: a raw string with quotes and banned words" green
+reset; plant ports/command.rs 'const Q: char = '"'"'"'"'"'; const L: &str = "crate::grpc";'; check "QA harmless: a double-quote char literal, then a string" green
+reset; plant ports/command.rs 'const Q: char = '"'"'\'"'"''"'"'; const L: &str = "crate::grpc";'; check "QA harmless: an escaped single-quote char literal, then a string" green
+reset; plant ports/command.rs '/* outer /* inner crate::grpc */ still a comment crate::process */'; check "QA harmless: a nested block comment" green
+reset; plant ports/command.rs 'const MULTI: &str = "first line
+crate::grpc::proto and tonic::Status
+last line";'; check "QA harmless: a string that spans lines" green
+reset; plant adapters/commands/docker.rs 'fn f<'"'"'a>(x: &'"'"'a str) -> &'"'"'a str { x } // crate::grpc'; check "QA harmless: lifetimes are not char literals" green
 
 echo
 if [ "$fail" -ne 0 ]; then
