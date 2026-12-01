@@ -213,10 +213,20 @@ pub fn value_of(rows: &[(String, String, f64)], key: &str, labels: &str) -> Opti
         .map(|r| r.2)
 }
 
-#[derive(Clone)]
-pub struct LogBuf(pub Arc<Mutex<Vec<u8>>>);
+// ── capturing the logs of a test ─────────────────────────────────────────────────────────────────
+//
+// The log lines of a test are read from a subscriber scoped to the test's thread. Tracing caches
+// whether a callsite is wanted, and while the process holds a single dispatcher a test thread that
+// sets or drops its own recomputes that cache from ITS thread alone: a callsite could be switched
+// off under another test that was capturing (the loader test lost every line in 5 runs of 12, found
+// by the S2 dev). The agent's tests have one answer, written by VEZHA-165: the ONE global subscriber
+// of the test process (`grpc::renewal::tests::install_global_capture`) is installed first, so that
+// some dispatcher always wants INFO; a test installs no global of its own.
 
-impl std::io::Write for LogBuf {
+#[derive(Clone)]
+struct ScopedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for ScopedWriter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(b);
         Ok(b.len())
@@ -226,28 +236,39 @@ impl std::io::Write for LogBuf {
     }
 }
 
+/// The lines captured for a test.
+#[derive(Clone)]
+pub struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
 impl LogBuf {
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
     }
 }
 
-/// Log lines of this thread at INFO and above (what a default agent writes), until the guard is dropped.
-pub fn capture_logs() -> (tracing::subscriber::DefaultGuard, LogBuf) {
+/// Log lines of this thread at INFO and above (what a default agent writes).
+pub fn capture_logs() -> (LogGuard, LogBuf) {
     capture_logs_at(tracing::Level::INFO)
 }
 
-/// Log lines of this thread at `level` and above, libraries included.
-pub fn capture_logs_at(level: tracing::Level) -> (tracing::subscriber::DefaultGuard, LogBuf) {
-    let buf = LogBuf(Default::default());
-    let writer = buf.clone();
+/// Log lines of this thread at `level` and above, libraries included, until the guard is dropped.
+pub fn capture_logs_at(level: tracing::Level) -> (LogGuard, LogBuf) {
+    crate::grpc::renewal::tests::install_global_capture();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let writer = ScopedWriter(Arc::clone(&buf));
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_max_level(level)
         .with_writer(move || writer.clone())
         .finish();
-    (tracing::subscriber::set_default(subscriber), buf)
+    (
+        LogGuard(tracing::subscriber::set_default(subscriber)),
+        LogBuf(buf),
+    )
 }
+
+/// Keeps a scoped capture alive.
+pub struct LogGuard(#[allow(dead_code)] tracing::subscriber::DefaultGuard);
 
 /// A scrape definition: a gauge by room and a rate by status code.
 pub const SCRAPE_DEF: &str = r#"

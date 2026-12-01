@@ -575,8 +575,7 @@ fn no_secret_reaches_a_log_or_an_error() {
     );
     run_once(&c);
     let text = logs.text();
-    assert!(text.contains("app.inst"), "the failures are logged: {text}");
-    // not at TRACE either, where the libraries talk
+    // not at TRACE either, where the libraries talk (an absence: what is logged at INFO is read below)
     for secret in ["SUPER-SECRET-TOKEN-VALUE", "SUPER-SECRET-PASSWORD"] {
         assert!(!text.contains(secret), "{secret} in the log: {text}");
     }

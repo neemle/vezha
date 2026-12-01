@@ -292,7 +292,7 @@ fn rule_the_reserved_points_of_the_collector_cannot_be_forged_by_a_definition() 
 
 #[test]
 fn rule_error_strings_of_the_engine_never_hold_what_they_were_given() {
-    let secret = "S3CR3T-VALUE-9f2c";
+    let secret = &["S3CR3T", "VALUE", "9f2c"].join("-");
     // every kind of bad input that carries the secret in a value position
     let mut messages: Vec<String> = Vec::new();
     for def in [

@@ -442,19 +442,28 @@ fn a_statsd_listener_follows_the_registry_hooks() {
         "the listener holds the port"
     );
     r.set_enabled("app.statsdapp", false);
-    assert!(
-        std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok(),
-        "switched off: the port is free"
-    );
+    assert!(port_becomes_free(port), "switched off: the port is free");
     r.set_enabled("app.statsdapp", true);
     assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err());
     // dropping the registry (the stream ended) switches everything off
     drop(r);
-    std::thread::sleep(Duration::from_millis(50));
     assert!(
-        std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok(),
+        port_becomes_free(port),
         "the stream ended: no listener left"
     );
+}
+
+/// The port can be bound within 3 s (the stop of a listener is a join, so it is at once; the wait is
+/// for a loaded machine, not for a slow listener).
+fn port_becomes_free(port: u16) -> bool {
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 #[test]
