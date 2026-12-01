@@ -184,13 +184,13 @@ fn qa_a_directive_on_one_type_file_alone_reaches_only_its_events() {
     }
 }
 
-/// The release note lists the events of these files: one `warn!` in `hub_types.rs`, one in `tunnel_guard.rs`, none in
-/// `eviction.rs`; no `info!`, `error!`, `debug!` or `trace!`, no span, no `#[instrument]`, no `target:` override. A new event
-/// is a new line of the note.
+/// The release note lists the events of these files: three `warn!` in `hub_types.rs` (`PublishGate::run`, and since G1j
+/// step d1-rest the two of `publish_closed_batch`), one in `tunnel_guard.rs`, none in `eviction.rs`; no `info!`, `error!`,
+/// `debug!` or `trace!`, no span, no `#[instrument]`, no `target:` override. A new event is a new line of the note.
 #[test]
 fn qa_the_type_files_hold_the_two_events_of_the_release_note() {
     for (path, warns) in [
-        ("grpc_modes/hub_types.rs", 1),
+        ("grpc_modes/hub_types.rs", 3),
         ("grpc_modes/tunnel_guard.rs", 1),
         ("grpc_modes/eviction.rs", 0),
     ] {

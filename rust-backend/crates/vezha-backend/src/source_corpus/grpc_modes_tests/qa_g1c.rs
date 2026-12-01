@@ -516,7 +516,17 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
                 "SweptTunnels",
                 "TunnelOutVerdict",
                 "ClosedBatchInFlight",
+                // VEZHA-37 G1j (step d1-rest): the four items that waited for the O1b merge
+                "Registration",
+                "tunnel_out_requires_owner_from",
+                "log_session_id",
+                "publish_closed_batch",
             ],
+        ),
+        // VEZHA-37 G1j (step d1-rest): the fourth glob of the hub's types, `pub(crate) use cleanup::*;`
+        (
+            "grpc_modes/cleanup.rs",
+            vec!["StreamCleanup", "CleanupParts"],
         ),
         (
             "grpc_modes/eviction.rs",
@@ -550,7 +560,8 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
             );
         }
         let count = match child {
-            "grpc_modes/hub_types.rs" => 49,
+            "grpc_modes/hub_types.rs" => 53,
+            "grpc_modes/cleanup.rs" => 2,
             "grpc_modes/eviction.rs" => 5,
             _ => 3,
         };
@@ -895,11 +906,13 @@ fn qa_the_services_file_makes_no_event_but_the_five_calls_of_the_release_note() 
 
 /// The method files of the AgentHub cut (VEZHA-37 G1h): the `impl AgentHub` blocks of a group, no free item. The
 /// root re-exports none of them by a glob (there is no name to export): `mod hub_x;` and nothing else.
-const HUB_METHOD_FILES: [&str; 4] = [
+const HUB_METHOD_FILES: [&str; 6] = [
     "grpc_modes/hub_publish.rs",
     "grpc_modes/hub_ingest.rs",
     "grpc_modes/hub_commands.rs",
     "grpc_modes/hub_tunnels.rs",
+    "grpc_modes/hub_config.rs",
+    "grpc_modes/hub_registration.rs",
 ];
 
 /// The glob shadow guard above works from the names a glob-exported child defines. A method file defines NONE: its
@@ -957,12 +970,17 @@ fn qa_the_hub_ingest_file_makes_no_event() {
 
 /// The type files of step d1 (VEZHA-37 G1h): `hub_types.rs` holds ONE event, the `warn!` of `PublishGate::run` (`a publish
 /// held the agent stream for the whole bound`), `tunnel_guard.rs` ONE, the `warn!` of the `Drop` of `TunnelGuard`
-/// (`TunnelGuard dropped outside a tokio runtime; entry not removed`), `eviction.rs` none, in no other form.
+/// (`TunnelGuard dropped outside a tokio runtime; entry not removed`), `eviction.rs` none, in no other form. Since G1j
+/// (step d1-rest) `hub_types.rs` holds THREE: the two `warn!` of `publish_closed_batch` (the closed messages of an ended
+/// agent stream failed, or took too long) came with it, and the new `cleanup.rs` ONE, the `warn!` of the `Drop` of
+/// `StreamCleanup` (`agent stream task ended without its cleanup`). (The name is the one of G1h: a renamed test is a
+/// removed and an added one in the sorted list.)
 #[test]
 fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
-    assert_no_event_but_the_listed_calls("grpc_modes/hub_types.rs", 0, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_types.rs", 0, 3, 0, 0);
     assert_no_event_but_the_listed_calls("grpc_modes/tunnel_guard.rs", 0, 1, 0, 0);
     assert_no_event_but_the_listed_calls("grpc_modes/eviction.rs", 0, 0, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/cleanup.rs", 0, 1, 0, 0);
 }
 
 /// `hub_commands.rs` (step d4): the two `warn!` calls of the release note, no other event in any form: `agent stream
@@ -973,13 +991,115 @@ fn qa_the_hub_commands_file_makes_no_event_but_the_two_warnings_of_the_release_n
     assert_no_event_but_the_listed_calls("grpc_modes/hub_commands.rs", 0, 2, 0, 0);
 }
 
-/// `hub_tunnels.rs` (step d6a of the AgentHub cut, VEZHA-37 G1i): the free tunnels blocks (the live session counts, the
-/// remote session tracker, the test-only registry views and tunnel gates, `close_stalled_tunnel`) hold ONE event, the
-/// `warn!` of `close_stalled_tunnel` (`tunnel closed: its consumer did not read for the whole bound while its channel was
-/// full`), in no other form.
+/// `hub_tunnels.rs` (step d6a of the AgentHub cut, VEZHA-37 G1i, and d6b, G1j): the whole tunnels group holds twelve events,
+/// eleven `warn!` (the stalled close of d6a, the tunnel registered with no stream, the two refusals of an agent's tunnel
+/// frame, the five refusals of a `tunnel-out` message, the two drops of a `tunnel_data` frame) and one `debug!` (the
+/// frame that names no session of the agent), in no other form: the list is the release note of G1i and G1j. (The name
+/// is the one of G1i, kept: a renamed test is a removed and an added one in the sorted list.)
 #[test]
 fn qa_the_hub_tunnels_file_makes_no_event_but_the_one_warning_of_the_release_note() {
-    assert_no_event_but_the_listed_calls("grpc_modes/hub_tunnels.rs", 0, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_tunnels.rs", 0, 11, 0, 1);
+}
+
+/// `hub_registration.rs` (step d7 of the AgentHub cut, VEZHA-37 G1j): the registration group holds seven events, two
+/// `warn!` (the flap breaker's refusal to evict a stream that replaced a live one again within the window, in
+/// `register_relaying`, and the drop of the messages queued for a replaced stream whose channel stayed full, in
+/// `notify_replaced_stream`) and five `info!` (the registration with and without a replaced stream, the end of the stream that
+/// owned the server, the deregistration, the end of a replaced stream), in no other form. The two warnings have a runtime
+/// pin of their target (`qa_g1j_registration_target_tests`); the five `info!` are below the level of the process-wide
+/// warning capture and stand on the whole-call table below.
+#[test]
+fn qa_the_hub_registration_file_makes_no_event_but_the_seven_calls_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_registration.rs", 0, 2, 5, 0);
+    assert_events_keep_their_whole_call(
+        "grpc_modes/hub_registration.rs",
+        &[
+            (
+                "warn!",
+                "warn!( %server_id, generation, evictions_in_window = *evictions, window_secs = EVICTION_FLAP_WINDOW.as_secs(), \"..\", )",
+                "agent stream replaced a live one again within the flap window: NOT evicting it (two live processes with one server id?); the newer registration owns the server, the older stream stays open and its telemetry is refused",
+            ),
+            (
+                "info!",
+                "info!( %server_id, generation, replaced_generation = old, closed_tunnels, evicted = matches!(verdict, FlapVerdict::Evict), \"..\", )",
+                "agent registered in hub, replacing an older stream",
+            ),
+            (
+                "info!",
+                "info!(%server_id, generation, closed_tunnels, \"..\")",
+                "agent registered in hub",
+            ),
+            (
+                "warn!",
+                "warn!( %server_id, generation, timeout_secs = EVICTION_SEND_TIMEOUT.as_secs(), \"..\", )",
+                "the stream's channel stayed full: the messages queued for it (the stops of its sessions, the eviction notice) were dropped",
+            ),
+            (
+                "info!",
+                "info!( %server_id, generation, streams = orphans.len(), \"..\", )",
+                "the stream that owned the server ended: telling the streams the flap breaker refused to evict to reconnect",
+            ),
+            (
+                "info!",
+                "info!(%server_id, generation, closed_tunnels, \"..\")",
+                "agent deregistered from hub",
+            ),
+            (
+                "info!",
+                "info!( %server_id, generation, closed_tunnels, \"..\", )",
+                "agent stream ended after a newer stream replaced it (or after it was removed); the hub keeps the current registration",
+            ),
+        ],
+    );
+}
+
+/// VEZHA-37 G1j (step d1-rest): the three events that came with the items that waited for the O1b merge keep their WHOLE
+/// call, in the form of the tables above: the two `warn!` of `publish_closed_batch` (now in `hub_types.rs`) and the `warn!`
+/// of the `Drop` of `StreamCleanup` (now in `cleanup.rs`). The target of the cleanup's warning is pinned at runtime by
+/// `qa_g1j_cleanup_target_tests` (a guard dropped before its stream ended); the two closed-batch warnings need a NATS
+/// client that fails or stalls and stand on this table and on the file text test of `qa_g1h_types_target_tests`.
+#[test]
+fn qa_the_events_of_the_d1_rest_items_keep_their_whole_call() {
+    assert_events_keep_their_whole_call(
+        "grpc_modes/hub_types.rs",
+        &[
+            (
+                "warn!",
+                "warn!( %server_id, sessions = sessions.len(), \"..\", )",
+                "publishing the closed messages of an ended agent stream failed (NATS connection closed); the browser nodes of the rest give up on their own",
+            ),
+            (
+                "warn!",
+                "warn!( %server_id, sessions = sessions.len(), bound_secs = TUNNEL_CLOSED_PUBLISH_BOUND.as_secs(), \"..\", )",
+                "publishing the closed messages of an ended agent stream took too long; the browser nodes of the rest give up on their own",
+            ),
+        ],
+    );
+    assert_events_keep_their_whole_call(
+        "grpc_modes/cleanup.rs",
+        &[(
+            "warn!",
+            "warn!( %server_id, generation, \"..\", )",
+            "agent stream task ended without its cleanup (a panic, or the task was dropped): the drop guard runs it",
+        )],
+    );
+}
+
+/// `hub_config.rs` (step d5 of the AgentHub cut, VEZHA-37 G1j): the config group holds ONE event, the `info!` of
+/// `stop_nats_relay` (`NATS relay fully removed`), in no other form. It is below the level of the process-wide warning
+/// capture, so its target is pinned by the whole-call table of this file (a `target:` override changes the skeleton of the
+/// call) and not by a runtime pin.
+#[test]
+fn qa_the_hub_config_file_makes_no_event_but_the_one_info_of_the_release_note() {
+    assert_no_event_but_the_listed_calls("grpc_modes/hub_config.rs", 0, 0, 1, 0);
+    assert_events_keep_their_whole_call(
+        "grpc_modes/hub_config.rs",
+        &[(
+            "info!",
+            "info!(%server_id, \"..\")",
+            "NATS relay fully removed",
+        )],
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1203,18 +1323,117 @@ fn qa_the_moved_tunnel_warning_keeps_its_whole_call() {
     );
 }
 
+/// The events of `path` named in `events` (macro, skeleton, message), each found EXACTLY ONCE with its whole call: the
+/// fields in their order and the message to the last character (the skeleton and the evaluated message of `event_calls`
+/// are compared apart). One helper for every cut of the hub that moves events: a table is the release note of a cut.
+fn assert_events_keep_their_whole_call(path: &str, events: &[(&str, &str, &str)]) {
+    let files = grpc_modes_production_files();
+    let text = files
+        .iter()
+        .find(|(candidate, _)| *candidate == path)
+        .unwrap_or_else(|| panic!("the corpus holds {path}"))
+        .1;
+    for (mac, skeleton, message) in events {
+        let calls = event_calls(text, &format!("{mac}("));
+        let found = calls
+            .iter()
+            .filter(|(call_skeleton, call_message)| {
+                call_skeleton == skeleton && call_message == message
+            })
+            .count();
+        assert_eq!(
+            found, 1,
+            "{path} does not hold exactly one `{skeleton}` with the message {message:?}; its {mac} calls: {calls:#?}"
+        );
+    }
+}
+
+/// VEZHA-37 G1j (step d6b): the eleven events of the tunnels blocks that were appended to `hub_tunnels.rs` (the tunnel
+/// registered with no stream, the two refusals and the one `debug!` of an agent's tunnel frame, the five refusals of a
+/// `tunnel-out` message, the two drops of a `tunnel_data` frame) keep their WHOLE call, in the form of the five above. The
+/// runtime pin of their target is `qa_g1j_tunnels_target_tests`; the `debug!` has none (the process-wide capture is at
+/// WARN) and stands on this test and on the file text test of the pin file.
+#[test]
+fn qa_the_moved_tunnel_events_of_the_rest_of_the_group_keep_their_whole_call() {
+    assert_events_keep_their_whole_call(
+        "grpc_modes/hub_tunnels.rs",
+        &[
+            (
+                "warn!",
+                "warn!( %server_id, %session_id, \"..\", )",
+                "tunnel registered while no agent stream is registered for the server; not recorded",
+            ),
+            (
+                "warn!",
+                "warn!( %from_server_id, from_generation, session_generation = generation, kind, payload_len, suppressed, session_id = ?log_session_id(session_id), \"..\", )",
+                "tunnel frame from a stream that does not own the session; not published on NATS",
+            ),
+            (
+                "warn!",
+                "warn!( %from_server_id, owner = %owner, kind, payload_len, total, suppressed, session_id = ?log_session_id(session_id), \"..\", )",
+                "tunnel frame names a session of another server; not published on NATS",
+            ),
+            (
+                "debug!",
+                "debug!( %from_server_id, kind, payload_len, total, session_id = ?log_session_id(session_id), \"..\", )",
+                "tunnel frame names no session opened for this agent; not published on NATS",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out message with a malformed subject; not relayed to the browser",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out message names no owner and owners are required; not relayed to the browser",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, claimed_owner = %owner_id, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out message names another server than the session's; not relayed to the browser",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out message names an owner that is not a server id; not relayed to the browser",
+            ),
+            (
+                "warn!",
+                "warn!( %expected_server, payload_len, total, suppressed, \"..\", )",
+                "tunnel-out closed message names no owner; ignored (closing needs the owner)",
+            ),
+            (
+                "warn!",
+                "warn!( %session_id, %from_server_id, from_generation, session_generation = tunnel.generation, suppressed, \"..\", )",
+                "tunnel_data from a stream that does not own the session; dropping",
+            ),
+            (
+                "warn!",
+                "warn!( %session_id, %from_server_id, expected = %tunnel.server_id, suppressed, \"..\", )",
+                "tunnel_data from wrong server_id; dropping",
+            ),
+        ],
+    );
+}
+
 /// Every `warn!(..)` call of `text` as (its code with the string literals replaced by `".."` and the whitespace squeezed
 /// to one space, the evaluated text of its LAST string literal): the literals are read with their escapes left as
 /// written (only the continuation of a line is evaluated), the parentheses are matched outside literals.
 fn warn_calls(text: &str) -> Vec<(String, String)> {
+    event_calls(text, "warn!(")
+}
+
+/// [`warn_calls`] for any event macro (`opener` is the macro name, its `!` and the opening parenthesis: `debug!(`).
+fn event_calls(text: &str, opener: &str) -> Vec<(String, String)> {
     let chars: Vec<char> = text.chars().collect();
     let mut calls = Vec::new();
     let mut at = 0;
-    while let Some(found) = text[char_offset(&chars, at)..].find("warn!(") {
+    while let Some(found) = text[char_offset(&chars, at)..].find(opener) {
         let start = at + text[char_offset(&chars, at)..][..found].chars().count();
-        let mut i = start + "warn!(".chars().count();
+        let mut i = start + opener.chars().count();
         let mut depth = 1;
-        let mut code = String::from("warn!(");
+        let mut code = String::from(opener);
         let mut message = String::new();
         while depth > 0 && i < chars.len() {
             let c = chars[i];

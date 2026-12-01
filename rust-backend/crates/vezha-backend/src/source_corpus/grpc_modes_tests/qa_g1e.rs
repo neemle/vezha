@@ -465,20 +465,40 @@ fn qa_the_hub_commands_file_has_the_audited_members_and_visibility() {
     );
 }
 
-/// `grpc_modes/hub_tunnels.rs` (VEZHA-37 G1i, step d6a: the tunnels blocks that the O1b work does not touch): eleven
-/// methods in three `impl AgentHub` blocks. Two are the compiler's `pub(super)` words (`close_stalled_tunnel`, called by
-/// the tunnel delivery of the root twice, and the test-only `pass_tunnel_gate`, called by the root's tunnel steps and by
-/// `hub_commands.rs`), eight are `pub(crate)` exactly as they were in the root (the dashboard counters, the remote session
-/// tracker, and five `#[cfg(test)]` helpers: the registry views and the tunnel gate arming) and one stays private to the
-/// file: `count_live_sessions` (nothing outside the block calls it: no word was needed and none was added).
-/// The tunnels blocks 7 and 8 (`admit_tunnel_out`, `end_session_of_agent`, which O1b edits) join this file after the O1b
-/// merge: their methods and words are lines of this list then.
+/// `grpc_modes/hub_tunnels.rs` (VEZHA-37 G1i, step d6a: the tunnels blocks that the O1b work does not touch, and G1j, step
+/// d6b: the rest of the group, among them `admit_tunnel_out` and `end_session_of_agent`, which O1b edited): 32 methods in
+/// five `impl AgentHub` blocks. Two are the compiler's `pub(super)` words (`close_stalled_tunnel`, called by the tunnel
+/// delivery twice, and the test-only `pass_tunnel_gate`, called by the tunnel steps and by `hub_commands.rs`), 24 are
+/// `pub(crate)` and four `pub` exactly as they were in the root (the dashboard counters, the remote session tracker, the
+/// senders and registrations, the NATS session record, the relay gates, the input-mode notes, the send bound, and the
+/// `#[cfg(test)]` helpers) and two stay private to the file: `count_live_sessions` and `companions_with_queued_frames`
+/// (nothing outside the file calls them: no word was needed and none was added; d6b needed no compiler word at all).
 #[test]
 fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
     assert_hub_method_file(
         "grpc_modes/hub_tunnels.rs",
-        3,
+        5,
         &[
+            "pub async fn send_terminal_data(",
+            "pub async fn send_vnc_data(",
+            "pub async fn register_tunnel_guarded(",
+            "pub async fn register_tunnel_with_stop(",
+            "pub(crate) async fn record_nats_session(",
+            "pub(crate) async fn forget_nats_session(&self, server_id: Uuid, session_id: &str) {",
+            "pub(crate) async fn nats_session_count(&self) -> usize {",
+            "pub(crate) async fn route_agent_tunnel_frame(",
+            "pub(crate) fn admit_tunnel_out(",
+            "pub(crate) fn classify_tunnel_out(",
+            "pub(crate) fn set_tunnel_out_requires_owner(&self, required: bool) {",
+            "pub(crate) fn tunnel_relay_stats(&self) -> TunnelRelayStats {",
+            "pub(crate) async fn deliver_tunnel_data_from(",
+            "pub(crate) async fn note_input_mode(",
+            "pub(crate) async fn known_input_modes(",
+            "pub(crate) async fn forget_published_input_mode(&self, session_id: &str, server_id: Uuid) {",
+            "pub(crate) async fn deliver_tunnel_data(",
+            "pub(crate) async fn end_session_of_agent(",
+            "pub(crate) fn tunnel_send_timeout(&self) -> StdDuration {",
+            "pub(crate) fn set_tunnel_send_timeout(&self, bound: StdDuration) {",
             "pub(crate) async fn live_session_counts(&self) -> LiveSessionCounts {",
             "pub(crate) async fn live_session_counts_of(&self, server_id: Uuid) -> LiveSessionCounts {",
             "pub(crate) fn track_remote_session(",
@@ -502,6 +522,117 @@ fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
             "gate_tunnel_step",
             "pass_tunnel_gate",
             "close_stalled_tunnel",
+            "send_terminal_data",
+            "send_vnc_data",
+            "register_tunnel_guarded",
+            "register_tunnel_with_stop",
+            "record_nats_session",
+            "forget_nats_session",
+            "nats_session_count",
+            "route_agent_tunnel_frame",
+            "admit_tunnel_out",
+            "classify_tunnel_out",
+            "set_tunnel_out_requires_owner",
+            "tunnel_relay_stats",
+            "deliver_tunnel_data_from",
+            "note_input_mode",
+            "known_input_modes",
+            "forget_published_input_mode",
+            "deliver_tunnel_data",
+            "end_session_of_agent",
+            "companions_with_queued_frames",
+            "tunnel_send_timeout",
+            "set_tunnel_send_timeout",
+        ],
+    );
+}
+
+/// `grpc_modes/hub_config.rs` (VEZHA-37 G1j, step d5): the config group, 13 methods in two `impl AgentHub` blocks: the
+/// constructors (`new`, the test-only `new_with_flap_limit` and the private `with_flap_limit` that both call), the viewer
+/// counts (`get_viewer_counts` private to the file, `increment_viewers`, `decrement_viewers`), the config push
+/// (`push_collection_config`: the compiler's one `pub(super)` word, named by the tunnel tests of the tree, 4 `E0624` in
+/// the test target; the O1b edit of its NATS call travelled with it) and the NATS relay and licence-day setters.
+/// Nine words are `pub` and one `pub(crate)` exactly as in the root.
+#[test]
+fn qa_the_hub_config_file_has_the_audited_members_and_visibility() {
+    assert_hub_method_file(
+        "grpc_modes/hub_config.rs",
+        2,
+        &[
+            "pub fn new() -> Arc<Self> {",
+            "pub async fn increment_viewers(",
+            "pub async fn decrement_viewers(self: &Arc<Self>, server_id: Uuid, feature: &'static str) {",
+            "pub(super) async fn push_collection_config(&self, server_id: Uuid) {",
+            "pub async fn set_cluster_collectors(&self, server_id: Uuid, collectors: Vec<String>) {",
+            "pub async fn set_nats_for_config(&self, nats: crate::SharedBus) {",
+            "pub async fn set_license_days(&self, server_id: Uuid, days: f64) {",
+            "pub async fn get_license_days(&self, server_id: Uuid) -> Option<f64> {",
+            "pub async fn ensure_nats_relay(",
+            "pub async fn stop_nats_relay(&self, server_id: Uuid) {",
+            "pub(crate) fn new_with_flap_limit(max: usize) -> Arc<Self> {",
+        ],
+        &[
+            "new",
+            "with_flap_limit",
+            "get_viewer_counts",
+            "increment_viewers",
+            "decrement_viewers",
+            "push_collection_config",
+            "set_cluster_collectors",
+            "set_nats_for_config",
+            "set_license_days",
+            "get_license_days",
+            "ensure_nats_relay",
+            "stop_nats_relay",
+            "new_with_flap_limit",
+        ],
+    );
+}
+
+/// `grpc_modes/hub_registration.rs` (VEZHA-37 G1j, step d7): the registration group, 16 methods in two `impl AgentHub`
+/// blocks: `register` (test-only) and `register_relaying`, the flap verdict, the notice to a replaced stream
+/// (`notify_replaced_stream`, an associated function), `deregister_if_current` (test-only), `deregister_relaying`,
+/// `end_registration`, the tunnel sweeps, `publish_closed` and `publish_end_message` (the NATS call sites O1b edited
+/// travelled with them) and five `#[cfg(test)]` counters. Three words are the compiler's `pub(super)` (`notify_replaced_stream`,
+/// `end_registration`, `publish_end_message`: called by the stream cleanup, the commands file and the tunnel closes), two are
+/// `pub` and seven `pub(crate)` exactly as in the root; four stay private to the file (`flap_verdict`, `close_tunnels_of`,
+/// `close_tunnels_where`, `publish_closed`).
+#[test]
+fn qa_the_hub_registration_file_has_the_audited_members_and_visibility() {
+    assert_hub_method_file(
+        "grpc_modes/hub_registration.rs",
+        2,
+        &[
+            "pub async fn register(&self, server_id: Uuid, tx: AgentTx) -> StreamRegistration {",
+            "pub(crate) async fn register_relaying(",
+            "pub(super) fn notify_replaced_stream(",
+            "pub async fn deregister_if_current(",
+            "pub(crate) async fn deregister_relaying(",
+            "pub(super) async fn end_registration(",
+            "pub(super) fn publish_end_message(",
+            "pub(crate) fn closed_batches_in_flight(&self) -> u64 {",
+            "pub(crate) fn eviction_log_len(&self) -> usize {",
+            "pub(crate) fn eviction_log_entries(&self) -> usize {",
+            "pub(crate) fn refused_streams_len(&self) -> usize {",
+            "pub(crate) fn stream_cleanups(&self) -> u64 {",
+        ],
+        &[
+            "register",
+            "register_relaying",
+            "flap_verdict",
+            "notify_replaced_stream",
+            "deregister_if_current",
+            "deregister_relaying",
+            "end_registration",
+            "close_tunnels_of",
+            "close_tunnels_where",
+            "publish_closed",
+            "publish_end_message",
+            "closed_batches_in_flight",
+            "eviction_log_len",
+            "eviction_log_entries",
+            "refused_streams_len",
+            "stream_cleanups",
         ],
     );
 }
@@ -531,10 +662,11 @@ fn assert_type_file(path: &str, items: &[&str], words: &[&str]) {
     );
 }
 
-/// `grpc_modes/hub_types.rs`: 60 items, the value types, constants, error kinds and counters of the hub (all but the ones
-/// that wait for O1b: `Registration`, `tunnel_out_requires_owner_from`, `split_tunnel_out_subject`, `publish_closed_batch`;
-/// `log_session_id` also stayed, next to O1b's deleted function). 18 items, 44 fields and 7 methods got `pub(super)`
-/// from the compiler (69 words); every other word is one the item had in the root (`pub` 22, `pub(crate)` 33).
+/// `grpc_modes/hub_types.rs`: 64 items, the value types, constants, error kinds and counters of the hub: the 60 of G1h
+/// and, since G1j (step d1-rest), the four that waited for the O1b merge (`Registration`, `tunnel_out_requires_owner_from`,
+/// `log_session_id`, `publish_closed_batch`; `split_tunnel_out_subject` is in `nats_dispatch.rs` since O1b). 18 items, 44
+/// fields and 7 methods got `pub(super)` from the compiler in G1h (69 words), and 4 items and the 5 fields of `Registration`
+/// in G1j (9 more: 78); every other word is one the item had in the root (`pub` 22, `pub(crate)` 33): 133 in all.
 #[test]
 fn qa_the_hub_types_file_has_the_audited_visibility() {
     assert_type_file(
@@ -601,6 +733,11 @@ fn qa_the_hub_types_file_has_the_audited_visibility() {
             "pub(super) struct ClosedBatchInFlight",
             "private impl",
             "private impl",
+            // VEZHA-37 G1j (step d1-rest): the items that waited for the O1b merge
+            "pub(super) struct Registration",
+            "pub(super) fn tunnel_out_requires_owner_from",
+            "pub(super) fn log_session_id",
+            "pub(super) fn publish_closed_batch",
         ],
         &[
             "pub cancel: tokio_util::sync::CancellationToken,",
@@ -727,6 +864,43 @@ fn qa_the_hub_types_file_has_the_audited_visibility() {
             "pub(super) type AgentTx = mpsc::Sender<Result<grpc::ServerToAgent, Status>>;",
             "pub(super) type CommandWaiter = (Uuid, StreamGeneration, oneshot::Sender<grpc::CommandResult>);",
             "pub(super) wake: Notify,",
+            // VEZHA-37 G1j (step d1-rest): `Registration` with its five fields (the fourth `generation` line above is its
+            // own), `tunnel_out_requires_owner_from`, `log_session_id`, `publish_closed_batch`: 9 words, all the compiler's
+            "pub(super) struct Registration {",
+            "pub(super) generation: StreamGeneration,",
+            "pub(super) tx: AgentTx,",
+            "pub(super) cancel: tokio_util::sync::CancellationToken,",
+            "pub(super) progress: Arc<AtomicU64>,",
+            "pub(super) nats: Option<crate::SharedBus>,",
+            "pub(super) fn tunnel_out_requires_owner_from(value: Option<&str>) -> bool {",
+            "pub(super) fn log_session_id(session_id: &str) -> String {",
+            "pub(super) async fn publish_closed_batch(",
+        ],
+    );
+}
+
+/// `grpc_modes/cleanup.rs` (VEZHA-37 G1j, step d1-rest): the stream cleanup guard and its parts, 5 items (`StreamCleanup`
+/// and `CleanupParts`, their three `impl` blocks: `CleanupParts` runs the cleanup, `StreamCleanup` makes and runs the guard,
+/// `Drop for StreamCleanup` runs it for a stream task that ended without it). `StreamCleanup` is `pub(crate)` (reached by
+/// its path `crate::grpc_modes::StreamCleanup` through the root's `pub(crate) use cleanup::*;`, as the stream service and the
+/// hub tests do), `CleanupParts` is private to the file; the three words are the ones the items had in the root, and the
+/// compiler named NO word for this file.
+#[test]
+fn qa_the_cleanup_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/cleanup.rs",
+        &[
+            "private use super",
+            "pub(crate) struct StreamCleanup",
+            "private struct CleanupParts",
+            "private impl",
+            "private impl",
+            "private impl",
+        ],
+        &[
+            "pub(crate) async fn run(mut self) -> bool {",
+            "pub(crate) fn new(",
+            "pub(crate) struct StreamCleanup {",
         ],
     );
 }
@@ -849,6 +1023,7 @@ fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
         sorted(vec![
             "#[cfg(test)] pub(crate) use policy_probes::*;",
             "pub(crate) use agent_stream::*;",
+            "pub(crate) use cleanup::*;",
             "pub(crate) use enrolment::*;",
             "pub(crate) use hub_types::*;",
             "pub(crate) use nats_dispatch::*;",
@@ -917,12 +1092,15 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
     for child in [
         "agent_frames",
         "agent_stream",
+        "cleanup",
         "command_waiter_guard",
         "enrolment",
         "eviction",
         "hub_commands",
+        "hub_config",
         "hub_ingest",
         "hub_publish",
+        "hub_registration",
         "hub_tunnels",
         "hub_types",
         "nats_dispatch",
@@ -951,12 +1129,15 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
     );
 }
 
-/// The ambient effects that the 11 methods of `hub_tunnels.rs` have never had and no other scan of the tree looks for
+/// The ambient effects that the methods of the hub files have never had and no other scan of the tree looks for
 /// (G1H-Q6 of the G1h QA: seven absence forms survive every gate; the G1i QA planted ten more and the same forms
 /// survived): the environment, the network, the file system, a child process, a thread or a task, a wall or monotonic
 /// clock, `unsafe`, a print, a swallowed `let _ =`. The text is read with comments and literals blanked, so a word in a
-/// message or a doc comment is no hit.
-fn ambient_effects(text: &str) -> Vec<&'static str> {
+/// message or a doc comment is no hit. The answer is the COUNT of every word that occurs (VEZHA-37 G1j QA, G1J-Q2: the G1i
+/// QA's scan said "none" for `hub_tunnels.rs` and went red when the 21 methods of the rest of the tunnels group joined the
+/// file, six `Instant::now` of the log throttles; removing the word from the list, as the G1i QA's note proposed, would have
+/// blinded the file to a seventh clock read, so the file keeps an audited COUNT instead and a count is a decision).
+fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
     let blanked = blank_comments_and_literals(text);
     [
         "std::env",
@@ -979,31 +1160,76 @@ fn ambient_effects(text: &str) -> Vec<&'static str> {
         "eprintln!",
         "dbg!",
         "let _ =",
+        // the panicking forms and the text builders of a client-visible error (VEZHA-37 G1j QA, G1J-Q2: five plants of
+        // the review survived every gate: `.unwrap()` in each of the four files and `todo!()`; the four files hold none of
+        // these words, `format!(` and `Status::` included: a status is built by the services, never by a hub method)
+        ".unwrap()",
+        ".expect(",
+        "todo!",
+        "unimplemented!",
+        "panic!",
+        "unreachable!",
+        "Status::",
+        "format!(",
+        // a span, an instrument attribute and the tracing path form: the pin files of the other three files read them, the
+        // config file has no pin file (G1J-Q2: a span planted in `hub_config.rs` survived)
+        "span!(",
+        "instrument",
+        "tracing::",
     ]
     .into_iter()
-    .filter(|word| blanked.contains(word))
+    .filter_map(|word| {
+        let n = blanked.matches(word).count();
+        (n > 0).then_some((word, n))
+    })
     .collect()
 }
 
-/// VEZHA-37 G1i QA (G1I-Q4): `grpc_modes/hub_tunnels.rs` holds code that touches nothing outside the hub: no environment
-/// read, network, file, process, thread, task, clock, `unsafe`, print or swallowed `let _ =`. The corpus scans of the tree
-/// know a few of these (`now_utc`, `Status::from_error`, the SQL and infra literals), and the plants of the G1i QA
-/// (`std::env::var`, `std::net::TcpStream`, `tokio::spawn`, `std::thread::sleep`, `let _ = std::fs::read`,
-/// `SystemTime::now`, `Instant::now`, `std::process::Command`, `eprintln!`, `unsafe`) passed all of them. The file has none
-/// today, so a hit is a decision. The blocks 5 and 6 of the split `impl AgentHub` (`d6` rest, trial of the G1i QA on the
-/// tree of main with O1b) hold six `Instant::now` (the monotonic clock of the send bound) and no other word of the list:
-/// when they join this file, `"Instant::now"` is removed from the list below with that reason.
+/// VEZHA-37 G1i QA (G1I-Q4), reconciled by the G1j QA (G1J-Q2): the files that hold the AgentHub's methods and the stream
+/// cleanup touch nothing outside the hub but the audited effects below. The table is the whole truth: a word that is not in
+/// a file's row is a hit, and a word of a row at another count is a hit. `hub_tunnels.rs` (32 methods since G1j) holds six
+/// `std::time::Instant::now` (the monotonic clock the log throttles `permit` is given: `route_agent_tunnel_frame` once,
+/// `admit_tunnel_out` four times, `classify_tunnel_out` once), no other word; `hub_config.rs` holds two `tokio::spawn` (the
+/// cancel watcher of `set_nats_for_config`, the relay listener of `ensure_nats_relay`) and two deliberate `let _ =` (the
+/// bounded send of a config update, whose error is the caller's to ignore, and the NATS config publish); `hub_registration.rs`
+/// two `tokio::spawn` (the notice to a replaced stream whose channel is full, the closed-batch publisher of `publish_closed`)
+/// and one `tokio::time::Instant::now` (the flap window of `flap_verdict`, a paused clock in the tests); `cleanup.rs` one
+/// `.spawn(` (the cleanup run on the stream's runtime handle). The plants of the G1i QA and of the G1j QA (`std::env::var`,
+/// `std::net::TcpStream`, `tokio::spawn`, `std::thread::sleep`, `let _ = std::fs::read`, `SystemTime::now`, `Instant::now`,
+/// `std::process::Command`, `eprintln!`, `unsafe`) passed every other scan.
 #[test]
 fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
-    assert_eq!(
-        ambient_effects(production_of("grpc_modes/hub_tunnels.rs")),
-        Vec::<&str>::new(),
-        "grpc_modes/hub_tunnels.rs touches something outside the hub"
+    let audited: [(&str, &[(&str, usize)]); 4] = [
+        ("grpc_modes/hub_tunnels.rs", &[("Instant::now", 6)]),
+        (
+            "grpc_modes/hub_config.rs",
+            &[("tokio::spawn", 2), ("let _ =", 2)],
+        ),
+        (
+            "grpc_modes/hub_registration.rs",
+            &[("tokio::spawn", 2), ("Instant::now", 1)],
+        ),
+        ("grpc_modes/cleanup.rs", &[(".spawn(", 1)]),
+    ];
+    // every file is read before the verdict: a plant in two files shows both (the first failing assertion of a loop
+    // would hide the rest)
+    let mut wrong = Vec::new();
+    for (path, expected) in audited {
+        let found = ambient_effects(production_of(path));
+        if found != expected.to_vec() {
+            wrong.push(format!("{path}: found {found:?}, audited {expected:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a hub file touches something outside the hub that the audit does not list (or at another count): {wrong:#?}"
     );
-    // the reader on planted text: every form is found, a word in a literal or a comment is not
+    // the reader on planted text: every form is found, a word in a literal or a comment is not, a count is a count
     let planted = "fn f() { let _ = std::fs::read(\"x\"); std::env::var(\"A\"); tokio::spawn(async {}); \
-                   std::thread::sleep(d); SystemTime::now(); Instant::now(); unsafe { 1 }; eprintln!(\"x\"); \
-                   std::net::TcpStream::connect(a); std::process::Command::new(c); }";
+                   std::thread::sleep(d); SystemTime::now(); Instant::now(); Instant::now(); unsafe { 1 }; eprintln!(\"x\"); \
+                   std::net::TcpStream::connect(a); std::process::Command::new(c); x.unwrap(); y.expect(\"m\"); \
+                   todo!(); unimplemented!(); panic!(); unreachable!(); Status::internal(format!(\"{e}\")); \
+                   let s = tracing::info_span!(\"x\"); }\n#[tracing::instrument]\nfn g() {}";
     let found = ambient_effects(planted);
     for word in [
         "let _ =",
@@ -1017,9 +1243,27 @@ fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
         "eprintln!",
         "std::net",
         "std::process",
+        ".unwrap()",
+        ".expect(",
+        "todo!",
+        "unimplemented!",
+        "panic!",
+        "unreachable!",
+        "Status::",
+        "format!(",
+        "span!(",
+        "instrument",
+        "tracing::",
     ] {
-        assert!(found.contains(&word), "`{word}` is not seen: {found:?}");
+        assert!(
+            found.iter().any(|(w, _)| *w == word),
+            "`{word}` is not seen: {found:?}"
+        );
     }
+    assert!(
+        found.contains(&("Instant::now", 2)),
+        "two reads of the clock are counted as two: {found:?}"
+    );
     assert!(
         ambient_effects("// std::env and \"std::net\" in a literal\nfn f() {}\n").is_empty(),
         "a word in a comment or a literal is no hit"

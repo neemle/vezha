@@ -641,6 +641,17 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ("grpc_modes/hub_types.rs", "struct TunnelRelayCounters"),
         ("grpc_modes/hub_types.rs", "struct PublishGate"),
         ("grpc_modes/hub_types.rs", "struct ClosedBatchInFlight"),
+        // the items that waited for the O1b merge stand in `hub_types.rs` and the new `cleanup.rs` since G1j (step d1-rest)
+        ("grpc_modes/hub_types.rs", "struct Registration"),
+        (
+            "grpc_modes/hub_types.rs",
+            "fn tunnel_out_requires_owner_from(",
+        ),
+        ("grpc_modes/hub_types.rs", "async fn publish_closed_batch("),
+        ("grpc_modes/hub_types.rs", "fn log_session_id("),
+        ("grpc_modes/cleanup.rs", "pub(crate) struct StreamCleanup"),
+        ("grpc_modes/cleanup.rs", "struct CleanupParts"),
+        ("grpc_modes/cleanup.rs", "impl Drop for StreamCleanup"),
         ("grpc_modes/eviction.rs", "struct EvictionLog"),
         ("grpc_modes/eviction.rs", "enum FlapVerdict"),
         ("grpc_modes/eviction.rs", "fn session_evicted_message("),
@@ -670,6 +681,63 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
             "grpc_modes/hub_tunnels.rs",
             "async fn close_stalled_tunnel(",
         ),
+        // the rest of the tunnels group (the senders, the tunnel registration, the NATS session record, the relay gates
+        // `admit_tunnel_out` and `classify_tunnel_out`, the delivery, the input-mode notes, `end_session_of_agent`) stands in
+        // the same file since G1j (step d6b)
+        ("grpc_modes/hub_tunnels.rs", "async fn send_terminal_data("),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn register_tunnel_with_stop(",
+        ),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn route_agent_tunnel_frame(",
+        ),
+        ("grpc_modes/hub_tunnels.rs", "fn admit_tunnel_out("),
+        ("grpc_modes/hub_tunnels.rs", "fn classify_tunnel_out("),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn deliver_tunnel_data_from(",
+        ),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn end_session_of_agent(",
+        ),
+        (
+            "grpc_modes/hub_tunnels.rs",
+            "async fn companions_with_queued_frames(",
+        ),
+        // the config group (the constructors, the viewer counts, the config push, the NATS relay and licence-day setters)
+        // stands in `grpc_modes/hub_config.rs` since G1j (step d5)
+        ("grpc_modes/hub_config.rs", "fn with_flap_limit("),
+        ("grpc_modes/hub_config.rs", "async fn increment_viewers("),
+        (
+            "grpc_modes/hub_config.rs",
+            "async fn push_collection_config(",
+        ),
+        ("grpc_modes/hub_config.rs", "async fn ensure_nats_relay("),
+        ("grpc_modes/hub_config.rs", "async fn stop_nats_relay("),
+        // the registration group (the register and deregister paths, the flap verdict, the notice to a replaced stream, the
+        // end of a registration, the closed and ended messages of the NATS sessions) stands in
+        // `grpc_modes/hub_registration.rs` since G1j (step d7)
+        (
+            "grpc_modes/hub_registration.rs",
+            "async fn register_relaying(",
+        ),
+        ("grpc_modes/hub_registration.rs", "fn flap_verdict("),
+        (
+            "grpc_modes/hub_registration.rs",
+            "fn notify_replaced_stream(",
+        ),
+        (
+            "grpc_modes/hub_registration.rs",
+            "async fn deregister_relaying(",
+        ),
+        (
+            "grpc_modes/hub_registration.rs",
+            "async fn end_registration(",
+        ),
+        ("grpc_modes/hub_registration.rs", "fn publish_end_message("),
         // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b), the agent
         // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root since G1f is the
         // tail of its production code, the failure verdict of the bootstrap token (the last production item the
@@ -849,3 +917,6 @@ mod qa_g1e;
 
 #[cfg(test)]
 mod qa_g1f;
+
+#[cfg(test)]
+mod qa_g1j;

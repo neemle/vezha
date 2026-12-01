@@ -17,6 +17,7 @@
 
 use super::*;
 use crate::enrolment_otp_tests::{LogBuffer, capture_warnings};
+use tracing::Instrument;
 use tracing_subscriber::EnvFilter;
 
 /// The line of the process-wide warning capture that names `subject`, trimmed.
@@ -55,20 +56,59 @@ async fn qa_the_moved_policy_warning_has_the_policy_target_and_a_root_warning_ke
         !line.starts_with("WARN vezha_backend::grpc_modes: "),
         "the old target is not the target of the moved event: {line}"
     );
-    // a warning that stayed in the root (VEZHA-37 G1c: the legacy-hello admission note it used here moved to
+    // an event that stayed in the root (VEZHA-37 G1c: the legacy-hello admission note it used here moved to
     // `grpc_modes/enrolment.rs`; VEZHA-37 G1d: the tunnel dispatch's drop of an invalid container id that replaced
-    // it moved to `grpc_modes/nats_dispatch.rs`; this one is the hub's flap-breaker refusal, `AgentHub::register`
-    // for a server whose live stream a newer one replaced again within the window, a method of the root's own type)
+    // it moved to `grpc_modes/nats_dispatch.rs`; VEZHA-37 G1j d7: the hub's flap-breaker refusal that replaced that one,
+    // `AgentHub::register`, moved to `grpc_modes/hub_registration.rs`; this one is the failure log of
+    // `GrpcRuntimeState::db()` (`grpc: business database unavailable`, an ERROR with the root's own target) for a pool
+    // whose database is down, a method of the runtime state that stays in the root until step d8 of the AgentHub cut:
+    // the d8 slice moves it with `GrpcRuntimeState` and must re-point this half then, as every cut did)
     let stayed = Uuid::new_v4();
-    let hub = AgentHub::new_with_flap_limit(0);
-    let (old_tx, _old_rx) = mpsc::channel(8);
-    let (new_tx, _new_rx) = mpsc::channel(8);
-    hub.register(stayed, old_tx).await;
-    hub.register(stayed, new_tx).await;
-    let line = warning_line_about(stayed);
+    let fake = crate::db_fault_harness::FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = crate::PgPool::new(fake.url(), "vezha-g1b-root-probe")
+        .await
+        .unwrap();
+    fake.cut();
+    for _ in 0..500 {
+        if pool.all_connections_closed() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let app = crate::http_harness::TestApp::unconnected().await;
+    let runtime = GrpcRuntimeState::new(
+        pool,
+        app.state.agent_hub.clone(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    );
+    let answer = runtime
+        .db()
+        .instrument(tracing::error_span!("g1b_root_probe", marker = %stayed))
+        .await;
     assert!(
-        line.starts_with("WARN vezha_backend::grpc_modes: "),
+        answer.is_err(),
+        "premise: the pool cannot hand out a client"
+    );
+    // the pool logs its own cause in the same span; the line of `db()` is the one that names the failure
+    let marker = stayed.to_string();
+    let lines: Vec<String> = capture_warnings()
+        .text()
+        .lines()
+        .filter(|line| line.contains(&marker) && line.contains("business database unavailable"))
+        .map(|line| line.trim_start().to_string())
+        .collect();
+    assert_eq!(lines.len(), 1, "exactly one line from db(): {lines:#?}");
+    let line = &lines[0];
+    assert!(
+        line.starts_with("ERROR g1b_root_probe{marker=")
+            && line.contains("}: vezha_backend::grpc_modes: grpc: business database unavailable"),
         "an event of the root keeps the root's target: {line}"
+    );
+    assert!(
+        !line.contains("vezha_backend::grpc_modes::"),
+        "the root's event names no child module: {line}"
     );
 }
 
