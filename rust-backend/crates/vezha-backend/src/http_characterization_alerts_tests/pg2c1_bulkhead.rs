@@ -238,6 +238,13 @@ async fn a_crowd_of_members_lists_during_a_favourites_lock_does_not_delay_a_rout
         &["/api/clusters/{cluster_id}/members", "/api/clusters"],
     )
     .await;
+    // THE CONTROL (PG2c-1 QA): the same crowd and the same cluster list with NO lock and no writers, first. 24 members lists at once
+    // saturate the in-tree pool of four by themselves, and on a loaded host that is seconds: the first form of this test (absolute
+    // bounds of 3 s and 2.5 s) failed at 4.04 s in the database tier of the QA, on a tree whose one-pool form takes 4.3 s, so an
+    // absolute bound cannot tell the bulkhead from a busy host. The bulkhead is what the lock ADDS to the control (on the one-pool
+    // tree the lists took 3.9 s more and the in-tree route 3.5 s more: red).
+    let (control_crowd, control_unrelated) = members_crowd_and_the_cluster_list(&built).await;
+    let control_slowest = control_crowd.iter().map(|(_, t)| *t).max().unwrap();
     let holder = lock_holder(&built).await;
     let creates = (0..4).map(|w| {
         let built = &built;
@@ -254,51 +261,60 @@ async fn a_crowd_of_members_lists_during_a_favourites_lock_does_not_delay_a_rout
             .status
         }
     });
-    let crowd = (0..24).map(|_| {
-        let built = &built;
-        async move {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            let asked = Instant::now();
-            let response = call(
-                built,
-                Some(Who::Viewer),
-                "GET",
-                "/api/clusters/{cluster_id}/members",
-                None,
-            )
-            .await;
-            (response.status, asked.elapsed())
-        }
-    });
-    let unrelated = async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let asked = Instant::now();
-        let response = call(&built, Some(Who::Owner), "GET", "/api/clusters", None).await;
-        (response.status, asked.elapsed())
-    };
     let work = async {
-        let (crowd, unrelated) = tokio::join!(futures_util::future::join_all(crowd), unrelated);
+        let measured = members_crowd_and_the_cluster_list(&built).await;
         holder.batch_execute("ROLLBACK").await.expect("release");
-        (crowd, unrelated)
+        measured
     };
     let (_writes, (crowd, unrelated)) = tokio::join!(futures_util::future::join_all(creates), work);
     let slowest = crowd.iter().map(|(_, t)| *t).max().unwrap();
     eprintln!(
-        "pg2c1 cascade: 24 members lists slowest {slowest:?}; the cluster list {} after {:?}",
-        unrelated.0, unrelated.1
+        "pg2c1 cascade: 24 members lists slowest {slowest:?} (control {control_slowest:?}); the cluster list {} after {:?} (control {:?})",
+        unrelated.0, unrelated.1, control_unrelated.1
     );
     assert!(
         crowd.iter().all(|(s, _)| *s == StatusCode::OK),
         "all served"
     );
     assert!(
-        slowest < Duration::from_secs(3),
-        "the members lists waited {slowest:?} behind the writers of another repository"
+        control_crowd.iter().all(|(s, _)| *s == StatusCode::OK),
+        "all served without the lock"
+    );
+    assert!(
+        slowest < control_slowest + Duration::from_millis(2500),
+        "the members lists waited {slowest:?} behind the writers of another repository, {control_slowest:?} without them"
     );
     assert_eq!(unrelated.0, StatusCode::OK);
     assert!(
-        unrelated.1 < Duration::from_millis(2500),
-        "a route of the in-tree pool waited {:?} behind them",
-        unrelated.1
+        unrelated.1 < control_unrelated.1 + Duration::from_millis(2000),
+        "a route of the in-tree pool waited {:?} behind them, {:?} without them",
+        unrelated.1,
+        control_unrelated.1
     );
+}
+
+/// 24 members lists of a Viewer at once (0.7 s after the call) and, at 1.5 s, the cluster list of the Owner: what each of them took.
+async fn members_crowd_and_the_cluster_list(
+    built: &Built,
+) -> (Vec<(StatusCode, Duration)>, (StatusCode, Duration)) {
+    let crowd = (0..24).map(|_| async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let asked = Instant::now();
+        let response = call(
+            built,
+            Some(Who::Viewer),
+            "GET",
+            "/api/clusters/{cluster_id}/members",
+            None,
+        )
+        .await;
+        (response.status, asked.elapsed())
+    });
+    let unrelated = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let asked = Instant::now();
+        let response = call(built, Some(Who::Owner), "GET", "/api/clusters", None).await;
+        (response.status, asked.elapsed())
+    };
+    tokio::join!(futures_util::future::join_all(crowd), unrelated)
 }
