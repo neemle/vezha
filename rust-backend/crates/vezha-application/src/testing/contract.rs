@@ -534,18 +534,7 @@ pub async fn port_contract_agent_gateway(gateway: &dyn AgentGateway, online: Uui
         err.kind
     );
 
-    let session = SessionId("contract-session".to_string());
-    let err = gateway
-        .open_tunnel(offline, session, TunnelKind::Terminal, Bytes::new())
-        .await
-        .err()
-        .expect("gateway: a tunnel to an absent agent");
-    assert!(
-        err.kind.is_not_connected(),
-        "gateway: a tunnel to an absent agent is Offline or NoResponders, got {:?}",
-        err.kind
-    );
-
+    // (what a fire and a tunnel to an absent agent do depends on the implementation: `port_contract_agent_gateway_absent`)
     let before = gateway.live_session_counts(Some(online)).await;
     let tunnel = gateway
         .open_tunnel(

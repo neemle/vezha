@@ -43,8 +43,9 @@ pub use favorites::{
     CreateOutcome, FavoriteOwnership, NewProcessFavorite, ProcessFavorite, ProcessFavorites,
 };
 pub use gateway::{
-    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, LiveSessionCounts, Route,
-    RoutingGateway, SessionId, Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelRx, TunnelTx,
+    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, InputMode,
+    LiveSessionCounts, Route, RoutingGateway, SessionId, Tunnel, TunnelEnd, TunnelFrame,
+    TunnelKind, TunnelRx, TunnelTx, TunnelWatch,
 };
 pub use identity::{
     AdminToken, AdminVerdict, IdentityAccount, IdentityAdmin, IdentityError, IdentityErrorKind,
@@ -88,6 +89,8 @@ mod qa_fix_mutants_tests;
 mod qa_mutants_tests;
 #[cfg(test)]
 mod qa_o4_mailer_tests;
+#[cfg(test)]
+mod qa_o5a_mutants_tests;
 #[cfg(test)]
 mod subjects_registry_qa_tests;
 #[cfg(test)]

@@ -194,6 +194,10 @@ impl AgentGateway for Unwired {
         Err(gateway("send_command"))
     }
 
+    async fn fire_command(&self, _server: Uuid, _command: Command) -> Result<(), GatewayError> {
+        Err(gateway("fire_command"))
+    }
+
     async fn open_tunnel(
         &self,
         _server: Uuid,
