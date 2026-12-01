@@ -103,6 +103,8 @@ mod qa_pg2a_diff;
 mod qa_pg2a_diff_failures;
 mod qa_pg2b_diff;
 mod qa_pg2b_pool;
+mod qa_pg2c1_bulk;
+mod qa_pg2c1_xdiff;
 mod qa_vezha125;
 mod qa_vezha33;
 mod vezha105;
