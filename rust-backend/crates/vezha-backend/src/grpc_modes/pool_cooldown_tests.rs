@@ -1277,13 +1277,10 @@ async fn qa_g1k_a_stalled_bounded_step_logs_its_error_line_with_the_runtime_stat
         1,
         "one ERROR line for the stalled step: {lines:?}"
     );
-    assert!(
-        lines[0].trim_start().starts_with("ERROR ")
-            && lines[0].contains(
-                "vezha_backend::grpc_modes::runtime_state: grpc: the database did not answer a bounded statement (an enrolment call or a policy refresh) within its bound; the connection is replaced"
-            ),
-        "the target and the whole message of the moved event: {}",
-        lines[0]
+    assert_eq!(
+        lines[0].trim_start(),
+        "ERROR vezha_backend::grpc_modes::runtime_state: grpc: the database did not answer a bounded statement (an enrolment call or a policy refresh) within its bound; the connection is replaced bound=437ms",
+        "the whole line of the moved event: the level, the target, the message to its last character and the field"
     );
 }
 
@@ -1321,14 +1318,12 @@ async fn qa_g1k_a_failed_give_back_logs_its_warning_with_the_runtime_state_targe
         1,
         "one WARN line for the failed give-back: {lines:?}"
     );
-    assert!(
-        lines[0].trim_start().starts_with("WARN ")
-            && lines[0].contains(
-                "vezha_backend::grpc_modes::runtime_state: grpc: a bootstrap token could not be given back (database failure); it stays spent"
-            )
-            && lines[0].contains("code=Internal"),
-        "the target, the whole message and the code: {}",
-        lines[0]
+    assert_eq!(
+        lines[0].trim_start(),
+        format!(
+            "WARN vezha_backend::grpc_modes::runtime_state: grpc: a bootstrap token could not be given back (database failure); it stays spent server_id={server} code=Internal"
+        ),
+        "the whole line of the moved event: the level, the target, the message to its last character and the fields"
     );
 }
 
