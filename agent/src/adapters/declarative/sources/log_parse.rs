@@ -30,7 +30,7 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use super::regex_metric::RegexMetric;
+use super::regex_metric::{RegexMetric, LOG_SLOW_AFTER, LOG_STRIKES};
 use super::{Source, SourceError};
 use crate::adapters::declarative::binding::Plan;
 use crate::adapters::declarative::definition::MetricKind;
@@ -77,6 +77,16 @@ pub struct LogSource {
 
 impl LogSource {
     pub fn new(plan: &Plan) -> Result<Self, String> {
+        Self::with_breaker(plan, LOG_SLOW_AFTER, LOG_STRIKES)
+    }
+
+    /// `new` with the breaker of the patterns set (see `regex_metric.rs`: a pattern that takes
+    /// `slow_after` on a line `strikes` times is switched off).
+    pub fn with_breaker(
+        plan: &Plan,
+        slow_after: std::time::Duration,
+        strikes: u32,
+    ) -> Result<Self, String> {
         let path = plan
             .binding
             .file
@@ -87,7 +97,7 @@ impl LogSource {
         }
         let mut metrics = Vec::new();
         for (name, m) in &plan.definition.metrics {
-            metrics.push(RegexMetric::new(name, m)?);
+            metrics.push(RegexMetric::new(name, m, slow_after, strikes)?);
         }
         let mut tail = Tail::default();
         tail.totals.resize_with(metrics.len(), Totals::default);
@@ -105,7 +115,18 @@ impl LogSource {
         let line = String::from_utf8_lossy(line);
         let line = line.trim_end_matches('\r');
         for (i, metric) in self.metrics.iter().enumerate() {
-            let Some(caps) = metric.re.captures(line) else {
+            if metric.switched_off() {
+                continue;
+            }
+            let started = Instant::now();
+            let found = metric.re.captures(line);
+            if metric.account(started) {
+                tracing::error!(
+                    metric = %metric.name,
+                    "a log pattern took too long on a line too often: it is switched off for this collector"
+                );
+            }
+            let Some(caps) = found else {
                 continue;
             };
             let labels = metric.labels_of(&caps);

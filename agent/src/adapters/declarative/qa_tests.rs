@@ -1219,7 +1219,7 @@ fn qa_fuzz_the_patterns_compile_and_match_in_bounded_time() {
     ];
     let mut rng = Rng::new(0x0E7C_0006);
     let mut compiled = 0;
-    let mut slowest = Duration::ZERO;
+    let mut slowest = (Duration::ZERO, String::new());
     for _ in 0..cases(2_000) {
         let mut p = String::new();
         for _ in 0..1 + rng.below(18) {
@@ -1232,12 +1232,21 @@ fn qa_fuzz_the_patterns_compile_and_match_in_bounded_time() {
                 let _ = re.captures(text);
             }
         }
-        slowest = slowest.max(t.elapsed());
+        if t.elapsed() > slowest.0 {
+            slowest = (t.elapsed(), p.clone());
+        }
     }
     assert!(compiled > cases(2_000) / 10, "{compiled}");
-    // a debug build of the regex crate, a loaded host: the bound is generous and catches an
-    // exponential or a quadratic shape, not a constant
-    assert!(slowest < Duration::from_secs(10), "{slowest:?}");
+    println!("slowest pattern: {:?} for {:?}", slowest.0, slowest.1);
+    // a debug build of the regex crate on a loaded host: the bound is generous (a debug build at load
+    // 50 took 12 s for one pattern of the 20 000 of the QA round) and catches an exponential or a
+    // quadratic shape, which would take minutes, not a constant
+    assert!(
+        slowest.0 < Duration::from_secs(60),
+        "{:?} for {:?}",
+        slowest.0,
+        slowest.1
+    );
 }
 
 #[test]
@@ -1566,6 +1575,61 @@ fn qa_a_statsd_series_cannot_be_turned_infinite_by_a_rate_or_by_a_sum() {
             "{v:?}"
         );
     }
+}
+
+#[test]
+fn qa_a_pattern_that_is_slow_on_a_line_is_switched_off_after_its_strikes_and_the_others_go_on() {
+    // `([a-z]{1000}){2,}x` is inside every limit of the engine and takes 1.2 s on ONE 16 KiB line of
+    // letters in a release build (13 KB/s); the breaker bounds a hostile pattern or a hostile line to
+    // a few slow matches. Here: 3000-character lines, a breaker of 5 ms and 2 strikes.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.log");
+    std::fs::write(&path, "").unwrap();
+    let def = "schema = 1\nid = \"lg\"\nname = \"L\"\nseries_budget = 10\n[source]\nkind = \"log_parse\"\n[metrics.slow]\nkind = \"counter\"\nexpr = '[a-z]{1000}{2,}x'\n[metrics.fast]\nkind = \"counter\"\nexpr = 'ERROR'\n";
+    let binding = format!(
+        "enabled = true\nfile = \"{}\"\nfrom_start = true\n",
+        path.display()
+    );
+    let src = LogSource::with_breaker(&plan(def, &binding), Duration::from_millis(5), 2).unwrap();
+    let long = "a".repeat(3000);
+    let lines: String = (0..6).map(|i| format!("{long} ERROR {i}\n")).collect();
+    std::fs::write(&path, lines).unwrap();
+    let (_guard, logs) = capture_logs();
+    let mut em = Emitter::new("lg", "inst", 10);
+    src.run(&mut em, Instant::now()).unwrap();
+    let rows: Vec<_> = em.into_points().iter().map(row).collect();
+    assert_eq!(value_of(&rows, "app.lg.fast", ""), Some(6.0), "{rows:?}");
+    let text = logs.text();
+    assert_eq!(
+        text.matches("switched off").count(),
+        1,
+        "the pattern is switched off once, and logged once: {text}"
+    );
+    assert!(text.contains("slow"), "the log names the metric: {text}");
+}
+
+#[test]
+fn qa_a_pattern_that_is_slow_on_a_file_is_switched_off_after_its_strikes() {
+    use super::sources::file_parse::FileSource;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("f.txt");
+    std::fs::write(&path, "").unwrap();
+    let def = "schema = 1\nid = \"fp\"\nname = \"F\"\nseries_budget = 10\n[source]\nkind = \"file_parse\"\n[metrics.slow]\nexpr = '(?P<value>[a-z]{1000}{2,})x'\n[metrics.fast]\nexpr = '(?m)^(?P<value>\\d+) fast'\n";
+    let binding = format!("enabled = true\nfile = \"{}\"\n", path.display());
+    let src = FileSource::with_breaker(&plan(def, &binding), Duration::from_millis(5), 1).unwrap();
+    let (_guard, logs) = capture_logs();
+    let content = format!("{}\n7 fast\n", "a".repeat(3000));
+    let mut em = Emitter::new("fp", "inst", 10);
+    src.map(&content, &mut em, Instant::now());
+    let rows: Vec<_> = em.into_points().iter().map(row).collect();
+    assert_eq!(value_of(&rows, "app.fp.fast", ""), Some(7.0), "{rows:?}");
+    // the second pass does not run the slow pattern again: no second line in the log
+    let mut em = Emitter::new("fp", "inst", 10);
+    src.map("5 fast\n", &mut em, Instant::now());
+    let rows: Vec<_> = em.into_points().iter().map(row).collect();
+    assert_eq!(value_of(&rows, "app.fp.fast", ""), Some(5.0));
+    let text = logs.text();
+    assert_eq!(text.matches("switched off").count(), 1, "{text}");
 }
 
 #[test]

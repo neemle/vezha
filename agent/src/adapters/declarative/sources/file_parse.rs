@@ -22,7 +22,7 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use super::regex_metric::RegexMetric;
+use super::regex_metric::{RegexMetric, FILE_SLOW_AFTER, FILE_STRIKES};
 use super::{Source, SourceError};
 use crate::adapters::declarative::binding::Plan;
 use crate::adapters::declarative::emit::{aggregate, apply_kind, Emitter, Groups, RateTracker};
@@ -116,6 +116,16 @@ pub struct FileSource {
 
 impl FileSource {
     pub fn new(plan: &Plan) -> Result<Self, String> {
+        Self::with_breaker(plan, FILE_SLOW_AFTER, FILE_STRIKES)
+    }
+
+    /// `new` with the breaker of the patterns set (see `regex_metric.rs`: a pattern whose pass over
+    /// the file takes `slow_after` `strikes` times is switched off).
+    pub fn with_breaker(
+        plan: &Plan,
+        slow_after: std::time::Duration,
+        strikes: u32,
+    ) -> Result<Self, String> {
         let (path, from_definition) = match (&plan.binding.file, &plan.definition.source) {
             (Some(file), _) => {
                 if !std::path::Path::new(file).is_absolute() {
@@ -131,7 +141,7 @@ impl FileSource {
         };
         let mut metrics = Vec::new();
         for (name, m) in &plan.definition.metrics {
-            metrics.push(RegexMetric::new(name, m)?);
+            metrics.push(RegexMetric::new(name, m, slow_after, strikes)?);
         }
         Ok(Self {
             path,
@@ -144,8 +154,19 @@ impl FileSource {
     pub fn map(&self, content: &str, em: &mut Emitter, now: Instant) {
         let mut tracker = self.rate.lock().unwrap_or_else(|e| e.into_inner());
         for metric in &self.metrics {
+            if metric.switched_off() {
+                continue;
+            }
             let mut groups: Groups = BTreeMap::new();
-            for caps in metric.re.captures_iter(content).take(MAX_MATCHES) {
+            let started = Instant::now();
+            let matches: Vec<_> = metric.re.captures_iter(content).take(MAX_MATCHES).collect();
+            if metric.account(started) {
+                tracing::error!(
+                    metric = %metric.name,
+                    "a file pattern took too long on a file too often: it is switched off for this collector"
+                );
+            }
+            for caps in matches {
                 let Some(value) = metric.value_of(&caps) else {
                     em.invalid += 1;
                     continue;
