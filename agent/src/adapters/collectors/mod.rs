@@ -21,6 +21,7 @@ mod filesystem;
 mod memory;
 mod network;
 mod process;
+mod run;
 mod services;
 mod ssl;
 mod web;
@@ -109,5 +110,7 @@ mod golden_tests;
 mod pin_tests;
 #[cfg(test)]
 mod qa_tests;
+#[cfg(test)]
+mod restart_tests;
 #[cfg(test)]
 mod tests;
