@@ -48641,3 +48641,212 @@ One thing that is NOT this slice's and is worth the integrator's attention: the 
 * Hook-blocked: one PowerShell command (a `foreach` over a list of names with `Join-Path`) was refused by the CRR-3 guard as a wildcard deletion; the same files were deleted by single explicit `Remove-Item -LiteralPath` calls (nothing was left undeleted). Two Bash commands were refused as too complex to verify inside the worktree (a heredoc that appended to a source file; a heredoc job script chained after `git archive`): redone with the file tools and separate commands. No history rewrite, no `git commit --amend`, no `git restore` / `checkout --`, no branch deletion, no recursive or wildcard `rm`.
 * Branch `run8-o5a` only, in the harness worktree; nothing pushed, no tracker ticket; `.claude/`, `stack/`, `frontend/`, `proto/`, `agent/` untouched. Commits: `769337f4` (port, double, contract suites, tests), `8c1b31f2` (`baseline:` plain floor 3639), and the docs commit with this section.
 * **Hook-blocked, and how it was met (none worked around)**: Bash commands holding a `$` inside `perl` / `sed` / a `for` loop ("command word is unresolved indirection"): redone with the file tools or script files; a heredoc that appended a test whose text drops a table of a TEST database (redone with the edit tool; the test uses the fixture's own `grants_table(false)`); a command that generated `rm -f` lines (redone as a listing file and a script that deletes by explicit names); `docker network connect` to a container created with `--network none` (refused by docker: the tree was streamed into the work container instead); `git` forms the worktree guard found too complex (split into plain commands); `git` text inside a `docker exec` (moved into a script file). No history rewrite, no `git commit --amend`, no `docker rm -f`, no volume removal, no builder prune, no recursive or wildcard `rm`, no `git restore` / `checkout --`, no branch deletion, no stash. **Hook-blocked leftovers: none.**
+
+## VEZHA-36 O5a QA and TL review
+
+Independent review (not the author) of slice VEZHA-36 O5a: the `AgentGateway` port, its double and the contract suites in `crates/vezha-application`, and the seven corrections G1-G7 of the O0 port. Reviewed tip `ca90cad9` (code `769337f4`, floor `8c1b31f2`, the O5a section `ca90cad9`) on `7a5f20c2`; the review branch is `run8-o5a-qa`, cut from that tip, with four commits of mine on it (the tests and the port docs, the floor, one wording fix of a doc comment, this section). Nothing pushed, no tracker ticket, `stack/` and `.claude/` untouched, no history rewritten. Everything ran in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, `CARGO_HOME=/cargo-home`, `--locked --offline`, `--network none` (`/proc/net/dev`: `lo` only), 0 `VEZHA_TEST_*` variables, ONE target sub-directory per tree and per job (`r8o5aqa-fin` for both plain runs, the second incremental, `-gates` for the gates of both tips, `-pl-A` .. `-pl-G`, `-ver`), the trees streamed in from `git archive` (plus the three changed files of my branch for the verification run) with every workspace `.rs` touched after the copy.
+
+**Verdict: APPROVE WITH NOTES.** The inventory is right (every operation, code and timeout of the author's section 1 holds against the code), G1-G7 are real and their fixes are right, the dependency guard, the `test-support` gating and the floors hold. What the review found is not a wrong port but a port that is a little too strong in two places for the code it will wrap (F-1: the stop rule is not what today's RELAY does; F-2: the stall wake is stronger than the hub's permit), five unstated bounds (F-3, F-4, F-5, F-6, F-10), one claim of the Risks that nothing backed (F-7), and eleven plants out of 81 that survived the suites (F-9, F-7): seven tests and the docs were added here (nothing changes the shape of the port). One question changes the shape, and is NOT decided here: F-5 (the frame kind is an open string).
+
+### 1. The inventory, redone from the code
+
+I re-read every call site the author lists (`hub_commands.rs`, `hub_tunnels.rs`, `tunnel_guard.rs`, `hub_types.rs`, `nats_dispatch.rs`, `server_ops.rs` 1060-1420, `ws.rs` 360-970, `ws_terminal.rs` 300-900, `nats_calls.rs`, `codes.rs`) and searched for every caller of `send_command`, `fire_command`, `fire_command_on_tunnel`, `send_terminal_data`, `send_vnc_data`, `publish_cmd`, `publish_to_agent` and `is_online` outside tests (the list is complete: `server_ops.rs`, `ws.rs`, `ws_terminal.rs`, `nats_dispatch.rs`, `services.rs` 714, `mcp` through `execute_agent_command`).
+
+| what | verdict |
+|---|---|
+| C1-C4 (command with a result: routing, the hub's 30 s + 30 s, the relay's one 30 s, the ingress half and its `transport_error` word) | CONFIRMED, line references right. The hub path is `send_to_agent` -> `send_bounded` -> `await_result` (`timeout(30 s)`); a request that is not the JSON gets no reply (`let Ok(req) = .. else { return }`) |
+| F1-F5 (fire and forget: `fire_command`, the upgrade, the stop of a local session, the ingress start/stop, `fire_command_on_tunnel`) | CONFIRMED. One thing not said (O-1 below): over the relay the "fire" is a publish on the REQUEST subject, so the ingress node runs it as a `send_command` with a waiter (30 s) and drops the answer (no reply subject) |
+| T1-T11 (tunnels: dispatch, open, frames, delivery, loops, echo mode, end, the hub's side) | CONFIRMED, with F-1, F-4, F-5, F-10 below as what the table leaves out |
+| R1-R7 (reads, counters, what is not the port) | CONFIRMED; the choice to leave `connected_count`, `latest_telemetry` and the viewer / collector state out stands |
+| Error table 1.5 (13 rows) | CONFIRMED row by row against `hub_error_answer` (`NotConnected` 502 `0x000D0012`; `TimedOut` 504, `0x000D0013` local and `0x000D0015` for the relay's own wait and a remote hub's word; `SendFailed`, `WaiterDropped`, `Other` 502 `0x000D0008`), `relay_error` (`NoResponders` / `NotConfigured` 502 `0x000D0011`, `ReplyLost` `0x000D0014`, subscribe `0x000D0009`, flush `0x000D000A`, publish / `PayloadTooLarge` / `Down` / `NotWired` `0x000D000B`) and `parse_nats_command_reply` (`0x00FF000D`, the forced `Command waiter dropped` text); the constants are in `codes.rs` |
+| G1-G7 | each is a real gap of the O0 port: G1 (`ReplyLost` stood for two answers) is in the O0 source, G2 (a relay cannot refuse an absent agent: a plain publish has no "no responders" status) is T6 / F2, G3 (no fire) is F1-F3, G4 (stall wake, echo mode) is T5 / T9, G5 (`Lost`) is T7, G6 (the stop) is T10 / F3, G7 is the contract's blind side. The fixes pass the plants below |
+| The test count | +16 tests (12 + 4) = the floor 3623 -> 3639, as claimed |
+
+What the inventory missed or got wrong is in section 2.
+
+### 2. Findings
+
+| # | sev | finding | what was done |
+|---|---|---|---|
+| F-1 | MED (O5c) | The stop rule of the port ("NONE for a session the agent's side ended") is what the LOCAL link does today (`agent_stream_ended()` gates the stop) but NOT what the RELAY does. `run_terminal_nats_with_audit` and `run_tunnel_via_nats` publish the stop after EVERY end of their loop, also after the `closed` (the agent's stream ended) and `ended` (the agent ended the session) markers; the ingress node hands a stop to whichever stream is registered NOW (`dispatch_tunnel_command`: `forget_nats_session`, then `fire_command`, no record check). The double and the contract (`supported_ends` of the relay shape includes `AgentStreamEnded` and `AgentEndedSession`, expected stops 0) therefore describe a relay that does not exist: the line would be red on a faithful relay, the very class of G2. Observed effect today: none (the agent ignores a stop for a session it does not run: `stop_session` of the terminal manager, `agent/src/terminal/mod.rs`, and of the VNC manager, `agent/src/vnc/mod.rs`, remove the id from their map and do nothing when it is not there; and session ids are fresh UUIDs), so this is a rule of the port, not a bug of today | Stated on `TunnelTx::close` ("OPEN FOR O5c"). NOT decided here: Q6 below |
+| F-2 | LOW-MED (O5c) | `TunnelWatch::stalled` "the wake is kept" is read by the contract as "ready on every later call" (two consecutive polls after the cut). The hub's own `TunnelGuard::stalled` is `Notify::notified()` over `notify_one`: a single-use permit, the first call that completes takes it and a second would wait for ever. A `LocalAgentLink` that delegates to it fails the contract; the `closed` flag the hub sets BEFORE it signals (`StallSignal::signal`) is the right base. The Risks bullet said "Notify semantics", which is the weaker rule | Stated on `stalled` |
+| F-3 | LOW | "The local worst case of a command is 30 s + 30 s" is the case of an agent that takes nothing. `send_bounded` starts the 30 s wait for room AGAIN while another caller's send gets in (`progress` moved: the agent IS reading), so with many callers on a slow agent the wait for room is longer; only the 30 s for the result is a hard bound | Corrected on `send_command` |
+| F-4 | LOW | The docs of `open_tunnel` and `send` say `Err(Offline)` for a local link and nothing else. Today the start of a local session (`fire_command_on_tunnel`) also fails with "The agent stream that owns the tunnel has ended" (the registration moved since the tunnel was recorded: it does not start with "Agent not connected", so by `HubErrorKind::classify` it is `Other`), and both it and every frame (`send_payload`) wait up to 30 s for room in the agent's channel, then fail with the stuck-agent text (`Offline` by its text) and evict the stream, or with "Send to agent failed" (`SendFailed`). Every caller of today ends the session on any of them | Stated on `open_tunnel` |
+| F-5 | LOW-MED, SHAPE | `TunnelFrame.kind` is an open string. (a) On a relay it is a subject token: a frame whose kind is `stop-terminal` or `start-docker-exec` is not a frame but a stop or a start at the ingress dispatcher (`dispatch_tunnel_action`); the callers of today only pass `terminal-data`, `terminal-resize`, `vnc`, so nothing is exploitable, but the port does not say so. (b) The size limit is not in the port: a local link refuses a frame over `TUNNEL_FRAME_MAX_BYTES` (a limit below the 4 MiB the agent decodes, text "Tunnel frame too large": `Other`; a data error ends the session, a resize / text error is ignored), a relay publishes it (over the bus's payload limit it is `PayloadTooLarge`, `RelayPublishFailed`) and the ingress node drops an oversized one silently, so the same frame ends a data session on one shape and is ignored on the other. No contract line | Stated on `send`. NOT changed: a closed `FrameKind` enum (or a refusal rule and one contract line) changes the port: Q7 below |
+| F-6 | LOW | The doc of `Tunnel` says a session is counted "until `tx` is closed or dropped". The hub removes the entry of a session whose stream ended or that the agent ended while the browser's `tx` is still held, and the double does the same (`an_agent_that_goes_away_ends_its_tunnels`); the double is right and the doc was not | Corrected |
+| F-7 | LOW | The Risks say "the routing check and the call are two steps (C1): a hub that lost the agent in between answers `0x000D0012` and does not fall back to the relay. `RoutingGateway` documents it". It did not (no doc line) and no test pinned it: three plants that make `RoutingGateway` retry on the relay survived (G1-G3) | Documented; `the_routing_gateway_does_not_ask_the_relay_when_the_local_half_that_was_online_fails`, red on the three plants |
+| F-8 | LOW | `TunnelEnd::Lost` (G5) is in no contract suite: `supported_ends()` of no shape lists it, and `AgentEnd::end(.., Lost)` goes through the plain `end_with` (no stop) while `InMemoryAgents::lose` adds the relay's stop on the way out: the two ways to make a `Lost` in the double disagree, and `lose` is callable on the local shape although "a local link never ends a tunnel this way". Only the unit test `a_lost_way_is_an_ending_of_its_own` pins it; a harness of the real relay has no way to be asked for one | Recorded; plant B12 shows only the unit test sees it. Add `Lost` to the relay shape's `supported_ends` in O5c, when the harness has a way to make the silence watchdog give up (a stub that never answers: ~3 minutes of real time or an injected clock) |
+| F-9 | LOW | Plants that survived the suites (section 3): C5, E2, E4, E9, E11, F4 (killed now by six of the seven tests; the seventh is F-7's) and F2, F3 (not a rule of the port: the kind and the route of the error a send on an ended tunnel answers; left) | `qa_o5a_tl_tests.rs`, 7 tests, floor 3639 -> 3646 |
+| F-10 | LOW | A relay tunnel to "an agent nobody holds" (G2) is also what a tunnel whose start the INGRESS node refused looks like: `record_nats_session` drops the start for every record other than `Recorded` (the cap per server, the name rules and the like: counted as `start_refused`, one bounded warn) and for no stream (`NatsSessionRecord::Offline`, silently), and the browser node, which only published, sees an open and silent tunnel. How long: the silence watchdog (25 s without a frame, checked every 5 s) re-subscribes with the backoff 0 / 250 ms / 500 ms / 1 s / 2 s / 4 s, a successful re-subscribe restarts the 25 s, and the 7th trigger ends the loop: about three minutes of an open socket before `Lost`. The port says "until the watchdog gives up" | Recorded here; for the `Lost` doc of O5c |
+
+Observations that are not findings of the port:
+
+* O-1. The relay's `fire_command` (the upgrade) is a publish of the JSON REQUEST on `cmd(server)`: every node with a listener on that subject runs `hub.send_command` for it, with a 30 s waiter, and with no reply subject the answer is dropped. Harmless today (the agent exits and reconnects, the waiter is dropped), but a relay `fire_command` of O5b should keep publishing the same JSON, not a new "fire" message, or an old ingress node would ignore it.
+* O-2. `RoutingGateway::fire_command` and `open_tunnel` for an agent that is not here with a relay behind it succeed (published, the tunnel opens): the facade of the upgrade route keeps answering 202 for an agent nobody holds, as today and as the author said; it is a product decision, not a gap.
+* O-3. With no stream registered `register_tunnel_with_stop` does not fail: it records nothing and returns a guard that reports `agent_stream_ended`; only `fire_command_on_tunnel` fails (`Offline`, "Agent not connected"). `LocalAgentLink::open_tunnel` must keep that order (register, then start on the generation the tunnel was recorded with), or a start could reach a newer stream than the one the tunnel belongs to (VEZHA-199).
+
+### 3. Plant check of the double
+
+90 plant runs, each ONE source change of the double (`testing/gateway.rs`, `testing/queue.rs`) or of the routing gateway and the types of the port (`gateway.rs`; nothing of the tests is touched), applied to a pristine copy of the tree, `cargo test -p vezha-application --lib` run (178 tests), the file put back: 8 control plants (one per batch, run first, plus a second one in batch G; an edit that changes nothing observable), 1 mutant I expected to be equivalent (F5) and 81 mutation runs (E13 and F1 are the same change run twice, so 80 distinct). Seven batches in seven containers (`pl-A` .. `pl-G`; batch G, the three plants that make the routing gateway retry on the relay, was run after the first six when the Risks claim of the author turned out to have no test). A hang is a failure of the harness, not a result: the plant that should hang (B5, the end never closes the queue) does not, the hand-written executor reports the deadlock and 7 tests go red. The plants cover the rules the task named: the stop count (B1, B2, B8, B12), the end kind (B3, B9, B10, B11), a tunnel to an absent agent refused by a relay (B13) or opened by a local link (A9), the two lost answers swapped (E1, E2), the missing stall wake (C2, E10, C16), the echo mode (C3-C5, D6, D10, E7), the fire routing (A3, A4, D1, E8, G2) and the counts (C6-C9, D2, D5, E6, E9).
+
+**Result: 70 of 81 mutation runs killed on the first round, 11 survived (C5, E2, E4, E9, E11, F2, F3, F4, G1, G2, G3), F5 survived as the equivalent mutant it is, the 8 controls stayed green.** After the seven tests of this review every survivor but F2, F3 (and F5) is killed (second round below). By the first eight red names listed for each plant, 35 of the 70 are killed by a test that runs a contract suite (or one of the broken-gateway tests of the slice) and 35 ONLY by the unit tests of `gateway_tests.rs`: the first reason wins (B4, B11), a duplicate session id (B15), the counts per kind (C6, C9), the routing rules (D3, D5, D6, D10), the relay's `NoResponders` against `Offline` and its route (A1, E3, E5, F6: the contract asks only `is_not_connected()`), the stop of a lost relay (B12), the closing of a dropped half (B18). That is by design (rules of the double and of the routing gateway), but an adapter does NOT inherit them from the contract: O5b / O5c have to re-state each of them as a test of the adapter.
+
+| id | what the plant does | result | red tests |
+|---|---|---|---|
+| A0 | stall waker dedupe removed (duplicates are woken twice, equivalent) | green (control) | 0 |
+| A1 | relay answers Offline instead of NoResponders for an absent agent | killed | 1 |
+| A2 | send_command never reaches the agent (not delivered) | killed | 3 |
+| A3 | fire_command to an online agent is swallowed | killed | 3 |
+| A4 | fire to an absent agent: local link publishes into the void, relay refuses (swapped) | killed | 5 |
+| A5 | scripted replies served last first | killed | 1 |
+| A6 | a refused command is no longer recorded | killed | 1 |
+| A7 | a fire is recorded as a command | killed | 1 |
+| A8 | a relay says an agent is online | killed | 13 |
+| A9 | a local link opens a tunnel to an absent agent | killed | 1 |
+| B0 | literal suffix | green (control) | 0 |
+| B1 | close sends the agent NO stop (wrong stop count 0) | killed | 3 |
+| B2 | every close (second close, close after the agent ended) sends another stop | killed | 3 |
+| B3 | a browser-side close ends as AgentEndedSession (wrong end kind) | killed | 3 |
+| B4 | the LAST end reason wins instead of the first | killed | 1 |
+| B5 | the end never closes the frame queue (recv hangs after the end) | killed | 7 |
+| B6 | disconnect ends the tunnels of the OTHER servers | killed | 2 |
+| B7 | disconnect ends no tunnel | killed | 2 |
+| B8 | a stalled consumer: the gateway queues NO stop of its own | killed | 3 |
+| B9 | a stalled consumer ends as AgentStreamEnded | killed | 5 |
+| B10 | the agent ending its session reads as a stream end | killed | 2 |
+| B11 | the agent's stream ending reads as the agent ending its session | killed | 1 |
+| B12 | a lost relay publishes no stop on the way out | killed | 1 |
+| B13 | a relay refuses a tunnel to an absent agent (it must open) | killed | 4 |
+| B14 | the agent sees the start of a tunnel nobody holds | killed | 2 |
+| B15 | a session id already open can be opened again | killed | 1 |
+| B16 | the agent is started with another kind | killed | 6 |
+| B17 | the start payload (container id) is lost | killed | 3 |
+| B18 | dropping the sending half no longer ends the session | killed | 4 |
+| B19 | a send after the end succeeds | killed | 3 |
+| B20 | the frames the agent receives are reversed | killed | 2 |
+| C0 | default end reason of a queue closed with no reason (unreachable) | green (control) | 0 |
+| C1 | the stall wake resolves for ANY ending | killed | 2 |
+| C2 | the stall wake is lost (the waiting task is never woken) | killed | 1 |
+| C3 | a fresh session starts in Echo, not Unknown | killed | 2 |
+| C4 | the echo mode can be set on a closed session | killed | 1 |
+| C5 | the echo mode is set for a session the agent never saw | SURVIVED | 0 |
+| C6 | docker exec counted as a terminal | killed | 3 |
+| C7 | closed tunnels are still counted | killed | 10 |
+| C8 | the per-server count filter is inverted | killed | 9 |
+| C9 | kind Other is counted as VNC | killed | 2 |
+| C10 | supported_ends: a relay claims Stalled, a local link does not | killed | 1 |
+| C11 | the agent end reports frames of a tunnel nobody holds | killed | 1 |
+| C12 | commands_received mixes the commands of every server | killed | 1 |
+| C13 | queue: the end is read BEFORE the frames queued ahead of it (they are lost) | killed | 6 |
+| C14 | queue accepts a push after close (equivalent: push_from_agent checks open first) | killed | 1 |
+| C15 | queue push does not wake the reader | killed | 8 |
+| C16 | stalled() is never ready, even for a consumer already cut (the wake is not kept) | killed | 3 |
+| D0 | commutative sum | green (control) | 0 |
+| D1 | routing: a fire with no relay and no local agent is Ok (the upgrade says 502 today) | killed | 2 |
+| D2 | routing counts only the local half (the relayed sessions vanish) | killed | 4 |
+| D3 | the unrouted answer is Offline (0x000D0012) instead of NoResponders (0x000D0011) | killed | 3 |
+| D4 | routing: send_command local-first inverted | killed | 4 |
+| D5 | the sum of counts drops the relay's docker exec | killed | 1 |
+| D6 | byte 2 (no echo) read as Echo: the audit would record a password | killed | 1 |
+| D7 | is_not_connected forgets NoResponders | killed | 4 |
+| D8 | routing never opens a tunnel through the relay | killed | 4 |
+| D9 | routing says online whenever a relay exists | killed | 2 |
+| D10 | as_byte writes no-echo as echo | killed | 1 |
+| D11 | routing sends a relayed command as a fire (no answer, no no-responders) | killed | 3 |
+| E0 | commutative sum | green (control) | 0 |
+| E1 | a scripted WaiterDropped comes out as ReplyLost (the two lost answers swapped) | killed | 1 |
+| E2 | a scripted ReplyLost comes out as WaiterDropped | SURVIVED | 0 |
+| E3 | a scripted error loses its route | killed | 1 |
+| E4 | GatewayError::offline ignores the route it is given | SURVIVED | 0 |
+| E5 | GatewayError::no_responders builds an Offline | killed | 1 |
+| E6 | routing asks the relay for every server's sessions when one server was asked | killed | 2 |
+| E7 | byte 1 (echo) read as NoEcho | killed | 1 |
+| E8 | routing: fire_command local-first inverted | killed | 3 |
+| E9 | the sum of counts drops the relay's VNC sessions | SURVIVED | 0 |
+| E10 | stalled() on a not yet cut tunnel never registers its waker | killed | 1 |
+| E11 | the recorded command loses its parameters | SURVIVED | 0 |
+| E13 | disconnect leaves the agent online | killed | 1 |
+| E12 | a local link never says online | killed | 10 |
+| F0 | the text of a refusal the contract does not read | green (control) | 0 |
+| F1 | disconnect leaves the agent online | killed | 1 |
+| F2 | a send on a closed tunnel is Offline instead of SendFailed | SURVIVED | 0 |
+| F3 | a send on a closed tunnel carries another route | SURVIVED | 0 |
+| F4 | a stall of an already ended tunnel adds a stop | SURVIVED | 0 |
+| F5 | push_from_agent without the open check (the closed queue refuses anyway) | SURVIVED (equivalent mutant) | 0 |
+| F6 | the relay's no-responders carries Route::Local | killed | 1 |
+| F7 | the hub text is lower-cased (the outcome classifier reads the text) | killed | 2 |
+| F8 | a session starts with a stop already counted | killed | 5 |
+| F9 | supported_ends forgets the stream end: the contract skips a whole ending | killed | 1 |
+| F10 | a relay tunnel to a held agent is never reached | killed | 1 |
+| G0 | commutative sum | green (control) | 0 |
+| G1 | routing falls back to the relay when the local hub that was online fails the command (today: no fallback, 0x000D0012) | SURVIVED | 0 |
+| G2 | routing falls back to the relay when the local hub that was online fails the fire | SURVIVED | 0 |
+| G3 | routing falls back to the relay when the local hub that was online fails the tunnel | SURVIVED | 0 |
+| G4 | identity | green (control) | 0 |
+
+The plants that survived, what each says and what pins it now:
+
+| id | what survived | why it matters | pinned by |
+|---|---|---|---|
+| E2 | a scripted `ReplyLost` comes out as `WaiterDropped` (the opposite swap E1 was killed) | the two lost answers are G1: the code and the text differ (`0x000D0014` against `0x000D0008`) | `a_scripted_failure_comes_out_of_the_double_exactly_as_scripted` (every kind on every route) |
+| E4 | `GatewayError::offline` ignores the route it is given | the route is what tells the local `Offline` from the relay's | `the_two_constructors_keep_the_route_and_the_text_and_make_their_own_kind` |
+| E9 | the sum of the two halves' counts drops the VNC sessions | the dashboard counters of VEZHA-149 | `the_sum_of_two_counts_adds_every_kind_to_its_own_kind` (D5, which drops docker exec, was killed; the routing test had no VNC in the relay half) |
+| E11 | the double records a command without its parameters | every O5b test that asserts what the double saw | `the_double_records_every_command_and_every_fire_as_sent_taken_or_refused` |
+| F4 | a stall (or a loss) of a tunnel that already ended adds a stop | the hub's `close_stalled_tunnel` does nothing for an entry that is gone | `a_stall_or_a_loss_after_another_ending_adds_no_stop_and_keeps_the_first_reason` |
+| C5 | the echo mode can be set for a relay tunnel to an agent nobody holds | no agent can report for a session it never saw | `nothing_reports_an_echo_mode_for_a_tunnel_to_an_agent_nobody_holds` |
+| G1, G2, G3 (batch G, on the tip) | the routing gateway retries on the relay when the local half that was online fails the command, the fire or the tunnel | F-7: the "no fall back" rule was in the Risks and nowhere else | `the_routing_gateway_does_not_ask_the_relay_when_the_local_half_that_was_online_fails` |
+| F2, F3 | the error of a send on an ended tunnel is `Offline` / carries another route | not a rule of the port (every caller ends the session on any send error); left | |
+| F5 | `push_from_agent` without the `open` check | equivalent (the closed queue refuses the push) | |
+
+Second round (`pl-H`, on the tree with the seven tests): C5, E1-E5, E9, E11, F4 and G1-G3 all red (E1, E3 and E5 also on the author's tests), the control G0 green, 185 tests pass on the tree.
+
+### 4. Dependency guard, gating, secrets
+
+* `check-application-deps.sh`: OK on the tip and on my branch (`async-trait bytes uuid vezha-domain`); `test-application-deps.sh`: 218 cases behaved as expected. The diff of the slice touches no `Cargo.toml`, no `Cargo.lock` and no script (`git diff --stat 7a5f20c2..ca90cad9`: 17 files: 15 in `crates/vezha-application/src`, `ci/baselines/test-floor.txt` and `rust-backend/TESTING.md`), so no crate edge was added. `cargo tree -p vezha-application -e normal --depth 1`: `async-trait`, `bytes`, `uuid`, `vezha-domain` and nothing else.
+* No `tokio`, `tonic`, `async_nats`, `hyper` or `axum` anywhere in the crate's source (grep, whole `src`); the stall wake and `is_pending` are `std::task` only (`Waker::noop`, hand-written executor).
+* `test-support` gating: the module is `#[cfg(any(test, feature = "test-support"))] pub mod testing`; the production build of the backend takes `vezha-application` with `[default]` features only (`cargo tree -p vezha-backend -e normal,build -f '{p} [{f}]'`: every line `[default]`); `test-support` appears only as a feature of the five adapter crates' `[dev-dependencies]` edge (`cargo tree --workspace -e normal,build,dev -i vezha-application`, the `[dev-dependencies]` block), which the guard allows. The doubles are not compiled into the production binary.
+* Secrets and personal data in the added lines (grep over the whole diff for e-mail addresses, IPs, tokens, passwords, keys, user paths): none; the one hit is the test name `qa_o1b_trace_secrets` in the floor note. The contract's `hunter2\r` is a typed sample of a password to show the echo mode, not a credential.
+
+### 5. Floors, measured on fresh trees
+
+| tier / gate | baseline | measured | note |
+|---|---|---|---|
+| plain on a fresh copy of the tip `ca90cad9` (`backend-tests.sh plain`, `FLOOR_SLACK=0`, `VEZHA_CI_PLAIN_TIMEOUT=3600`) | 3639 | **3639 passed (floor 3639), 0 failed, 2256 ignored, 74 test binaries, 1454 s** | the tree was streamed in WITHOUT a `.git`, so the script's last step (the snapshot drift check, `git diff`) said "Not a git repository" and the script exited 1 AFTER it had counted: my harness's mistake, not a drift (the next row was laid in a throw-away repository). `trace_a_slow_consumer_logs_no_secret_and_no_payload` (the known load-sensitive test) passed on this run |
+| plain on a fresh copy of my tip | 3646 | **3646 passed (floor 3646), 0 failed, 2256 ignored, 74 test binaries, 794 s, `snapshots unchanged`**, `exit=0`; the tree was laid in a throw-away git repository this time. `trace_a_slow_consumer_logs_no_secret_and_no_payload` passed again, so its failure under load was NOT observed in either run | +7 tests, all in the application crate's own binary (178 -> 185, measured) |
+| clippy (`clippy-gate.sh backend`) on the tip | 118 in 35 | **118 in 35**, `OK: nothing new relative to the baseline`, no slack | 414 s |
+| clippy on my tip | 118 in 35 | **118 in 35**, same verdict | 52 s (incremental on the same target sub-directory) |
+| arch gate on the tip | 1081 in 189 | **1081 in 189**, `OK: nothing new relative to the baseline`, no slack | |
+| arch gate on my tip | 1081 in 189 | **1081 in 189**, `OK: nothing new relative to the baseline`, no slack | the new test file adds no finding |
+| `cargo fmt --all --check` (`fmt-gate.sh backend`) | strict | tip: clean; my tip: clean | the first run on my branch found one line that rustfmt wraps in the new test file (fixed before the commit) |
+
+NOT run (stated, not measured): the db tier (2071), the agent tier (786), the real-service runners and the release build: the slice and this review change only `vezha-application` and the floor line, and nothing outside the crate implements or calls the port (`AgentGateway` has no implementation but the double and `Unwired`). The host was shared with other agents' builds all the time (24 CPUs; the plain run on the tip took 1454 s at several other containers of 100-300 % each).
+
+### 6. Handover for O5b / O5c
+
+What to take from the review into the two slices that write the implementations:
+
+1. Write the golden of O5b FIRST, as the author says, and add to it the rows this review found missing: (a) the local `send_command` wait for room that restarts (F-3), (b) the relay `fire_command` as the JSON on `cmd(server)` (O-1), (c) `open_tunnel` local failures (F-4). The error table of 1.5 is right; build `gateway_error_answer` from it.
+2. The contract suites run on the real implementations through `AgentEnd`; for each rule of section 3 that only a unit test pins, write the adapter test (the table lists them). The one that needs the most care is F-2 (`stalled` kept) and F-1 (the stop).
+3. `LocalAgentLink::open_tunnel` order: register the tunnel, THEN `fire_command_on_tunnel` (O-3), and the `TunnelRx` end reason is read from the guard's flags AFTER the channel closed (the hub sets them before it drops the sender).
+4. The relay's `open_tunnel` cannot refuse (G2) and the ingress node can silently drop the start (F-10): the facade's "socket stays open for minutes" is today's behaviour; a product decision, not O5's.
+
+Open questions of the author (section 6 of O5a), with the recommendation of the review:
+
+* **Q1 (where the relay client lives): (a), a backend module, for O5b**, with one condition: the wire module (the JSON request, the reply, the `transport_error` words) names no backend type, so that it can be lifted into a crate when VEZHA-37 makes the grpc side one. `vezha-adapter-nats` has no `serde_json` (checked in its manifest) and the relay needs JSON; (c) puts a parser into the runtime-free application crate; (b) is the right home in the end (an adapter over a port is a hexagon adapter, and it would run the contract suites like the others) but costs a crate, a guard with self-test and a lock entry for a first slice that moves two call sites. Re-decide at O5c, when the relay tunnel (timers, owner gate, watchdog) makes the module large.
+* **Q2 (one trait or two): one**, as the author says. `NotWired` from `open_tunnel` for the one slice between O5b and O5c is harmless because no handler calls `ports.agents.open_tunnel` until O5c. A split is a change of `Ports` for a temporary state.
+* **Q3 (the owner gate): neither a trait nor a move.** `admit_tunnel_out` and `classify_tunnel_out` are pure functions of the subject, the session, the expected server and a switch (`VEZHA_TUNNEL_OUT_REQUIRE_OWNER`), plus counters (`TunnelRelayCounters`, owned by the hub); they read no record of the hub's maps. Give the relay a shared `Arc` of the counters and the switch (the hub keeps the other clone) and put the classification in the relay's wire module; the contract does not see it, an adapter test does ("a foreign-owner frame is refused").
+* **Q4 (`connected_count`, `latest_telemetry`): not O5**, agreed. They are reads of the hub's fleet state; a read port in a later slice.
+* **Q5 (`remote_session_has_agent`): keep the two-term expression** (`is_online || bus configured`) in O5c, as the author says; add `reachable()` only on a third caller.
+
+New questions from the review:
+
+* **Q6 (F-1, the stop after an agent-side ending on the relay).** Options: (a) the relay suppresses the stop after `closed` / `ended` (it knows the verdict at the moment of the break): the port rule holds on both shapes, the difference to the old tree is stated as an `O5c DIFFERENCE` (one publish less per such session) and the differential shows it; (b) the relay keeps publishing it and the contract's "none" becomes "none the agent could act on" for the relay shape (`AgentEnd::stops_received` over a stub that ignores unknown sessions). Recommendation: (a): it is cheaper to reason about (one rule for both shapes), removes a stop that could in principle reach a newer stream, and the agent side cannot tell the difference. Decide with the O5c author before the relay is written; the port doc says "OPEN FOR O5c".
+* **Q7 (F-5, the frame kind).** A closed `enum FrameKind { TerminalData, TerminalResize, Vnc }` in the port (and the size limit as one contract line: "a frame over the limit is refused by BOTH shapes, or by neither and the caller ends the session") removes a relay subject token from the caller's hands. It changes `TunnelFrame`, the double and the contract, so it is the author's of O5c to take; recommendation: yes, before the first adapter exists (afterwards it is a breaking change of the port), and let the relay refuse an oversized frame at the sender, as the local link does, so the two shapes agree.
+
+### 7. Leftovers and cleanup
+
+* **Containers** (all `docker run --rm`, none detached with a name that outlives it): `r8o5aqa-fin`, `-fin2`, `-pl-A` .. `-pl-G`, `-ver`, `-gates`, `-final`, `-fmt`, `-clean1`, `-clean2`; `docker ps -a` lists no `r8o5aqa-*` container at the end. The other agents' containers (`r8agent-s0-*`, `r8pg2c1-*`, `r8i18-*`, `r8s7a-*`) were not touched; no `docker rm`, no volume or builder prune.
+* **Target sub-directories**: `cargo clean --target-dir` of `r8o5aqa-pl-A` .. `-pl-G`, `-ver` (789 files, 254 MiB each), `-gates` (5075 files, 2.3 GiB) and `-fin` (15825 files, 13.1 GiB), with the worktree mounted read-only as the manifest root; `ls /target | grep -c r8o5aqa` is 0.
+* **Scratchpad** (`.../scratchpad/o5aqa`): the four tarballs of the trees (51 MB each), the job scripts and the plant runner, the logs and `.tsv` files of the plant batches, the table and the draft of this section: deleted by explicit names after this section was committed. Nothing of it is in the repository. `C:` had 103 GB free before the work and 103 GB after (the stop line is 40 GB).
+* **Hook-blocked** (none worked around): `rm -f` of one marker file by name (refused by the CRR-3 guard as a recursive or wildcard deletion; the file did not exist yet, I waited on it with an `until [ -f ]` loop instead); a `sed` whose regex held a `$` (refused as an unresolved indirection: the plant table is made by a script in the container); `git` forms chained with other commands, twice ("too complex to verify" inside the worktree: split into plain commands); a `sleep 60` chained before a status check (refused: the waits are `until` loops). `python3` is not on the host, so every script ran in the container. **Hook-blocked leftovers: none** (the one file the first refusal named was never created).
+* **What I did not do**: the db and agent tiers and the real-service runners (nothing they test changed); a plain run of the tip with a clean snapshot check (the first run had no `.git`; the second, on my tip, is clean); the plants on the real hub (O5b / O5c's differential is where they belong). No `git commit --amend`, no history rewrite, no `git restore` / `checkout --`, no branch deletion, no stash, no recursive or wildcard `rm`, no push, no tracker ticket, `stack/` and `.claude/` untouched.
