@@ -181,10 +181,23 @@ pub struct TunnelFrame {
 /// The browser-to-agent half of an open tunnel.
 #[async_trait]
 pub trait TunnelTx: Send + Sync {
-    /// Sends a frame towards the agent.
+    /// Sends a frame towards the agent. The bounds of today, which the port leaves to each implementation (VEZHA-36 O5a QA,
+    /// F-5): a LOCAL link refuses a frame over `TUNNEL_FRAME_MAX_BYTES` (just under the 4 MiB the agent decodes; text "Tunnel
+    /// frame too large", [`GatewayErrorKind::Other`]) and waits up to 30 s for room in the agent's channel like any send; a
+    /// RELAY publishes it (a frame over the bus's payload limit is [`GatewayErrorKind::RelayPublishFailed`]) and the ingress
+    /// node drops an oversized one silently, so the same frame ends a data session on one and is ignored on the other. The
+    /// frame kinds of today are `terminal-data`, `terminal-resize` and `vnc`; on a relay the kind is a subject token, so a kind
+    /// such as `stop-terminal` would not be a frame but a stop (the callers of today never pass one).
     async fn send(&self, frame: TunnelFrame) -> Result<(), GatewayError>;
     /// Tells the agent to stop the session (the `stop-*` message) and ends the tunnel; later sends fail. Dropping the half
     /// without calling this ends the session as well (the `AgentStopOnDrop` guard of today).
+    ///
+    /// OPEN FOR O5c (VEZHA-36 O5a QA, F-1): the rule below is the port's, and it is what the local link does today
+    /// (`agent_stream_ended()` gates the stop). The RELAY of today does not follow it: `run_terminal_nats_with_audit` and
+    /// `run_tunnel_via_nats` publish the stop after EVERY end of their loop, also after the `closed` (stream ended) and `ended`
+    /// (agent ended it) markers, and the ingress node hands a stop to whichever stream is registered NOW
+    /// (`dispatch_tunnel_command`). The agent ignores a stop for a session it does not run (`stop_session`), so it is harmless
+    /// today; a relay that keeps publishing it fails the contract line, one that suppresses it is a stated difference.
     ///
     /// EXACTLY ONE stop reaches the agent for a session this side ends ([`TunnelEnd::Closed`]); NONE for a session that
     /// already ended on the agent's side ([`TunnelEnd::AgentStreamEnded`]: the agent stopped its sessions with the stream, and
@@ -259,7 +272,10 @@ impl InputMode {
 #[async_trait]
 pub trait TunnelWatch: Send + Sync {
     /// Resolves when the gateway cuts the tunnel because its consumer stopped reading ([`TunnelEnd::Stalled`]), at once if it
-    /// already has (the wake is kept). It NEVER resolves for another ending: the other four are read from
+    /// already has, and on EVERY later call (the wake is kept: the contract polls it twice after the cut). The hub's own
+    /// `TunnelGuard::stalled` is a single-use permit (`Notify::notify_one`: the first call that completes takes it, a second
+    /// would wait for ever), so a local link implements this over the `closed` flag the hub sets BEFORE it signals, not over the
+    /// permit alone (VEZHA-36 O5a QA, F-2). It NEVER resolves for another ending: the other four are read from
     /// [`TunnelRx::recv`] and need no wake. A relay never cuts a consumer, so its `stalled` stays pending for ever.
     async fn stalled(&self);
 
@@ -279,8 +295,9 @@ pub trait TunnelRx: Send {
     async fn recv(&mut self) -> Result<TunnelFrame, TunnelEnd>;
 }
 
-/// An open tunnel: the session is counted ([`AgentGateway::live_session_counts`]) from its opening until `tx` is closed
-/// or dropped.
+/// An open tunnel: the session is counted ([`AgentGateway::live_session_counts`]) from its opening until it ends, from either
+/// side: `tx` closed or dropped, or the agent's side ended it (the local hub removes the entry of a session whose stream ended
+/// or that the agent ended, while the browser's `tx` is still held; the double does the same: VEZHA-36 O5a QA, F-6).
 pub struct Tunnel {
     /// The session.
     pub session: SessionId,
@@ -322,7 +339,10 @@ pub trait AgentGateway: Send + Sync {
     ///
     /// The bounds are the implementation's: a relay has ONE 30 s deadline over subscribe, flush, publish and the wait; a local
     /// link waits up to 30 s for room in a full channel of the agent FIRST (then the stuck-agent error and the stream's
-    /// eviction) and 30 s for the result after, so its worst case is 60 s.
+    /// eviction) and 30 s for the result after, so its worst case is 60 s FOR AN AGENT THAT TAKES NOTHING. The wait for room
+    /// starts again while other callers' sends get in (`send_bounded`: the agent IS reading, only slower than this caller's
+    /// place in the queue allows), so with many callers on one slow agent it can be longer; only the 30 s for the result is a
+    /// hard bound (VEZHA-36 O5a QA, F-3).
     ///
     /// CANCEL-SAFE: a caller that drops the future (the MCP tools wait 25 s for a hub that waits 30 s, a REST client that
     /// hangs up) leaves no waiter behind (TL-V25-03, `CommandWaiterGuard`).
@@ -345,7 +365,13 @@ pub trait AgentGateway: Send + Sync {
     /// Opens a browser tunnel to the agent of `server`: sends the start message (`start` is its payload: the container id of
     /// a `docker exec`, empty for the others) and returns the two halves.
     ///
-    /// A LOCAL link answers `Err(Offline)` when no stream is registered. A RELAY cannot refuse: it subscribes to the session's
+    /// A LOCAL link answers `Err(Offline)` when no stream is registered, and it can fail in the two other ways the start of a
+    /// local session fails today (`fire_command_on_tunnel`): the registration moved to a newer stream since the tunnel was
+    /// recorded (text "The agent stream that owns the tunnel has ended": [`GatewayErrorKind::Other`], it does not start with
+    /// "Agent not connected") and the send itself (`send_bounded`: it waits up to 30 s for room in the agent's channel, then
+    /// the stuck-agent error, which is [`GatewayErrorKind::Offline`] by its text, or [`GatewayErrorKind::SendFailed`] for a
+    /// closed channel). Every caller of today ends the session on any of them (VEZHA-36 O5a QA, F-4). A RELAY cannot refuse: it
+    /// subscribes to the session's
     /// subjects and publishes the start, and a publish on a subject nobody listens on succeeds (today the browser's socket
     /// stays open until the relay's silence watchdog gives up and the tunnel ends [`TunnelEnd::Lost`]). So `Err(NoResponders)`
     /// is [`RoutingGateway`]'s answer when it has NO relay and the agent is not here, and a relay's own errors are
@@ -373,6 +399,11 @@ pub trait AgentGateway: Send + Sync {
 
 /// "Local first, else the bus": the policy of `execute_agent_command` today (`if hub.is_online(..) { local } else if
 /// let Some(nats) { relay } else { Agent not connected }`), as a gateway over two gateways.
+///
+/// The check and the call are two steps, as today: a local half that says "online" and then fails the call (the hub lost the agent
+/// in between: `Offline`, `0x000D0012`) is NOT retried on the relay: the hub's answer is the answer (kept; a failure after the
+/// command left, `WaiterDropped` or `Timeout`, must never be retried at all, and a retry of the `Offline` case would be a behaviour
+/// change). Pinned by `the_routing_gateway_does_not_ask_the_relay_when_the_local_half_that_was_online_fails` (VEZHA-36 O5a QA).
 pub struct RoutingGateway {
     local: Arc<dyn AgentGateway>,
     relay: Option<Arc<dyn AgentGateway>>,
