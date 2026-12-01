@@ -8,7 +8,6 @@
 //!   2000 gate calls at the production pool size (10, 5 s acquire bound) over connects that take
 //!   400 ms each, measured with a cold and with a warm pool.
 
-use super::caller;
 use crate::db_fault_harness::FaultyPostgres;
 use crate::http_harness::TestApp;
 use crate::oidc_stub::*;
