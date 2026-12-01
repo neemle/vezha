@@ -1,4 +1,5 @@
 import { csvText, buildCsv, safeFileName } from './csv-export';
+import { formatBucket } from './chart-config';
 import { buildDataset } from './explorer-series';
 import {
   DEFAULT_URL_STATE,
@@ -35,14 +36,14 @@ describe('QA: the URL reader against hostile input', () => {
     '"><img src=x onerror=alert(1)>',
     'javascript:alert(1)',
     '=cmd|calc',
-    '＝cmd',
+    '\uff1dcmd',
     'a b',
     ' cpu.total_pct',
     'cpu.total_pct ',
     'cpu.total_pct\n',
     'cpu.total_pct\u0000',
-    'ключ',
-    'cpu‮total',
+    '\u043a\u043b\u044e\u0447',
+    'cpu\u202etotal',
     'a'.repeat(201),
     '',
     '..%2F..',
@@ -183,15 +184,31 @@ describe('QA: the boundaries of the bucket limits (plants B3 and a cap boundary 
   });
 });
 
+describe('QA: the axis label formatter (cached Intl formatter, F-4)', () => {
+  it('prints exactly what Date.toLocaleString printed before the cache, in 24-hour time', () => {
+    const options: Intl.DateTimeFormatOptions = {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    };
+    for (const at of [new Date(2026, 0, 15, 13, 30), new Date(2026, 6, 1, 0, 5), new Date(2026, 11, 31, 23, 59)]) {
+      expect(formatBucket(at.getTime())).toBe(at.toLocaleString(undefined, options));
+    }
+    expect(formatBucket(new Date(2026, 0, 15, 13, 30).getTime())).toMatch(/13[:.]30/);
+  });
+});
+
 describe('QA: the CSV writer against formula injection', () => {
-  const leads = ['=', '+', '-', '@', '\t', '\r', '\n', '＝', '＋', '－', '＠'];
+  const leads = ['=', '+', '-', '@', '\t', '\r', '\n', '\uff1d', '\uff0b', '\uff0d', '\uff20'];
 
   it.each(leads)('hardens a text that starts with %j', (lead) => {
     const out = csvText(`${lead}1+1`);
     expect(out.replace(/^"/, '').startsWith("'")).toBe(true);
   });
 
-  it.each([' ', '  ', ' ', ' ', '​', '⁠', ' \t ', '​ ', '﻿'])(
+  it.each([' ', '  ', '\u00a0', '\u2003', '\u200b', '\u2060', ' \t ', '\u200b ', '\ufeff'])(
     'hardens a formula behind leading white space or an invisible character %j',
     (blank) => {
       for (const f of ['=1+1', '+1', '-1', '@A1']) {
@@ -222,7 +239,7 @@ describe('QA: the CSV writer against formula injection', () => {
     const ds = buildDataset([
       { bucket: '2026-01-01T10:00:00Z', metricKey: '=cmd|calc', avg: 1, min: 1, max: 1 },
       { bucket: '2026-01-01T10:00:00Z', metricKey: ' @x', avg: 1, min: 1, max: 1 },
-      { bucket: '2026-01-01T10:00:00Z', metricKey: '＝full', avg: 1, min: 1, max: 1 },
+      { bucket: '2026-01-01T10:00:00Z', metricKey: '\uff1dfull', avg: 1, min: 1, max: 1 },
     ]);
     const csv = buildCsv(ds, ds.keys);
     expect(csv.charCodeAt(0)).not.toBe(0xfeff);
@@ -233,7 +250,7 @@ describe('QA: the CSV writer against formula injection', () => {
   });
 
   it('turns a hostile file-name source into a plain name with no separators', () => {
-    for (const hostile of ['../../x', 'a\\b', 'con:', 'name\u0000', '‮gnp.exe', '=cmd', 'a b', '.hidden']) {
+    for (const hostile of ['../../x', 'a\\b', 'con:', 'name\u0000', '\u202egnp.exe', '=cmd', 'a b', '.hidden']) {
       const name = safeFileName(hostile, 'csv');
       expect(name).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*\.csv$/);
     }

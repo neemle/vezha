@@ -75,7 +75,7 @@ const HOSTILE = [
   '@SUM(1+1)',
   '__proto__',
   'constructor',
-  'ключ.тест',
+  '\u043a\u043b\u044e\u0447.\u0442\u0435\u0441\u0442',
   'a'.repeat(3000),
 ];
 
