@@ -58,6 +58,7 @@ mod licensing_tests;
 pub mod log_gate;
 #[cfg(test)]
 mod log_gate_tests;
+pub mod notification_policy;
 pub mod pagination;
 #[cfg(test)]
 mod pagination_tests;
