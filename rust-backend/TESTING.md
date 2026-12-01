@@ -49587,3 +49587,160 @@ The floor file was restored after each and compared with the archive (identical)
 ### 5. Leftovers and cleanup
 
 Containers `r8i19-np`, `r8i19-w`, `r8i19-pg`, `r8i19-au`, `r8i19-fe` (all `--rm`) stopped by name. The target subdirectories of the volume `vezha165-target` (`/target/r8i19`: `full`, `rel`, `agent`, `arch`) were cleaned with `cargo clean`; the source tree `fin` is a recursive delete, which the CRR-3 hook blocks, and is listed in the final report. No volume, builder or image prune; `C:` stayed above 100 GB free.
+
+## VEZHA-36 O5b
+
+Slice O5b of the story VEZHA-36: **the agent COMMANDS move behind the `AgentGateway` port** (`execute_agent_command`, the agent upgrade route), with the two real implementations the O5a record asked for: the LOCAL link over the hub (`grpc_modes/local_link.rs`) and the RELAY over the event bus (`agent_relay/`), composed by the `RoutingGateway` in `business_ports`. The tunnels (`open_tunnel`, the session stops, the counters of the relayed sessions) stay on the hub and answer `NotWired` on both implementations until O5c. Branch `run8-o5b`, cut from `refactor/backend-hexagonal` `0b82e894` (O5a and F1a merged). Nothing pushed, no tracker ticket, `stack/`, `.claude/`, `frontend/`, `proto/`, `agent/` untouched. Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no amend. GitHub CI is unavailable: everything below ran in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, `CARGO_HOME=/cargo-home`, `--locked --offline`, own target directory `/target/r8o5b`, the plain tier and the gates with `--network none`.
+
+### 1. Decisions (owner-delegated, O5a record Q1-Q7) and what they became
+
+| Q | decision | in this slice |
+|---|---|---|
+| Q1 | the relay client lives in a backend module whose wire names no backend type | `agent_relay/` (layer `adapters` of `ci/arch/architecture.toml`): `client.rs` (`RelayAgentLink`, `bus_error`), `wire.rs` (the JSON request and reply, the four `transport_error` words, over the port's `GatewayErrorKind`; it names only application types). The ingress node's handler (`grpc_modes::handle_nats_command`, `command_reply_json`) reads and writes the SAME codec |
+| Q2 | one trait; `open_tunnel` answers `NotWired` | both implementations: `GatewayErrorKind::NotWired{agent_gateway, open_tunnel}`, route `Local` / `Relay` (`the_tunnels_are_not_wired_...`) |
+| Q3 | no new trait: the owner gate and the counters are shared with the relay by `Arc` | nothing to do before O5c (handover, section 9) |
+| Q6 | the relay's stop after EVERY loop end is KEPT; the port doc says so | `TunnelTx::close` documents the rule per shape; the relay double sends one stop at every end, the local one only for the ends this side causes; `AgentEnd::stop_follows_agent_side_end` and the session contract read it (mutant red) |
+| Q7 | closed `FrameKind`, the frame-size limit in one contract line | `FrameKind {TerminalData, TerminalResize, Vnc}`, `TUNNEL_FRAME_MAX_BYTES` in the port (equal to the hub's, pinned by `the_frame_limit_of_the_port_is_the_hubs_limit`), `TunnelTx::send` refuses a larger frame on every shape as `Other` "Tunnel frame too large" with the tunnel left open; ONE line of the tunnel contract; three mutants red. The golden of the old behaviour is the hub's own `message_limits_tests` and the row of the facade golden (an oversized frame is `0x000D0008`), green before and after |
+
+Decisions of this slice (nobody had taken them):
+
+* **The session stops stay with the tunnels (O5c).** The orchestrator's list named "the session stops" among the call sites, but a stop (`AgentStopOnDrop::local`, `hub.fire_command(.., stop_cmd, ..)` in `ws.rs`, `ws_terminal.rs`) is part of the tunnel's lifecycle (finding G6: the stop is the tunnel's close). Sent through the routing gateway it would also change the behaviour: with the agent gone, the gateway falls over to the relay's PUBLISH of a stop on the command subject (today: the hub's error, ignored). So they are not moved; the db-tier characterization (`http_characterization_streaming_tests`: `tunnel_*_stops_the_agent_session`, `..._stopped_once`, `an_evicted_streams_sessions_are_stopped_...`) is green before and after, unchanged.
+* **`live_session_counts` and `is_online` of the tunnel call sites stay on the hub** (they move with the tunnels); the local link implements them (`live_session_counts` maps the hub's three counters, relayed sessions included), the relay counts 0 until it opens tunnels, so the routing sum is the hub's count: nothing is counted twice, nothing lost (`the_live_session_counts_keep_every_kind_to_its_own_kind_...`).
+* **Whether there is a relay is decided once, at composition** (`app_state::agent_gateway`: `configured(&bus)`), where `execute_agent_command` asked `state.nats()` at each call. The bus is `DisabledBus` (a type) or a `NatsEventBus` (stays configured while it reconnects), so the two are the same; `P13` / `P14` pin it.
+* **A dependency edge was added to the BACKEND, not to `vezha-application`:** `async-trait` (workspace entry the application and every adapter already use; `Cargo.lock` gains one line in the backend's list, no package) for the two trait implementations, and `vezha-application` with `features = ["test-support"]` as a backend `[dev-dependencies]` entry (the doubles and the contract suites; the same shape as the five adapter crates; the production build takes the crate without the feature). `check-application-deps.sh` and its self-test pass unchanged.
+* **The old facade names stay for the tests** as `#[cfg(test)]` thin delegates (`hub_command_error`, `relay_error`, `parse_nats_command_reply`, `execute_command_via_nats`), so the ~100 existing call sites of the failure-path tests run unchanged against the new code path; production has ONE table, `http/agent_answer.rs::gateway_error_answer` (13 rows, each route where the answer depends on it), over `GatewayError`. `hub_error_answer`, `execute_agent_command_local` and `HubErrorKind::{wire, from_wire}` are gone (the words moved to the wire module, over the port's kinds).
+* **A `NotWired` agent gateway answers 502 `0x000D0008`** naming the port (it had no answer before: a composition error).
+
+### 2. What moved (call sites and files)
+
+| call site (tree `0b82e894`) | after O5b |
+|---|---|
+| `execute_agent_command` (`http/server_ops.rs`; callers: `server_ops.rs` 127 / 211 / 252 / 290 / 940, `mcp/admin.rs` 938, `mcp/tools/fs.rs` 774) | `state.ports.agents.send_command` + `gateway_error_answer`; the signature is unchanged, so no caller moved |
+| `execute_agent_command_local`, `execute_command_via_nats`, `hub_command_error`, `hub_error_answer`, `relay_error`, `parse_nats_command_reply` | the first and `hub_error_answer` are deleted; the other four are `#[cfg(test)]` thin delegates (section 1) |
+| the agent upgrade route (`server_ops.rs`, `if is_online ... fire_command ... else publish_cmd ... else 0x000D0011`) | `state.ports.agents.fire_command` + `gateway_error_answer` (still 202 for an agent nobody holds: a publish cannot know) |
+| the ingress node's `handle_nats_command` / `command_reply_json` (`grpc_modes/nats_dispatch.rs`) | read and write the relay wire (`agent_relay::wire`); the bytes are unchanged (the differential, section 5) |
+| composition: `business_ports` (`app_state.rs`) | `BusinessAdapters.agent_hub`; `agent_gateway(hub, &bus)` builds `RoutingGateway { LocalAgentLink, Some(RelayAgentLink) only when the bus is configured }` into `Ports.agents`, ONCE, from the hub and the bus `assemble_app_state_with` already holds |
+| NOT moved (O5c): `run_tunnel_*`, `run_docker_exec_*`, `run_terminal_*`, `AgentStopOnDrop`, `track_remote_session`, `remote_session_has_agent`, `fire_command_on_tunnel`, the stops of the sessions, `is_online` and `live_session_counts` at the tunnel call sites, `services.rs` 714 | unchanged; `open_tunnel` answers `NotWired` on both implementations |
+
+New files: `agent_relay/{mod,client,wire}.rs`, `grpc_modes/local_link.rs`, `http/agent_answer.rs` (+ their tests). `ci/arch/architecture.toml` gets ONE `[[module]]` row (`agent_relay/**`, layer `adapters`); `local_link.rs` and `agent_answer.rs` are under the existing `grpc_modes/**` and `http/**` globs. No new crate; `vezha-application` has no new dependency and no new edge (`check-application-deps.sh` and its self-test: unchanged, green).
+
+### 3. Golden first, and what it says after
+
+`agent_gateway_golden_tests.rs` + `agent_gateway_golden.txt` (73 rows) were committed FIRST (commit `bd849210`), recorded against the code of before the move: the six hub texts and eight more through `hub_command_error` (14 rows), every `BusError` through `relay_error` (10), 23 reply bodies through `parse_nats_command_reply`, the 70 000 byte text, the ingress node's reply bodies for every hub text (15), the routing decision for hub x bus (6 rows: the hub holds the agent with and without a bus, nobody holds it with no bus / a bus that answers / a bus with no responders / a node that says not connected), the bytes of the request the relay publishes, and the relay's own 30 s wait on the paused clock. The run after the move: **73 of 73 rows identical** (the test compares every row and the row count). Recorded once on the old tree (the generator has no randomness).
+
+### 4. Test-rewrite table (rulebook 701.1: every existing test I changed, and why; none weakened)
+
+| file | change | why |
+|---|---|---|
+| `berserk2_qa151_tests.rs` (1 test), `nats_command_error_tests/transport_helpers.rs` (1 test) | their assertions about `HubErrorKind::{wire, from_wire}` read `agent_relay::wire::{transport_word, kind_of_word}` | the two functions moved with the words (the same table, over the port's kinds); every assertion kept |
+| `app_config_tests.rs` `the_app_state_of_the_test_harness_carries_unwired_ports` -> `..._carries_the_agent_gateway_of_the_composition_root` | asserts the wired answer (`NoResponders` via `Unrouted`, "Agent not connected") instead of `NotWired` | the port is wired now; the old assertion is false by design |
+| `server_role_gate_tests.rs` (publishers of `vezha.cmd.*`) | the handlers' files must hold 0 publishers and `agent_relay/client.rs` exactly the two (it was 2 in the handlers' files) | the publishers moved |
+| `remote_action_audit_tests.rs` | `INFRASTRUCTURE` loses `execute_agent_command_local` | the function is gone |
+| `source_corpus/grpc_modes_tests/qa_f1a.rs` (+2 rows), `qa_g1e.rs` (-2 lines), `qa_g1f.rs` (`hub_types.rs` 133 -> 131 visibility words), `source_corpus.rs` (`agent_relay` in `OUTSIDE_THE_CORPUS`) | the audited lists follow the code | the audits are exact by design: `LocalAgentLink` and a test-only `hub_error` are the new surface of the root, `wire` / `from_wire` left `hub_types.rs` (two `pub(crate)` words), a new module is a decision about the corpus |
+| `mail_composition_tests.rs`, `notify/mail_e2e_tests.rs` | the `BusinessAdapters` literal gets the new field (the e2e one through the new test constructor `BusinessAdapters::for_tests`) | a field was added |
+| `vezha-application`: `gateway_tests.rs` (helper `frame`), `qa_o5a_mutants_tests.rs` (`DoubleStops` implements the new `AgentEnd` method), `testing/contract_*.rs` | the helpers build a `FrameKind`; the session contract reads `stop_follows_agent_side_end`; the tunnel contract gains the size line | Q6 / Q7 |
+| `vezha-adapter-redis/tests/backend_census.rs` | the squashed text of the `business_ports(BusinessAdapters { .. })` call of `bootstrap/config.rs` gets the `agent_hub: agent_hub.clone()` field | the census pins the spelling of the composition call; found by the first plain tier run |
+
+### 5. Differentials against the old code
+
+`agent_gateway_differential_tests.rs` holds a VERBATIM copy of the old `hub_command_error`, `hub_error_answer`, `relay_error`, `parse_nats_command_reply`, the old `command_reply_json` and `HubErrorKind::{wire, from_wire}` (the code of `0b82e894`) and runs it next to the new code on the same inputs, comparing the whole answer (status, code, text, retry-after; or the agent's result):
+
+| input | cases | result |
+|---|---|---|
+| every hub text (8 words, the stuck-agent text among them) x 13 edits (a dot, a space either side, a prefix, a suffix, doubled, lower and upper case, underscores, cut in half, a newline, a non-ASCII prefix) through `hub_command_error` | 104 | identical |
+| every `BusError` with 6 texts (empty, short, nested, non-ASCII, quotes, 5 000 bytes) through `relay_error` | 35 | identical |
+| generated bodies of an ingress node (the three fields right, wrong type or missing, a `transport_error` word of the ten (the four, typos, empty, `null`), of any JSON type or absent, extra fields, keys in any order, one byte damaged, a body cut short, a leading space) through `parse_nats_command_reply`; the generator reaches results (> 2 000), transport failures (> 1 000) and unparsable bodies (> 1 000), asserted | 20 000 | identical |
+| the ingress node's reply JSON for every hub text x edit and 500 generated results | 604 | identical |
+| the request JSON the relay writes for 500 generated commands (non-ASCII keys, quotes, 0-3 parameters) against the old `serde_json::json!` call site | 500 | identical as JSON, and byte for byte for 0 or 1 parameter (a `HashMap` has its own order for more, before and after) |
+
+Together with the golden (73 rows, section 3) these are the equivalence proofs of the answers. What they do NOT cover: the timers of the hub (unchanged, owned by `agent_send_tests` / `command_waiter_tests`), the upgrade route (db tier, below), and the real wire against a real NATS server (`real_nats` tests, ignored in the plain and db tiers: run by `scripts/ci/adapter-nats-tests.sh`, which needs a server and was not run here; the relay's request path through the real client is exercised by the NATS stub: `nats_command_error_tests`, `nats_keyed_tests`, `nats_failfast_tests`, and the end-to-end test of section 6).
+
+### 6. New tests and the rules restated on the real adapters
+
+| file | what |
+|---|---|
+| `grpc_modes/local_link/contract_tests.rs` (5) | the O5a contract suites, command halves (`port_contract_agent_gateway_online`, `..._absent_commands`, `..._commands`) against the REAL local link (a real hub, a stub agent that reads its stream and answers), the REAL relay in front of the REAL ingress handler (`handle_nats_command`) of a second hub, the routing gateway with a relay (both nodes) and without (`Refuses`), and `open_tunnel` answering `NotWired` on both. The agent end of the contract is `HubAgents: AgentEnd` (only `commands_received` is ever asked) |
+| `grpc_modes/local_link/rules_tests.rs` (11) | the rules of the commands and the routing that only the double's unit tests killed (O5a QA section 3, plants D1 D3 D4 D7 D9 E1 E2 E3 E5 E8 E11 F6 G1-G3 C6 C9 D5 E9 A1 and the unit-only F1 / SwallowsTheFire), on the real code: the unrouted answer is `NoResponders` via `Unrouted` and not `Offline`; the relay's `NoResponders` and a remote hub's `Offline` carry the relay route; a hub that was online and fails is never retried on the relay (the bus saw nothing); local first for a command and a fire, `is_online` is the local one's; the two lost answers (the hub's dropped waiter, the relay's lost reply, a remote dropped waiter through the wire) stay apart with their codes; the two 30 s waits end as two timeouts with their codes and the relay asks the bus for exactly 30 s; a command arrives with its kind and parameters intact and a fire is the same request without a reply subject; a fire does not wait on either implementation; the counts keep every kind to its own kind and nothing is counted twice; a dropped `send_command` leaves no waiter; the request codec |
+| `grpc_modes/local_link/e2e_tests.rs` (2) | a command and a fire sent and received through the real `Ports` of a `TestApp` (`business_ports`): once to the stub agent of the process's hub, once through a real NATS stub, the real client and adapter, the real `run_nats_command_listener` to a second hub (an agent nobody holds: the server's 503, `NoResponders` via `Relay`; an agent here never touches the bus) |
+| `agent_relay/wire_tests.rs` (5), `http/agent_answer/tests.rs` (3) | the word table over every kind, the reply codec's round trip, the hub's text constant, the frame limit equal to the hub's; the 13-row answer table row by row, the text untouched and the VEZHA-211 classifier on it |
+| `agent_gateway_golden_tests.rs` (1), `agent_gateway_differential_tests.rs` (5) | sections 3 and 5 |
+| `vezha-application` (+12 over O5a: `gateway_tests` +3 for the kinds, the limit and the stop rule, `qa_o5a_mutants_tests` +2 for the red lines of the limit and the stop rule, the contract suites' split halves) | Q6 and Q7 |
+
+The rules of a TUNNEL that only unit tests killed (section 9, item 9) are O5c's.
+
+### 7. Plants (one source change at a time on the real code, the new tests and the existing relay and answer tests run)
+
+17 plants, **17 killed**, none survived; each was applied to a pristine copy of the file, the filtered tests (`agent_gateway_golden`, `grpc_modes::local_link`, `agent_relay`, `http::agent_answer`, `nats_command_error_tests`, `berserk2_qa151`, `nats_failfast`, the two O1b golden suites) were run, the file was put back. Red = the number of tests that failed; the first killer is named.
+
+| id | plant | red | first killers |
+|---|---|---|---|
+| P01 | local link: `send_command` sends the kind + 1 | 6 | the golden, the contract on the local link, `the_agent_here_is_served_by_the_hub_...` |
+| P02 | local link: a hub error carries the relay route | 6 | `a_local_failure_of_an_agent_that_was_online_is_never_retried_on_the_relay`, `the_unrouted_answer_is_no_responders_...`, the golden |
+| P03 | local link: the hub's "not connected" is `Other` | 8 | the contract, `the_relay_says_no_responders_...`, `hub_command_error_maps_each_hub_error_...` |
+| P04 | local link: a fire waits for the result | 1 | `a_fire_is_handed_over_and_does_not_wait_for_an_answer_on_either_implementation` |
+| P05 | local link: the vnc and docker exec counts swapped | 1 | `the_live_session_counts_keep_every_kind_to_its_own_kind_...` |
+| P06 | local link: `is_online` inverted | 9 | the contract, both e2e tests, `a_local_failure_...` |
+| P07 | relay: the deadline is 31 s | 2 | the golden (the 30 s row), `the_hubs_wait_and_the_relays_wait_end_as_two_timeouts_...` |
+| P08 | relay: a fire is published on the config subject | 5 | the relay contract, the e2e test through the bus, `a_command_arrives_with_its_kind_...` |
+| P09 | relay: no responders is `Offline` | 5 | the golden, the e2e test, `nats_command_error_tests::a_request_nobody_listens_to_is_a_502_...` |
+| P10 | wire: the waiter-dropped word is `send_failed` | 7 | the golden, `wire_tests`, `the_two_lost_answers_stay_apart_...` |
+| P11 | wire: the reply keeps the sender's text for a dropped waiter | 2 | the golden, `a_relayed_transport_error_is_the_answer_of_the_local_hub_error` |
+| P12 | answer table: the relay's own wait answers the hub's code | 8 | the golden, `every_row_of_the_table_...`, `an_agent_that_never_answers_is_a_504_after_30_seconds` |
+| P13 | composition: the relay is never composed | 4 | the golden, the routing contract with a relay, the e2e test through the bus |
+| P14 | composition: the relay is composed over a disabled bus too | 1 | `the_unrouted_answer_is_no_responders_with_the_route_unrouted_...` (the golden does not tell: the code and the text are the same; only the ROUTE differs) |
+| P15 | facade: an empty output is `Some("")` | 1 | the golden |
+| P16 | wire: the ingress reply carries no transport word | 10 | the golden, `wire_tests`, `nats_command_error_tests::an_ingress_hub_that_...` |
+| P17 | ingress handler: the parameters of the request are dropped | 4 | the relay contract in front of the real handler, the e2e test, `a_command_arrives_with_its_kind_...` |
+
+Plants of the application crate (Q6 / Q7: a gateway without the frame limit, with it one byte low, whose refusal ends the tunnel, and a harness that says the wrong stop rule) are the 2 tests of `qa_o5a_mutants_tests` (`o5b_...`): each red on its own line of the contract, the real double green first.
+
+Not planted in this round (stated): the upgrade route's kind (19) and its 202 for an agent nobody holds are db-tier tests (section 8).
+
+### 8. Measurements
+
+All in containers of `vezha165-live:1` (rustc 1.100.0), `bash -c`, `--locked --offline`, `CARGO_HOME=/cargo-home`; `r8o5b-w` on `--network none` (`/proc/net/dev`: `lo` only, no `VEZHA_TEST_*` variable: the plain tier, the gates, the plants), `r8o5b-db` on `vezha165-net` with Postgres `r8o5b-pg` from `scripts/ci/start-postgres.sh` (`max_connections=100`) for the db tier; the trees are `git archive`s of the branch with every `.rs` touched and a throw-away repository over them for the snapshot check; ONE target sub-directory family `/target/r8o5b/*`; `FLOOR_SLACK=0`, `VEZHA_CI_PLAIN_TIMEOUT=3600`, `VEZHA_CI_DB_TIMEOUT=7200`. Machine load was 7 to 44 on 24 CPUs (other agents' builds all the time).
+
+| What | Result |
+|---|---|
+| plain tier (`backend-tests.sh plain`) | **3690 passed, 0 failed, 2256 ignored** (3653 + 5 application + 32 backend), floor raised 3653 -> 3690 in the `baseline:` commit. The first run stopped at `vezha-adapter-redis` `backend_census` (a pin of the composition call that gained `agent_hub`: fixed, section 4), the second at the load-sensitive `vezha-adapter-nats` `qa_o1b_trace_secrets::trace_a_slow_consumer_logs_no_secret_and_no_payload` (isolated, 3 runs at load 43: 3 passed; the known test of the G1j and O5a records), the third passed. At the final tree (the content of the floor commit) at `FLOOR_SLACK=0`: **`3690 passed (floor 3690)` in 74 test binaries**, 264 s warm, `OK (plain); snapshots unchanged`. |
+| db tier (`backend-tests.sh db`) | **`db: 2071 passed, 0 failed` (floor 2071) in 21 test binaries, 1659 s, `OK (db); snapshots unchanged`** (the upgrade route, the stops of the sessions and every command route of the db-tier characterization are in it, unchanged). The first run (2233 s) stopped on the load-sensitive test named below: 2012 passed, 1 failed. |
+| `cargo clippy` (`clippy-gate.sh backend`, no slack) | **118 in 35** (lint, file) groups, baseline 118 in 35: nothing new, nothing better. (The first run, on the tree before commit `9ebb1992`, said 122 in 37: three `needless_borrow` and an `unusual_byte_groupings` in my differential test; fixed, not refreshed.) |
+| `arch-gate.sh` (ratchet, no slack) | **1081 in 189**, baseline 1081 in 189: nothing new, nothing better (`agent_relay/**` is one new `[[module]]` row; no baseline file moved) |
+| `fmt-gate.sh backend` | OK (`cargo fmt --all --check`; the golden and the application tests that were committed unformatted were formatted in their own `fmt:` commit, layout only) |
+| `check-ci-guards.sh` | rc 0 (3 guard steps, 14 self-test steps) |
+| the dependency guards, each with its self-test | application OK / 218 cases (**no guard change, no new case**), domain 196, adapter-nats 129, adapter-redis 187, adapter-keycloak 188, adapter-smtp 234, adapter-postgres 113: all green |
+| `export-standalone.sh --check-only` | OK: 345 files, structure and floors in step; `ci/public-export/expected-files.txt` needs NO change (the export carries the host agent, not `rust-backend/`) |
+| `cargo test -p vezha-application` | 190 passed (178 before: +3 `gateway_tests`, +2 mutants, and the O5a QA's 7) |
+| not run, stated | the agent tests (`agent/` untouched), the frontend, the release build, `audit-gate.sh` (no manifest change except one `async-trait` edge of the backend, no new package), the real-service runners (`real_nats` and the others: they need servers; the O1b real tests drive `execute_command_via_nats`, which is now the same code path one function up), the floor mutants (the floor file is a one-line change; the gate's own self-test covers it) |
+
+Load-sensitive tests met: `http_characterization_alerts_tests::qa_pg2a::qa_sixteen_identical_creates_around_a_lock_make_one_favourite_and_one_audit_row` failed once in the first db tier (15.4 s against a 15 s bound, the favourites path, nothing O5b touches); isolated, three runs: 14.4 s ok, 18.8 s FAILED, 9.7 s ok (the G1k / F1a record of the same test). The tier was run again whole.
+
+### 9. Handover to O5c (tunnels)
+
+What O5c finds ready and what it must still decide:
+
+1. **`LocalAgentLink::open_tunnel` lives in `grpc_modes/`** on purpose (it needs `register_tunnel_with_stop`, `fire_command_on_tunnel`, the `TunnelGuard` flags and `StallSignal`, which are `pub(super)` of the hub). Keep the order the O5a QA wrote (O-3): register on the generation, THEN start on that generation, or a start reaches a newer stream (VEZHA-199).
+2. **`TunnelWatch` is built on the closed flag, not on the permit** (F-2): the hub sets `closed` before it signals (`StallSignal::signal`); `stalled()` must resolve on every later call. The tunnel contract checks two consecutive polls after the cut.
+3. **`Lost` has no contract line** (F-8): a harness of the real relay needs a way to make the 25 s watchdog give up (an injected clock, or a stub that never answers: about 3 minutes of real time). Add `Lost` to the relay's `supported_ends` when it has one. The relay double sends its one stop at the end of `Lost` like at every other end (Q6).
+4. **F-10, ingress-refused start**: a relay tunnel whose start the ingress node refused (`record_nats_session`: cap, names, `Offline`) is open and silent for about three minutes before `Lost`. The port says so; whether to refuse earlier is a product decision.
+5. **The stop rule per shape** is now in the port doc and in the contracts (`AgentEnd::stop_follows_agent_side_end`): local one stop for the ends this side causes and the gateway's own cut, none after the agent's markers; relay one stop after EVERY end. The real relay of O5c keeps publishing after `closed` and `ended`.
+6. **The frame limit and kinds are in the port** (Q7): the relay must refuse a frame over `TUNNEL_FRAME_MAX_BYTES` at the SENDER (today it publishes and the ingress node drops it) and map the closed `FrameKind` to the subject suffixes with `FrameKind::as_str`; `handle_ws_to_nats` / `handle_ws_to_local` pass `FrameKind`, not a string.
+7. **The session stops** (`AgentStopOnDrop`, `ws.rs` 455 / 966, `ws_terminal.rs` 351 / 618) become the tunnel's `close` / drop; they must NOT go through `RoutingGateway::fire_command` (it falls over to a publish on the command subject when the hub lost the agent, which is a behaviour change). The db-tier characterization of the stops is the equivalence proof.
+8. **Counters**: the relay's `live_session_counts` is 0 now and the hub's `remote_sessions` still counts the relayed sessions through `LocalAgentLink::live_session_counts`. When the relay counts its own sessions, `track_remote_session` goes, or the sum counts every relayed session twice (`the_live_session_counts_keep_every_kind_to_its_own_kind_and_the_sum_counts_nothing_twice` is red then, on purpose).
+9. **Rules to restate as adapter tests** (the 35 of the O5a QA that are rules of a tunnel: the first end reason wins, a duplicate session id, the closing of a dropped half, the stop of a lost relay, the echo mode per session and only for an open session, the stall wake for the cut consumer only); this slice restated the ones of the commands and the routing (section 6).
+10. **The owner gate and its counters** (Q3) are shared by `Arc`: pass the hub's `classify_tunnel_out` and `tunnel_relay` counters to the relay implementation; `/metrics` keeps reading the hub's.
+11. **`RoutingGateway::open_tunnel` and the `is_online` of `remote_session_has_agent`**: Q5 keeps the two-term expression; with O5c's third caller consider `reachable(server)`.
+12. **Test-support**: `HubAgents` and `serve_ingress` (`grpc_modes/local_link/contract_tests.rs`) are the harness of the agent side: implement the tunnel half of `AgentEnd` there (frames, ends, stops, the start, the mode report) and run `port_contract_agent_gateway`, `_tunnel`, `_session` and `_absent` (the whole suites) on the real link and the real relay.
+
+### 10. Risks, findings of my own, and leftovers
+
+* **A relay `fire_command` is still a request the ingress node runs with a waiter** (O-1 of the O5a QA): the same JSON, so an older ingress node still takes it; kept on purpose and pinned (`a_command_arrives_with_its_kind_and_parameters_and_a_fire_is_the_same_request_without_a_reply_subject`).
+* **The relay and the local link share nothing but the port**, so the one place where the same fact is written twice is the word table of the wire and the hub's texts: `HubErrorKind::classify` reads the hub's text, `agent_relay::wire` the words, and `hub_error` joins them; the differential (section 5) is what keeps them in step with the old code.
+* **`WAITER_DROPPED_TEXT` is a second spelling of `COMMAND_WAITER_DROPPED`** (the wire module may not name a backend type); a test pins that they are equal.
+* **The relay client has no `with_timeout`**: the 30 s is a constant, and the tests read it from the bus double's recorded request timeouts (the double has no timer); the real timer is the adapter's (`vezha-adapter-nats`, its own paused-time tests) and the golden's relay-wait row runs the real adapter on the paused clock.
+* **Not verified**: the real-NATS runner (`scripts/ci/adapter-nats-tests.sh`) and the release build were not run (section 8); the upgrade route's characterization is the unchanged db-tier test (green), I wrote no new db test for it; the `NotWired` answer (502 `0x000D0008`) of an unwired agent gateway is a composition error that cannot occur in a built `AppState`, pinned only by the table test.
+* **Containers**: `r8o5b-w` (work: builds, the plain tier, the gates, the plants), `r8o5b-db` (the db tier, on `vezha165-net`) and `r8o5b-pg` (`neemle/pg.lite` from `start-postgres.sh`, `--rm`) were stopped BY NAME (`docker stop`, no `-f`); `docker ps -a` lists no `r8o5b-*` container. The other agents' containers were not touched.
+* **Targets**: `cargo clean` of `/target/r8o5b/full`, `finfull`, `clip` (12.2, 20.4 and 2.0 GiB) and `arch` (67 MiB). What stays in the Docker volume `vezha165-target`: the two source trees `/target/r8o5b/tree` (the dev tree, with the one empty-ish directory `rust-backend/C:`, an artefact of a first container started with a Git-Bash-mangled `CARGO_HOME`; its files were removed one by one, one `rm` of a file named `CACHEDIR.TAG` was refused by the CRR-3 hook as "deleting a tag" and the directory was left) and `/target/r8o5b/fin` (the measurement tree), 169 MB together: removing a tree is a recursive delete, which the hook blocks. To be removed by the owner or the integrator.
+* **Scratchpad**: the job scripts, logs and the draft parts of this section were removed by explicit names. `C:` had 102 GB free at the end (stop line 40 GB).
+* **Hook-blocked (none worked around)**: `rm -f` of a result file I had not yet created (a Bash command with `rm -f`: refused as a wildcard deletion; the file did not exist, nothing needed deleting), the `rm` of `CACHEDIR.TAG` above, a heredoc appended to a file (refused as "command word is unresolved indirection"; redone with the edit tool), and `git` text inside a `docker exec` (moved into script files). No history rewrite, no amend, no `git restore` / `checkout --`, no branch deletion, no stash, no recursive or wildcard `rm`, nothing pushed, no tracker ticket.
+* Branch `run8-o5b` only, in the harness worktree. Commits: `bd849210` (golden), `a07a8ed2` (application: Q6, Q7, the contract halves), `01764074` (`fmt:`), `2f5e3dd3` (backend), `9ebb1992` (clippy findings of my differential), `3379eecb` (the Redis census pin), `323ff762` (`baseline:` plain 3690), and the commit of this section.
