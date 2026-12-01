@@ -126,9 +126,40 @@ const AUDITED_SURFACE: &[&str] = &[
     "#[cfg(test)] pub(crate) services::AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE",
     "#[cfg(test)] pub(crate) services::ENROLLMENT_MAX_DECODING_MESSAGE_SIZE",
     "#[cfg(test)] pub(crate) services::TUNNEL_FRAME_MAX_BYTES",
-    // --- the globs not yet replaced (a later commit of F1a removes these lines)
-    "pub(crate) enrolment::*",
-    "pub(crate) hub_types::*",
+    "pub(crate) enrolment::ENROLMENT_OTP_MAX_ATTEMPTS",
+    "#[cfg(test)] pub(crate) enrolment::EnrolmentAttempt",
+    "#[cfg(test)] pub(crate) enrolment::EnrolmentOtp",
+    "#[cfg(test)] pub(crate) enrolment::HelloIdentity",
+    "#[cfg(test)] pub(crate) enrolment::IDENTITY_FIELD_MAX_BYTES",
+    "#[cfg(test)] pub(crate) enrolment::IdentityCause",
+    "#[cfg(test)] pub(crate) enrolment::LEGACY_HELLO_TEST_COUNTER",
+    "#[cfg(test)] pub(crate) enrolment::LegacyHelloPolicy",
+    "#[cfg(test)] pub(crate) enrolment::UNKNOWN_SERVER_PROOF_KEY",
+    "#[cfg(test)] pub(crate) enrolment::take_enrolment_otp_attempt",
+    "#[cfg(test)] pub(crate) enrolment::used_up_warning",
+    "#[cfg(test)] pub(crate) enrolment::validate_join_otp",
+    "#[cfg(test)] pub(crate) enrolment::validate_reconnect_otp",
+    "#[cfg(test)] pub(crate) enrolment::verify_hello_identity",
+    "pub(crate) hub_types::COMMAND_WAITER_DROPPED",
+    "pub(crate) hub_types::HubErrorKind",
+    "pub(crate) hub_types::SESSION_ENDED_CLOSE_REASON",
+    "pub(crate) hub_types::TunnelKind",
+    "pub(crate) hub_types::TunnelOutVerdict",
+    "#[cfg(test)] pub(crate) hub_types::AGENT_SEND_TIMEOUT",
+    "#[cfg(test)] pub(crate) hub_types::AGENT_STUCK_ERROR",
+    "#[cfg(test)] pub(crate) hub_types::EVICTION_FLAP_MAX",
+    "#[cfg(test)] pub(crate) hub_types::EVICTION_FLAP_WINDOW",
+    "#[cfg(test)] pub(crate) hub_types::EVICTION_SEND_TIMEOUT",
+    "#[cfg(test)] pub(crate) hub_types::HUB_COMMAND_TIMED_OUT",
+    "#[cfg(test)] pub(crate) hub_types::HUB_NOT_CONNECTED",
+    "#[cfg(test)] pub(crate) hub_types::HUB_SEND_FAILED",
+    "#[cfg(test)] pub(crate) hub_types::LiveSessionCounts",
+    "#[cfg(test)] pub(crate) hub_types::NatsSessionRecord",
+    "#[cfg(test)] pub(crate) hub_types::SESSION_EVICTED_OWNER_ENDED_REASON",
+    "#[cfg(test)] pub(crate) hub_types::SESSION_EVICTED_REASON",
+    "#[cfg(test)] pub(crate) hub_types::StreamGeneration",
+    "#[cfg(test)] pub(crate) hub_types::StreamRegistration",
+    "#[cfg(test)] pub(crate) hub_types::TUNNEL_SEND_TIMEOUT",
     // --- named explicitly before F1a
     "pub(crate) crate::enrolment_guard::EnrolmentGuard",
     "pub(crate) crate::enrolment_guard::EnrolmentLimits",
@@ -244,6 +275,30 @@ fn qa_every_name_the_root_lists_is_a_pub_crate_item_of_its_child() {
 fn item_word(text: &str, name: &str) -> Option<(String, bool)> {
     for item in top_level_items(text) {
         let head = item.head.trim();
+        if head.contains("task_local!") {
+            // `tokio::task_local! { pub(crate) static NAME: T; }` defines items: read the statics of its body
+            let body = text
+                .lines()
+                .skip(item.line - 1)
+                .take_while(|line| *line != "}");
+            for line in body {
+                let line = line.trim();
+                if line.starts_with("//") {
+                    continue;
+                }
+                let Some((before, after)) = line.split_once("static ") else {
+                    continue;
+                };
+                if after.split(':').next().map(str::trim) == Some(name) {
+                    let word = match before.trim() {
+                        "" => "private".to_string(),
+                        other => other.to_string(),
+                    };
+                    return Some((word, item.test_only));
+                }
+            }
+            continue;
+        }
         let (word, rest) = match head.strip_prefix("pub") {
             Some(after) => {
                 let after = after.trim_start();

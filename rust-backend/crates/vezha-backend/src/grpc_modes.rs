@@ -53,7 +53,15 @@ mod cleanup;
 mod command_waiter_guard;
 use command_waiter_guard::CommandWaiterGuard;
 mod enrolment;
-pub(crate) use enrolment::*;
+pub(crate) use enrolment::ENROLMENT_OTP_MAX_ATTEMPTS;
+use enrolment::*;
+#[cfg(test)]
+pub(crate) use enrolment::{
+    EnrolmentAttempt, EnrolmentOtp, HelloIdentity, IDENTITY_FIELD_MAX_BYTES, IdentityCause,
+    LEGACY_HELLO_TEST_COUNTER, LegacyHelloPolicy, UNKNOWN_SERVER_PROOF_KEY,
+    take_enrolment_otp_attempt, used_up_warning, validate_join_otp, validate_reconnect_otp,
+    verify_hello_identity,
+};
 mod eviction;
 mod hub_commands;
 mod hub_config;
@@ -86,7 +94,17 @@ pub(crate) use cleanup::StreamCleanup;
 #[cfg(not(test))]
 use cleanup::StreamCleanup;
 use eviction::*;
-pub(crate) use hub_types::*;
+use hub_types::*;
+#[cfg(test)]
+pub(crate) use hub_types::{
+    AGENT_SEND_TIMEOUT, AGENT_STUCK_ERROR, EVICTION_FLAP_MAX, EVICTION_FLAP_WINDOW,
+    EVICTION_SEND_TIMEOUT, HUB_COMMAND_TIMED_OUT, HUB_NOT_CONNECTED, HUB_SEND_FAILED,
+    LiveSessionCounts, NatsSessionRecord, SESSION_EVICTED_OWNER_ENDED_REASON,
+    SESSION_EVICTED_REASON, StreamGeneration, StreamRegistration, TUNNEL_SEND_TIMEOUT,
+};
+pub(crate) use hub_types::{
+    COMMAND_WAITER_DROPPED, HubErrorKind, SESSION_ENDED_CLOSE_REASON, TunnelKind, TunnelOutVerdict,
+};
 use policy::run_policy_loop;
 #[cfg(test)]
 use policy::{

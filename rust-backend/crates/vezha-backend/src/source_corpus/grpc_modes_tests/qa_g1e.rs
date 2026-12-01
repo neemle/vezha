@@ -1022,11 +1022,11 @@ fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
     assert_eq!(
         found,
         sorted(vec![
-            "pub(crate) use enrolment::*;",
-            "pub(crate) use hub_types::*;",
             "use agent_hub::*;",
             "use agent_stream::*;",
+            "use enrolment::*;",
             "use eviction::*;",
+            "use hub_types::*;",
             "use nats_dispatch::*;",
             "use services::*;",
             "use runtime_state::*;",
