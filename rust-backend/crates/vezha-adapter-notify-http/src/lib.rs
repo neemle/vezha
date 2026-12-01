@@ -50,6 +50,8 @@ mod client_tests;
 #[cfg(test)]
 mod config_tests;
 #[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
 mod ssrf_tests;
 #[cfg(test)]
 mod template_tests;

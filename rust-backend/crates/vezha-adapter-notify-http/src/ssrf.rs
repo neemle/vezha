@@ -17,7 +17,8 @@
 //! * the table ([`classify_ip`]): loopback, unspecified, private (RFC 1918, unique-local), carrier-grade NAT, link-local (which holds
 //!   the cloud metadata addresses), multicast, reserved and documentation ranges, and the IPv6 translation forms of any of them.
 //!   An operator can re-allow PRIVATE ranges (self-hosted Mattermost, ntfy, Gotify on the internal network) with
-//!   [`HttpPolicy::with_allowed_private_networks`]; loopback, link-local, metadata, multicast and the rest are never re-allowable.
+//!   [`HttpPolicy::with_allowed_private_networks`]; loopback, link-local, the metadata addresses (also the ones inside a private range:
+//!   `100.100.100.200`, `fd00:ec2::254`, and the Azure wire server `168.63.129.16`), multicast and the rest are never re-allowable.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -33,7 +34,8 @@ pub enum BlockClass {
     Unspecified,
     /// RFC 1918 (`10/8`, `172.16/12`, `192.168/16`) and the unique-local range `fc00::/7`: the operator may re-allow these.
     Private,
-    /// `100.64.0.0/10` (carrier-grade NAT; the Alibaba metadata address is in it): the operator may re-allow it.
+    /// `100.64.0.0/10` (carrier-grade NAT; the Alibaba metadata address inside it is [`BlockClass::Metadata`] and stays refused): the
+    /// operator may re-allow the rest.
     CarrierGrade,
     /// `169.254.0.0/16` and `fe80::/10`: the cloud metadata services live here.
     LinkLocal,
@@ -44,6 +46,10 @@ pub enum BlockClass {
     Reserved,
     /// A host NAME that is itself refused (`localhost`, the metadata host names).
     Name,
+    /// A cloud metadata service whose address is NOT in a range that is refused anyway: the Alibaba one (`100.100.100.200`, inside the
+    /// carrier-grade range), the AWS IPv6 one (`fd00:ec2::254`, inside unique-local) and the Azure wire server (`168.63.129.16`, a
+    /// public address). Never re-allowable: an operator's list of private networks cannot reach them.
+    Metadata,
 }
 
 impl BlockClass {
@@ -58,6 +64,7 @@ impl BlockClass {
             BlockClass::Multicast => "multicast",
             BlockClass::Reserved => "reserved",
             BlockClass::Name => "name",
+            BlockClass::Metadata => "metadata",
         }
     }
 
@@ -219,6 +226,13 @@ fn classify_v4(ip: Ipv4Addr) -> Option<BlockClass> {
     if n == u32::MAX {
         return Some(BlockClass::Reserved); // the limited broadcast address
     }
+    // the metadata services that are not inside a range refused below as such: 100.100.100.200 (Alibaba, in the carrier-grade range
+    // an operator may re-allow) and 168.63.129.16 (the Azure wire server, a public address)
+    if n == u32::from(Ipv4Addr::from([100, 100, 100, 200]))
+        || n == u32::from(Ipv4Addr::from([168, 63, 129, 16]))
+    {
+        return Some(BlockClass::Metadata);
+    }
     if in_net([127, 0, 0, 0], 8) {
         return Some(BlockClass::Loopback);
     }
@@ -262,6 +276,10 @@ fn embedded_v4(ip: Ipv6Addr) -> Option<(Ipv4Addr, &'static str)> {
     );
     if s[..5] == [0, 0, 0, 0, 0] && s[5] == 0xffff {
         return Some((tail, "mapped"));
+    }
+    // the IPv4-translated form `::ffff:0:a.b.c.d` (SIIT, RFC 2765): a translator turns it into that IPv4 address
+    if s[..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0 {
+        return Some((tail, "translated"));
     }
     if s[..6] == [0, 0, 0, 0, 0, 0] && (s[6] != 0 || s[7] > 1) {
         return Some((tail, "compatible"));
@@ -311,8 +329,11 @@ fn classify_v6(ip: Ipv6Addr) -> Option<BlockClass> {
     {
         return Some(BlockClass::Reserved);
     }
+    if ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
+        return Some(BlockClass::Metadata); // the AWS IPv6 metadata address: inside unique-local, never re-allowable
+    }
     if s[0] & 0xfe00 == 0xfc00 {
-        return Some(BlockClass::Private); // unique-local fc00::/7 (the AWS IPv6 metadata address fd00:ec2::254 is here)
+        return Some(BlockClass::Private); // unique-local fc00::/7
     }
     if s[0] & 0xffc0 == 0xfe80 {
         return Some(BlockClass::LinkLocal);

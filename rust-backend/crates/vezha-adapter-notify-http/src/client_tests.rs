@@ -24,23 +24,23 @@ use crate::resolver::HostResolver;
 use crate::ssrf::{Cidr, HttpPolicy};
 use crate::stub::{Recorded, Reply, Stub};
 
-const KEY32: &str = "0123456789abcdef0123456789abcdef";
+pub(crate) const KEY32: &str = "0123456789abcdef0123456789abcdef";
 
-fn limits() -> SendLimits {
+pub(crate) fn limits() -> SendLimits {
     SendLimits {
         connect_timeout: Duration::from_secs(2),
         total_timeout: Duration::from_secs(5),
     }
 }
 
-fn quick(total_ms: u64) -> SendLimits {
+pub(crate) fn quick(total_ms: u64) -> SendLimits {
     SendLimits {
         connect_timeout: Duration::from_millis(500),
         total_timeout: Duration::from_millis(total_ms),
     }
 }
 
-fn post(url: Url) -> HttpRequest {
+pub(crate) fn post(url: Url) -> HttpRequest {
     HttpRequest {
         method: Method::Post,
         url,
@@ -54,7 +54,7 @@ fn local() -> HttpClient {
     HttpClient::new(HttpPolicy::local_test())
 }
 
-async fn kind_of(client: &HttpClient, url: Url, limits: SendLimits) -> ChannelErrorKind {
+pub(crate) async fn kind_of(client: &HttpClient, url: Url, limits: SendLimits) -> ChannelErrorKind {
     client
         .exchange(post(url), limits)
         .await
@@ -63,14 +63,14 @@ async fn kind_of(client: &HttpClient, url: Url, limits: SendLimits) -> ChannelEr
 }
 
 /// A resolver that answers from a script and remembers what it was asked.
-struct Scripted {
+pub(crate) struct Scripted {
     answers: Mutex<VecDeque<io::Result<Vec<IpAddr>>>>,
     fallback: Vec<IpAddr>,
     asked: Mutex<Vec<String>>,
 }
 
 impl Scripted {
-    fn always(ips: &[&str]) -> Arc<Scripted> {
+    pub(crate) fn always(ips: &[&str]) -> Arc<Scripted> {
         Arc::new(Scripted {
             answers: Mutex::new(VecDeque::new()),
             fallback: ips.iter().map(|i| i.parse().expect("an address")).collect(),
@@ -78,7 +78,7 @@ impl Scripted {
         })
     }
 
-    fn then(answers: Vec<io::Result<Vec<IpAddr>>>) -> Arc<Scripted> {
+    pub(crate) fn then(answers: Vec<io::Result<Vec<IpAddr>>>) -> Arc<Scripted> {
         Arc::new(Scripted {
             answers: Mutex::new(answers.into()),
             fallback: Vec::new(),
@@ -86,7 +86,7 @@ impl Scripted {
         })
     }
 
-    fn asked(&self) -> Vec<String> {
+    pub(crate) fn asked(&self) -> Vec<String> {
         self.asked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -740,7 +740,7 @@ fn echoing() -> impl Fn(&Recorded, usize) -> Reply + Send + Sync + 'static {
 }
 
 #[derive(Clone)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Capture(pub(crate) Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Capture {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -819,7 +819,7 @@ async fn a_failed_delivery_logs_a_class_and_a_status_and_no_secret_no_url_no_rep
 
 // ---- the fourteen channels over the wire ----
 
-fn endpoints(stub: &Stub) -> Endpoints {
+pub(crate) fn endpoints(stub: &Stub) -> Endpoints {
     Endpoints {
         pagerduty: stub.url_text("/pagerduty"),
         opsgenie_us: stub.url_text(""),
@@ -830,22 +830,22 @@ fn endpoints(stub: &Stub) -> Endpoints {
     }
 }
 
-struct Fixture {
-    kind: &'static str,
-    valid: ChannelConfig,
-    invalid: Vec<ChannelConfig>,
-    secrets: Vec<String>,
+pub(crate) struct Fixture {
+    pub(crate) kind: &'static str,
+    pub(crate) valid: ChannelConfig,
+    pub(crate) invalid: Vec<ChannelConfig>,
+    pub(crate) secrets: Vec<String>,
     /// The method and the path prefix the stub must see.
-    expect: (&'static str, String),
+    pub(crate) expect: (&'static str, String),
 }
 
-fn cfg(pairs: &[(&str, &str)]) -> ChannelConfig {
+pub(crate) fn cfg(pairs: &[(&str, &str)]) -> ChannelConfig {
     pairs
         .iter()
         .fold(ChannelConfig::new(), |c, (k, v)| c.with(k, v))
 }
 
-fn fixtures(stub: &Stub) -> Vec<Fixture> {
+pub(crate) fn fixtures(stub: &Stub) -> Vec<Fixture> {
     let u = |path: &str| stub.url_text(path);
     let host = stub.addr.to_string();
     let url_invalid = |extra: &[(&str, &str)]| -> Vec<ChannelConfig> {

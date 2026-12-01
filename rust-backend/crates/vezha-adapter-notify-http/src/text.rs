@@ -170,8 +170,8 @@ pub(crate) fn chat_text(message: &NotificationMessage, max: usize) -> String {
     truncate_chars(&out, max)
 }
 
-/// `text` with `@channel`, `@here` and `@all` made inert (a zero-width space after the `@`): a chat that notifies everybody on those
-/// words must not be made to by the text of an alert.
+/// `text` with `@channel`, `@here` and `@all` (and the `<!channel>` forms) made inert (a zero-width space after the `@` or the `<`): a
+/// chat that notifies everybody on those words must not be made to by the text of an alert.
 pub(crate) fn defang_mentions(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -191,7 +191,8 @@ pub(crate) fn defang_mentions(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    // the Slack-style forms `<!channel>`, `<!here>`, `<!all>` notify everybody on Mattermost too (its incoming-webhook page says so)
+    out.replace("<!", "<\u{200b}!")
 }
 
 /// `text` escaped for HTML text content.

@@ -205,6 +205,10 @@ fn mentions_that_notify_everybody_are_made_inert() {
         ("@alice", false),
         ("@", false),
         ("@@here", true),
+        ("<!channel>", true),
+        ("x <!here> y", true),
+        ("<!all|all>", true),
+        ("a < b and c <b>", false),
     ] {
         let out = defang_mentions(text);
         assert_eq!(

@@ -34,7 +34,8 @@ fn every_range_of_the_table_is_refused_at_both_ends_and_public_neighbours_pass()
         ("192.168.0.0", Private),
         ("192.168.255.255", Private),
         ("100.64.0.0", CarrierGrade),
-        ("100.100.100.200", CarrierGrade), // the Alibaba metadata address
+        ("100.100.100.200", Metadata), // the Alibaba metadata address (inside the carrier-grade range: never re-allowable)
+        ("168.63.129.16", Metadata),   // the Azure wire server (a public address)
         ("100.127.255.255", CarrierGrade),
         ("127.0.0.1", Loopback),
         ("127.255.255.254", Loopback),
@@ -57,7 +58,7 @@ fn every_range_of_the_table_is_refused_at_both_ends_and_public_neighbours_pass()
         ("::", Unspecified),
         ("::1", Loopback),
         ("fc00::1", Private),
-        ("fd00:ec2::254", Private), // the AWS IPv6 metadata address
+        ("fd00:ec2::254", Metadata), // the AWS IPv6 metadata address (inside unique-local: never re-allowable)
         ("fdff:ffff::1", Private),
         ("fe80::1", LinkLocal),
         ("febf::1", LinkLocal),
@@ -122,6 +123,11 @@ fn ipv6_forms_that_carry_an_ipv4_address_are_judged_by_it() {
         ("64:ff9b::7f00:1", Some(Loopback)),
         ("64:ff9b::a9fe:a9fe", Some(LinkLocal)),
         ("64:ff9b::808:808", None),
+        // IPv4-translated (SIIT, RFC 2765: a translator turns it into the IPv4 address)
+        ("::ffff:0:7f00:1", Some(Loopback)),
+        ("::ffff:0:a9fe:a9fe", Some(LinkLocal)),
+        ("::ffff:0:a00:1", Some(Private)),
+        ("::ffff:0:808:808", None),
         // 6to4 (2002:AABB:CCDD::/48 carries AA.BB.CC.DD)
         ("2002:7f00:1::1", Some(Loopback)),
         ("2002:a00:1::1", Some(Private)),
@@ -333,7 +339,7 @@ fn an_operators_allow_list_re_allows_private_ranges_and_only_those() {
         ("169.254.169.254", BlockClass::LinkLocal),
         ("::1", BlockClass::Loopback),
         ("fe80::1", BlockClass::LinkLocal),
-        ("fd00:ec2::254", BlockClass::Private),
+        ("fd00:ec2::254", BlockClass::Metadata),
         ("224.0.0.1", BlockClass::Multicast),
         ("0.0.0.0", BlockClass::Unspecified),
     ];
@@ -367,6 +373,13 @@ fn an_operators_allow_list_re_allows_private_ranges_and_only_those() {
         "192.0.0.192",
         "::ffff:127.0.0.1",
         "::ffff:169.254.169.254",
+        // the metadata services that sit inside a range an operator may re-allow, and a public one
+        "100.100.100.200",
+        "::ffff:100.100.100.200",
+        "fd00:ec2::254",
+        "168.63.129.16",
+        // the IPv4-translated form of a refused address
+        "::ffff:0:7f00:1",
     ] {
         assert!(everything.check_ip(ip(text)).is_err(), "{text}");
     }
@@ -404,6 +417,7 @@ fn block_class_words_are_fixed_and_distinct() {
         BlockClass::Multicast,
         BlockClass::Reserved,
         BlockClass::Name,
+        BlockClass::Metadata,
     ];
     let words: std::collections::BTreeSet<_> = all.iter().map(|c| c.as_str()).collect();
     assert_eq!(words.len(), all.len());
