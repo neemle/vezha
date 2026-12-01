@@ -1205,3 +1205,122 @@ fn a_caller_with_no_role_ranks_last_and_passes_no_gate() {
     assert!(caller_may_mint_otp(rank("Admin")));
     assert!(caller_may_create_cluster_objects(rank("Manager")));
 }
+
+/// VEZHA-35 PG2c-1b, F-1 of the PG2c-1 QA (written FIRST, red on `b769d566`): **a gate read that FAILS is never an answer about the
+/// caller**. The membership helper under `Deny` folded every failure (a refused pool checkout, a lock that could not be taken, a
+/// statement that failed) into "no access", so a legitimate member of a cluster was told "No access to this server" (403) where the
+/// route owed a 503 to retry: the reads of the gates moved to a pool that a crowd can refuse. A failed read is the failure of the request:
+/// the pool's 503 `0x00090001` with its `Retry-After` for the classes of the wire table, the fixed 500 `ERR_MEMBERSHIP_LOOKUP_FAILED`
+/// for the others, from EVERY gate that stands on the helper (the request gates, the tunnel upgrades, the role ladder), for a member
+/// and for an outsider alike (the answer says nothing about who the caller is), and never `Ok(true)`.
+#[tokio::test]
+async fn a_failed_gate_read_is_the_failure_of_the_request_never_no_access_and_never_access() {
+    // (the failure, the status, the code, the Retry-After of the answer)
+    let classes: Vec<(RepoError, StatusCode, u64, Option<u64>)> = vec![
+        (
+            RepoError::Unavailable("pool full".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(5),
+        ),
+        (
+            RepoError::Overloaded,
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(5),
+        ),
+        (
+            RepoError::LockNotAvailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(5),
+        ),
+        (
+            RepoError::Retryable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(1),
+        ),
+        (
+            RepoError::Timeout,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::codes::ERR_MEMBERSHIP_LOOKUP_FAILED,
+            None,
+        ),
+        (
+            RepoError::ConnectionLost,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::codes::ERR_MEMBERSHIP_LOOKUP_FAILED,
+            None,
+        ),
+        (
+            RepoError::Internal("sqlstate 42703".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::codes::ERR_MEMBERSHIP_LOOKUP_FAILED,
+            None,
+        ),
+    ];
+    #[derive(Clone, Copy, Debug)]
+    enum Read {
+        Owner,
+        Member,
+        Grant,
+    }
+    for (error, status, code, retry_after) in classes {
+        for read in [Read::Owner, Read::Member, Read::Grant] {
+            // the facts of a LEGITIMATE member (a member row, a grant) behind each failing read: whatever answers, the caller is a member
+            // and must never be told otherwise; an outsider's facts (nothing) behind the same failure: also no verdict
+            for (who, member_row) in [("a member", true), ("an outsider", false)] {
+                let mut f = facts(owner_with(OwnerState::Active));
+                f.member = Ok(member_row.then(|| "Viewer".to_string()));
+                f.grant = Ok(member_row);
+                match read {
+                    Read::Owner => f.owner = Err(error.clone()),
+                    Read::Member => f.member = Err(error.clone()),
+                    Read::Grant => {
+                        f.member = Ok(None);
+                        f.grant = Err(error.clone());
+                    }
+                }
+                let label = format!("{who}, the {read:?} read fails with {error:?}");
+                // the gates that stand on the membership helper, each as the request gates call it (Deny)
+                let (membership, _) = over!(f.clone(), |state| {
+                    has_cluster_membership_with(
+                        &state,
+                        CLUSTER,
+                        &caller(false),
+                        LookupFailure::Deny,
+                    )
+                    .await
+                });
+                let (gate, _) = over!(f.clone(), |state| {
+                    verify_server_access_with(&state, SERVER, &caller(false), LookupFailure::Deny)
+                        .await
+                });
+                let (ladder, _) = over!(f.clone(), |state| {
+                    server_role_rank_with(&state, SERVER, &caller(false), LookupFailure::Deny)
+                        .await
+                });
+                let answers = [
+                    ("the helper", membership.map(|_| ())),
+                    ("verify_server_access", gate.map(|_| ())),
+                    ("server_role_rank", ladder.map(|_| ())),
+                ];
+                for (name, answer) in answers {
+                    let refusal = answer.expect_err(&format!(
+                        "{label}: {name} must give the failure up, not answer about the caller"
+                    ));
+                    assert_eq!(
+                        (refusal.status, refusal.code, refusal.retry_after_secs()),
+                        (status, code, retry_after),
+                        "{label}: {name}"
+                    );
+                    assert!(
+                        !format!("{refusal:?}").contains("42703"),
+                        "{label}: the SQLSTATE stays in the log"
+                    );
+                }
+            }
+        }
+    }
+}

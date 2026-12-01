@@ -96,6 +96,7 @@ mod pg2b_access_golden;
 mod pg2b_pool;
 mod pg2b_small_fixes;
 mod pg2c1_bulkhead;
+mod pg2c1b_gate_failures;
 mod pg2c1_ws_differential;
 mod qa_pg1q;
 mod qa_pg2a;

@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// The seven measurements take the database tier one at a time (PG2c-1 QA): each opens two pools, a lock holder, a sampler and, in the
 /// lock tests, leaves the server-side sessions of dropped calls behind, so seven of them beside the tier's eight threads can fill a server
 /// of `max_connections` 100 (a "too many clients" in the second full tier of the QA, in another test).
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -149,7 +149,7 @@ fn summary(label: &str, samples: &mut [(StatusCode, Duration)]) {
     );
 }
 
-async fn holder(built: &Built, lock: &str) -> tokio_postgres::Client {
+pub(super) async fn holder(built: &Built, lock: &str) -> tokio_postgres::Client {
     let holder = crate::connect_postgres(
         built.app.db.as_ref().expect("a database").url(),
         "qa-lock-holder",
@@ -163,7 +163,7 @@ async fn holder(built: &Built, lock: &str) -> tokio_postgres::Client {
     holder
 }
 
-async fn timed(
+pub(super) async fn timed(
     built: &Built,
     who: Who,
     method: &str,
@@ -175,7 +175,7 @@ async fn timed(
     (response.status, asked.elapsed())
 }
 
-async fn ws_terminal(built: &Built, who: Who) -> (StatusCode, Duration) {
+pub(super) async fn ws_terminal(built: &Built, who: Who) -> (StatusCode, Duration) {
     let fixture = built.fixture.as_ref().expect("fixture");
     let path = fixture.resolve("/api/clusters/{cluster_id}/servers/{server_id}/terminal");
     let token = built
@@ -204,7 +204,7 @@ async fn ws_terminal(built: &Built, who: Who) -> (StatusCode, Duration) {
     (status, asked.elapsed())
 }
 
-async fn tick(built: &Built) -> (StatusCode, Duration) {
+pub(super) async fn tick(built: &Built) -> (StatusCode, Duration) {
     let fixture = built.fixture.as_ref().expect("fixture");
     let auth = AuthContext {
         user_id: fixture.id("admin_user_id"),
