@@ -176,7 +176,7 @@ while IFS= read -r f; do
   has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$text" && report "$rel uses #[path], include! or extern crate (rule 2)"
   # (a `'static` lifetime is not state: the quote before the word excludes it)
   has "(^|[^A-Za-z_0-9'])(static|OnceLock|LazyLock|lazy_static|thread_local)([^A-Za-z_0-9]|\$)" "$text" && report "$rel holds process-wide state: static, OnceLock, LazyLock, lazy_static or thread_local (rule 2)"
-done < <(find "$src/ports" \( -type f -o -type l \) -name '*.rs' | sort)
+done < <(find -L "$src/ports" \( -type f -o -type l \) -name '*.rs' | sort) # -L: a symlinked directory is scanned (QA of S1), a broken link fails closed
 
 # 3. adapters/ (and 3b, 3c below, on the same scan of each file: the text of a file is read once)
 while IFS= read -r f; do
@@ -186,7 +186,8 @@ while IFS= read -r f; do
   text=$(flat <<<"$code")
   has 'crate[[:space:]]*::[[:space:]]*grpc' "$text" && report "$rel names crate::grpc (rule 3: an adapter does not import the transport that calls the ports; the messages are crate::wire)"
   has 'crate::[[:space:]]*\{|(^|[^A-Za-z_])use[[:space:]]+crate[[:space:]]+as[[:space:]]' "$text" && report "$rel uses a brace import of crate or 'use crate as' (rule 3: it would hide crate::grpc)"
-  has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$text" && report "$rel uses #[path] or include! (rule 3)"
+  # (`extern crate self as c;` names the crate root under another name: `c::grpc::..` was not seen; QA of S1)
+  has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$text" && report "$rel uses #[path], include! or extern crate (rule 3)"
   # `super::super::...::grpc`: a chain that climbs out of adapters/ to the transport; `super::grpc` is the same in adapters/mod.rs
   # (QA F-9), where super is the crate root
   has '(^|[^A-Za-z_0-9])super(::super)*::grpc' "$text" && report "$rel reaches grpc by super:: (rule 3)"
@@ -199,22 +200,21 @@ while IFS= read -r f; do
   # *_tests.rs is test code and is exempt from this, on the condition (3c) that it is declared under #[cfg(test)].
   case "$f" in
     "$src/adapters/collectors/"* | "$src/adapters/platform/"*)
-      if has 'mod[[:space:]]+[A-Za-z_0-9]*tests[[:space:]]*;' "$text"; then
-        bad=$(awk '
-          /^[[:space:]]*#\[cfg\(.*test.*\)\][[:space:]]*$/ { cfg = 1; next }
-          /^[[:space:]]*mod[[:space:]]+[A-Za-z_0-9]*tests[[:space:]]*;/ { if (!cfg) print $0; cfg = 0; next }
-          /^[[:space:]]*$/ { next }
-          { cfg = 0 }
-        ' <<<"$code")
-        [ -z "$bad" ] || report "$rel declares a test module without #[cfg(test)]: $bad (rule 3: the files named *tests.rs are exempt from the static rule only as test-only code)"
-      fi
+      # (3c, on the flat text, so that `pub mod`, `pub(crate) mod`, a name on the next line and a stack of attributes are one shape; the
+      # attribute must be exactly `#[cfg(test)]`: `#[cfg(not(test))]` is production code. QA of S1: the line-by-line check saw none of those four)
+      while IFS= read -r decl; do
+        case "$decl" in
+          *'#[cfg(test)]'* | *'#[cfg(all(test,'*) ;;
+          *) report "$rel declares a test module without #[cfg(test)]: $decl (rule 3: the files named *tests.rs are exempt from the static rule only as test-only code)" ;;
+        esac
+      done < <(grep -oE '(#\[[^]]*\] ?)*(pub(\([a-z: ]+\))? )?mod [A-Za-z_0-9]*tests ?;' <<<"$text" || true)
       case "$base" in
         tests.rs | *_tests.rs) ;;
         *) has "(^|[^A-Za-z_0-9'])(static|OnceLock|LazyLock|lazy_static|thread_local)([^A-Za-z_0-9]|\$)" "$text" && report "$rel holds process-wide state: static, OnceLock, LazyLock, lazy_static or thread_local (rule 3: a collector owns its state in its instance)" ;;
       esac
       ;;
   esac
-done < <(find "$src/adapters" \( -type f -o -type l \) -name '*.rs' | sort)
+done < <(find -L "$src/adapters" \( -type f -o -type l \) -name '*.rs' | sort)
 
 # 4. grpc/stream.rs
 stream="$src/grpc/stream.rs"
@@ -225,6 +225,9 @@ if [[ $prod == *@@INLINE-CFG-TEST@@* ]]; then
   report "$srel has an inline #[cfg(test)] item (rule 4: its tests live in stream/*.rs; production code after an inline test module would not be checked)"
 fi
 prod=$(flat <<<"$prod")
+# a `mod NAME;` that is left in the production text is not a test module: its file is never scanned (QA of S1: stream/helper.rs named
+# crate::metrics and the guard said OK)
+has '(^|[^A-Za-z_0-9])mod [A-Za-z_][A-Za-z_0-9]* ?;' "$prod" && report "$srel declares a module that is not under #[cfg(test)] (rule 4: the production code of the stream is this file; a module file of its own would not be scanned)"
 for family in process integrity terminal vnc upgrade; do
   has "crate[[:space:]]*::[[:space:]]*$family([^A-Za-z_0-9]|\$)" "$prod" && report "$srel names crate::$family (rule 4: stream.rs does not call the command families; they are behind the CommandExecutor port)"
 done
@@ -238,7 +241,7 @@ while IFS= read -r m; do
 done < <(grep -oE 'crate[[:space:]]*::[[:space:]]*mcp([[:space:]]*::[[:space:]]*[A-Za-z_][A-Za-z_0-9]*)?' <<<"$prod" | tr -d ' \t' | sort -u || true)
 has 'crate::[[:space:]]*\{|(^|[^A-Za-z_])use[[:space:]]+crate[[:space:]]+as[[:space:]]|super[[:space:]]*::[[:space:]]*super' "$prod" && report "$srel uses a brace import of crate, 'use crate as' or super::super (rule 4: it would hide a subsystem)"
 has 'crate[[:space:]]*::[[:space:]]*\*' "$prod" && report "$srel uses a glob import of crate (rule 4: it would hide a subsystem)"
-has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$prod" && report "$srel uses #[path] or include! (rule 4: it would pull a subsystem file in without naming it)"
+has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$prod" && report "$srel uses #[path], include! or extern crate (rule 4: it would pull a subsystem in without naming it)"
 # (S1: any `CommandType`, not only `CommandType::`: `use ..::CommandType as T;` hid the match from the old check)
 has '(^|[^A-Za-z_0-9])CommandType([^A-Za-z_0-9]|$)' "$prod" && report "$srel names CommandType (rule 4: the command types are the registry's)"
 has '(^|[^A-Za-z_0-9])CommandExecutor([^A-Za-z_0-9]|$)' "$prod" || report "$srel does not name CommandExecutor (rule 4: the dispatch goes through the port)"
@@ -266,6 +269,7 @@ if [[ $sprod == *@@INLINE-CFG-TEST@@* ]]; then
   report "$sprel has an inline #[cfg(test)] item (rule 5: its tests live in sampling/*.rs; production code after an inline test module would not be checked)"
 fi
 sprod=$(flat <<<"$sprod")
+has '(^|[^A-Za-z_0-9])mod [A-Za-z_][A-Za-z_0-9]* ?;' "$sprod" && report "$sprel declares a module that is not under #[cfg(test)] (rule 5: the loop is this file; a module file of its own would not be scanned)"
 while IFS= read -r p; do
   name=${p#crate::}
   case "$name" in
@@ -275,7 +279,7 @@ while IFS= read -r p; do
 done < <(grep -oE 'crate::[A-Za-z_][A-Za-z_0-9]*' <<<"$sprod" | sort -u || true)
 has 'crate::[[:space:]]*\{|(^|[^A-Za-z_])use[[:space:]]+crate[[:space:]]+as[[:space:]]|crate[[:space:]]*::[[:space:]]*\*' "$sprod" && report "$sprel uses a brace import, a glob or 'use crate as' of crate (rule 5: it would hide a subsystem)"
 has '(^|[^A-Za-z_0-9])super[[:space:]]*::' "$sprod" && report "$sprel uses super:: (rule 5: in sampling.rs super is the crate root)"
-has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$sprod" && report "$sprel uses #[path] or include! (rule 5)"
+has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$sprod" && report "$sprel uses #[path], include! or extern crate (rule 5)"
 has '(^|[^A-Za-z_0-9])(tonic|hyper|reqwest)([^A-Za-z_0-9]|$)|tokio[[:space:]]*::[[:space:]]*net|std[[:space:]]*::[[:space:]]*net' "$sprod" && report "$sprel names a transport or network type (rule 5)"
 
 # 6. wire.rs (VEZHA-208 S1; it was only checked for existence): it is the generated contract and nothing else. Any other code would let a

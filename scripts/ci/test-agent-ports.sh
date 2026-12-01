@@ -252,6 +252,19 @@ reset; plant adapters/collectors/mod.rs '#[cfg(test)]
 mod fake_tests;'; check "rule 3c harmless: a test module declared under #[cfg(test)]" green
 reset; plant adapters/platform/mod.rs '#[cfg(all(test, target_os = "linux"))]
 mod linux_tests;'; check "rule 3c harmless: cfg(all(test, ..))" green
+# QA of S1: the four shapes of a test module that the line-by-line check of 3c did not see, so that a file named *_tests.rs got the exemption
+# although it was compiled into the agent
+reset; printf 'static HIDDEN: u8 = 0;\n' >"$src/adapters/collectors/state_tests.rs"; plant adapters/collectors/mod.rs 'pub mod state_tests;'; check "rule 3c: pub mod NAME_tests; without cfg(test)" red "without #[cfg(test)]"
+reset; printf 'static HIDDEN: u8 = 0;\n' >"$src/adapters/collectors/state_tests.rs"; plant adapters/collectors/mod.rs 'pub(crate) mod state_tests;'; check "rule 3c: pub(crate) mod NAME_tests; without cfg(test)" red "without #[cfg(test)]"
+reset; printf 'static HIDDEN: u8 = 0;\n' >"$src/adapters/collectors/state_tests.rs"; plant adapters/collectors/mod.rs '#[cfg(not(test))]
+mod state_tests;'; check "rule 3c: a test module declared under cfg(not(test))" red "without #[cfg(test)]"
+reset; printf 'static HIDDEN: u8 = 0;\n' >"$src/adapters/collectors/state_tests.rs"; plant adapters/collectors/mod.rs 'mod
+state_tests;'; check "rule 3c: the module name on the line after mod" red "without #[cfg(test)]"
+reset; plant adapters/collectors/mod.rs '#[cfg(test)]
+pub mod fake_tests;'; check "rule 3c harmless: pub mod under #[cfg(test)]" green
+reset; plant adapters/collectors/mod.rs '#[cfg(test)]
+#[allow(dead_code)]
+mod fake_tests;'; check "rule 3c harmless: #[cfg(test)] and another attribute" green
 reset; plant adapters/collectors/cpu.rs '// static CACHE: u8 = 0;'; check "rule 3b harmless: a static in a comment" green
 reset; plant adapters/collectors/cpu.rs 'const NOTE: &str = "static OnceLock thread_local";'; check "rule 3b harmless: the words in a string" green
 reset; plant adapters/collectors/cpu.rs 'pub fn f(x: &'"'"'static str) -> &'"'"'static str { x }'; check "rule 3b harmless: a 'static lifetime" green
@@ -328,6 +341,22 @@ reset; printf '//! only a comment\n' >"$src/wire.rs"; check "rule 6: wire.rs wit
 reset; plant wire.rs '// pub use crate::process::docker::*;'; check "rule 6 harmless: a comment" green
 reset; plant wire.rs 'const _NOTE: &str = "";'; check "rule 6: a constant is code too" red "rule 6"
 reset; printf '//! the contract\n\ntonic :: include_proto!(\n    "vezha.v1"\n);\n' >"$src/wire.rs"; check "rule 6 harmless: the include spelled over lines" green
+
+# QA of S1: the crate root under another name, a symlinked directory, and a module file that the production text of stream.rs and sampling.rs
+# would not have scanned
+reset; plant adapters/collectors/cpu.rs 'extern crate self as c;'; check "rule 3: extern crate self as c; in an adapter" red "extern crate"
+reset; plant grpc/stream.rs 'extern crate self as k;'; check "rule 4: extern crate self as k; in stream.rs" red "extern crate"
+reset; plant sampling.rs 'extern crate self as k;'; check "rule 5: extern crate self as k; in sampling.rs" red "extern crate"
+reset; mkdir -p "$tmp/outside"; printf 'use crate::grpc::proto::Command;\n' >"$tmp/outside/mod.rs"; ln -s "$tmp/outside" "$src/adapters/collectors/ext"; plant adapters/collectors/mod.rs 'mod ext;'; check "rule 3: a symlinked directory is scanned" red "names crate::grpc"
+reset; mkdir -p "$tmp/outside2"; printf 'use crate::process::docker;\n' >"$tmp/outside2/mod.rs"; ln -s "$tmp/outside2" "$src/ports/ext"; plant ports/mod.rs 'mod ext;'; check "rule 2: a symlinked directory is scanned" red "rule 2"
+reset; plant grpc/stream.rs 'mod helper;'; check "rule 4: a production submodule of stream.rs (its file would not be scanned)" red "not under #[cfg(test)]"
+reset; plant grpc/stream.rs '#[cfg(not(test))]
+mod helper;'; check "rule 4: a submodule of stream.rs under cfg(not(test))" red "not under #[cfg(test)]"
+reset; plant grpc/stream.rs 'pub mod
+helper;'; check "rule 4: the name of a submodule on the next line" red "not under #[cfg(test)]"
+reset; plant sampling.rs 'mod helper;'; check "rule 5: a production submodule of sampling.rs" red "not under #[cfg(test)]"
+reset; plant grpc/stream.rs '#[cfg(test)]
+mod more_tests;'; check "rule 4 harmless: a test submodule of stream.rs" green
 
 echo
 if [ "$fail" -ne 0 ]; then
