@@ -253,7 +253,7 @@ pub fn capture_logs() -> (LogGuard, LogBuf) {
 
 /// Log lines of this thread at `level` and above, libraries included, until the guard is dropped.
 pub fn capture_logs_at(level: tracing::Level) -> (LogGuard, LogBuf) {
-    crate::grpc::renewal::tests::install_global_capture();
+    crate::config::install_global_log_capture();
     let buf = Arc::new(Mutex::new(Vec::new()));
     let writer = ScopedWriter(Arc::clone(&buf));
     let subscriber = tracing_subscriber::fmt()

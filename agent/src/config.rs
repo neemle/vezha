@@ -391,6 +391,14 @@ impl AgentConfig {
     }
 }
 
+/// Test support (VEZHA-208 S2): the one global log subscriber of the test process
+/// (`grpc::renewal::tests::install_global_capture`), reachable from a test of an adapter, which must not
+/// name `crate::grpc` (`scripts/ci/check-agent-ports.sh`, rule 3).
+#[cfg(test)]
+pub(crate) fn install_global_log_capture() {
+    crate::grpc::renewal::tests::install_global_capture();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
