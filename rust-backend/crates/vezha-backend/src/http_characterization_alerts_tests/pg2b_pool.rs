@@ -1,13 +1,14 @@
-//! VEZHA-35 PG2b: the connection counts of the repositories' pool, measured on the SERVER (`pg_stat_activity`), now that the access
-//! helpers of every cluster route read through it (the third repository, `PgClusterAccess`, on the SAME pool as the favourites and the
-//! cluster directory).
+//! VEZHA-35 PG2b, PG2c-1: the connection counts of the repositories' pools, measured on the SERVER (`pg_stat_activity`), now that the
+//! access helpers of every cluster route read through them (the third repository, `PgClusterAccess`, on the SAME pool as the cluster
+//! directory) and the favourites have a pool of their own (the bulkhead of PG2c-1).
 //!
-//! The state's repositories are rebuilt through the composition root's own constructor on a connection string that names its sessions
-//! (`application_name=pg2b-repositories`), so the server can tell the repositories' pool from the in-tree pool, whatever the latter does under
-//! the same load.
-//! What must hold, as at PG2a: no connection of its own at the start, one after a sequential caller of any of the three repositories, never
-//! more than `REPOSITORY_POOL_MAX_SIZE` (4) for ALL of them together under a crowd, and the same under a crowd of real requests, each of
-//! which asks the access port several times.
+//! The state's repositories are rebuilt through the composition root's own constructor (`open_pg_adapters_for_each_pool`: the same code
+//! as `open_pg_adapters`, a connection string for each pool) on strings that name their sessions (`application_name=pg2b-repositories`
+//! for the directory pool, `pg2b-favourites` for the favourites'), so the server can tell each pool from the other and from the in-tree
+//! pool, whatever the latter does under the same load.
+//! What must hold: no connection of their own at the start, one per pool after sequential callers of the repositories on it, never more
+//! than `REPOSITORY_POOL_MAX_SIZE` (4) for the cluster directory and the access port together and `FAVORITES_POOL_MAX_SIZE` (2) for the
+//! favourites under a crowd, and the same under a crowd of real requests, each of which asks the access port several times.
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -16,16 +17,20 @@ use axum::http::StatusCode;
 
 use super::{Built, Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call};
 
-const REPOSITORY_CONNECTIONS: &str = "SELECT count(*)::bigint FROM pg_stat_activity \
+const DIRECTORY_CONNECTIONS: &str = "SELECT count(*)::bigint FROM pg_stat_activity \
      WHERE datname = current_database() AND backend_type = 'client backend' AND application_name = 'pg2b-repositories'";
 
-/// The repositories of the state (the composition root's own constructor: one pool, lazy, at most four connections) on a connection
-/// string whose sessions name themselves; the router is rebuilt over them.
+const FAVORITES_CONNECTIONS: &str = "SELECT count(*)::bigint FROM pg_stat_activity \
+     WHERE datname = current_database() AND backend_type = 'client backend' AND application_name = 'pg2b-favourites'";
+
+/// The repositories of the state (the composition root's own constructor: two pools, lazy, at most four and two connections) on
+/// connection strings whose sessions name themselves, apart; the router is rebuilt over them.
 fn name_the_repositories_sessions(built: &mut Built) {
     let url = built.app.db.as_ref().expect("a database").url().to_string();
     let separator = if url.contains('?') { '&' } else { '?' };
-    let ports = crate::bootstrap::config::open_pg_adapters(
+    let ports = crate::bootstrap::config::open_pg_adapters_for_each_pool(
         &format!("{url}{separator}application_name=pg2b-repositories"),
+        &format!("{url}{separator}application_name=pg2b-favourites"),
         4,
     )
     .expect("the adapters");
@@ -41,19 +46,29 @@ fn name_the_repositories_sessions(built: &mut Built) {
     built.app.state = state;
 }
 
+/// The connections of the DIRECTORY pool (the cluster directory and the access port).
 async fn repository_connections(probe: &tokio_postgres::Client) -> usize {
+    count(probe, DIRECTORY_CONNECTIONS).await
+}
+
+/// The connections of the FAVOURITES pool.
+async fn favorites_connections(probe: &tokio_postgres::Client) -> usize {
+    count(probe, FAVORITES_CONNECTIONS).await
+}
+
+async fn count(probe: &tokio_postgres::Client, sql: &str) -> usize {
     probe
-        .query_one(REPOSITORY_CONNECTIONS, &[])
+        .query_one(sql, &[])
         .await
         .expect("count the repositories' connections")
         .get::<_, i64>(0) as usize
 }
 
-/// The three repositories, one after the other and then in a crowd of 30 callers: one connection after the sequential calls, at most four
-/// at the peak, whichever repository is asked.
+/// The three repositories, one after the other and then in a crowd of 30 callers: one connection per pool after the sequential calls (the
+/// directory pool for the cluster directory and the access port, the favourites' own for the favourites), at most four and two at the peak.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_three_repositories_share_one_pool_of_four_connections() {
+async fn the_three_repositories_are_on_two_pools_of_four_and_two_connections() {
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     name_the_repositories_sessions(&mut built);
@@ -65,9 +80,12 @@ async fn the_three_repositories_share_one_pool_of_four_connections() {
     .expect("a probe");
     let state = built.app.state.clone();
     assert_eq!(
-        repository_connections(&probe).await,
-        0,
-        "the start (and the fixture's seeding) left the repositories' pool without a connection"
+        (
+            repository_connections(&probe).await,
+            favorites_connections(&probe).await
+        ),
+        (0, 0),
+        "the start (and the fixture's seeding) left the repositories' pools without a connection"
     );
     let (cluster, user) = (uuid::Uuid::nil(), uuid::Uuid::nil());
     for _ in 0..4 {
@@ -110,9 +128,12 @@ async fn the_three_repositories_share_one_pool_of_four_connections() {
         );
     }
     assert_eq!(
-        repository_connections(&probe).await,
-        1,
-        "twenty sequential calls, five kinds of them: ONE connection of the repositories' pool"
+        (
+            repository_connections(&probe).await,
+            favorites_connections(&probe).await
+        ),
+        (1, 1),
+        "twenty sequential calls, five kinds of them: ONE connection of the directory pool (four kinds) and ONE of the favourites' pool"
     );
 
     let mut jobs = Vec::new();
@@ -144,22 +165,31 @@ async fn the_three_repositories_share_one_pool_of_four_connections() {
             }
         }));
     }
-    let mut peak = 0;
+    let (mut peak, mut favorites_peak) = (0, 0);
     while !jobs.iter().all(|job| job.is_finished()) {
         peak = peak.max(repository_connections(&probe).await);
+        favorites_peak = favorites_peak.max(favorites_connections(&probe).await);
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     for job in jobs {
         job.await.unwrap();
     }
     let after = repository_connections(&probe).await;
+    let favorites_after = favorites_connections(&probe).await;
     peak = peak.max(after);
+    favorites_peak = favorites_peak.max(favorites_after);
     assert!(
-        (1..=crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE).contains(&after) && peak <= 4,
-        "{after} connections of the repositories' pool after the crowd, peak {peak}: at most 4 for the three repositories together"
+        (1..=crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE).contains(&after)
+            && peak <= crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
+        "{after} connections of the directory pool after the crowd, peak {peak}: at most 4 for the cluster directory and the access port together"
+    );
+    assert!(
+        (1..=crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE).contains(&favorites_after)
+            && favorites_peak <= crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE,
+        "{favorites_after} connections of the favourites' pool after the crowd, peak {favorites_peak}: at most 2"
     );
     eprintln!(
-        "pg2b pool accounting (three repositories): after the start 0, after 20 sequential calls 1, peak under 30 callers {peak}, after them {after}"
+        "pg2b pool accounting (three repositories, two pools): after the start 0 + 0, after 20 sequential calls 1 + 1, peak under 30 callers {peak} + {favorites_peak}, after them {after} + {favorites_after}"
     );
 }
 
@@ -230,22 +260,27 @@ async fn a_crowd_of_requests_through_the_access_helpers_holds_at_most_four_repos
         peak <= crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
         "{peak} connections of the repositories' pool under {total} requests: at most 4"
     );
+    // none of these routes touches a favourite: the access reads are on the directory pool and the favourites' pool was never dialled
+    assert_eq!(
+        favorites_connections(&probe).await,
+        0,
+        "the access reads of {total} requests opened a connection of the FAVOURITES' pool"
+    );
     eprintln!(
-        "pg2b pool accounting (a crowd of {total} requests through the access helpers): peak {peak} repository connections"
+        "pg2b pool accounting (a crowd of {total} requests through the access helpers): peak {peak} repository connections, none of the favourites' pool"
     );
 }
 
-/// THE COST OF ONE POOL, measured (PG2a QA F-5 extended): the favourites WRITES that wait for a table lock hold a connection of the
-/// repositories' pool for the `lock_timeout` (5 s), and the access check of EVERY cluster route now asks the same pool. Six creates wait
-/// behind a `SHARE ROW EXCLUSIVE` lock on `process_favorites` (four hold the four connections, two wait for one); a members list of a
-/// Viewer, which touches no favourite, arrives behind them. It is answered when a connection is free, which is when the writers give up
-/// (about 5 s), or by the pool's 503 `Retry-After: 5` at its own 5 s acquire bound: never a hang, never a 500. Before PG2b that read took
-/// its access check from the in-tree pool and was not delayed by a lock on another table at all. Printed, and bounded; the decision
-/// whether the repositories' pool must be larger than four now that every cluster route asks it is the owner's (TESTING.md, PG2b).
+/// THE COST OF ONE POOL, measured at PG2b (PG2a QA F-5 extended) and removed at PG2c-1 (the bulkhead): the favourites WRITES that wait
+/// for a table lock hold a connection of THEIR pool (two) for the `lock_timeout` (5 s). Six creates wait behind a `SHARE ROW EXCLUSIVE`
+/// lock on `process_favorites` (two hold the two connections, four wait for one); a members list of a Viewer, which touches no
+/// favourite, arrives behind them. At PG2b the access check of every cluster route asked the writers' pool and this read was answered
+/// when a connection was free (about 4.4 s, the writers giving up) or by the pool's 503; now it asks the directory pool and is served
+/// at once (this test asserted `took > 3 s` for the one pool: flipped, the same fixture and the same writers). The writes still end in
+/// the pool's 503 or the lock's, never a 500.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn writers_that_wait_for_a_lock_delay_the_access_check_of_a_cluster_route_by_at_most_the_acquire_bound()
- {
+async fn writers_that_wait_for_a_lock_do_not_delay_the_access_check_of_a_cluster_route() {
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     name_the_repositories_sessions(&mut built);
@@ -307,23 +342,23 @@ async fn writers_that_wait_for_a_lock_delay_the_access_check_of_a_cluster_route_
             StatusCode::SERVICE_UNAVAILABLE,
             "a write that waited for the lock for 5 s is the 503 (PG2a)"
         );
+        // (the two bounds one write waits through, a place and then the lock, with three times their sum as slack: a hang, not a
+        // slower host; a ceiling of 12 s failed on a hosted runner at 13.0 s in the sixteen creates of `qa_pg2a`)
+        let ceiling = (vezha_adapter_postgres::config::DEFAULT_ACQUIRE_TIMEOUT
+            + vezha_adapter_postgres::TxOptions::default().lock_timeout)
+            * 3;
         assert!(
-            *at < Duration::from_secs(12),
-            "the writes end by the lock bound and the acquire bound: {at:?}"
+            *at < ceiling,
+            "the writes end by the lock bound and the acquire bound: {at:?} (ceiling {ceiling:?})"
         );
     }
+    // PG2c-1, the bulkhead (PG2b QA F-1): the writers hold the FAVOURITES' pool (two of the six, the other four wait for a place there),
+    // and the access check of a cluster route is on the directory pool, which no writer can hold: it is served at once. At PG2b, on ONE
+    // pool of four, this read was served after 4.44 s (the writers gave the connections back) or met the pool's own 503.
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text());
     assert!(
-        read.status == StatusCode::OK || read.status == StatusCode::SERVICE_UNAVAILABLE,
-        "served or the pool's 503, never a 500: {} {}",
-        read.status,
-        read.text()
-    );
-    if read.status == StatusCode::SERVICE_UNAVAILABLE {
-        assert_eq!(read.header("retry-after"), Some("5"));
-    }
-    assert!(
-        took > Duration::from_secs(3) && took < Duration::from_secs(6) + Duration::from_millis(500),
-        "behind four writers that hold the pool for the lock bound (5 s): {took:?}"
+        took < Duration::from_secs(3),
+        "the members list of a Viewer waited {took:?} behind writers of the favourites that wait for a lock"
     );
     // when the writers are gone the same read is served at once
     let again = call(

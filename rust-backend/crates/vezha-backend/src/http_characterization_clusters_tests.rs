@@ -2017,9 +2017,10 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
     let grpc = GRPC_MODES_SOURCE;
     // the connection task of every database connection lives in `pg_pool.rs` since VEZHA-33 S1
     let pool = include_str!("pg_pool.rs");
-    let sites: [(&str, &str); 8] = [
-        (main, "\"db error looking up server\""),
-        (main, "\"cluster membership lookup failed\""),
+    // (VEZHA-35 PG2c-1: the sites "db error looking up server" and "cluster membership lookup failed" were reads of a driver error on
+    // the request's connection; both statements moved behind the access port, whose failures are the port's `RepoError` (the SQLSTATE
+    // and the driver's kind, never a bound value or a detail): the two assertions below pin how they are logged now)
+    let sites: [(&str, &str); 6] = [
         (
             main,
             "\"account status lookup failed; refusing the request\"",
@@ -2052,6 +2053,15 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
             "{message} logs the Debug form of a database error: {call}"
         );
     }
+    assert!(
+        main.contains("warn!(error = %err, \"cluster membership lookup failed\")"),
+        "the membership lookup logs the port's error with its Display form"
+    );
+    assert!(
+        !main.contains("?err, \"cluster membership lookup failed\"")
+            && main.contains("repo_api_error(\"failed to look up a server's cluster\", err)"),
+        "the server lookup logs through repo_api_error (the port's error, Display), not a Debug form"
+    );
     let chain_start = main.find("fn error_chain(").expect("error_chain exists");
     let chain_end = chain_start
         + main[chain_start..]

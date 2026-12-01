@@ -7,7 +7,7 @@
 //!
 //! One connection per port call, a read in no transaction (the favourites routes asked for it the same way before the move: no
 //! `lock_timeout`, so a statement waits behind a table lock exactly as it always did). The repository shares the pool of the process
-//! with the other repositories of the crate (`PgRepositories`): ONE pool, not one per repository.
+//! with the access port (`PgRepositories`: the DIRECTORY pool; the favourites have a pool of their own, PG2c-1), not one per repository.
 
 use async_trait::async_trait;
 use diesel::prelude::*;
@@ -27,7 +27,7 @@ pub struct PgClusterDirectory {
 }
 
 impl PgClusterDirectory {
-    /// The repository over `pool` (the pool is cheap to clone and shared with whatever else uses it: a process builds ONE, see
+    /// The repository over `pool` (the pool is cheap to clone and shared with whatever else uses it: a process builds the directory pool once, see
     /// [`crate::PgRepositories`], and has no constructor here that builds another).
     pub fn new(pool: PgPool) -> Self {
         Self { pool }

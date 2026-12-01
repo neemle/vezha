@@ -6,7 +6,7 @@
 //!
 //! Then what the port does not express: a database that cannot be reached is `Unavailable` (the handler's 503), a deployment WITHOUT
 //! the legacy grants table is answered (nobody holds a grant), a table created later is seen by the very next call on the same
-//! connection, and the three repositories share ONE pool.
+//! connection, and the access port and the cluster directory share the DIRECTORY pool while the favourites have a pool of their own (PG2c-1).
 mod common;
 
 use std::time::Duration;
@@ -30,7 +30,7 @@ async fn the_postgres_adapter_passes_the_cluster_access_contract() {
     port_contract_cluster_access(access.as_ref(), &fixture).await;
 }
 
-/// The same contract on the repository a process really has: the one that shares its pool with the other repositories, on a pool
+/// The same contract on the repository a process really has: the one that shares the directory pool with the cluster directory, on a pool
 /// SMALLER than the crowd (the callers queue for a connection instead of each taking one).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
@@ -38,9 +38,9 @@ async fn the_access_repository_of_the_shared_pool_passes_the_contract_on_a_pool_
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let fixture = db.access_fixture().await;
-    let repositories = PgRepositories::lazy(&db.config(4)).unwrap();
+    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2)).unwrap();
     port_contract_cluster_access(&repositories.access, &fixture).await;
-    // the other repositories answer over the same pool, and the pool never grew past its size for the three of them
+    // the other repositories answer over their pools, and no pool grew past its size
     let user = ClusterFixture::user(&fixture).await;
     let cluster = ClusterFixture::cluster(&fixture, user).await;
     assert_eq!(
@@ -56,6 +56,7 @@ async fn the_access_repository_of_the_shared_pool_passes_the_contract_on_a_pool_
             .is_empty()
     );
     assert!(repositories.pool().stats().size <= 4);
+    assert!(repositories.favorites_pool().stats().size <= 2);
 }
 
 /// A deployment that never had the legacy grants table: the answer is "nobody holds a grant" for every call, on the same connection
@@ -124,11 +125,9 @@ async fn the_marks_of_the_owners_account_are_classified_by_the_domain_rule() {
         .unwrap();
     let found = access.owner(cluster).await.unwrap().unwrap();
     assert_eq!(found.id, owner);
-    assert_eq!(found.standing.state, OwnerState::Deleted);
-    assert!(
-        found.standing.is_admin,
-        "the stored platform-admin flag is read with the marks"
-    );
+    assert_eq!(found.state, OwnerState::Deleted);
+    // (PG2c-1, PG2b QA F-8: the port no longer carries the maker's stored platform-admin flag, which nothing consumed. The flag is
+    // still set on this row, and the last step below shows it is no mark of the state: a live account that is an admin is `Active`)
     admin
         .batch_execute(&format!(
             "UPDATE app_users SET deleted_at = NULL WHERE id = '{owner}'"
@@ -136,7 +135,7 @@ async fn the_marks_of_the_owners_account_are_classified_by_the_domain_rule() {
         .await
         .unwrap();
     assert_eq!(
-        access.owner(cluster).await.unwrap().unwrap().standing.state,
+        access.owner(cluster).await.unwrap().unwrap().state,
         OwnerState::Blocked
     );
     admin
@@ -146,9 +145,84 @@ async fn the_marks_of_the_owners_account_are_classified_by_the_domain_rule() {
         .await
         .unwrap();
     assert_eq!(
-        access.owner(cluster).await.unwrap().unwrap().standing.state,
+        access.owner(cluster).await.unwrap().unwrap().state,
         OwnerState::PlatformPaused
     );
+    admin
+        .batch_execute(&format!(
+            "UPDATE app_users SET platform_paused = FALSE WHERE id = '{owner}'"
+        ))
+        .await
+        .unwrap();
+    // every mark is off and the stored platform-admin flag is still TRUE: the owner is a live account, not a different kind of one
+    assert_eq!(
+        access.owner(cluster).await.unwrap().unwrap(),
+        vezha_application::ClusterOwner {
+            id: owner,
+            state: OwnerState::Active
+        }
+    );
+}
+
+#[derive(diesel::QueryableByName)]
+struct ServerColumn {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    column_name: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    data_type: String,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    required: bool,
+}
+
+/// PG2c-1: the access repository declares `servers` PRIVATELY with the two columns it reads (`schema.rs` declares whole tables only and
+/// compares them with the baseline). What keeps that declaration honest is this test: in the baseline the first two columns of
+/// `servers` are `id` and `cluster_id`, both `uuid NOT NULL`, and `cluster_id` references `clusters` (so a server always has a cluster
+/// row: the `JOIN clusters` that `require_server_cluster_admin_db` used to run is not needed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_servers_columns_the_access_repository_declares_are_in_the_baseline_with_those_types() {
+    use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let mut conn = db.connection().await;
+    let columns: Vec<ServerColumn> = diesel::sql_query(
+        "SELECT column_name::text AS column_name, data_type::text AS data_type, (is_nullable = 'NO') AS required \
+         FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'servers' ORDER BY ordinal_position",
+    )
+    .load(&mut conn)
+    .await
+    .unwrap();
+    let find = |name: &str| columns.iter().find(|c| c.column_name == name);
+    for name in ["id", "cluster_id"] {
+        let column = find(name).unwrap_or_else(|| panic!("the baseline `servers` has no `{name}`"));
+        assert_eq!(column.data_type, "uuid", "{name}");
+        assert!(column.required, "{name} is NOT NULL");
+    }
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let references: Count = diesel::sql_query(
+        "SELECT count(*)::bigint AS n FROM information_schema.table_constraints c \
+         JOIN information_schema.key_column_usage k ON k.constraint_name = c.constraint_name AND k.table_schema = c.table_schema \
+         WHERE c.table_name = 'servers' AND c.constraint_type = 'FOREIGN KEY' AND k.column_name = 'cluster_id'",
+    )
+    .get_result(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(references.n, 1, "servers.cluster_id is a foreign key");
+    // and the server a cluster's row names cannot outlive it: the row goes with the cluster (ON DELETE CASCADE)
+    let owner = ClusterFixture::user(&db.access_fixture().await).await;
+    let fixture = db.access_fixture().await;
+    let cluster = ClusterFixture::cluster(&fixture, owner).await;
+    let server = AccessFixture::server(&fixture, cluster).await;
+    let access = db.access(1);
+    assert_eq!(access.server_cluster(server).await, Ok(Some(cluster)));
+    conn.batch_execute(&format!("DELETE FROM clusters WHERE id = '{cluster}'"))
+        .await
+        .unwrap();
+    assert_eq!(access.server_cluster(server).await, Ok(None));
 }
 
 /// A server nobody listens on: the three calls are `Unavailable` (nothing ran), never an `Internal` that a handler would answer with a
@@ -168,6 +242,10 @@ async fn an_access_repository_whose_database_cannot_be_reached_is_unavailable() 
             .expect("the bounds of the pool end the call")
             .unwrap_err(),
         tokio::time::timeout(Duration::from_secs(20), access.holds_grant(cluster, user))
+            .await
+            .expect("the bounds of the pool end the call")
+            .unwrap_err(),
+        tokio::time::timeout(Duration::from_secs(20), access.server_cluster(cluster))
             .await
             .expect("the bounds of the pool end the call")
             .unwrap_err(),

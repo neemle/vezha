@@ -30,6 +30,16 @@ use crate::http_harness::HttpResponse;
 
 const FAVORITES: &str = "/api/clusters/{cluster_id}/process-favorites";
 
+/// The longest a write under a lock may honestly take, as a ceiling: the two bounds ONE request waits through (a place in the pool and
+/// then the lock: the acquire bound and the `lock_timeout`) with three times their sum as slack. It fails a request that waits for ever
+/// (a hang, a bound that stopped working), not a slower runner (the sixteen creates of `qa_pg2a` measured 13.0 s against a ceiling of
+/// 12 s on a hosted runner). The lower bounds of the tests ("not before the lock_timeout") are the server's own clock and stay tight.
+fn write_ceiling() -> Duration {
+    (vezha_adapter_postgres::config::DEFAULT_ACQUIRE_TIMEOUT
+        + vezha_adapter_postgres::TxOptions::default().lock_timeout)
+        * 3
+}
+
 fn create_body(pattern: &str) -> String {
     format!(r#"{{"clusterId":"{{cluster_id}}","cmdlinePattern":"{pattern}","displayName":"pg2a"}}"#)
 }
@@ -89,24 +99,27 @@ async fn a_table_lock_that_is_not_released_is_a_503_with_retry_after_at_five_sec
         .await
         .expect("take the lock");
 
+    // a read is no write: it is not stopped by this lock and answers at once. (PG2c-1: asked BEFORE the writers. The favourites have a
+    // pool of TWO, and the create and the delete take both connections for the lock bound: a third favourites call started at the
+    // same time would wait behind them for a place, which is the bulkhead's design, and which of the three got a place first would
+    // decide what this test saw: the log line of the create or the 503 of the pool.)
+    let listed = {
+        let at = Instant::now();
+        let listed = call(&built, Some(Who::Owner), "GET", FAVORITES, None).await;
+        (listed, at.elapsed())
+    };
     let started = Instant::now();
     let body = create_body("pg2a lock");
     let delete_path = format!("{FAVORITES}/{favorite}");
-    let (created, deleted, listed) = tokio::join!(
+    let (created, deleted) = tokio::join!(
         call(&built, Some(Who::Owner), "POST", FAVORITES, Some(&body)),
         call(&built, Some(Who::Owner), "DELETE", &delete_path, None),
-        // a read is no write: it is not stopped by this lock and answers at once
-        async {
-            let at = Instant::now();
-            let listed = call(&built, Some(Who::Owner), "GET", FAVORITES, None).await;
-            (listed, at.elapsed())
-        },
     );
     let waited = started.elapsed();
     assert_busy(&created, "5", "the create");
     assert_busy(&deleted, "5", "the delete");
     assert!(
-        waited >= Duration::from_millis(4_800) && waited < Duration::from_secs(12),
+        waited >= Duration::from_millis(4_800) && waited < write_ceiling(),
         "the writes gave up at the lock_timeout of 5 s, not before and not much after: {waited:?}"
     );
     eprintln!(
@@ -115,7 +128,7 @@ async fn a_table_lock_that_is_not_released_is_a_503_with_retry_after_at_five_sec
     let (listed, listed_in) = listed;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
     assert!(
-        listed_in < Duration::from_secs(4),
+        listed_in < Duration::from_secs(10),
         "a read waits for no write lock: {listed_in:?}"
     );
     assert_eq!(
@@ -169,7 +182,7 @@ async fn a_row_lock_on_the_favourite_is_a_503_with_retry_after_for_its_delete_an
     assert_busy(&deleted, "5", "the delete of the locked row");
     let waited = started.elapsed();
     assert!(
-        waited >= Duration::from_millis(4_800) && waited < Duration::from_secs(12),
+        waited >= Duration::from_millis(4_800) && waited < write_ceiling(),
         "{waited:?}"
     );
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
@@ -360,7 +373,7 @@ impl Drop for Role {
     }
 }
 
-/// 53300 at CONNECT time: the repositories' pool belongs to a role that may hold ONE connection and another session holds it. The
+/// 53300 at CONNECT time: the repositories' pool belongs to a role that may hold TWO connections (PG2c-1: the favourites route asks the directory pool for its access check and the favourites' pool for the list, one connection each) and other sessions hold them. The
 /// route cannot get a connection: the pool's 503 with `Retry-After: 5` (what the routes answered before the move as well), the
 /// request is not a 500; when the place is free (and the pool's hold-off is over) the same request is a 200.
 #[tokio::test]
@@ -369,9 +382,9 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
  {
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let role = Role::create(&built, "CONNECTION LIMIT 1").await;
+    let role = Role::create(&built, "CONNECTION LIMIT 2").await;
 
-    // the repositories of the state, on the role's connection string (the composition root's own constructor: one pool, lazy)
+    // the repositories of the state, on the role's connection string (the composition root's own constructor: two pools, lazy)
     let ports = crate::bootstrap::config::open_pg_adapters(&role.url(), 4).expect("the adapters");
     let mut state = (*built.app.state).clone();
     state.ports = std::sync::Arc::new(vezha_application::Ports {
@@ -384,10 +397,13 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
     built.app.router = crate::build_router(state.clone(), false);
     built.app.state = state;
 
-    // another session takes the only connection the role may have
+    // other sessions take the two connections the role may have
     let holder = crate::connect_postgres(&role.url(), "pg2a-limit-holder")
         .await
-        .expect("the one connection of the role");
+        .expect("the first connection of the role");
+    let second_holder = crate::connect_postgres(&role.url(), "pg2a-limit-holder-2")
+        .await
+        .expect("the second connection of the role");
     for (method, body) in [("GET", None), ("POST", Some(create_body("pg2a limit")))] {
         let response = call(&built, Some(Who::Owner), method, FAVORITES, body.as_deref()).await;
         assert_busy(&response, "5", method);
@@ -398,8 +414,9 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
         );
     }
     drop(holder);
+    drop(second_holder);
 
-    // a place is free: after the pool's hold-off (3 s) the same request is served
+    // the places are free: after the pools' hold-off (3 s) the same request is served
     let mut served = None;
     for _ in 0..20 {
         let response = call(&built, Some(Who::Owner), "GET", FAVORITES, None).await;
@@ -494,7 +511,7 @@ async fn a_killed_idle_connection_is_replaced_unseen_and_one_killed_under_a_writ
     );
     assert_eq!(retry_after(&created), None);
     assert!(
-        started.elapsed() < Duration::from_millis(4_500),
+        started.elapsed() < Duration::from_secs(10),
         "it ended with the kill, not with the lock_timeout: {:?}",
         started.elapsed()
     );

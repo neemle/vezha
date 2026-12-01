@@ -26,7 +26,7 @@ async fn the_postgres_adapter_passes_the_cluster_directory_contract() {
     port_contract_cluster_directory(directory.as_ref(), &fixture).await;
 }
 
-/// The same contract on the directory a process really has: the one that shares its pool with the favourites repository, on a
+/// The same contract on the directory a process really has: the one that shares the directory pool with the access port, on a
 /// pool SMALLER than the crowd (the callers queue for a connection instead of each taking one).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
@@ -34,9 +34,9 @@ async fn the_directory_of_the_shared_pool_passes_the_contract_on_a_pool_of_four(
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let fixture = db.cluster_fixture().await;
-    let repositories = PgRepositories::lazy(&db.config(4)).unwrap();
+    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2)).unwrap();
     port_contract_cluster_directory(&repositories.clusters, &fixture).await;
-    // the favourites repository answers over the same pool, and the pool never grew past its size for the two of them
+    // the favourites repository answers over its own pool, and no pool grew past its size
     let user = fixture.user().await;
     let cluster = fixture.cluster(user).await;
     assert!(
@@ -48,6 +48,7 @@ async fn the_directory_of_the_shared_pool_passes_the_contract_on_a_pool_of_four(
             .is_empty()
     );
     assert!(repositories.pool().stats().size <= 4);
+    assert!(repositories.favorites_pool().stats().size <= 2);
 }
 
 /// A server nobody listens on: the call is `Unavailable` (nothing ran), never an `Internal` that the handler would answer with a

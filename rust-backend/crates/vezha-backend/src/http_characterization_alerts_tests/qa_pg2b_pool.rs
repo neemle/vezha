@@ -256,6 +256,26 @@ async fn qa_sustained_slow_writers_and_the_access_reads_of_unrelated_routes() {
             "no read waits past the acquire bound and a lock bound"
         );
     }
+    // PG2c-1 ACCEPTANCE (the orchestrator's decision "ISO3": the favourites on a pool of their own): the access reads of a route that
+    // touches no favourite are served for the WHOLE lock, in the tens of milliseconds, none of them refused (at PG2b: 4 requests in
+    // 20 s, p50 5 s, one of them a 503)
+    for (name, seen) in [("members list", &members), ("my-role", &my_role)] {
+        assert!(
+            seen.status.len() >= 40,
+            "{name}: {} requests in 20 s: the probe asks four times a second and none waits",
+            seen.status.len()
+        );
+        assert_eq!(
+            seen.count(StatusCode::SERVICE_UNAVAILABLE),
+            0,
+            "{name}: no 503 under the favourites' lock"
+        );
+        assert!(
+            seen.percentile(0.5) < Duration::from_millis(100),
+            "{name}: p50 {:?} under the lock on process_favorites",
+            seen.percentile(0.5)
+        );
+    }
     // after the lock the same read is served at once
     tokio::time::sleep(Duration::from_secs(11)).await;
     let again = call(
@@ -371,6 +391,21 @@ async fn qa_a_crowd_of_fast_favourite_creates_and_the_reads_of_another_user() {
             "served or the pool's 503, never a 500"
         );
     }
+    // PG2c-1 ACCEPTANCE: another user's reads during the flood of creates (the creates are on the favourites' pool of two, the reads on the
+    // directory pool): p50 under 200 ms, none refused (at PG2b: p50 2 s, 4 requests in 8 s)
+    for (name, seen) in [("members list", &members), ("my-role", &my_role)] {
+        let flood = seen.window(3, 11);
+        assert_eq!(
+            flood.count(StatusCode::SERVICE_UNAVAILABLE),
+            0,
+            "{name}: no 503 during the flood"
+        );
+        assert!(
+            flood.percentile(0.5) < Duration::from_millis(200),
+            "{name}: p50 {:?} during a flood of favourite creates",
+            flood.percentile(0.5)
+        );
+    }
 }
 
 /// QUESTION 3, the cascade: the lock stays, four writers hold the repositories' pool, and a CROWD of 24 Viewers asks for the members
@@ -392,6 +427,45 @@ async fn qa_the_wait_for_the_repositories_pool_holds_a_connection_of_the_in_tree
         let warm = call(&built, Some(Who::Viewer), "GET", path, None).await;
         assert_eq!(warm.status, StatusCode::OK, "{path}: {}", warm.text());
     }
+    // PG2c-1: THE CONTROL, the same crowd and the same cluster list with NO lock and no writers. 24 members lists at once on the
+    // in-tree pool (4 in a test process) queue for it by themselves; how long the cluster list waits behind them is a property of the
+    // host's load, not of the lock, and the acceptance below compares the locked run with this one.
+    let control_crowd = (0..24).map(|_| {
+        let built = &built;
+        async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let asked = Instant::now();
+            let response = call(
+                built,
+                Some(Who::Viewer),
+                "GET",
+                "/api/clusters/{cluster_id}/members",
+                None,
+            )
+            .await;
+            (response.status, asked.elapsed())
+        }
+    });
+    let control_unrelated = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let asked = Instant::now();
+        let response = call(&built, Some(Who::Owner), "GET", "/api/clusters", None).await;
+        (response.status, asked.elapsed())
+    };
+    let (control_crowd, control_unrelated) = tokio::join!(
+        futures_util::future::join_all(control_crowd),
+        control_unrelated
+    );
+    let mut control_seen = Seen::default();
+    for (status, took) in &control_crowd {
+        control_seen.push(Duration::ZERO, *took, *status);
+    }
+    eprintln!(
+        "QA cascade CONTROL (no lock): {}; the cluster list behind them: {} after {:.1?}",
+        control_seen.summary("24 Viewers' members lists"),
+        control_unrelated.0,
+        control_unrelated.1
+    );
     holder
         .batch_execute("BEGIN; LOCK TABLE process_favorites IN SHARE ROW EXCLUSIVE MODE")
         .await
@@ -469,6 +543,36 @@ async fn qa_the_wait_for_the_repositories_pool_holds_a_connection_of_the_in_tree
             .all(|(s, _)| *s == StatusCode::OK || *s == StatusCode::SERVICE_UNAVAILABLE),
         "never a 500"
     );
+    // PG2c-1 ACCEPTANCE: the cascade is over. The cluster list needs the in-tree pool only and must not wait behind the members lists
+    // BECAUSE OF THE LOCK (at PG2b: 3.6 s against 24 ms): the locked run is compared with the control run above (the same crowd with no
+    // lock), which absorbs the load of the host; under 2.5 s in any tier (the PG2b measurement of the one-pool tree was 3.6 s: a slow runner must not be the rate); under 100 ms on a quiet host (`QA_PG2B_MEASURE`, QA's own
+    // threshold: the control is then itself a few milliseconds)
+    assert_eq!(unrelated.0, StatusCode::OK, "the cluster list is served");
+    assert!(
+        unrelated.1 < Duration::from_millis(2500),
+        "the cluster list waited {:?} behind the members lists",
+        unrelated.1
+    );
+    assert!(
+        unrelated.1 <= control_unrelated.1 + Duration::from_millis(750),
+        "the cluster list waited {:?} with the lock and {:?} without it: the lock delays an in-tree route",
+        unrelated.1,
+        control_unrelated.1
+    );
+    assert!(
+        seen.percentile(0.5) <= control_seen.percentile(0.5) + Duration::from_millis(750),
+        "the members lists took p50 {:?} with the lock and {:?} without it",
+        seen.percentile(0.5),
+        control_seen.percentile(0.5)
+    );
+    if std::env::var("QA_PG2B_MEASURE").is_ok() && control_unrelated.1 < Duration::from_millis(100)
+    {
+        assert!(
+            unrelated.1 < Duration::from_millis(100),
+            "measured on a quiet host: the cluster list waited {:?}",
+            unrelated.1
+        );
+    }
 }
 
 /// SECURITY: the access reads of a request on a repositories' pool that cannot reach its database. The connection string carries a

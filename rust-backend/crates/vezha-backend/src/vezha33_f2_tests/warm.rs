@@ -8,7 +8,6 @@
 //!   2000 gate calls at the production pool size (10, 5 s acquire bound) over connects that take
 //!   400 ms each, measured with a cold and with a warm pool.
 
-use super::caller;
 use crate::db_fault_harness::FaultyPostgres;
 use crate::http_harness::TestApp;
 use crate::oidc_stub::*;
@@ -236,34 +235,31 @@ async fn burst(warmed: usize, connect_delay: StdDur) -> Burst {
     let (cluster, f) = (fixture.cluster_id, &fixture);
     let open_before = state.business_db.open_connections();
     let started = Instant::now();
+    // VEZHA-35 PG2c-1: the workload is what still takes its connection from the IN-TREE pool on every authenticated request, the account
+    // status of the caller (`owner_standing::read_user`, `reject_if_blocked_or_deleted`: it is the next slice's and it does NOT move
+    // before the bulkhead has been seen in production). The gate calls this burst used (`lookup_server_cluster`,
+    // `server_role_rank_with`, `has_cluster_membership_with`) read through the access port's own pools now, so a burst of them no longer
+    // warms or fills the in-tree pool this test is about; `cluster`, `server` and `f` stay for the answers' sake.
+    let _ = (server, cluster);
     let answers = join_all((0..2000usize).map(|n| async move {
         let answer = match n % 5 {
-            0 => lookup_server_cluster(state, server, None)
+            0 => reject_if_blocked_or_deleted(state, &f.manager.id)
                 .await
-                .map(|c| c == cluster),
-            1 => server_role_rank_with(state, server, &caller(f.manager.id), LookupFailure::Deny)
+                .map(|()| true),
+            1 => reject_if_blocked_or_deleted(state, &f.outsider.id)
                 .await
-                .map(|(c, rank)| c == cluster && rank == cluster_role_rank("Manager")),
-            2 => has_cluster_membership_with(
-                state,
-                cluster,
-                &caller(f.outsider.id),
-                LookupFailure::Deny,
-            )
-            .await
-            .map(|member| !member),
-            3 => {
-                has_cluster_membership_with(
-                    state,
-                    cluster,
-                    &caller(f.viewer.id),
-                    LookupFailure::Deny,
-                )
+                .map(|()| true),
+            // the blocked account is the gate's refusal (403 `0x00010017`), which is the right answer for it
+            2 => match reject_if_blocked_or_deleted(state, &f.blocked.id).await {
+                Err(refusal) if refusal.code == 0x0001_0017 => Ok(true),
+                other => other.map(|()| false),
+            },
+            3 => reject_if_blocked_or_deleted(state, &f.viewer.id)
                 .await
-            }
-            _ => server_role_rank_with(state, server, &caller(f.owner.id), LookupFailure::Deny)
+                .map(|()| true),
+            _ => reject_if_blocked_or_deleted(state, &f.owner.id)
                 .await
-                .map(|(c, rank)| c == cluster && rank == cluster_role_rank("Owner")),
+                .map(|()| true),
         };
         (n % 5, answer)
     }))
