@@ -1,0 +1,58 @@
+<section class="picker" aria-labelledby="explorer-metrics-title">
+  <h2 id="explorer-metrics-title" class="picker-title">{{ 'explorer.metrics' | translate }}</h2>
+
+  <label class="sr-only" for="explorer-search">{{ 'explorer.searchLabel' | translate }}</label>
+  <input id="explorer-search" class="search" type="search" autocomplete="off" spellcheck="false"
+         [value]="query()"
+         [disabled]="disabled() || keys().length === 0"
+         [placeholder]="'explorer.searchPlaceholder' | translate"
+         (input)="onQuery($event)" />
+
+  <div class="picker-bar">
+    <span class="count" role="status" aria-live="polite">
+      {{ 'explorer.selectedCount' | translate: { count: selected().length, max: max() } }}
+    </span>
+    <button type="button" class="link-button" [disabled]="selected().length === 0" (click)="cleared.emit()">
+      {{ 'explorer.clear' | translate }}
+    </button>
+  </div>
+
+  @if (atMax()) {
+    <p class="hint">{{ 'explorer.maxReached' | translate: { max: max() } }}</p>
+  }
+
+  @if (keys().length === 0) {
+    <p class="hint">{{ 'explorer.noKeys' | translate }}</p>
+  } @else if (groups().length === 0) {
+    <p class="hint" role="status">{{ 'explorer.noMatch' | translate }}</p>
+  }
+
+  <div class="groups">
+    @for (group of groups(); track group.id) {
+      <fieldset class="group" [disabled]="disabled()">
+        <legend>
+          {{ group.label }}
+          <span class="group-count">({{ group.metrics.length }})</span>
+        </legend>
+        @for (metric of group.metrics; track metric.key) {
+          <label class="key" [class.key-disabled]="!selectedSet().has(metric.key) && atMax()">
+            <input type="checkbox"
+                   [checked]="selectedSet().has(metric.key)"
+                   [disabled]="!selectedSet().has(metric.key) && atMax()"
+                   (change)="onChange(metric.key, $event)" />
+            <span class="key-text">
+              <span class="key-label">{{ metric.label }}</span>
+              <code class="key-id">{{ metric.key }}</code>
+            </span>
+            @if (metric.unitSymbol) {
+              <span class="unit">{{ metric.unitSymbol }}</span>
+            }
+            @if (!metric.known) {
+              <span class="inferred" [title]="'explorer.inferredHint' | translate">{{ 'explorer.inferred' | translate }}</span>
+            }
+          </label>
+        }
+      </fieldset>
+    }
+  </div>
+</section>

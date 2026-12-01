@@ -37,6 +37,10 @@
               <span nz-icon nzType="history"></span>
               {{ 'servers.historical' | translate }}
             </li>
+            <li nz-menu-item (click)="navigateToExplorer()">
+              <span nz-icon nzType="line-chart"></span>
+              {{ 'servers.explorer' | translate }}
+            </li>
           </ul>
         </nz-dropdown-menu>
 
