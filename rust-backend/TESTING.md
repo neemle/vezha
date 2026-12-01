@@ -48467,3 +48467,86 @@ What PG2b leaves in `http/access.rs` (15 findings: 6 raw SQL literals, 3 handles
 * **Databases**: only the harness's own test databases (`vezha_tpl_...`, `vezha_t_...`) and the adapter tests' `vezha_pg1_<uuid>` databases (dropped with `FORCE`) were created; the legacy grants table, the renamed columns and the dropped foreign key of the adapter tests are made and put back INSIDE those. No database outside them was touched, no migration.
 * **Hazards met, and what was done** (all three are in this section where they matter): (1) two trees on ONE target directory (the stale-fingerprint hazard of the brief, hit once on the first run of the tip: thrown away, each tree has its own since); (2) a test of mine HUNG (`qa_a_membership_removed...`: the seam deleted the member's row from a second session while the first held a table lock that blocks that delete); the two test processes were ended by PID (`kill`, no pattern) and the seam deletes inside the lock holder's transaction now; (3) I ran a second `cargo test` on the target directory of the final tree while the first full db tier ran, and three tests that re-exec their own binary failed with "No such file or directory": the clean runs of section 11 are the evidence, and the lesson is that the tier owns its target directory.
 * **Hook-blocked, and how it was met (none worked around)**: Bash commands holding a `$` inside `perl` / `sed` / a `for` loop ("command word is unresolved indirection"): redone with the file tools or script files; a heredoc that appended a test whose text drops a table of a TEST database (redone with the edit tool; the test uses the fixture's own `grants_table(false)`); a command that generated `rm -f` lines (redone as a listing file and a script that deletes by explicit names); `docker network connect` to a container created with `--network none` (refused by docker: the tree was streamed into the work container instead); `git` forms the worktree guard found too complex (split into plain commands); `git` text inside a `docker exec` (moved into a script file). No history rewrite, no `git commit --amend`, no `docker rm -f`, no volume removal, no builder prune, no recursive or wildcard `rm`, no `git restore` / `checkout --`, no branch deletion, no stash. **Hook-blocked leftovers: none.**
+
+
+## VEZHA-208 S13a
+
+Frontend only: the metric catalog and the generic metric explorer (acceptance criteria 5 and 14, first part). Branch `run8-fe-s13a` (the harness worktree `worktree-agent-ace5125f755056055`): cut from `7a5f20c2`, the tip the brief names (the local ref `main` of this clone is 1441 commits behind it, so the branch was made by fast-forwarding `7a5f20c2` to `ci-frontend` `24152f6d`; the two CI fixes (the cross-spawn lockfile bump and the clipboard test-isolation fix) are inherited unchanged, nothing of them was rewritten). Five commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing pushed, `rust-backend/`, `agent/`, `proto/` and `stack/` untouched (read only).
+
+### 1. What was built
+
+* **Catalog** (`core/models/metric-catalog.{model,seed}.ts`, `core/utils/metric-matcher.ts`, `core/services/metric-catalog.service.ts`): a typed `MetricCatalog` service. An entry matches an exact `key` or a glob `pattern` (`*` only) and carries label, unit, kind (gauge, counter, rate), group, default chart (line, bar, area), alertable flag, description and the label dimension a rule's filter uses. Seed: the 25 keys the agent emits (read from `agent/src/metrics`: cpu 4, memory 4, network 2, disk 4, filesystem 3, ssl 1, web 7), the backend's `license.days_until_expiry`, the 5 process keys of the alert rules, ten family globs (`cpu.core*`, `net.*`, `fs.*`, `web.*`, ...), and the 14 curated live-view charts. A key no entry matches is described by inference from its name (`_pct`, `_mib`, `_kib_s`, `_per_min`, `_per_sec`, `_days`, `_ms`, ... give the unit; rate units give `rate`; `_total` and `_count` give `counter`; the first dotted segment gives the group; the rest is humanized), so the output of a collector the UI has never heard of renders with a sensible unit and group. The fields of all matching entries are merged, the most specific winning a field (an exact entry inherits the dimension of its family glob). `register()` adds entries at run time (data, not a component edit), rejects an invalid one with its index and a reason and keeps the rest; a registered entry overrides the seeded entry it equals.
+* **Consumers** read the catalog: the live view and the historical view (`resolveChartGroups`), the cluster form's chart checkboxes, and the alert rule metric picker (groups, option labels, the process groups and the dimension-filter hint). `CHART_GROUPS` stays exported as a static copy of the seeded catalog for code outside the injector and for the spec that pins it.
+* **BR-012**: untouched on the server (`VALID_CHART_IDS`, 14 ids). The UI sends the same ids; `cluster-detail.component.chart-ids.spec.ts` holds a literal copy of the server list and fails if the form could send an id outside it. The chart ids are an API contract, so the curated list is fixed by the server and not extensible from the UI (a registered descriptor never adds a chart id; a spec asserts it).
+* **Explorer** (`features/metric-explorer/`): lazy routes `clusters/:clusterId/servers/:serverId/explorer` and `explorer`; an entry in the server page's Monitor menu next to Historical (the sidebar was NOT touched: it would change two existing counts of `sidebar.component.spec.ts`, 7 items and 12 rendered, and the brief names "next to historical view"; `/explorer` is reachable by address and its cluster and server pickers send the user on to the per-server route). Four small components, each in its own folder (page, metric picker, chart, series table), plus pure modules (`explorer-series`, `explorer-state`, `chart-config`, `csv-export`).
+
+### 2. What the explorer can and cannot show
+
+* **Can**: every metric key present in the history answer of the chosen window, grouped, labelled and unit-typed by the catalog (an unlisted key by inference, flagged "not in catalog"); up to 12 series overlaid, one axis per unit (percent on 0 to 100); a legend toggle (real buttons, `aria-pressed`); an optional min to max band; per series min, mean of averages, max and last; CSV of the visible series (time, then avg, min, max per key); range presets 1 h, 6 h, 24 h, 7 d, 30 d, 90 d or custom days cut to the server's span (`metrics-range`), a preset longer than the history is disabled; resolution auto or 1, 2, 5, 10, 15, 30, 60 min (divisors of 60); the range, the resolution and the metrics in the URL (rule 501.2.5).
+* **API limits honoured**: the history route clamps `intervalMinutes` to 1..60 (`http/metrics_routes.rs`); the UI never sends a value outside it (a spec plants 90 and fails). The route answers every key for the WHOLE window in one JSON array, so the explorer refuses a resolution finer than 2200 buckets per series (about 66 000 rows at 30 keys; the 90 days of history fit at 60 min, 2160 buckets) and raises it instead, saying so ("The resolution was raised to N min").
+* **Cannot**: (1) **list keys without loading**: there is no key-list route (`router.rs` has `metrics-range`, `historical-metrics`, `historical-metrics-stream` and the Prometheus text routes only), so the keys are those of the loaded window; a key the server stopped reporting before the window is not listed, and the picker says so in a note. (2) **per-label series**: the history route groups by `(bucket, metric_key)` and averages the labels (`SUM(avg_val * sample_count) / SUM(sample_count)`), so disks, interfaces and cores arrive as one series per metric, not one per device; the note says so. (3) **per-second history**: the finest bucket is the 1 minute aggregate (`metric_samples_1m`, 90 days); per-second charts need the storage tiers of slice S12. (4) **fleet view and saved dashboards** (S13b, S13c): they need server ports that do not exist. (5) **the alert picker lists catalog entries only**: a new collector appears in it when its descriptor is registered (or seeded); there is no per-cluster key list to build it from (the same missing route).
+
+### 3. Evidence
+
+Frontend suite, in a `node:24` container (`--rm`, the worktree mounted read only and copied inside, `npm ci`, `npm run test:ci`, `npm run build`; nothing written into the repository), sequential containers:
+
+| | test files | tests passed | skipped | build |
+|---|---|---|---|---|
+| before (tip `24152f6d` = `7a5f20c2` + `ci-frontend`) | 108 | 1626 | 1 | exit 0 |
+| after (tip of the branch) | 126 | 1950 | 1 | exit 0 |
+| difference | +18 | +324 | 0 | |
+
+No test was removed; all 18 files are new. One existing assertion was changed on purpose, as its own comment asks: `app.routes.spec.ts` counts the lazy routes, 33 becomes 35 (the two explorer routes). The 324 new tests: `chart-groups.characterization` 7 and `alert-rule-list.metric-picker.characterization` 4 (11, see below), `metric-catalog.seed` 6, `metric-matcher` 45, `chart-group-builder` 6, `metric-catalog.service` 48, `cluster-detail.component.chart-ids` 4, `explorer-series` 20, `explorer-state` 37, `chart-config` 18, `csv-export` 24, `explorer-i18n` 7, `explorer-chart` 7, `series-table` 11, `metric-picker` 14, `metric-explorer.component` 59, `app.routes.explorer` 5, `server-detail.component.explorer` 2.
+
+**Characterization first** (the order the brief asks): the two characterization specs were written against the OLD code and run green there (11 tests, a filtered run on the unchanged tree) in their own commit `852b6b4c`, before any catalog code existed. They are a hand-written literal copy of what users see (the 14 chart groups with ids, titles, colours, keys, axes, fill, order, the default selection and the resolve rules; the picker's 9 groups with their 26 host keys and 5 process keys and every label, with and without favourite processes, and the filter hints), not derived from the code under test. They are byte-identical in the later commits and green on the refactored tree (a filtered run of 13 files, 255 tests, then the whole suite).
+
+**Plants** (one deliberate defect at a time in a copy of the tree, the specs that should catch it run alone): 18 planted, 18 killed, 0 survived, none left in the tree.
+
+| plant | killed by |
+|---|---|
+| CSV: `@` dropped from the formula-lead set | 2 cases |
+| CSV: a negative number gets the apostrophe | 3 |
+| CSV: quotes not doubled | 3 |
+| no cap on buckets per series | 6 (state and page) |
+| a resolution of 90 min (above the API's 60) | 3 |
+| the URL reader accepts any key (markup, spaces) | 3 |
+| a picker label changed (`Receive rate (KiB/s)`) | 4 (characterization and catalog) |
+| a BR-012 chart id renamed (`disk_throughput`) | 5 (characterization and the chart-ids spec) |
+| percent axis loses its 100 | 3 |
+| matcher: the least specific match wins | 5 |
+| a gap in a series becomes a zero | 1 |
+| the server left behind is not cancelled | 1 |
+| a stale server list fills the picker | 1 |
+| every axis draws its grid | 1 |
+| the legend toggle loses `aria-pressed` | 1 |
+| no limit of 12 series | 1 |
+| an unreadable key is written to the URL | 1 |
+| an explorer key removed from `en.json` | 1 |
+
+**CSV**: text cells that begin with `=`, `+`, `-`, `@`, tab or CR get an apostrophe before quoting (`=HYPERLINK("http://evil","x")` becomes `"'=HYPERLINK(""http://evil"",""x"")"`); numbers are written from numbers, so `-5` keeps its minus; a metric key is agent-controlled text, so the header is where the injection could come from. RFC 4180 quoting, CRLF line ends, a file name restricted to `A-Za-z0-9._-` and 80 characters.
+
+**Looked at in a browser** (not only in jsdom): `ng serve` in a container against a stand-in backend (a small node script serving fixed clusters, servers, `metrics-range` and generated `historical-metrics` for 26 keys including `=cmd|calc` and three unlisted `mysql.*` keys, with gaps; it is not in the repository). Light and dark, at 1024 and at 375 px wide: dual and triple axes, the band, the legend toggle (strikethrough as well as colour), gaps drawn as gaps, the table scrolling in its own region on a phone, no page-level horizontal scroll, the metric list over the results below 1280 px. Keyboard: Tab from the search box reaches Clear, then each checkbox, Space ticks one, the count is announced and the URL follows. That session found two things the specs did not: the two-column layout was too tight below 1280 px (the table broke keys letter by letter; fixed: stacked layout, a minimum width for the series column, a shorter metric list when stacked), and a metric key the reader would drop was still written to the URL (fixed, with a spec and a plant). The page spec had already caught a stray space before the colon in the title. The explorer's download button was not clicked in the live browser (the hand-off is a token and is spec-tested with a recorder and with stubbed `URL`/anchor).
+
+**Accessibility** (rule 902), structural assertions in the specs, not an automated scan (no axe in the repository): every control has a `<label for>` (verified in the browser that `nzId` puts the id on the select's input), groups are `fieldset`/`legend`, the toolbar is a named `group`, the chart canvas is `role="img"` with a generated text alternative and the table of the same numbers follows it (caption, `scope`), buttons are `type="button"` with names, nothing has a positive `tabindex`, loading is a `status`, failures an `alert`, the selection count `aria-live="polite"`, a hidden series is struck through (not colour alone), focus outlines are set. **i18n** (rule 903): every string is in `en.json` under `explorer.*` (a spec checks both directions: no missing key, no dead key, the `{{param}}` names); the other 58 languages carry no explorer text and fall back to English like most of their keys already do (`fallbackLang: 'en'`); `explorer-i18n.spec.ts` checks `en.json` only. The chart's own date labels use the viewer's locale.
+
+### 4. Not verified
+
+* **No live backend.** Nothing here ran against `rust-backend`: the response size and latency of `historical-metrics` at 2200 buckets and the real number of keys per server (about 30 today, more after the collector work) are estimates from the SQL, not measurements; if a server reports far more keys the 2200 cap should become a cap on rows (buckets times keys), which needs the key count and so the missing key-list route.
+* The stand-in backend proves the page, not the contract: field names and the `from`/`to` semantics were read from `metrics_routes.rs` and the existing `HistoricalMetricsResponse` model.
+* Not tested: Safari and Firefox (Chromium engine only, in the browser pane); a screen reader; an automated WCAG scan; the 58 other locales; RTL.
+* Chart.js itself is replaced by a recorder in jsdom (no canvas); the configuration it receives is asserted, the drawing was looked at in the browser only.
+
+### 5. Handover
+
+1. **S13b (fleet view) and S13c (saved dashboards) need backend ports**: a fleet view needs one query over many servers (today one request per server), saved dashboards need a store (a `DashboardRepo` port and routes). The explorer's state is already a URL (`range`, `res`, repeated `m`), which is the natural body of a saved dashboard panel.
+2. **A key-list route** (`GET .../metric-keys?from&to`, from `metric_samples_1m`, `SELECT DISTINCT metric_key`) removes the load-to-discover limit, lets the alert picker offer every key a cluster's servers report, and makes the row cap exact; it also needs the labels (distinct label values per key) for per-label series, which the history route cannot give today. Small, on the history port of VEZHA-37/38.
+3. **Per-second history needs S12** (the `MetricStore` port and the tiers): the explorer's resolution list is data (`RESOLUTIONS`), the API clamp is the only thing to lift; a per-second window must be bounded much tighter than 2200 buckets.
+4. **A new collector needs no UI edit**: its keys render by inference at once; its metadata is a descriptor handed to `MetricCatalog.register` (a future definition-pack or `CollectorCatalog` endpoint can feed it at start-up), and until then it can be added as a line of `metric-catalog.seed.ts`. The picker of the alert form lists registered exact-key entries.
+5. **Sidebar entry**: add `{ labelKey: 'nav.explorer', route: '/explorer', icon: 'line-chart' }` to `ALL_NAV_ITEMS` and bump the two counts in `sidebar.component.spec.ts` (7 to 8, 12 to 13) when the owner wants the page on the main menu; the label would need a key in `nav` of `en.json`.
+6. **Other locales**: the `explorer.*` block (about 70 keys) is for the translators; until then the pages show English.
+
+### 6. Leftovers and cleanup
+
+* Containers: every one ran with `--rm` and exited; the long-lived one (`r8fe13a-ui`, the dev server) was stopped by name. No volume, image or builder was removed.
+* Temporary files (scratchpad): the container scripts, the stand-in backend, the plant runner and its log, the npm cache directory (bind-mounted for speed), deleted by explicit name; nothing in the repository.
+* The browser pane's own storage for `localhost:4200` had `vezha_theme` set for the dark-mode look; it was removed again.
