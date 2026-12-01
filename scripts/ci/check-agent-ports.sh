@@ -19,6 +19,12 @@
 #      (S1) adapters/collectors and adapters/platform hold no process-wide state (`static`, `OnceLock`, `LazyLock`, `lazy_static`,
 #      `thread_local`): a collector owns its caches and library handles in its instance. Files named tests.rs or *_tests.rs are test code
 #      and exempt from that, but a `mod NAME_tests;` / `mod tests;` there must be declared under `#[cfg(test)]`.
+#      (S1b, 3d) the host collectors (cpu, memory, network, disk, filesystem, cpu_detail, memory_detail, network_detail, disk_detail,
+#      network_state, inodes, system and the helpers rate, spec, descriptors) name no operating-system API (`std::fs`, `tokio::fs`,
+#      `std::process`, `tokio::process`, `std::net`, `tokio::net`, `sysinfo`, `libc`, `nix`, `reqwest`, `hyper`) and no subsystem of the
+#      agent: they read the machine through the PlatformProbe, whose readers are in adapters/platform.
+#      (S1b, 3e) `impl Collector for` is written in adapters/collectors only and `impl PlatformProbe for` in adapters/platform only (the
+#      doubles in ports/doubles.rs and the test files, tests.rs and *_tests.rs, are the exceptions); ports/ has no other implementation.
 #   4. grpc/stream.rs (production text: everything outside `#[cfg(test)] mod NAME;` declarations; an inline `#[cfg(test)]` item is
 #      refused, the tests live in stream/*.rs) does not call the command families, the collectors or the subsystems behind them: no
 #      `crate::process`, `crate::integrity`, `crate::terminal`, `crate::vnc`, `crate::upgrade`, no `crate::metrics` at all (S1: the
@@ -176,6 +182,12 @@ while IFS= read -r f; do
   has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$text" && report "$rel uses #[path], include! or extern crate (rule 2)"
   # (a `'static` lifetime is not state: the quote before the word excludes it)
   has "(^|[^A-Za-z_0-9'])(static|OnceLock|LazyLock|lazy_static|thread_local)([^A-Za-z_0-9]|\$)" "$text" && report "$rel holds process-wide state: static, OnceLock, LazyLock, lazy_static or thread_local (rule 2)"
+  # (S1b, rule 3e) a port has implementations only in the doubles and the tests: a collector or a probe written in ports/ would be one
+  # outside the adapters' directories
+  case "${f##*/}" in
+    doubles.rs | tests.rs | *_tests.rs) ;;
+    *) has '(^|[^A-Za-z_0-9])impl[^{;]*[[:space:]:](Collector|PlatformProbe)[[:space:]]+for[[:space:]]' "$text" && report "$rel implements Collector or PlatformProbe (rule 3e: the ports have implementations in the doubles and the tests only)" ;;
+  esac
 done < <(find -L "$src/ports" \( -type f -o -type l \) -name '*.rs' | sort) # -L: a symlinked directory is scanned (QA of S1), a broken link fails closed
 
 # 3. adapters/ (and 3b, 3c below, on the same scan of each file: the text of a file is read once)
@@ -211,6 +223,40 @@ while IFS= read -r f; do
       case "$base" in
         tests.rs | *_tests.rs) ;;
         *) has "(^|[^A-Za-z_0-9'])(static|OnceLock|LazyLock|lazy_static|thread_local)([^A-Za-z_0-9]|\$)" "$text" && report "$rel holds process-wide state: static, OnceLock, LazyLock, lazy_static or thread_local (rule 3: a collector owns its state in its instance)" ;;
+      esac
+      ;;
+  esac
+  # 3d. (S1b) the host collectors read the operating system only through the PlatformProbe: the five of S1 and the seven of the host-metric
+  # breadth, and the shared helpers beside them, name no OS API (`std::fs`, `tokio::fs`, `std::process`, `tokio::process`, `std::net`,
+  # `tokio::net`, `sysinfo`, `libc`, `nix`, `reqwest`, `hyper`) and no subsystem of the agent. A collector that opened /proc itself would
+  # work on Linux and be a second, untested reader there and nothing at all on macOS and Windows; the readers are in adapters/platform.
+  # (The process, container, service, ssl and web collectors call the subsystems they always called and are not in the list.)
+  case "$f" in
+    "$src/adapters/collectors/"*)
+      case "$base" in
+        cpu.rs | memory.rs | network.rs | disk.rs | filesystem.rs | cpu_detail.rs | memory_detail.rs | network_detail.rs | disk_detail.rs | \
+          network_state.rs | inodes.rs | system.rs | rate.rs | spec.rs | descriptors.rs)
+          has '(^|[^A-Za-z_0-9])(std|tokio)::(fs|process|net)([^A-Za-z_0-9]|$)|(std|tokio)::\{([^}]*[^A-Za-z_0-9])?(fs|process|net)[[:space:]]*(::|,|\})|(^|[^A-Za-z_0-9:])(sysinfo|libc|nix|reqwest|hyper)::' "$text" \
+            && report "$rel names an operating-system API (rule 3d: the host collectors read the machine through the PlatformProbe; the readers are in adapters/platform)"
+          has 'crate::(process|metrics|terminal|vnc|mcp|integrity|upgrade|events|tls|service|enrol|config|clock|grpc)([^A-Za-z_0-9]|$)' "$text" \
+            && report "$rel names a subsystem of the agent (rule 3d: the host collectors know the ports, the wire messages and their siblings only)"
+          ;;
+      esac
+      ;;
+  esac
+  # 3e. (S1b) an `impl Collector for` is an adapter of adapters/collectors and an `impl PlatformProbe for` one of adapters/platform; the doubles
+  # and the test files (tests.rs, *_tests.rs) are the exceptions. A collector written anywhere else would be outside the registry's
+  # directory and the rules above (statics, OS APIs).
+  case "$base" in
+    tests.rs | *_tests.rs) ;;
+    *)
+      case "$f" in
+        "$src/adapters/collectors/"*) ;;
+        *) has '(^|[^A-Za-z_0-9])impl[^{;]*[[:space:]:]Collector[[:space:]]+for[[:space:]]' "$text" && report "$rel implements Collector outside adapters/collectors (rule 3e: a collector is an adapter of adapters/collectors)" ;;
+      esac
+      case "$f" in
+        "$src/adapters/platform/"*) ;;
+        *) has '(^|[^A-Za-z_0-9])impl[^{;]*[[:space:]:]PlatformProbe[[:space:]]+for[[:space:]]' "$text" && report "$rel implements PlatformProbe outside adapters/platform (rule 3e: the probe of a machine is an adapter of adapters/platform)" ;;
       esac
       ;;
   esac

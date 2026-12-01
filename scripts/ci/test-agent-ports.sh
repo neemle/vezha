@@ -269,6 +269,52 @@ reset; plant adapters/collectors/cpu.rs '// static CACHE: u8 = 0;'; check "rule 
 reset; plant adapters/collectors/cpu.rs 'const NOTE: &str = "static OnceLock thread_local";'; check "rule 3b harmless: the words in a string" green
 reset; plant adapters/collectors/cpu.rs 'pub fn f(x: &'"'"'static str) -> &'"'"'static str { x }'; check "rule 3b harmless: a 'static lifetime" green
 reset; plant adapters/commands/docker.rs 'static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);'; check "rule 3b scope: a static in the command adapters is not this rule's" green
+# rule 3d (S1b): the host collectors read the machine through the PlatformProbe
+for c in cpu memory network disk filesystem cpu_detail memory_detail network_detail disk_detail network_state inodes system rate spec descriptors; do
+  reset; plant "adapters/collectors/$c.rs" 'use std::fs;'; check "rule 3d: $c.rs names std::fs" red "rule 3d"
+done
+reset; plant adapters/collectors/cpu_detail.rs 'fn f() { let _ = std::fs::read_to_string("/proc/stat"); }'; check "rule 3d: std::fs in a body" red "rule 3d"
+reset; plant adapters/collectors/cpu_detail.rs 'use std::{collections::HashMap, fs};'; check "rule 3d: std::{.., fs}" red "rule 3d"
+reset; plant adapters/collectors/memory_detail.rs 'use tokio::fs::read;'; check "rule 3d: tokio::fs" red "rule 3d"
+reset; plant adapters/collectors/network_state.rs 'use std::net::TcpStream;'; check "rule 3d: std::net" red "rule 3d"
+reset; plant adapters/collectors/network_state.rs 'use tokio::process::Command;'; check "rule 3d: tokio::process" red "rule 3d"
+reset; plant adapters/collectors/disk_detail.rs 'use std::process::Command;'; check "rule 3d: std::process" red "rule 3d"
+reset; plant adapters/collectors/disk_detail.rs 'use sysinfo::System;'; check "rule 3d: sysinfo" red "rule 3d"
+reset; plant adapters/collectors/inodes.rs 'fn f() -> i64 { unsafe { libc::sysconf(0) } }'; check "rule 3d: libc" red "rule 3d"
+reset; plant adapters/collectors/inodes.rs 'use nix::sys::statvfs::statvfs;'; check "rule 3d: nix" red "rule 3d"
+reset; plant adapters/collectors/system.rs 'use reqwest::Client;'; check "rule 3d: reqwest" red "rule 3d"
+reset; plant adapters/collectors/system.rs 'use crate::process::docker;'; check "rule 3d: a subsystem (crate::process)" red "rule 3d"
+reset; plant adapters/collectors/rate.rs 'use crate::metrics::ssl::SslScanner;'; check "rule 3d: a subsystem (crate::metrics)" red "rule 3d"
+reset; plant adapters/collectors/spec.rs 'use crate::config::AgentConfig;'; check "rule 3d: a subsystem (crate::config)" red "rule 3d"
+reset; plant adapters/collectors/cpu.rs 'use crate::clock::unix_now;'; check "rule 3d: crate::clock" red "rule 3d"
+reset; plant adapters/collectors/cpu.rs '// use std::fs; sysinfo::System; crate::process'; check "rule 3d harmless: the names in a comment" green
+reset; plant adapters/collectors/cpu.rs 'const NOTE: &str = "std::fs sysinfo:: libc:: crate::process";'; check "rule 3d harmless: the names in a string" green
+reset; plant adapters/collectors/cpu_detail.rs 'use crate::ports::platform::PlatformProbe;'; check "rule 3d harmless: the ports" green
+reset; plant adapters/collectors/process.rs 'use std::fs;'; check "rule 3d scope: the process collector is not in the list" green
+reset; plant adapters/collectors/services.rs 'use sysinfo::System;'; check "rule 3d scope: the service collector is not in the list" green
+reset; plant adapters/collectors/ssl.rs 'use crate::metrics::ssl::SslScanner;'; check "rule 3d scope: the ssl collector calls its subsystem" green
+reset; plant adapters/collectors/cpu_detail.rs 'use std::fs;'; check "rule 3d: names a banned API in a file of the list, nothing else wrong" red "names an operating-system API"
+# rule 3e (S1b): where a Collector and a PlatformProbe are implemented
+reset; plant adapters/commands/fs.rs 'impl crate::ports::collector::Collector for X {}'; check "rule 3e: a collector in the command adapters" red "rule 3e"
+reset; plant adapters/commands/fs.rs 'impl<T> Collector for T {}'; check "rule 3e: a generic impl Collector" red "rule 3e"
+reset; plant adapters/sink.rs 'impl Collector for Sink { fn describe(&self) {} }'; check "rule 3e: a collector in sink.rs" red "rule 3e"
+reset; plant adapters/platform/mod.rs 'impl Collector for X {}'; check "rule 3e: a collector in the platform adapters" red "rule 3e"
+reset; plant adapters/collectors/cpu.rs 'impl PlatformProbe for X {}'; check "rule 3e: a probe in the collectors" red "rule 3e"
+reset; plant adapters/commands/mod.rs 'impl crate::ports::platform::PlatformProbe for X {}'; check "rule 3e: a probe in the command adapters" red "rule 3e"
+reset; plant ports/command.rs 'impl Collector for X {}'; check "rule 3e: a collector in ports/" red "rule 3e"
+reset; plant ports/command.rs 'impl PlatformProbe for X {}'; check "rule 3e: a probe in ports/" red "rule 3e"
+reset; plant ports/registry.rs 'impl super::collector::Collector for X {}'; check "rule 3e: a collector in ports/registry.rs" red "rule 3e"
+reset; plant ports/doubles.rs 'impl Collector for X {}'; check "rule 3e harmless: the doubles" green
+reset; plant ports/doubles.rs 'impl PlatformProbe for X {}'; check "rule 3e harmless: a probe in the doubles" green
+reset; plant ports/registry_tests.rs 'impl Collector for X {}'; check "rule 3e harmless: a test file of ports/" green
+reset; plant adapters/commands/tests.rs 'impl Collector for X {}'; check "rule 3e harmless: a test file of the adapters" green
+reset; plant adapters/collectors/cpu_detail.rs 'impl Collector for X {}'; check "rule 3e harmless: a collector in adapters/collectors" green
+reset; plant adapters/platform/mod.rs 'impl PlatformProbe for X {}'; check "rule 3e harmless: a probe in adapters/platform" green
+reset; plant adapters/collectors/tests.rs 'impl PlatformProbe for X {}'; check "rule 3e harmless: a probe in a collector test file" green
+reset; plant adapters/commands/fs.rs '// impl Collector for X {}'; check "rule 3e harmless: in a comment" green
+reset; plant adapters/commands/fs.rs 'const NOTE: &str = "impl Collector for X {}";'; check "rule 3e harmless: in a string" green
+reset; plant adapters/commands/fs.rs 'impl CollectorHandle for X {}'; check "rule 3e harmless: another trait whose name ends in Collector" green
+reset; plant adapters/commands/fs.rs 'impl MyCollector for X {}'; check "rule 3e harmless: MyCollector is not Collector" green
 reset; plant adapters/collectors/cpu.rs 'use crate::grpc::stream;'; check "rule 3: the collector adapters obey rule 3 too" red "rule 3"
 reset; plant adapters/platform/linux.rs 'use crate::grpc::proto::Command;'; check "rule 3: the platform adapters obey rule 3 too" red "rule 3"
 reset; plant adapters/collectors/process.rs 'use crate::process::docker as d;'; check "rule 3 harmless: a collector names a subsystem (that is its job)" green
