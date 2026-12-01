@@ -324,6 +324,10 @@ async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision(
         Some("Viewer")
     );
     assert_eq!(access.holds_grant(cluster, member).await, Ok(false));
+    // (PG2c-1 QA: the fourth read. A swallowed `server_cluster` failure survived the author's tests: the error became "no such
+    // server", the 404 of every server route, where the route owes the 5xx of a failed read.)
+    let server = fixture.server(cluster).await;
+    assert_eq!(access.server_cluster(server).await, Ok(Some(cluster)));
     let mut admin = db.connection().await;
 
     admin
@@ -332,6 +336,16 @@ async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision(
         .unwrap();
     let grant = access.holds_grant(cluster, member).await;
     fixture.grants_table(false).await;
+
+    admin
+        .batch_execute("ALTER TABLE servers RENAME COLUMN cluster_id TO cluster_id_qa_renamed")
+        .await
+        .unwrap();
+    let server_read = access.server_cluster(server).await;
+    admin
+        .batch_execute("ALTER TABLE servers RENAME COLUMN cluster_id_qa_renamed TO cluster_id")
+        .await
+        .unwrap();
 
     admin
         .batch_execute("ALTER TABLE cluster_members RENAME COLUMN role TO role_qa_renamed")
@@ -363,6 +377,10 @@ async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision(
             role.map(|_| ()).map_err(|e| format!("{e:?}")),
         ),
         ("owner", standing.map(|_| ()).map_err(|e| format!("{e:?}"))),
+        (
+            "server_cluster",
+            server_read.map(|_| ()).map_err(|e| format!("{e:?}")),
+        ),
     ] {
         let error = result.expect_err(&format!(
             "{what}: a failing statement must be an error, not an answer"
@@ -388,4 +406,5 @@ async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision(
             .as_deref(),
         Some("Viewer")
     );
+    assert_eq!(access.server_cluster(server).await, Ok(Some(cluster)));
 }

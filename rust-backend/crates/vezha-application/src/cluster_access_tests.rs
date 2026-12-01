@@ -61,6 +61,12 @@ fn the_unwired_port_names_itself_and_the_operation() {
         block_on(ports.cluster_access.holds_grant(Uuid::nil(), Uuid::nil())),
         Err(wired("holds_grant"))
     );
+    // (PG2c-1 QA: the fourth fact. An unwired port that answered "no such server" survived: a gate of a build that wired nothing
+    // would then answer the 404 of an unknown server instead of failing as not wired.)
+    assert_eq!(
+        block_on(ports.cluster_access.server_cluster(Uuid::nil())),
+        Err(wired("server_cluster"))
+    );
 }
 
 #[test]
@@ -83,6 +89,15 @@ fn a_scripted_failure_fails_every_call_and_changes_nothing() {
         ));
         assert!(matches!(
             clusters.holds_grant(cluster, owner).await,
+            Err(RepoError::Unavailable(_))
+        ));
+        // (PG2c-1 QA: the fourth fact; a double that answered "no such server" for a scripted failure survived)
+        let server = clusters.new_server(cluster);
+        clusters.fail_with(None);
+        assert_eq!(clusters.server_cluster(server).await, Ok(Some(cluster)));
+        clusters.fail_with(Some(RepoError::Unavailable("down".into())));
+        assert!(matches!(
+            clusters.server_cluster(server).await,
             Err(RepoError::Unavailable(_))
         ));
         clusters.fail_with(None);

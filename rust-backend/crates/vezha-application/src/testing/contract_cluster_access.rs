@@ -145,6 +145,13 @@ async fn servers(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
     assert_eq!(server_of(port, a).await, Some(first));
     fx.remove_server(a).await;
     fx.remove_cluster(first).await;
+    // (PG2c-1 QA: a deleted cluster takes ITS servers only. A double that dropped the servers of every OTHER cluster with it
+    // survived the suite, because the next line deleted the other cluster too.)
+    assert_eq!(
+        server_of(port, c).await,
+        Some(second),
+        "cluster access: a deleted cluster takes its own servers only"
+    );
     fx.remove_cluster(second).await;
     assert_eq!(
         server_of(port, c).await,
