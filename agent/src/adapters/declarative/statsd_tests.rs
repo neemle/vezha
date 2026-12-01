@@ -246,18 +246,22 @@ fn timer_values_and_set_members_are_bounded_while_the_count_and_sum_stay_exact()
 
 #[test]
 fn a_series_not_seen_for_ten_runs_is_forgotten() {
+    // literal numbers: a test that loops on the constant follows a changed constant and pins nothing
+    assert_eq!(IDLE_RUNS_BEFORE_FORGET, 10);
     let mut a = Aggregator::new(10);
     a.ingest(ev("gone", Kind::Gauge, 1.0));
-    for _ in 0..(IDLE_RUNS_BEFORE_FORGET + 1) {
+    for _ in 0..10 {
         a.drain();
     }
-    assert_eq!(a.len(), 0);
+    assert_eq!(a.len(), 1, "ten runs without a line: still there");
+    a.drain();
+    assert_eq!(a.len(), 0, "the eleventh forgets it");
     a.ingest(ev("kept", Kind::Gauge, 1.0));
-    for i in 0..(IDLE_RUNS_BEFORE_FORGET - 1) {
+    for i in 0..30 {
         a.drain();
         a.ingest(ev("kept", Kind::Gauge, i as f64));
     }
-    assert_eq!(a.len(), 1);
+    assert_eq!(a.len(), 1, "a series that keeps coming is kept");
 }
 
 #[test]

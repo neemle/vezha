@@ -85,6 +85,12 @@ pub fn check_definition_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The path a definition's file really has (after symbolic links) must still be under `/proc/` or
+/// `/sys/`: a link there that leads elsewhere does not turn the file into any other.
+pub fn real_path_allowed(real: &str) -> bool {
+    real.starts_with("/proc/") || real.starts_with("/sys/")
+}
+
 pub struct FileSource {
     path: String,
     /// The path came from the definition: the real path is checked at every run.
@@ -151,8 +157,7 @@ impl Source for FileSource {
     fn run(&self, em: &mut Emitter, started: Instant) -> Result<(), SourceError> {
         if self.from_definition {
             let real = std::fs::canonicalize(&self.path).map_err(|_| SourceError("file"))?;
-            let real = real.to_string_lossy();
-            if !(real.starts_with("/proc/") || real.starts_with("/sys/")) {
+            if !real_path_allowed(&real.to_string_lossy()) {
                 return Err(SourceError("file"));
             }
         }

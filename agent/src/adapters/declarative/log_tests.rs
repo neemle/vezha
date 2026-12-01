@@ -439,6 +439,29 @@ fn a_file_too_large_or_missing_or_not_regular_is_a_failed_run() {
 }
 
 #[test]
+fn the_real_path_of_a_definitions_file_must_still_be_under_proc_or_sys() {
+    use super::sources::file_parse::real_path_allowed;
+    for ok in [
+        "/proc/1234/net/dev",
+        "/proc/meminfo",
+        "/sys/devices/system/cpu/online",
+    ] {
+        assert!(real_path_allowed(ok), "{ok}");
+    }
+    for bad in [
+        "/etc/passwd",
+        "/procx/meminfo",
+        "/proc",
+        "/sys",
+        "/home/u/.ssh/id",
+        "proc/meminfo",
+        "",
+    ] {
+        assert!(!real_path_allowed(bad), "{bad}");
+    }
+}
+
+#[test]
 fn a_file_parse_collector_without_any_path_is_not_built() {
     let def = file_def("[metrics.v]\nexpr = '(?P<value>\\d+)'\n", "");
     let e = try_plan("i", &def, "")
