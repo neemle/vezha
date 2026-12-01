@@ -48828,3 +48828,77 @@ About **10 to 14 commits** (an estimate: the proxy sums to ~770 name-slots for t
 * **Targets**: `/target/r8f1aq/{plant 6.4 GiB, gates 3.2 GiB, rel 1.0 GiB, full 22.0 GiB}` and the base directory (1.5 GiB: the probe target, and the trees laid out in the same volume) were removed with `cargo clean` (34 GiB in all); `ls /target/r8f1aq` is empty. Never more than three target trees at once (probe / plants and trials / gates, then the full tree and the release tree); the Docker volume (shared with the other agents) showed 867 GB free at the largest point and 912 GB after the clean, `C:` 103 GB free throughout (stop line 40 GB). No volume, builder or image prune.
 * **Deviations and notes.** (1) The first probe blanked string literals with a regex and lost two of the 13 names (a `'"'` literal): the comparison itself named them as "missing", the generator was rewritten (section 2). (2) A first run of the F1c trial matched file names of the diagnostics with the wrong prefix and saw nothing (0 diagnostics in round 1): rerun on a fresh copy after the fix. (3) The per-commit gate run for `dce0cb0a` first failed for want of its archive (rc 127, none of its gates ran): archived and rerun, all green. (4) The plants were run with the production check AND the test build per plant (not the whole workspace: `cargo check --workspace --all-targets` is covered per commit in section 6). (5) `apt-get install libfaketime binutils` was run in the work container (network) for the +40 days runs and `size`; nothing else was installed.
 * **Hook-blocked, left for the owner**: the scratchpad sub-directory `C:\Users\pavel\AppData\Local\Temp\claude\2c2457fd28d076a8\c83bae05-aded-4ba2-8995-a79dbd2234be\scratchpad\r8f1aq` (the archives of six trees, the tools, the logs of the lanes, the plant logs, the probe logs: a few hundred MB; a recursive delete would be needed). In the repository: nothing untracked.
+
+## VEZHA-37 F1a integration
+
+Integration of slice F1a of VEZHA-37 (the explicit export lists for the nine crate-facing globs of `grpc_modes.rs`, with the QA guard fixes and the QA's review tests) onto the PG2b main. Branch `run8-int18`, cut from `refactor/backend-hexagonal` `7a5f20c2` (PG2b merged: floors plain 3623 / db 2071 / agent 786 / rdp 81, clippy backend 118 in 35, arch 1081 in 189) and merged with `run8-f1a-qa` `9c481fce` (QA verdict APPROVE WITH NOTES; based on main `ad65fc8c`, before PG2b). The merge commit is `47774482`; everything below was measured on a fresh `git archive` of it. Nothing pushed, no tracker ticket, no `stack/`, no `.claude/` change. The code of F1a is `grpc_modes.rs` and `source_corpus/grpc_modes_tests*` only; PG2b is `http/*`, the adapter and the application crate: the two sets are disjoint, as the merge showed.
+
+### 1. The merge and its conflicts
+
+`git merge --no-ff run8-f1a-qa`: the Rust files, `src/README.md` and `ci/arch/architecture.toml` merged by themselves (the `note` of the `grpc_modes.rs` module row carries the F1a sentence and the PG2b rows around it are untouched). Two conflicts, both expected:
+
+| File | Resolution |
+|---|---|
+| `ci/baselines/test-floor.txt` | main's values taken, plain raised by the 7 tests the QA tip adds (3623 + 7 = 3630, db 2071); a PROVISIONAL sum, replaced by the measurement below, which gave the same two numbers (so no later floor commit was needed) |
+| `rust-backend/TESTING.md` | both sides kept, in order: the PG2b sections (main), then `## VEZHA-37 F1a` and `## VEZHA-37 F1a QA and TL review`, then this section; one blank line added between the two sides |
+
+`ci/arch/baseline.txt` and `ci/baselines/clippy-backend.txt` are not touched by F1a (`git diff 7a5f20c2 HEAD -- ci/` lists `architecture.toml` and `test-floor.txt` only), so main's baselines stand. `git grep -n '^<<<<<<<\|^>>>>>>>'`: empty. The merge commit is authored by Pavlo Ratushnyi, no attribution line.
+
+### 2. Measured on the merged tree (never summed)
+
+Environment: containers of `vezha165-live:1` (rustc 1.100.0), `bash -c`, scripts mounted read-only from a private scratchpad sub-directory (`/tools`), `CARGO_HOME=/cargo-home`, offline, `--locked`; `r8i18-np` (`--network none`: `/proc/net/dev` shows `lo` only, no `VEZHA_TEST_*` variable: the plain tier, the gates, the mutants, the lists), `r8i18-w` (on `vezha165-net`: the db tier, D2) and `r8i18-pg` (Postgres from `scripts/ci/start-postgres.sh -c max_connections=100`, `--rm`, started before any burner). ONE target subdirectory `/target/r8i18` (`fin` the tree, `full` the debug target, `rel` the release target, `main-src` the main tree for the lists); the tree is a `git archive` of `47774482`, every `.rs` touched, a throw-away repository over it for the snapshot diff.
+
+| What | Result |
+|---|---|
+| plain tier of the WHOLE workspace (`backend-tests.sh plain`, no network, `FLOOR_SLACK=0`, `VEZHA_CI_PLAIN_TIMEOUT=3600`) | **`plain: 3630 passed, 0 failed, 2256 ignored` (floor 3630) in 74 test binaries**, 413 s, `OK (plain); snapshots unchanged` |
+| db tier (`backend-tests.sh db`, `FLOOR_SLACK=0`, the script's own 8 threads, `VEZHA_CI_DB_TIMEOUT=7200`, `max_connections=100`, `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1`) | **`db: 2071 passed, 0 failed` (floor 2071) in 21 test binaries**, 2483 s, `OK (db); snapshots unchanged` (first run: see section 3) |
+| the four `--skip`s | read from the command line the tier printed: `--skip real_keycloak --skip real_redis --skip real_nats --skip mail_e2e`, the script unchanged by F1a (`git diff 7a5f20c2 HEAD -- scripts/ci/backend-tests.sh` empty) |
+| D2 trace tests, isolated, 10 runs each, against the Postgres | `qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_lines` 10/10, `qa_the_session_counter_counts_its_own_transactions_and_nobody_elses` 10/10; both also `ok` inside the db tier |
+| `cargo check --workspace --all-targets --locked --offline` | rc 0, 0 warning lines (379 s) |
+| `scripts/ci/fmt-gate.sh backend` | OK |
+| `scripts/ci/clippy-gate.sh backend` (no slack) | **118 in 35 (lint, file) groups, baseline 118 in 35**: nothing new, nothing better, 414 s |
+| `scripts/ci/arch-gate.sh` (ratchet, no slack) | **1081 in 189 groups, baseline 1081 in 189**: nothing new, nothing better; the `grpc_modes` rows are unchanged (F1a changed no arch row; the QA's 1126 in 191 was the pre-PG2b count of its own base) |
+| arch self-tests `test-arch-gate.sh`, `test-arch-gate-qa2.sh` | rc 0 |
+| `check-ci-guards.sh` three times | rc 0, 0, 0 |
+| the seven dependency guards (`check-` and `test-` of domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, adapter-smtp) | all rc 0 (self-tests 113, 129, 187, 188 cases and the two longer ones OK); `check-adapter-keycloak-deps.sh --cargo-tree` OK |
+| the other self-tests and checks (`test-backend-tests`, `test-toolchain-pin`, `test-check-rust-version`, `test-ci-guard-calls`, `test-baseline-guard`, `test-waiver-scope`, `test-conformance-changes`, `test-ci-paths`, `check-toolchain-pin`, `check-rust-version`, `check-waiver-scope`) | all rc 0 (the whole lane: 34 steps, 0 not rc 0) |
+| `export-standalone.sh --check-only` | OK: 321 files, structure and floors in step |
+| `cargo build --release -p vezha-backend --locked --offline` | rc 0, 0 warning lines, 426 s, 33 080 520 bytes |
+| `cargo tree -i` of `chrono`, `aws-lc-rs`, `aws-lc-sys`, `openssl`, `openssl-sys`, `native-tls` (`--workspace --target all`) | each: `package ID specification ... did not match any packages` (rc 101): empty |
+| the source-corpus guards, by name (`cargo test -p vezha-backend --bin vezha-backend -- NAME`) | `qa_f1a` 7 passed, `qa_f1a_review` 3, `qa_g1c` 27, `qa_g1e` 31, `qa_g1f` 9, `qa_g1j` 6, `qa_g1k` 4 (1 ignored): 0 failed |
+| sorted `cargo test --workspace -- --list` (main `7a5f20c2` tree and merged tree, each its own archive) | main 5 879, tip 5 886; **only in main 0, only in the tip 7**: the four `qa_f1a` tests and the three `qa_f1a_review` tests; the `--ignored` lists (2 256) are equal |
+
+Floors: plain 3630 and db 2071 are the numbers the merge commit carries (the provisional sum was right), set at `FLOOR_SLACK=0` in one commit; no baseline commit followed. Arch and clippy: main's baselines stand (the gates run at no slack and print "nothing new, nothing better"), so nothing was refreshed.
+
+### 3. The load-sensitive tests (pre-existing, not F1a)
+
+The host ran several other agents' containers all through this work (up to ten cores busy), and four tests that carry a wall-clock bound failed at times. None is in F1a's area; each passed on a rerun or in isolation:
+
+* `http_characterization_alerts_tests::qa_pg2a::qa_sixteen_identical_creates_around_a_lock_make_one_favourite_and_one_audit_row`: the first db tier (2059 s) ended with 2012 passed, 1 failed on its `assert!(waited < 12 s)` (16.7 s measured). Isolated, three runs: 11.9 s ok, 13.3 s FAILED, 11.6 s ok: the bound is within the noise of a loaded host. The db tier was then run again as a whole (the 2071 above).
+* `pg_pool_qa_tests::qa_the_storm_with_condemned_connections_still_ends_with_exactly_the_pools_size` and `qa_a_seeded_storm_of_cancelled_panicking_and_discarded_acquisitions_leaks_nothing`, `grpc_modes::nats_dispatch::qa_o2b_diff_tests::qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_call_after_the_return` and the adapter-nats `trace_a_slow_consumer_logs_no_secret_and_no_payload` (70 000 messages in 2.5 s) failed in the mutant runs of section 4 while the host was busy; the last one failed 11 times in a row and passed three times out of four in isolation a few minutes later, so it is load, not a defect. The plain tier of section 2 (a quieter hour) was green at once.
+
+A tier that stops on such a test never reaches the floor comparison, so the floor mutants of section 4 were run with a retry (a tier that fails a test is not a floor result): the verdicts quoted are the runs that completed with 0 failed.
+
+### 4. Mutants over the merge result
+
+Controls first (the unmutated tree), then each mutant; the tree is restored from the archive after each (`cmp` against the archive: identical) and a second control ran after the three source mutants. Source mutants: `cargo check -p vezha-backend --bin vezha-backend` and the `source_corpus` tests (82 of them) of the test build.
+
+| # | Mutant | Result |
+|---|---|---|
+| control, control 2 | none | production check rc 0, 0 warnings; `source_corpus` 82 passed, 0 failed (both) |
+| M1 | a name (`NATS_PUBLISH_BOUND`, a `pub(crate)` item of `hub_types` nobody outside reads) added to the production list `pub(crate) use hub_types::{..}` of the root | **RED**: 2 failed, killers `qa_f1a::qa_the_crate_facing_export_surface_of_grpc_modes_is_exactly_the_audited_list` and `qa_f1a::qa_every_name_the_root_lists_is_a_pub_crate_item_of_its_child` (the compiler is silent: 0 warnings, an unused `pub(crate)` re-export is not a warning of a binary crate, so the guard alone catches it) |
+| M2 | a glob reintroduced: `pub(crate) use services::{run_enrollment_server, run_ingress_server};` replaced by `pub(crate) use services::*;` | **RED**: 3 failed, killers `qa_f1a::..._exactly_the_audited_list`, `qa_f1a::qa_every_name_the_root_lists_is_a_pub_crate_item_of_its_child` and `qa_g1e::qa_the_root_glob_re_exports_have_exactly_the_audited_visibility` |
+| M3 | the QA's T1: `pub(crate) use hub_types::NATS_PUBLISH_BOUND;` appended BELOW the root's first `#[cfg(test)]` module | **RED**: 4 failed, killers include `qa_f1a_review::qa_the_root_below_its_first_test_module_has_no_re_export_and_no_glob`, `qa_f1a::..._exactly_the_audited_list` and `no_file_of_the_grpc_modes_tree_declares_a_test_module_above_production_code`; the review test of the QA is therefore live on the merged tree |
+| M4a | floor +1 (`plain 3631`), real plain tier at `FLOOR_SLACK=0` | **RED for the right reason**: `plain tier passed 3630 tests, below the committed floor of 3631` (after three reruns that were stopped by the load-sensitive tests of section 3) |
+| M4b | floor -1 (`plain 3629`) | **RED**: `plain tier passed 3630 tests, more than 0 above the committed floor of 3629: the floor lags` (after four reruns, same reason) |
+| M5 | the arch baseline stale: the first group of `ci/arch/baseline.txt` claims 2 findings instead of 1 | **RED**: `arch-gate: FAIL: 1 group(s) are better than the baseline records (no slack ...)`, rc 1 |
+| M6 | the clippy baseline stale: the first group of `ci/baselines/clippy-backend.txt` claims 2 instead of 1 | **RED**: `clippy-gate: backend: FAIL: 1 group(s) are better than the baseline records (no slack ...)`, rc 1 |
+
+6 mutants (7 runs with both floor directions), 0 survivors. The control of M4/M5/M6 is the green gate run of section 2 on the same tree.
+
+### 5. Leftovers and cleanup
+
+* Containers: `r8i18-pg` (stopped by name, `--rm`), `r8i18-w` and `r8i18-np` (stopped by name and removed with a plain `docker rm`); the parallel agent's `r8pg2c1-*` containers were not touched.
+* Targets: `/target/r8i18/full` (debug, 27.4 GiB) and `/target/r8i18/rel` (1.0 GiB) removed with `cargo clean`; `/target/r8i18` keeps the two source trees `fin` (84 MB) and `main-src` (56 MB) (in the Docker volume `vezha165-target`): removing a tree is a recursive delete, which the CRR-3 hook blocks and which was not worked around. The scratchpad sub-directory `r8i18` (the two archives of 50 MB, the tools, the logs of the lanes) is removed file by file by literal name where possible; whatever the hook refused is listed in the final report of the run.
+* No volume, builder or image prune; `C:` stayed above 100 GB free throughout (stop line 40 GB).
+* Deviations: (1) a first `docker exec -d` of the plain lane did not start (the container had been created a second before) and the lane was started again in the foreground of its shell; (2) the first db tier failed on the load-sensitive test above and was repeated whole (2071, 2483 s); (3) the first floor-mutant runs were stopped by load-sensitive tests before the floor check and were repeated with a retry; (4) the floor commit of the brief is the merge commit itself, because the measured numbers equal the provisional ones.
