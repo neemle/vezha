@@ -111,11 +111,15 @@ fn routes_with_the_same_id_do_not_break_the_engine() {
     let mut sim = Sim::new(PolicySet::routed(vec![a, b]));
     let k = key(10, "d");
     let first = sim.breach(0, &k, Severity::Warning);
-    assert_eq!(first.sends().len(), 2);
+    assert_eq!(
+        first.sends().len(),
+        1,
+        "the first route of an id is the route, the second is ignored"
+    );
     for t in [10, 20, 30] {
         sim.tick(t);
     }
-    assert!(sim.clear(40, &k).sends().len() >= 2);
+    assert!(!sim.clear(40, &k).sends().is_empty());
     assert!(sim.state.alerts.is_empty());
 }
 

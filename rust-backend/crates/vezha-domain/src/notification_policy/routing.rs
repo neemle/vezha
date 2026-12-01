@@ -6,7 +6,7 @@
 use super::types::{AlertKey, Severity, Target};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// How a label is tested. A label that is absent fails `Eq`, `OneOf` and `Present`, and passes `Ne` and `Absent`.
@@ -193,15 +193,20 @@ impl Route {
     }
 }
 
-/// The routes an alert takes, in order. See the module text for the order and the stop rule.
+/// The routes an alert takes, in order. See the module text for the order and the stop rule. A route id counts once: the
+/// first route of the list that has it is the route, a later one with the same id is ignored (the dispatcher finds a
+/// route by its id, so two routes of one id would run one chain under the other's rules and could leave a chain waiting
+/// in a group for good).
 pub fn select_routes<'a>(
     routes: &'a [Route],
     key: &AlertKey,
     labels: &BTreeMap<String, String>,
     severity: Severity,
 ) -> Vec<&'a Route> {
+    let mut ids = BTreeSet::new();
     let mut matching: Vec<&Route> = routes
         .iter()
+        .filter(|route| ids.insert(route.id))
         .filter(|route| route.matches(key, labels, severity))
         .collect();
     matching.sort_by_key(|route| (route.priority, Reverse(route.scope.specificity()), route.id));

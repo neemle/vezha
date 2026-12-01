@@ -25,6 +25,14 @@ mod legacy_tests;
 #[cfg(test)]
 mod props_tests;
 #[cfg(test)]
+mod qa_extreme_tests;
+#[cfg(test)]
+mod qa_legacy_tests;
+#[cfg(test)]
+mod qa_props_tests;
+#[cfg(test)]
+mod qa_scenario_tests;
+#[cfg(test)]
 mod robust_tests;
 #[cfg(test)]
 mod routing_tests;

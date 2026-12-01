@@ -131,6 +131,7 @@ pub struct GroupState {
 /// What the engine remembers. Maps are keyed by text (`AlertKey::dedupe_key`, the group key) so the state is a JSON
 /// object as it stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PolicyState {
     pub alerts: BTreeMap<String, AlertState>,
     pub groups: BTreeMap<String, GroupState>,
