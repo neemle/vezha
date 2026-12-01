@@ -207,10 +207,11 @@ jobs:
         run: bash scripts/ci/test-adapter-smtp-deps.sh
 
       # VEZHA-208 S0: the self-test of the host agent's ports-and-adapters guard (planted violations of ports/, adapters/, grpc/stream.rs,
-      # sampling.rs and wire.rs; check-ci-guards.sh item 14 holds the line, item 15 the step). 217 cases (S1 added 91; the guard also got a
-      # shell-regex matcher instead of a grep per check, which halved its cost) measured 237 CPU seconds (user 118 + sys 119, 3 min wall) in
-      # a container on a loaded builder (rust-backend/TESTING.md, `## VEZHA-208 S1`), so 15 minutes is 3.8x, above the 3x rule (it was 5
-      # minutes for the 126 cases of S0: 86 CPU seconds).
+      # sampling.rs and wire.rs; check-ci-guards.sh item 14 holds the line, item 15 the step). 233 cases (S1 added 91 and its QA round 16; the
+      # guard also got a shell-regex matcher instead of a grep per check, which halved its cost) measured 183 CPU seconds (user 113 + sys 70,
+      # 2 min 21 s wall) in a container on a volume (rust-backend/TESTING.md, `## VEZHA-208 S1 QA and TL review`; 237 CPU seconds for 217
+      # cases on a loaded builder in `## VEZHA-208 S1`), so 15 minutes is 4.9x the CPU time, above the 3x rule (it was 5 minutes for the 126
+      # cases of S0: 86 CPU seconds). At about 400 cases split the self-test by rule with AGENT_PORTS_FILTER, one step each, as the backend does.
       - name: Agent ports dependency guard self-test
         timeout-minutes: 15
         run: bash scripts/ci/test-agent-ports.sh
