@@ -182,7 +182,7 @@ for t in scripts/ci/test-verify-action-pins.sh scripts/public-export/test-licenc
   [ -f "$tree/$t" ] || fail "the export has no $t"
   st_rc=0
   (cd "$tree" && bash "$t") >"$work/self-test.log" 2>&1 || st_rc=$?
-  if [ "$st_rc" != 0 ]; then show_log "$work/self-test.log" "$st_rc"; fail "$t failed inside the export (exit code $st_rc; its log is above)"; fi
+  if [ "$st_rc" != 0 ]; then show_log "$work/self-test.log" "$st_rc"; fail "$t failed inside the export"; fi   # (the exit code and the log are printed by show_log just above; check-ci-guards.sh item 12 pins this text)
   echo "export-standalone:     ok  $t"
 done
 
