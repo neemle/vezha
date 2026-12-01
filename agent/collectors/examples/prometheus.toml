@@ -1,0 +1,82 @@
+# Example collector definition (VEZHA-208 S2, engine v1): the process and runtime metrics that a
+# Prometheus client library exposes at /metrics. Any application that links the Go or the standard
+# process collector of a Prometheus client (the metric names are in the client's public documentation)
+# can be watched with this definition; add [metrics.*] tables for the application's own families.
+#
+# This file is DATA. It says what to read and how to map it. It does not say where: the address of the
+# endpoint, a token and every other target come from the operator's [collectors.<id>] table (see
+# bindings.example.toml). Copy this file to <config dir>/collectors/prometheus.toml to make it known to
+# the agent; nothing runs until a table with `enabled = true` names it.
+#
+# Written from the public Prometheus exposition format and client documentation (clean room: no
+# definition, text or code of any other monitoring product).
+
+schema = 1
+id = "prometheus"                       # the keys are app.prometheus.<metric>
+name = "Prometheus exporter: process and runtime"
+category = "application"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 100                     # the most points one run emits; the rest is dropped and counted
+
+[source]
+kind = "openmetrics"                    # Prometheus text format 0.0.4 and OpenMetrics text
+default_path = "/metrics"               # used when the operator's target is a bare http://host:port
+
+[metrics.cpu_cores]
+unit = "cores"
+kind = "rate"                           # process_cpu_seconds_total is cumulative: its per-second change is cores in use
+expr = "process_cpu_seconds_total"
+description = "CPU time the process used per second of wall time."
+
+[metrics.resident_memory_bytes]
+unit = "bytes"
+expr = "process_resident_memory_bytes"
+
+[metrics.virtual_memory_bytes]
+unit = "bytes"
+expr = "process_virtual_memory_bytes"
+
+[metrics.open_fds]
+unit = "descriptors"
+expr = "process_open_fds"
+
+[metrics.max_fds]
+unit = "descriptors"
+expr = "process_max_fds"
+
+[metrics.goroutines]
+unit = "goroutines"
+expr = "go_goroutines"
+
+[metrics.heap_alloc_bytes]
+unit = "bytes"
+expr = "go_memstats_alloc_bytes"
+
+[metrics.gc_seconds_per_s]
+unit = "s/s"
+kind = "rate"
+expr = "go_gc_duration_seconds::sum"    # the sum part of a summary family
+
+[[hints.charts]]
+id = "memory"
+title = "Process memory"
+metrics = ["resident_memory_bytes", "virtual_memory_bytes", "heap_alloc_bytes"]
+unit = "bytes"
+style = "line"
+
+[[hints.charts]]
+id = "cpu"
+title = "Process CPU"
+metrics = ["cpu_cores"]
+unit = "cores"
+style = "area"
+
+[[hints.alerts]]
+id = "many_goroutines"
+metric = "goroutines"
+op = "gt"
+threshold = 10000
+for_secs = 300
+severity = "warning"
+summary = "The process has an unusually high number of goroutines."

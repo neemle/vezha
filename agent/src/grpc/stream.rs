@@ -336,6 +336,9 @@ async fn run_stream(
     // (no config = start everything: an empty list)
     let collectors = crate::adapters::collectors::native_registry(probe);
     collectors.apply_features(&initial_features(&welcome));
+    // The declarative collectors of the operator's configuration (VEZHA-208 S2): registered here, switched
+    // on only by `enabled = true` in a local `[collectors.<id>]` table, never by the backend's feature list
+    crate::adapters::declarative::register(&collectors, &config_store());
 
     // Spawn telemetry/heartbeat sender
     let sink: Arc<dyn MetricSink> = Arc::new(crate::adapters::sink::ChannelSink::new(tx.clone()));
