@@ -3,12 +3,14 @@
 //! Nothing read a visibility before: the 12 + 11 `pub(super)` words of cuts (b) and (a) were audited by hand and by the
 //! compiler (a name that is too NARROW is an error; one that is too WIDE is not). A plant that widened one (`pub(super)`
 //! to `pub(crate)`, or to `pub`) was green in every gate (G1e review, plants V1). For `util` the root's glob is a plain
-//! private `use`, so a wider item reaches nothing more; for `agent_stream` the glob is `pub(crate) use agent_stream::*;`,
-//! so an item made `pub(crate)` in the child IS then a name of the whole crate (`crate::grpc_modes::handle_agent_message`),
-//! a reach the code had never had (before the cut every one of these was private to the root and its descendants). This
-//! test states the audited visibility of every top-level item of the two files, so a change of it is a decision.
+//! private `use`, so a wider item reaches nothing more; for `agent_stream` the glob was `pub(crate) use agent_stream::*;`
+//! (VEZHA-37 F1a made it a plain `use agent_stream::*;` too, and every other `pub(crate)` glob of the root an explicit list:
+//! `qa_f1a.rs` pins what reaches the crate), so an item made `pub(crate)` in the child WAS then a name of the whole crate
+//! (`crate::grpc_modes::handle_agent_message`), a reach the code had never had (before the cut every one of these was
+//! private to the root and its descendants). This test states the audited visibility of every top-level item of the two
+//! files, so a change of it is a decision.
 //!
-//! VEZHA-37 G1f (cut c) extends it to `grpc_modes/services.rs` (`pub(crate) use services::*;`): the top-level items AND the
+//! VEZHA-37 G1f (cut c) extends it to `grpc_modes/services.rs` (then `pub(crate) use services::*;`): the top-level items AND the
 //! members below them (the `state` field and the two `do_*_with_otp` methods of `EnrollmentGrpcService`, which the
 //! head-only reader cannot see).
 
@@ -883,8 +885,8 @@ fn qa_the_hub_types_file_has_the_audited_visibility() {
 /// `grpc_modes/cleanup.rs` (VEZHA-37 G1j, step d1-rest): the stream cleanup guard and its parts, 5 items (`StreamCleanup`
 /// and `CleanupParts`, their three `impl` blocks: `CleanupParts` runs the cleanup, `StreamCleanup` makes and runs the guard,
 /// `Drop for StreamCleanup` runs it for a stream task that ended without it). `StreamCleanup` is `pub(crate)` (reached by
-/// its path `crate::grpc_modes::StreamCleanup` through the root's `pub(crate) use cleanup::*;`, as the stream service and the
-/// hub tests do), `CleanupParts` is private to the file; the three words are the ones the items had in the root, and the
+/// its path `crate::grpc_modes::StreamCleanup` through the root's `#[cfg(test)] pub(crate) use cleanup::StreamCleanup;`
+/// (a `pub(crate) use cleanup::*;` before F1a), as the hub tests do), `CleanupParts` is private to the file; the three words are the ones the items had in the root, and the
 /// compiler named NO word for this file.
 #[test]
 fn qa_the_cleanup_file_has_the_audited_visibility() {
@@ -945,7 +947,7 @@ fn qa_the_eviction_file_has_the_audited_visibility() {
 
 /// `grpc_modes/tunnel_guard.rs`: the tunnel handle, the guard that removes its own entry, `remove_own_entry` and the
 /// `Drop` (6 items). `TunnelGuard` is `pub` (reached by its path `crate::grpc_modes::TunnelGuard` through the root's
-/// `pub(crate) use tunnel_guard::*;`, as `http/ws.rs` and the hub tests do), the handle is `pub(super)`; 16 words are the
+/// `pub(crate) use tunnel_guard::TunnelGuard;`, as `http/ws.rs` and the hub tests do), the handle is `pub(super)`; 16 words are the
 /// compiler's (1 item, 14 fields, `TunnelHandle::of`), the other 7 the guard's own (`stalled`, four `pub fn` readers, the
 /// struct head and `input_mode`).
 #[test]
@@ -1015,6 +1017,10 @@ fn qa_the_hub_method_reader_sees_every_fn_and_skips_comments() {
 /// anything more today, in a library crate or after one `pub(crate)` item in `eviction.rs` they would). Every
 /// `use child::*;` line of the root, with its visibility word and the `#[cfg(test)]` above it, is a decision with a
 /// line here (a later cut that adds a glob adds its line).
+///
+/// VEZHA-37 F1a: the ten globs left are ALL plain (`use child::*;`: the prelude the root's own children read with `use
+/// super::*;`); the nine `pub(crate)` globs became explicit lists, whose names `qa_f1a.rs` pins (a glob that is
+/// `pub(crate)` again is red here and there: its row `pub(crate) child::*` is no row of the audited surface).
 #[test]
 fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
     let mut found = glob_reexport_lines(production_of("grpc_modes.rs"));

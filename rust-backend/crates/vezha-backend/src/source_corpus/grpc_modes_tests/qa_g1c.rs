@@ -8,6 +8,13 @@
 //! item would silently replace the cluster's function for every caller in the tree. Nothing in the tree defines or
 //! imports such a name today (checked by script on the G1c tip and by `cargo check` probes); this guard keeps it so,
 //! for every production child that the root re-exports by a glob (the next cuts will add more).
+//!
+//! VEZHA-37 F1a: the root's `pub(crate)` globs became explicit lists (`pub(crate) use child::{A, B};`) next to plain
+//! `use child::*;` lines for the root's own children. A local item or a named import of a LISTED name in a file that reads
+//! the root by `use super::*;` shadows the import just as silently, so the guard covers the children the root takes names
+//! from by a glob (every name of the child) AND those it takes by an explicit list with a visibility word (the listed
+//! names): `root_takes`. The comments of the per-child checks below keep the names of the cuts that added them (the
+//! "glob of the root" they speak of is a plain `use child::*;` or an explicit list since F1a).
 
 use super::*;
 

@@ -2,8 +2,9 @@
 //!
 //! The root used to carry nine `pub(crate) use child::*;` globs. A glob carries every name of the child at the narrower of
 //! its own visibility and `pub(crate)`, so a name that was made `pub(crate)` in a child, for whatever reason, became a name
-//! of the whole crate (`crate::grpc_modes::NAME`) with no line of the root that said so, and 13 of the 63 names the nine
-//! globs carried were read by nobody outside `grpc_modes` (G1K-Q6). F1a replaced them by EXPLICIT lists, `pub(crate) use
+//! of the whole crate (`crate::grpc_modes::NAME`) with no line of the root that said so, and 13 of the 64 names the nine
+//! globs carried were read by nobody outside `grpc_modes` (G1K-Q6; its count of 63 missed the `tokio::task_local!` static
+//! `LEGACY_HELLO_TEST_COUNTER`, which the compiler named). F1a replaced them by EXPLICIT lists, `pub(crate) use
 //! child::{A, B};`, of exactly the names used outside the tree (the other names stay reachable to the root's own children
 //! through the plain `use child::*;` lines the children read with `use super::*;`: those are not a surface, they are the
 //! prelude, and `qa_the_root_glob_re_exports_have_exactly_the_audited_visibility` audits them). The test here is the
@@ -104,8 +105,10 @@ fn use_rows(body: &str) -> Vec<(String, String)> {
 }
 
 /// The audited surface of the root of `grpc_modes` (VEZHA-37 F1a): every name of it with its visibility and the
-/// `#[cfg(test)]` it carries. The first block is the 50 names the nine globs carried that code outside the tree reads (43
-/// by production code or by tests that also build without `cfg(test)`, 7 only by test code), the second block is what the
+/// `#[cfg(test)]` it carries. The first block is the 51 names (of the 64 the nine globs carried) that code outside the
+/// tree reads: 11 by production code (`AgentHub`, `GrpcRuntimeState`, `TunnelGuard`, `ENROLMENT_OTP_MAX_ATTEMPTS`, the two
+/// server runners, five names of `hub_types`) and 40 only by test code (`#[cfg(test)]`; `StreamCleanup` is one of the
+/// 40 and also read by the root's production children through the plain import beside it); the second block is what the
 /// root named explicitly before F1a (the guards and limits of the two ingress limiters, and the policy names).
 const AUDITED_SURFACE: &[&str] = &[
     // --- the explicit lists F1a made (child by child)

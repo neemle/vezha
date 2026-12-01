@@ -1,14 +1,26 @@
 //! The root of the gRPC modes (ingress, enrolment, the agent hub).
 //!
 //! VEZHA-37 G1 split this file, which once held the whole of it, into children; since the last cut (G1k, step d8) the root
-//! holds no item and no production event of its own: its `mod` lines name the children, the globs below re-export the
-//! names the rest of the crate reaches as `crate::grpc_modes::NAME` (`agent_hub`: `AgentHub`; `runtime_state`:
-//! `GrpcRuntimeState` and the bootstrap-token block; `hub_types`, `cleanup`, `tunnel_guard`, `services`, `enrolment`,
-//! `nats_dispatch`, `agent_stream`), and the `use` lines are the shared prelude every child reads with `use super::*;`
-//! (a later step may move each child's imports into the child). What stays below the production part is the
-//! `#[cfg(test)]` module declarations and two test seams: `proof_work` and `emit_root_target_probe`, the one event
-//! whose log target is the root's own (`policy/qa_g1b_target_tests.rs`). See `src/README.md` for the corpus and the
-//! runbook of a cut.
+//! holds no item and no production event of its own: its `mod` lines name the children and its `use` lines are of three
+//! kinds.
+//!
+//! 1. The crate-facing surface (VEZHA-37 F1a): the explicit `pub(crate) use child::{A, B};` lists below, of exactly the
+//!    names that code OUTSIDE `grpc_modes` reads as `crate::grpc_modes::NAME`: `AgentHub`, `GrpcRuntimeState`,
+//!    `TunnelGuard`, `ENROLMENT_OTP_MAX_ATTEMPTS`, five names of `hub_types`, the two server runners of `services` and the
+//!    `crate::..` limiters and policy names the root always listed; the names that only test code outside the tree reads
+//!    are `#[cfg(test)]` lists (a production build re-exports nothing for them). Only `GrpcRuntimeState` of
+//!    `runtime_state` crosses: the bootstrap-token block is `pub(super)`, so it reaches the root's descendants only. A name
+//!    is added here, and to `AUDITED_SURFACE` of `source_corpus/grpc_modes_tests/qa_f1a.rs`, in the commit that gives it
+//!    an outside reader.
+//! 2. The plain globs `use child::*;` (`agent_hub`, `agent_stream`, `enrolment`, `eviction`, `hub_types`, `nats_dispatch`,
+//!    `runtime_state`, `services`, `tunnel_guard`, `util`): private to the root, which is a prelude, not a surface: they
+//!    carry the names the root's OWN children read with `use super::*;` (a later step moves each child's imports into
+//!    the child and retires the globs).
+//! 3. The shared prelude every child reads with `use super::*;` (std, tokio, tonic, the crate's own modules).
+//!
+//! What stays below the production part is the `#[cfg(test)]` module declarations and two test seams: `proof_work` and
+//! `emit_root_target_probe`, the one event whose log target is the root's own (`policy/qa_g1b_target_tests.rs`). See
+//! `src/README.md` for the corpus and the runbook of a cut.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
