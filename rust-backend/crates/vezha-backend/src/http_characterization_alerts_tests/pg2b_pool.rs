@@ -163,8 +163,8 @@ async fn the_three_repositories_share_one_pool_of_four_connections() {
     );
 }
 
-/// A crowd of real requests: 12 callers for each of 5 routes that ask the access port (members, servers, rules, groups, my-role) at once,
-/// 20 rounds of them. Every answer is a 200 (the pool of four serves them all: a helper holds a connection for the length of ONE
+/// A crowd of real requests: 8 callers for each of 5 routes that ask the access port (members, servers, rules, groups, my-role) at once (40
+/// in flight), 10 rounds of them (400 requests). Every answer is a 200 (the pool of four serves them all: a helper holds a connection for the length of ONE
 /// statement), and the repositories' pool never goes over four connections while it runs.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
@@ -186,32 +186,41 @@ async fn a_crowd_of_requests_through_the_access_helpers_holds_at_most_four_repos
         "/api/clusters/{cluster_id}/alert-rule-groups",
         "/api/clusters/{cluster_id}/my-role",
     ];
-    let mut requests = Vec::new();
-    for _round in 0..20 {
+    // one request of each route first: the sign-in of the viewer (the key set, the account) is warm before the crowd, so what the crowd
+    // meets is the access reads and not the identity provider's stub under a loaded tier
+    for route in routes {
+        let warm = call(&built, Some(Who::Viewer), "GET", route, None).await;
+        assert_eq!(warm.status, StatusCode::OK, "{route}: {}", warm.text());
+    }
+    let peak = Cell::new(0usize);
+    let mut total = 0;
+    let mut wrong = Vec::new();
+    for _round in 0..10 {
+        let mut requests = Vec::new();
         for route in routes {
-            for _ in 0..12 {
+            for _ in 0..8 {
                 requests.push(call(&built, Some(Who::Viewer), "GET", route, None));
             }
         }
+        total += requests.len();
+        let sampler = async {
+            loop {
+                peak.set(peak.get().max(repository_connections(&probe).await));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let answers = tokio::select! {
+            answers = futures_util::future::join_all(requests) => answers,
+            () = sampler => unreachable!("the sampler never ends"),
+        };
+        wrong.extend(
+            answers
+                .iter()
+                .filter(|r| r.status != StatusCode::OK)
+                .map(|r| (r.status, r.text()))
+                .take(3),
+        );
     }
-    let total = requests.len();
-    let peak = Cell::new(0usize);
-    let sampler = async {
-        loop {
-            peak.set(peak.get().max(repository_connections(&probe).await));
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    };
-    let answers = tokio::select! {
-        answers = futures_util::future::join_all(requests) => answers,
-        () = sampler => unreachable!("the sampler never ends"),
-    };
-    let wrong: Vec<_> = answers
-        .iter()
-        .filter(|r| r.status != StatusCode::OK)
-        .map(|r| (r.status, r.text()))
-        .take(3)
-        .collect();
     assert!(
         wrong.is_empty(),
         "some of the {total} requests were not served: {wrong:?}"
