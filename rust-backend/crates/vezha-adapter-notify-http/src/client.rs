@@ -135,7 +135,7 @@ impl HttpClient {
     }
 
     /// Sends `request` within `limits`. Never follows a redirect; never returns more than the cap of body.
-    pub(crate) async fn execute(
+    pub(crate) async fn exchange(
         &self,
         request: HttpRequest,
         limits: SendLimits,

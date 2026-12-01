@@ -105,7 +105,7 @@ impl<S: Spec> NotificationChannel for HttpChannel<S> {
                 now_unix: unix_secs(self.clock.now()),
             };
             let request = self.spec.build(config, message, &ctx)?;
-            let response = self.client.execute(request, limits).await?;
+            let response = self.client.exchange(request, limits).await?;
             match failure_of(&response) {
                 Some(error) => Err(error),
                 None => Ok(self.spec.interpret(&response)),

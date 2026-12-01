@@ -56,7 +56,7 @@ fn local() -> HttpClient {
 
 async fn kind_of(client: &HttpClient, url: Url, limits: SendLimits) -> ChannelErrorKind {
     client
-        .execute(post(url), limits)
+        .exchange(post(url), limits)
         .await
         .expect_err("an error")
         .kind
@@ -133,7 +133,7 @@ fn ip(text: &str) -> IpAddr {
 async fn a_post_arrives_with_its_headers_and_body_and_the_answer_comes_back() {
     let stub = Stub::always(Reply::with_body(200, "ok")).await;
     let response = local()
-        .execute(post(stub.url("/hook?x=1")), limits())
+        .exchange(post(stub.url("/hook?x=1")), limits())
         .await
         .expect("delivered");
     assert_eq!(
@@ -157,7 +157,7 @@ async fn a_put_and_a_form_and_basic_authentication_are_sent_as_asked() {
     let stub = Stub::always(Reply::ok("{}")).await;
     let mut put = post(stub.url("/put"));
     put.method = Method::Put;
-    local().execute(put, limits()).await.expect("put");
+    local().exchange(put, limits()).await.expect("put");
     let form = HttpRequest {
         method: Method::Post,
         url: stub.url("/form"),
@@ -168,7 +168,7 @@ async fn a_put_and_a_form_and_basic_authentication_are_sent_as_asked() {
             ("Body".to_string(), "a b&c".to_string()),
         ]),
     };
-    local().execute(form, limits()).await.expect("form");
+    local().exchange(form, limits()).await.expect("form");
     let seen = stub.requests();
     assert_eq!(seen[0].method, "PUT");
     assert_eq!(
@@ -185,7 +185,7 @@ async fn a_header_value_that_cannot_be_sent_is_an_invalid_config_and_nothing_is_
     let mut request = post(stub.url("/x"));
     request.headers = vec![("Authorization", "Bearer a\r\nX-Injected: yes".to_string())];
     let error = local()
-        .execute(request, limits())
+        .exchange(request, limits())
         .await
         .expect_err("refused");
     assert_eq!(error.kind, ChannelErrorKind::InvalidConfig);
@@ -198,7 +198,7 @@ async fn a_request_over_the_cap_is_refused_before_it_is_sent() {
     let mut request = post(stub.url("/x"));
     request.body = Body::Json(vec![b'x'; 300 * 1024]);
     let error = local()
-        .execute(request, limits())
+        .exchange(request, limits())
         .await
         .expect_err("too large");
     assert_eq!(error.kind, ChannelErrorKind::Rejected);
@@ -254,7 +254,7 @@ async fn the_status_of_an_answer_decides_what_the_caller_does() {
     ];
     for (code, expected) in cases {
         let response = client
-            .execute(post(stub.url(&format!("/s/{code}"))), limits())
+            .exchange(post(stub.url(&format!("/s/{code}"))), limits())
             .await
             .expect("an answer");
         assert_eq!(response.status, *code);
@@ -292,7 +292,7 @@ async fn retry_after_is_read_as_seconds_capped_and_absent_means_no_advice() {
         })
         .await;
         let response = local()
-            .execute(post(stub.url("/x")), limits())
+            .exchange(post(stub.url("/x")), limits())
             .await
             .expect("an answer");
         assert_eq!(response.retry_after, expected, "{header:?}");
@@ -315,7 +315,7 @@ async fn only_a_bare_lowercase_error_word_of_the_reply_reaches_the_detail() {
     for (body, detail) in cases {
         let stub = Stub::always(Reply::with_body(400, body)).await;
         let response = local()
-            .execute(post(stub.url("/x")), limits())
+            .exchange(post(stub.url("/x")), limits())
             .await
             .expect("an answer");
         let error = crate::classify::failure_of(&response).expect("a failure");
@@ -333,7 +333,7 @@ async fn a_redirect_is_not_followed_to_the_stub_next_door_or_anywhere() {
     for code in [301, 302, 303, 307, 308] {
         let first = Stub::always(Reply::with_header(code, "Location", &to)).await;
         let response = local()
-            .execute(post(first.url("/x")), limits())
+            .exchange(post(first.url("/x")), limits())
             .await
             .expect("the redirect answer itself");
         assert_eq!(response.status, code);
@@ -368,7 +368,7 @@ async fn a_redirect_to_a_private_or_metadata_address_is_just_as_dead() {
     ] {
         let first = Stub::always(Reply::with_header(302, "Location", to)).await;
         let error = local()
-            .execute(post(first.url("/x")), limits())
+            .exchange(post(first.url("/x")), limits())
             .await
             .expect("answer");
         assert_eq!(
@@ -477,7 +477,7 @@ async fn an_answer_of_exactly_the_cap_passes_and_one_byte_more_does_not() {
     let client = HttpClient::new(HttpPolicy::local_test().with_max_response_bytes(2048));
     let exact = Stub::always(Reply::Sized(2048)).await;
     let response = client
-        .execute(post(exact.url("/x")), limits())
+        .exchange(post(exact.url("/x")), limits())
         .await
         .expect("at the cap");
     assert_eq!(response.body.len(), 2048);
@@ -559,7 +559,7 @@ async fn the_error_of_a_refused_address_says_the_class_and_never_the_address() {
     let resolver = Scripted::always(&["10.1.2.3"]);
     let client = HttpClient::with_resolver(HttpPolicy::strict(), resolver);
     let error = client
-        .execute(
+        .exchange(
             post(
                 Url::parse(
                     "https://hooks.example.test:8443/services/SECRETPATH123?token=SECRETQUERY",
@@ -598,7 +598,7 @@ async fn a_name_that_changes_its_answer_is_checked_again_on_the_next_request() {
     let client = HttpClient::with_resolver(HttpPolicy::local_test(), resolver.clone());
     let url = Url::parse(&format!("http://rebind.example.test:{port}/x")).expect("url");
     client
-        .execute(post(url.clone()), limits())
+        .exchange(post(url.clone()), limits())
         .await
         .expect("the first answer is allowed");
     assert_eq!(
@@ -607,7 +607,7 @@ async fn a_name_that_changes_its_answer_is_checked_again_on_the_next_request() {
         "the second answer is private"
     );
     client
-        .execute(post(url), limits())
+        .exchange(post(url), limits())
         .await
         .expect("and the third is allowed again: no verdict was remembered");
     assert_eq!(
@@ -629,7 +629,7 @@ async fn the_connection_goes_to_the_address_that_was_checked_for_the_name() {
     ))
     .expect("url");
     client
-        .execute(post(url), limits())
+        .exchange(post(url), limits())
         .await
         .expect("delivered through the name");
     assert_eq!(stub.requests()[0].target, "/via-name");
@@ -710,7 +710,7 @@ async fn a_name_with_no_address_or_a_failed_lookup_is_a_network_error_not_a_hang
         ))]),
     );
     let error = failed
-        .execute(
+        .exchange(
             post(Url::parse("http://x.example.test:9/").expect("url")),
             limits(),
         )
