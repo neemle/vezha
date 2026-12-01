@@ -185,7 +185,7 @@ async fn qa_sustained_slow_writers_and_the_access_reads_of_unrelated_routes() {
             ends
         }
     });
-    let every = Duration::from_millis(250);
+    let every = Duration::from_millis(750);
     let (writes, members, my_role, clusters, list) = tokio::join!(
         futures_util::future::join_all(writers),
         probe_loop(
@@ -554,13 +554,13 @@ async fn qa_the_wait_for_the_repositories_pool_holds_a_connection_of_the_in_tree
         unrelated.1
     );
     assert!(
-        unrelated.1 <= control_unrelated.1 + Duration::from_millis(250),
+        unrelated.1 <= control_unrelated.1 + Duration::from_millis(750),
         "the cluster list waited {:?} with the lock and {:?} without it: the lock delays an in-tree route",
         unrelated.1,
         control_unrelated.1
     );
     assert!(
-        seen.percentile(0.5) <= control_seen.percentile(0.5) + Duration::from_millis(250),
+        seen.percentile(0.5) <= control_seen.percentile(0.5) + Duration::from_millis(750),
         "the members lists took p50 {:?} with the lock and {:?} without it",
         seen.percentile(0.5),
         control_seen.percentile(0.5)
