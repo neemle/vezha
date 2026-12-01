@@ -6,13 +6,15 @@ import { ExplorerDataset } from './explorer-series';
  *
  * Metric keys come from the monitored host's agent, so a key is attacker-influenced text that a
  * spreadsheet would read as a FORMULA if it began with `=`, `+`, `-` or `@` (CSV injection). Every
- * TEXT cell that begins with one of those (or with a tab or carriage return, which spreadsheets
- * also treat as a formula lead-in) is prefixed with an apostrophe, which a spreadsheet shows as
- * plain text. Numbers are written from a number, never from text, so a negative value keeps its
+ * TEXT cell that begins with one of those (or with a tab, carriage return or line feed, which
+ * spreadsheets also treat as a formula lead-in) is prefixed with an apostrophe, which a
+ * spreadsheet shows as plain text. The test looks past leading white space and zero-width
+ * characters and also knows the fullwidth forms of the four characters (QA hardening: the
+ * original test was the first character alone). Numbers are written from a number, never from text, so a negative value keeps its
  * minus sign and is not touched.
  */
 
-const FORMULA_LEAD = /^[=+\-@\t\r]/;
+const FORMULA_LEAD = /^[\t\r\n]|^[\s​-‏⁠]*[=+\-@＝＋－＠]/;
 
 /** A text cell: formula-hardened, then quoted when it holds a comma, a quote or a line break. */
 export function csvText(value: string): string {
