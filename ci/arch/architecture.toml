@@ -429,7 +429,7 @@ note = "PgClusterDirectory: the application's ClusterDirectory port on diesel (V
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/call.rs"
 layer = "adapters"
-note = "what every repository does around its statements: the checkout of a standard-class connection and the end of a call (condemn a connection the error says is unusable, hand the error over as the port's) (VEZHA-35 PG2a)"
+note = "what every repository does around its statements: the checkout of a standard-class connection (handed out condemned: a call dropped half way closes it instead of returning it to the pool inside a transaction) and the end of a call (let the connection live, or condemn one the error says is unusable, hand the error over as the port's) (VEZHA-35 PG2a, QA F-2)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/repositories.rs"
