@@ -173,30 +173,47 @@ fn on_ack(ctx: &mut Ctx<'_>, key: &AlertKey, by: AckSource) {
 
 /// Who hears that `alert` cleared, each target once, with the route that reaches it first.
 fn clear_targets(policy: &PolicySet, alert: &AlertState) -> Vec<(Uuid, Target)> {
+    let told_first = alert.notified.iter().map(|entry| entry.route);
+    let mut routes: Vec<Uuid> = Vec::new();
+    for route in told_first.chain(alert.chains.iter().map(|chain| chain.route)) {
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
     let mut targets: Vec<(Uuid, Target)> = Vec::new();
-    for chain in &alert.chains {
-        let mode = policy
-            .routes
-            .iter()
-            .find(|route| route.id == chain.route)
-            .map_or(ClearMode::Matching, |r| r.clear);
-        let told = alert
-            .notified
-            .iter()
-            .filter(|entry| entry.route == chain.route)
-            .map(|entry| entry.target.clone());
-        let wanted: Vec<Target> = match mode {
-            ClearMode::Never => Vec::new(),
-            ClearMode::Matching => told.collect(),
-            ClearMode::Always => chain.initial.iter().cloned().chain(told).collect(),
-        };
-        for target in wanted {
+    for route in routes {
+        for target in route_clear_targets(policy, alert, route) {
             if !targets.iter().any(|(_, held)| *held == target) {
-                targets.push((chain.route, target));
+                targets.push((route, target));
             }
         }
     }
     targets
+}
+
+/// The targets one route tells about a clear: by its mode, those it notified, and for `Always` its recipients too. A
+/// route that is gone from the policy counts as `Matching`.
+fn route_clear_targets(policy: &PolicySet, alert: &AlertState, route: Uuid) -> Vec<Target> {
+    let mode = policy
+        .routes
+        .iter()
+        .find(|candidate| candidate.id == route)
+        .map_or(ClearMode::Matching, |candidate| candidate.clear);
+    let told = alert
+        .notified
+        .iter()
+        .filter(|entry| entry.route == route)
+        .map(|entry| entry.target.clone());
+    let initial = alert
+        .chains
+        .iter()
+        .filter(|chain| chain.route == route)
+        .flat_map(|chain| chain.initial.iter().cloned());
+    match mode {
+        ClearMode::Never => Vec::new(),
+        ClearMode::Matching => told.collect(),
+        ClearMode::Always => initial.chain(told).collect(),
+    }
 }
 
 fn on_clear(ctx: &mut Ctx<'_>, key: &AlertKey) {

@@ -173,24 +173,24 @@ fn arm_next(ctx: &mut Ctx<'_>, alert: &AlertState, chain: &mut Chain, route: &Ro
     }
 }
 
+/// The notice kind, its step number and its targets for the stage the chain is at.
+fn stage_plan(chain: &Chain, route: &Route) -> (NoticeKind, u32, Vec<Target>) {
+    let kind = stage_kind(chain, route);
+    let targets = match kind {
+        NoticeKind::Alert => chain.initial.clone(),
+        _ => route.stage_targets(chain.sent as usize).to_vec(),
+    };
+    let step = match kind {
+        NoticeKind::Alert => 0,
+        NoticeKind::Escalation => chain.sent,
+        _ => chain.repeats.saturating_add(1),
+    };
+    (kind, step, targets)
+}
+
 fn send_stage(ctx: &mut Ctx<'_>, alert: &mut AlertState, index: usize, route: &Route) {
     let mut chain = alert.chains[index].clone();
-    let stage = chain.sent as usize;
-    let (kind, step, targets) = if stage == 0 {
-        (NoticeKind::Alert, 0, chain.initial.clone())
-    } else if stage <= route.steps.len() {
-        (
-            NoticeKind::Escalation,
-            chain.sent,
-            route.steps[stage - 1].targets.clone(),
-        )
-    } else {
-        (
-            NoticeKind::Repeat,
-            chain.repeats.saturating_add(1),
-            route.last_targets().to_vec(),
-        )
-    };
+    let (kind, step, targets) = stage_plan(&chain, route);
     for target in targets {
         remember_notified(alert, route.id, &target);
         ctx.out.push(Decision::Send(Notice {
