@@ -10,11 +10,11 @@ import { ExplorerDataset } from './explorer-series';
  * spreadsheets also treat as a formula lead-in) is prefixed with an apostrophe, which a
  * spreadsheet shows as plain text. The test looks past leading white space and zero-width
  * characters and also knows the fullwidth forms of the four characters (QA hardening: the
- * original test was the first character alone). Numbers are written from a number, never from text, so a negative value keeps its
- * minus sign and is not touched.
+ * original test was the first character alone). Numbers are written from a number, never from
+ * text, so a negative value keeps its minus sign and is not touched.
  */
 
-const FORMULA_LEAD = /^[\t\r\n]|^[\s​-‏⁠]*[=+\-@＝＋－＠]/;
+const FORMULA_LEAD = /^[\t\r\n]|^[\s\u200b-\u200f\u2060]*[=+\-@\uff1d\uff0b\uff0d\uff20]/;
 
 /** A text cell: formula-hardened, then quoted when it holds a comma, a quote or a line break. */
 export function csvText(value: string): string {
