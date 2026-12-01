@@ -57,6 +57,26 @@ update_manifest=0
 
 die() { echo "export-standalone: $*" >&2; exit 2; }
 fail() { echo "export-standalone: FAIL: $*" >&2; exit 1; }
+# show_log FILE EXIT-CODE : what a failed step printed, for a reader who has only the CI page. A hosted run once failed in
+# test-public-workflows.sh with nothing but `ok` lines in the last 20 lines of its log (the script died silently under set -e),
+# so the cause was invisible: a short log is printed whole, a long one as every line that says FAIL / not ok / bad / error /
+# fatal plus its last 120 lines, and always the exit code and the line count. It only prints: the caller still fails closed.
+show_log() {
+  local f=$1 rc=$2 n
+  n=$(wc -l <"$f" | tr -d '[:space:]')
+  {
+    echo "export-standalone: ---- log of the failed step (exit code ${rc}, ${n} lines) ----"
+    if [ "$n" -le 300 ]; then
+      cat "$f"
+    else
+      echo "export-standalone: ---- lines that say FAIL / not ok / bad / error / fatal ----"
+      grep -nE 'FAIL|not ok|bad|error|fatal' "$f" || echo "(none)"
+      echo "export-standalone: ---- the last 120 lines ----"
+      tail -n 120 "$f"
+    fi
+    echo "export-standalone: ---- end of the log ----"
+  } >&2
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -160,7 +180,9 @@ have=$(rustc --version | awk '{ print $2 }')
 (cd "$tree" && bash scripts/ci/check-toolchain-pin.sh) || fail "check-toolchain-pin.sh failed inside the export"
 for t in scripts/ci/test-verify-action-pins.sh scripts/public-export/test-licences.sh scripts/public-export/test-public-workflows.sh; do
   [ -f "$tree/$t" ] || fail "the export has no $t"
-  (cd "$tree" && bash "$t") >"$work/self-test.log" 2>&1 || { tail -20 "$work/self-test.log" >&2; fail "$t failed inside the export"; }
+  st_rc=0
+  (cd "$tree" && bash "$t") >"$work/self-test.log" 2>&1 || st_rc=$?
+  if [ "$st_rc" != 0 ]; then show_log "$work/self-test.log" "$st_rc"; fail "$t failed inside the export (exit code $st_rc; its log is above)"; fi
   echo "export-standalone:     ok  $t"
 done
 

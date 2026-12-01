@@ -97,6 +97,34 @@ rc=0
 out=$(bash "$script" --check-only --keep "$root/export-standalone-x" 2>&1) || rc=$?
 check "PLANTED --keep inside the repository (the build would see the private tree)" 2 'must be outside the repository'
 
+# show_log: a failed self-test of the export prints its log (a hosted run once failed with only `ok` lines in the last 20 lines of the
+# log, the script having died silently under set -e). The function is cut out of the script and run on fixture logs: a short log is
+# printed whole with the exit code; a long one is printed as its FAIL-like lines plus its last 120 lines, so a failure early in
+# the log and a silent death at its end are both visible.
+sl_src="$tmp/show-log.sh"
+awk '/^show_log\(\) \{$/ { p = 1 } p { print } p && /^\}$/ { exit }' "$script" >"$sl_src"
+if [ -s "$sl_src" ] && bash -n "$sl_src"; then
+  i=0; while [ "$i" -lt 40 ]; do echo "  ok    short case $i"; i=$((i + 1)); done >"$tmp/log-short.txt"
+  { i=0; while [ "$i" -lt 600 ]; do
+      echo "  ok    long case $i"
+      [ "$i" != 77 ] || echo "  FAIL  planted failure at line 78"
+      i=$((i + 1))
+    done; } >"$tmp/log-long.txt"
+  rc=0; out=$(bash -c '. "$1"; show_log "$2" 3' _ "$sl_src" "$tmp/log-short.txt" 2>&1) || rc=$?
+  check "show_log: a short log is printed whole, with the exit code" 0 'exit code 3, 40 lines'
+  rc=0; printf '%s\n' "$out" | grep -q 'short case 0$' && printf '%s\n' "$out" | grep -q 'short case 39$' || rc=1
+  check "show_log: ... its first and its last line are both there" 0
+  rc=0; out=$(bash -c '. "$1"; show_log "$2" 1' _ "$sl_src" "$tmp/log-long.txt" 2>&1) || rc=$?
+  check "show_log: a long log names its exit code and its size" 0 'exit code 1, 600 lines'
+  rc=0; printf '%s\n' "$out" | grep -q 'planted failure at line 78' || rc=1
+  check "show_log: a long log still shows a FAIL line that is far above its tail" 0
+  rc=0; printf '%s\n' "$out" | grep -q 'long case 599$' && printf '%s\n' "$out" | grep -q 'long case 480$' && ! printf '%s\n' "$out" | grep -q 'long case 479$' || rc=1
+  check "show_log: ... and exactly the last 120 lines of it (case 480 to 599)" 0
+else
+  rc=1; out="the function show_log() is missing from export-standalone.sh"
+  check "show_log: the function exists" 0
+fi
+
 echo
 echo "test-export-standalone: $cases cases, $planted planted failures went red as expected, $failures unexpected"
 if [ "$failures" -ne 0 ]; then
