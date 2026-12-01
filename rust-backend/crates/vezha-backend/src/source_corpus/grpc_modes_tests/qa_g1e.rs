@@ -467,12 +467,14 @@ fn qa_the_hub_commands_file_has_the_audited_members_and_visibility() {
 
 /// `grpc_modes/hub_tunnels.rs` (VEZHA-37 G1i, step d6a: the tunnels blocks that the O1b work does not touch, and G1j, step
 /// d6b: the rest of the group, among them `admit_tunnel_out` and `end_session_of_agent`, which O1b edited): 32 methods in
-/// five `impl AgentHub` blocks. Two are the compiler's `pub(super)` words (`close_stalled_tunnel`, called by the tunnel
-/// delivery twice, and the test-only `pass_tunnel_gate`, called by the tunnel steps and by `hub_commands.rs`), 24 are
-/// `pub(crate)` and four `pub` exactly as they were in the root (the dashboard counters, the remote session tracker, the
-/// senders and registrations, the NATS session record, the relay gates, the input-mode notes, the send bound, and the
-/// `#[cfg(test)]` helpers) and two stay private to the file: `count_live_sessions` and `companions_with_queued_frames`
-/// (nothing outside the file calls them: no word was needed and none was added; d6b needed no compiler word at all).
+/// five `impl AgentHub` blocks. One is the compiler's `pub(super)` word (the test-only `pass_tunnel_gate`, called by the
+/// tunnel steps and by `hub_commands.rs`), 24 are `pub(crate)` and four `pub` exactly as they were in the root (the
+/// dashboard counters, the remote session tracker, the senders and registrations, the NATS session record, the relay
+/// gates, the input-mode notes, the send bound, and the `#[cfg(test)]` helpers) and three stay private to the file:
+/// `count_live_sessions`, `companions_with_queued_frames` and, since VEZHA-37 G1k (G1J-Q3 of the G1j QA), `close_stalled_tunnel`
+/// (nothing outside the file calls them: no word was needed; `close_stalled_tunnel` carried a `pub(super)` word of the G1i
+/// cut that the move of its two callers into this file (d6b) made useless, and the d8 slice narrowed it: the compiler
+/// accepts the private form).
 #[test]
 fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
     assert_hub_method_file(
@@ -508,7 +510,6 @@ fn qa_the_hub_tunnels_file_has_the_audited_members_and_visibility() {
             "pub(crate) async fn hold_tunnel_registry(&self) -> impl Send + '_ {",
             "pub(crate) fn gate_tunnel_step(&self, step: TunnelStep) -> Arc<TunnelGate> {",
             "pub(super) async fn pass_tunnel_gate(&self, step: TunnelStep) {",
-            "pub(super) async fn close_stalled_tunnel(&self, server_id: Uuid, stalled: TunnelHandle) {",
         ],
         &[
             "live_session_counts",
@@ -1022,11 +1023,13 @@ fn qa_the_root_glob_re_exports_have_exactly_the_audited_visibility() {
         found,
         sorted(vec![
             "#[cfg(test)] pub(crate) use policy_probes::*;",
+            "pub(crate) use agent_hub::*;",
             "pub(crate) use agent_stream::*;",
             "pub(crate) use cleanup::*;",
             "pub(crate) use enrolment::*;",
             "pub(crate) use hub_types::*;",
             "pub(crate) use nats_dispatch::*;",
+            "pub(crate) use runtime_state::*;",
             "pub(crate) use services::*;",
             "pub(crate) use tunnel_guard::*;",
             "use eviction::*;",
@@ -1091,6 +1094,7 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
     );
     for child in [
         "agent_frames",
+        "agent_hub",
         "agent_stream",
         "cleanup",
         "command_waiter_guard",
@@ -1106,6 +1110,7 @@ fn qa_the_root_declares_its_child_modules_with_the_audited_visibility() {
         "nats_dispatch",
         "policy",
         "policy_wire",
+        "runtime_state",
         "services",
         "tunnel_guard",
         "util",
@@ -1194,12 +1199,24 @@ fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
 /// bounded send of a config update, whose error is the caller's to ignore, and the NATS config publish); `hub_registration.rs`
 /// two `tokio::spawn` (the notice to a replaced stream whose channel is full, the closed-batch publisher of `publish_closed`)
 /// and one `tokio::time::Instant::now` (the flap window of `flap_verdict`, a paused clock in the tests); `cleanup.rs` one
-/// `.spawn(` (the cleanup run on the stream's runtime handle). The plants of the G1i QA and of the G1j QA (`std::env::var`,
+/// `.spawn(` (the cleanup run on the stream's runtime handle). Since G1k (step d8) the two files of the last cut are read the
+/// same way: `agent_hub.rs` holds none of the words, `runtime_state.rs` the five listed in its row below. The plants of the G1i QA and of the G1j QA (`std::env::var`,
 /// `std::net::TcpStream`, `tokio::spawn`, `std::thread::sleep`, `let _ = std::fs::read`, `SystemTime::now`, `Instant::now`,
 /// `std::process::Command`, `eprintln!`, `unsafe`) passed every other scan.
 #[test]
 fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
-    let audited: [(&str, &[(&str, usize)]); 4] = [
+    let audited: [(&str, &[(&str, usize)]); 6] = [
+        // VEZHA-37 G1k (step d8): `runtime_state.rs`: one `.spawn(` (the drop guard `TakenToken` puts the bootstrap token back on
+        // the runtime's handle: a drop cannot wait for the database), two `.expect(` (both of the test-only
+        // `age_bootstrap_tokens`) and two `format!(` (the two token builders: `issue_bootstrap_token`,
+        // `unissued_bootstrap_token`); no clock, no environment, no network, no `Status::` (the statuses are `fixed(..)`),
+        // no `unwrap`, no span
+        (
+            "grpc_modes/runtime_state.rs",
+            &[(".spawn(", 1), (".expect(", 2), ("format!(", 2)],
+        ),
+        // VEZHA-37 G1k (step d8): the struct of the hub and its companions hold none of the words (they are declarations)
+        ("grpc_modes/agent_hub.rs", &[]),
         ("grpc_modes/hub_tunnels.rs", &[("Instant::now", 6)]),
         (
             "grpc_modes/hub_config.rs",
@@ -1294,33 +1311,83 @@ fn braced_body(text: &str, head: &str) -> Option<String> {
     None
 }
 
-/// VEZHA-37 G1i QA (G1I-Q3): the fields of `struct AgentHub` have NO visibility word (private to `grpc_modes`: the method
-/// files are its descendants and see them, nothing else does). Every cut of the AgentHub split adds a child `impl AgentHub`
-/// that reads them, and a field made `pub(crate)` (plant X5 of the G1i QA) is no compile error and was in no list; the
-/// struct itself is `pub`, as it is. The `AgentHub` cut of step d8 moves the struct and its fields get `pub(super)` by
-/// the runbook's `sed` (the count checked): this test is then edited with it, to the exact list of those fields.
+/// VEZHA-37 G1i QA (G1I-Q3), re-pointed by G1k (step d8): the fields of `struct AgentHub` are `pub(super)` (private to
+/// `grpc_modes`: the method files are its siblings and the word is what lets them see the fields; nothing outside
+/// `grpc_modes` does). Before d8 the struct stood in the root and its fields had no word (every descendant saw them); d8 moved
+/// the struct to `grpc_modes/agent_hub.rs` and the runbook's `sed` gave all 31 fields `pub(super)` (every one is needed: the
+/// struct literal of `with_flap_limit` in `hub_config.rs` names them all). A field made `pub(crate)` (plant X5 of the G1i
+/// QA) or `pub` is no compile error and is in no other list: this one names the 31 fields, in declaration order, with their
+/// word, and the struct itself is `pub`, as it always was. The test keeps its name (the list of tests only grows).
 #[test]
 fn qa_the_agent_hub_struct_keeps_its_fields_private() {
-    let root = production_of("grpc_modes.rs");
-    let body = braced_body(root, "pub struct AgentHub {")
-        .expect("the root holds exactly one `pub struct AgentHub {` with its closing brace");
-    assert_eq!(
-        visibility_word_lines(&body),
-        Vec::<String>::new(),
-        "a field of struct AgentHub carries a visibility word"
+    let text = production_of("grpc_modes/agent_hub.rs");
+    let body = braced_body(text, "pub struct AgentHub {").expect(
+        "grpc_modes/agent_hub.rs holds exactly one `pub struct AgentHub {` with its closing brace",
     );
-    let fields = body
+    // the fields: the lines at the first indentation level of the body that are no comment and no attribute (a type that
+    // wraps continues at a deeper level), each with the word `pub(super)` and its own name, in order
+    let heads: Vec<String> = body
         .lines()
         .filter(|line| {
             line.starts_with("    ")
                 && !line.starts_with("     ")
-                && line.contains(": ")
-                && line.trim_end().ends_with(',')
+                && !line.trim().is_empty()
+                && !line.trim().starts_with("#[")
         })
-        .count();
-    assert!(
-        fields >= 30,
-        "the reader found {fields} fields: it is not reading the struct (31 at G1i QA)"
+        .map(|line| {
+            let line = line.trim();
+            assert!(
+                line.starts_with("pub(super) "),
+                "a field of struct AgentHub is not `pub(super)`: {line}"
+            );
+            line["pub(super) ".len()..]
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            "connections",
+            "next_generation",
+            "latest_telemetry",
+            "command_waiters",
+            "tunnel_senders",
+            "nats_sessions",
+            "remote_sessions",
+            "next_remote_session",
+            "tunnel_relay",
+            "telemetry_ingest",
+            "ingest_mode_drops",
+            "ingest_gates",
+            "agent_frames",
+            "tunnel_out_requires_owner",
+            "nats_relays",
+            "license_days",
+            "viewer_counts",
+            "stop_debounce",
+            "nats_for_config",
+            "cluster_collectors",
+            "remote_on_demand",
+            "eviction_log",
+            "tunnel_send_timeout_ms",
+            "agent_send_timeout_ms",
+            "nats_publish_gate",
+            "redis_publish_gate",
+            "redis_publish_failed_log",
+            "stream_cleanups",
+            "panic_on_telemetry",
+            "store_gate",
+            "tunnel_gates",
+        ],
+        "the fields of struct AgentHub are not the audited 31, each `pub(super)`"
+    );
+    assert_eq!(
+        visibility_word_lines(&body).len(),
+        31,
+        "a field of struct AgentHub has a second visibility word, or a line that is no field starts with one"
     );
     // the reader on planted text
     let planted = "pub struct AgentHub {\n    a: u8,\n    pub(crate) b: u8,\n    c: Vec<u8>,\n}\n";
@@ -1328,4 +1395,150 @@ fn qa_the_agent_hub_struct_keeps_its_fields_private() {
     assert_eq!(visibility_word_lines(&body), vec!["pub(crate) b: u8,"]);
     assert!(braced_body("pub struct AgentHub {\n a: u8,\n", "pub struct AgentHub {").is_none());
     assert!(braced_body("x", "pub struct AgentHub {").is_none());
+}
+
+/// `grpc_modes/agent_hub.rs` (VEZHA-37 G1k, step d8): the struct of the hub with its 31 fields and the three types that stood
+/// beside it (`TunnelStep` and `TunnelGate`, both `#[cfg(test)]`, and `RemoteOnDemand`), five items and one `impl`
+/// (`TunnelGate`), reached through the root's `pub(crate) use agent_hub::*;`. The words: the 31 fields of the hub are
+/// `pub(super)` (the runbook's `sed`), so are the 2 fields of the gate and the item and the 2 fields of `RemoteOnDemand` (the
+/// compiler's words: the NATS dispatch builds one, the tunnel tests read the gate's permits); the struct, the enum, the
+/// gate and its two methods keep the word they had in the root (`pub`, `pub(crate)`). Nothing is wider than the root's
+/// `pub(crate)` glob lets it be, and nothing is private that another file reads (41 words in all).
+#[test]
+fn qa_the_agent_hub_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/agent_hub.rs",
+        &[
+            "private use super",
+            "pub struct AgentHub",
+            "pub(crate) enum TunnelStep",
+            "pub(crate) struct TunnelGate",
+            "private impl",
+            "pub(super) struct RemoteOnDemand",
+        ],
+        &[
+            "pub struct AgentHub {",
+            "pub(super) connections: RwLock<HashMap<Uuid, Registration>>,",
+            "pub(super) next_generation: AtomicU64,",
+            "pub(super) latest_telemetry: RwLock<HashMap<Uuid, grpc::TelemetrySample>>,",
+            "pub(super) command_waiters: Arc<RwLock<HashMap<String, CommandWaiter>>>,",
+            "pub(super) tunnel_senders: Arc<RwLock<HashMap<String, TunnelEntry>>>,",
+            "pub(super) nats_sessions: RwLock<HashMap<String, NatsSession>>,",
+            "pub(super) remote_sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,",
+            "pub(super) next_remote_session: AtomicU64,",
+            "pub(super) tunnel_relay: TunnelRelayCounters,",
+            "pub(super) telemetry_ingest: TelemetryIngestCounters,",
+            "pub(super) ingest_mode_drops: crate::metrics::IngestModeDrops,",
+            "pub(super) ingest_gates: std::sync::Mutex<HashMap<Uuid, (StreamGeneration, Arc<IngestGate>)>>,",
+            "pub(super) agent_frames: Arc<AgentFrameCounters>,",
+            "pub(super) tunnel_out_requires_owner: AtomicBool,",
+            "pub(super) nats_relays: RwLock<HashMap<Uuid, tokio_util::sync::CancellationToken>>,",
+            "pub(super) license_days: RwLock<HashMap<Uuid, f64>>,",
+            "pub(super) viewer_counts: RwLock<HashMap<Uuid, Arc<ViewerCounts>>>,",
+            "pub(super) stop_debounce:",
+            "pub(super) nats_for_config: RwLock<Option<crate::SharedBus>>,",
+            "pub(super) cluster_collectors: RwLock<HashMap<Uuid, Vec<String>>>,",
+            "pub(super) remote_on_demand: RwLock<HashMap<Uuid, RemoteOnDemand>>,",
+            "pub(super) eviction_log: Mutex<EvictionLog>,",
+            "pub(super) tunnel_send_timeout_ms: AtomicU64,",
+            "pub(super) agent_send_timeout_ms: AtomicU64,",
+            "pub(super) nats_publish_gate: PublishGate,",
+            "pub(super) redis_publish_gate: PublishGate,",
+            "pub(super) redis_publish_failed_log: crate::log_gate::IntervalGate, // one warning per 30 s for a failed telemetry SET (VEZHA-36 O2b)",
+            "pub(super) stream_cleanups: AtomicU64,",
+            "pub(super) panic_on_telemetry: AtomicBool,",
+            "pub(super) store_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,",
+            "pub(super) tunnel_gates: Mutex<Vec<(TunnelStep, Arc<TunnelGate>)>>,",
+            "pub(crate) enum TunnelStep {",
+            "pub(crate) struct TunnelGate {",
+            "pub(super) reached: Notify,",
+            "pub(super) release: Notify,",
+            "pub(crate) async fn reached(&self) {",
+            "pub(crate) fn release(&self) {",
+            "pub(super) struct RemoteOnDemand {",
+            "pub(super) process_entry_limit: i32,",
+            "pub(super) active_features: Vec<i32>,",
+        ],
+    );
+}
+
+/// `grpc_modes/runtime_state.rs` (VEZHA-37 G1k, step d8): the runtime state of the gRPC modes, the bounded database helper,
+/// the bootstrap-token block; 14 items (`GrpcRuntimeState` with its `impl`, the two `ENROLMENT_DB_CALL_TIMEOUT` constants,
+/// `within_db_bound_on`, `BootstrapSession`, `BOOTSTRAP_TOKEN_TTL_MINUTES`, `unissued_bootstrap_token`,
+/// `bootstrap_token_hash`, `bootstrap_token_server`, `TakenToken` with its `impl` and its `Drop`, `enum TokenFate`), reached
+/// through the root's `pub(crate) use runtime_state::*;` (the glob carries each name at the narrower of its own visibility
+/// and `pub(crate)`: the struct is `pub`, its constructor and builders keep their `pub` / `pub(crate)`, every other word is
+/// the compiler's `pub(super)`). 45 words: 32 of them are the compiler's (5 items, 11 methods, 16 fields of the three
+/// structs; the four fields of `TakenToken` were named by ONE plural `E0451`, a struct literal naming all four) and the
+/// other 13 are the words the items had in the root (`pub` x3: the struct, its field `agent_hub` and `new`; `pub(crate)`
+/// x10). `bootstrap_token_server`, the two constants, `BOOTSTRAP_TOKEN_TTL_MINUTES` and the `ca` field stay private.
+#[test]
+fn qa_the_runtime_state_file_has_the_audited_visibility() {
+    assert_type_file(
+        "grpc_modes/runtime_state.rs",
+        &[
+            "private use super",
+            "pub struct GrpcRuntimeState",
+            "private const ENROLMENT_DB_CALL_TIMEOUT",
+            "private const ENROLMENT_DB_CALL_TIMEOUT",
+            "pub(super) fn within_db_bound_on",
+            "pub(super) struct BootstrapSession",
+            "private impl",
+            "private const BOOTSTRAP_TOKEN_TTL_MINUTES",
+            "pub(crate) fn unissued_bootstrap_token",
+            "pub(super) fn bootstrap_token_hash",
+            "private fn bootstrap_token_server",
+            "pub(super) struct TakenToken",
+            "private impl",
+            "private impl",
+            "pub(super) enum TokenFate",
+        ],
+        &[
+            "pub struct GrpcRuntimeState {",
+            "pub(super) business_db: crate::PgPool,",
+            "pub agent_hub: Arc<AgentHub>,",
+            "pub(super) geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,",
+            "pub(super) cache: crate::SharedCache, // ONE per process (VEZHA-36 O2b): `cache_from_env`, or the `AppState` ports' for the embedded ingress",
+            "pub(super) nats_client: Option<crate::SharedBus>,",
+            "pub(super) enrolment_guard: Arc<EnrolmentGuard>,",
+            "pub(super) ingress_guard: Arc<IngressGuard>,",
+            "pub(super) db_call_limit: StdDuration,",
+            "pub(super) hello_replay: Arc<crate::nonce_cache::ReplayGuard>,",
+            "pub(super) trusted_proxies: Arc<crate::client_ip::TrustedProxies>,",
+            "pub(super) client_cert: Arc<crate::client_cert_header::ClientCertRuntime>,",
+            "pub(super) async fn within_db_bound_on<T>(",
+            "pub(super) struct BootstrapSession {",
+            "pub(super) server_id: Uuid,",
+            "pub(super) expires_at: Timestamp,",
+            "pub fn new(",
+            "pub(crate) fn with_client_cert(",
+            "pub(crate) fn with_client_cert_outcomes(",
+            "pub(super) fn client_cert_headers(",
+            "pub(super) async fn client_cert_admits(",
+            "pub(crate) fn with_trusted_proxies(",
+            "pub(crate) fn trusted_proxies(&self) -> &crate::client_ip::TrustedProxies {",
+            "pub(crate) fn with_db_call_limit(mut self, limit: StdDuration) -> Self {",
+            "pub(super) async fn within_db_bound<T>(",
+            "pub(crate) fn with_ingress_guard(mut self, guard: Arc<IngressGuard>) -> Self {",
+            "pub(crate) fn hello_replay(&self) -> &crate::nonce_cache::ReplayGuard {",
+            "pub(crate) fn with_enrolment_guard(mut self, guard: Arc<EnrolmentGuard>) -> Self {",
+            "pub(super) async fn ca(&self) -> Result<Arc<crate::ca::CaMaterial>, Status> {",
+            "pub(super) async fn db(&self) -> Result<crate::PgConn, Status> {",
+            "pub(super) async fn issue_bootstrap_token(&self, server_id: Uuid) -> Result<String, Status> {",
+            "pub(crate) async fn age_bootstrap_tokens(&self, by: StdDuration) {",
+            "pub(super) async fn consume_bootstrap_token(",
+            "pub(super) async fn restore_bootstrap_token(&self, token: &str, session: &BootstrapSession) {",
+            "pub(crate) fn unissued_bootstrap_token() -> String {",
+            "pub(super) fn bootstrap_token_hash(token: &str) -> Vec<u8> {",
+            "pub(super) struct TakenToken {",
+            "pub(super) state: GrpcRuntimeState,",
+            "pub(super) token: String,",
+            "pub(super) session: Option<BootstrapSession>,",
+            "pub(super) on_drop: bool,",
+            "pub(super) fn secret_may_be_stored(&mut self) {",
+            "pub(super) fn spent(&mut self) {",
+            "pub(super) async fn give_back(&mut self) {",
+            "pub(super) enum TokenFate {",
+        ],
+    );
 }

@@ -372,9 +372,9 @@ fn the_modes_that_hold_the_cache_are_exactly_these() {
             "app_state.rs".to_string(),
             "bootstrap/config.rs".to_string(),
             "bootstrap/enrolment_ingress.rs".to_string(),
-            "grpc_modes.rs".to_string(),
             "grpc_modes/agent_stream.rs".to_string(),
             "grpc_modes/nats_dispatch.rs".to_string(),
+            "grpc_modes/runtime_state.rs".to_string(),
             "http/telemetry_live.rs".to_string(),
         ],
         "O2b threaded the port through exactly these"

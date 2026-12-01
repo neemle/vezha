@@ -147,7 +147,7 @@ impl AgentHub {
     ///
     /// One `warn` per tunnel: the entry is removed here once, and later frames of the session
     /// find no entry.
-    pub(super) async fn close_stalled_tunnel(&self, server_id: Uuid, stalled: TunnelHandle) {
+    async fn close_stalled_tunnel(&self, server_id: Uuid, stalled: TunnelHandle) {
         {
             let mut tunnels = self.tunnel_senders.write().await;
             let still_ours = tunnels

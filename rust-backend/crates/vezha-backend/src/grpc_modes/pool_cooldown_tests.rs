@@ -1238,5 +1238,94 @@ fn the_production_call_bound_is_fifteen_seconds_and_bounds_the_three_enrolment_c
     );
 }
 
+/// VEZHA-37 G1k QA: four of the seven events that moved to `grpc_modes/runtime_state.rs` had only a source pin (the
+/// whole-call table of `qa_g1c`) and no run that reads the line. This is the ERROR of a bounded step that ran out of time:
+/// the line of the real code over a stalled connection carries the target of its new module and the bound. The bound is this
+/// test's own (437 ms), so no line of another test is read (the capture is process-wide).
+#[tokio::test]
+async fn qa_g1k_a_stalled_bounded_step_logs_its_error_line_with_the_runtime_state_target() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let clock = ManualClock::new();
+    let pool = pool_on(&fake, &clock).await;
+    let app = TestApp::unconnected().await;
+    let state = GrpcRuntimeState::new(
+        pool.clone(),
+        app.state.agent_hub.clone(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    )
+    .with_db_call_limit(StdDuration::from_millis(437));
+    let Err(status) = state
+        .consume_bootstrap_token(&unissued_bootstrap_token())
+        .await
+    else {
+        panic!("the statement never answers");
+    };
+    assert_fixed(&status, "a take on a stalled connection");
+    let lines: Vec<String> = log
+        .text()
+        .lines()
+        .filter(|line| {
+            line.contains("did not answer a bounded statement") && line.contains("bound=437ms")
+        })
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one ERROR line for the stalled step: {lines:?}"
+    );
+    assert_eq!(
+        lines[0].trim_start(),
+        "ERROR vezha_backend::grpc_modes::runtime_state: grpc: the database did not answer a bounded statement (an enrolment call or a policy refresh) within its bound; the connection is replaced bound=437ms",
+        "the whole line of the moved event: the level, the target, the message to its last character and the field"
+    );
+}
+
+/// VEZHA-37 G1k QA: the WARN of a bootstrap token that could not be given back, read from the real code over a database that
+/// fails every statement: the target of its module, the subject (a UUID of this test's own), the code, and the whole message.
+#[tokio::test]
+async fn qa_g1k_a_failed_give_back_logs_its_warning_with_the_runtime_state_target() {
+    let log = crate::enrolment_otp_tests::capture_warnings();
+    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
+    let pool = PgPool::new(fake.url(), "qa-g1k-give-back").await.unwrap();
+    let app = TestApp::unconnected().await;
+    let state = GrpcRuntimeState::new(
+        pool,
+        app.state.agent_hub.clone(),
+        None,
+        crate::redis_stub::disabled_cache(),
+        None,
+    );
+    let server = Uuid::new_v4();
+    let session = BootstrapSession {
+        server_id: server,
+        expires_at: datetime::plus_minutes(datetime::now(), 25),
+    };
+    state
+        .restore_bootstrap_token(&unissued_bootstrap_token(), &session)
+        .await;
+    let lines: Vec<String> = log
+        .text()
+        .lines()
+        .filter(|line| line.contains(&server.to_string()))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one WARN line for the failed give-back: {lines:?}"
+    );
+    assert_eq!(
+        lines[0].trim_start(),
+        format!(
+            "WARN vezha_backend::grpc_modes::runtime_state: grpc: a bootstrap token could not be given back (database failure); it stays spent server_id={server} code=Internal"
+        ),
+        "the whole line of the moved event: the level, the target, the message to its last character and the fields"
+    );
+}
+
 #[cfg(test)]
 mod vezha33_d3_qa_statement;

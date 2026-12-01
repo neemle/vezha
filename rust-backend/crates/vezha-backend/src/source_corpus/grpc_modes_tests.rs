@@ -256,8 +256,12 @@ fn the_production_text_cuts_every_file_at_its_own_first_test_module() {
     );
     // the root loses only its trailing test modules (the declarations and, since VEZHA-37 G1b, the inline `proof_work` seam:
     // about 2.1 kB together), and the cut is where it should be
+    // (VEZHA-37 G1k, step d8: the root's production text is its `mod` and `use` lines since the last two cuts, so the
+    // anchors are the glob of the runtime state that left with `enum TokenFate` and the last glob of the list, `use util::*;`;
+    // the file's own tail holds the test modules and the test seam)
     let root = &files[0];
-    assert!(root.production.contains("enum TokenFate"));
+    assert!(root.production.contains("pub(crate) use runtime_state::*;"));
+    assert!(root.production.contains("\nuse util::*;\n"));
     assert!(
         root.text.len() - root.production.len() < 3000,
         "the root's test tail is {} bytes: production code was cut off with it",
@@ -652,6 +656,13 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ("grpc_modes/cleanup.rs", "pub(crate) struct StreamCleanup"),
         ("grpc_modes/cleanup.rs", "struct CleanupParts"),
         ("grpc_modes/cleanup.rs", "impl Drop for StreamCleanup"),
+        // the struct of the hub with its 31 fields, the test-only step enum and gate and the on-demand settings stand in
+        // `grpc_modes/agent_hub.rs` since G1k (step d8)
+        ("grpc_modes/agent_hub.rs", "pub struct AgentHub {"),
+        ("grpc_modes/agent_hub.rs", "pub(crate) enum TunnelStep {"),
+        ("grpc_modes/agent_hub.rs", "pub(crate) struct TunnelGate {"),
+        ("grpc_modes/agent_hub.rs", "impl TunnelGate {"),
+        ("grpc_modes/agent_hub.rs", "struct RemoteOnDemand {"),
         ("grpc_modes/eviction.rs", "struct EvictionLog"),
         ("grpc_modes/eviction.rs", "enum FlapVerdict"),
         ("grpc_modes/eviction.rs", "fn session_evicted_message("),
@@ -739,10 +750,25 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         ),
         ("grpc_modes/hub_registration.rs", "fn publish_end_message("),
         // the root utilities and database-error helpers stand in `grpc_modes/util.rs` since G1e (cut b), the agent
-        // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); what stays in the root since G1f is the
-        // tail of its production code, the failure verdict of the bootstrap token (the last production item the
-        // root keeps until `GrpcRuntimeState` and `AgentHub` leave)
-        ("grpc_modes.rs", "enum TokenFate"),
+        // stream helpers and loop in `grpc_modes/agent_stream.rs` (cut a); since G1k (step d8) the runtime state, the
+        // bounded database helpers and the bootstrap-token block (up to the failure verdict `enum TokenFate`, the last
+        // production item the root kept) stand in `grpc_modes/runtime_state.rs` and the root holds no item of its own: its
+        // anchors are its two glob lines
+        ("grpc_modes.rs", "pub(crate) use runtime_state::*;"),
+        ("grpc_modes.rs", "pub(crate) use agent_hub::*;"),
+        (
+            "grpc_modes/runtime_state.rs",
+            "pub struct GrpcRuntimeState {",
+        ),
+        (
+            "grpc_modes/runtime_state.rs",
+            "async fn within_db_bound_on<T>(",
+        ),
+        ("grpc_modes/runtime_state.rs", "struct BootstrapSession {"),
+        ("grpc_modes/runtime_state.rs", "impl GrpcRuntimeState {"),
+        ("grpc_modes/runtime_state.rs", "fn bootstrap_token_hash("),
+        ("grpc_modes/runtime_state.rs", "struct TakenToken {"),
+        ("grpc_modes/runtime_state.rs", "enum TokenFate {"),
         ("grpc_modes/agent_stream.rs", "fn check_tunnel_frame_size("),
         ("grpc_modes/agent_stream.rs", "async fn resolve_admission("),
         ("grpc_modes/agent_stream.rs", "async fn run_agent_loop("),

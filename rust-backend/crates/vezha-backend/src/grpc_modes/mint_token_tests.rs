@@ -153,6 +153,72 @@ async fn a_token_that_is_not_of_the_issued_form_is_refused_without_the_database(
     assert_answer(&status, Code::Internal, DOWN, "a well-formed token");
 }
 
+/// VEZHA-37 G1k QA (the dev's survivor N-07: a hash that trims its input survived the whole database
+/// tier, because every issued token is `<server id>:<simple uuid>` and no test presented a token with
+/// whitespace): the hash is the SHA-256 of the EXACT bytes presented. A token with whitespace around
+/// it (or a NUL, or in another case) is another token and must hash to another value, so that it
+/// cannot be taken as the issued one; the two vectors pin the digest itself.
+#[test]
+fn qa_g1k_the_token_hash_is_the_sha256_of_the_exact_bytes_presented() {
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    assert_eq!(
+        hex(&bootstrap_token_hash("abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex(&bootstrap_token_hash("")),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let token = unissued_bootstrap_token();
+    let exact = bootstrap_token_hash(&token);
+    assert_eq!(exact.len(), 32);
+    for (what, presented) in [
+        ("a trailing space", format!("{token} ")),
+        ("a leading space", format!(" {token}")),
+        ("a trailing newline", format!("{token}\n")),
+        ("a trailing CRLF", format!("{token}\r\n")),
+        ("a leading tab", format!("\t{token}")),
+        ("a trailing no-break space", format!("{token}\u{a0}")),
+        ("a trailing ideographic space", format!("{token}\u{3000}")),
+        ("a trailing NUL", format!("{token}\0")),
+        ("upper case", token.to_uppercase()),
+    ] {
+        assert_ne!(
+            bootstrap_token_hash(&presented),
+            exact,
+            "{what}: another token must not hash to the issued one"
+        );
+    }
+}
+
+/// The same from the other end (VEZHA-37 G1k QA, N-07): the form check does not trim either. A token
+/// whose SERVER part carries whitespace is not of the issued form and is refused before any database
+/// work (a dead database must not change the answer), while a well-formed one needs the database.
+#[tokio::test]
+async fn qa_g1k_a_token_with_whitespace_around_its_server_id_is_refused_without_the_database() {
+    let (_fake, pool) = dead_pool().await;
+    let app = TestApp::unconnected().await;
+    let service = service_over(&app, pool);
+    let token = unissued_bootstrap_token();
+    let (server, secret) = token.split_once(':').expect("the form");
+    for (what, presented) in [
+        ("a leading space", format!(" {token}")),
+        ("a leading newline", format!("\n{token}")),
+        ("a leading no-break space", format!("\u{a0}{token}")),
+        ("a space before the colon", format!("{server} :{secret}")),
+        ("a tab before the colon", format!("{server}\t:{secret}")),
+    ] {
+        let status = mint(&service, &presented).await.expect_err(what);
+        assert_answer(&status, Code::Unauthenticated, REFUSED, what);
+    }
+    let status = mint(&service, &token)
+        .await
+        .expect_err("the database is down");
+    assert_answer(&status, Code::Internal, DOWN, "the well-formed token");
+}
+
 /// The statements, in the production source: ONE statement takes (`DELETE ... RETURNING`, keyed
 /// by the hash and the server, on the database clock), ONE issues (and cleans), the row carries
 /// the hash and never the token, and the in-process map is gone (VEZHA-168).
@@ -491,6 +557,43 @@ mod with_database {
 
         // the right token still works
         mint(&service, &token).await.expect("the right token mints");
+    }
+
+    /// VEZHA-37 G1k QA (N-07): the token is taken by the hash of the EXACT bytes presented, through the
+    /// real `MintCert` path. The issued token with whitespace around it is not the issued token: refused
+    /// with the refusal text, no row taken, and the exact token still mints afterwards.
+    #[tokio::test]
+    #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+    async fn qa_g1k_a_token_presented_with_whitespace_is_not_the_issued_token_and_spends_nothing() {
+        let world = World::create().await;
+        let service = world.service("replica").await;
+        let token = issue(&service, world.server).await;
+        assert_eq!(world.rows().await, 1);
+
+        for (what, presented) in [
+            ("a trailing space", format!("{token} ")),
+            ("a trailing newline", format!("{token}\n")),
+            ("a trailing CRLF", format!("{token}\r\n")),
+            ("a leading space", format!(" {token}")),
+            ("a trailing tab", format!("{token}\t")),
+            ("a trailing no-break space", format!("{token}\u{a0}")),
+            ("upper case", token.to_uppercase()),
+        ] {
+            let status = mint(&service, &presented).await.expect_err(what);
+            assert_answer(&status, Code::Unauthenticated, REFUSED, what);
+            assert!(
+                world.has_row(&token).await,
+                "{what}: the issued token's row is untouched"
+            );
+            assert!(
+                take(&service, &presented).await.is_none(),
+                "{what}: the take"
+            );
+        }
+        assert_eq!(world.rows().await, 1, "nothing was taken");
+        mint(&service, &token)
+            .await
+            .expect("the exact token still mints");
     }
 
     /// Expiry is the DATABASE's clock: a row whose `expires_at` is in the past (seeded) is refused

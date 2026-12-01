@@ -542,6 +542,31 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
             "grpc_modes/tunnel_guard.rs",
             vec!["TunnelHandle", "TunnelGuard", "remove_own_entry"],
         ),
+        // VEZHA-37 G1k (step d8): the sixth glob of the hub's types, `pub(crate) use agent_hub::*;`: the struct of the hub, the
+        // test-only step enum and gate, and the on-demand settings (a root item of one of these names would replace it)
+        (
+            "grpc_modes/agent_hub.rs",
+            vec!["AgentHub", "TunnelStep", "TunnelGate", "RemoteOnDemand"],
+        ),
+        // VEZHA-37 G1k (step d8): the seventh glob, `pub(crate) use runtime_state::*;`: the runtime state, the bounded
+        // database helper and the bootstrap-token block (11 names: the struct, the two `ENROLMENT_DB_CALL_TIMEOUT` (one
+        // name twice, cfg-split), `within_db_bound_on`, `BootstrapSession`, the TTL constant, the three token functions,
+        // `TakenToken`, `TokenFate`)
+        (
+            "grpc_modes/runtime_state.rs",
+            vec![
+                "GrpcRuntimeState",
+                "ENROLMENT_DB_CALL_TIMEOUT",
+                "within_db_bound_on",
+                "BootstrapSession",
+                "BOOTSTRAP_TOKEN_TTL_MINUTES",
+                "unissued_bootstrap_token",
+                "bootstrap_token_hash",
+                "bootstrap_token_server",
+                "TakenToken",
+                "TokenFate",
+            ],
+        ),
     ] {
         assert!(
             children.iter().any(|found| found == child),
@@ -563,6 +588,8 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
             "grpc_modes/hub_types.rs" => 53,
             "grpc_modes/cleanup.rs" => 2,
             "grpc_modes/eviction.rs" => 5,
+            "grpc_modes/agent_hub.rs" => 4,
+            "grpc_modes/runtime_state.rs" => 11,
             _ => 3,
         };
         assert_eq!(names.len(), count, "the names read from {child}: {names:?}");
@@ -981,6 +1008,62 @@ fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
     assert_no_event_but_the_listed_calls("grpc_modes/tunnel_guard.rs", 0, 1, 0, 0);
     assert_no_event_but_the_listed_calls("grpc_modes/eviction.rs", 0, 0, 0, 0);
     assert_no_event_but_the_listed_calls("grpc_modes/cleanup.rs", 0, 1, 0, 0);
+    // VEZHA-37 G1k (step d8): the struct of the hub and its three companions make no event, and the runtime state file holds
+    // the seven of the last cut: `error!` x5 (the bounded statement out of time, the failed revocation lookup, the failed CA
+    // initialisation, the two forms of `business database unavailable`), `warn!` x1 (a bootstrap token that could not be
+    // given back) and `debug!` x1 (the bounded step out of time on a connection already condemned), in no other form
+    assert_no_event_but_the_listed_calls("grpc_modes/agent_hub.rs", 0, 0, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/runtime_state.rs", 5, 1, 0, 1);
+}
+
+/// VEZHA-37 G1k (step d8): the seven events of `grpc_modes/runtime_state.rs`, whose target is now
+/// `vezha_backend::grpc_modes::runtime_state` (it was the root's), keep their WHOLE call in the form of the tables above: the
+/// fields in their order and the message to the last character (the skeleton of the call and the evaluated message are
+/// compared apart). The one runtime pin of a target is `policy/qa_g1b_target_tests.rs` (the failure log of `db()`); the other
+/// six stand on this table and on the corpus event counts. A rewording is a decision with an edit here and a line in the
+/// release note.
+#[test]
+fn qa_the_moved_runtime_state_events_keep_their_whole_call() {
+    assert_events_keep_their_whole_call(
+        "grpc_modes/runtime_state.rs",
+        &[
+            (
+                "error!",
+                "error!( bound = ?limit, \"..\" )",
+                "grpc: the database did not answer a bounded statement (an enrolment call or a policy refresh) within its bound; the connection is replaced",
+            ),
+            (
+                "debug!",
+                "debug!( bound = ?limit, \"..\" )",
+                "grpc: bounded database step out of time (connection already condemned or none handed out)",
+            ),
+            (
+                "error!",
+                "error!(%server_id, error = %crate::error_chain(&err), \"..\")",
+                "client certificate: revocation lookup failed",
+            ),
+            (
+                "error!",
+                "error!(error = %crate::error_chain(e.as_ref()), \"..\")",
+                "ensure_ca_credentials failed",
+            ),
+            (
+                "error!",
+                "error!(?err, \"..\")",
+                "grpc: business database unavailable",
+            ),
+            (
+                "error!",
+                "error!(?err, held_back, \"..\")",
+                "grpc: business database unavailable",
+            ),
+            (
+                "warn!",
+                "warn!( server_id = %session.server_id, code = ?err.code(), \"..\", )",
+                "grpc: a bootstrap token could not be given back (database failure); it stays spent",
+            ),
+        ],
+    );
 }
 
 /// `hub_commands.rs` (step d4): the two `warn!` calls of the release note, no other event in any form: `agent stream
@@ -1333,6 +1416,9 @@ fn assert_events_keep_their_whole_call(path: &str, events: &[(&str, &str, &str)]
         .find(|(candidate, _)| *candidate == path)
         .unwrap_or_else(|| panic!("the corpus holds {path}"))
         .1;
+    // every row is read before the verdict (VEZHA-37 G1k: the first failing row of a loop hid the rest, so a plant that
+    // changed two events of one table could only be attributed to the first; the G1j QA's ambient scan has the same form)
+    let mut missing = Vec::new();
     for (mac, skeleton, message) in events {
         let calls = event_calls(text, &format!("{mac}("));
         let found = calls
@@ -1341,11 +1427,16 @@ fn assert_events_keep_their_whole_call(path: &str, events: &[(&str, &str, &str)]
                 call_skeleton == skeleton && call_message == message
             })
             .count();
-        assert_eq!(
-            found, 1,
-            "{path} does not hold exactly one `{skeleton}` with the message {message:?}; its {mac} calls: {calls:#?}"
-        );
+        if found != 1 {
+            missing.push(format!(
+                "{path} holds {found} (not exactly one) `{skeleton}` with the message {message:?}; its {mac} calls: {calls:?}"
+            ));
+        }
     }
+    assert!(
+        missing.is_empty(),
+        "events of {path} that do not keep their whole call: {missing:#?}"
+    );
 }
 
 /// VEZHA-37 G1j (step d6b): the eleven events of the tunnels blocks that were appended to `hub_tunnels.rs` (the tunnel
