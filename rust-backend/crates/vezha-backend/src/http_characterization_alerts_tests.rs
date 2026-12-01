@@ -95,6 +95,7 @@ mod pg2a_wire_status;
 mod pg2b_access_golden;
 mod pg2b_pool;
 mod pg2b_small_fixes;
+mod pg2c1_bulkhead;
 mod qa_pg1q;
 mod qa_pg2a;
 mod qa_pg2a_diff;
