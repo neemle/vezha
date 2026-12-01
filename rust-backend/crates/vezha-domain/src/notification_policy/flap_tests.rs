@@ -107,6 +107,11 @@ fn the_history_is_capped_and_drops_the_oldest_first() {
     let mut history = Vec::new();
     for t in 0..(MAX_HISTORY as i64 + 40) {
         record_transition(&mut history, &c, t);
+        assert_eq!(
+            history.len(),
+            (t as usize + 1).min(MAX_HISTORY),
+            "after {t}"
+        );
     }
     assert_eq!(history.len(), MAX_HISTORY);
     assert_eq!(history[0], 40);

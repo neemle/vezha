@@ -191,20 +191,10 @@ impl Checker {
             if held == Some(this) {
                 continue;
             }
-            let ok = match (held, this) {
-                (None, (NoticeKind::Alert, 0)) => true,
-                (Some((NoticeKind::Alert, 0)), (NoticeKind::Escalation, 1)) => steps >= 1,
-                (Some((NoticeKind::Escalation, a)), (NoticeKind::Escalation, b)) => {
-                    b == a + 1 && b <= steps
-                }
-                (Some((NoticeKind::Alert, 0)), (NoticeKind::Repeat, 1)) => steps == 0,
-                (Some((NoticeKind::Escalation, a)), (NoticeKind::Repeat, 1)) => a == steps,
-                (Some((NoticeKind::Repeat, a)), (NoticeKind::Repeat, b)) => {
-                    b == a + 1 && b <= REPEAT_CAP_OF_R1
-                }
-                _ => false,
-            };
-            assert!(ok, "stage {held:?} -> {this:?} on route {route}");
+            assert!(
+                may_follow(held, this, steps),
+                "stage {held:?} -> {this:?} on route {route}"
+            );
         }
     }
 
@@ -237,6 +227,55 @@ impl Checker {
     }
 }
 
+type Stage = (NoticeKind, u32);
+
+const ALERT_STAGE: Stage = (NoticeKind::Alert, 0);
+
+fn escalation_may_follow(prior: Stage, k: u32, steps: u32) -> bool {
+    let before = if k == 1 {
+        ALERT_STAGE
+    } else {
+        (NoticeKind::Escalation, k.wrapping_sub(1))
+    };
+    (1..=steps).contains(&k) && prior == before
+}
+
+fn repeat_may_follow(prior: Stage, n: u32, steps: u32) -> bool {
+    let first = if steps == 0 {
+        ALERT_STAGE
+    } else {
+        (NoticeKind::Escalation, steps)
+    };
+    n <= REPEAT_CAP_OF_R1
+        && (n == 1 && prior == first || prior == (NoticeKind::Repeat, n.wrapping_sub(1)))
+}
+
+fn may_follow(held: Option<Stage>, this: Stage, steps: u32) -> bool {
+    match (held, this) {
+        (None, stage) => stage == ALERT_STAGE,
+        (Some(prior), (NoticeKind::Escalation, k)) => escalation_may_follow(prior, k, steps),
+        (Some(prior), (NoticeKind::Repeat, n)) => repeat_may_follow(prior, n, steps),
+        _ => false,
+    }
+}
+
+fn check_groups(state: &PolicyState) {
+    for (group_key, group) in &state.groups {
+        assert!(!group.members.is_empty());
+        for member in &group.members {
+            let waits = |chain: &Chain| chain.waiting.as_deref() == Some(group_key.as_str());
+            let alert = state
+                .alerts
+                .get(member)
+                .expect("a member of a group is an open alert");
+            assert!(
+                alert.chains.iter().any(waits),
+                "a member that does not wait for its group"
+            );
+        }
+    }
+}
+
 pub(super) fn consistent(state: &PolicyState, open: &BTreeSet<String>) {
     let held: BTreeSet<String> = state.alerts.keys().cloned().collect();
     assert_eq!(&held, open, "the alerts of the state are the open ones");
@@ -254,10 +293,7 @@ pub(super) fn consistent(state: &PolicyState, open: &BTreeSet<String>) {
             assert!(alert.acked.is_none() || chain.due.is_none() && chain.waiting.is_none());
         }
     }
-    for group in state.groups.values() {
-        assert!(!group.members.is_empty());
-        assert!(group.members.iter().all(|m| state.alerts.contains_key(m)));
-    }
+    check_groups(state);
     for history in state.flaps.values() {
         assert!(history.len() <= MAX_HISTORY);
     }

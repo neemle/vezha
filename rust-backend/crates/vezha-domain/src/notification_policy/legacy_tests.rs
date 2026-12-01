@@ -216,6 +216,54 @@ fn a_breach_after_a_resolved_incident_fires_at_once() {
 }
 
 #[test]
+fn a_group_incident_closes_without_a_notice_and_still_holds_its_cooldown() {
+    let mut sim = Sim::new(PolicySet::legacy_group_cooldown(
+        300,
+        Target::Selection(id(51)),
+    ));
+    let group = key(77, "");
+    assert_eq!(sim.breach(0, &group, Severity::Critical).sends().len(), 1);
+    assert!(
+        sim.breach(100, &group, Severity::Critical)
+            .decisions
+            .is_empty()
+    );
+    let closed = sim.clear(301, &group);
+    assert!(closed.decisions.is_empty());
+    assert!(sim.clear(302, &group).decisions.is_empty());
+    assert!(
+        sim.state
+            .legacy
+            .values()
+            .all(|list| list.iter().all(|i| i.ended))
+    );
+    assert_eq!(sim.breach(303, &group, Severity::Critical).sends().len(), 1);
+    assert!(
+        sim.breach(400, &group, Severity::Critical)
+            .sends()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_rule_policy_and_a_group_policy_differ_only_in_the_notice_at_the_close() {
+    let rule = PolicySet::legacy_cooldown(300, ch(1));
+    let group = PolicySet::legacy_group_cooldown(300, ch(1));
+    let (Mode::LegacyCooldown(r), Mode::LegacyCooldown(g)) = (&rule.mode, &group.mode) else {
+        panic!("legacy policies");
+    };
+    assert_eq!((r.notify_resolved, g.notify_resolved), (true, false));
+    assert_eq!(
+        (r.cooldown_secs, r.target.clone()),
+        (g.cooldown_secs, g.target.clone())
+    );
+    assert_eq!(
+        (rule.routes.len(), rule.silences.len(), rule.flap),
+        (0, 0, None)
+    );
+}
+
+#[test]
 fn an_acknowledgement_is_unsupported_and_a_tick_is_nothing() {
     let mut sim = legacy(300);
     let k = key(10, "d");
@@ -252,6 +300,18 @@ fn ended_incidents_are_forgotten_after_a_day_and_the_state_stays_small() {
 }
 
 #[test]
+fn a_breach_forgets_the_old_ended_incidents_without_waiting_for_a_tick() {
+    let mut sim = legacy(60);
+    let k = key(10, "d");
+    for cycle in 0..3_000 {
+        sim.breach(cycle * 100, &k, Severity::Warning);
+        sim.clear(cycle * 100 + 61, &k);
+    }
+    let kept: usize = sim.state.legacy.values().map(Vec::len).sum();
+    assert!((860..=880).contains(&kept), "kept {kept}");
+}
+
+#[test]
 fn an_open_incident_is_never_forgotten() {
     let mut sim = legacy(300);
     let k = key(10, "d");
@@ -267,6 +327,7 @@ fn the_window_is_the_effective_cooldown_of_the_evaluator() {
         let cfg = LegacyCooldown {
             cooldown_secs: configured,
             target: ch(1),
+            notify_resolved: true,
         };
         assert_eq!(
             cfg.window_secs(),

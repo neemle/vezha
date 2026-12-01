@@ -137,6 +137,23 @@ fn a_malformed_window_covers_nothing() {
 }
 
 #[test]
+fn overlapping_windows_report_the_longest_time_left() {
+    let rec = recurring(0, vec![weekly(0, 600, 120), weekly(0, 660, 120)]);
+    for (offset, left) in [
+        (10 * 3_600 + 1_800, 5_400),
+        (11 * 3_600 + 1_800, 5_400),
+        (12 * 3_600 + 1_800, 1_800),
+    ] {
+        assert_eq!(
+            rec.remaining_at(MONDAY_EPOCH + offset),
+            Some(left),
+            "offset {offset}"
+        );
+    }
+    assert_eq!(rec.remaining_at(MONDAY_EPOCH + 13 * 3_600), None);
+}
+
+#[test]
 fn a_huge_duration_is_a_whole_week_and_never_overflows() {
     let rec = recurring(0, vec![weekly(2, 600, u32::MAX)]);
     for now in (0..2 * WEEK_SECS).step_by(7_919) {

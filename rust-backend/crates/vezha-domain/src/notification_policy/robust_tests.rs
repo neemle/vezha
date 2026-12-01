@@ -273,6 +273,19 @@ const GOLDEN_STATE: &str = concat!(
     "\"groups\":{},\"flaps\":{},\"legacy\":{}}"
 );
 
+const GOLDEN_LEGACY: &str = concat!(
+    "{\"mode\":{\"LegacyCooldown\":{\"cooldown_secs\":300,\"target\":{\"Selection\":\"ID\"},",
+    "\"notify_resolved\":true}},\"routes\":[],\"silences\":[],\"flap\":null}"
+);
+
+#[test]
+fn the_stored_form_of_the_legacy_policy_is_pinned() {
+    let text =
+        serde_json::to_string(&PolicySet::legacy_cooldown(300, Target::Selection(id(9)))).unwrap();
+    let expected = GOLDEN_LEGACY.replace("ID", &id(9).to_string());
+    assert_eq!(text, expected);
+}
+
 #[test]
 fn the_stored_form_of_a_state_after_one_breach_is_pinned() {
     let mut r = route(1, vec![ch(1)]);

@@ -869,6 +869,32 @@ fn a_group_that_loses_every_member_is_forgotten() {
 }
 
 #[test]
+fn a_group_whose_only_member_is_acknowledged_is_forgotten_at_once() {
+    let mut sim = Sim::new(grouped(60));
+    open_in(&mut sim, 0, 10, "prod");
+    let acked = sim.ack(5, &key(10, "d"));
+    assert!(sim.state.groups.is_empty());
+    assert_eq!(acked.next_wakeup, None);
+}
+
+#[test]
+fn a_group_whose_only_member_gets_worse_is_rebuilt_not_left_with_a_stale_member() {
+    let mut sim = Sim::new(grouped(60));
+    open_in(&mut sim, 0, 10, "prod");
+    let worse = sim.at(
+        5,
+        Event::Breach(alert_with(
+            &key(10, "d"),
+            Severity::Critical,
+            &[("env", "prod")],
+        )),
+    );
+    assert_eq!(sim.state.groups.len(), 1);
+    assert_eq!(sim.state.groups.values().next().unwrap().members.len(), 1);
+    assert_eq!(scheduled(&worse), vec![(ScheduledKind::Digest, 65)]);
+}
+
+#[test]
 fn an_acknowledged_alert_leaves_the_group_and_is_not_in_the_digest() {
     let mut sim = Sim::new(grouped(60));
     open_in(&mut sim, 0, 10, "prod");
@@ -1033,6 +1059,18 @@ fn the_flap_history_is_forgotten_when_it_ages_out() {
     sim.clear(10, &k);
     assert_eq!(sim.state.flaps[&k.dedupe_key()], vec![0, 10]);
     sim.tick(500);
+    assert!(sim.state.flaps.is_empty());
+}
+
+#[test]
+fn the_flap_history_is_dropped_when_the_detector_is_switched_off() {
+    let mut sim = Sim::new(flapping(100_000, 5));
+    let k = key(10, "d");
+    sim.breach(0, &k, Severity::Warning);
+    sim.clear(10, &k);
+    assert_eq!(sim.state.flaps.len(), 1);
+    sim.policy.flap = None;
+    sim.tick(20);
     assert!(sim.state.flaps.is_empty());
 }
 

@@ -23,6 +23,9 @@ use std::collections::BTreeMap;
 pub struct LegacyCooldown {
     pub cooldown_secs: i32,
     pub target: Target,
+    /// Whether closing an incident notifies. Today a RULE incident does and a GROUP incident does not (the resolve
+    /// path asks the rule row, and a group incident has none), so the group policy sets this to false.
+    pub notify_resolved: bool,
 }
 
 /// One incident of an alert key, as far as the cooldown needs to know it.
@@ -141,6 +144,7 @@ fn clear(
     resolved.sort_by_key(|incident| incident.started_at);
     resolved
         .iter()
+        .filter(|_| cfg.notify_resolved)
         .map(|incident| cfg.notice(NoticeKind::Clear, key, incident))
         .collect()
 }

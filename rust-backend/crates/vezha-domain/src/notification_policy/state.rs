@@ -38,13 +38,23 @@ impl PolicySet {
         }
     }
 
-    /// The `legacy_cooldown` policy: what the evaluator does today for a rule or group with `cooldown_secs`, sending to
-    /// `target`.
+    /// The `legacy_cooldown` policy of a RULE: what the evaluator does today, sending to `target`, with a notice
+    /// when an incident closes.
     pub fn legacy_cooldown(cooldown_secs: i32, target: Target) -> Self {
+        Self::legacy(cooldown_secs, target, true)
+    }
+
+    /// The `legacy_cooldown` policy of an AND-GROUP: the same, and no notice when an incident closes (as today).
+    pub fn legacy_group_cooldown(cooldown_secs: i32, target: Target) -> Self {
+        Self::legacy(cooldown_secs, target, false)
+    }
+
+    fn legacy(cooldown_secs: i32, target: Target, notify_resolved: bool) -> Self {
         PolicySet {
             mode: Mode::LegacyCooldown(LegacyCooldown {
                 cooldown_secs,
                 target,
+                notify_resolved,
             }),
             routes: Vec::new(),
             silences: Vec::new(),

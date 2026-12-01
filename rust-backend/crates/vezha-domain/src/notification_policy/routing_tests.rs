@@ -91,10 +91,9 @@ fn specificity_ranks_server_over_rule_over_cluster_over_labels() {
     assert!(server > rule && rule > cluster && cluster > labels && labels > 0);
     assert_eq!(Scope::default().specificity(), 0);
     let two = one(|s| {
-        s.labels = vec![
-            matcher("a", LabelOp::Present),
-            matcher("b", LabelOp::Present),
-        ]
+        s.labels = (0..2)
+            .map(|i| matcher(&format!("l{i}"), LabelOp::Present))
+            .collect()
     });
     assert_eq!(two, 2);
     let capped = one(|s| {
@@ -103,6 +102,7 @@ fn specificity_ranks_server_over_rule_over_cluster_over_labels() {
             .collect()
     });
     assert_eq!(capped, 9_999);
+    assert!(cluster > capped && rule > cluster + capped && server > rule + cluster + capped);
 }
 
 #[test]
