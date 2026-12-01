@@ -1,7 +1,7 @@
 //! The `legacy_cooldown` policy: what the alert evaluator (`alert_eval.rs`, VEZHA-110, 113, 133) does today, pinned.
 //!
 //! Today an incident is opened for an alert key unless an incident of that key started less than the window ago
-//! (`started_at > NOW() - window`, whatever became of it), where the window is `effective_cooldown_secs` (the configured
+//! (`started_at > NOW() - window`, whatever became of it), where the window is `effective_cooldown_secs` (the
 //! cooldown, at least 60 s). A breach that goes on past the window opens a NEW incident and notifies again; there is no
 //! escalation, no acknowledgement and no silence. A clear closes every open incident of the key that is strictly older
 //! than the window (`age > window`), one notice each, and leaves the younger ones open for a later clear. A change of

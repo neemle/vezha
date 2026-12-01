@@ -178,8 +178,7 @@ fn a_full_tie_goes_to_the_smaller_id_whatever_the_input_order() {
     }
 }
 
-#[test]
-fn every_permutation_of_the_routes_selects_the_same_list() {
+fn four_routes() -> [Route; 4] {
     let mut r1 = route(1, vec![ch(1)]);
     r1.continue_matching = true;
     r1.priority = 2;
@@ -192,7 +191,12 @@ fn every_permutation_of_the_routes_selects_the_same_list() {
     r3.continue_matching = true;
     let mut r4 = route(4, vec![ch(4)]);
     r4.priority = 5;
-    let all = [r1, r2, r3, r4];
+    [r1, r2, r3, r4]
+}
+
+#[test]
+fn every_permutation_of_the_routes_selects_the_same_list() {
+    let all = four_routes();
     let expected = picked(&all, Severity::Critical);
     assert_eq!(expected, vec![id(3), id(2), id(1), id(4)]);
     let mut count = 0;

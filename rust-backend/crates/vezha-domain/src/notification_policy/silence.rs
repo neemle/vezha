@@ -2,13 +2,14 @@
 //!
 //! A silence covers an alert at `now` when `start <= now < end` (an `end <= start` silence covers nothing), its scope
 //! matches the alert and, if it recurs, `now` falls in one of its weekly windows. The windows of one silence are
-//! united. Several silences that cover one alert are united too: the one REPORTED is the oldest (`created_at`, then id),
+//! united. Several silences that cover one alert are united too: the one REPORTED is the oldest (`created_at`, id),
 //! and coverage lasts until the earliest end among the covering ones (the caller looks again then).
 //!
 //! The week is Monday-first and exactly 7 x 86 400 seconds long: a window is a start (weekday and minute of the local
 //! day) and a duration, it may run past midnight and past the end of the week, and the timezone is a fixed offset from
-//! UTC (no zone database, so no daylight saving: a leap day is a day like any other). A window with a weekday above 6, a
-//! start minute of 1 440 or more or a zero duration covers nothing, so a malformed window never silences.
+//! UTC (no zone database, so no daylight saving: a leap day is a day like any other). A window with a weekday
+//! above 6, a start minute of 1 440 or more or a zero duration covers nothing, so a malformed window never
+//! silences.
 use super::routing::Scope;
 use super::types::{AlertKey, Secs};
 use serde::{Deserialize, Serialize};

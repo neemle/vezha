@@ -1,5 +1,5 @@
-//! Silencing: the window arithmetic of a recurring silence (fixed offsets, week boundaries, midnight, leap days, extremes),
-//! the bounds of one silence and the union of several.
+//! Silencing: the window arithmetic of a recurring silence (fixed offsets, week boundaries, midnight, leap days,
+//! extremes), the bounds of one silence and the union of several.
 use super::fixtures_tests::*;
 use super::*;
 use std::collections::BTreeMap;
@@ -194,25 +194,26 @@ fn the_window_arithmetic_agrees_with_an_interval_model_over_a_year_of_samples() 
         let rec = recurring(offset, windows.clone());
         for _ in 0..3_000 {
             let now = LEAP_DAY_2024 - 200 * DAY_SECS + rng.below(400 * DAY_SECS as u64) as i64;
-            assert_eq!(
-                covered(&rec, now),
-                interval_model(offset, &windows, now),
-                "offset {offset} now {now}"
-            );
+            let model = interval_model(offset, &windows, now);
+            assert_eq!(covered(&rec, now), model, "offset {offset} now {now}");
         }
-        for edge in [
-            0,
-            1_800,
-            2 * DAY_SECS + 1_439 * 60,
-            2 * DAY_SECS + 1_439 * 60 + 120,
-        ] {
-            let now = MONDAY_EPOCH + 100 * WEEK_SECS - i64::from(offset) + edge;
-            for delta in [-1, 0, 1] {
-                assert_eq!(
-                    covered(&rec, now + delta),
-                    interval_model(offset, &windows, now + delta)
-                );
-            }
+        agree_around_the_edges(&rec, offset, &windows);
+    }
+}
+
+fn agree_around_the_edges(rec: &Recurrence, offset: i32, windows: &[WeeklyWindow]) {
+    for edge in [
+        0,
+        1_800,
+        2 * DAY_SECS + 1_439 * 60,
+        2 * DAY_SECS + 1_439 * 60 + 120,
+    ] {
+        let now = MONDAY_EPOCH + 100 * WEEK_SECS - i64::from(offset) + edge;
+        for delta in [-1, 0, 1] {
+            assert_eq!(
+                covered(rec, now + delta),
+                interval_model(offset, windows, now + delta)
+            );
         }
     }
 }
@@ -304,34 +305,19 @@ fn several_silences_are_united_the_oldest_is_reported_and_coverage_ends_with_the
     newer.created_at = 20;
     let mut same_age_small_id = silence(1, 0, 700);
     same_age_small_id.created_at = 10;
-    let none = coverage(&[], &key(1, "d"), &BTreeMap::new(), 5);
-    assert_eq!(none, None);
-    let all = [old.clone(), newer.clone(), same_age_small_id.clone()];
-    let got = coverage(&all, &key(1, "d"), &BTreeMap::new(), 5).unwrap();
-    assert_eq!(
-        got,
-        Coverage {
-            silence: id(1),
-            until: 400
-        }
-    );
-    let later = coverage(&all, &key(1, "d"), &BTreeMap::new(), 500).unwrap();
-    assert_eq!(
-        later,
-        Coverage {
-            silence: id(1),
-            until: 700
-        }
-    );
-    let last = coverage(&all, &key(1, "d"), &BTreeMap::new(), 800).unwrap();
-    assert_eq!(
-        last,
-        Coverage {
-            silence: id(5),
-            until: 900
-        }
-    );
-    assert_eq!(coverage(&all, &key(1, "d"), &BTreeMap::new(), 900), None);
+    let all = [old, newer, same_age_small_id];
+    let at = |now: Secs| coverage(&all, &key(1, "d"), &BTreeMap::new(), now);
+    assert_eq!(coverage(&[], &key(1, "d"), &BTreeMap::new(), 5), None);
+    let cover = |n: u128, until: Secs| {
+        Some(Coverage {
+            silence: id(n),
+            until,
+        })
+    };
+    assert_eq!(at(5), cover(1, 400));
+    assert_eq!(at(500), cover(1, 700));
+    assert_eq!(at(800), cover(5, 900));
+    assert_eq!(at(900), None);
 }
 
 #[test]

@@ -30,7 +30,7 @@ pub enum Role {
 }
 
 /// Whom a notice goes to. The engine never resolves a target: the dispatcher turns a role into the verified channels
-/// of the members that hold it, and a selection into the channels the rule or group lists (as the evaluator does today).
+/// of the members that hold it, and a selection into the channels the rule or group lists (as the evaluator does).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Target {
     Channel(Uuid),
@@ -85,7 +85,7 @@ pub enum Event {
 }
 
 /// Which notice a send, a schedule or a suppression is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NoticeKind {
     Alert,
     Escalation,

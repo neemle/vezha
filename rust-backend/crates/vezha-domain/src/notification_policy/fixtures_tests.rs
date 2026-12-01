@@ -107,7 +107,8 @@ impl Sim {
     }
 
     pub fn at(&mut self, now: Secs, event: Event) -> Outcome {
-        let (outcome, state) = evaluate(&self.policy, &self.state, &event, now);
+        let held = std::mem::take(&mut self.state);
+        let (outcome, state) = evaluate_owned(&self.policy, held, &event, now);
         self.state = state;
         self.history.push((now, event, outcome.clone()));
         outcome
@@ -162,5 +163,13 @@ impl Lcg {
 
     pub fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
+    }
+}
+
+pub(super) fn random_severity(rng: &mut Lcg) -> Severity {
+    if rng.below(2) == 0 {
+        Severity::Warning
+    } else {
+        Severity::Critical
     }
 }

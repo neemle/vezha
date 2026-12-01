@@ -72,22 +72,22 @@ fn the_end_of_flapping_holds_for_every_history_of_a_small_grid() {
     for a in 0..6i64 {
         for b in a..6 {
             for d in b..6 {
-                let history = [a * 20, b * 20, d * 20];
-                for now in [d * 20, d * 20 + 10, d * 20 + 49] {
-                    let flapping = is_flapping(&history, &c, now);
-                    match flapping_ends_at(&history, &c, now) {
-                        None => assert!(!flapping),
-                        Some(end) => {
-                            assert!(flapping && end > now);
-                            assert!(
-                                is_flapping(&history, &c, end - 1)
-                                    && !is_flapping(&history, &c, end)
-                            );
-                        }
-                    }
-                }
+                check_the_end(&[a * 20, b * 20, d * 20], &c);
             }
         }
+    }
+}
+
+fn check_the_end(history: &[i64; 3], c: &FlapConfig) {
+    let last = history[2];
+    for now in [last, last + 10, last + 49] {
+        let flapping = is_flapping(history, c, now);
+        let Some(end) = flapping_ends_at(history, c, now) else {
+            assert!(!flapping);
+            continue;
+        };
+        assert!(flapping && end > now);
+        assert!(is_flapping(history, c, end - 1) && !is_flapping(history, c, end));
     }
 }
 

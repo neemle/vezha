@@ -1,6 +1,6 @@
 //! The timed part of the engine: sending the stage of a chain that is due, joining and flushing groups.
 //!
-//! A chain is one route's progress for one alert. Stage 0 is the route's recipients, stage k the targets of step k, then
+//! A chain is one route's progress for one alert. Stage 0 is the route's recipients, stage k the targets of step k,
 //! the repeats. A stage is sent at most once per evaluation of a chain except for zero delays, which go out in order in
 //! the same evaluation; a stage is never skipped and each later one is due its delay after the previous one was SENT.
 use super::routing::Route;
@@ -48,7 +48,14 @@ fn next_due(route: &Route, sent: u32, repeats: u32, now: Secs) -> Option<(Secs, 
 /// Walks every chain of every alert and sends what is due and not held back.
 pub(super) fn advance_all(ctx: &mut Ctx<'_>) {
     flush_groups(ctx);
-    let keys: Vec<String> = ctx.state.alerts.keys().cloned().collect();
+    let now = ctx.now;
+    let keys: Vec<String> = ctx
+        .state
+        .alerts
+        .iter()
+        .filter(|(_, alert)| alert.chains.iter().any(|chain| is_due(chain, now)))
+        .map(|(key, _)| key.clone())
+        .collect();
     for key in keys {
         let Some(mut alert) = ctx.state.alerts.remove(&key) else {
             continue;
@@ -225,26 +232,7 @@ fn group_key(route: &Route, alert: &AlertState) -> String {
 
 fn join_group(ctx: &mut Ctx<'_>, alert: &mut AlertState, index: usize, route: &Route) {
     let key = group_key(route, alert);
-    let wait = route
-        .grouping
-        .as_ref()
-        .map_or(0, |grouping| grouping.wait_secs);
-    let now = ctx.now;
-    let member = alert.key.dedupe_key();
-    let group = ctx
-        .state
-        .groups
-        .entry(key.clone())
-        .or_insert_with(|| GroupState {
-            route: route.id,
-            opened_at: now,
-            flush_at: now.saturating_add(wait),
-            members: Vec::new(),
-        });
-    let opened = group.members.is_empty();
-    group.members.push(member);
-    let at = group.flush_at;
-    if opened {
+    if let Some(at) = add_member(ctx, route, &key, alert.key.dedupe_key()) {
         ctx.out.push(Decision::Schedule(Scheduled {
             keys: vec![alert.key.clone()],
             what: ScheduledKind::Digest,
@@ -253,6 +241,28 @@ fn join_group(ctx: &mut Ctx<'_>, alert: &mut AlertState, index: usize, route: &R
     }
     alert.chains[index].waiting = Some(key);
     alert.chains[index].due = None;
+}
+
+/// Adds the member to the group (opening it if need be); the flush time when this member opened it.
+fn add_member(ctx: &mut Ctx<'_>, route: &Route, key: &str, member: String) -> Option<Secs> {
+    let wait = route
+        .grouping
+        .as_ref()
+        .map_or(0, |grouping| grouping.wait_secs);
+    let now = ctx.now;
+    let group = ctx
+        .state
+        .groups
+        .entry(key.to_string())
+        .or_insert_with(|| GroupState {
+            route: route.id,
+            opened_at: now,
+            flush_at: now.saturating_add(wait),
+            members: Vec::new(),
+        });
+    let opened = group.members.is_empty();
+    group.members.push(member);
+    opened.then_some(group.flush_at)
 }
 
 /// Takes the alerts of a due group out of the state, in member order.
@@ -335,6 +345,15 @@ fn send_digests(
         ctx.out
             .push(Decision::Send(digest_notice(route, &picked, target)));
     }
+    mark_digested(ctx, route, members, ready);
+}
+
+fn mark_digested(
+    ctx: &mut Ctx<'_>,
+    route: &Route,
+    members: &mut [AlertState],
+    ready: &[(usize, usize)],
+) {
     for (position, index) in ready {
         let member = &mut members[*position];
         for target in member.chains[*index].initial.clone() {

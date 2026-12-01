@@ -1,7 +1,7 @@
 //! Characterization of today's cooldown behaviour (`legacy_cooldown`). The expected values are literals taken from the
 //! evaluator's rules (`alert_eval.rs`: `in_cooldown`, `fire_incident`, `resolve_stale_incidents`, VEZHA-110, 113, 133),
-//! and the differential runs the policy against a model written the way the evaluator's queries read: a list of incident
-//! rows, a check "some row started after now minus the window", a closing of the rows older than the window.
+//! and the differential runs the policy against a model written the way the evaluator's queries read: a list of
+//! incident rows, a check "some row started after now minus the window", a closing of the rows older than the window.
 use super::fixtures_tests::*;
 use super::*;
 
@@ -329,41 +329,39 @@ impl Rows {
     }
 }
 
-#[test]
-fn the_policy_agrees_with_the_row_model_on_seeded_streams() {
-    let mut compared = 0;
-    for seed in 0..300u64 {
-        let mut rng = Lcg(seed);
-        let cooldown = [1, 60, 100, 300, 1_000, 5_000][rng.below(6) as usize];
-        let mut sim = legacy(cooldown);
-        let mut model = Rows {
-            rows: Vec::new(),
-            window: i64::from(crate::alerting::effective_cooldown_secs(cooldown)),
-        };
-        let k = key(10, "d");
-        let mut now = 0i64;
-        for _ in 0..80 {
-            now += rng.below(700) as i64;
-            if rng.below(3) == 0 {
-                let closed: Vec<i64> = sim
-                    .clear(now, &k)
-                    .sends()
-                    .iter()
-                    .map(|n| n.opened_at)
-                    .collect();
-                assert_eq!(closed, model.clear(now), "seed {seed} clear at {now}");
-            } else {
-                let severity = if rng.below(2) == 0 {
-                    Severity::Warning
-                } else {
-                    Severity::Critical
-                };
-                let fired = !sim.breach(now, &k, severity).sends().is_empty();
-                assert_eq!(fired, model.breach(now), "seed {seed} breach at {now}");
-            }
-            compared += 1;
+fn compare_with_the_rows(seed: u64) -> usize {
+    let mut rng = Lcg(seed);
+    let cooldown = [1, 60, 100, 300, 1_000, 5_000][rng.below(6) as usize];
+    let mut sim = legacy(cooldown);
+    let window = i64::from(crate::alerting::effective_cooldown_secs(cooldown));
+    let mut model = Rows {
+        rows: Vec::new(),
+        window,
+    };
+    let k = key(10, "d");
+    let mut now = 0i64;
+    for _ in 0..80 {
+        now += rng.below(700) as i64;
+        if rng.below(3) == 0 {
+            let closed: Vec<i64> = sim
+                .clear(now, &k)
+                .sends()
+                .iter()
+                .map(|n| n.opened_at)
+                .collect();
+            assert_eq!(closed, model.clear(now), "seed {seed} clear at {now}");
+        } else {
+            let severity = random_severity(&mut rng);
+            let fired = !sim.breach(now, &k, severity).sends().is_empty();
+            assert_eq!(fired, model.breach(now), "seed {seed} breach at {now}");
         }
     }
+    80
+}
+
+#[test]
+fn the_policy_agrees_with_the_row_model_on_seeded_streams() {
+    let compared: usize = (0..300u64).map(compare_with_the_rows).sum();
     assert_eq!(compared, 300 * 80);
 }
 

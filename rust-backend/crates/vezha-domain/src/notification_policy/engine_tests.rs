@@ -532,28 +532,12 @@ fn a_continuing_route_adds_its_chain_and_a_target_is_notified_once() {
     let mut sim = Sim::new(PolicySet::routed(vec![second, first]));
     let k = key(10, "d");
     let out = sim.breach(0, &k, Severity::Warning);
-    assert_eq!(
-        stages(&out),
-        vec![
-            (NoticeKind::Alert, 0, ch(1)),
-            (NoticeKind::Alert, 0, ch(2)),
-            (NoticeKind::Alert, 0, ch(3))
-        ]
-    );
-    assert_eq!(
-        out.sends().iter().map(|n| n.route).collect::<Vec<_>>(),
-        vec![Some(id(1)), Some(id(1)), Some(id(2))]
-    );
+    let alert = |n: u128| (NoticeKind::Alert, 0, ch(n));
+    assert_eq!(stages(&out), vec![alert(1), alert(2), alert(3)]);
+    let routes: Vec<_> = out.sends().iter().map(|n| n.route).collect();
+    assert_eq!(routes, vec![Some(id(1)), Some(id(1)), Some(id(2))]);
     let cleared = sim.clear(10, &k);
-    assert_eq!(cleared.sends().len(), 3);
-    assert_eq!(
-        cleared
-            .sends()
-            .iter()
-            .map(|n| n.target.clone())
-            .collect::<Vec<_>>(),
-        vec![ch(1), ch(2), ch(3)]
-    );
+    assert_eq!(send_targets(&cleared), vec![ch(1), ch(2), ch(3)]);
 }
 
 #[test]
@@ -658,50 +642,22 @@ fn a_silence_scoped_by_label_leaves_other_alerts_alone() {
 
 #[test]
 fn a_silence_scoped_to_a_server_a_rule_or_a_cluster_covers_only_that() {
-    for (scope, covered) in [
-        (
-            Scope {
-                server: Some(id(2)),
-                ..Scope::default()
-            },
-            true,
-        ),
-        (
-            Scope {
-                server: Some(id(3)),
-                ..Scope::default()
-            },
-            false,
-        ),
-        (
-            Scope {
-                rule: Some(id(10)),
-                ..Scope::default()
-            },
-            true,
-        ),
-        (
-            Scope {
-                rule: Some(id(11)),
-                ..Scope::default()
-            },
-            false,
-        ),
-        (
-            Scope {
-                cluster: Some(id(1)),
-                ..Scope::default()
-            },
-            true,
-        ),
-        (
-            Scope {
-                cluster: Some(id(9)),
-                ..Scope::default()
-            },
-            false,
-        ),
-    ] {
+    type ScopeRow = (Option<u128>, Option<u128>, Option<u128>, bool);
+    let table: [ScopeRow; 6] = [
+        (None, Some(2), None, true),
+        (None, Some(3), None, false),
+        (None, None, Some(10), true),
+        (None, None, Some(11), false),
+        (Some(1), None, None, true),
+        (Some(9), None, None, false),
+    ];
+    for (cluster, server, rule, covered) in table {
+        let scope = Scope {
+            cluster: cluster.map(id),
+            server: server.map(id),
+            rule: rule.map(id),
+            labels: Vec::new(),
+        };
         let mut policy = PolicySet::routed(vec![route(1, vec![ch(1)])]);
         let mut s = silence(7, 0, 1_000);
         s.scope = scope.clone();
@@ -930,14 +886,7 @@ fn a_member_silenced_at_the_flush_goes_out_alone_when_the_silence_ends() {
     policy.silences.push(s);
     let mut sim = Sim::new(policy);
     open_in(&mut sim, 0, 10, "prod");
-    sim.at(
-        1,
-        Event::Breach(alert_with(
-            &key(11, "d"),
-            Severity::Warning,
-            &[("env", "prod")],
-        )),
-    );
+    open_in(&mut sim, 1, 11, "prod");
     let flush = sim.tick(60);
     assert_eq!(flush.sends().len(), 1);
     assert_eq!(flush.sends()[0].keys, vec![key(10, "d")]);
@@ -1158,33 +1107,28 @@ fn the_state_after_every_step_of_a_busy_scenario_survives_json() {
     policy.silences.push(silence(7, 100, 200));
     let mut sim = Sim::new(policy);
     let k = key(10, "d");
+    let by = AckSource::Channel(id(3));
     let steps: Vec<(i64, Event)> = vec![
         (0, breach(&k, Severity::Warning)),
         (150, Event::Tick),
         (300, Event::Tick),
-        (
-            310,
-            Event::Ack {
-                key: k.clone(),
-                by: AckSource::Channel(id(3)),
-            },
-        ),
+        (310, Event::Ack { key: k.clone(), by }),
         (320, breach(&key(11, "x"), Severity::Critical)),
         (900, Event::Clear(k.clone())),
     ];
     for (t, event) in steps {
-        sim.at(t, event);
-        let text = serde_json::to_string(&sim.state).unwrap();
-        assert_eq!(
-            serde_json::from_str::<PolicyState>(&text).unwrap(),
-            sim.state
-        );
-        let outcome_text = serde_json::to_string(&sim.history.last().unwrap().2).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Outcome>(&outcome_text).unwrap(),
-            sim.history.last().unwrap().2
-        );
+        let outcome = sim.at(t, event);
+        survives_json(&sim.state);
+        survives_json(&outcome);
     }
+}
+
+fn survives_json<T>(value: &T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let text = serde_json::to_string(value).unwrap();
+    assert_eq!(&serde_json::from_str::<T>(&text).unwrap(), value);
 }
 
 #[test]

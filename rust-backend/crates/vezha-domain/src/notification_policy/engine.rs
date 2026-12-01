@@ -25,10 +25,20 @@ pub fn evaluate(
     event: &Event,
     now: Secs,
 ) -> (Outcome, PolicyState) {
+    evaluate_owned(policy, state.clone(), event, now)
+}
+
+/// [`evaluate`] for a caller that is done with the old state: it is moved, not copied.
+pub fn evaluate_owned(
+    policy: &PolicySet,
+    state: PolicyState,
+    event: &Event,
+    now: Secs,
+) -> (Outcome, PolicyState) {
     let mut ctx = Ctx {
         policy,
         now,
-        state: state.clone(),
+        state,
         out: Vec::new(),
     };
     match &policy.mode {
