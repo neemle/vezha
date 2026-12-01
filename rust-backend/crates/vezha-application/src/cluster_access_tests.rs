@@ -1,0 +1,508 @@
+//! The cluster access port (VEZHA-35 PG2b): the contract suite on the double, the "not wired" answers, the scripted failure of the
+//! double, the registry the directory shares with it, and (the part that matters) proof that the contract suite turns RED against an
+//! implementation that breaks a line of it: a role of the wrong user or cluster, a stale standing, a member row that outlives its
+//! cluster, a grant that is nobody's, a missing legacy table that is an error, an answer handed to the wrong caller of a crowd.
+
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use uuid::Uuid;
+use vezha_domain::access::{OwnerStanding, OwnerState};
+
+use crate::cluster_access::{ClusterAccess, ClusterOwner};
+use crate::clusters::ClusterDirectory;
+use crate::testing::{
+    AccessFixture, ClusterFixture, Doubles, FavoritesFixture, InMemoryClusters, ManualClock,
+    block_on, port_contract_cluster_access,
+};
+use crate::{NotWired, Ports, RepoError};
+
+fn panic_text(run: impl FnOnce()) -> Option<String> {
+    let caught = catch_unwind(AssertUnwindSafe(run)).err()?;
+    let text = caught
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| caught.downcast_ref::<&str>().map(|s| (*s).to_string()));
+    Some(text.unwrap_or_default())
+}
+
+#[test]
+fn the_contract_passes_on_the_double_and_on_the_double_behind_ports() {
+    let clusters = InMemoryClusters::new();
+    block_on(port_contract_cluster_access(&clusters, &clusters));
+    let doubles = Doubles::new();
+    let ports = doubles.ports();
+    block_on(port_contract_cluster_access(
+        ports.cluster_access.as_ref(),
+        doubles.clusters.as_ref(),
+    ));
+}
+
+#[test]
+fn the_unwired_port_names_itself_and_the_operation() {
+    let ports = Ports::unwired(Arc::new(ManualClock::at_unix(0)));
+    let wired = |operation| {
+        RepoError::NotWired(NotWired {
+            port: "cluster_access",
+            operation,
+        })
+    };
+    assert_eq!(
+        block_on(ports.cluster_access.owner(Uuid::nil())),
+        Err(wired("owner"))
+    );
+    assert_eq!(
+        block_on(ports.cluster_access.member_role(Uuid::nil(), Uuid::nil())),
+        Err(wired("member_role"))
+    );
+    assert_eq!(
+        block_on(ports.cluster_access.holds_grant(Uuid::nil(), Uuid::nil())),
+        Err(wired("holds_grant"))
+    );
+}
+
+#[test]
+fn a_scripted_failure_fails_every_call_and_changes_nothing() {
+    let clusters = InMemoryClusters::new();
+    block_on(async {
+        let owner = clusters.user().await;
+        let cluster = clusters.cluster(owner).await;
+        clusters.set_member(cluster, owner, "Admin");
+        clusters.set_grants_table(true);
+        clusters.grant(cluster, owner);
+        clusters.fail_with(Some(RepoError::Unavailable("down".into())));
+        assert!(matches!(
+            ClusterAccess::owner(&clusters, cluster).await,
+            Err(RepoError::Unavailable(_))
+        ));
+        assert!(matches!(
+            clusters.member_role(cluster, owner).await,
+            Err(RepoError::Unavailable(_))
+        ));
+        assert!(matches!(
+            clusters.holds_grant(cluster, owner).await,
+            Err(RepoError::Unavailable(_))
+        ));
+        clusters.fail_with(None);
+        assert_eq!(
+            ClusterAccess::owner(&clusters, cluster)
+                .await
+                .unwrap()
+                .map(|o| o.id),
+            Some(owner)
+        );
+        assert_eq!(
+            clusters
+                .member_role(cluster, owner)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Admin")
+        );
+        assert_eq!(clusters.holds_grant(cluster, owner).await, Ok(true));
+    });
+}
+
+/// One registry, three ports: the directory and the access port read the SAME clusters. A cluster the directory has is a cluster the
+/// access port has, with the same owner, and a cluster that is gone is gone for both.
+#[test]
+fn the_directory_and_the_access_port_share_their_clusters() {
+    let doubles = Doubles::new();
+    block_on(async {
+        let owner = doubles.clusters.user().await;
+        let cluster = doubles.clusters.cluster(owner).await;
+        assert_eq!(
+            ClusterDirectory::owner(doubles.clusters.as_ref(), cluster).await,
+            Ok(Some(owner))
+        );
+        assert_eq!(
+            ClusterAccess::owner(doubles.clusters.as_ref(), cluster)
+                .await
+                .unwrap(),
+            Some(ClusterOwner {
+                id: owner,
+                standing: OwnerStanding {
+                    state: OwnerState::Active,
+                    is_admin: false
+                }
+            })
+        );
+        doubles.clusters.set_standing(owner, OwnerState::Deleted);
+        assert_eq!(
+            ClusterAccess::owner(doubles.clusters.as_ref(), cluster)
+                .await
+                .unwrap()
+                .unwrap()
+                .standing
+                .state,
+            OwnerState::Deleted,
+            "the mark is the account's: every cluster of the owner reads it"
+        );
+        // the favourites double reads the same registry: the favourites fixture's cluster is the directory's
+        let other = doubles.favorites.cluster(owner).await;
+        assert_eq!(
+            ClusterAccess::owner(doubles.clusters.as_ref(), other)
+                .await
+                .unwrap()
+                .map(|o| o.id),
+            Some(owner)
+        );
+        doubles.clusters.remove(cluster);
+        assert_eq!(
+            ClusterDirectory::owner(doubles.clusters.as_ref(), cluster).await,
+            Ok(None)
+        );
+        assert_eq!(
+            ClusterAccess::owner(doubles.clusters.as_ref(), cluster)
+                .await
+                .unwrap(),
+            None
+        );
+    });
+}
+
+/// A grants table that is dropped and made again is EMPTY (a real table is), and a row cannot be added to a table that is not there.
+#[test]
+fn the_legacy_table_of_the_double_behaves_like_a_table() {
+    let clusters = InMemoryClusters::new();
+    block_on(async {
+        let (owner, holder) = (clusters.user().await, clusters.user().await);
+        let cluster = clusters.cluster(owner).await;
+        assert_eq!(clusters.holds_grant(cluster, holder).await, Ok(false));
+        clusters.set_grants_table(true);
+        clusters.grant(cluster, holder);
+        assert_eq!(clusters.holds_grant(cluster, holder).await, Ok(true));
+        clusters.set_grants_table(false);
+        assert_eq!(clusters.holds_grant(cluster, holder).await, Ok(false));
+        clusters.set_grants_table(true);
+        assert_eq!(
+            clusters.holds_grant(cluster, holder).await,
+            Ok(false),
+            "the table made again is empty"
+        );
+    });
+    let panicked = panic_text(|| {
+        let clusters = InMemoryClusters::new();
+        clusters.grant(Uuid::nil(), Uuid::nil());
+    });
+    assert!(panicked.is_some_and(|t| t.contains("not there")));
+}
+
+// -- the contract turns red on a broken implementation ------------------------------------------------------------------------
+
+/// What the broken implementation gets wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flaw {
+    /// The owner is the cluster's id.
+    OwnerIsTheCluster,
+    /// A cluster that is not there has an owner.
+    UnknownHasAnOwner,
+    /// The standing is remembered from the first read.
+    StandingIsRemembered,
+    /// The standing of the MEMBER hides the cluster (the wrong account is read).
+    MembersMarksCount,
+    /// Every account is active whatever its marks.
+    AlwaysActive,
+    /// A role of any cluster is a role of every cluster.
+    RoleIgnoresTheCluster,
+    /// The owner has a member row of "Admin".
+    OwnerIsAMember,
+    /// The role is folded to the case the application writes it in.
+    RoleIsFolded,
+    /// A member row outlives the deletion of its cluster.
+    MemberRowsSurviveTheCluster,
+    /// A user with no row has the role of "Viewer".
+    EveryoneIsAViewer,
+    /// A grant of one holder is every user's.
+    GrantsAreEveryones,
+    /// A deployment without the legacy table is an error.
+    MissingTableIsAnError,
+    /// A grant outlives its table.
+    GrantsSurviveTheTable,
+    /// A grant of one cluster is the holder's on every cluster.
+    GrantIgnoresTheCluster,
+    /// In a crowd the answers go to the next caller.
+    CrowdMixesAnswers,
+}
+
+struct Flawed {
+    inner: InMemoryClusters,
+    flaw: Flaw,
+    /// cluster -> the standing the first read gave
+    first_standing: Mutex<HashMap<Uuid, OwnerState>>,
+    /// the clusters the fixture removed (and the member rows they had)
+    removed: Mutex<Vec<Uuid>>,
+    /// every member row ever set
+    ever: Mutex<HashMap<(Uuid, Uuid), String>>,
+    /// every grant ever made, kept past the table
+    grants_ever: Mutex<Vec<(Uuid, Uuid)>>,
+    /// the members whose account is marked (for `MembersMarksCount`)
+    marked_members: Mutex<Vec<Uuid>>,
+    /// the owners of the clusters
+    owners: Mutex<HashMap<Uuid, Uuid>>,
+    table: Mutex<bool>,
+    slot: Mutex<Option<(Uuid, Uuid)>>,
+}
+
+impl Flawed {
+    fn new(flaw: Flaw) -> Self {
+        Flawed {
+            inner: InMemoryClusters::new(),
+            flaw,
+            first_standing: Mutex::default(),
+            removed: Mutex::default(),
+            ever: Mutex::default(),
+            grants_ever: Mutex::default(),
+            marked_members: Mutex::default(),
+            owners: Mutex::default(),
+            table: Mutex::new(false),
+            slot: Mutex::default(),
+        }
+    }
+
+    fn is(&self, flaw: Flaw) -> bool {
+        self.flaw == flaw
+    }
+}
+
+#[async_trait]
+impl ClusterAccess for Flawed {
+    async fn owner(&self, cluster: Uuid) -> Result<Option<ClusterOwner>, RepoError> {
+        let found = ClusterAccess::owner(&self.inner, cluster).await?;
+        match (self.flaw, found) {
+            (Flaw::UnknownHasAnOwner, None) => Ok(Some(ClusterOwner {
+                id: Uuid::nil(),
+                standing: OwnerStanding {
+                    state: OwnerState::Active,
+                    is_admin: false,
+                },
+            })),
+            (Flaw::OwnerIsTheCluster, Some(mut owner)) => {
+                owner.id = cluster;
+                Ok(Some(owner))
+            }
+            (Flaw::StandingIsRemembered, Some(mut owner)) => {
+                let mut first = self.first_standing.lock().unwrap();
+                owner.standing.state = *first.entry(cluster).or_insert(owner.standing.state);
+                Ok(Some(owner))
+            }
+            (Flaw::AlwaysActive, Some(mut owner)) => {
+                owner.standing.state = OwnerState::Active;
+                Ok(Some(owner))
+            }
+            (Flaw::MembersMarksCount, Some(mut owner)) => {
+                if !self.marked_members.lock().unwrap().is_empty()
+                    && self.ever.lock().unwrap().keys().any(|(of, user)| {
+                        *of == cluster && self.marked_members.lock().unwrap().contains(user)
+                    })
+                {
+                    owner.standing.state = OwnerState::Deleted;
+                }
+                Ok(Some(owner))
+            }
+            (Flaw::CrowdMixesAnswers, found) => {
+                // writes the question into a slot every caller shares, gives the others a turn, then answers the slot
+                *self.slot.lock().unwrap() = Some((cluster, Uuid::nil()));
+                crate::testing::yield_now().await;
+                let asked = self.slot.lock().unwrap().map_or(cluster, |(c, _)| c);
+                if asked == cluster {
+                    Ok(found)
+                } else {
+                    ClusterAccess::owner(&self.inner, asked).await
+                }
+            }
+            (_, found) => Ok(found),
+        }
+    }
+
+    async fn member_role(&self, cluster: Uuid, user: Uuid) -> Result<Option<String>, RepoError> {
+        if self.is(Flaw::RoleIgnoresTheCluster)
+            && let Some(role) = self.inner.member_role(cluster, user).await?.or_else(|| {
+                // a user with no row HERE has the role of any row of his
+                self.ever
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|((_, member), _)| *member == user)
+                    .map(|(_, role)| role.clone())
+            })
+        {
+            return Ok(Some(role));
+        }
+        if self.is(Flaw::OwnerIsAMember) && self.owners.lock().unwrap().get(&cluster) == Some(&user)
+        {
+            return Ok(Some("Admin".into()));
+        }
+        if self.is(Flaw::MemberRowsSurviveTheCluster)
+            && self.removed.lock().unwrap().contains(&cluster)
+        {
+            return Ok(self.ever.lock().unwrap().get(&(cluster, user)).cloned());
+        }
+        let found = self.inner.member_role(cluster, user).await?;
+        match (self.flaw, found) {
+            (Flaw::RoleIsFolded, Some(role)) => Ok(Some(
+                role.chars()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        if i == 0 {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c.to_ascii_lowercase()
+                        }
+                    })
+                    .collect(),
+            )),
+            (Flaw::EveryoneIsAViewer, None) => Ok(Some("Viewer".into())),
+            (Flaw::CrowdMixesAnswers, found) => {
+                *self.slot.lock().unwrap() = Some((cluster, user));
+                crate::testing::yield_now().await;
+                let (asked_cluster, asked_user) =
+                    self.slot.lock().unwrap().unwrap_or((cluster, user));
+                if (asked_cluster, asked_user) == (cluster, user) {
+                    Ok(found)
+                } else {
+                    self.inner.member_role(asked_cluster, asked_user).await
+                }
+            }
+            (_, found) => Ok(found),
+        }
+    }
+
+    async fn holds_grant(&self, cluster: Uuid, user: Uuid) -> Result<bool, RepoError> {
+        let table = *self.table.lock().unwrap();
+        if self.is(Flaw::MissingTableIsAnError) && !table {
+            return Err(RepoError::Internal("sqlstate 42P01".into()));
+        }
+        if self.is(Flaw::GrantsSurviveTheTable) {
+            return Ok(self.grants_ever.lock().unwrap().contains(&(cluster, user)));
+        }
+        if self.is(Flaw::GrantsAreEveryones) {
+            return Ok(table
+                && self
+                    .grants_ever
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(c, _)| *c == cluster));
+        }
+        if self.is(Flaw::GrantIgnoresTheCluster) {
+            return Ok(table
+                && self
+                    .grants_ever
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, u)| *u == user));
+        }
+        self.inner.holds_grant(cluster, user).await
+    }
+}
+
+#[async_trait]
+impl ClusterFixture for Flawed {
+    async fn id(&self) -> Uuid {
+        self.inner.id().await
+    }
+
+    async fn user(&self) -> Uuid {
+        self.inner.user().await
+    }
+
+    async fn cluster(&self, owner: Uuid) -> Uuid {
+        let cluster = self.inner.cluster(owner).await;
+        self.owners.lock().unwrap().insert(cluster, owner);
+        cluster
+    }
+
+    async fn full_cluster(&self, owner: Uuid) -> Uuid {
+        let cluster = self.inner.full_cluster(owner).await;
+        self.owners.lock().unwrap().insert(cluster, owner);
+        cluster
+    }
+
+    async fn change_owner(&self, cluster: Uuid, owner: Uuid) {
+        self.owners.lock().unwrap().insert(cluster, owner);
+        self.inner.change_owner(cluster, owner).await;
+    }
+
+    async fn remove_cluster(&self, cluster: Uuid) {
+        self.removed.lock().unwrap().push(cluster);
+        self.inner.remove_cluster(cluster).await;
+    }
+}
+
+#[async_trait]
+impl AccessFixture for Flawed {
+    async fn set_member(&self, cluster: Uuid, user: Uuid, role: &str) {
+        self.ever
+            .lock()
+            .unwrap()
+            .insert((cluster, user), role.to_string());
+        self.inner.set_member(cluster, user, role);
+    }
+
+    async fn remove_member(&self, cluster: Uuid, user: Uuid) {
+        self.ever.lock().unwrap().remove(&(cluster, user));
+        self.inner.remove_member(cluster, user);
+    }
+
+    async fn set_standing(&self, user: Uuid, state: OwnerState) {
+        if state != OwnerState::Active {
+            self.marked_members.lock().unwrap().push(user);
+        }
+        self.inner.set_standing(user, state);
+    }
+
+    async fn grants_table(&self, present: bool) {
+        *self.table.lock().unwrap() = present;
+        self.inner.set_grants_table(present);
+    }
+
+    async fn grant(&self, cluster: Uuid, user: Uuid) {
+        self.grants_ever.lock().unwrap().push((cluster, user));
+        self.inner.grant(cluster, user);
+    }
+}
+
+fn red(flaw: Flaw) -> String {
+    let flawed = Flawed::new(flaw);
+    panic_text(|| block_on(port_contract_cluster_access(&flawed, &flawed)))
+        .unwrap_or_else(|| panic!("the contract suite must turn red on {flaw:?}"))
+}
+
+#[test]
+fn the_contract_is_red_on_the_wrong_owner_or_an_owner_that_is_not_there() {
+    assert!(red(Flaw::OwnerIsTheCluster).contains("the user it was made for"));
+    assert!(red(Flaw::UnknownHasAnOwner).contains("no cluster, no owner"));
+}
+
+#[test]
+fn the_contract_is_red_on_a_standing_that_is_stale_ignored_or_the_wrong_accounts() {
+    assert!(red(Flaw::StandingIsRemembered).contains("the next call says so"));
+    assert!(red(Flaw::AlwaysActive).contains("the next call says so"));
+    assert!(red(Flaw::MembersMarksCount).contains("a deleted member does not hide the cluster"));
+}
+
+#[test]
+fn the_contract_is_red_on_a_role_of_the_wrong_cluster_user_or_text() {
+    assert!(red(Flaw::RoleIgnoresTheCluster).contains("no cluster, no role"));
+    assert!(red(Flaw::OwnerIsAMember).contains("the owner has no member row"));
+    assert!(red(Flaw::RoleIsFolded).contains("the case it was stored in"));
+    assert!(red(Flaw::EveryoneIsAViewer).contains("no member row has no role"));
+    assert!(red(Flaw::MemberRowsSurviveTheCluster).contains("go with their cluster"));
+}
+
+#[test]
+fn the_contract_is_red_on_a_grant_that_is_nobodys_or_everybodys_or_outlives_its_table() {
+    assert!(red(Flaw::MissingTableIsAnError).contains("holds_grant failed"));
+    assert!(red(Flaw::GrantsSurviveTheTable).contains("went with the table"));
+    assert!(red(Flaw::GrantsAreEveryones).contains("a grant is the holder's"));
+    assert!(red(Flaw::GrantIgnoresTheCluster).contains("a grant is for ONE cluster"));
+}
+
+#[test]
+fn the_contract_is_red_on_an_answer_that_goes_to_the_wrong_caller_of_a_crowd() {
+    assert!(red(Flaw::CrowdMixesAnswers).contains("in a crowd"));
+}

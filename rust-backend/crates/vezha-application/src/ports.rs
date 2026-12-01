@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::cache::CacheStore;
 use crate::clock::Clock;
+use crate::cluster_access::ClusterAccess;
 use crate::clusters::ClusterDirectory;
 use crate::event_bus::EventBus;
 use crate::favorites::ProcessFavorites;
@@ -38,6 +39,9 @@ pub struct Ports {
     pub favorites: Arc<dyn ProcessFavorites>,
     /// The clusters, as far as the moved routes read them (Postgres, VEZHA-35 PG2a): the owner of a cluster.
     pub clusters: Arc<dyn ClusterDirectory>,
+    /// What the access rules of the routes read of a cluster: its owner and the owner's standing, the member rows, the legacy
+    /// grants (Postgres, VEZHA-35 PG2b).
+    pub cluster_access: Arc<dyn ClusterAccess>,
 }
 
 impl Ports {
@@ -57,7 +61,8 @@ impl Ports {
             mailer: unwired.clone(),
             agents: unwired.clone(),
             favorites: unwired.clone(),
-            clusters: unwired,
+            clusters: unwired.clone(),
+            cluster_access: unwired,
         }
     }
 }

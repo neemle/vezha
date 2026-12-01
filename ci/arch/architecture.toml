@@ -427,6 +427,11 @@ layer = "adapters"
 note = "PgClusterDirectory: the application's ClusterDirectory port on diesel (VEZHA-35 PG2a): the owner of a cluster, moved off the favourites repository; no raw SQL"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/access.rs"
+layer = "adapters"
+note = "PgClusterAccess: the application's ClusterAccess port on diesel (VEZHA-35 PG2b): the owner of a cluster and the standing of the owner's account, the member rows, the legacy grants (an optional table: undefined-table is 'no grant'); no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/call.rs"
 layer = "adapters"
 note = "what every repository does around its statements: the checkout of a standard-class connection (handed out condemned: a call dropped half way closes it instead of returning it to the pool inside a transaction) and the end of a call (let the connection live, or condemn one the error says is unusable, hand the error over as the port's) (VEZHA-35 PG2a, QA F-2)"
@@ -439,7 +444,7 @@ note = "PgRepositories: every repository of the crate on ONE pool, the only plac
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
 layer = "adapters"
-note = "the table! declarations of the tables the repositories touch (clusters, process_favorites, audit_log), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1)"
+note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"

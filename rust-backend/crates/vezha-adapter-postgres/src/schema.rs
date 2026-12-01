@@ -10,15 +10,36 @@
 //!
 //! Only the tables a repository of this crate reads or writes are declared, and each with all of its columns (a
 //! partial declaration is a drift the test would have to be taught about). The tables of the queries that move later are
-//! declared by the slice that moves them. Not declared, and why (the five that exist only in test fixtures, VEZHA-35
+//! declared by the slice that moves them. Not declared HERE, and why (the five that exist only in test fixtures, VEZHA-35
 //! comment `b6a4bc6b`): `cluster_access_grants`, `users`, `customers`, `daily_license_logs` and `enrollment_otps` belong to
-//! the legacy `.NET` schema, are not in the baseline (a deployment that has them has them from the old application) and are
-//! touched by NO query of PG1 (the favourites routes read `clusters`, `process_favorites` and `audit_log`); a `table!` for
-//! a table that may not exist would make every statement that names it a runtime error on a deployment without it, so the
-//! slice that moves such a query declares the table together with the probe it needs (`to_regclass`).
+//! the legacy `.NET` schema and are not in the baseline (a deployment that has them has them from the old application); a
+//! `table!` here would be compared with a baseline that has no such table. PG2b's `cluster_access_grants` is the one that moved:
+//! the access repository (`access.rs`) declares it PRIVATELY, with the two columns it reads, and meets a deployment without it
+//! the way the code before it did, by the SQLSTATE of an undefined table (42P01): nobody holds a grant. The database tier test
+//! `access_contract` runs the contract on both (no table, and the table made by the test).
 //!
 //! `process_favorites` has a UNIQUE index on `(cluster_id, md5(cmdline_pattern))` (VEZHA-135) that a `table!` cannot
 //! express; the repository relies on it through `ON CONFLICT DO NOTHING` with no conflict target.
+
+diesel::table! {
+    /// An account. The access repository reads the marks that say what the account of a cluster's owner may do (`deleted_at`,
+    /// `blocked_at`, `platform_paused`, the stored `is_admin`); the columns an `ALTER TABLE .. ADD COLUMN` added (`blocked_at`,
+    /// `deleted_at`) are last, in the order the baseline adds them.
+    app_users (id) {
+        id -> Uuid,
+        email -> Text,
+        password -> Text,
+        name -> Text,
+        is_admin -> Bool,
+        created_at -> Timestamptz,
+        license_level -> Text,
+        license_expires_at -> Nullable<Timestamptz>,
+        platform_paused -> Bool,
+        ip_mismatch_policy -> Text,
+        blocked_at -> Nullable<Timestamptz>,
+        deleted_at -> Nullable<Timestamptz>,
+    }
+}
 
 diesel::table! {
     /// The audit trail of a cluster (`created_at` is the database's clock).
@@ -33,6 +54,15 @@ diesel::table! {
         metadata -> Nullable<Jsonb>,
         ip -> Nullable<Text>,
         created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The members of a cluster and their roles (the role is free text: the application ranks it).
+    cluster_members (cluster_id, user_id) {
+        cluster_id -> Uuid,
+        user_id -> Uuid,
+        role -> Text,
     }
 }
 
@@ -62,4 +92,10 @@ diesel::table! {
     }
 }
 
-diesel::allow_tables_to_appear_in_same_query!(audit_log, clusters, process_favorites);
+diesel::allow_tables_to_appear_in_same_query!(
+    app_users,
+    audit_log,
+    cluster_members,
+    clusters,
+    process_favorites
+);

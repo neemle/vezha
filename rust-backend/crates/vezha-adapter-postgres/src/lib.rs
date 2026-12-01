@@ -6,13 +6,14 @@
 //! What is here: the configuration ([`PgConfig`]), the pool with the semantics the in-tree `PgPool` pinned ([`PgPool`],
 //! [`PooledConn`], the single-flight [`ConnectGate`]), the error mapping ([`RepoError`]; the port's error is the application
 //! crate's, `From<RepoError>` maps onto it), the per-transaction timeouts ([`set_local_timeouts`]), the declared tables
-//! ([`schema`]) and the repositories: [`PgProcessFavorites`] (PG1) and [`PgClusterDirectory`] (PG2a), the implementations of the
-//! application's `ProcessFavorites` and `ClusterDirectory` ports, built together over ONE pool by [`PgRepositories`]. The backend
-//! builds them in its composition root and holds each as its port; no other code names this crate.
+//! ([`schema`]) and the repositories: [`PgProcessFavorites`] (PG1), [`PgClusterDirectory`] (PG2a) and [`PgClusterAccess`] (PG2b), the
+//! implementations of the application's `ProcessFavorites`, `ClusterDirectory` and `ClusterAccess` ports, built together over ONE pool
+//! by [`PgRepositories`]. The backend builds them in its composition root and holds each as its port; no other code names this crate.
 //!
 //! No raw driver error leaves the crate (QA F6): the public functions answer [`RepoError`], and the repositories answer the
 //! port's error.
 
+pub mod access;
 mod call;
 pub mod clusters;
 pub mod config;
@@ -24,6 +25,7 @@ pub mod repositories;
 pub mod schema;
 pub mod tx;
 
+pub use access::PgClusterAccess;
 pub use clusters::PgClusterDirectory;
 pub use config::{
     ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string,

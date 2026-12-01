@@ -14,6 +14,7 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::cache::{CacheError, CacheStore, NonceClaim};
+use crate::cluster_access::{ClusterAccess, ClusterOwner};
 use crate::clusters::ClusterDirectory;
 use crate::error::NotWired;
 use crate::event_bus::{BusError, EventBus, Subscription};
@@ -216,6 +217,21 @@ impl AgentGateway for Unwired {
 impl ClusterDirectory for Unwired {
     async fn owner(&self, _cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
         Err(RepoError::NotWired(nw("cluster_directory", "owner")))
+    }
+}
+
+#[async_trait]
+impl ClusterAccess for Unwired {
+    async fn owner(&self, _cluster: Uuid) -> Result<Option<ClusterOwner>, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_access", "owner")))
+    }
+
+    async fn member_role(&self, _cluster: Uuid, _user: Uuid) -> Result<Option<String>, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_access", "member_role")))
+    }
+
+    async fn holds_grant(&self, _cluster: Uuid, _user: Uuid) -> Result<bool, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_access", "holds_grant")))
     }
 }
 

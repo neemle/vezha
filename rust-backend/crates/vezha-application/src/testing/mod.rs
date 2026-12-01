@@ -13,6 +13,7 @@ pub mod cache;
 pub mod clock;
 pub mod clusters;
 pub mod contract;
+pub mod contract_cluster_access;
 pub mod contract_clusters;
 pub mod contract_favorites;
 pub mod contract_kinds;
@@ -33,6 +34,7 @@ pub use contract::{
     port_contract_agent_gateway, port_contract_cache, port_contract_clock, port_contract_event_bus,
     port_contract_identity_admin, port_contract_mailer, port_contract_token_verifier,
 };
+pub use contract_cluster_access::{AccessFixture, port_contract_cluster_access};
 pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};
 pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_kinds::port_contract_event_bus_kinds;
@@ -97,6 +99,7 @@ impl Doubles {
             agents: self.agents.clone(),
             favorites: self.favorites.clone(),
             clusters: self.clusters.clone(),
+            cluster_access: self.clusters.clone(),
         }
     }
 }

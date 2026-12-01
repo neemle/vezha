@@ -5,14 +5,16 @@
 //! The favourites double reads its clusters from the SAME registry (`InMemoryFavorites::over`): a cluster is one thing, as the
 //! `clusters` table is one table to both adapters. The double also plays the [`ClusterFixture`] of the contract suite for itself.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use uuid::Uuid;
+use vezha_domain::access::{OwnerStanding, OwnerState};
 
 use super::contract_clusters::ClusterFixture;
 use super::favorites::counter_id;
+use crate::cluster_access::{ClusterAccess, ClusterOwner};
 use crate::clusters::ClusterDirectory;
 use crate::repo::RepoError;
 
@@ -23,6 +25,15 @@ struct State {
     failing: Option<RepoError>,
     /// ids this registry has handed out (never reused, a removed cluster included)
     issued: usize,
+    /// user -> the standing of the account (a user with no entry is a live account: the double has no `app_users`)
+    standings: HashMap<Uuid, OwnerState>,
+    /// (cluster, user) -> the role text of the member row
+    members: HashMap<(Uuid, Uuid), String>,
+    /// is the legacy grants table there? A fresh registry has no such table, like the baseline schema
+    grants_table: bool,
+    /// the rows of the legacy grants table (kept while the table is not there: dropping a table and creating it again is an
+    /// empty table, see `set_grants_table`)
+    grants: HashSet<(Uuid, Uuid)>,
 }
 
 /// The in-memory clusters.
@@ -58,9 +69,43 @@ impl InMemoryClusters {
         }
     }
 
-    /// Removes `cluster`; `true` when it was there.
+    /// Removes `cluster` and, with it, its member rows and grants (the foreign keys cascade); `true` when it was there.
     pub fn remove(&self, cluster: Uuid) -> bool {
-        self.lock().owners.remove(&cluster).is_some()
+        let mut state = self.lock();
+        state.members.retain(|(of, _), _| *of != cluster);
+        state.grants.retain(|(of, _)| *of != cluster);
+        state.owners.remove(&cluster).is_some()
+    }
+
+    /// Sets the member row of `user` in `cluster` (a role text, stored as it is: the column is free text); a second call replaces it.
+    pub fn set_member(&self, cluster: Uuid, user: Uuid, role: &str) {
+        self.lock()
+            .members
+            .insert((cluster, user), role.to_string());
+    }
+
+    /// Removes the member row of `user` in `cluster`.
+    pub fn remove_member(&self, cluster: Uuid, user: Uuid) {
+        self.lock().members.remove(&(cluster, user));
+    }
+
+    /// Sets the standing of the account of `user` (the state `OwnerState::classify` would give its marks).
+    pub fn set_standing(&self, user: Uuid, state: OwnerState) {
+        self.lock().standings.insert(user, state);
+    }
+
+    /// Creates (`true`) or drops (`false`) the legacy grants table: a table that is dropped and created again is EMPTY.
+    pub fn set_grants_table(&self, present: bool) {
+        let mut state = self.lock();
+        state.grants.clear();
+        state.grants_table = present;
+    }
+
+    /// Adds a row to the legacy grants table (which must be there).
+    pub fn grant(&self, cluster: Uuid, user: Uuid) {
+        let mut state = self.lock();
+        assert!(state.grants_table, "the legacy grants table is not there");
+        state.grants.insert((cluster, user));
     }
 
     /// Does `cluster` exist?
@@ -92,6 +137,67 @@ impl ClusterDirectory for InMemoryClusters {
             Some(error) => Err(error.clone()),
             None => Ok(state.owners.get(&cluster).copied()),
         }
+    }
+}
+
+#[async_trait]
+impl ClusterAccess for InMemoryClusters {
+    async fn owner(&self, cluster: Uuid) -> Result<Option<ClusterOwner>, RepoError> {
+        let state = self.lock();
+        if let Some(error) = &state.failing {
+            return Err(error.clone());
+        }
+        Ok(state.owners.get(&cluster).map(|&id| ClusterOwner {
+            id,
+            standing: OwnerStanding {
+                state: state
+                    .standings
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(OwnerState::Active),
+                // the stored platform-admin flag: the double keeps none (nothing here reads it)
+                is_admin: false,
+            },
+        }))
+    }
+
+    async fn member_role(&self, cluster: Uuid, user: Uuid) -> Result<Option<String>, RepoError> {
+        let state = self.lock();
+        match &state.failing {
+            Some(error) => Err(error.clone()),
+            None => Ok(state.members.get(&(cluster, user)).cloned()),
+        }
+    }
+
+    async fn holds_grant(&self, cluster: Uuid, user: Uuid) -> Result<bool, RepoError> {
+        let state = self.lock();
+        match &state.failing {
+            Some(error) => Err(error.clone()),
+            None => Ok(state.grants_table && state.grants.contains(&(cluster, user))),
+        }
+    }
+}
+
+#[async_trait]
+impl super::contract_cluster_access::AccessFixture for InMemoryClusters {
+    async fn set_member(&self, cluster: Uuid, user: Uuid, role: &str) {
+        InMemoryClusters::set_member(self, cluster, user, role);
+    }
+
+    async fn remove_member(&self, cluster: Uuid, user: Uuid) {
+        InMemoryClusters::remove_member(self, cluster, user);
+    }
+
+    async fn set_standing(&self, user: Uuid, state: OwnerState) {
+        InMemoryClusters::set_standing(self, user, state);
+    }
+
+    async fn grants_table(&self, present: bool) {
+        self.set_grants_table(present);
+    }
+
+    async fn grant(&self, cluster: Uuid, user: Uuid) {
+        InMemoryClusters::grant(self, cluster, user);
     }
 }
 

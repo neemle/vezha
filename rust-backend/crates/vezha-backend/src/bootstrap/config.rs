@@ -344,6 +344,8 @@ pub(crate) fn repository_pool_config_with(
 pub(crate) struct PgPorts {
     pub(crate) favorites: Arc<dyn vezha_application::ProcessFavorites>,
     pub(crate) clusters: Arc<dyn vezha_application::ClusterDirectory>,
+    /// The facts the access rules read (VEZHA-35 PG2b), on the SAME pool as the other two.
+    pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
 }
 
 /// The Postgres repositories on ONE pool of their own (PG2a: `PgRepositories` builds the pool once and gives every repository a clone
@@ -376,6 +378,7 @@ fn open_pg_adapters_on(config: vezha_adapter_postgres::PgConfig) -> Result<PgPor
     Ok(PgPorts {
         favorites: Arc::new(repositories.favorites),
         clusters: Arc::new(repositories.clusters),
+        cluster_access: Arc::new(repositories.access),
     })
 }
 
@@ -488,10 +491,12 @@ pub(crate) async fn assemble_app_state_with(
     let PgPorts {
         favorites,
         clusters,
+        cluster_access,
     } = repositories;
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
         clusters,
+        cluster_access,
         identity,
         cache,
         mailer,

@@ -55,6 +55,7 @@ fn declared() -> Vec<Table> {
                 "Uuid" => "uuid",
                 "Text" => "text",
                 "Int4" => "integer",
+                "Bool" => "boolean",
                 "Timestamptz" => "timestamp with time zone",
                 "Jsonb" => "jsonb",
                 other => panic!(
@@ -75,18 +76,30 @@ fn declared() -> Vec<Table> {
 fn the_reader_of_the_declarations_finds_every_table_and_column() {
     let tables = declared();
     let names: Vec<&str> = tables.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["audit_log", "clusters", "process_favorites"]);
-    let columns = |t: &str| tables.iter().find(|(n, _)| n == t).unwrap().1.len();
+    // PG2b added `app_users` and `cluster_members` (the access repository)
+    assert_eq!(
+        names,
+        [
+            "app_users",
+            "audit_log",
+            "cluster_members",
+            "clusters",
+            "process_favorites"
+        ]
+    );
+    let table = |t: &str| &tables.iter().find(|(n, _)| n == t).unwrap().1;
     assert_eq!(
         (
-            columns("audit_log"),
-            columns("clusters"),
-            columns("process_favorites")
+            table("app_users").len(),
+            table("audit_log").len(),
+            table("cluster_members").len(),
+            table("clusters").len(),
+            table("process_favorites").len()
         ),
-        (10, 8, 6)
+        (12, 10, 3, 8, 6)
     );
     // the types and the nullability are read, not assumed
-    let audit = &tables[0].1;
+    let audit = table("audit_log");
     assert!(audit.contains(&("resource_id".into(), "uuid".into(), true)));
     assert!(audit.contains(&("metadata".into(), "jsonb".into(), true)));
     assert!(audit.contains(&(
@@ -94,11 +107,16 @@ fn the_reader_of_the_declarations_finds_every_table_and_column() {
         "timestamp with time zone".into(),
         false
     )));
-    assert!(
-        tables[1]
-            .1
-            .contains(&("offline_threshold_seconds".into(), "integer".into(), false))
-    );
+    assert!(table("clusters").contains(&(
+        "offline_threshold_seconds".into(),
+        "integer".into(),
+        false
+    )));
+    let users = table("app_users");
+    assert!(users.contains(&("platform_paused".into(), "boolean".into(), false)));
+    assert!(users.contains(&("deleted_at".into(), "timestamp with time zone".into(), true)));
+    assert!(users.contains(&("blocked_at".into(), "timestamp with time zone".into(), true)));
+    assert!(table("cluster_members").contains(&("role".into(), "text".into(), false)));
 }
 
 #[test]

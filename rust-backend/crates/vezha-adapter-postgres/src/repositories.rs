@@ -5,6 +5,7 @@
 //! The composition root asks for [`PgRepositories`] and hands each repository to the application as its port; it never builds a pool
 //! of its own for a repository. A slice that adds a repository adds a field here and one line in [`PgRepositories::new`].
 
+use crate::access::PgClusterAccess;
 use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
 use crate::error::RepoError;
@@ -18,6 +19,8 @@ pub struct PgRepositories {
     pub favorites: PgProcessFavorites,
     /// The clusters.
     pub clusters: PgClusterDirectory,
+    /// The facts the access rules of the routes read: the owner and its standing, the member rows, the legacy grants.
+    pub access: PgClusterAccess,
     pool: PgPool,
 }
 
@@ -27,6 +30,7 @@ impl PgRepositories {
         Self {
             favorites: PgProcessFavorites::new(pool.clone()),
             clusters: PgClusterDirectory::new(pool.clone()),
+            access: PgClusterAccess::new(pool.clone()),
             pool,
         }
     }

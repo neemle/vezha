@@ -134,6 +134,18 @@ impl FavoritesDb {
         RealClusterFixture::new(self.fixture().await)
     }
 
+    /// The cluster access repository on a pool of this database.
+    pub fn access(&self, max_size: usize) -> Arc<vezha_adapter_postgres::PgClusterAccess> {
+        Arc::new(vezha_adapter_postgres::PgClusterAccess::new(
+            self.pool(max_size),
+        ))
+    }
+
+    /// The fixture of the cluster access contract over this database.
+    pub async fn access_fixture(&self) -> RealAccessFixture {
+        RealAccessFixture::new(self.cluster_fixture().await)
+    }
+
     /// A connection of the test's own (to plant a trigger, to read what the repository wrote).
     pub async fn connection(&self) -> AsyncPgConnection {
         AsyncPgConnection::establish(&self.url)
@@ -321,5 +333,103 @@ impl vezha_application::testing::ClusterFixture for RealClusterFixture {
 
     async fn remove_cluster(&self, cluster: Uuid) {
         FavoritesFixture::remove_cluster(&self.inner, cluster).await;
+    }
+}
+
+/// The fixture of the cluster access contract (PG2b) over the real tables: the cluster fixture's users and clusters, plus the member
+/// rows, the marks of an account and the legacy grants table (`DROP` / `CREATE TABLE`: the baseline schema has none).
+pub struct RealAccessFixture {
+    inner: RealClusterFixture,
+}
+
+impl RealAccessFixture {
+    pub fn new(inner: RealClusterFixture) -> Self {
+        Self { inner }
+    }
+
+    async fn run(&self, sql: String) {
+        let mut conn = self.inner.inner.conn.lock().await;
+        conn.batch_execute(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("`{sql}`: {e}"));
+    }
+}
+
+#[async_trait]
+impl vezha_application::testing::ClusterFixture for RealAccessFixture {
+    async fn id(&self) -> Uuid {
+        vezha_application::testing::ClusterFixture::id(&self.inner).await
+    }
+
+    async fn user(&self) -> Uuid {
+        vezha_application::testing::ClusterFixture::user(&self.inner).await
+    }
+
+    async fn cluster(&self, owner: Uuid) -> Uuid {
+        vezha_application::testing::ClusterFixture::cluster(&self.inner, owner).await
+    }
+
+    async fn full_cluster(&self, owner: Uuid) -> Uuid {
+        vezha_application::testing::ClusterFixture::full_cluster(&self.inner, owner).await
+    }
+
+    async fn change_owner(&self, cluster: Uuid, owner: Uuid) {
+        vezha_application::testing::ClusterFixture::change_owner(&self.inner, cluster, owner).await;
+    }
+
+    async fn remove_cluster(&self, cluster: Uuid) {
+        vezha_application::testing::ClusterFixture::remove_cluster(&self.inner, cluster).await;
+    }
+}
+
+#[async_trait]
+impl vezha_application::testing::AccessFixture for RealAccessFixture {
+    async fn set_member(&self, cluster: Uuid, user: Uuid, role: &str) {
+        self.run(format!(
+            "INSERT INTO cluster_members (cluster_id, user_id, role) VALUES ('{cluster}', '{user}', '{role}') \
+             ON CONFLICT (cluster_id, user_id) DO UPDATE SET role = EXCLUDED.role"
+        ))
+        .await;
+    }
+
+    async fn remove_member(&self, cluster: Uuid, user: Uuid) {
+        self.run(format!(
+            "DELETE FROM cluster_members WHERE cluster_id = '{cluster}' AND user_id = '{user}'"
+        ))
+        .await;
+    }
+
+    async fn set_standing(&self, user: Uuid, state: vezha_domain::access::OwnerState) {
+        use vezha_domain::access::OwnerState;
+        let (deleted, blocked, paused) = match state {
+            OwnerState::Active => ("NULL", "NULL", "FALSE"),
+            OwnerState::Deleted => ("NOW()", "NULL", "FALSE"),
+            OwnerState::Blocked => ("NULL", "NOW()", "FALSE"),
+            OwnerState::PlatformPaused => ("NULL", "NULL", "TRUE"),
+            OwnerState::Missing => panic!("a user is created with its account"),
+        };
+        self.run(format!(
+            "UPDATE app_users SET deleted_at = {deleted}, blocked_at = {blocked}, platform_paused = {paused} WHERE id = '{user}'"
+        ))
+        .await;
+    }
+
+    async fn grants_table(&self, present: bool) {
+        self.run("DROP TABLE IF EXISTS cluster_access_grants".to_string())
+            .await;
+        if present {
+            self.run(
+                "CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL, user_id UUID NOT NULL, PRIMARY KEY (cluster_id, user_id))"
+                    .to_string(),
+            )
+            .await;
+        }
+    }
+
+    async fn grant(&self, cluster: Uuid, user: Uuid) {
+        self.run(format!(
+            "INSERT INTO cluster_access_grants (cluster_id, user_id) VALUES ('{cluster}', '{user}')"
+        ))
+        .await;
     }
 }
