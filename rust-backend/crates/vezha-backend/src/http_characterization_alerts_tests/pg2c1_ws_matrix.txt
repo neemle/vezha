@@ -1,0 +1,900 @@
+fixture | terminal | anonymous | 401 0x000B0001 "missing token"
+fixture | terminal | platform-admin | 101 then close (no body)
+fixture | terminal | owner | 101 then close (no body)
+fixture | terminal | cluster-admin | 101 then close (no body)
+fixture | terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+fixture | terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+fixture | terminal | outsider | 403 0x00030022 "No access to this server"
+fixture | terminal | blocked | 403 0x00010017 "account has been blocked"
+fixture | terminal | deleted | 403 0x00010016 "account has been deleted"
+fixture | vnc | anonymous | 401 0x000B0002 "missing token"
+fixture | vnc | platform-admin | 101 then close (no body)
+fixture | vnc | owner | 101 then close (no body)
+fixture | vnc | cluster-admin | 101 then close (no body)
+fixture | vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+fixture | vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+fixture | vnc | outsider | 403 0x00030022 "No access to this server"
+fixture | vnc | blocked | 403 0x00010017 "account has been blocked"
+fixture | vnc | deleted | 403 0x00010016 "account has been deleted"
+fixture | exec | anonymous | 401 0x000B0003 "missing token"
+fixture | exec | platform-admin | 101 then close (no body)
+fixture | exec | owner | 101 then close (no body)
+fixture | exec | cluster-admin | 101 then close (no body)
+fixture | exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+fixture | exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+fixture | exec | outsider | 403 0x00030022 "No access to this server"
+fixture | exec | blocked | 403 0x00010017 "account has been blocked"
+fixture | exec | deleted | 403 0x00010016 "account has been deleted"
+fixture | live-telemetry | anonymous | 401 body ""
+fixture | live-telemetry | platform-admin | 200 stream open
+fixture | live-telemetry | owner | 200 stream open
+fixture | live-telemetry | cluster-admin | 200 stream open
+fixture | live-telemetry | manager | 200 stream open
+fixture | live-telemetry | viewer | 200 stream open
+fixture | live-telemetry | outsider | 403 body ""
+fixture | live-telemetry | blocked | 403 body ""
+fixture | live-telemetry | deleted | 403 body ""
+fixture | tick remote-control | platform-admin | Keep
+fixture | tick admin-history | platform-admin | Keep
+fixture | tick server-access | platform-admin | Keep
+fixture | tick remote-control | owner | Keep
+fixture | tick admin-history | owner | Keep
+fixture | tick server-access | owner | Keep
+fixture | tick remote-control | cluster-admin | Keep
+fixture | tick admin-history | cluster-admin | Keep
+fixture | tick server-access | cluster-admin | Keep
+fixture | tick remote-control | manager | End
+fixture | tick admin-history | manager | End
+fixture | tick server-access | manager | Keep
+fixture | tick remote-control | viewer | End
+fixture | tick admin-history | viewer | End
+fixture | tick server-access | viewer | Keep
+fixture | tick remote-control | outsider | End
+fixture | tick admin-history | outsider | End
+fixture | tick server-access | outsider | End
+fixture | tick remote-control | blocked | End
+fixture | tick admin-history | blocked | End
+fixture | tick server-access | blocked | End
+fixture | tick remote-control | deleted | End
+fixture | tick admin-history | deleted | End
+fixture | tick server-access | deleted | End
+unknown-server | terminal | anonymous | 401 0x000B0001 "missing token"
+unknown-server | terminal | platform-admin | 404 0x00030024 "Server not found"
+unknown-server | terminal | owner | 404 0x00030024 "Server not found"
+unknown-server | terminal | cluster-admin | 404 0x00030024 "Server not found"
+unknown-server | terminal | manager | 404 0x00030024 "Server not found"
+unknown-server | terminal | viewer | 404 0x00030024 "Server not found"
+unknown-server | terminal | outsider | 404 0x00030024 "Server not found"
+unknown-server | terminal | blocked | 403 0x00010017 "account has been blocked"
+unknown-server | terminal | deleted | 403 0x00010016 "account has been deleted"
+unknown-server | vnc | anonymous | 401 0x000B0002 "missing token"
+unknown-server | vnc | platform-admin | 404 0x00030024 "Server not found"
+unknown-server | vnc | owner | 404 0x00030024 "Server not found"
+unknown-server | vnc | cluster-admin | 404 0x00030024 "Server not found"
+unknown-server | vnc | manager | 404 0x00030024 "Server not found"
+unknown-server | vnc | viewer | 404 0x00030024 "Server not found"
+unknown-server | vnc | outsider | 404 0x00030024 "Server not found"
+unknown-server | vnc | blocked | 403 0x00010017 "account has been blocked"
+unknown-server | vnc | deleted | 403 0x00010016 "account has been deleted"
+unknown-server | exec | anonymous | 401 0x000B0003 "missing token"
+unknown-server | exec | platform-admin | 404 0x00030024 "Server not found"
+unknown-server | exec | owner | 404 0x00030024 "Server not found"
+unknown-server | exec | cluster-admin | 404 0x00030024 "Server not found"
+unknown-server | exec | manager | 404 0x00030024 "Server not found"
+unknown-server | exec | viewer | 404 0x00030024 "Server not found"
+unknown-server | exec | outsider | 404 0x00030024 "Server not found"
+unknown-server | exec | blocked | 403 0x00010017 "account has been blocked"
+unknown-server | exec | deleted | 403 0x00010016 "account has been deleted"
+unknown-server | live-telemetry | anonymous | 401 body ""
+unknown-server | live-telemetry | platform-admin | 404 body ""
+unknown-server | live-telemetry | owner | 404 body ""
+unknown-server | live-telemetry | cluster-admin | 404 body ""
+unknown-server | live-telemetry | manager | 404 body ""
+unknown-server | live-telemetry | viewer | 404 body ""
+unknown-server | live-telemetry | outsider | 404 body ""
+unknown-server | live-telemetry | blocked | 403 body ""
+unknown-server | live-telemetry | deleted | 403 body ""
+unknown-server | tick remote-control | platform-admin | End
+unknown-server | tick admin-history | platform-admin | End
+unknown-server | tick server-access | platform-admin | End
+unknown-server | tick remote-control | owner | End
+unknown-server | tick admin-history | owner | End
+unknown-server | tick server-access | owner | End
+unknown-server | tick remote-control | cluster-admin | End
+unknown-server | tick admin-history | cluster-admin | End
+unknown-server | tick server-access | cluster-admin | End
+unknown-server | tick remote-control | manager | End
+unknown-server | tick admin-history | manager | End
+unknown-server | tick server-access | manager | End
+unknown-server | tick remote-control | viewer | End
+unknown-server | tick admin-history | viewer | End
+unknown-server | tick server-access | viewer | End
+unknown-server | tick remote-control | outsider | End
+unknown-server | tick admin-history | outsider | End
+unknown-server | tick server-access | outsider | End
+unknown-server | tick remote-control | blocked | End
+unknown-server | tick admin-history | blocked | End
+unknown-server | tick server-access | blocked | End
+unknown-server | tick remote-control | deleted | End
+unknown-server | tick admin-history | deleted | End
+unknown-server | tick server-access | deleted | End
+path-of-another-cluster | terminal | anonymous | 401 0x000B0001 "missing token"
+path-of-another-cluster | terminal | platform-admin | 404 0x00030024 "Server not found"
+path-of-another-cluster | terminal | owner | 404 0x00030024 "Server not found"
+path-of-another-cluster | terminal | cluster-admin | 404 0x00030024 "Server not found"
+path-of-another-cluster | terminal | manager | 404 0x00030024 "Server not found"
+path-of-another-cluster | terminal | viewer | 404 0x00030024 "Server not found"
+path-of-another-cluster | terminal | outsider | 404 0x00030024 "Server not found"
+path-of-another-cluster | terminal | blocked | 403 0x00010017 "account has been blocked"
+path-of-another-cluster | terminal | deleted | 403 0x00010016 "account has been deleted"
+path-of-another-cluster | vnc | anonymous | 401 0x000B0002 "missing token"
+path-of-another-cluster | vnc | platform-admin | 404 0x00030024 "Server not found"
+path-of-another-cluster | vnc | owner | 404 0x00030024 "Server not found"
+path-of-another-cluster | vnc | cluster-admin | 404 0x00030024 "Server not found"
+path-of-another-cluster | vnc | manager | 404 0x00030024 "Server not found"
+path-of-another-cluster | vnc | viewer | 404 0x00030024 "Server not found"
+path-of-another-cluster | vnc | outsider | 404 0x00030024 "Server not found"
+path-of-another-cluster | vnc | blocked | 403 0x00010017 "account has been blocked"
+path-of-another-cluster | vnc | deleted | 403 0x00010016 "account has been deleted"
+path-of-another-cluster | exec | anonymous | 401 0x000B0003 "missing token"
+path-of-another-cluster | exec | platform-admin | 404 0x00030024 "Server not found"
+path-of-another-cluster | exec | owner | 404 0x00030024 "Server not found"
+path-of-another-cluster | exec | cluster-admin | 404 0x00030024 "Server not found"
+path-of-another-cluster | exec | manager | 404 0x00030024 "Server not found"
+path-of-another-cluster | exec | viewer | 404 0x00030024 "Server not found"
+path-of-another-cluster | exec | outsider | 404 0x00030024 "Server not found"
+path-of-another-cluster | exec | blocked | 403 0x00010017 "account has been blocked"
+path-of-another-cluster | exec | deleted | 403 0x00010016 "account has been deleted"
+path-of-another-cluster | live-telemetry | anonymous | 401 body ""
+path-of-another-cluster | live-telemetry | platform-admin | 404 body ""
+path-of-another-cluster | live-telemetry | owner | 404 body ""
+path-of-another-cluster | live-telemetry | cluster-admin | 404 body ""
+path-of-another-cluster | live-telemetry | manager | 404 body ""
+path-of-another-cluster | live-telemetry | viewer | 404 body ""
+path-of-another-cluster | live-telemetry | outsider | 404 body ""
+path-of-another-cluster | live-telemetry | blocked | 403 body ""
+path-of-another-cluster | live-telemetry | deleted | 403 body ""
+path-of-another-cluster | tick remote-control | platform-admin | Keep
+path-of-another-cluster | tick admin-history | platform-admin | Keep
+path-of-another-cluster | tick server-access | platform-admin | Keep
+path-of-another-cluster | tick remote-control | owner | Keep
+path-of-another-cluster | tick admin-history | owner | Keep
+path-of-another-cluster | tick server-access | owner | Keep
+path-of-another-cluster | tick remote-control | cluster-admin | Keep
+path-of-another-cluster | tick admin-history | cluster-admin | Keep
+path-of-another-cluster | tick server-access | cluster-admin | Keep
+path-of-another-cluster | tick remote-control | manager | End
+path-of-another-cluster | tick admin-history | manager | End
+path-of-another-cluster | tick server-access | manager | Keep
+path-of-another-cluster | tick remote-control | viewer | End
+path-of-another-cluster | tick admin-history | viewer | End
+path-of-another-cluster | tick server-access | viewer | Keep
+path-of-another-cluster | tick remote-control | outsider | End
+path-of-another-cluster | tick admin-history | outsider | End
+path-of-another-cluster | tick server-access | outsider | End
+path-of-another-cluster | tick remote-control | blocked | End
+path-of-another-cluster | tick admin-history | blocked | End
+path-of-another-cluster | tick server-access | blocked | End
+path-of-another-cluster | tick remote-control | deleted | End
+path-of-another-cluster | tick admin-history | deleted | End
+path-of-another-cluster | tick server-access | deleted | End
+cluster-nobody-has | terminal | anonymous | 401 0x000B0001 "missing token"
+cluster-nobody-has | terminal | platform-admin | 404 0x00030024 "Server not found"
+cluster-nobody-has | terminal | owner | 404 0x00030024 "Server not found"
+cluster-nobody-has | terminal | cluster-admin | 404 0x00030024 "Server not found"
+cluster-nobody-has | terminal | manager | 404 0x00030024 "Server not found"
+cluster-nobody-has | terminal | viewer | 404 0x00030024 "Server not found"
+cluster-nobody-has | terminal | outsider | 404 0x00030024 "Server not found"
+cluster-nobody-has | terminal | blocked | 403 0x00010017 "account has been blocked"
+cluster-nobody-has | terminal | deleted | 403 0x00010016 "account has been deleted"
+cluster-nobody-has | vnc | anonymous | 401 0x000B0002 "missing token"
+cluster-nobody-has | vnc | platform-admin | 404 0x00030024 "Server not found"
+cluster-nobody-has | vnc | owner | 404 0x00030024 "Server not found"
+cluster-nobody-has | vnc | cluster-admin | 404 0x00030024 "Server not found"
+cluster-nobody-has | vnc | manager | 404 0x00030024 "Server not found"
+cluster-nobody-has | vnc | viewer | 404 0x00030024 "Server not found"
+cluster-nobody-has | vnc | outsider | 404 0x00030024 "Server not found"
+cluster-nobody-has | vnc | blocked | 403 0x00010017 "account has been blocked"
+cluster-nobody-has | vnc | deleted | 403 0x00010016 "account has been deleted"
+cluster-nobody-has | exec | anonymous | 401 0x000B0003 "missing token"
+cluster-nobody-has | exec | platform-admin | 404 0x00030024 "Server not found"
+cluster-nobody-has | exec | owner | 404 0x00030024 "Server not found"
+cluster-nobody-has | exec | cluster-admin | 404 0x00030024 "Server not found"
+cluster-nobody-has | exec | manager | 404 0x00030024 "Server not found"
+cluster-nobody-has | exec | viewer | 404 0x00030024 "Server not found"
+cluster-nobody-has | exec | outsider | 404 0x00030024 "Server not found"
+cluster-nobody-has | exec | blocked | 403 0x00010017 "account has been blocked"
+cluster-nobody-has | exec | deleted | 403 0x00010016 "account has been deleted"
+cluster-nobody-has | live-telemetry | anonymous | 401 body ""
+cluster-nobody-has | live-telemetry | platform-admin | 404 body ""
+cluster-nobody-has | live-telemetry | owner | 404 body ""
+cluster-nobody-has | live-telemetry | cluster-admin | 404 body ""
+cluster-nobody-has | live-telemetry | manager | 404 body ""
+cluster-nobody-has | live-telemetry | viewer | 404 body ""
+cluster-nobody-has | live-telemetry | outsider | 404 body ""
+cluster-nobody-has | live-telemetry | blocked | 403 body ""
+cluster-nobody-has | live-telemetry | deleted | 403 body ""
+cluster-nobody-has | tick remote-control | platform-admin | Keep
+cluster-nobody-has | tick admin-history | platform-admin | Keep
+cluster-nobody-has | tick server-access | platform-admin | Keep
+cluster-nobody-has | tick remote-control | owner | Keep
+cluster-nobody-has | tick admin-history | owner | Keep
+cluster-nobody-has | tick server-access | owner | Keep
+cluster-nobody-has | tick remote-control | cluster-admin | Keep
+cluster-nobody-has | tick admin-history | cluster-admin | Keep
+cluster-nobody-has | tick server-access | cluster-admin | Keep
+cluster-nobody-has | tick remote-control | manager | End
+cluster-nobody-has | tick admin-history | manager | End
+cluster-nobody-has | tick server-access | manager | Keep
+cluster-nobody-has | tick remote-control | viewer | End
+cluster-nobody-has | tick admin-history | viewer | End
+cluster-nobody-has | tick server-access | viewer | Keep
+cluster-nobody-has | tick remote-control | outsider | End
+cluster-nobody-has | tick admin-history | outsider | End
+cluster-nobody-has | tick server-access | outsider | End
+cluster-nobody-has | tick remote-control | blocked | End
+cluster-nobody-has | tick admin-history | blocked | End
+cluster-nobody-has | tick server-access | blocked | End
+cluster-nobody-has | tick remote-control | deleted | End
+cluster-nobody-has | tick admin-history | deleted | End
+cluster-nobody-has | tick server-access | deleted | End
+server-moved-to-the-other-cluster | terminal | anonymous | 401 0x000B0001 "missing token"
+server-moved-to-the-other-cluster | terminal | platform-admin | 101 then close (no body)
+server-moved-to-the-other-cluster | terminal | owner | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | terminal | cluster-admin | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | terminal | manager | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | terminal | viewer | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | terminal | outsider | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | terminal | blocked | 403 0x00010017 "account has been blocked"
+server-moved-to-the-other-cluster | terminal | deleted | 403 0x00010016 "account has been deleted"
+server-moved-to-the-other-cluster | vnc | anonymous | 401 0x000B0002 "missing token"
+server-moved-to-the-other-cluster | vnc | platform-admin | 101 then close (no body)
+server-moved-to-the-other-cluster | vnc | owner | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | vnc | cluster-admin | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | vnc | manager | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | vnc | viewer | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | vnc | outsider | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | vnc | blocked | 403 0x00010017 "account has been blocked"
+server-moved-to-the-other-cluster | vnc | deleted | 403 0x00010016 "account has been deleted"
+server-moved-to-the-other-cluster | exec | anonymous | 401 0x000B0003 "missing token"
+server-moved-to-the-other-cluster | exec | platform-admin | 101 then close (no body)
+server-moved-to-the-other-cluster | exec | owner | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | exec | cluster-admin | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | exec | manager | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | exec | viewer | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | exec | outsider | 403 0x00030022 "No access to this server"
+server-moved-to-the-other-cluster | exec | blocked | 403 0x00010017 "account has been blocked"
+server-moved-to-the-other-cluster | exec | deleted | 403 0x00010016 "account has been deleted"
+server-moved-to-the-other-cluster | live-telemetry | anonymous | 401 body ""
+server-moved-to-the-other-cluster | live-telemetry | platform-admin | 200 stream open
+server-moved-to-the-other-cluster | live-telemetry | owner | 403 body ""
+server-moved-to-the-other-cluster | live-telemetry | cluster-admin | 403 body ""
+server-moved-to-the-other-cluster | live-telemetry | manager | 403 body ""
+server-moved-to-the-other-cluster | live-telemetry | viewer | 403 body ""
+server-moved-to-the-other-cluster | live-telemetry | outsider | 403 body ""
+server-moved-to-the-other-cluster | live-telemetry | blocked | 403 body ""
+server-moved-to-the-other-cluster | live-telemetry | deleted | 403 body ""
+server-moved-to-the-other-cluster | tick remote-control | platform-admin | Keep
+server-moved-to-the-other-cluster | tick admin-history | platform-admin | Keep
+server-moved-to-the-other-cluster | tick server-access | platform-admin | Keep
+server-moved-to-the-other-cluster | tick remote-control | owner | End
+server-moved-to-the-other-cluster | tick admin-history | owner | End
+server-moved-to-the-other-cluster | tick server-access | owner | End
+server-moved-to-the-other-cluster | tick remote-control | cluster-admin | End
+server-moved-to-the-other-cluster | tick admin-history | cluster-admin | End
+server-moved-to-the-other-cluster | tick server-access | cluster-admin | End
+server-moved-to-the-other-cluster | tick remote-control | manager | End
+server-moved-to-the-other-cluster | tick admin-history | manager | End
+server-moved-to-the-other-cluster | tick server-access | manager | End
+server-moved-to-the-other-cluster | tick remote-control | viewer | End
+server-moved-to-the-other-cluster | tick admin-history | viewer | End
+server-moved-to-the-other-cluster | tick server-access | viewer | End
+server-moved-to-the-other-cluster | tick remote-control | outsider | End
+server-moved-to-the-other-cluster | tick admin-history | outsider | End
+server-moved-to-the-other-cluster | tick server-access | outsider | End
+server-moved-to-the-other-cluster | tick remote-control | blocked | End
+server-moved-to-the-other-cluster | tick admin-history | blocked | End
+server-moved-to-the-other-cluster | tick server-access | blocked | End
+server-moved-to-the-other-cluster | tick remote-control | deleted | End
+server-moved-to-the-other-cluster | tick admin-history | deleted | End
+server-moved-to-the-other-cluster | tick server-access | deleted | End
+maker-deleted | terminal | anonymous | 401 0x000B0001 "missing token"
+maker-deleted | terminal | platform-admin | 101 then close (no body)
+maker-deleted | terminal | owner | 403 0x00010016 "account has been deleted"
+maker-deleted | terminal | cluster-admin | 403 0x00030022 "No access to this server"
+maker-deleted | terminal | manager | 403 0x00030022 "No access to this server"
+maker-deleted | terminal | viewer | 403 0x00030022 "No access to this server"
+maker-deleted | terminal | outsider | 403 0x00030022 "No access to this server"
+maker-deleted | terminal | blocked | 403 0x00010017 "account has been blocked"
+maker-deleted | terminal | deleted | 403 0x00010016 "account has been deleted"
+maker-deleted | vnc | anonymous | 401 0x000B0002 "missing token"
+maker-deleted | vnc | platform-admin | 101 then close (no body)
+maker-deleted | vnc | owner | 403 0x00010016 "account has been deleted"
+maker-deleted | vnc | cluster-admin | 403 0x00030022 "No access to this server"
+maker-deleted | vnc | manager | 403 0x00030022 "No access to this server"
+maker-deleted | vnc | viewer | 403 0x00030022 "No access to this server"
+maker-deleted | vnc | outsider | 403 0x00030022 "No access to this server"
+maker-deleted | vnc | blocked | 403 0x00010017 "account has been blocked"
+maker-deleted | vnc | deleted | 403 0x00010016 "account has been deleted"
+maker-deleted | exec | anonymous | 401 0x000B0003 "missing token"
+maker-deleted | exec | platform-admin | 101 then close (no body)
+maker-deleted | exec | owner | 403 0x00010016 "account has been deleted"
+maker-deleted | exec | cluster-admin | 403 0x00030022 "No access to this server"
+maker-deleted | exec | manager | 403 0x00030022 "No access to this server"
+maker-deleted | exec | viewer | 403 0x00030022 "No access to this server"
+maker-deleted | exec | outsider | 403 0x00030022 "No access to this server"
+maker-deleted | exec | blocked | 403 0x00010017 "account has been blocked"
+maker-deleted | exec | deleted | 403 0x00010016 "account has been deleted"
+maker-deleted | live-telemetry | anonymous | 401 body ""
+maker-deleted | live-telemetry | platform-admin | 200 stream open
+maker-deleted | live-telemetry | owner | 403 body ""
+maker-deleted | live-telemetry | cluster-admin | 403 body ""
+maker-deleted | live-telemetry | manager | 403 body ""
+maker-deleted | live-telemetry | viewer | 403 body ""
+maker-deleted | live-telemetry | outsider | 403 body ""
+maker-deleted | live-telemetry | blocked | 403 body ""
+maker-deleted | live-telemetry | deleted | 403 body ""
+maker-deleted | tick remote-control | platform-admin | Keep
+maker-deleted | tick admin-history | platform-admin | Keep
+maker-deleted | tick server-access | platform-admin | Keep
+maker-deleted | tick remote-control | owner | End
+maker-deleted | tick admin-history | owner | End
+maker-deleted | tick server-access | owner | End
+maker-deleted | tick remote-control | cluster-admin | End
+maker-deleted | tick admin-history | cluster-admin | End
+maker-deleted | tick server-access | cluster-admin | End
+maker-deleted | tick remote-control | manager | End
+maker-deleted | tick admin-history | manager | End
+maker-deleted | tick server-access | manager | End
+maker-deleted | tick remote-control | viewer | End
+maker-deleted | tick admin-history | viewer | End
+maker-deleted | tick server-access | viewer | End
+maker-deleted | tick remote-control | outsider | End
+maker-deleted | tick admin-history | outsider | End
+maker-deleted | tick server-access | outsider | End
+maker-deleted | tick remote-control | blocked | End
+maker-deleted | tick admin-history | blocked | End
+maker-deleted | tick server-access | blocked | End
+maker-deleted | tick remote-control | deleted | End
+maker-deleted | tick admin-history | deleted | End
+maker-deleted | tick server-access | deleted | End
+maker-blocked | terminal | anonymous | 401 0x000B0001 "missing token"
+maker-blocked | terminal | platform-admin | 101 then close (no body)
+maker-blocked | terminal | owner | 403 0x00010017 "account has been blocked"
+maker-blocked | terminal | cluster-admin | 101 then close (no body)
+maker-blocked | terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-blocked | terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-blocked | terminal | outsider | 403 0x00030022 "No access to this server"
+maker-blocked | terminal | blocked | 403 0x00010017 "account has been blocked"
+maker-blocked | terminal | deleted | 403 0x00010016 "account has been deleted"
+maker-blocked | vnc | anonymous | 401 0x000B0002 "missing token"
+maker-blocked | vnc | platform-admin | 101 then close (no body)
+maker-blocked | vnc | owner | 403 0x00010017 "account has been blocked"
+maker-blocked | vnc | cluster-admin | 101 then close (no body)
+maker-blocked | vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-blocked | vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-blocked | vnc | outsider | 403 0x00030022 "No access to this server"
+maker-blocked | vnc | blocked | 403 0x00010017 "account has been blocked"
+maker-blocked | vnc | deleted | 403 0x00010016 "account has been deleted"
+maker-blocked | exec | anonymous | 401 0x000B0003 "missing token"
+maker-blocked | exec | platform-admin | 101 then close (no body)
+maker-blocked | exec | owner | 403 0x00010017 "account has been blocked"
+maker-blocked | exec | cluster-admin | 101 then close (no body)
+maker-blocked | exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-blocked | exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-blocked | exec | outsider | 403 0x00030022 "No access to this server"
+maker-blocked | exec | blocked | 403 0x00010017 "account has been blocked"
+maker-blocked | exec | deleted | 403 0x00010016 "account has been deleted"
+maker-blocked | live-telemetry | anonymous | 401 body ""
+maker-blocked | live-telemetry | platform-admin | 200 stream open
+maker-blocked | live-telemetry | owner | 403 body ""
+maker-blocked | live-telemetry | cluster-admin | 200 stream open
+maker-blocked | live-telemetry | manager | 200 stream open
+maker-blocked | live-telemetry | viewer | 200 stream open
+maker-blocked | live-telemetry | outsider | 403 body ""
+maker-blocked | live-telemetry | blocked | 403 body ""
+maker-blocked | live-telemetry | deleted | 403 body ""
+maker-blocked | tick remote-control | platform-admin | Keep
+maker-blocked | tick admin-history | platform-admin | Keep
+maker-blocked | tick server-access | platform-admin | Keep
+maker-blocked | tick remote-control | owner | End
+maker-blocked | tick admin-history | owner | End
+maker-blocked | tick server-access | owner | End
+maker-blocked | tick remote-control | cluster-admin | Keep
+maker-blocked | tick admin-history | cluster-admin | Keep
+maker-blocked | tick server-access | cluster-admin | Keep
+maker-blocked | tick remote-control | manager | End
+maker-blocked | tick admin-history | manager | End
+maker-blocked | tick server-access | manager | Keep
+maker-blocked | tick remote-control | viewer | End
+maker-blocked | tick admin-history | viewer | End
+maker-blocked | tick server-access | viewer | Keep
+maker-blocked | tick remote-control | outsider | End
+maker-blocked | tick admin-history | outsider | End
+maker-blocked | tick server-access | outsider | End
+maker-blocked | tick remote-control | blocked | End
+maker-blocked | tick admin-history | blocked | End
+maker-blocked | tick server-access | blocked | End
+maker-blocked | tick remote-control | deleted | End
+maker-blocked | tick admin-history | deleted | End
+maker-blocked | tick server-access | deleted | End
+maker-replaced-by-the-manager | terminal | anonymous | 401 0x000B0001 "missing token"
+maker-replaced-by-the-manager | terminal | platform-admin | 101 then close (no body)
+maker-replaced-by-the-manager | terminal | owner | 403 0x00030022 "No access to this server"
+maker-replaced-by-the-manager | terminal | cluster-admin | 101 then close (no body)
+maker-replaced-by-the-manager | terminal | manager | 101 then close (no body)
+maker-replaced-by-the-manager | terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-replaced-by-the-manager | terminal | outsider | 403 0x00030022 "No access to this server"
+maker-replaced-by-the-manager | terminal | blocked | 403 0x00010017 "account has been blocked"
+maker-replaced-by-the-manager | terminal | deleted | 403 0x00010016 "account has been deleted"
+maker-replaced-by-the-manager | vnc | anonymous | 401 0x000B0002 "missing token"
+maker-replaced-by-the-manager | vnc | platform-admin | 101 then close (no body)
+maker-replaced-by-the-manager | vnc | owner | 403 0x00030022 "No access to this server"
+maker-replaced-by-the-manager | vnc | cluster-admin | 101 then close (no body)
+maker-replaced-by-the-manager | vnc | manager | 101 then close (no body)
+maker-replaced-by-the-manager | vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-replaced-by-the-manager | vnc | outsider | 403 0x00030022 "No access to this server"
+maker-replaced-by-the-manager | vnc | blocked | 403 0x00010017 "account has been blocked"
+maker-replaced-by-the-manager | vnc | deleted | 403 0x00010016 "account has been deleted"
+maker-replaced-by-the-manager | exec | anonymous | 401 0x000B0003 "missing token"
+maker-replaced-by-the-manager | exec | platform-admin | 101 then close (no body)
+maker-replaced-by-the-manager | exec | owner | 403 0x00030022 "No access to this server"
+maker-replaced-by-the-manager | exec | cluster-admin | 101 then close (no body)
+maker-replaced-by-the-manager | exec | manager | 101 then close (no body)
+maker-replaced-by-the-manager | exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+maker-replaced-by-the-manager | exec | outsider | 403 0x00030022 "No access to this server"
+maker-replaced-by-the-manager | exec | blocked | 403 0x00010017 "account has been blocked"
+maker-replaced-by-the-manager | exec | deleted | 403 0x00010016 "account has been deleted"
+maker-replaced-by-the-manager | live-telemetry | anonymous | 401 body ""
+maker-replaced-by-the-manager | live-telemetry | platform-admin | 200 stream open
+maker-replaced-by-the-manager | live-telemetry | owner | 403 body ""
+maker-replaced-by-the-manager | live-telemetry | cluster-admin | 200 stream open
+maker-replaced-by-the-manager | live-telemetry | manager | 200 stream open
+maker-replaced-by-the-manager | live-telemetry | viewer | 200 stream open
+maker-replaced-by-the-manager | live-telemetry | outsider | 403 body ""
+maker-replaced-by-the-manager | live-telemetry | blocked | 403 body ""
+maker-replaced-by-the-manager | live-telemetry | deleted | 403 body ""
+maker-replaced-by-the-manager | tick remote-control | platform-admin | Keep
+maker-replaced-by-the-manager | tick admin-history | platform-admin | Keep
+maker-replaced-by-the-manager | tick server-access | platform-admin | Keep
+maker-replaced-by-the-manager | tick remote-control | owner | End
+maker-replaced-by-the-manager | tick admin-history | owner | End
+maker-replaced-by-the-manager | tick server-access | owner | End
+maker-replaced-by-the-manager | tick remote-control | cluster-admin | Keep
+maker-replaced-by-the-manager | tick admin-history | cluster-admin | Keep
+maker-replaced-by-the-manager | tick server-access | cluster-admin | Keep
+maker-replaced-by-the-manager | tick remote-control | manager | Keep
+maker-replaced-by-the-manager | tick admin-history | manager | Keep
+maker-replaced-by-the-manager | tick server-access | manager | Keep
+maker-replaced-by-the-manager | tick remote-control | viewer | End
+maker-replaced-by-the-manager | tick admin-history | viewer | End
+maker-replaced-by-the-manager | tick server-access | viewer | Keep
+maker-replaced-by-the-manager | tick remote-control | outsider | End
+maker-replaced-by-the-manager | tick admin-history | outsider | End
+maker-replaced-by-the-manager | tick server-access | outsider | End
+maker-replaced-by-the-manager | tick remote-control | blocked | End
+maker-replaced-by-the-manager | tick admin-history | blocked | End
+maker-replaced-by-the-manager | tick server-access | blocked | End
+maker-replaced-by-the-manager | tick remote-control | deleted | End
+maker-replaced-by-the-manager | tick admin-history | deleted | End
+maker-replaced-by-the-manager | tick server-access | deleted | End
+legacy-grants-for-an-outsider-and-a-viewer | terminal | anonymous | 401 0x000B0001 "missing token"
+legacy-grants-for-an-outsider-and-a-viewer | terminal | platform-admin | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | terminal | owner | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | terminal | cluster-admin | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-for-an-outsider-and-a-viewer | terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-for-an-outsider-and-a-viewer | terminal | outsider | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | terminal | blocked | 403 0x00010017 "account has been blocked"
+legacy-grants-for-an-outsider-and-a-viewer | terminal | deleted | 403 0x00010016 "account has been deleted"
+legacy-grants-for-an-outsider-and-a-viewer | vnc | anonymous | 401 0x000B0002 "missing token"
+legacy-grants-for-an-outsider-and-a-viewer | vnc | platform-admin | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | vnc | owner | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | vnc | cluster-admin | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-for-an-outsider-and-a-viewer | vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-for-an-outsider-and-a-viewer | vnc | outsider | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | vnc | blocked | 403 0x00010017 "account has been blocked"
+legacy-grants-for-an-outsider-and-a-viewer | vnc | deleted | 403 0x00010016 "account has been deleted"
+legacy-grants-for-an-outsider-and-a-viewer | exec | anonymous | 401 0x000B0003 "missing token"
+legacy-grants-for-an-outsider-and-a-viewer | exec | platform-admin | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | exec | owner | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | exec | cluster-admin | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-for-an-outsider-and-a-viewer | exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-for-an-outsider-and-a-viewer | exec | outsider | 101 then close (no body)
+legacy-grants-for-an-outsider-and-a-viewer | exec | blocked | 403 0x00010017 "account has been blocked"
+legacy-grants-for-an-outsider-and-a-viewer | exec | deleted | 403 0x00010016 "account has been deleted"
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | anonymous | 401 body ""
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | platform-admin | 200 stream open
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | owner | 200 stream open
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | cluster-admin | 200 stream open
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | manager | 200 stream open
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | viewer | 200 stream open
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | outsider | 200 stream open
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | blocked | 403 body ""
+legacy-grants-for-an-outsider-and-a-viewer | live-telemetry | deleted | 403 body ""
+legacy-grants-for-an-outsider-and-a-viewer | tick remote-control | platform-admin | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick admin-history | platform-admin | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick server-access | platform-admin | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick remote-control | owner | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick admin-history | owner | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick server-access | owner | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick remote-control | cluster-admin | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick admin-history | cluster-admin | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick server-access | cluster-admin | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick remote-control | manager | End
+legacy-grants-for-an-outsider-and-a-viewer | tick admin-history | manager | End
+legacy-grants-for-an-outsider-and-a-viewer | tick server-access | manager | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick remote-control | viewer | End
+legacy-grants-for-an-outsider-and-a-viewer | tick admin-history | viewer | End
+legacy-grants-for-an-outsider-and-a-viewer | tick server-access | viewer | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick remote-control | outsider | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick admin-history | outsider | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick server-access | outsider | Keep
+legacy-grants-for-an-outsider-and-a-viewer | tick remote-control | blocked | End
+legacy-grants-for-an-outsider-and-a-viewer | tick admin-history | blocked | End
+legacy-grants-for-an-outsider-and-a-viewer | tick server-access | blocked | End
+legacy-grants-for-an-outsider-and-a-viewer | tick remote-control | deleted | End
+legacy-grants-for-an-outsider-and-a-viewer | tick admin-history | deleted | End
+legacy-grants-for-an-outsider-and-a-viewer | tick server-access | deleted | End
+legacy-grants-table-empty | terminal | anonymous | 401 0x000B0001 "missing token"
+legacy-grants-table-empty | terminal | platform-admin | 101 then close (no body)
+legacy-grants-table-empty | terminal | owner | 101 then close (no body)
+legacy-grants-table-empty | terminal | cluster-admin | 101 then close (no body)
+legacy-grants-table-empty | terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-table-empty | terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-table-empty | terminal | outsider | 403 0x00030022 "No access to this server"
+legacy-grants-table-empty | terminal | blocked | 403 0x00010017 "account has been blocked"
+legacy-grants-table-empty | terminal | deleted | 403 0x00010016 "account has been deleted"
+legacy-grants-table-empty | vnc | anonymous | 401 0x000B0002 "missing token"
+legacy-grants-table-empty | vnc | platform-admin | 101 then close (no body)
+legacy-grants-table-empty | vnc | owner | 101 then close (no body)
+legacy-grants-table-empty | vnc | cluster-admin | 101 then close (no body)
+legacy-grants-table-empty | vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-table-empty | vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-table-empty | vnc | outsider | 403 0x00030022 "No access to this server"
+legacy-grants-table-empty | vnc | blocked | 403 0x00010017 "account has been blocked"
+legacy-grants-table-empty | vnc | deleted | 403 0x00010016 "account has been deleted"
+legacy-grants-table-empty | exec | anonymous | 401 0x000B0003 "missing token"
+legacy-grants-table-empty | exec | platform-admin | 101 then close (no body)
+legacy-grants-table-empty | exec | owner | 101 then close (no body)
+legacy-grants-table-empty | exec | cluster-admin | 101 then close (no body)
+legacy-grants-table-empty | exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-table-empty | exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+legacy-grants-table-empty | exec | outsider | 403 0x00030022 "No access to this server"
+legacy-grants-table-empty | exec | blocked | 403 0x00010017 "account has been blocked"
+legacy-grants-table-empty | exec | deleted | 403 0x00010016 "account has been deleted"
+legacy-grants-table-empty | live-telemetry | anonymous | 401 body ""
+legacy-grants-table-empty | live-telemetry | platform-admin | 200 stream open
+legacy-grants-table-empty | live-telemetry | owner | 200 stream open
+legacy-grants-table-empty | live-telemetry | cluster-admin | 200 stream open
+legacy-grants-table-empty | live-telemetry | manager | 200 stream open
+legacy-grants-table-empty | live-telemetry | viewer | 200 stream open
+legacy-grants-table-empty | live-telemetry | outsider | 403 body ""
+legacy-grants-table-empty | live-telemetry | blocked | 403 body ""
+legacy-grants-table-empty | live-telemetry | deleted | 403 body ""
+legacy-grants-table-empty | tick remote-control | platform-admin | Keep
+legacy-grants-table-empty | tick admin-history | platform-admin | Keep
+legacy-grants-table-empty | tick server-access | platform-admin | Keep
+legacy-grants-table-empty | tick remote-control | owner | Keep
+legacy-grants-table-empty | tick admin-history | owner | Keep
+legacy-grants-table-empty | tick server-access | owner | Keep
+legacy-grants-table-empty | tick remote-control | cluster-admin | Keep
+legacy-grants-table-empty | tick admin-history | cluster-admin | Keep
+legacy-grants-table-empty | tick server-access | cluster-admin | Keep
+legacy-grants-table-empty | tick remote-control | manager | End
+legacy-grants-table-empty | tick admin-history | manager | End
+legacy-grants-table-empty | tick server-access | manager | Keep
+legacy-grants-table-empty | tick remote-control | viewer | End
+legacy-grants-table-empty | tick admin-history | viewer | End
+legacy-grants-table-empty | tick server-access | viewer | Keep
+legacy-grants-table-empty | tick remote-control | outsider | End
+legacy-grants-table-empty | tick admin-history | outsider | End
+legacy-grants-table-empty | tick server-access | outsider | End
+legacy-grants-table-empty | tick remote-control | blocked | End
+legacy-grants-table-empty | tick admin-history | blocked | End
+legacy-grants-table-empty | tick server-access | blocked | End
+legacy-grants-table-empty | tick remote-control | deleted | End
+legacy-grants-table-empty | tick admin-history | deleted | End
+legacy-grants-table-empty | tick server-access | deleted | End
+viewer-removed | terminal | anonymous | 401 0x000B0001 "missing token"
+viewer-removed | terminal | platform-admin | 101 then close (no body)
+viewer-removed | terminal | owner | 101 then close (no body)
+viewer-removed | terminal | cluster-admin | 101 then close (no body)
+viewer-removed | terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-removed | terminal | viewer | 403 0x00030022 "No access to this server"
+viewer-removed | terminal | outsider | 403 0x00030022 "No access to this server"
+viewer-removed | terminal | blocked | 403 0x00010017 "account has been blocked"
+viewer-removed | terminal | deleted | 403 0x00010016 "account has been deleted"
+viewer-removed | vnc | anonymous | 401 0x000B0002 "missing token"
+viewer-removed | vnc | platform-admin | 101 then close (no body)
+viewer-removed | vnc | owner | 101 then close (no body)
+viewer-removed | vnc | cluster-admin | 101 then close (no body)
+viewer-removed | vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-removed | vnc | viewer | 403 0x00030022 "No access to this server"
+viewer-removed | vnc | outsider | 403 0x00030022 "No access to this server"
+viewer-removed | vnc | blocked | 403 0x00010017 "account has been blocked"
+viewer-removed | vnc | deleted | 403 0x00010016 "account has been deleted"
+viewer-removed | exec | anonymous | 401 0x000B0003 "missing token"
+viewer-removed | exec | platform-admin | 101 then close (no body)
+viewer-removed | exec | owner | 101 then close (no body)
+viewer-removed | exec | cluster-admin | 101 then close (no body)
+viewer-removed | exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-removed | exec | viewer | 403 0x00030022 "No access to this server"
+viewer-removed | exec | outsider | 403 0x00030022 "No access to this server"
+viewer-removed | exec | blocked | 403 0x00010017 "account has been blocked"
+viewer-removed | exec | deleted | 403 0x00010016 "account has been deleted"
+viewer-removed | live-telemetry | anonymous | 401 body ""
+viewer-removed | live-telemetry | platform-admin | 200 stream open
+viewer-removed | live-telemetry | owner | 200 stream open
+viewer-removed | live-telemetry | cluster-admin | 200 stream open
+viewer-removed | live-telemetry | manager | 200 stream open
+viewer-removed | live-telemetry | viewer | 403 body ""
+viewer-removed | live-telemetry | outsider | 403 body ""
+viewer-removed | live-telemetry | blocked | 403 body ""
+viewer-removed | live-telemetry | deleted | 403 body ""
+viewer-removed | tick remote-control | platform-admin | Keep
+viewer-removed | tick admin-history | platform-admin | Keep
+viewer-removed | tick server-access | platform-admin | Keep
+viewer-removed | tick remote-control | owner | Keep
+viewer-removed | tick admin-history | owner | Keep
+viewer-removed | tick server-access | owner | Keep
+viewer-removed | tick remote-control | cluster-admin | Keep
+viewer-removed | tick admin-history | cluster-admin | Keep
+viewer-removed | tick server-access | cluster-admin | Keep
+viewer-removed | tick remote-control | manager | End
+viewer-removed | tick admin-history | manager | End
+viewer-removed | tick server-access | manager | Keep
+viewer-removed | tick remote-control | viewer | End
+viewer-removed | tick admin-history | viewer | End
+viewer-removed | tick server-access | viewer | End
+viewer-removed | tick remote-control | outsider | End
+viewer-removed | tick admin-history | outsider | End
+viewer-removed | tick server-access | outsider | End
+viewer-removed | tick remote-control | blocked | End
+viewer-removed | tick admin-history | blocked | End
+viewer-removed | tick server-access | blocked | End
+viewer-removed | tick remote-control | deleted | End
+viewer-removed | tick admin-history | deleted | End
+viewer-removed | tick server-access | deleted | End
+viewer-role-is-admin-with-a-leading-space | terminal | anonymous | 401 0x000B0001 "missing token"
+viewer-role-is-admin-with-a-leading-space | terminal | platform-admin | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | terminal | owner | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | terminal | cluster-admin | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-admin-with-a-leading-space | terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-admin-with-a-leading-space | terminal | outsider | 403 0x00030022 "No access to this server"
+viewer-role-is-admin-with-a-leading-space | terminal | blocked | 403 0x00010017 "account has been blocked"
+viewer-role-is-admin-with-a-leading-space | terminal | deleted | 403 0x00010016 "account has been deleted"
+viewer-role-is-admin-with-a-leading-space | vnc | anonymous | 401 0x000B0002 "missing token"
+viewer-role-is-admin-with-a-leading-space | vnc | platform-admin | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | vnc | owner | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | vnc | cluster-admin | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-admin-with-a-leading-space | vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-admin-with-a-leading-space | vnc | outsider | 403 0x00030022 "No access to this server"
+viewer-role-is-admin-with-a-leading-space | vnc | blocked | 403 0x00010017 "account has been blocked"
+viewer-role-is-admin-with-a-leading-space | vnc | deleted | 403 0x00010016 "account has been deleted"
+viewer-role-is-admin-with-a-leading-space | exec | anonymous | 401 0x000B0003 "missing token"
+viewer-role-is-admin-with-a-leading-space | exec | platform-admin | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | exec | owner | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | exec | cluster-admin | 101 then close (no body)
+viewer-role-is-admin-with-a-leading-space | exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-admin-with-a-leading-space | exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-admin-with-a-leading-space | exec | outsider | 403 0x00030022 "No access to this server"
+viewer-role-is-admin-with-a-leading-space | exec | blocked | 403 0x00010017 "account has been blocked"
+viewer-role-is-admin-with-a-leading-space | exec | deleted | 403 0x00010016 "account has been deleted"
+viewer-role-is-admin-with-a-leading-space | live-telemetry | anonymous | 401 body ""
+viewer-role-is-admin-with-a-leading-space | live-telemetry | platform-admin | 200 stream open
+viewer-role-is-admin-with-a-leading-space | live-telemetry | owner | 200 stream open
+viewer-role-is-admin-with-a-leading-space | live-telemetry | cluster-admin | 200 stream open
+viewer-role-is-admin-with-a-leading-space | live-telemetry | manager | 200 stream open
+viewer-role-is-admin-with-a-leading-space | live-telemetry | viewer | 200 stream open
+viewer-role-is-admin-with-a-leading-space | live-telemetry | outsider | 403 body ""
+viewer-role-is-admin-with-a-leading-space | live-telemetry | blocked | 403 body ""
+viewer-role-is-admin-with-a-leading-space | live-telemetry | deleted | 403 body ""
+viewer-role-is-admin-with-a-leading-space | tick remote-control | platform-admin | Keep
+viewer-role-is-admin-with-a-leading-space | tick admin-history | platform-admin | Keep
+viewer-role-is-admin-with-a-leading-space | tick server-access | platform-admin | Keep
+viewer-role-is-admin-with-a-leading-space | tick remote-control | owner | Keep
+viewer-role-is-admin-with-a-leading-space | tick admin-history | owner | Keep
+viewer-role-is-admin-with-a-leading-space | tick server-access | owner | Keep
+viewer-role-is-admin-with-a-leading-space | tick remote-control | cluster-admin | Keep
+viewer-role-is-admin-with-a-leading-space | tick admin-history | cluster-admin | Keep
+viewer-role-is-admin-with-a-leading-space | tick server-access | cluster-admin | Keep
+viewer-role-is-admin-with-a-leading-space | tick remote-control | manager | End
+viewer-role-is-admin-with-a-leading-space | tick admin-history | manager | End
+viewer-role-is-admin-with-a-leading-space | tick server-access | manager | Keep
+viewer-role-is-admin-with-a-leading-space | tick remote-control | viewer | End
+viewer-role-is-admin-with-a-leading-space | tick admin-history | viewer | End
+viewer-role-is-admin-with-a-leading-space | tick server-access | viewer | Keep
+viewer-role-is-admin-with-a-leading-space | tick remote-control | outsider | End
+viewer-role-is-admin-with-a-leading-space | tick admin-history | outsider | End
+viewer-role-is-admin-with-a-leading-space | tick server-access | outsider | End
+viewer-role-is-admin-with-a-leading-space | tick remote-control | blocked | End
+viewer-role-is-admin-with-a-leading-space | tick admin-history | blocked | End
+viewer-role-is-admin-with-a-leading-space | tick server-access | blocked | End
+viewer-role-is-admin-with-a-leading-space | tick remote-control | deleted | End
+viewer-role-is-admin-with-a-leading-space | tick admin-history | deleted | End
+viewer-role-is-admin-with-a-leading-space | tick server-access | deleted | End
+viewer-role-is-lower-case-admin | terminal | anonymous | 401 0x000B0001 "missing token"
+viewer-role-is-lower-case-admin | terminal | platform-admin | 101 then close (no body)
+viewer-role-is-lower-case-admin | terminal | owner | 101 then close (no body)
+viewer-role-is-lower-case-admin | terminal | cluster-admin | 101 then close (no body)
+viewer-role-is-lower-case-admin | terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-lower-case-admin | terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-lower-case-admin | terminal | outsider | 403 0x00030022 "No access to this server"
+viewer-role-is-lower-case-admin | terminal | blocked | 403 0x00010017 "account has been blocked"
+viewer-role-is-lower-case-admin | terminal | deleted | 403 0x00010016 "account has been deleted"
+viewer-role-is-lower-case-admin | vnc | anonymous | 401 0x000B0002 "missing token"
+viewer-role-is-lower-case-admin | vnc | platform-admin | 101 then close (no body)
+viewer-role-is-lower-case-admin | vnc | owner | 101 then close (no body)
+viewer-role-is-lower-case-admin | vnc | cluster-admin | 101 then close (no body)
+viewer-role-is-lower-case-admin | vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-lower-case-admin | vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-lower-case-admin | vnc | outsider | 403 0x00030022 "No access to this server"
+viewer-role-is-lower-case-admin | vnc | blocked | 403 0x00010017 "account has been blocked"
+viewer-role-is-lower-case-admin | vnc | deleted | 403 0x00010016 "account has been deleted"
+viewer-role-is-lower-case-admin | exec | anonymous | 401 0x000B0003 "missing token"
+viewer-role-is-lower-case-admin | exec | platform-admin | 101 then close (no body)
+viewer-role-is-lower-case-admin | exec | owner | 101 then close (no body)
+viewer-role-is-lower-case-admin | exec | cluster-admin | 101 then close (no body)
+viewer-role-is-lower-case-admin | exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-lower-case-admin | exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-role-is-lower-case-admin | exec | outsider | 403 0x00030022 "No access to this server"
+viewer-role-is-lower-case-admin | exec | blocked | 403 0x00010017 "account has been blocked"
+viewer-role-is-lower-case-admin | exec | deleted | 403 0x00010016 "account has been deleted"
+viewer-role-is-lower-case-admin | live-telemetry | anonymous | 401 body ""
+viewer-role-is-lower-case-admin | live-telemetry | platform-admin | 200 stream open
+viewer-role-is-lower-case-admin | live-telemetry | owner | 200 stream open
+viewer-role-is-lower-case-admin | live-telemetry | cluster-admin | 200 stream open
+viewer-role-is-lower-case-admin | live-telemetry | manager | 200 stream open
+viewer-role-is-lower-case-admin | live-telemetry | viewer | 200 stream open
+viewer-role-is-lower-case-admin | live-telemetry | outsider | 403 body ""
+viewer-role-is-lower-case-admin | live-telemetry | blocked | 403 body ""
+viewer-role-is-lower-case-admin | live-telemetry | deleted | 403 body ""
+viewer-role-is-lower-case-admin | tick remote-control | platform-admin | Keep
+viewer-role-is-lower-case-admin | tick admin-history | platform-admin | Keep
+viewer-role-is-lower-case-admin | tick server-access | platform-admin | Keep
+viewer-role-is-lower-case-admin | tick remote-control | owner | Keep
+viewer-role-is-lower-case-admin | tick admin-history | owner | Keep
+viewer-role-is-lower-case-admin | tick server-access | owner | Keep
+viewer-role-is-lower-case-admin | tick remote-control | cluster-admin | Keep
+viewer-role-is-lower-case-admin | tick admin-history | cluster-admin | Keep
+viewer-role-is-lower-case-admin | tick server-access | cluster-admin | Keep
+viewer-role-is-lower-case-admin | tick remote-control | manager | End
+viewer-role-is-lower-case-admin | tick admin-history | manager | End
+viewer-role-is-lower-case-admin | tick server-access | manager | Keep
+viewer-role-is-lower-case-admin | tick remote-control | viewer | End
+viewer-role-is-lower-case-admin | tick admin-history | viewer | End
+viewer-role-is-lower-case-admin | tick server-access | viewer | Keep
+viewer-role-is-lower-case-admin | tick remote-control | outsider | End
+viewer-role-is-lower-case-admin | tick admin-history | outsider | End
+viewer-role-is-lower-case-admin | tick server-access | outsider | End
+viewer-role-is-lower-case-admin | tick remote-control | blocked | End
+viewer-role-is-lower-case-admin | tick admin-history | blocked | End
+viewer-role-is-lower-case-admin | tick server-access | blocked | End
+viewer-role-is-lower-case-admin | tick remote-control | deleted | End
+viewer-role-is-lower-case-admin | tick admin-history | deleted | End
+viewer-role-is-lower-case-admin | tick server-access | deleted | End
+viewer-promoted-to-admin | terminal | anonymous | 401 0x000B0001 "missing token"
+viewer-promoted-to-admin | terminal | platform-admin | 101 then close (no body)
+viewer-promoted-to-admin | terminal | owner | 101 then close (no body)
+viewer-promoted-to-admin | terminal | cluster-admin | 101 then close (no body)
+viewer-promoted-to-admin | terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-promoted-to-admin | terminal | viewer | 101 then close (no body)
+viewer-promoted-to-admin | terminal | outsider | 403 0x00030022 "No access to this server"
+viewer-promoted-to-admin | terminal | blocked | 403 0x00010017 "account has been blocked"
+viewer-promoted-to-admin | terminal | deleted | 403 0x00010016 "account has been deleted"
+viewer-promoted-to-admin | vnc | anonymous | 401 0x000B0002 "missing token"
+viewer-promoted-to-admin | vnc | platform-admin | 101 then close (no body)
+viewer-promoted-to-admin | vnc | owner | 101 then close (no body)
+viewer-promoted-to-admin | vnc | cluster-admin | 101 then close (no body)
+viewer-promoted-to-admin | vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-promoted-to-admin | vnc | viewer | 101 then close (no body)
+viewer-promoted-to-admin | vnc | outsider | 403 0x00030022 "No access to this server"
+viewer-promoted-to-admin | vnc | blocked | 403 0x00010017 "account has been blocked"
+viewer-promoted-to-admin | vnc | deleted | 403 0x00010016 "account has been deleted"
+viewer-promoted-to-admin | exec | anonymous | 401 0x000B0003 "missing token"
+viewer-promoted-to-admin | exec | platform-admin | 101 then close (no body)
+viewer-promoted-to-admin | exec | owner | 101 then close (no body)
+viewer-promoted-to-admin | exec | cluster-admin | 101 then close (no body)
+viewer-promoted-to-admin | exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
+viewer-promoted-to-admin | exec | viewer | 101 then close (no body)
+viewer-promoted-to-admin | exec | outsider | 403 0x00030022 "No access to this server"
+viewer-promoted-to-admin | exec | blocked | 403 0x00010017 "account has been blocked"
+viewer-promoted-to-admin | exec | deleted | 403 0x00010016 "account has been deleted"
+viewer-promoted-to-admin | live-telemetry | anonymous | 401 body ""
+viewer-promoted-to-admin | live-telemetry | platform-admin | 200 stream open
+viewer-promoted-to-admin | live-telemetry | owner | 200 stream open
+viewer-promoted-to-admin | live-telemetry | cluster-admin | 200 stream open
+viewer-promoted-to-admin | live-telemetry | manager | 200 stream open
+viewer-promoted-to-admin | live-telemetry | viewer | 200 stream open
+viewer-promoted-to-admin | live-telemetry | outsider | 403 body ""
+viewer-promoted-to-admin | live-telemetry | blocked | 403 body ""
+viewer-promoted-to-admin | live-telemetry | deleted | 403 body ""
+viewer-promoted-to-admin | tick remote-control | platform-admin | Keep
+viewer-promoted-to-admin | tick admin-history | platform-admin | Keep
+viewer-promoted-to-admin | tick server-access | platform-admin | Keep
+viewer-promoted-to-admin | tick remote-control | owner | Keep
+viewer-promoted-to-admin | tick admin-history | owner | Keep
+viewer-promoted-to-admin | tick server-access | owner | Keep
+viewer-promoted-to-admin | tick remote-control | cluster-admin | Keep
+viewer-promoted-to-admin | tick admin-history | cluster-admin | Keep
+viewer-promoted-to-admin | tick server-access | cluster-admin | Keep
+viewer-promoted-to-admin | tick remote-control | manager | End
+viewer-promoted-to-admin | tick admin-history | manager | End
+viewer-promoted-to-admin | tick server-access | manager | Keep
+viewer-promoted-to-admin | tick remote-control | viewer | Keep
+viewer-promoted-to-admin | tick admin-history | viewer | Keep
+viewer-promoted-to-admin | tick server-access | viewer | Keep
+viewer-promoted-to-admin | tick remote-control | outsider | End
+viewer-promoted-to-admin | tick admin-history | outsider | End
+viewer-promoted-to-admin | tick server-access | outsider | End
+viewer-promoted-to-admin | tick remote-control | blocked | End
+viewer-promoted-to-admin | tick admin-history | blocked | End
+viewer-promoted-to-admin | tick server-access | blocked | End
+viewer-promoted-to-admin | tick remote-control | deleted | End
+viewer-promoted-to-admin | tick admin-history | deleted | End
+viewer-promoted-to-admin | tick server-access | deleted | End
+server-deleted | terminal | anonymous | 401 0x000B0001 "missing token"
+server-deleted | terminal | platform-admin | 404 0x00030024 "Server not found"
+server-deleted | terminal | owner | 404 0x00030024 "Server not found"
+server-deleted | terminal | cluster-admin | 404 0x00030024 "Server not found"
+server-deleted | terminal | manager | 404 0x00030024 "Server not found"
+server-deleted | terminal | viewer | 404 0x00030024 "Server not found"
+server-deleted | terminal | outsider | 404 0x00030024 "Server not found"
+server-deleted | terminal | blocked | 403 0x00010017 "account has been blocked"
+server-deleted | terminal | deleted | 403 0x00010016 "account has been deleted"
+server-deleted | vnc | anonymous | 401 0x000B0002 "missing token"
+server-deleted | vnc | platform-admin | 404 0x00030024 "Server not found"
+server-deleted | vnc | owner | 404 0x00030024 "Server not found"
+server-deleted | vnc | cluster-admin | 404 0x00030024 "Server not found"
+server-deleted | vnc | manager | 404 0x00030024 "Server not found"
+server-deleted | vnc | viewer | 404 0x00030024 "Server not found"
+server-deleted | vnc | outsider | 404 0x00030024 "Server not found"
+server-deleted | vnc | blocked | 403 0x00010017 "account has been blocked"
+server-deleted | vnc | deleted | 403 0x00010016 "account has been deleted"
+server-deleted | exec | anonymous | 401 0x000B0003 "missing token"
+server-deleted | exec | platform-admin | 404 0x00030024 "Server not found"
+server-deleted | exec | owner | 404 0x00030024 "Server not found"
+server-deleted | exec | cluster-admin | 404 0x00030024 "Server not found"
+server-deleted | exec | manager | 404 0x00030024 "Server not found"
+server-deleted | exec | viewer | 404 0x00030024 "Server not found"
+server-deleted | exec | outsider | 404 0x00030024 "Server not found"
+server-deleted | exec | blocked | 403 0x00010017 "account has been blocked"
+server-deleted | exec | deleted | 403 0x00010016 "account has been deleted"
+server-deleted | live-telemetry | anonymous | 401 body ""
+server-deleted | live-telemetry | platform-admin | 404 body ""
+server-deleted | live-telemetry | owner | 404 body ""
+server-deleted | live-telemetry | cluster-admin | 404 body ""
+server-deleted | live-telemetry | manager | 404 body ""
+server-deleted | live-telemetry | viewer | 404 body ""
+server-deleted | live-telemetry | outsider | 404 body ""
+server-deleted | live-telemetry | blocked | 403 body ""
+server-deleted | live-telemetry | deleted | 403 body ""
+server-deleted | tick remote-control | platform-admin | End
+server-deleted | tick admin-history | platform-admin | End
+server-deleted | tick server-access | platform-admin | End
+server-deleted | tick remote-control | owner | End
+server-deleted | tick admin-history | owner | End
+server-deleted | tick server-access | owner | End
+server-deleted | tick remote-control | cluster-admin | End
+server-deleted | tick admin-history | cluster-admin | End
+server-deleted | tick server-access | cluster-admin | End
+server-deleted | tick remote-control | manager | End
+server-deleted | tick admin-history | manager | End
+server-deleted | tick server-access | manager | End
+server-deleted | tick remote-control | viewer | End
+server-deleted | tick admin-history | viewer | End
+server-deleted | tick server-access | viewer | End
+server-deleted | tick remote-control | outsider | End
+server-deleted | tick admin-history | outsider | End
+server-deleted | tick server-access | outsider | End
+server-deleted | tick remote-control | blocked | End
+server-deleted | tick admin-history | blocked | End
+server-deleted | tick server-access | blocked | End
+server-deleted | tick remote-control | deleted | End
+server-deleted | tick admin-history | deleted | End
+server-deleted | tick server-access | deleted | End
