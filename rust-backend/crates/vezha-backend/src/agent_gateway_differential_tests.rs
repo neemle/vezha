@@ -376,7 +376,7 @@ fn reply_body(rng: &mut Rng) -> Vec<u8> {
 
 #[test]
 fn twenty_thousand_generated_replies_are_answered_as_before() {
-    let mut rng = Rng(0x5EED_0F_05B);
+    let mut rng = Rng(0x5EED_F05B);
     let mut transport = 0;
     let mut results = 0;
     let mut bad = 0;
@@ -387,7 +387,7 @@ fn twenty_thousand_generated_replies_are_answered_as_before() {
         assert_eq!(
             row(&new),
             row(&old),
-            "reply {n} (seed 0x5EED0F05B): {:?}",
+            "reply {n} (seed 0x5EEDF05B): {:?}",
             String::from_utf8_lossy(&body)
         );
         match &new {
@@ -420,8 +420,8 @@ fn the_ingress_reply_is_the_json_it_was_before_for_every_hub_text_and_result() {
         let result = crate::proto::v1::CommandResult {
             command_id: "id".into(),
             success: rng.below(2) == 0,
-            output: rng.pick(&HUB_WORDS).to_string(),
-            error: rng.pick(&HUB_WORDS).to_string(),
+            output: rng.pick(HUB_WORDS).to_string(),
+            error: rng.pick(HUB_WORDS).to_string(),
             exit_code: rng.below(5) as i32,
         };
         assert_eq!(
@@ -439,7 +439,7 @@ fn the_request_the_relay_writes_is_the_json_of_the_old_call_site() {
             .map(|i| {
                 (
                     format!("k{i}{}", rng.pick(&["", "\u{fc}", " ", "\""])),
-                    rng.pick(&HUB_WORDS).to_string(),
+                    rng.pick(HUB_WORDS).to_string(),
                 )
             })
             .collect();
