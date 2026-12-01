@@ -185,7 +185,7 @@ async fn qa_sustained_slow_writers_and_the_access_reads_of_unrelated_routes() {
             ends
         }
     });
-    let every = Duration::from_millis(750);
+    let every = Duration::from_millis(250);
     let (writes, members, my_role, clusters, list) = tokio::join!(
         futures_util::future::join_all(writers),
         probe_loop(
