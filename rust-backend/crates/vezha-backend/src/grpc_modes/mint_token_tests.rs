@@ -213,7 +213,9 @@ async fn qa_g1k_a_token_with_whitespace_around_its_server_id_is_refused_without_
         let status = mint(&service, &presented).await.expect_err(what);
         assert_answer(&status, Code::Unauthenticated, REFUSED, what);
     }
-    let status = mint(&service, &token).await.expect_err("the database is down");
+    let status = mint(&service, &token)
+        .await
+        .expect_err("the database is down");
     assert_answer(&status, Code::Internal, DOWN, "the well-formed token");
 }
 
@@ -583,7 +585,10 @@ mod with_database {
                 world.has_row(&token).await,
                 "{what}: the issued token's row is untouched"
             );
-            assert!(take(&service, &presented).await.is_none(), "{what}: the take");
+            assert!(
+                take(&service, &presented).await.is_none(),
+                "{what}: the take"
+            );
         }
         assert_eq!(world.rows().await, 1, "nothing was taken");
         mint(&service, &token)

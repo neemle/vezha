@@ -1272,7 +1272,11 @@ async fn qa_g1k_a_stalled_bounded_step_logs_its_error_line_with_the_runtime_stat
         })
         .map(str::to_string)
         .collect();
-    assert_eq!(lines.len(), 1, "one ERROR line for the stalled step: {lines:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "one ERROR line for the stalled step: {lines:?}"
+    );
     assert!(
         lines[0].trim_start().starts_with("ERROR ")
             && lines[0].contains(
@@ -1312,7 +1316,11 @@ async fn qa_g1k_a_failed_give_back_logs_its_warning_with_the_runtime_state_targe
         .filter(|line| line.contains(&server.to_string()))
         .map(str::to_string)
         .collect();
-    assert_eq!(lines.len(), 1, "one WARN line for the failed give-back: {lines:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "one WARN line for the failed give-back: {lines:?}"
+    );
     assert!(
         lines[0].trim_start().starts_with("WARN ")
             && lines[0].contains(
