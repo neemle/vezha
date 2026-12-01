@@ -261,7 +261,12 @@ def main():
             print('ARCH gate rc=%d in %ds: %s' % (rc, time.time() - t0, ' || '.join((keep or tail[-6:]))[:900]))
             if '--census-only' in sys.argv:
                 return
-        if '--full' in sys.argv:
+        if '--db' in sys.argv:
+            # the database tier tests that read the runtime state (needs VEZHA_TEST_DATABASE_URL in the environment)
+            cmd = ('cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --ignored --test-threads 8 '
+                   '--skip real_keycloak --skip real_redis --skip real_nats --skip mail_e2e '
+                   'grpc_ingress mint_token client_cert db_outage enrol hello bootstrap pool_cooldown grpc_modes::')
+        elif '--full' in sys.argv:
             cmd = 'cargo test -p vezha-backend --bin vezha-backend --locked --offline -- --test-threads 8'
         else:
             tests = sys.argv[sys.argv.index('--tests') + 1] if '--tests' in sys.argv else FILTERS
