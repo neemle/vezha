@@ -18,11 +18,13 @@ import {
 /** The longest key the matcher looks at: a longer one is treated as not a metric key at all. */
 export const MAX_METRIC_KEY_LENGTH = 200;
 
-/** A metric key: non-empty, bounded, printable ASCII without whitespace. */
+/**
+ * A metric key as the UI accepts one from OUTSIDE (a URL, a registration): non-empty, bounded,
+ * letters, digits and `_ . : -` only. The agent's keys are of this shape; markup and whitespace
+ * are not. (A key that arrives in a history answer is shown whatever it holds, escaped.)
+ */
 export function isMetricKey(key: string): boolean {
-  return (
-    key.length > 0 && key.length <= MAX_METRIC_KEY_LENGTH && /^[\x21-\x7e]+$/.test(key)
-  );
+  return key.length > 0 && key.length <= MAX_METRIC_KEY_LENGTH && /^[A-Za-z0-9_.:-]+$/.test(key);
 }
 
 const globCache = new Map<string, RegExp>();
@@ -62,7 +64,7 @@ export function descriptorProblem(d: MetricDescriptor): string | null {
   const text = (hasKey ? d.key : d.pattern) as string;
   if (!text || text.length > MAX_METRIC_KEY_LENGTH) return 'empty or too long';
   if (hasKey && !isMetricKey(text)) return 'not a metric key';
-  if (hasPattern && !/^[\x21-\x7e]+$/.test(text)) return 'not a key pattern';
+  if (hasPattern && !/^[A-Za-z0-9_.:*-]+$/.test(text)) return 'not a key pattern';
   if (hasPattern && text.replace(/\*/g, '') === '') return 'a pattern of only wildcards';
   if (!d.group) return 'group is required';
   return null;

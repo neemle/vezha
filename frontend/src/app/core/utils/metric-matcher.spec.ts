@@ -37,6 +37,19 @@ describe('isMetricKey', () => {
     expect(isMetricKey('cpu\ntotal')).toBe(false);
     expect(isMetricKey('cpu.é')).toBe(false);
   });
+
+  it('refuses markup, quotes and path-like text', () => {
+    expect(isMetricKey('<script>alert(1)</script>')).toBe(false);
+    expect(isMetricKey('a"b')).toBe(false);
+    expect(isMetricKey("a'b")).toBe(false);
+    expect(isMetricKey('=cmd|x')).toBe(false);
+    expect(isMetricKey('a/b')).toBe(false);
+  });
+
+  it('accepts the characters of agent keys and of dashed or colon-named collectors', () => {
+    expect(isMetricKey('kafka.topic-lag')).toBe(true);
+    expect(isMetricKey('node:cpu_seconds_total')).toBe(true);
+  });
 });
 
 describe('globToRegExp', () => {
