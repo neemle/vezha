@@ -1,6 +1,6 @@
 #!/bin/bash
 # the db tier once, at FLOOR_SLACK=0, on /t/fin (a throw-away repository: fin_repo2.sh), usage: db_j.sh PGURL
-export CARGO_TARGET_DIR=/target/r8g1kq CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR=/target/r8g1kq-np CARGO_HOME=/cargo-home CARGO_NET_OFFLINE=true
 export VEZHA_TEST_DATABASE_URL="$1" VEZHA_TEST_DATABASE_ALLOW_REMOTE=1 VEZHA_CI_DB_TIMEOUT=7200
 cd /t/fin
 s=$(date +%s)

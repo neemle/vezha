@@ -124,6 +124,16 @@ P('R04', RS, 'use super::*;\n', 'use super::*;\n\nstruct PlantedBus { bus: Optio
 P('R05', RS, 'use super::*;\n', 'use super::*;\n\nfn planted_nats() { let _client: Option<async_nats::Client> = None; }\n', 'build', [(['nats', 'bus_composition', 'qa_g1', 'source_corpus', 'upstream_text_guard'], False)], 'an async_nats client handle named in runtime_state.rs')
 P('R06', AH, 'use super::*;\n', 'use super::*;\n\nfn planted_nats() { let _client: Option<async_nats::Client> = None; }\n', 'build', [(['nats', 'bus_composition', 'qa_g1', 'source_corpus', 'upstream_text_guard'], False)], 'an async_nats client handle named in agent_hub.rs')
 
+P('A01', RS, 'use super::*;\n', 'use super::*;\n\nimpl GrpcRuntimeState {}\n', 'build', [(CORPUS, False)], 'a second, empty `impl GrpcRuntimeState {}` block (an anchor duplicated in code)')
+P('A02', AH, 'use super::*;\n', 'use super::*;\n\n#[cfg(test)]\nimpl TunnelGate {}\n', 'build', [(CORPUS, False)], 'a second, empty `impl TunnelGate {}` block (an anchor duplicated in code)')
+P('A03', RS, 'use super::*;\n', 'use super::*;\n\nimpl Clone for TokenFate {\n    fn clone(&self) -> Self {\n        match self {\n            TokenFate::Restored => TokenFate::Restored,\n            TokenFate::Spent => TokenFate::Spent,\n        }\n    }\n}\n', 'build', [(CORPUS, False)], 'an impl of Clone for TokenFate added (a trait impl of a moved type)')
+
+WC = ['qa_the_moved_runtime_state_events_keep_their_whole_call']
+P('W01', RS, '"client certificate: revocation lookup failed"', '"client certificate: revocation lookup failed."', 'build', [(WC, False)], 'a dot at the end of the revocation-lookup ERROR (no runtime test reads this event)')
+P('W02', RS, 'debug!(\n                    bound = ?limit,', 'info!(\n                    bound = ?limit,', 'build', [(WC, False)], 'the bounded-step DEBUG raised to INFO (a level change no capture at WARN can see)')
+P('W03', RS, '"ensure_ca_credentials failed"', '"ensure_ca_credentials  failed"', 'build', [(WC, False)], 'a double space in the CA ERROR message')
+P('W04', RS, 'error!(%server_id, error = %crate::error_chain(&err), "client certificate: revocation lookup failed");', 'error!(error = %crate::error_chain(&err), "client certificate: revocation lookup failed");', 'build', [(WC, False)], 'the server_id field dropped from the revocation-lookup ERROR')
+
 CENSUS = ('adapters', True)
 
 
