@@ -741,6 +741,25 @@ async fn a_terminal_session_runs_a_shell_until_it_is_stopped() {
         ))
         .await
         .unwrap();
+        // and nothing answers it (the typed line is echoed as `late$((3*3))`, never as `late9`)
+        let mut after_stop = String::new();
+        let answered = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(frame) = rx.recv().await {
+                if let Some(agent_to_server::Payload::TerminalData(t)) = frame.payload {
+                    after_stop.push_str(&String::from_utf8_lossy(&t.data));
+                    if after_stop.contains("late9") {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            !answered,
+            "a stopped session answers no more input: {after_stop:?}"
+        );
         drop(feed);
     };
     let (end, ()) = tokio::join!(serving, driver);
