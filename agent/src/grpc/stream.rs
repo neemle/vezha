@@ -459,7 +459,20 @@ where
     let _stop_collectors = StopCollectors(Arc::clone(&collectors));
 
     // Process server-to-agent messages
-    while let Some(msg) = tokio_stream::StreamExt::next(stream).await.transpose()? {
+    loop {
+        let msg = match tokio_stream::StreamExt::next(stream).await {
+            Some(Ok(msg)) => msg,
+            // A transport error ends the stream as a clean close does: the sessions are stopped
+            // first, then the error goes to the reconnect loop. (It used to return at once, with a
+            // shell and a VNC session alive on the agent for up to a minute, until the idle sweeper
+            // of the session managers noticed that the outbound channel was gone: VEZHA-208 S0 QA,
+            // F-6, measured 59.99 s.)
+            Some(Err(status)) => {
+                commands.stop_all().await;
+                return Err(status.into());
+            }
+            None => break,
+        };
         match msg.payload {
             Some(server_to_agent::Payload::PolicyUpdate(update)) => {
                 let new_mode = update.ingest_mode();
