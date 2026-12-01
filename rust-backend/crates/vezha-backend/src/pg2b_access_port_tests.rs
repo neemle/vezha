@@ -172,7 +172,8 @@ async fn the_role_ladder_reads_its_facts_in_the_old_order_and_stops_where_the_ol
     };
     let all = vec!["owner", "member_role", "holds_grant"];
     // (what the facts are, is it a platform admin who asks, the rank, the reads that were made)
-    let cases: Vec<(&str, Facts, bool, Option<u8>, Vec<&str>)> = vec![
+    type Case = (&'static str, Facts, bool, Option<u8>, Vec<&'static str>);
+    let cases: Vec<Case> = vec![
         (
             "no such cluster",
             facts(Ok(None)),
@@ -309,7 +310,8 @@ async fn the_access_check_is_the_same_ladder_and_reads_nothing_for_a_platform_ad
     };
     let all = vec!["owner", "member_role", "holds_grant"];
     // (name, facts, the owner id the caller passes, is_admin, answer, reads)
-    let cases: Vec<(&str, Facts, Uuid, bool, bool, Vec<&str>)> = vec![
+    type Case = (&'static str, Facts, Uuid, bool, bool, Vec<&'static str>);
+    let cases: Vec<Case> = vec![
         (
             "a platform admin: no read at all, a missing cluster included",
             facts(Ok(None)),
@@ -383,7 +385,15 @@ async fn the_access_check_is_the_same_ladder_and_reads_nothing_for_a_platform_ad
 async fn the_member_role_is_admin_for_an_admin_and_the_owner_the_stored_text_for_a_member_and_nothing_for_a_stranger()
  {
     // (name, facts, the owner id passed, is_admin, answer, reads)
-    let cases: Vec<(&str, Facts, Uuid, bool, Option<&str>, Vec<&str>)> = vec![
+    type Case = (
+        &'static str,
+        Facts,
+        Uuid,
+        bool,
+        Option<&'static str>,
+        Vec<&'static str>,
+    );
+    let cases: Vec<Case> = vec![
         (
             "a platform admin",
             facts(Ok(None)),
