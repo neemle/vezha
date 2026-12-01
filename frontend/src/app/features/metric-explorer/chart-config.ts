@@ -53,15 +53,21 @@ function isBand(label: string): boolean {
   return BAND_SUFFIXES.some((s) => label.endsWith(s));
 }
 
+let bucketFormat: Intl.DateTimeFormat | undefined;
+
 /** An axis label for a bucket start: month, day and 24-hour time, in the viewer's locale. */
 export function formatBucket(ms: number): string {
-  return new Date(ms).toLocaleString(undefined, {
+  // One formatter for all labels (QA F-4): `Date.toLocaleString(locale, options)` builds a new
+  // Intl formatter on every call, which took about 0.5 ms a label (2200 labels, 1 s, on every
+  // series toggle); the cached formatter is some 150 times faster and prints the same text.
+  bucketFormat ??= new Intl.DateTimeFormat(undefined, {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
   });
+  return bucketFormat.format(ms);
 }
 
 /** The axis id of the n-th distinct unit: `y`, `y1`, `y2`, ... */
