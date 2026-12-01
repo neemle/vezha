@@ -472,6 +472,15 @@ async fn the_limit_holds_under_eight_concurrent_creates() {
             .await
             .unwrap();
     }
+    // the cluster row is held by a transaction of the test while the eight creates start, so that all eight are in flight at once and
+    // wait for it (a plant that removes the cluster lock must not be able to hide in the timing of eight tasks)
+    let mut holder = db.connection().await;
+    holder
+        .batch_execute(&format!(
+            "BEGIN; SELECT id FROM clusters WHERE id = '{cluster}' FOR UPDATE"
+        ))
+        .await
+        .unwrap();
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let repo = repo.clone();
@@ -480,6 +489,8 @@ async fn the_limit_holds_under_eight_concurrent_creates() {
                 .await
         }));
     }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    holder.batch_execute("COMMIT").await.unwrap();
     let mut made = 0;
     let mut full = 0;
     for task in tasks {
@@ -505,6 +516,15 @@ async fn of_eight_concurrent_updates_of_one_version_exactly_one_wins() {
     let repo = channels(&db, 8, 11);
     let id = Uuid::new_v4();
     repo.create(vault(id, cluster, user), None).await.unwrap();
+    // the row is held by a transaction of the test while the eight updates start, so that all eight are in flight at once and wait
+    // for it (a race that depends on the timing of eight tasks may not overlap at all: a plant that removes the row lock survived it)
+    let mut holder = db.connection().await;
+    holder
+        .batch_execute(&format!(
+            "BEGIN; SELECT id FROM notification_channels WHERE id = '{id}' FOR UPDATE"
+        ))
+        .await
+        .unwrap();
     let mut tasks = Vec::new();
     for n in 0..8 {
         let repo = repo.clone();
@@ -514,6 +534,8 @@ async fn of_eight_concurrent_updates_of_one_version_exactly_one_wins() {
             repo.update(id, update, None).await
         }));
     }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    holder.batch_execute("COMMIT").await.unwrap();
     let mut won = 0;
     let mut lost = 0;
     for task in tasks {
