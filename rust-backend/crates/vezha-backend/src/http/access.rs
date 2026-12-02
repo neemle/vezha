@@ -3,28 +3,20 @@
 use crate::*;
 use vezha_domain::access::cluster_role_rank;
 
+/// The membership gate of every server route, the upgrade of the tunnels and the session watchdog's tick: the server's cluster, and the
+/// caller's membership of it. A read that FAILS is the failure of the request, never a verdict about the caller (VEZHA-35 PG2c-1b, PG2c-1
+/// QA F-1; [`has_cluster_membership`]): the request gates used to read a failure as "no access" (VEZHA-139) and told a member of the
+/// cluster so when the pool was busy; the watchdog tells a failed read (keep the session) from a refusal (end it) by the status.
 pub(crate) async fn verify_server_access(
     state: &AppState,
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
-    verify_server_access_with(state, server_id, auth, LookupFailure::Deny).await
-}
-
-/// `verify_server_access` with a choice of what a membership lookup that FAILS means (see
-/// [`LookupFailure`]): the request gates use `Deny` (no access, as always), the session
-/// watchdog `Surface` (a 500 that is not a refusal).
-pub(crate) async fn verify_server_access_with(
-    state: &AppState,
-    server_id: Uuid,
-    auth: &AuthContext,
-    on_failure: LookupFailure,
-) -> Result<Uuid, ApiError> {
     if auth.is_admin {
         return get_server_cluster_id(state, server_id).await;
     }
     let cluster_id = get_server_cluster_id(state, server_id).await?;
-    let has_access = has_cluster_membership_with(state, cluster_id, auth, on_failure).await?;
+    let has_access = has_cluster_membership(state, cluster_id, auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(
             ERR_NO_ACCESS_TO_SERVER,
@@ -41,7 +33,7 @@ pub(crate) const ERR_NO_ACCESS_TO_SERVER: u64 = 0x00030022;
 /// membership first (an outsider gets the "No access to this server" answer of every
 /// server route, an unknown server a 404), then the caller's effective rank against
 /// `max_rank` (lower = more privileged, see `cluster_role_rank`) through
-/// `server_role_allows_with` (platform admins pass, grant holders count as Owner), and
+/// `server_role_allows` (platform admins pass, grant holders count as Owner), and
 /// `code` / `text` are the denial of the route family. Returns the server's cluster id.
 /// The `verify_server_*_access` gates below are one call each, so the ladder exists
 /// once and the gates differ only by their rank, code and text.
@@ -53,31 +45,8 @@ pub(crate) async fn verify_server_role(
     code: u64,
     text: &str,
 ) -> Result<Uuid, ApiError> {
-    verify_server_role_with(
-        state,
-        server_id,
-        auth,
-        max_rank,
-        code,
-        text,
-        LookupFailure::Deny,
-    )
-    .await
-}
-
-/// `verify_server_role` with a choice of what a membership lookup that FAILS means (see
-/// [`LookupFailure`]); the ladder is the same.
-pub(crate) async fn verify_server_role_with(
-    state: &AppState,
-    server_id: Uuid,
-    auth: &AuthContext,
-    max_rank: u8,
-    code: u64,
-    text: &str,
-    on_failure: LookupFailure,
-) -> Result<Uuid, ApiError> {
     let required = role_label(Some(max_rank));
-    let (cluster_id, rank) = match server_role_rank_with(state, server_id, auth, on_failure).await {
+    let (cluster_id, rank) = match server_role_rank(state, server_id, auth).await {
         Ok(found) => found,
         // an outsider: the membership answer of every server route, with the same line as a
         // role refusal (VEZHA-226): it is a probe of a gated route all the same
@@ -117,32 +86,21 @@ pub(crate) async fn verify_server_role_with(
 /// Platform admins always pass. Owners always pass. Grant-holders
 /// pass because TASK-039-J makes their effective rank `Owner`.
 /// `cluster_members` rows with `Manager` or `Viewer` role get 403.
+///
+/// The upgrade of the three tunnels calls it, and the session watchdog asks it again every tick (VEZHA-139): one ladder, one code and
+/// one text. A read that fails is the failure of the request in both (PG2c-1b), which the watchdog reads as "ask again at the next tick".
 pub(crate) async fn verify_server_admin_access(
     state: &AppState,
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
-    verify_server_admin_access_with(state, server_id, auth, LookupFailure::Deny).await
-}
-
-/// The remote-control gate with a choice of what a membership lookup that FAILS means (see
-/// [`LookupFailure`]). The upgrade of the three tunnels calls it as `Deny` (through
-/// `verify_server_admin_access`); the session watchdog asks it again every tick as `Surface`
-/// (VEZHA-139): one ladder, one code and one text.
-pub(crate) async fn verify_server_admin_access_with(
-    state: &AppState,
-    server_id: Uuid,
-    auth: &AuthContext,
-    on_failure: LookupFailure,
-) -> Result<Uuid, ApiError> {
-    verify_server_role_with(
+    verify_server_role(
         state,
         server_id,
         auth,
         cluster_role_rank("Admin"),
         0x000B0009,
         "Admin or Owner role required for remote-control sessions",
-        on_failure,
     )
     .await
 }
@@ -151,7 +109,7 @@ pub(crate) async fn verify_server_admin_access_with(
 /// logs commonly carry credentials and personal data, and the terminal, VNC and
 /// docker exec routes already need Admin to reach the same data, so the read is
 /// held to the same level: Owner or Admin (rank <= 2). Same ladder
-/// (`server_role_allows_with`), platform-admin and grant-holder rules and
+/// (`server_role_allows`), platform-admin and grant-holder rules and
 /// membership-first order as `verify_server_admin_access`, with its own code and
 /// text because that message is about remote-control sessions.
 ///
@@ -299,30 +257,28 @@ pub(crate) async fn verify_server_forensics_read_access(
 /// (lower = more privileged, see `cluster_role_rank`). Returns the server's
 /// cluster id and whether the rank is high enough; a caller without any
 /// access to the server's cluster is an error here, like everywhere else.
-/// Platform admins always pass. `on_failure` is what a membership lookup that FAILS
-/// means (see [`LookupFailure`]).
-pub(crate) async fn server_role_allows_with(
+/// Platform admins always pass. A read that FAILS is the failure of the request, never a refusal
+/// ([`has_cluster_membership`]).
+pub(crate) async fn server_role_allows(
     state: &AppState,
     server_id: Uuid,
     auth: &AuthContext,
     max_rank: u8,
-    on_failure: LookupFailure,
 ) -> Result<(Uuid, bool), ApiError> {
-    let (cluster_id, rank) = server_role_rank_with(state, server_id, auth, on_failure).await?;
+    let (cluster_id, rank) = server_role_rank(state, server_id, auth).await?;
     Ok((cluster_id, auth.is_admin || rank <= max_rank))
 }
 
-/// The membership check and the caller's effective rank behind [`server_role_allows_with`],
+/// The membership check and the caller's effective rank behind [`server_role_allows`],
 /// for the gates that also need the rank (the refusal log, VEZHA-226): the server's cluster id
 /// and the rank (a caller with no role, and an unrecognised role, rank `u8::MAX`; a platform
 /// admin ranks as Owner without a lookup).
-pub(crate) async fn server_role_rank_with(
+pub(crate) async fn server_role_rank(
     state: &AppState,
     server_id: Uuid,
     auth: &AuthContext,
-    on_failure: LookupFailure,
 ) -> Result<(Uuid, u8), ApiError> {
-    let cluster_id = verify_server_access_with(state, server_id, auth, on_failure).await?;
+    let cluster_id = verify_server_access(state, server_id, auth).await?;
     if auth.is_admin {
         return Ok((cluster_id, cluster_role_rank("Owner")));
     }
@@ -335,7 +291,7 @@ pub(crate) async fn server_role_rank_with(
 }
 
 /// The rank of a caller the role ladder found NO role for: the last one, `u8::MAX`, which no gate's `max_rank` admits (PG2b QA F-5). It
-/// is reachable in the race the check and the write of every route have (the membership gate of `verify_server_access_with` let the
+/// is reachable in the race the check and the write of every route have (the membership gate of `verify_server_access` let the
 /// caller in, and the member row was removed before the role was read): the caller is then an outsider for the role gate, never an
 /// Owner (the plant `unwrap_or(1)` survived 72 tests before this function and its tests existed). The rank that [`cluster_role_rank`]
 /// gives an unrecognised role is the same value.
@@ -482,61 +438,38 @@ fn server_lookup_failed(err: vezha_application::RepoError) -> ApiError {
     }
 }
 
-/// What a gate does with a lookup that FAILS (no database connection, a query error), as
-/// opposed to one that answers "no" (VEZHA-139).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LookupFailure {
-    /// The request gates: a lookup that cannot answer is "no access" (fail closed).
-    Deny,
-    /// The session watchdog: the failure is returned as an error (500), so that "this user
-    /// was removed" (end the session) can be told from "the database did not answer" (keep
-    /// the session, ask again at the next tick).
-    Surface,
+/// A read of the membership gate that FAILED, as the failure of the request (VEZHA-35 PG2c-1b, PG2c-1 QA F-1). The gate used to carry
+/// a choice, `LookupFailure::{Deny, Surface}` (VEZHA-139): the request gates read a failed lookup as "no access" ("fail closed"), the
+/// session watchdog gave the failure up. `Deny` was safe against an admission and wrong about a MEMBER: the reads moved to a pool that
+/// a crowd can refuse, and a legitimate member of a cluster was told "No access to this server" (403) where the route owed a 503 to
+/// retry (a lock on the member rows said the same to every member for as long as it was held). A failed read says nothing about the
+/// caller, so it is never an answer about him, to a request gate or to the watchdog: the request fails closed with the status of the
+/// failure, and the watchdog (which ends a session on a 403 / 404 only) keeps the session.
+///
+/// What it gives up is what the other readers of PG2b give up: the pool's own 503 `0x00090001` (with its `Retry-After`) for a connection
+/// that could not be had, the server out of resources, a lock that could not be taken (the directory pool's `lock_timeout`) or a unit
+/// to run again; the fixed 500 `ERR_MEMBERSHIP_LOOKUP_FAILED` ("database error", the failure in the log at `warn`) for any other failure.
+/// An outsider and a member get the same answer to the same failure.
+fn membership_read_failed(err: vezha_application::RepoError) -> ApiError {
+    if err.is_unavailable()
+        || matches!(
+            err,
+            vezha_application::RepoError::LockNotAvailable
+                | vezha_application::RepoError::Retryable
+        )
+    {
+        return repo_api_error("cluster membership lookup failed", err);
+    }
+    warn!(error = %err, "cluster membership lookup failed");
+    ApiError::internal(ERR_MEMBERSHIP_LOOKUP_FAILED, "database error")
 }
 
-impl LookupFailure {
-    /// `Ok(())`: carry on as if the lookup had found nothing; `Err`: give the error up.
-    pub(crate) fn fold(self, err: ApiError) -> Result<(), ApiError> {
-        match self {
-            LookupFailure::Deny => Ok(()),
-            LookupFailure::Surface => Err(err),
-        }
-    }
-
-    /// A membership read of the access port that FAILED (VEZHA-35 PG2c-1; it read the failure of a statement of the request's connection
-    /// before): `Deny` carries on as if nothing was found, `Surface` gives the failure up. What it gives up is what it always was: the
-    /// pool's own 503 (with its `Retry-After`) for a connection that could not be had and, as for every access read that moved at PG2b
-    /// (D1: the classes of the wire table), for a lock that could not be taken or a unit to run again; the fixed 500
-    /// `ERR_MEMBERSHIP_LOOKUP_FAILED` ("database error", the failure in the log at `warn`) for a statement that failed.
-    pub(crate) fn read_failed(self, err: vezha_application::RepoError) -> Result<(), ApiError> {
-        if self == LookupFailure::Surface {
-            if err.is_unavailable()
-                || matches!(
-                    err,
-                    vezha_application::RepoError::LockNotAvailable
-                        | vezha_application::RepoError::Retryable
-                )
-            {
-                return Err(repo_api_error("cluster membership lookup failed", err));
-            }
-            warn!(error = %err, "cluster membership lookup failed");
-        }
-        self.fold(ApiError::internal(
-            ERR_MEMBERSHIP_LOOKUP_FAILED,
-            "database error",
-        ))
-    }
-}
-
-/// Is the caller the owner, a member or a grant holder of the cluster? With
-/// [`LookupFailure::Deny`] the answer is the historical one (a lookup that FAILS counts as no
-/// membership, and the result is never an `Err`), with [`LookupFailure::Surface`] a failed
-/// lookup is an `Err` (500).
-pub(crate) async fn has_cluster_membership_with(
+/// Is the caller the owner, a member or a grant holder of the cluster? A read that FAILS is an `Err` (the failure of the request,
+/// [`membership_read_failed`]): never `Ok(false)` ("no access") and never `Ok(true)`.
+pub(crate) async fn has_cluster_membership(
     state: &AppState,
     cluster_id: Uuid,
     auth: &AuthContext,
-    on_failure: LookupFailure,
 ) -> Result<bool, ApiError> {
     // VEZHA-35 PG2c-1: the facts are read through the access port (the directory pool: no connection of the in-tree pool is held for
     // the lookup, and none across any other call). Three of the four statements the helper ran are the port's three methods now:
@@ -544,9 +477,10 @@ pub(crate) async fn has_cluster_membership_with(
     // grant (a `UNION ALL` with an undefined-table fallback to the member row alone) are `member_role` and `holds_grant`, the port
     // answering "no grant" for a deployment without the legacy table, as the fallback did.
     //
-    // VEZHA-81: a deleted owner's cluster is the non-member answer (the one read of `get_caller_cluster_role_db`); a failed read is no
-    // access under `Deny` (fail closed) and the failure under `Surface`. A platform admin is never refused by the rule, and a cluster
-    // that is not there is not "hidden" (the member and grant reads then find nothing).
+    // VEZHA-81: a deleted owner's cluster is the non-member answer (the one read of `get_caller_cluster_role_db`); a failed read is the
+    // failure of the request (PG2c-1b). A platform admin is never refused by the rule, and a cluster that is not there is not "hidden"
+    // (the member and grant reads then find nothing). One checkout at a time: each port call takes its connection and gives it back
+    // before the next (a gate never holds two connections of the directory pool).
     let access = &state.ports.cluster_access;
     match access.owner(cluster_id).await {
         Ok(Some(owner)) => {
@@ -558,10 +492,7 @@ pub(crate) async fn has_cluster_membership_with(
             }
         }
         Ok(None) => {}
-        Err(err) => {
-            on_failure.read_failed(err)?;
-            return Ok(false);
-        }
+        Err(err) => return Err(membership_read_failed(err)),
     }
     // TASK-039-J — also accept `cluster_access_grants` rows.
     // Per product intent ("if user is added to cluster they can act
@@ -571,14 +502,14 @@ pub(crate) async fn has_cluster_membership_with(
     match access.member_role(cluster_id, auth.user_id).await {
         Ok(Some(_)) => return Ok(true),
         Ok(None) => {}
-        Err(err) => return on_failure.read_failed(err).map(|()| false),
+        Err(err) => return Err(membership_read_failed(err)),
     }
     // `cluster_access_grants` is optional in the schema (older deployments may not have run the grants migration yet): the port
     // answers `false` for a deployment without it, so a legit member (found above) is never a 500.
-    match access.holds_grant(cluster_id, auth.user_id).await {
-        Ok(held) => Ok(held),
-        Err(err) => on_failure.read_failed(err).map(|()| false),
-    }
+    access
+        .holds_grant(cluster_id, auth.user_id)
+        .await
+        .map_err(membership_read_failed)
 }
 
 /// VEZHA-35 PG2b: the access helpers below (`has_cluster_access_db`, `get_member_role_db`, `get_caller_cluster_role_db`,
@@ -844,7 +775,7 @@ impl GateResource {
 /// their own, or admit grant holders differently): is the cluster hidden from the caller because
 /// its owner is deleted? The one place that maps a failed read (500 "failed to check cluster
 /// owner standing"); the rule itself is [`OwnerState::hides_cluster_from_members`] (the domain's), applied to the standing the
-/// access port reads (PG2b; the agent side and the membership helper `has_cluster_membership_with` still read it through
+/// access port reads (PG2b; the agent side and the membership helper `has_cluster_membership` still read it through
 /// [`owner_standing::cluster_hidden_from_caller`], the one statement they share). A platform admin is never refused and a cluster
 /// that does not exist is not "hidden" (the caller's own checks answer for it): as before, in both cases without a read for the
 /// admin.

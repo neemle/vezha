@@ -316,7 +316,7 @@ grants-wrong-column | ws terminal | owner | 101 then close (no body)
 grants-wrong-column | ws terminal | cluster-admin | 101 then close (no body)
 grants-wrong-column | ws terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-column | ws terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column | ws terminal | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column | ws terminal | outsider | 500 0x00030026 "database error"
 grants-wrong-column | ws terminal | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column | ws vnc | anonymous | 401 0x000B0002 "missing token"
@@ -325,7 +325,7 @@ grants-wrong-column | ws vnc | owner | 101 then close (no body)
 grants-wrong-column | ws vnc | cluster-admin | 101 then close (no body)
 grants-wrong-column | ws vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-column | ws vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column | ws vnc | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column | ws vnc | outsider | 500 0x00030026 "database error"
 grants-wrong-column | ws vnc | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column | ws exec | anonymous | 401 0x000B0003 "missing token"
@@ -334,7 +334,7 @@ grants-wrong-column | ws exec | owner | 101 then close (no body)
 grants-wrong-column | ws exec | cluster-admin | 101 then close (no body)
 grants-wrong-column | ws exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-column | ws exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column | ws exec | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column | ws exec | outsider | 500 0x00030026 "database error"
 grants-wrong-column | ws exec | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column | ws exec | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column | ws live-telemetry | anonymous | 401 body ""
@@ -343,7 +343,7 @@ grants-wrong-column | ws live-telemetry | owner | 200 stream open
 grants-wrong-column | ws live-telemetry | cluster-admin | 200 stream open
 grants-wrong-column | ws live-telemetry | manager | 200 stream open
 grants-wrong-column | ws live-telemetry | viewer | 200 stream open
-grants-wrong-column | ws live-telemetry | outsider | 403 body ""
+grants-wrong-column | ws live-telemetry | outsider | 500 body ""
 grants-wrong-column | ws live-telemetry | blocked | 403 body ""
 grants-wrong-column | ws live-telemetry | deleted | 403 body ""
 grants-wrong-column | tick remote-control | platform-admin | Keep
@@ -502,7 +502,7 @@ grants-wrong-type | ws terminal | owner | 101 then close (no body)
 grants-wrong-type | ws terminal | cluster-admin | 101 then close (no body)
 grants-wrong-type | ws terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-type | ws terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-type | ws terminal | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-type | ws terminal | outsider | 500 0x00030026 "database error"
 grants-wrong-type | ws terminal | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-type | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-type | ws vnc | anonymous | 401 0x000B0002 "missing token"
@@ -511,7 +511,7 @@ grants-wrong-type | ws vnc | owner | 101 then close (no body)
 grants-wrong-type | ws vnc | cluster-admin | 101 then close (no body)
 grants-wrong-type | ws vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-type | ws vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-type | ws vnc | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-type | ws vnc | outsider | 500 0x00030026 "database error"
 grants-wrong-type | ws vnc | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-type | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-type | ws exec | anonymous | 401 0x000B0003 "missing token"
@@ -520,7 +520,7 @@ grants-wrong-type | ws exec | owner | 101 then close (no body)
 grants-wrong-type | ws exec | cluster-admin | 101 then close (no body)
 grants-wrong-type | ws exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-type | ws exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-type | ws exec | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-type | ws exec | outsider | 500 0x00030026 "database error"
 grants-wrong-type | ws exec | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-type | ws exec | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-type | ws live-telemetry | anonymous | 401 body ""
@@ -529,7 +529,7 @@ grants-wrong-type | ws live-telemetry | owner | 200 stream open
 grants-wrong-type | ws live-telemetry | cluster-admin | 200 stream open
 grants-wrong-type | ws live-telemetry | manager | 200 stream open
 grants-wrong-type | ws live-telemetry | viewer | 200 stream open
-grants-wrong-type | ws live-telemetry | outsider | 403 body ""
+grants-wrong-type | ws live-telemetry | outsider | 500 body ""
 grants-wrong-type | ws live-telemetry | blocked | 403 body ""
 grants-wrong-type | ws live-telemetry | deleted | 403 body ""
 grants-wrong-type | tick remote-control | platform-admin | Keep
@@ -687,8 +687,8 @@ grants-wrong-column-and-viewer-removed | ws terminal | platform-admin | 101 then
 grants-wrong-column-and-viewer-removed | ws terminal | owner | 101 then close (no body)
 grants-wrong-column-and-viewer-removed | ws terminal | cluster-admin | 101 then close (no body)
 grants-wrong-column-and-viewer-removed | ws terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column-and-viewer-removed | ws terminal | viewer | 403 0x00030022 "No access to this server"
-grants-wrong-column-and-viewer-removed | ws terminal | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column-and-viewer-removed | ws terminal | viewer | 500 0x00030026 "database error"
+grants-wrong-column-and-viewer-removed | ws terminal | outsider | 500 0x00030026 "database error"
 grants-wrong-column-and-viewer-removed | ws terminal | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column-and-viewer-removed | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column-and-viewer-removed | ws vnc | anonymous | 401 0x000B0002 "missing token"
@@ -696,8 +696,8 @@ grants-wrong-column-and-viewer-removed | ws vnc | platform-admin | 101 then clos
 grants-wrong-column-and-viewer-removed | ws vnc | owner | 101 then close (no body)
 grants-wrong-column-and-viewer-removed | ws vnc | cluster-admin | 101 then close (no body)
 grants-wrong-column-and-viewer-removed | ws vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column-and-viewer-removed | ws vnc | viewer | 403 0x00030022 "No access to this server"
-grants-wrong-column-and-viewer-removed | ws vnc | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column-and-viewer-removed | ws vnc | viewer | 500 0x00030026 "database error"
+grants-wrong-column-and-viewer-removed | ws vnc | outsider | 500 0x00030026 "database error"
 grants-wrong-column-and-viewer-removed | ws vnc | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column-and-viewer-removed | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column-and-viewer-removed | ws exec | anonymous | 401 0x000B0003 "missing token"
@@ -705,8 +705,8 @@ grants-wrong-column-and-viewer-removed | ws exec | platform-admin | 101 then clo
 grants-wrong-column-and-viewer-removed | ws exec | owner | 101 then close (no body)
 grants-wrong-column-and-viewer-removed | ws exec | cluster-admin | 101 then close (no body)
 grants-wrong-column-and-viewer-removed | ws exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column-and-viewer-removed | ws exec | viewer | 403 0x00030022 "No access to this server"
-grants-wrong-column-and-viewer-removed | ws exec | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column-and-viewer-removed | ws exec | viewer | 500 0x00030026 "database error"
+grants-wrong-column-and-viewer-removed | ws exec | outsider | 500 0x00030026 "database error"
 grants-wrong-column-and-viewer-removed | ws exec | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column-and-viewer-removed | ws exec | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column-and-viewer-removed | ws live-telemetry | anonymous | 401 body ""
@@ -714,8 +714,8 @@ grants-wrong-column-and-viewer-removed | ws live-telemetry | platform-admin | 20
 grants-wrong-column-and-viewer-removed | ws live-telemetry | owner | 200 stream open
 grants-wrong-column-and-viewer-removed | ws live-telemetry | cluster-admin | 200 stream open
 grants-wrong-column-and-viewer-removed | ws live-telemetry | manager | 200 stream open
-grants-wrong-column-and-viewer-removed | ws live-telemetry | viewer | 403 body ""
-grants-wrong-column-and-viewer-removed | ws live-telemetry | outsider | 403 body ""
+grants-wrong-column-and-viewer-removed | ws live-telemetry | viewer | 500 body ""
+grants-wrong-column-and-viewer-removed | ws live-telemetry | outsider | 500 body ""
 grants-wrong-column-and-viewer-removed | ws live-telemetry | blocked | 403 body ""
 grants-wrong-column-and-viewer-removed | ws live-telemetry | deleted | 403 body ""
 grants-wrong-column-and-viewer-removed | tick remote-control | platform-admin | Keep
@@ -1060,7 +1060,7 @@ grants-wrong-column-and-viewer-role-empty | ws terminal | owner | 101 then close
 grants-wrong-column-and-viewer-role-empty | ws terminal | cluster-admin | 101 then close (no body)
 grants-wrong-column-and-viewer-role-empty | ws terminal | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-column-and-viewer-role-empty | ws terminal | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column-and-viewer-role-empty | ws terminal | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column-and-viewer-role-empty | ws terminal | outsider | 500 0x00030026 "database error"
 grants-wrong-column-and-viewer-role-empty | ws terminal | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column-and-viewer-role-empty | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column-and-viewer-role-empty | ws vnc | anonymous | 401 0x000B0002 "missing token"
@@ -1069,7 +1069,7 @@ grants-wrong-column-and-viewer-role-empty | ws vnc | owner | 101 then close (no 
 grants-wrong-column-and-viewer-role-empty | ws vnc | cluster-admin | 101 then close (no body)
 grants-wrong-column-and-viewer-role-empty | ws vnc | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-column-and-viewer-role-empty | ws vnc | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column-and-viewer-role-empty | ws vnc | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column-and-viewer-role-empty | ws vnc | outsider | 500 0x00030026 "database error"
 grants-wrong-column-and-viewer-role-empty | ws vnc | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column-and-viewer-role-empty | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column-and-viewer-role-empty | ws exec | anonymous | 401 0x000B0003 "missing token"
@@ -1078,7 +1078,7 @@ grants-wrong-column-and-viewer-role-empty | ws exec | owner | 101 then close (no
 grants-wrong-column-and-viewer-role-empty | ws exec | cluster-admin | 101 then close (no body)
 grants-wrong-column-and-viewer-role-empty | ws exec | manager | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
 grants-wrong-column-and-viewer-role-empty | ws exec | viewer | 403 0x000B0009 "Admin or Owner role required for remote-control sessions"
-grants-wrong-column-and-viewer-role-empty | ws exec | outsider | 403 0x00030022 "No access to this server"
+grants-wrong-column-and-viewer-role-empty | ws exec | outsider | 500 0x00030026 "database error"
 grants-wrong-column-and-viewer-role-empty | ws exec | blocked | 403 0x00010017 "account has been blocked"
 grants-wrong-column-and-viewer-role-empty | ws exec | deleted | 403 0x00010016 "account has been deleted"
 grants-wrong-column-and-viewer-role-empty | ws live-telemetry | anonymous | 401 body ""
@@ -1087,7 +1087,7 @@ grants-wrong-column-and-viewer-role-empty | ws live-telemetry | owner | 200 stre
 grants-wrong-column-and-viewer-role-empty | ws live-telemetry | cluster-admin | 200 stream open
 grants-wrong-column-and-viewer-role-empty | ws live-telemetry | manager | 200 stream open
 grants-wrong-column-and-viewer-role-empty | ws live-telemetry | viewer | 200 stream open
-grants-wrong-column-and-viewer-role-empty | ws live-telemetry | outsider | 403 body ""
+grants-wrong-column-and-viewer-role-empty | ws live-telemetry | outsider | 500 body ""
 grants-wrong-column-and-viewer-role-empty | ws live-telemetry | blocked | 403 body ""
 grants-wrong-column-and-viewer-role-empty | ws live-telemetry | deleted | 403 body ""
 grants-wrong-column-and-viewer-role-empty | tick remote-control | platform-admin | Keep
@@ -1615,37 +1615,37 @@ members-table-missing | rest audit | deleted | 403 0x00010016 "account has been 
 members-table-missing | ws terminal | anonymous | 401 0x000B0001 "missing token"
 members-table-missing | ws terminal | platform-admin | 101 then close (no body)
 members-table-missing | ws terminal | owner | 101 then close (no body)
-members-table-missing | ws terminal | cluster-admin | 403 0x00030022 "No access to this server"
-members-table-missing | ws terminal | manager | 403 0x00030022 "No access to this server"
-members-table-missing | ws terminal | viewer | 403 0x00030022 "No access to this server"
-members-table-missing | ws terminal | outsider | 403 0x00030022 "No access to this server"
+members-table-missing | ws terminal | cluster-admin | 500 0x00030026 "database error"
+members-table-missing | ws terminal | manager | 500 0x00030026 "database error"
+members-table-missing | ws terminal | viewer | 500 0x00030026 "database error"
+members-table-missing | ws terminal | outsider | 500 0x00030026 "database error"
 members-table-missing | ws terminal | blocked | 403 0x00010017 "account has been blocked"
 members-table-missing | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 members-table-missing | ws vnc | anonymous | 401 0x000B0002 "missing token"
 members-table-missing | ws vnc | platform-admin | 101 then close (no body)
 members-table-missing | ws vnc | owner | 101 then close (no body)
-members-table-missing | ws vnc | cluster-admin | 403 0x00030022 "No access to this server"
-members-table-missing | ws vnc | manager | 403 0x00030022 "No access to this server"
-members-table-missing | ws vnc | viewer | 403 0x00030022 "No access to this server"
-members-table-missing | ws vnc | outsider | 403 0x00030022 "No access to this server"
+members-table-missing | ws vnc | cluster-admin | 500 0x00030026 "database error"
+members-table-missing | ws vnc | manager | 500 0x00030026 "database error"
+members-table-missing | ws vnc | viewer | 500 0x00030026 "database error"
+members-table-missing | ws vnc | outsider | 500 0x00030026 "database error"
 members-table-missing | ws vnc | blocked | 403 0x00010017 "account has been blocked"
 members-table-missing | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 members-table-missing | ws exec | anonymous | 401 0x000B0003 "missing token"
 members-table-missing | ws exec | platform-admin | 101 then close (no body)
 members-table-missing | ws exec | owner | 101 then close (no body)
-members-table-missing | ws exec | cluster-admin | 403 0x00030022 "No access to this server"
-members-table-missing | ws exec | manager | 403 0x00030022 "No access to this server"
-members-table-missing | ws exec | viewer | 403 0x00030022 "No access to this server"
-members-table-missing | ws exec | outsider | 403 0x00030022 "No access to this server"
+members-table-missing | ws exec | cluster-admin | 500 0x00030026 "database error"
+members-table-missing | ws exec | manager | 500 0x00030026 "database error"
+members-table-missing | ws exec | viewer | 500 0x00030026 "database error"
+members-table-missing | ws exec | outsider | 500 0x00030026 "database error"
 members-table-missing | ws exec | blocked | 403 0x00010017 "account has been blocked"
 members-table-missing | ws exec | deleted | 403 0x00010016 "account has been deleted"
 members-table-missing | ws live-telemetry | anonymous | 401 body ""
 members-table-missing | ws live-telemetry | platform-admin | 200 stream open
 members-table-missing | ws live-telemetry | owner | 200 stream open
-members-table-missing | ws live-telemetry | cluster-admin | 403 body ""
-members-table-missing | ws live-telemetry | manager | 403 body ""
-members-table-missing | ws live-telemetry | viewer | 403 body ""
-members-table-missing | ws live-telemetry | outsider | 403 body ""
+members-table-missing | ws live-telemetry | cluster-admin | 500 body ""
+members-table-missing | ws live-telemetry | manager | 500 body ""
+members-table-missing | ws live-telemetry | viewer | 500 body ""
+members-table-missing | ws live-telemetry | outsider | 500 body ""
 members-table-missing | ws live-telemetry | blocked | 403 body ""
 members-table-missing | ws live-telemetry | deleted | 403 body ""
 members-table-missing | tick remote-control | platform-admin | Keep
@@ -1986,38 +1986,38 @@ clusters-table-missing | rest audit | blocked | 403 0x00010017 "account has been
 clusters-table-missing | rest audit | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 clusters-table-missing | ws terminal | anonymous | 401 0x000B0001 "missing token"
 clusters-table-missing | ws terminal | platform-admin | 101 then close (no body)
-clusters-table-missing | ws terminal | owner | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws terminal | cluster-admin | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws terminal | manager | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws terminal | viewer | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws terminal | outsider | 403 0x00030022 "No access to this server"
+clusters-table-missing | ws terminal | owner | 500 0x00030026 "database error"
+clusters-table-missing | ws terminal | cluster-admin | 500 0x00030026 "database error"
+clusters-table-missing | ws terminal | manager | 500 0x00030026 "database error"
+clusters-table-missing | ws terminal | viewer | 500 0x00030026 "database error"
+clusters-table-missing | ws terminal | outsider | 500 0x00030026 "database error"
 clusters-table-missing | ws terminal | blocked | 403 0x00010017 "account has been blocked"
 clusters-table-missing | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 clusters-table-missing | ws vnc | anonymous | 401 0x000B0002 "missing token"
 clusters-table-missing | ws vnc | platform-admin | 101 then close (no body)
-clusters-table-missing | ws vnc | owner | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws vnc | cluster-admin | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws vnc | manager | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws vnc | viewer | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws vnc | outsider | 403 0x00030022 "No access to this server"
+clusters-table-missing | ws vnc | owner | 500 0x00030026 "database error"
+clusters-table-missing | ws vnc | cluster-admin | 500 0x00030026 "database error"
+clusters-table-missing | ws vnc | manager | 500 0x00030026 "database error"
+clusters-table-missing | ws vnc | viewer | 500 0x00030026 "database error"
+clusters-table-missing | ws vnc | outsider | 500 0x00030026 "database error"
 clusters-table-missing | ws vnc | blocked | 403 0x00010017 "account has been blocked"
 clusters-table-missing | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 clusters-table-missing | ws exec | anonymous | 401 0x000B0003 "missing token"
 clusters-table-missing | ws exec | platform-admin | 101 then close (no body)
-clusters-table-missing | ws exec | owner | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws exec | cluster-admin | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws exec | manager | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws exec | viewer | 403 0x00030022 "No access to this server"
-clusters-table-missing | ws exec | outsider | 403 0x00030022 "No access to this server"
+clusters-table-missing | ws exec | owner | 500 0x00030026 "database error"
+clusters-table-missing | ws exec | cluster-admin | 500 0x00030026 "database error"
+clusters-table-missing | ws exec | manager | 500 0x00030026 "database error"
+clusters-table-missing | ws exec | viewer | 500 0x00030026 "database error"
+clusters-table-missing | ws exec | outsider | 500 0x00030026 "database error"
 clusters-table-missing | ws exec | blocked | 403 0x00010017 "account has been blocked"
 clusters-table-missing | ws exec | deleted | 403 0x00010016 "account has been deleted"
 clusters-table-missing | ws live-telemetry | anonymous | 401 body ""
 clusters-table-missing | ws live-telemetry | platform-admin | 200 stream open
-clusters-table-missing | ws live-telemetry | owner | 403 body ""
-clusters-table-missing | ws live-telemetry | cluster-admin | 403 body ""
-clusters-table-missing | ws live-telemetry | manager | 403 body ""
-clusters-table-missing | ws live-telemetry | viewer | 403 body ""
-clusters-table-missing | ws live-telemetry | outsider | 403 body ""
+clusters-table-missing | ws live-telemetry | owner | 500 body ""
+clusters-table-missing | ws live-telemetry | cluster-admin | 500 body ""
+clusters-table-missing | ws live-telemetry | manager | 500 body ""
+clusters-table-missing | ws live-telemetry | viewer | 500 body ""
+clusters-table-missing | ws live-telemetry | outsider | 500 body ""
 clusters-table-missing | ws live-telemetry | blocked | 403 body ""
 clusters-table-missing | ws live-telemetry | deleted | 403 body ""
 clusters-table-missing | tick remote-control | platform-admin | Keep
@@ -2173,37 +2173,37 @@ maker-deleted-at-infinity | rest audit | deleted | 403 0x00010016 "account has b
 maker-deleted-at-infinity | ws terminal | anonymous | 401 0x000B0001 "missing token"
 maker-deleted-at-infinity | ws terminal | platform-admin | 101 then close (no body)
 maker-deleted-at-infinity | ws terminal | owner | NO-HTTP-ANSWER
-maker-deleted-at-infinity | ws terminal | cluster-admin | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws terminal | manager | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws terminal | viewer | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws terminal | outsider | 403 0x00030022 "No access to this server"
+maker-deleted-at-infinity | ws terminal | cluster-admin | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws terminal | manager | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws terminal | viewer | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws terminal | outsider | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws terminal | blocked | 403 0x00010017 "account has been blocked"
 maker-deleted-at-infinity | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 maker-deleted-at-infinity | ws vnc | anonymous | 401 0x000B0002 "missing token"
 maker-deleted-at-infinity | ws vnc | platform-admin | 101 then close (no body)
 maker-deleted-at-infinity | ws vnc | owner | NO-HTTP-ANSWER
-maker-deleted-at-infinity | ws vnc | cluster-admin | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws vnc | manager | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws vnc | viewer | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws vnc | outsider | 403 0x00030022 "No access to this server"
+maker-deleted-at-infinity | ws vnc | cluster-admin | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws vnc | manager | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws vnc | viewer | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws vnc | outsider | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws vnc | blocked | 403 0x00010017 "account has been blocked"
 maker-deleted-at-infinity | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 maker-deleted-at-infinity | ws exec | anonymous | 401 0x000B0003 "missing token"
 maker-deleted-at-infinity | ws exec | platform-admin | 101 then close (no body)
 maker-deleted-at-infinity | ws exec | owner | NO-HTTP-ANSWER
-maker-deleted-at-infinity | ws exec | cluster-admin | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws exec | manager | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws exec | viewer | 403 0x00030022 "No access to this server"
-maker-deleted-at-infinity | ws exec | outsider | 403 0x00030022 "No access to this server"
+maker-deleted-at-infinity | ws exec | cluster-admin | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws exec | manager | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws exec | viewer | 500 0x00030026 "database error"
+maker-deleted-at-infinity | ws exec | outsider | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws exec | blocked | 403 0x00010017 "account has been blocked"
 maker-deleted-at-infinity | ws exec | deleted | 403 0x00010016 "account has been deleted"
 maker-deleted-at-infinity | ws live-telemetry | anonymous | 401 body ""
 maker-deleted-at-infinity | ws live-telemetry | platform-admin | 200 stream open
 maker-deleted-at-infinity | ws live-telemetry | owner | NO-HTTP-ANSWER
-maker-deleted-at-infinity | ws live-telemetry | cluster-admin | 403 body ""
-maker-deleted-at-infinity | ws live-telemetry | manager | 403 body ""
-maker-deleted-at-infinity | ws live-telemetry | viewer | 403 body ""
-maker-deleted-at-infinity | ws live-telemetry | outsider | 403 body ""
+maker-deleted-at-infinity | ws live-telemetry | cluster-admin | 500 body ""
+maker-deleted-at-infinity | ws live-telemetry | manager | 500 body ""
+maker-deleted-at-infinity | ws live-telemetry | viewer | 500 body ""
+maker-deleted-at-infinity | ws live-telemetry | outsider | 500 body ""
 maker-deleted-at-infinity | ws live-telemetry | blocked | 403 body ""
 maker-deleted-at-infinity | ws live-telemetry | deleted | 403 body ""
 maker-deleted-at-infinity | tick remote-control | platform-admin | Keep
@@ -2359,37 +2359,37 @@ maker-blocked-at-infinity | rest audit | deleted | 403 0x00010016 "account has b
 maker-blocked-at-infinity | ws terminal | anonymous | 401 0x000B0001 "missing token"
 maker-blocked-at-infinity | ws terminal | platform-admin | 101 then close (no body)
 maker-blocked-at-infinity | ws terminal | owner | NO-HTTP-ANSWER
-maker-blocked-at-infinity | ws terminal | cluster-admin | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws terminal | manager | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws terminal | viewer | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws terminal | outsider | 403 0x00030022 "No access to this server"
+maker-blocked-at-infinity | ws terminal | cluster-admin | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws terminal | manager | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws terminal | viewer | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws terminal | outsider | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws terminal | blocked | 403 0x00010017 "account has been blocked"
 maker-blocked-at-infinity | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 maker-blocked-at-infinity | ws vnc | anonymous | 401 0x000B0002 "missing token"
 maker-blocked-at-infinity | ws vnc | platform-admin | 101 then close (no body)
 maker-blocked-at-infinity | ws vnc | owner | NO-HTTP-ANSWER
-maker-blocked-at-infinity | ws vnc | cluster-admin | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws vnc | manager | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws vnc | viewer | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws vnc | outsider | 403 0x00030022 "No access to this server"
+maker-blocked-at-infinity | ws vnc | cluster-admin | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws vnc | manager | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws vnc | viewer | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws vnc | outsider | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws vnc | blocked | 403 0x00010017 "account has been blocked"
 maker-blocked-at-infinity | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 maker-blocked-at-infinity | ws exec | anonymous | 401 0x000B0003 "missing token"
 maker-blocked-at-infinity | ws exec | platform-admin | 101 then close (no body)
 maker-blocked-at-infinity | ws exec | owner | NO-HTTP-ANSWER
-maker-blocked-at-infinity | ws exec | cluster-admin | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws exec | manager | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws exec | viewer | 403 0x00030022 "No access to this server"
-maker-blocked-at-infinity | ws exec | outsider | 403 0x00030022 "No access to this server"
+maker-blocked-at-infinity | ws exec | cluster-admin | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws exec | manager | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws exec | viewer | 500 0x00030026 "database error"
+maker-blocked-at-infinity | ws exec | outsider | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws exec | blocked | 403 0x00010017 "account has been blocked"
 maker-blocked-at-infinity | ws exec | deleted | 403 0x00010016 "account has been deleted"
 maker-blocked-at-infinity | ws live-telemetry | anonymous | 401 body ""
 maker-blocked-at-infinity | ws live-telemetry | platform-admin | 200 stream open
 maker-blocked-at-infinity | ws live-telemetry | owner | NO-HTTP-ANSWER
-maker-blocked-at-infinity | ws live-telemetry | cluster-admin | 403 body ""
-maker-blocked-at-infinity | ws live-telemetry | manager | 403 body ""
-maker-blocked-at-infinity | ws live-telemetry | viewer | 403 body ""
-maker-blocked-at-infinity | ws live-telemetry | outsider | 403 body ""
+maker-blocked-at-infinity | ws live-telemetry | cluster-admin | 500 body ""
+maker-blocked-at-infinity | ws live-telemetry | manager | 500 body ""
+maker-blocked-at-infinity | ws live-telemetry | viewer | 500 body ""
+maker-blocked-at-infinity | ws live-telemetry | outsider | 500 body ""
 maker-blocked-at-infinity | ws live-telemetry | blocked | 403 body ""
 maker-blocked-at-infinity | ws live-telemetry | deleted | 403 body ""
 maker-blocked-at-infinity | tick remote-control | platform-admin | Keep

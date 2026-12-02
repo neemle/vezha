@@ -4,7 +4,7 @@
 //! `DELETE /api/platform-admin/customers/{id}` is a tombstone (`app_users.deleted_at`): clusters,
 //! servers, licences and members stay. Until VEZHA-81 the members of the owner's cluster kept using
 //! it. Now the ONE membership resolution (`get_caller_cluster_role_db` / `_mem`, and the sibling
-//! helpers `has_cluster_access_db`, `get_member_role_db`, `has_cluster_membership_with`,
+//! helpers `has_cluster_access_db`, `get_member_role_db`, `has_cluster_membership`,
 //! `has_cluster_access`, the list / get / update / my-role / prometheus statements, all through
 //! `owner_standing`) answers "no access" for everybody but a platform admin while the owner is
 //! deleted, and the access returns the moment `deleted_at` is cleared. Nothing is written.
@@ -98,7 +98,7 @@ const DECIDERS: &[&str] = &[
     "get_caller_cluster_role_db",
     "has_cluster_access_db",
     "get_member_role_db",
-    "has_cluster_membership_with",
+    "has_cluster_membership",
     "list_clusters",
     "get_cluster",
     "update_cluster",
@@ -227,7 +227,7 @@ fn production_sources() -> Vec<(String, String)> {
 
 /// Whether `code` calls the function or macro `name`: the name at an identifier boundary,
 /// followed by `(` (or, for a macro, by `!` as part of the name itself). A longer name that merely
-/// starts with it (`verify_server_access_with` for `verify_server_access`) does not count.
+/// starts with it (`verify_server_access` for `verify_server_access`) does not count.
 fn calls(code: &str, name: &str) -> bool {
     code.match_indices(name).any(|(at, _)| {
         let before = code[..at].chars().next_back();
@@ -419,11 +419,9 @@ const RESOLVER_NAMES: &[&str] = &[
     "get_caller_cluster_role_db",
     "has_cluster_access_db",
     "get_member_role_db",
-    "has_cluster_membership_with",
+    "has_cluster_membership",
     "verify_server_access",
-    "verify_server_access_with",
     "verify_server_role",
-    "verify_server_role_with",
     "verify_server_admin_access",
     "verify_server_manager_access",
     "verify_server_container_logs_access",
@@ -543,8 +541,9 @@ fn the_guards_call_matcher_is_exact() {
         "x = verify_server_access(&s)",
         "verify_server_access"
     ));
+    // (a longer name that starts with the guard's name is not a call of it: the sed of PG2c-1b had turned this into the name itself)
     assert!(!calls(
-        "verify_server_access_with(&s)",
+        "verify_server_access_for_nothing(&s)",
         "verify_server_access"
     ));
     assert!(!calls("my_has_cluster_access(&s)", "has_cluster_access"));
@@ -708,15 +707,13 @@ async fn assert_every_helper(world: &World, deleted: bool, label: &str) {
             _ => Some("Admin"),
         };
         assert_eq!(role.as_deref(), want_role, "{at}: get_member_role_db");
-        for mode in [LookupFailure::Deny, LookupFailure::Surface] {
-            assert_eq!(
-                has_cluster_membership_with(&world.state, world.cluster, auth, mode)
-                    .await
-                    .unwrap(),
-                want.is_some() && !auth.is_admin,
-                "{at}: has_cluster_membership_with {mode:?} (a platform admin is let in earlier, by verify_server_access)"
-            );
-        }
+        assert_eq!(
+            has_cluster_membership(&world.state, world.cluster, auth)
+                .await
+                .unwrap(),
+            want.is_some() && !auth.is_admin,
+            "{at}: has_cluster_membership (a platform admin is let in earlier, by verify_server_access)"
+        );
         assert_eq!(
             verify_server_access(&world.state, world.server, auth)
                 .await

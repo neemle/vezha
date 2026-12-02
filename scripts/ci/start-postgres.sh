@@ -64,11 +64,15 @@ else
   host=127.0.0.1
 fi
 # Everything after the image goes to postgres itself (pg.lite's entrypoint passes it on). The DB
-# tier peaks at about 60 connections and needs max_connections >= 100 (VEZHA-238): Postgres's default
-# is 100, but a run must not depend on a default, so it is set here. The harness
-# (pg_test_harness::REQUIRED_MAX_CONNECTIONS) refuses a server below it, and a test pins that this
-# value, scripts/test-db.sh and scripts/test-db.ps1 stay at or above it.
-args+=("$IMAGE" -c max_connections=100)
+# tier needs max_connections >= 200 (VEZHA-238 sized it at 100 for a peak of about 60; VEZHA-35 PG2c-1
+# and PG2c-1b put pools of 2 and 8 connections on the repositories of every test fixture that builds a
+# state, and the hosted tier met `FATAL: sorry, too many clients already` on a server of 100; the
+# peak measured at 8 threads is in rust-backend/TESTING.md, `## VEZHA-35 PG2c-1b`). A run must not
+# depend on a default, so it is set here. The harness (pg_test_harness::REQUIRED_MAX_CONNECTIONS)
+# refuses a server below it, and a test pins that this value, scripts/test-db.sh and
+# scripts/test-db.ps1 stay at or above it. The PRODUCTION accounting is another thing: a business-api
+# replica holds 20 connections of the stack's own Postgres (TESTING.md, PG2c-1b section 6).
+args+=("$IMAGE" -c max_connections=200)
 
 # pull only when the image is not local: a local image still starts offline, as before this change
 #

@@ -278,10 +278,12 @@ linux/amd64 and a linux/arm64 manifest), `POSTGRES_HOST_AUTH_METHOD=trust`, publ
 URL, the log step and the `docker stop` at the end (`if: always()`) all read those two values, and
 a re-run or a reused self-hosted runner cannot hit "name in use". Without `PG_CONTAINER` the script
 uses `vezha-ci-pg-<run id or pid>-<attempt>`.
-The server is started with `-c max_connections=100` (VEZHA-238): the tier peaks at about 60
-connections at 8 threads and needs 100, Postgres's default, which a run must not depend on. The
+The server is started with `-c max_connections=200` (VEZHA-238 sized it at 100 for a peak of about 60
+connections at 8 threads; VEZHA-35 PG2c-1b measured the peak again after the repositories' pools came
+into the test fixtures, 105 with 5165 samples at 200 ms, and the hosted tier met `too many clients` at
+100: the value is the peak 110 plus 90 of headroom and a run must not depend on a default). The
 harness checks `SHOW max_connections` once per process and fails every test database creation with
-one message that names the fix when it is below 100 (`pg_test_harness::REQUIRED_MAX_CONNECTIONS`; `backend-tests.sh` repeats the message once at the end of the tier; a
+one message that names the fix when it is below 200 (`pg_test_harness::REQUIRED_MAX_CONNECTIONS`; `backend-tests.sh` repeats the message once at the end of the tier; a
 test pins that `start-postgres.sh`, `scripts/test-db.sh` and `scripts/test-db.ps1` stay at or above
 it). A test database that the harness could not remove after retries is logged as `pg_test_harness:
 LEAKED DATABASE <name>` and `backend-tests.sh` fails the tier on that line (even when a later

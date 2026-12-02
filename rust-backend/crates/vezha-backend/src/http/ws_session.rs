@@ -44,8 +44,8 @@ use vezha_domain::access::cluster_role_rank;
 /// by their next request.
 ///
 /// What does NOT end a session (VEZHA-96, VEZHA-139, VEZHA-218): a tick that cannot get an
-/// answer. The status check answers 503 `0x00010028`; a failed lookup in the gate is a 500 (see
-/// [`LookupFailure::Surface`]); a tick that gets no answer at all within `SESSION_TICK_TIMEOUT`
+/// answer. The status check answers 503 `0x00010028`; a failed lookup in the gate is a 500 or the pool's 503 (see
+/// `has_cluster_membership`); a tick that gets no answer at all within `SESSION_TICK_TIMEOUT`
 /// (a database that drops packets instead of refusing: the socket stays open and a statement
 /// waits for the operating system, minutes) is given up on and counts the same. All keep the
 /// session and ask again at the next tick. The number of such ticks IN A ROW is bounded for
@@ -358,14 +358,7 @@ pub(crate) async fn ask_the_session_gates(
         SessionRecheck::RemoteControl { server_id, auth }
         | SessionRecheck::AdminHistory { server_id, auth } => {
             let auth = current_authority(user_id, auth, stored_admin);
-            let gate = match verify_server_admin_access_with(
-                state,
-                *server_id,
-                &auth,
-                LookupFailure::Surface,
-            )
-            .await
-            {
+            let gate = match verify_server_admin_access(state, *server_id, &auth).await {
                 // BERSERK fix batch 2 (VEZHA-146): the second gate of the tunnels' upgrade is
                 // asked again too, by the very function the upgrade calls: a server paused, or
                 // whose licence lapsed, after the session opened ends it at this tick. Its
@@ -400,12 +393,11 @@ pub(crate) async fn ask_the_session_gates(
                     // the membership gate and, for a stream that shows full command lines, the
                     // role (one ladder: the answer is the membership's)
                     Some(flag) => {
-                        match server_role_allows_with(
+                        match server_role_allows(
                             state,
                             *server_id,
                             &auth,
                             cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE),
-                            LookupFailure::Surface,
                         )
                         .await
                         {
@@ -423,10 +415,7 @@ pub(crate) async fn ask_the_session_gates(
                             Err(err) => Err(err),
                         }
                     }
-                    None => {
-                        verify_server_access_with(state, *server_id, &auth, LookupFailure::Surface)
-                            .await
-                    }
+                    None => verify_server_access(state, *server_id, &auth).await,
                 },
             )
         }

@@ -37,7 +37,7 @@
 # ADMIN URL (superuser, direct session connection, always the same database); plain
 # `cargo test`, not nextest; NO_PROXY must cover 127.0.0.1 or the in-process servers are
 # reached through a proxy and answer 401 (set here); a server with max_connections of at least
-# 100 (start-postgres.sh sets it; the harness refuses a lower one with one clear message, VEZHA-238)
+# 200 (start-postgres.sh sets it; the harness refuses a lower one with one clear message, VEZHA-238)
 # and the tier fails when the harness reports a test database it could not remove.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail

@@ -225,6 +225,132 @@ async fn the_servers_columns_the_access_repository_declares_are_in_the_baseline_
     assert_eq!(access.server_cluster(server).await, Ok(None));
 }
 
+/// VEZHA-35 PG2c-1b, ONE CHECKOUT PER CALL: a pool of ONE connection serves every call of the port, one after the other and thirty-two
+/// at once. A port call that held its connection while it asked for another (a nested checkout) would wait for itself until the
+/// acquire bound and fail as `Unavailable`: no call of this port does, so a gate (which makes up to four calls one after the other)
+/// never holds more than one directory connection at a time and a crowd of gates cannot deadlock the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_pool_of_one_connection_serves_every_call_of_the_port_so_no_call_nests_a_checkout() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.access_fixture().await;
+    let owner = ClusterFixture::user(&fixture).await;
+    let member = ClusterFixture::user(&fixture).await;
+    let cluster = ClusterFixture::cluster(&fixture, owner).await;
+    let server = AccessFixture::server(&fixture, cluster).await;
+    let mut config = db.config(1);
+    config.acquire_timeout = Duration::from_secs(2);
+    let access = std::sync::Arc::new(PgClusterAccess::new(PgPool::build(&config).unwrap()));
+    for round in 0..3 {
+        assert!(
+            access.owner(cluster).await.unwrap().is_some(),
+            "round {round}"
+        );
+        assert_eq!(
+            access.member_role(cluster, member).await,
+            Ok(None),
+            "round {round}"
+        );
+        assert_eq!(
+            access.holds_grant(cluster, member).await,
+            Ok(false),
+            "round {round}"
+        );
+        assert_eq!(
+            access.server_cluster(server).await,
+            Ok(Some(cluster)),
+            "round {round}"
+        );
+    }
+    let mut crowd = Vec::new();
+    for n in 0..32 {
+        let access = access.clone();
+        crowd.push(tokio::spawn(async move {
+            match n % 4 {
+                0 => access.owner(cluster).await.map(|found| found.is_some()),
+                1 => access
+                    .member_role(cluster, member)
+                    .await
+                    .map(|r| r.is_none()),
+                2 => access.holds_grant(cluster, member).await.map(|held| !held),
+                _ => access
+                    .server_cluster(server)
+                    .await
+                    .map(|found| found == Some(cluster)),
+            }
+        }));
+    }
+    for (n, call) in crowd.into_iter().enumerate() {
+        assert_eq!(call.await.unwrap(), Ok(true), "call {n} of the crowd");
+    }
+}
+
+/// VEZHA-35 PG2c-1b (PG2c-1 QA F-2): a read behind a table lock ends at the pool's `lock_timeout`, as the port's `LockNotAvailable` (the
+/// handler's 503 to retry), not at the statement bound as a `Timeout` (a 500): the pool of this test has a statement bound of 20 s and a
+/// lock bound of 0.5 s, and the read of the member rows answers in about the second; the same pool without a `lock_timeout` is the
+/// witness that the lock holds for longer (its read is still waiting after 2 s, and is dropped: no backend is left behind it). The
+/// lock released, both pools serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_read_behind_a_table_lock_ends_at_the_lock_timeout_as_lock_not_available() {
+    use diesel_async::SimpleAsyncConnection;
+    use vezha_application::RepoError as PortError;
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.access_fixture().await;
+    let owner = ClusterFixture::user(&fixture).await;
+    let member = ClusterFixture::user(&fixture).await;
+    let cluster = ClusterFixture::cluster(&fixture, owner).await;
+    let bounded = PgClusterAccess::new(
+        PgPool::build(
+            &db.config(2)
+                .with_statement_timeout(Duration::from_secs(20))
+                .with_lock_timeout(Duration::from_millis(500)),
+        )
+        .unwrap(),
+    );
+    let unbounded = PgClusterAccess::new(
+        PgPool::build(&db.config(2).with_statement_timeout(Duration::from_secs(20))).unwrap(),
+    );
+    // warm both pools: the connections exist before the lock
+    assert_eq!(bounded.member_role(cluster, member).await, Ok(None));
+    assert_eq!(unbounded.member_role(cluster, member).await, Ok(None));
+    let mut locker = db.connection().await;
+    locker
+        .batch_execute("BEGIN; LOCK TABLE cluster_members IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let asked = std::time::Instant::now();
+    let answer = bounded.member_role(cluster, member).await;
+    let took = asked.elapsed();
+    assert_eq!(
+        answer,
+        Err(PortError::LockNotAvailable),
+        "the lock class (a 503 to retry), after {took:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(400) && took < Duration::from_secs(5),
+        "the lock bound is 0.5 s: {took:?}"
+    );
+    // the other reads of the port do not touch the locked table
+    assert!(bounded.owner(cluster).await.unwrap().is_some());
+    assert_eq!(bounded.holds_grant(cluster, member).await, Ok(false));
+    // the witness: with no lock bound the read is still waiting after 2 s (the statement bound is 20 s)
+    let still_waiting = tokio::time::timeout(
+        Duration::from_secs(2),
+        unbounded.member_role(cluster, member),
+    )
+    .await;
+    assert!(
+        still_waiting.is_err(),
+        "a pool without a lock_timeout waits for the lock: {still_waiting:?}"
+    );
+    locker.batch_execute("ROLLBACK").await.unwrap();
+    assert_eq!(bounded.member_role(cluster, member).await, Ok(None));
+    assert_eq!(unbounded.member_role(cluster, member).await, Ok(None));
+}
+
 /// A server nobody listens on: the three calls are `Unavailable` (nothing ran), never an `Internal` that a handler would answer with a
 /// 500. Needs no server.
 #[tokio::test]

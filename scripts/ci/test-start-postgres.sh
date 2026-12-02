@@ -101,7 +101,7 @@ image=$(sed -n "s/^IMAGE='\\(.*\\)'\$/\\1/p" "$script")
 
 # --- the default stays exactly what it was
 fresh; start
-default_run="run -d --rm --name r8ci184fix-pg-fake -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:54330:5432 $image -c max_connections=100"
+default_run="run -d --rm --name r8ci184fix-pg-fake -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:54330:5432 $image -c max_connections=200"
 check "PASS default: URL on the fixed port 54330" 0 ''
 if [ "$out" != "postgres://postgres@127.0.0.1:54330/postgres" ]; then rc=1; fi
 check "PASS default: stdout is exactly the 54330 URL" 0 ''

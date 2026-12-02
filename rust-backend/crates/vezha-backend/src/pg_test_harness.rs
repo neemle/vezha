@@ -37,7 +37,7 @@ pub(crate) const TEMPLATE_PREFIX: &str = "vezha_tpl_";
 
 /// The turn of a test that opens dozens of database connections at once (the attempt races of
 /// VEZHA-102, VEZHA-165 and VEZHA-201: 16 to 40 connections each). The disposable Postgres allows
-/// 100 (`max_connections`, set explicitly and checked: `REQUIRED_MAX_CONNECTIONS`) and the database tier runs eight tests at a time, so without a turn two
+/// 200 (`max_connections`, set explicitly and checked: `REQUIRED_MAX_CONNECTIONS`) and the database tier runs eight tests at a time, so without a turn two
 /// or three of them together, or one of them and the ordinary tests, ran the server out of connections
 /// (`FATAL: sorry, too many clients already`) in whichever test connected next. One such test at a
 /// time; the ordinary tests need a handful of connections each. Held for the whole test.
@@ -45,19 +45,23 @@ pub(crate) static BULK_CONNECTIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex:
 
 /// Peak number of client connections the whole database tier has open at once with
 /// `--test-threads 8` (VEZHA-238: sampled at about 58 on a Postgres with `max_connections=100`; one
-/// `BULK_CONNECTIONS` test holds 40 of them, the seven other tests a handful each). Measured again
-/// with the 19 tests of VEZHA-231 in (each opens a pool or two of its own): 60 in two runs (50 ms
-/// sampling), and with this check switched off the tier passed whole at `max_connections=64` and
-/// lost 3 tests at 60, so the true cliff is 61 to 64 and 100 is 60 plus 40 of headroom.
-const DB_TIER_PEAK_CONNECTIONS: i64 = 60;
+/// `BULK_CONNECTIONS` test holds 40 of them, the seven other tests a handful each; 60 in two runs at
+/// 50 ms sampling with the 19 tests of VEZHA-231 in). **VEZHA-35 PG2c-1b: 105** (the whole tier, 2091
+/// tests, 8 threads, a Postgres of `max_connections=300`, `pg_stat_activity` sampled every 200 ms for
+/// 24 minutes, 5165 samples, the sampler's own session included: 18 samples at 100 or more), after the
+/// repositories' pools (PG2c-1: 2 + 4, PG2c-1b: 2 + 8 per state that serves a crowd) came into the test
+/// fixtures; the first hosted tier on a server of 100 met `FATAL: sorry, too many clients already`.
+/// Rounded up to 110.
+const DB_TIER_PEAK_CONNECTIONS: i64 = 110;
 
 /// Room on top of the peak: a second test process on the same server, an admin session, the cleanup
 /// threads of tests that end while the next ones start, a slower machine that overlaps more.
-const DB_TIER_HEADROOM_CONNECTIONS: i64 = 40;
+const DB_TIER_HEADROOM_CONNECTIONS: i64 = 90;
 
-/// What the tier needs from the server's `max_connections` (VEZHA-238). It is Postgres's own default
-/// (100), and `scripts/ci/start-postgres.sh`, `scripts/test-db.sh` and `scripts/test-db.ps1` set it
-/// explicitly (`-c max_connections=100`) so no run depends on a lucky default. A server below it is
+/// What the tier needs from the server's `max_connections` (VEZHA-238, raised from 100 to 200 by
+/// VEZHA-35 PG2c-1b). `scripts/ci/start-postgres.sh`, `scripts/test-db.sh` and `scripts/test-db.ps1` set
+/// it explicitly (`-c max_connections=200`) so no run depends on a default. (The PRODUCTION accounting
+/// is another thing: a business-api replica holds 20 connections of the stack's own Postgres.) A server below it is
 /// refused by `TestDb` before the first database is made, with one message that names the fix, instead
 /// of `FATAL: sorry, too many clients already` in whichever test connects next and a database leaked
 /// by a cleanup that could not connect.
@@ -1243,12 +1247,12 @@ mod tests {
     /// and how to fix it (VEZHA-238); the need itself is the bound, not a lucky number.
     #[test]
     fn a_server_with_too_few_connections_is_refused_with_the_need_and_the_fix() {
-        // The need is the measured peak plus the headroom, and it is 100: what the scripts pass.
+        // The need is the measured peak plus the headroom, and it is 200: what the scripts pass.
         assert_eq!(
             REQUIRED_MAX_CONNECTIONS,
             DB_TIER_PEAK_CONNECTIONS + DB_TIER_HEADROOM_CONNECTIONS
         );
-        assert_eq!(REQUIRED_MAX_CONNECTIONS, 100);
+        assert_eq!(REQUIRED_MAX_CONNECTIONS, 200);
         assert!(max_connections_problem(REQUIRED_MAX_CONNECTIONS).is_none());
         assert!(max_connections_problem(REQUIRED_MAX_CONNECTIONS + 1).is_none());
         assert!(max_connections_problem(200).is_none());

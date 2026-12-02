@@ -914,7 +914,7 @@ fn a_full_limiter_forgets_expired_keys_and_never_drops_a_line_for_lack_of_room()
 
 /// `(code, the function that holds the refusal, group)` of every role refusal built through the
 /// helper: the inventory of TESTING.md ("Role refusals"). The six server gates and their
-/// outsider branch are one site, `verify_server_role_with` (its codes are the gates' own).
+/// outsider branch are one site, `verify_server_role` (its codes are the gates' own).
 const ROLE_SITES: [(u64, &str, &str); 27] = [
     // cluster configuration
     (0x00020008, "update_cluster", "cluster-config"),
@@ -966,7 +966,7 @@ const ROLE_SITES: [(u64, &str, &str); 27] = [
 ];
 
 /// The codes of the six server gates and of the outsider branch: they pass as `code` through
-/// the one shared site, `verify_server_role_with` (checked in the sweep).
+/// the one shared site, `verify_server_role` (checked in the sweep).
 const SERVER_GATE_CODES: [u64; 7] = [
     0x000B0009, 0x000B000A, 0x000B000B, 0x000B000C, 0x000B000D, 0x000B000E, 0x00030022,
 ];
@@ -1158,7 +1158,7 @@ fn calls_of(source: &str, name: &str) -> Vec<(usize, String)> {
 /// - every `ApiError::forbidden(` is the helper's own, a classified non-role code, or a failure;
 /// - every role site of the inventory is a call of the helper (or of `otp_role_denied`, which
 ///   calls it) inside the function the inventory names; no helper call is outside the inventory;
-/// - `verify_server_role_with` (the six server gates) logs both its refusals;
+/// - `verify_server_role` (the six server gates) logs both its refusals;
 /// - the licence-owner refusal logs through `log_role_refusal`;
 /// - no 403 `ApiError` is built by hand, and every handler that asks for a caller's cluster role
 ///   either refuses through the helper or is named below as one that only reads it.
@@ -1174,7 +1174,7 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
             helper_own += 1;
             continue;
         }
-        if function == "verify_server_access_with" {
+        if function == "verify_server_access" {
             // the outsider of every server route (ERR_NO_ACCESS_TO_SERVER, listed below)
             continue;
         }
@@ -1212,7 +1212,7 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
         if function == "otp_role_denied" {
             continue; // the wrapper calls refuse_role with its `code` argument
         }
-        if function == "verify_server_role_with" {
+        if function == "verify_server_role" {
             continue; // checked below
         }
         let code = first_hex(call).unwrap_or_else(|| panic!("{function}: no code in {call}"));
@@ -1243,7 +1243,7 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
     // 3. the six server gates: one shared site that logs both of its refusals, and each gate
     //    is one call of it with its own code
     let gate_start = source
-        .find("async fn verify_server_role_with(")
+        .find("async fn verify_server_role(")
         .expect("the shared gate");
     let gate_end = source[gate_start..]
         .find("\n}\n")
@@ -1252,26 +1252,21 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
     assert_eq!(
         source[gate_start..gate_end].matches("refuse_role(").count(),
         2,
-        "verify_server_role_with logs the outsider and the role refusal"
+        "verify_server_role logs the outsider and the role refusal"
     );
     assert!(
         !source[gate_start..gate_end].contains("Err(ApiError::forbidden"),
-        "verify_server_role_with builds no 403 by hand"
+        "verify_server_role builds no 403 by hand"
     );
     for (name, _, code) in SERVER_GATES {
         let start = source
             .find(&format!("async fn {name}("))
             .unwrap_or_else(|| panic!("no gate {name}"));
-        let mut body = &source[start..start + source[start..].find("\n}\n").unwrap()];
-        // the remote-control gate is a one-line wrapper of its `_with` twin (the watchdog's)
-        let twin = format!("async fn {name}_with(");
-        if let Some(twin_start) = source.find(&twin) {
-            body = &source[twin_start..twin_start + source[twin_start..].find("\n}\n").unwrap()];
-        }
+        // (PG2c-1b: the remote-control gate had a `_with` twin for the watchdog, which carried the choice of what a failed lookup means;
+        // the choice is gone and so is the twin: every gate is one call of the shared gate)
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
         assert!(
-            body.contains(&format!("0x{code:08X}"))
-                && (body.contains("verify_server_role(")
-                    || body.contains("verify_server_role_with(")),
+            body.contains(&format!("0x{code:08X}")) && body.contains("verify_server_role("),
             "{name} is not a call of the shared gate with its code 0x{code:08X}"
         );
     }
@@ -1297,10 +1292,7 @@ fn every_role_gated_refusal_is_built_by_the_helper_and_the_inventory_matches_the
     //    it only reads the role
     let only_reads: [(&str, &str); 2] = [
         ("get_caller_cluster_role_db", "the lookup itself"),
-        (
-            "server_role_rank_with",
-            "the lookup behind the gates (they log)",
-        ),
+        ("server_role_rank", "the lookup behind the gates (they log)"),
     ];
     for marker in ["get_caller_cluster_role_db(", "get_member_role_db("] {
         for (open, _) in calls_of(&source, marker.trim_end_matches('(')) {

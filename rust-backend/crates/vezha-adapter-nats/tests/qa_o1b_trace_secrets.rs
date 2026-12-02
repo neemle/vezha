@@ -572,6 +572,21 @@ async fn trace_a_slow_consumer_logs_no_secret_and_no_payload() {
         "no slow consumer counted although the client read {SLOW_FLOOD} messages into a channel of {SLOW_CAPACITY}: {:?}",
         bus.counters()
     );
+    // VEZHA-35 PG2c-1b (PG2c-1 QA F-9, merged with the CI fix above): the count is taken BEFORE the adapter's warn is written, so a wait
+    // on the count alone can read the capture a moment too early; and the client writes lines of its own that say "slow consumer", so a
+    // wait on those lets a build whose warn was removed pass. The last condition is therefore the adapter's own warn, the line that names
+    // its metric `vezha_nats_slow_consumer_total`, with a bound that is a failure and not a rate.
+    let warned = wait_until(GRACE, || {
+        log.lock()
+            .unwrap()
+            .contains("vezha_nats_slow_consumer_total")
+    })
+    .await;
+    assert!(
+        warned,
+        "the adapter's slow-consumer warn is not in the capture although the slow consumer was counted: {:?}",
+        bus.counters()
+    );
     drop(sub);
     let logged = log.lock().unwrap().clone();
     assert_capture_is_wide(&logged);

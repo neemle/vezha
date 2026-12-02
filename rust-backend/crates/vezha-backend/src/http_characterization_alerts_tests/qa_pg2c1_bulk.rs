@@ -8,7 +8,7 @@ use std::sync::Arc;
 /// The seven measurements take the database tier one at a time (PG2c-1 QA): each opens two pools, a lock holder, a sampler and, in the
 /// lock tests, leaves the server-side sessions of dropped calls behind, so seven of them beside the tier's eight threads can fill a server
 /// of `max_connections` 100 (a "too many clients" in the second full tier of the QA, in another test).
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,46 +17,44 @@ use futures_util::FutureExt;
 use futures_util::future::join_all;
 
 use super::{Built, Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call};
+use crate::bootstrap::config::{FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE};
 use crate::characterization::token_spec;
-use crate::http::access::{LookupFailure, has_cluster_membership_with, lookup_server_cluster};
+use crate::http::access::{has_cluster_membership, lookup_server_cluster};
 use crate::http::auth_support::AuthContext;
 use crate::http::ws_session::{SessionRecheck, session_tick};
 use crate::socket_harness::{WsOutcome, ws_connect};
 
+/// The state's repositories on the composition root's OWN pool configuration (VEZHA-35 PG2c-1b: `repository_pool_config` and
+/// `favorites_pool_config`: the statement bound, the directory pool's `lock_timeout` and 2 s acquire bound), the sizes the test asks for,
+/// the sessions named `qa-dir` and `qa-fav`. `QA2C1_ACQUIRE_MS` replaces the DIRECTORY pool's acquire bound (the size measurement asks
+/// what the same crowd does at the in-tree 5 s).
 fn rewire(
     built: &mut Built,
     dir_size: usize,
     fav_size: usize,
 ) -> vezha_adapter_postgres::PgRepositories {
-    rewire_with(built, dir_size, fav_size, None)
-}
-
-/// `directory_options`: the `options` startup parameter of the DIRECTORY pool's connections instead of the composition root's
-/// `statement_timeout` of 15 s alone (the prototype of the QA's recommendation: a `lock_timeout` on a pool that only reads).
-fn rewire_with(
-    built: &mut Built,
-    dir_size: usize,
-    fav_size: usize,
-    directory_options: Option<&str>,
-) -> vezha_adapter_postgres::PgRepositories {
     let url = built.app.db.as_ref().expect("a database").url().to_string();
     let sep = if url.contains('?') { '&' } else { '?' };
-    let config = |name: &str, size: usize, options: Option<&str>| {
-        let mut connection = format!("{url}{sep}application_name={name}");
-        if let Some(options) = options {
-            connection.push_str("&options=");
-            connection.push_str(&options.replace(' ', "%20").replace('=', "%3D"));
-            return vezha_adapter_postgres::PgConfig::new(&connection, size).expect("a config");
-        }
-        vezha_adapter_postgres::PgConfig::new(&connection, size)
-            .expect("a config")
-            .with_statement_timeout(Duration::from_secs(15))
-    };
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(
-        &config("qa-dir", dir_size, directory_options),
-        &config("qa-fav", fav_size, None),
+    let mut directory = crate::bootstrap::config::repository_pool_config(
+        &format!("{url}{sep}application_name=qa-dir"),
+        10,
     )
-    .expect("the repositories");
+    .expect("a config");
+    directory.max_size = dir_size;
+    if let Some(ms) = std::env::var("QA2C1_ACQUIRE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        directory.acquire_timeout = Duration::from_millis(ms);
+    }
+    let mut favorites = crate::bootstrap::config::favorites_pool_config(
+        &format!("{url}{sep}application_name=qa-fav"),
+        10,
+    )
+    .expect("a config");
+    favorites.max_size = fav_size;
+    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
+        .expect("the repositories");
     let mut state = (*built.app.state).clone();
     state.ports = Arc::new(vezha_application::Ports {
         favorites: Arc::new(repositories.favorites.clone()),
@@ -149,7 +147,7 @@ fn summary(label: &str, samples: &mut [(StatusCode, Duration)]) {
     );
 }
 
-async fn holder(built: &Built, lock: &str) -> tokio_postgres::Client {
+pub(super) async fn holder(built: &Built, lock: &str) -> tokio_postgres::Client {
     let holder = crate::connect_postgres(
         built.app.db.as_ref().expect("a database").url(),
         "qa-lock-holder",
@@ -163,7 +161,7 @@ async fn holder(built: &Built, lock: &str) -> tokio_postgres::Client {
     holder
 }
 
-async fn timed(
+pub(super) async fn timed(
     built: &Built,
     who: Who,
     method: &str,
@@ -175,7 +173,7 @@ async fn timed(
     (response.status, asked.elapsed())
 }
 
-async fn ws_terminal(built: &Built, who: Who) -> (StatusCode, Duration) {
+pub(super) async fn ws_terminal(built: &Built, who: Who) -> (StatusCode, Duration) {
     let fixture = built.fixture.as_ref().expect("fixture");
     let path = fixture.resolve("/api/clusters/{cluster_id}/servers/{server_id}/terminal");
     let token = built
@@ -204,7 +202,7 @@ async fn ws_terminal(built: &Built, who: Who) -> (StatusCode, Duration) {
     (status, asked.elapsed())
 }
 
-async fn tick(built: &Built) -> (StatusCode, Duration) {
+pub(super) async fn tick(built: &Built) -> (StatusCode, Duration) {
     let fixture = built.fixture.as_ref().expect("fixture");
     let auth = AuthContext {
         user_id: fixture.id("admin_user_id"),
@@ -232,7 +230,11 @@ async fn qa2c1_a_lock_on_the_favourites_leaves_the_gate_reads_fast() {
     assert_clean_environment();
     let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    rewire(&mut built, 4, 2);
+    rewire(
+        &mut built,
+        REPOSITORY_POOL_MAX_SIZE,
+        FAVORITES_POOL_MAX_SIZE,
+    );
     let url = built.app.db.as_ref().expect("db").url().to_string();
     // the census at the start: nothing opened by the wiring
     let probe = crate::connect_postgres(&url, "qa-probe")
@@ -384,7 +386,10 @@ async fn qa2c1_a_lock_on_the_favourites_leaves_the_gate_reads_fast() {
         );
     }
     eprintln!("QA2C1 server peaks under the favourites lock: {peaks:?}");
-    assert!(peaks.dir <= 4 && peaks.fav <= 2, "{peaks:?}");
+    assert!(
+        peaks.dir <= REPOSITORY_POOL_MAX_SIZE as i64 && peaks.fav <= FAVORITES_POOL_MAX_SIZE as i64,
+        "{peaks:?}"
+    );
     assert_eq!(
         peaks.idle_in_tx, 0,
         "a repository connection sat in a transaction: {peaks:?}"
@@ -401,7 +406,11 @@ async fn qa2c1_a_lock_on_the_member_rows_leaves_the_favourites_repository_fast_a
     assert_clean_environment();
     let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    rewire(&mut built, 4, 2);
+    rewire(
+        &mut built,
+        REPOSITORY_POOL_MAX_SIZE,
+        FAVORITES_POOL_MAX_SIZE,
+    );
     let url = built.app.db.as_ref().expect("db").url().to_string();
     let cluster = built.fixture.as_ref().expect("f").id("cluster_id");
     // warm both pools
@@ -462,24 +471,34 @@ async fn qa2c1_a_lock_on_the_member_rows_leaves_the_favourites_repository_fast_a
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         // the favourites ROUTE (its access check is on the directory pool) and a gate: asked once each, they wait for a place
+        // (each BOUNDED, VEZHA-35 PG2c-1b: the probes of the cluster list above leave the four connections of the IN-TREE pool of a test
+        // waiting for this lock (a pool with no statement bound: the PG2a QA F-1 note), and the lock is released only when these probes
+        // are done, so a request that needs the in-tree pool for its sign-in waits as long as the lock does. Before the directory pool had
+        // a lock bound the members lists above took 15 s and these probes met a pool that the release had already freed; now the lists end
+        // in 2 s and the probes would wait for ever. A request that gets no answer within 12 s is recorded as a 504, as the cluster list is.)
+        let bounded = |request| async move {
+            tokio::time::timeout(Duration::from_secs(12), request)
+                .await
+                .unwrap_or((StatusCode::GATEWAY_TIMEOUT, Duration::from_secs(12)))
+        };
         routes.push(
-            timed(
+            bounded(timed(
                 &built,
                 Who::Owner,
                 "GET",
                 "/api/clusters/{cluster_id}/process-favorites",
                 None,
-            )
+            ))
             .await,
         );
         gates.push(
-            timed(
+            bounded(timed(
                 &built,
                 Who::Viewer,
                 "GET",
                 "/api/clusters/{cluster_id}/servers/{server_id}",
                 None,
-            )
+            ))
             .await,
         );
         // (the upgrade of a tunnel reads three facts, each of which may wait for a place: the harness's client gives up after 10 s)
@@ -525,14 +544,17 @@ async fn qa2c1_a_lock_on_the_member_rows_leaves_the_favourites_repository_fast_a
         "the favourites repository waited {worst_port:?}"
     );
     assert!(port.iter().all(|(s, _)| *s == StatusCode::OK));
-    assert!(peaks.dir <= 4 && peaks.fav <= 2, "{peaks:?}");
+    assert!(
+        peaks.dir <= REPOSITORY_POOL_MAX_SIZE as i64 && peaks.fav <= FAVORITES_POOL_MAX_SIZE as i64,
+        "{peaks:?}"
+    );
     assert_eq!(peaks.idle_in_tx, 0, "{peaks:?}");
     assert_eq!(after.0, StatusCode::OK);
 }
 
 /// The pool size and the starvation. A crowd of N gate calls at once (the F2 mix) on the directory pool of each size: how many are
-/// refused with the pool's 503 (an `Err`), how many members are DENIED (`Ok(false)` for a Viewer, the fail-closed fold of
-/// `Deny`), how long it takes.
+/// refused with the pool's 503 (an `Err`), how many members are DENIED (`Ok(false)`: the fail-closed fold of the former `Deny`, which
+/// PG2c-1b removed: it must be none), how long it takes, at the production acquire bound (2 s) or `QA2C1_ACQUIRE_MS`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa2c1_the_size_of_the_directory_pool_and_a_crowd_of_gate_calls() {
@@ -544,7 +566,7 @@ async fn qa2c1_the_size_of_the_directory_pool_and_a_crowd_of_gate_calls() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(2000);
     let sizes: Vec<usize> = std::env::var("QA2C1_SIZES")
-        .unwrap_or_else(|_| "4,8".into())
+        .unwrap_or_else(|_| "4,8,12".into())
         .split(',')
         .map(|s| s.parse().unwrap())
         .collect();
@@ -573,41 +595,20 @@ async fn qa2c1_the_size_of_the_directory_pool_and_a_crowd_of_gate_calls() {
                         Ok(_) => "lookup WRONG".to_string(),
                         Err(e) => format!("lookup err {}", e.status.as_u16()),
                     },
-                    1 => match has_cluster_membership_with(
-                        &state,
-                        cluster,
-                        &who(viewer),
-                        LookupFailure::Deny,
-                    )
-                    .await
-                    {
+                    1 => match has_cluster_membership(&state, cluster, &who(viewer)).await {
                         Ok(true) => "viewer member ok".to_string(),
                         Ok(false) => "viewer DENIED".to_string(),
                         Err(e) => format!("viewer err {}", e.status.as_u16()),
                     },
-                    2 => match has_cluster_membership_with(
-                        &state,
-                        cluster,
-                        &who(outsider),
-                        LookupFailure::Deny,
-                    )
-                    .await
-                    {
+                    2 => match has_cluster_membership(&state, cluster, &who(outsider)).await {
                         Ok(false) => "outsider denied ok".to_string(),
                         Ok(true) => "outsider ADMITTED".to_string(),
                         Err(e) => format!("outsider err {}", e.status.as_u16()),
                     },
-                    _ => match has_cluster_membership_with(
-                        &state,
-                        cluster,
-                        &who(manager),
-                        LookupFailure::Surface,
-                    )
-                    .await
-                    {
-                        Ok(true) => "manager surface ok".to_string(),
-                        Ok(false) => "manager surface DENIED".to_string(),
-                        Err(e) => format!("manager surface err {}", e.status.as_u16()),
+                    _ => match has_cluster_membership(&state, cluster, &who(manager)).await {
+                        Ok(true) => "manager member ok".to_string(),
+                        Ok(false) => "manager DENIED".to_string(),
+                        Err(e) => format!("manager err {}", e.status.as_u16()),
                     },
                 };
                 (label, asked.elapsed())
@@ -620,8 +621,25 @@ async fn qa2c1_the_size_of_the_directory_pool_and_a_crowd_of_gate_calls() {
         for (label, _) in &outcomes {
             *counts.entry(label.clone()).or_default() += 1;
         }
+        let refused: usize = counts
+            .iter()
+            .filter(|(label, _)| label.contains("err 503"))
+            .map(|(_, n)| *n)
+            .sum();
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
         eprintln!(
-            "QA2C1 crowd {crowd} directory-pool size {size}: total {total:?} p50 {:?} p95 {:?} max {:?}; {counts:?}",
+            "QA2C1 crowd {crowd} directory-pool size {size} acquire {:?} (host load {}): total {total:?} p50 {:?} p95 {:?} max {:?}; refused with the 503: {refused}; {counts:?}",
+            std::env::var("QA2C1_ACQUIRE_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .map_or(
+                    crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT,
+                    Duration::from_millis
+                ),
+            load.split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("/"),
             pct(&mut times, 0.5),
             pct(&mut times, 0.95),
             pct(&mut times, 1.0)
@@ -632,6 +650,20 @@ async fn qa2c1_the_size_of_the_directory_pool_and_a_crowd_of_gate_calls() {
             "an outsider was admitted"
         );
         assert_eq!(counts.get("lookup WRONG"), None);
+        // PG2c-1b (F-1): a refusal of the pool is a 503 for every caller and NEVER a verdict: no member is denied (Ok(false))
+        for denied in ["viewer DENIED", "manager DENIED"] {
+            assert_eq!(
+                counts.get(denied),
+                None,
+                "a member was told he has no access"
+            );
+        }
+        for (label, _) in counts.iter().filter(|(l, _)| l.contains(" err ")) {
+            assert!(
+                label.ends_with("err 503"),
+                "a refusal that is not the pool's 503: {label}"
+            );
+        }
     }
 }
 
@@ -643,7 +675,11 @@ async fn qa2c1_the_connections_under_a_mixed_crowd_stay_within_the_two_pools() {
     assert_clean_environment();
     let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    rewire(&mut built, 4, 2);
+    rewire(
+        &mut built,
+        REPOSITORY_POOL_MAX_SIZE,
+        FAVORITES_POOL_MAX_SIZE,
+    );
     let url = built.app.db.as_ref().expect("db").url().to_string();
     let stop = Arc::new(AtomicBool::new(false));
     let sample = tokio::spawn(sampler(url.clone(), stop.clone()));
@@ -668,7 +704,10 @@ async fn qa2c1_the_connections_under_a_mixed_crowd_stay_within_the_two_pools() {
         *counts.entry(s.as_u16()).or_default() += 1;
     }
     eprintln!("QA2C1 mixed crowd 600: statuses {counts:?}; peaks {peaks:?}");
-    assert!(peaks.dir <= 4 && peaks.fav <= 2, "{peaks:?}");
+    assert!(
+        peaks.dir <= REPOSITORY_POOL_MAX_SIZE as i64 && peaks.fav <= FAVORITES_POOL_MAX_SIZE as i64,
+        "{peaks:?}"
+    );
     assert_eq!(peaks.idle_in_tx, 0, "{peaks:?}");
     // after the crowd the pools hold what they opened and nothing else
     let probe = crate::connect_postgres(&url, "qa-probe")
@@ -676,7 +715,9 @@ async fn qa2c1_the_connections_under_a_mixed_crowd_stay_within_the_two_pools() {
         .expect("probe");
     let (dir, fav, itx) = census(&probe).await;
     eprintln!("QA2C1 after the crowd (dir, fav, idle-in-tx) = ({dir}, {fav}, {itx})");
-    assert!(dir <= 4 && fav <= 2 && itx == 0);
+    assert!(
+        dir <= REPOSITORY_POOL_MAX_SIZE as i64 && fav <= FAVORITES_POOL_MAX_SIZE as i64 && itx == 0
+    );
 }
 
 /// F-2 CLASS: calls on the access port DROPPED while their statement waits for a lock (a client that went away, a bound that fired):
@@ -688,7 +729,11 @@ async fn qa2c1_dropped_access_calls_leave_no_connection_in_a_transaction() {
     assert_clean_environment();
     let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    rewire(&mut built, 4, 2);
+    rewire(
+        &mut built,
+        REPOSITORY_POOL_MAX_SIZE,
+        FAVORITES_POOL_MAX_SIZE,
+    );
     let url = built.app.db.as_ref().expect("db").url().to_string();
     let probe = crate::connect_postgres(&url, "qa-probe")
         .await
@@ -743,23 +788,23 @@ async fn qa2c1_dropped_access_calls_leave_no_connection_in_a_transaction() {
     assert_eq!(itx_after, 0);
 }
 
-/// THE QA'S RECOMMENDATION, prototyped: the directory pool only READS, so a `lock_timeout` on its connections (the repositories' pool
-/// already carries `statement_timeout=15s`) turns a read that waits behind a table lock into the pool's 503 after the bound instead of
-/// the fixed 500 after 15 s, frees the pool's connections in seconds, and ends the server-side statement of a call that was dropped
-/// (a dropped call closes its connection, and the backend keeps waiting for the lock until a bound ends it). With the composition
-/// root's configuration these are 15 s, 500, and sessions that outlive the pool (`qa2c1_dropped_access_calls_...`).
+/// THE QA'S RECOMMENDATION (F-2), now the composition root's own configuration (VEZHA-35 PG2c-1b): the directory pool only READS, so a
+/// `lock_timeout` of 2 s on its connections (beside the `statement_timeout` of 15 s) turns a read that waits behind a table lock into the
+/// pool's 503 after the bound instead of the fixed 500 after 15 s, frees the pool's connections in seconds, and ends the server-side
+/// statement of a call that was dropped (a dropped call closes its connection, and the backend keeps waiting for the lock until a bound
+/// ends it). Before the change these were 15 s, 500, and sessions that outlived the pool (`qa2c1_dropped_access_calls_...`, the QA's
+/// measurement: 12 sessions of a pool of four until the lock went; the prototype: 4.2 s, 6 sessions at once and 0 three seconds later).
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa2c1_a_lock_timeout_on_the_directory_pool_ends_the_wait_in_seconds_with_a_503_and_leaves_no_orphan()
+async fn qa2c1_the_lock_timeout_of_the_directory_pool_ends_the_wait_in_seconds_with_a_503_and_leaves_no_orphan()
  {
     assert_clean_environment();
     let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let _repositories = rewire_with(
+    let _repositories = rewire(
         &mut built,
-        4,
-        2,
-        Some("-c lock_timeout=2000 -c statement_timeout=15000"),
+        REPOSITORY_POOL_MAX_SIZE,
+        FAVORITES_POOL_MAX_SIZE,
     );
     let url = built.app.db.as_ref().expect("db").url().to_string();
     let probe = crate::connect_postgres(&url, "qa-probe")
@@ -833,25 +878,29 @@ async fn qa2c1_a_lock_timeout_on_the_directory_pool_ends_the_wait_in_seconds_wit
     );
     assert!(all_done < Duration::from_secs(15), "{all_done:?}");
     assert!(
-        three_s_later <= 4,
-        "{three_s_later} sessions of a pool of four 3 s after the drops"
+        three_s_later <= REPOSITORY_POOL_MAX_SIZE as i64,
+        "{three_s_later} sessions of a pool of {REPOSITORY_POOL_MAX_SIZE} 3 s after the drops"
     );
     assert_eq!(itx, 0);
 }
 
-/// THE POOL'S REFUSAL, gate by gate. The four connections of the directory pool are taken (held by the test, idle: no lock, no
-/// statement), so every read of an access fact waits for a place and is refused at the pool's acquire bound (5 s). What each gate
-/// turns that refusal into, and how long it takes: a route's access check and a server lookup are the pool's 503 with `Retry-After`;
-/// the membership helper under `Deny` (the request gates, the tunnel upgrades) is "no access" (a member gets the 403 of an outsider),
-/// under `Surface` (the watchdog) the 503. After the connections are given back everything is served.
+/// THE POOL'S REFUSAL, gate by gate. Every connection of the directory pool is taken (held by the test, idle: no lock, no statement), so
+/// every read of an access fact waits for a place and is refused at the pool's acquire bound (2 s, PG2c-1b; 5 s before). What each gate
+/// turns that refusal into, and how long it takes: a route's access check, a server lookup, the membership helper and the upgrade of a
+/// tunnel are the pool's 503 with `Retry-After` (PG2c-1b: the membership helper under the request gates' `Deny` was "no access", a member
+/// got the 403 of an outsider: PG2c-1 QA F-1), the watchdog's tick keeps the session. After the connections are given back everything is
+/// served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa2c1_the_pools_refusal_is_a_503_for_a_route_and_a_deny_for_a_membership_gate_within_the_bound()
- {
+async fn qa2c1_the_pools_refusal_is_a_503_for_a_route_and_for_a_membership_gate_within_the_bound() {
     assert_clean_environment();
     let _serial = SERIAL.lock().await;
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let repositories = rewire(&mut built, 4, 2);
+    let repositories = rewire(
+        &mut built,
+        REPOSITORY_POOL_MAX_SIZE,
+        FAVORITES_POOL_MAX_SIZE,
+    );
     for path in [
         "/api/clusters/{cluster_id}/members",
         "/api/clusters/{cluster_id}/servers/{server_id}",
@@ -867,7 +916,7 @@ async fn qa2c1_the_pools_refusal_is_a_503_for_a_route_and_a_deny_for_a_membershi
     );
     let state = built.app.state.clone();
     let mut held = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..REPOSITORY_POOL_MAX_SIZE {
         held.push(
             repositories
                 .pool()
@@ -902,7 +951,7 @@ async fn qa2c1_the_pools_refusal_is_a_503_for_a_route_and_a_deny_for_a_membershi
             asked.elapsed(),
         ));
     }
-    // the tunnel upgrade (Deny): the server lookup is the first read
+    // the tunnel upgrade: the server lookup is the first read
     let (status, took) = std::panic::AssertUnwindSafe(ws_terminal(&built, Who::ClusterAdmin))
         .catch_unwind()
         .await
@@ -913,17 +962,14 @@ async fn qa2c1_the_pools_refusal_is_a_503_for_a_route_and_a_deny_for_a_membershi
         took,
     ));
     // the membership helper itself
-    for (label, mode) in [
-        ("membership Deny (Viewer)", LookupFailure::Deny),
-        ("membership Surface (Viewer)", LookupFailure::Surface),
-    ] {
+    {
         let asked = Instant::now();
-        let answer = has_cluster_membership_with(&state, cluster, &viewer_auth, mode).await;
+        let answer = has_cluster_membership(&state, cluster, &viewer_auth).await;
         let shown = match answer {
             Ok(allowed) => format!("Ok({allowed})"),
             Err(e) => format!("Err({} {:?})", e.status.as_u16(), e.message),
         };
-        rows.push((label.to_string(), shown, asked.elapsed()));
+        rows.push(("membership (Viewer)".to_string(), shown, asked.elapsed()));
     }
     let asked = Instant::now();
     let lookup = lookup_server_cluster(&state, server, None).await;
@@ -967,6 +1013,11 @@ async fn qa2c1_the_pools_refusal_is_a_503_for_a_route_and_a_deny_for_a_membershi
         assert!(
             !shown.contains("Ok(true)") && !(label.starts_with("GET") && shown.starts_with("200")),
             "{label}: an answer that admits without a read: {shown}"
+        );
+        // (PG2c-1b, F-1: nor a verdict that refuses without one: the membership of a member whose read the pool refused is the 503)
+        assert!(
+            !shown.contains("Ok(false)") && !(label.starts_with("ws terminal") && shown == "403"),
+            "{label}: an answer that refuses without a read: {shown}"
         );
     }
 }

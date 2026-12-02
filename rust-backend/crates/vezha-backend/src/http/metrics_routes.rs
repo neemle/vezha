@@ -504,7 +504,7 @@ pub(crate) async fn stream_historical_metrics(
     // body, polled beside the stream by `take_until` (not spawned: it goes with the body when the
     // client leaves) and never per chunk, so a healthy long history is no slower. It uses the
     // gate this route used at its start: the Admin gate `require_server_cluster_admin_db`, whose decision
-    // `SessionRecheck::AdminHistory` (`verify_server_admin_access_with`) repeats for every kind
+    // `SessionRecheck::AdminHistory` (`verify_server_admin_access`) repeats for every kind
     // of caller (pinned by `db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree`).
     // It is NOT `RemoteControl`: that one also asks the paused / licence gate of the tunnels'
     // upgrade (VEZHA-146), which this route never asked, so a history of a server without a

@@ -15,7 +15,10 @@
 //! bulkhead has to cut the WRITERS off.
 //!
 //! The composition root asks for [`PgRepositories`] and hands each repository to the application as its port; it never builds a pool
-//! of its own for a repository, and the sizes are its policy (`REPOSITORY_POOL_MAX_SIZE`, `FAVORITES_POOL_MAX_SIZE`). A slice that
+//! of its own for a repository, and the sizes and bounds are its policy (`REPOSITORY_POOL_MAX_SIZE` of 8 and `FAVORITES_POOL_MAX_SIZE` of
+//! 2; since PG2c-1b the directory pool, which only reads, also carries a `lock_timeout` and a 2 s acquire bound, see `PgConfig::lock_timeout`).
+//! Every call of every repository takes ONE connection and gives it back before it returns (`call::checkout`, `call::finish`): a gate that
+//! makes several calls holds one connection at a time, never two, which is what the sizes are counted on. A slice that
 //! adds a repository adds a field here and one line in [`PgRepositories::new`], on the pool its writes allow.
 
 use crate::access::PgClusterAccess;

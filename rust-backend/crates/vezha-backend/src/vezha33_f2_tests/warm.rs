@@ -238,7 +238,7 @@ async fn burst(warmed: usize, connect_delay: StdDur) -> Burst {
     // VEZHA-35 PG2c-1: the workload is what still takes its connection from the IN-TREE pool on every authenticated request, the account
     // status of the caller (`owner_standing::read_user`, `reject_if_blocked_or_deleted`: it is the next slice's and it does NOT move
     // before the bulkhead has been seen in production). The gate calls this burst used (`lookup_server_cluster`,
-    // `server_role_rank_with`, `has_cluster_membership_with`) read through the access port's own pools now, so a burst of them no longer
+    // `server_role_rank`, `has_cluster_membership`) read through the access port's own pools now, so a burst of them no longer
     // warms or fills the in-tree pool this test is about; `cluster`, `server` and `f` stay for the answers' sake.
     let _ = (server, cluster);
     let answers = join_all((0..2000usize).map(|n| async move {
