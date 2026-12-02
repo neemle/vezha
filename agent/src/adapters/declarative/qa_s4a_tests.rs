@@ -779,7 +779,7 @@ fn source_for(command: &str, binding: &str) -> TcpTextSource {
 fn qa_every_allowed_command_is_written_byte_for_byte_once_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let pwfile = password_file(&dir, &format!("{PW}\n"));
-    let mut rng = Rng(0x0b17_e5_0001);
+    let mut rng = Rng(0x0b17_e500_0001);
     let singles = allowed_lines();
     let mut commands: Vec<String> = Vec::new();
     for line in &singles {
@@ -1403,7 +1403,7 @@ fn qa_a_signed_pack_carries_a_tcp_text_command_of_the_list_or_it_is_rejected_who
     use super::pack_tests::{entries_of, keys_for, new_key};
     let sk = new_key();
     let keys = keys_for(&[("k1", &sk)]);
-    let mut rng = Rng(0x9a_c4_0001);
+    let mut rng = Rng(0x9ac4_0001);
     let mut ok = 0;
     for n in 0..600 {
         let command = if n < 200 {
@@ -1829,7 +1829,7 @@ fn qa_the_text_reader_survives_four_hundred_thousand_hostile_answers() {
 #[test]
 fn qa_the_number_reader_agrees_with_an_independent_grammar_on_three_hundred_thousand_tokens() {
     let re = regex::Regex::new(r"^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$").unwrap();
-    let mut rng = Rng(0x00_4e_55_4d);
+    let mut rng = Rng(0x004e_554d);
     let alphabet: Vec<char> = "0123456789.-+eE,; xXaInfNa_\u{663}\u{ff11}\u{202e}"
         .chars()
         .collect();
