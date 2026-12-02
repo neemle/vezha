@@ -582,15 +582,14 @@ fn only_the_exact_placeholder_means_keep_and_lookalikes_are_ordinary_values() {
         KIND_RELAY,
         relay_config("https://ntfy.example", TOKEN),
     );
-    let mut version = 1;
-    for lookalike in [
+    for (version, lookalike) in (1_i64..).zip([
         "*********",                                                        // nine stars
         "*******",                                                          // seven
         " ********",                                                        // a leading space
         "********x",                                                        // a suffix
         "\u{2217}\u{2217}\u{2217}\u{2217}\u{2217}\u{2217}\u{2217}\u{2217}", // asterisk operators
         "＊＊＊＊＊＊＊＊",                                                 // full-width stars
-    ] {
+    ]) {
         block_on(rig.svc.update(update(
             &rig,
             1,
@@ -598,7 +597,6 @@ fn only_the_exact_placeholder_means_keep_and_lookalikes_are_ordinary_values() {
             relay_config("https://ntfy.example", lookalike),
         )))
         .expect("a lookalike is a value");
-        version += 1;
         assert_eq!(
             stored(&rig, 1).get("token"),
             Some(lookalike),
