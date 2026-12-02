@@ -387,7 +387,8 @@ async fn qa_killed_connections_under_a_hammer_never_change_a_decision() {
     for (k, v) in counts.lock().unwrap().iter() {
         eprintln!("  {k} x {v}");
     }
-    let violations = violations.lock().unwrap();
+    // (a copy: the guard of a `std` mutex is not held across the awaits below)
+    let violations: Vec<String> = violations.lock().unwrap().clone();
     let decisions: usize = counts
         .lock()
         .unwrap()
