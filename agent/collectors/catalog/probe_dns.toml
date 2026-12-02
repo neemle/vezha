@@ -1,7 +1,12 @@
 # Built-in catalog definition (VEZHA-208 S3): a DNS lookup check of a list of names.
 #
-# Source (public documentation): the DNS protocol, RFC 1035 (https://www.rfc-editor.org/rfc/rfc1035), as
-# the system resolver of the host speaks it: a lookup of each name with the host's own resolver settings.
+# Source (public documentation): the host's own name lookup, POSIX `getaddrinfo` (an unspecified address
+# family: the addresses of every family usable for the name; the name-not-found error is EAI_NONAME)
+#   https://pubs.opengroup.org/onlinepubs/9799919799/functions/getaddrinfo.html
+# This is NOT a DNS query of its own (not RFC 1035 on the wire): the agent asks the operating system, which
+# uses the host's resolver settings, its hosts file and its caches. Consequences: the A and AAAA answers are
+# counted together in `answers`; no record type, server or TTL can be chosen or read; a name that is already
+# a literal address (`192.0.2.1`) is not looked up at all and counts as resolved (up = 1) with one answer.
 #
 # The names to look up, and what answer is expected, are the operator's [collectors.<id>] table
 # (`definition = "probe_dns"`, `targets = [{ name = "...", address = "..." , expect_address = "..." }]`): a
@@ -28,11 +33,12 @@ description = "1 when the name resolved (and to the expected address, if one is 
 [metrics.lookup_ms]
 unit = "ms"
 expr = "latency_ms"
+description = "Milliseconds the host's name lookup (getaddrinfo) took; only when it returned an address."
 
 [metrics.answers]
 unit = "addresses"
 expr = "answers"
-description = "How many addresses the lookup returned."
+description = "How many addresses the host's lookup returned: IPv4 and IPv6 together (a literal address is one)."
 
 [[hints.charts]]
 id = "lookup_time"

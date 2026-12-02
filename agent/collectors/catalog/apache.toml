@@ -4,6 +4,12 @@
 #   https://httpd.apache.org/docs/2.4/mod/mod_status.html
 # and the metric names of the Apache exporter by Lusitaniae
 #   https://github.com/Lusitaniae/apache_exporter
+# The README's metric table spells the CPU load `apache_cpu_load` (its FAQ, `apache_cpuload`); the exporter's
+# source registers `apache_cpuload` (a gauge whose help text says "percentage CPU")
+#   https://github.com/Lusitaniae/apache_exporter/blob/master/collector/collector.go
+# and that is the name read here (read at the time of writing; the README table is the stale one). The
+# uptime, accesses, sent-kilobytes and CPU metrics exist only with `ExtendedStatus On`; `apache_workers`
+# (label `state`) does not need it. `sent_kilobytes_total` counts kibibytes (the exporter's name says kilo).
 # mod_status's machine-readable page (`?auto`) is plain text, which engine v1 has no source for; the exporter
 # turns it into the Prometheus text format, which this definition reads. (A direct reader is an `http_text`
 # source of engine v2.)

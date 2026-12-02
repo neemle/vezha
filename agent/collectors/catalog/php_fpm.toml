@@ -1,9 +1,15 @@
 # Built-in catalog definition (VEZHA-208 S3): a PHP-FPM pool's status page, as JSON.
 #
-# Source (public documentation): the PHP manual, FPM configuration, `pm.status_path`
+# Source (public documentation): the PHP manual, "FPM status page": the fields of its basic information
+# table (accepted conn, listen queue, max listen queue, listen queue len, idle processes, active processes,
+# total processes, max active processes, max children reached, slow requests, start since) and the `json`
+# query parameter
+#   https://www.php.net/manual/en/fpm.status.php
+# and the PHP manual, FPM configuration, for `pm.status_path`
 #   https://www.php.net/manual/en/install.fpm.configuration.php
 # With `pm.status_path = /status` in the pool, the page answers JSON when asked with `?json` (the keys have
-# spaces: "accepted conn", "listen queue", "idle processes", ...). The page is served through a web server
+# spaces: "accepted conn", "listen queue", "idle processes", ...; the status page's own page does not spell the
+# JSON keys out, they are the field names of its table). The page is served through a web server
 # (a location that passes /status to the pool), so the operator's target is the web server's URL for it.
 #
 # DATA ONLY: the URL is the operator's [collectors.<id>] table (`definition = "php_fpm"`).
@@ -93,5 +99,5 @@ severity = "warning"
 summary = "Requests are queueing for a PHP-FPM process: raise pm.max_children."
 
 [discovery]
-processes = ["php-fpm", "php-fpm8.4", "php-fpm8.3", "php-fpm8.2", "php-fpm8.1", "php-fpm8.0", "php-fpm7.4"]
+processes = ["php-fpm", "php-fpm8.5", "php-fpm8.4", "php-fpm8.3", "php-fpm8.2", "php-fpm8.1", "php-fpm8.0", "php-fpm7.4"]
 images = ["php"]

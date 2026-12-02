@@ -2,6 +2,12 @@
 #
 # Source (public documentation): "Collect Docker metrics with Prometheus"
 #   https://docs.docker.com/engine/daemon/prometheus/
+# That page explains how to switch the endpoint on (`metrics-addr`) and does not list the `engine_daemon_*`
+# names. They are read from the engine's own source, the metrics registered by the daemon (namespace
+# `engine`, subsystem `daemon`: `container_states` with a `state` label, `health_checks`,
+# `health_checks_failed`, `events`)
+#   https://github.com/moby/moby/blob/master/daemon/internal/metrics/metrics.go
+# (read at the time of writing; the path inside the repository moves between releases).
 # The daemon serves Prometheus text on the address its `metrics-addr` setting names. This is the ENGINE's
 # counters (containers by state, health checks, events); the containers themselves (CPU, memory, I/O) are
 # already collected by the agent's native container collector. containerd's own endpoint is not in this

@@ -30,6 +30,7 @@ description = "1 when the port accepted the connection."
 [metrics.connect_ms]
 unit = "ms"
 expr = "latency_ms"                     # only when the connection was accepted
+description = "Milliseconds from the start of the check to the accepted connection: for a host name this includes the name lookup (a literal address has none), so a slow resolver shows here."
 
 [[hints.alerts]]
 id = "port_closed"

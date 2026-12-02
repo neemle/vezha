@@ -2,8 +2,13 @@
 #
 # Source (public documentation): the INFO command of Redis
 #   https://redis.io/docs/latest/commands/info/
-# and the metric names of the Redis exporter
+# and the Redis exporter
 #   https://github.com/oliver006/redis_exporter
+# The exporter's README says that most items of INFO are exported and names only a few metrics (of the ones
+# below, `redis_memory_max_bytes`); it gives no naming rule. The other names follow the exporter's usual
+# spelling (`redis_` + the INFO field, `_total` on counters, `redis_db_keys` with a `db` label) and were NOT
+# checked against a live exporter or a page that lists them: a name that an exporter version spells
+# differently is a metric that never appears (a pack can correct it).
 # The exporter, not this agent, holds the Redis password (its own configuration): a definition has no field
 # for a credential.
 #

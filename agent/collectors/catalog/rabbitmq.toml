@@ -1,10 +1,16 @@
 # Built-in catalog definition (VEZHA-208 S3): RabbitMQ, through its management HTTP API.
 #
-# Source (public documentation): the RabbitMQ management plugin's HTTP API
+# Source (public documentation): the RabbitMQ HTTP API reference, `GET /api/overview`
+#   https://www.rabbitmq.com/docs/http-api-reference
+# and the management plugin's page
 #   https://www.rabbitmq.com/docs/management
 # GET /api/overview answers a JSON object with `object_totals` (connections, channels, consumers, queues,
-# exchanges), `queue_totals` (messages, messages_ready, messages_unacknowledged) and `message_stats` (with
-# a `*_details.rate` per second for each counter).
+# exchanges) and `queue_totals` (messages, messages_ready, messages_unacknowledged): both are described on
+# the reference page. `message_stats` is described there as a whole object; the names under it that this
+# definition reads (`publish_details.rate`, `deliver_get_details.rate`, `ack_details.rate`: the rate per
+# second that the management API reports beside each counter) are not named for this endpoint on the page.
+# `message_stats` is absent on a broker that has had no message traffic: those three metrics then have no
+# value (a gap, not a 0).
 #
 # DATA ONLY: the address and the credentials of a monitoring user (a file of the operator's, by path, in the
 # table's `auth = { kind = "basic", ... }`) are the operator's [collectors.<id>] table
@@ -90,7 +96,9 @@ for_secs = 600
 severity = "warning"
 summary = "RabbitMQ has a large backlog of ready messages."
 
+# No process hint on purpose (S3 QA F-13): RabbitMQ runs as `beam.smp`, the name of the Erlang VM of every
+# Erlang service (CouchDB, ejabberd, ...), so the name alone would suggest RabbitMQ for any of them. The
+# management port and the image name are the evidence.
 [discovery]
 ports = [15672]
-processes = ["beam.smp"]
 images = ["rabbitmq"]

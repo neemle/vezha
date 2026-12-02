@@ -42,6 +42,7 @@ expr = "mysql_global_variables_max_connections"
 unit = "queries/s"
 kind = "rate"
 expr = "mysql_global_status_queries"
+description = "Statements the server executed, including those run inside stored programs (the Queries status counter; the Questions counter leaves those out)."
 
 [metrics.slow_queries_per_s]
 unit = "queries/s"

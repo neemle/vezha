@@ -8,6 +8,9 @@
 # process and Go runtime metrics
 #   https://prometheus.io/docs/instrumenting/exposition_formats/
 #   https://prometheus.io/docs/instrumenting/writing_clientlibs/#standard-and-runtime-collectors
+# The `process_*` names are the ones of that page; the `go_*` names (go_goroutines, go_memstats_alloc_bytes,
+# go_gc_duration_seconds, a summary) are the Go client library's own collector, read from its source
+#   https://github.com/prometheus/client_golang/blob/main/prometheus/go_collector.go
 #
 # This file is DATA. It says what to read and how to map it. It does not say where: the address of the
 # endpoint, a token and every other target come from the operator's [collectors.<id>] table (see

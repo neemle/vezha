@@ -25,11 +25,12 @@ check = "tls"
 [metrics.reachable]
 unit = "boolean"
 expr = "up"
-description = "1 when the TLS handshake completed."
+description = "1 when a certificate was read from the server's HTTPS answer and its expiry could be computed (the connection, the handshake and a response happened; the HTTP status is not judged)."
 
 [metrics.handshake_ms]
 unit = "ms"
 expr = "latency_ms"
+description = "Milliseconds of the whole exchange: the connection, the TLS handshake and the response headers (the name is the key's, kept for the frontend: it is not the handshake alone)."
 
 [metrics.days_until_expiry]
 unit = "days"

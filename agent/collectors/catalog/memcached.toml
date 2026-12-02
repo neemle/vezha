@@ -4,6 +4,9 @@
 #   https://github.com/memcached/memcached/blob/master/doc/protocol.txt
 # and the metric names of the Prometheus memcached exporter
 #   https://github.com/prometheus/memcached_exporter
+# The exporter's README lists no metric; the names below are the ones its source registers
+#   https://github.com/prometheus/memcached_exporter/blob/master/pkg/exporter/exporter.go
+# (`memcached_commands_total` with the labels `command` and `status`, here `get` with `hit` and `miss`).
 #
 # DATA ONLY: the exporter's address is the operator's [collectors.<id>] table (`definition = "memcached"`).
 

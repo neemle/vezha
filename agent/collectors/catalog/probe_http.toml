@@ -35,6 +35,7 @@ description = "1 when the target answered as the operator expects."
 [metrics.response_ms]
 unit = "ms"
 expr = "latency_ms"                     # only when the target answered
+description = "Milliseconds until the response headers arrived, or until the end of the body when the target has an expect_body pattern (the body is read only then)."
 
 [metrics.status_code]
 expr = "status_code"

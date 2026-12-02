@@ -2,7 +2,8 @@
 #
 # Source (public documentation): the etcd metrics reference
 #   https://etcd.io/docs/latest/metrics/
-# etcd serves Prometheus text at /metrics on its client port.
+# etcd serves Prometheus text at /metrics on its client port. (The page types `etcd_server_proposals_committed_total`
+# as a gauge although its name says counter: it only goes up, so it is read as a rate here, as the name says.)
 #
 # DATA ONLY: the member's address (and a client certificate setup, which is not read by engine v1: use a
 # plain-http listener for metrics, `listen-metrics-urls`) is the operator's [collectors.<id>] table

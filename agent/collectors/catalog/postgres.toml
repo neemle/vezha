@@ -4,6 +4,11 @@
 #   https://www.postgresql.org/docs/current/monitoring-stats.html
 # and the metric names of the Prometheus postgres exporter
 #   https://github.com/prometheus-community/postgres_exporter
+# The exporter's README names no metric; the twelve `pg_stat_database_*` names below (labels `datid` and
+# `datname`) are the ones of its `stat_database` collector, read from its source
+#   https://github.com/prometheus-community/postgres_exporter/blob/master/collector/pg_stat_database.go
+# `pg_up` is the exporter's own gauge of whether it could connect: it is not named on any page cited here and
+# was not checked against a live exporter.
 # The exporter, not this agent, holds the database credentials (a monitoring role of its own): a definition
 # has no field for a credential.
 #

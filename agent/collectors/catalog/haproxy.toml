@@ -2,7 +2,9 @@
 #
 # Source (public documentation): the HAProxy configuration manual, the `prometheus-exporter` service
 #   https://docs.haproxy.org/ (section "http-request use-service") and the list of exposed metrics in the
-#   HAProxy source tree's addons/promex/README.
+#   HAProxy source tree's addons/promex/README (the metric names; it names the label `state` of the health
+#   checks and no other label). The labels `proxy`, `server`, `code` and the values of `state` are read from the
+#   exporter's source, addons/promex/service-prometheus.c, in the same tree.
 # The stats page's CSV is plain text, which engine v1 cannot read; HAProxy's built-in exporter serves the same
 # counters as Prometheus text, which this definition reads. It must be switched on in haproxy.cfg
 # (`http-request use-service prometheus-exporter if { path /metrics }` on a frontend).
