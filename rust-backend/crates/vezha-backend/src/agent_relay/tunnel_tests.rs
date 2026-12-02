@@ -673,18 +673,39 @@ async fn the_echo_mode_of_a_closed_tunnel_no_longer_follows_the_reports() {
 async fn the_stall_wake_of_a_relayed_tunnel_never_resolves() {
     let rig = make_rig();
     let tunnel = rig.open("stall", TunnelKind::Terminal, b"").await;
-    // the consumer of the browser's loop reads all the time (a subscription nobody reads is taken again by the watchdog, and what it held is gone)
+    // the consumer of the browser's loop reads all the time (a subscription nobody reads is taken again by the watchdog, and what it held is gone),
+    // and the agent heartbeats (a silent minute would have the watchdog take the subscription again at an instant of the test's own timer)
     let mut rx = tunnel.rx;
-    let reader = tokio::spawn(async move { rx.recv().await });
+    let reader = tokio::spawn(async move {
+        loop {
+            if let Err(end) = rx.recv().await {
+                return end;
+            }
+        }
+    });
+    let heartbeats = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            rig.agent("stall", "terminal-data", b"beat").await;
+        }
+    };
+    let mut wake = Box::pin(tunnel.watch.stalled());
     assert!(
-        tokio::time::timeout(Duration::from_secs(60), tunnel.watch.stalled())
-            .await
-            .is_err()
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::select! {
+                () = &mut wake => {}
+                () = heartbeats => {}
+            }
+        })
+        .await
+        .is_err(),
+        "the wake of a relayed tunnel stays pending for a minute of traffic"
     );
+    drop(wake);
     rig.agent("stall", "ended", b"").await;
     assert_eq!(
         reader.await.expect("the reader"),
-        Err(TunnelEnd::AgentEndedSession)
+        TunnelEnd::AgentEndedSession
     );
     assert!(
         tokio::time::timeout(Duration::from_secs(60), tunnel.watch.stalled())
