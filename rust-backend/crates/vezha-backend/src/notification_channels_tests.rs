@@ -136,6 +136,14 @@ fn the_error_table_maps_every_service_error_to_one_status_and_code() {
             0x00090001,
             Some(5),
         ),
+        // QA (S7b-2, F-10): a read that waited for a lock until the pool's `statement_timeout` is the same outage as a write that waited
+        // for `lock_timeout`
+        (
+            ChannelServiceError::Store(ChannelStoreError::Repo(RepoError::Timeout)),
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x00090001,
+            Some(5),
+        ),
         (
             ChannelServiceError::Store(ChannelStoreError::Repo(RepoError::ConnectionLost)),
             StatusCode::INTERNAL_SERVER_ERROR,

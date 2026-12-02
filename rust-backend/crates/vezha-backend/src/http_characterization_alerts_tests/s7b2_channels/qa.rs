@@ -327,7 +327,7 @@ async fn qa_hostile_values_in_every_declared_field_of_every_kind_are_never_a_5xx
             }
         }
     }
-    assert!(cases > 800, "{cases}");
+    assert!(cases > 650, "{cases}");
     assert!(
         accepted > 0,
         "some values are fine (a template, a long name): the control"

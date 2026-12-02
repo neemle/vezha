@@ -252,6 +252,17 @@ pub(crate) fn channel_error(error: ChannelServiceError) -> ApiError {
             vezha_application::RepoError::Reference { .. } => {
                 ApiError::not_found(codes::ERR_CHANNEL_CLUSTER_NOT_FOUND, "cluster not found")
             }
+            // QA (S7b-2, F-10): a statement the server cancelled at the pool's bound (`statement_timeout`, 15 s). A READ of a channel has no
+            // transaction and so no `lock_timeout`: behind a lock held on the table (a start-up migration's ACCESS EXCLUSIVE, an operator's
+            // maintenance) it waits the whole bound and used to answer the fixed 500, where a write of the same moment (a `lock_timeout` of its
+            // own) answers the 503 with `Retry-After`. The same outage reads the same.
+            vezha_application::RepoError::Timeout => {
+                tracing::warn!(
+                    "notification channel store: a statement ran out of time (a lock held on the channel table?), the answer is a 503"
+                );
+                ApiError::pool_unavailable()
+                    .with_retry_after(super::api_error::SERVICE_UNAVAILABLE_RETRY_AFTER_SECS)
+            }
             other => repo_api_error("notification channel store failed", other),
         },
         ChannelServiceError::Store(ChannelStoreError::UnknownKind) => ApiError::internal(
