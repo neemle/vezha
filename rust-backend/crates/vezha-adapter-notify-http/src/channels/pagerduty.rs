@@ -55,6 +55,10 @@ impl Spec for PagerDuty {
         &["routing_key"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["source"]
+    }
+
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {
         routing_key(config)?;
         opt_text(config, "source", 255)?;

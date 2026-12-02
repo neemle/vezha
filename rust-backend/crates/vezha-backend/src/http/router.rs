@@ -169,6 +169,25 @@ pub(crate) fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router
             "/api/notifications/channels/{channel_id}/verify-otp",
             post(verify_channel_otp),
         )
+        // -- Notification channels of a cluster (VEZHA-208 S7b-2; the legacy per-user channels are the routes above) --
+        .route(
+            "/api/clusters/{cluster_id}/notification-channels",
+            post(create_cluster_notification_channel).get(list_cluster_notification_channels),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/notification-channels/{channel_id}",
+            get(get_cluster_notification_channel)
+                .put(update_cluster_notification_channel)
+                .delete(delete_cluster_notification_channel),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/notification-channels/{channel_id}/test",
+            post(test_cluster_notification_channel),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/notification-channels/{channel_id}/deliveries",
+            get(list_cluster_notification_channel_deliveries),
+        )
         .route("/api/clusters/{cluster_id}/audit", get(get_audit_by_cluster))
         .route("/api/platform-admin/users", get(list_admin_users))
         .route("/api/platform-admin/clusters", get(list_admin_clusters))

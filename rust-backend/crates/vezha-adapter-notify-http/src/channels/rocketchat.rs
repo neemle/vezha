@@ -30,6 +30,10 @@ impl Spec for RocketChat {
         &["url"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["alias"]
+    }
+
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
         url(config, "url", policy)?;
         opt_text(config, "alias", 64)?;

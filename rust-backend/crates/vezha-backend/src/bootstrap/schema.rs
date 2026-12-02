@@ -235,6 +235,118 @@ ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT 
 ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verify_failures INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS verify_locked_until TIMESTAMPTZ NULL;
 
+-- VEZHA-208 S7b-1: storage of the channels of a CLUSTER (the new kinds: webhook, slack, pagerduty, ...), additive: every column is
+-- NULLable or has a default, no existing row is read, rewritten or locked beyond the catalogue change, and the legacy handlers
+-- (Email / Telegram, one row per user, `kind` NULL) neither see nor need any of it. A row with `kind` NULL is a LEGACY row: personal
+-- (`cluster_id` NULL), its `config_json` holds what it always held, its kind is `lower(type)`. A row with `kind` set is a CLUSTER
+-- channel: `type` = `kind` (the lowercase registry kind), `config_json` holds the NON-secret fields only, and the secret fields
+-- (the ones `NotificationChannel::secret_fields` names for the kind: a webhook URL that is a secret, a token, a key) live SEALED in
+-- `secrets_sealed`, a JSON object `{field: envelope}`: never in clear, in no column. `version` is the optimistic-concurrency token
+-- (every update compares and bumps it). `min_severity` is `warning` (warnings and criticals) or `critical`; the retry policy is the
+-- attempts and the base back-off (seconds) the worker uses for this channel.
+-- REVERSIBLE: the down script is rust-backend/crates/vezha-adapter-postgres/sql/notification-channels-s7b-down.sql (exercised by
+-- rust-backend/crates/vezha-adapter-postgres/tests/notification_channels_schema.rs); it drops the new table and the new columns
+-- and deletes the CLUSTER channels (the rows with `kind` set) with them, and touches no legacy row.
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS cluster_id UUID NULL REFERENCES clusters(id) ON DELETE CASCADE;
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS kind TEXT NULL
+    CHECK (kind IS NULL OR kind ~ '^[a-z][a-z0-9_]{0,31}$');
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS secrets_sealed TEXT NULL;
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS min_severity TEXT NOT NULL DEFAULT 'warning'
+    CHECK (min_severity IN ('warning', 'critical'));
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS retry_max_attempts INTEGER NOT NULL DEFAULT 5
+    CHECK (retry_max_attempts BETWEEN 1 AND 10);
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS retry_backoff_seconds INTEGER NOT NULL DEFAULT 30
+    CHECK (retry_backoff_seconds BETWEEN 1 AND 3600);
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS created_by UUID NULL;
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS updated_by UUID NULL;
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NULL;
+ALTER TABLE notification_channels ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1;
+-- a cluster channel has a kind and a sealed-secrets object (an empty `{}` when the kind has no secret field); the rows that exist
+-- satisfy it (no cluster channel exists before this migration), so the constraint is added without a scan failing
+DO $vezha208b$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_cluster_shape_chk') THEN
+        ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_cluster_shape_chk
+            CHECK (cluster_id IS NULL OR (kind IS NOT NULL AND secrets_sealed IS NOT NULL));
+    END IF;
+END
+$vezha208b$;
+CREATE INDEX IF NOT EXISTS idx_notification_channels_cluster
+    ON notification_channels (cluster_id, created_at, id) WHERE cluster_id IS NOT NULL;
+
+-- VEZHA-208 S7b-1: the DELIVERY LOG, one row per ATTEMPT to deliver a notification through a channel (an alert's attempt, or a
+-- test send). Written by the channel use cases (`SendThroughChannel`, `TestSendChannel`), read by the channel's history view, kept for
+-- DELIVERY_LOG_RETENTION_DAYS (30) and pruned by `DeliveryLog::prune` (oldest first, in batches). No foreign key: a row outlives its
+-- channel for the retention window (it explains why a page did not arrive), and a channel delete does not scan this table. It holds
+-- NO url, NO secret, NO reply body: `outcome` is a fixed word (`delivered`, a `ChannelErrorKind` word, `skipped_*`),
+-- `http_status_class` the first digit of a status only, `error_text` the channel's fixed-vocabulary detail, scrubbed and at most 200
+-- bytes. `dedupe_key` is cut to 200 characters. `actor_id` is the user who started a test send (NULL for an alert's attempt).
+CREATE TABLE IF NOT EXISTS notification_deliveries (
+    id BIGSERIAL PRIMARY KEY,
+    channel_id UUID NOT NULL,
+    cluster_id UUID NULL,
+    message_id UUID NOT NULL,
+    dedupe_key TEXT NOT NULL,
+    severity TEXT NOT NULL CHECK (severity IN ('warning', 'critical', 'clear')),
+    origin TEXT NOT NULL CHECK (origin IN ('alert', 'test')),
+    actor_id UUID NULL,
+    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+    outcome TEXT NOT NULL CHECK (outcome ~ '^[a-z][a-z_]{0,39}$'),
+    retryable BOOLEAN NOT NULL,
+    retry_after_seconds INTEGER NULL CHECK (retry_after_seconds IS NULL OR retry_after_seconds >= 0),
+    http_status_class SMALLINT NULL CHECK (http_status_class IS NULL OR http_status_class BETWEEN 1 AND 5),
+    latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0),
+    error_text TEXT NULL CHECK (error_text IS NULL OR octet_length(error_text) <= 200),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
+    ON notification_deliveries (channel_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel_origin_time
+    ON notification_deliveries (channel_id, origin, created_at);
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_created
+    ON notification_deliveries (created_at, id);
+
+-- VEZHA-208 S7b-2: the channels of a cluster are the CLUSTER's, not their creator's. S7b-1 stored a cluster channel with `user_id` = its
+-- creator (the legacy column is NOT NULL and `ON DELETE CASCADE`), so the account of a member who left deleted the cluster's pager,
+-- silently. From now on a cluster channel has NO `user_id` (NULL: the column accepts it, and a row must have an owner, a user for a
+-- legacy row or a cluster for a cluster channel, `notification_channels_owner_chk`); who made it is `created_by` and who changed it last
+-- `updated_by`, and both are forgotten when the account goes (`ON DELETE SET NULL`), the channel stays. A legacy row keeps its user and
+-- its cascade exactly as before. The rows S7b-1 made (none can exist in a deployment that never wired its routes) are brought to the new
+-- shape. The log gets the index of the per-CLUSTER count the test-send limit reads (`notification_deliveries (cluster_id, origin,
+-- created_at)`: the rows of deleted channels count too).
+-- REVERSIBLE: rust-backend/crates/vezha-adapter-postgres/sql/notification-channels-s7b2-down.sql (exercised by
+-- rust-backend/crates/vezha-adapter-postgres/tests/notification_channels_schema.rs); it puts `user_id` back from `created_by` (or the
+-- cluster's owner), makes the column NOT NULL again and drops what this block added, and touches no legacy row.
+ALTER TABLE notification_channels ALTER COLUMN user_id DROP NOT NULL;
+DO $vezha208b2$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_owner_chk') THEN
+        ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_owner_chk
+            CHECK (user_id IS NOT NULL OR cluster_id IS NOT NULL);
+    END IF;
+    -- QA (S7b-2, F-3): S7b-1 stored `created_by` / `updated_by` with NO foreign key, so a cluster channel last changed by an account that
+    -- was deleted since (`updated_by`; `created_by` cannot be orphaned there: it was the row's `user_id`, which cascaded) would make the
+    -- foreign key below fail, and since every service applies this script at start, NO service of the stack would come up. The
+    -- account is forgotten first, exactly what ON DELETE SET NULL does from now on (inside the same IF, so it runs once).
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_created_by_fkey') THEN
+        UPDATE notification_channels SET created_by = NULL
+         WHERE created_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM app_users u WHERE u.id = notification_channels.created_by);
+        ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_created_by_fkey
+            FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE SET NULL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_updated_by_fkey') THEN
+        UPDATE notification_channels SET updated_by = NULL
+         WHERE updated_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM app_users u WHERE u.id = notification_channels.updated_by);
+        ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_updated_by_fkey
+            FOREIGN KEY (updated_by) REFERENCES app_users(id) ON DELETE SET NULL;
+    END IF;
+END
+$vezha208b2$;
+UPDATE notification_channels SET user_id = NULL WHERE cluster_id IS NOT NULL AND user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_cluster_origin_time
+    ON notification_deliveries (cluster_id, origin, created_at) WHERE cluster_id IS NOT NULL;
+
 -- VEZHA-201: the verification mails sent per destination address, across channels and users.
 -- One row per address, keyed by the SHA-256 of the normalised address (the table holds no second
 -- copy of third-party addresses); `sent_at` keeps the send times of the last 24 h only (at most

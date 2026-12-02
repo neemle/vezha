@@ -90,6 +90,10 @@ impl Spec for Teams {
         &["url"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
         url(config, "url", policy).map(|_| ())
     }

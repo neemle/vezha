@@ -288,6 +288,8 @@ mod nonce_cache;
 mod nonce_cache_qa_o2_tests;
 #[cfg(test)]
 mod nonce_cache_tests;
+#[cfg(test)]
+mod notification_channels_tests;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;
@@ -510,6 +512,7 @@ mod tests {
                 "Process Favorites",
                 "Incidents",
                 "Notifications",
+                "Cluster Notification Channels",
                 "Audit",
                 "Platform Admin",
                 "Licenses",

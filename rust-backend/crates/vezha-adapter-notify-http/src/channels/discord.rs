@@ -45,6 +45,10 @@ impl Spec for Discord {
         &["url"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["username"]
+    }
+
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
         target(config, policy)?;
         opt_text(config, "username", 80)?;

@@ -14,6 +14,7 @@ pub mod channel_repo;
 pub mod clock;
 pub mod clusters;
 pub mod contract;
+pub mod contract_channel_repo;
 pub mod contract_cluster_access;
 pub mod contract_clusters;
 pub mod contract_favorites;
@@ -29,10 +30,11 @@ pub mod identity;
 pub mod mailer;
 pub mod notification;
 pub mod queue;
+pub mod secret_cipher;
 
 pub use bus::InMemoryBus;
 pub use cache::InMemoryCache;
-pub use channel_repo::{InMemoryChannels, port_contract_channel_repo};
+pub use channel_repo::InMemoryChannels;
 pub use clock::ManualClock;
 pub use clusters::InMemoryClusters;
 pub use contract::{
@@ -40,6 +42,11 @@ pub use contract::{
     port_contract_agent_gateway_tunnel_count, port_contract_cache, port_contract_clock,
     port_contract_event_bus, port_contract_identity_admin, port_contract_mailer,
     port_contract_token_verifier,
+};
+pub use contract_channel_repo::{
+    CANARY_TOKEN, CANARY_TOKEN_2, CANARY_URL, ChannelAuditEntry, ChannelFixture, KIND_OPEN,
+    KIND_VAULT, RawChannel, contract_registry, port_contract_channel_repo,
+    port_contract_delivery_log,
 };
 pub use contract_cluster_access::{AccessFixture, port_contract_cluster_access};
 pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};
@@ -66,6 +73,7 @@ pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
 pub use mailer::RecordingMailer;
 pub use notification::{RecordingChannel, unavailable_error};
+pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
 
 /// The concrete doubles behind a [`Ports`], for the test to script and inspect.
 pub struct Doubles {

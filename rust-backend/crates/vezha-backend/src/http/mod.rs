@@ -13,6 +13,7 @@ pub(crate) mod health_docs;
 pub(crate) mod licences;
 pub(crate) mod metrics_routes;
 pub(crate) mod middleware;
+pub(crate) mod notification_channels;
 pub(crate) mod notifications;
 pub(crate) mod platform_admin_lists;
 pub(crate) mod platform_admin_ops;

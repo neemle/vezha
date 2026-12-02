@@ -179,7 +179,9 @@ pub(crate) async fn list_notification_channels(
     let client: &tokio_postgres::Client = &*_pool_guard;
     let rows = client
         .query(
-            "SELECT * FROM notification_channels WHERE user_id = $1 ORDER BY created_at ASC",
+            // VEZHA-208 S7b-1 QA (F-4): `kind IS NULL` = the legacy rows (Email, Telegram). A channel of a CLUSTER (kind set) is the
+            // cluster's, managed under its role checks and audit trail; it is not this user's personal channel even when this user made it.
+            "SELECT * FROM notification_channels WHERE user_id = $1 AND kind IS NULL ORDER BY created_at ASC",
             &[&auth.user_id],
         )
         .await
@@ -238,7 +240,9 @@ pub(crate) async fn delete_notification_channel(
     let mut _pool_guard = pool.get().await?;
     let owner_row = _pool_guard
         .query_opt(
-            "SELECT user_id FROM notification_channels WHERE id = $1",
+            // VEZHA-208 S7b-1 QA (F-4): a cluster channel (kind set) is not deletable here: the creator who left the cluster, or whose
+            // role was lowered, must not delete the cluster's pager through the personal route (no role check, no audit row there)
+            "SELECT user_id FROM notification_channels WHERE id = $1 AND kind IS NULL",
             &[&channel_id],
         )
         .await
@@ -254,7 +258,7 @@ pub(crate) async fn delete_notification_channel(
         .await
         .map_err(|err| db_error("failed to begin the channel delete", err))?;
     tx.execute(
-        "DELETE FROM notification_channels WHERE id = $1",
+        "DELETE FROM notification_channels WHERE id = $1 AND kind IS NULL",
         &[&channel_id],
     )
     .await
@@ -835,7 +839,7 @@ pub(crate) async fn send_channel_otp(
     let row = client
         .query_opt(
             "SELECT id, user_id, type, config_json, verified, verify_locked_until \
-             FROM notification_channels WHERE id = $1",
+             FROM notification_channels WHERE id = $1 AND kind IS NULL",
             &[&channel_id],
         )
         .await
@@ -1042,7 +1046,7 @@ pub(crate) async fn verify_channel_otp(
         .query_opt(
             "SELECT id, user_id, type, config_json, display_name, \
              verified, created_at, verify_locked_until \
-             FROM notification_channels WHERE id = $1",
+             FROM notification_channels WHERE id = $1 AND kind IS NULL",
             &[&channel_id],
         )
         .await
@@ -1170,7 +1174,7 @@ pub(crate) async fn update_channel_display_name(
     let row = client
         .query_opt(
             "UPDATE notification_channels SET display_name = $3 \
-             WHERE id = $1 AND user_id = $2 \
+             WHERE id = $1 AND user_id = $2 AND kind IS NULL \
              RETURNING id, user_id, type, config_json, display_name, \
                        verified, created_at",
             &[&channel_id, &auth.user_id, &payload.display_name],

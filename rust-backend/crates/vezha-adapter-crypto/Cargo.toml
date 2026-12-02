@@ -1,0 +1,24 @@
+[package]
+name = "vezha-adapter-crypto"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-208 S7b-2: the secret cipher of the hexagon (layer `adapters` of ci/arch/architecture.toml): `AesGcmCipher` implements the `SecretCipher`
+# port of `vezha-application` with AES-256-GCM from `ring`. It is application-layer cryptography (rulebook 810.1); the profile (the primitive,
+# the nonce, the envelope, the AAD, the key derivation, the rotation) is the Architecture Decision recorded in rust-backend/TESTING.md,
+# `## VEZHA-208 S7b-2`. Allowed dependencies (scripts/ci/check-adapter-crypto-deps.sh pins them against Cargo.lock and the text of the
+# source): the sibling crate `vezha-application` (the port; the closed edge set: adapters -> application), `ring` (the primitive and the
+# system random source: the same package the TLS stack already uses, at the workspace entry's closed feature set), `base64` (the envelope
+# and the key encoding; strict decoding) and `zeroize` (the key material and the plaintext buffers are wiped). All of them are packages
+# Cargo.lock already holds: this crate adds NO package to it, only itself and its edges.
+
+[dependencies]
+base64 = { workspace = true }
+ring = { workspace = true }
+vezha-application = { path = "../vezha-application" }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# TEST ONLY: the contract suite of the port (`port_contract_secret_cipher`) the real cipher has to pass.
+vezha-application = { path = "../vezha-application", features = ["test-support"] }

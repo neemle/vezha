@@ -1234,6 +1234,23 @@ if [ -f "$notify_http_adapter_manifest" ]; then
   fi
 fi
 
+# 13f. (VEZHA-208 S7b-2) the dependency and safety rule of the SECRET CIPHER crate: rust-backend/crates/vezha-adapter-crypto depends on base64, ring (at the workspace
+# entry's closed feature set: alloc only), vezha-application and zeroize, and in its tests on vezha-application's test doubles; nothing else. It is the ONE crate
+# that does application-layer cryptography (rulebook 810.1): no other crate may name ring or another cryptographic library, only the backend may name the crate, and
+# the SHAPE of the cipher is pinned (AES-256-GCM only, a fresh SystemRandom nonce per seal that fails closed, the context and the key id in the additional data of
+# every seal and open, keys derived with HKDF and wiped, no logging, no unsafe) (manifest, workspace entries, the Cargo.lock entry, the text of the source;
+# scripts/ci/check-adapter-crypto-deps.sh has the rule and the --cargo-tree proof). Static (python3 with tomllib), so it runs in every Rust job through
+# setup-rust.sh; a tree without the crate is skipped by the script itself, the script missing while the crate exists fails.
+crypto_adapter_manifest=rust-backend/crates/vezha-adapter-crypto/Cargo.toml
+crypto_adapter_script=scripts/ci/check-adapter-crypto-deps.sh
+if [ -f "$crypto_adapter_manifest" ]; then
+  if [ ! -f "$crypto_adapter_script" ]; then
+    report "$crypto_adapter_script is missing (the dependency rule of the secret cipher crate was not checked)"
+  elif ! crypto_adapter_out=$(bash "$crypto_adapter_script" 2>&1); then
+    report "the secret cipher crate breaks its dependency rule: $(printf '%s\n' "$crypto_adapter_out" | head -n 3 | tr '\n' ';')"
+  fi
+fi
+
 # 14. (VEZHA-36 O1a QA, the harness gap the PG0b integrator found) the guards of items 9 to 13 cannot be switched off in silence. Each of
 # them is a block of THIS script that runs a guard script when its crate exists; every self-test of the guards runs on a partial copy
 # that has no crate, so a block that was deleted, a call replaced by `true`, a guard script that was deleted with its crate, or a
@@ -1245,7 +1262,7 @@ fi
 # blocks would skip them). Limits, as for the rest of this script: one commit that removes a guard AND its row here together is not
 # caught (review is), and a self-test line that sits in a workflow step carrying `if:` / `continue-on-error` is not noticed.
 
-guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh redis_adapter_script:check-adapter-redis-deps.sh:test-adapter-redis-deps.sh keycloak_adapter_script:check-adapter-keycloak-deps.sh:test-adapter-keycloak-deps.sh smtp_adapter_script:check-adapter-smtp-deps.sh:test-adapter-smtp-deps.sh agent_ports_script:check-agent-ports.sh:test-agent-ports.sh notify_http_adapter_script:check-adapter-notify-http-deps.sh:test-adapter-notify-http-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
+guard_table="domain_script:check-domain-deps.sh:test-domain-deps.sh application_script:check-application-deps.sh:test-application-deps.sh adapter_script:check-adapter-postgres-deps.sh:test-adapter-postgres-deps.sh nats_adapter_script:check-adapter-nats-deps.sh:test-adapter-nats-deps.sh redis_adapter_script:check-adapter-redis-deps.sh:test-adapter-redis-deps.sh keycloak_adapter_script:check-adapter-keycloak-deps.sh:test-adapter-keycloak-deps.sh smtp_adapter_script:check-adapter-smtp-deps.sh:test-adapter-smtp-deps.sh agent_ports_script:check-agent-ports.sh:test-agent-ports.sh notify_http_adapter_script:check-adapter-notify-http-deps.sh:test-adapter-notify-http-deps.sh crypto_adapter_script:check-adapter-crypto-deps.sh:test-adapter-crypto-deps.sh conf_script:check-conformance-changes.sh:test-conformance-changes.sh"
 guard_text=$(grep -v '^[[:space:]]*#' "$root/scripts/ci/check-ci-guards.sh" || true)
 for row in $guard_table; do
   g_var=${row%%:*}
@@ -1293,7 +1310,7 @@ selftest_steps=0
 if [ -f "$workflow" ]; then
   for st in test-baseline-guard.sh test-check-rust-version.sh test-start-postgres.sh test-ci-paths.sh test-ci-guard-calls.sh \
     test-domain-deps.sh test-application-deps.sh test-adapter-postgres-deps.sh test-adapter-nats-deps.sh test-adapter-redis-deps.sh \
-    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-adapter-notify-http-deps.sh test-conformance-changes.sh; do
+    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-adapter-notify-http-deps.sh test-adapter-crypto-deps.sh test-conformance-changes.sh; do
     if call_ok lint-rust "$st"; then
       selftest_steps=$((selftest_steps + 1))
     else

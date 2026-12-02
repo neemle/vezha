@@ -477,6 +477,33 @@ fn every_cluster_route_handler_reaches_the_central_resolver() {
             "get_prometheus_user_metrics",
             "cluster_visible_to_members_sql!",
         ),
+        // VEZHA-208 S7b-2: the seven routes of the cluster notification channels ask the one gate `require_channel_access`, which
+        // reads the caller's rank through the central resolver (`get_caller_cluster_role_db`)
+        (
+            "create_cluster_notification_channel",
+            "require_channel_access",
+        ),
+        (
+            "list_cluster_notification_channels",
+            "require_channel_access",
+        ),
+        ("get_cluster_notification_channel", "require_channel_access"),
+        (
+            "update_cluster_notification_channel",
+            "require_channel_access",
+        ),
+        (
+            "delete_cluster_notification_channel",
+            "require_channel_access",
+        ),
+        (
+            "test_cluster_notification_channel",
+            "require_channel_access",
+        ),
+        (
+            "list_cluster_notification_channel_deliveries",
+            "require_channel_access",
+        ),
     ];
     let all = functions(MAIN_SOURCE);
     // every listed name ASKS the standing (a name cannot be listed because it sounds right)

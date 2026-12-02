@@ -25,6 +25,8 @@ fn declared() -> Vec<Table> {
     let mut tables = Vec::new();
     let mut current: Option<Table> = None;
     let mut inside = false;
+    // `#[sql_name = "type"]` on the line before a column: the column's name in the database (a Rust keyword cannot be one)
+    let mut sql_name: Option<String> = None;
     for line in SCHEMA_SOURCE.lines() {
         let t = line.trim();
         if t.starts_with("diesel::table!") {
@@ -32,6 +34,13 @@ fn declared() -> Vec<Table> {
             continue;
         }
         if !inside || t.starts_with("///") || t.is_empty() {
+            continue;
+        }
+        if let Some(attribute) = t
+            .strip_prefix("#[sql_name = \"")
+            .and_then(|r| r.strip_suffix("\"]"))
+        {
+            sql_name = Some(attribute.to_string());
             continue;
         }
         if line == "}" {
@@ -55,6 +64,8 @@ fn declared() -> Vec<Table> {
                 "Uuid" => "uuid",
                 "Text" => "text",
                 "Int4" => "integer",
+                "Int8" => "bigint",
+                "Int2" => "smallint",
                 "Bool" => "boolean",
                 "Timestamptz" => "timestamp with time zone",
                 "Jsonb" => "jsonb",
@@ -63,7 +74,7 @@ fn declared() -> Vec<Table> {
                 ),
             };
             current.as_mut().expect("a column inside a table").1.push((
-                column.to_string(),
+                sql_name.take().unwrap_or_else(|| column.to_string()),
                 sql.to_string(),
                 nullable,
             ));
@@ -84,6 +95,8 @@ fn the_reader_of_the_declarations_finds_every_table_and_column() {
             "audit_log",
             "cluster_members",
             "clusters",
+            "notification_channels",
+            "notification_deliveries",
             "process_favorites"
         ]
     );
@@ -94,10 +107,23 @@ fn the_reader_of_the_declarations_finds_every_table_and_column() {
             table("audit_log").len(),
             table("cluster_members").len(),
             table("clusters").len(),
+            table("notification_channels").len(),
+            table("notification_deliveries").len(),
             table("process_favorites").len()
         ),
-        (12, 10, 3, 8, 6)
+        (12, 10, 3, 8, 20, 16, 6)
     );
+    // VEZHA-208 S7b-1: the keyword column is read under its SQL name, and the two new integer widths are read
+    let channels = table("notification_channels");
+    assert!(channels.contains(&("type".into(), "text".into(), false)));
+    assert!(!channels.iter().any(|(name, _, _)| name == "type_"));
+    assert!(channels.contains(&("version".into(), "bigint".into(), false)));
+    assert!(channels.contains(&("kind".into(), "text".into(), true)));
+    assert!(channels.contains(&("cluster_id".into(), "uuid".into(), true)));
+    let deliveries = table("notification_deliveries");
+    assert!(deliveries.contains(&("id".into(), "bigint".into(), false)));
+    assert!(deliveries.contains(&("http_status_class".into(), "smallint".into(), true)));
+    assert!(deliveries.contains(&("retry_after_seconds".into(), "integer".into(), true)));
     // the types and the nullability are read, not assumed
     let audit = table("audit_log");
     assert!(audit.contains(&("resource_id".into(), "uuid".into(), true)));

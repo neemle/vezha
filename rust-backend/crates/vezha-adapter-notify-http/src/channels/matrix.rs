@@ -13,7 +13,7 @@ use vezha_application::{ChannelConfig, ChannelError, Delivery, NotificationMessa
 
 use super::{Ctx, Spec, join_path, json_str};
 use crate::client::{Body, HttpRequest, HttpResponse, Method};
-use crate::config::{text, token, url};
+use crate::config::{plain_url, text, token};
 use crate::ssrf::HttpPolicy;
 use crate::text::{chat_text, html_escape};
 
@@ -47,8 +47,12 @@ impl Spec for Matrix {
         &["access_token"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["homeserver", "room_id"]
+    }
+
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
-        url(config, "homeserver", policy)?;
+        plain_url(config, "homeserver", policy)?;
         room_id(config)?;
         token(config, "access_token", 8, 512)?;
         Ok(())
@@ -60,7 +64,7 @@ impl Spec for Matrix {
         message: &NotificationMessage,
         ctx: &Ctx<'_>,
     ) -> Result<HttpRequest, ChannelError> {
-        let base = url(config, "homeserver", ctx.policy)?;
+        let base = plain_url(config, "homeserver", ctx.policy)?;
         let room = room_id(config)?;
         let access = token(config, "access_token", 8, 512)?;
         let txn = message.id.simple().to_string();

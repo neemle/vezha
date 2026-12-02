@@ -1384,3 +1384,194 @@ fn what_the_channels_call_secret_covers_every_credential_they_read() {
         assert_eq!(channel.secret_fields(), *secrets, "{kind}");
     }
 }
+
+// ---- a plain address field takes no token in its query (VEZHA-208 S7b-2 QA, F-2) ----
+
+#[test]
+fn the_plain_address_fields_refuse_a_query_and_a_fragment_so_no_token_is_stored_unsealed() {
+    // Matrix `homeserver`, ntfy `server`, Gotify `server` are NOT secret fields: stored in clear and shown by GET. A token pasted into the
+    // query (the form the servers' own documentation shows) is refused, naming the field and never the value; the same address without it
+    // is fine; the secret URL fields (a webhook may carry a key in its query) are untouched.
+    let canary = "qa-f2-token-5a1c9e77";
+    let matrix = |home: &str| {
+        cfg(&[
+            ("homeserver", home),
+            ("room_id", "!a:b"),
+            ("access_token", "syt_secrettoken"),
+        ])
+    };
+    let ntfy = |server: &str| cfg(&[("topic", "t1"), ("server", server)]);
+    let gotify = |server: &str| cfg(&[("server", server), ("app_token", "Atokenvalue123")]);
+    let policy = HttpPolicy::strict();
+    assert!(
+        Matrix
+            .validate(&matrix("https://matrix.example.test/"), &policy)
+            .is_ok()
+    );
+    assert!(
+        Ntfy.validate(&ntfy("https://ntfy.example.test/base"), &policy)
+            .is_ok()
+    );
+    assert!(
+        Gotify
+            .validate(&gotify("https://push.example.test/gotify/"), &policy)
+            .is_ok()
+    );
+    for suffix in [
+        format!("?token={canary}"),
+        format!("?access_token={canary}"),
+        format!("/message?token={canary}"),
+        format!("#{canary}"),
+        "?".to_string(),
+        "#".to_string(),
+    ] {
+        let home = format!("https://matrix.example.test{suffix}");
+        let server = format!("https://push.example.test{suffix}");
+        for (name, error) in [
+            (
+                "homeserver",
+                Matrix
+                    .validate(&matrix(&home), &policy)
+                    .expect_err("refused"),
+            ),
+            (
+                "server (ntfy)",
+                Ntfy.validate(&ntfy(&server), &policy).expect_err("refused"),
+            ),
+            (
+                "server (gotify)",
+                Gotify
+                    .validate(&gotify(&server), &policy)
+                    .expect_err("refused"),
+            ),
+        ] {
+            assert_eq!(
+                error.kind,
+                ChannelErrorKind::InvalidConfig,
+                "{name} {suffix}"
+            );
+            assert!(
+                !format!("{error:?}{}", error.detail).contains(canary),
+                "{name}: the refusal quotes the value: {}",
+                error.detail
+            );
+        }
+    }
+    // a secret URL field may carry a query: the whole value is sealed
+    assert!(
+        Webhook
+            .validate(
+                &cfg(&[("url", "https://hooks.example.test/x?key=abc")]),
+                &policy
+            )
+            .is_ok()
+    );
+}
+
+// ---- the vocabulary of a kind: its secret fields and its plain fields, nothing else (VEZHA-208 S7b-2 QA, F-1) ----
+
+#[test]
+fn the_plain_fields_of_every_kind_are_pinned_and_never_overlap_the_secret_ones() {
+    let clock = Arc::new(ManualClock::at_unix(NOW));
+    let client = Arc::new(crate::client::HttpClient::new(HttpPolicy::strict()));
+    let channels = all_channels_at(client, clock, &Endpoints::production());
+    let expected: &[(&str, &[&str])] = &[
+        ("webhook", &["body_template"]),
+        ("slack", &[]),
+        ("teams", &[]),
+        ("discord", &["username"]),
+        ("mattermost", &["channel", "username"]),
+        ("rocketchat", &["alias"]),
+        ("matrix", &["homeserver", "room_id"]),
+        ("ntfy", &["server"]),
+        ("pushover", &["device", "sound"]),
+        ("gotify", &["server"]),
+        ("pushbullet", &["device_iden", "channel_tag", "email"]),
+        ("pagerduty", &["source"]),
+        ("opsgenie", &["region"]),
+        ("twilio", &["from"]),
+    ];
+    assert_eq!(expected.len(), channels.len());
+    for (kind, plain) in expected {
+        let channel = channels
+            .iter()
+            .find(|c| c.kind() == *kind)
+            .expect("the channel");
+        assert_eq!(channel.plain_fields(), *plain, "{kind}");
+        for name in channel.plain_fields() {
+            assert!(
+                !channel.secret_fields().contains(name),
+                "{kind}: `{name}` is both secret and plain"
+            );
+            assert!(
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{kind}: `{name}` is a plain word"
+            );
+        }
+    }
+}
+
+/// The field names a channel's source file reads: the quoted names after `config, ` (the accessors `text`, `token`, `url`, `one_of`,
+/// `word`, ...) and `config.get(`, and the quoted names of its `TARGETS` constant (Pushbullet's list that a loop reads).
+fn field_names_read_by(source: &str) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for opener in ["config, \"", "config.get(\""] {
+        let mut rest = source;
+        while let Some(at) = rest.find(opener) {
+            rest = &rest[at + opener.len()..];
+            if let Some(end) = rest.find('"') {
+                names.insert(rest[..end].to_string());
+            }
+        }
+    }
+    for line in source.lines().filter(|l| l.contains("const TARGETS")) {
+        for (i, part) in line.split('"').enumerate() {
+            if i % 2 == 1 {
+                names.insert(part.to_string());
+            }
+        }
+    }
+    names
+}
+
+#[test]
+fn every_field_name_a_channel_file_reads_is_declared_and_every_declared_name_is_read() {
+    let clock = Arc::new(ManualClock::at_unix(NOW));
+    let client = Arc::new(crate::client::HttpClient::new(HttpPolicy::strict()));
+    let channels = all_channels_at(client, clock, &Endpoints::production());
+    let sources: &[(&str, &str)] = &[
+        ("webhook", include_str!("webhook.rs")),
+        ("slack", include_str!("slack.rs")),
+        ("teams", include_str!("msteams.rs")),
+        ("discord", include_str!("discord.rs")),
+        ("mattermost", include_str!("mattermost.rs")),
+        ("rocketchat", include_str!("rocketchat.rs")),
+        ("matrix", include_str!("matrix.rs")),
+        ("ntfy", include_str!("ntfy.rs")),
+        ("pushover", include_str!("pushover.rs")),
+        ("gotify", include_str!("gotify.rs")),
+        ("pushbullet", include_str!("pushbullet.rs")),
+        ("pagerduty", include_str!("pagerduty.rs")),
+        ("opsgenie", include_str!("opsgenie.rs")),
+        ("twilio", include_str!("twilio.rs")),
+    ];
+    assert_eq!(sources.len(), channels.len());
+    for (kind, source) in sources {
+        let channel = channels
+            .iter()
+            .find(|c| c.kind() == *kind)
+            .expect("the channel");
+        let declared: std::collections::BTreeSet<String> = channel
+            .secret_fields()
+            .iter()
+            .chain(channel.plain_fields())
+            .map(|n| (*n).to_string())
+            .collect();
+        let read = field_names_read_by(source);
+        assert!(!read.is_empty(), "{kind}: the scan found no field");
+        assert_eq!(
+            read, declared,
+            "{kind}: the fields its file reads and the fields it declares (secret and plain) differ"
+        );
+    }
+}

@@ -46,6 +46,10 @@ impl Spec for Pushbullet {
         &["access_token"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["device_iden", "channel_tag", "email"]
+    }
+
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {
         token(config, "access_token", 8, 128)?;
         target_of(config)?;

@@ -196,7 +196,23 @@ name = "vezha-adapter-notify-http"
 path = "rust-backend/crates/vezha-adapter-notify-http"
 layer = "adapters"
 
+# VEZHA-208 S7b-2: the secret cipher (`AesGcmCipher`: the SecretCipher port over AES-256-GCM and HKDF-SHA-256 from `ring`): the ONE crate of the workspace
+# that does application-layer cryptography (rulebook 810.1). Edges: adapters -> application only (the port), never the backend, never another adapter. The
+# `[[forbid]]` entry below keeps the cryptographic library out of the domain, the application and the backend layers; it cannot say "adapters except this
+# one", so scripts/ci/check-adapter-crypto-deps.sh is the closed dependency list for the other crates AND the pinned shape of the cipher (AES-256-GCM only, a
+# fresh SystemRandom nonce per seal, the context and the key id in the additional data, keys derived and wiped, no logging, no unsafe), run by
+# check-ci-guards.sh in every Rust job (item 13f).
+[[crate]]
+name = "vezha-adapter-crypto"
+path = "rust-backend/crates/vezha-adapter-crypto"
+layer = "adapters"
+
 # ---------------------------------------------------------------------------------------------- forbidden crates
+
+[[forbid]]
+layers = ["domain", "application", "backend"]
+crates = ["ring", "aes_gcm", "chacha20poly1305"]
+reason = "VEZHA-208 S7b-2 (rulebook 810.1): application-layer cryptography is the secret cipher adapter's alone; the business layers and the composition root see the SecretCipher port, never a cryptographic library (the TLS stacks bring ring by themselves)"
 
 [[forbid]]
 layers = ["domain", "application"]
@@ -439,6 +455,21 @@ layer = "adapters"
 note = "PgProcessFavorites: the application's ProcessFavorites port on diesel (VEZHA-35 PG1), the first repository: no raw SQL, a write and its audit row in one transaction"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/channels.rs"
+layer = "adapters"
+note = "PgChannels: the application's ChannelRepo port on diesel (VEZHA-208 S7b-1): the channels of a cluster with their secrets sealed through the SecretCipher port, the legacy personal rows read and never written, optimistic concurrency, the limit per cluster, a write and its audit row in one transaction; no raw SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/channel_json.rs"
+layer = "adapters"
+note = "the JSON texts of the channel tables (config_json, secrets_sealed) and the lowercase kind a legacy type maps to (VEZHA-208 S7b-1)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/deliveries.rs"
+layer = "adapters"
+note = "PgChannels as the application's DeliveryLog port (VEZHA-208 S7b-1): the append-only log of the delivery attempts, bounds applied again at the boundary, the prune by age; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/clusters.rs"
 layer = "adapters"
 note = "PgClusterDirectory: the application's ClusterDirectory port on diesel (VEZHA-35 PG2a): the owner of a cluster, moved off the favourites repository; no raw SQL"
@@ -456,12 +487,12 @@ note = "what every repository does around its statements: the checkout of a stan
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/repositories.rs"
 layer = "adapters"
-note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a)"
+note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a); since VEZHA-208 S7b-1 also PgNotificationRepositories, the channel repository and the delivery log on a pool of their own (the bulkhead rule)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
 layer = "adapters"
-note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b)"
+note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, notification_channels, notification_deliveries, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b, VEZHA-208 S7b-1)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"
@@ -660,6 +691,13 @@ note = "TokenVerifier: verify_admin_role (RS256 only, issuer required, audience 
 glob = "rust-backend/crates/vezha-adapter-notify-http/src/**"
 layer = "adapters"
 note = "the HTTP notification channels (one file each under channels/), the one SSRF-hardened client (client.rs), the address table (ssrf.rs), the guarded resolver (resolver.rs), the status table (classify.rs), the text and template helpers"
+
+# The secret-cipher adapter crate (VEZHA-208 S7b-2): one glob for the crate (single-layer: its files are ONE module for `same_layer = "deny"`); the
+# `kat_tests.rs`, `keys_tests.rs` and `battery_tests.rs` files are declared under #[cfg(test)] and are test code whatever the glob says.
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-crypto/src/**"
+layer = "adapters"
+note = "AES-256-GCM sealing of the secret fields of a channel: the AEAD (aead.rs), the versioned envelope (envelope.rs), the key ring and the key derivation (keys.rs), the SecretCipher port implementation (cipher.rs)"
 
 # The SMTP adapter crate (VEZHA-36 O4), one entry per production file. The crate is single-layer, so for `same_layer = "deny"` its files are one
 # module (tools/arch-check: `uniform` crates). A file a later slice adds is an `unmapped-file` until it is decided here.

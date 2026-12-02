@@ -18,7 +18,13 @@ fn production_source(file: &str) -> String {
 }
 
 /// Every file of `src/` that is a repository: it names the pool it is given and builds none.
-const REPOSITORIES: &[&str] = &["favorites.rs", "clusters.rs", "access.rs"];
+const REPOSITORIES: &[&str] = &[
+    "favorites.rs",
+    "clusters.rs",
+    "access.rs",
+    "channels.rs",
+    "deliveries.rs",
+];
 
 #[test]
 fn no_repository_builds_a_pool_of_its_own() {
@@ -49,21 +55,23 @@ fn no_repository_builds_a_pool_of_its_own() {
     }
 }
 
-/// The one place that builds the repositories' pools is `repositories.rs`, and it builds TWO per constructor (PG2c-1, the bulkhead:
-/// the directory pool and the favourites pool; PG2a had one, PG2b kept it). A third pool, or a constructor that builds one pool
-/// only, is a change of the design that this test asks the author to make on purpose.
+/// The one place that builds the repositories' pools is `repositories.rs`, and it builds them per constructor of each of its two
+/// holders: `PgRepositories` builds TWO (PG2c-1, the bulkhead: the directory pool and the favourites pool) and, since VEZHA-208 S7b-1,
+/// `PgNotificationRepositories` builds ONE (the channel repository and the delivery log, a pool of their own: the bulkhead rule of
+/// PG2b QA F-1, the accounting in TESTING.md). A fourth pool, a third holder, or a constructor that builds a second pool, is a change
+/// of the design that this test asks the author to make on purpose.
 #[test]
-fn the_repositories_pools_are_built_in_one_file_two_per_constructor() {
+fn the_repositories_pools_are_built_in_one_file_three_in_all() {
     let source = production_source("repositories.rs");
     assert_eq!(
         source.matches("PgPool::connect(").count(),
-        2,
-        "connect: the directory pool and the favourites pool"
+        3,
+        "connect: the directory pool, the favourites pool and the notification pool"
     );
     assert_eq!(
         source.matches("PgPool::build(").count(),
-        2,
-        "lazy: the directory pool and the favourites pool"
+        3,
+        "lazy: the directory pool, the favourites pool and the notification pool"
     );
     for file in ["lib.rs", "call.rs", "schema.rs", "tx.rs"] {
         let other = production_source(file);
@@ -72,6 +80,31 @@ fn the_repositories_pools_are_built_in_one_file_two_per_constructor() {
             "src/{file} builds a pool"
         );
     }
+}
+
+/// THE BULKHEAD of the notification repositories (VEZHA-208 S7b-1), in the text of the one file that decides it: the channel repository
+/// and the delivery log (`PgChannels`) are built over the notification pool in `PgNotificationRepositories` and nowhere in
+/// `PgRepositories`, whose pools are the directory / access pool and the favourites pool, and the notification pool is two connections.
+/// A write that waits for a lock on `notification_deliveries` (the prune, a migration) must not hold a connection a cluster route reads.
+#[test]
+fn the_channel_repository_is_on_the_notification_pool_and_on_no_other() {
+    let source = production_source("repositories.rs");
+    let marker = "/// Every repository of the crate";
+    let (notification, others) = source
+        .split_once(marker)
+        .expect("PgNotificationRepositories is declared before PgRepositories");
+    assert!(
+        notification.contains("PgChannels::new(pool.clone(), registry, cipher)"),
+        "the channel repository is built over the notification holder's own pool"
+    );
+    assert!(
+        !others.contains("PgChannels"),
+        "PgRepositories must not hold the channel repository: its pools are the access pool and the favourites pool"
+    );
+    assert!(
+        source.contains("NOTIFICATION_POOL_MAX_SIZE: usize = 2;"),
+        "the notification pool is two connections (the accounting of TESTING.md counts them)"
+    );
 }
 
 /// THE BULKHEAD, in the text of the one file that decides it: the favourites repository is on the favourites pool and on nothing else,

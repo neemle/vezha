@@ -155,8 +155,12 @@ pub(crate) const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 /// server has no `PUBLIC_BASE_URL` (VEZHA-225, a configuration error). Add the code of any new
 /// 503 of that kind here; the default of a 503 is the hint. The agent upgrade whose binary is
 /// not installed (VEZHA-74) is the second: it stays so until the binary is installed.
-pub(crate) const NOT_TRANSIENT_503_CODES: &[u64] =
-    &[ERR_UPGRADE_BASE_URL_UNSET, ERR_AGENT_BINARY_NOT_INSTALLED];
+pub(crate) const NOT_TRANSIENT_503_CODES: &[u64] = &[
+    ERR_UPGRADE_BASE_URL_UNSET,
+    ERR_AGENT_BINARY_NOT_INSTALLED,
+    // VEZHA-208 S7b-2: no secret keys are configured: an operator must configure them
+    codes::ERR_CHANNEL_SECRETS_NOT_CONFIGURED,
+];
 
 impl ApiError {
     /// Attaches the wait to send as `Retry-After` (VEZHA-234), at least 1 second.

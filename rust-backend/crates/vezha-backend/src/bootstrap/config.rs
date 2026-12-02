@@ -339,6 +339,32 @@ pub(crate) fn favorites_pool_config(
     favorites_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
 }
 
+/// The configuration of the NOTIFICATION pool (VEZHA-208 S7b-2, S7b-1 section 5): the same string and bounds as [`repository_pool_config`],
+/// at most [`vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE`] (2) connections and at most the in-tree pool's size. It has its OWN
+/// pool because its writes can wait for a lock (the delivery log's appends and prune, a start-up schema transaction), the rule of the
+/// bulkhead (PG2b QA F-1). A business-api replica holds at most 10 (in-tree) + 4 (directory) + 2 (favourites) + 2 (notification) = 18
+/// connections (22 with the directory pool of 8 that PG2c-1b proposes: 10 + 8 + 2 + 2).
+pub(crate) fn notification_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    notification_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
+}
+
+/// [`notification_pool_config`] with the statement bound given (the seam of the tests).
+pub(crate) fn notification_pool_config_with(
+    connection: &str,
+    business_pool_size: usize,
+    statement_timeout: std::time::Duration,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    pool_config_with(
+        connection,
+        business_pool_size.min(vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE),
+        statement_timeout,
+        "notification",
+    )
+}
+
 /// The server-side `statement_timeout` of EVERY connection of the repositories' pool (VEZHA-35 PG2b, PG2a QA F-1): the one bound of a
 /// repository READ, which runs in no transaction and so has no `lock_timeout` or `SET LOCAL` of its own. Without it a read waited for
 /// ever behind an `ACCESS EXCLUSIVE` lock on its table (a migration, a `TRUNCATE`), and four such reads held the whole pool of the
@@ -422,6 +448,11 @@ pub(crate) struct PgPorts {
     pub(crate) clusters: Arc<dyn vezha_application::ClusterDirectory>,
     /// The facts the access rules read (VEZHA-35 PG2b), on the SAME pool as the cluster directory.
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
+    /// The notification channel use cases of the clusters (VEZHA-208 S7b-2) over the notification repositories on their OWN pool (2
+    /// connections), the registry of the HTTP channels, the secret cipher and the clock. Not a port of `Ports` (the registry is not a
+    /// port): `AppState::channels` holds it. Built by [`compose_channel_service`](crate::bootstrap::notify_channels::compose_channel_service),
+    /// the one call, from the settings read at start.
+    pub(crate) channels: Arc<vezha_application::ChannelService>,
 }
 
 /// The Postgres repositories on TWO pools (PG2c-1, the bulkhead of the PG2b QA's F-1: `PgRepositories` builds both and gives every
@@ -435,6 +466,7 @@ pub(crate) fn open_pg_adapters(connection: &str, business_pool_size: usize) -> R
     open_pg_adapters_on(
         repository_pool_config(connection, business_pool_size)?,
         favorites_pool_config(connection, business_pool_size)?,
+        notification_pool_config(connection, business_pool_size)?,
     )
 }
 
@@ -448,6 +480,7 @@ pub(crate) fn open_pg_adapters_with(
     open_pg_adapters_on(
         repository_pool_config_with(connection, business_pool_size, statement_timeout)?,
         favorites_pool_config_with(connection, business_pool_size, statement_timeout)?,
+        notification_pool_config_with(connection, business_pool_size, statement_timeout)?,
     )
 }
 
@@ -462,19 +495,49 @@ pub(crate) fn open_pg_adapters_for_each_pool(
     open_pg_adapters_on(
         repository_pool_config(directory_connection, business_pool_size)?,
         favorites_pool_config(favorites_connection, business_pool_size)?,
+        notification_pool_config(directory_connection, business_pool_size)?,
     )
 }
 
 fn open_pg_adapters_on(
     directory: vezha_adapter_postgres::PgConfig,
     favorites: vezha_adapter_postgres::PgConfig,
+    notification: vezha_adapter_postgres::PgConfig,
 ) -> Result<PgPorts> {
     let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
         .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))?;
+    // VEZHA-208 S7b-2: the notification use cases, on a pool of their own, from the key and the allow-list the deployment configured.
+    // A configuration that cannot be used (a key text the ring refuses, a key file that cannot be read, an entry of the allow-list that is
+    // no CIDR) ends the start here, naming the problem and never a key.
+    let settings = crate::bootstrap::notify_channels::channel_settings_from_env()?;
+    let channels = crate::bootstrap::notify_channels::compose_channel_service(
+        &notification,
+        &settings,
+        Arc::new(crate::app_state::BackendClock),
+    )?;
+    if settings.cipher_configured {
+        info!(
+            "the secret cipher is configured: notification channels with secret fields can be stored"
+        );
+    } else {
+        info!(
+            "no secret keys are configured ({}, {}): notification channels with a secret field cannot be stored (fail closed)",
+            crate::bootstrap::notify_channels::SECRET_KEYS_ENV,
+            crate::bootstrap::notify_channels::SECRET_KEYS_FILE_ENV
+        );
+    }
+    if !settings.private_networks.is_empty() {
+        info!(
+            networks = settings.private_networks.len(),
+            "notification channels may reach {} private network(s) (NOTIFY_ALLOW_PRIVATE_NETWORKS)",
+            settings.private_networks.len()
+        );
+    }
     Ok(PgPorts {
         favorites: Arc::new(repositories.favorites),
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
+        channels,
     })
 }
 
@@ -588,6 +651,7 @@ pub(crate) async fn assemble_app_state_with(
         favorites,
         clusters,
         cluster_access,
+        channels,
     } = repositories;
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
@@ -683,6 +747,7 @@ pub(crate) async fn assemble_app_state_with(
         audit_input_policy: terminal_audit_mode::policy_from_lookup(&env_lookup),
         mcp: Arc::new(mcp::McpRuntime::new(mcp).with_metrics(mcp_metrics)),
         ports,
+        channels,
     }))
 }
 

@@ -29,6 +29,10 @@ impl Spec for Mattermost {
         &["url"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["channel", "username"]
+    }
+
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
         url(config, "url", policy)?;
         opt_text(config, "channel", 64)?;

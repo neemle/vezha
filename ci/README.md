@@ -85,7 +85,7 @@ in plain scripts so they can be run in a container:
   Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
   pin guard of the other jobs covers them, they have none of their own.
 - `scripts/ci/check-ci-guards.sh` item 14 (VEZHA-36 O1a QA) holds the dependency-rule guards and the conformance guard of the
-  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, adapter-smtp, agent-ports, adapter-notify-http, conformance): the block that runs each is still there
+  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, adapter-smtp, agent-ports, adapter-notify-http, adapter-crypto, conformance): the block that runs each is still there
   (`<var>=scripts/ci/<guard>` at column 0 and a `bash "$<var>"` call within 14 lines), the guard and its self-test are on disk,
   `ci.yml` has the plain line `bash scripts/ci/<self-test>`, no `exit` / `return` at column 0 hides the blocks, and **every
   `scripts/ci/check-*-deps.sh` and `check-*-ports.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
@@ -1029,6 +1029,23 @@ same rule against the resolved graph (it compares the features cargo resolves fo
 `scripts/ci/test-adapter-notify-http-deps.sh` is its self-test (167 planted evasions on a copy; one of the fourteen split steps of `ci.yml`, item 15 holds
 it). The crate's own tests (108) run in the plain tier of `backend-tests.sh`: the stub servers are on loopback inside the test process, so they need no network
 and are not `#[ignore]`d.
+
+**The secret cipher crate has a closed dependency list and a pinned shape** (VEZHA-208 S7b-2). `rust-backend/crates/vezha-adapter-crypto` (layer `adapters`: `AesGcmCipher`, the
+`SecretCipher` port of `vezha-application` over AES-256-GCM and HKDF-SHA-256 from `ring`) is the ONE crate that does application-layer cryptography (rulebook 810.1). It may
+depend on `vezha-application` (the port), `ring` (the workspace entry is EXACTLY `{ version = "0.17", default-features = false, features = ["alloc"] }`: the defaults add
+`dev_urandom_fallback`, a silent fallback of the key and nonce source to /dev/urandom), `base64` and `zeroize` (no features: `derive` would bring a proc-macro crate); dev
+additionally `vezha-application` with `test-support`. No other crate may name `ring` or another cryptographic library (the TLS stacks bring ring by themselves), only the
+backend may name the crate, and `ring` is the ONE package of its name in the lock. Beyond the manifests the script pins the SHAPE of the cipher: `AES_256_GCM` is the only
+AEAD named; `ring::aead` / `ring::hkdf` only in `src/aead.rs` and `ring::rand` only in `src/cipher.rs`; the nonce is the argument of the primitive and comes from the one
+`NonceSource` whose production implementation is `SystemRandom`, a failing source is a failed seal, no other source of random bytes or time; the context and the key id are in the
+additional data of EVERY seal and open (`vz1|<key id>|<context>`); an envelope over the size cap is refused before it is parsed; the data key is derived from the master with HKDF
+(the profile's salt and info text) and the master is never the data key; key material derives no `Debug`, `Clone`, `Copy`, `PartialEq` or `Serialize` and is wiped
+(`Zeroizing`); no logging of any kind, no print macro, no environment, file, process or socket, no `unsafe` (`#![forbid(unsafe_code)]`), no conditional compilation but
+`#[cfg(test)]`; the seam that replaces the random source stays crate-private. `check-ci-guards.sh` runs the guard (item 13f) in every Rust job and item 14 holds its row;
+`check-adapter-crypto-deps.sh --cargo-tree` is the same rule against the resolved graph (the features cargo resolves for `ring` when the crate is built alone are exactly
+`alloc`); `scripts/ci/test-adapter-crypto-deps.sh` is its self-test (199 planted evasions on a copy; one of the sixteen split steps of `ci.yml`, item 15 holds it). The `[[forbid]]`
+entry of the arch gate keeps `ring`, `aes_gcm` and `chacha20poly1305` out of the domain, the application and the backend layers. The crate's own tests (known-answer vectors of
+AES-256-GCM and HKDF-SHA-256, tamper, context swap, rotation, a million seals without a repeated nonce, the contract suite of the port) run in the plain tier of `backend-tests.sh`.
 
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
 on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`

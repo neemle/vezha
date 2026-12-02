@@ -5,5 +5,6 @@ pub(crate) mod config;
 pub(crate) mod enrolment_ingress;
 pub(crate) mod mail;
 pub(crate) mod modes;
+pub(crate) mod notify_channels;
 pub(crate) mod schema;
 pub(crate) mod utility;

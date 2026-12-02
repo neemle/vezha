@@ -78,7 +78,7 @@ guards() {
 
 fresh; guards
 check "PASS the real tree: 6 audit / waiver-scope / architecture-gate / export-standalone calls found" 0 "6 audit / waiver-scope / architecture-gate calls"
-check "PASS the real tree: the 19 split self-test steps (item 15: 14 scripts and the 5 case groups of the agent ports self-test) found" 0 "19 self-test steps \(item 15\)"
+check "PASS the real tree: the 20 split self-test steps (item 15: 15 scripts and the 5 case groups of the agent ports self-test) found" 0 "20 self-test steps \(item 15\)"
 
 # batch integration 3, item 15b: the agent ports self-test is split into case groups, ONE STEP PER GROUP (`bash scripts/ci/test-agent-ports.sh GROUP`)
 AP='name: Agent ports guard self-test, rules'

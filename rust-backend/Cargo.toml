@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vezha-backend", "crates/mock-agent", "crates/vezha-domain", "crates/vezha-application", "crates/vezha-adapter-postgres", "crates/vezha-adapter-nats", "crates/vezha-adapter-redis", "crates/vezha-adapter-keycloak", "crates/vezha-adapter-smtp", "crates/vezha-adapter-notify-http"]
+members = ["crates/vezha-backend", "crates/mock-agent", "crates/vezha-domain", "crates/vezha-application", "crates/vezha-adapter-postgres", "crates/vezha-adapter-nats", "crates/vezha-adapter-redis", "crates/vezha-adapter-keycloak", "crates/vezha-adapter-smtp", "crates/vezha-adapter-notify-http", "crates/vezha-adapter-crypto"]
 resolver = "2"
 
 [workspace.package]
@@ -34,6 +34,14 @@ sha2 = "0.10.9"
 # the tree (tokio uses it); this adds only the direct edge from vezha-backend, no crate and no new version.
 socket2 = { version = "0.6", features = ["all"] }
 hmac = "0.12"
+# VEZHA-208 S7b-2: the secret cipher (crates/vezha-adapter-crypto): AES-256-GCM and HKDF-SHA-256 from `ring`, the package the TLS stack (rustls,
+# rustls-webpki, async-nats) already links at 0.17.14: this entry adds a direct edge, no package. The feature set is closed (scripts/ci/
+# check-adapter-crypto-deps.sh): `alloc` only (`ring::aead` and `ring::hkdf` need it); the defaults would add `dev_urandom_fallback`, a
+# fallback to /dev/urandom on a kernel without getrandom(2) that a CSPRNG for keys and nonces has no business taking silently.
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
+# VEZHA-208 S7b-2: the key material and the plaintext buffers of the cipher are wiped when they drop. Already in Cargo.lock (1.9.2, a
+# dependency of the TLS and crypto crates): a direct edge from vezha-adapter-crypto, no package.
+zeroize = "1"
 hex = "0.4"
 tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "signal", "fs"] }
 tokio-postgres = { version = "0.7.15", features = ["with-time-0_3", "with-uuid-1"] }

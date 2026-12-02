@@ -20,6 +20,7 @@ struct State {
 pub struct RecordingChannel {
     kind: &'static str,
     required: &'static [&'static str],
+    plain_required: &'static [&'static str],
     secrets: &'static [&'static str],
     state: Mutex<State>,
 }
@@ -31,7 +32,24 @@ impl RecordingChannel {
         RecordingChannel {
             kind,
             required,
+            plain_required: &[],
             secrets: required,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// A channel of `kind` whose config must hold every name of `secrets` (these are its secret fields) and of `plain` (these are
+    /// not): the storage suites need a kind with both sorts of field, and one with no secret at all (`secrets` empty).
+    pub fn with_fields(
+        kind: &'static str,
+        secrets: &'static [&'static str],
+        plain: &'static [&'static str],
+    ) -> Self {
+        RecordingChannel {
+            kind,
+            required: secrets,
+            plain_required: plain,
+            secrets,
             state: Mutex::new(State::default()),
         }
     }
@@ -71,8 +89,12 @@ impl NotificationChannel for RecordingChannel {
         self.secrets
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        self.plain_required
+    }
+
     fn validate_config(&self, config: &ChannelConfig) -> Result<(), ChannelError> {
-        for name in self.required {
+        for name in self.required.iter().chain(self.plain_required) {
             match config.get(name) {
                 None => return Err(ChannelError::invalid_config(format!("{name} is required"))),
                 Some(value) if value.trim().is_empty() => {

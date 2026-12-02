@@ -564,6 +564,18 @@ fn cluster_probes() -> Vec<Probe> {
             CLUSTER,
             ("Manager", "Viewer"),
         ),
+        // the notification channels of a cluster (VEZHA-208 S7b-2): every route of the family reads and writes at Manager or higher
+        probe(
+            (
+                Viewer,
+                "GET",
+                "/api/clusters/{cluster_id}/notification-channels",
+                None,
+            ),
+            (403, 0x00110002),
+            CLUSTER,
+            ("Manager", "Viewer"),
+        ),
     ]
 }
 
@@ -915,7 +927,7 @@ fn a_full_limiter_forgets_expired_keys_and_never_drops_a_line_for_lack_of_room()
 /// `(code, the function that holds the refusal, group)` of every role refusal built through the
 /// helper: the inventory of TESTING.md ("Role refusals"). The six server gates and their
 /// outsider branch are one site, `verify_server_role` (its codes are the gates' own).
-const ROLE_SITES: [(u64, &str, &str); 27] = [
+const ROLE_SITES: [(u64, &str, &str); 28] = [
     // cluster configuration
     (0x00020008, "update_cluster", "cluster-config"),
     (0x0002000C, "delete_cluster", "cluster-config"),
@@ -947,6 +959,8 @@ const ROLE_SITES: [(u64, &str, &str); 27] = [
     (0x00050002, "create_alert_rule", "alert-create"),
     (0x00050018, "create_alert_rule_group", "alert-create"),
     (0x000F0005, "create_process_favorite", "alert-create"),
+    // the notification channels of a cluster (VEZHA-208 S7b-2): the one gate of the family, Manager or higher
+    (0x00110002, "require_channel_access", "channel-access"),
     (
         0x00FF0004,
         "require_server_cluster_admin_db",
@@ -1029,6 +1043,10 @@ const NOT_A_ROLE_GATE: &[(u64, &str)] = &[
     (0x0005001B, "ownership of an alert rule group"),
     (0x0005001E, "ownership of an alert rule group"),
     (0x000F0009, "ownership of a process favorite"),
+    (
+        0x00110016,
+        "ownership of a cluster notification channel: its creator, or an Admin or above (VEZHA-208 S7b-2)",
+    ),
     // the Origin of a WebSocket handshake is not the application's own (VEZHA-144)
     (
         0x000B0004,

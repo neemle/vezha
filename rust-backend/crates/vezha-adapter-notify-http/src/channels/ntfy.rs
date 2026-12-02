@@ -15,7 +15,7 @@ use vezha_application::{ChannelConfig, ChannelError, NotificationMessage, Severi
 
 use super::{Ctx, Spec, post_json};
 use crate::client::HttpRequest;
-use crate::config::{opt_token, opt_url, text};
+use crate::config::{opt_plain_url, opt_token, text};
 use crate::ssrf::HttpPolicy;
 use crate::text::{
     clean, one_line, severity_tag, truncate_bytes, truncate_chars, usable_labels, usable_links,
@@ -41,7 +41,7 @@ fn topic(config: &ChannelConfig) -> Result<&str, ChannelError> {
 }
 
 fn server(config: &ChannelConfig, policy: &HttpPolicy) -> Result<reqwest::Url, ChannelError> {
-    match opt_url(config, "server", policy)? {
+    match opt_plain_url(config, "server", policy)? {
         Some(url) => Ok(url),
         None => {
             reqwest::Url::parse(DEFAULT_SERVER).map_err(|_| ChannelError::invalid_config("server"))
@@ -56,6 +56,10 @@ impl Spec for Ntfy {
 
     fn secret_fields(&self) -> &'static [&'static str] {
         &["topic", "token"]
+    }
+
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["server"]
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

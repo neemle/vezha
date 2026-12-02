@@ -276,6 +276,13 @@ pub trait NotificationChannel: Send + Sync {
     /// chat webhook): the storage seals these and every log leaves them out.
     fn secret_fields(&self) -> &'static [&'static str];
 
+    /// The names of the config fields of this kind that are NOT secret (a server address, a room, a user name, a region: options that
+    /// the form shows back). With [`NotificationChannel::secret_fields`] these are the ONLY names a config of this kind may carry
+    /// (VEZHA-208 S7b-2 QA, finding F-1): the use cases refuse any other name, because a field the kind does not know would be kept as
+    /// plain config, stored unsealed and shown back, which is how a secret sent under a misspelt name would leak. A new kind must declare
+    /// every field its validation reads (the adapter's source scan pins that), and no name is in both lists.
+    fn plain_fields(&self) -> &'static [&'static str];
+
     /// Whether `config` describes a usable channel of this kind. Pure (no network, no clock). The error is
     /// [`ChannelErrorKind::InvalidConfig`] or [`ChannelErrorKind::Blocked`] (an address the policy refuses at once: a scheme, a literal
     /// private address; the names that only resolve to one are caught at send time).

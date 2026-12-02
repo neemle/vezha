@@ -109,6 +109,7 @@ mod qa_pg2c1_xdiff;
 mod qa_pg2c1b_qa;
 mod qa_vezha125;
 mod qa_vezha33;
+mod s7b2_channels;
 mod vezha105;
 mod vezha105_qa;
 mod vezha106;
@@ -7822,7 +7823,11 @@ fn the_routes_that_take_a_channel_id_are_exactly_the_four_the_ownership_tests_wa
     let others: Vec<String> = super::characterization::inventory_routes()
         .into_iter()
         .filter(|(_, path)| {
-            path.contains("channel") && !path.starts_with("/api/notifications/channels")
+            path.contains("channel")
+                && !path.starts_with("/api/notifications/channels")
+                // VEZHA-208 S7b-2: the notification channels of a CLUSTER are a family of their own (their own gate, their own
+                // suite `s7b2_channels`, their own ownership rule: its tests walk every route), not the legacy per-user ones
+                && !path.starts_with("/api/clusters/{cluster_id}/notification-channels")
         })
         .map(|(method, path)| format!("{method} {path}"))
         .collect();

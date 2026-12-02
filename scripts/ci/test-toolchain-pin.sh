@@ -479,6 +479,16 @@ fresh; rm "$tmp/t/scripts/ci/test-adapter-notify-http-deps.sh";             meta
 fresh; edit $ci '/bash scripts\/ci\/test-adapter-notify-http-deps.sh/d';    meta "item 14: the self-test line of the HTTP notification adapter guard deleted from ci.yml" 1
 meta_says "plain step line 'bash scripts/ci/test-adapter-notify-http-deps.sh'" "item 14: the missing HTTP notification self-test line is named"
 fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-adapter-notify-http-deps.sh$|\1# bash scripts/ci/test-adapter-notify-http-deps.sh|'; meta "item 14: the HTTP notification self-test line commented out" 1
+fresh; edit $cg '/^crypto_adapter_manifest=/,/^fi$/d'; meta "item 14: the block of the secret cipher guard deleted from check-ci-guards.sh" 1
+meta_says 'crypto_adapter_script=scripts/ci/check-adapter-crypto-deps.sh at column 0' "item 14: the deleted secret cipher block is named"
+fresh; edit $cg 's|bash "\$crypto_adapter_script"|true "$crypto_adapter_script"|'; meta "item 14: the call of the secret cipher guard replaced by true" 1
+meta_says 'no call bash .\$crypto_adapter_script. within 14 lines' "item 14: the replaced secret cipher call is named"
+fresh; rm "$tmp/t/scripts/ci/check-adapter-crypto-deps.sh";                  meta "item 14: the secret cipher guard script deleted" 1
+meta_says 'scripts/ci/check-adapter-crypto-deps.sh is missing' "item 14: the missing secret cipher guard is named"
+fresh; rm "$tmp/t/scripts/ci/test-adapter-crypto-deps.sh";                   meta "item 14: the self-test of the secret cipher guard deleted" 1
+fresh; edit $ci '/bash scripts\/ci\/test-adapter-crypto-deps.sh/d';         meta "item 14: the self-test line of the secret cipher guard deleted from ci.yml" 1
+meta_says "plain step line 'bash scripts/ci/test-adapter-crypto-deps.sh'" "item 14: the missing secret cipher self-test line is named"
+fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-adapter-crypto-deps.sh$|\1# bash scripts/ci/test-adapter-crypto-deps.sh|'; meta "item 14: the secret cipher self-test line commented out" 1
 fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-adapter-postgres-deps.sh$|\1bash scripts/ci/test-adapter-postgres-deps.sh \|\| true|'; meta "item 14: the Postgres self-test line made non-fatal" 1
 fresh; edit $ci '/bash scripts\/ci\/test-conformance-changes.sh/d';            meta "item 14: the self-test line of the conformance guard deleted from ci.yml" 1
 # --- VEZHA-36 O2 / O3 integration, item 15: the self-tests of the CI scripts are one step each (split from one `run: |` step) ----------------
@@ -491,6 +501,7 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
   'NATS adapter dependency guard self-test:test-adapter-nats-deps.sh' 'Redis adapter dependency guard self-test:test-adapter-redis-deps.sh' \
   'Keycloak adapter dependency guard self-test:test-adapter-keycloak-deps.sh' 'SMTP adapter dependency guard self-test:test-adapter-smtp-deps.sh' \
   'Notify HTTP adapter dependency guard self-test:test-adapter-notify-http-deps.sh' \
+  'Crypto adapter dependency guard self-test:test-adapter-crypto-deps.sh' \
   'Conformance guard self-test:test-conformance-changes.sh'; do
   st_name=${st%%:*}; st_script=${st#*:}; st_esc=${st_script//./\\.}
   fresh; edit $ci "/^      - name: ${st_name}/,/^        run: bash scripts\/ci\/${st_esc}\$/d"; meta "item 15: the whole step of $st_script deleted from ci.yml" 1
@@ -510,7 +521,7 @@ for st in 'rules 1 and 2:rules_1_2' 'rules 3 and 4:rules_3_4' 'rules 3b to 3e:ru
   meta_says "no step of job lint-rust calls .bash scripts/ci/test-agent-ports.sh ${st_group}." "item 15b: the deleted step of the group $st_group is named"
 done
 fresh; edit $ci 's|^        run: bash scripts/ci/test-agent-ports.sh rules_3b_3e$|        run: bash scripts/ci/test-agent-ports.sh rules_3b_3e \|\| true|'; meta "item 15b: the step of an agent ports group made non-fatal with || true" 1
-fresh; meta "item 15: the tree as committed passes (fourteen split steps and the five case groups of the agent ports self-test, each with a limit of its own)" 0
+fresh; meta "item 15: the tree as committed passes (fifteen split steps and the five case groups of the agent ports self-test, each with a limit of its own)" 0
 fresh; edit $ci 's|^        timeout-minutes: 3$|        timeout-minutes: 4|'; meta "item 15 control: a changed limit of a step passes" 0
 fresh; : >"$tmp/t/scripts/ci/check-adapter-zzplant-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1
 meta_says 'check-adapter-zzplant-deps.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted guard is named"
