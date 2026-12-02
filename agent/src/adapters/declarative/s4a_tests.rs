@@ -491,6 +491,15 @@ fn a_name_that_resolves_is_reached_through_the_addresses_the_client_was_given() 
     let never = Lookups::scripted(|_, _| panic!("a literal address was looked up"));
     let src = http_source(&format!("target = \"{}\"", stub.url("/status"))).with_lookups(never);
     assert_eq!(class_of(&src), "");
+    // (and for a line protocol: the lookups of tcp_text never see a literal host either)
+    let line_stub = redis_stub();
+    let never = Lookups::scripted(|_, _| panic!("a literal address was looked up"));
+    let src = tcp_source(&format!(
+        "target = \"{}\"\ninterval_secs = 60\ntimeout_secs = 30",
+        line_stub.target()
+    ))
+    .with_lookups(never);
+    assert_eq!(class_of(&src), "");
     // a name that does not resolve is a connect failure
     let none = Lookups::scripted(|_, _| Err(std::io::Error::other("no such host")));
     let src = http_source(&format!("target = \"http://nowhere.test:{port}/\"")).with_lookups(none);
