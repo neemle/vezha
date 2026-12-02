@@ -214,14 +214,14 @@ jobs:
       # 2 min 21 s wall) in a container on a volume (rust-backend/TESTING.md, `## VEZHA-208 S1 QA and TL review`; 237 CPU seconds for 217
       # cases on a loaded builder in `## VEZHA-208 S1`), so 15 minutes is 4.9x the CPU time, above the 3x rule (it was 5 minutes for the 126
       # cases of S0: 86 CPU seconds). At about 400 cases split the self-test by rule with AGENT_PORTS_FILTER, one step each, as the backend does.
-      # BATCH INTEGRATION 3: split, one step per case group (scripts/ci/test-agent-ports.sh GROUP; no argument would run all five in one step).
+      # BATCH INTEGRATION 3: split, one step per case group (scripts/ci/test-agent-ports.sh GROUP; no argument would run all six in one step).
       # S1b and S2 took the self-test to about 350 cases, and the measured wall time of the one step went to 682-1161 s (load 21-42) and then
       # 23 min 27 s (load 54), past its 15 minutes: the S1b QA round and the S2 QA round both saw it. Each group's CPU seconds (user + sys, one
       # container on a volume, at a load average of 5 to 49) are in rust-backend/TESTING.md, `## Batch integration 3 2026-12-02`: rules_1_2 71
       # cases 105 s, rules_3_4 65 cases 125 s, rules_3b_3e 87 cases 340 s, rules_4_6 70 cases 350 s, rules_3f_3g 61 cases 316 s (1236 CPU seconds
       # for the 354 cases: about 1.9 CPU seconds a case, the guard's own scan of the 89 adapter files, so there is no single hot spot in the
       # self-test). The limits are 10, 10, 20, 20 and 20 minutes: 5.7x, 4.8x, 3.5x, 3.4x and 3.8x the CPU time. check-ci-guards.sh item 15
-      # demands ALL five steps (a missing group is a guard failure) and that the names match the `agent_ports_groups` line of test-agent-ports.sh.
+      # demands ALL six steps (a missing group is a guard failure) and that the names match the `agent_ports_groups` line of test-agent-ports.sh.
       - name: Agent ports guard self-test, rules 1 and 2
         timeout-minutes: 10
         run: bash scripts/ci/test-agent-ports.sh rules_1_2

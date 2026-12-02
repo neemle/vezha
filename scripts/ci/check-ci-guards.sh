@@ -1305,7 +1305,7 @@ if [ -f "$workflow" ]; then
   # Every group of the list below must have its step (a missing group is a guard failure, like a missing self-test step above: deleting one
   # step would drop the cases of its rules from CI), and the list must be the one the self-test declares in its `agent_ports_groups` line, so a
   # group added to the script without its step, or a group removed from the list here, is red as well. A call without a group would run all
-  # five in one step and is not a substitute: only the exact `bash scripts/ci/test-agent-ports.sh GROUP` lines count.
+  # all the groups in one step and is not a substitute: only the exact `bash scripts/ci/test-agent-ports.sh GROUP` lines count.
   agent_ports_group_list="rules_1_2 rules_3_4 rules_3b_3e rules_4_6 rules_3f_3g rules_3i"
   ap_test=scripts/ci/test-agent-ports.sh
   ap_declared=

@@ -504,13 +504,13 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
 done
 fresh; edit $ci 's|^        run: bash scripts/ci/test-ci-paths.sh$|&\n\n      - name: A decoy\n        run: bash scripts/ci/test-ci-paths.sh|'; meta "item 15: a second step calling test-ci-paths.sh (a decoy next to the real one)" 1
 # item 15b (batch integration 3): the agent ports self-test is one step per case group; each step deleted in whole is red and named
-for st in 'rules 1 and 2:rules_1_2' 'rules 3 and 4:rules_3_4' 'rules 3b to 3e:rules_3b_3e' 'rules 4 to 6:rules_4_6' 'rules 3f and 3g:rules_3f_3g'; do
+for st in 'rules 1 and 2:rules_1_2' 'rules 3 and 4:rules_3_4' 'rules 3b to 3e:rules_3b_3e' 'rules 4 to 6:rules_4_6' 'rules 3f and 3g:rules_3f_3g' 'rule 3i:rules_3i'; do
   st_name=${st%%:*}; st_group=${st#*:}
   fresh; edit $ci "/^      - name: Agent ports guard self-test, ${st_name}\$/,/^        run: bash scripts\/ci\/test-agent-ports\.sh ${st_group}\$/d"; meta "item 15b: the whole step of the agent ports group $st_group deleted from ci.yml" 1
   meta_says "no step of job lint-rust calls .bash scripts/ci/test-agent-ports.sh ${st_group}." "item 15b: the deleted step of the group $st_group is named"
 done
 fresh; edit $ci 's|^        run: bash scripts/ci/test-agent-ports.sh rules_3b_3e$|        run: bash scripts/ci/test-agent-ports.sh rules_3b_3e \|\| true|'; meta "item 15b: the step of an agent ports group made non-fatal with || true" 1
-fresh; meta "item 15: the tree as committed passes (fourteen split steps and the five case groups of the agent ports self-test, each with a limit of its own)" 0
+fresh; meta "item 15: the tree as committed passes (fourteen split steps and the six case groups of the agent ports self-test, each with a limit of its own)" 0
 fresh; edit $ci 's|^        timeout-minutes: 3$|        timeout-minutes: 4|'; meta "item 15 control: a changed limit of a step passes" 0
 fresh; : >"$tmp/t/scripts/ci/check-adapter-zzplant-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1
 meta_says 'check-adapter-zzplant-deps.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted guard is named"
