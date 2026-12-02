@@ -49,6 +49,8 @@ mod agent_relay;
 mod agent_send_qa_tests;
 #[cfg(test)]
 mod agent_send_tests;
+#[cfg(test)]
+mod alert_catalog_scan_tests;
 mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;

@@ -4,7 +4,9 @@ use crate::*;
 use vezha_domain::alert_rule::{
     ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevel, AlertRuleCreateFields,
     AlertRuleError, AlertRuleInput, AlertRuleUpdateFields, AlertThresholds, StoredAlertRuleFields,
+    validate_alert_rule_metric,
 };
+use vezha_domain::alerting_catalog::KeyRefusal;
 use vezha_domain::entities::AlertRule;
 
 // VEZHA-34 D3b: the input rules of an alert-rule create and update live in `vezha_domain::alert_rule`; this file keeps
@@ -51,6 +53,26 @@ fn alert_rule_refusal(error: AlertRuleError) -> ApiError {
             0x00050025,
             "warnThreshold must be below critThreshold for an Above rule and above critThreshold \
              for a Below rule when both levels are enabled",
+        ),
+    }
+}
+
+/// The 400 of a metric key the catalog does not offer for alerting (VEZHA-208 S11a). Neither text repeats the key.
+///
+/// | refusal | code | text |
+/// | --- | --- | --- |
+/// | `NotAlertable` | `0x00050026` | `metricKey is not offered for alert rules: the agent collects it less often than every second and it is not marked alertable` |
+/// | `Unknown` | `0x00050027` | `metricKey is not a metric the alert rule catalog knows` (only under a catalog that refuses unknown keys) |
+fn metric_key_refusal(refusal: KeyRefusal) -> ApiError {
+    match refusal {
+        KeyRefusal::NotAlertable(_) => ApiError::bad_request(
+            0x00050026,
+            "metricKey is not offered for alert rules: the agent collects it less often than every \
+             second and it is not marked alertable",
+        ),
+        KeyRefusal::Unknown => ApiError::bad_request(
+            0x00050027,
+            "metricKey is not a metric the alert rule catalog knows",
         ),
     }
 }
@@ -125,7 +147,12 @@ pub(crate) fn validate_alert_rule_update(
     validate_alert_rule_threshold_order(
         AlertThresholds::after_update(&request, &stored_fields),
         Some(AlertThresholds::of_rule(&stored_fields)),
+    )?;
+    validate_alert_rule_metric(
+        payload.metric_key.as_deref(),
+        Some(stored.metric_key.as_str()),
     )
+    .map_err(metric_key_refusal)
 }
 
 /// Every body check of an alert-rule CREATE, in the order the route ran them inline before VEZHA-34 D3b
@@ -136,7 +163,8 @@ pub(crate) fn validate_alert_rule_create(payload: &CreateAlertRuleRequest) -> Re
     reject_malformed_dimension_filter(payload.dimension_filter_json.as_deref())?;
     let fields = alert_rule_create_fields(payload);
     validate_alert_rule_input(&AlertRuleInput::for_create(&fields))?;
-    validate_alert_rule_threshold_order(AlertThresholds::of_create(&fields), None)
+    validate_alert_rule_threshold_order(AlertThresholds::of_create(&fields), None)?;
+    validate_alert_rule_metric(Some(payload.metric_key.as_str()), None).map_err(metric_key_refusal)
 }
 
 /// The refusal of a `groupId` that is not a group of the rule's cluster (VEZHA-108): one code and
