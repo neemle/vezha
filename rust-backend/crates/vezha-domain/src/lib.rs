@@ -7,7 +7,16 @@ mod access_tests;
 pub mod alert_rule;
 #[cfg(test)]
 mod alert_rule_tests;
+pub mod alert_semantics;
+#[cfg(test)]
+mod alert_semantics_tests;
 pub mod alerting;
+pub mod alerting_cadence;
+#[cfg(test)]
+mod alerting_cadence_tests;
+pub mod alerting_catalog;
+#[cfg(test)]
+mod alerting_catalog_tests;
 #[cfg(test)]
 mod alerting_d3a2_qa_tests;
 pub mod alerting_filter;

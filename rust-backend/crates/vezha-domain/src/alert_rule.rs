@@ -6,6 +6,7 @@
 //! plain [`AlertRuleError`], and the handler maps each variant to the ApiError code and text the validators
 //! produced before the move (the table is in `rust-backend/TESTING.md`, `## VEZHA-34 D3b`).
 use crate::alerting::Comparator;
+use crate::alerting_catalog::{ALERT_CATALOG, KeyRefusal, UNKNOWN_KEYS, check_alertable_key};
 
 /// Lower bound of an alert rule's `cooldownSeconds` (VEZHA-107). The evaluator raises anything
 /// below 60 s to 60 s when it fires (`fire_incident`), so 1 .. 59 are accepted but behave as 60;
@@ -167,6 +168,22 @@ pub fn validate_alert_rule_input(input: &AlertRuleInput<'_>) -> Result<(), Alert
         }
     }
     Ok(())
+}
+
+/// Refuses a metric key the catalog does not offer for alerting (VEZHA-208 S11a, decision (a) of the S1c QA): the answer
+/// of [`check_alertable_key`] over the built-in [`ALERT_CATALOG`] under the policy [`UNKNOWN_KEYS`], for the key the
+/// request names. On an UPDATE `stored` is the key the rule has now: a request that repeats it (the edit form sends every
+/// field back) or leaves it out is not looked at, so a rule stored before the check stays editable; it is never
+/// rewritten. The refusal is a [`KeyRefusal`] of its own, not a variant of [`AlertRuleError`]: the handler maps it to the
+/// 400 `0x00050026` / `0x00050027`, and the table of [`AlertRuleError`] stays what it was.
+pub fn validate_alert_rule_metric(
+    requested: Option<&str>,
+    stored: Option<&str>,
+) -> Result<(), KeyRefusal> {
+    match requested {
+        Some(key) if stored != Some(key) => check_alertable_key(key, ALERT_CATALOG, UNKNOWN_KEYS),
+        _ => Ok(()),
+    }
 }
 
 /// The thresholds of a rule as the evaluator reads them ([`crate::alerting::evaluate_threshold`]): the
