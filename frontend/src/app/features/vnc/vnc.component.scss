@@ -50,6 +50,67 @@
 
 .rdp-error,
 .rdp-error-inline {
-  color: #ff4d4f;
+  color: var(--vzh-error, #ff4d4f);
   font-size: 13px;
+}
+
+// VEZHA-26 R4v-2: persistent status region and the notices (waiting, black screen, no picture).
+// Colours come from the theme variables, so they follow light and dark mode.
+.vnc-notice {
+  margin: 8px 0;
+  padding: 8px 12px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--vzh-text);
+  background: var(--vzh-bg-subtle);
+  border-left: 3px solid var(--vzh-accent);
+  border-radius: 2px;
+  overflow-wrap: anywhere;
+
+  p {
+    margin: 4px 0 8px;
+  }
+}
+
+.vnc-notice-warn {
+  border-left-color: #faad14;
+}
+
+.vnc-notice-error {
+  border-left-color: var(--vzh-error, #ff4d4f);
+  margin: 12px;
+}
+
+.vnc-diag {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--vzh-text-secondary);
+
+  > div {
+    display: flex;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  dt {
+    font-weight: 600;
+  }
+
+  dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 480px) {
+  .vnc-diag {
+    flex-direction: column;
+  }
+
+  .rdp-login {
+    margin: 12px auto;
+  }
 }

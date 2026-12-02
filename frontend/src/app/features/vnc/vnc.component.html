@@ -21,7 +21,20 @@
       <div class="restart-banner" role="status">{{ 'sessionRestart.banner' | translate }}</div>
     }
 
-    @if (isWindows() && rdpState() === 'connected') {
+    <!-- R4v-2: the one persistent status region (always in the DOM, so a screen reader announces
+         the text that appears in it): waiting for the first picture / the screen is black. -->
+    <div class="vnc-live" role="status" aria-live="polite" aria-atomic="true" data-testid="vnc-live">
+      @if (liveState() === 'black') {
+        <div class="vnc-notice vnc-notice-warn" data-testid="vnc-black-hint">
+          <strong>{{ 'vnc.blackTitle' | translate }}</strong>
+          {{ 'vnc.blackHint' | translate }}
+        </div>
+      } @else if (liveState() === 'waiting') {
+        <div class="vnc-notice" data-testid="vnc-waiting">{{ 'vnc.waitingForFrame' | translate }}</div>
+      }
+    </div>
+
+    @if (isRdp() && rdpState() === 'connected') {
       <div class="rdp-toolbar">
         <button nz-button nzSize="small" type="button" (click)="sendCtrlAltDel()">
           {{ 'vnc.ctrlAltDel' | translate }}
@@ -44,12 +57,31 @@
     }
 
     <nz-card class="vnc-card" #vncWrap>
-      @if (isWindows() && rdpProblem() === 'legacy') {
+      @if (frameProblem() !== 'none') {
+        <div class="vnc-notice vnc-notice-error" role="alert" data-testid="vnc-no-frame" [attr.data-problem]="frameProblem()">
+          <strong>{{ 'vnc.noFrameTitle' | translate }}</strong>
+          @switch (frameProblem()) {
+            @case ('no_frame_rdp') {
+              <p>{{ 'vnc.noFrameRdp' | translate }}</p>
+            }
+            @case ('no_frame_legacy') {
+              <p>{{ 'vnc.noFrameLegacy' | translate }}</p>
+            }
+            @default {
+              <p>{{ 'vnc.noFrameUnknown' | translate }}</p>
+            }
+          }
+          <button nz-button nzSize="small" type="button" data-testid="vnc-retry" (click)="reconnect()">
+            {{ 'vnc.reconnect' | translate }}
+          </button>
+        </div>
+      }
+      @if (isRdp() && rdpProblem() === 'legacy') {
         <div class="rdp-login rdp-agent-problem" role="alert" data-testid="rdp-agent-too-old">
           <h3>{{ 'vnc.agentTooOldTitle' | translate }}</h3>
           <p>{{ 'vnc.agentTooOld' | translate }}</p>
         </div>
-      } @else if (isWindows() && rdpState() !== 'connected') {
+      } @else if (showLogin()) {
         <form class="rdp-login" (submit)="onLoginSubmit($event)" autocomplete="on">
           <h3>{{ 'vnc.loginTitle' | translate }}</h3>
           <p class="rdp-hint">{{ 'vnc.loginHint' | translate }}</p>
@@ -70,6 +102,7 @@
             nz-input
             name="username"
             autocomplete="username"
+            [attr.aria-label]="'vnc.username' | translate"
             [placeholder]="'vnc.username' | translate"
             [value]="username()"
             (input)="onUsername($event)" />
@@ -78,6 +111,7 @@
             type="password"
             name="password"
             autocomplete="current-password"
+            [attr.aria-label]="'vnc.password' | translate"
             [placeholder]="'vnc.password' | translate"
             [value]="password()"
             (input)="onPassword($event)" />
@@ -94,9 +128,10 @@
       <canvas
         #vncCanvas
         class="vnc-canvas"
-        [class.vnc-hidden]="isWindows() && rdpState() !== 'connected'"
+        [class.vnc-hidden]="isRdp() ? rdpState() !== 'connected' : showLogin()"
         [class.vnc-stale]="awaitingFrame()"
         tabindex="0"
+        [attr.aria-label]="'vnc.canvasLabel' | translate"
         (mousemove)="onMouseMove($event)"
         (mousedown)="onMouseDown($event)"
         (mouseup)="onMouseUp($event)"
@@ -106,5 +141,41 @@
         (contextmenu)="$event.preventDefault()">
       </canvas>
     </nz-card>
+
+    <!-- R4v-2 (G4e): what support needs to read a screenshot: the path in use and where it came
+         from, the agent's version and operating system, how old the last frame is. Not a live
+         region: it ticks every second. -->
+    <dl class="vnc-diag" data-testid="vnc-diag" [attr.aria-label]="'vnc.diagTitle' | translate">
+      <div>
+        <dt>{{ 'vnc.diagPath' | translate }}</dt>
+        <dd data-testid="vnc-diag-path" [attr.data-path]="viewerPath()" [attr.data-source]="pathSource()">
+          {{ pathLabelKey() | translate }}
+          @if (pathSource() === 'detected') {
+            <span class="rdp-hint">({{ 'vnc.diagDetected' | translate }})</span>
+          }
+        </dd>
+      </div>
+      <div>
+        <dt>{{ 'vnc.diagAgent' | translate }}</dt>
+        <dd data-testid="vnc-diag-agent">{{ server()!.agentVersion || ('vnc.diagUnknown' | translate) }}</dd>
+      </div>
+      <div>
+        <dt>{{ 'vnc.diagOs' | translate }}</dt>
+        <dd data-testid="vnc-diag-os">{{ server()!.os || ('vnc.diagUnknown' | translate) }}</dd>
+      </div>
+      <div>
+        <dt>{{ 'vnc.diagFrame' | translate }}</dt>
+        <dd data-testid="vnc-diag-frame">
+          @if (lastFrameAgeS() === null) {
+            {{ 'vnc.diagNoFrame' | translate }}
+          } @else {
+            {{ lastFrameAgeS() }} {{ 'vnc.diagSecondsAgo' | translate }}, {{ framesShown() }} {{ 'vnc.diagFrames' | translate }}
+          }
+          @if (decodeErrors() > 0) {
+            <span class="rdp-error-inline" data-testid="vnc-diag-decode">{{ decodeErrors() }} {{ 'vnc.diagDecodeErrors' | translate }}</span>
+          }
+        </dd>
+      </div>
+    </dl>
   }
 </div>
