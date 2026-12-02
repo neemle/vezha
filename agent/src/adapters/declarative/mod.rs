@@ -73,6 +73,8 @@ mod pack_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
+mod qa_s3_tests;
+#[cfg(test)]
 mod qa_tests;
 #[cfg(test)]
 mod s3_tests;
