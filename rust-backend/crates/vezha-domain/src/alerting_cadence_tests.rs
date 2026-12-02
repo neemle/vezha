@@ -601,6 +601,31 @@ fn a_reconnect_keeps_the_cadence_of_a_slow_key() {
 }
 
 #[test]
+fn a_reconnect_drops_the_evidence_of_the_old_session_and_keeps_the_cadence() {
+    // found by plant 25 (the call that drops the evidence removed): the series itself must do it, not only `Cadence`
+    let mut s = Series::fresh(10);
+    for i in 0..8 {
+        lp(&mut s, 1.0, "old", 10 + i * 10);
+    }
+    assert_eq!(s.cadence.known_steps(), STEP_HISTORY);
+    lp(&mut s, 2.0, "new", 10);
+    assert_eq!(
+        s.cadence.known_steps(),
+        0,
+        "the steps of the old session are no evidence of the new one"
+    );
+    assert_eq!(s.cadence.current(), 10);
+    // a repeat or a step back inside one session is not another session: the evidence stays
+    let mut t = Series::fresh(10);
+    for i in 0..8 {
+        lp(&mut t, 1.0, "s", 10 + i * 10);
+    }
+    lp(&mut t, 1.0, "s", 80);
+    lp(&mut t, 1.0, "s", 0);
+    assert_eq!(t.cadence.known_steps(), STEP_HISTORY);
+}
+
+#[test]
 fn a_slow_key_that_becomes_a_one_second_key_is_relearned() {
     let mut s = Series::fresh(10);
     for i in 0..10 {

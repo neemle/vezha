@@ -63,7 +63,7 @@ fn alert_rule_refusal(error: AlertRuleError) -> ApiError {
 /// | --- | --- | --- |
 /// | `NotAlertable` | `0x00050026` | `metricKey is not offered for alert rules: the agent collects it less often than every second and it is not marked alertable` |
 /// | `Unknown` | `0x00050027` | `metricKey is not a metric the alert rule catalog knows` (only under a catalog that refuses unknown keys) |
-fn metric_key_refusal(refusal: KeyRefusal) -> ApiError {
+pub(crate) fn metric_key_refusal(refusal: KeyRefusal) -> ApiError {
     match refusal {
         KeyRefusal::NotAlertable(_) => ApiError::bad_request(
             0x00050026,

@@ -480,6 +480,31 @@ fn a_hold_is_recorded_as_neither_breaching_nor_clear() {
     assert!(verdicts.may_resolve(Some(id), Some(r#"{"dim_hash":"clear"}"#)));
 }
 
+#[test]
+fn the_constants_of_the_semantics_are_what_the_module_text_says() {
+    // found by plant 54 (the size bound doubled): the other tests are written against the constants themselves
+    assert_eq!(THRESHOLD_LIMIT, 1.0e15);
+    assert_eq!(NO_DATA_MIN_SECONDS, 30);
+    assert_eq!(NO_DATA_MAX_SECONDS, 600);
+    assert_eq!(NO_DATA_MIN_CADENCES, 3);
+    assert_eq!(EXTRAS_MAX_BYTES, 512);
+    // the largest text that is read and the smallest that is not, in literal sizes
+    let mut at = String::from("{\"windowSamples\":5");
+    at.push_str(&" ".repeat(512 - at.len() - 1));
+    at.push('}');
+    assert_eq!(at.len(), 512);
+    assert_eq!(
+        RuleExtras::parse(Some(&at)).map(|e| e.window_samples),
+        Ok(Some(5))
+    );
+    let over = at.replace('}', " }");
+    assert_eq!(over.len(), 513);
+    assert_eq!(
+        RuleExtras::parse(Some(&over)),
+        Err(SemanticsError::Malformed)
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // validation
 // ---------------------------------------------------------------------------------------------------------------

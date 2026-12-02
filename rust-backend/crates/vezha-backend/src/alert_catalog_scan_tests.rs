@@ -153,6 +153,31 @@ fn the_refusal_never_repeats_the_key_it_refuses() {
 }
 
 #[test]
+fn the_two_refusals_of_a_metric_key_have_their_codes_and_texts() {
+    // the second one (`Unknown`) answers only under a catalog that refuses unknown keys: no request reaches it today
+    // (found by plant 205)
+    use crate::http::alerts::metric_key_refusal;
+    use vezha_domain::alerting_catalog::KeyRefusal;
+    for class in [DefaultClass::Slow, DefaultClass::OptIn] {
+        let e = metric_key_refusal(KeyRefusal::NotAlertable(class));
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            (e.code, e.message.as_str()),
+            (NOT_ALERTABLE, NOT_ALERTABLE_TEXT)
+        );
+    }
+    let e = metric_key_refusal(KeyRefusal::Unknown);
+    assert_eq!(e.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        (e.code, e.message.as_str()),
+        (
+            0x0005_0027,
+            "metricKey is not a metric the alert rule catalog knows"
+        )
+    );
+}
+
+#[test]
 fn the_other_checks_of_a_create_run_before_the_key_is_looked_at() {
     // a bad comparator on a slow key: the comparator is the answer; a misordered pair of thresholds likewise
     let mut body = create_body("load.avg_1m");
