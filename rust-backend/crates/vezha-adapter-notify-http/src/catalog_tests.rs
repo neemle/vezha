@@ -1089,7 +1089,8 @@ fn shape_samples() -> Vec<(&'static str, &'static str, Vec<String>, Vec<String>)
                 s("+1234567890123456"),
                 s("15005550007"),
                 format!("MG{}", "0f".repeat(16)),
-                s("+15005550007 "),
+                // (a trailing space is trimmed by the validation, as every text field: not a refusal)
+                s("+1500555 0007"),
             ],
         ),
         (
