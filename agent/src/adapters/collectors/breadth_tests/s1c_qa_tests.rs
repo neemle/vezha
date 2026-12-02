@@ -332,6 +332,40 @@ fn qa_probe_f2_the_rewrite_of_agent_toml_and_host_metrics() {
     );
 }
 
+/// Integration of S1c with the rewrite of S3 (batch 5): a rewrite of `agent.toml` by `join` or `reconnect`
+/// (`AgentConfig::save_to`) keeps the operator's `[host_metrics]` table, so the opt-in metrics the operator
+/// switched on are still on after an enrolment. It holds because `host_metrics` is not a key the config struct
+/// owns (`OWN_KEYS` in `config.rs`): a change that makes it one would write it from the struct and lose it.
+#[test]
+fn the_rewrite_of_agent_toml_by_join_keeps_the_host_metrics_table_and_the_opt_ins_it_switches_on() {
+    let text = "[host_metrics]\nextra = [\"all\"]\n";
+    let before_dir = tempfile::tempdir().unwrap();
+    std::fs::write(before_dir.path().join("agent.toml"), text).unwrap();
+    let (before, problems) = host_config::read(&Store {
+        dir: before_dir.path().to_path_buf(),
+    });
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(!before.keys().is_empty(), "the table switches something on");
+
+    let mut cfg = crate::config::AgentConfig::new_for_join("https://new.example");
+    cfg.server_id = "s".into();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.toml");
+    std::fs::write(&path, text).unwrap();
+    cfg.save_to(&path).unwrap();
+    cfg.save_to(&path).unwrap(); // and a second rewrite (reconnect)
+
+    let after_text = std::fs::read_to_string(&path).unwrap();
+    let table: toml::Table = after_text.parse().unwrap();
+    assert!(table.contains_key("host_metrics"), "{after_text}");
+    assert_eq!(table["server_id"].as_str(), Some("s"), "{after_text}");
+    let (after, problems) = host_config::read(&Store {
+        dir: dir.path().to_path_buf(),
+    });
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(after.keys(), before.keys(), "{after_text}");
+}
+
 // ── the ten-second lanes ───────────────────────────────────────────────────────────────────────
 
 /// A slow lane that meets a counter that went backwards loses that one run (the rate of the interface is not
