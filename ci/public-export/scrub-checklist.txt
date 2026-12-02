@@ -25,8 +25,8 @@
 #   K01  SIGNING_PUBKEY_HEX (empty update-signing key = unsigned updates accepted)  (owner: key + release signing)
 #   O01  organisation name of the owner (release.yml XSFX_REPO)            (owner: confirm the public org)
 #   X01  mention of an internal artefact name (task.md)                    (reword the doc comment)
-C09 agent/src/adapters/declarative/net.rs:301
-C09 agent/src/adapters/declarative/net.rs:312
+C09 agent/src/adapters/declarative/net.rs:304
+C09 agent/src/adapters/declarative/net.rs:315
 C09 agent/src/adapters/declarative/security_tests.rs:317
 C09 agent/src/enrol.rs:629
 C09 agent/src/enrol.rs:714
@@ -173,10 +173,10 @@ I05T agent/src/grpc/client.rs:684
 K01 agent/src/upgrade/tests/scope.rs:6
 M01 CONTRIBUTING.md:17
 M01 agent/src/adapters/declarative/binding_tests.rs:141
-M01 agent/src/adapters/declarative/net.rs:301
-M01 agent/src/adapters/declarative/net.rs:302
-M01 agent/src/adapters/declarative/net.rs:303
-M01 agent/src/adapters/declarative/net.rs:312
+M01 agent/src/adapters/declarative/net.rs:304
+M01 agent/src/adapters/declarative/net.rs:305
+M01 agent/src/adapters/declarative/net.rs:306
+M01 agent/src/adapters/declarative/net.rs:315
 M01 agent/src/enrol.rs:21
 M01 agent/src/enrol.rs:628
 M01 agent/src/enrol.rs:629
@@ -331,6 +331,7 @@ T01 agent/src/adapters/commands/upgrade.rs:27
 T01 agent/src/adapters/commands/upgrade.rs:30
 T01 agent/src/adapters/config.rs:1
 T01 agent/src/adapters/declarative/atomic.rs:1
+T01 agent/src/adapters/declarative/atomic.rs:39
 T01 agent/src/adapters/declarative/binding.rs:1
 T01 agent/src/adapters/declarative/binding_tests.rs:1
 T01 agent/src/adapters/declarative/catalog/descriptors.rs:1
@@ -341,10 +342,12 @@ T01 agent/src/adapters/declarative/definition.rs:1
 T01 agent/src/adapters/declarative/definition.rs:100
 T01 agent/src/adapters/declarative/definition_tests.rs:1
 T01 agent/src/adapters/declarative/discovery/docker.rs:1
+T01 agent/src/adapters/declarative/discovery/docker.rs:87
 T01 agent/src/adapters/declarative/discovery/mod.rs:1
 T01 agent/src/adapters/declarative/discovery/procfs.rs:1
 T01 agent/src/adapters/declarative/discovery/suggest.rs:1
-T01 agent/src/adapters/declarative/discovery/suggest.rs:163
+T01 agent/src/adapters/declarative/discovery/suggest.rs:159
+T01 agent/src/adapters/declarative/discovery/suggest.rs:186
 T01 agent/src/adapters/declarative/discovery_tests.rs:1
 T01 agent/src/adapters/declarative/emit.rs:1
 T01 agent/src/adapters/declarative/examples_tests.rs:1
@@ -358,15 +361,18 @@ T01 agent/src/adapters/declarative/mod.rs:1
 T01 agent/src/adapters/declarative/naming.rs:1
 T01 agent/src/adapters/declarative/naming.rs:49
 T01 agent/src/adapters/declarative/net.rs:1
+T01 agent/src/adapters/declarative/net.rs:214
 T01 agent/src/adapters/declarative/openmetrics.rs:1
 T01 agent/src/adapters/declarative/pack/format.rs:1
 T01 agent/src/adapters/declarative/pack/mod.rs:1
 T01 agent/src/adapters/declarative/pack/policy.rs:1
 T01 agent/src/adapters/declarative/pack/store.rs:1
+T01 agent/src/adapters/declarative/pack/store.rs:94
 T01 agent/src/adapters/declarative/pack_fuzz_tests.rs:1
 T01 agent/src/adapters/declarative/pack_tests.rs:1
 T01 agent/src/adapters/declarative/pattern.rs:1
 T01 agent/src/adapters/declarative/probe_tests.rs:1
+T01 agent/src/adapters/declarative/qa_s3_tests.rs:1
 T01 agent/src/adapters/declarative/qa_tests.rs:1
 T01 agent/src/adapters/declarative/s3_tests.rs:1
 T01 agent/src/adapters/declarative/scrape_tests.rs:1
@@ -376,6 +382,7 @@ T01 agent/src/adapters/declarative/sources/http_json.rs:1
 T01 agent/src/adapters/declarative/sources/log_parse.rs:1
 T01 agent/src/adapters/declarative/sources/mod.rs:1
 T01 agent/src/adapters/declarative/sources/probe.rs:1
+T01 agent/src/adapters/declarative/sources/probe.rs:398
 T01 agent/src/adapters/declarative/sources/regex_metric.rs:1
 T01 agent/src/adapters/declarative/sources/scrape.rs:1
 T01 agent/src/adapters/declarative/sources/statsd.rs:1
