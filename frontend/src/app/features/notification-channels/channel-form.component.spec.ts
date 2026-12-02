@@ -333,6 +333,17 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       http.expectNone(() => true);
     });
 
+    it('cancel of an EDIT closes with nothing too (not with the channel: the page would take that as a save)', async () => {
+      await open(apiChannel('webhook'));
+      field('secret')!.querySelector<HTMLButtonElement>('[data-testid="channel-secret-replace"]')!.click();
+      await settle();
+      await typeInto(input('secret')!, CANARY + CANARY);
+      await click('channel-form-cancel');
+      expect(ref.close).toHaveBeenCalledTimes(1);
+      expect(ref.close).toHaveBeenCalledWith(null);
+      http.expectNone(() => true);
+    });
+
     it('forgets the typed secret when the dialog is destroyed', async () => {
       await open();
       await pick('webhook');

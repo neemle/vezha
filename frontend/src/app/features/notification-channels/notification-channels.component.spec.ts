@@ -167,7 +167,11 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
     });
 
     it('Viewer: sees only a message, and no request but the role is made', async () => {
-      await boot(VIEWER);
+      await create();
+      fixture.detectChanges();
+      http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(VIEWER);
+      await settle();
+      // not the list, not the members, not a log: nothing (a Viewer would only get the 403)
       http.expectNone(() => true);
       expect(q('channels-role-refused')?.textContent).toContain('managed by the Owners, Admins and Managers');
       expect(q('channels-add')).toBeNull();

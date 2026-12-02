@@ -251,6 +251,8 @@ describe('the role rules are pinned to the backend contract', () => {
     expect(mayModifyChannel(me('Manager'), false, 'other', 'me')).toBe(false);
     expect(mayModifyChannel(me('Manager'), false, null, 'me')).toBe(false);
     expect(mayModifyChannel(me('Manager'), false, 'me', null)).toBe(false);
+    // nobody is nobody: a channel with no creator is not "created by" a caller with no id
+    expect(mayModifyChannel(me('Manager'), false, null, null)).toBe(false);
     expect(CONTRACT_ROLE_PARAGRAPH).toContain('a channel whose creator\'s account is gone (`createdBy` null) is changed by an Admin or above only');
   });
 
