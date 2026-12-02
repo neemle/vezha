@@ -1,11 +1,11 @@
-#
-#   bash scripts/ci/export-standalone.sh --update-manifest
-# CODEOWNERS-style: changes to this file need the review of the repository owner (the publication decision).
 # Golden list of the files the public export publishes (VEZHA-59 QA Q2/Q4): one path per line, sorted (LC_ALL=C).
-# Regenerate (never edit by hand, never to make a red check green without reading the diff):
-# THIS file in the same commit: that edit is the review point of what leaves the private repository.
-# and fails on ANY difference. A file that starts to be published, or stops being published, therefore needs an edit of
 # scripts/ci/export-standalone.sh compares the file list of the export (allow-list + overlay) with this file in step 2
+# and fails on ANY difference. A file that starts to be published, or stops being published, therefore needs an edit of
+# THIS file in the same commit: that edit is the review point of what leaves the private repository.
+#
+# CODEOWNERS-style: changes to this file need the review of the repository owner (the publication decision).
+# Regenerate (never edit by hand, never to make a red check green without reading the diff):
+#   bash scripts/ci/export-standalone.sh --update-manifest
 .gitattributes
 .github/CODEOWNERS
 .github/ISSUE_TEMPLATE/bug_report.yml
@@ -87,6 +87,7 @@ agent/src/adapters/declarative/net.rs
 agent/src/adapters/declarative/openmetrics.rs
 agent/src/adapters/declarative/pattern.rs
 agent/src/adapters/declarative/probe_tests.rs
+agent/src/adapters/declarative/qa_tests.rs
 agent/src/adapters/declarative/scrape_tests.rs
 agent/src/adapters/declarative/security_tests.rs
 agent/src/adapters/declarative/sources/file_parse.rs
