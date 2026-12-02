@@ -31,6 +31,11 @@
 #      outside it names `declarative` but adapters/mod.rs (the module list) and grpc/stream.rs (the one composition call, rule 4), so no command
 #      handler, no other adapter and no message of the backend can start a collector or give it a target: a target comes from the operator's
 #      local configuration, which only the engine reads.
+#      (S4a, 3i) the declarative engine STARTS NO PROGRAM: no production file of adapters/declarative (any depth; the test files, tests.rs,
+#      *_tests.rs and testkit.rs, are exempt) names `std::process`, `tokio::process` or `async_std::process` (also inside a brace import),
+#      `process::Command`, `Command::new`, `CommandExt`, the C library's `system`, `fork`, `vfork`, `exec*`, `posix_spawn*` and `popen`
+#      (`libc::` or `nix::`), or declares an `extern "C"` block (which could declare them itself). A definition has no `exec` kind (the schema
+#      refuses it) and no source of the engine writes anything but bytes to a socket; this rule keeps the code from growing one.
 #   4. grpc/stream.rs (production text: everything outside `#[cfg(test)] mod NAME;` declarations; an inline `#[cfg(test)]` item is
 #      refused, the tests live in stream/*.rs) does not call the command families, the collectors or the subsystems behind them: no
 #      `crate::process`, `crate::integrity`, `crate::terminal`, `crate::vnc`, `crate::upgrade`, no `crate::metrics` at all (S1: the
@@ -333,6 +338,21 @@ while IFS= read -r f; do
     "$src/adapters/declarative/pack/"* | "$src/adapters/declarative/catalog/"* | "$src/adapters/declarative/discovery/"*)
       has '(^|[^A-Za-z_0-9])CollectorRegistry([^A-Za-z_0-9]|$)|crate::ports::registry|ports::registry' "$text" && report "$rel names the collector registry (rule 3h: a pack, the catalog and the discovery cannot reach the registry that enables collectors)" ;;
   esac
+done < <(find -L "$src/adapters/declarative" \( -type f -o -type l \) -name '*.rs' | sort)
+
+# 3i. (VEZHA-208 S4a) the declarative engine starts no program. The S3 handover said "refuse any exec source before adding one": the schema
+# has no such kind (a definition that names `exec`, `command`, `shell` or `script` as a kind is refused by deny_unknown_fields and the closed
+# kind list, tested in s4a_tests.rs and in the pack policy), and this rule is the second line: no production file of adapters/declarative may
+# name a process API at all, so no later source can run a command without this check going red first. The text is the comment-and-string-free
+# flat text of the file (code_of, flat), so a path in a message or a comment explaining the rule is not a use; the test files are exempt (they
+# start `openssl` for a TLS fixture and the like). Only adapters/declarative is covered: the command handlers of adapters/commands are the
+# agent's remote operations (docker, services) and call programs on purpose.
+while IFS= read -r f; do
+  case "${f##*/}" in tests.rs | *_tests.rs | testkit.rs) continue ;; esac
+  rel=${f#"$root"/}
+  text=$(code_of "$f" | flat)
+  has '(^|[^A-Za-z_0-9])(std|tokio|async_std)::process([^A-Za-z_0-9]|$)|(std|tokio|async_std)::\{([^}]*[^A-Za-z_0-9])?process([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])process::Command|(^|[^A-Za-z_0-9:])Command::new|(^|[^A-Za-z_0-9])CommandExt([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])(libc|nix)::(unistd::)?(system|fork|vfork|exec[a-z]*|posix_spawn[a-z]*|popen)([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])nix::unistd::\{([^}]*[^A-Za-z_0-9])?(fork|exec[a-z]*)([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])extern[[:space:]]+""' "$text" \
+    && report "$rel names a process API or declares an extern block (rule 3i: the declarative engine starts no program: no std::process, tokio::process, Command::new, exec*, fork, system, popen, posix_spawn, extern \"C\")"
 done < <(find -L "$src/adapters/declarative" \( -type f -o -type l \) -name '*.rs' | sort)
 
 # 4. grpc/stream.rs

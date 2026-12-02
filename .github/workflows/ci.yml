@@ -246,6 +246,12 @@ jobs:
         timeout-minutes: 30
         run: bash scripts/ci/test-agent-ports.sh rules_3f_3g
 
+      # VEZHA-208 S4a: rule 3i (the declarative engine starts no program) has a group of its own, so the S3 group above does not grow: 45 cases
+      # (the limit is set from the CPU seconds measured in rust-backend/TESTING.md, `## VEZHA-208 S4a`, at the 3x rule).
+      - name: Agent ports guard self-test, rule 3i
+        timeout-minutes: 20
+        run: bash scripts/ci/test-agent-ports.sh rules_3i
+
       # VEZHA-208 S7a: the self-test of the HTTP notification adapter's dependency and safety guard (167 planted cases; item 15 of check-ci-guards.sh
       # holds the step). 8 minutes: the 167 cases measured 103 CPU seconds (user 64 + sys 39, 114 s wall) on a loaded builder (rust-backend/TESTING.md,
       # VEZHA-208 S7a), so the limit is 4.7x, above the 3x rule (5 minutes would have been 2.9x).
