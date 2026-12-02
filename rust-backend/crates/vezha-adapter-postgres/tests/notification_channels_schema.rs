@@ -15,27 +15,39 @@ use uuid::Uuid;
 /// The text of the S7b-1 down migration (the whole of the channel storage) and of the S7b-2 down migration (cluster-owned channels).
 const DOWN_SQL: &str = include_str!("../sql/notification-channels-s7b-down.sql");
 const DOWN2_SQL: &str = include_str!("../sql/notification-channels-s7b2-down.sql");
+/// The S7d-1 down migration (the index of the cluster-wide delivery history): it goes first, because it was added last.
+const DOWN3_SQL: &str = include_str!("../sql/notification-deliveries-s7d1-down.sql");
 
-/// The first line of the S7b-1 block of the baseline, the first line of the S7b-2 block that follows it, and the last line of that one
-/// (the index of the per-cluster count of the log).
+/// The first line of the S7b-1 block of the baseline, the first line of the S7b-2 block that follows it, the first line of the S7d-1 block
+/// that follows that one, and the last line of the S7d-1 block (the index of the cluster-wide history of the log; since S7d-1 the three
+/// blocks are one piece and the last line is the end of the third; the S7b-2 block ends with the index of the per-cluster count).
 const BLOCK_START: &str = "-- VEZHA-208 S7b-1: storage of the channels of a CLUSTER";
 const BLOCK2_START: &str = "-- VEZHA-208 S7b-2: the channels of a cluster are the CLUSTER's";
+const BLOCK3_START: &str = "-- VEZHA-208 S7d-1: the cluster-wide delivery history";
 const BLOCK_END: &str =
-    "ON notification_deliveries (cluster_id, origin, created_at) WHERE cluster_id IS NOT NULL;\n";
+    "ON notification_deliveries (channel_id, cluster_id, id DESC) WHERE cluster_id IS NOT NULL;\n";
 
-/// The baseline of the release BEFORE S7b-1: the baseline text with the S7b-1 and the S7b-2 blocks (one piece) cut out.
+/// The baseline of the release BEFORE S7b-1: the baseline text with the S7b-1, S7b-2 and S7d-1 blocks (one piece) cut out.
 fn baseline_before() -> String {
     let sql = baseline_schema_sql();
     let start = sql.find(BLOCK_START).expect("the S7b-1 block starts");
-    let end = sql.rfind(BLOCK_END).expect("the S7b-2 block ends") + BLOCK_END.len();
+    let end = sql.rfind(BLOCK_END).expect("the S7d-1 block ends") + BLOCK_END.len();
     format!("{}{}", &sql[..start], &sql[end..])
 }
 
-/// The baseline of the S7b-1 release (before S7b-2): the baseline text with the S7b-2 block cut out.
+/// The baseline of the S7b-1 release (before S7b-2): the baseline text with the S7b-2 and S7d-1 blocks cut out.
 fn baseline_s7b1() -> String {
     let sql = baseline_schema_sql();
     let start = sql.find(BLOCK2_START).expect("the S7b-2 block starts");
-    let end = sql.rfind(BLOCK_END).expect("the S7b-2 block ends") + BLOCK_END.len();
+    let end = sql.rfind(BLOCK_END).expect("the S7d-1 block ends") + BLOCK_END.len();
+    format!("{}{}", &sql[..start], &sql[end..])
+}
+
+/// The baseline of the S7b-2 release (before S7d-1): the baseline text with the S7d-1 block cut out.
+fn baseline_s7b2() -> String {
+    let sql = baseline_schema_sql();
+    let start = sql.find(BLOCK3_START).expect("the S7d-1 block starts");
+    let end = sql.rfind(BLOCK_END).expect("the S7d-1 block ends") + BLOCK_END.len();
     format!("{}{}", &sql[..start], &sql[end..])
 }
 
@@ -460,7 +472,8 @@ async fn the_new_columns_and_the_log_refuse_what_they_must_and_cascade_where_the
     .await;
     assert_eq!(
         indexes,
-        "idx_notification_channels_cluster,idx_notification_deliveries_channel,idx_notification_deliveries_channel_origin_time,idx_notification_deliveries_cluster_origin_time,idx_notification_deliveries_created"
+        // S7d-1 added `idx_notification_deliveries_channel_cluster` and `idx_notification_deliveries_cluster_id` to the list
+        "idx_notification_channels_cluster,idx_notification_deliveries_channel,idx_notification_deliveries_channel_cluster,idx_notification_deliveries_channel_origin_time,idx_notification_deliveries_cluster_id,idx_notification_deliveries_cluster_origin_time,idx_notification_deliveries_created"
     );
 
     // cascades: the channel goes with its cluster and (as the legacy rows always did) with its user; the log has no foreign key
@@ -587,6 +600,168 @@ fn the_s7b1_baseline_is_the_baseline_minus_exactly_the_s7b_2_block() {
 }
 
 #[test]
+fn the_s7b2_baseline_is_the_baseline_minus_exactly_the_s7d_1_block() {
+    let s7b2 = baseline_s7b2();
+    let after = baseline_schema_sql();
+    assert!(after.len() > s7b2.len() + 300, "the block is substantial");
+    assert!(s7b2.contains("idx_notification_deliveries_cluster_origin_time"));
+    assert!(!s7b2.contains("idx_notification_deliveries_cluster_id"));
+    assert!(after.contains("idx_notification_deliveries_cluster_id"));
+    // S7d-1 follows S7b-2 as one piece, and what follows it follows the cut text
+    assert!(s7b2.contains(
+        "ON notification_deliveries (cluster_id, origin, created_at) WHERE cluster_id IS NOT NULL;\n\n\n-- VEZHA-201: the verification mails"
+    ));
+    // the three blocks are one piece: cutting the S7b-2 block from the S7b-1 release text and the S7d-1 block from the S7b-2 text agree
+    assert!(baseline_s7b1().len() < s7b2.len());
+}
+
+#[test]
+fn the_s7d1_down_script_is_one_transaction_that_drops_only_the_two_indexes_s7d1_added() {
+    assert!(DOWN3_SQL.contains("\nBEGIN;") && DOWN3_SQL.trim_end().ends_with("COMMIT;"));
+    assert!(DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_cluster_id;"));
+    assert!(DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_channel_cluster;"));
+    let statements: String = DOWN3_SQL
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "DELETE",
+        "DROP TABLE",
+        "DROP COLUMN",
+        "TRUNCATE",
+        "UPDATE",
+        "ALTER",
+        "DROP CONSTRAINT",
+    ] {
+        assert!(
+            !statements.contains(forbidden),
+            "the S7d-1 down script must not contain `{forbidden}`"
+        );
+    }
+    // it touches no index the earlier blocks added
+    for kept in [
+        "idx_notification_deliveries_cluster_origin_time",
+        "idx_notification_deliveries_channel",
+        "idx_notification_deliveries_created",
+    ] {
+        // (an exact statement: `idx_notification_deliveries_channel_cluster` has the name of an earlier index as its prefix)
+        assert!(
+            !statements.contains(&format!("{kept};")),
+            "the S7d-1 down script touches {kept}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_s7d1_migration_adds_one_index_is_idempotent_goes_down_and_touches_no_row() {
+    let _ = NEEDS_DATABASE;
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+
+    // the S7b-2 release, with a legacy row, a cluster channel and log rows in it
+    exec(&mut conn, &baseline_s7b2()).await;
+    exec(&mut conn, LEGACY_ROWS).await;
+    exec(
+        &mut conn,
+        "INSERT INTO notification_channels (id, user_id, type, config_json, cluster_id, kind, secrets_sealed, created_by) VALUES \
+           ('00000000-0000-0000-0000-000000000f01', NULL, 'slack', '{}', '00000000-0000-0000-0000-0000000000c1', 'slack', '{}', '00000000-0000-0000-0000-0000000000a1'); \
+         INSERT INTO notification_deliveries (channel_id, cluster_id, message_id, dedupe_key, severity, origin, attempt, outcome, retryable, latency_ms) \
+           SELECT '00000000-0000-0000-0000-000000000f01', CASE WHEN g % 3 = 0 THEN NULL ELSE '00000000-0000-0000-0000-0000000000c1'::uuid END, \
+                  gen_random_uuid(), 'k', 'warning', 'alert', 1, 'delivered', false, 3 FROM generate_series(1, 30) g;",
+    )
+    .await;
+    let s7b2_shape = shape(&mut conn).await;
+    let legacy_before = legacy_rows(&mut conn).await;
+    let log_before = text(
+        &mut conn,
+        "SELECT string_agg(id::text || cluster_id::text, ',' ORDER BY id) AS text FROM notification_deliveries",
+    )
+    .await;
+    assert!(!s7b2_shape.contains("idx_notification_deliveries_cluster_id"));
+
+    // UP: the whole baseline, as every service applies it at start: one index more and nothing else
+    exec(&mut conn, &start_of_a_service()).await;
+    let s7d1_shape = shape(&mut conn).await;
+    let added: Vec<&str> = s7d1_shape
+        .lines()
+        .filter(|line| !s7b2_shape.lines().any(|old| old == *line))
+        .collect();
+    assert_eq!(
+        added.len(),
+        2,
+        "exactly two catalogue lines are new: {added:?}"
+    );
+    assert!(
+        added
+            .iter()
+            .any(|l| l.contains("idx_notification_deliveries_cluster_id ")
+                && l.contains("(cluster_id, id DESC)")
+                && l.contains("WHERE (cluster_id IS NOT NULL)")),
+        "{added:?}"
+    );
+    assert!(
+        added
+            .iter()
+            .any(|l| l.contains("idx_notification_deliveries_channel_cluster")
+                && l.contains("(channel_id, cluster_id, id DESC)")
+                && l.contains("WHERE (cluster_id IS NOT NULL)")),
+        "{added:?}"
+    );
+    assert_eq!(s7b2_shape.lines().count() + 2, s7d1_shape.lines().count());
+    assert_eq!(
+        legacy_rows(&mut conn).await,
+        legacy_before,
+        "no legacy row changed"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT string_agg(id::text || cluster_id::text, ',' ORDER BY id) AS text FROM notification_deliveries",
+        )
+        .await,
+        log_before,
+        "no log row changed"
+    );
+    // idempotent
+    exec(&mut conn, &start_of_a_service()).await;
+    assert_eq!(
+        shape(&mut conn).await,
+        s7d1_shape,
+        "the migration is idempotent"
+    );
+
+    // DOWN: the S7b-2 shape again, every row where it was; twice is harmless; UP again gives the same shape
+    exec(&mut conn, DOWN3_SQL).await;
+    assert_eq!(
+        shape(&mut conn).await,
+        s7b2_shape,
+        "after the S7d-1 down migration the shape is the S7b-2 one"
+    );
+    exec(&mut conn, DOWN3_SQL).await;
+    assert_eq!(shape(&mut conn).await, s7b2_shape);
+    assert_eq!(legacy_rows(&mut conn).await, legacy_before);
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT count(*)::text AS text FROM notification_deliveries"
+        )
+        .await,
+        "30"
+    );
+    exec(&mut conn, &start_of_a_service()).await;
+    assert_eq!(
+        shape(&mut conn).await,
+        s7d1_shape,
+        "down then up gives the same shape as up"
+    );
+
+    drop(conn);
+    drop_database(&name, &admin_url).await;
+}
+
+#[test]
 fn the_s7b2_down_script_is_one_transaction_that_deletes_nothing_and_removes_only_what_s7b2_added() {
     assert!(DOWN2_SQL.contains("\nBEGIN;") && DOWN2_SQL.trim_end().ends_with("COMMIT;"));
     for wanted in [
@@ -700,11 +875,12 @@ async fn the_s7b2_migration_makes_channels_cluster_owned_and_goes_down_without_l
     );
 
     // DOWN (S7b-2 only): every cluster channel has a user again, nothing is deleted, the shape is the S7b-1 one
+    exec(&mut conn, DOWN3_SQL).await;
     exec(&mut conn, DOWN2_SQL).await;
     assert_eq!(
         shape(&mut conn).await,
         s7b1_shape,
-        "after the S7b-2 down migration the shape is the S7b-1 one"
+        "after the S7d-1 and S7b-2 down migrations the shape is the S7b-1 one"
     );
     assert_eq!(legacy_channel_rows(&mut conn).await, legacy_before);
     assert_eq!(
@@ -718,6 +894,7 @@ async fn the_s7b2_migration_makes_channels_cluster_owned_and_goes_down_without_l
         "a channel gets its creator back, and the channel whose creator is gone gets its cluster's owner"
     );
     // DOWN twice is harmless
+    exec(&mut conn, DOWN3_SQL).await;
     exec(&mut conn, DOWN2_SQL).await;
     assert_eq!(shape(&mut conn).await, s7b1_shape);
 
@@ -826,6 +1003,7 @@ async fn qa_the_s7b2_migration_survives_a_row_whose_updater_account_is_gone_and_
 
     // every order of the two down scripts and the up, three times round: the shape and the legacy rows are always the expected ones
     for round in 0..3 {
+        exec(&mut conn, DOWN3_SQL).await;
         exec(&mut conn, DOWN2_SQL).await;
         assert_eq!(
             shape(&mut conn).await,

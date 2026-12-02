@@ -35,6 +35,7 @@ pub use config::{
     ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string,
     refuse_tls_requirement_in, resolve_max_size,
 };
+pub use deliveries::{cluster_page_statement, last_per_channel_statement};
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits};

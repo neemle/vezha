@@ -9,6 +9,8 @@
 //! | `count_since` | `SELECT count(*) .. WHERE cluster_id = $1 AND channel_id = $2 AND origin = $3 AND created_at >= $4` |
 //! | `count_cluster_since` | `SELECT count(*) .. WHERE cluster_id = $1 AND origin = $2 AND created_at >= $3` (every channel of the cluster, the deleted ones included: `idx_notification_deliveries_cluster_origin_time`) |
 //! | `prune` | `DELETE .. WHERE id IN (SELECT id .. WHERE created_at < $1 ORDER BY created_at, id LIMIT $2)`: strictly before, oldest first, at most the limit |
+//! | `last_per_channel` | ONE statement: `.. WHERE id IN (SELECT (SELECT max(n.id) .. WHERE n.channel_id = c.id AND n.cluster_id = $1) FROM notification_channels c WHERE c.cluster_id = $1 AND c.kind IS NOT NULL)` (VEZHA-208 S7d-1; the query builder, an alias for the inner read): one index probe per channel of the cluster, at most 50 |
+//! | `list_cluster` | `.. WHERE cluster_id = $1 [AND channel_id = $2] [AND id < $3 \| id > $3] ORDER BY id DESC (ASC after a cursor, turned over) LIMIT $4` by `idx_notification_deliveries_cluster_id`, or `idx_notification_deliveries_channel` for one channel (S7d-1) |
 //!
 //! The bounds are applied AGAIN here, at the boundary, whatever the caller did: the dedupe key is cut to 200 characters, the error text
 //! goes through [`vezha_application::delivery_log::safe_error_text`] (control characters out, an address replaced, 200 bytes), the status
@@ -19,9 +21,11 @@ use diesel::prelude::*;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use time::OffsetDateTime;
 use uuid::Uuid;
+use vezha_application::channel_repo::MAX_CHANNELS_PER_CLUSTER;
 use vezha_application::delivery_log::{MAX_LIST_LIMIT, clip_dedupe_key, safe_error_text};
 use vezha_application::{
-    DeliveryLog, DeliveryOrigin, DeliveryRecord, NewDelivery, RepoError as PortError, Severity,
+    DeliveryLog, DeliveryOrigin, DeliveryRecord, LogCursor, NewDelivery, RepoError as PortError,
+    Severity,
 };
 use vezha_domain::datetime::{self, Timestamp};
 
@@ -30,7 +34,7 @@ use crate::channels::PgChannels;
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::pool::Conn;
-use crate::schema::notification_deliveries;
+use crate::schema::{notification_channels, notification_deliveries};
 use crate::tx::{TxOptions, set_local_timeouts};
 
 /// A stored row as the database returns it.
@@ -178,6 +182,24 @@ impl DeliveryLog for PgChannels {
         let result = prune_rows(&mut conn, before, limit).await;
         finish(conn, result)
     }
+
+    async fn last_per_channel(&self, cluster: Uuid) -> Result<Vec<DeliveryRecord>, PortError> {
+        let mut conn = checkout(&self.pool).await?;
+        let result = last_rows(&mut conn, cluster).await;
+        finish(conn, result)
+    }
+
+    async fn list_cluster(
+        &self,
+        cluster: Uuid,
+        channel: Option<Uuid>,
+        cursor: LogCursor,
+        limit: u32,
+    ) -> Result<Vec<DeliveryRecord>, PortError> {
+        let mut conn = checkout(&self.pool).await?;
+        let result = list_cluster_rows(&mut conn, cluster, channel, cursor, limit).await;
+        finish(conn, result)
+    }
 }
 
 async fn append_row(conn: &mut Conn, entry: &NewDelivery) -> Result<i64, RepoError> {
@@ -244,6 +266,174 @@ async fn list_rows(
                 .select(DeliveryRow::as_select())
                 .load(tx)
                 .await?)
+        })
+        .await?;
+    rows.into_iter().map(DeliveryRow::into_port).collect()
+}
+
+diesel::alias!(notification_deliveries as newest_delivery: NewestDelivery);
+
+/// The query of `last_per_channel` (a macro: its type, with the alias and the subselects, cannot be named, and the statement text for the
+/// plan tests must come from the very same builder as the repository's call).
+macro_rules! last_per_channel_query {
+    ($cluster:expr) => {{
+        let cluster: Uuid = $cluster;
+        let newest_id = newest_delivery
+            .filter(
+                newest_delivery
+                    .field(notification_deliveries::channel_id)
+                    .eq(notification_channels::id),
+            )
+            .filter(
+                newest_delivery
+                    .field(notification_deliveries::cluster_id)
+                    .eq(cluster),
+            )
+            .select(diesel::dsl::max(
+                newest_delivery.field(notification_deliveries::id),
+            ))
+            .single_value();
+        let newest_of_each_channel = notification_channels::table
+            .filter(notification_channels::cluster_id.eq(cluster))
+            .filter(notification_channels::kind.is_not_null())
+            .select(newest_id);
+        notification_deliveries::table
+            .filter(
+                notification_deliveries::id
+                    .nullable()
+                    .eq_any(newest_of_each_channel),
+            )
+            // belt and braces: whatever the subselect did, only this cluster's rows
+            .filter(notification_deliveries::cluster_id.eq(cluster))
+            .limit(i64::try_from(MAX_CHANNELS_PER_CLUSTER).unwrap_or(50))
+            .select(DeliveryRow::as_select())
+    }};
+}
+
+/// The newest row of each cluster channel of `cluster`, in ONE statement (VEZHA-208 S7d-1):
+///
+/// ```sql
+/// SELECT d.* FROM notification_deliveries d
+///  WHERE d.id IN (SELECT (SELECT max(n.id) FROM notification_deliveries n
+///                          WHERE n.channel_id = c.id AND n.cluster_id = $1)
+///                   FROM notification_channels c WHERE c.cluster_id = $1 AND c.kind IS NOT NULL)
+/// ```
+///
+/// The driver is the cluster's channels (at most 50 rows); for each, `max(id)` over its rows is one backward probe of
+/// `idx_notification_deliveries_channel_cluster (channel_id, cluster_id, id DESC)` (the planner's min/max rewrite: the first entry of the
+/// channel and the cluster, whatever other clusters wrote under the channel's id), and the outer `IN` is at most fifty primary-key lookups. The cost does not grow with the size of the table. Written with
+/// the query builder (an alias of the table for the inner read), not as text: no raw SQL.
+async fn last_rows(conn: &mut Conn, cluster: Uuid) -> Result<Vec<DeliveryRecord>, RepoError> {
+    let rows = conn
+        .transaction::<Vec<DeliveryRow>, RepoError, _>(async |tx: &mut AsyncPgConnection| {
+            set_local_timeouts(tx, TxOptions::default()).await?;
+            Ok(last_per_channel_query!(cluster).load(tx).await?)
+        })
+        .await?;
+    rows.into_iter().map(DeliveryRow::into_port).collect()
+}
+
+/// The statement of `last_per_channel` for `cluster`, as text with its bound values (`SELECT .. -- binds: [..]`), for the query-plan tests
+/// of the database tier (they run `EXPLAIN` on exactly what the repository runs). Nothing in production calls it.
+#[doc(hidden)]
+pub fn last_per_channel_statement(cluster: Uuid) -> String {
+    diesel::debug_query::<diesel::pg::Pg, _>(&last_per_channel_query!(cluster)).to_string()
+}
+
+/// The statement of one page of the cluster-wide history, as text with its bound values (see [`last_per_channel_statement`]).
+#[doc(hidden)]
+pub fn cluster_page_statement(
+    cluster: Uuid,
+    channel: Option<Uuid>,
+    cursor: LogCursor,
+    limit: u32,
+) -> String {
+    diesel::debug_query::<diesel::pg::Pg, _>(&cluster_page_query(cluster, channel, cursor, limit))
+        .to_string()
+}
+
+/// The page of the cluster-wide history: one cluster, optionally one channel, a keyset cursor, newest first (a page after a cursor is read
+/// in ascending order and the caller turns it over).
+///
+/// **Why the cluster is a range and the order starts with it.** The table is shared by every cluster. For `WHERE cluster_id = $1 ORDER BY
+/// id DESC LIMIT n` the planner can walk the PRIMARY KEY backwards and filter, and it does when the cluster's rows are a fair share of the
+/// table, because it assumes they are spread evenly; for a cluster whose rows are all OLD (it stopped alerting) that walk crosses every
+/// newer row of every other cluster (8 630 blocks and 199 ms at 510 000 rows in the plan test, growing with the table). Written as
+/// `cluster_id >= $1 AND cluster_id <= $1 ORDER BY cluster_id ASC, id DESC` (the same rows: the range is one value), no index but
+/// `idx_notification_deliveries_cluster_id (cluster_id, id DESC)` gives that order without a sort, so the page is a range scan of `n`
+/// entries of that index whatever the table holds (a page after a cursor orders by `cluster_id DESC, id ASC`: the same index read
+/// backwards). With a channel the planner is left to choose: `idx_notification_deliveries_channel` when the channel's rows are few, the
+/// cluster index when they are many.
+fn cluster_page_query(
+    cluster: Uuid,
+    channel: Option<Uuid>,
+    cursor: LogCursor,
+    limit: u32,
+) -> notification_deliveries::BoxedQuery<'static, diesel::pg::Pg> {
+    let limit = i64::from(limit.clamp(1, MAX_LIST_LIMIT));
+    if let Some(channel) = channel {
+        let query = notification_deliveries::table
+            .filter(notification_deliveries::cluster_id.eq(cluster))
+            .filter(notification_deliveries::channel_id.eq(channel))
+            .into_boxed();
+        return match cursor {
+            LogCursor::Newest => query.order(notification_deliveries::id.desc()),
+            LogCursor::Before(id) => query
+                .filter(notification_deliveries::id.lt(id))
+                .order(notification_deliveries::id.desc()),
+            LogCursor::After(id) => query
+                .filter(notification_deliveries::id.gt(id))
+                .order(notification_deliveries::id.asc()),
+        }
+        .limit(limit);
+    }
+    let query = notification_deliveries::table
+        .filter(notification_deliveries::cluster_id.ge(cluster))
+        .filter(notification_deliveries::cluster_id.le(cluster))
+        .into_boxed();
+    match cursor {
+        LogCursor::Newest => query.order((
+            notification_deliveries::cluster_id.asc(),
+            notification_deliveries::id.desc(),
+        )),
+        LogCursor::Before(id) => query
+            .filter(notification_deliveries::id.lt(id))
+            .order((
+                notification_deliveries::cluster_id.asc(),
+                notification_deliveries::id.desc(),
+            )),
+        LogCursor::After(id) => query
+            .filter(notification_deliveries::id.gt(id))
+            .order((
+                notification_deliveries::cluster_id.desc(),
+                notification_deliveries::id.asc(),
+            )),
+    }
+    .limit(limit)
+}
+
+/// A page of the cluster-wide history: `WHERE cluster_id = $1 [AND channel_id = $2] [AND id < $3 | id > $3] ORDER BY id DESC (ASC for a
+/// page after a cursor, answered newest first) LIMIT $4`, by `idx_notification_deliveries_cluster_id` (the cluster's rows, newest first)
+/// or, for one channel, `idx_notification_deliveries_channel`.
+async fn list_cluster_rows(
+    conn: &mut Conn,
+    cluster: Uuid,
+    channel: Option<Uuid>,
+    cursor: LogCursor,
+    limit: u32,
+) -> Result<Vec<DeliveryRecord>, RepoError> {
+    let rows = conn
+        .transaction::<Vec<DeliveryRow>, RepoError, _>(async |tx: &mut AsyncPgConnection| {
+            set_local_timeouts(tx, TxOptions::default()).await?;
+            let newer_page = matches!(cursor, LogCursor::After(_));
+            let mut rows: Vec<DeliveryRow> = cluster_page_query(cluster, channel, cursor, limit)
+                .load(tx)
+                .await?;
+            if newer_page {
+                // the rows right after the cursor, answered newest first like every other page
+                rows.reverse();
+            }
+            Ok(rows)
         })
         .await?;
     rows.into_iter().map(DeliveryRow::into_port).collect()
