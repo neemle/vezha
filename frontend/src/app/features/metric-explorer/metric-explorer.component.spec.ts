@@ -12,26 +12,13 @@ import { HistoricalHostMetricDto, HistoricalMetricsResponse } from '../../core/m
 import { Server } from '../../core/models/server.model';
 import { MetricExplorerComponent } from './metric-explorer.component';
 import { DOWNLOAD_TEXT_FILE } from './csv-export';
+import { made } from './testing/fake-chart.testing';
 
-/** Chart.js needs a real canvas; jsdom has none, so the chart is a recorder. */
-const made = vi.hoisted(() => ({ charts: [] as { config: unknown; destroyed: boolean }[] }));
-
-vi.mock('chart.js', () => {
-  class FakeChart {
-    static register(): void {}
-    destroyed = false;
-    constructor(
-      readonly canvas: unknown,
-      readonly config: unknown,
-    ) {
-      made.charts.push(this);
-    }
-    destroy(): void {
-      this.destroyed = true;
-    }
-  }
-  return { Chart: FakeChart, Filler: {}, registerables: [] };
-});
+/**
+ * Chart.js needs a real canvas; jsdom has none, so the chart is a recorder. The recorder is one
+ * shared module (see it for why: the specs of a worker share the component's module).
+ */
+vi.mock('chart.js', async () => (await import('./testing/fake-chart.testing')).fakeChartModule);
 
 /** The file hand-off the page uses, recorded instead of starting a browser download. */
 const download = vi.fn<(fileName: string, text: string, mime?: string) => void>();

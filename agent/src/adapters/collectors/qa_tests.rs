@@ -39,7 +39,10 @@ fn qa_each_background_worker_waits_and_stops_by_its_named_constant() {
     once(process, "                DOCKER_BUDGET,\n");
     once(containers, "tokio::time::sleep(DOCKER_REFRESH)");
     once(containers, "                DOCKER_BUDGET,\n");
-    once(services, "std::thread::sleep(SERVICES_REFRESH)");
+    // (S1b: the period is a field of the collector, `SERVICES_REFRESH` its default, so a test can run
+    // the worker at a period of its own)
+    once(services, "std::thread::sleep(refresh)");
+    once(services, "Self::with_refresh(probe, SERVICES_REFRESH)");
 }
 
 /// A probe that counts how often the services were asked for.

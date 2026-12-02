@@ -1,0 +1,53 @@
+# Example collector definition (VEZHA-208 S2, engine v1): an HTTP check of a list of addresses.
+#
+# An HTTP GET of each target, with the expectation of the target (the status codes that count as up,
+# an optional pattern the body must match). The targets, with their names and expectations, are in the
+# operator's [collectors.<id>] table (see bindings.example.toml); a definition never names an address.
+# Every point carries the label `target` = the name the operator gave the target (never its address).
+#
+# Redirects are followed only within the same origin; a redirect to another host is not followed and
+# the 3xx is the answer. Budget: at least (number of targets) x (number of metrics) points, here 3 per
+# target; raise `series_budget` in the table for more than 33 targets.
+#
+# Copy this file to <config dir>/collectors/probe_http.toml; nothing runs until a table with
+# `enabled = true` names it. (A TCP-connect variant is probe_tcp.toml.)
+
+schema = 1
+id = "probe_http"                       # the keys are app.probe_http.<metric>
+name = "HTTP check"
+category = "synthetic monitoring"
+interval_secs = 30
+timeout_secs = 10
+series_budget = 100
+
+[source]
+kind = "probe"
+check = "http"
+
+[metrics.reachable]
+unit = "boolean"
+expr = "up"                             # 1 when the status (and the body, if expected) was as expected
+description = "1 when the target answered as the operator expects."
+
+[metrics.response_ms]
+unit = "ms"
+expr = "latency_ms"                     # only when the target answered
+
+[metrics.status_code]
+expr = "status_code"
+
+[[hints.charts]]
+id = "latency"
+title = "HTTP response time"
+metrics = ["response_ms"]
+unit = "ms"
+style = "line"
+
+[[hints.alerts]]
+id = "target_down"
+metric = "reachable"
+op = "lt"
+threshold = 1
+for_secs = 120
+severity = "critical"
+summary = "An HTTP target does not answer as expected."

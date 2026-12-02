@@ -46,7 +46,7 @@ const SKIP_MOUNT_PREFIXES: &[&str] = &[
     "/var/lib/docker",
 ];
 
-fn should_skip(mount: &str, fs_type: &str) -> bool {
+pub(super) fn should_skip(mount: &str, fs_type: &str) -> bool {
     if SKIP_FS_TYPES
         .iter()
         .any(|t| fs_type.eq_ignore_ascii_case(t))

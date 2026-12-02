@@ -1304,7 +1304,7 @@ are test code, exempt on the condition that they are declared under `#[cfg(test)
 `sink::ChannelSink`, `scheduling::MonotonicClock`, `config::FileConfigStore`), no `CommandType` (alias or not), and names `CommandExecutor`;
 `sampling.rs` names only `crate::ports` and `crate::wire`; `wire.rs` is the generated include and nothing else. `check-ci-guards.sh`
 item 13d runs it in every Rust job when the tree has the agent's sources, item 14 keeps its block, call, scripts and `ci.yml` line in place
-and item 15 holds the step `Agent ports dependency guard self-test` (`test-agent-ports.sh`: planted violations of each rule, and the harmless
+and item 15 (15b) holds the steps `Agent ports guard self-test, rules ...`, ONE PER CASE GROUP (`test-agent-ports.sh GROUP`, the groups `rules_1_2`, `rules_3_4`, `rules_3b_3e`, `rules_4_6`, `rules_3f_3g`; no group runs all of them, which is the local run; a missing group is a guard failure, and the list must be the self-test's own `agent_ports_groups` line): planted violations of each rule, and the harmless
 shapes that must stay green; `AGENT_PORTS_FILTER=<regex on the case name>` runs only the matching cases, which is how the guard is run
 against mutants of itself). A new subsystem the stream must not call is a word in the list of rule 4; a new port file is a row in rule 1.
 

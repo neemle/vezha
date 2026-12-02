@@ -1,0 +1,91 @@
+# Example collector definition (VEZHA-208 S2, engine v1): nginx connections and requests.
+#
+# WHAT FITS V1. nginx's own `stub_status` page is plain text ("Active connections: 291", a line of
+# three numbers, "Reading: 6 Writing: 179 Waiting: 106"). Engine v1 has no source kind for free-form
+# HTTP text (the `file_parse` kind reads /proc and /sys files, `log_parse` reads files, `http_json`
+# needs JSON), so this definition does not read stub_status directly. It reads the Prometheus
+# endpoint of an nginx exporter that turns stub_status into the Prometheus text format (the nginx
+# project's public exporter publishes `nginx_connections_active`, `nginx_connections_accepted`,
+# `nginx_connections_handled`, `nginx_connections_reading`, `nginx_connections_writing`,
+# `nginx_connections_waiting`, `nginx_http_requests_total` and `nginx_up`). A direct stub_status
+# reader is a candidate for engine v2 (an `http_text` source with the same regular-expression
+# engine as `file_parse`).
+#
+# DATA ONLY: the exporter's address comes from the operator's [collectors.<id>] table (see
+# bindings.example.toml). Copy this file to <config dir>/collectors/nginx.toml; nothing runs until
+# a table with `enabled = true` names it.
+#
+# Written from the public metric names of the exporter and the public nginx documentation (clean
+# room: no definition, text or code of any other monitoring product).
+
+schema = 1
+id = "nginx"                            # the keys are app.nginx.<metric>
+name = "nginx (through a Prometheus exporter)"
+category = "web server"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 30
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.connections_active]
+unit = "connections"
+expr = "nginx_connections_active"
+description = "Client connections, waiting ones included."
+
+[metrics.connections_reading]
+unit = "connections"
+expr = "nginx_connections_reading"
+
+[metrics.connections_writing]
+unit = "connections"
+expr = "nginx_connections_writing"
+
+[metrics.connections_waiting]
+unit = "connections"
+expr = "nginx_connections_waiting"
+
+[metrics.accepted_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "nginx_connections_accepted"
+
+[metrics.handled_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "nginx_connections_handled"
+
+[metrics.requests_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "nginx_http_requests_total"
+
+[metrics.exporter_up]
+unit = "boolean"
+expr = "nginx_up"
+description = "1 when the exporter could read nginx's status page."
+
+[[hints.charts]]
+id = "connections"
+title = "nginx connections"
+metrics = ["connections_active", "connections_reading", "connections_writing", "connections_waiting"]
+unit = "connections"
+style = "line"
+
+[[hints.charts]]
+id = "traffic"
+title = "nginx requests and connections per second"
+metrics = ["requests_per_s", "accepted_per_s", "handled_per_s"]
+unit = "per second"
+style = "line"
+
+[[hints.alerts]]
+id = "nginx_down"
+metric = "exporter_up"
+op = "lt"
+threshold = 1
+for_secs = 60
+severity = "critical"
+summary = "The exporter cannot read nginx's status page."

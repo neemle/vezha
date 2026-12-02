@@ -2,36 +2,44 @@
 //! `CollectorManager` and `collect_telemetry_sample` did for `CollectionFeature::Containers`).
 //!
 //! Switching the collector on starts a task that asks the engine every 2 s (5 s budget) and keeps the
-//! answer in this collector's cache; `collect` hands the cache over every second.
+//! answer in this collector's cache; `collect` hands the cache over every second. Each run of the task
+//! has a flag of its own (`run.rs`, S1b): a restart inside the task's sleep ends the old task and starts
+//! a new one.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::process::{DOCKER_BUDGET, DOCKER_REFRESH};
+use super::run::{clear, finish, store, RunControl, RunToken};
 use crate::ports::collector::{CollectCtx, Collector, CollectorSpec, Samples};
 use crate::wire::{CollectionFeature, ContainerInfo};
 
 pub struct ContainerCollector {
-    running: Arc<AtomicBool>,
+    control: RunControl,
     cache: Arc<Mutex<Vec<ContainerInfo>>>,
 }
 
 impl ContainerCollector {
     pub fn new() -> Self {
         Self {
-            running: Arc::new(AtomicBool::new(false)),
+            control: RunControl::new(),
             cache: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     #[cfg(test)]
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.control.is_running()
     }
 
     #[cfg(test)]
     pub fn cache(&self) -> Arc<Mutex<Vec<ContainerInfo>>> {
         self.cache.clone()
+    }
+
+    /// The token of the run that is going (the restart tests look at its flag).
+    #[cfg(test)]
+    pub(super) fn run_token(&self) -> Option<RunToken> {
+        self.control.token()
     }
 }
 
@@ -41,22 +49,16 @@ impl Collector for ContainerCollector {
     }
 
     fn on_enable(&self) {
-        if self.running.load(Ordering::Relaxed) {
+        let Some(token) = self.control.start() else {
             return;
-        }
+        };
         tracing::info!("Starting container collector");
-        self.running.store(true, Ordering::Relaxed);
-        spawn_container_info_collector(self.running.clone(), self.cache.clone());
+        spawn_container_info_collector(token, self.cache.clone());
     }
 
     fn on_disable(&self) {
-        if !self.running.load(Ordering::Relaxed) {
-            return;
-        }
-        tracing::info!("Stopping container collector");
-        self.running.store(false, Ordering::Relaxed);
-        if let Ok(mut c) = self.cache.lock() {
-            c.clear();
+        if self.control.stop(|| clear(&self.cache)) {
+            tracing::info!("Stopping container collector");
         }
     }
 
@@ -68,9 +70,9 @@ impl Collector for ContainerCollector {
     }
 }
 
-fn spawn_container_info_collector(running: Arc<AtomicBool>, cache: Arc<Mutex<Vec<ContainerInfo>>>) {
+fn spawn_container_info_collector(token: RunToken, cache: Arc<Mutex<Vec<ContainerInfo>>>) {
     tokio::spawn(async move {
-        while running.load(Ordering::Relaxed) {
+        while token.alive() {
             let infos = match tokio::time::timeout(
                 DOCKER_BUDGET,
                 crate::process::docker::collect_container_infos(),
@@ -83,14 +85,10 @@ fn spawn_container_info_collector(running: Arc<AtomicBool>, cache: Arc<Mutex<Vec
                     Vec::new()
                 }
             };
-            if let Ok(mut c) = cache.lock() {
-                *c = infos;
-            }
+            store(&cache, &token, infos);
             tokio::time::sleep(DOCKER_REFRESH).await;
         }
-        if let Ok(mut c) = cache.lock() {
-            c.clear();
-        }
+        finish(&cache, &token);
         tracing::info!("Container info collector stopped");
     });
 }

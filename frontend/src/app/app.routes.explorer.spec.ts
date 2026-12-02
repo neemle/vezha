@@ -1,6 +1,11 @@
 import { authGuard } from './core/auth/auth.guard';
 import { routes } from './app.routes';
 
+// The lazy load below evaluates the real page and so ExplorerChartComponent, whose module the
+// specs of a worker share (isolate: false). It must bind the shared recorder, not the real
+// chart.js, or the explorer specs that run after this one would find the real Chart.
+vi.mock('chart.js', async () => (await import('./features/metric-explorer/testing/fake-chart.testing')).fakeChartModule);
+
 describe('metric explorer routes (VEZHA-208 S13a)', () => {
   const perServer = routes.find((r) => r.path === 'clusters/:clusterId/servers/:serverId/explorer');
   const bare = routes.find((r) => r.path === 'explorer');

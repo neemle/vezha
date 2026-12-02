@@ -8,12 +8,12 @@
 //! backend (top-N, watches, favourites, the entry limit). Switching it off stops both and empties the
 //! caches.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sysinfo::{ProcessRefreshKind, System, UpdateKind};
 
+use super::run::{clear, finish, store, RunControl, RunToken};
 use crate::ports::collector::{CollectCtx, Collector, CollectorSpec, Samples};
 use crate::wire::{CollectionFeature, ProcessEntry, ProcessGroupSample};
 
@@ -34,16 +34,10 @@ fn read<T: Clone>(cache: &Cache<T>) -> Vec<T> {
     cache.lock().map(|c| c.clone()).unwrap_or_default()
 }
 
-fn clear<T>(cache: &Cache<T>) {
-    if let Ok(mut c) = cache.lock() {
-        c.clear();
-    }
-}
-
 pub struct ProcessCollector {
-    /// The run flag of the host thread; the docker task has its own and the two go together.
-    process_running: Arc<AtomicBool>,
-    docker_running: Arc<AtomicBool>,
+    /// The run of the host thread and the docker task: one flag for both (they go together), a fresh
+    /// one for every run (`run.rs`, S1b).
+    control: RunControl,
     host_groups: Cache<ProcessGroupSample>,
     docker_groups: Cache<ProcessGroupSample>,
     entries: Cache<ProcessEntry>,
@@ -52,21 +46,24 @@ pub struct ProcessCollector {
 impl ProcessCollector {
     pub fn new() -> Self {
         Self {
-            process_running: Arc::new(AtomicBool::new(false)),
-            docker_running: Arc::new(AtomicBool::new(false)),
+            control: RunControl::new(),
             host_groups: Arc::new(Mutex::new(Vec::new())),
             docker_groups: Arc::new(Mutex::new(Vec::new())),
             entries: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// Both workers are meant to run.
+    /// Both workers are meant to run (they share the run, so the two answers are the same).
     #[cfg(test)]
     pub fn is_running(&self) -> (bool, bool) {
-        (
-            self.process_running.load(Ordering::Relaxed),
-            self.docker_running.load(Ordering::Relaxed),
-        )
+        let running = self.control.is_running();
+        (running, running)
+    }
+
+    /// The token of the run that is going (the restart tests look at its flag).
+    #[cfg(test)]
+    pub(super) fn run_token(&self) -> Option<RunToken> {
+        self.control.token()
     }
 
     /// Test access to the caches (host groups, docker groups, entries).
@@ -92,31 +89,28 @@ impl Collector for ProcessCollector {
     }
 
     fn on_enable(&self) {
-        if self.process_running.load(Ordering::Relaxed) {
+        let Some(token) = self.control.start() else {
             return;
-        }
+        };
         tracing::info!("Starting process collector");
-        self.process_running.store(true, Ordering::Relaxed);
-        self.docker_running.store(true, Ordering::Relaxed);
         spawn_host_process_collector(
-            self.process_running.clone(),
+            token.clone(),
             self.host_groups.clone(),
             self.entries.clone(),
         );
-        spawn_docker_group_collector(self.docker_running.clone(), self.docker_groups.clone());
+        spawn_docker_group_collector(token, self.docker_groups.clone());
     }
 
     fn on_disable(&self) {
-        if !self.process_running.load(Ordering::Relaxed) {
-            return;
+        let stopped = self.control.stop(|| {
+            // clear the caches at once
+            clear(&self.host_groups);
+            clear(&self.docker_groups);
+            clear(&self.entries);
+        });
+        if stopped {
+            tracing::info!("Stopping process collector");
         }
-        tracing::info!("Stopping process collector");
-        self.process_running.store(false, Ordering::Relaxed);
-        self.docker_running.store(false, Ordering::Relaxed);
-        // clear the caches at once
-        clear(&self.host_groups);
-        clear(&self.docker_groups);
-        clear(&self.entries);
     }
 
     /// The groups: the host's top N (and its watched groups), then the docker top N (and its watched
@@ -182,9 +176,9 @@ fn read_entries(cache: &Cache<ProcessEntry>, limit: usize) -> Vec<ProcessEntry> 
 }
 
 /// Dedicated OS thread: refreshes sysinfo processes, builds groups and entries, writes to the caches
-/// every 2 s. Exits when the running flag is false.
+/// every 2 s. Exits when the flag of its run goes down.
 fn spawn_host_process_collector(
-    running: Arc<AtomicBool>,
+    token: RunToken,
     groups_cache: Cache<ProcessGroupSample>,
     entries_cache: Cache<ProcessEntry>,
 ) {
@@ -200,7 +194,7 @@ fn spawn_host_process_collector(
             .with_exe(UpdateKind::OnlyIfNotSet)
             .with_cmd(UpdateKind::OnlyIfNotSet)
             .with_user(UpdateKind::OnlyIfNotSet);
-        while running.load(Ordering::Relaxed) {
+        while token.alive() {
             cycle = cycle.wrapping_add(1);
 
             if cycle.is_multiple_of(FULL_REFRESH_EVERY) {
@@ -212,9 +206,7 @@ fn spawn_host_process_collector(
             let (container_pids, systemd_units) = crate::process::build_process_metadata(&sys);
             let (groups, iowait_cache) =
                 crate::process::collect_all_process_groups(&sys, &container_pids, &systemd_units);
-            if let Ok(mut cache) = groups_cache.lock() {
-                *cache = groups;
-            }
+            store(&groups_cache, &token, groups);
             let entries = crate::process::collect_all_process_entries(
                 &sys,
                 MAX_ENTRIES,
@@ -223,21 +215,19 @@ fn spawn_host_process_collector(
                 &container_pids,
                 &iowait_cache,
             );
-            if let Ok(mut cache) = entries_cache.lock() {
-                *cache = entries;
-            }
+            store(&entries_cache, &token, entries);
             std::thread::sleep(HOST_REFRESH);
         }
-        // Clear caches on exit
-        clear(&groups_cache);
-        clear(&entries_cache);
+        // Clear the caches on the way out, unless a newer run has taken them over
+        finish(&groups_cache, &token);
+        finish(&entries_cache, &token);
         tracing::info!("Host process collector stopped");
     });
 }
 
-fn spawn_docker_group_collector(running: Arc<AtomicBool>, cache: Cache<ProcessGroupSample>) {
+fn spawn_docker_group_collector(token: RunToken, cache: Cache<ProcessGroupSample>) {
     tokio::spawn(async move {
-        while running.load(Ordering::Relaxed) {
+        while token.alive() {
             let groups = match tokio::time::timeout(
                 DOCKER_BUDGET,
                 crate::process::docker::collect_docker_groups(),
@@ -250,12 +240,10 @@ fn spawn_docker_group_collector(running: Arc<AtomicBool>, cache: Cache<ProcessGr
                     Vec::new()
                 }
             };
-            if let Ok(mut c) = cache.lock() {
-                *c = groups;
-            }
+            store(&cache, &token, groups);
             tokio::time::sleep(DOCKER_REFRESH).await;
         }
-        clear(&cache);
+        finish(&cache, &token);
         tracing::info!("Docker group collector stopped");
     });
 }

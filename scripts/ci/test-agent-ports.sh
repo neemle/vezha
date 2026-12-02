@@ -3,7 +3,12 @@
 # PLANTED violations. The real tree must pass; every plant below must make the script fail with the named rule; the harmless variants
 # (a path in a comment, in a string, a `'static` lifetime, a test module declared the allowed way) must keep it green.
 #
-#   test-agent-ports.sh
+#   test-agent-ports.sh [GROUP...]
+#
+# GROUP is one of the case groups below (agent_ports_groups: the rules of the guard, in the order of the file); no GROUP runs them all.
+# CI runs ONE group per step (.github/workflows/ci.yml, job lint-rust, check-ci-guards.sh item 15 demands every group): the whole
+# self-test (about 350 cases, 20 to 40 minutes at the load of a shared builder) does not fit one step's limit; a red step names its rules.
+# AGENT_PORTS_FILTER (a regex on the case name) still selects single cases, for the mutation runs of the guard.
 #
 # Runs on a copy (mktemp directory, removed on exit) of the layer's files (agent/src/ports, adapters, wire.rs, sampling.rs,
 # grpc/stream.rs), so the working tree is never touched; no compile, no cargo. Needs bash, awk, sed, grep, find. Exit 0 when every
@@ -14,6 +19,9 @@
 # shellcheck disable=SC2016
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -uo pipefail
+
+# the case groups, one `#@group NAME` ... `#@endgroup` block of this file each (check-ci-guards.sh item 15 reads this line: one CI step per name)
+agent_ports_groups="rules_1_2 rules_3_4 rules_3b_3e rules_4_6 rules_3f_3g"
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 script=${AGENT_PORTS_SCRIPT:-$root/scripts/ci/check-agent-ports.sh} # the override is for the mutation run of this self-test
@@ -31,6 +39,9 @@ reset() {
   mkdir -p "$src/grpc"
   cp -r "$root/agent/src/ports" "$src/ports"
   cp -r "$root/agent/src/adapters" "$src/adapters"
+  # (S2) the engine's test files are most of its text (about 8 000 lines) and the guard reads them only for a few tokens: the copy leaves them
+  # out, the cases that are about a test file plant their own (the first self-test with them in the copy took 6 min 43 s against 3 min)
+  find "$src/adapters/declarative" -name '*_tests.rs' -delete
   cp "$root/agent/src/wire.rs" "$root/agent/src/sampling.rs" "$src/"
   cp "$root/agent/src/grpc/stream.rs" "$src/grpc/stream.rs"
 }
@@ -75,10 +86,56 @@ check() {
 reset
 check "the real tree" green
 
+# ── the groups (batch integration 3) ──────────────────────────────────────────────────────────────────────────────────────
+# The cases BELOW this dispatcher are in blocks between `#@group NAME` and `#@endgroup` lines (comment lines; the dispatcher ends in `exit`, so
+# bash never reads the blocks as script lines). Only the blocks of the groups asked for are run: each is read out of this file and evaluated here, after the
+# preamble (the helpers and the real-tree case, which every group runs). No argument runs ALL groups in the order of agent_ports_groups.
+# Three checks keep the split from losing a case: every name of agent_ports_groups has exactly one block, there is no block that the list
+# does not name, and no `check "..."` call sits outside the blocks (it would run in no group); a group that ran no case fails.
+self=${BASH_SOURCE[0]}
+[ "$#" -gt 0 ] || set -- $agent_ports_groups
+for g in "$@"; do
+  case " $agent_ports_groups " in
+    *" $g "*) ;;
+    *)
+      echo "usage: test-agent-ports.sh [GROUP...]   (no GROUP runs all; the groups are: $agent_ports_groups)" >&2
+      exit 2
+      ;;
+  esac
+done
+marked=$(grep -c '^#@group ' "$self" || true)
+listed=0
+for g in $agent_ports_groups; do
+  listed=$((listed + 1))
+  [ "$(grep -cx "#@group $g" "$self" || true)" = 1 ] || { echo "test-agent-ports: FAIL: the group $g has no block, or more than one, in $self" >&2; exit 2; }
+done
+[ "$marked" = "$listed" ] || { echo "test-agent-ports: FAIL: $marked '#@group' blocks in $self for $listed names in agent_ports_groups" >&2; exit 2; }
+[ "$(grep -c '^#@endgroup$' "$self" || true)" = "$marked" ] || { echo "test-agent-ports: FAIL: a '#@group' block of $self is not closed by '#@endgroup'" >&2; exit 2; }
+stray=$(awk '/^#@group /{b=1} /^#@endgroup$/{b=0; next} !b && !/^[[:space:]]*#/ && /(^|[;[:space:]])check "/ && !/check "the real tree" green/' "$self")
+[ -z "$stray" ] || { echo "test-agent-ports: FAIL: a case outside every group block (it would run in no group): $stray" >&2; exit 2; }
+for g in "$@"; do
+  block=$(awk -v g="$g" '$0 == "#@group " g { on = 1; next } on && $0 == "#@endgroup" { exit } on { print }' "$self")
+  [ -n "$block" ] || { echo "test-agent-ports: FAIL: the block of the group $g is empty" >&2; exit 2; }
+  before=$total
+  echo "== group $g"
+  eval "$block"
+  [ "$total" -gt "$before" ] || [ -n "${AGENT_PORTS_FILTER:-}" ] || { echo "test-agent-ports: FAIL: the group $g ran no case" >&2; exit 2; }
+done
+
+echo
+if [ "$fail" -ne 0 ]; then
+  echo "test-agent-ports: $fail of $total cases FAILED (groups: $*)" >&2
+  exit 1
+fi
+echo "test-agent-ports: OK ($total cases, groups: $*)"
+exit 0
+
+
+#@group rules_1_2
 # ── rule 1: the layer exists ────────────────────────────────────────────────────────────────────
 for f in ports/mod.rs ports/command.rs ports/metric.rs ports/collector.rs ports/registry.rs ports/scheduler.rs ports/clock.rs ports/platform.rs \
-  ports/config.rs adapters/mod.rs adapters/sink.rs adapters/commands/mod.rs adapters/collectors/mod.rs adapters/platform/mod.rs wire.rs sampling.rs \
-  grpc/stream.rs; do
+  ports/config.rs adapters/mod.rs adapters/sink.rs adapters/commands/mod.rs adapters/collectors/mod.rs adapters/platform/mod.rs adapters/declarative/mod.rs \
+  wire.rs sampling.rs grpc/stream.rs; do
   reset
   rm "$src/$f"
   check "rule 1: $f deleted" red "agent/src/$f is missing"
@@ -137,6 +194,8 @@ reset; plant ports/command.rs 'use crate::wire::CommandType as T;'; check "harml
 reset; plant ports/metric.rs 'use super::command::BoxFuture as B;'; check "harmless: super:: inside ports/" green
 reset; plant ports/command.rs 'use tokio::sync::mpsc;'; check "harmless: tokio::sync is allowed" green
 
+#@endgroup
+#@group rules_3_4
 # ── rule 3: adapters/ ───────────────────────────────────────────────────────────────────────────
 reset; plant adapters/commands/docker.rs 'use crate::grpc::stream;'; check "rule 3: an adapter names crate::grpc::stream" red "rule 3"
 reset; plant adapters/sink.rs 'use crate::grpc::proto::AgentToServer;'; check "rule 3: an adapter names crate::grpc::proto (the messages are crate::wire)" red "rule 3"
@@ -231,6 +290,8 @@ crate::grpc::proto and tonic::Status
 last line";'; check "QA harmless: a string that spans lines" green
 reset; plant adapters/commands/docker.rs 'fn f<'"'"'a>(x: &'"'"'a str) -> &'"'"'a str { x } // crate::grpc'; check "QA harmless: lifetimes are not char literals" green
 
+#@endgroup
+#@group rules_3b_3e
 # ── S1 (VEZHA-208 S1): the collector layer, the six probes the S0 QA left open, and rules 5 and 6 ──────────────────────────────────
 # rule 3b: the collector adapters hold no process-wide state
 reset; plant adapters/collectors/cpu.rs 'static CACHE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);'; check "rule 3b: a static in a collector" red "process-wide state"
@@ -269,11 +330,59 @@ reset; plant adapters/collectors/cpu.rs '// static CACHE: u8 = 0;'; check "rule 
 reset; plant adapters/collectors/cpu.rs 'const NOTE: &str = "static OnceLock thread_local";'; check "rule 3b harmless: the words in a string" green
 reset; plant adapters/collectors/cpu.rs 'pub fn f(x: &'"'"'static str) -> &'"'"'static str { x }'; check "rule 3b harmless: a 'static lifetime" green
 reset; plant adapters/commands/docker.rs 'static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);'; check "rule 3b scope: a static in the command adapters is not this rule's" green
+# rule 3d (S1b): the host collectors read the machine through the PlatformProbe
+for c in cpu memory network disk filesystem cpu_detail memory_detail network_detail disk_detail network_state inodes system rate spec descriptors; do
+  reset; plant "adapters/collectors/$c.rs" 'use std::fs;'; check "rule 3d: $c.rs names std::fs" red "rule 3d"
+done
+reset; plant adapters/collectors/cpu_detail.rs 'fn f() { let _ = std::fs::read_to_string("/proc/stat"); }'; check "rule 3d: std::fs in a body" red "rule 3d"
+reset; plant adapters/collectors/cpu_detail.rs 'use std::{collections::HashMap, fs};'; check "rule 3d: std::{.., fs}" red "rule 3d"
+reset; plant adapters/collectors/memory_detail.rs 'use tokio::fs::read;'; check "rule 3d: tokio::fs" red "rule 3d"
+reset; plant adapters/collectors/network_state.rs 'use std::net::TcpStream;'; check "rule 3d: std::net" red "rule 3d"
+reset; plant adapters/collectors/network_state.rs 'use tokio::process::Command;'; check "rule 3d: tokio::process" red "rule 3d"
+reset; plant adapters/collectors/disk_detail.rs 'use std::process::Command;'; check "rule 3d: std::process" red "rule 3d"
+reset; plant adapters/collectors/disk_detail.rs 'use sysinfo::System;'; check "rule 3d: sysinfo" red "rule 3d"
+reset; plant adapters/collectors/inodes.rs 'fn f() -> i64 { unsafe { libc::sysconf(0) } }'; check "rule 3d: libc" red "rule 3d"
+reset; plant adapters/collectors/inodes.rs 'use nix::sys::statvfs::statvfs;'; check "rule 3d: nix" red "rule 3d"
+reset; plant adapters/collectors/system.rs 'use reqwest::Client;'; check "rule 3d: reqwest" red "rule 3d"
+reset; plant adapters/collectors/system.rs 'use crate::process::docker;'; check "rule 3d: a subsystem (crate::process)" red "rule 3d"
+reset; plant adapters/collectors/rate.rs 'use crate::metrics::ssl::SslScanner;'; check "rule 3d: a subsystem (crate::metrics)" red "rule 3d"
+reset; plant adapters/collectors/spec.rs 'use crate::config::AgentConfig;'; check "rule 3d: a subsystem (crate::config)" red "rule 3d"
+reset; plant adapters/collectors/cpu.rs 'use crate::clock::unix_now;'; check "rule 3d: crate::clock" red "rule 3d"
+reset; plant adapters/collectors/cpu.rs '// use std::fs; sysinfo::System; crate::process'; check "rule 3d harmless: the names in a comment" green
+reset; plant adapters/collectors/cpu.rs 'const NOTE: &str = "std::fs sysinfo:: libc:: crate::process";'; check "rule 3d harmless: the names in a string" green
+reset; plant adapters/collectors/cpu_detail.rs 'use crate::ports::platform::PlatformProbe;'; check "rule 3d harmless: the ports" green
+reset; plant adapters/collectors/process.rs 'use std::fs;'; check "rule 3d scope: the process collector is not in the list" green
+reset; plant adapters/collectors/services.rs 'use sysinfo::System;'; check "rule 3d scope: the service collector is not in the list" green
+reset; plant adapters/collectors/ssl.rs 'use crate::metrics::ssl::SslScanner;'; check "rule 3d scope: the ssl collector calls its subsystem" green
+reset; plant adapters/collectors/cpu_detail.rs 'use std::fs;'; check "rule 3d: names a banned API in a file of the list, nothing else wrong" red "names an operating-system API"
+# rule 3e (S1b): where a Collector and a PlatformProbe are implemented
+reset; plant adapters/commands/fs.rs 'impl crate::ports::collector::Collector for X {}'; check "rule 3e: a collector in the command adapters" red "rule 3e"
+reset; plant adapters/commands/fs.rs 'impl<T> Collector for T {}'; check "rule 3e: a generic impl Collector" red "rule 3e"
+reset; plant adapters/sink.rs 'impl Collector for Sink { fn describe(&self) {} }'; check "rule 3e: a collector in sink.rs" red "rule 3e"
+reset; plant adapters/platform/mod.rs 'impl Collector for X {}'; check "rule 3e: a collector in the platform adapters" red "rule 3e"
+reset; plant adapters/collectors/cpu.rs 'impl PlatformProbe for X {}'; check "rule 3e: a probe in the collectors" red "rule 3e"
+reset; plant adapters/commands/mod.rs 'impl crate::ports::platform::PlatformProbe for X {}'; check "rule 3e: a probe in the command adapters" red "rule 3e"
+reset; plant ports/command.rs 'impl Collector for X {}'; check "rule 3e: a collector in ports/" red "rule 3e"
+reset; plant ports/command.rs 'impl PlatformProbe for X {}'; check "rule 3e: a probe in ports/" red "rule 3e"
+reset; plant ports/registry.rs 'impl super::collector::Collector for X {}'; check "rule 3e: a collector in ports/registry.rs" red "rule 3e"
+reset; plant ports/doubles.rs 'impl Collector for X {}'; check "rule 3e harmless: the doubles" green
+reset; plant ports/doubles.rs 'impl PlatformProbe for X {}'; check "rule 3e harmless: a probe in the doubles" green
+reset; plant ports/registry_tests.rs 'impl Collector for X {}'; check "rule 3e harmless: a test file of ports/" green
+reset; plant adapters/commands/tests.rs 'impl Collector for X {}'; check "rule 3e harmless: a test file of the adapters" green
+reset; plant adapters/collectors/cpu_detail.rs 'impl Collector for X {}'; check "rule 3e harmless: a collector in adapters/collectors" green
+reset; plant adapters/platform/mod.rs 'impl PlatformProbe for X {}'; check "rule 3e harmless: a probe in adapters/platform" green
+reset; plant adapters/collectors/tests.rs 'impl PlatformProbe for X {}'; check "rule 3e harmless: a probe in a collector test file" green
+reset; plant adapters/commands/fs.rs '// impl Collector for X {}'; check "rule 3e harmless: in a comment" green
+reset; plant adapters/commands/fs.rs 'const NOTE: &str = "impl Collector for X {}";'; check "rule 3e harmless: in a string" green
+reset; plant adapters/commands/fs.rs 'impl CollectorHandle for X {}'; check "rule 3e harmless: another trait whose name ends in Collector" green
+reset; plant adapters/commands/fs.rs 'impl MyCollector for X {}'; check "rule 3e harmless: MyCollector is not Collector" green
 reset; plant adapters/collectors/cpu.rs 'use crate::grpc::stream;'; check "rule 3: the collector adapters obey rule 3 too" red "rule 3"
 reset; plant adapters/platform/linux.rs 'use crate::grpc::proto::Command;'; check "rule 3: the platform adapters obey rule 3 too" red "rule 3"
 reset; plant adapters/collectors/process.rs 'use crate::process::docker as d;'; check "rule 3 harmless: a collector names a subsystem (that is its job)" green
 reset; plant adapters/collectors/ssl.rs 'use crate::metrics::ssl::SslScanner as S;'; check "rule 3 harmless: a collector names crate::metrics" green
 
+#@endgroup
+#@group rules_4_6
 # rule 4: the collectors, the other adapters, the alias (probes 3 and 4 of the S0 QA)
 reset; plant grpc/stream.rs 'fn extra() { let _ = crate::metrics::ssl::SslScanner::new(); }'; check "rule 4 (S1): stream.rs names crate::metrics::ssl" red "names crate::metrics"
 reset; plant grpc/stream.rs 'fn extra() { let _ = crate::metrics::streamweb::discovery(); }'; check "rule 4 (S1): stream.rs names crate::metrics::streamweb" red "names crate::metrics"
@@ -358,9 +467,59 @@ reset; plant sampling.rs 'mod helper;'; check "rule 5: a production submodule of
 reset; plant grpc/stream.rs '#[cfg(test)]
 mod more_tests;'; check "rule 4 harmless: a test submodule of stream.rs" green
 
-echo
-if [ "$fail" -ne 0 ]; then
-  echo "test-agent-ports: $fail of $total cases FAILED" >&2
-  exit 1
-fi
-echo "test-agent-ports: OK ($total cases)"
+#@endgroup
+#@group rules_3f_3g
+# VEZHA-208 S2: the declarative collector engine (rules 1, 3b, 3c, 3f, 3g and the composition call of rule 4)
+reset; rm "$src/adapters/declarative/mod.rs"; check "rule 1: adapters/declarative/mod.rs deleted" red "adapters/declarative/mod.rs is missing"
+reset; plant adapters/declarative/emit.rs 'static CACHE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);'; check "rule 3b: a static in the declarative engine" red "process-wide state"
+reset; plant adapters/declarative/sources/statsd.rs 'fn s() -> &'"'"'static std::sync::OnceLock<u8> { todo!() }'; check "rule 3b: OnceLock in a declarative source" red "process-wide state"
+reset; plant adapters/declarative/net.rs 'thread_local! { static X: u8 = 0; }'; check "rule 3b: thread_local in the declarative engine" red "process-wide state"
+reset; printf 'static X: u8 = 0;\n' >"$src/adapters/declarative/helper.rs"; check "rule 3b: a NEW file in adapters/declarative is scanned" red "declarative/helper.rs"
+reset; mkdir "$src/adapters/declarative/sources/more"; printf 'static X: u8 = 0;\n' >"$src/adapters/declarative/sources/more/deep.rs"; check "rule 3b: a file two levels down in adapters/declarative is scanned" red "more/deep.rs"
+reset; printf 'static X: u8 = 0;\n' >"$src/adapters/declarative/foo_tests.rs"; check "rule 3b harmless: a static in a *_tests.rs of the engine (test code)" green
+reset; printf 'static X: u8 = 0;\n' >"$src/adapters/declarative/testkit.rs.new"; check "rule 3b harmless: a file that is not .rs is not code" green
+reset; plant adapters/declarative/mod.rs 'mod fake_tests;'; check "rule 3c: a test module of the engine declared without #[cfg(test)]" red "without #[cfg(test)]"
+reset; plant adapters/declarative/mod.rs 'mod testkit;'; check "rule 3c: mod testkit; of the engine without #[cfg(test)]" red "without #[cfg(test)]"
+reset; plant adapters/declarative/mod.rs '#[cfg(test)]
+mod fake_tests;'; check "rule 3c harmless: a test module of the engine under #[cfg(test)]" green
+for path in process::docker metrics::webstats terminal::TerminalManager vnc::VncManager mcp::McpFsConfig config::AgentConfig tls::load_credentials \
+  grpc::proto::Command adapters::sink::ChannelSink adapters::commands::docker adapters::collectors::native_registry adapters::scheduling::MonotonicClock \
+  integrity::cmd_watch_list upgrade::perform_upgrade_scoped clock::unix_now adapters::platform::HostProbe; do
+  reset; plant adapters/declarative/emit.rs "use crate::$path;"; check "rule 3f: the engine names crate::$path" red "rule 3f"
+done
+reset; plant adapters/declarative/sources/scrape.rs 'use crate::process::docker;'; check "rule 3f: a source names a subsystem" red "rule 3f"
+reset; plant adapters/declarative/collector.rs 'use crate :: process :: docker;'; check "rule 3f: spaces in the path" red "rule 3f"
+reset; plant adapters/declarative/emit.rs 'use super::super::commands::docker;'; check "rule 3f: super::super out of the engine from a file of declarative/" red "super::super (rule 3f)"
+reset; plant adapters/declarative/sources/scrape.rs 'use super::super::super::commands::docker;'; check "rule 3f: super::super::super out of the engine from a source" red "super::super::super (rule 3f)"
+reset; plant adapters/declarative/emit.rs 'use crate::ports::collector::Samples; use crate::wire::MetricPoint; use crate::ports::registry::CollectorRegistry;'; check "rule 3f harmless: ports and wire" green
+reset; plant adapters/declarative/emit.rs 'use super::naming::MAX_KEY_BYTES; use crate::adapters::declarative::naming::MAX_LABELS;'; check "rule 3f harmless: the engine's own paths" green
+reset; plant adapters/declarative/sources/scrape.rs 'use super::super::emit::Emitter;'; check "rule 3f harmless: super::super inside the engine from a source" green
+reset; plant adapters/declarative/emit.rs '// use crate::process::docker;'; check "rule 3f harmless: a path in a comment" green
+reset; plant adapters/declarative/emit.rs 'const N: &str = "crate::process::docker";'; check "rule 3f harmless: a path in a string" green
+reset; printf 'use crate::process::docker;\n' >"$src/adapters/declarative/foo_tests.rs"; check "rule 3f harmless: a *_tests.rs file of the engine names a subsystem (test code)" green
+reset; plant adapters/declarative/emit.rs 'use crate::{ports::collector::Samples};'; check "rule 3f: a brace import in the engine" red "brace import"
+reset; printf 'use crate::grpc::proto::Command;\n' >"$src/adapters/declarative/foo_tests.rs"; check "rule 3: a test file of the engine names crate::grpc" red "names crate::grpc"
+reset; printf '#[path = "../../grpc/stream.rs"]\nmod stream;\n' >"$src/adapters/declarative/foo_tests.rs"; check "rule 3: a test file of the engine takes a module by #[path]" red "#[path]"
+reset; printf '// crate::grpc in a comment of a test file\nconst N: &str = "crate::grpc";\n' >"$src/adapters/declarative/foo_tests.rs"; check "rule 3 harmless: crate::grpc in a comment and a string of a test file" green
+reset; plant adapters/commands/docker.rs 'use crate::adapters::declarative::register;'; check "rule 3g: a command handler names the engine" red "rule 3g"
+reset; plant adapters/commands/mod.rs 'fn x() { let _ = declarative::register; }'; check "rule 3g: the command registry names the engine" red "rule 3g"
+reset; plant adapters/collectors/cpu.rs 'use crate::adapters::declarative::collector::DeclarativeCollector;'; check "rule 3g: another adapter names the engine" red "rule 3g"
+reset; plant adapters/sink.rs 'use crate::adapters::declarative::register;'; check "rule 3g: the sink adapter names the engine" red "rule 3g"
+reset; plant ports/command.rs 'use crate::adapters::declarative::register;'; check "rule 3g: a port names the engine" red "rule 3g"
+reset; plant sampling.rs 'use crate::adapters::declarative::register;'; check "rule 3g: the sampling loop names the engine" red "rule 3g"
+reset; plant adapters/commands/docker.rs '// the declarative engine starts no command'; check "rule 3g harmless: the word in a comment" green
+reset; plant adapters/commands/docker.rs 'const N: &str = "declarative";'; check "rule 3g harmless: the word in a string" green
+reset; plant adapters/commands/docker.rs 'fn declarative_thing() {}'; check "rule 3g harmless: a longer identifier" green
+reset; printf 'use crate::adapters::declarative::register;\n' >"$src/adapters/commands/helper_tests.rs"; check "rule 3g harmless: a test file" green
+reset; plant adapters/mod.rs 'pub mod declarative;'; check "rule 3g harmless: the module list names it" green
+reset; plant grpc/stream.rs 'fn x() { crate::adapters::declarative::collector::DeclarativeCollector::new; }'; check "rule 4: the stream names more of the engine than register" red "rule 4"
+reset; plant grpc/stream.rs 'fn x() { crate::adapters::declarative::loader::load; }'; check "rule 4: the stream names the loader of the engine" red "rule 4"
+reset; plant grpc/stream.rs 'fn x() { let _ = crate::adapters::declarative::register; }'; check "rule 4 harmless: the composition point" green
+# batch integration 3: the rules of S1b (3d, 3e) and of S2 (3f, 3g) side by side
+reset; plant adapters/declarative/collector.rs 'impl Collector for X {}'; check "rule 3e harmless: a collector in adapters/declarative (the engine is a collector adapter)" green
+reset; plant adapters/declarative/sources/probe.rs 'impl crate::ports::collector::Collector for X {}'; check "rule 3e harmless: a collector in a source of the engine" green
+reset; plant adapters/declarative/collector.rs 'impl PlatformProbe for X {}'; check "rule 3e: a probe in the declarative engine" red "rule 3e"
+reset; plant adapters/declarative/emit.rs 'use std::fs;'; check "rule 3d scope: the declarative engine is not in the list of the host collectors (it reads files through its own sources)" green
+reset; plant adapters/collectors/cpu.rs 'use crate::adapters::declarative::register;'; check "rule 3g and 3d together: a host collector naming the engine is red for the engine" red "rule 3g"
+
+#@endgroup
