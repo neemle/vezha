@@ -528,11 +528,14 @@ fn a_missing_or_bad_secret_file_fails_the_run_and_nothing_is_sent() {
             "{name}"
         );
     }
+    // absolute on every platform: `/nonexistent/token` has no drive letter, so it is relative on Windows
+    let missing = dir.path().join("nonexistent").join("token");
     let c = collector(
         SCRAPE_DEF,
         &format!(
-            "target = \"{}\"\nauth = {{ kind = \"bearer\", token_file = \"/nonexistent/token\" }}",
-            stub.url("/metrics")
+            "target = \"{}\"\nauth = {{ kind = \"bearer\", token_file = \"{}\" }}",
+            stub.url("/metrics"),
+            missing.to_string_lossy().replace('\\', "/")
         ),
     );
     assert_eq!(value_of(&run_once(&c), "app.app1.up", ""), Some(0.0));

@@ -734,9 +734,11 @@ fn system_times_become_instants_before_and_after_the_epoch() {
         to_rfc3339(from_system_time(UNIX_EPOCH)),
         "1970-01-01T00:00:00+00:00"
     );
+    // 789_123_400, not ..456: a Windows SystemTime counts 100 ns ticks, so a finer value is cut
+    // (VEZHA-26 native Windows run: it read back as .789123400)
     assert_eq!(
-        to_rfc3339(from_system_time(at(1_582_979_696, 789_123_456))),
-        "2020-02-29T12:34:56.789123456+00:00"
+        to_rfc3339(from_system_time(at(1_582_979_696, 789_123_400))),
+        "2020-02-29T12:34:56.789123400+00:00"
     );
     let before = UNIX_EPOCH - Duration::new(1, 500_000_000);
     assert_eq!(

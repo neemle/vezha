@@ -146,18 +146,29 @@ fn a_scrape_target_is_validated_when_the_plan_is_built() {
     }
 }
 
+/// An absolute path on this platform: `/etc/vezha/t` has no drive letter, so it is relative on Windows.
+const ABSOLUTE_TOKEN_FILE: &str = if cfg!(windows) {
+    "C:/etc/vezha/t"
+} else {
+    "/etc/vezha/t"
+};
+
 #[test]
 fn credentials_are_files_by_absolute_path_and_not_for_plain_http_to_another_host() {
-    let ok = "target = \"https://example.com/m\"\nauth = { kind = \"bearer\", token_file = \"/etc/vezha/t\" }";
-    assert!(built(SCRAPE_DEF, ok).is_ok());
+    let ok = format!(
+        "target = \"https://example.com/m\"\nauth = {{ kind = \"bearer\", token_file = \"{ABSOLUTE_TOKEN_FILE}\" }}"
+    );
+    assert!(built(SCRAPE_DEF, &ok).is_ok());
     let relative =
         "target = \"https://example.com/m\"\nauth = { kind = \"bearer\", token_file = \"t\" }";
     assert!(build_err(SCRAPE_DEF, relative).contains("absolute"));
-    let plain = "target = \"http://10.1.2.3/m\"\nauth = { kind = \"bearer\", token_file = \"/etc/vezha/t\" }";
+    let plain = format!(
+        "target = \"http://10.1.2.3/m\"\nauth = {{ kind = \"bearer\", token_file = \"{ABSOLUTE_TOKEN_FILE}\" }}"
+    );
     assert!(
-        build_err(SCRAPE_DEF, plain).contains("https"),
+        build_err(SCRAPE_DEF, &plain).contains("https"),
         "{}",
-        build_err(SCRAPE_DEF, plain)
+        build_err(SCRAPE_DEF, &plain)
     );
     let basic_no_user = "target = \"https://example.com/m\"\nauth = { kind = \"basic\", username = \"\", password_file = \"/x\" }";
     assert!(build_err(SCRAPE_DEF, basic_no_user).contains("username"));

@@ -1255,7 +1255,8 @@ fn qa_fuzz_the_log_tail_with_binary_long_and_rotating_files() {
     let path = dir.path().join("app.log");
     let binding = format!(
         "enabled = true\nfile = \"{}\"\nfrom_start = true\n",
-        path.display()
+        // a TOML basic string: a Windows path needs its backslashes as slashes (`\U` is an escape)
+        path.to_string_lossy().replace('\\', "/")
     );
     let src = LogSource::new(&plan(LOG_DEF, &binding)).unwrap();
     let mut rng = Rng::new(0x0E7C_0007);
@@ -1463,7 +1464,8 @@ fn qa_a_log_series_over_the_cap_is_counted_in_dropped_series() {
     let def = "schema = 1\nid = \"lg\"\nname = \"L\"\nseries_budget = 3\n[source]\nkind = \"log_parse\"\n[metrics.by_path]\nkind = \"counter\"\nexpr = 'GET (?P<path>\\S+)'\nlabels = [\"path\"]\n";
     let binding = format!(
         "enabled = true\nfile = \"{}\"\nfrom_start = true\n",
-        path.display()
+        // a TOML basic string: a Windows path needs its backslashes as slashes (`\U` is an escape)
+        path.to_string_lossy().replace('\\', "/")
     );
     let src = LogSource::new(&plan(def, &binding)).unwrap();
     let lines: String = (0..10).map(|i| format!("GET /p{i}\n")).collect();
@@ -1588,7 +1590,8 @@ fn qa_a_pattern_that_is_slow_on_a_line_is_switched_off_after_its_strikes_and_the
     let def = "schema = 1\nid = \"lg\"\nname = \"L\"\nseries_budget = 10\n[source]\nkind = \"log_parse\"\n[metrics.slow]\nkind = \"counter\"\nexpr = '[a-z]{1000}{2,}x'\n[metrics.fast]\nkind = \"counter\"\nexpr = 'ERROR'\n";
     let binding = format!(
         "enabled = true\nfile = \"{}\"\nfrom_start = true\n",
-        path.display()
+        // a TOML basic string: a Windows path needs its backslashes as slashes (`\U` is an escape)
+        path.to_string_lossy().replace('\\', "/")
     );
     let src = LogSource::with_breaker(&plan(def, &binding), Duration::from_millis(50), 2).unwrap();
     let long = "a".repeat(6000);
@@ -1615,7 +1618,10 @@ fn qa_a_pattern_that_is_slow_on_a_file_is_switched_off_after_its_strikes() {
     let path = dir.path().join("f.txt");
     std::fs::write(&path, "").unwrap();
     let def = "schema = 1\nid = \"fp\"\nname = \"F\"\nseries_budget = 10\n[source]\nkind = \"file_parse\"\n[metrics.slow]\nexpr = '(?P<value>[a-z]{1000}{2,})x'\n[metrics.fast]\nexpr = '(?m)^(?P<value>\\d+) fast'\n";
-    let binding = format!("enabled = true\nfile = \"{}\"\n", path.display());
+    let binding = format!(
+        "enabled = true\nfile = \"{}\"\n",
+        path.to_string_lossy().replace('\\', "/")
+    );
     let src = FileSource::with_breaker(&plan(def, &binding), Duration::from_millis(50), 2).unwrap();
     let (_guard, logs) = capture_logs();
     let content = format!("{}\n7 fast\n", "a".repeat(6000));
@@ -2045,9 +2051,10 @@ fn qa_a_canary_secret_reaches_no_log_error_label_or_debug_on_any_failure_path() 
     let pw = dir.path().join("pw");
     std::fs::write(&tok, format!("{CANARY}-token\n")).unwrap();
     std::fs::write(&pw, format!("{CANARY}-password\n")).unwrap();
+    // slashes: the paths go into TOML basic strings, where a Windows `\U...` is an escape
     let (tok, pw) = (
-        tok.to_string_lossy().to_string(),
-        pw.to_string_lossy().to_string(),
+        tok.to_string_lossy().replace('\\', "/"),
+        pw.to_string_lossy().replace('\\', "/"),
     );
     let (_guard, logs) = capture_logs_at(tracing::Level::TRACE);
     let down = {
