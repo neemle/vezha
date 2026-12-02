@@ -213,7 +213,7 @@ fn functions(source: &str) -> Vec<(String, &str)> {
 
 /// What puts something on a host through an agent: a command (over the local stream, the NATS
 /// relay or a tunnel), a fire-and-forget command or a session.
-const REACHES_AN_AGENT: [&str; 12] = [
+const REACHES_AN_AGENT: [&str; 11] = [
     "execute_agent_command(",
     "execute_command_via_nats(",
     "run_agent_json_command(",
@@ -225,9 +225,12 @@ const REACHES_AN_AGENT: [&str; 12] = [
     "run_docker_exec_session(",
     "run_terminal_session_with_audit(",
     "run_browser_session(",
-    // (VEZHA-36 O5c QA, F-5: a handler that opens a tunnel on the gateway itself reaches an agent too; the one that does is `run_browser_session`)
-    ".open_tunnel(",
 ];
+
+/// VEZHA-36 O5c QA, F-5: a handler that opens a tunnel on the gateway ITSELF reaches an agent too (the one that does is `run_browser_session`, an
+/// infrastructure function). Read by the sweep of the handlers of `main.rs` only: the gateway's adapters (`agent_relay`, `grpc_modes`) and their
+/// tests name `.open_tunnel(` by design, so the scan of the other production modules does not read it.
+const OPENS_A_TUNNEL: [&str; 1] = [".open_tunnel("];
 
 /// The `impl` blocks that send an agent a command in a column-zero-invisible place. VEZHA-36 O5c: none any more. The drop guard that told the
 /// agent to stop a session (`AgentStopOnDrop`) is the sending half of the gateway's tunnel now (`grpc_modes::local_tunnel`,
@@ -239,7 +242,11 @@ fn reaching_handlers(source: &str) -> Vec<String> {
     functions(source)
         .into_iter()
         .filter(|(name, body)| {
-            !is_infrastructure(name) && REACHES_AN_AGENT.iter().any(|marker| body.contains(marker))
+            !is_infrastructure(name)
+                && REACHES_AN_AGENT
+                    .iter()
+                    .chain(OPENS_A_TUNNEL.iter())
+                    .any(|marker| body.contains(marker))
         })
         .map(|(name, _)| name)
         .collect()
@@ -278,7 +285,10 @@ fn sweep_findings(source: &str) -> Vec<String> {
         let indented = line.starts_with(' ') || line.starts_with('\t');
         if let (true, Some(header)) = (indented, block)
             && !BLOCKS_THAT_STOP_A_SESSION.contains(&header)
-            && REACHES_AN_AGENT.iter().any(|marker| line.contains(marker))
+            && REACHES_AN_AGENT
+                .iter()
+                .chain(OPENS_A_TUNNEL.iter())
+                .any(|marker| line.contains(marker))
         {
             findings.push(format!(
                 "a way to reach an agent inside `{header}` (the sweep reads column-zero functions only): {}",
