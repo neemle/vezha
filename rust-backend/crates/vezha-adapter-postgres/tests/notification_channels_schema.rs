@@ -775,16 +775,22 @@ async fn qa_the_s7b2_migration_survives_a_row_whose_updater_account_is_gone_and_
          INSERT INTO notification_channels (id, user_id, type, config_json, cluster_id, kind, secrets_sealed, created_by, updated_by, version) VALUES \
            ('00000000-0000-0000-0000-000000000f01', '00000000-0000-0000-0000-0000000000a1', 'slack', '{}', '00000000-0000-0000-0000-0000000000c1', 'slack', '{}', \
             '00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000b2', 2); \
-         DELETE FROM app_users WHERE id = '00000000-0000-0000-0000-0000000000b2';",
+         INSERT INTO app_users (id, email, password, name) VALUES ('00000000-0000-0000-0000-0000000000b3', 'c@s7b.test', 'x', 'c'); \
+         INSERT INTO notification_channels (id, user_id, type, config_json, cluster_id, kind, secrets_sealed, created_by) VALUES \
+           ('00000000-0000-0000-0000-000000000f02', '00000000-0000-0000-0000-0000000000a1', 'ntfy', '{}', '00000000-0000-0000-0000-0000000000c1', 'ntfy', '{}', \
+            '00000000-0000-0000-0000-0000000000b3'); \
+         DELETE FROM app_users WHERE id IN ('00000000-0000-0000-0000-0000000000b2', '00000000-0000-0000-0000-0000000000b3');",
     )
     .await;
+    // (the second row has a creator that is not its user: made by SQL, since the S7b-1 use cases set both to the creator; `created_by`
+    // had no foreign key either, so the account of its creator can be gone while the row stays)
     assert_eq!(
         text(
             &mut conn,
             "SELECT count(*)::text AS text FROM notification_channels WHERE kind IS NOT NULL"
         )
         .await,
-        "1"
+        "2"
     );
     let legacy_before = legacy_channel_rows(&mut conn).await;
     let s7b1_shape = shape(&mut conn).await;
@@ -801,11 +807,21 @@ async fn qa_the_s7b2_migration_survives_a_row_whose_updater_account_is_gone_and_
         text(
             &mut conn,
             "SELECT (user_id IS NULL AND created_by IS NOT NULL AND updated_by IS NULL AND version = 2)::text AS text \
-             FROM notification_channels WHERE kind IS NOT NULL"
+             FROM notification_channels WHERE id = '00000000-0000-0000-0000-000000000f01'"
         )
         .await,
         "true",
         "the channel keeps its creator, forgets the updater whose account is gone, keeps its version"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT (user_id IS NULL AND created_by IS NULL)::text AS text \
+             FROM notification_channels WHERE id = '00000000-0000-0000-0000-000000000f02'"
+        )
+        .await,
+        "true",
+        "the channel whose creator's account is gone forgets it too"
     );
 
     // every order of the two down scripts and the up, three times round: the shape and the legacy rows are always the expected ones
