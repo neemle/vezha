@@ -1890,6 +1890,43 @@ fn qa_the_cost_gate_for_a_pack_refuses_its_pattern_in_the_build_the_agent_ships_
     }
 }
 
+fn text_engine(metrics: &str) -> TextEngine {
+    let def = format!(
+        "schema = 1\nid = \"ex\"\nname = \"E\"\nseries_budget = 100\n[source]\nkind = \"http_text\"\n{metrics}"
+    );
+    let p = plan(&def, "target = \"http://127.0.0.1:1/x\"");
+    let f = TextFormat::of(&p.definition.source).unwrap().unwrap();
+    TextEngine::new(&p, f).unwrap()
+}
+
+fn points_of(e: &TextEngine, body: &str) -> Vec<(String, String, f64)> {
+    let mut em = Emitter::new("ex", "inst", 100);
+    let _ = e.map(body.as_bytes(), &mut em, Instant::now());
+    em.into_points().iter().map(row).collect()
+}
+
+#[test]
+fn qa_small_exactnesses_of_the_text_reader() {
+    // a `#` line is a comment even when it has the shape of `key: value`, and it comes first
+    let e = text_engine("[metrics.a]\nexpr = \"kv Active connections\"\n");
+    let rows = points_of(&e, "# Active connections: 99\nActive connections: 5\n");
+    assert_eq!(value_of(&rows, "app.ex.a", ""), Some(5.0));
+    // a `where` filter is an exact match of the cell, not a part of it
+    let e = text_engine("[metrics.a]\nexpr = \"csv scur where svname=FRONTEND\"\n");
+    let rows = points_of(&e, "# svname,scur\nFRONTEND,1\nFRONTEND2,2\nXFRONTEND,4\n");
+    assert_eq!(value_of(&rows, "app.ex.a", ""), Some(1.0));
+    // a named group that the metric does not list is not a label
+    let e = text_engine(
+        "[metrics.a]\nexpr = 're (?P<a>\\d)-(?P<b>\\d)-(?P<value>\\d)'\nlabels = [\"a\"]\n",
+    );
+    let rows = points_of(&e, "1-2-3\n");
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].1.contains("a=1") && !rows[0].1.contains("b="),
+        "{rows:?}"
+    );
+}
+
 // ── labels and series ────────────────────────────────────────────────────────────────────────────
 
 #[test]
