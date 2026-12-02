@@ -751,6 +751,49 @@ async fn after_25_seconds_of_silence_the_subscription_is_taken_again_and_a_refus
     assert!(SILENCE_THRESHOLD == Duration::from_secs(25));
 }
 
+/// The threshold is 25 s of silence SINCE THE LAST FRAME (not a tick count): a frame at 3 s leaves the 25 s tick (22 s of silence) alone and the 30 s
+/// tick (27 s) takes the subscription again. The ticks are every 5 s, so a threshold between 20 and 25 s is told apart only by a frame between ticks.
+#[tokio::test(start_paused = true)]
+async fn the_silence_is_counted_from_the_last_frame_and_checked_at_the_ticks() {
+    let rig = make_rig();
+    let tunnel = rig.open("since-last", TunnelKind::Vnc, b"").await;
+    let mut rx = tunnel.rx;
+    let reader = tokio::spawn(async move { while rx.recv().await.is_ok() {} });
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    rig.agent("since-last", "vnc", b"a frame").await;
+    tokio::time::sleep(Duration::from_secs(24)).await; // t = 27 s: the 25 s tick has passed with 22 s of silence
+    assert_eq!(
+        rig.bus.subs("tunnel-out"),
+        1,
+        "22 s of silence at the 25 s tick are not enough"
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await; // t = 32 s: the 30 s tick found 27 s
+    assert_eq!(
+        rig.bus.subs("tunnel-out"),
+        2,
+        "27 s of silence at the 30 s tick take the subscription again"
+    );
+    reader.abort();
+}
+
+/// A re-subscribe that the silence watchdog makes and the bus refuses ends the tunnel `Lost` AT ONCE (the loop of before ended there); the
+/// ended-subscription path, by contrast, tries again (the six attempts of the test above).
+#[tokio::test(start_paused = true)]
+async fn a_resubscribe_after_silence_that_the_bus_refuses_ends_the_tunnel_lost_at_once() {
+    let rig = make_rig();
+    let tunnel = rig.open("silence-refused", TunnelKind::Vnc, b"").await;
+    let mut rx = tunnel.rx;
+    let reader = tokio::spawn(async move { rx.recv().await });
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    rig.bus.refuse_all_subscribes.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(22)).await; // t = 32 s: the 30 s tick took the subscription again and was refused
+    assert!(
+        reader.is_finished(),
+        "the refused re-subscribe of the watchdog ends the tunnel at once"
+    );
+    assert_eq!(reader.await.expect("the reader"), Err(TunnelEnd::Lost));
+}
+
 /// F-10 of the O5a QA, the ingress node refused the start (or nobody holds the agent): the six silences with their re-subscribes end the tunnel
 /// `Lost` after about three minutes (virtual), never before 150 s; the stop is still published.
 #[tokio::test(start_paused = true)]
