@@ -382,6 +382,7 @@ T01 agent/src/adapters/declarative/qa_s3_tests.rs:1
 T01 agent/src/adapters/declarative/qa_tests.rs:1
 T01 agent/src/adapters/declarative/s3_tests.rs:1
 T01 agent/src/adapters/declarative/s3b_tests.rs:1
+T01 agent/src/adapters/declarative/s3bqa_tests.rs:1
 T01 agent/src/adapters/declarative/scrape_tests.rs:1
 T01 agent/src/adapters/declarative/security_tests.rs:1
 T01 agent/src/adapters/declarative/sources/file_parse.rs:1
@@ -706,12 +707,13 @@ T01 agent/tests/clippy_threshold_canary.rs:1
 T01 agent/tests/clippy_threshold_canary.rs:2
 T01 agent/tests/clippy_threshold_canary.rs:14
 T01 agent/tests/pack_sign.rs:1
-T01 agent/tests/pack_sign.rs:382
+T01 agent/tests/pack_sign.rs:432
 T01 agent/tests/vezha61bq_run_refusal.rs:1
 T01 agent/tests/vezha61bq_run_refusal.rs:212
 T01 agent/tests/vezha61bt_sigterm.rs:1
 T01 agent/tests/vezha61bt_sigterm.rs:8
 T01 agent/tools/pack_sign.rs:1
+T01 agent/tools/pack_sign.rs:62
 T01 ci/baselines/audit-agent.txt:1
 T01 ci/baselines/audit-agent.txt:18
 T01 ci/baselines/audit-agent.txt:19
