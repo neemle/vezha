@@ -1213,3 +1213,195 @@ async fn a_relayed_tunnel_whose_resubscribe_gives_up_ends_and_still_publishes_it
 async fn a_relayed_tunnel_whose_start_nobody_acted_on_ends_after_about_three_minutes() {
     check("refused-start", refused_start_rows().await);
 }
+
+// ---------------------------------------------------------------------------------------------------------------- the generated differential
+
+/// A tiny deterministic generator (splitmix64): the same sequence on every tree.
+struct Gen(u64);
+
+impl Gen {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn bytes(&mut self, min: u64, max: u64) -> Vec<u8> {
+        let len = min + self.below(max - min + 1);
+        (0..len).map(|_| self.next() as u8).collect()
+    }
+    fn text(&mut self) -> String {
+        let len = self.below(24);
+        (0..len)
+            .map(|_| char::from(b' ' + (self.below(95) as u8)))
+            .collect()
+    }
+}
+
+/// One message of the browser, generated: binary of any bytes, a resize document in a binary or a text message, text, a ping.
+#[derive(Clone)]
+enum Input {
+    Bin(Vec<u8>),
+    ResizeBin,
+    ResizeText,
+    Text(String),
+    Ping,
+}
+
+fn inputs_of(gen_: &mut Gen) -> Vec<Input> {
+    (0..gen_.below(10))
+        .map(|_| match gen_.below(6) {
+            0 | 1 => Input::Bin(gen_.bytes(0, 40)),
+            2 => Input::ResizeBin,
+            3 => Input::ResizeText,
+            4 => Input::Text(gen_.text()),
+            _ => Input::Ping,
+        })
+        .collect()
+}
+
+async fn send_inputs(ws: &mut WsClient, inputs: &[Input]) {
+    for input in inputs {
+        match input {
+            Input::Bin(bytes) => ws.send_binary(bytes).await,
+            Input::ResizeBin => ws.send_binary(resize_json(0).as_bytes()).await,
+            Input::ResizeText => ws.send_text(&resize_json(0)).await,
+            Input::Text(text) => ws.send_text(text).await,
+            Input::Ping => ws.send_ping(b"p").await,
+        }
+    }
+    ws.send_binary(b"END").await;
+}
+
+/// The generated scenarios of the LOCAL shape: the same seed on the tree before and after, every row identical.
+async fn diff_local_rows(count: u64) -> Vec<String> {
+    let mut gen_ = Gen(0x0505_C0DE);
+    let mut rows = Vec::new();
+    for n in 0..count {
+        for kind in KINDS {
+            let k = kind.name();
+            let inputs = inputs_of(&mut gen_);
+            let frames: Vec<Vec<u8>> = (0..gen_.below(5)).map(|_| gen_.bytes(1, 60)).collect();
+            let ending = gen_.below(4);
+            let mut rig = local().await;
+            let (mut ws, session, start) = rig.open(kind).await;
+            send_inputs(&mut ws, &inputs).await;
+            let seen = rig.agent_until_marker(&session).await;
+            for frame in &frames {
+                rig.agent_sends(kind.frame(&session, frame, 1)).await;
+            }
+            let out = read_data(&mut ws, frames.len()).await;
+            let end = match ending {
+                0 => {
+                    ws.send_close(1000, "bye").await;
+                    let end = ws.expect_end("the end", STEP).await;
+                    ("browser close", Vec::new(), ws_event_row(&end))
+                }
+                1 => {
+                    assert!(
+                        rig.hub
+                            .deregister_if_current(rig.server, rig.generation)
+                            .await
+                    );
+                    let (data, end) = read_to_end(&mut ws, Duration::from_secs(5)).await;
+                    ("stream ends", data, end)
+                }
+                2 => {
+                    rig.agent_sends(kind.frame(&session, b"bye", 4)).await;
+                    let (data, end) = read_to_end(&mut ws, Duration::from_secs(5)).await;
+                    ("session ended", data, end)
+                }
+                _ => {
+                    let (tx, _newer) = mpsc::channel(8);
+                    rig.hub.register(rig.server, tx).await;
+                    let (data, end) = read_to_end(&mut ws, Duration::from_secs(5)).await;
+                    ("stream replaced", data, end)
+                }
+            };
+            rig.relay_returned(1).await;
+            rows.push(format!(
+                "diff-local: #{n} {k} => start={start} inputs={} agent={seen:?} out={out:?} {} {:?} {} stops={:?} left {}",
+                inputs.len(),
+                end.0,
+                end.1,
+                end.2,
+                rig.stops(&session),
+                rig.left().await
+            ));
+        }
+    }
+    rows
+}
+
+/// The generated scenarios of the RELAYED shape.
+async fn diff_relay_rows(count: u64) -> Vec<String> {
+    let mut gen_ = Gen(0x0505_FACE);
+    let mut rows = Vec::new();
+    for n in 0..count {
+        for kind in KINDS {
+            let k = kind.name();
+            let inputs = inputs_of(&mut gen_);
+            let frames: Vec<Vec<u8>> = (0..gen_.below(5)).map(|_| gen_.bytes(1, 60)).collect();
+            let ending = gen_.below(3);
+            let rig = relayed().await;
+            let (mut ws, session) = rig.open(kind).await;
+            send_inputs(&mut ws, &inputs).await;
+            rig.until_marker(&session).await;
+            for frame in &frames {
+                crate::nats_calls::publish_tunnel_out(
+                    &*rig.bus.inner,
+                    &session,
+                    "terminal-data",
+                    rig.server,
+                    frame.clone(),
+                )
+                .await
+                .expect("publish on tunnel-out");
+            }
+            let out = read_data(&mut ws, frames.len()).await;
+            let end = match ending {
+                0 => {
+                    ws.send_close(1000, "bye").await;
+                    let end = ws.expect_end("the end", STEP).await;
+                    ("browser close", Vec::new(), ws_event_row(&end))
+                }
+                1 => {
+                    rig.agent_frame(&session, "closed", rig.server, b"").await;
+                    let (data, end) = read_to_end(&mut ws, Duration::from_secs(5)).await;
+                    ("closed marker", data, end)
+                }
+                _ => {
+                    rig.agent_frame(&session, "ended", rig.server, b"").await;
+                    let (data, end) = read_to_end(&mut ws, Duration::from_secs(5)).await;
+                    ("ended marker", data, end)
+                }
+            };
+            rig.returned(1, Duration::from_secs(10)).await;
+            let masked = rig.mask(&format!("{:?}", rig.to_agent(&session)), &session);
+            rows.push(format!(
+                "diff-relay: #{n} {k} => inputs={} bus={masked} out={out:?} {} {:?} {} left {}",
+                inputs.len(),
+                end.0,
+                end.1,
+                end.2,
+                rig.left().await
+            ));
+        }
+    }
+    rows
+}
+
+/// Dumps the generated scenarios to `VEZHA_TUNNEL_DIFF_OUT` (a file): run on the tree before the move and on the tree after, and `cmp` the two.
+/// Not part of any tier (`#[ignore]`): the comparison is between two builds.
+#[tokio::test]
+#[ignore = "a dump for the comparison between two builds: VEZHA_TUNNEL_DIFF_OUT=<file> ... -- --ignored"]
+async fn the_generated_tunnel_scenarios_dump_for_the_comparison_of_two_trees() {
+    let path = std::env::var("VEZHA_TUNNEL_DIFF_OUT").expect("VEZHA_TUNNEL_DIFF_OUT");
+    let mut rows = diff_local_rows(60).await;
+    rows.extend(diff_relay_rows(60).await);
+    std::fs::write(path, rows.join("\n") + "\n").expect("write the dump");
+}
