@@ -23,8 +23,9 @@
 // # Caching
 //
 // `catalogVersion` (an integer the author of a catalog change raises) and an `ETag` (a strong validator: the SHA-256 of the body, truncated),
-// with `Cache-Control: private, no-cache`: the client keeps the body and asks again with `If-None-Match`, a 304 costs a gate and no body.
-// The role gate runs BEFORE the validator is compared, so a client that is no longer allowed learns nothing from a 304.
+// with `Cache-Control: private, no-cache` and `Vary: Authorization`: the client keeps the body and asks again with `If-None-Match`, a 304
+// costs a gate and no body. The role gate runs BEFORE the validator is compared, so a client that is no longer allowed learns nothing from
+// a 304.
 
 use axum::response::Response;
 use serde_json::{Map, Value, json};
@@ -196,5 +197,7 @@ pub(crate) async fn get_cluster_notification_channel_kinds(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-cache"),
     );
+    // QA (S7d-1, F-1): the answer depends on who asks (the gate), so a cache that stores it anyway must key it by the credential
+    out.insert(header::VARY, HeaderValue::from_static("Authorization"));
     Ok(response)
 }

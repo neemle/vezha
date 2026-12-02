@@ -1775,3 +1775,5 @@ async fn the_legacy_routes_list_only_their_own_rows_and_cannot_touch_a_cluster_c
 mod qa;
 // the channel list with the last delivery, the cluster-wide history and the catalog (VEZHA-208 S7d-1)
 mod s7d1;
+// the QA round's tests of the three reads (VEZHA-208 S7d-1 QA and TL review)
+mod qa_s7d1;
