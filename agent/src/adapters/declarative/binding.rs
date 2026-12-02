@@ -40,6 +40,9 @@ pub const MAX_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PROBE_TARGETS: usize = 32;
 pub const DEFAULT_MAX_STATSD_SERIES: usize = 1000;
 pub const MAX_MAX_STATSD_SERIES: usize = 10_000;
+/// The datagrams a statsd listener parses in a second unless the operator says otherwise (S4a F-10).
+pub const DEFAULT_MAX_PACKETS_PER_SEC: u32 = 20_000;
+pub const MAX_MAX_PACKETS_PER_SEC: u32 = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +77,10 @@ pub struct Binding {
     /// `statsd`: the most distinct series the listener keeps.
     #[serde(default)]
     pub max_series: Option<usize>,
+    /// `statsd`: the most datagrams the listener parses in one second (S4a F-10); the rest are dropped
+    /// and counted. Default 20 000.
+    #[serde(default)]
+    pub max_packets_per_sec: Option<u32>,
 }
 
 /// Credentials by reference: the path of a file that holds the secret (read at every run, so a
@@ -83,6 +90,11 @@ pub struct Binding {
 pub enum AuthSpec {
     Bearer {
         token_file: String,
+    },
+    /// (S4a) a password for a line protocol that logs in with one (`tcp_text` with `login = "redis_auth"`),
+    /// read from a file like every credential; with `basic` the user name goes with it (a Redis ACL user).
+    Password {
+        password_file: String,
     },
     Basic {
         username: String,
@@ -161,6 +173,11 @@ impl Plan {
                 return Err("max_series must be 1..=10000".into());
             }
         }
+        if let Some(n) = binding.max_packets_per_sec {
+            if !(1..=MAX_MAX_PACKETS_PER_SEC).contains(&n) {
+                return Err("max_packets_per_sec must be 1..=1000000".into());
+            }
+        }
         check_applicable_keys(&definition.source, &binding)?;
         Ok(Plan {
             instance: instance.to_string(),
@@ -176,15 +193,37 @@ impl Plan {
 /// A key that does not apply to the source kind is a mistake.
 fn check_applicable_keys(source: &SourceDef, b: &Binding) -> Result<(), String> {
     let kind = match source {
-        SourceDef::Openmetrics { .. } | SourceDef::HttpJson { .. } => "scrape",
+        SourceDef::Openmetrics { .. } | SourceDef::HttpJson { .. } | SourceDef::HttpText { .. } => {
+            "scrape"
+        }
         SourceDef::Statsd {} => "statsd",
         SourceDef::LogParse {} => "log_parse",
         SourceDef::FileParse { .. } => "file_parse",
         SourceDef::Probe { .. } => "probe",
+        SourceDef::TcpText { .. } => "tcp_text",
     };
     let mut misplaced = Vec::new();
-    if b.target.is_some() && kind != "scrape" {
+    // a bare password is for a line protocol that has a login, and a line protocol that has one takes
+    // nothing else (S4a: a bearer token is an HTTP thing)
+    match (&b.auth, source) {
+        (Some(AuthSpec::Password { .. }), SourceDef::TcpText { login: Some(_), .. }) => {}
+        (Some(AuthSpec::Basic { .. }), SourceDef::TcpText { login: Some(_), .. }) => {}
+        (Some(_), SourceDef::TcpText { .. }) => {
+            return Err(
+                "auth of a tcp_text collector is a password (or basic, with a user name), and only when its definition has a login"
+                    .into(),
+            )
+        }
+        (Some(AuthSpec::Password { .. }), _) => {
+            return Err("a password is for a tcp_text collector with a login".into())
+        }
+        _ => {}
+    }
+    if b.target.is_some() && !matches!(kind, "scrape" | "tcp_text") {
         misplaced.push("target");
+    }
+    if b.max_packets_per_sec.is_some() && kind != "statsd" {
+        misplaced.push("max_packets_per_sec");
     }
     if !b.targets.is_empty() && kind != "probe" {
         misplaced.push("targets");
@@ -195,7 +234,7 @@ fn check_applicable_keys(source: &SourceDef, b: &Binding) -> Result<(), String> 
     if b.file.is_some() && !matches!(kind, "log_parse" | "file_parse") {
         misplaced.push("file");
     }
-    if b.auth.is_some() && !matches!(kind, "scrape") {
+    if b.auth.is_some() && !matches!(kind, "scrape" | "tcp_text") {
         misplaced.push("auth");
     }
     if b.from_start && kind != "log_parse" {
@@ -206,6 +245,8 @@ fn check_applicable_keys(source: &SourceDef, b: &Binding) -> Result<(), String> 
     }
     if (b.max_response_bytes.is_some() || b.insecure_skip_verify)
         && !matches!(kind, "scrape" | "probe")
+        // (a tcp_text answer is capped like a page; it has no TLS to skip the verification of)
+        && !(kind == "tcp_text" && !b.insecure_skip_verify)
     {
         misplaced.push("max_response_bytes / insecure_skip_verify");
     }

@@ -18,7 +18,8 @@
 use serde::Serialize;
 
 use crate::adapters::declarative::definition::{
-    AlertHint, ChartHint, Definition, DiscoveryHints, LabelSpec, MetricDef, MetricKind, SourceDef,
+    AlertHint, ChartHint, Definition, DiscoveryHints, LabelSpec, Login, MetricDef, MetricKind,
+    SourceDef,
 };
 use crate::adapters::declarative::naming::{metric_key, INSTANCE_LABEL};
 
@@ -43,7 +44,8 @@ pub struct CatalogEntry {
     pub name: String,
     pub category: String,
     pub platforms: Vec<String>,
-    /// The source kind: `openmetrics`, `http_json`, `statsd`, `log_parse`, `file_parse`, `probe`.
+    /// The source kind: `openmetrics`, `http_json`, `statsd`, `log_parse`, `file_parse`, `probe`, and
+    /// (S4a) `http_text`, `tcp_text`.
     pub source: &'static str,
     pub interval_secs: u64,
     pub series_budget: usize,
@@ -53,6 +55,13 @@ pub struct CatalogEntry {
     pub charts: Vec<ChartHint>,
     pub alerts: Vec<AlertHint>,
     pub discovery: Option<DiscoveryHints>,
+    /// (S4a, `tcp_text` only) the fixed command the definition writes to its socket, shown so that what is
+    /// sent is visible to the operator and to the catalog; absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// (S4a, `tcp_text` only) the protocol login the operator's `auth` table is used for (`redis_auth`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,6 +121,17 @@ pub fn entry_of(def: &Definition, origin: &'static str) -> CatalogEntry {
         charts: def.hints.charts.clone(),
         alerts: def.hints.alerts.clone(),
         discovery: def.discovery.clone(),
+        command: match &def.source {
+            SourceDef::TcpText { command, .. } => Some(command.clone()),
+            _ => None,
+        },
+        login: match &def.source {
+            SourceDef::TcpText {
+                login: Some(Login::RedisAuth),
+                ..
+            } => Some("redis_auth"),
+            _ => None,
+        },
     }
 }
 

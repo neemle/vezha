@@ -1,0 +1,77 @@
+# Built-in catalog definition (VEZHA-208 S4a): nginx, read DIRECTLY from its stub_status page: no exporter.
+#
+# Source (public documentation): the ngx_http_stub_status_module of nginx
+#   https://nginx.org/en/docs/http/ngx_http_stub_status_module.html
+# The page is plain text of four lines: "Active connections: N", the header "server accepts handled requests",
+# a line of three numbers (accepted connections, handled connections, requests), and "Reading: N Writing: N
+# Waiting: N". The first line is read as a key and its value, the three numbers as columns of the third line, and
+# the last line with a pattern for each of its three counters (engine v2, source `http_text`). The definition
+# `nginx` of this catalog reads the same numbers through the nginx Prometheus exporter instead.
+#
+# DATA ONLY: the page's address is the operator's [collectors.<id>] table (`definition = "nginx_status"`,
+# `target = ...`, the location that has `stub_status` in nginx's configuration); nothing runs until a table with
+# `enabled = true` names it.
+
+schema = 1
+id = "nginx_status"                     # the keys are app.nginx_status.<metric>
+name = "nginx (stub_status page)"
+category = "web server"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 20
+
+[source]
+kind = "http_text"
+default_path = "/basic_status"
+
+[metrics.connections_active]
+unit = "connections"
+expr = "kv Active connections"
+description = "Client connections, the waiting ones included."
+
+[metrics.connections_reading]
+unit = "connections"
+expr = 're (?m)Reading:\s*(?P<value>\d+)'
+description = "Connections in which nginx is reading the request header."
+
+[metrics.connections_writing]
+unit = "connections"
+expr = 're (?m)Writing:\s*(?P<value>\d+)'
+description = "Connections in which nginx is reading the request body, processing it or writing the response."
+
+[metrics.connections_waiting]
+unit = "connections"
+expr = 're (?m)Waiting:\s*(?P<value>\d+)'
+description = "Idle keep-alive connections waiting for a request."
+
+[metrics.accepted_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "col 3 1"
+description = "Accepted client connections."
+
+[metrics.handled_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "col 3 2"
+description = "Handled connections (below the accepted ones when a resource limit was hit)."
+
+[metrics.requests_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "col 3 3"
+description = "Client requests."
+
+[[hints.charts]]
+id = "connections"
+title = "nginx connections"
+metrics = ["connections_active", "connections_reading", "connections_writing", "connections_waiting"]
+unit = "connections"
+style = "line"
+
+[[hints.charts]]
+id = "traffic"
+title = "nginx requests and connections per second"
+metrics = ["requests_per_s", "accepted_per_s", "handled_per_s"]
+unit = "per second"
+style = "line"

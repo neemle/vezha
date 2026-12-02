@@ -12,16 +12,26 @@
 //! * [`file_parse`]: `file_parse`, regular expressions over a `/proc` or `/sys` file;
 //! * [`probe`]: `probe`, TCP connect, HTTP GET, DNS and TLS expiry checks of configured targets.
 //!
-//! There is no source that runs a program or a shell: that is engine v2's allow-listed `exec`, not
-//! here, and the definition format has no such kind (a definition that names one is refused).
+//! * [`http_text`] (S4a): `http_text`, a GET of a plain-text page read with the line, column, CSV and
+//!   regular-expression extractors of [`text`] (nginx `stub_status`, Apache `?auto`, HAProxy `;csv`, PHP-FPM);
+//! * [`tcp_text`] (S4a): `tcp_text`, a fixed read-only command sent to a TCP port, the text answer read with
+//!   the same extractors (Redis `INFO`, memcached `stats`).
+//!
+//! There is NO source that runs a program or a shell, in this engine or in a pack: the definition format has
+//! no such kind (a definition that names `exec`, `command`, `shell`, `script` or any other kind is refused
+//! by the strict schema), no file of this directory names a process API (`scripts/ci/check-agent-ports.sh`,
+//! rule 3i) and `tcp_text` sends only a verb of a closed read-only list over a socket (see `tcp_text.rs`).
 
 pub mod file_parse;
 pub mod http_json;
+pub mod http_text;
 pub mod log_parse;
 pub mod probe;
 pub mod regex_metric;
 pub mod scrape;
 pub mod statsd;
+pub mod tcp_text;
+pub mod text;
 
 use std::time::{Duration, Instant};
 
@@ -62,6 +72,8 @@ pub fn build(plan: &Plan) -> Result<Box<dyn Source>, String> {
         SourceDef::LogParse {} => Box::new(log_parse::LogSource::new(plan)?),
         SourceDef::FileParse { .. } => Box::new(file_parse::FileSource::new(plan)?),
         SourceDef::Probe { check } => Box::new(probe::ProbeSource::new(plan, *check)?),
+        SourceDef::HttpText { .. } => Box::new(http_text::HttpTextSource::new(plan)?),
+        SourceDef::TcpText { .. } => Box::new(tcp_text::TcpTextSource::new(plan)?),
     })
 }
 
@@ -72,6 +84,8 @@ pub struct HttpTarget {
     timeout: Duration,
     max_bytes: usize,
     insecure: bool,
+    /// The collector's own name lookups (S4a F-8): bounded, and at most four outstanding across runs.
+    lookups: net::Lookups,
 }
 
 impl HttpTarget {
@@ -99,22 +113,33 @@ impl HttpTarget {
                 .max_response_bytes
                 .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
             insecure: plan.binding.insecure_skip_verify,
+            lookups: net::Lookups::system(),
         })
+    }
+
+    /// The lookups of this target, replaced (a test gives it a resolver that hangs).
+    #[cfg(test)]
+    pub fn with_lookups(mut self, lookups: net::Lookups) -> Self {
+        self.lookups = lookups;
+        self
     }
 
     /// GET the target: the body of a 2xx answer; the class `status` for any other status.
     pub fn fetch(&self, accept: &'static str) -> Result<Vec<u8>, SourceError> {
         let auth = self.auth.as_ref().map(load_auth).transpose()?;
-        let response = net::get(&Request {
-            url: &self.url,
-            auth: auth.as_ref(),
-            timeout: self.timeout,
-            max_bytes: self.max_bytes,
-            insecure: self.insecure,
-            want_cert: false,
-            read_body: true,
-            accept,
-        })?;
+        let response = net::get_with(
+            &Request {
+                url: &self.url,
+                auth: auth.as_ref(),
+                timeout: self.timeout,
+                max_bytes: self.max_bytes,
+                insecure: self.insecure,
+                want_cert: false,
+                read_body: true,
+                accept,
+            },
+            &self.lookups,
+        )?;
         if !(200..300).contains(&response.status) {
             return Err(SourceError("status"));
         }
@@ -127,6 +152,7 @@ impl HttpTarget {
 pub fn check_secret_paths(auth: &AuthSpec) -> Result<(), String> {
     let paths: Vec<&str> = match auth {
         AuthSpec::Bearer { token_file } => vec![token_file],
+        AuthSpec::Password { password_file } => vec![password_file],
         AuthSpec::Basic {
             username,
             password_file,
@@ -152,6 +178,9 @@ pub fn check_secret_paths(auth: &AuthSpec) -> Result<(), String> {
 pub fn load_auth(spec: &AuthSpec) -> Result<Auth, NetError> {
     match spec {
         AuthSpec::Bearer { token_file } => Ok(Auth::Bearer(net::read_secret(token_file)?)),
+        // a bare password is for a line protocol (tcp_text); an HTTP source has no use for one, and the
+        // binding check refuses it before a run gets here
+        AuthSpec::Password { .. } => Err(NetError("auth")),
         AuthSpec::Basic {
             username,
             password_file,

@@ -15,7 +15,8 @@
 //! * [`collector`]: the `Collector` of a definition: its spec, its own `up`, `collect_ms` and
 //!   `dropped_series` points;
 //! * [`sources`]: the source kinds: `openmetrics`, `http_json`, `statsd`, `log_parse`, `file_parse`,
-//!   `probe`; no source runs a program (engine v2's allow-listed `exec` is not here);
+//!   `probe`, and (S4a) `http_text` and `tcp_text`; no source runs a program: there is no `exec` kind,
+//!   and the guard (rule 3i) keeps every process API out of this directory;
 //! * the parts they share: [`openmetrics`] (the text parser), [`jsonpath`] (the restricted path
 //!   language), [`pattern`] (regular expressions under limits), [`net`] (the one bounded HTTP client),
 //!   [`emit`] (caps, budget, rates), [`naming`] (keys, labels, sanitising).
@@ -79,6 +80,8 @@ mod qa_tests;
 #[cfg(test)]
 mod s3_tests;
 #[cfg(test)]
+mod s4a_tests;
+#[cfg(test)]
 mod scrape_tests;
 #[cfg(test)]
 mod security_tests;
@@ -86,3 +89,5 @@ mod security_tests;
 mod statsd_tests;
 #[cfg(test)]
 mod testkit;
+#[cfg(test)]
+mod text_tests;

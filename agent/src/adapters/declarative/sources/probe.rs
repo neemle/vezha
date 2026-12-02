@@ -25,9 +25,9 @@
 //! target); a name lookup that does not return is abandoned and at most 4 are outstanding, so a hung
 //! resolver cannot pile up threads.
 
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
@@ -40,7 +40,8 @@ use crate::adapters::declarative::net::{self, Request};
 use crate::adapters::declarative::pattern;
 
 pub const MAX_PARALLEL: usize = 16;
-pub const MAX_LOOKUPS_IN_FLIGHT: usize = 4;
+#[cfg(test)]
+pub use crate::adapters::declarative::net::MAX_LOOKUPS_IN_FLIGHT;
 
 /// The results a check offers (the `expr` of a probe metric).
 pub fn results(check: ProbeCheck) -> &'static [&'static str] {
@@ -95,6 +96,8 @@ pub struct ProbeSource {
     max_bytes: usize,
     insecure: bool,
     lookups: Arc<AtomicUsize>,
+    /// The same counter as a [`net::Lookups`], for the HTTP and TLS checks (S4a F-8).
+    net_lookups: net::Lookups,
 }
 
 fn parse_status_ranges(list: &[String]) -> Result<Vec<(u16, u16)>, String> {
@@ -141,6 +144,7 @@ impl ProbeSource {
             .iter()
             .map(|(name, m)| (name.clone(), m.expr.clone()))
             .collect();
+        let lookups = Arc::new(AtomicUsize::new(0));
         Ok(Self {
             check,
             targets,
@@ -148,7 +152,8 @@ impl ProbeSource {
             timeout: plan.timeout,
             max_bytes: plan.binding.max_response_bytes.unwrap_or(1024 * 1024),
             insecure: plan.binding.insecure_skip_verify,
-            lookups: Arc::new(AtomicUsize::new(0)),
+            net_lookups: net::Lookups::sharing(Arc::clone(&lookups)),
+            lookups,
         })
     }
 
@@ -261,16 +266,19 @@ impl ProbeSource {
                     return Outcome::default();
                 };
                 let need_body = target.expect_body.is_some();
-                let response = net::get(&Request {
-                    url,
-                    auth: None,
-                    timeout,
-                    max_bytes: self.max_bytes,
-                    insecure: self.insecure,
-                    want_cert: false,
-                    read_body: need_body,
-                    accept: "*/*",
-                });
+                let response = net::get_with(
+                    &Request {
+                        url,
+                        auth: None,
+                        timeout,
+                        max_bytes: self.max_bytes,
+                        insecure: self.insecure,
+                        want_cert: false,
+                        read_body: need_body,
+                        accept: "*/*",
+                    },
+                    &self.net_lookups,
+                );
                 match response {
                     Ok(r) => {
                         let status_ok = target
@@ -297,16 +305,19 @@ impl ProbeSource {
                     return Outcome::default();
                 };
                 // the certificate is measured, not trusted: an expired one is the thing to report
-                let response = net::get(&Request {
-                    url,
-                    auth: None,
-                    timeout,
-                    max_bytes: 1024,
-                    insecure: true,
-                    want_cert: true,
-                    read_body: false,
-                    accept: "*/*",
-                });
+                let response = net::get_with(
+                    &Request {
+                        url,
+                        auth: None,
+                        timeout,
+                        max_bytes: 1024,
+                        insecure: true,
+                        want_cert: true,
+                        read_body: false,
+                        accept: "*/*",
+                    },
+                    &self.net_lookups,
+                );
                 match response {
                     Ok(r) => {
                         let days = r.peer_cert.as_deref().and_then(days_until_expiry);
@@ -366,7 +377,7 @@ impl Source for ProbeSource {
 }
 
 /// `host:port`, `[v6]:port`.
-fn split_host_port(address: &str) -> Result<(String, u16), String> {
+pub fn split_host_port(address: &str) -> Result<(String, u16), String> {
     let (host, port) = address
         .rsplit_once(':')
         .ok_or("a tcp probe target is host:port")?;
@@ -392,43 +403,11 @@ pub fn resolve(
     timeout: Duration,
     in_flight: &Arc<AtomicUsize>,
 ) -> Option<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(vec![SocketAddr::new(ip, port)]);
-    }
-    // A slot is WAITED for, up to the lookup's own timeout (VEZHA-208 S3 QA F-9): `check_all` starts up to
-    // `MAX_PARALLEL` (16) targets at once, so a refusal at the first full counter made the fifth to the
-    // sixteenth name of one collector "not resolve" for as long as the first four took (milliseconds), and
-    // `probe_dns`' `no_resolution` alert fired for names that resolve. A stuck resolver still holds its
-    // slots (the lookups are abandoned, not cancelled), so a waiter gives up at its deadline.
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if in_flight.fetch_add(1, Ordering::AcqRel) < MAX_LOOKUPS_IN_FLIGHT {
-            break;
-        }
-        in_flight.fetch_sub(1, Ordering::AcqRel);
-        if std::time::Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let timeout = deadline.saturating_duration_since(std::time::Instant::now());
-    let (tx, rx) = mpsc::channel();
-    let host = host.to_string();
-    let counter = Arc::clone(in_flight);
-    let spawned = std::thread::Builder::new()
-        .name("vezha-lookup".into())
-        .spawn(move || {
-            let found = (host.as_str(), port)
-                .to_socket_addrs()
-                .map(Iterator::collect::<Vec<_>>);
-            counter.fetch_sub(1, Ordering::AcqRel);
-            let _ = tx.send(found.ok());
-        });
-    if spawned.is_err() {
-        in_flight.fetch_sub(1, Ordering::AcqRel);
-        return None;
-    }
-    rx.recv_timeout(timeout).ok().flatten()
+    // (the lookup itself, with its slot rule and its abandonment at the deadline, is net::Lookups: the
+    // scrape, the JSON and the text sources and the HTTP probes use the same one, S4a F-8)
+    net::Lookups::sharing(Arc::clone(in_flight))
+        .resolve(host, port, timeout)
+        .ok()
 }
 
 /// Days from now to the `notAfter` of a DER certificate.
