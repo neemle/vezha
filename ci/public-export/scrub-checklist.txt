@@ -439,7 +439,8 @@ T01 agent/src/config.rs:474
 T01 agent/src/config.rs:493
 T01 agent/src/config.rs:562
 T01 agent/src/config.rs:717
-T01 agent/src/config.rs:756
+T01 agent/src/config.rs:738
+T01 agent/src/config.rs:772
 T01 agent/src/enrol.rs:2
 T01 agent/src/enrol.rs:12
 T01 agent/src/enrol.rs:203
