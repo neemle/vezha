@@ -2050,3 +2050,9 @@ mod s1c_golden_tests;
 
 #[cfg(test)]
 mod s1c_tests;
+
+#[cfg(test)]
+mod s1c_qa_probe;
+
+#[cfg(test)]
+mod s1c_qa_tests;
