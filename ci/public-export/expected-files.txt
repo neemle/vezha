@@ -120,6 +120,7 @@ agent/src/adapters/declarative/probe_tests.rs
 agent/src/adapters/declarative/qa_s3_tests.rs
 agent/src/adapters/declarative/qa_tests.rs
 agent/src/adapters/declarative/s3_tests.rs
+agent/src/adapters/declarative/s3b_tests.rs
 agent/src/adapters/declarative/scrape_tests.rs
 agent/src/adapters/declarative/security_tests.rs
 agent/src/adapters/declarative/sources/file_parse.rs

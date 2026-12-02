@@ -65,7 +65,7 @@ D01 agent/src/terminal/pty_session.rs:602
 D01 agent/src/terminal/pty_session.rs:618
 D02 agent/README.md:30
 D02 agent/README.md:31
-D02 agent/collectors/catalog/redis.toml:87
+D02 agent/collectors/catalog/redis.toml:92
 D02 agent/src/metrics/streamweb.rs:13
 D02 agent/src/metrics/streamweb.rs:240
 D02 agent/src/metrics/streamweb.rs:388
@@ -342,7 +342,8 @@ T01 agent/src/adapters/declarative/definition.rs:1
 T01 agent/src/adapters/declarative/definition.rs:100
 T01 agent/src/adapters/declarative/definition_tests.rs:1
 T01 agent/src/adapters/declarative/discovery/docker.rs:1
-T01 agent/src/adapters/declarative/discovery/docker.rs:87
+T01 agent/src/adapters/declarative/discovery/docker.rs:88
+T01 agent/src/adapters/declarative/discovery/docker.rs:121
 T01 agent/src/adapters/declarative/discovery/mod.rs:1
 T01 agent/src/adapters/declarative/discovery/procfs.rs:1
 T01 agent/src/adapters/declarative/discovery/suggest.rs:1
@@ -364,10 +365,15 @@ T01 agent/src/adapters/declarative/net.rs:1
 T01 agent/src/adapters/declarative/net.rs:214
 T01 agent/src/adapters/declarative/openmetrics.rs:1
 T01 agent/src/adapters/declarative/pack/format.rs:1
+T01 agent/src/adapters/declarative/pack/format.rs:50
+T01 agent/src/adapters/declarative/pack/format.rs:487
 T01 agent/src/adapters/declarative/pack/mod.rs:1
+T01 agent/src/adapters/declarative/pack/mod.rs:17
+T01 agent/src/adapters/declarative/pack/mod.rs:85
 T01 agent/src/adapters/declarative/pack/policy.rs:1
 T01 agent/src/adapters/declarative/pack/store.rs:1
-T01 agent/src/adapters/declarative/pack/store.rs:94
+T01 agent/src/adapters/declarative/pack/store.rs:24
+T01 agent/src/adapters/declarative/pack/store.rs:198
 T01 agent/src/adapters/declarative/pack_fuzz_tests.rs:1
 T01 agent/src/adapters/declarative/pack_tests.rs:1
 T01 agent/src/adapters/declarative/pattern.rs:1
@@ -375,6 +381,7 @@ T01 agent/src/adapters/declarative/probe_tests.rs:1
 T01 agent/src/adapters/declarative/qa_s3_tests.rs:1
 T01 agent/src/adapters/declarative/qa_tests.rs:1
 T01 agent/src/adapters/declarative/s3_tests.rs:1
+T01 agent/src/adapters/declarative/s3b_tests.rs:1
 T01 agent/src/adapters/declarative/scrape_tests.rs:1
 T01 agent/src/adapters/declarative/security_tests.rs:1
 T01 agent/src/adapters/declarative/sources/file_parse.rs:1
@@ -699,6 +706,7 @@ T01 agent/tests/clippy_threshold_canary.rs:1
 T01 agent/tests/clippy_threshold_canary.rs:2
 T01 agent/tests/clippy_threshold_canary.rs:14
 T01 agent/tests/pack_sign.rs:1
+T01 agent/tests/pack_sign.rs:382
 T01 agent/tests/vezha61bq_run_refusal.rs:1
 T01 agent/tests/vezha61bq_run_refusal.rs:212
 T01 agent/tests/vezha61bt_sigterm.rs:1
