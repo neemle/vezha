@@ -265,6 +265,7 @@ pub(crate) async fn connect_client(
     config: &NatsConnect,
     policy: ConnectPolicy,
     stats: Arc<LinkStats>,
+    subscription_capacity: Option<usize>,
 ) -> Result<async_nats::Client, ConnectError> {
     let shown = strip_userinfo(&config.url);
     let callback_stats = stats.clone();
@@ -279,6 +280,11 @@ pub(crate) async fn connect_client(
             let stats = callback_stats.clone();
             async move { stats.on_event(&event) }
         });
+    // `None` (every production caller) leaves the client's own default (65 536 messages per subscription) untouched.
+    let options = match subscription_capacity {
+        Some(capacity) => options.subscription_capacity(capacity),
+        None => options,
+    };
     // The client gets the address WITHOUT its user info (O1b QA, F-DEBUG-LEAK): `async_nats::connector` logs `server = ?addr` at DEBUG
     // and TRACE, and the `Debug` of a `ServerAddr` is the `Debug` of its `Url`, user name and password included ("attempting
     // connection ... username: .., password: Some(..)"); an operator's `RUST_LOG=debug` would write the password of `NATS_URL` to the
