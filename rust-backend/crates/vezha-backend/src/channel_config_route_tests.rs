@@ -900,3 +900,113 @@ async fn same_name_in_row(built: &Built, id: &str, name: &str) -> String {
     )
     .await
 }
+
+/// VEZHA-208 S7b-1 QA (F-4): a channel of a CLUSTER (a row with `kind` set, made by the channel use cases of S7b) is not a personal
+/// channel, even for the user who made it. The three old per-user routes that find a row by its owner (the list, the delete, the
+/// display-name change) must not see it: the creator who left the cluster, or whose role was lowered, would otherwise list, rename and
+/// delete the cluster's channel with no role check and no audit row. The user's own legacy channel is still handled as before.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cluster_channel_is_not_listed_renamed_or_deleted_by_the_legacy_routes_of_its_creator() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let mine = db_post(&built, &body("Email", Some("legacy@vezha.test"), None)).await;
+    assert_eq!(mine.status, StatusCode::OK, "{}", mine.text());
+    let legacy_id = mine.json()["id"].as_str().unwrap().to_string();
+    let user_id = mine.json()["userId"].as_str().unwrap().to_string();
+    let cluster_id = scalar(
+        &built,
+        "SELECT id::text FROM clusters ORDER BY created_at, id LIMIT 1",
+    )
+    .await;
+    let cluster_channel = scalar(
+        &built,
+        &format!(
+            "INSERT INTO notification_channels (id, user_id, type, config_json, display_name, cluster_id, kind, secrets_sealed, created_by) \
+             VALUES (gen_random_uuid(), '{user_id}', 'slack', '{{\"label\":\"ops\"}}', 'Cluster slack', '{cluster_id}', 'slack', '{{}}', '{user_id}') \
+             RETURNING id::text"
+        ),
+    )
+    .await;
+
+    // the list: the legacy channel only
+    let listed = call(&built, Some(Who::User), "GET", CHANNELS, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text());
+    let ids: Vec<String> = listed
+        .json()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        ids.contains(&legacy_id),
+        "the user's own channel is listed: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&cluster_channel),
+        "a cluster channel is not in the personal list: {ids:?}"
+    );
+
+    // the rename: the answer of an unknown channel, and the name is untouched
+    let renamed = call(
+        &built,
+        Some(Who::User),
+        "PUT",
+        &format!("{CHANNELS}/{cluster_channel}/display-name"),
+        Some(&serde_json::json!({ "displayName": "hijacked" }).to_string()),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::NOT_FOUND, "{}", renamed.text());
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT display_name FROM notification_channels WHERE id = '{cluster_channel}'"
+            )
+        )
+        .await,
+        "Cluster slack"
+    );
+
+    // the delete: the answer of an unknown channel, the row is still there
+    let deleted = call(
+        &built,
+        Some(Who::User),
+        "DELETE",
+        &format!("{CHANNELS}/{cluster_channel}"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NOT_FOUND, "{}", deleted.text());
+    assert_eq!(
+        scalar(
+            &built,
+            &format!(
+                "SELECT count(*)::text FROM notification_channels WHERE id = '{cluster_channel}'"
+            )
+        )
+        .await,
+        "1"
+    );
+
+    // the user's own channel is renamed and deleted as before
+    let renamed = call(
+        &built,
+        Some(Who::User),
+        "PUT",
+        &format!("{CHANNELS}/{legacy_id}/display-name"),
+        Some(&serde_json::json!({ "displayName": "mine" }).to_string()),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.text());
+    let deleted = call(
+        &built,
+        Some(Who::User),
+        "DELETE",
+        &format!("{CHANNELS}/{legacy_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.text());
+}
