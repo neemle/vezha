@@ -270,8 +270,10 @@ pub trait AgentEnd: Send + Sync {
     /// The agent sends `frame` towards the browser of `session`.
     async fn send_to_browser(&self, session: &SessionId, frame: TunnelFrame);
     /// Ends `session` from the agent's side for `reason`: [`TunnelEnd::AgentEndedSession`] (the agent reports the session over),
-    /// [`TunnelEnd::AgentStreamEnded`] (its stream goes away) or [`TunnelEnd::Stalled`] (the gateway cuts a consumer that does
-    /// not read). [`TunnelEnd::Closed`] is made from the browser side, by `TunnelTx::close`.
+    /// [`TunnelEnd::AgentStreamEnded`] (its stream goes away), [`TunnelEnd::Stalled`] (the gateway cuts a consumer that does
+    /// not read) or, for a relay, [`TunnelEnd::Lost`] (the way to the agent is gone for good: the harness ends the subscription
+    /// and refuses the next ones; the tunnel reads what was queued and then ends after its attempts, which a harness over a real
+    /// relay runs on a paused clock). [`TunnelEnd::Closed`] is made from the browser side, by `TunnelTx::close`.
     async fn end(&self, session: &SessionId, reason: TunnelEnd);
     /// The commands `server`'s agent has received so far, in order, whichever call sent them (`send_command` or
     /// `fire_command`: the agent cannot tell them apart on the wire). The start and stop of a session are NOT in it.
@@ -349,7 +351,10 @@ impl AgentEnd for InMemoryAgents {
 
     fn supported_ends(&self) -> Vec<TunnelEnd> {
         let mut ends = vec![TunnelEnd::AgentEndedSession, TunnelEnd::AgentStreamEnded];
-        if self.route != Route::Relay {
+        if self.route == Route::Relay {
+            // a relay loses the way to its agent (VEZHA-36 O5c, the O5a QA's F-8: the way to make one is a harness's business)
+            ends.push(TunnelEnd::Lost);
+        } else {
             ends.push(TunnelEnd::Stalled);
         }
         ends

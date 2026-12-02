@@ -437,9 +437,10 @@ pub trait AgentGateway: Send + Sync {
 
     /// The live browser sessions THIS gateway holds, of one server or of every server for `None`: a local link counts the
     /// tunnels of its registry (the agent's stream is on this node), a relay counts the tunnels it opened for browsers of
-    /// this node towards agents on other nodes (`AgentHub::track_remote_session` today). A tunnel is opened by exactly one
-    /// of the two, so none is counted twice; [`RoutingGateway`] returns the SUM, which is what the dashboard counters
-    /// (`AgentHub::count_live_sessions`) show today.
+    /// this node towards agents on other nodes (VEZHA-36 O5c: its own counter, from the open until the tunnel ends on either
+    /// side; before it the hub counted them through `AgentHub::track_remote_session`, which is gone). A tunnel is opened by
+    /// exactly one of the two, so none is counted twice; [`RoutingGateway`] returns the SUM, which is what the dashboard
+    /// counters show.
     async fn live_session_counts(&self, server: Option<Uuid>) -> LiveSessionCounts;
 }
 
@@ -513,11 +514,11 @@ impl AgentGateway for RoutingGateway {
         self.local.is_online(server).await
     }
 
-    /// The tunnels of the local registry PLUS the sessions the relay opened for this node's browsers: the rule of
-    /// `AgentHub::count_live_sessions` (grpc_modes.rs: `tunnel_senders` + `remote_sessions`, the latter filled by
-    /// `track_remote_session` at ws.rs 701 and ws_terminal.rs 649). A session is in one of the two, so the sum counts each
-    /// once. A local-only answer would leave every relayed session counted by nobody once the relay is an adapter that
-    /// cannot reach the hub's map (QA F3).
+    /// The tunnels of the local registry PLUS the sessions the relay opened for this node's browsers (the rule of the
+    /// dashboard counters: the hub's `tunnel_senders` plus, before O5c, its `remote_sessions`, now the relay's own count). A
+    /// session is in one of the two, so the sum counts each once. A local-only answer would leave every relayed session
+    /// counted by nobody (QA F3), and a hub that still counted them would count each twice (the O5b QA's F-1: pinned by the
+    /// backend's `the_live_session_counts_keep_every_kind_to_its_own_kind_and_the_sum_counts_nothing_twice`).
     async fn live_session_counts(&self, server: Option<Uuid>) -> LiveSessionCounts {
         let local = self.local.live_session_counts(server).await;
         match &self.relay {

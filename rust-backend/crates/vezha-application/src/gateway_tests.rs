@@ -595,10 +595,15 @@ fn the_tunnel_contract_runs_on_the_local_double_and_on_the_relay_double() {
 }
 
 #[test]
-fn a_relay_has_no_stalled_ending_and_says_so() {
+fn a_relay_has_no_stalled_ending_and_a_lost_one_and_says_so() {
+    // (VEZHA-36 O5c, F-8 of the O5a QA: the relay's ending of its own is a line of the tunnel and session contracts now)
     assert_eq!(
         InMemoryAgents::relay().supported_ends(),
-        [TunnelEnd::AgentEndedSession, TunnelEnd::AgentStreamEnded]
+        [
+            TunnelEnd::AgentEndedSession,
+            TunnelEnd::AgentStreamEnded,
+            TunnelEnd::Lost
+        ]
     );
     assert_eq!(
         InMemoryAgents::new().supported_ends(),
