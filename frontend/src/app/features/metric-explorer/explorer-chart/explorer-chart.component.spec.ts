@@ -4,26 +4,13 @@ import { ThemeService } from '../../../core/services/theme.service';
 import { ChartSeriesInput } from '../chart-config';
 import { ExplorerDataset } from '../explorer-series';
 import { ExplorerChartComponent } from './explorer-chart.component';
+import { made } from '../testing/fake-chart.testing';
 
-/** Chart.js needs a real canvas; jsdom has none, so the chart is a recorder. */
-const made = vi.hoisted(() => ({ charts: [] as { canvas: unknown; config: unknown; destroyed: boolean }[] }));
-
-vi.mock('chart.js', () => {
-  class FakeChart {
-    static register(): void {}
-    destroyed = false;
-    constructor(
-      readonly canvas: unknown,
-      readonly config: unknown,
-    ) {
-      made.charts.push(this);
-    }
-    destroy(): void {
-      this.destroyed = true;
-    }
-  }
-  return { Chart: FakeChart, Filler: {}, registerables: [] };
-});
+/**
+ * Chart.js needs a real canvas; jsdom has none, so the chart is a recorder. The recorder is one
+ * shared module (see it for why: the specs of a worker share the component's module).
+ */
+vi.mock('chart.js', async () => (await import('../testing/fake-chart.testing')).fakeChartModule);
 
 const dataset: ExplorerDataset = {
   times: [1, 2],
