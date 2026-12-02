@@ -318,7 +318,8 @@ impl ClusterWindows {
         window_size: usize,
     ) -> Option<f64> {
         // a key the catalog lists as slow or opt-in learns the cadence of its samples (VEZHA-208 S11a, F-1 of the S1c QA: a
-        // ten-second key never continued its window); every other key keeps the successor rule of before the slice
+        // ten-second key never continued its window), and so does an `app.` key of a declarative collector (QA of S11a,
+        // F-2); every other key keeps the successor rule of before the slice
         let spec = WindowSpec {
             size: window_size.clamp(1, MAX_WINDOW_SAMPLES),
             cadence: cadence_policy_for(key.metric_key, ALERT_CATALOG),

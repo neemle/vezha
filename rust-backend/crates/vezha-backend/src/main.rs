@@ -51,6 +51,8 @@ mod agent_send_qa_tests;
 mod agent_send_tests;
 #[cfg(test)]
 mod alert_catalog_scan_tests;
+#[cfg(test)]
+mod alert_s11a_qa_runner_tests;
 mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;

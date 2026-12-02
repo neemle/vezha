@@ -13,13 +13,16 @@
 //! scan (`vezha-backend`, `alert_catalog_scan_tests.rs`): a row the agent does not have, a key the agent has that this
 //! table lacks, or a class that differs, fails it.
 //!
-//! A key the table does not know is [`Evaluability::Unknown`]: the window learns its rhythm, so such a rule works, and
-//! whether it is refused is the policy [`UnknownKeys`] the caller names (the rule form's refusal allows them: a
-//! collector the table does not list yet, and the mock agent, must not become unusable for alerting).
+//! A key the table does not know is [`Evaluability::Unknown`]: whether it is refused is the policy [`UnknownKeys`] the
+//! caller names (the rule form's refusal allows them: a collector the table does not list yet, and the mock agent, must
+//! not become unusable for alerting). QA of S11a: such a key is judged with the successor rule of before the slice, so a
+//! rule on one works only if the key is sent every second; the `app.` keys of the declarative collectors are the
+//! exception (they learn, see below).
 //! The check is pure: it takes the catalog as an argument.
 //!
 //! The same table tells the alert window which keys learn their cadence ([`cadence_policy_for`]): the `slow` and
-//! `opt-in` keys do, every other key keeps the successor rule of before the slice.
+//! `opt-in` keys do, and so does a key of a declarative collector (the `app.` prefix, QA of S11a, F-2); every other key
+//! keeps the successor rule of before the slice.
 use crate::alerting_cadence::CadencePolicy;
 
 /// How the agent collects a key by default (the S1c classification).
@@ -168,14 +171,32 @@ pub fn is_evaluable(key: &str, catalog: &[CatalogKey]) -> Evaluability {
 /// How the alert window keeps a series of `key` (VEZHA-208 S11a, `alerting_cadence`): a key the catalog lists as
 /// `slow` or `opt-in` learns its cadence, starting from the interval of its class; every other key, the one-second
 /// keys and the keys the catalog does not know, is [`CadencePolicy::Fixed`], the successor rule of before the slice,
-/// so that nothing that works today can change (a key is told to learn by a row of this table and by nothing else).
+/// so that nothing that works today can change. The one exception is the namespace of the declarative collectors,
+/// `app.<definition>.<metric>` ([`is_declarative_key`], the QA of S11a): the operator names those, no table lists them,
+/// and their default interval is ten seconds, so they learn from 10 like a `slow` key.
 pub fn cadence_policy_for(key: &str, catalog: &[CatalogKey]) -> CadencePolicy {
     match catalog.iter().find(|row| row.key == key) {
         Some(row) if row.class != DefaultClass::Always => CadencePolicy::Learn {
             start: row.class.interval_ticks(),
         },
-        _ => CadencePolicy::Fixed,
+        Some(_) => CadencePolicy::Fixed,
+        // QA of S11a (F-2): a key of a declarative collector (`app.<definition>.<name>`, agent S2/S3) is sent at the
+        // `interval_secs` of its collector, ten seconds by default, and no catalog can list it (the names are the
+        // operator's). Left `Fixed` such a rule was accepted by the form and never averaged: the trap of F-1 again.
+        None if is_declarative_key(key) => CadencePolicy::Learn {
+            start: DefaultClass::Slow.interval_ticks(),
+        },
+        None => CadencePolicy::Fixed,
     }
+}
+
+/// The namespace of the declarative collectors of the agent: every key `app.<definition id>.<metric>`
+/// (`adapters/declarative/naming.rs::metric_key`).
+pub const DECLARATIVE_PREFIX: &str = "app.";
+
+/// Whether `key` is a key of a declarative collector of the agent (the prefix and at least one more character).
+pub fn is_declarative_key(key: &str) -> bool {
+    key.len() > DECLARATIVE_PREFIX.len() && key.starts_with(DECLARATIVE_PREFIX)
 }
 
 /// Whether a rule may be made on `key`: the answer of [`is_evaluable`] under the policy for unknown keys.

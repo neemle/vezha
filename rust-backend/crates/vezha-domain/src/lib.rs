@@ -34,6 +34,12 @@ mod alerting_tests;
 pub mod alerting_window;
 #[cfg(test)]
 mod alerting_window_tests;
+// VEZHA-208 S11a QA: the window of `6be09e6d` verbatim (the differential oracle) and the reviewer's own tests
+#[cfg(test)]
+#[allow(dead_code, clippy::all)]
+mod alerting_window_s11a_qa_old;
+#[cfg(test)]
+mod alert_s11a_qa_tests;
 pub mod audit_command;
 #[cfg(test)]
 mod audit_command_qa_tests;
