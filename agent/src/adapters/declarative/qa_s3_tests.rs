@@ -171,7 +171,7 @@ fn suggestions_toml_escapes_what_a_definition_puts_in_the_target() {
             evidence: vec!["exporter_port"],
             needs_exporter: false,
         };
-        let text = suggest::render(&[s.clone()]);
+        let text = suggest::render(std::slice::from_ref(&s));
         let table: toml::Table = text
             .parse()
             .unwrap_or_else(|e| panic!("not TOML for {path:?}: {e}\n{text}"));
@@ -539,20 +539,14 @@ fn a_pipe_or_a_link_as_the_pack_is_refused_as_not_a_regular_file() {
     let path = CString::new(active.to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let store = PackStore::new(packs.clone());
-    let err = store
-        .load_active(&keys)
-        .err()
-        .expect("a pipe is not a pack");
+    let err = store.load_active(&keys).expect_err("a pipe is not a pack");
     assert_eq!(err, PackError::Io("the file is not a regular file"));
     std::fs::remove_file(&active).unwrap();
     // a link, even to a valid pack, is not followed (the swap of a file for a link is the attack)
     let real = dir.path().join("real.vpack");
     std::fs::write(&real, pack_of(&sk, 1, &["a"])).unwrap();
     std::os::unix::fs::symlink(&real, &active).unwrap();
-    let err = store
-        .load_active(&keys)
-        .err()
-        .expect("a link is not a pack");
+    let err = store.load_active(&keys).expect_err("a link is not a pack");
     assert_eq!(err, PackError::Io("the file is not a regular file"));
 }
 
