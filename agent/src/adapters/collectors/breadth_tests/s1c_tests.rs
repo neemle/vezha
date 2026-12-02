@@ -861,6 +861,35 @@ fn the_registry_of_a_stream_has_the_s1b_collectors_with_the_periods_of_the_class
     }
 }
 
+/// The registry a stream builds reads the operator's `[host_metrics]` table from the active `agent.toml`
+/// (the file store of the process), not from nowhere: with the table `system` sends `psi.full_pct`, without
+/// it (or with a table that names nothing known) it does not.
+#[test]
+fn the_registry_of_a_stream_reads_the_table_of_the_active_agent_toml() {
+    let _serial = crate::integrity::test_root::TestRoot::new(); // owns the process-wide config path
+    let path = crate::config::AgentConfig::active_config_path();
+    let sends_full_pressure = || {
+        let r = Rig::new();
+        world(&r.probe, 1, true);
+        let registry = crate::adapters::collectors::native_registry(r.p());
+        // only `system`: the registry's other collectors start threads and tasks of their own
+        assert!(registry.set_enabled("system", true));
+        let system = registry
+            .enabled()
+            .into_iter()
+            .find(|(s, _)| s.id == "system")
+            .expect("system is on")
+            .1;
+        keys_of(&system.collect(&CollectCtx::default()).metrics).contains("psi.full_pct")
+    };
+    std::fs::write(&path, table(&["psi_full"])).unwrap();
+    assert!(sends_full_pressure(), "named in the table");
+    std::fs::write(&path, table(&["no_such_group"])).unwrap();
+    assert!(!sends_full_pressure(), "a table that names nothing known");
+    std::fs::write(&path, "").unwrap();
+    assert!(!sends_full_pressure(), "no table");
+}
+
 // ── the operator's table ────────────────────────────────────────────────────────────────────────
 
 fn parse(text: &str) -> host_config::Parsed {
@@ -1060,6 +1089,20 @@ fn a_hostile_name_is_cut_and_cleaned_in_the_note_and_cannot_break_anything() {
         "{notes:?}"
     );
     assert!(notes[1].contains(&"b".repeat(40)) && !notes[1].contains('…'));
+}
+
+/// The length limit is 64 characters: a name of 64 is looked at (and is unknown), one of 65 is refused
+/// for its length, and the characters are counted, not the bytes.
+#[test]
+fn a_name_of_64_characters_is_read_and_one_of_65_is_refused() {
+    let note = |name: String| HostMetricsConfig::from_names(&[name]).1.remove(0);
+    assert!(note("a".repeat(64)).starts_with("unknown name"));
+    assert!(note("a".repeat(65)).starts_with("a name of more than 64 characters"));
+    assert!(
+        note("é".repeat(64)).starts_with("unknown name"),
+        "64 characters of 2 bytes"
+    );
+    assert!(note("é".repeat(65)).starts_with("a name of more than 64 characters"));
 }
 
 #[test]
