@@ -15,7 +15,7 @@ use super::*;
 use crate::adapters::collectors::descriptors::{DefaultClass, HOST_METRICS};
 use crate::adapters::collectors::host_config::{self, HostMetricsConfig, MAX_NAMES};
 use crate::adapters::collectors::{host_cadenced, Cadenced, FAMILIES};
-use crate::ports::collector::Samples;
+use crate::ports::collector::{CollectorSpec, Samples};
 use crate::ports::config::ConfigStore;
 use crate::ports::registry::CollectorRegistry;
 use crate::ports::scheduler::Scheduler;
@@ -275,9 +275,12 @@ impl ConfigStore for Store {
     }
 }
 
-/// A hundred thousand entries in an `agent.toml` of most of a mebibyte and 256 `conf.d` files of 100 KiB of
-/// names each (25 MiB in all, more than a start-up should ever meet): read in a bounded time, 256 names taken,
-/// the notes bounded.
+/// Two hundred thousand entries in an `agent.toml` of most of a mebibyte and 256 `conf.d` files of 36 KiB of
+/// names each (9 MiB in all, more than a start-up should ever meet): read in a bounded time, 256 names taken,
+/// the notes bounded. (The first version of this test had files of 100 KiB and a bound of 20 s in a DEBUG build: the
+/// control of the last plant batch, an unchanged tree, failed it at a load of 20. The bound is a bound on the
+/// order of magnitude, not a benchmark: the reader parses every file whole, which is why the file count and the
+/// sizes are bounded.)
 #[test]
 fn qa_a_mebibyte_of_names_and_a_full_conf_d_are_read_in_bounded_time() {
     let dir = tempfile::tempdir().unwrap();
@@ -287,7 +290,7 @@ fn qa_a_mebibyte_of_names_and_a_full_conf_d_are_read_in_bounded_time() {
     std::fs::create_dir(dir.path().join("conf.d")).unwrap();
     let file = format!(
         "[host_metrics]\nextra = [{}]\n",
-        "\"hugepages\",".repeat(9_000)
+        "\"hugepages\",".repeat(3_000)
     );
     for i in 0..256 {
         std::fs::write(dir.path().join(format!("conf.d/{i:03}.toml")), &file).unwrap();
@@ -300,7 +303,10 @@ fn qa_a_mebibyte_of_names_and_a_full_conf_d_are_read_in_bounded_time() {
     // the 256 names of all are the first 256 of agent.toml (`x`: unknown): nothing is on and nothing later is read
     assert!(config.keys().is_empty(), "{:?}", config.keys());
     assert!(problems.len() <= 8 + 2 + 256, "{} problems", problems.len());
-    assert!(took < Duration::from_secs(20), "took {took:?}");
+    println!(
+        "QA-READ: 200 000 names in agent.toml and 256 conf.d files of 36 KiB read in {took:?}"
+    );
+    assert!(took < Duration::from_secs(60), "took {took:?}");
 }
 
 /// What a write of `agent.toml` and a read of it do to the table: the reader finds it where a plain
@@ -604,4 +610,154 @@ fn qa_a_cadenced_family_returns_metrics_only() {
         );
         assert!(out.web_stats.is_empty(), "{id}");
     }
+}
+
+/// The bounds of the reader are inclusive and the names of the files are exact: `agent.toml` of exactly 1 MiB is
+/// read and one byte more is refused; the same for a file of `conf.d` at 256 KiB; exactly 256 files are read with
+/// no note and 257 give one; a file whose name ends in `toml` without the dot, or in `.toml.bak`, is no table
+/// file; and the 256 names of all the files are taken in the order `agent.toml`, then `conf.d` by name.
+#[test]
+fn qa_the_size_bounds_are_inclusive_the_file_names_exact_and_the_order_of_the_files_fixed() {
+    let padded = |total: usize| -> String {
+        let head = "[host_metrics]\nextra = [\"psi_full\"]\n# ";
+        let text = format!("{head}{}", "a".repeat(total - head.len()));
+        assert_eq!(text.len(), total);
+        text
+    };
+    let read = |dir: &tempfile::TempDir| {
+        host_config::read(&Store {
+            dir: dir.path().to_path_buf(),
+        })
+    };
+    for (total, on) in [(1024 * 1024, true), (1024 * 1024 + 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("agent.toml"), padded(total)).unwrap();
+        let (config, problems) = read(&dir);
+        assert_eq!(!config.keys().is_empty(), on, "agent.toml of {total} bytes");
+        assert_eq!(problems.is_empty(), on, "{total}: {problems:?}");
+    }
+    for (total, on) in [(256 * 1024, true), (256 * 1024 + 1, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("conf.d")).unwrap();
+        std::fs::write(dir.path().join("conf.d/a.toml"), padded(total)).unwrap();
+        let (config, problems) = read(&dir);
+        assert_eq!(
+            !config.keys().is_empty(),
+            on,
+            "conf.d file of {total} bytes"
+        );
+        assert_eq!(problems.is_empty(), on, "{total}: {problems:?}");
+    }
+    for (files, noted) in [(256usize, false), (257, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("conf.d")).unwrap();
+        for i in 0..files {
+            std::fs::write(dir.path().join(format!("conf.d/{i:03}.toml")), "").unwrap();
+        }
+        let (_, problems) = read(&dir);
+        let said = problems
+            .iter()
+            .any(|(label, problem)| label == "conf.d" && problem.contains("more than 256"));
+        assert_eq!(said, noted, "{files} files: {problems:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("conf.d")).unwrap();
+    for name in ["notoml", "a.toml.bak", "b.toml~", "c.TOML"] {
+        std::fs::write(
+            dir.path().join("conf.d").join(name),
+            "[host_metrics]\nextra = [\"all\"]\n",
+        )
+        .unwrap();
+    }
+    let (config, problems) = read(&dir);
+    assert!(config.keys().is_empty(), "{:?}", config.keys());
+    assert!(problems.is_empty(), "{problems:?}");
+    // the order: the first file's 256 names use the bound up, so the name of the second is not read
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("conf.d")).unwrap();
+    let names: Vec<String> = (0..MAX_NAMES).map(|i| format!("\"nope{i}\"")).collect();
+    std::fs::write(
+        dir.path().join("conf.d/10-first.toml"),
+        format!("[host_metrics]\nextra = [{}]\n", names.join(", ")),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("conf.d/20-second.toml"),
+        "[host_metrics]\nextra = [\"psi_full\"]\n",
+    )
+    .unwrap();
+    let (config, problems) = read(&dir);
+    assert!(config.keys().is_empty(), "{:?}", config.keys());
+    assert!(
+        problems.iter().any(|(_, p)| p.contains("more than 256")),
+        "{problems:?}"
+    );
+    // ONE file with 257 names: the 257th is seen (the reader takes one more than the bound to know) and noted
+    for (count, noted) in [(256usize, false), (257, true), (400, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..count).map(|i| format!("\"nope{i}\"")).collect();
+        std::fs::write(
+            dir.path().join("agent.toml"),
+            format!("[host_metrics]\nextra = [{}]\n", names.join(", ")),
+        )
+        .unwrap();
+        let (_, problems) = read(&dir);
+        let said = problems.iter().any(|(_, p)| p.contains("more than 256"));
+        assert_eq!(said, noted, "{count} names in one file: {problems:?}");
+    }
+}
+
+/// The notes of unknown names are the first eight, one each, and then one line that counts the rest: exactly at
+/// the limit (8 names: eight notes, 9: eight notes and "1 more", 10: eight and "2 more").
+#[test]
+fn qa_the_notes_of_unknown_names_are_eight_then_a_count_exactly() {
+    for (n, notes) in [(7usize, 7usize), (8, 8), (9, 9), (10, 9)] {
+        let names: Vec<String> = (0..n).map(|i| format!("nope{i}")).collect();
+        let (config, got) = HostMetricsConfig::from_names(&names);
+        assert!(config.keys().is_empty());
+        assert_eq!(got.len(), notes, "{n} unknown names: {got:?}");
+        if n > 8 {
+            assert!(got[8].contains(&format!("{} more", n - 8)), "{n}: {got:?}");
+        }
+    }
+}
+
+/// The hooks of the registry reach the instance of EVERY lane. No family of S1b overrides `on_enable` or
+/// `on_disable` (the defaults do nothing), so no test over the families can see whether `Cadenced` forwards
+/// them: two plants of this review (the forwarding removed) survived the author's tests and the first of mine. A
+/// spy that counts the hooks sees it: `cpu_detail` has a lane of one second and one of ten.
+#[test]
+fn qa_the_hooks_reach_the_instance_of_every_lane() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Spy {
+        enabled: Arc<AtomicUsize>,
+        disabled: Arc<AtomicUsize>,
+    }
+    impl Collector for Spy {
+        fn describe(&self) -> CollectorSpec {
+            CollectorSpec::native("cpu_detail", None)
+        }
+        fn collect(&self, _: &CollectCtx) -> Samples {
+            Samples::default()
+        }
+        fn on_enable(&self) {
+            self.enabled.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_disable(&self) {
+            self.disabled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (on, off) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let c = Cadenced::for_family("cpu_detail", &HostMetricsConfig::none(), || {
+        Arc::new(Spy {
+            enabled: on.clone(),
+            disabled: off.clone(),
+        }) as Arc<dyn Collector>
+    });
+    assert_eq!(c.periods(), vec![1, 10], "two lanes");
+    c.on_enable();
+    c.on_enable();
+    c.on_disable();
+    assert_eq!(on.load(Ordering::SeqCst), 4, "two switches on, two lanes");
+    assert_eq!(off.load(Ordering::SeqCst), 2, "one switch off, two lanes");
 }
