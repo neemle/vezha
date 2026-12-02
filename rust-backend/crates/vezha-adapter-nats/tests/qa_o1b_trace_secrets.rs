@@ -424,13 +424,14 @@ async fn trace_a_slow_consumer_logs_no_secret_and_no_payload() {
     // the subscriber reads nothing: the channel of the subscription (65 536) overflows. VEZHA-35 PG2c-1b (PG2c-1 QA F-9): this used to
     // sleep 2.5 s and ASSERT that a debug build had read 70 000 messages from the model server by then, which a loaded host does not
     // (6 failures of 8 at a load of 44). The condition is what is waited for, with a bound that is a failure and not a rate: the slow
-    // consumer is counted AND its warn is in the capture (the count is taken before the warn is written, so a poll that saw only the
+    // consumer is counted AND the adapter's own warn is in the capture (a line that names its metric, `vezha_nats_slow_consumer_total`: the
+    // client writes lines of its own that say "slow consumer", and a poll on those let a build whose warn was removed pass; the count is taken before the warn is written, so a poll that saw only the
     // count could read the capture a moment too early). What the test proves is unchanged: the line of the slow-consumer path exists
     // in the capture and holds no secret and no payload.
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         let counted = bus.counters().slow_consumers >= 1;
-        let warned = log.lock().unwrap().contains("slow consumer");
+        let warned = log.lock().unwrap().contains("vezha_nats_slow_consumer_total");
         if counted && warned {
             break;
         }

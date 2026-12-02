@@ -1198,6 +1198,68 @@ fn a_caller_with_no_role_ranks_last_and_passes_no_gate() {
     assert!(caller_may_create_cluster_objects(rank("Manager")));
 }
 
+/// VEZHA-35 PG2c-1b: the redaction gate of the live-telemetry stream (`caller_sees_full_command_lines`: full process command lines for an
+/// Owner or an Admin, redacted for a Manager or a Viewer) stands on the same reads. A read that fails is the failure of the request, and
+/// in particular is never "yes, show the command lines" (the plant that folded it into `true` survived every test of the PG2c-1b
+/// first batch: command lines carry credentials) and never "no" either (a member of the cluster would get a stream redacted by a lock).
+/// A caller whose reads answer keeps the answers of the gate (`server_role_gate_tests`).
+#[tokio::test]
+async fn a_failed_read_of_the_redaction_gate_is_the_failure_of_the_request_never_the_command_lines() {
+    use crate::http::telemetry_live::caller_sees_full_command_lines;
+    for (error, status) in [
+        (
+            RepoError::Unavailable("pool full".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (RepoError::LockNotAvailable, StatusCode::SERVICE_UNAVAILABLE),
+        (
+            RepoError::Internal("sqlstate 42703".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        // the server's cluster read, the owner read, the member row, the grant, and the second owner read of the role ladder
+        for failing in ["server_cluster", "owner", "member_role", "holds_grant"] {
+            let mut f = facts(owner_with(OwnerState::Active));
+            f.member = Ok(Some("Admin".into()));
+            f.grant = Ok(true);
+            match failing {
+                "owner" => f.owner = Err(error.clone()),
+                "member_role" => {
+                    f.owner = owner_with(OwnerState::Active);
+                    f.member = Err(error.clone());
+                }
+                "holds_grant" => {
+                    f.member = Ok(None);
+                    f.grant = Err(error.clone());
+                }
+                _ => {}
+            }
+            let script = Script::new(f);
+            if failing == "server_cluster" {
+                *script.server.lock().unwrap() = Err(error.clone());
+            }
+            let state = state_over(script).await;
+            let answer = caller_sees_full_command_lines(&state, SERVER, &caller(false)).await;
+            let refusal = answer.expect_err(&format!(
+                "{failing} fails with {error:?}: the failure of the request, not a yes and not a no"
+            ));
+            assert_eq!(refusal.status, status, "{failing} {error:?}");
+        }
+    }
+    // the same facts answered: an Admin member sees the command lines, a Viewer does not
+    for (role, expected) in [("Admin", true), ("Viewer", false)] {
+        let script = Script::new(member(role));
+        let state = state_over(script).await;
+        assert_eq!(
+            caller_sees_full_command_lines(&state, SERVER, &caller(false))
+                .await
+                .unwrap(),
+            expected,
+            "{role}"
+        );
+    }
+}
+
 /// VEZHA-35 PG2c-1b, F-1 of the PG2c-1 QA (written FIRST, red on `b769d566`): **a gate read that FAILS is never an answer about the
 /// caller**. The membership helper under `Deny` folded every failure (a refused pool checkout, a lock that could not be taken, a
 /// statement that failed) into "no access", so a legitimate member of a cluster was told "No access to this server" (403) where the
