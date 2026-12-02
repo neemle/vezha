@@ -19,6 +19,18 @@
 #      (S1) adapters/collectors and adapters/platform hold no process-wide state (`static`, `OnceLock`, `LazyLock`, `lazy_static`,
 #      `thread_local`): a collector owns its caches and library handles in its instance. Files named tests.rs or *_tests.rs are test code
 #      and exempt from that, but a `mod NAME_tests;` / `mod tests;` there must be declared under `#[cfg(test)]`.
+#      (S1b, 3d) the host collectors (cpu, memory, network, disk, filesystem, cpu_detail, memory_detail, network_detail, disk_detail,
+#      network_state, inodes, system and the helpers rate, spec, descriptors) name no operating-system API (`std::fs`, `tokio::fs`,
+#      `std::process`, `tokio::process`, `std::net`, `tokio::net`, `sysinfo`, `libc`, `nix`, `reqwest`, `hyper`) and no subsystem of the
+#      agent: they read the machine through the PlatformProbe, whose readers are in adapters/platform.
+#      (S1b, 3e) `impl Collector for` is written in adapters/collectors (and, S2, adapters/declarative) only and `impl PlatformProbe for` in adapters/platform only (the
+#      doubles in ports/doubles.rs and the test files, tests.rs and *_tests.rs, are the exceptions); ports/ has no other implementation.
+#      (S2) adapters/declarative (the declarative collector engine) is a collector adapter: it holds no process-wide state either (3b), and (3f)
+#      its production files name, of the rest of the agent, only `crate::ports`, `crate::wire` and itself (`crate::adapters::declarative`), and
+#      never climb out of it with `super::super` (a file of declarative/) or `super::super::super` (a file of declarative/sources/); (3g) no file
+#      outside it names `declarative` but adapters/mod.rs (the module list) and grpc/stream.rs (the one composition call, rule 4), so no command
+#      handler, no other adapter and no message of the backend can start a collector or give it a target: a target comes from the operator's
+#      local configuration, which only the engine reads.
 #   4. grpc/stream.rs (production text: everything outside `#[cfg(test)] mod NAME;` declarations; an inline `#[cfg(test)]` item is
 #      refused, the tests live in stream/*.rs) does not call the command families, the collectors or the subsystems behind them: no
 #      `crate::process`, `crate::integrity`, `crate::terminal`, `crate::vnc`, `crate::upgrade`, no `crate::metrics` at all (S1: the
@@ -146,7 +158,8 @@ prod_of() {
 
 # 1. the layer is there
 for f in ports/mod.rs ports/command.rs ports/metric.rs ports/collector.rs ports/registry.rs ports/scheduler.rs ports/clock.rs ports/platform.rs ports/config.rs \
-  adapters/mod.rs adapters/sink.rs adapters/commands/mod.rs adapters/collectors/mod.rs adapters/platform/mod.rs wire.rs sampling.rs grpc/stream.rs; do
+  adapters/mod.rs adapters/sink.rs adapters/commands/mod.rs adapters/collectors/mod.rs adapters/platform/mod.rs adapters/declarative/mod.rs \
+  wire.rs sampling.rs grpc/stream.rs; do
   [ -f "$src/$f" ] || report "agent/src/$f is missing (rule 1: the ports and adapters layer must exist)"
 done
 [ "$status" -eq 0 ] || exit 1
@@ -176,12 +189,29 @@ while IFS= read -r f; do
   has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$text" && report "$rel uses #[path], include! or extern crate (rule 2)"
   # (a `'static` lifetime is not state: the quote before the word excludes it)
   has "(^|[^A-Za-z_0-9'])(static|OnceLock|LazyLock|lazy_static|thread_local)([^A-Za-z_0-9]|\$)" "$text" && report "$rel holds process-wide state: static, OnceLock, LazyLock, lazy_static or thread_local (rule 2)"
+  # (S1b, rule 3e) a port has implementations only in the doubles and the tests: a collector or a probe written in ports/ would be one
+  # outside the adapters' directories
+  case "${f##*/}" in
+    doubles.rs | tests.rs | *_tests.rs) ;;
+    *) has '(^|[^A-Za-z_0-9])impl[^{;]*[[:space:]:](Collector|PlatformProbe)[[:space:]]+for[[:space:]]' "$text" && report "$rel implements Collector or PlatformProbe (rule 3e: the ports have implementations in the doubles and the tests only)" ;;
+  esac
 done < <(find -L "$src/ports" \( -type f -o -type l \) -name '*.rs' | sort) # -L: a symlinked directory is scanned (QA of S1), a broken link fails closed
 
 # 3. adapters/ (and 3b, 3c below, on the same scan of each file: the text of a file is read once)
 while IFS= read -r f; do
   rel=${f#"$root"/}
   base=${f##*/}
+  # (S2) a test file of the declarative engine is large (the engine's tests are most of its text): the character scanner runs on it only when a
+  # raw word search finds a token that rule 3 is about (a comment or a string that has one gets the scan, and is then judged by the code)
+  case "$f" in
+    "$src/adapters/declarative/"*)
+      case "$base" in
+        tests.rs | *_tests.rs | testkit.rs)
+          grep -qE 'crate[[:space:]]*::[[:space:]]*(grpc|\*|\{)|use[[:space:]]+crate[[:space:]]+as[[:space:]]|#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr|super(::super)*::grpc' "$f" || continue
+          ;;
+      esac
+      ;;
+  esac
   code=$(code_of "$f")
   text=$(flat <<<"$code")
   has 'crate[[:space:]]*::[[:space:]]*grpc' "$text" && report "$rel names crate::grpc (rule 3: an adapter does not import the transport that calls the ports; the messages are crate::wire)"
@@ -199,7 +229,7 @@ while IFS= read -r f; do
   # caches and library handles of the old collectors were statics: they are fields of the collector instances now). A file named tests.rs or
   # *_tests.rs is test code and is exempt from this, on the condition (3c) that it is declared under #[cfg(test)].
   case "$f" in
-    "$src/adapters/collectors/"* | "$src/adapters/platform/"*)
+    "$src/adapters/collectors/"* | "$src/adapters/platform/"* | "$src/adapters/declarative/"*)
       # (3c, on the flat text, so that `pub mod`, `pub(crate) mod`, a name on the next line and a stack of attributes are one shape; the
       # attribute must be exactly `#[cfg(test)]`: `#[cfg(not(test))]` is production code. QA of S1: the line-by-line check saw none of those four)
       while IFS= read -r decl; do
@@ -207,14 +237,84 @@ while IFS= read -r f; do
           *'#[cfg(test)]'* | *'#[cfg(all(test,'*) ;;
           *) report "$rel declares a test module without #[cfg(test)]: $decl (rule 3: the files named *tests.rs are exempt from the static rule only as test-only code)" ;;
         esac
-      done < <(grep -oE '(#\[[^]]*\] ?)*(pub(\([a-z: ]+\))? )?mod [A-Za-z_0-9]*tests ?;' <<<"$text" || true)
+      done < <(grep -oE '(#\[[^]]*\] ?)*(pub(\([a-z: ]+\))? )?mod [A-Za-z_0-9]*(tests|testkit) ?;' <<<"$text" || true)
       case "$base" in
-        tests.rs | *_tests.rs) ;;
+        tests.rs | *_tests.rs | testkit.rs) ;;
         *) has "(^|[^A-Za-z_0-9'])(static|OnceLock|LazyLock|lazy_static|thread_local)([^A-Za-z_0-9]|\$)" "$text" && report "$rel holds process-wide state: static, OnceLock, LazyLock, lazy_static or thread_local (rule 3: a collector owns its state in its instance)" ;;
       esac
       ;;
   esac
+  # 3d. (S1b) the host collectors read the operating system only through the PlatformProbe: the five of S1 and the seven of the host-metric
+  # breadth, and the shared helpers beside them, name no OS API (`std::fs`, `tokio::fs`, `std::process`, `tokio::process`, `std::net`,
+  # `tokio::net`, `sysinfo`, `libc`, `nix`, `reqwest`, `hyper`) and no subsystem of the agent. A collector that opened /proc itself would
+  # work on Linux and be a second, untested reader there and nothing at all on macOS and Windows; the readers are in adapters/platform.
+  # (The process, container, service, ssl and web collectors call the subsystems they always called and are not in the list.)
+  case "$f" in
+    "$src/adapters/collectors/"*)
+      case "$base" in
+        cpu.rs | memory.rs | network.rs | disk.rs | filesystem.rs | cpu_detail.rs | memory_detail.rs | network_detail.rs | disk_detail.rs | \
+          network_state.rs | inodes.rs | system.rs | rate.rs | spec.rs | descriptors.rs)
+          has '(^|[^A-Za-z_0-9])(std|tokio)::(fs|process|net)([^A-Za-z_0-9]|$)|(std|tokio)::\{([^}]*[^A-Za-z_0-9])?(fs|process|net)[[:space:]]*(::|,|\})|(^|[^A-Za-z_0-9:])(sysinfo|libc|nix|reqwest|hyper)::' "$text" \
+            && report "$rel names an operating-system API (rule 3d: the host collectors read the machine through the PlatformProbe; the readers are in adapters/platform)"
+          has 'crate::(process|metrics|terminal|vnc|mcp|integrity|upgrade|events|tls|service|enrol|config|clock|grpc)([^A-Za-z_0-9]|$)' "$text" \
+            && report "$rel names a subsystem of the agent (rule 3d: the host collectors know the ports, the wire messages and their siblings only)"
+          ;;
+      esac
+      ;;
+  esac
+  # 3f. the declarative engine (VEZHA-208 S2) imports of the rest of the agent only the ports and the contract, and does not climb out of its
+  # own directory (the test files are exempt, like the static rule: they may build a registry and a scheduler to test the collector)
+  case "$f" in
+    "$src/adapters/declarative/"*)
+      case "$base" in
+        tests.rs | *_tests.rs | testkit.rs) ;;
+        *)
+          while IFS= read -r dp; do
+            case "$dp" in
+              crate::ports | crate::ports::* | crate::wire | crate::wire::* | crate::adapters::declarative | crate::adapters::declarative::*) ;;
+              *) report "$rel names $dp (rule 3f: the declarative engine imports of the agent only crate::ports and crate::wire)" ;;
+            esac
+          done < <(grep -oE 'crate::[A-Za-z_][A-Za-z_0-9]*(::[A-Za-z_][A-Za-z_0-9]*)*' <<<"$text" | sort -u || true)
+          if [[ ${f#"$src/adapters/declarative/"} == */* ]]; then
+            has '(^|[^A-Za-z_0-9])super::super::super' "$text" && report "$rel climbs out of adapters/declarative by super::super::super (rule 3f)"
+          else
+            has '(^|[^A-Za-z_0-9])super::super' "$text" && report "$rel climbs out of adapters/declarative by super::super (rule 3f)"
+          fi
+          ;;
+      esac
+      ;;
+  esac
+  # 3e. (S1b) an `impl Collector for` is an adapter of adapters/collectors and an `impl PlatformProbe for` one of adapters/platform; the doubles
+  # and the test files (tests.rs, *_tests.rs) are the exceptions. A collector written anywhere else would be outside the registry's
+  # directory and the rules above (statics, OS APIs).
+  case "$base" in
+    tests.rs | *_tests.rs) ;;
+    *)
+      case "$f" in
+        "$src/adapters/collectors/"* | "$src/adapters/declarative/"*) ;;
+        *) has '(^|[^A-Za-z_0-9])impl[^{;]*[[:space:]:]Collector[[:space:]]+for[[:space:]]' "$text" && report "$rel implements Collector outside adapters/collectors and adapters/declarative (rule 3e: a collector is an adapter of adapters/collectors, or of the declarative engine, S2)" ;;
+      esac
+      case "$f" in
+        "$src/adapters/platform/"*) ;;
+        *) has '(^|[^A-Za-z_0-9])impl[^{;]*[[:space:]:]PlatformProbe[[:space:]]+for[[:space:]]' "$text" && report "$rel implements PlatformProbe outside adapters/platform (rule 3e: the probe of a machine is an adapter of adapters/platform)" ;;
+      esac
+      ;;
+  esac
 done < <(find -L "$src/adapters" \( -type f -o -type l \) -name '*.rs' | sort)
+
+# 3g. (VEZHA-208 S2) only adapters/mod.rs (the module list) and grpc/stream.rs (the one composition call, checked in rule 4) name `declarative`
+# outside the engine itself: no command handler, no other adapter, no port and no message of the backend can start a declarative collector or
+# give it a target. (A word search finds the few candidate files first, so that the text scan stays cheap.)
+while IFS= read -r f; do
+  case "$f" in "$src/adapters/declarative/"*) continue ;; esac
+  case "${f##*/}" in tests.rs | *_tests.rs) continue ;; esac
+  if has '(^|[^A-Za-z_0-9])declarative([^A-Za-z_0-9]|$)' "$(code_of "$f" | flat)"; then
+    case "$f" in
+      "$src/adapters/mod.rs" | "$src/grpc/stream.rs") ;;
+      *) report "${f#"$root"/} names declarative (rule 3g: only adapters/mod.rs and grpc/stream.rs may name the declarative engine)" ;;
+    esac
+  fi
+done < <(grep -rlw --include='*.rs' declarative "$src" 2>/dev/null | sort || true)
 
 # 4. grpc/stream.rs
 stream="$src/grpc/stream.rs"
@@ -255,8 +355,9 @@ while IFS= read -r a; do
       crate::adapters::platform::HostProbe | crate::adapters::platform::HostProbe::* | \
       crate::adapters::sink::ChannelSink | crate::adapters::sink::ChannelSink::* | \
       crate::adapters::scheduling::MonotonicClock | crate::adapters::scheduling::MonotonicClock::* | \
-      crate::adapters::config::FileConfigStore | crate::adapters::config::FileConfigStore::*) ;;
-    *) report "$srel names $a (rule 4: of crate::adapters the stream may name only the composition points: commands::build, commands::fs::arm, collectors::native_registry, platform::HostProbe, sink::ChannelSink, scheduling::MonotonicClock, config::FileConfigStore)" ;;
+      crate::adapters::config::FileConfigStore | crate::adapters::config::FileConfigStore::* | \
+      crate::adapters::declarative::register) ;;
+    *) report "$srel names $a (rule 4: of crate::adapters the stream may name only the composition points: commands::build, commands::fs::arm, collectors::native_registry, declarative::register, platform::HostProbe, sink::ChannelSink, scheduling::MonotonicClock, config::FileConfigStore)" ;;
   esac
 done < <(grep -oE 'crate[[:space:]]*::[[:space:]]*adapters([[:space:]]*::[[:space:]]*[A-Za-z_][A-Za-z_0-9]*)*' <<<"$prod" | tr -d ' \t' | sort -u || true)
 

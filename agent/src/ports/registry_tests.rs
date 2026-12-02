@@ -180,6 +180,35 @@ fn dropping_the_registry_switches_every_collector_off() {
     assert_eq!(counts(&b), (0, 0), "the one that never ran is not told");
 }
 
+/// VEZHA-208 S2: a collector that only the operator's local configuration switches (`local_only`) is not
+/// reached by the backend's feature list, whatever the list says, and is registered off.
+#[test]
+fn a_local_only_collector_is_left_alone_by_the_backends_feature_list() {
+    let r = CollectorRegistry::new(Platform::Linux);
+    let mut local = spec("local", None);
+    local.local_only = true;
+    let local = Arc::new(ScriptedCollector::with_points(local, 1));
+    let native = scripted("native", None);
+    r.register(local.clone());
+    r.register(native.clone());
+    // an empty list means "every collector": the native one starts, the local one does not
+    r.apply_features(&[]);
+    assert_eq!(enabled_ids(&r), vec!["native"]);
+    assert_eq!(counts(&local), (0, 0), "default deny");
+    // the operator's switch starts it; a feature list, empty or not, neither stops it nor tells it again
+    assert!(r.set_enabled("local", true));
+    for features in [vec![], vec![7], vec![1, 2, 3]] {
+        r.apply_features(&features);
+        assert!(r.is_enabled("local"), "{features:?}");
+    }
+    assert_eq!(counts(&local), (1, 0));
+    // and the operator's switch stops it
+    r.set_enabled("local", false);
+    r.apply_features(&[]);
+    assert!(!r.is_enabled("local"));
+    assert_eq!(counts(&local), (1, 1));
+}
+
 #[test]
 fn disable_all_is_idempotent() {
     let r = CollectorRegistry::new(Platform::Linux);

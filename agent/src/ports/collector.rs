@@ -104,6 +104,12 @@ pub struct CollectorSpec {
     /// The `CollectionFeature` (its wire value) that switches the collector on, or `None` = always
     /// on. An empty feature list from the backend switches every collector on.
     pub feature: Option<i32>,
+    /// The collector is switched on and off by the operator's local configuration only (VEZHA-208 S2:
+    /// the declarative collectors): `CollectorRegistry::apply_features`, which carries what the backend
+    /// asks for, leaves it exactly as it is, so that a `ConfigUpdate` (an empty feature list means
+    /// "every collector") can neither start nor stop it. Default deny: such a collector is registered
+    /// switched off and runs only after `set_enabled`.
+    pub local_only: bool,
 }
 
 impl CollectorSpec {
@@ -118,6 +124,7 @@ impl CollectorSpec {
             series_budget: None,
             platforms: Platforms::ALL,
             feature,
+            local_only: false,
         }
     }
 }

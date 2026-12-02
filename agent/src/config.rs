@@ -391,6 +391,14 @@ impl AgentConfig {
     }
 }
 
+/// Test support (VEZHA-208 S2): the one global log subscriber of the test process
+/// (`grpc::renewal::tests::install_global_capture`), reachable from a test of an adapter, which must not
+/// name `crate::grpc` (`scripts/ci/check-agent-ports.sh`, rule 3).
+#[cfg(test)]
+pub(crate) fn install_global_log_capture() {
+    crate::grpc::renewal::tests::install_global_capture();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +632,27 @@ mod tests {
             let text = format!("{OLD_HTTPS}allow_insecure_transport = {bad}\n");
             assert!(toml::from_str::<AgentConfig>(&text).is_err(), "{bad}");
         }
+    }
+
+    /// VEZHA-208 S2: the `[collectors.<id>]` tables of the declarative collectors live in `agent.toml`
+    /// but are read by their own loader (`adapters::declarative`), not by this struct: a file with them,
+    /// good or bad, still loads here, so an optional table can never stop the agent from starting.
+    #[test]
+    fn collector_tables_do_not_stop_agent_toml_from_loading() {
+        for tables in [
+            "[collectors.web]\nenabled = true\ntarget = \"http://127.0.0.1:9\"\n",
+            "[collectors.web]\nenable = true\nbogus = [1, 2, 3]\n",
+            "[collectors]\nweb = 5\n",
+        ] {
+            let text = format!("{OLD_HTTPS}\n{tables}");
+            let cfg = parse(&text);
+            assert_eq!(cfg.server_id, "srv-1", "{tables}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.toml");
+        let text = format!("{OLD_HTTPS}\n[collectors.web]\nenabled = true\n");
+        std::fs::write(&path, text).unwrap();
+        assert!(AgentConfig::load(path.to_str().unwrap()).is_ok());
     }
 
     #[test]

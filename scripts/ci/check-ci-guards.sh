@@ -243,6 +243,7 @@ function runline(v,   p, n, t) {
   if (n ~ /^set -(e|eu|euo pipefail|o pipefail)$/) return
   if (n ~ /^bash scripts\/ci\/[A-Za-z0-9_.-]+\.sh( [A-Za-z0-9_.]+)*$/) {
     p = "bash scripts/ci/" script
+    if (args != "") { if (n == p " " args) hit++; return }
     if (n == p || substr(n, 1, length(p) + 1) == p " ") hit++
     return
   }
@@ -253,6 +254,9 @@ function runline(v,   p, n, t) {
 # continue-on-error step that does the real run. Reading the file (sed, cat, grep) is not an invocation.
 function mention(line,   esc, a, b) {
   esc = "scripts/ci/" script; gsub(/\./, "\\.", esc)
+  # (batch integration 3) with ARGS the call is "bash scripts/ci/SCRIPT ARGS": the script is run once per case group, each group in a step of its
+  # own, so only an invocation with the same word counts as a second call of the command of this step
+  if (args != "") esc = esc "[ \t]+" args
   a = "(^|[^A-Za-z0-9_/.-])(bash|sh|source|exec|\\.)[ \t]+[^|;&#]*" esc "([^A-Za-z0-9_.-]|$)"
   b = "(^|[;&|(])[ \t]*(\\./)?" esc "([^A-Za-z0-9_.-]|$)"
   return (line ~ a || line ~ b)
@@ -323,15 +327,15 @@ END {
   if (jobseen > 1) { print "job " job " is defined more than once"; exit 1 }
   if (jobbad != "") { print "job " job " has a job-level " jobbad ":"; exit 1 }
   if (!good) {
-    if (badstep) print "the step that calls " script " in job " job " has a key besides name/id/timeout-minutes/run (continue-on-error, if, shell, env ...), a second run:, a folded run: > scalar, another form of the call (|| true, a pipe, a comment, an option such as --refresh), a line that is not a plain bash scripts/ci/<name>.sh call (if, heredoc, exit, trap, set +e ...), or a continuation line"
-    else print "no step of job " job " calls `bash scripts/ci/" script "`"
+    if (badstep) print "the step that calls " script (args != "" ? " " args : "") " in job " job " has a key besides name/id/timeout-minutes/run (continue-on-error, if, shell, env ...), a second run:, a folded run: > scalar, another form of the call (|| true, a pipe, a comment, an option such as --refresh), a line that is not a plain bash scripts/ci/<name>.sh call (if, heredoc, exit, trap, set +e ...), or a continuation line"
+    else print "no step of job " job " calls `bash scripts/ci/" script (args != "" ? " " args : "") "`"
     exit 1
   }
-  if (inv != 1) { print "job " job " invokes " script " " inv " times (it must be exactly once, in the step that is checked: a clean decoy next to the real run would hide a continue-on-error step)"; exit 1 }
+  if (inv != 1) { print "job " job " invokes " script (args != "" ? " " args : "") " " inv " times (it must be exactly once, in the step that is checked: a clean decoy next to the real run would hide a continue-on-error step)"; exit 1 }
 }'
 
-call_ok() { # call_ok JOB SCRIPT: 0 when the workflow calls the script from the job, unconditionally and fatally
-  call_why=$(awk -v job="$1" -v script="$2" "$call_awk" "$workflow") && return 0 || return 1
+call_ok() { # call_ok JOB SCRIPT [ARGS]: 0 when the workflow calls the script (with exactly the one word ARGS, when given) from the job, unconditionally and fatally
+  call_why=$(awk -v job="$1" -v script="$2" -v args="${3:-}" "$call_awk" "$workflow") && return 0 || return 1
 }
 
 # VEZHA-39 A2 QA fix (finding 1): nothing around the architecture gate may skip it or switch it off. The one-line
@@ -1263,7 +1267,9 @@ for row in $guard_table; do
   elif ! grep -qF "bash \"\$${g_var}\"" <<<"$g_block"; then
     report "no call bash \"\$${g_var}\" within 14 lines after ${g_var}=scripts/ci/${g_check} (item 14: $g_check is no longer run)"
   fi
-  if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+(run:[[:space:]]+)?bash scripts/ci/${g_test}[[:space:]]*\$" "$workflow"; then
+  g_words=
+  [ "$g_test" = test-agent-ports.sh ] && g_words="( [A-Za-z0-9_]+)?"
+  if [ -f "$workflow" ] && ! grep -Eq "^[[:space:]]+(run:[[:space:]]+)?bash scripts/ci/${g_test}${g_words}[[:space:]]*\$" "$workflow"; then
     report "$workflow has no plain step line 'bash scripts/ci/${g_test}' (item 14: the self-test of $g_check is not run)"
   fi
 done
@@ -1287,11 +1293,33 @@ selftest_steps=0
 if [ -f "$workflow" ]; then
   for st in test-baseline-guard.sh test-check-rust-version.sh test-start-postgres.sh test-ci-paths.sh test-ci-guard-calls.sh \
     test-domain-deps.sh test-application-deps.sh test-adapter-postgres-deps.sh test-adapter-nats-deps.sh test-adapter-redis-deps.sh \
-    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-agent-ports.sh test-adapter-notify-http-deps.sh test-conformance-changes.sh; do
+    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-adapter-notify-http-deps.sh test-conformance-changes.sh; do
     if call_ok lint-rust "$st"; then
       selftest_steps=$((selftest_steps + 1))
     else
       report "$workflow: $call_why [$st in job lint-rust (item 15): its self-test step must be there, without continue-on-error, if, || true or set +e]"
+    fi
+  done
+  # 15b. (batch integration 3) the self-test of the agent ports guard (about 350 cases, over twenty minutes of one step at the load of a shared
+  # builder) is split by rule into case groups of scripts/ci/test-agent-ports.sh, ONE STEP PER GROUP: `bash scripts/ci/test-agent-ports.sh GROUP`.
+  # Every group of the list below must have its step (a missing group is a guard failure, like a missing self-test step above: deleting one
+  # step would drop the cases of its rules from CI), and the list must be the one the self-test declares in its `agent_ports_groups` line, so a
+  # group added to the script without its step, or a group removed from the list here, is red as well. A call without a group would run all
+  # five in one step and is not a substitute: only the exact `bash scripts/ci/test-agent-ports.sh GROUP` lines count.
+  agent_ports_group_list="rules_1_2 rules_3_4 rules_3b_3e rules_4_6 rules_3f_3g"
+  ap_test=scripts/ci/test-agent-ports.sh
+  ap_declared=
+  if [ -f "$ap_test" ]; then
+    ap_declared=$(sed -n 's/^agent_ports_groups="\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$ap_test" | head -n 1)
+    if [ "$ap_declared" != "$agent_ports_group_list" ]; then
+      report "$ap_test declares the case groups '$ap_declared' in its agent_ports_groups line, item 15 requires exactly '$agent_ports_group_list' (a group of the self-test needs its step in $workflow and its name in this list)"
+    fi
+  fi
+  for ap_group in $agent_ports_group_list; do
+    if call_ok lint-rust test-agent-ports.sh "$ap_group"; then
+      selftest_steps=$((selftest_steps + 1))
+    else
+      report "$workflow: $call_why [test-agent-ports.sh $ap_group in job lint-rust (item 15b): the step of the case group $ap_group must be there, without continue-on-error, if, || true or set +e]"
     fi
   done
 fi

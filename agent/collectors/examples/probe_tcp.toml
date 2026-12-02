@@ -1,0 +1,39 @@
+# Example collector definition (VEZHA-208 S2, engine v1): a TCP connect check of a list of
+# `host:port` addresses (a database, a cache, a mail server, any listening service).
+#
+# The addresses and their names are in the operator's [collectors.<id>] table (see
+# bindings.example.toml); a definition never names an address. Every point carries the label `target`
+# = the name the operator gave the target.
+#
+# Copy this file to <config dir>/collectors/probe_tcp.toml; nothing runs until a table with
+# `enabled = true` names it. (An HTTP variant is probe_http.toml.)
+
+schema = 1
+id = "probe_tcp"                        # the keys are app.probe_tcp.<metric>
+name = "TCP connect check"
+category = "synthetic monitoring"
+interval_secs = 15
+timeout_secs = 5
+series_budget = 64
+
+[source]
+kind = "probe"
+check = "tcp"
+
+[metrics.reachable]
+unit = "boolean"
+expr = "up"
+description = "1 when the port accepted the connection."
+
+[metrics.connect_ms]
+unit = "ms"
+expr = "latency_ms"                     # only when the connection was accepted
+
+[[hints.alerts]]
+id = "port_closed"
+metric = "reachable"
+op = "lt"
+threshold = 1
+for_secs = 60
+severity = "critical"
+summary = "A TCP service does not accept connections."
