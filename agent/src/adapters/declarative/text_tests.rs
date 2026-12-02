@@ -997,9 +997,7 @@ fn at_most_ten_thousand_matches_of_a_pattern_are_read() {
         "kind = \"http_text\"",
         "[metrics.m]\nexpr = 're (?m)^(?P<k>[a-z]+\\d+)=(?P<value>\\d+)'\nlabels = [\"k\"]\n",
     ));
-    let doc: String = (0..10_000 + 2000)
-        .map(|i| format!("k{i}=1\n"))
-        .collect();
+    let doc: String = (0..10_000 + 2000).map(|i| format!("k{i}=1\n")).collect();
     let (r, got, counts) = map_at(&e, doc.as_bytes(), Instant::now(), 50_000);
     assert_eq!(r, Ok(()));
     assert_eq!(got.lines().count(), 10_000);

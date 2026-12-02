@@ -1205,7 +1205,12 @@ fn the_descriptors_export_lists_the_new_definitions_and_shows_what_a_tcp_text_de
         let e = find(id);
         assert_eq!(e.origin, "builtin");
         assert!(!e.metrics.is_empty() && !e.charts.is_empty(), "{id}");
-        assert!(e.metrics.iter().all(|m| m.key.starts_with(&format!("app.{id}."))), "{id}");
+        assert!(
+            e.metrics
+                .iter()
+                .all(|m| m.key.starts_with(&format!("app.{id}."))),
+            "{id}"
+        );
     }
     let redis = find("redis_info");
     assert_eq!(redis.source, "tcp_text");
@@ -1214,14 +1219,22 @@ fn the_descriptors_export_lists_the_new_definitions_and_shows_what_a_tcp_text_de
     let keys = redis.metrics.iter().find(|m| m.name == "keys").unwrap();
     assert_eq!(keys.labels, vec!["db", "instance"]);
     let memcached = find("memcached_stats");
-    assert_eq!((memcached.command.as_deref(), memcached.login), (Some("stats\r\n"), None));
+    assert_eq!(
+        (memcached.command.as_deref(), memcached.login),
+        (Some("stats\r\n"), None)
+    );
     let haproxy = find("haproxy_stats");
     assert_eq!(haproxy.source, "http_text");
     assert_eq!((haproxy.command.as_deref(), haproxy.login), (None, None));
-    let server_up = haproxy.metrics.iter().find(|m| m.name == "server_up").unwrap();
+    let server_up = haproxy
+        .metrics
+        .iter()
+        .find(|m| m.name == "server_up")
+        .unwrap();
     assert_eq!(server_up.labels, vec!["instance", "pxname", "svname"]);
     // the JSON: the two fields are there for a tcp_text definition and nowhere else (the shape of the other 22 is unchanged)
-    let json: serde_json::Value = serde_json::from_str(&descriptors::export_json(&entries)).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&descriptors::export_json(&entries)).unwrap();
     let defs = json["definitions"].as_array().unwrap();
     assert_eq!(defs.len(), 24);
     for d in defs {
@@ -1230,7 +1243,10 @@ fn the_descriptors_export_lists_the_new_definitions_and_shows_what_a_tcp_text_de
         assert_eq!(d.get("command").is_some(), tcp, "{id}");
         assert_eq!(d.get("login").is_some(), id == "redis_info", "{id}");
     }
-    assert_eq!(defs.iter().filter(|d| d["source"] == "http_text").count(), 4);
+    assert_eq!(
+        defs.iter().filter(|d| d["source"] == "http_text").count(),
+        4
+    );
     assert_eq!(defs.iter().filter(|d| d["source"] == "tcp_text").count(), 2);
 }
 
