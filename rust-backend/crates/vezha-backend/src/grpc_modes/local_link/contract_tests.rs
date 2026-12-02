@@ -544,6 +544,8 @@ impl AgentEnd for HubAgents {
             InputMode::NoEcho => 2,
         };
         self.agent_sends(session, b"", 1, wire).await;
+        // the mode is read on demand (`TunnelWatch::input_mode` polls, it does not wait): over a real server the report needs its time to arrive
+        self.settle().await;
     }
 
     fn supported_ends(&self) -> Vec<TunnelEnd> {

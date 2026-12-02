@@ -11,7 +11,10 @@
 //! `subscribe` returns (`## VEZHA-36 O1a QA and TL review`, F13), so the harness waits for the start to arrive before the suite goes on; the frames of
 //! the tunnel go through the server's own ordering, the sealed families (`vezha.tunnel.*`, `tunnel-out`, `tunnel-mode`) through the adapter's
 //! sealer, and the stop through the real unsubscribe. The `Lost` ending is NOT run here (the silence watchdog takes about three minutes of real time:
-//! it is the contract's on the paused clock, `contract_tests`).
+//! it is the contract's on the paused clock, `contract_tests`). The tunnel suite's size line (the largest frame is taken) needs a server whose
+//! `max_payload` is at least 8 MiB (the default is 1 MiB, below the port's limit: `server_takes_the_largest_frame`); on a default server that
+//! suite is skipped with a message and the rest runs. Start such a server with
+//! `docker run --rm --entrypoint sh nats:2-alpine -c 'echo "max_payload: 8388608" > /tmp/n.conf; exec nats-server -c /tmp/n.conf -m 8222'`.
 
 use std::time::Duration;
 
@@ -73,13 +76,34 @@ async fn rig() -> (HubAgents, RelayAgentLink, Uuid) {
     (ingress, relay, server)
 }
 
+/// Whether the server takes a message of the size of the port's largest tunnel frame. A NATS server takes 1 MiB by default (`max_payload`) and
+/// the port's limit is the hub's (about 4 MiB), so on a default server a relayed frame between the two is refused by the SERVER
+/// (`RelayPublishFailed`, "max payload size exceeded"), as it was before the tunnels moved behind the port: the relay's limit is the smaller of
+/// the two. The line of the tunnel contract that sends the largest frame needs a server started with a `max_payload` of at least 8 MiB.
+async fn server_takes_the_largest_frame() -> bool {
+    let bus = seam::connect_url(&url()).await;
+    let probe = vezha_application::Subjects::cmd(Uuid::new_v4());
+    bus.publish(
+        &probe,
+        bytes::Bytes::from(vec![0u8; vezha_application::TUNNEL_FRAME_MAX_BYTES]),
+    )
+    .await
+    .is_ok()
+}
+
 #[tokio::test]
 #[ignore = "needs a real NATS server (VEZHA_TEST_NATS_URL): scripts/ci/adapter-nats-tests.sh"]
 async fn real_nats_the_relayed_tunnel_keeps_the_tunnel_and_session_contracts_through_a_real_server()
 {
     let (ingress, relay, server) = rig().await;
     port_contract_agent_gateway_tunnel_count(&relay, server).await;
-    port_contract_agent_gateway_tunnel(&relay, &ingress, server, "real-tunnel").await;
+    if server_takes_the_largest_frame().await {
+        port_contract_agent_gateway_tunnel(&relay, &ingress, server, "real-tunnel").await;
+    } else {
+        eprintln!(
+            "real_tunnel_tests: the server's max_payload is below the port's largest tunnel frame: the tunnel suite (its size line) is NOT run; start the server with `max_payload: 8388608` to run it"
+        );
+    }
     port_contract_agent_gateway_session(&relay, &ingress, server, "real-session").await;
 }
 
