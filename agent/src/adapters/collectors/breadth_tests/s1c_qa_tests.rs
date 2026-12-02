@@ -495,7 +495,7 @@ async fn qa_the_slow_points_do_not_land_on_one_second() {
 /// of S1b's families is kept inside each lane and not across them. The backend's size cut keeps the first points
 /// of a message, so the always points are the last to be cut, which is the order of importance.
 #[test]
-fn qa_f4_a_lane_keeps_the_order_of_the_family_and_the_slow_lane_follows_the_second() {
+fn qa_a_lane_keeps_the_order_of_the_family_and_the_slow_lane_follows_the_second() {
     let r = Rig::new();
     let c = cadenced(&r, "cpu_detail", &HostMetricsConfig::none());
     let f = family(&r, "cpu_detail");
