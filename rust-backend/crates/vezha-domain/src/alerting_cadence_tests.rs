@@ -4,8 +4,9 @@
 //! 2. the slow keys at the level of a `Series` and a `Shard`: the behaviour the QA measured as "0 averages in 30 and 40
 //!    pushes" and what it is now, with literal numbers;
 //! 3. the DIFFERENTIAL for one-second keys: the old `Series::push` (copied verbatim from `6be09e6d`, the code before
-//!    this slice) against `Series::push` (the policy `Fixed`) over thousands of seeded streams, every average compared bit
-//!    for bit (no stream differs), and against a LEARNING series up to the push where its cadence leaves 1;
+//!    this slice) against `Series::push` (the policy `Fixed`) over thousands of seeded streams, every average
+//!    compared bit for bit (no stream differs), and against a LEARNING series up to the push where its cadence
+//!    leaves 1;
 //! 4. the FUZZ: hostile and broken seq, session, value and clock patterns through a shard with a small cap, under every
 //!    policy, with the invariants of the memory bounds checked after every push.
 
@@ -927,7 +928,7 @@ fn a_clean_one_second_stream_matches_the_old_window_under_both_policies() {
 
 #[test]
 fn for_a_stream_that_is_not_one_second_the_difference_is_the_new_averages_only() {
-    // a key lost every other message: steps of 2. The old window never averaged it; a learning series does, at cadence 2
+    // a key lost every other message: steps of 2. The old window never averaged it; a learning series does
     let mut old = OldSeries::fresh(10);
     let mut fixed = Series::fresh(10);
     let mut learning = Series::fresh(10);

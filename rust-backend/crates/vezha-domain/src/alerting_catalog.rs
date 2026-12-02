@@ -18,8 +18,8 @@
 //! collector the table does not list yet, and the mock agent, must not become unusable for alerting).
 //! The check is pure: it takes the catalog as an argument.
 //!
-//! The same table tells the alert window which keys learn their cadence ([`cadence_policy_for`]): the `slow` and `opt-in`
-//! keys do, every other key keeps the successor rule of before the slice.
+//! The same table tells the alert window which keys learn their cadence ([`cadence_policy_for`]): the `slow` and
+//! `opt-in` keys do, every other key keeps the successor rule of before the slice.
 use crate::alerting_cadence::CadencePolicy;
 
 /// How the agent collects a key by default (the S1c classification).
@@ -34,8 +34,8 @@ pub enum DefaultClass {
 }
 
 impl DefaultClass {
-    /// The ticks (seconds) between two samples of a key of the class: 1 for `always`, 10 for `slow` and for `opt-in` (the
-    /// period an opt-in key has once the operator switches it on): the agent's `FAST_S` and `SLOW_S`.
+    /// The ticks (seconds) between two samples of a key of the class: 1 for `always`, 10 for `slow` and for
+    /// `opt-in` (the period an opt-in key has once the operator switches it on): the agent's `FAST_S` and `SLOW_S`.
     pub const fn interval_ticks(self) -> u16 {
         match self {
             DefaultClass::Always => 1,
@@ -165,10 +165,10 @@ pub fn is_evaluable(key: &str, catalog: &[CatalogKey]) -> Evaluability {
     }
 }
 
-/// How the alert window keeps a series of `key` (VEZHA-208 S11a, `alerting_cadence`): a key the catalog lists as `slow` or
-/// `opt-in` learns its cadence, starting from the interval of its class; every other key, the one-second keys and the
-/// keys the catalog does not know, is [`CadencePolicy::Fixed`], the successor rule of before the slice, so that nothing
-/// that works today can change (a key is told to learn by a row of this table and by nothing else).
+/// How the alert window keeps a series of `key` (VEZHA-208 S11a, `alerting_cadence`): a key the catalog lists as
+/// `slow` or `opt-in` learns its cadence, starting from the interval of its class; every other key, the one-second
+/// keys and the keys the catalog does not know, is [`CadencePolicy::Fixed`], the successor rule of before the slice,
+/// so that nothing that works today can change (a key is told to learn by a row of this table and by nothing else).
 pub fn cadence_policy_for(key: &str, catalog: &[CatalogKey]) -> CadencePolicy {
     match catalog.iter().find(|row| row.key == key) {
         Some(row) if row.class != DefaultClass::Always => CadencePolicy::Learn {

@@ -1,9 +1,10 @@
-//! VEZHA-208 S11a, decision (a) of the S1c QA: the rule form refuses a metric key the catalog does not offer for alerting
-//! (`vezha_domain::alerting_catalog`), and that catalog is held to the agent's own descriptor table by a SOURCE SCAN (the
-//! crates are separate trees: `rust-backend/` does not build `agent/`).
+//! VEZHA-208 S11a, decision (a) of the S1c QA: the rule form refuses a metric key the catalog does not offer for
+//! alerting (`vezha_domain::alerting_catalog`), and that catalog is held to the agent's own descriptor table by a
+//! SOURCE SCAN (the crates are separate trees: `rust-backend/` does not build `agent/`).
 //!
-//! Plain tier, no database. The scan reads `agent/src/...` next to the backend, as the version test of `mcp_hard_qa_tests.rs`
-//! does, and says so and passes when the agent tree is not there (a standalone export of the backend).
+//! Plain tier, no database. The scan reads `agent/src/...` next to the backend, as the version test of
+//! `mcp_hard_qa_tests.rs` does, and says so and passes when the agent tree is not there (a standalone export of the
+//! backend).
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -493,20 +494,20 @@ fn the_licence_key_is_the_one_the_evaluator_injects() {
 
 #[test]
 fn the_scan_helpers_read_a_row_and_a_literal() {
-    let table = "    d(\"cpu\", \"cpu.total_pct\", \"percent\", Gauge, \"cpu\", &[], \"CPU.\", ALWAYS, W_S1),\n\
-                 \x20   d(\"memory\", \"mem.available_mib\", \"mib\", Gauge, \"memory\", &[], \"Mem.\", SLOW, W),\n\
-                 \x20   d(\"memory\", \"mem.hugepages_total\", \"count\", Gauge, \"memory\", &[], \"Huge.\", opt_in(\"hugepages\"), W),\n\
-                 \x20   d(\"cpu\", \"cpu.core_pct\", \"percent\", Gauge, \"cpu\", &[\"core\"], \"Core.\"),\n";
-    let rows = descriptor_rows(table);
+    let table = [
+        "    d(\"cpu\", \"cpu.total_pct\", \"percent\", Gauge, \"cpu\", &[], \"CPU.\", ALWAYS, W_S1),",
+        "    d(\"memory\", \"mem.available_mib\", \"mib\", Gauge, \"memory\", &[], \"Mem.\", SLOW, W),",
+        "    d(\"memory\", \"mem.huge\", \"count\", Gauge, \"memory\", &[], \"H.\", opt_in(\"huge\"), W),",
+        "    d(\"cpu\", \"cpu.core_pct\", \"percent\", Gauge, \"cpu\", &[\"core\"], \"Core.\"),",
+    ]
+    .join("\n");
+    let rows = descriptor_rows(&table);
     assert_eq!(rows.get("cpu.total_pct"), Some(&Some(DefaultClass::Always)));
     assert_eq!(
         rows.get("mem.available_mib"),
         Some(&Some(DefaultClass::Slow))
     );
-    assert_eq!(
-        rows.get("mem.hugepages_total"),
-        Some(&Some(DefaultClass::OptIn))
-    );
+    assert_eq!(rows.get("mem.huge"), Some(&Some(DefaultClass::OptIn)));
     assert_eq!(rows.get("cpu.core_pct"), Some(&None));
     assert_eq!(rows.len(), 4);
     let text = "a(\"web.requests_per_min\") b(\"web.Bad Key\") c(\"web.x_1\") d(\"webx\")";

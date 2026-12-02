@@ -8,11 +8,12 @@
 //!
 //! # Who learns: the policy
 //!
-//! A series learns only when its caller says so ([`CadencePolicy::Learn`]). The default, [`CadencePolicy::Fixed`], is the
-//! rule of before this slice, verbatim: the successor of a sample is `seq + 1`, nothing is observed, nothing is kept. It
-//! is what [`crate::alerting_window::Series::push`] and `Shard::push` do, so every series, test and caller that does not
-//! opt in behaves bit for bit as it did on every stream there is. The runner opts in per KEY, from the catalog
-//! (`alerting_catalog::cadence_policy_for`): a key the catalog lists as `slow` or `opt-in` learns, starting from the
+//! A series learns only when its caller says so ([`CadencePolicy::Learn`]). The default, [`CadencePolicy::Fixed`], is
+//! the rule of before this slice, verbatim: the successor of a sample is `seq + 1`, nothing is observed, nothing is
+//! kept. It is what [`crate::alerting_window::Series::push`] and `Shard::push` do, so every series, test and caller
+//! that does not opt in behaves bit for bit as it did on every stream there is. The runner opts in per KEY, from
+//! the catalog (`alerting_catalog::cadence_policy_for`): a key the catalog lists as `slow` or `opt-in` learns,
+//! starting from the
 //! interval its class has (10 ticks); every other key (the one-second keys, and the keys the catalog does not know) is
 //! `Fixed`. That is what keeps the one-second behaviour byte-identical (the first design learned for every key and a
 //! stream of a one-second key with scattered holes could flip it to cadence 2 and make it restart on its steps of 1:
@@ -59,8 +60,8 @@ pub const GAP_FACTOR: u64 = 3;
 pub enum CadencePolicy {
     /// The successor of a sample is `seq + 1`, as it always was; nothing is observed.
     Fixed,
-    /// The successor is `seq + cadence`; a new series starts at `start` ticks (when that is one of [`CADENCES`], else 1)
-    /// and the cadence follows what the steps show.
+    /// The successor is `seq + cadence`; a new series starts at `start` ticks (when that is one of [`CADENCES`],
+    /// else 1) and the cadence follows what the steps show.
     Learn { start: u16 },
 }
 

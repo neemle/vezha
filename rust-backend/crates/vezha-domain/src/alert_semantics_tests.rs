@@ -1,5 +1,6 @@
-//! VEZHA-208 S11a, criterion 12 of the plan (domain first): fractional thresholds, the clear threshold (hysteresis), the
-//! window of a rule, no-data detection. The rule that matters most: a rule that carries none of the extras is judged
+//! VEZHA-208 S11a, criterion 12 of the plan (domain first): fractional thresholds, the clear threshold (hysteresis),
+//! the window of a rule, no-data detection. The rule that matters most: a rule that carries none of the extras is
+//! judged
 //! exactly as before. That is shown here by a DIFFERENTIAL against the code that is in force (`evaluate_threshold`, and
 //! `judge_message` for the verdicts the evaluator records) over seeded rules and averages, edge values included.
 

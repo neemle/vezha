@@ -14,7 +14,8 @@
 //! * `clearThreshold`: hysteresis. A rule that is breaching is clear only when the average has moved past this value
 //!   (strictly: `avg < clear` for an Above rule, `avg > clear` for a Below rule). Between the clear value and the
 //!   threshold the verdict is [`Judgement::Hold`]: not breaching (nothing new fires) and not clear (an open incident
-//!   is not auto-resolved). Absent, the clear value is the threshold itself and nothing is ever held: today's behaviour;
+//!   is not auto-resolved). Absent, the clear value is the threshold itself and nothing is ever held (today's
+//!   behaviour);
 //! * `windowSamples`: the rule's window in SAMPLES of its key (the same meaning as the default of
 //!   [`DEFAULT_WINDOW_SAMPLES`], whatever the cadence of the key is: with the cadence-aware window a sample of a ten
 //!   second key is one sample). Absent: the default of 10;

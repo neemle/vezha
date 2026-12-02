@@ -146,9 +146,9 @@ impl Series {
         }
     }
 
-    /// Whether the sample continues the window under `policy` (VEZHA-208 S11a). `Fixed` is the rule that was always here,
-    /// [`window_continues`]: the successor of a sample is `seq + 1`. `Learn` takes the step of the series' cadence in
-    /// place of 1 (`alerting_cadence`).
+    /// Whether the sample continues the window under `policy` (VEZHA-208 S11a). `Fixed` is the rule that was always
+    /// here, [`window_continues`]: the successor of a sample is `seq + 1`. `Learn` takes the step of the series'
+    /// cadence in place of 1 (`alerting_cadence`).
     fn continues_with(&mut self, sample: &Sample<'_>, policy: CadencePolicy) -> bool {
         match policy {
             CadencePolicy::Fixed => {
@@ -165,9 +165,9 @@ impl Series {
         }
     }
 
-    /// The learning rule: a fresh series starts at `start` and has nothing to continue; a forward step of the same session
-    /// is shown to the cadence (which may learn from it) whether or not the window can go on; another session drops what
-    /// the cadence learned from the old one.
+    /// The learning rule: a fresh series starts at `start` and has nothing to continue; a forward step of the same
+    /// session is shown to the cadence (which may learn from it) whether or not the window can go on; another
+    /// session drops what the cadence learned from the old one.
     fn continues_learning(&mut self, sample: &Sample<'_>, start: u16) -> bool {
         if self.ring.is_empty() {
             self.cadence = Cadence::starting_at(start);
@@ -190,8 +190,8 @@ impl Series {
     }
 
     /// Stores a sample and answers the windowed average, or `None` while the window is warming
-    /// up. `self` is a series that is alive (an expired one is replaced by a fresh one first). The successor of a sample
-    /// is `seq + 1` ([`CadencePolicy::Fixed`]): what every caller of this method always got.
+    /// up. `self` is a series that is alive (an expired one is replaced by a fresh one first). The successor of a
+    /// sample is `seq + 1` ([`CadencePolicy::Fixed`]): what every caller of this method always got.
     pub fn push(&mut self, now_ms: i64, value: f64, session_id: &str, seq: u64) -> Option<f64> {
         let sample = Sample {
             value,

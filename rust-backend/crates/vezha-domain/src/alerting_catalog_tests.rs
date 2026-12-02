@@ -1,6 +1,7 @@
-//! VEZHA-208 S11a, decision (a) of the S1c QA: which metric keys an alert rule may be made on. The table, the pure check,
-//! the policy for unknown keys and the check the rule form makes (the 400 it maps to is the backend's). The comparison of the table with the agent's
-//! own descriptor table is a source scan in `vezha-backend` (`alert_catalog_scan_tests.rs`): the crates are separate trees.
+//! VEZHA-208 S11a, decision (a) of the S1c QA: which metric keys an alert rule may be made on. The table, the pure
+//! check, the policy for unknown keys and the check the rule form makes (the 400 it maps to is the backend's). The
+//! comparison of the table with the agent's own descriptor table is a source scan in `vezha-backend`
+//! (`alert_catalog_scan_tests.rs`): the crates are separate trees.
 
 use crate::alert_rule::validate_alert_rule_metric;
 use crate::alerting_catalog::*;
