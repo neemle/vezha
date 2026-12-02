@@ -230,12 +230,26 @@ async fn a_server_that_starts_later_is_used_without_a_restart() {
     assert!(took < Duration::from_millis(2500), "{took:?}");
 }
 
-/// F2 of the O1a QA, in the plain tier: a server that floods the one subscription of a client with 90 000 messages (the client's
-/// channel holds 65 536 and drops the rest). The bus made by `connect` hears the client's `SlowConsumer` event, counts it and logs ONE
-/// warn; a bus built over somebody else's client could not (its real-server twin is `real_nats_startup.rs`).
+/// Waits until `condition` holds or `bound` has passed (looking every 10 ms): a test waits for what it needs to have happened, and the
+/// bound is only spent by a test that is about to fail.
+async fn wait_for(bound: Duration, mut condition: impl FnMut() -> bool) {
+    let started = Instant::now();
+    while !condition() && started.elapsed() < bound {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The messages the model server of the next test sends to one subscription, and what that subscription's channel holds.
+const FLOOD: usize = 500;
+const CAPACITY: usize = 16;
+
+/// F2 of the O1a QA, in the plain tier: a server that floods the one subscription of a client with `FLOOD` messages (its channel holds
+/// `CAPACITY` and drops the rest; it used to be 90 000 into the client's default of 65 536, which on a loaded host took longer than the
+/// test's 10 s: CI fix, NATS slow-consumer tests). The bus made by `connect` hears the client's `SlowConsumer` event, counts it and logs
+/// ONE warn; a bus built over somebody else's client could not (its real-server twin is `real_nats_startup.rs`).
 #[tokio::test]
 async fn a_subscription_that_overflows_is_counted_and_logged_once() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     struct CountWarns(Arc<AtomicUsize>);
     impl tracing::Subscriber for CountWarns {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -256,10 +270,15 @@ async fn a_subscription_that_overflows_is_counted_and_logged_once() {
     }
     let warns = Arc::new(AtomicUsize::new(0));
     let _guard = tracing::subscriber::set_default(CountWarns(warns.clone()));
+    // the callsites another test of this binary met earlier, under no subscriber, are asked again under this one
+    tracing::callsite::rebuild_interest_cache();
+    let read_all2 = Arc::new(AtomicBool::new(false));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let serving = read_all2.clone();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            let read_all = serving.clone();
             tokio::spawn(async move {
                 let port = addr.port();
                 let (read, mut write) = stream.into_split();
@@ -281,30 +300,54 @@ async fn a_subscription_that_overflows_is_counted_and_logged_once() {
                         let (subject, sid) =
                             (parts.next().unwrap_or("x"), parts.next().unwrap_or("1"));
                         let one = format!("MSG {subject} {sid} 1\r\nx\r\n");
-                        let flood = one.repeat(90_000);
+                        let mut flood = one.repeat(FLOOD);
+                        // the client answers this PING once it has read the whole flood
+                        flood.push_str("PING\r\n");
                         if write.write_all(flood.as_bytes()).await.is_err() {
                             return;
                         }
+                    } else if line.starts_with("PONG") {
+                        read_all.store(true, Ordering::SeqCst);
                     }
                 }
             });
         }
     });
-    let (bus, _) = connect(&format!("nats://{addr}")).await;
+    let bus = tokio::time::timeout(
+        Duration::from_secs(60),
+        NatsEventBus::connect_with_subscription_capacity(
+            &config(&format!("nats://{addr}")),
+            ConnectPolicy::default(),
+            Arc::new(NoSeal),
+            CAPACITY,
+        ),
+    )
+    .await
+    .expect("the start-up is bounded")
+    .expect("an address the client can parse is a bus");
     assert_eq!(bus.counters().slow_consumers, 0);
     let _never_read = bus
         .subscribe(&vezha_application::SubjectPattern::new("flood.subject").unwrap())
         .await
         .expect("subscribe");
-    let started = Instant::now();
-    while bus.counters().slow_consumers == 0 && started.elapsed() < Duration::from_secs(10) {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // wait for what must happen, not for a time: first the client has READ the whole flood (the PING that follows it is answered), then
+    // its overflow events have been counted. TWO of them: the second is the one the gate of the warn has to hold back (a broken gate
+    // would have logged it by the time it is counted), so "one warn for the whole flood" is checked against a flood of events and not
+    // against a single one. Both bounds are generous; they are spent only by a test that is about to fail.
+    wait_for(Duration::from_secs(60), || read_all2.load(Ordering::SeqCst)).await;
     assert!(
-        bus.counters().slow_consumers > 0,
-        "the loss was silent: the counter is 0"
+        read_all2.load(Ordering::SeqCst),
+        "the client never answered the PING that follows the flood: the flood was not read"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for(Duration::from_secs(10), || {
+        bus.counters().slow_consumers >= 2
+    })
+    .await;
+    assert!(
+        bus.counters().slow_consumers >= 2,
+        "the loss was silent or counted once: {:?}",
+        bus.counters()
+    );
     assert_eq!(
         warns.load(Ordering::SeqCst),
         1,

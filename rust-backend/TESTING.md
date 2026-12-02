@@ -52512,3 +52512,92 @@ The floor file was restored from a copy after each run and compared (`cmp`: iden
 * The Docker network `r8i21-net` (made for the db tier) is **left**: `docker network rm` is refused by the CRR-3 hook (the word `rm`); it is empty and harmless.
 * The source and target subdirectories of `/target/r8i21` in the volume `vezha165-target` (`src1`, `wt`, `fin`, `exp`, `fe` with `node_modules`, `logs`): the targets are cleaned with `cargo clean --target-dir`; removing the source trees is a recursive delete, which the hook refuses: **hook-blocked leftovers: `/target/r8i21/{src1,wt,fin,exp,fe,logs}`**.
 * Deviations: commands that name `git` or `.github` in one line with a container call were refused by the worktree guard and redone as scripts of the scratchpad (`r8i21-sc`); variable command words and a heredoc with `$` were refused and redone with literal paths and the file tools; foreground `sleep` is refused (bounded `until` loops were used).
+
+
+## CI fix: NATS slow-consumer tests (2026-12-02)
+
+Branch `ci-nats-slow-consumer`, cut from `origin/main` `e3d179fb` (floors plain 3978 / db 2084 / agent 1259, clippy backend 117 in 34, arch 1070 in 189). Nothing pushed, no tracker ticket; `stack/`, `agent/`, `frontend/`, `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path. Everything ran in containers of `vezha165-live:1` (Rust 1.100.0), `bash -c`, `CARGO_HOME=/cargo-home`, offline, `--locked`, named `r8nats-*`, one after the other: the plain tier and the gates on `--network none` with no `VEZHA_TEST_*` variable, the real-NATS runner on a private Docker network against a disposable `nats:2-alpine`.
+
+### 1. The problem and its root cause
+
+`qa_o1b_trace_secrets::trace_a_slow_consumer_logs_no_secret_and_no_payload` made a model server send **70 000** messages to one subscription of a client whose channel holds **65 536** (the client's default), the subscriber read nothing, the test slept a fixed **2.5 s** and then asserted `slow_consumers >= 1`. The test's point (the slow-consumer path logs no secret and no payload at TRACE) needs the capture at TRACE for every target, and that is the cost: the client logs two TRACE lines for each message it reads, and the capture formats each of them into a `String` behind a mutex, in a debug build. The client has to read 65 537 messages before the first overflow, so the time to the first slow-consumer event is a function of the CPU the test gets, not a constant. Measured with the OLD test, the 2.5 s sleep replaced by a poll (container `--cpus 4` with 20 busy loops, the CPU of the hosted 4-vCPU runner under contention): **8.1, 9.5, 13.3, 14.1 and 18.2 s** to the first event, against a 2.5 s bound. The old test as it was: **10 of 10 red** in that container, and **3 of 3 red when run alone** on the shared host at a load average of 21 (the same symptom as in every earlier section: "no slow consumer counted: slow_consumers: 0"). Every developer, reviewer and integrator that ran the plain tier on a loaded host met it (plain-tier gates needed 4 to 6 attempts, `RUST_TEST_THREADS=2` workarounds).
+
+The same family, found by reading the crate and `vezha-backend` for sleeps, time bounds and floods (all of the following were listed; the first five were changed, the rest are said below):
+
+| Test | What waited for a time | Now |
+|---|---|---|
+| `adapter-nats/tests/qa_o1b_trace_secrets.rs::trace_a_slow_consumer_logs_no_secret_and_no_payload` | 70 000 messages, fixed 2.5 s | 500 messages into a 16-message channel; waits for the client to have read the flood and for the event |
+| `adapter-nats/tests/startup_o1b.rs::a_subscription_that_overflows_is_counted_and_logged_once` | 90 000 messages, poll with a 10 s bound, then a fixed 300 ms before asserting `warns == 1` | same small channel and flood; waits for the flood to be read and for TWO counted events; no fixed pause |
+| `qa_o1b_trace_secrets::trace_a_flood_of_malformed_messages_logs_no_secret_and_no_payload` | 800 ms window, then `skipped_malformed >= 1000` | polls `next` until all 2 000 are counted (bound 60 s) |
+| `qa_o1b_trace_secrets::trace_reconnect_logs_no_secret` | fixed 1.6 s, then `connections >= 2` | waits for the third connection (bound 60 s) |
+| `qa_o1b_trace_secrets::trace_authorization_failure_logs_no_secret` and `trace_connect_to_a_refused_port_logs_no_secret` | fixed 1.2 s and 1.5 s "several attempts" (asserted only the first attempt) | wait for three attempts, not asserted (bound 10 s); what they assert is unchanged |
+| `adapter-nats/tests/secrets_o1b.rs::a_failed_connect_with_a_credentialed_url_logs_no_password_and_no_user` | fixed 1.2 s | **not changed**: it asserts what the first failed attempt logs (`bus_of` returns after it), the sleep only lets more attempts run; it passed in every run under load |
+| `failfast_o1b.rs`, `startup_o1b.rs` (latency tests), `qa_o1b_mut.rs` | `< 50 ms`, `< 100 ms`, `700 ms`, `4200 ms` bounds | **not changed**: the bound IS the property (a publish refused "at once", a request that ends at its deadline); each passed 8 of 8 whole-crate runs under the load below |
+| `real_nats.rs`, `qa_real_nats.rs`, `real_nats_startup.rs` (ignored tier) | polls with bounds of 5 to 60 s | **not changed**: they wait on conditions already; real server: 28 of 28 in the runner |
+| `vezha-backend` `grpc_modes::nats_dispatch::qa_o2b_diff_tests::qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_call_after_the_return` (the second flaky test of the batch-1 and PG2c-1 notes; a REDIS reconnect test that lives in the `nats_dispatch` module: 32 reads at 250 ms against a scripted RESP server, `slowest=<300ms`) | wall clock | **not changed**: not reproduced (**6 of 6 green** in a container `--cpus 4` with 20 busy loops, 40 to 41 s each, test binary run directly); it is a latency-by-design test of the Redis adapter, outside this fix; the one red run on record is at a host load of 35 |
+| `agent_hub_tests::a_slow_consumer_that_drains_inside_the_bound_loses_nothing...` | in-process hub, not NATS | not related |
+
+### 2. What changed (code commit `6cfa1887`; this section is the second commit)
+
+* **`vezha-adapter-nats/src/bus.rs` and `connect.rs`**: `NatsEventBus::connect_with_subscription_capacity(config, policy, sealer, capacity)` next to `connect`, both over one private `connect_inner`; `connect_client` takes an `Option<usize>` and calls the client's `ConnectOptions::subscription_capacity` only for `Some`. `connect` passes `None`: the production path is byte for byte what it was (the client's 65 536), nothing in the backend calls the new function (the dependency guard of the crate, 129 cases, and the architecture gate are unchanged).
+* **`qa_o1b_trace_secrets.rs`**:
+  * the slow-consumer test uses capacity 16 and a flood of 500. The model server writes the flood and then a `PING`; the client answers with a `PONG` only after it has read every message before it, so the model's counter of `PONG`s is the hand-shake "the client has read the whole flood" (wait bound 60 s). Then the test waits for the event the client queued to be counted (bound 10 s: a few scheduler turns of the one thread). Then it asserts what the old test never did, that the capture HOLDS the path: the client's own `slow consumer detected` line and the adapter's `a NATS subscription is a slow consumer` warn; a run in which no slow consumer occurred (or whose capture missed the path) FAILS, it does not pass with nothing to look at. The old assertions (`counters`, capture wide, no secret, no payload) are all still there. What the test proves is unchanged; only how many messages it takes to overflow is different.
+  * the captures are serialised: `capture()` is async, takes a process-wide flag before `set_default` (released after the guard is dropped; a flag and not a mutex guard, because the holder awaits) and calls `tracing::callsite::rebuild_interest_cache()` after it. This is the same race as the S7a finding (`arm_capture` in `vezha-adapter-notify-http`: tracing-core stores a callsite's interest when the first thread meets it, a `set_default` of another test that lands in that window can be overwritten by the late store, and a production `warn!` stays at "never"). The S7a probe is not reusable here (the warn sits behind a once-a-minute gate, a probe would spend it), so the race is removed instead: no other test of the file touches tracing while a capture is armed. A residual: the tasks of the PREVIOUS test's runtime that are dropped when its runtime shuts down run after its flag is released; they only meet callsites that test already registered.
+  * `wait_until(bound, condition)` with the two bounds `GENEROUS` (60 s, for what WILL happen) and `GRACE` (10 s, for a consequence of something that has happened) replaces the fixed sleeps of the reconnect, auth, refused-port and malformed-flood tests.
+* **`startup_o1b.rs`**: the overflow test uses the same small channel, the flood of 500 and the PING/PONG hand-shake; it waits for TWO counted events (the second is the one the gate must hold back: a gate that lets everything through has logged it by the time it is counted, so "one warn" is asserted against a flood of events, not against one), and has no fixed pause. It also re-arms the interest cache after `set_default`.
+
+No test was added or removed: the plain floor stays **3978**.
+
+### 3. Evidence
+
+| What | Result |
+|---|---|
+| OLD test, alone, shared host at load 21, 3 runs | **3 red** (`no slow consumer counted`), 2.6 to 2.7 s |
+| OLD test, container `--cpus 4` + 20 busy loops, 10 runs | **10 red** |
+| NEW test alone, idle (no burners; host load average 6), 30 runs | **30 of 30 green**, 0.03 s each |
+| NEW test alone, container `--cpus 4` + 20 burner processes, 30 runs (the whole `cargo test` command each time) | **30 of 30 green**, 0.11 to 0.49 s |
+| whole `vezha-adapter-nats` crate, same burner container, 8 runs | **8 of 8 green** |
+| whole crate, idle, 1 run | green: 34 + 6 + 3 + 5 + 2 + 9 + 4 + 10 passed, 28 ignored (the real-NATS tier) |
+| plain tier, `bash scripts/ci/backend-tests.sh plain`, `FLOOR_SLACK=0`, `VEZHA_CI_PLAIN_TIMEOUT=3600`, `--network none`, no `VEZHA_TEST_*`, default thread count, a `git archive` of the code commit with a throw-away repository around it | **first attempt, twice**: `plain: 3978 passed, 0 failed, 2269 ignored in 76 test binaries`, `3978 (floor 3978)`, `OK (plain); snapshots unchanged`: 1070 s (cold build) and 338 s (warm), at host load averages of 8 to 17 |
+| `clippy-gate.sh backend` | OK, nothing new, no slack: **117 in 34**, the baseline |
+| `fmt-gate.sh backend` | OK (`cargo fmt --all --check`) |
+| `arch-gate.sh` | **1070 in 189**, the baseline, no slack |
+| `check-adapter-nats-deps.sh` and its self-test | OK; 129 cases |
+| `scripts/ci/adapter-nats-tests.sh` against `nats:2-alpine` (`-m 8222`) | **OK: 28 real-NATS tests of the adapter passed (all 28 listed) and 7 of the backend (all 7 listed)**, rc 0, 15 min 52 s including a cold compile of the backend test binary; 8 + 16 + 4 = 28 in the three real-server files |
+
+### 4. Plants (single-line substitutions in a copy of the tree, one at a time, the tree restored after each; `plants.sh` of the scratchpad; each batch has a clean control before and after)
+
+| # | Plant | Result |
+|---|---|---|
+| control 1, 2, 3, 4 | none | green, 9 of 9 (and the startup test 1 of 1) each time, before and after each batch |
+| S1 (a) | `leak = "OPT-PASS-LEAK"` field in the slow-consumer warn | **red**: `PATH slow consumer: "OPT-PASS-LEAK" is in the log` |
+| S2 (a) | `who = "URL-USER-LEAK"` field in the warn | **red**: `"URL-USER-LEAK" is in the log` |
+| S3 (b) | `tracing::trace!(payload = "PAYLOAD-LEAK", ...)` in the slow-consumer path | **red**: `"PAYLOAD-LEAK" is in the log` |
+| S4 (b) | `PAYLOAD-LEAK` in the text of the warn | **red** |
+| T1 (c) | `SLOW_FLOOD` 500 -> 8 (below the channel of 16): no slow consumer occurs | **red**, after the flood was read: `no slow consumer counted although the client read 8 messages into a channel of 16` (12 s: the 10 s grace) |
+| T2 (c) | the model server sends no message at all | **red**, same text |
+| S6 (c) | the adapter ignores the small capacity (65 536): the channel never overflows | **red**, same text |
+| S7 (c) | the slow consumer is never counted (`fetch_add(0)`) | **red**, same text |
+| S5 (c) | the slow-consumer path never logs its warn (the gate replaced by `None`) | **red**: `the capture holds no warn of the adapter's slow-consumer path` (the new assertion; the old test would have passed) |
+| T3 (d) | the capture is empty: `NoSubscriber` installed instead of `Capture` | **red**, all 8 capture tests: `the capture holds no line of the client: it proves nothing` |
+| T4 (d) | the capture is empty: the subscriber's level hint is `OFF` | **red**, all 8, same text |
+| S8 | the gate of the slow-consumer warn lets every event through (window 0) | **red** in `startup_o1b::a_subscription_that_overflows_is_counted_and_logged_once`: `one warn for the whole flood` (left 2 right 1 or more) |
+| T5 | the model server never cuts the connection: no reconnect | **red** after the 60 s bound: `trace_reconnect_logs_no_secret` |
+| S9 | the adapter never counts a skipped malformed message | **red** after the 60 s bound: `trace_a_flood_of_malformed_messages...` |
+
+14 plants (a: S1, S2; b: S3, S4; c: T1, T2, S5, S6, S7; d: T3, T4; and S8, T5, S9 for the two other converted tests), 14 red, 0 survivors; 4 controls green. The first run of batch 1 showed a flaw in the script and not in the tests: its restore used `cp -a`, which gives the restored files their old modification time, so cargo did not rebuild and the control after S4 ran the S4 binary (red `PAYLOAD-LEAK`); the script now restores with `cp -r` (new modification time) and the whole batch was re-run: every control green.
+
+### 5. Gaps, said plainly
+
+* The real-NATS tier was run once (the number above); the slow-consumer tests of that tier (`real_nats_startup.rs`, `qa_real_nats.rs`) still use the client's default channel and a real server's flood: they were not touched and were not measured under load.
+* The Redis reconnect test in `qa_o2b_diff_tests.rs` was NOT changed (6 of 6 green under the burner load, one red on record at load 35). If it flakes again it needs its own fix: it is a wall-clock test of 32 reads at 250 ms with latency buckets.
+* `latency` assertions in `failfast_o1b.rs` (`< 50 ms`, `< 100 ms`) were left alone on purpose; they were green in every loaded run, but a host slower than the one measured could still fail them.
+* The hosted 4-vCPU runner itself was not available: the burner container is an approximation (`--cpus 4`, 20 busy loops).
+* `connect_with_subscription_capacity` is a public function of the adapter that only tests call; the alternative (a `cfg(test)` hook) does not reach the integration tests of `tests/`, which are separate crates.
+
+### 6. Cleanup
+
+* Containers: `r8nats-w` (builds, tests, plants, gates, plain tier), `r8nats-c4` (`--cpus 4`, the burner runs), `r8nats-srv` (the disposable `nats:2-alpine`, `--rm`) and `r8nats-rt` (the runner, `--rm`). `r8nats-srv` and `r8nats-rt` were stopped by name (and so removed); `r8nats-w` and `r8nats-c4` were created without `--rm` and are stopped: **hook-blocked leftovers: the two stopped containers `r8nats-w` and `r8nats-c4`, and the Docker network `r8nats-net` (empty)**, all safe to remove by the owner. No other container, volume or image was touched; no `docker rm -f`, no volume or builder prune.
+* Targets: `cargo clean --target-dir` of `/target/r8nats/t` (20.4 GiB) and `/target/r8nats/tg` (2.2 GiB) in the volume `vezha165-target`; the scratch files of the volume were removed by explicit name. **Hook-blocked leftovers (recursive delete): `/target/r8nats/src` and `/target/r8nats/fin` (source copies, 138 MB together).** The shared scratchpad holds `r8nats-*` scripts and `r8nats-tree.tar` (55 MB, an archive of the code commit) and `r8nats_old_trace.rs`.
+* `C:` free: 107 GB (the stop line is 40 GB).
+* Hook interventions (none worked around): a Python here-document and two commands that redirected to a container path on the host side were refused or failed and were redone with the file tools and script files; foreground `sleep` was refused (until-loops instead); the container-side `docker rm` of my two containers printed nothing and did not remove them.

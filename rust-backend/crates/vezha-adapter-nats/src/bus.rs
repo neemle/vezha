@@ -375,8 +375,30 @@ impl NatsEventBus {
         policy: ConnectPolicy,
         sealer: Arc<dyn Sealer>,
     ) -> Result<Self, ConnectError> {
+        Self::connect_inner(config, policy, sealer, None).await
+    }
+
+    /// [`Self::connect`] with a smaller channel per subscription (`capacity` messages; the client's default is 65 536). For the tests
+    /// that must make a subscriber a slow consumer: with the default a model server has to send tens of thousands of messages and the
+    /// time that takes depends on the load of the host; with a capacity of a few messages a few hundred are enough, whatever the load.
+    /// Nothing in the backend calls it.
+    pub async fn connect_with_subscription_capacity(
+        config: &NatsConnect,
+        policy: ConnectPolicy,
+        sealer: Arc<dyn Sealer>,
+        capacity: usize,
+    ) -> Result<Self, ConnectError> {
+        Self::connect_inner(config, policy, sealer, Some(capacity)).await
+    }
+
+    async fn connect_inner(
+        config: &NatsConnect,
+        policy: ConnectPolicy,
+        sealer: Arc<dyn Sealer>,
+        subscription_capacity: Option<usize>,
+    ) -> Result<Self, ConnectError> {
         let link = Arc::new(LinkStats::new());
-        let client = connect_client(config, policy, link.clone()).await?;
+        let client = connect_client(config, policy, link.clone(), subscription_capacity).await?;
         Ok(Self {
             client,
             intake: Arc::new(Intake::new(Some(sealer))),
