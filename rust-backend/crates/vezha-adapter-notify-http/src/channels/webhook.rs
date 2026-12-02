@@ -10,13 +10,15 @@
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use vezha_application::{ChannelConfig, ChannelError, NotificationMessage};
+use vezha_application::{
+    ChannelConfig, ChannelError, FieldInput, FieldSpec, KindSpec, NotificationMessage,
+};
 
-use super::{Ctx, Spec};
+use super::{Ctx, Spec, URL_MAX, kind_spec};
 use crate::client::{Body, HttpRequest, Method};
 use crate::config::{opt_token, url};
 use crate::ssrf::HttpPolicy;
-use crate::template::{default_body, render, sample, validate_template};
+use crate::template::{MAX_TEMPLATE_CHARS, default_body, render, sample, validate_template};
 
 pub(crate) struct Webhook;
 
@@ -52,6 +54,27 @@ impl Spec for Webhook {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["body_template"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "webhook",
+            "Webhook",
+            None,
+            vec![
+                FieldSpec::secret("url")
+                    .required()
+                    .https_address(URL_MAX)
+                    .placeholder("https://"),
+                FieldSpec::secret("secret").length(16, 256).visible_ascii(),
+                FieldSpec::secret("bearer_token")
+                    .length(8, 512)
+                    .visible_ascii(),
+                FieldSpec::plain("body_template")
+                    .input(FieldInput::Textarea)
+                    .max_length(MAX_TEMPLATE_CHARS as u32),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

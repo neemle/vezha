@@ -46,6 +46,8 @@ pub use ssrf::{BlockClass, Cidr, HttpPolicy, classify_ip};
 mod stub;
 
 #[cfg(test)]
+mod catalog_tests;
+#[cfg(test)]
 mod client_tests;
 #[cfg(test)]
 mod config_tests;

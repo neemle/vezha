@@ -11,9 +11,11 @@
 //! Config: `api_key` (required secret, 8 to 128 visible ASCII characters), `region` (`us`, the default, or `eu`: `api.eu.opsgenie.com`).
 
 use serde_json::{Map, Value, json};
-use vezha_application::{ChannelConfig, ChannelError, Delivery, NotificationMessage, Severity};
+use vezha_application::{
+    ChannelConfig, ChannelError, Delivery, FieldSpec, KindSpec, NotificationMessage, Severity,
+};
 
-use super::{Ctx, Spec, endpoint, join_path, json_str, post_json};
+use super::{Ctx, Spec, endpoint, join_path, json_str, kind_spec, post_json};
 use crate::client::{HttpRequest, HttpResponse};
 use crate::config::{one_of, token};
 use crate::ssrf::HttpPolicy;
@@ -35,6 +37,26 @@ impl Spec for Opsgenie {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["region"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        KindSpec {
+            raises_incident: true,
+            ..kind_spec(
+                "opsgenie",
+                "Opsgenie",
+                Some("https://docs.opsgenie.com/docs/alert-api"),
+                vec![
+                    FieldSpec::secret("api_key")
+                        .required()
+                        .length(8, 128)
+                        .visible_ascii(),
+                    FieldSpec::plain("region")
+                        .options(&["us", "eu"])
+                        .default_value("us"),
+                ],
+            )
+        }
     }
 
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {

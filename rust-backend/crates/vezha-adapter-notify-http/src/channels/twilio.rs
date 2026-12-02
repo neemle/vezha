@@ -10,9 +10,11 @@
 //! `api_key_sid` it is the API key's SECRET), `api_key_sid` (optional, `SK` and 32 hex digits), `from` (an E.164 number, or a messaging
 //! service SID `MG` and 32 hex digits), `to` (E.164: `+` and 7 to 15 digits, the first not 0).
 
-use vezha_application::{ChannelConfig, ChannelError, Delivery, NotificationMessage};
+use vezha_application::{
+    ChannelConfig, ChannelError, Delivery, FieldSpec, KindSpec, NotificationMessage,
+};
 
-use super::{Ctx, Spec, endpoint, join_path, json_str};
+use super::{Ctx, Spec, endpoint, join_path, json_str, kind_spec};
 use crate::client::{Body, HttpRequest, HttpResponse, Method};
 use crate::config::{opt_text, text, token};
 use crate::ssrf::HttpPolicy;
@@ -90,6 +92,37 @@ impl Spec for Twilio {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["from"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "twilio",
+            "Twilio SMS",
+            Some("https://www.twilio.com/docs/messaging/api/message-resource"),
+            vec![
+                FieldSpec::secret("account_sid")
+                    .required()
+                    .length(34, 34)
+                    .pattern("^AC[0-9a-fA-F]{32}$"),
+                FieldSpec::secret("auth_token")
+                    .required()
+                    .length(8, 128)
+                    .visible_ascii(),
+                FieldSpec::secret("api_key_sid")
+                    .length(34, 34)
+                    .pattern("^SK[0-9a-fA-F]{32}$"),
+                // an E.164 number, or a messaging service SID
+                FieldSpec::plain("from")
+                    .required()
+                    .max_length(34)
+                    .pattern(r"^(\+[1-9][0-9]{6,14}|MG[0-9a-fA-F]{32})$")
+                    .placeholder("+15550100"),
+                FieldSpec::secret("to")
+                    .required()
+                    .max_length(20)
+                    .pattern(r"^\+[1-9][0-9]{6,14}$"),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {

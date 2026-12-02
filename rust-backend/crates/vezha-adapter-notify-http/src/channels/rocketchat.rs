@@ -7,9 +7,9 @@
 //! Mattermost. Text is at most 4000 characters.
 
 use serde_json::json;
-use vezha_application::{ChannelConfig, ChannelError, NotificationMessage};
+use vezha_application::{ChannelConfig, ChannelError, FieldSpec, KindSpec, NotificationMessage};
 
-use super::{Ctx, Spec, post_json};
+use super::{Ctx, Spec, URL_MAX, kind_spec, post_json};
 use crate::client::HttpRequest;
 use crate::config::{opt_text, url};
 use crate::ssrf::HttpPolicy;
@@ -32,6 +32,21 @@ impl Spec for RocketChat {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["alias"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "rocketchat",
+            "Rocket.Chat",
+            Some("https://docs.rocket.chat/docs/integrations"),
+            vec![
+                FieldSpec::secret("url")
+                    .required()
+                    .https_address(URL_MAX)
+                    .placeholder("https://"),
+                FieldSpec::plain("alias").max_length(64),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

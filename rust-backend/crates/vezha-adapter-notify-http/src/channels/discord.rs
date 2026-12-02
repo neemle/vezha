@@ -8,9 +8,9 @@
 //! limit). `allowed_mentions.parse` is empty: no `@everyone`, role or user mention in an alert's text pings anybody.
 
 use serde_json::json;
-use vezha_application::{ChannelConfig, ChannelError, NotificationMessage};
+use vezha_application::{ChannelConfig, ChannelError, FieldSpec, KindSpec, NotificationMessage};
 
-use super::{Ctx, Spec, host_and_path_ok, post_json};
+use super::{Ctx, Spec, URL_MAX, host_and_path_ok, kind_spec, post_json};
 use crate::client::HttpRequest;
 use crate::config::{opt_text, url};
 use crate::ssrf::HttpPolicy;
@@ -47,6 +47,22 @@ impl Spec for Discord {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["username"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "discord",
+            "Discord",
+            Some("https://docs.discord.com/developers/resources/webhook"),
+            vec![
+                FieldSpec::secret("url")
+                    .required()
+                    .https_address(URL_MAX)
+                    .on_hosts(HOSTS, "/api/webhooks/")
+                    .placeholder("https://discord.com/api/webhooks/"),
+                FieldSpec::plain("username").max_length(80),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
