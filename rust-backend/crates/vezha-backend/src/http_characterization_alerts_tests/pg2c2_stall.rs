@@ -265,9 +265,19 @@ async fn a_stalled_directory_pool_holds_no_connection_of_the_in_tree_pool_for_an
                 (r.status, asked.elapsed())
             }));
         }
-        // the crowd reaches its gate (or, before the move, its connection and then its gate)
+        // the crowd reaches its gate (or, before the move, its connection and then its gate). The in-tree pool is read until it is
+        // idle, for at most 8 s: the sign-in reads of the crowd take an in-tree connection for a moment each (on a slow host the
+        // last of them may still be running at 700 ms), and what the test pins is that the pool is idle WHILE the stall lasts; the
+        // code before the move never gets there (its handlers hold their connections until the stall ends), so the loop is
+        // bounded and the last reading is the verdict. (The numbers of TESTING.md for the code before the move were taken with a
+        // fixed wait of 700 ms and the same reading.)
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let stats = built.app.state.business_db.stats();
+        let mut stats = built.app.state.business_db.stats();
+        let polled = Instant::now();
+        while stats.in_use != 0 && polled.elapsed() < Duration::from_secs(8) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stats = built.app.state.business_db.stats();
+        }
         let (status, stalled) = me(built.clone()).await;
         let mut statuses = std::collections::BTreeMap::<u16, usize>::new();
         drop(held);

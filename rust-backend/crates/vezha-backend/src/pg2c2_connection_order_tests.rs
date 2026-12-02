@@ -398,14 +398,12 @@ fn scan(file: &str, text: &str) -> Vec<Hit> {
         ]
         .iter()
         .any(|t| signature.contains(t));
-        if given {
-            if let Some((_, what)) = gate_calls.first() {
-                hits.push(Hit {
-                    file: file.to_string(),
-                    function: name.clone(),
-                    what: format!("is given a connection and calls `{what}`"),
-                });
-            }
+        if given && let Some((_, what)) = gate_calls.first() {
+            hits.push(Hit {
+                file: file.to_string(),
+                function: name.clone(),
+                what: format!("is given a connection and calls `{what}`"),
+            });
         }
         for (guard, from, to) in held_ranges(body) {
             if let Some((_, what)) = gate_calls
