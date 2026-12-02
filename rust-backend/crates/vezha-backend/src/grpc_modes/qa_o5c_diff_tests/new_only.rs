@@ -204,7 +204,6 @@ fn mode_frame(session: &str, mode: i32) -> grpc::AgentToServer {
                 data: Vec::new(),
                 action: 1,
                 input_mode: mode,
-                ..Default::default()
             },
         )),
     }
