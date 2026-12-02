@@ -119,3 +119,4 @@ silence: terminal closed => left counts=(0, 0, 0) subscriptions=0
 lost: terminal => [] ended (no close frame) stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
 lost: vnc => [] ended (no close frame) stops=["stop-vnc \"\""] left counts=(0, 0, 0) subscriptions=0
 lost: docker => [] ended (no close frame) stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
+refused-start: terminal => [] ended (no close frame) subscriptions=7 stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
