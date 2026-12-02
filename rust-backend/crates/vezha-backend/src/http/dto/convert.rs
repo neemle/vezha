@@ -218,6 +218,32 @@ pub(crate) async fn try_effective_license_level(
     Ok(held.licence.map(|l| l.level.canonical().to_string()))
 }
 
+/// The level the loaded facts judge (the same judgement, `vezha_domain::policy::decide_licence`, as [`try_effective_license_level`] and the
+/// agent's handshake): `None` for no assignment and for every licence that does not count (paused, deleted, cancelled, not yet active,
+/// expired, deactivated, of a level nobody knows), the highest level otherwise, in its one spelling.
+pub(crate) fn effective_license_level_of(
+    facts: Option<&vezha_domain::policy::LicenceFacts>,
+) -> Option<String> {
+    vezha_domain::policy::decide_licence(facts)
+        .licence
+        .map(|l| l.level.canonical().to_string())
+}
+
+/// [`try_effective_license_level`] through the access port (VEZHA-35 PG2c-2): the facts are read on the directory pool (one checkout,
+/// no connection of the in-tree pool held), the judgement is the domain's. A read that FAILS is an `Err`, which the licence gates answer
+/// with their 503 (VEZHA-214: a failed lookup is not "Free").
+pub(crate) async fn licence_level_through_port(
+    state: &AppState,
+    server_id: Uuid,
+) -> Result<Option<String>, vezha_application::RepoError> {
+    let facts = state
+        .ports
+        .cluster_access
+        .server_licences(server_id)
+        .await?;
+    Ok(effective_license_level_of(facts.as_ref()))
+}
+
 pub(crate) fn server_to_response(server: &Server) -> ServerResponse {
     ServerResponse {
         id: server.id.to_string(),

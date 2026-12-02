@@ -46,14 +46,9 @@ pub(crate) async fn get_metrics_range(
     let auth = require_user(&headers, &state).await?;
     let server_uuid = parse_uuid(&server_id)?;
 
-    let biz_pool = &state.business_db;
-
-    let biz_guard = biz_pool.get().await?;
-    let biz_client: &tokio_postgres::Client = &*biz_guard;
-    require_server_cluster_admin_db(&state, biz_client, Some(&cluster_id), server_uuid, &auth)
-        .await?;
-    // VEZHA-33 D3 QA F4: the business connection is held for the gate only.
-    drop(biz_guard);
+    // VEZHA-33 D3 QA F4: the business connection was held for the gate only; since VEZHA-35 PG2c-2 the gate reads through the access
+    // port (the directory pool) and this route takes no connection of the business pool at all.
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_uuid, &auth).await?;
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(MetricsRangeResponse {
@@ -87,14 +82,8 @@ pub(crate) async fn get_historical_metrics(
 
     let interval = params.interval_minutes.clamp(1, 60);
 
-    let biz_pool = &state.business_db;
-
-    let biz_guard = biz_pool.get().await?;
-    let biz_client: &tokio_postgres::Client = &*biz_guard;
-    require_server_cluster_admin_db(&state, biz_client, Some(&cluster_id), server_uuid, &auth)
-        .await?;
-    // VEZHA-33 D3 QA F4: the business connection is held for the gate only.
-    drop(biz_guard);
+    // (VEZHA-33 D3 QA F4, VEZHA-35 PG2c-2: the gate reads through the access port; no business connection is taken)
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_uuid, &auth).await?;
 
     let Some(ref met_pool) = state.metrics_db else {
         return Ok(Json(HistoricalMetricsResponse {
@@ -335,16 +324,9 @@ pub(crate) async fn stream_historical_metrics(
 
     let interval = params.interval_minutes.clamp(1, 60);
 
-    let biz_pool = &state.business_db;
-    // VEZHA-33 S1 x VEZHA-22 (integration): the business connection is an EXCLUSIVE checkout, so it
-    // is held only for the gate and goes back to the pool before the stream slot is taken and the
-    // metrics queries run (it used to stay checked out until the handler returned).
-    {
-        let biz_guard = biz_pool.get().await?;
-        let biz_client: &tokio_postgres::Client = &*biz_guard;
-        require_server_cluster_admin_db(&state, biz_client, Some(&cluster_id), server_uuid, &auth)
-            .await?;
-    }
+    // VEZHA-33 S1 x VEZHA-22 (integration): the business connection used to be an EXCLUSIVE checkout held for the gate only; since
+    // VEZHA-35 PG2c-2 the gate reads through the access port (the directory pool) and no business connection is taken at all.
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_uuid, &auth).await?;
     // VEZHA-22 (G): one of the user's `STREAM_MAX_PER_USER` slots (see `stream_live_telemetry`).
     let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
 
@@ -728,13 +710,14 @@ pub(crate) async fn get_prometheus_server_metrics(
     let minutes = params.minutes.clamp(1, 60);
 
     let body = if let Some(met_pool) = &state.metrics_db {
+        // Verify user can access this server (skip for static token — already admin). The gate first, before a connection of the
+        // business pool is taken (VEZHA-35 PG2c-2, PG2c-1b QA F-1).
+        if !auth.is_admin || auth.user_id != Uuid::nil() {
+            require_server_cluster_admin_db(&state, None, server_uuid, &auth).await?;
+        }
         let biz_pool = &state.business_db;
         let biz_guard = biz_pool.get().await?;
         let biz_client: &tokio_postgres::Client = &*biz_guard;
-        // Verify user can access this server (skip for static token — already admin)
-        if !auth.is_admin || auth.user_id != Uuid::nil() {
-            require_server_cluster_admin_db(&state, &biz_client, None, server_uuid, &auth).await?;
-        }
 
         let srow = biz_client
             .query_one(

@@ -401,28 +401,18 @@ pub(crate) async fn create_alert_rule(
     // Before any lookup (VEZHA-107, VEZHA-109).
     validate_alert_rule_create(&payload)?;
 
-    let pool = &state.business_db;
-    let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for alert rule", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00050001, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    // the cluster and the gate first, both on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the in-tree pool
+    // is held while they wait)
+    cluster_owner_for_route(&state, cluster_id, "failed to load cluster for alert rule")
+        .await?
+        .ok_or_else(|| ApiError::not_found(0x00050001, "cluster not found"))?;
 
     // VEZHA-105: creating needs Manager or higher; an outsider and a Viewer get the one answer
-    let caller_rank = get_caller_cluster_role_db(&state, cluster.id, &auth).await?;
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth).await?;
     if !caller_may_create_cluster_objects(caller_rank) {
         return Err(refuse_role(
             &auth,
-            GateResource::Cluster(cluster.id),
+            GateResource::Cluster(cluster_id),
             CLUSTER_OBJECT_CREATE_MIN_ROLE,
             role_label(caller_rank),
             0x00050002,
@@ -430,6 +420,9 @@ pub(crate) async fn create_alert_rule(
         ));
     }
 
+    let pool = &state.business_db;
+    let mut _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     ensure_legacy_user_row(client, auth.user_id).await?;
     let target_user_id = payload
         .target_user_id
@@ -559,17 +552,22 @@ pub(crate) async fn update_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
 
-    let pool = &state.business_db;
-    let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let existing = client
-        .query_opt("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
-        .await
-        .map_err(|err| db_error("failed to load alert rule", err))?;
-    let Some(existing) = existing else {
-        return Err(ApiError::not_found(0x00050005, "alert rule not found"));
+    // The stored rule is read on a connection that goes back BEFORE the ownership gate (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no
+    // connection of the in-tree pool is held while the gate waits for the directory pool); the references and the write take a
+    // connection after it.
+    let existing_rule = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        let existing = read_client
+            .query_opt("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
+            .await
+            .map_err(|err| db_error("failed to load alert rule", err))?;
+        let Some(existing) = existing else {
+            return Err(ApiError::not_found(0x00050005, "alert rule not found"));
+        };
+        alert_rule_from_row(&existing)
     };
-    let existing_rule = alert_rule_from_row(&existing);
     // VEZHA-121: a rule of another cluster is an unknown id of this one
     require_object_in_path_cluster(&cluster_id, existing_rule.cluster_id, || {
         ApiError::not_found(0x00050005, "alert rule not found")
@@ -601,6 +599,9 @@ pub(crate) async fn update_alert_rule(
     let group_to_check = group_change
         .flatten()
         .filter(|group| existing_rule.group_id != Some(*group));
+    let pool = &state.business_db;
+    let mut _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     check_alert_rule_references_db(
         client,
         existing_rule.cluster_id,
@@ -751,19 +752,22 @@ pub(crate) async fn delete_alert_rule(
     let auth = require_user(&headers, &state).await?;
     let rule_id = parse_uuid(&rule_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_row = client
-        .query_opt(
-            "SELECT user_id, cluster_id FROM alert_rules WHERE id = $1",
-            &[&rule_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load alert rule owner", err))?
-        .ok_or_else(|| ApiError::not_found(0x00050009, "alert rule not found"))?;
-    let owner_id: Uuid = owner_row.get("user_id");
-    let rule_cluster: Uuid = owner_row.get("cluster_id");
+    // The rule's creator and cluster are read on a connection that goes back BEFORE the ownership gate (VEZHA-35 PG2c-2, PG2c-1b QA
+    // F-1: no connection of the in-tree pool is held while the gate waits for the directory pool); the delete takes one after it.
+    let (owner_id, rule_cluster): (Uuid, Uuid) = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        let owner_row = read_client
+            .query_opt(
+                "SELECT user_id, cluster_id FROM alert_rules WHERE id = $1",
+                &[&rule_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load alert rule owner", err))?
+            .ok_or_else(|| ApiError::not_found(0x00050009, "alert rule not found"))?;
+        (owner_row.get("user_id"), owner_row.get("cluster_id"))
+    };
     // VEZHA-121: a rule of another cluster is an unknown id of this one
     require_object_in_path_cluster(&cluster_id, rule_cluster, || {
         ApiError::not_found(0x00050009, "alert rule not found")
@@ -776,6 +780,9 @@ pub(crate) async fn delete_alert_rule(
     .await?;
 
     // VEZHA-106: the delete and its audit row are one statement
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     client
         .execute(
             DELETE_ALERT_RULE_SQL,
@@ -799,27 +806,20 @@ pub(crate) async fn list_alert_rules_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for alert rules", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x0005000D, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    // the cluster's maker and the access gate first, both on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
+    let owner_id =
+        cluster_owner_for_route(&state, cluster_id, "failed to load cluster for alert rules")
+            .await?
+            .ok_or_else(|| ApiError::not_found(0x0005000D, "cluster not found"))?;
 
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0005000E, "cluster access denied"));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let rows = client
         .query(
             "SELECT * FROM alert_rules WHERE cluster_id = $1 ORDER BY created_at ASC",
@@ -852,25 +852,19 @@ pub(crate) async fn list_incidents_by_cluster(
     );
     let (page, page_size, offset) = (window.page, window.page_size, window.offset);
 
+    // the cluster's maker and the role gate first, both on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
+    let owner_id =
+        cluster_owner_for_route(&state, cluster_id, "failed to load cluster for incidents")
+            .await?
+            .ok_or_else(|| ApiError::not_found(0x00040001, "cluster not found"))?;
+
+    let role = get_member_role_db(&state, cluster_id, owner_id, &auth)
+        .await?
+        .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
+
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for incidents", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00040001, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
-
-    let role = get_member_role_db(&state, cluster.id, cluster.owner_id, &auth)
-        .await?
-        .ok_or_else(|| ApiError::forbidden(0x00040002, "cluster access denied"))?;
 
     // Role-based filtering (VEZHA-123: ONE predicate, shared with the by-id reads):
     // Viewer: only global incidents
@@ -927,16 +921,20 @@ pub(crate) async fn get_incident(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let incident_row = client
-        .query_opt(
-            format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
-            &[&incident_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load incident", err))?;
+    // The incident is read on a connection that goes back BEFORE the gates (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while they wait for the directory pool); the visibility check takes one after them.
+    let incident_row = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        read_client
+            .query_opt(
+                format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
+                &[&incident_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load incident", err))?
+    };
     let Some(incident_row) = incident_row else {
         return Err(incident_visibility::incident_not_found(0x00040005));
     };
@@ -946,34 +944,25 @@ pub(crate) async fn get_incident(
         incident_visibility::incident_not_found(0x00040005)
     })?;
 
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&incident.cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load incident cluster", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(
-            0x00040006,
-            "incident cluster not found",
-        ));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    let owner_id = cluster_owner_for_route(
+        &state,
+        incident.cluster_id,
+        "failed to load incident cluster",
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found(0x00040006, "incident cluster not found"))?;
 
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, incident.cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00040007, "incident access denied"));
     }
+    let role = get_member_role_db(&state, incident.cluster_id, owner_id, &auth).await?;
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     // VEZHA-123: what the list hides from this caller does not exist for them either
     incident_visibility::ensure_incident_visible(
-        client,
-        &incident,
-        get_member_role_db(&state, incident.cluster_id, cluster.owner_id, &auth).await?,
-        &auth,
-        0x00040005,
-        0x00040007,
+        client, &incident, role, &auth, 0x00040005, 0x00040007,
     )
     .await?;
 
@@ -988,13 +977,17 @@ pub(crate) async fn get_incident_events(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let incident_row = client
-        .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
-        .await
-        .map_err(|err| db_error("failed to load incident for events", err))?;
+    // The incident is read on a connection that goes back BEFORE the gates (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while they wait for the directory pool); the visibility check and the events take one after them.
+    let incident_row = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        read_client
+            .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
+            .await
+            .map_err(|err| db_error("failed to load incident for events", err))?
+    };
     let Some(incident_row) = incident_row else {
         return Err(incident_visibility::incident_not_found(0x0004000B));
     };
@@ -1004,34 +997,25 @@ pub(crate) async fn get_incident_events(
         incident_visibility::incident_not_found(0x0004000B)
     })?;
 
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&incident.cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load incident cluster for events", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(
-            0x0004000C,
-            "incident cluster not found",
-        ));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    let owner_id = cluster_owner_for_route(
+        &state,
+        incident.cluster_id,
+        "failed to load incident cluster for events",
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found(0x0004000C, "incident cluster not found"))?;
 
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, incident.cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0004000D, "incident access denied"));
     }
+    let role = get_member_role_db(&state, incident.cluster_id, owner_id, &auth).await?;
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     // VEZHA-123: what the list hides from this caller does not exist for them either
     incident_visibility::ensure_incident_visible(
-        client,
-        &incident,
-        get_member_role_db(&state, incident.cluster_id, cluster.owner_id, &auth).await?,
-        &auth,
-        0x0004000B,
-        0x0004000D,
+        client, &incident, role, &auth, 0x0004000B, 0x0004000D,
     )
     .await?;
 
@@ -1065,14 +1049,17 @@ pub(crate) async fn get_incident_metric_snapshots(
     let auth = require_user(&headers, &state).await?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-
-    let incident_row = client
-        .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
-        .await
-        .map_err(|e| db_error("load incident for metrics", e))?;
+    // The incident is read on a connection that goes back BEFORE the gates (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while they wait for the directory pool); the visibility check and the rest take one after them.
+    let incident_row = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        read_client
+            .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
+            .await
+            .map_err(|e| db_error("load incident for metrics", e))?
+    };
     let Some(incident_row) = incident_row else {
         return Err(incident_visibility::incident_not_found(0x00040012));
     };
@@ -1082,31 +1069,21 @@ pub(crate) async fn get_incident_metric_snapshots(
         incident_visibility::incident_not_found(0x00040012)
     })?;
 
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, \
-             created_at FROM clusters WHERE id = $1",
-            &[&incident.cluster_id],
-        )
-        .await
-        .map_err(|e| db_error("load cluster for metrics", e))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00040013, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    let owner_id = cluster_owner_for_route(&state, incident.cluster_id, "load cluster for metrics")
+        .await?
+        .ok_or_else(|| ApiError::not_found(0x00040013, "cluster not found"))?;
 
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, incident.cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00040014, "incident access denied"));
     }
+    let role = get_member_role_db(&state, incident.cluster_id, owner_id, &auth).await?;
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     // VEZHA-123: what the list hides from this caller does not exist for them either
     incident_visibility::ensure_incident_visible(
-        client,
-        &incident,
-        get_member_role_db(&state, incident.cluster_id, cluster.owner_id, &auth).await?,
-        &auth,
-        0x00040012,
-        0x00040014,
+        client, &incident, role, &auth, 0x00040012, 0x00040014,
     )
     .await?;
 
@@ -1268,35 +1245,29 @@ pub(crate) async fn acknowledge_incident(
     let cluster_id = parse_uuid(&cluster_id)?;
     let incident_id = parse_uuid(&incident_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    // the cluster's maker and the role gate first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while they wait)
+    let owner_id = cluster_owner_for_route(&state, cluster_id, "failed to load cluster")
+        .await?
+        .ok_or_else(|| ApiError::not_found(0x00040016, "cluster not found"))?;
 
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00040016, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
-
-    let role = get_member_role_db(&state, cluster.id, cluster.owner_id, &auth)
+    let role = get_member_role_db(&state, cluster_id, owner_id, &auth)
         .await?
         .ok_or_else(|| ApiError::forbidden(0x00040017, "cluster access denied"))?;
 
-    // Load the incident
-    let incident_row = client
-        .query_opt(
-            "SELECT * FROM incidents WHERE id = $1 AND cluster_id = $2",
-            &[&incident_id, &cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load incident", err))?;
+    // Load the incident, on a connection that goes back before the next gate read
+    let incident_row = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        read_client
+            .query_opt(
+                "SELECT * FROM incidents WHERE id = $1 AND cluster_id = $2",
+                &[&incident_id, &cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load incident", err))?
+    };
     let Some(incident_row) = incident_row else {
         return Err(ApiError::not_found(0x00040018, "incident not found"));
     };
@@ -1333,10 +1304,14 @@ pub(crate) async fn acknowledge_incident(
 
     // VEZHA-124: what the list hides from this caller does not exist for them either (the
     // role gates above answer first, as on the by-id reads)
+    let visibility_role = get_member_role_db(&state, incident.cluster_id, owner_id, &auth).await?;
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     incident_visibility::ensure_incident_visible(
         client,
         &incident,
-        get_member_role_db(&state, incident.cluster_id, cluster.owner_id, &auth).await?,
+        visibility_role,
         &auth,
         0x00040018,
         0x00040017,
@@ -1412,22 +1387,19 @@ pub(crate) async fn list_alert_rule_groups(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_id = state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|e| repo_api_error("failed to load cluster", e))?
+    // the cluster's maker and the access gate first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while they wait)
+    let owner_id = cluster_owner_for_route(&state, cluster_id, "failed to load cluster")
+        .await?
         .ok_or_else(|| ApiError::not_found(0x00050011, "cluster not found"))?;
     let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00050012, "cluster access denied"));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let rows = client
         .query(
             "SELECT id, user_id, cluster_id, name, cooldown_seconds, \
@@ -1466,22 +1438,25 @@ pub(crate) async fn get_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let row = client
-        .query_opt(
-            "SELECT g.id, g.user_id, g.cluster_id, g.name, g.cooldown_seconds, \
-                    g.channels_json, g.created_at, c.owner_id \
-             FROM alert_rule_groups g \
-             JOIN clusters c ON c.id = g.cluster_id \
-             WHERE g.id = $1",
-            &[&group_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load group", e))?
-        .ok_or_else(|| ApiError::not_found(0x00050014, "group not found"))?;
+    // The group is read on a connection that goes back BEFORE the access gate (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while the gate waits for the directory pool); the nested rules take one after it.
+    let row = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        read_client
+            .query_opt(
+                "SELECT g.id, g.user_id, g.cluster_id, g.name, g.cooldown_seconds, \
+                        g.channels_json, g.created_at, c.owner_id \
+                 FROM alert_rule_groups g \
+                 JOIN clusters c ON c.id = g.cluster_id \
+                 WHERE g.id = $1",
+                &[&group_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to load group", e))?
+            .ok_or_else(|| ApiError::not_found(0x00050014, "group not found"))?
+    };
 
     let owner_id: Uuid = row.get("owner_id");
     let cluster_id: Uuid = row.get("cluster_id");
@@ -1494,6 +1469,9 @@ pub(crate) async fn get_alert_rule_group(
         return Err(ApiError::forbidden(0x00050015, "cluster access denied"));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let rules = load_alert_rule_group_rules(client, group_id).await?;
 
     Ok(Json(AlertRuleGroupResponse {
@@ -1518,15 +1496,10 @@ pub(crate) async fn create_alert_rule_group(
     let cluster_id = parse_uuid(&cluster_id)?;
     let cooldown = payload.cooldown_seconds.unwrap_or(300);
 
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    if state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|e| repo_api_error("failed to load cluster", e))?
+    // the cluster and the gate first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the in-tree pool is
+    // held while they wait)
+    if cluster_owner_for_route(&state, cluster_id, "failed to load cluster")
+        .await?
         .is_none()
     {
         return Err(ApiError::not_found(0x00050017, "cluster not found"));
@@ -1544,6 +1517,8 @@ pub(crate) async fn create_alert_rule_group(
         ));
     }
 
+    let pool = &state.business_db;
+    let mut _pool_guard = pool.get().await?;
     let id = Uuid::new_v4();
     // VEZHA-106: the insert and its audit row are one statement. The group is read back INSIDE
     // the transaction of the insert (VEZHA-33 wave A follow-up): a cluster delete that waited
@@ -1612,18 +1587,21 @@ pub(crate) async fn update_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let meta = client
-        .query_opt(
-            "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",
-            &[&group_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load group", e))?
-        .ok_or_else(|| ApiError::not_found(0x0005001A, "group not found"))?;
+    // The group's creator and cluster are read on a connection that goes back BEFORE the ownership gate (VEZHA-35 PG2c-2, PG2c-1b QA
+    // F-1: no connection of the in-tree pool is held while the gate waits for the directory pool); the update takes one after it.
+    let meta = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        read_client
+            .query_opt(
+                "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",
+                &[&group_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to load group", e))?
+            .ok_or_else(|| ApiError::not_found(0x0005001A, "group not found"))?
+    };
 
     let group_user_id: Uuid = meta.get("user_id");
     // VEZHA-121: a group of another cluster is an unknown id of this one
@@ -1650,6 +1628,9 @@ pub(crate) async fn update_alert_rule_group(
         None => (false, None),
     };
     // VEZHA-106: the update and its audit row are one statement
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_one(
             UPDATE_ALERT_RULE_GROUP_SQL,
@@ -1693,18 +1674,21 @@ pub(crate) async fn delete_alert_rule_group(
     let auth = require_user(&headers, &state).await?;
     let group_id = parse_uuid(&group_id)?;
 
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let meta = client
-        .query_opt(
-            "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",
-            &[&group_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load group", e))?
-        .ok_or_else(|| ApiError::not_found(0x0005001D, "group not found"))?;
+    // The group's creator and cluster are read on a connection that goes back BEFORE the ownership gate (VEZHA-35 PG2c-2, PG2c-1b QA
+    // F-1: no connection of the in-tree pool is held while the gate waits for the directory pool); the delete takes one after it.
+    let meta = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client: &tokio_postgres::Client = &*read_guard;
+        read_client
+            .query_opt(
+                "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",
+                &[&group_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to load group", e))?
+            .ok_or_else(|| ApiError::not_found(0x0005001D, "group not found"))?
+    };
 
     let group_user_id: Uuid = meta.get("user_id");
     let group_cluster: Uuid = meta.get("cluster_id");
@@ -1718,6 +1702,8 @@ pub(crate) async fn delete_alert_rule_group(
     })
     .await?;
 
+    let pool = &state.business_db;
+    let mut _pool_guard = pool.get().await?;
     // VEZHA-33 D1 (owner-approved change of a pin): the detach of the group's rules and the
     // audited delete of the group are ONE transaction. Before, the rules stayed detached when the
     // audited delete failed (VEZHA-106 pinned that); now a failed delete leaves the group and its

@@ -11,27 +11,21 @@ pub(crate) async fn list_servers_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for server list", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00030001, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    // the cluster's maker and the access gate first, both on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while they wait)
+    let owner_id =
+        cluster_owner_for_route(&state, cluster_id, "failed to load cluster for server list")
+            .await?
+            .ok_or_else(|| ApiError::not_found(0x00030001, "cluster not found"))?;
 
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00030002, "cluster access denied"));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let rows = client
         .query(
             "SELECT * FROM servers WHERE cluster_id = $1 ORDER BY created_at ASC",
@@ -58,6 +52,30 @@ pub(crate) async fn get_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
+    // the server's cluster, the path check, the cluster's maker and the access gate first, all on the directory pool (VEZHA-35 PG2c-2,
+    // PG2c-1b QA F-1: no connection of the in-tree pool is held while they wait); the row itself is read on the connection that
+    // follows. The answers are the ones of the order before (the row first): an unknown server, a path that is not its cluster, a
+    // cluster that is not there, a caller without access.
+    let server_cluster = state
+        .ports
+        .cluster_access
+        .server_cluster(server_id)
+        .await
+        .map_err(|e| repo_read_api_error("failed to load server", e))?
+        .ok_or_else(|| ApiError::not_found(0x00030005, "server not found"))?;
+    // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
+    if !path_cluster_owns_server(&cluster_id, server_cluster) {
+        return Err(ApiError::not_found(0x00030005, "server not found"));
+    }
+    let owner_id = cluster_owner_for_route(&state, server_cluster, "failed to load server cluster")
+        .await?
+        .ok_or_else(|| ApiError::not_found(0x00030006, "server cluster not found"))?;
+
+    let has_access = has_cluster_access_db(&state, server_cluster, owner_id, &auth).await?;
+    if !has_access {
+        return Err(ApiError::forbidden(0x00030007, "server access denied"));
+    }
+
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -65,32 +83,11 @@ pub(crate) async fn get_server(
         .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
         .await
         .map_err(|err| db_error("failed to load server", err))?;
+    // (deleted between the gate and the read: the unknown server it always was)
     let Some(server_row) = server_row else {
         return Err(ApiError::not_found(0x00030005, "server not found"));
     };
     let server = server_from_row(&server_row);
-    // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
-    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
-        return Err(ApiError::not_found(0x00030005, "server not found"));
-    }
-
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&server.cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load server cluster", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00030006, "server cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
-
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
-    if !has_access {
-        return Err(ApiError::forbidden(0x00030007, "server access denied"));
-    }
 
     let mut resp = server_response_db(client, &server).await;
     // VEZHA-33 D2 QA-fix: the connection goes back BEFORE the Redis read of the telemetry sample.
@@ -129,10 +126,11 @@ pub(crate) async fn update_server(
         if clean.is_empty() { None } else { Some(clean) }
     });
 
+    // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1): no connection of the in-tree pool is held while it waits for the directory pool
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
 
     // Build nullable alias for SQL
     let alias_param: Option<&str> = match &alias_value {
@@ -206,10 +204,11 @@ pub(crate) async fn pause_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
+    // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
     let row = client
         .query_opt(
             "UPDATE servers SET platform_paused = $2 WHERE id = $1 \
@@ -300,9 +299,10 @@ pub(crate) async fn delete_server(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
+    // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
     let pool = &state.business_db;
     let mut conn = pool.get().await?;
-    require_server_cluster_admin_db(&state, &conn, Some(&cluster_id), server_id, &auth).await?;
 
     let mut tx = conn
         .begin()

@@ -101,6 +101,29 @@ impl ClusterAccess for Script {
         self.record("server_cluster");
         self.server.lock().unwrap().clone()
     }
+
+    // (PG2c-2: the facts of the licence gates are scripted in `pg2c2_read_failure_tests`; the ladders of this file never ask them)
+    async fn server_paused(&self, _server: Uuid) -> Result<Option<bool>, RepoError> {
+        self.record("server_paused");
+        Ok(Some(false))
+    }
+
+    async fn server_licences(
+        &self,
+        _server: Uuid,
+    ) -> Result<Option<vezha_domain::policy::LicenceFacts>, RepoError> {
+        self.record("server_licences");
+        Ok(None)
+    }
+
+    async fn licence_of_server_owner(
+        &self,
+        _server: Uuid,
+        _licence: Uuid,
+    ) -> Result<Option<bool>, RepoError> {
+        self.record("licence_of_server_owner");
+        Ok(None)
+    }
 }
 
 /// The directory of the same script: the owner's id only (the lookups of the handlers).
@@ -114,6 +137,14 @@ impl ClusterDirectory for Script {
             .owner
             .clone()
             .map(|owner| owner.map(|o| o.id))
+    }
+
+    async fn server_owner(
+        &self,
+        _server: Uuid,
+    ) -> Result<Option<vezha_application::ServerOwner>, RepoError> {
+        self.record("directory.server_owner");
+        Ok(None)
     }
 }
 
@@ -607,7 +638,7 @@ async fn a_failed_read_is_the_helpers_own_fixed_500_or_the_pools_503_and_never_a
         (RepoError::LockNotAvailable, Some(5)),
         (RepoError::Retryable, Some(1)),
         (RepoError::Timeout, None),
-        (RepoError::ConnectionLost, None),
+        (RepoError::ConnectionLost, Some(1)),
         (RepoError::Internal("sqlstate 42703".into()), None),
         (
             RepoError::Conflict {
@@ -939,7 +970,7 @@ async fn a_failed_membership_read_stops_the_reads_at_the_failure_and_is_never_ac
         (RepoError::LockNotAvailable, true),
         (RepoError::Retryable, true),
         (RepoError::Timeout, false),
-        (RepoError::ConnectionLost, false),
+        (RepoError::ConnectionLost, true),
         (RepoError::Internal("sqlstate 42703".into()), false),
     ];
     #[derive(Clone, Copy, Debug)]
@@ -1084,11 +1115,12 @@ async fn the_server_lookup_is_the_cluster_of_the_row_or_the_routes_404_and_a_fai
             0x0003_0023,
             None,
         ),
+        // (PG2c-2, PG2c-1b QA F-2: a connection cut under a READ is the retryable 503 with `Retry-After: 1`)
         (
             RepoError::ConnectionLost,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            0x0003_0023,
-            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(1),
         ),
         (
             RepoError::Internal("sqlstate 42703".into()),
@@ -1374,11 +1406,12 @@ async fn a_failed_gate_read_is_the_failure_of_the_request_never_no_access_and_ne
             crate::codes::ERR_MEMBERSHIP_LOOKUP_FAILED,
             None,
         ),
+        // (PG2c-2, PG2c-1b QA F-2: a connection cut under a READ is the retryable 503 with `Retry-After: 1`)
         (
             RepoError::ConnectionLost,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            crate::codes::ERR_MEMBERSHIP_LOOKUP_FAILED,
-            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(1),
         ),
         (
             RepoError::Internal("sqlstate 42703".into()),

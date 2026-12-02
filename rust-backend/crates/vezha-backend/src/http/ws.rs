@@ -23,31 +23,29 @@ pub(crate) async fn require_remote_session_allowed(
     state: &AppState,
     server_id: Uuid,
 ) -> Result<(), ApiError> {
-    let pool = &state.business_db;
-    let client_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*client_guard;
+    // VEZHA-35 PG2c-2: both facts are read through the access port (the directory pool: one checkout per read, no connection of the
+    // in-tree pool held, so the watchdog's tick and the upgrade of a tunnel no longer wait for the in-tree pool as well). A read that
+    // fails is the same 503 as before for every cause but one: a pool that could not give a connection is the pool's own 503
+    // `0x00090001` (it was the in-tree pool's refusal of the checkout); a failed read is NEVER "not paused" and NEVER "licensed".
     let unavailable = || {
         ApiError::service_unavailable(
             ERR_REMOTE_SESSION_GATE_UNAVAILABLE,
             "remote-control availability temporarily unavailable",
         )
     };
-    let paused = match client
-        .query_opt(
-            "SELECT platform_paused FROM servers WHERE id = $1",
-            &[&server_id],
-        )
-        .await
-    {
-        Ok(Some(row)) => row.get::<_, bool>("platform_paused"),
+    let paused = match state.ports.cluster_access.server_paused(server_id).await {
+        Ok(Some(paused)) => paused,
         Ok(None) => {
             return Err(ApiError::not_found(
                 codes::ERR_SERVER_NOT_FOUND,
                 "Server not found",
             ));
         }
+        Err(vezha_application::RepoError::Unavailable(_)) => {
+            return Err(ApiError::pool_unavailable());
+        }
         Err(err) => {
-            warn!(%server_id, error = %error_chain(&err), "paused lookup failed; answering 503");
+            warn!(%server_id, error = %err, "paused lookup failed; answering 503");
             return Err(unavailable());
         }
     };
@@ -57,14 +55,15 @@ pub(crate) async fn require_remote_session_allowed(
             "Remote-control sessions are not available on a paused server",
         ));
     }
-    match try_effective_license_level(client, server_id).await {
+    match licence_level_through_port(state, server_id).await {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(ApiError::forbidden(
             codes::ERR_REMOTE_SESSION_NO_LICENCE,
             "An active license is required for remote-control sessions on this server",
         )),
+        Err(vezha_application::RepoError::Unavailable(_)) => Err(ApiError::pool_unavailable()),
         Err(err) => {
-            warn!(%server_id, error = %error_chain(&err), "license lookup failed; answering 503");
+            warn!(%server_id, error = %err, "license lookup failed; answering 503");
             Err(unavailable())
         }
     }
