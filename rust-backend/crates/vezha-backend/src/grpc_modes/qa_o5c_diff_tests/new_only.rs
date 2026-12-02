@@ -82,7 +82,8 @@ async fn local_and_relayed_sessions_are_counted_once_each_and_leave_the_counts_w
     assert_eq!(counts_of(&*gateway, None).await, (1, 1, 2));
     drop(r_vnc);
     assert_eq!(counts_of(&*gateway, None).await, (1, 0, 2));
-    // the ends the agent's side causes, the browser's half still held
+    // the ends the agent's side causes, the browser's half still held: the subscriptions of that session go with the end (a terminal holds two)
+    let subscriptions = bus.subscriber_count();
     crate::nats_calls::publish_tunnel_out(&*bus, &r_term2.session.0, "closed", remote, Vec::new())
         .await
         .expect("publish");
@@ -91,6 +92,11 @@ async fn local_and_relayed_sessions_are_counted_once_each_and_leave_the_counts_w
         .expect("the closed marker ends the relayed tunnel");
     assert_eq!(end.err(), Some(TunnelEnd::AgentStreamEnded));
     assert_eq!(counts_of(&*gateway, None).await, (0, 0, 2));
+    assert_eq!(
+        bus.subscriber_count(),
+        subscriptions - 2,
+        "the end of a relayed terminal releases its two subscriptions while the tunnel is still held"
+    );
     crate::nats_calls::publish_tunnel_out(&*bus, &r_exec.session.0, "ended", remote, Vec::new())
         .await
         .expect("publish");
@@ -99,6 +105,7 @@ async fn local_and_relayed_sessions_are_counted_once_each_and_leave_the_counts_w
         .expect("the ended marker ends the relayed tunnel");
     assert_eq!(end.err(), Some(TunnelEnd::AgentEndedSession));
     assert_eq!(counts_of(&*gateway, None).await, (0, 0, 1));
+    assert_eq!(bus.subscriber_count(), subscriptions - 3);
     assert!(
         hub.deregister_if_current(local, registration.generation)
             .await
@@ -203,10 +210,9 @@ fn mode_frame(session: &str, mode: i32) -> grpc::AgentToServer {
     }
 }
 
-/// The terminal's audit on the LOCAL shape: the typed bytes are fed to the line parser by the session loop (a resize document is not), and the
-/// echo mode the agent reports reaches the parser through the tunnel's watch (a line typed with the echo off is counted and never kept).
-#[tokio::test]
-async fn the_session_loop_feeds_the_audit_and_tells_it_the_echo_mode_on_the_local_shape() {
+/// One terminal session on the LOCAL shape: the agent reports `mode` (`None`: it reports nothing), the browser sends each of `inputs` in turn, the
+/// last is waited for at the agent (the session loop has fed the audit by then), the browser closes; what the audit's pending line holds.
+async fn local_audit(mode: Option<i32>, inputs: &[&[u8]]) -> String {
     let mut rig = local().await;
     let (http, seen) = audit_server(rig.state.gw.clone(), rig.server).await;
     let WsOutcome::Open(mut ws, _) = ws_connect(http.addr(), "/t", &[]).await else {
@@ -223,21 +229,39 @@ async fn the_session_loop_feeds_the_audit_and_tells_it_the_echo_mode_on_the_loca
             break c.params["session_id"].clone();
         }
     };
-    // the echo is off: what is typed is counted and not kept
-    rig.agent_sends(mode_frame(&session, 2)).await;
-    ws.send_binary(b"hunter2\r").await;
-    rig.agent_until_marker_of(&session, "hunter2\r").await;
-    // the echo is on again: what is typed is the line; a resize document never reaches the parser
-    rig.agent_sends(mode_frame(&session, 1)).await;
-    ws.send_binary(resize_json(0).as_bytes()).await;
-    ws.send_binary(b"echo hi").await;
-    rig.agent_until_marker_of(&session, "echo hi").await;
+    if let Some(mode) = mode {
+        rig.agent_sends(mode_frame(&session, mode)).await;
+    }
+    for input in inputs {
+        ws.send_binary(input).await;
+    }
+    let last = inputs.last().expect("an input");
+    rig.agent_until_marker_of(&session, &String::from_utf8_lossy(last))
+        .await;
     ws.send_close(1000, "bye").await;
     ws.expect_end("the end", STEP).await;
+    seen_after(&seen).await
+}
+
+/// The terminal's audit on the LOCAL shape: the typed bytes are fed to the line parser by the session loop (a resize document is not), and the
+/// echo mode the agent reports reaches the parser through the tunnel's watch (a line typed with the echo off is counted and never kept).
+#[tokio::test]
+async fn the_session_loop_feeds_the_audit_and_tells_it_the_echo_mode_on_the_local_shape() {
+    let resize = resize_json(0);
     assert_eq!(
-        seen_after(&seen).await,
+        local_audit(Some(2), &[b"hunter2"]).await,
+        "",
+        "typed with the echo off: counted, never kept"
+    );
+    assert_eq!(
+        local_audit(Some(1), &[resize.as_bytes(), b"echo hi"]).await,
         "echo hi",
-        "the pending line of the audit: the typed text of the echoing PTY only"
+        "the pending line of the audit: the typed text, not the resize document"
+    );
+    assert_eq!(
+        local_audit(None, &[b"plain"]).await,
+        "plain",
+        "no report: the mode is unknown and the default policy keeps the line"
     );
 }
 
@@ -279,9 +303,8 @@ async fn typed(rig: &RelayRig, prefix: &str, session: &str, text: &[u8]) {
     .await
 }
 
-/// The same on the RELAYED shape: the mode comes over the bus on the mode subject and is read on demand.
-#[tokio::test]
-async fn the_session_loop_feeds_the_audit_and_tells_it_the_echo_mode_on_the_relayed_shape() {
+/// One terminal session on the RELAYED shape: the mode comes over the bus on the mode subject (`None`: none is published) and is read on demand.
+async fn relay_audit(mode: Option<u8>, inputs: &[&[u8]]) -> String {
     let rig = relayed().await;
     let (http, seen) = audit_server(rig.state.gw.clone(), rig.server).await;
     let WsOutcome::Open(mut ws, _) = ws_connect(http.addr(), "/t", &[]).await else {
@@ -299,26 +322,38 @@ async fn the_session_loop_feeds_the_audit_and_tells_it_the_echo_mode_on_the_rela
         }
     })
     .await;
-    crate::nats_calls::publish_tunnel_mode(&*rig.bus.inner, &session, rig.server, vec![2u8])
-        .await
-        .expect("publish the mode");
-    ws.send_binary(b"hunter2\r").await;
-    typed(&rig, &prefix, &session, b"hunter2\r").await;
-    crate::nats_calls::publish_tunnel_mode(&*rig.bus.inner, &session, rig.server, vec![1u8])
-        .await
-        .expect("publish the mode");
-    ws.send_binary(resize_json(0).as_bytes()).await;
-    ws.send_binary(b"echo hi").await;
-    typed(&rig, &prefix, &session, b"echo hi").await;
+    if let Some(mode) = mode {
+        crate::nats_calls::publish_tunnel_mode(&*rig.bus.inner, &session, rig.server, vec![mode])
+            .await
+            .expect("publish the mode");
+    }
+    for input in inputs {
+        ws.send_binary(input).await;
+    }
+    typed(&rig, &prefix, &session, inputs.last().expect("an input")).await;
     ws.send_close(1000, "bye").await;
     ws.expect_end("the end", STEP).await;
-    assert_eq!(seen_after(&seen).await, "echo hi");
+    seen_after(&seen).await
+}
+
+/// The same on the RELAYED shape.
+#[tokio::test]
+async fn the_session_loop_feeds_the_audit_and_tells_it_the_echo_mode_on_the_relayed_shape() {
+    let resize = resize_json(0);
+    assert_eq!(relay_audit(Some(2), &[b"hunter2"]).await, "");
+    assert_eq!(
+        relay_audit(Some(1), &[resize.as_bytes(), b"echo hi"]).await,
+        "echo hi"
+    );
+    assert_eq!(relay_audit(None, &[b"plain"]).await, "plain");
 }
 
 /// An event bus whose `subscribe` takes a while once a delay is set (a NATS client that is reconnecting).
 struct SlowSubscribe {
     inner: Arc<InMemoryBus>,
     delay: Mutex<Option<Duration>>,
+    /// How many times `subscribe` was called.
+    calls: AtomicUsize,
 }
 
 #[async_trait]
@@ -337,6 +372,7 @@ impl EventBus for SlowSubscribe {
     }
 
     async fn subscribe(&self, pattern: &SubjectPattern) -> Result<Box<dyn Subscription>, BusError> {
+        self.calls.fetch_add(1, AtomicOrdering::SeqCst);
         let delay = *self.delay.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
@@ -356,6 +392,7 @@ async fn a_resubscribe_in_flight_survives_the_drop_of_the_recv_that_started_it()
     let slow = Arc::new(SlowSubscribe {
         inner: inner.clone(),
         delay: Mutex::new(None),
+        calls: AtomicUsize::new(0),
     });
     let shared: crate::SharedBus = slow.clone();
     let relay = crate::agent_relay::RelayAgentLink::new(shared, AgentHub::new());
@@ -395,5 +432,102 @@ async fn a_resubscribe_in_flight_survives_the_drop_of_the_recv_that_started_it()
             began.elapsed() < Duration::from_secs(120),
             "no frame after two minutes"
         );
+    }
+}
+
+/// The silence is CHECKED every five seconds and COUNTED from the last frame: a frame at six seconds makes the first check that sees more than
+/// 25 s of silence the one at 35 s, not the one at 30 s (and not one at 40 s, which a check every ten seconds would give). Paused clock; the
+/// subscriptions of the tunnel are the calls of `subscribe` (the open, then the watchdog's).
+#[tokio::test(start_paused = true)]
+async fn the_silence_watchdog_takes_the_subscription_again_at_the_first_five_second_check_after_25_seconds()
+ {
+    let inner = Arc::new(InMemoryBus::new());
+    let counting = Arc::new(SlowSubscribe {
+        inner: inner.clone(),
+        delay: Mutex::new(None),
+        calls: AtomicUsize::new(0),
+    });
+    let shared: crate::SharedBus = counting.clone();
+    let relay = crate::agent_relay::RelayAgentLink::new(shared, AgentHub::new());
+    let server = Uuid::new_v4();
+    let session = SessionId(Uuid::new_v4().to_string());
+    let mut tunnel = relay
+        .open_tunnel(server, session.clone(), PortKind::Vnc, Bytes::new())
+        .await
+        .map_err(|e| e.to_string())
+        .expect("the tunnel opens");
+    assert_eq!(counting.calls.load(AtomicOrdering::SeqCst), 1);
+    let began = tokio::time::Instant::now();
+    let (mut published, mut seen, mut at_34, mut at_36) = (false, false, None, None);
+    while at_36.is_none() {
+        tokio::select! {
+            got = tunnel.rx.recv() => {
+                let frame = got.expect("the tunnel stays open");
+                assert_eq!(frame.payload.as_ref(), b"hello");
+                seen = true;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        let at = began.elapsed();
+        if !published && at >= Duration::from_secs(6) {
+            published = true;
+            crate::nats_calls::publish_tunnel_out(
+                &*inner,
+                &session.0,
+                "vnc",
+                server,
+                b"hello".to_vec(),
+            )
+            .await
+            .expect("publish");
+        }
+        if at_34.is_none() && at >= Duration::from_secs(34) {
+            at_34 = Some(counting.calls.load(AtomicOrdering::SeqCst));
+        }
+        if at >= Duration::from_secs(36) {
+            at_36 = Some(counting.calls.load(AtomicOrdering::SeqCst));
+        }
+    }
+    assert!(seen, "the frame at six seconds was delivered");
+    assert_eq!(
+        at_34,
+        Some(1),
+        "34 s: 28 s since the frame at 6 s is not yet silence (24 s at the check of 30 s)"
+    );
+    assert_eq!(
+        at_36,
+        Some(2),
+        "the check of 35 s sees 29 s of silence and takes the subscription again"
+    );
+}
+
+/// The audit parser keeps the tunnel's `watch` (it reads the echo mode from it), so the browser's half can be dropped while the watch lives on:
+/// the session must still leave the registry and the counts at the drop (the watchdog cancelled the session's future).
+#[tokio::test]
+async fn a_dropped_sending_half_releases_the_session_although_the_audit_still_holds_the_watch() {
+    let hub = AgentHub::new();
+    let bus = Arc::new(InMemoryBus::new());
+    let shared: crate::SharedBus = bus.clone();
+    let gateway = crate::app_state::test_gateway(&hub, Some(shared));
+    let local = Uuid::new_v4();
+    let (agent_tx, _agent) = mpsc::channel(256);
+    hub.register(local, agent_tx).await;
+    let remote = Uuid::new_v4();
+    for server in [local, remote] {
+        let tunnel = open_tunnel(&*gateway, server, PortKind::Terminal).await;
+        let watch = tunnel.watch.clone();
+        let Tunnel { tx, rx, .. } = tunnel;
+        assert_eq!(counts_of(&*gateway, Some(server)).await.0, 1);
+        drop(tx);
+        assert_eq!(
+            counts_of(&*gateway, Some(server)).await.0,
+            0,
+            "the session is not counted any more once its sending half is gone (local: {})",
+            server == local
+        );
+        if server == local {
+            assert_eq!(hub.tunnel_count().await, 0, "the hub's registry is empty");
+        }
+        drop((rx, watch));
     }
 }
