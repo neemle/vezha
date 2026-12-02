@@ -869,10 +869,10 @@ fn l5_a_stalling_host_starves_a_ten_second_key_the_model_of_the_agent_loop() {
         let mut off_grid = 0u64;
         let mut last = None;
         for s in &seqs {
-            if let Some(l) = last {
-                if s - l != 10 {
-                    off_grid += 1;
-                }
+            if let Some(l) = last
+                && s - l != 10
+            {
+                off_grid += 1;
             }
             last = Some(*s);
             avg += u64::from(p.push(*s, 1.0).is_some());
@@ -995,11 +995,11 @@ fn l8_latency_of_an_alert_on_a_ten_second_key() {
             let mut fired = None;
             for k in 0..12u64 {
                 seq += c;
-                if let Some(avg) = p.push(seq, b) {
-                    if avg >= 80.0 {
-                        fired = Some(k * c);
-                        break;
-                    }
+                if let Some(avg) = p.push(seq, b)
+                    && avg >= 80.0
+                {
+                    fired = Some(k * c);
+                    break;
                 }
             }
             eprintln!(

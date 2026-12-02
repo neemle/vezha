@@ -85,7 +85,7 @@ fn the_runner_is_the_old_window_for_every_one_second_key_and_every_unlisted_key(
     let mut compared = 0u64;
     for (ki, key) in keys.iter().enumerate() {
         for seed in 0..40u64 {
-            let mut rng = Rng(0x9E37_79B9 ^ (seed + 1) * 7919 ^ (ki as u64 + 1) * 104_729);
+            let mut rng = Rng(0x9E37_79B9 ^ ((seed + 1) * 7919) ^ ((ki as u64 + 1) * 104_729));
             let windows = ClusterWindows::new();
             let mut shard = old_window::Shard::new(20_000, 2_000, 0);
             let items = stream(&mut rng, 300);
