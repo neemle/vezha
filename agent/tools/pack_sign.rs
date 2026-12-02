@@ -58,6 +58,18 @@ fn fail(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// An argument as it may be shown in a message: one that looks like a key (32 or more hex characters, in
+/// either case) or that is very long is never repeated (VEZHA-208 S3b QA: `--key=<hex>` and a key given
+/// where a file name goes were echoed).
+fn shown(arg: &str) -> String {
+    let hexish = arg.len() >= 32 && arg.bytes().all(|b| b.is_ascii_hexdigit());
+    if hexish || arg.len() > 64 || arg.contains(['\n', '\0']) {
+        "<value not shown>".to_string()
+    } else {
+        arg.to_string()
+    }
+}
+
 /// `--flag value` pairs and the positional rest.
 fn parse(args: &[String], flags: &[&str]) -> (Vec<(String, String)>, Vec<String>) {
     let mut named = Vec::new();
@@ -66,7 +78,18 @@ fn parse(args: &[String], flags: &[&str]) -> (Vec<(String, String)>, Vec<String>
     while let Some(a) = it.next() {
         if let Some(name) = a.strip_prefix("--") {
             if !flags.contains(&name) {
-                fail(&format!("unknown option --{name}\n{USAGE}"));
+                // `--key=VALUE` is an unknown option (a value goes in the next argument): only the part
+                // before an `=` is named, so a key typed this way is not printed back
+                let named_part = name.split('=').next().unwrap_or(name);
+                let hint = if name.contains('=') {
+                    " (the value is the next argument: --option VALUE, not --option=VALUE)"
+                } else {
+                    ""
+                };
+                fail(&format!(
+                    "unknown option --{}{hint}\n{USAGE}",
+                    shown(named_part)
+                ));
             }
             let Some(value) = it.next() else {
                 fail(&format!("--{name} needs a value\n{USAGE}"));
@@ -239,7 +262,8 @@ fn main() {
                     .unwrap_or_default();
                 if !entry_name_ok(&name) {
                     fail(&format!(
-                        "{name}: a definition file is named <id>.toml, [a-z][a-z0-9_]{{0,47}}"
+                        "{}: a definition file is named <id>.toml, [a-z][a-z0-9_]{{0,47}}",
+                        shown(&name)
                     ));
                 }
                 let meta = std::fs::symlink_metadata(path)

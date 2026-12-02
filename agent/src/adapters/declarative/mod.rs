@@ -81,6 +81,8 @@ mod s3_tests;
 #[cfg(test)]
 mod s3b_tests;
 #[cfg(test)]
+mod s3bqa_tests;
+#[cfg(test)]
 mod scrape_tests;
 #[cfg(test)]
 mod security_tests;

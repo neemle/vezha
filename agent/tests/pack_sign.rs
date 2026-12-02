@@ -379,6 +379,56 @@ fn usage_errors_exit_non_zero_and_a_key_is_never_taken_from_the_command_line() {
         .success());
 }
 
+/// S3b QA: a key typed on the command line in a form the tool does not take (`--key=HEX`, a bare key where a
+/// definition file goes, in either case) is refused AND not printed back: stderr is what a CI log keeps.
+#[test]
+fn a_key_typed_on_the_command_line_in_any_form_is_never_echoed_back() {
+    let w = Work::new();
+    let (key, _) = w.key("k.key");
+    let private = std::fs::read_to_string(&key).unwrap().trim().to_string();
+    let upper = private.to_uppercase();
+    let out = w.path("o.vpack");
+    for secret in [&private, &upper] {
+        let eq = format!("--key={secret}");
+        let eq_hex = format!("--key-hex={secret}");
+        let attempts: Vec<Vec<&str>> = vec![
+            vec!["pubkey", &eq, "--kid", "k1"],
+            vec!["pubkey", &eq_hex, "--kid", "k1"],
+            vec!["pubkey", "--key", secret, "--kid", "k1"],
+            vec![
+                "build",
+                "--key",
+                s(&key),
+                "--kid",
+                "k1",
+                "--name",
+                "n",
+                "--version",
+                "1",
+                "--out",
+                s(&out),
+                secret,
+            ],
+            vec!["build", "--seed", secret, "--kid", "k1"],
+            vec!["verify", "--pubkey", secret, "p"],
+        ];
+        for args in attempts {
+            let o = tool(&args);
+            assert!(!o.status.success(), "{args:?}");
+            let said = text(&o);
+            assert!(!said.contains(secret.as_str()), "echoed: {said}");
+            assert!(!said.to_lowercase().contains(&private), "echoed: {said}");
+        }
+    }
+    assert!(!out.exists());
+    // an ordinary mistake is still named, so the message stays useful
+    let o = tool(&["build", "--bogus", "1"]);
+    assert!(text(&o).contains("unknown option --bogus"));
+    let o = tool(&["pubkey", "--key=some/file", "--kid", "k1"]);
+    assert!(text(&o).contains("unknown option --key"));
+    assert!(text(&o).contains("next argument"));
+}
+
 // ── VEZHA-208 S3b (the S3 QA's F-11): the signer's hardening ─────────────────────────────────────
 
 fn build_args<'a>(key: &'a str, version: &'a str, out: &'a str, def: &'a str) -> Vec<&'a str> {
