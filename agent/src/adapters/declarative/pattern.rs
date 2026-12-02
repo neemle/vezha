@@ -47,14 +47,18 @@ pub const COST_LIMIT: std::time::Duration = std::time::Duration::from_millis(100
 pub const COST_PROBE_BYTES: usize = 4096;
 
 /// Time `re` on a line of letters and on a line of digits and blanks, each [`COST_PROBE_BYTES`] long (the
-/// shapes that keep the most automaton states alive); `true` = within [`COST_LIMIT`] on both.
+/// shapes that keep the most automaton states alive); `true` = within [`COST_LIMIT`] on both. A text is
+/// tried up to three times and passes with its first run inside the limit: a stall of a loaded host (a
+/// descheduled thread) delays one run and not three, a pattern that is slow IS slow every time.
 pub fn cost_is_acceptable(re: &Regex) -> bool {
     let letters = "a".repeat(COST_PROBE_BYTES);
     let mixed = "a1 b2 ".repeat(COST_PROBE_BYTES / 6 + 1);
     [letters.as_str(), mixed.as_str()].iter().all(|text| {
-        let started = std::time::Instant::now();
-        let _ = re.captures_iter(text).take(1000).count();
-        started.elapsed() <= COST_LIMIT
+        (0..3).any(|_| {
+            let started = std::time::Instant::now();
+            let _ = re.captures_iter(text).take(1000).count();
+            started.elapsed() <= COST_LIMIT
+        })
     })
 }
 

@@ -1301,6 +1301,43 @@ fn deleting_the_active_pack_does_not_reset_the_counter() {
 }
 
 #[test]
+fn the_builder_refuses_what_no_agent_could_read() {
+    let sk = new_key();
+    let entries = entries_of(&[("a", def_text("a"))]);
+    // a version above 2^63-1 would be a manifest the TOML parser refuses: the builder says so by name
+    let err = build_pack(&sk, "k1", "p", i64::MAX as u64 + 1, &entries).unwrap_err();
+    assert!(err.contains("pack version"), "{err}");
+    assert!(build_pack(&sk, "k1", "p", i64::MAX as u64, &entries).is_ok());
+    assert!(build_pack(&sk, "k 1", "p", 1, &entries).is_err());
+    assert!(build_pack(&sk, "k1", "P", 1, &entries).is_err());
+}
+
+#[test]
+fn installing_the_same_pack_again_repairs_a_damaged_active_file_and_leaves_an_intact_one_alone() {
+    let d = Dirs::new();
+    let sk = new_key();
+    let keys = keys_for(&[("k1", &sk)]);
+    let store = d.store();
+    let v4 = pack_of(&sk, 4, &["a"]);
+    store.install(&v4, &keys).unwrap();
+    let active = store.dir().join(ACTIVE_FILE);
+    // the file is intact: nothing is written
+    assert!(store.install(&v4, &keys).unwrap().unchanged);
+    // the file is there but is something else (a half-copied pack, garbage): the same pack is put back
+    for damaged in [
+        b"garbage".to_vec(),
+        v4[..v4.len() / 2].to_vec(),
+        pack_of(&sk, 4, &["a", "b"]),
+    ] {
+        std::fs::write(&active, &damaged).unwrap();
+        let again = store.install(&v4, &keys).unwrap();
+        assert!(!again.unchanged, "a damaged active file is not 'unchanged'");
+        assert_eq!(std::fs::read(&active).unwrap(), v4);
+        assert!(store.load_active(&keys).unwrap().is_some());
+    }
+}
+
+#[test]
 fn an_active_pack_swapped_on_disk_is_judged_again_at_every_load() {
     let d = Dirs::new();
     let sk = new_key();
