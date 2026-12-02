@@ -149,11 +149,10 @@ fn blank(src: &str) -> String {
             }
         } else if c == '\'' {
             // a character literal ('x', '\n', '\'') or a lifetime ('a)
-            let is_literal = match (next, chars.get(i + 2).copied()) {
-                (Some('\\'), _) => true,
-                (Some(_), Some('\'')) => true,
-                _ => false,
-            };
+            let is_literal = matches!(
+                (next, chars.get(i + 2).copied()),
+                (Some('\\'), _) | (Some(_), Some('\''))
+            );
             if is_literal {
                 out.push(' ');
                 i += 1;
