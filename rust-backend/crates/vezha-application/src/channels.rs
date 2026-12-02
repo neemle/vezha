@@ -448,6 +448,15 @@ fn secret_values(channel: &dyn NotificationChannel, config: &ChannelConfig) -> V
         .collect()
 }
 
+/// Whether any field whose old or new value is an address (holds `://`) has another value in `new` than in `old`.
+fn destination_changed(old: &ChannelConfig, new: &ChannelConfig) -> bool {
+    let is_address = |value: Option<&str>| value.is_some_and(|v| v.contains("://"));
+    old.names().chain(new.names()).any(|name| {
+        let (before, after) = (old.get(name), new.get(name));
+        before != after && (is_address(before) || is_address(after))
+    })
+}
+
 /// What to do after a failed attempt (see the module doc).
 pub fn decide_retry(policy: RetryPolicy, attempt: u32, kind: ChannelErrorKind) -> RetryDecision {
     if !kind.is_retryable() {
@@ -494,6 +503,13 @@ impl ChannelService {
         cluster: Uuid,
         id: Uuid,
     ) -> Result<crate::channel_repo::OpenChannel, ChannelServiceError> {
+        // QA (S7b-1, F-1): the cluster boundary is decided on the row WITHOUT its secrets, BEFORE anything is unsealed. `open` of a
+        // channel of another cluster whose secrets cannot be opened (no cipher configured, a removed key, damage) used to answer a
+        // store failure, and an unknown id NotFound: an existence oracle across clusters.
+        match self.repo.get(id).await? {
+            Some(stored) if stored.scope == ChannelScope::Cluster(cluster) && !stored.legacy => {}
+            _ => return Err(ChannelServiceError::NotFound),
+        }
         match self.repo.open(id).await? {
             Some(open)
                 if open.channel.scope == ChannelScope::Cluster(cluster) && !open.channel.legacy =>
@@ -561,6 +577,8 @@ impl ChannelService {
         check_shape(&cmd.config)?;
         let secrets = channel.secret_fields();
         let mut config = ChannelConfig::new();
+        // the secrets this update keeps (placeholder or left out) and does not replace
+        let mut kept: Vec<&str> = Vec::new();
         for name in cmd.config.names() {
             let value = cmd.config.get(name).unwrap_or_default();
             if secrets.contains(&name) {
@@ -568,6 +586,7 @@ impl ChannelService {
                     // unchanged: the stored value (a placeholder for a secret that was never set is nothing)
                     if let Some(stored) = open.config.get(name) {
                         config = config.with(name, stored);
+                        kept.push(name);
                     }
                 } else if !value.is_empty() {
                     config = config.with(name, value);
@@ -582,7 +601,18 @@ impl ChannelService {
                 && let Some(stored) = open.config.get(name)
             {
                 config = config.with(name, stored);
+                kept.push(name);
             }
+        }
+        // QA (S7b-1, F-2): a kept secret is sent to whatever destination the merged config names. An update that moves the DESTINATION
+        // (a field whose old or new value is an address: a Matrix homeserver, an ntfy or Gotify server, a webhook URL) while it keeps a
+        // secret would send that secret to an address the caller chose, and the caller never has to know the secret: it is refused, the
+        // secrets must be entered again (the caller who knows them loses nothing; the one who does not cannot read them out).
+        if !kept.is_empty() && destination_changed(&open.config, &config) {
+            return Err(invalid(format!(
+                "config: the destination changed, enter again: {}",
+                kept.join(", ")
+            )));
         }
         channel
             .validate_config(&config)
@@ -885,7 +915,13 @@ impl ChannelService {
         let message = &cmd.message;
         let open = match self.repo.open(cmd.channel_id).await {
             Ok(open) => open,
-            Err(ChannelStoreError::Secret(error)) => {
+            // QA (S7b-1, F-5): only a secret that is DAMAGED or sealed under another key is a fault of the channel's config. A process
+            // that has no cipher (`NotConfigured`: the key is not injected yet, a rollback to a build without it) or whose cipher failed
+            // (`Failed`) is a fault of the STORE: the error below, no attempt made, the worker keeps the job. Giving up for good here
+            // dropped every notification of every channel with a secret for as long as the key was missing.
+            Err(ChannelStoreError::Secret(
+                error @ (SecretError::Unreadable | SecretError::TooLong),
+            )) => {
                 // the channel exists but its secret no longer opens: a failure of the channel's config, nothing to retry
                 let stored = self.repo.get(cmd.channel_id).await?;
                 return Ok(self

@@ -89,6 +89,8 @@ mod cache_tests;
 #[cfg(test)]
 mod channel_repo_tests;
 #[cfg(test)]
+mod channels_qa_tests;
+#[cfg(test)]
 mod channels_tests;
 #[cfg(test)]
 mod cluster_access_tests;
