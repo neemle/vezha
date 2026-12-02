@@ -438,26 +438,25 @@ fn the_business_api_serves_on_the_listener_that_sets_the_lowat_and_the_relays_se
         "the business API must serve through BrowserListener (TCP_NOTSENT_LOWAT, VEZHA-241)"
     );
     // (VEZHA-36 O5c: the local relays of the three kinds are ONE loop, `run_browser_session`, over the tunnel of the gateway)
-    for relay in ["async fn run_browser_session("] {
-        let start = main.find(relay).expect("the relay is in main.rs");
-        let rest = &main[start + relay.len()..];
-        // (the corpus drops `pub(crate) `: the next function starts at column zero with `async fn`)
-        let end = rest.find("\nasync fn ").unwrap_or(rest.len());
-        let body = &rest[..end];
-        assert!(
-            !body.contains("socket.send("),
-            "{relay} must send through `relay_send` (a send to a browser that stopped reading \
-             cannot be interrupted any other way)"
-        );
-        assert!(
-            body.contains("relay_send("),
-            "{relay} sends nothing through relay_send"
-        );
-        assert!(
-            body.contains("tell_stalled_browser("),
-            "{relay} never tells the browser"
-        );
-    }
+    let relay = "async fn run_browser_session(";
+    let start = main.find(relay).expect("the relay is in main.rs");
+    let rest = &main[start + relay.len()..];
+    // (the corpus drops `pub(crate) `: the next function starts at column zero with `async fn`)
+    let end = rest.find("\nasync fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        !body.contains("socket.send("),
+        "{relay} must send through `relay_send` (a send to a browser that stopped reading \
+         cannot be interrupted any other way)"
+    );
+    assert!(
+        body.contains("relay_send("),
+        "{relay} sends nothing through relay_send"
+    );
+    assert!(
+        body.contains("tell_stalled_browser("),
+        "{relay} never tells the browser"
+    );
     let harness = include_str!("socket_harness.rs");
     assert!(
         harness.contains("browser_socket::browser_listener(listener)"),
