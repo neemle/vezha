@@ -52512,3 +52512,144 @@ The floor file was restored from a copy after each run and compared (`cmp`: iden
 * The Docker network `r8i21-net` (made for the db tier) is **left**: `docker network rm` is refused by the CRR-3 hook (the word `rm`); it is empty and harmless.
 * The source and target subdirectories of `/target/r8i21` in the volume `vezha165-target` (`src1`, `wt`, `fin`, `exp`, `fe` with `node_modules`, `logs`): the targets are cleaned with `cargo clean --target-dir`; removing the source trees is a recursive delete, which the hook refuses: **hook-blocked leftovers: `/target/r8i21/{src1,wt,fin,exp,fe,logs}`**.
 * Deviations: commands that name `git` or `.github` in one line with a container call were refused by the worktree guard and redone as scripts of the scratchpad (`r8i21-sc`); variable command words and a heredoc with `$` were refused and redone with literal paths and the file tools; foreground `sleep` is refused (bounded `until` loops were used).
+
+
+## VEZHA-208 S7c
+
+Slice S7c of VEZHA-208 "Netdata", Track B (notifications): the FRONTEND of the cluster notification channels (the routes of S7b-2). Frontend only: `frontend/` and this section; `stack/`, `agent/`, `proto/`, the Rust crates and `.claude/` are untouched, nothing is pushed, no tracker ticket was created. Branch `run8-fe-s7c`, cut from `origin/main` `e3d179fb`; the S7b-2 branch (`run8-notify-s7b2`, in QA) was only READ (`git show`), never merged. Commits are by Pavlo Ratushnyi, no attribution line, staged by explicit path, no amend. Everything ran in containers named `r8s7c-*` (`node:24`, `--rm`, `--cpus 4 --memory 8g`, the tree mounted read-only and copied inside, `npm ci`), offline from the tree's point of view, sequential.
+
+### 1. What was built
+
+| piece | where |
+|---|---|
+| wire types and constants of the contract (`REDACTED_SECRET`, retry bounds, 50 channels, outcome words with their retryable flag) | `core/models/notification-channel.model.ts` |
+| typed `ChannelKindCatalog`: the 14 kinds, each field (secret or plain, required, address, rules, default, hint), the public docs link, the incident warning; `checkField` (the hints that spare a round trip) | `core/models/channel-kind-catalog.ts` |
+| literal copies of the contract text (kinds paragraph, error table, role table and paragraph, route table) | `core/models/channel-kind-contract.testing.ts` |
+| typed API client of the seven routes (paths, bodies, `limit`/`beforeId` bounds, ids escaped in the path) | `core/api/cluster-channel.service.ts` |
+| error table (code to kind), reader (status, code, `Retry-After`, the FIELD NAME of a 400, the secrets to retype), the page's own words | `core/utils/channel-errors.ts` |
+| pure form rules: starting values, secret modes, checks, the destination-change rule, request bodies | `core/utils/channel-form.ts` |
+| role rules of the contract table | `core/utils/channel-roles.ts` |
+| the page `clusters/:clusterId/notification-channels` (lazy route behind the auth guard): list, last delivery, test send, delete, administrator notice | `features/notification-channels/notification-channels.component.*` |
+| the create / edit dialog GENERATED from the catalog | `features/notification-channels/channel-form.component.*` |
+| the delivery log of one channel (keyset paging, channel filter) | `features/notification-channels/channel-delivery-log.component.*` |
+| entry: a button "Notification channels" on the cluster page for Owner, Admin, Manager, platform admin, grant holder; breadcrumb branch; six icons registered in `app.config.ts`; the en strings (`channels.*`, 230 texts) | `cluster-detail.component.*`, `breadcrumb.component.ts`, `app.config.ts`, `en.json` |
+
+**Navigation decision.** The entry is the cluster page (a role-gated button next to Servers, Incidents, Audit), not the sidebar: the sidebar is global and a cluster-scoped page needs a cluster. The sidebar is therefore untouched and its two counts (7 items, 12 rendered) did not move; the only count that moved is the lazy-route count of `app.routes.spec.ts` (35 to 36). The legacy per-user page (`/notifications`, Email and Telegram) is unchanged; the new page says so in its subtitle.
+
+### 2. What the UI can and cannot do
+
+**Can.** List the channels of a cluster (kind with icon and label, name, enabled, minimum severity, last delivery outcome and time read from the delivery log, creator by name through the members list, "you", a short id, or "account removed"); create and edit any of the 14 kinds through a generated dialog (labels, `for`/id pairing, hints, the service's public docs link opening with `rel="noopener noreferrer"`, `maxlength` from the rules, client hints from the adapters' documented rules); delete with a danger confirm (the name escaped as text); test send with the result shown (verdict, outcome, "a retry could succeed" derived from the outcome word, latency, status class, the destination's text as plain text, remote id, whether it was logged), the PagerDuty / Opsgenie question first, a 429 shown with its `Retry-After` and the Test button of that channel disabled for exactly that time; page the delivery log of one channel (25/50/100/200 rows, Older / Newer by the `beforeId` cursor, filter by channel); show the "secret storage is not configured" administrator notice on a 503 `0x00110017`; role-aware buttons (below); a Viewer sees one sentence and the page asks the server for nothing.
+
+**Secrets.** The server never returns a secret and the page never holds one it was not typed: a stored secret is a masked "Unchanged (stored encrypted, never shown)" row with Replace (and Remove for an optional one); the API's `********` is not copied into a field or shown (the mask is a fixed decoration; even a real value sent by mistake is not copied: spec). Editing needs retyping: Replace opens an empty password input (`autocomplete="off"`, no spellcheck, `maxlength`). A kept secret is simply LEFT OUT of the PUT (the contract keeps it); the page does not rely on the placeholder text. **Destination change**: the server refuses an update that changes an address (a value containing `://`) while it keeps a stored secret. The page mirrors that rule: when an address field changes (the plain ones: Matrix homeserver, ntfy and Gotify server; the secret ones: a webhook URL being replaced) every kept secret turns into an "enter this secret again" input with the reason in words, and the save is blocked client-side until each is typed (or, for an optional one, removed). If the server finds a change the page did not (it answers 400 "config: the destination changed, enter again: a, b") the named secrets turn into typed-again inputs. What is typed lives in one signal and is wiped on save, cancel, kind switch, reload and destroy. Nothing is logged, stored in `localStorage`/`sessionStorage`/a cookie, put in a URL or in a toast or status line.
+
+**Roles** (the contract's table; the server is the authority): Owner and Admin (and a platform admin or legacy grant holder, who rank as Owner) list, create, update, delete, test; a Manager lists, creates, and changes only a channel it created (a channel with no creator, or another's, shows only the Log button); Viewer and non-member: nothing. 403 `0x00110002` / `0x00110016`, 404 `0x00110001` / `0x00110012`, 409 `0x00110013` (Reload button re-reads the channel and restarts the form), `0x00110014` (full), `0x00110018` (delete and create again), 429 `0x00110015`, 503 `0x00110017` (administrator notice, no retry time) and `0x00090001` (with `Retry-After`), 500 and network are each said in the page's own en text. The backend's text and the 400's value are never shown (canary specs below).
+
+**Cannot / limits.**
+1. **No live backend was available**: S7b-2 is unmerged. Everything is verified against the contract text and a stand-in (section 6); no real request left the test containers.
+2. **Last delivery is N reads**: the server has no cluster-wide log route, so the "last delivery" column does one `deliveries?limit=1` per channel (at most 50), four at a time; the delivery log view is per channel (a channel is chosen first). A cluster-wide log route would remove both limits.
+3. **The kinds table is a copy** (the server has no catalog route yet); the spec pins it to the contract text, but a server that gains a kind or a field shows it only after the table is edited. A channel of a kind the page does not know is listed, can be tested and deleted, and cannot be edited (the dialog says so).
+4. **Unknown plain config fields are dropped on save**: a PUT replaces the plain fields, and the form only knows the catalog's fields. The server keeps a misspelt-secret name as a plain field (S7b-2 finding S2-1); such a field would vanish on the next edit.
+5. **Client rules are hints**: only rules the adapters document are checked (https, hosts, lengths, formats); the server's 400 is mapped onto the field by NAME and said generically ("the server did not accept this value, check it against the format shown").
+6. **Test sends are not in the audit page** (S7b-2 decision 11): the test result is shown and, when `logged`, the last delivery refreshes; no audit row exists to show.
+7. **Only English**: the other 58 languages carry no `channels.*` text and fall back to English (`fallbackLang: 'en'`; a spec pins the setting). Times use the existing `localDatetime` pipe.
+8. No bulk actions, no kind-specific preview, no enable/disable toggle in the list (the dialog's "Send alerts to this channel" does it).
+9. A page reached for cluster B from the same component instance as cluster A (a param-only navigation) is not reloaded: no such link exists in the UI.
+
+### 3. The contract copy and how it is pinned
+
+`channel-kind-contract.testing.ts` holds LITERAL copies (one array element per line, markdown escapes included) of the role table (lines 51964-51969 of the S7b-2 `TESTING.md`), the role paragraph, the one error table (51975-51988), the body-error sentence, the kinds paragraph (52006) and the route table (51996-52004); the role intro line (51962) too. `channel-kind-catalog.spec.ts` parses them:
+- **kinds**: exactly the fourteen of the contract, in its order; for every kind the SECRET set of the catalog equals the contract's secret set (a plain field would be stored unsealed); every plain field of the contract is in the catalog and the only extras are three, named in the spec with their adapter line (`discord.username`, `pushover.sound`, `twilio.from`: the contract defers Twilio's plain fields to `channels/twilio.rs`); every kind has a secret field (the contract's "503 for all fourteen"); pushbullet's "at most one of" group; the Slack and Discord address rules; the webhook secret lengths.
+- **errors**: every (status, code) of the table, the role paragraph and the body-error sentence has a row in `CHANNEL_ERROR_TABLE` with the same status and the table has no other row (14 rows).
+- **roles**: the table's rows against `mayUseChannels` / `mayModifyChannel` (incl. the creator-gone and lowered-to-Viewer sentences and the "ranks as Owner" line).
+- **numbers**: the placeholder `********`, retry bounds and defaults, `limit` 1..200 (50), 50 channels per cluster, the update semantics sentences.
+Planted failures of this pin are in the plant table (P01-P08, P11-P12).
+
+The S7b-2 section was read from the branch as it stood (`git show run8-notify-s7b2:rust-backend/TESTING.md`); the adapters' own documentation (`git show run8-notify-s7b2:.../channels/*.rs`) gave the field rules, docs links and the Twilio sender field. The docs links are the pages the adapters cite; they were NOT fetched (offline): a link that has moved is a one-line catalog edit.
+
+### 4. Evidence
+
+Frontend suite in a `node:24` container (`--rm`, name `r8s7c-dev`, `--cpus 4 --memory 8g`, the worktree mounted read-only and copied inside, `npm ci`, then `npm run test:ci` and `npm run build`), sequential, host load average 9 to 46 (other agents' containers on the same host). The same container, the same `node_modules`.
+
+| | test files | tests passed | skipped | build |
+|---|---|---|---|---|
+| before: pristine `origin/main` `e3d179fb` (`frontend/` extracted from the commit) | 131 | 2090 | 1 | (not rebuilt: main's own) |
+| after: tip of `run8-fe-s7c` | 143 | **2618** | 1 | `npm run build` exit 0; the new lazy chunk `notification-channels-component` is 71.87 kB raw / 16.50 kB transferred, the initial bundle is unchanged (830.88 kB raw) |
+| difference | **+12** | **+528** | 0 | |
+
+No test was removed or loosened. The 528: 12 new files = 520 tests (core: `channel-kind-catalog` + `channel-errors` + `channel-form` + `cluster-channel.service` 4 files / 319 tests; feature: `channel-form.component`, `channel-delivery-log.component`, `notification-channels.component`, `channel-outcome`, `channels-sources`, `channel-secrets.canary` 6 files / 188; `app.routes.channels` 5 and the legacy `channel-list.characterization` 8) plus 8 tests in existing files (`breadcrumb.component.spec` +1, `cluster-detail.component.spec` +7). Two existing assertions changed on purpose: the lazy-route count of `app.routes.spec.ts` (35 to 36). The sidebar counts did not move (no sidebar entry).
+
+**Isolation-safety (the Angular unit-test builder runs vitest with `isolate: false`).** The new specs mock NO shared module: no `vi.mock`, no `chart.js`, no `@xterm`; the only globals touched are `console` spies (restored in `afterEach`), `localStorage` writes of one canary case (removed in a `finally`) and a `setTimeout` spy of the 429 case (restored in `finally`); each spec builds its own TestBed and the page spec replaces the `NzModalService` methods on the instance it created. The route spec lazy-loads the page (`app.routes.channels.spec.ts`, `app.routes.spec.ts`), which imports no chart code. Proof, in the container, with a runner config that is NOT in the repository (`maxWorkers: 1`, `fileParallelism: false`, a sequencer sorting the files by path):
+
+| run (tip of the branch) | result |
+|---|---|
+| default workers (`npm run test:ci`) | 143 files, 2618 passed, 1 skipped |
+| ONE worker, REVERSE path order, whole suite | 143 files, **2618 passed**, 1 skipped |
+| ONE worker, path order, whole suite | 142 files passed, **1 file failed: `features/terminal/terminal.reconnect.spec.ts`, 16 tests** (2602 passed, 1 skipped) |
+| the same one-worker path-order run on PRISTINE `origin/main` | 130 files passed, **the same 1 file failed, the same 16 tests** (2074 passed, 1 skipped) |
+
+So the one-worker path-order failure is NOT introduced here: it is the known, unfixed `terminal.reconnect.spec.ts` / `terminal.component.spec.ts` sharing problem recorded in `## CI fix: metric-explorer QA spec` ("Not fixed, same class"); the S7c specs are green in both orders. (It is outside this slice; the remedy there is the same one shared-recorder module.)
+
+**Characterization of the legacy UI, written first.** `features/notifications/channel-list.characterization.spec.ts` (commit `84e2d2e2`, before any cluster channel code) holds a hand-written literal copy of what the legacy per-user page asks of the server and shows: the eight service calls (paths, methods, bodies), the cards (alias or type as heading, config text, verified tags), the two header actions, the one type select, the Email create body, the `/notifications` route and its lazy component. It ran GREEN on the unchanged tree (`origin/main`, the `features/notifications/` directory: 5 files, 133 tests, 125 existing + 8 new) and is byte-identical on the tip, where it is green again. No file of the legacy page, service or route was edited.
+
+**The canary spec** (`channel-secrets.canary.spec.ts`) drives the REAL dialog (`NzModalService`, in the overlay of the document) through the real page, for each of the 14 kinds: it types a valid value into every secret field and searches the DOM (markup and text, also while typing), the console (`log`, `info`, `warn`, `error`, `debug`, `trace`), `localStorage`, `sessionStorage`, the cookie, the URL and `history.state`, the toasts and the status line for those values after (a) a 400 whose body AND header echo the secrets back, (b) a 500 whose body echoes them, (c) success and the closing of the dialog; the wire request is the one place the first secret must appear. Edit flows: replace then 409 echo, reload, Escape. A last case plants a secret in the console and `localStorage` and proves the checker finds it. `channels-sources.spec.ts` adds the static side: no `console`, storage, cookie, `innerHTML`, sanitizer bypass, navigation, clipboard, raw server text (`getApiErrorMessage`, `statusText`) in the feature, the catalog, the form rules, the error reader or the client.
+
+**Plants** (one single-line defect at a time in a copy of the tree, the specs that should catch it run alone, then restored and checked byte-equal; the runner is not committed). 48 plants (P01-P47 and P11b), controls before and after (the union of the spec sets, 565 tests: green both times) and four control plants.
+
+| result | plants |
+|---|---|
+| killed | 46 |
+| survived, EQUIVALENT (explained) | 2 |
+| control plants that stayed green, as they must | 4 of 4 (a comment, a style, an unasserted word of a text, a type annotation) |
+| first runs that did not compile or crashed (not kills), redone with a compiling plant | 3 (P18, P34, P35) |
+| survivors that were REAL gaps, closed by a new test, plant re-run and killed | 2 (P25, P39) |
+
+P01-P10 catalog, contract pin, error table: a kind renamed (catalog), the webhook secret made plain (catalog, form), docs link over http, an unregistered icon (sources), retry bound off by one (catalog), a transient outcome marked permanent (outcome), error-table status changed (errors, catalog), cipher-not-configured read as transient (errors), Retry-After dropped (errors), any server word accepted as a retype field (errors). P12-P20 roles and form rules: a Viewer may use channels (catalog, page), a new address not counted as a destination change (form), kept secrets not found (33 tests), empty plain fields sent as `""` (13), the stored secret copied into the form (form), a required secret removable, `expectedVersion` not the one read, a cleared name sent as `""`, pushbullet two targets. P21-P23 client: id unescaped in the path, limit above 200 sent, test send with a body. P24-P33 dialog: typed secrets not wiped, cancel of an edit closing as a save (the P25 gap), client-side block off, secret input not masked (16 tests), autofill left on (15), a stored secret drawn as an input (10), docs link without `rel`, the typed secret reflected into an attribute / the console / `localStorage` (canary: 15, 17, 17). P34-P39 page: every row modifiable (25), no question before a PagerDuty test (11), the 429 not disabling the button, the channel name unescaped in the confirm HTML, the "no key" notice never shown, a Viewer's page asking for the list (the P39 gap: the boot helper had answered the request). P40-P43 log and outcomes: cursor from the first id, Older on a short page, page size ignored, an unknown outcome word becoming page text. P44-P47 wiring: a key missing from en.json, the cluster page offering the button to a Viewer, the route without the guard, the breadcrumb branch.
+
+The two EQUIVALENT survivors: P11 (`createdBy !== null &&` replaced by `true &&` in `mayModifyChannel`) and P11b (`userId !== null &&` likewise): each guard is implied by the other and by `createdBy === userId` (a non-null creator that equals the user means the user is non-null; equal nulls are stopped by the other guard), so no input distinguishes them. Both stay as defence in depth; a spec case (`null`, `null` for a Manager) pins the behaviour either way.
+
+### 5. Security results
+
+| claim | evidence |
+|---|---|
+| a secret never reaches DOM, console, storage, URL, toast, status line | the canary spec, 14 kinds x 3 server answers, plus the static sources spec; plants P16, P24, P27, P31-P33 |
+| the API's `********` is never shown, never sent | the dialog keeps a secret as a MODE with no text; a kept secret is left out of the PUT; a real value sent by mistake is not copied (spec); P16 |
+| the destination rule | the form blocks exactly when a port of the server's update rule refuses, for each of the 14 kinds x 9 edits; the port is itself checked against the Rust source's cases; P13, P14 |
+| the server's text is never page text | errors are read for status, code, header and a FIELD NAME only; a body that echoes a canary is checked in every error kind (`channel-errors.spec`, form, page, log specs); P43 |
+| names are text | a channel name with markup reaches the confirm dialog escaped (a string `nzContent` is HTML), the destination's `errorText` and an unknown outcome are plain text or "Other"; P37, P43 |
+| the server stays the authority | every refusal (403 x2, 404 x2, 409 x3, 429, 503 x2, 500, network) is handled and the page keeps working; the buttons are only a courtesy |
+
+### 6. Looked at in a browser (a stand-in backend, NOT the real one)
+
+The built SPA served with a small stand-in (a Node script, not in the repository: the S7b-2 shapes, the placeholder logic, `expectedVersion`, the destination rule, 400 names, a 429 with `Retry-After: 17` on the sixth test in a minute, 130 log rows per channel with keyset paging) in a container `r8s7c-ui`, driven in the browser pane. Seen working: the cluster page button; the list with icons, tags, last delivery and creators; the Add dialog generated for a webhook (masked secrets, the hint under each field, a blur error "Must be an https address", focus in the dialog, `role="dialog"` with the name and `aria-modal`, focus back on "Add channel" after close); the edit dialog of ntfy (secrets as "Unchanged", Replace / Remove) and the destination change (the note and two "enter this secret again" fields); the test send (a rejected result with the status class, then the 429 text and the disabled button); the delivery log of a channel and page 2 by "Older"; 375 px (no horizontal page scroll, the table scrolls in its own region, the dialog fits), 1024 px, light and dark. Two things the browser found that the specs had not: an optional secret that has to be typed again after a destination change had no way to be dropped (a Remove button was added, with a spec, commit `d4793538`), and the "Delivery" legend rendered at the browser's default size (a style fix). Observed and NOT mine: in this pane an Escape press closed the dialog only on the second press, for the stock ng-zorro confirm dialog too, so it is the pane's key delivery or ng-zorro, not the dialog's `nzKeyboard`; a spec closes the dialog with Escape in jsdom. The stand-in proves the page, not the contract. Not looked at: 768 and 1440 px (the layout uses the same flex-wrap and scroll regions; the 1024 view and the 375 view bound them), Firefox and Safari, a screen reader, a high-contrast mode.
+
+### 7. Findings and decisions
+
+1. **Defaults are never written out.** The server's default of a field (ntfy `server`, Opsgenie `region`, PagerDuty `source`) is a placeholder or a "Default (...)" option, never a value: writing `https://ntfy.sh` into a channel that stored none would count as a changed destination (the server compares `None` to `Some`) and ask for every secret again. A spec pins this server sharp edge with the port.
+2. **`retryable` is derived.** The test-send answer has no `retryable`; the page uses the table of `ChannelErrorKind::row` (S7a), pinned by a spec; an unknown word is "Other" and not retryable.
+3. **Kept secrets are left out, not sent as the placeholder.** Both are valid in the contract; leaving out means the page never depends on the placeholder text.
+4. **Names for the dialog's actions are `channels.*` keys, the toasts are literal keys**: the existing toast guard (`xss-sinks-qa.spec.ts`) accepts only a literal, `translate.instant('literal')` or an escaper; the page's toasts are of those shapes (the first draft used computed keys and the guard failed: fixed in the code, the guard's reviewed list was not extended).
+5. **A cluster-wide log and a kinds catalog are the two server changes that would remove the page's N reads and the copied table** (S7b-2 already says the second).
+
+### 8. Not verified
+
+- **No live backend.** S7b-2 is unmerged; nothing ran against `rust-backend`. The paths, bodies and codes are the contract text (pinned) and the stand-in; whether the real server answers a field name exactly as `invalid notification channel: <field>...` was read from the Rust source, not observed.
+- The documentation links were not fetched (offline): the pages the adapters cite.
+- Not tested: Firefox and Safari, a screen reader, an automated WCAG scan, the other 58 languages (they fall back to English), RTL, 768 and 1440 px by eye, a real 50-channel list (a spec has 50 rows), the page with more than a few hundred log rows.
+- The Escape behaviour above in a real browser outside this pane.
+- `npm audit` was not run (the S7c change adds no dependency: `package.json` and the lock are untouched).
+- CI itself (nothing is pushed).
+
+### 9. Handover
+
+1. **Merge order**: S7c needs nothing of the backend to compile or test; it needs S7b-2 merged and a configured key (`VEZHA_SECRET_KEYS_FILE`) to be used. Without the key the page works for reading and shows the administrator notice on the first save (503 `0x00110017`).
+2. **Spec 11 and criterion 17** (the claim "Webhooks") stay the owner's decision, as S7b-2 says: the UI exists, a real destination was not exercised.
+3. **If the contract changes**: paste the new text into `channel-kind-contract.testing.ts` first; the specs then name what the catalog, the error table or the role rules must follow. A server catalog route would replace the copied table (the spec would then compare the two at run time).
+4. **S7d** (worker wiring) is independent of this slice; the page's "last delivery" will start showing alert deliveries as soon as the worker writes them.
+5. **The unfixed `terminal.reconnect.spec.ts` ordering failure** (section 4) is the next thing to fix for anyone who wants `isolate: false` runs in path order to be green: one shared recorder module for `@xterm/xterm`, as for `chart.js`.
+
+### 10. Cleanup
+
+- Containers: `r8s7c-dev` (the test container, `--rm`) and `r8s7c-ui` (the stand-in, `--rm`), both started and stopped by name; no other container was touched; no `docker kill`, `rm -f`, volume or builder prune.
+- Scratchpad files (container scripts, the plant runner and its results, the stand-in, the tar of `origin/main`'s `frontend/`, the built `dist` copy, the npm cache directory) are outside the repository and are removed by explicit name.
+- The browser pane's storage of `localhost:4301` was cleared (the profile and theme keys), the viewport and colour-scheme emulation reset.
+- The worktree holds the committed tree only; `.claude/` was not touched.
