@@ -116,6 +116,18 @@ describe('LiveViewComponent', () => {
     expect(groupIds).toEqual(['cpu', 'fs']);
   });
 
+  it('keeps the bar chart (SSL) a cluster selected, which the historical view drops (QA, VEZHA-208 S13a)', () => {
+    clusterServiceSpy.getById.mockReturnValue(of({ ...mockCluster, selectedCharts: ['cpu', 'ssl', 'license'] }));
+
+    component.ngOnInit();
+
+    expect(component.activeGroups().map((g) => [g.id, g.chartType])).toEqual([
+      ['cpu', undefined],
+      ['ssl', 'bar'],
+      ['license', undefined],
+    ]);
+  });
+
   it('should handle loading error with HttpErrorResponse', () => {
     const httpError = new HttpErrorResponse({ status: 404, statusText: 'Not Found' });
     serverServiceSpy.getById.mockReturnValue(throwError(() => httpError));

@@ -194,6 +194,10 @@ impl AgentGateway for Unwired {
         Err(gateway("send_command"))
     }
 
+    async fn fire_command(&self, _server: Uuid, _command: Command) -> Result<(), GatewayError> {
+        Err(gateway("fire_command"))
+    }
+
     async fn open_tunnel(
         &self,
         _server: Uuid,
@@ -232,6 +236,10 @@ impl ClusterAccess for Unwired {
 
     async fn holds_grant(&self, _cluster: Uuid, _user: Uuid) -> Result<bool, RepoError> {
         Err(RepoError::NotWired(nw("cluster_access", "holds_grant")))
+    }
+
+    async fn server_cluster(&self, _server: Uuid) -> Result<Option<Uuid>, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_access", "server_cluster")))
     }
 }
 

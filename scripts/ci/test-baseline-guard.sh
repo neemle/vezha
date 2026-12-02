@@ -164,7 +164,7 @@ guard
 check "PASS a comment-only edit" 0 'OK:'
 
 fresh
-edit clippy-agent.txt 's#^1 (clippy::too_many_arguments)#2 \1#'
+edit clippy-agent.txt 's#^1 (clippy::manual_is_multiple_of)#2 \1#'
 commit
 guard BASELINE_ACCEPTED=true
 check "PASS the same rise with BASELINE_ACCEPTED=true is printed as ACCEPTED" 0 'ACCEPTED \(label baseline-accepted\)'
@@ -274,7 +274,7 @@ check "PLANTED an unknown baseline kind is not waved through" 1 'other-new.txt: 
 # the label value must be exactly `true` (a string expression result): nothing else opens the gate
 for value in false True 1 yes ''; do
   fresh
-  edit clippy-agent.txt 's#^1 (clippy::too_many_arguments)#2 \1#'
+  edit clippy-agent.txt 's#^1 (clippy::manual_is_multiple_of)#2 \1#'
   commit
   guard "BASELINE_ACCEPTED=$value"
   check "PLANTED BASELINE_ACCEPTED='$value' is not the label" 1 'FAIL: 1 change'
@@ -292,13 +292,13 @@ guard BASE_REF=origin/unrelated
 check "PLANTED no merge base (what a shallow checkout looks like) fails closed" 2 'no merge base'
 
 fresh
-edit clippy-agent.txt 's#^1 (clippy::too_many_arguments) src/metrics/mod.rs#1 \1#'
+edit clippy-agent.txt 's#^1 (clippy::manual_is_multiple_of) src/tls/mod.rs#1 \1#'
 commit
 guard BASELINE_ACCEPTED=true
 check "PLANTED a malformed baseline line fails even with the label" 2 "expected '<count> <lint> <file>'"
 
 fresh
-edit clippy-agent.txt 's#^1 (clippy::too_many_arguments)#abc \1#'
+edit clippy-agent.txt 's#^1 (clippy::manual_is_multiple_of)#abc \1#'
 commit
 guard BASELINE_ACCEPTED=true
 check "PLANTED a non-numeric count fails with the format message, even with the label (QA mutant Q21)" 2 "expected '<count> <lint> <file>'"

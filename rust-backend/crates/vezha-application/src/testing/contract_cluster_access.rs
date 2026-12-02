@@ -35,6 +35,21 @@ pub trait AccessFixture: ClusterFixture {
 
     /// Adds a row to the legacy grants table, which must be there.
     async fn grant(&self, cluster: Uuid, user: Uuid);
+
+    /// Adds a server to `cluster` and returns its id.
+    async fn server(&self, cluster: Uuid) -> Uuid;
+
+    /// Moves `server` to `cluster` (both exist).
+    async fn move_server(&self, server: Uuid, cluster: Uuid);
+
+    /// Deletes `server`.
+    async fn remove_server(&self, server: Uuid);
+}
+
+async fn server_of(port: &dyn ClusterAccess, server: Uuid) -> Option<Uuid> {
+    port.server_cluster(server)
+        .await
+        .unwrap_or_else(|e| panic!("cluster access: server_cluster failed: {e}"))
 }
 
 async fn owner_of(port: &dyn ClusterAccess, cluster: Uuid) -> Option<ClusterOwner> {
@@ -59,7 +74,6 @@ async fn standing_of(port: &dyn ClusterAccess, cluster: Uuid) -> OwnerState {
     owner_of(port, cluster)
         .await
         .unwrap_or_else(|| panic!("cluster access: the cluster {cluster} has no owner"))
-        .standing
         .state
 }
 
@@ -70,7 +84,100 @@ pub async fn port_contract_cluster_access(port: &dyn ClusterAccess, fx: &dyn Acc
     members(port, fx).await;
     removal(port, fx).await;
     grants(port, fx).await;
+    servers(port, fx).await;
     crowd(port, fx).await;
+}
+
+/// The cluster of a server (PG2c-1): the row as it is now, per server, a move seen at once, a deleted server and a server of a deleted
+/// cluster gone, an id that is no server (the id of a cluster, of a user, the nil id) nothing.
+async fn servers(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
+    let owner = fx.user().await;
+    let (first, second) = (fx.cluster(owner).await, fx.cluster(owner).await);
+    let (a, b, c) = (
+        fx.server(first).await,
+        fx.server(first).await,
+        fx.server(second).await,
+    );
+    for (server, cluster) in [(a, first), (b, first), (c, second)] {
+        assert_eq!(
+            server_of(port, server).await,
+            Some(cluster),
+            "cluster access: a server belongs to the cluster its row names, each to its own"
+        );
+    }
+    assert_eq!(
+        server_of(port, fx.id().await).await,
+        None,
+        "cluster access: no server, no cluster"
+    );
+    for not_a_server in [Uuid::nil(), first, owner] {
+        assert_eq!(
+            server_of(port, not_a_server).await,
+            None,
+            "cluster access: the lookup is by the id of the server: the id of a cluster or of a user is no server"
+        );
+    }
+    // a move is seen at once, and back again
+    fx.move_server(a, second).await;
+    assert_eq!(
+        server_of(port, a).await,
+        Some(second),
+        "cluster access: a server that moved is read in its new cluster at once"
+    );
+    assert_eq!(
+        server_of(port, b).await,
+        Some(first),
+        "cluster access: a move touches that server only"
+    );
+    fx.move_server(a, first).await;
+    assert_eq!(
+        server_of(port, a).await,
+        Some(first),
+        "cluster access: and back again: nothing is remembered"
+    );
+    // a deleted server is gone, and so are the servers of a deleted cluster
+    fx.remove_server(b).await;
+    assert_eq!(
+        server_of(port, b).await,
+        None,
+        "cluster access: a deleted server has no cluster"
+    );
+    assert_eq!(server_of(port, a).await, Some(first));
+    fx.remove_server(a).await;
+    fx.remove_cluster(first).await;
+    // (PG2c-1 QA: a deleted cluster takes ITS servers only. A double that dropped the servers of every OTHER cluster with it
+    // survived the suite, because the next line deleted the other cluster too.)
+    assert_eq!(
+        server_of(port, c).await,
+        Some(second),
+        "cluster access: a deleted cluster takes its own servers only"
+    );
+    fx.remove_cluster(second).await;
+    assert_eq!(
+        server_of(port, c).await,
+        None,
+        "cluster access: the servers go with their cluster"
+    );
+    // thirty-two callers at once, each asks for ITS server: no answer is handed to the wrong caller
+    let mut world = Vec::new();
+    for _ in 0..4 {
+        let cluster = fx.cluster(owner).await;
+        world.push((fx.server(cluster).await, cluster));
+    }
+    let asks: Vec<_> = (0..32).map(|i| world[i % world.len()]).collect();
+    let answers = join_all(
+        asks.iter()
+            .map(|&(server, _)| async move { port.server_cluster(server).await })
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    for (i, ((server, cluster), answer)) in asks.iter().zip(answers).enumerate() {
+        assert_eq!(
+            answer.unwrap(),
+            Some(*cluster),
+            "cluster access: the answer to call {i} on the server {server} in a crowd: its cluster"
+        );
+    }
 }
 
 async fn owners(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
@@ -85,7 +192,7 @@ async fn owners(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
             "cluster access: the owner of a {shape} cluster is the user it was made for"
         );
         assert_eq!(
-            found.standing.state,
+            found.state,
             OwnerState::Active,
             "cluster access: a user nobody has marked is active"
         );

@@ -392,11 +392,55 @@ fn only_a_refusal_of_the_gate_ends_the_session() {
 /// whose statements fail and a pool that cannot connect.
 #[tokio::test]
 async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_the_watchdog() {
-    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
-    let pool = PgPool::new(fake.url(), "recheck-test").await.unwrap();
-    let state = {
-        let mut state = (*TestApp::unconnected().await.state).clone();
-        state.business_db = pool.clone();
+    // VEZHA-35 PG2c-1: the membership lookup reads through the access port (its own pools), not the in-tree pool this test used to put
+    // on a fault endpoint (a fake server that answers the simple protocol only: it cannot play a database for the repositories' driver).
+    // The two failures are the port's own: a statement that failed (`Internal`) and a pool that cannot connect (the composition root's
+    // adapters on a port nothing listens on: `Unavailable`).
+    struct FailingAccess;
+    #[tonic::async_trait]
+    impl vezha_application::ClusterAccess for FailingAccess {
+        async fn owner(
+            &self,
+            _cluster: Uuid,
+        ) -> Result<Option<vezha_application::ClusterOwner>, vezha_application::RepoError> {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000".into(),
+            ))
+        }
+        async fn member_role(
+            &self,
+            _cluster: Uuid,
+            _user: Uuid,
+        ) -> Result<Option<String>, vezha_application::RepoError> {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000".into(),
+            ))
+        }
+        async fn holds_grant(
+            &self,
+            _cluster: Uuid,
+            _user: Uuid,
+        ) -> Result<bool, vezha_application::RepoError> {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000".into(),
+            ))
+        }
+        async fn server_cluster(
+            &self,
+            _server: Uuid,
+        ) -> Result<Option<Uuid>, vezha_application::RepoError> {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000".into(),
+            ))
+        }
+    }
+    let base = TestApp::unconnected().await.state;
+    let state_with = |access: Arc<dyn vezha_application::ClusterAccess>| {
+        let mut state = (*base).clone();
+        state.ports = Arc::new(vezha_application::Ports {
+            cluster_access: access,
+            ..(*state.ports).clone()
+        });
         state
     };
     let auth = AuthContext {
@@ -405,16 +449,14 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
     };
     let cluster = Uuid::new_v4();
     for round in ["statements fail", "no connection"] {
-        if round == "no connection" {
-            fake.cut();
-            for _ in 0..500 {
-                if pool.all_connections_closed() {
-                    break;
-                }
-                tokio::time::sleep(StdDuration::from_millis(10)).await;
-            }
-            assert!(pool.get().await.is_err(), "premise: no connection");
-        }
+        let state = if round == "statements fail" {
+            state_with(Arc::new(FailingAccess))
+        } else {
+            let ports =
+                crate::bootstrap::config::open_pg_adapters("postgres://nobody@127.0.0.1:1/none", 4)
+                    .expect("the adapters");
+            state_with(ports.cluster_access)
+        };
         assert!(
             matches!(
                 has_cluster_membership_with(&state, cluster, &auth, LookupFailure::Deny).await,

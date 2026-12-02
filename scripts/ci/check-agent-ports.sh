@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# The dependency rule of the host agent's ports and adapters (VEZHA-208 S0; rulebook 201, 201.1).
+#
+#   check-agent-ports.sh [ROOT]
+#
+# ROOT is the repository root (default: the one this script is in; the self-test runs it on planted copies). The agent is one crate,
+# so the layers are directories of agent/src, and this script is their rule, in the TEXT of the source (comments and string literals
+# dropped), like the other guards of this directory:
+#
+#   1. The layer exists: agent/src/ports/{mod,command,metric,collector,registry,scheduler,clock,platform,config}.rs,
+#      agent/src/adapters/{mod,sink}.rs and agent/src/adapters/{commands,collectors,platform}/mod.rs, agent/src/wire.rs,
+#      agent/src/sampling.rs. Deleting the layer is not a way past the rule.
+#   2. ports/ (every .rs file below it, tests included) names, with `crate::`, only `crate::ports` and `crate::wire` (the generated
+#      contract messages: plain data); `super::` never leaves it (no `super::super`); no `crate::{...}` or `use crate as`; no
+#      `tonic`, `tokio::net`, `std::net`, `hyper`, `reqwest`; no `#[path`, `include!`, `extern crate`; no process-wide state
+#      (`static`, `OnceLock`, `LazyLock`, `lazy_static`, `thread_local`): a port is a trait and its data, not a singleton.
+#   3. adapters/ never names `crate::grpc` (the transport calls the ports; an adapter that called back into it would be a cycle) or
+#      `super::super::` out of the layer by a path that reaches it, nor `#[path`, `include!`.
+#      (S1) adapters/collectors and adapters/platform hold no process-wide state (`static`, `OnceLock`, `LazyLock`, `lazy_static`,
+#      `thread_local`): a collector owns its caches and library handles in its instance. Files named tests.rs or *_tests.rs are test code
+#      and exempt from that, but a `mod NAME_tests;` / `mod tests;` there must be declared under `#[cfg(test)]`.
+#   4. grpc/stream.rs (production text: everything outside `#[cfg(test)] mod NAME;` declarations; an inline `#[cfg(test)]` item is
+#      refused, the tests live in stream/*.rs) does not call the command families, the collectors or the subsystems behind them: no
+#      `crate::process`, `crate::integrity`, `crate::terminal`, `crate::vnc`, `crate::upgrade`, no `crate::metrics` at all (S1: the
+#      registry comes from `crate::adapters::collectors::native_registry`); of `crate::mcp` only `capabilities` (the Hello); of
+#      `crate::adapters` only the composition points (`commands::build`, `commands::fs::arm`, `collectors::native_registry`,
+#      `platform::HostProbe`, `sink::ChannelSink`, `scheduling::MonotonicClock`, `config::FileConfigStore`), not another adapter module; no
+#      `crate::{...}`, `use crate as`, `super::super`; no `CommandType` at all (the types are the registry's; an alias would hide the
+#      match); and it does name `CommandExecutor` (the dispatch goes through the port).
+#   5. (S1) sampling.rs, production text, names only `crate::ports` and `crate::wire` (no subsystem, no adapter, no transport, no `super::`;
+#      its collectors come through the scheduler it is given); an inline `#[cfg(test)]` item is refused.
+#   6. (S1) wire.rs holds `tonic::include_proto!(..)` and nothing else (every layer may name it; no subsystem may hide behind it).
+#
+# (QA of VEZHA-208 S0, F-9: the text is read by a character scanner, so `//` or `/*` in a string literal is not a comment; `crate::*`
+# is refused in all three places; `super::` is refused in ports/mod.rs and adapters/mod.rs, where it is the crate root; `tokio::{net..}`,
+# `std::{net..}` and a bare `tonic` / `hyper` / `reqwest` are transport names; `cfg_attr(.., path = ..)` is `#[path]`; a symlinked
+# .rs file in ports/ or adapters/ is scanned; rule 4 refuses `#[path]` and `include!` in stream.rs.)
+#
+# What it does not do: a rule about MEANING (a handler that does too much) is review's; `cargo tree` has nothing to say about the
+# directories of one crate; `crate::wire` is generated into the same file as the gRPC client, so "no tonic in ports/" is true of the
+# text and not of the dependency (a text rule cannot see it; only a split of the generated module would). (The three gaps of the S0 QA
+# that S1 closed: sampling.rs and wire.rs unchecked, stream.rs naming an adapter other than the composition points, `CommandType` behind an
+# alias.) check-ci-guards.sh (item 13d) runs this script in every Rust job when the agent has the layer, and item 14
+# keeps the block and the self-test step in place; scripts/ci/test-agent-ports.sh is the self-test (planted violations).
+[ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
+set -euo pipefail
+
+if [ "$#" -gt 1 ]; then
+  echo "usage: $0 [ROOT]" >&2
+  exit 2
+fi
+root=${1:-$(cd "$(dirname "$0")/../.." && pwd)}
+src="$root/agent/src"
+status=0
+report() {
+  echo "check-agent-ports: $1" >&2
+  status=1
+}
+
+# Source text without comments (`//` to the end of the line, `/* ... */` over lines) and without the contents of ordinary string
+# literals, so that a path in a comment or a message is not code.
+code_of() {
+  # A character scanner, left to right, so that what comes first decides what the text is: a `//` or `/*` inside a string literal is
+  # part of the string (a URL, a glob), not the start of a comment that would hide the rest of the line or of the file (QA F-9 of
+  # VEZHA-208 S0); block comments nest; raw strings (r"..", r#".."#, br"..") and char literals ('"', '\'') are skipped; a lifetime
+  # ('static) is left alone. Strings may span lines. \047 is the single quote (this program is in single quotes).
+  awk '
+    function hashes(n,   s) { s = ""; while (n-- > 0) s = s "#"; return s }
+    function isident(ch) { return ch ~ /^[A-Za-z0-9_]$/ }
+    BEGIN { depth = 0; instr = 0; raw = -1; rh = ""; q = "\047" }
+    {
+      line = $0
+      n = length(line)
+      out = ""
+      i = 1
+      while (i <= n) {
+        c = substr(line, i, 1)
+        c2 = substr(line, i, 2)
+        if (depth > 0) {
+          if (c2 == "*/") { depth--; i += 2; if (depth == 0) out = out " "; continue }
+          if (c2 == "/*") { depth++; i += 2; continue }
+          i++
+          continue
+        }
+        if (instr) {
+          if (c == "\\") { i += 2; continue }
+          if (c == "\"") { instr = 0; out = out "\"\"" }
+          i++
+          continue
+        }
+        if (raw >= 0) {
+          if (c == "\"" && substr(line, i + 1, raw) == rh) { out = out "\"\""; i += 1 + raw; raw = -1; continue }
+          i++
+          continue
+        }
+        if (c2 == "//") break
+        if (c2 == "/*") { depth = 1; i += 2; continue }
+        if (c == "\"") { instr = 1; i++; continue }
+        if (c == "r") {
+          p = (i > 1) ? substr(line, i - 1, 1) : ""
+          pp = (i > 2) ? substr(line, i - 2, 1) : ""
+          if (!isident(p) || (p == "b" && !isident(pp))) {
+            j = i + 1
+            h = 0
+            while (substr(line, j, 1) == "#") { h++; j++ }
+            if (substr(line, j, 1) == "\"") { raw = h; rh = hashes(h); i = j + 1; continue }
+          }
+        }
+        if (c == q) {
+          if (substr(line, i + 1, 1) == "\\") {
+            k = index(substr(line, i + 3), q)
+            if (k > 0) { out = out q q; i += 3 + k; continue }
+          } else if (substr(line, i + 2, 1) == q) { out = out q q; i += 3; continue }
+        }
+        out = out c
+        i++
+      }
+      print out
+    }
+  ' "$1"
+}
+
+# The text on one line with the blanks around `::` gone, so that a path split over lines or spelled `crate :: grpc` is the path.
+flat() {
+  tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/ ?:: ?/::/g'
+}
+
+# has REGEX TEXT: does TEXT match the extended regular expression (the shell's own matcher: no process per check; the self-test runs this
+# script about 220 times, and a `grep` per check was most of its cost: QA of VEZHA-208 S1)
+has() { [[ $2 =~ $1 ]]; }
+
+# The production text of a file: the code, with each `#[cfg(test)]` that is directly followed by `mod NAME;` dropped (the tests live in
+# files of their own); any other `#[cfg(test)]` item is marked @@INLINE-CFG-TEST@@ (an inline test module would hide the production code
+# after it from the checks below).
+prod_of() {
+  code_of "$1" | awk '
+    /^[[:space:]]*#\[cfg\(test\)\][[:space:]]*$/ { held = $0; next }
+    held != "" {
+      if ($0 ~ /^[[:space:]]*mod[[:space:]]+[A-Za-z_][A-Za-z_0-9]*[[:space:]]*;[[:space:]]*$/) { held = ""; next }
+      print "@@INLINE-CFG-TEST@@"; print held; held = ""
+    }
+    { print }
+    END { if (held != "") print "@@INLINE-CFG-TEST@@" }
+  '
+}
+
+# 1. the layer is there
+for f in ports/mod.rs ports/command.rs ports/metric.rs ports/collector.rs ports/registry.rs ports/scheduler.rs ports/clock.rs ports/platform.rs ports/config.rs \
+  adapters/mod.rs adapters/sink.rs adapters/commands/mod.rs adapters/collectors/mod.rs adapters/platform/mod.rs wire.rs sampling.rs grpc/stream.rs; do
+  [ -f "$src/$f" ] || report "agent/src/$f is missing (rule 1: the ports and adapters layer must exist)"
+done
+[ "$status" -eq 0 ] || exit 1
+
+# 2. ports/
+while IFS= read -r f; do
+  rel=${f#"$root"/}
+  text=$(code_of "$f" | flat)
+  # every `crate::name` is ports or wire
+  while IFS= read -r p; do
+    name=${p#crate::}
+    case "$name" in
+      ports | wire) ;;
+      *) report "$rel names crate::$name (rule 2: ports/ may name only crate::ports and crate::wire)" ;;
+    esac
+  done < <(grep -oE 'crate::[A-Za-z_][A-Za-z_0-9]*' <<<"$text" | sort -u || true)
+  has 'crate::[[:space:]]*\{' "$text" && report "$rel uses crate::{...} (rule 2: a brace import hides the module names)"
+  has '(^|[^A-Za-z_])use[[:space:]]+crate[[:space:]]+as[[:space:]]' "$text" && report "$rel uses 'use crate as' (rule 2)"
+  has 'super[[:space:]]*::[[:space:]]*super' "$text" && report "$rel uses super::super (rule 2: super:: never leaves ports/)"
+  # `crate::*` brings every module name of the agent in scope (the names are then used bare)
+  has 'crate[[:space:]]*::[[:space:]]*\*' "$text" && report "$rel uses a glob import of crate (rule 2: it would hide the subsystems it names)"
+  # in ports/mod.rs `super` is the crate root (QA F-9: `use super::process::docker;` was not seen)
+  if [ "$f" = "$src/ports/mod.rs" ]; then
+    has '(^|[^A-Za-z_0-9])super[[:space:]]*::' "$text" && report "$rel uses super:: (rule 2: in ports/mod.rs super is the crate root)"
+  fi
+  has '(^|[^A-Za-z_0-9])(tonic|hyper|reqwest)([^A-Za-z_0-9]|$)|tokio[[:space:]]*::[[:space:]]*net|std[[:space:]]*::[[:space:]]*net|(tokio|std)[[:space:]]*::[[:space:]]*\{([^}]*[^A-Za-z_0-9])?net[[:space:]]*(::|,|\})' "$text" && report "$rel names a transport or network type (rule 2: tonic, hyper, reqwest, tokio::net, std::net)"
+  has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$text" && report "$rel uses #[path], include! or extern crate (rule 2)"
+  # (a `'static` lifetime is not state: the quote before the word excludes it)
+  has "(^|[^A-Za-z_0-9'])(static|OnceLock|LazyLock|lazy_static|thread_local)([^A-Za-z_0-9]|\$)" "$text" && report "$rel holds process-wide state: static, OnceLock, LazyLock, lazy_static or thread_local (rule 2)"
+done < <(find -L "$src/ports" \( -type f -o -type l \) -name '*.rs' | sort) # -L: a symlinked directory is scanned (QA of S1), a broken link fails closed
+
+# 3. adapters/ (and 3b, 3c below, on the same scan of each file: the text of a file is read once)
+while IFS= read -r f; do
+  rel=${f#"$root"/}
+  base=${f##*/}
+  code=$(code_of "$f")
+  text=$(flat <<<"$code")
+  has 'crate[[:space:]]*::[[:space:]]*grpc' "$text" && report "$rel names crate::grpc (rule 3: an adapter does not import the transport that calls the ports; the messages are crate::wire)"
+  has 'crate::[[:space:]]*\{|(^|[^A-Za-z_])use[[:space:]]+crate[[:space:]]+as[[:space:]]' "$text" && report "$rel uses a brace import of crate or 'use crate as' (rule 3: it would hide crate::grpc)"
+  # (`extern crate self as c;` names the crate root under another name: `c::grpc::..` was not seen; QA of S1)
+  has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$text" && report "$rel uses #[path], include! or extern crate (rule 3)"
+  # `super::super::...::grpc`: a chain that climbs out of adapters/ to the transport; `super::grpc` is the same in adapters/mod.rs
+  # (QA F-9), where super is the crate root
+  has '(^|[^A-Za-z_0-9])super(::super)*::grpc' "$text" && report "$rel reaches grpc by super:: (rule 3)"
+  has 'crate[[:space:]]*::[[:space:]]*\*' "$text" && report "$rel uses a glob import of crate (rule 3: it would hide crate::grpc)"
+  if [ "$f" = "$src/adapters/mod.rs" ]; then
+    has '(^|[^A-Za-z_0-9])super[[:space:]]*::' "$text" && report "$rel uses super:: (rule 3: in adapters/mod.rs super is the crate root)"
+  fi
+  # 3b. the collector adapters own their state (VEZHA-208 S1): adapters/collectors and adapters/platform hold no process-wide state (the
+  # caches and library handles of the old collectors were statics: they are fields of the collector instances now). A file named tests.rs or
+  # *_tests.rs is test code and is exempt from this, on the condition (3c) that it is declared under #[cfg(test)].
+  case "$f" in
+    "$src/adapters/collectors/"* | "$src/adapters/platform/"*)
+      # (3c, on the flat text, so that `pub mod`, `pub(crate) mod`, a name on the next line and a stack of attributes are one shape; the
+      # attribute must be exactly `#[cfg(test)]`: `#[cfg(not(test))]` is production code. QA of S1: the line-by-line check saw none of those four)
+      while IFS= read -r decl; do
+        case "$decl" in
+          *'#[cfg(test)]'* | *'#[cfg(all(test,'*) ;;
+          *) report "$rel declares a test module without #[cfg(test)]: $decl (rule 3: the files named *tests.rs are exempt from the static rule only as test-only code)" ;;
+        esac
+      done < <(grep -oE '(#\[[^]]*\] ?)*(pub(\([a-z: ]+\))? )?mod [A-Za-z_0-9]*tests ?;' <<<"$text" || true)
+      case "$base" in
+        tests.rs | *_tests.rs) ;;
+        *) has "(^|[^A-Za-z_0-9'])(static|OnceLock|LazyLock|lazy_static|thread_local)([^A-Za-z_0-9]|\$)" "$text" && report "$rel holds process-wide state: static, OnceLock, LazyLock, lazy_static or thread_local (rule 3: a collector owns its state in its instance)" ;;
+      esac
+      ;;
+  esac
+done < <(find -L "$src/adapters" \( -type f -o -type l \) -name '*.rs' | sort)
+
+# 4. grpc/stream.rs
+stream="$src/grpc/stream.rs"
+srel=agent/src/grpc/stream.rs
+# the production text: drop each `#[cfg(test)]` that is directly followed by `mod NAME;`; any other `#[cfg(test)]` is refused
+prod=$(prod_of "$stream")
+if [[ $prod == *@@INLINE-CFG-TEST@@* ]]; then
+  report "$srel has an inline #[cfg(test)] item (rule 4: its tests live in stream/*.rs; production code after an inline test module would not be checked)"
+fi
+prod=$(flat <<<"$prod")
+# a `mod NAME;` that is left in the production text is not a test module: its file is never scanned (QA of S1: stream/helper.rs named
+# crate::metrics and the guard said OK)
+has '(^|[^A-Za-z_0-9])mod [A-Za-z_][A-Za-z_0-9]* ?;' "$prod" && report "$srel declares a module that is not under #[cfg(test)] (rule 4: the production code of the stream is this file; a module file of its own would not be scanned)"
+for family in process integrity terminal vnc upgrade; do
+  has "crate[[:space:]]*::[[:space:]]*$family([^A-Za-z_0-9]|\$)" "$prod" && report "$srel names crate::$family (rule 4: stream.rs does not call the command families; they are behind the CommandExecutor port)"
+done
+has 'crate[[:space:]]*::[[:space:]]*metrics[[:space:]]*::[[:space:]]*webstats' "$prod" && report "$srel names crate::metrics::webstats (rule 4: the forensic commands are a handler)"
+# of crate::mcp only `capabilities` (the Hello)
+while IFS= read -r m; do
+  case "$m" in
+    "crate::mcp::capabilities") ;;
+    *) report "$srel names $m (rule 4: of crate::mcp the stream may name only capabilities)" ;;
+  esac
+done < <(grep -oE 'crate[[:space:]]*::[[:space:]]*mcp([[:space:]]*::[[:space:]]*[A-Za-z_][A-Za-z_0-9]*)?' <<<"$prod" | tr -d ' \t' | sort -u || true)
+has 'crate::[[:space:]]*\{|(^|[^A-Za-z_])use[[:space:]]+crate[[:space:]]+as[[:space:]]|super[[:space:]]*::[[:space:]]*super' "$prod" && report "$srel uses a brace import of crate, 'use crate as' or super::super (rule 4: it would hide a subsystem)"
+has 'crate[[:space:]]*::[[:space:]]*\*' "$prod" && report "$srel uses a glob import of crate (rule 4: it would hide a subsystem)"
+has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$prod" && report "$srel uses #[path], include! or extern crate (rule 4: it would pull a subsystem in without naming it)"
+# (S1: any `CommandType`, not only `CommandType::`: `use ..::CommandType as T;` hid the match from the old check)
+has '(^|[^A-Za-z_0-9])CommandType([^A-Za-z_0-9]|$)' "$prod" && report "$srel names CommandType (rule 4: the command types are the registry's)"
+has '(^|[^A-Za-z_0-9])CommandExecutor([^A-Za-z_0-9]|$)' "$prod" || report "$srel does not name CommandExecutor (rule 4: the dispatch goes through the port)"
+# the collectors (VEZHA-208 S1): the stream does not call them; it builds the registry through the adapters' composition point and gives it
+# to the sampling loop. No crate::metrics at all (the web forensics are a handler, the web collectors an adapter), and of crate::adapters
+# only the composition points, not another adapter module (QA of S0: `crate::adapters::commands::docker::DockerHandler` was not seen).
+has 'crate[[:space:]]*::[[:space:]]*metrics([^A-Za-z_0-9]|$)' "$prod" && report "$srel names crate::metrics (rule 4: the collectors are behind the Collector port; the registry comes from crate::adapters::collectors::native_registry)"
+while IFS= read -r a; do
+  case "$a" in
+    crate::adapters::commands::build | crate::adapters::commands::fs::arm | crate::adapters::collectors::native_registry | \
+      crate::adapters::platform::HostProbe | crate::adapters::platform::HostProbe::* | \
+      crate::adapters::sink::ChannelSink | crate::adapters::sink::ChannelSink::* | \
+      crate::adapters::scheduling::MonotonicClock | crate::adapters::scheduling::MonotonicClock::* | \
+      crate::adapters::config::FileConfigStore | crate::adapters::config::FileConfigStore::*) ;;
+    *) report "$srel names $a (rule 4: of crate::adapters the stream may name only the composition points: commands::build, commands::fs::arm, collectors::native_registry, platform::HostProbe, sink::ChannelSink, scheduling::MonotonicClock, config::FileConfigStore)" ;;
+  esac
+done < <(grep -oE 'crate[[:space:]]*::[[:space:]]*adapters([[:space:]]*::[[:space:]]*[A-Za-z_][A-Za-z_0-9]*)*' <<<"$prod" | tr -d ' \t' | sort -u || true)
+
+# 5. sampling.rs (VEZHA-208 S1; it was only checked for existence): the loop knows the ports and the contract messages, no subsystem, no
+# adapter, no transport: its collectors come through the scheduler it is given.
+sampling="$src/sampling.rs"
+sprel=agent/src/sampling.rs
+sprod=$(prod_of "$sampling")
+if [[ $sprod == *@@INLINE-CFG-TEST@@* ]]; then
+  report "$sprel has an inline #[cfg(test)] item (rule 5: its tests live in sampling/*.rs; production code after an inline test module would not be checked)"
+fi
+sprod=$(flat <<<"$sprod")
+has '(^|[^A-Za-z_0-9])mod [A-Za-z_][A-Za-z_0-9]* ?;' "$sprod" && report "$sprel declares a module that is not under #[cfg(test)] (rule 5: the loop is this file; a module file of its own would not be scanned)"
+while IFS= read -r p; do
+  name=${p#crate::}
+  case "$name" in
+    ports | wire) ;;
+    *) report "$sprel names crate::$name (rule 5: the sampling loop may name only crate::ports and crate::wire; the collectors reach it through the scheduler)" ;;
+  esac
+done < <(grep -oE 'crate::[A-Za-z_][A-Za-z_0-9]*' <<<"$sprod" | sort -u || true)
+has 'crate::[[:space:]]*\{|(^|[^A-Za-z_])use[[:space:]]+crate[[:space:]]+as[[:space:]]|crate[[:space:]]*::[[:space:]]*\*' "$sprod" && report "$sprel uses a brace import, a glob or 'use crate as' of crate (rule 5: it would hide a subsystem)"
+has '(^|[^A-Za-z_0-9])super[[:space:]]*::' "$sprod" && report "$sprel uses super:: (rule 5: in sampling.rs super is the crate root)"
+has '#[[:space:]]*\[[[:space:]]*path|include[[:space:]]*!|extern[[:space:]]+crate|cfg_attr[^]]*[^A-Za-z_]path[[:space:]]*=' "$sprod" && report "$sprel uses #[path], include! or extern crate (rule 5)"
+has '(^|[^A-Za-z_0-9])(tonic|hyper|reqwest)([^A-Za-z_0-9]|$)|tokio[[:space:]]*::[[:space:]]*net|std[[:space:]]*::[[:space:]]*net' "$sprod" && report "$sprel names a transport or network type (rule 5)"
+
+# 6. wire.rs (VEZHA-208 S1; it was only checked for existence): it is the generated contract and nothing else. Any other code would let a
+# subsystem hide behind the module that every layer is allowed to name.
+wire="$src/wire.rs"
+wrel=agent/src/wire.rs
+wtext=$(code_of "$wire" | flat | tr -d ' ')
+[ "$wtext" = 'tonic::include_proto!("");' ] || report "$wrel holds code other than tonic::include_proto!(...) (rule 6: wire.rs is the generated contract and nothing else; the code it holds is: ${wtext:-nothing})"
+
+if [ "$status" -ne 0 ]; then
+  echo "check-agent-ports: FAILED" >&2
+  exit 1
+fi
+echo "check-agent-ports: OK ($(find "$src/ports" -type f -name '*.rs' | wc -l | tr -d ' ') port files, $(find "$src/adapters" -type f -name '*.rs' | wc -l | tr -d ' ') adapter files, stream.rs production text checked)"

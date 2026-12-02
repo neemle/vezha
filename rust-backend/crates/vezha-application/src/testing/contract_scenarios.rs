@@ -423,11 +423,9 @@ pub async fn port_contract_agent_gateway_tunnel(
     b.tx.close().await.expect("gateway: close the tunnel");
 
     // ended from the agent's side: what was queued first, then the reason, and the reason stays
-    for (name, reason) in [
-        ("session", TunnelEnd::AgentEndedSession),
-        ("stream", TunnelEnd::AgentStreamEnded),
-        ("stall", TunnelEnd::Stalled),
-    ] {
+    for reason in agent.supported_ends() {
+        let name = format!("{reason:?}");
+        let name = name.as_str();
         let mut tunnel = open(name).await.expect("gateway: open a tunnel");
         agent
             .send_to_browser(&session(name), frame("terminal-data", b"last"))

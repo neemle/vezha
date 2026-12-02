@@ -36,6 +36,9 @@ describe('McpTokensCardComponent QA-fix batch (VEZHA-25 A6)', () => {
   let fixture: ComponentFixture<McpTokensCardComponent>;
   let api: Record<string, ReturnType<typeof vi.fn>>;
   let clipboard: { writeText: ReturnType<typeof vi.fn> } | undefined;
+  // The runner shares one jsdom across the spec files of a worker (isolate: false): put
+  // navigator.clipboard back, or the non-writable one defined here leaks into other files.
+  let originalClipboard: PropertyDescriptor | undefined;
   const q = (id: string) => document.body.querySelector<HTMLElement>(`[data-testid="${id}"]`);
 
   async function settle(): Promise<void> {
@@ -91,10 +94,13 @@ describe('McpTokensCardComponent QA-fix batch (VEZHA-25 A6)', () => {
 
   beforeEach(() => {
     clipboard = { writeText: vi.fn().mockResolvedValue(undefined) };
+    originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
     Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
   });
 
   afterEach(() => {
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    else Reflect.deleteProperty(navigator, 'clipboard');
     fixture?.destroy();
     document.body.querySelectorAll('.cdk-overlay-container, .ant-modal-root').forEach((n) => n.replaceChildren());
   });

@@ -624,10 +624,12 @@ async fn db_qa_a_failing_membership_query_is_no_access_under_deny_and_a_500_unde
     world
         .run("CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL)")
         .await;
-    for (who, label) in [
-        (world.fixture.outsider.id, "an outsider"),
-        (world.fixture.viewer.id, "a member"),
-    ] {
+    // VEZHA-35 PG2c-1: the member row and the grant are two reads of the access port now (`member_role`, then `holds_grant`), not one
+    // `UNION ALL` statement. An outsider reaches the failing read and keeps the old answer (no access under Deny, the 500 under
+    // Surface: a planted `Err(..) => true` on this arm is still red). A MEMBER is found by the first read and never reaches the
+    // grant, so a malformed legacy table no longer takes a legitimate member's access away (the whole statement used to fail for
+    // him): the one behaviour difference of the move on this path, pinned here (TESTING.md, PG2c-1 section 6, D2).
+    for (who, label) in [(world.fixture.outsider.id, "an outsider")] {
         let denied = has_cluster_membership_with(state, cluster, &caller(who), LookupFailure::Deny)
             .await
             .unwrap();
@@ -646,6 +648,14 @@ async fn db_qa_a_failing_membership_query_is_no_access_under_deny_and_a_500_unde
                 codes::ERR_MEMBERSHIP_LOOKUP_FAILED
             ),
             "{label}: Surface"
+        );
+    }
+    for mode in [LookupFailure::Deny, LookupFailure::Surface] {
+        assert!(
+            has_cluster_membership_with(state, cluster, &caller(world.fixture.viewer.id), mode)
+                .await
+                .unwrap(),
+            "a member is found by the member row and never reaches the grant that fails ({mode:?})"
         );
     }
     // the owner never reaches that query: still a member

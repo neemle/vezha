@@ -149,7 +149,7 @@ impl Drop for Role {
     }
 }
 
-/// The repositories of the state over the role's connection string (the composition root's own constructor: one pool, lazy).
+/// The repositories of the state over the role's connection string (the composition root's own constructor: two pools, lazy).
 fn use_role(built: &mut Built, role: &Role) {
     let ports = crate::bootstrap::config::open_pg_adapters(&role.url(), 4).expect("the adapters");
     let mut state = (*built.app.state).clone();
@@ -282,20 +282,25 @@ async fn qa_a_real_deadlock_victim_is_a_503_with_retry_after_one_and_the_delete_
     let deleted = call(&built, Some(Who::Owner), "DELETE", &path, None);
     let rival_turn = async {
         wait_for_lock_waiter(&watcher, "INSERT INTO \"audit_log\"%").await;
-        // the delete holds the favourite and waits for the row: the rival now wants the favourite
+        // the delete holds the favourite and waits for the row: the rival now wants the favourite. (The clock of the bound below starts
+        // HERE, when the delete is known to be waiting: the time the setup took on a slow host is not the detector's.)
+        let waiting_since = Instant::now();
         let _ = rival
             .batch_execute(&format!(
                 "SELECT 1 FROM process_favorites WHERE id = '{favorite}' FOR UPDATE; ROLLBACK"
             ))
             .await;
+        waiting_since
     };
-    let started = Instant::now();
-    let (answer, ()) = tokio::join!(deleted, rival_turn);
+    let (answer, waiting_since) = tokio::join!(deleted, rival_turn);
+    let waited = waiting_since.elapsed();
     assert_busy(&answer, "1", "a deadlock victim");
+    // The detector cuts the wait after deadlock_timeout (1 s); the 5 s lock_timeout, which a missing detector would wait for, is the
+    // ceiling (the answer's `Retry-After: 1` above already says which of the two ended it: this is the clock of the same fact).
+    let lock_timeout = vezha_adapter_postgres::TxOptions::default().lock_timeout;
     assert!(
-        started.elapsed() < Duration::from_secs(4),
-        "the deadlock detector acts after deadlock_timeout (1 s), not the lock_timeout: {:?}",
-        started.elapsed()
+        waited < lock_timeout,
+        "the deadlock detector acts after deadlock_timeout (1 s), not the lock_timeout ({lock_timeout:?}): {waited:?} after the wait began"
     );
     assert_eq!(
         footprint(&built).await,
@@ -319,7 +324,9 @@ async fn qa_a_real_deadlock_victim_is_a_503_with_retry_after_one_and_the_delete_
     );
 }
 
-/// 57014 for real: a trigger sleeps inside the audit insert for 20 s, the 15 s `statement_timeout` cancels the statement.
+/// 57014 for real: a trigger sleeps inside the audit insert for 60 s, the 15 s `statement_timeout` cancels the statement (the sleep is
+/// long so that the window between the bound and the sleep is a wide one: a slow host cannot make a cancelled statement look like one
+/// that was left to run).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a_real_statement_timeout_is_the_fixed_500_after_fifteen_seconds_and_nothing_is_written()
@@ -330,7 +337,7 @@ async fn qa_a_real_statement_timeout_is_the_fixed_500_after_fifteen_seconds_and_
     run_sql(
         &built,
         "CREATE FUNCTION qa_sleep() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN PERFORM pg_sleep(20); RETURN NEW; END $$; \
+         BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$; \
          CREATE TRIGGER qa_sleep_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION qa_sleep()",
     )
     .await;
@@ -348,11 +355,11 @@ async fn qa_a_real_statement_timeout_is_the_fixed_500_after_fifteen_seconds_and_
     let took = started.elapsed();
     assert_fixed_500(&answer, "failed to create favorite", "a statement timeout");
     assert!(
-        took >= Duration::from_secs(14) && took < Duration::from_secs(19),
-        "{took:?}"
+        took >= Duration::from_secs(14) && took < Duration::from_secs(50),
+        "the 15 s statement bound ended the create, not the 60 s sleep: {took:?}"
     );
     eprintln!(
-        "qa: a statement that ran 20 s was cancelled at {took:?}: {} {}",
+        "qa: a statement that would have run 60 s was cancelled at {took:?}: {} {}",
         answer.status,
         answer.text()
     );
@@ -532,9 +539,17 @@ async fn qa_sixteen_identical_creates_around_a_lock_make_one_favourite_and_one_a
             "a create under a lock held past the lock_timeout",
         );
     }
+    // The longest a create can honestly take is a place in the pool (the acquire bound) and then the lock (the `lock_timeout`), the
+    // two bounds ONE request waits through (PG2a F-5: about 10 s, not 5). The ceiling is those two configured bounds with three times
+    // their sum as slack: it fails a request that waits for ever (a hang, a bound that stopped working), not a slower runner (a hosted
+    // runner measured 13.0 s here: a ceiling of 12 s was a statement about the host's speed; the behaviour is the status of every
+    // answer above and the footprint below).
+    let configured = vezha_adapter_postgres::config::DEFAULT_ACQUIRE_TIMEOUT
+        + vezha_adapter_postgres::TxOptions::default().lock_timeout;
+    let ceiling = configured * 3;
     assert!(
-        waited < Duration::from_secs(12),
-        "{waited:?}: the pool's bound, not a hang"
+        waited < ceiling,
+        "{waited:?}: not within {ceiling:?} (the acquire bound and the lock_timeout, {configured:?}, with three times that as slack): a hang, not the pool's bound"
     );
     assert_eq!(
         footprint(&built).await,
@@ -767,18 +782,24 @@ async fn qa_writes_that_wait_for_a_lock_make_a_read_behind_them_a_503_at_the_acq
         read.status,
         read.text()
     );
+    // (the ceiling is twice the pool's acquire bound: the read is answered by ONE wait for a place, not by that wait and a second one
+    // behind the writers' lock_timeout; a slower host moves the answer by a second, not by a bound)
+    let acquire_bound = vezha_adapter_postgres::config::DEFAULT_ACQUIRE_TIMEOUT;
     assert!(
-        read_took < Duration::from_secs(7),
-        "the read is answered at the pool's acquire bound: {read_took:?}"
+        read_took < acquire_bound * 2,
+        "the read is answered at the pool's acquire bound ({acquire_bound:?}): {read_took:?}"
     );
     for write in &writes {
         assert_busy(write, "5", "a write under the lock");
     }
-    // a write waits for a connection (up to 5 s) AND then for the lock (5 s): the 503 may come after 10 s
+    // a write waits for a connection (up to 5 s) AND then for the lock (5 s): the 503 may come after 10 s. The ceiling is those two
+    // configured bounds with three times their sum as slack, as in the sixteen creates above: a hang, not a slower host.
+    let configured = acquire_bound + vezha_adapter_postgres::TxOptions::default().lock_timeout;
     assert!(
-        started.elapsed() < Duration::from_secs(12),
-        "{:?}",
-        started.elapsed()
+        started.elapsed() < configured * 3,
+        "the writes took {:?}, not within {:?}",
+        started.elapsed(),
+        configured * 3
     );
     let logged = log.text();
     assert!(
@@ -811,20 +832,29 @@ async fn qa_the_owner_lookup_under_an_exclusive_lock_on_clusters_ends_at_the_sta
         .await
         .unwrap();
     let started = Instant::now();
+    // The lock is released when the lookup has ended (a lookup that no bound ended is answered by a release at 40 s, the 200 the
+    // assertions below refuse): the window between the 15 s bound and the release is wide, not the 2 s a fixed release at 17 s left a
+    // slow host.
+    let (ended, ended_rx) = tokio::sync::oneshot::channel::<()>();
     let release = async {
-        tokio::time::sleep(Duration::from_secs(17)).await;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(40)) => {}
+            _ = ended_rx => {}
+        }
         holder.batch_execute("ROLLBACK").await.unwrap();
     };
     let (listed, ()) = tokio::join!(
         async {
             let listed = call(&built, Some(Who::Owner), "GET", FAVORITES, None).await;
-            (listed, started.elapsed())
+            let took = started.elapsed();
+            let _ = ended.send(());
+            (listed, took)
         },
         release
     );
     let (listed, took) = listed;
     eprintln!(
-        "qa: the owner lookup under ACCESS EXCLUSIVE on clusters held for 17 s: {} after {took:?}",
+        "qa: the owner lookup under ACCESS EXCLUSIVE on clusters (released only when it ended): {} after {took:?}",
         listed.status
     );
     // PG2b (F-1 closed): the pool's `statement_timeout` of 15 s ends the lookup (57014, the port's `Timeout`): the route's fixed 500
@@ -840,8 +870,8 @@ async fn qa_the_owner_lookup_under_an_exclusive_lock_on_clusters_ends_at_the_sta
     );
     assert_eq!(listed.header("retry-after"), None);
     assert!(
-        took >= Duration::from_secs(14) && took < Duration::from_secs(17),
-        "the statement_timeout (15 s) ended the lookup, not the release of the lock (17 s): {took:?}"
+        took >= Duration::from_secs(14) && took < Duration::from_secs(35),
+        "the statement_timeout (15 s) ended the lookup, not the release of the lock (40 s): {took:?}"
     );
     // the connection is not left held: the same request is served once the lock is gone
     let again = call(&built, Some(Who::Owner), "GET", FAVORITES, None).await;

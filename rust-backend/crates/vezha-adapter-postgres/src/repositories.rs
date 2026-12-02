@@ -1,9 +1,22 @@
-//! The repositories of a process on ONE pool (VEZHA-35 PG2a): every repository of this crate that a process uses is built here, over
-//! the same [`PgPool`], so the connections a process holds for its repositories are bounded by the pool's size once, not once per
-//! repository (two repositories on two pools of four held up to eight, and the rule of the 70 connections counts per process).
+//! The repositories of a process on TWO pools (VEZHA-35 PG2c-1, the bulkhead of PG2b QA F-1): every repository of this crate that a
+//! process uses is built here, so the connections a process holds for its repositories are bounded by the sizes of two pools, not by
+//! one per repository.
+//!
+//! | pool | repositories | why |
+//! |---|---|---|
+//! | the **directory pool** | [`PgClusterDirectory`], [`PgClusterAccess`] | the READS every cluster route asks before it does anything: the owner, the member row, the grant. No repository on this pool writes, so nothing on it waits for a table lock |
+//! | the **favourites pool** | [`PgProcessFavorites`] | a repository whose WRITES can wait for a lock (a migration, a `CREATE INDEX`, a backup tool) and so hold a connection for the whole `lock_timeout` |
+//!
+//! PG2a put every repository on ONE pool of four, and PG2b made the access read of every cluster route one of its users: a lock on
+//! `process_favorites` with retrying writers then held the four connections, and every route answered one request per 5 to 10 s (the
+//! PG2b QA measured it, section 6; prototype ISO3 is this layout: the members list stayed at 43 ms for a 22 s lock). The rule from
+//! here: **a repository whose writes can wait for a lock gets a pool of its own; the access reads and the lookups stay on a pool no
+//! writer can hold.** An access-only pool (ISO1) does nothing, because the owner lookup of every route is the directory's: the
+//! bulkhead has to cut the WRITERS off.
 //!
 //! The composition root asks for [`PgRepositories`] and hands each repository to the application as its port; it never builds a pool
-//! of its own for a repository. A slice that adds a repository adds a field here and one line in [`PgRepositories::new`].
+//! of its own for a repository, and the sizes are its policy (`REPOSITORY_POOL_MAX_SIZE`, `FAVORITES_POOL_MAX_SIZE`). A slice that
+//! adds a repository adds a field here and one line in [`PgRepositories::new`], on the pool its writes allow.
 
 use std::sync::Arc;
 
@@ -78,43 +91,59 @@ impl PgNotificationRepositories {
     }
 }
 
-/// Every repository of the crate, on one shared pool.
+/// Every repository of the crate, on two pools.
 #[derive(Clone)]
 pub struct PgRepositories {
-    /// The process favourites.
+    /// The process favourites, on the favourites pool.
     pub favorites: PgProcessFavorites,
-    /// The clusters.
+    /// The clusters, on the directory pool.
     pub clusters: PgClusterDirectory,
-    /// The facts the access rules of the routes read: the owner and its standing, the member rows, the legacy grants.
+    /// The facts the access rules of the routes read: the owner and its standing, the member rows, the legacy grants. On the
+    /// directory pool, with the clusters.
     pub access: PgClusterAccess,
-    pool: PgPool,
+    directory_pool: PgPool,
+    favorites_pool: PgPool,
 }
 
 impl PgRepositories {
-    /// The repositories over `pool` (every one of them over a clone of it: one pool).
-    pub fn new(pool: PgPool) -> Self {
+    /// The repositories over the two pools: the clusters and the access reads over a clone of `directory_pool`, the favourites over a
+    /// clone of `favorites_pool`. Two pools that are one (the same [`PgPool`] twice) would be the layout of PG2a, which the tests of
+    /// this crate and of the backend refuse.
+    pub fn new(directory_pool: PgPool, favorites_pool: PgPool) -> Self {
         Self {
-            favorites: PgProcessFavorites::new(pool.clone()),
-            clusters: PgClusterDirectory::new(pool.clone()),
-            access: PgClusterAccess::new(pool.clone()),
-            pool,
+            favorites: PgProcessFavorites::new(favorites_pool.clone()),
+            clusters: PgClusterDirectory::new(directory_pool.clone()),
+            access: PgClusterAccess::new(directory_pool.clone()),
+            directory_pool,
+            favorites_pool,
         }
     }
 
-    /// The repositories on a NEW pool built from `config`, with its first connection open: the start of a process that cannot reach
-    /// its database through it fails, with the reason.
-    pub async fn connect(config: &PgConfig) -> Result<Self, RepoError> {
-        Ok(Self::new(PgPool::connect(config).await?))
+    /// The repositories on two NEW pools built from `directory` and `favorites`, each with its first connection open: the start of a
+    /// process that cannot reach its database through them fails, with the reason.
+    pub async fn connect(directory: &PgConfig, favorites: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(
+            PgPool::connect(directory).await?,
+            PgPool::connect(favorites).await?,
+        ))
     }
 
-    /// The repositories on a new pool built from `config` WITHOUT dialling: the first call of any repository connects, and the pool
-    /// grows on demand up to `config`'s size, for all of them together.
-    pub fn lazy(config: &PgConfig) -> Result<Self, RepoError> {
-        Ok(Self::new(PgPool::build(config)?))
+    /// The repositories on two new pools WITHOUT dialling: the first call of a repository connects, and each pool grows on demand up
+    /// to its configuration's size, for the repositories on it together.
+    pub fn lazy(directory: &PgConfig, favorites: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(
+            PgPool::build(directory)?,
+            PgPool::build(favorites)?,
+        ))
     }
 
-    /// The pool the repositories share.
+    /// The pool of the cluster directory and the access port.
     pub fn pool(&self) -> &PgPool {
-        &self.pool
+        &self.directory_pool
+    }
+
+    /// The pool of the favourites.
+    pub fn favorites_pool(&self) -> &PgPool {
+        &self.favorites_pool
     }
 }

@@ -8,6 +8,13 @@
 //! item would silently replace the cluster's function for every caller in the tree. Nothing in the tree defines or
 //! imports such a name today (checked by script on the G1c tip and by `cargo check` probes); this guard keeps it so,
 //! for every production child that the root re-exports by a glob (the next cuts will add more).
+//!
+//! VEZHA-37 F1a: the root's `pub(crate)` globs became explicit lists (`pub(crate) use child::{A, B};`) next to plain
+//! `use child::*;` lines for the root's own children. A local item or a named import of a LISTED name in a file that reads
+//! the root by `use super::*;` shadows the import just as silently, so the guard covers the children the root takes names
+//! from by a glob (every name of the child) AND those it takes by an explicit list with a visibility word (the listed
+//! names): `root_takes`. The comments of the per-child checks below keep the names of the cuts that added them (the
+//! "glob of the root" they speak of is a plain `use child::*;` or an explicit list since F1a).
 
 use super::*;
 
@@ -89,6 +96,15 @@ fn defined_names(source: &str) -> Vec<String> {
 
 /// The bodies of the `use` statements that start a line of a blanked text (any visibility), up to the `;`.
 fn use_statements(blanked: &str) -> Vec<String> {
+    use_statements_with_visibility(blanked)
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect()
+}
+
+/// [`use_statements`] with a flag: `true` when the statement has a visibility word (`pub`, `pub(crate)`, `pub(super)`,
+/// `pub(in ..)`), `false` for a plain `use`.
+fn use_statements_with_visibility(blanked: &str) -> Vec<(bool, String)> {
     let mut found = Vec::new();
     let mut rest = blanked;
     while let Some(at) = rest.find("use ") {
@@ -108,7 +124,7 @@ fn use_statements(blanked: &str) -> Vec<String> {
         let tail = &rest[at + 4..];
         let end = tail.find(';').unwrap_or(tail.len());
         if is_statement {
-            found.push(tail[..end].trim().to_string());
+            found.push((!before.is_empty(), tail[..end].trim().to_string()));
         }
         rest = &tail[end..];
     }
@@ -201,46 +217,108 @@ fn use_leaves(body: &str) -> Vec<String> {
     out
 }
 
-/// The production children the root re-exports by a glob (`pub(crate) use child::*;`), as paths of the corpus, in the
-/// order of the root's statements. `Err` when there is none (so a check would pass for want of anything).
-fn glob_exported_children(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
-    let (root_path, root_text) = files[0];
+/// What the root takes from one production child (VEZHA-37 F1a).
+struct RootTake {
+    /// The child, as a path of the corpus.
+    path: String,
+    /// A glob (`use child::*;`, every name of the child) is among the statements.
+    glob: bool,
+    /// The names of the explicit lists that carry a visibility word (`pub(crate) use child::{A, B};`).
+    listed: Vec<String>,
+}
+
+impl RootTake {
+    /// Every name of the child when it is globbed, else the listed ones: the names a local item or a named import in
+    /// another file would shadow silently.
+    fn guarded(&self, defined: &[String]) -> Vec<String> {
+        defined
+            .iter()
+            .filter(|name| self.glob || self.listed.contains(name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// What the root takes from each production child: by a glob (`use child::*;`, every name of the child) and by the
+/// explicit lists of the re-exports that carry a visibility word (`pub(crate) use child::{A, B};`, the form of VEZHA-37
+/// F1a: those names reach the children of the root, which read it by `use super::*;`, exactly as a glob's names do, and
+/// a local item of the same name in one of them shadows the import silently too). A plain named import (`use
+/// policy::run_policy_loop;`) is not read: it is a name the root itself uses, never one of its surface. In the order of
+/// the root's statements.
+fn root_takes(files: &[(&str, &str)]) -> Vec<RootTake> {
+    let (_, root_text) = files[0];
     let blanked_root = blank_comments_and_literals(root_text);
-    let mut children = Vec::new();
-    for statement in use_statements(&blanked_root) {
-        if let Some(child) = statement.strip_suffix("::*") {
-            let child = child.trim();
-            // the module may be named by its path from the root (VEZHA-37 G1e QA: `use self::kid::*;` and `use
-            // crate::grpc_modes::kid::*;` are the same glob as `use kid::*;`; they were skipped, so a child written
-            // that way fell out of the check with no word, the explicit assertions for the first four children
-            // being the only thing that would have noticed)
-            let child = child
-                .strip_prefix("self::")
-                .or_else(|| child.strip_prefix("crate::grpc_modes::"))
-                .unwrap_or(child);
-            let path = format!("grpc_modes/{child}.rs");
-            if child.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && files.iter().any(|(candidate, _)| *candidate == path)
-            {
-                children.push(path);
+    let mut takes: Vec<RootTake> = Vec::new();
+    for (has_visibility, statement) in use_statements_with_visibility(&blanked_root) {
+        let glob = statement.strip_suffix("::*").map(str::trim);
+        if glob.is_none() && !has_visibility {
+            continue;
+        }
+        // the module may be named by its path from the root (VEZHA-37 G1e QA: `use self::kid::*;` and `use
+        // crate::grpc_modes::kid::*;` are the same glob as `use kid::*;`; they were skipped, so a child written
+        // that way fell out of the check with no word, the explicit assertions for the first four children
+        // being the only thing that would have noticed)
+        let path_text = glob.unwrap_or(statement.as_str());
+        let path_text = path_text
+            .strip_prefix("self::")
+            .or_else(|| path_text.strip_prefix("crate::grpc_modes::"))
+            .unwrap_or(path_text);
+        let child = if glob.is_some() {
+            path_text.trim()
+        } else {
+            path_text.split("::").next().unwrap_or("").trim()
+        };
+        let path = format!("grpc_modes/{child}.rs");
+        if !(child.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && files.iter().any(|(candidate, _)| *candidate == path))
+        {
+            continue;
+        }
+        let listed = if glob.is_some() {
+            Vec::new()
+        } else {
+            use_leaves(path_text)
+        };
+        match takes.iter_mut().find(|take| take.path == path) {
+            None => takes.push(RootTake {
+                path,
+                glob: glob.is_some(),
+                listed,
+            }),
+            Some(take) => {
+                take.glob |= glob.is_some();
+                take.listed.extend(listed);
             }
         }
     }
+    takes
+}
+
+/// The production children the root re-exports by a glob (`pub(crate) use child::*;`) or by an explicit list with a
+/// visibility word (`pub(crate) use child::{A, B};`), as paths of the corpus, in the order of the root's statements.
+/// `Err` when there is none (so a check would pass for want of anything).
+fn glob_exported_children(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    let children: Vec<String> = root_takes(files)
+        .into_iter()
+        .map(|take| take.path)
+        .collect();
     if children.is_empty() {
         return Err(format!(
-            "{root_path} re-exports no production child by a glob"
+            "{} re-exports no production child by a glob or a list",
+            files[0].0
         ));
     }
     Ok(children)
 }
 
-/// The names of the children the root re-exports by a glob that are found elsewhere in the production tree: an item of
-/// that name in ANOTHER file (a local item shadows a glob silently, in that file, and an item of the same name in a
-/// SIBLING glob child is another file too) or a `use` of that name (`use x::name;`, an alias: a named import shadows a
-/// glob silently, in the importing file). Returns `file: name (how)`; `Err` when the root re-exports no production
-/// child by a glob (so the check would pass for want of anything).
+/// The names of the children the root re-exports by a glob (all of them) or by an explicit list (the listed ones) that
+/// are found elsewhere in the production tree: an item of that name in ANOTHER file (a local item shadows a glob
+/// silently, in that file, and an item of the same name in a SIBLING glob child is another file too) or a `use` of that
+/// name (`use x::name;`, an alias: a named import shadows a glob silently, in the importing file). Returns `file: name
+/// (how)`; `Err` when the root re-exports no production child (so the check would pass for want of anything).
 fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
     let children = glob_exported_children(files)?;
+    let takes = root_takes(files);
     let mut found = Vec::new();
     for child in &children {
         let child_text = files
@@ -248,7 +326,11 @@ fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, Strin
             .find(|(path, _)| path == child)
             .expect("listed")
             .1;
-        let names = defined_names(child_text);
+        let take = takes
+            .iter()
+            .find(|take| take.path == *child)
+            .expect("listed");
+        let names = take.guarded(&defined_names(child_text));
         for (path, text) in files {
             if path == child {
                 continue;
@@ -269,6 +351,12 @@ fn glob_names_met_elsewhere(files: &[(&str, &str)]) -> Result<Vec<String>, Strin
                     continue;
                 }
                 imported.extend(use_leaves(&statement));
+            }
+            // VEZHA-37 F1a: the root's own explicit list IS the import of the child's name (`pub(crate) use child::{A};`),
+            // not a second one (a second import of the same name in the root is the compiler's E0252, an item of that
+            // name its E0255: both loud)
+            if *path == files[0].0 {
+                imported.retain(|name| !take.listed.contains(name));
             }
             for name in &names {
                 if own.contains(name) {
@@ -714,6 +802,59 @@ fn qa_the_glob_shadow_check_sees_an_item_a_named_import_an_alias_and_a_group() {
         mixed("pub(super) async fn shared_name() {}\n").0.len(),
         2,
         "one name in a pub(crate) glob and a plain glob is met from each side"
+    );
+    // VEZHA-37 F1a: a child the root takes names from by an EXPLICIT list (`pub(crate) use kid::{Kept};`) is covered for
+    // the LISTED names only (the others do not reach the root's children), the root's own list is not a finding, and a
+    // child that has a glob as well as a list is covered for every name
+    let by_list = |root_use: &str, sibling: &str| {
+        let root = format!("mod kid;\n{root_use}\n");
+        let view: Vec<(&str, &str)> = vec![
+            ("grpc_modes.rs", root.as_str()),
+            ("grpc_modes/kid.rs", child),
+            ("grpc_modes/sib.rs", sibling),
+        ];
+        (
+            glob_names_met_elsewhere(&view),
+            glob_exported_children(&view),
+        )
+    };
+    let (found, children) = by_list("pub(crate) use kid::{Kept};", "fn shared_name() {}\n");
+    assert_eq!(
+        found,
+        Ok(Vec::<String>::new()),
+        "an unlisted name, and the root's own list"
+    );
+    assert_eq!(children, Ok(vec!["grpc_modes/kid.rs".to_string()]));
+    assert_eq!(
+        by_list("pub(crate) use kid::Kept;", "fn Kept() {}\n")
+            .0
+            .map(|found| found.len()),
+        Ok(1),
+        "a sibling's fn of the listed name"
+    );
+    assert_eq!(
+        by_list(
+            "#[cfg(test)]\npub(crate) use kid::{Kept, shared_name};",
+            "use a::b::shared_name;\n"
+        )
+        .0
+        .map(|found| found.len()),
+        Ok(1),
+        "a named import of a listed name in a sibling"
+    );
+    assert_eq!(
+        by_list(
+            "pub(crate) use kid::Kept;\nuse kid::*;",
+            "fn shared_name() {}\n"
+        )
+        .0
+        .map(|found| found.len()),
+        Ok(1),
+        "a list and a glob: every name of the child is covered"
+    );
+    assert!(
+        by_list("use kid::Kept;", "").1.is_err(),
+        "a plain named import is no surface and takes no child"
     );
     // VEZHA-37 G1e QA: every spelling a root may use for the same glob is read as a glob of the child (the path forms
     // `self::kid` and `crate::grpc_modes::kid` were skipped, so a child written that way fell out of the check silently)

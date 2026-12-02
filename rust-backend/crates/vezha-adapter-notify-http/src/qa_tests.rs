@@ -25,6 +25,55 @@ use crate::stub::{Reply, Stub};
 /// The tests that install a capturing tracing subscriber (this file's and `client_tests`') hold this one at a time.
 pub(crate) static CAPTURE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Arms a capture that was just installed with `set_default` (integration of batch 2, the flake of the two capture tests).
+///
+/// tracing-core computes the "interest" of a callsite when the FIRST thread meets it, from the subscribers that exist at that moment, and
+/// stores it afterwards. A `set_default` that lands within microseconds of that first meeting rebuilds the interest of every callsite, and the
+/// late store of the thread that met it first can overwrite the rebuild: the production `warn!` then stays at "never" for the whole process
+/// and the capture reads nothing (1 run in 10 of the crate at the default thread count in the QA round, 8 runs in 20 on a loaded 24-core
+/// host). All 125 tests of the crate start at once, so the window is real. The probe meets the production `warn!` through a send that fails
+/// before anything leaves the process (an empty configuration), and while the capture has not seen its line it rebuilds the interest cache
+/// and tries again: once the registration of the callsite has completed nothing can overwrite a rebuild any more. The probe's own lines are
+/// cleared, so the assertions of the tests see exactly what they saw before.
+pub(crate) async fn arm_capture(capture: &Capture) {
+    let channels = all_channels_at(
+        Arc::new(HttpClient::new(HttpPolicy::local_test())),
+        Arc::new(ManualClock::at_unix(1_798_761_600)),
+        &crate::channels::Endpoints::production(),
+    );
+    let probe = channels
+        .iter()
+        .find(|c| c.kind() == "slack")
+        .expect("slack");
+    for _ in 0..500 {
+        capture
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let _ = probe
+            .send(
+                &ChannelConfig::new(),
+                &sample_message(Severity::Critical),
+                limits(),
+            )
+            .await;
+        let seen =
+            String::from_utf8_lossy(&capture.0.lock().unwrap_or_else(PoisonError::into_inner))
+                .contains("notification delivery failed");
+        if seen {
+            break;
+        }
+        tracing::callsite::rebuild_interest_cache();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    capture
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Want {
     Refused,
@@ -966,6 +1015,7 @@ async fn qa_no_canary_in_any_error_debug_or_trace_log_on_any_failure_path_of_any
     let _guard = tracing::subscriber::set_default(subscriber);
     // parallel tests meet the global callsite-interest cache: make this thread's subscriber count for the callsites already seen
     tracing::callsite::rebuild_interest_cache();
+    arm_capture(&capture).await;
 
     let echo = Stub::scripted(|req, _| {
         let echo = format!(

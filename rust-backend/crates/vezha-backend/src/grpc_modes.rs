@@ -1,14 +1,26 @@
 //! The root of the gRPC modes (ingress, enrolment, the agent hub).
 //!
 //! VEZHA-37 G1 split this file, which once held the whole of it, into children; since the last cut (G1k, step d8) the root
-//! holds no item and no production event of its own: its `mod` lines name the children, the globs below re-export the
-//! names the rest of the crate reaches as `crate::grpc_modes::NAME` (`agent_hub`: `AgentHub`; `runtime_state`:
-//! `GrpcRuntimeState` and the bootstrap-token block; `hub_types`, `cleanup`, `tunnel_guard`, `services`, `enrolment`,
-//! `nats_dispatch`, `agent_stream`), and the `use` lines are the shared prelude every child reads with `use super::*;`
-//! (a later step may move each child's imports into the child). What stays below the production part is the
-//! `#[cfg(test)]` module declarations and two test seams: `proof_work` and `emit_root_target_probe`, the one event
-//! whose log target is the root's own (`policy/qa_g1b_target_tests.rs`). See `src/README.md` for the corpus and the
-//! runbook of a cut.
+//! holds no item and no production event of its own: its `mod` lines name the children and its `use` lines are of three
+//! kinds.
+//!
+//! 1. The crate-facing surface (VEZHA-37 F1a): the explicit `pub(crate) use child::{A, B};` lists below, of exactly the
+//!    names that code OUTSIDE `grpc_modes` reads as `crate::grpc_modes::NAME`: `AgentHub`, `GrpcRuntimeState`,
+//!    `TunnelGuard`, `ENROLMENT_OTP_MAX_ATTEMPTS`, five names of `hub_types`, the two server runners of `services` and the
+//!    `crate::..` limiters and policy names the root always listed; the names that only test code outside the tree reads
+//!    are `#[cfg(test)]` lists (a production build re-exports nothing for them). Only `GrpcRuntimeState` of
+//!    `runtime_state` crosses: the bootstrap-token block is `pub(super)`, so it reaches the root's descendants only. A name
+//!    is added here, and to `AUDITED_SURFACE` of `source_corpus/grpc_modes_tests/qa_f1a.rs`, in the commit that gives it
+//!    an outside reader.
+//! 2. The plain globs `use child::*;` (`agent_hub`, `agent_stream`, `enrolment`, `eviction`, `hub_types`, `nats_dispatch`,
+//!    `runtime_state`, `services`, `tunnel_guard`, `util`): private to the root, which is a prelude, not a surface: they
+//!    carry the names the root's OWN children read with `use super::*;` (a later step moves each child's imports into
+//!    the child and retires the globs).
+//! 3. The shared prelude every child reads with `use super::*;` (std, tokio, tonic, the crate's own modules).
+//!
+//! What stays below the production part is the `#[cfg(test)]` module declarations and two test seams: `proof_work` and
+//! `emit_root_target_probe`, the one event whose log target is the root's own (`policy/qa_g1b_target_tests.rs`). See
+//! `src/README.md` for the corpus and the runbook of a cut.
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -53,7 +65,15 @@ mod cleanup;
 mod command_waiter_guard;
 use command_waiter_guard::CommandWaiterGuard;
 mod enrolment;
-pub(crate) use enrolment::*;
+pub(crate) use enrolment::ENROLMENT_OTP_MAX_ATTEMPTS;
+use enrolment::*;
+#[cfg(test)]
+pub(crate) use enrolment::{
+    EnrolmentAttempt, EnrolmentOtp, HelloIdentity, IDENTITY_FIELD_MAX_BYTES, IdentityCause,
+    LEGACY_HELLO_TEST_COUNTER, LegacyHelloPolicy, UNKNOWN_SERVER_PROOF_KEY,
+    take_enrolment_otp_attempt, used_up_warning, validate_join_otp, validate_reconnect_otp,
+    verify_hello_identity,
+};
 mod eviction;
 mod hub_commands;
 mod hub_config;
@@ -64,7 +84,9 @@ mod hub_tunnels;
 mod hub_types;
 pub(crate) mod identity_rotation;
 mod nats_dispatch;
-pub(crate) use nats_dispatch::*;
+use nats_dispatch::*;
+#[cfg(test)]
+pub(crate) use nats_dispatch::{command_reply_json, handle_nats_command, handle_nats_tunnel};
 mod policy;
 mod policy_wire;
 mod runtime_state;
@@ -74,11 +96,27 @@ mod util;
 #[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
-pub(crate) use agent_hub::*;
-pub(crate) use agent_stream::*;
-pub(crate) use cleanup::*;
+pub(crate) use agent_hub::AgentHub;
+#[cfg(test)]
+pub(crate) use agent_hub::TunnelStep;
+use agent_hub::*;
+use agent_stream::*;
+#[cfg(test)]
+pub(crate) use cleanup::StreamCleanup;
+#[cfg(not(test))]
+use cleanup::StreamCleanup;
 use eviction::*;
-pub(crate) use hub_types::*;
+use hub_types::*;
+#[cfg(test)]
+pub(crate) use hub_types::{
+    AGENT_SEND_TIMEOUT, AGENT_STUCK_ERROR, EVICTION_FLAP_MAX, EVICTION_FLAP_WINDOW,
+    EVICTION_SEND_TIMEOUT, HUB_COMMAND_TIMED_OUT, HUB_NOT_CONNECTED, HUB_SEND_FAILED,
+    LiveSessionCounts, NatsSessionRecord, SESSION_EVICTED_OWNER_ENDED_REASON,
+    SESSION_EVICTED_REASON, StreamGeneration, StreamRegistration, TUNNEL_SEND_TIMEOUT,
+};
+pub(crate) use hub_types::{
+    COMMAND_WAITER_DROPPED, HubErrorKind, SESSION_ENDED_CLOSE_REASON, TunnelKind, TunnelOutVerdict,
+};
 use policy::run_policy_loop;
 #[cfg(test)]
 use policy::{
@@ -88,11 +126,21 @@ use policy::{
 pub(crate) use policy::{ServerPolicy, compute_license_days, pin_writes_tried, send_policy_update};
 pub(crate) use policy::{load_licence_of_server, resolve_hello_policy, settle_hello_pin};
 #[cfg(test)]
-pub(crate) use policy_probes::*;
+pub(crate) use policy_probes::{
+    check_geo_blocks_probe, lookup_geo_place_probe, resolve_server_policy_probe,
+};
 use policy_wire::{wire_ignore_reason, wire_ingest_mode, wire_ip_mismatch_policy};
-pub(crate) use runtime_state::*;
-pub(crate) use services::*;
-pub(crate) use tunnel_guard::*;
+pub(crate) use runtime_state::GrpcRuntimeState;
+use runtime_state::*;
+use services::*;
+#[cfg(test)]
+pub(crate) use services::{
+    AGENT_STREAM_MAX_DECODING_MESSAGE_SIZE, AGENT_STREAM_MAX_ENCODING_MESSAGE_SIZE,
+    ENROLLMENT_MAX_DECODING_MESSAGE_SIZE, TUNNEL_FRAME_MAX_BYTES,
+};
+pub(crate) use services::{run_enrollment_server, run_ingress_server};
+pub(crate) use tunnel_guard::TunnelGuard;
+use tunnel_guard::*;
 use util::*;
 
 // (TASK-039-A) The hardcoded DEV_CLIENT_CERT_PEM / DEV_CLIENT_KEY_PEM

@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use uuid::Uuid;
-use vezha_domain::access::{OwnerStanding, OwnerState};
+use vezha_domain::access::OwnerState;
 
 use super::contract_clusters::ClusterFixture;
 use super::favorites::counter_id;
@@ -27,6 +27,8 @@ struct State {
     issued: usize,
     /// user -> the standing of the account (a user with no entry is a live account: the double has no `app_users`)
     standings: HashMap<Uuid, OwnerState>,
+    /// server -> the cluster it belongs to (a server goes with its cluster)
+    servers: HashMap<Uuid, Uuid>,
     /// (cluster, user) -> the role text of the member row
     members: HashMap<(Uuid, Uuid), String>,
     /// is the legacy grants table there? A fresh registry has no such table, like the baseline schema
@@ -74,7 +76,35 @@ impl InMemoryClusters {
         let mut state = self.lock();
         state.members.retain(|(of, _), _| *of != cluster);
         state.grants.retain(|(of, _)| *of != cluster);
+        state.servers.retain(|_, of| *of != cluster);
         state.owners.remove(&cluster).is_some()
+    }
+
+    /// Adds a server to `cluster` under a fresh id (a server is one row of one cluster; a cluster that is not there takes none, as the
+    /// foreign key refuses it: the returned id then belongs to no server).
+    pub fn new_server(&self, cluster: Uuid) -> Uuid {
+        let mut state = self.lock();
+        state.issued += 1;
+        let server = counter_id(4, state.issued);
+        if state.owners.contains_key(&cluster) {
+            state.servers.insert(server, cluster);
+        }
+        server
+    }
+
+    /// Moves `server` to `cluster` (a server or a cluster that is not there changes nothing).
+    pub fn move_server(&self, server: Uuid, cluster: Uuid) {
+        let mut state = self.lock();
+        if state.owners.contains_key(&cluster)
+            && let Some(current) = state.servers.get_mut(&server)
+        {
+            *current = cluster;
+        }
+    }
+
+    /// Deletes `server`.
+    pub fn remove_server(&self, server: Uuid) {
+        self.lock().servers.remove(&server);
     }
 
     /// Sets the member row of `user` in `cluster` (a role text, stored as it is: the column is free text); a second call replaces it.
@@ -149,15 +179,11 @@ impl ClusterAccess for InMemoryClusters {
         }
         Ok(state.owners.get(&cluster).map(|&id| ClusterOwner {
             id,
-            standing: OwnerStanding {
-                state: state
-                    .standings
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(OwnerState::Active),
-                // the stored platform-admin flag: the double keeps none (nothing here reads it)
-                is_admin: false,
-            },
+            state: state
+                .standings
+                .get(&id)
+                .copied()
+                .unwrap_or(OwnerState::Active),
         }))
     }
 
@@ -174,6 +200,14 @@ impl ClusterAccess for InMemoryClusters {
         match &state.failing {
             Some(error) => Err(error.clone()),
             None => Ok(state.grants_table && state.grants.contains(&(cluster, user))),
+        }
+    }
+
+    async fn server_cluster(&self, server: Uuid) -> Result<Option<Uuid>, RepoError> {
+        let state = self.lock();
+        match &state.failing {
+            Some(error) => Err(error.clone()),
+            None => Ok(state.servers.get(&server).copied()),
         }
     }
 }
@@ -198,6 +232,18 @@ impl super::contract_cluster_access::AccessFixture for InMemoryClusters {
 
     async fn grant(&self, cluster: Uuid, user: Uuid) {
         InMemoryClusters::grant(self, cluster, user);
+    }
+
+    async fn server(&self, cluster: Uuid) -> Uuid {
+        self.new_server(cluster)
+    }
+
+    async fn move_server(&self, server: Uuid, cluster: Uuid) {
+        InMemoryClusters::move_server(self, server, cluster);
+    }
+
+    async fn remove_server(&self, server: Uuid) {
+        InMemoryClusters::remove_server(self, server);
     }
 }
 

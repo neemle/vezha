@@ -27,7 +27,11 @@ done
 [ -n "$py" ] || { echo "test-public-workflows: python3 >= 3.8 is required" >&2; exit 2; }
 
 tmp=$(mktemp -d)
-trap "rm -rf '$tmp'" EXIT
+# A command that fails under `set -e` ends this script with no message at all (a hosted run once ended on its last `ok` line, exit 1,
+# no summary: a reused fixture repository, see filter_case). The trap says so: exit code != 0 and != 2 (usage errors print their own
+# message) before the summary line was printed = a silent death, the last case line above is the last one that ran.
+summary_printed=""
+trap 'rc_exit=$?; rm -rf "$tmp"; if [ "$rc_exit" != 0 ] && [ "$rc_exit" != 2 ] && [ -z "$summary_printed" ]; then echo "test-public-workflows: ended with exit code $rc_exit before its summary line: a command failed under set -e (the last case line above is the last that ran)" >&2; fi' EXIT
 
 pass=0
 fail=0
@@ -35,6 +39,7 @@ ok() { pass=$((pass + 1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$1"; }
 
 n=0
+uniq_n=0   # the number of the next fixture repository of section [8] (see filter_case: never $RANDOM)
 fresh() { # fresh : a new copy of the workflows, its path in $case
   n=$((n + 1))
   case="$tmp/case$n"
@@ -463,7 +468,7 @@ GH
   tag_cases() { # tag_cases SCRIPT LABEL : prints nothing, sets $tagfail to the number of misbehaving cases
     local s=$1 l=$2 r
     tagfail=0
-    r="$tmp/tr$RANDOM"
+    uniq_n=$((uniq_n + 1)); r="$tmp/tr$uniq_n"   # a counter, never $RANDOM (see filter_case)
     mk_tagrepo "$r" 0.8.36
     git -C "$r" tag v0.8.36
     git -C "$r" tag v0.8.37
@@ -571,7 +576,11 @@ GH
   # -- the `changes` filter: a real throwaway repository, the real script of ci.yml -------------------------
   extract "$wf/ci.yml" changes "Is any changed file code" "$tmp/filter.sh" || { bad "could not extract the changes filter script"; }
   filter_case() { # filter_case SCRIPT LABEL EXPECTED(true|false) EVENT SETUP-FUNCTION : $filterfail counts the misbehaving cases
-    local s=$1 l=$2 want=$3 ev=$4 setup=$5 r="$tmp/fr$RANDOM" base head got
+    local s=$1 l=$2 want=$3 ev=$4 setup=$5 r base head got
+    # a counter, never $RANDOM: the fixture repository of this case must be a NEW one. Two draws of $RANDOM (15 bits, about 50 draws
+    # in a run) collided now and then, the second case reused the first one's repository, and `git commit -q` of the base commit died with
+    # "nothing to commit" under set -e: exit 1 with no message and no summary line (hosted run 46693075057 of main 0b82e894)
+    uniq_n=$((uniq_n + 1)); r="$tmp/fr$uniq_n"
     mkdir -p "$r/a" "$r/docs"
     git -C "$r" init -q
     printf 'fn main() {}\n' >"$r/a/main.rs"
@@ -672,7 +681,8 @@ GH
   # -- dco: the Dependabot exemption needs GitHub's verification, not an e-mail address -------------------
   extract "$wf/ci.yml" dco "Every non-merge commit" "$tmp/dco.sh" || { bad "could not extract the dco script"; }
   run_dco() { # run_dco SCRIPT MESSAGE AUTHOR-EMAIL ROW : $rc (ROW empty: the API has no answer)
-    local r="$tmp/dr$RANDOM" base head
+    local r base head
+    uniq_n=$((uniq_n + 1)); r="$tmp/dr$uniq_n"
     mkdir -p "$r"
     git -C "$r" init -q
     printf 'x\n' >"$r/f"
@@ -756,4 +766,5 @@ GH
 fi
 
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
+summary_printed=1
 [ "$fail" = 0 ]

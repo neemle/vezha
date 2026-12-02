@@ -773,6 +773,7 @@ async fn a_failed_delivery_logs_a_class_and_a_status_and_no_secret_no_url_no_rep
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
     tracing::callsite::rebuild_interest_cache();
+    crate::qa_tests::arm_capture(&capture).await;
 
     let client = Arc::new(HttpClient::new(HttpPolicy::local_test()));
     let channels = all_channels_at(

@@ -5,8 +5,12 @@
 # pair that is NOT listed here; an entry that is no longer reported can (and should) be deleted.
 # Refresh: scripts/ci/audit-gate.sh --refresh backend
 #
-# Baseline of 2026-11-25 (VEZHA-224 / VEZHA-191): rust-backend/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database commit
-# b9b8a3c2 of 2026-11-25. EMPTY: no vulnerability, unmaintained, unsound or yanked crate is reported, and no waiver is in force.
+# Baseline of 2026-12-01 (ci-audit): rust-backend/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database of 2026-12-01. ONE
+# waiver is in force (below): RUSTSEC-2026-0620 curve25519-dalek 4.1.3 (AVX-512 backend bug, published 2026-11-29, patched only in
+# >= 5.1.0). The 5.0.0 copy of the same crate (jsonwebtoken 12 -> ed25519-dalek 3) is FIXED, not waived: cargo update -p
+# curve25519-dalek@5.0.0 (5.1.0); the agent lockfile is fixed by ed25519-dalek 2 -> 3 in agent/Cargo.toml.
+# Previous baseline of 2026-11-25 (VEZHA-224 / VEZHA-191): rust-backend/Cargo.lock, cargo-audit 0.23.0, RustSec advisory database
+# commit b9b8a3c2 of 2026-11-25: it was EMPTY.
 # History: the baseline of 2026-11-18 (VEZHA-52 phase 3) was empty too. The database then added RUSTSEC-2026-0592 (`url` 2.5.8,
 # stack overflow in Url::origin() on nested blob: URLs, patched in 2.5.9); it is FIXED, not waived: cargo update -p url@2.5.8
 # --precise 2.5.9 (with form_urlencoded 1.2.2 -> 1.2.3), see rust-backend/TESTING.md "VEZHA-224 / VEZHA-191 advisory waivers".
@@ -14,3 +18,14 @@
 # jsonwebtoken 10 -> 12 upgrade of phase 2 cleared the two vulnerabilities (rsa RUSTSEC-2023-0071 and crypto-bigint
 # RUSTSEC-2026-0387); phase 3 replaced chrono (RUSTSEC-2026-0543, unmaintained) by `time` 0.3 behind the `datetime` facade of
 # vezha-backend, and chrono is a banned crate (ci/baselines/banned-crates.txt).
+
+# Waiver: W-VEZHA-224-CURVE25519-DALEK-4
+# Scope: RUSTSEC-2026-0620 [vulnerability: scalar multiplication bug in the AVX-512 backend] curve25519-dalek 4.1.3 in rust-backend/Cargo.lock only, via vezha-adapter-nats -> async-nats 0.53.0 -> nkeys 0.4.5 -> ed25519-dalek 2.2.0 -> curve25519-dalek 4.1.3. The 5.0.0 copy (jsonwebtoken 12 -> ed25519-dalek 3) is fixed (5.1.0), and the agent lockfile no longer has 4.1.3. The backend has no machine-checked scope (no Scope-targets line; check-waiver-scope.sh reads the agent only).
+# Rationale: there is no patched 4.x release (patched = >= 5.1.0 only). async-nats 0.53.0 is the newest release and requires nkeys 0.4; nkeys 0.4.5 requires ed25519-dalek 2, which requires curve25519-dalek ^4, so cargo cannot move it (nkeys 0.6.0 uses ed25519-dalek 3, but no async-nats release uses it). A [patch] or fork of the NATS client stack was not taken. Exposure: for 4.0.0-4.1.3 the advisory says the AVX-512 backend is selected only when the crate is built with a NIGHTLY compiler and run on a CPU with avx512ifma and avx512vl; every build here uses the pinned stable toolchain (ci/RUST_VERSION 1.100.0; rust:1.100-alpine in Dockerfile.production) with no nightly, no target-cpu and no curve25519_dalek_backend cfg in any RUSTFLAGS (checked: Dockerfile.production sets only -C strip=symbols), so the serial backend is used. The only consumer is the NATS nkey client login (signing the server nonce with the configured seed: fixed base point, no attacker-chosen point), and the advisory's worst case for ed25519 is a valid signature that verifies as invalid.
+# Risk: LOW, not reachable in any shipped build: the vulnerable backend is not compiled in. RustSec files it as a crypto-failure (incorrect output); no key disclosure or forgery is described.
+# Controls: the toolchain pin (check-toolchain-pin.sh) rejects a nightly toolchain reference; the review re-checks the Dockerfiles and workflows for nightly, target-cpu and avx512 flags; the gate fails on any new advisory and on expiry; rust-backend/Cargo.lock is committed.
+# Expires: 2027-02-23
+# Approval: owner standing delegation 2026-11-25 (decide and deliver without waiting), see Record comment; owner may revoke
+# Record: 4a5d5fba-8675-4773-bb95-ab05bb41afea
+# Follow-up: VEZHA-224 (kept open): drop this entry when an async-nats release moves to nkeys 0.6 (ed25519-dalek 3, curve25519-dalek >= 5.1.0); review by 2027-02-23.
+RUSTSEC-2026-0620 curve25519-dalek

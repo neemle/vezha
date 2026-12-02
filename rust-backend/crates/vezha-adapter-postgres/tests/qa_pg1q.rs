@@ -245,15 +245,65 @@ struct Count {
     n: i64,
 }
 
-async fn sessions(admin: &mut AsyncPgConnection, database: &str) -> i64 {
-    diesel::sql_query(
-        "SELECT count(*)::bigint AS n FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+/// The sessions of ONE pool of this test, counted on the server (PG2c-1, PG2b QA F-10). The count used to be of EVERY backend of the test's
+/// database (`WHERE datname = $1`), which is more than the pools' own: it also saw the AUTOVACUUM WORKER the server's launcher sends to a
+/// database that has seen a few inserts (`backend_type = 'autovacuum worker'`, `datname` set, a few milliseconds long), so a worker that
+/// came while the 24 callers ran was a "7th connection" (`peak 7` against a ceiling of 6) and one that came or went between two reads was
+/// "something closes the connections": the test failed one run in twelve on a quiet server, with no fault in the pools (proved by the
+/// diagnostic run of TESTING.md: the extra row of every failing sample was a non-client backend). The pool names its sessions
+/// (`application_name` in the connection string, unique to the run) and the count asks for the CLIENT backends of that name only: the
+/// fixture's and the admin's connections, a worker and whatever else the server runs are no longer in it, and the base count is gone.
+const POOL_SESSIONS_SQL: &str = "SELECT count(*)::bigint AS n FROM pg_stat_activity \
+     WHERE datname = $1 AND application_name = $2 AND backend_type = 'client backend' AND pid <> pg_backend_pid()";
+
+async fn pool_sessions(admin: &mut AsyncPgConnection, database: &str, application: &str) -> i64 {
+    diesel::sql_query(POOL_SESSIONS_SQL)
+        .bind::<Text, _>(database)
+        .bind::<Text, _>(application)
+        .get_result::<Count>(admin)
+        .await
+        .unwrap()
+        .n
+}
+
+/// The sessions of the directory pool and of the favourites' pool (by their names), in that order.
+async fn pool_pair(
+    admin: &mut AsyncPgConnection,
+    database: &str,
+    (directory, favorites): (&str, &str),
+) -> (i64, i64) {
+    (
+        pool_sessions(admin, database, directory).await,
+        pool_sessions(admin, database, favorites).await,
     )
-    .bind::<Text, _>(database)
-    .get_result::<Count>(admin)
-    .await
-    .unwrap()
-    .n
+}
+
+/// The pool's configuration with its sessions named `application` (the server's `application_name`).
+fn named_config(db: &FavoritesDb, application: &str, max_size: usize) -> PgConfig {
+    let url = db.url();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    common::config(
+        &format!("{url}{separator}application_name={application}"),
+        max_size,
+    )
+}
+
+/// The count of the pool's sessions is scoped to the test's own pool, by the three things that make it the pool's and nobody else's
+/// (plain: it needs no server). Without the `application_name` the count is the database's again, without the `backend_type` it sees
+/// the autovacuum worker: the flaky test of PG2b QA F-10.
+#[test]
+fn the_count_of_a_pools_sessions_is_scoped_to_its_database_its_name_and_the_client_backends() {
+    for needle in [
+        "datname = $1",
+        "application_name = $2",
+        "backend_type = 'client backend'",
+        "pid <> pg_backend_pid()",
+    ] {
+        assert!(
+            POOL_SESSIONS_SQL.contains(needle),
+            "the count of a pool's sessions lost `{needle}`: {POOL_SESSIONS_SQL}"
+        );
+    }
 }
 
 fn database_name(url: &str) -> String {
@@ -276,28 +326,32 @@ fn new_favorite(user: Uuid, cluster: Uuid, pattern: &str, name: &str) -> NewProc
     }
 }
 
-/// What a set of repositories on ONE pool of four does to the server, counted in `pg_stat_activity`: ten calls in sequence, five of
-/// each repository, hold ONE connection (not one per repository), and a crowd of 24 callers on both never takes it over four (sampled
+/// What a set of repositories on TWO pools (the directory pool of four, the favourites' pool of two: PG2c-1) does to the server, counted in
+/// `pg_stat_activity`: ten calls in sequence, five of each repository, hold ONE connection per pool (two: not one per repository on a
+/// pool of its own, and not one for the two pools), and a crowd of 24 callers on both never takes it over six (four and two, sampled
 /// while the crowd runs); what the crowd opened stays open (no idle timeout in the pool). Returns `(peak, idle after the crowd)`.
-async fn exercise_the_shared_pool(
+async fn exercise_the_two_pools(
     repositories: &Arc<PgRepositories>,
     admin: &mut AsyncPgConnection,
     name: &str,
-    base: i64,
+    (directory, favorites): (&str, &str),
     cluster: Uuid,
-) -> (i64, i64) {
-    // a sequential caller reuses its connection, whichever repository it calls (PG2a: ONE pool for all of them, not one each)
+) -> ((i64, i64), (i64, i64)) {
+    // a sequential caller reuses its connection on each pool (PG2c-1: the clusters on the directory pool, the favourites on theirs)
     for _ in 0..5 {
         repositories.clusters.owner(cluster).await.unwrap();
         repositories.favorites.list(cluster).await.unwrap();
     }
     assert_eq!(
-        sessions(admin, name).await,
-        base + 1,
-        "ten calls in sequence, five of each repository: one connection"
+        (
+            pool_sessions(admin, name, directory).await,
+            pool_sessions(admin, name, favorites).await
+        ),
+        (1, 1),
+        "ten calls in sequence, five of each repository: one connection per pool"
     );
 
-    // a burst of 24 callers on a pool of 4: at most 4, ever (sampled while they run)
+    // a burst of 24 callers on pools of 4 and 2: at most 4 and 2, ever (sampled while they run)
     let mut tasks = Vec::new();
     for _ in 0..24 {
         let repositories = repositories.clone();
@@ -308,34 +362,44 @@ async fn exercise_the_shared_pool(
             }
         }));
     }
-    let mut peak = 0;
+    let mut peak = (0, 0);
     for _ in 0..40 {
-        peak = peak.max(sessions(admin, name).await - base);
+        peak.0 = peak.0.max(pool_sessions(admin, name, directory).await);
+        peak.1 = peak.1.max(pool_sessions(admin, name, favorites).await);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     for t in tasks {
         t.await.unwrap();
     }
-    assert!(peak <= 4, "never over the pool's size: peak {peak}");
-    let after = sessions(admin, name).await - base;
     assert!(
-        (1..=4).contains(&after),
-        "the connections of the burst stay open after it: {after}"
+        peak.0 <= 4 && peak.1 <= 2,
+        "never over the size of each pool (4 and 2): peak {peak:?}"
+    );
+    let after = (
+        pool_sessions(admin, name, directory).await,
+        pool_sessions(admin, name, favorites).await,
+    );
+    assert!(
+        (1..=4).contains(&after.0) && (1..=2).contains(&after.1),
+        "the connections of the burst stay open after it: {after:?}"
     );
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
-        sessions(admin, name).await - base,
+        (
+            pool_sessions(admin, name, directory).await,
+            pool_sessions(admin, name, favorites).await
+        ),
         after,
         "no idle timeout: nothing closes them"
     );
     (peak, after)
 }
 
-/// `connect` opens exactly ONE connection (the start of a process), `lazy` opens none, and both repositories of either constructor
-/// are on ONE pool: a burst never goes over `max_size` for the two together, and every connection the burst opened STAYS open when
-/// it is over (no idle timeout in the pool): a business-api process holds 1..=min(4, in-tree size) connections for ALL its
-/// repositories for its whole life. The checks run on `lazy` (the constructor the production start uses: `open_pg_adapters`) and on
-/// `connect` alike.
+/// `connect` opens exactly ONE connection per pool (two: the start of a process), `lazy` opens none, and the repositories of either
+/// constructor are on TWO pools (PG2c-1: the favourites on one of two, the directory and the access port on one of four): a burst never
+/// goes over the sizes of the two together, and every connection the burst opened STAYS open when it is over (no idle timeout in the
+/// pool): a business-api process holds 2..=min(4 + 2, in-tree sizes) connections for ALL its repositories for its whole life. The
+/// checks run on `lazy` (the constructor the production start uses: `open_pg_adapters`) and on `connect` alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_and_never_exceeds_its_size()
@@ -347,43 +411,67 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
     let fixture = db.fixture().await;
     let user = fixture.user().await;
     let cluster = fixture.cluster(user).await;
-    // the fixture holds its own connection and so does `admin`: the baseline the pools are counted against
-    let base = sessions(&mut admin, &name).await;
+    // the pools name their sessions (unique to this run): the count is of THEIR sessions, not of the database's backends
+    let tag = Uuid::new_v4().simple().to_string();
+    let (directory, favorites) = (
+        format!("f10-directory-{tag}"),
+        format!("f10-favorites-{tag}"),
+    );
+    let pair = (directory.as_str(), favorites.as_str());
 
-    // `lazy`: nothing at construction, then the shared pool's accounting
-    let lazy = Arc::new(PgRepositories::lazy(&db.config(4)).unwrap());
+    // `lazy`: nothing at construction, then the two pools' accounting
+    let lazy = Arc::new(
+        PgRepositories::lazy(
+            &named_config(&db, &directory, 4),
+            &named_config(&db, &favorites, 2),
+        )
+        .unwrap(),
+    );
     assert_eq!(
-        sessions(&mut admin, &name).await,
-        base,
+        pool_pair(&mut admin, &name, pair).await,
+        (0, 0),
         "lazy opens nothing"
     );
     let (lazy_peak, lazy_idle) =
-        exercise_the_shared_pool(&lazy, &mut admin, &name, base, cluster).await;
-    // the pool's connections end with it (the repositories are the only holders)
+        exercise_the_two_pools(&lazy, &mut admin, &name, (&directory, &favorites), cluster).await;
+    // the pools' connections end with them (the repositories are the only holders)
     drop(lazy);
     for _ in 0..50 {
-        if sessions(&mut admin, &name).await == base {
+        if pool_pair(&mut admin, &name, pair).await == (0, 0) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
-        sessions(&mut admin, &name).await,
-        base,
+        pool_pair(&mut admin, &name, pair).await,
+        (0, 0),
         "the connections of the dropped repositories are closed"
     );
 
-    // `connect`: one connection at construction, then the same accounting
-    let connected = Arc::new(PgRepositories::connect(&db.config(4)).await.unwrap());
-    assert_eq!(
-        sessions(&mut admin, &name).await,
-        base + 1,
-        "connect opens exactly one connection"
+    // `connect`: one connection per pool at construction, then the same accounting
+    let connected = Arc::new(
+        PgRepositories::connect(
+            &named_config(&db, &directory, 4),
+            &named_config(&db, &favorites, 2),
+        )
+        .await
+        .unwrap(),
     );
-    let (peak, after) =
-        exercise_the_shared_pool(&connected, &mut admin, &name, base, cluster).await;
+    assert_eq!(
+        pool_pair(&mut admin, &name, pair).await,
+        (1, 1),
+        "connect opens exactly one connection per pool"
+    );
+    let (peak, after) = exercise_the_two_pools(
+        &connected,
+        &mut admin,
+        &name,
+        (&directory, &favorites),
+        cluster,
+    )
+    .await;
     eprintln!(
-        "qa pool accounting: lazy 0 -> peak {lazy_peak}, idle {lazy_idle}; connect 1, peak {peak}, idle after the burst {after}"
+        "qa pool accounting: lazy (0, 0) -> peak {lazy_peak:?}, idle {lazy_idle:?}; connect (1, 1), peak {peak:?}, idle after the burst {after:?}"
     );
 }
 
@@ -457,14 +545,13 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
     config.reconnect_backoff = Duration::ZERO;
     // PG2b (PG2a QA F-4): the repositories are built on their pool by `PgRepositories` only (`PgProcessFavorites::connect` and
     // `::lazy`, which built a pool of their own, are gone)
-    let first = PgRepositories::connect(&config)
-        .await
-        .expect("the first connection fits")
-        .favorites;
+    // (PG2c-1: `connect` opens one connection per pool, two, which a role of ONE does not fit: the first replica takes its one
+    // connection lazily, by its first call, as it always could)
+    let first = PgRepositories::lazy(&config, &config).unwrap().favorites;
     // hold it: a second pool (a second replica) cannot connect
     let held = first.list(Uuid::new_v4()).await;
     assert!(held.is_ok(), "{held:?}");
-    let second = PgRepositories::connect(&config).await;
+    let second = PgRepositories::connect(&config, &config).await;
     let error = second
         .err()
         .expect("the second connection is refused by the role's limit");
@@ -485,7 +572,7 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
         "{text}"
     );
     // through the port: the same error is `Unavailable` (the handler's 503), NOT a 500
-    let lazy = PgRepositories::lazy(&config).unwrap().favorites;
+    let lazy = PgRepositories::lazy(&config, &config).unwrap().favorites;
     // `first` still holds the only connection of the role while it is idle in ITS pool
     let refused = lazy.list(Uuid::new_v4()).await.unwrap_err();
     assert!(refused.is_unavailable(), "{refused:?}");

@@ -152,10 +152,12 @@ async fn the_state_carries_the_adapter_for_the_favourites_port() {
 }
 
 /// VEZHA-35 PG2a: the cluster directory of the state is the adapter too (a typed refusal of the pool with the cause, not `NotWired`),
-/// and it is on the SAME pool as the favourites repository: the pool of a state that never connects is built once, so one
-/// failed connect is told to the caller of the other repository as well (the held-off pool answers both).
+/// and (PG2c-1, the bulkhead) it is on the pool of the ACCESS port and NOT on the favourites': one failed connect is told to the caller
+/// of the access port as well (the held-off pool answers both), while the favourites have a pool of their own, which dials for itself
+/// and says that ITS connect failed. At PG2a / PG2b this test asserted that the favourites were held off too (one pool).
 #[tokio::test]
-async fn the_state_carries_the_adapter_for_the_cluster_directory_on_the_pool_of_the_favourites() {
+async fn the_state_carries_the_adapter_for_the_cluster_directory_on_the_pool_of_the_access_port_and_not_the_favourites()
+ {
     let app = crate::http_harness::TestApp::unconnected().await;
     let error = app
         .state
@@ -168,8 +170,21 @@ async fn the_state_carries_the_adapter_for_the_cluster_directory_on_the_pool_of_
         RepoError::Unavailable(why) => assert!(why.contains("connect"), "{why}"),
         other => panic!("the adapter's refusal, not {other:?}"),
     }
-    // the favourites repository shares the pool: the pool was held off by the failed connect of the call above (3 s), and says so to
-    // this caller too without dialling; a pool of its own would dial for itself and say that the connect failed
+    // the access port shares the pool: it was held off by the failed connect of the call above (3 s), and says so to this caller too
+    // without dialling
+    let shared = app
+        .state
+        .ports
+        .cluster_access
+        .owner(uuid::Uuid::nil())
+        .await
+        .expect_err("nothing listens");
+    match &shared {
+        RepoError::Unavailable(why) => assert!(why.contains("held off"), "{why}"),
+        wrong => panic!("the shared pool's hold-off, not {wrong:?}"),
+    }
+    // the favourites do NOT: their pool is another one, it was never dialled, so it dials for itself and says that the connect failed
+    // (a favourites repository on the directory pool would say "held off")
     let other = app
         .state
         .ports
@@ -178,8 +193,11 @@ async fn the_state_carries_the_adapter_for_the_cluster_directory_on_the_pool_of_
         .await
         .expect_err("nothing listens");
     match &other {
-        RepoError::Unavailable(why) => assert!(why.contains("held off"), "{why}"),
-        wrong => panic!("the shared pool's hold-off, not {wrong:?}"),
+        RepoError::Unavailable(why) => assert!(
+            why.contains("connect") && !why.contains("held off"),
+            "the favourites' own pool dials for itself: {why}"
+        ),
+        wrong => panic!("the favourites' own refusal, not {wrong:?}"),
     }
 }
 

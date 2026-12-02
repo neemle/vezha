@@ -36,7 +36,7 @@ async fn qa_a_dropped_call_leaves_no_connection_in_a_transaction_and_the_pool_se
     let user = fixture.user().await;
     let cluster = fixture.cluster(user).await;
     // a pool of ONE place: the next call is served by whatever the dropped call left in it, or by a replacement
-    let repositories = PgRepositories::lazy(&db.config(1)).unwrap();
+    let repositories = PgRepositories::lazy(&db.config(1), &db.config(1)).unwrap();
     // warm it: one connection
     assert!(
         repositories
@@ -94,9 +94,11 @@ async fn qa_a_dropped_call_leaves_no_connection_in_a_transaction_and_the_pool_se
             .unwrap()
             .is_empty()
     );
+    // (PG2c-1: the favourites are on their own pool; the directory pool was never asked)
     assert!(
-        repositories.pool().stats().size <= 1,
-        "the pool did not grow past its size: {:?}",
+        repositories.favorites_pool().stats().size <= 1 && repositories.pool().stats().size == 0,
+        "the pool did not grow past its size: {:?}, the directory pool was not asked: {:?}",
+        repositories.favorites_pool().stats(),
         repositories.pool().stats()
     );
 }

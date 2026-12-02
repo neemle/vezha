@@ -22,12 +22,15 @@ use std::sync::{Arc, Mutex};
 use axum::http::StatusCode;
 use uuid::Uuid;
 use vezha_application::{ClusterAccess, ClusterDirectory, ClusterOwner, Ports, RepoError};
-use vezha_domain::access::{OwnerStanding, OwnerState, cluster_role_rank};
+use vezha_domain::access::{OwnerState, cluster_role_rank};
 
 use crate::AppState;
 use crate::http::access::{
+    LookupFailure, caller_may_create_cluster_objects, caller_may_mint_otp,
     cluster_hidden_from_caller_db, get_caller_cluster_role_db, get_member_role_db,
-    has_cluster_access_db, require_may_modify_cluster_object_db,
+    has_cluster_access_db, has_cluster_membership_with, lookup_server_cluster,
+    rank_of_a_caller_with_no_role_last, require_may_modify_cluster_object_db,
+    server_role_rank_with, verify_server_access_with,
 };
 use crate::http::auth_support::AuthContext;
 
@@ -41,6 +44,11 @@ struct Facts {
 
 struct Script {
     facts: Mutex<Facts>,
+    /// The cluster of every server (PG2c-1), `CLUSTER` unless a test says otherwise.
+    server: Mutex<Result<Option<Uuid>, RepoError>>,
+    /// Answers of `member_role` that come BEFORE `facts.member`, one per call (PG2c-1: a member row that is there at the membership gate
+    /// and gone when the role is read: the race of PG2b QA F-2 and F-5).
+    member_first: Mutex<std::collections::VecDeque<Result<Option<String>, RepoError>>>,
     calls: Mutex<Vec<&'static str>>,
 }
 
@@ -48,6 +56,8 @@ impl Script {
     fn new(facts: Facts) -> Arc<Script> {
         Arc::new(Script {
             facts: Mutex::new(facts),
+            server: Mutex::new(Ok(Some(CLUSTER))),
+            member_first: Mutex::default(),
             calls: Mutex::new(Vec::new()),
         })
     }
@@ -70,12 +80,20 @@ impl ClusterAccess for Script {
 
     async fn member_role(&self, _cluster: Uuid, _user: Uuid) -> Result<Option<String>, RepoError> {
         self.record("member_role");
+        if let Some(first) = self.member_first.lock().unwrap().pop_front() {
+            return first;
+        }
         self.facts.lock().unwrap().member.clone()
     }
 
     async fn holds_grant(&self, _cluster: Uuid, _user: Uuid) -> Result<bool, RepoError> {
         self.record("holds_grant");
         self.facts.lock().unwrap().grant.clone()
+    }
+
+    async fn server_cluster(&self, _server: Uuid) -> Result<Option<Uuid>, RepoError> {
+        self.record("server_cluster");
+        self.server.lock().unwrap().clone()
     }
 }
 
@@ -98,13 +116,7 @@ const CALLER: Uuid = Uuid::from_u128(0xC0);
 const CLUSTER: Uuid = Uuid::from_u128(0xCC);
 
 fn owner_with(state: OwnerState) -> Result<Option<ClusterOwner>, RepoError> {
-    Ok(Some(ClusterOwner {
-        id: OWNER,
-        standing: OwnerStanding {
-            state,
-            is_admin: false,
-        },
-    }))
+    Ok(Some(ClusterOwner { id: OWNER, state }))
 }
 
 fn facts(owner: Result<Option<ClusterOwner>, RepoError>) -> Facts {
@@ -163,10 +175,7 @@ async fn the_role_ladder_reads_its_facts_in_the_old_order_and_stops_where_the_ol
         let mut f = facts(owner_with(OwnerState::Active));
         f.owner = Ok(Some(ClusterOwner {
             id: CALLER,
-            standing: OwnerStanding {
-                state: OwnerState::Active,
-                is_admin: false,
-            },
+            state: OwnerState::Active,
         }));
         f
     };
@@ -776,4 +785,423 @@ async fn the_owner_read_of_a_membership_change_is_a_500_for_a_cluster_that_vanis
             );
         }
     }
+}
+
+// ---- VEZHA-35 PG2c-1: the membership helper and the server lookups, over the same script ----------------------------------------
+
+const SERVER: Uuid = Uuid::from_u128(0x5E);
+
+/// The ladder of `has_cluster_membership_with`: which reads it makes, in which order, and where it stops. (It was four statements of
+/// the request's connection with an undefined-table fallback; it is the port's three methods now, the hidden-owner read and the owner
+/// read being ONE `owner` call.)
+#[tokio::test]
+async fn the_membership_helper_reads_the_owner_then_the_member_row_then_the_grant_and_stops_where_the_answer_is_known()
+ {
+    let hidden = facts(owner_with(OwnerState::Deleted));
+    let mut hidden_but_member = hidden.clone();
+    hidden_but_member.member = Ok(Some("Admin".into()));
+    let mut member = facts(owner_with(OwnerState::Active));
+    member.member = Ok(Some("Viewer".into()));
+    let mut granted = facts(owner_with(OwnerState::Active));
+    granted.grant = Ok(true);
+    let mut the_caller_owns = facts(owner_with(OwnerState::Active));
+    the_caller_owns.owner = Ok(Some(ClusterOwner {
+        id: CALLER,
+        state: OwnerState::Active,
+    }));
+    // a deleted owner hides the cluster from its own maker too (the rule is the first one)
+    let mut deleted_caller_owns = facts(owner_with(OwnerState::Deleted));
+    deleted_caller_owns.owner = Ok(Some(ClusterOwner {
+        id: CALLER,
+        state: OwnerState::Deleted,
+    }));
+    let mut blocked_owner = facts(owner_with(OwnerState::Blocked));
+    blocked_owner.member = Ok(Some("Viewer".into()));
+    let mut paused_owner = facts(owner_with(OwnerState::PlatformPaused));
+    paused_owner.member = Ok(Some("Viewer".into()));
+    let mut admin_and_deleted_owner = hidden.clone();
+    admin_and_deleted_owner.member = Ok(Some("Viewer".into()));
+    // (name, facts, is_admin, the answer, the reads)
+    type Case = (&'static str, Facts, bool, bool, Vec<&'static str>);
+    let cases: Vec<Case> = vec![
+        (
+            "the caller is the owner",
+            the_caller_owns.clone(),
+            false,
+            true,
+            vec!["owner"],
+        ),
+        (
+            "a platform admin who owns it",
+            the_caller_owns,
+            true,
+            true,
+            vec!["owner"],
+        ),
+        (
+            "a member",
+            member,
+            false,
+            true,
+            vec!["owner", "member_role"],
+        ),
+        (
+            "a grant holder",
+            granted,
+            false,
+            true,
+            vec!["owner", "member_role", "holds_grant"],
+        ),
+        (
+            "a stranger",
+            facts(owner_with(OwnerState::Active)),
+            false,
+            false,
+            vec!["owner", "member_role", "holds_grant"],
+        ),
+        (
+            "a blocked owner hides nothing",
+            blocked_owner,
+            false,
+            true,
+            vec!["owner", "member_role"],
+        ),
+        (
+            "a paused owner hides nothing",
+            paused_owner,
+            false,
+            true,
+            vec!["owner", "member_role"],
+        ),
+        (
+            "a deleted owner hides the cluster from a member",
+            hidden_but_member,
+            false,
+            false,
+            vec!["owner"],
+        ),
+        (
+            "a deleted owner hides it from a stranger",
+            hidden,
+            false,
+            false,
+            vec!["owner"],
+        ),
+        (
+            "a deleted owner hides it from its maker",
+            deleted_caller_owns,
+            false,
+            false,
+            vec!["owner"],
+        ),
+        // a platform admin is not refused by the rule (the gate that lets admins in comes first and reads nothing; asked directly
+        // the helper falls through to the member row, as it did)
+        (
+            "a platform admin and a deleted owner: the rule does not refuse him",
+            admin_and_deleted_owner,
+            true,
+            true,
+            vec!["owner", "member_role"],
+        ),
+        (
+            "a cluster that is not there",
+            facts(Ok(None)),
+            false,
+            false,
+            vec!["owner", "member_role", "holds_grant"],
+        ),
+    ];
+    for (name, f, is_admin, expected, expected_calls) in cases {
+        for mode in [LookupFailure::Deny, LookupFailure::Surface] {
+            let (answer, calls) = over!(f.clone(), |state| {
+                has_cluster_membership_with(&state, CLUSTER, &caller(is_admin), mode).await
+            });
+            assert_eq!(answer.unwrap(), expected, "{name} ({mode:?})");
+            assert_eq!(calls, expected_calls, "{name} ({mode:?})");
+        }
+    }
+}
+
+/// A read that FAILS: `Deny` (the request gates, the upgrade of a tunnel) is "no access" and stops reading; `Surface` (the session
+/// watchdog) gives the failure up so that a tick that could not ask is not read as a revocation: the pool's own 503 for a connection
+/// that could not be had, the fixed 500 `ERR_MEMBERSHIP_LOOKUP_FAILED` for a statement that failed. A failed read is never "access".
+#[tokio::test]
+async fn a_failed_membership_read_is_no_access_for_a_gate_and_the_failure_for_the_watchdog_and_never_access()
+ {
+    let classes: Vec<(RepoError, bool)> = vec![
+        (RepoError::Unavailable("pool full".into()), true),
+        (RepoError::Overloaded, true),
+        (RepoError::LockNotAvailable, true),
+        (RepoError::Retryable, true),
+        (RepoError::Timeout, false),
+        (RepoError::ConnectionLost, false),
+        (RepoError::Internal("sqlstate 42703".into()), false),
+    ];
+    #[derive(Clone, Copy, Debug)]
+    enum Read {
+        Owner,
+        Member,
+        Grant,
+    }
+    for (error, pool_refusal) in classes {
+        for read in [Read::Owner, Read::Member, Read::Grant] {
+            // the facts that WOULD let the caller in, if the read had answered: a member and a grant holder behind a failed owner
+            // read, a grant holder behind a failed member read (a read that fails open would be `true`)
+            let mut f = facts(owner_with(OwnerState::Active));
+            let expected_reads: Vec<&str> = match read {
+                Read::Owner => {
+                    f.owner = Err(error.clone());
+                    f.member = Ok(Some("Admin".into()));
+                    f.grant = Ok(true);
+                    vec!["owner"]
+                }
+                Read::Member => {
+                    f.member = Err(error.clone());
+                    f.grant = Ok(true);
+                    vec!["owner", "member_role"]
+                }
+                Read::Grant => {
+                    f.grant = Err(error.clone());
+                    vec!["owner", "member_role", "holds_grant"]
+                }
+            };
+            let (denied, calls) = over!(f.clone(), |state| {
+                has_cluster_membership_with(&state, CLUSTER, &caller(false), LookupFailure::Deny)
+                    .await
+            });
+            assert!(!denied.unwrap(), "{read:?} {error:?} under Deny: no access");
+            assert_eq!(
+                calls, expected_reads,
+                "{read:?} {error:?} under Deny stops at the failure"
+            );
+            let (surfaced, _) = over!(f, |state| {
+                has_cluster_membership_with(&state, CLUSTER, &caller(false), LookupFailure::Surface)
+                    .await
+            });
+            let refusal =
+                surfaced.expect_err(&format!("{read:?} {error:?} under Surface: the failure"));
+            if pool_refusal {
+                assert_eq!(
+                    refusal.status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{read:?} {error:?}"
+                );
+                assert_eq!(refusal.code, 0x0009_0001, "{read:?} {error:?}");
+            } else {
+                assert_eq!(
+                    refusal.status,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "{read:?} {error:?}"
+                );
+                assert_eq!(
+                    refusal.code,
+                    crate::codes::ERR_MEMBERSHIP_LOOKUP_FAILED,
+                    "{read:?} {error:?}"
+                );
+                assert_eq!(refusal.message, "database error");
+            }
+            assert!(
+                !format!("{refusal:?}").contains("42703"),
+                "the SQLSTATE stays in the log"
+            );
+        }
+    }
+}
+
+/// The cluster of a server: found, not found (the 404 of every server route), a path that names another cluster (the same 404), and a
+/// failed read (the pool's 503 for the classes of the wire table, the fixed 500 `0x00030023` for the others).
+#[tokio::test]
+async fn the_server_lookup_is_the_cluster_of_the_row_or_the_routes_404_and_a_failed_read_is_never_a_cluster()
+ {
+    let ask = |path: Option<String>, server: Result<Option<Uuid>, RepoError>| async move {
+        let script = Script::new(facts(owner_with(OwnerState::Active)));
+        *script.server.lock().unwrap() = server;
+        let state = state_over(script.clone()).await;
+        let answer = lookup_server_cluster(&state, SERVER, path.as_deref()).await;
+        (answer, script.calls())
+    };
+    let (answer, calls) = ask(None, Ok(Some(CLUSTER))).await;
+    assert_eq!(answer.unwrap(), CLUSTER);
+    assert_eq!(calls, vec!["server_cluster"]);
+    let (answer, _) = ask(Some(CLUSTER.to_string()), Ok(Some(CLUSTER))).await;
+    assert_eq!(
+        answer.unwrap(),
+        CLUSTER,
+        "the path names the server's own cluster"
+    );
+    for other in [
+        Uuid::from_u128(0xBB).to_string(),
+        "not-a-uuid".to_string(),
+        String::new(),
+    ] {
+        let (answer, _) = ask(Some(other.clone()), Ok(Some(CLUSTER))).await;
+        let refused = answer.expect_err(&format!(
+            "path {other:?}: another cluster's server is not found"
+        ));
+        assert_eq!(
+            (refused.status, refused.code, refused.message.as_str()),
+            (
+                StatusCode::NOT_FOUND,
+                crate::codes::ERR_SERVER_NOT_FOUND,
+                "Server not found"
+            ),
+            "path {other:?}"
+        );
+    }
+    let (answer, _) = ask(None, Ok(None)).await;
+    let refused = answer.expect_err("no such server");
+    assert_eq!(
+        (refused.status, refused.code, refused.message.as_str()),
+        (
+            StatusCode::NOT_FOUND,
+            crate::codes::ERR_SERVER_NOT_FOUND,
+            "Server not found"
+        )
+    );
+    // a failed read
+    for (error, status, code, retry_after) in [
+        (
+            RepoError::Unavailable("pool full".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(5),
+        ),
+        (
+            RepoError::LockNotAvailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(5),
+        ),
+        (
+            RepoError::Retryable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            0x0009_0001,
+            Some(1),
+        ),
+        (
+            RepoError::Timeout,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            0x0003_0023,
+            None,
+        ),
+        (
+            RepoError::ConnectionLost,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            0x0003_0023,
+            None,
+        ),
+        (
+            RepoError::Internal("sqlstate 42703".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            0x0003_0023,
+            None,
+        ),
+    ] {
+        let (answer, _) = ask(None, Err(error.clone())).await;
+        let refused = answer.expect_err("a failed read");
+        assert_eq!(
+            (refused.status, refused.code, refused.retry_after_secs()),
+            (status, code, retry_after),
+            "{error:?}"
+        );
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            assert_eq!(refused.message, "database error", "{error:?}");
+        }
+        assert!(!format!("{refused:?}").contains("42703"));
+    }
+}
+
+/// PG2b QA F-5 (the plant `unwrap_or(1)` of `server_role_rank_with` survived 72 tests): a caller with NO role ranks LAST, never as an
+/// Owner. Reachable only in the race of F-2 (the member row is there at the membership gate and gone when the role is read), which
+/// this test makes by script: the first `member_role` answers `Viewer`, the next ones nothing.
+#[tokio::test]
+async fn a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_last() {
+    assert_eq!(rank_of_a_caller_with_no_role_last(None), u8::MAX);
+    assert_eq!(rank_of_a_caller_with_no_role_last(Some(2)), 2);
+    let script = Script::new(facts(owner_with(OwnerState::Active)));
+    script
+        .member_first
+        .lock()
+        .unwrap()
+        .push_back(Ok(Some("Viewer".into())));
+    let state = state_over(script.clone()).await;
+    let (cluster, rank) =
+        server_role_rank_with(&state, SERVER, &caller(false), LookupFailure::Deny)
+            .await
+            .expect("the gate let the caller in");
+    assert_eq!(cluster, CLUSTER);
+    assert_eq!(
+        rank,
+        u8::MAX,
+        "no role: the last rank, which no gate admits"
+    );
+    assert!(rank > cluster_role_rank("Admin") && rank > cluster_role_rank("Owner"));
+    assert_eq!(
+        script.calls(),
+        // the server's cluster, the gate (the owner, the member row: found), then the role ladder (the owner, the member row: gone,
+        // the grant: none)
+        vec![
+            "server_cluster",
+            "owner",
+            "member_role",
+            "owner",
+            "member_role",
+            "holds_grant"
+        ]
+    );
+    // the same caller with the row in place ranks as its role
+    let script = Script::new({
+        let mut f = facts(owner_with(OwnerState::Active));
+        f.member = Ok(Some("Manager".into()));
+        f
+    });
+    let state = state_over(script).await;
+    let (_, rank) = server_role_rank_with(&state, SERVER, &caller(false), LookupFailure::Deny)
+        .await
+        .unwrap();
+    assert_eq!(rank, cluster_role_rank("Manager"));
+    // the gate itself answers what the membership says: an outsider is the 403 of every server route, a platform admin reads no
+    // membership
+    let script = Script::new(facts(owner_with(OwnerState::Active)));
+    let state = state_over(script).await;
+    let refused = verify_server_access_with(&state, SERVER, &caller(false), LookupFailure::Deny)
+        .await
+        .expect_err("an outsider");
+    assert_eq!(
+        (refused.status, refused.code),
+        (
+            StatusCode::FORBIDDEN,
+            crate::http::access::ERR_NO_ACCESS_TO_SERVER
+        )
+    );
+    let script = Script::new(facts(owner_with(OwnerState::Active)));
+    let state = state_over(script.clone()).await;
+    assert_eq!(
+        verify_server_access_with(&state, SERVER, &caller(true), LookupFailure::Deny)
+            .await
+            .unwrap(),
+        CLUSTER
+    );
+    assert_eq!(
+        script.calls(),
+        vec!["server_cluster"],
+        "a platform admin reads the server's cluster and nothing else"
+    );
+}
+
+/// PG2b QA F-5 (the plant `unwrap_or(1)` of `server_role_rank_with` survived 72 tests): a caller the role ladder found NO role for ranks
+/// LAST, which no gate admits, never as an Owner. (The race that reaches it, a member row removed between the membership gate and the
+/// role read, is scripted in `a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_last` once the gate reads through the
+/// port; this pins the rule and its two sister predicates.)
+#[test]
+fn a_caller_with_no_role_ranks_last_and_passes_no_gate() {
+    assert_eq!(rank_of_a_caller_with_no_role_last(None), u8::MAX);
+    for rank in [1u8, 2, 3, 4] {
+        assert_eq!(rank_of_a_caller_with_no_role_last(Some(rank)), rank);
+    }
+    assert!(rank_of_a_caller_with_no_role_last(None) > cluster_role_rank("Viewer"));
+    assert!(!caller_may_mint_otp(None));
+    assert!(!caller_may_create_cluster_objects(None));
+    assert!(caller_may_mint_otp(rank("Admin")));
+    assert!(caller_may_create_cluster_objects(rank("Manager")));
 }

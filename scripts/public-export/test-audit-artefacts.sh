@@ -429,7 +429,9 @@ copy_tree() { # copy_tree DEST: the files the checks read
 # planted NAME EXPECTED-REGEX MUTATION-FUNCTION: break one thing in a scratch copy; the check must go red
 # and one message must match EXPECTED-REGEX
 planted() {
-  local name=$1 want=$2 mut=$3 d="$tmp/plant-$RANDOM"
+  local name=$1 want=$2 mut=$3 d
+  # a counter, never $RANDOM: a collision would plant the next defect in the copy of an earlier case
+  plant_n=$((${plant_n:-0} + 1)); d="$tmp/plant-$plant_n"
   copy_tree "$d"
   idrepo=$idrepo_default
   "$mut" "$d"

@@ -28,10 +28,10 @@ jobs:
     name: Backend tests (unit + integration)
     runs-on: ubuntu-latest
     # The scripts bound each test tier themselves (VEZHA_CI_PLAIN_TIMEOUT / VEZHA_CI_DB_TIMEOUT,
-    # 20 min for the plain tier, 40 min for the database tier (it passed 1100 tests and takes
-    # ~22 min on a hosted runner), each with a clear message); the step limits below sit just
-    # above those bounds and the job limit above all of them.
-    timeout-minutes: 75
+    # 20 min for the plain tier, 65 min for the database tier (2071 tests: 2078 s on the first full
+    # hosted run, and the old 40 min bound timed out on the second), each with a clear message); the
+    # step limits below sit just above those bounds and the job limit above all of them.
+    timeout-minutes: 110
     env:
       # One place for the disposable Postgres: start-postgres.sh publishes PG_PORT on 127.0.0.1
       # and names the container PG_CONTAINER (unique per run and attempt); the wait, the test
@@ -75,7 +75,7 @@ jobs:
         run: bash scripts/ci/wait-for-tcp.sh 127.0.0.1 "$PG_PORT" 60 --postgres
 
       - name: Integration tests (database tier)
-        timeout-minutes: 45
+        timeout-minutes: 70
         env:
           VEZHA_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ env.PG_PORT }}/postgres
         run: bash scripts/ci/backend-tests.sh db
@@ -205,6 +205,16 @@ jobs:
       - name: SMTP adapter dependency guard self-test
         timeout-minutes: 5
         run: bash scripts/ci/test-adapter-smtp-deps.sh
+
+      # VEZHA-208 S0: the self-test of the host agent's ports-and-adapters guard (planted violations of ports/, adapters/, grpc/stream.rs,
+      # sampling.rs and wire.rs; check-ci-guards.sh item 14 holds the line, item 15 the step). 233 cases (S1 added 91 and its QA round 16; the
+      # guard also got a shell-regex matcher instead of a grep per check, which halved its cost) measured 183 CPU seconds (user 113 + sys 70,
+      # 2 min 21 s wall) in a container on a volume (rust-backend/TESTING.md, `## VEZHA-208 S1 QA and TL review`; 237 CPU seconds for 217
+      # cases on a loaded builder in `## VEZHA-208 S1`), so 15 minutes is 4.9x the CPU time, above the 3x rule (it was 5 minutes for the 126
+      # cases of S0: 86 CPU seconds). At about 400 cases split the self-test by rule with AGENT_PORTS_FILTER, one step each, as the backend does.
+      - name: Agent ports dependency guard self-test
+        timeout-minutes: 15
+        run: bash scripts/ci/test-agent-ports.sh
 
       # VEZHA-208 S7a: the self-test of the HTTP notification adapter's dependency and safety guard (167 planted cases; item 15 of check-ci-guards.sh
       # holds the step). 8 minutes: the 167 cases measured 103 CPU seconds (user 64 + sys 39, 114 s wall) on a loaded builder (rust-backend/TESTING.md,
