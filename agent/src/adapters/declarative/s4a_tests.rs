@@ -2021,6 +2021,57 @@ fn s4a_probe_statsd_flood() {
     }
 }
 
+/// `cargo test s4a_probe_hung_system_resolver -- --ignored --nocapture`, with `/etc/resolv.conf` naming a resolver
+/// that reads and never answers (a UDP socket on 127.0.0.1:53 that is only read): the S2 QA F-8 measurement. The
+/// OLD way is written out here (the client does its own lookup and the runtime is dropped, which waits for the
+/// lookup thread: what `net::get` did); the NEW way is `net::get_with`.
+#[test]
+#[ignore = "a probe: needs a resolver that never answers"]
+fn s4a_probe_hung_system_resolver() {
+    let url = reqwest::Url::parse("http://hung-resolver-probe.invalid:9/x").unwrap();
+    let t = Instant::now();
+    let new_result = net::get_with(
+        &Request {
+            url: &url,
+            auth: None,
+            timeout: Duration::from_secs(1),
+            max_bytes: 1024,
+            insecure: false,
+            want_cert: false,
+            read_body: true,
+            accept: "*/*",
+        },
+        &Lookups::system(),
+    )
+    .map(|_| ());
+    let new_elapsed = t.elapsed();
+    let t = Instant::now();
+    let old_result = {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .connect_timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let r = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), client.get(url.clone()).send())
+                .await
+                .is_err()
+        });
+        drop(runtime);
+        r
+    };
+    println!(
+        "S4A-HUNG-RESOLVER timeout 1 s: the old way came back after {:.2} s (timed out: {old_result}), the new way after {:.2} s ({new_result:?})",
+        t.elapsed().as_secs_f64(),
+        new_elapsed.as_secs_f64()
+    );
+}
+
 /// `cargo test s4a_probe_text_cost -- --ignored --nocapture`: what mapping a page costs, per answer, for each
 /// catalog definition (the sample answers; a release build for the real numbers).
 #[test]
