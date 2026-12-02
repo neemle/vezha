@@ -191,9 +191,7 @@ fn qa_a_key_file_as_a_secret_manager_writes_it_loads_and_one_spelling_of_a_key_i
         assert!(KeyRing::parse(&text).is_ok(), "{text:?}");
     }
     // a byte-order mark makes the id invalid (a named error with the entry's position, no text of the file)
-    let error = KeyRing::parse(&format!("\u{feff}{plain}"))
-        .err()
-        .expect("refused");
+    let error = KeyRing::parse(&format!("\u{feff}{plain}")).expect_err("refused");
     assert_eq!(error.kind, KeyConfigErrorKind::BadKeyId);
     assert_eq!(error.entry, Some(1));
     assert!(!format!("{error}").contains(&STANDARD.encode(key)));
@@ -224,7 +222,7 @@ fn qa_a_key_file_as_a_secret_manager_writes_it_loads_and_one_spelling_of_a_key_i
     }
     // the all-zero key and a pattern key are refused by name, never by value
     for weak in [[0u8; 32], [0xffu8; 32], [7u8; 32]] {
-        let error = KeyRing::parse(&ring_text("k1", &weak)).err().expect("weak");
+        let error = KeyRing::parse(&ring_text("k1", &weak)).expect_err("weak");
         assert_eq!(error.kind, KeyConfigErrorKind::WeakKey);
         assert!(!format!("{error} {error:?}").contains(&STANDARD.encode(weak)));
     }
@@ -243,9 +241,7 @@ fn qa_a_key_id_has_at_most_sixteen_characters_in_the_ring_and_in_the_envelope() 
     assert_eq!((sixteen.len(), seventeen.len()), (16, 17));
     let ring = KeyRing::parse(&ring_text(sixteen, &key)).expect("a 16-character id is fine");
     assert_eq!(ring.primary_key_id(), sixteen);
-    let error = KeyRing::parse(&ring_text(seventeen, &key))
-        .err()
-        .expect("17 characters are not");
+    let error = KeyRing::parse(&ring_text(seventeen, &key)).expect_err("17 characters are not");
     assert_eq!(error.kind, KeyConfigErrorKind::BadKeyId);
     let sealed = AesGcmCipher::new(ring).seal(CONTEXT, "v").unwrap();
     assert_eq!(crate::envelope_key_id(&sealed), Some(sixteen));
