@@ -748,9 +748,13 @@ async fn reconnect_case(id: &str, cut: bool, down_ms: u64) -> String {
     let mut answers = String::new();
     let mut slowest = Duration::ZERO;
     let mut first_ok_after_return = None;
-    let began = std::time::Instant::now();
+    // (VEZHA-35 PG2c-1b, PG2c-1 QA F-9: the clock of this case is the RUNTIME's, which the test pauses. A read that waits for the
+    // manager's backoff or for a retry sleeps on a timer, and with the clock paused a sleeping runtime jumps to it, so the read
+    // takes exactly that long here; a read that does not wait takes no time at all, on any host. The old measure was the wall clock,
+    // with buckets of 300 and 900 ms, which a loaded host crossed with no backoff anywhere.)
+    let began = tokio::time::Instant::now();
     for _ in 0..32 {
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let got = bound(crate::read_telemetry_from_redis(&cache, server))
             .await
             .flatten();
@@ -1038,11 +1042,13 @@ async fn qa_o2b_diff_the_call_sites_against_the_old_transcript() {
     );
 }
 
-/// The reconnect, in real time (the old transcript of these four, for the record: `X.healthy` SSSS...; `X.cut-server-stays-up` `-SSS...`;
+/// The reconnect, on the runtime's PAUSED clock (VEZHA-35 PG2c-1b: the sockets are real and the sleeps are virtual, so the cadence of the reads,
+/// the length of the outage and the wait of a read for a backoff are exact, not a race with the host's load; the old transcript of these
+/// four, for the record: `X.healthy` SSSS...; `X.cut-server-stays-up` `-SSS...`;
 /// `X.cut-and-down-1200ms` `-SSS...` (the first read waited for the client's retry); `X.cut-and-down-4s` twenty `-`: not usable within 5 s,
 /// 118 s in the dev's measurement). What the tip must do: ONE failed read after a cut, a refused port fails at once, and the first read after
 /// the port answers again is a sample.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_call_after_the_return()
  {
     let healthy = reconnect_case("X.healthy", false, 0).await;
@@ -1072,8 +1078,10 @@ async fn qa_o2b_diff_the_reconnect_after_a_cut_is_one_failed_call_and_the_first_
             a[failed..].chars().all(|c| c == 'S'),
             "no failed read after the first sample: {line}"
         );
+        // (on the paused clock a read that did not wait for a backoff took no time: the first bucket; it was "<300ms or <900ms" of wall
+        // clock, which a loaded host crossed)
         assert!(
-            line.contains("slowest=<300ms") || line.contains("slowest=<900ms"),
+            line.contains("slowest=<300ms"),
             "no read waits for the manager's backoff: {line}"
         );
     }
