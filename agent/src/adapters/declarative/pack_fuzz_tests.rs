@@ -416,6 +416,10 @@ fn mutated_definitions_in_a_signed_pack_never_carry_a_key_outside_the_schema() {
             .to_string();
         let mut bytes = seed_text.into_bytes();
         for _ in 0..1 + rng.below(3) {
+            // (found by the 20 000-case run: a truncation to one byte and a removal leave nothing to mutate)
+            if bytes.is_empty() {
+                break;
+            }
             match rng.below(5) {
                 0 => {
                     let at = rng.below(bytes.len());
