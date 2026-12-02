@@ -14,7 +14,7 @@ name = "DNS lookup check"
 category = "synthetic monitoring"
 interval_secs = 30
 timeout_secs = 5
-series_budget = 64
+series_budget = 96   # 3 metrics x the probe's 32 targets
 
 [source]
 kind = "probe"

@@ -50,9 +50,9 @@ expr = "apache_sent_kilobytes_total"
 description = "Data sent to clients."
 
 [metrics.cpu_load]
-unit = "ratio"
+unit = "%"
 expr = "apache_cpuload"
-description = "The server's own CPU load as mod_status reports it."
+description = "The server's own CPU load, in percent, as mod_status reports it (needs ExtendedStatus On, like the request and uptime counters)."
 
 [metrics.uptime_seconds]
 unit = "s"

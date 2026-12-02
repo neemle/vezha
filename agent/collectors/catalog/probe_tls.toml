@@ -16,7 +16,7 @@ name = "TLS certificate expiry"
 category = "synthetic monitoring"
 interval_secs = 3600
 timeout_secs = 10
-series_budget = 64
+series_budget = 96   # 3 metrics x the probe's 32 targets
 
 [source]
 kind = "probe"

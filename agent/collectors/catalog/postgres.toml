@@ -126,7 +126,7 @@ id = "deadlocks"
 metric = "deadlocks_per_s"
 op = "gt"
 threshold = 0
-for_secs = 300
+for_secs = 0
 severity = "warning"
 summary = "PostgreSQL is detecting deadlocks."
 

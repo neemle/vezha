@@ -165,23 +165,27 @@ haproxy_frontend_bytes_in_total{proxy=\"www\"} 1e+06
 haproxy_frontend_bytes_out_total{proxy=\"www\"} 5e+07
 # TYPE haproxy_backend_current_sessions gauge
 haproxy_backend_current_sessions{proxy=\"app\"} 7
-# TYPE haproxy_backend_up gauge
-haproxy_backend_up{proxy=\"app\"} 1
+# TYPE haproxy_backend_status gauge
+haproxy_backend_status{proxy=\"app\",state=\"UP\"} 1
+haproxy_backend_status{proxy=\"app\",state=\"DOWN\"} 0
 # TYPE haproxy_backend_http_responses_total counter
 haproxy_backend_http_responses_total{proxy=\"app\",code=\"2xx\"} 800
 haproxy_backend_http_responses_total{proxy=\"app\",code=\"5xx\"} 2
-# TYPE haproxy_server_up gauge
-haproxy_server_up{proxy=\"app\",server=\"app1\"} 1
-haproxy_server_up{proxy=\"app\",server=\"app2\"} 0
+# TYPE haproxy_server_status gauge
+haproxy_server_status{proxy=\"app\",server=\"app1\",state=\"UP\"} 1
+haproxy_server_status{proxy=\"app\",server=\"app2\",state=\"UP\"} 0
+haproxy_server_status{proxy=\"app\",server=\"app2\",state=\"DOWN\"} 1
 # TYPE haproxy_server_check_failures_total counter
 haproxy_server_check_failures_total{proxy=\"app\",server=\"app2\"} 4
 ",
         expect: &[
             ("frontend_sessions", "proxy=www", Some(12.0)),
             ("backend_sessions", "proxy=app", Some(7.0)),
-            ("backend_up", "proxy=app", Some(1.0)),
-            ("server_up", "proxy=app,server=app1", Some(1.0)),
-            ("server_up", "proxy=app,server=app2", Some(0.0)),
+            ("backend_status", "proxy=app,state=UP", Some(1.0)),
+            ("backend_status", "proxy=app,state=DOWN", Some(0.0)),
+            ("server_status", "proxy=app,server=app1,state=UP", Some(1.0)),
+            ("server_status", "proxy=app,server=app2,state=UP", Some(0.0)),
+            ("server_status", "proxy=app,server=app2,state=DOWN", Some(1.0)),
             ("frontend_requests_per_s", "proxy=www", None),
             ("frontend_bytes_in_per_s", "proxy=www", None),
             ("frontend_bytes_out_per_s", "proxy=www", None),
@@ -492,8 +496,8 @@ redis_uptime_in_seconds 86400
 # TYPE traefik_entrypoint_requests_total counter
 traefik_entrypoint_requests_total{code=\"200\",entrypoint=\"web\",method=\"GET\",protocol=\"http\"} 100
 traefik_entrypoint_requests_total{code=\"500\",entrypoint=\"web\",method=\"GET\",protocol=\"http\"} 1
-# TYPE traefik_entrypoint_open_connections gauge
-traefik_entrypoint_open_connections{entrypoint=\"web\",method=\"GET\",protocol=\"http\"} 3
+# TYPE traefik_open_connections gauge
+traefik_open_connections{entrypoint=\"web\",protocol=\"TCP\"} 3
 # TYPE traefik_service_requests_total counter
 traefik_service_requests_total{code=\"200\",method=\"GET\",protocol=\"http\",service=\"app@docker\"} 99
 # TYPE traefik_config_reloads_total counter
@@ -502,7 +506,7 @@ traefik_config_reloads_total 4
 traefik_config_last_reload_success 1.7e+09
 ",
         expect: &[
-            ("open_connections", "entrypoint=web", Some(3.0)),
+            ("open_connections", "entrypoint=web,protocol=TCP", Some(3.0)),
             ("config_last_reload_success", "", Some(1.7e9)),
             ("requests_per_s", "code=200,entrypoint=web", None),
             ("requests_per_s", "code=500,entrypoint=web", None),

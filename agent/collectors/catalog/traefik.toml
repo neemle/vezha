@@ -1,7 +1,9 @@
 # Built-in catalog definition (VEZHA-208 S3): the Traefik proxy, through its own Prometheus endpoint.
 #
 # Source (public documentation): Traefik's metrics, the Prometheus provider
-#   https://doc.traefik.io/traefik/observe/metrics/overview/
+#   https://doc.traefik.io/traefik/v3.0/observability/metrics/overview/
+# (Traefik v3 names the open-connections gauge `traefik_open_connections`, with the labels `entrypoint` and
+# `protocol`; v2's `traefik_entrypoint_open_connections` is not read.)
 # Traefik serves Prometheus text on an entry point of its own (the documentation's example uses `:8082`), with
 # `metrics.prometheus` switched on in its static configuration.
 #
@@ -28,8 +30,8 @@ labels = ["entrypoint", "code"]
 
 [metrics.open_connections]
 unit = "connections"
-expr = "traefik_entrypoint_open_connections"
-labels = ["entrypoint"]
+expr = "traefik_open_connections"
+labels = ["entrypoint", "protocol"]
 
 [metrics.service_requests_per_s]
 unit = "requests/s"

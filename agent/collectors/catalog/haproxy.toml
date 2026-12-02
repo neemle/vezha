@@ -50,11 +50,11 @@ unit = "sessions"
 expr = "haproxy_backend_current_sessions"
 labels = ["proxy"]
 
-[metrics.backend_up]
+[metrics.backend_status]
 unit = "boolean"
-expr = "haproxy_backend_up"
-labels = ["proxy"]
-description = "1 when the backend has at least one server up."
+expr = "haproxy_backend_status"
+labels = ["proxy", "state"]
+description = "1 for the state the backend is in (one series per proxy and state, e.g. state UP or DOWN)."
 
 [metrics.backend_responses_per_s]
 unit = "responses/s"
@@ -62,10 +62,11 @@ kind = "rate"
 expr = "haproxy_backend_http_responses_total"
 labels = ["proxy", "code"]
 
-[metrics.server_up]
+[metrics.server_status]
 unit = "boolean"
-expr = "haproxy_server_up"
-labels = ["proxy", "server"]
+expr = "haproxy_server_status"
+labels = ["proxy", "server", "state"]
+description = "1 for the state the server is in (one series per proxy, server and state)."
 
 [metrics.server_check_failures_per_s]
 unit = "failures/s"
@@ -88,13 +89,13 @@ unit = "responses/s"
 style = "stacked"
 
 [[hints.alerts]]
-id = "backend_down"
-metric = "backend_up"
-op = "lt"
-threshold = 1
-for_secs = 60
-severity = "critical"
-summary = "A HAProxy backend has no server up."
+id = "server_checks_failing"
+metric = "server_check_failures_per_s"
+op = "gt"
+threshold = 0
+for_secs = 300
+severity = "warning"
+summary = "HAProxy health checks of a server keep failing."
 
 [discovery]
 ports = [8404]
