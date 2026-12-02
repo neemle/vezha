@@ -17,6 +17,17 @@
 //! local administrator's action that no network input can cause. A `state.toml` that is not readable
 //! fails closed: nothing is installed or loaded until it is fixed.
 //!
+//! THE VERSION FLOOR. Under the counter sits the BUILD's floor (the `floor` line of `pack-keys.txt`, judged by
+//! `verify_pack`): a pack below it is refused on every path (install and load) whatever `state.toml` says or
+//! does not say, so deleting the state file (or a fresh install) reopens the door only down to the floor.
+//!
+//! WHO MAY WRITE HERE (VEZHA-208 S3 QA F-12). The directory (`packs/`) and the drop-box (`incoming/`) are
+//! refused when everyone can write to them or when they belong to neither root nor the user the agent runs
+//! as; a pack file (the active pack, `state.toml`, a file of the drop-box) is refused when everyone can write
+//! to it or it belongs to neither. `packs/` is made private (mode 0700) by the agent. Refusing is loud (one
+//! error line with a fixed sentence) and reads nothing: no pack is installed or loaded from such a place.
+//! Unix only: on Windows the directory keeps the access list it inherits, as `agent.toml` does.
+//!
 //! ATOMIC REPLACE. Each file is written to a private temporary file in the same directory (created new,
 //! flushed) and renamed over its name; the pack first, the state second. A crash between the two leaves
 //! the new pack with the old counter, which the next load repairs (it records the higher version); it
@@ -75,6 +86,95 @@ struct State {
 
 pub struct PackStore {
     dir: PathBuf,
+    trust: Trust,
+}
+
+/// Who may own what the store reads: root and the user the agent runs as (the module documentation).
+#[derive(Debug, Clone, Copy)]
+pub struct Trust {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    euid: u32,
+}
+
+impl Trust {
+    /// The user this process runs as.
+    pub fn current() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                euid: nix::unistd::geteuid().as_raw(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { euid: 0 }
+        }
+    }
+
+    /// A trust of another user (the tests judge a file that belongs to somebody else).
+    #[cfg(test)]
+    pub fn of_user(euid: u32) -> Self {
+        Self { euid }
+    }
+}
+
+/// Root and the agent's own user may own a pack, a pack file and the pack directory.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn owner_is_trusted(owner: u32, trust: Trust) -> bool {
+    owner == 0 || owner == trust.euid
+}
+
+/// Can anybody (the `other` class) write to something with this mode?
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn writable_by_everyone(mode: u32) -> bool {
+    mode & 0o002 != 0
+}
+
+/// What a directory or a file is judged as, so that the refusal says which one it was.
+#[derive(Clone, Copy)]
+enum Place {
+    PackDir,
+    DropBox,
+    File,
+}
+
+#[cfg(unix)]
+fn judge(meta: &std::fs::Metadata, place: Place, trust: Trust) -> Result<(), PackError> {
+    use std::os::unix::fs::MetadataExt;
+    if writable_by_everyone(meta.mode()) {
+        return Err(PackError::Unsafe(match place {
+            Place::PackDir => {
+                "the pack directory is writable by everyone: no pack is read, installed or loaded"
+            }
+            Place::DropBox => {
+                "the pack drop-box (incoming/) is writable by everyone: nothing is installed from it"
+            }
+            Place::File => "a pack file is writable by everyone and is refused",
+        }));
+    }
+    if !owner_is_trusted(meta.uid(), trust) {
+        return Err(PackError::Unsafe(match place {
+            Place::PackDir => "the pack directory belongs to neither root nor the agent's user: no pack is read, installed or loaded",
+            Place::DropBox => "the pack drop-box (incoming/) belongs to neither root nor the agent's user: nothing is installed from it",
+            Place::File => "a pack file belongs to neither root nor the agent's user and is refused",
+        }));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn judge(_meta: &std::fs::Metadata, _place: Place, _trust: Trust) -> Result<(), PackError> {
+    Ok(())
+}
+
+/// The directory at `path`, judged (following a link, as the rest of the loader does); a directory that is
+/// not there is nothing to judge.
+fn check_place(path: &Path, place: Place, trust: Trust) -> Result<(), PackError> {
+    match std::fs::metadata(path) {
+        Ok(meta) => judge(&meta, place, trust),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(PackError::Io("the file cannot be read")),
+    }
 }
 
 /// `O_NOFOLLOW` on a link fails with `ELOOP`.
@@ -89,7 +189,7 @@ fn is_link_refusal(_e: &std::io::Error) -> bool {
 }
 
 /// A regular file (not a link, not a pipe) of at most `max` bytes, read whole.
-fn read_regular(path: &Path, max: u64) -> Result<Vec<u8>, PackError> {
+fn read_regular(path: &Path, max: u64, trust: Trust) -> Result<Vec<u8>, PackError> {
     // The type is judged on the OPEN file (fstat), not on a path that can change between a check and the
     // open (VEZHA-208 S3 QA F-6): on Unix the open does not follow a link (`O_NOFOLLOW`) and does not
     // block on a FIFO swapped in at that name (`O_NONBLOCK`), which would hold the loader for ever.
@@ -123,6 +223,8 @@ fn read_regular(path: &Path, max: u64) -> Result<Vec<u8>, PackError> {
     if !meta.is_file() {
         return Err(PackError::Io("the file is not a regular file"));
     }
+    // who owns it and who can write to it: judged on the OPEN file, like its type
+    judge(&meta, Place::File, trust)?;
     if meta.len() > max {
         return Err(PackError::TooLarge);
     }
@@ -144,7 +246,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PackError> {
 
 impl PackStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            trust: Trust::current(),
+        }
+    }
+
+    /// A store that judges owners as `trust` does (the tests give another user's).
+    #[cfg(test)]
+    pub fn with_trust(dir: PathBuf, trust: Trust) -> Self {
+        Self { dir, trust }
     }
 
     #[cfg(test)]
@@ -152,10 +263,37 @@ impl PackStore {
         &self.dir
     }
 
+    /// The pack directory itself: refused when everyone can write to it or when it belongs to neither root
+    /// nor the agent's user; a directory that is not there is fine (nothing to read).
+    pub fn check_dir(&self) -> Result<(), PackError> {
+        check_place(&self.dir, Place::PackDir, self.trust)
+    }
+
+    /// Make the pack directory private (mode 0700) if it is not there; its parents are made as the data
+    /// directory always was.
+    fn make_dir(&self) -> Result<(), PackError> {
+        let fail = || PackError::Io("the pack directory cannot be made");
+        if let Some(parent) = self.dir.parent() {
+            std::fs::create_dir_all(parent).map_err(|_| fail())?;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&self.dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => Err(fail()),
+        }
+    }
+
     fn state(&self) -> Result<Option<(u64, [u8; 32])>, PackError> {
-        let bytes = match read_regular(&self.dir.join(STATE_FILE), MAX_STATE_BYTES) {
+        let bytes = match read_regular(&self.dir.join(STATE_FILE), MAX_STATE_BYTES, self.trust) {
             Ok(b) => b,
             Err(PackError::Io("the file is not there")) => return Ok(None),
+            Err(e @ PackError::Unsafe(_)) => return Err(e),
             Err(_) => return Err(PackError::State),
         };
         let text = String::from_utf8(bytes).map_err(|_| PackError::State)?;
@@ -173,8 +311,7 @@ impl PackStore {
     }
 
     fn record(&self, version: u64, sha: &[u8; 32]) -> Result<(), PackError> {
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|_| PackError::Io("the pack directory cannot be made"))?;
+        self.make_dir()?;
         write_atomic(
             &self.dir.join(STATE_FILE),
             format!(
@@ -187,6 +324,7 @@ impl PackStore {
 
     /// Verify, check the rollback rule and put the pack in place (see the module documentation).
     pub fn install(&self, bytes: &[u8], keys: &PackKeys) -> Result<Installed, PackError> {
+        self.check_dir()?;
         let verified = verify_pack(bytes, keys)?;
         let definitions = definitions_of(&verified)?;
         let state = self.state()?;
@@ -201,14 +339,17 @@ impl PackStore {
                     return Err(PackError::Replay);
                 }
                 // the very same pack: unchanged, if the active file really holds it
-                unchanged = read_regular(&self.dir.join(ACTIVE_FILE), MAX_PACK_BYTES as u64)
-                    .map(|active| active == bytes)
-                    .unwrap_or(false);
+                unchanged = read_regular(
+                    &self.dir.join(ACTIVE_FILE),
+                    MAX_PACK_BYTES as u64,
+                    self.trust,
+                )
+                .map(|active| active == bytes)
+                .unwrap_or(false);
             }
         }
         if !unchanged {
-            std::fs::create_dir_all(&self.dir)
-                .map_err(|_| PackError::Io("the pack directory cannot be made"))?;
+            self.make_dir()?;
             write_atomic(&self.dir.join(ACTIVE_FILE), bytes)?;
             self.record(verified.pack_version, &verified.sha256)?;
         }
@@ -224,8 +365,9 @@ impl PackStore {
 
     /// The active pack, verified again: `Ok(None)` when there is none.
     pub fn load_active(&self, keys: &PackKeys) -> Result<Option<LoadedPack>, PackError> {
+        self.check_dir()?;
         let path = self.dir.join(ACTIVE_FILE);
-        let bytes = match read_regular(&path, MAX_PACK_BYTES as u64) {
+        let bytes = match read_regular(&path, MAX_PACK_BYTES as u64, self.trust) {
             Ok(b) => b,
             Err(PackError::Io("the file is not there")) => return Ok(None),
             Err(e) => return Err(e),
@@ -254,6 +396,16 @@ impl PackStore {
     /// each file `.done` or `.rejected`. Silent (and cheap) when the directory is not there.
     pub fn process_incoming(&self, keys: &PackKeys) -> Vec<Incoming> {
         let dir = self.dir.join(INCOMING_DIR);
+        // the pack directory first, then the drop-box: a place that others can write to or that belongs to
+        // somebody else is refused with one error and nothing in it is touched
+        for (path, place) in [(&self.dir, Place::PackDir), (&dir, Place::DropBox)] {
+            if let Err(e) = check_place(path, place, self.trust) {
+                return vec![Incoming {
+                    file: INCOMING_DIR.to_string(),
+                    result: Err(e),
+                }];
+            }
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return Vec::new();
         };
@@ -273,7 +425,7 @@ impl PackStore {
         }
         for file in files {
             let path = dir.join(&file);
-            let result = read_regular(&path, MAX_PACK_BYTES as u64)
+            let result = read_regular(&path, MAX_PACK_BYTES as u64, self.trust)
                 .and_then(|bytes| self.install(&bytes, keys));
             let suffix = if result.is_ok() { "done" } else { "rejected" };
             let _ = std::fs::rename(&path, dir.join(format!("{file}.{suffix}")));

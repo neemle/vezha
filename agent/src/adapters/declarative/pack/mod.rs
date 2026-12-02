@@ -13,6 +13,12 @@
 //! never enable anything, set a target or name a credential (its schema has no field for them), so
 //! enabling is still the operator's `[collectors.<id>]` table alone. With no key in
 //! `agent/collectors/pack-keys.txt` (the default) no pack is loaded.
+//!
+//! Two more guards sit around the verification (VEZHA-208 S3b): the BUILD's version floor (a `floor <n>` line of
+//! `pack-keys.txt`; a validly signed pack below it is refused whatever the data directory says, see
+//! `format.rs`), and the mode and owner of the pack directory and files (a directory or file that everyone can
+//! write to, or that belongs to neither root nor the agent's user, is refused with one loud error, see
+//! `store.rs`).
 
 pub mod format;
 pub mod policy;
@@ -70,8 +76,19 @@ pub fn load_with_keys(dir: &Path, keys: Result<PackKeys, PackError>) -> PackLoad
         }
     };
     let store = PackStore::new(dir.to_path_buf());
-    out.incoming = store.process_incoming(&keys);
-    match store.load_active(&keys) {
+    load_from(&store, &keys, out)
+}
+
+/// The same, from a store (the tests give one that judges owners as another user would).
+pub(super) fn load_from(store: &PackStore, keys: &PackKeys, mut out: PackLoad) -> PackLoad {
+    // a directory that everyone can write to, or that belongs to somebody else, is not a place to read a
+    // pack from: one error, nothing touched (VEZHA-208 S3 QA F-12)
+    if let Err(e) = store.check_dir() {
+        out.error = Some(e);
+        return out;
+    }
+    out.incoming = store.process_incoming(keys);
+    match store.load_active(keys) {
         Ok(Some(pack)) => {
             out.active = Some((pack.name, pack.pack_version));
             out.definitions = pack.definitions;
