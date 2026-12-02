@@ -3559,9 +3559,14 @@ pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[
     // (VEZHA-208 S7b-2) the notification channels of a cluster have a suite of their own, `http_characterization_alerts_tests::s7b2_channels`
     // (the role x route matrix, the tenancy, the secrets, the limits, the legacy routes unchanged: they need a world of their own, a stub
     // destination and a cipher, not the snapshot matrix of this runner)
+    // (S7d-1) the same family gained the catalog of the kinds (`/notification-channel-kinds`) and the cluster-wide history
+    // (`/notification-deliveries`): `s7b2_channels::s7d1` walks them with the same worlds
     (
-        "cluster notification channels (VEZHA-208 S7b-2: s7b2_channels)",
-        |p| p.contains("/notification-channels"),
+        "cluster notification channels (VEZHA-208 S7b-2 and S7d-1: s7b2_channels)",
+        |p| {
+            p.contains("/notification-channel")
+                || (p.starts_with("/api/clusters/") && p.ends_with("/notification-deliveries"))
+        },
     ),
 ];
 

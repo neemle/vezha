@@ -36,8 +36,9 @@ use axum::body::Body;
 use axum::extract::RawQuery;
 use serde_json::{Map, Value};
 use vezha_application::{
-    ChannelServiceError, ChannelStoreError, ChannelView, CreateChannel, DeliveryRecord,
-    MinSeverity, RetryPolicy, SecretError, TestSend, TestSendReport, UpdateChannel,
+    ChannelServiceError, ChannelStoreError, ChannelView, ChannelWithLastDelivery, CreateChannel,
+    DeliveryRecord, LogCursor, MinSeverity, RetryPolicy, SecretError, TestSend, TestSendReport,
+    UpdateChannel,
 };
 
 use crate::http::access::{
@@ -79,7 +80,7 @@ struct RetryResponse {
     backoff_seconds: u32,
 }
 
-fn channel_response(view: ChannelView) -> ChannelResponse {
+pub(crate) fn channel_response(view: ChannelView) -> ChannelResponse {
     ChannelResponse {
         id: view.id.to_string(),
         cluster_id: view.cluster_id.map(|id| id.to_string()),
@@ -97,6 +98,45 @@ fn channel_response(view: ChannelView) -> ChannelResponse {
         created_at: to_rfc3339(view.created_at),
         updated_at: view.updated_at.map(to_rfc3339),
         version: view.version,
+    }
+}
+
+/// A channel in the LIST: the channel exactly as every other route shows it (the same fields, the same values, secrets redacted) and ONE
+/// field more, `lastDelivery` (VEZHA-208 S7d-1), the newest attempt through it, so the page needs no read of the log per channel.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ChannelListItem {
+    #[serde(flatten)]
+    channel: ChannelResponse,
+    /// `null` while nothing was ever sent through the channel.
+    last_delivery: Option<LastDeliveryResponse>,
+}
+
+/// The summary of a channel's newest attempt: fixed words and numbers, NO error text, no dedupe key, no actor, no notification id (what the
+/// redaction rules of the delivery log keep out of a list stays out of this one).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LastDeliveryResponse {
+    at: String,
+    outcome: String,
+    severity: &'static str,
+    origin: &'static str,
+    latency_ms: u32,
+    /// The first digit of the HTTP status of a failure (2, 3, 4, 5), `null` when there was none.
+    http_class: Option<u8>,
+}
+
+pub(crate) fn list_item(item: ChannelWithLastDelivery) -> ChannelListItem {
+    ChannelListItem {
+        channel: channel_response(item.channel),
+        last_delivery: item.last_delivery.map(|last| LastDeliveryResponse {
+            at: to_rfc3339(last.at),
+            outcome: last.outcome,
+            severity: last.severity.as_str(),
+            origin: last.origin.as_str(),
+            latency_ms: last.latency_ms,
+            http_class: last.http_status_class,
+        }),
     }
 }
 
@@ -278,7 +318,7 @@ pub(crate) fn channel_error(error: ChannelServiceError) -> ApiError {
 
 /// The cluster of the path must exist, and the caller must be at least a Manager of it (or a platform admin / the owner / a grant holder).
 /// Returns the caller's rank.
-async fn require_channel_access(
+pub(crate) async fn require_channel_access(
     state: &AppState,
     auth: &AuthContext,
     cluster_id: Uuid,
@@ -512,21 +552,22 @@ fn no_unknown_fields(map: &Map<String, Value>) -> Result<(), ApiError> {
 // the routes
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// `GET /api/clusters/{cluster_id}/notification-channels`: the channels of the cluster, oldest first, secrets redacted.
+/// `GET /api/clusters/{cluster_id}/notification-channels`: the channels of the cluster, oldest first, secrets redacted, each with its
+/// `lastDelivery` (S7d-1: ONE read of the log for all of them, not one per channel).
 pub(crate) async fn list_cluster_notification_channels(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(cluster_id): AxumPath<String>,
-) -> Result<Json<Vec<ChannelResponse>>, ApiError> {
+) -> Result<Json<Vec<ChannelListItem>>, ApiError> {
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
     require_channel_access(&state, &auth, cluster_id).await?;
     let channels = state
         .channels
-        .list(cluster_id)
+        .list_with_last_delivery(cluster_id)
         .await
         .map_err(channel_error)?;
-    Ok(Json(channels.into_iter().map(channel_response).collect()))
+    Ok(Json(channels.into_iter().map(list_item).collect()))
 }
 
 /// `POST /api/clusters/{cluster_id}/notification-channels`: creates a channel (201). The id is made here, never taken from the caller.
@@ -748,6 +789,125 @@ pub(crate) async fn list_cluster_notification_channel_deliveries(
     let rows = state
         .channels
         .deliveries(cluster_id, channel_id, before, limit)
+        .await
+        .map_err(channel_error)?;
+    Ok(Json(rows.into_iter().map(delivery_response).collect()))
+}
+
+/// The query of the cluster-wide delivery history (VEZHA-208 S7d-1).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ClusterDeliveriesQuery {
+    /// Only this channel's rows (a channel of THIS cluster, else the 404 of every channel route).
+    pub(crate) channel: Option<Uuid>,
+    /// Where the page starts.
+    pub(crate) cursor: LogCursor,
+    /// How many rows at most (1 to 200, default 50).
+    pub(crate) limit: u32,
+}
+
+/// `channel` (a channel id), `before` (the id of the last row of the page before: the next page OLDER) or `after` (the id of the first row
+/// of the page after: the next page NEWER, and `0` is before every row: the OLDEST page; never both) and `limit` (1 to 200, default 50): a closed set, each at most once, a value that
+/// does not fit refused WITHOUT being quoted. A `before` past the newest row is the newest page; an `after` past it is an empty page.
+pub(crate) fn cluster_deliveries_query(
+    raw: Option<&str>,
+) -> Result<ClusterDeliveriesQuery, ApiError> {
+    let (mut channel, mut before, mut after, mut limit) = (None, None, None, None);
+    let whole = |value: &str, name: &str, least: i64| -> Result<i64, ApiError> {
+        // digits only: no sign, no space, no exponent (a `+` in a query is a space)
+        (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| value.parse::<i64>().ok())
+            .flatten()
+            .filter(|v| *v >= least)
+            .ok_or_else(|| {
+                bad_body(format!(
+                    "{name}: must be a whole number of at least {least}"
+                ))
+            })
+    };
+    let twice = |name: &str| bad_body(format!("{name}: given twice"));
+    for pair in raw.unwrap_or_default().split('&').filter(|p| !p.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match name {
+            "channel" => {
+                if channel.is_some() {
+                    return Err(twice("channel"));
+                }
+                channel = Some(
+                    Uuid::parse_str(value)
+                        .map_err(|_| bad_body("channel: must be a channel id"))?,
+                );
+            }
+            "before" => {
+                if before.is_some() {
+                    return Err(twice("before"));
+                }
+                before = Some(whole(value, "before", 1)?);
+            }
+            "after" => {
+                if after.is_some() {
+                    return Err(twice("after"));
+                }
+                after = Some(whole(value, "after", 0)?);
+            }
+            "limit" => {
+                if limit.is_some() {
+                    return Err(twice("limit"));
+                }
+                limit = Some(
+                    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| value.parse::<u32>().ok())
+                        .flatten()
+                        .filter(|v| (1..=DELIVERIES_MAX_LIMIT).contains(v))
+                        .ok_or_else(|| {
+                            bad_body(format!(
+                                "limit: must be a whole number from 1 to {DELIVERIES_MAX_LIMIT}"
+                            ))
+                        })?,
+                );
+            }
+            other => {
+                return Err(bad_body(format!(
+                    "{}: unknown parameter",
+                    shown_name(other)
+                )));
+            }
+        }
+    }
+    let cursor = match (before, after) {
+        (Some(_), Some(_)) => return Err(bad_body("before and after: give one of them")),
+        (Some(id), None) => LogCursor::Before(id),
+        (None, Some(id)) => LogCursor::After(id),
+        (None, None) => LogCursor::Newest,
+    };
+    Ok(ClusterDeliveriesQuery {
+        channel,
+        cursor,
+        limit: limit.unwrap_or(DELIVERIES_DEFAULT_LIMIT),
+    })
+}
+
+/// `GET /api/clusters/{cluster_id}/notification-deliveries?channel=&before=&after=&limit=`: the attempts through ALL the channels of the
+/// cluster (alerts and test sends; a deleted channel's rows included: the log outlives its channel), newest first, keyset-paged by the
+/// row's id in both directions (the page reads Older with `before`, Newer with `after`). Same gate, same row shape and same redaction as
+/// the history of one channel; only rows written for THIS cluster are ever in it, whatever channel id they name. A `channel` that is not
+/// this cluster's channel is the 404 of every channel route.
+pub(crate) async fn list_cluster_notification_deliveries(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(cluster_id): AxumPath<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Json<Vec<DeliveryResponse>>, ApiError> {
+    let auth = require_user(&headers, &state).await?;
+    let cluster_id = parse_uuid(&cluster_id)?;
+    require_channel_access(&state, &auth, cluster_id).await?;
+    let ClusterDeliveriesQuery {
+        channel,
+        cursor,
+        limit,
+    } = cluster_deliveries_query(query.as_deref())?;
+    let rows = state
+        .channels
+        .deliveries_of_cluster(cluster_id, channel, cursor, limit)
         .await
         .map_err(channel_error)?;
     Ok(Json(rows.into_iter().map(delivery_response).collect()))
