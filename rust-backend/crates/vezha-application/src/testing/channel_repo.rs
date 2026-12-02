@@ -156,7 +156,13 @@ impl InMemoryChannels {
     }
 
     fn open_row(&self, row: &Row) -> Result<OpenChannel, ChannelStoreError> {
-        let config = open_config(self.cipher.as_ref(), row.id, &row.plain, &row.sealed)?;
+        let config = open_config(
+            self.cipher.as_ref(),
+            row.cluster.unwrap_or_default(),
+            row.id,
+            &row.plain,
+            &row.sealed,
+        )?;
         Ok(OpenChannel {
             channel: row.stored(),
             config,
@@ -250,6 +256,7 @@ impl ChannelRepo for InMemoryChannels {
         let split = seal_config(
             &self.registry,
             self.cipher.as_ref(),
+            new.cluster_id,
             new.id,
             &new.kind,
             &new.config,
@@ -279,7 +286,9 @@ impl ChannelRepo for InMemoryChannels {
         let row = Row {
             id: new.id,
             cluster: Some(new.cluster_id),
-            user: new.created_by,
+            // a cluster channel belongs to its cluster, not to a user: the creator is `created_by`, and the legacy `user_id` column is
+            // empty for it (S7b-2: cluster-owned), so the creator's account can go without taking the channel
+            user: Uuid::nil(),
             channel_type: new.kind.clone(),
             kind: Some(new.kind.clone()),
             display_name: new.display_name,
@@ -336,15 +345,16 @@ impl ChannelRepo for InMemoryChannels {
             .ok_or(ChannelStoreError::UnknownKind)?
             .secret_fields();
         let changed = changed_fields(secret_fields, &old, &update);
+        let cluster = state.rows[at].cluster.unwrap_or_default();
         let split = seal_config(
             &self.registry,
             self.cipher.as_ref(),
+            cluster,
             id,
             &kind,
             &update.config,
         )?;
         let now = self.clock.now();
-        let cluster = state.rows[at].cluster.unwrap_or_default();
         let row = &mut state.rows[at];
         row.display_name = update.display_name;
         row.plain = split.plain;
@@ -372,6 +382,7 @@ impl ChannelRepo for InMemoryChannels {
 
     async fn delete(
         &self,
+        cluster: Uuid,
         id: Uuid,
         actor: Uuid,
         client_ip: Option<&str>,
@@ -380,7 +391,7 @@ impl ChannelRepo for InMemoryChannels {
         let Some(at) = state
             .rows
             .iter()
-            .position(|r| r.id == id && !r.legacy() && r.cluster.is_some())
+            .position(|r| r.id == id && !r.legacy() && r.cluster == Some(cluster))
         else {
             return Ok(false);
         };
@@ -418,6 +429,7 @@ impl DeliveryLog for InMemoryChannels {
 
     async fn list(
         &self,
+        cluster: Uuid,
         channel: Uuid,
         before_id: Option<i64>,
         limit: u32,
@@ -426,7 +438,11 @@ impl DeliveryLog for InMemoryChannels {
         let mut rows: Vec<DeliveryRecord> = state
             .deliveries
             .iter()
-            .filter(|r| r.entry.channel_id == channel && before_id.is_none_or(|b| r.id < b))
+            .filter(|r| {
+                r.entry.cluster_id == Some(cluster)
+                    && r.entry.channel_id == channel
+                    && before_id.is_none_or(|b| r.id < b)
+            })
             .cloned()
             .collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.id));
@@ -436,6 +452,7 @@ impl DeliveryLog for InMemoryChannels {
 
     async fn count_since(
         &self,
+        cluster: Uuid,
         channel: Uuid,
         origin: DeliveryOrigin,
         since: Timestamp,
@@ -445,7 +462,29 @@ impl DeliveryLog for InMemoryChannels {
             .deliveries
             .iter()
             .filter(|r| {
-                r.entry.channel_id == channel && r.entry.origin == origin && r.entry.at >= since
+                r.entry.cluster_id == Some(cluster)
+                    && r.entry.channel_id == channel
+                    && r.entry.origin == origin
+                    && r.entry.at >= since
+            })
+            .count();
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    async fn count_cluster_since(
+        &self,
+        cluster: Uuid,
+        origin: DeliveryOrigin,
+        since: Timestamp,
+    ) -> Result<u32, RepoError> {
+        let state = self.up()?;
+        let count = state
+            .deliveries
+            .iter()
+            .filter(|r| {
+                r.entry.cluster_id == Some(cluster)
+                    && r.entry.origin == origin
+                    && r.entry.at >= since
             })
             .count();
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
@@ -485,6 +524,22 @@ impl ChannelFixture for InMemoryChannels {
         let id = self.id().await;
         self.lock().clusters.insert(id);
         id
+    }
+
+    async fn remove_user(&self, user: Uuid) {
+        let mut state = self.lock();
+        state.users.remove(&user);
+        // the legacy rows of the account go with it (ON DELETE CASCADE of `user_id`); a cluster channel stays, with the creator and the
+        // updater forgotten (ON DELETE SET NULL of `created_by` and `updated_by`)
+        state.rows.retain(|r| !(r.legacy() && r.user == user));
+        for row in &mut state.rows {
+            if row.created_by == Some(user) {
+                row.created_by = None;
+            }
+            if row.updated_by == Some(user) {
+                row.updated_by = None;
+            }
+        }
     }
 
     async fn remove_cluster(&self, cluster: Uuid) {

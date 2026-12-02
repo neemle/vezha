@@ -70,6 +70,10 @@ fn rig_with(cipher: Arc<dyn SecretCipher>) -> Rig {
     let owner = block_on(store.user());
     let cluster = block_on(store.cluster(owner));
     let other_cluster = block_on(store.cluster(owner));
+    assert_eq!(
+        cluster, RIG_CLUSTER,
+        "the rig's cluster is the constant the send commands use"
+    );
     Rig {
         clock,
         store,
@@ -142,8 +146,12 @@ fn message(severity: Severity, id: u128) -> NotificationMessage {
     }
 }
 
+/// The cluster of every rig (the double issues ids in order: the owner, then the cluster, then the other cluster).
+const RIG_CLUSTER: Uuid = Uuid::from_u128(0xc4a0_0000_0000_0000_0000_0000_0000_0002);
+
 fn send_cmd(id: u128, severity: Severity, attempt: u32) -> SendThrough {
     SendThrough {
+        cluster_id: RIG_CLUSTER,
         channel_id: Uuid::from_u128(id),
         message: message(severity, 900),
         attempt,
@@ -153,6 +161,7 @@ fn send_cmd(id: u128, severity: Severity, attempt: u32) -> SendThrough {
 fn rows(rig: &Rig, id: u128) -> Vec<DeliveryRecord> {
     block_on(DeliveryLog::list(
         rig.store.as_ref(),
+        RIG_CLUSTER,
         Uuid::from_u128(id),
         None,
         200,
@@ -901,7 +910,11 @@ fn a_message_the_channel_does_not_take_is_skipped_and_logged_not_failed() {
     );
     let gone = rows(&rig, 555);
     assert_eq!(gone[0].entry.outcome, OUTCOME_SKIPPED_MISSING);
-    assert_eq!(gone[0].entry.cluster_id, None);
+    assert_eq!(
+        gone[0].entry.cluster_id,
+        Some(RIG_CLUSTER),
+        "the skip is logged in the cluster the notification belongs to (S7b-1 QA F-8)"
+    );
     assert!(gone.iter().all(|r| !r.entry.retryable));
     assert_eq!(
         (
@@ -1164,8 +1177,14 @@ impl ChannelRepo for WrongKey {
     ) -> Result<crate::ChannelUpdateOutcome, ChannelStoreError> {
         self.inner.update(id, u, ip).await
     }
-    async fn delete(&self, id: Uuid, a: Uuid, ip: Option<&str>) -> Result<bool, ChannelStoreError> {
-        self.inner.delete(id, a, ip).await
+    async fn delete(
+        &self,
+        c: Uuid,
+        id: Uuid,
+        a: Uuid,
+        ip: Option<&str>,
+    ) -> Result<bool, ChannelStoreError> {
+        self.inner.delete(c, id, a, ip).await
     }
 }
 
@@ -1224,6 +1243,7 @@ impl DeliveryLog for DownLog {
     }
     async fn list(
         &self,
+        _k: Uuid,
         _c: Uuid,
         _b: Option<i64>,
         _l: u32,
@@ -1232,7 +1252,16 @@ impl DeliveryLog for DownLog {
     }
     async fn count_since(
         &self,
+        _k: Uuid,
         _c: Uuid,
+        _o: DeliveryOrigin,
+        _s: Timestamp,
+    ) -> Result<u32, RepoError> {
+        Ok(0)
+    }
+    async fn count_cluster_since(
+        &self,
+        _k: Uuid,
         _o: DeliveryOrigin,
         _s: Timestamp,
     ) -> Result<u32, RepoError> {

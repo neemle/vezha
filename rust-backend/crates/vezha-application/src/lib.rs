@@ -92,6 +92,8 @@ mod channel_repo_tests;
 #[cfg(test)]
 mod channels_qa_tests;
 #[cfg(test)]
+mod channels_s7b2_tests;
+#[cfg(test)]
 mod channels_tests;
 #[cfg(test)]
 mod cluster_access_tests;

@@ -452,6 +452,7 @@ fn what_the_kept_secret_is_sent_to_is_what_the_update_left_in_place() {
         relay_config("https://attacker.example", REDACTED_SECRET),
     )));
     let report = block_on(rig.svc.send(SendThrough {
+        cluster_id: rig.cluster,
         channel_id: Uuid::from_u128(1),
         message: NotificationMessage {
             id: Uuid::from_u128(5),
@@ -539,6 +540,7 @@ fn a_send_while_no_cipher_is_configured_is_a_store_failure_the_worker_retries() 
     rig.cipher.broken.store(true, Ordering::SeqCst);
     let send = || {
         block_on(rig.svc.send(SendThrough {
+            cluster_id: rig.cluster,
             channel_id: Uuid::from_u128(1),
             message: NotificationMessage {
                 id: Uuid::from_u128(5),

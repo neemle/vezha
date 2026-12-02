@@ -335,19 +335,23 @@ pub trait ChannelRepo: Send + Sync {
         client_ip: Option<&str>,
     ) -> Result<ChannelUpdateOutcome, ChannelStoreError>;
 
-    /// Deletes the cluster channel `id` and writes the audit row for `actor` (one unit); `true` when a row was deleted, `false` (and
-    /// nothing written) when there was none, a legacy channel included (a delete that lost a race is not an error).
+    /// Deletes the cluster channel `id` OF `cluster` and writes the audit row for `actor` (one unit); `true` when a row was deleted,
+    /// `false` (and nothing written) when there was none in that cluster, a legacy channel included (a delete that lost a race is not an
+    /// error). It reads no secret and opens no envelope: a channel whose sealed column is damaged, or sealed under a key that is gone, can
+    /// be deleted (S7b-1 QA F-10).
     async fn delete(
         &self,
+        cluster: Uuid,
         id: Uuid,
         actor: Uuid,
         client_ip: Option<&str>,
     ) -> Result<bool, ChannelStoreError>;
 }
 
-/// The context a secret value is sealed for: bound into the envelope, so a sealed value cannot be moved to another channel or field.
-pub fn secret_context(channel: Uuid, field: &str) -> String {
-    format!("channel/{channel}/{field}")
+/// The context a secret value is sealed for: bound into the envelope, so a sealed value cannot be moved to another channel, another
+/// field or another cluster (S7b-1 QA F-11: a row moved by SQL to another cluster keeps its secrets closed).
+pub fn secret_context(cluster: Uuid, channel: Uuid, field: &str) -> String {
+    format!("cluster/{cluster}/channel/{channel}/{field}")
 }
 
 /// A config split for storage: the non-secret fields, and the sealed secrets by field name.
@@ -368,13 +372,14 @@ impl fmt::Debug for SplitConfig {
     }
 }
 
-/// Splits `config` of a channel of `kind` by the kind's secret fields and seals each secret for `channel`. A secret that is empty is
+/// Splits `config` of a channel of `kind` by the kind's secret fields and seals each secret for `(cluster, channel, field)`. A secret that is empty is
 /// left out (it is not set); a secret that is [`REDACTED_SECRET`] is refused ([`SecretError::Failed`]: it is the placeholder of an
 /// output, never a value; the use case resolves it BEFORE the repository). Fails with [`ChannelStoreError::UnknownKind`] for a kind the
 /// registry does not know.
 pub fn seal_config(
     registry: &ChannelRegistry,
     cipher: &dyn SecretCipher,
+    cluster: Uuid,
     channel: Uuid,
     kind: &str,
     config: &ChannelConfig,
@@ -396,7 +401,7 @@ pub fn seal_config(
             }
             sealed.insert(
                 name.to_string(),
-                cipher.seal(&secret_context(channel, name), value)?,
+                cipher.seal(&secret_context(cluster, channel, name), value)?,
             );
         } else {
             plain = plain.with(name, value);
@@ -405,17 +410,18 @@ pub fn seal_config(
     Ok(SplitConfig { plain, sealed })
 }
 
-/// The whole config of a stored channel: `plain` with every sealed secret opened for `channel`. A secret that does not open is
+/// The whole config of a stored channel: `plain` with every sealed secret opened for `(cluster, channel, field)`. A secret that does not open is
 /// [`SecretError::Unreadable`]; nothing partial is returned.
 pub fn open_config(
     cipher: &dyn SecretCipher,
+    cluster: Uuid,
     channel: Uuid,
     plain: &ChannelConfig,
     sealed: &BTreeMap<String, String>,
 ) -> Result<ChannelConfig, SecretError> {
     let mut config = plain.clone();
     for (name, envelope) in sealed {
-        let value = cipher.open(&secret_context(channel, name), envelope)?;
+        let value = cipher.open(&secret_context(cluster, channel, name), envelope)?;
         config = config.with(name, &value);
     }
     Ok(config)

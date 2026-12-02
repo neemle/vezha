@@ -27,6 +27,11 @@ BEGIN
 END
 $vezha208bdown$;
 
+-- S7b-2: a cluster channel has no user (`user_id` is NULLable since then); the cluster channels are gone, so the column is NOT NULL again
+-- (a no-op on a database that never had the S7b-2 migration). The owner constraint and the two foreign keys of S7b-2 go with their
+-- columns below (`cluster_id`, `created_by`, `updated_by`); the log's per-cluster index goes with its table.
+ALTER TABLE notification_channels ALTER COLUMN user_id SET NOT NULL;
+
 DROP INDEX IF EXISTS idx_notification_channels_cluster;
 ALTER TABLE notification_channels DROP CONSTRAINT IF EXISTS notification_channels_cluster_shape_chk;
 ALTER TABLE notification_channels DROP COLUMN IF EXISTS version;

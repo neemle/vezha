@@ -187,6 +187,10 @@ enum RepoFlaw {
     UpdatesLegacyRows,
     /// the audit of an update names nothing
     NoChangedFields,
+    /// `delete` removes a channel of any cluster by its id (S7b-2: the delete is scoped by the cluster)
+    DeleteIgnoresCluster,
+    /// the account of the creator takes the channels it made along (S7b-2: a channel is the cluster's)
+    CreatorTakesTheChannelsAlong,
 }
 
 struct FlawedRepo {
@@ -278,11 +282,18 @@ impl ChannelRepo for FlawedRepo {
 
     async fn delete(
         &self,
+        cluster: Uuid,
         id: Uuid,
         actor: Uuid,
         client_ip: Option<&str>,
     ) -> Result<bool, ChannelStoreError> {
-        self.inner.delete(id, actor, client_ip).await
+        if self.flaw == RepoFlaw::DeleteIgnoresCluster
+            && let Some(row) = self.inner.get(id).await?
+            && let ChannelScope::Cluster(real) = row.scope
+        {
+            return self.inner.delete(real, id, actor, client_ip).await;
+        }
+        self.inner.delete(cluster, id, actor, client_ip).await
     }
 }
 
@@ -302,6 +313,18 @@ impl ChannelFixture for FlawedRepo {
 
     async fn remove_cluster(&self, cluster: Uuid) {
         self.inner.remove_cluster(cluster).await;
+    }
+
+    async fn remove_user(&self, user: Uuid) {
+        if self.flaw == RepoFlaw::CreatorTakesTheChannelsAlong {
+            // the flaw: the channels the account created go with it (the cascade of the old `user_id` column)
+            for channel in self.inner.cluster_rows_created_by(user) {
+                if let ChannelScope::Cluster(cluster) = channel.scope {
+                    let _ = self.inner.delete(cluster, channel.id, user, None).await;
+                }
+            }
+        }
+        self.inner.remove_user(user).await;
     }
 
     async fn audit(&self, cluster: Uuid) -> Vec<ChannelAuditEntry> {
@@ -368,6 +391,14 @@ fn the_repo_suite_is_red_on_each_flaw_and_for_its_reason() {
             RepoFlaw::UpdatesLegacyRows,
             "a legacy row is not updated through this port",
         ),
+        (
+            RepoFlaw::DeleteIgnoresCluster,
+            "a channel is not deleted through another cluster",
+        ),
+        (
+            RepoFlaw::CreatorTakesTheChannelsAlong,
+            "a cluster channel survives the account of its creator",
+        ),
     ];
     for (flaw, expect) in cases {
         let repo = flawed(flaw);
@@ -399,6 +430,14 @@ enum LogFlaw {
     CountExclusive,
     /// `count_since` ignores the origin
     CountIgnoresOrigin,
+    /// `list` reads a channel's rows whatever cluster they were written for (S7b-1 QA F-9)
+    ListIgnoresCluster,
+    /// `count_since` counts a channel's rows whatever cluster they were written for
+    CountIgnoresCluster,
+    /// `count_cluster_since` counts the rows of every cluster
+    ClusterCountIgnoresCluster,
+    /// `count_cluster_since` counts every origin
+    ClusterCountIgnoresOrigin,
     /// `list` is oldest first
     ListOldestFirst,
     /// `list` ignores `before_id`
@@ -447,6 +486,7 @@ impl DeliveryLog for FlawedLog {
 
     async fn list(
         &self,
+        cluster: Uuid,
         channel: Uuid,
         before_id: Option<i64>,
         limit: u32,
@@ -457,6 +497,8 @@ impl DeliveryLog for FlawedLog {
             .iter()
             .filter(|r| {
                 r.entry.channel_id == channel
+                    && (self.flaw == LogFlaw::ListIgnoresCluster
+                        || r.entry.cluster_id == Some(cluster))
                     && (self.flaw == LogFlaw::ListIgnoresPaging
                         || before_id.is_none_or(|b| r.id < b))
             })
@@ -470,8 +512,28 @@ impl DeliveryLog for FlawedLog {
         Ok(rows)
     }
 
+    async fn count_cluster_since(
+        &self,
+        cluster: Uuid,
+        origin: DeliveryOrigin,
+        since: Timestamp,
+    ) -> Result<u32, RepoError> {
+        let guard = self.rows.lock().unwrap();
+        Ok(guard
+            .1
+            .iter()
+            .filter(|r| {
+                (self.flaw == LogFlaw::ClusterCountIgnoresCluster
+                    || r.entry.cluster_id == Some(cluster))
+                    && (self.flaw == LogFlaw::ClusterCountIgnoresOrigin || r.entry.origin == origin)
+                    && r.entry.at >= since
+            })
+            .count() as u32)
+    }
+
     async fn count_since(
         &self,
+        cluster: Uuid,
         channel: Uuid,
         origin: DeliveryOrigin,
         since: Timestamp,
@@ -482,6 +544,8 @@ impl DeliveryLog for FlawedLog {
             .iter()
             .filter(|r| {
                 r.entry.channel_id == channel
+                    && (self.flaw == LogFlaw::CountIgnoresCluster
+                        || r.entry.cluster_id == Some(cluster))
                     && (self.flaw == LogFlaw::CountIgnoresOrigin || r.entry.origin == origin)
                     && if self.flaw == LogFlaw::CountExclusive {
                         r.entry.at > since
@@ -553,6 +617,22 @@ fn the_delivery_log_suite_is_green_on_a_correct_log_and_red_on_each_flaw() {
         ),
         (LogFlaw::CountIgnoresOrigin, "the origins are counted apart"),
         (LogFlaw::ListOldestFirst, "newest first"),
+        (
+            LogFlaw::ListIgnoresCluster,
+            "a channel's history is not read through another cluster",
+        ),
+        (
+            LogFlaw::CountIgnoresCluster,
+            "a channel is not counted through another cluster",
+        ),
+        (
+            LogFlaw::ClusterCountIgnoresCluster,
+            "another cluster's rows are not counted",
+        ),
+        (
+            LogFlaw::ClusterCountIgnoresOrigin,
+            "the cluster's test sends are the sum over its channels",
+        ),
         (LogFlaw::ListIgnoresPaging, "log:"),
         (LogFlaw::KeepsTheText, "log:"),
     ];
@@ -612,15 +692,25 @@ fn a_failing_store_fails_every_call_and_changes_nothing() {
         down.clone().map(|_: ()| None)
     );
     assert_eq!(
-        block_on(store.delete(Uuid::from_u128(9), owner, None)),
+        block_on(store.delete(cluster, Uuid::from_u128(9), owner, None)),
         down.clone().map(|_: ()| true)
     );
     assert_eq!(
         block_on(DeliveryLog::list(
             store.as_ref(),
+            cluster,
             Uuid::from_u128(9),
             None,
             5
+        )),
+        Err(RepoError::ConnectionLost)
+    );
+    assert_eq!(
+        block_on(DeliveryLog::count_cluster_since(
+            store.as_ref(),
+            cluster,
+            DeliveryOrigin::Test,
+            vezha_domain::datetime::from_unix(0, 0).unwrap()
         )),
         Err(RepoError::ConnectionLost)
     );
@@ -671,7 +761,14 @@ fn the_placeholder_is_never_stored_as_a_secret() {
         .with("token", "t")
         .with("room", "r");
     assert_eq!(
-        seal_config(&registry, &cipher, Uuid::from_u128(1), KIND_VAULT, &config),
+        seal_config(
+            &registry,
+            &cipher,
+            Uuid::from_u128(9),
+            Uuid::from_u128(1),
+            KIND_VAULT,
+            &config
+        ),
         Err(ChannelStoreError::Secret(SecretError::Failed))
     );
 }
@@ -684,7 +781,15 @@ fn an_empty_secret_is_not_set_and_a_plain_field_is_kept_even_when_empty() {
         .with("url", "")
         .with("token", "t")
         .with("room", "");
-    let split = seal_config(&registry, &cipher, Uuid::from_u128(1), KIND_VAULT, &config).unwrap();
+    let split = seal_config(
+        &registry,
+        &cipher,
+        Uuid::from_u128(9),
+        Uuid::from_u128(1),
+        KIND_VAULT,
+        &config,
+    )
+    .unwrap();
     assert_eq!(split.sealed.keys().collect::<Vec<_>>(), ["token"]);
     assert_eq!(split.plain.get("room"), Some(""));
     assert!(split.plain.get("url").is_none());
@@ -697,6 +802,7 @@ fn an_unknown_kind_is_refused_by_the_split() {
         seal_config(
             &registry,
             &TestCipher::new(3),
+            Uuid::from_u128(9),
             Uuid::from_u128(1),
             "nothing",
             &ChannelConfig::new()
@@ -710,18 +816,36 @@ fn open_config_needs_every_sealed_secret_to_open_and_returns_nothing_partial() {
     let registry = contract_registry();
     let cipher = TestCipher::new(3);
     let id = Uuid::from_u128(5);
+    let cluster = Uuid::from_u128(0xc1);
     let config = ChannelConfig::new()
         .with("url", "u")
         .with("token", "t")
         .with("room", "r");
-    let split = seal_config(&registry, &cipher, id, KIND_VAULT, &config).unwrap();
+    let split = seal_config(&registry, &cipher, cluster, id, KIND_VAULT, &config).unwrap();
     assert_eq!(
-        open_config(&cipher, id, &split.plain, &split.sealed),
+        open_config(&cipher, cluster, id, &split.plain, &split.sealed),
         Ok(config)
     );
     // another channel's context: the envelope does not open
     assert_eq!(
-        open_config(&cipher, Uuid::from_u128(6), &split.plain, &split.sealed),
+        open_config(
+            &cipher,
+            cluster,
+            Uuid::from_u128(6),
+            &split.plain,
+            &split.sealed
+        ),
+        Err(SecretError::Unreadable)
+    );
+    // another CLUSTER's context (S7b-1 QA F-11): a row moved by SQL to another cluster keeps its secrets closed
+    assert_eq!(
+        open_config(
+            &cipher,
+            Uuid::from_u128(0xc2),
+            id,
+            &split.plain,
+            &split.sealed
+        ),
         Err(SecretError::Unreadable)
     );
     // one tampered envelope fails the whole open
@@ -731,7 +855,7 @@ fn open_config_needs_every_sealed_secret_to_open_and_returns_nothing_partial() {
         "tc1.0000000000000001.00.0000000000000000".into(),
     );
     assert_eq!(
-        open_config(&cipher, id, &split.plain, &broken),
+        open_config(&cipher, cluster, id, &split.plain, &broken),
         Err(SecretError::Unreadable)
     );
     // an envelope moved from one field to the other does not open
@@ -741,10 +865,13 @@ fn open_config_needs_every_sealed_secret_to_open_and_returns_nothing_partial() {
     ]
     .into();
     assert_eq!(
-        open_config(&cipher, id, &split.plain, &swapped),
+        open_config(&cipher, cluster, id, &split.plain, &swapped),
         Err(SecretError::Unreadable)
     );
-    assert_eq!(secret_context(id, "token"), format!("channel/{id}/token"));
+    assert_eq!(
+        secret_context(cluster, id, "token"),
+        format!("cluster/{cluster}/channel/{id}/token")
+    );
 }
 
 #[test]
@@ -768,6 +895,7 @@ fn the_debug_of_every_channel_type_prints_lengths_not_values() {
     let split = seal_config(
         &contract_registry(),
         &TestCipher::new(1),
+        new.cluster_id,
         new.id,
         KIND_VAULT,
         &new.config,

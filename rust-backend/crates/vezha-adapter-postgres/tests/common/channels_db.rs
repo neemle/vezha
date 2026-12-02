@@ -71,6 +71,17 @@ impl ChannelFixture for RealChannelFixture {
         FavoritesFixture::remove_cluster(&self.base, cluster).await;
     }
 
+    async fn remove_user(&self, user: Uuid) {
+        let mut conn = self.conn.lock().await;
+        diesel::delete(
+            vezha_adapter_postgres::schema::app_users::table
+                .filter(vezha_adapter_postgres::schema::app_users::id.eq(user)),
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("delete an account");
+    }
+
     async fn audit(&self, cluster: Uuid) -> Vec<ChannelAuditEntry> {
         let mut conn = self.conn.lock().await;
         let rows: Vec<(

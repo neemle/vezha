@@ -86,7 +86,7 @@ diesel::table! {
     /// columns an `ALTER TABLE .. ADD COLUMN` added are last, in the order the baseline adds them.
     notification_channels (id) {
         id -> Uuid,
-        user_id -> Uuid,
+        user_id -> Nullable<Uuid>,
         #[sql_name = "type"]
         type_ -> Text,
         config_json -> Text,

@@ -242,7 +242,7 @@ async fn a_canary_in_every_secret_field_of_every_kind_is_in_no_stored_text_and_n
             .unwrap_or_else(|e| panic!("test send {kind}: {e}"));
         outputs.push_str(&format!("{report:?}\n"));
         assert!(report.delivered, "{kind}");
-        let rows = w.store.list(*id, None, 50).await.unwrap();
+        let rows = w.store.list(w.cluster, *id, None, 50).await.unwrap();
         outputs.push_str(&format!("{rows:?}\n"));
         let _ = secrets;
     }
@@ -404,7 +404,10 @@ async fn another_clusters_channel_is_not_found_by_every_command_and_nothing_is_s
     let view = w.svc.get(w.cluster, id).await.unwrap();
     assert_eq!(view.version, 1);
     assert!(view.enabled);
-    assert_eq!(w.store.list(id, None, 50).await.unwrap().len(), 1);
+    assert_eq!(
+        w.store.list(w.cluster, id, None, 50).await.unwrap().len(),
+        1
+    );
     assert!(
         w.fixture.raw(legacy).await.is_some(),
         "the legacy row is untouched"
@@ -466,13 +469,14 @@ async fn a_held_lock_on_the_delivery_log_is_a_bounded_error_not_a_hang() {
                 Ok(Err(_))
             ),
             "list" => matches!(
-                tokio::time::timeout(bound, store.list(Uuid::new_v4(), None, 10)).await,
+                tokio::time::timeout(bound, store.list(Uuid::new_v4(), Uuid::new_v4(), None, 10))
+                    .await,
                 Ok(Err(_))
             ),
             "count_since" => matches!(
                 tokio::time::timeout(
                     bound,
-                    store.count_since(Uuid::new_v4(), DeliveryOrigin::Test, since)
+                    store.count_since(Uuid::new_v4(), Uuid::new_v4(), DeliveryOrigin::Test, since)
                 )
                 .await,
                 Ok(Err(_))

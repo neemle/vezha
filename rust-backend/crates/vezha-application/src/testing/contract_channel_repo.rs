@@ -106,6 +106,9 @@ pub trait ChannelFixture: Send + Sync {
     async fn cluster(&self, owner: Uuid) -> Uuid;
     /// Deletes the cluster the way the application does: what hangs off it goes with it.
     async fn remove_cluster(&self, cluster: Uuid);
+    /// Deletes the account of `user` the way the application does: the user's legacy personal channels go with it, a cluster channel the
+    /// user made does not (it is the cluster's; the creator is forgotten).
+    async fn remove_user(&self, user: Uuid);
     /// The audit rows of `cluster`, oldest first.
     async fn audit(&self, cluster: Uuid) -> Vec<ChannelAuditEntry>;
     /// What is stored of the channel `id`; `None` when there is no such row.
@@ -564,8 +567,21 @@ pub async fn port_contract_channel_repo(repo: &dyn ChannelRepo, fx: &dyn Channel
 
     // delete: the row and an audit row for the deleting actor, once
     let audit_before = fx.audit(cluster).await.len();
+    // S7b-2: a delete is scoped by the cluster: the channel of another cluster is not deleted by naming it, and nothing is written
     assert_eq!(
-        repo.delete(id2, actor2, Some(IP_OF_THE_DELETE)).await,
+        repo.delete(other_cluster, id2, actor2, Some(IP_OF_THE_DELETE))
+            .await,
+        Ok(false),
+        "channels: a channel is not deleted through another cluster"
+    );
+    assert!(
+        repo.get(id2).await.expect("get").is_some()
+            && fx.audit(cluster).await.len() == audit_before,
+        "channels: a delete through another cluster changes and audits nothing"
+    );
+    assert_eq!(
+        repo.delete(cluster, id2, actor2, Some(IP_OF_THE_DELETE))
+            .await,
         Ok(true),
         "channels: deleting a channel says so"
     );
@@ -589,7 +605,7 @@ pub async fn port_contract_channel_repo(repo: &dyn ChannelRepo, fx: &dyn Channel
     );
     assert_eq!(row.kind.as_deref(), Some(KIND_OPEN));
     assert_eq!(
-        repo.delete(id2, actor2, None).await,
+        repo.delete(cluster, id2, actor2, None).await,
         Ok(false),
         "channels: deleting it again is false, not an error"
     );
@@ -618,7 +634,10 @@ pub async fn port_contract_channel_repo(repo: &dyn ChannelRepo, fx: &dyn Channel
         "channels: a cluster has at most {MAX_CHANNELS_PER_CLUSTER} channels"
     );
     let one_out = repo.list_for_cluster(other_cluster).await.expect("list")[0].id;
-    assert_eq!(repo.delete(one_out, actor, None).await, Ok(true));
+    assert_eq!(
+        repo.delete(other_cluster, one_out, actor, None).await,
+        Ok(true)
+    );
     let (x, y) = join2(
         repo.create(new_open(fx.id().await, other_cluster, actor), None),
         repo.create(new_open(fx.id().await, other_cluster, actor), None),
@@ -735,13 +754,52 @@ pub async fn port_contract_channel_repo(repo: &dyn ChannelRepo, fx: &dyn Channel
         "channels: a legacy row is not updated through this port"
     );
     assert_eq!(
-        repo.delete(telegram_id, actor, None).await,
+        repo.delete(cluster, telegram_id, actor, None).await,
         Ok(false),
         "channels: a legacy row is not deleted through this port"
     );
     assert!(
         fx.raw(email_id).await.is_some() && fx.raw(telegram_id).await.is_some(),
         "channels: the legacy rows are untouched"
+    );
+
+    // a channel is the CLUSTER's (S7b-2): the account of its creator can go without taking it, and its creator is forgotten; the
+    // legacy personal channels of the same account go with it as they always did
+    let leaver = fx.user().await;
+    let leaver_channel = fx.id().await;
+    created(repo, new_open(leaver_channel, cluster, leaver), None).await;
+    let leaver_legacy = fx
+        .add_legacy(
+            leaver,
+            "Email",
+            "{\"email\":\"leaver@example.test\"}",
+            ChannelConfig::new().with("email", "leaver@example.test"),
+            true,
+        )
+        .await;
+    fx.remove_user(leaver).await;
+    let kept = repo
+        .get(leaver_channel)
+        .await
+        .expect("get")
+        .expect("channels: a cluster channel survives the account of its creator");
+    assert_eq!(
+        (kept.created_by, kept.scope),
+        (None, ChannelScope::Cluster(cluster)),
+        "channels: the creator of a surviving channel is forgotten, the cluster stays its owner"
+    );
+    assert_eq!(
+        repo.get(leaver_legacy).await.expect("get"),
+        None,
+        "channels: the legacy channels of a deleted account go with it"
+    );
+    assert!(
+        repo.list_for_cluster(cluster)
+            .await
+            .expect("list")
+            .iter()
+            .any(|c| c.id == leaver_channel),
+        "channels: the cluster still lists the channel"
     );
 
     // a channel goes with its cluster
@@ -771,10 +829,15 @@ fn at(seconds: i64) -> Timestamp {
     datetime::from_unix(1_800_000_000 + seconds, 0).expect("an instant")
 }
 
+/// The cluster every row of the log contract is written for (the log has no foreign key to the clusters).
+const LOG_CLUSTER: Uuid = Uuid::from_u128(0xc1);
+/// A cluster that has no row in the log contract.
+const OTHER_LOG_CLUSTER: Uuid = Uuid::from_u128(0xc2);
+
 fn delivery(channel: Uuid, message: u128, seconds: i64, origin: DeliveryOrigin) -> NewDelivery {
     NewDelivery {
         channel_id: channel,
-        cluster_id: Some(Uuid::from_u128(0xc1)),
+        cluster_id: Some(LOG_CLUSTER),
         message_id: Uuid::from_u128(message),
         dedupe_key: format!("incident-{message}"),
         severity: Severity::Critical,
@@ -797,9 +860,15 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
     let other = Uuid::from_u128(0xd002);
     let cutoff = at(1000);
 
-    assert!(log.list(ch, None, 10).await.expect("list").is_empty());
+    assert!(
+        log.list(LOG_CLUSTER, ch, None, 10)
+            .await
+            .expect("list")
+            .is_empty()
+    );
     assert_eq!(
-        log.count_since(ch, DeliveryOrigin::Test, at(0)).await,
+        log.count_since(LOG_CLUSTER, ch, DeliveryOrigin::Test, at(0))
+            .await,
         Ok(0)
     );
     assert_eq!(
@@ -834,7 +903,7 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
     log.append(delivery(other, 9, 5, DeliveryOrigin::Alert))
         .await
         .expect("append another channel's");
-    let rows = log.list(ch, None, 10).await.expect("list");
+    let rows = log.list(LOG_CLUSTER, ch, None, 10).await.expect("list");
     assert_eq!(
         rows.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![c, b, a],
@@ -856,26 +925,32 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
     let d2 = log.append(twice).await.expect("append");
     assert_ne!(d1, d2);
     assert_eq!(
-        log.list(ch, None, 50).await.expect("list").len(),
+        log.list(LOG_CLUSTER, ch, None, 50)
+            .await
+            .expect("list")
+            .len(),
         5,
         "log: nothing is overwritten"
     );
 
     // paging
-    let page1 = log.list(ch, None, 2).await.expect("list");
+    let page1 = log.list(LOG_CLUSTER, ch, None, 2).await.expect("list");
     assert_eq!(
         page1.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![d2, d1],
         "log: a page holds the newest rows"
     );
-    let page2 = log.list(ch, Some(d1), 2).await.expect("list");
+    let page2 = log.list(LOG_CLUSTER, ch, Some(d1), 2).await.expect("list");
     assert_eq!(
         page2.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![c, b],
         "log: the next page continues below `before_id`"
     );
     assert_eq!(
-        log.list(ch, None, 0).await.expect("list").len(),
+        log.list(LOG_CLUSTER, ch, None, 0)
+            .await
+            .expect("list")
+            .len(),
         1,
         "log: a limit of 0 answers one row"
     );
@@ -892,7 +967,7 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
     let mut control = delivery(ch, 6, 32, DeliveryOrigin::Alert);
     control.error_text = Some("line one\nline\ttwo\u{0}".to_string());
     let control_id = log.append(control).await.expect("append");
-    let rows = log.list(ch, None, 10).await.expect("list");
+    let rows = log.list(LOG_CLUSTER, ch, None, 10).await.expect("list");
     let row = |id: i64| {
         rows.iter()
             .find(|r| r.id == id)
@@ -927,7 +1002,10 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
             .expect("append");
     }
     assert_eq!(
-        log.list(other, None, 100_000).await.expect("list").len(),
+        log.list(LOG_CLUSTER, other, None, 100_000)
+            .await
+            .expect("list")
+            .len(),
         MAX_LIST_LIMIT as usize,
         "log: a list answers at most {MAX_LIST_LIMIT} rows"
     );
@@ -947,7 +1025,7 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
             .await
             .expect("append");
     }
-    let count = |origin, seconds| log.count_since(counter, origin, at(seconds));
+    let count = |origin, seconds| log.count_since(LOG_CLUSTER, counter, origin, at(seconds));
     assert_eq!(
         count(DeliveryOrigin::Test, -1).await,
         Ok(3),
@@ -971,17 +1049,72 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
         "log: the origins are counted apart"
     );
     assert_eq!(
-        log.count_since(ch, DeliveryOrigin::Test, at(0)).await,
+        log.count_since(LOG_CLUSTER, ch, DeliveryOrigin::Test, at(0))
+            .await,
         Ok(1),
         "log: the channels are counted apart"
+    );
+    // S7b-2 (S7b-1 QA F-9): a row is in the cluster it was written for; the same channel id asked through another cluster is empty
+    assert!(
+        log.list(OTHER_LOG_CLUSTER, ch, None, 200)
+            .await
+            .expect("list")
+            .is_empty(),
+        "log: a channel's history is not read through another cluster"
+    );
+    assert_eq!(
+        log.count_since(OTHER_LOG_CLUSTER, ch, DeliveryOrigin::Test, at(0))
+            .await,
+        Ok(0),
+        "log: a channel is not counted through another cluster"
+    );
+    // the cluster count adds up every channel of the cluster (a channel that is gone included: the log has no foreign key), one origin
+    assert_eq!(
+        log.count_cluster_since(LOG_CLUSTER, DeliveryOrigin::Test, at(0))
+            .await,
+        Ok(4),
+        "log: the cluster's test sends are the sum over its channels (3 of the counter, 1 of the first channel)"
+    );
+    assert_eq!(
+        log.count_cluster_since(LOG_CLUSTER, DeliveryOrigin::Test, at(11))
+            .await,
+        Ok(2),
+        "log: the cluster count starts at the instant, inclusive"
+    );
+    assert_eq!(
+        log.count_cluster_since(OTHER_LOG_CLUSTER, DeliveryOrigin::Test, at(0))
+            .await,
+        Ok(0),
+        "log: another cluster's rows are not counted"
+    );
+    let mut foreign = delivery(counter, 250, 5, DeliveryOrigin::Test);
+    foreign.cluster_id = Some(OTHER_LOG_CLUSTER);
+    log.append(foreign).await.expect("append");
+    assert_eq!(
+        log.count_since(LOG_CLUSTER, counter, DeliveryOrigin::Test, at(-1))
+            .await,
+        Ok(3),
+        "log: a row of the same channel id written for another cluster is not this cluster's"
+    );
+    assert_eq!(
+        log.count_cluster_since(OTHER_LOG_CLUSTER, DeliveryOrigin::Test, at(0))
+            .await,
+        Ok(1)
     );
 
     // prune: strictly before, oldest BY TIME first, at most `limit`. Everything above is long before 1500 s: clear it first.
     let cleared = log.prune(at(1500), 100_000).await.expect("prune");
     assert!(cleared > 0, "log: the rows before the cutoff are deleted");
     assert!(
-        log.list(ch, None, 200).await.expect("list").is_empty()
-            && log.list(other, None, 200).await.expect("list").is_empty(),
+        log.list(LOG_CLUSTER, ch, None, 200)
+            .await
+            .expect("list")
+            .is_empty()
+            && log
+                .list(LOG_CLUSTER, other, None, 200)
+                .await
+                .expect("list")
+                .is_empty(),
         "log: a prune deletes the rows of every channel that are before the cutoff"
     );
     let pr = Uuid::from_u128(0xd004);
@@ -1011,7 +1144,7 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
         "log: a prune deletes at most `limit` rows"
     );
     assert_eq!(
-        times(log.list(pr, None, 200).await.expect("list")),
+        times(log.list(LOG_CLUSTER, pr, None, 200).await.expect("list")),
         [2030, 2020, 2050],
         "log: the OLDEST row by time goes first (not the lowest id)"
     );
@@ -1021,7 +1154,7 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
         "log: only the row before the cutoff goes"
     );
     assert_eq!(
-        times(log.list(pr, None, 200).await.expect("list")),
+        times(log.list(LOG_CLUSTER, pr, None, 200).await.expect("list")),
         [2030, 2050],
         "log: the row stamped AT the cutoff stays"
     );

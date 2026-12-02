@@ -19,9 +19,10 @@
 //!
 //! * `append` ALWAYS adds a row and never replaces one: two attempts with the same notification id and attempt number are two rows
 //!   with two ids (ids grow);
-//! * `list` is newest first (by id), holds one channel's rows, pages with `before_id`, and answers at most [`MAX_LIST_LIMIT`];
-//! * `count_since` counts the rows of one channel and one origin stamped at or after the instant (the rate limit of the test send
-//!   reads it);
+//! * `list` is newest first (by id), holds one channel's rows OF ONE CLUSTER, pages with `before_id`, and answers at most
+//!   [`MAX_LIST_LIMIT`];
+//! * `count_since` counts the rows of one channel of one cluster and one origin stamped at or after the instant, and
+//!   `count_cluster_since` those of every channel of the cluster (the rate limits of the test send read them);
 //! * `prune(before, limit)` deletes the rows stamped STRICTLY before `before`, oldest first, at most `limit`, and answers how many; a
 //!   row stamped at `before` stays.
 
@@ -139,19 +140,30 @@ pub trait DeliveryLog: Send + Sync {
     /// Appends `entry` (always a new row); the id of the row.
     async fn append(&self, entry: NewDelivery) -> Result<i64, RepoError>;
 
-    /// The rows of `channel`, newest first, those with an id below `before_id` when given, at most `limit` (clamped to
-    /// `1..=`[`MAX_LIST_LIMIT`]).
+    /// The rows of `channel` of `cluster` (a row is in the cluster it was written for, whatever channel id it names: S7b-1 QA F-9), newest
+    /// first, those with an id below `before_id` when given, at most `limit` (clamped to `1..=`[`MAX_LIST_LIMIT`]).
     async fn list(
         &self,
+        cluster: Uuid,
         channel: Uuid,
         before_id: Option<i64>,
         limit: u32,
     ) -> Result<Vec<DeliveryRecord>, RepoError>;
 
-    /// How many rows of `channel` with this `origin` are stamped at or after `since`.
+    /// How many rows of `channel` of `cluster` with this `origin` are stamped at or after `since`.
     async fn count_since(
         &self,
+        cluster: Uuid,
         channel: Uuid,
+        origin: DeliveryOrigin,
+        since: Timestamp,
+    ) -> Result<u32, RepoError>;
+
+    /// How many rows of ALL the channels of `cluster` (the deleted ones too: a row outlives its channel) with this `origin` are stamped at
+    /// or after `since` (S7b-2: the per-cluster limit of the test send, which a create-and-delete cycle cannot reset).
+    async fn count_cluster_since(
+        &self,
+        cluster: Uuid,
         origin: DeliveryOrigin,
         since: Timestamp,
     ) -> Result<u32, RepoError>;

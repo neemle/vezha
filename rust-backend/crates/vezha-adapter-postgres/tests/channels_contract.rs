@@ -201,7 +201,7 @@ async fn a_write_and_its_audit_row_are_both_or_neither() {
         (1, true, Some(CANARY_TOKEN)),
         "the update was rolled back with its audit row"
     );
-    let refused = repo.delete(id, user, None).await;
+    let refused = repo.delete(cluster, id, user, None).await;
     assert!(
         matches!(
             refused,
@@ -301,7 +301,7 @@ async fn no_secret_is_in_any_stored_text_of_the_row_the_audit_trail_or_the_log()
         !stored.contains(&"x".repeat(201)),
         "a long text is in the log"
     );
-    repo.delete(id, user, None).await.unwrap();
+    repo.delete(cluster, id, user, None).await.unwrap();
     let stored = everything_stored(&db).await;
     for canary in [CANARY_URL, CANARY_TOKEN, CANARY_TOKEN_2] {
         assert!(
@@ -601,7 +601,7 @@ async fn a_creator_that_does_not_exist_is_a_reference_and_a_deleted_cluster_take
 async fn legacy_rows_load_with_their_kinds_in_lowercase_and_are_never_written() {
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
-    let (fixture, user, _cluster) = world(&db).await;
+    let (fixture, user, cluster) = world(&db).await;
     let repo = channels(&db, 2, 11);
     let mut probe = db.connection().await;
     let (email, telegram, odd) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -651,7 +651,7 @@ async fn legacy_rows_load_with_their_kinds_in_lowercase_and_are_never_written() 
     // the whole row of each is as the old handler left it after every call of the repository
     let before: Vec<String> = legacy_text(&mut probe).await;
     repo.update(email, same_state(1, user), None).await.unwrap();
-    repo.delete(telegram, user, None).await.unwrap();
+    repo.delete(cluster, telegram, user, None).await.unwrap();
     repo.open(email).await.unwrap();
     assert_eq!(
         legacy_text(&mut probe).await,

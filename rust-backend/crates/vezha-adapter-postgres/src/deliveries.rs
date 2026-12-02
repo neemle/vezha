@@ -5,8 +5,9 @@
 //! | method | what it runs |
 //! |---|---|
 //! | `append` | `INSERT INTO notification_deliveries (..) VALUES (..) RETURNING id`: always a new row (BIGSERIAL), `created_at` is the instant the use case stamped |
-//! | `list` | `.. WHERE channel_id = $1 [AND id < $2] ORDER BY id DESC LIMIT $3` (the limit clamped to 1..=200) |
-//! | `count_since` | `SELECT count(*) .. WHERE channel_id = $1 AND origin = $2 AND created_at >= $3` |
+//! | `list` | `.. WHERE cluster_id = $1 AND channel_id = $2 [AND id < $3] ORDER BY id DESC LIMIT $4` (the limit clamped to 1..=200) |
+//! | `count_since` | `SELECT count(*) .. WHERE cluster_id = $1 AND channel_id = $2 AND origin = $3 AND created_at >= $4` |
+//! | `count_cluster_since` | `SELECT count(*) .. WHERE cluster_id = $1 AND origin = $2 AND created_at >= $3` (every channel of the cluster, the deleted ones included: `idx_notification_deliveries_cluster_origin_time`) |
 //! | `prune` | `DELETE .. WHERE id IN (SELECT id .. WHERE created_at < $1 ORDER BY created_at, id LIMIT $2)`: strictly before, oldest first, at most the limit |
 //!
 //! The bounds are applied AGAIN here, at the boundary, whatever the caller did: the dedupe key is cut to 200 characters, the error text
@@ -139,23 +140,36 @@ impl DeliveryLog for PgChannels {
 
     async fn list(
         &self,
+        cluster: Uuid,
         channel: Uuid,
         before_id: Option<i64>,
         limit: u32,
     ) -> Result<Vec<DeliveryRecord>, PortError> {
         let mut conn = checkout(&self.pool).await?;
-        let result = list_rows(&mut conn, channel, before_id, limit).await;
+        let result = list_rows(&mut conn, cluster, channel, before_id, limit).await;
         finish(conn, result)
     }
 
     async fn count_since(
         &self,
+        cluster: Uuid,
         channel: Uuid,
         origin: DeliveryOrigin,
         since: Timestamp,
     ) -> Result<u32, PortError> {
         let mut conn = checkout(&self.pool).await?;
-        let result = count_rows(&mut conn, channel, origin, since).await;
+        let result = count_rows(&mut conn, cluster, Some(channel), origin, since).await;
+        finish(conn, result)
+    }
+
+    async fn count_cluster_since(
+        &self,
+        cluster: Uuid,
+        origin: DeliveryOrigin,
+        since: Timestamp,
+    ) -> Result<u32, PortError> {
+        let mut conn = checkout(&self.pool).await?;
+        let result = count_rows(&mut conn, cluster, None, origin, since).await;
         finish(conn, result)
     }
 
@@ -209,6 +223,7 @@ async fn append_row(conn: &mut Conn, entry: &NewDelivery) -> Result<i64, RepoErr
 
 async fn list_rows(
     conn: &mut Conn,
+    cluster: Uuid,
     channel: Uuid,
     before_id: Option<i64>,
     limit: u32,
@@ -217,6 +232,7 @@ async fn list_rows(
         .transaction::<Vec<DeliveryRow>, RepoError, _>(async |tx: &mut AsyncPgConnection| {
             set_local_timeouts(tx, TxOptions::default()).await?;
             let mut query = notification_deliveries::table
+                .filter(notification_deliveries::cluster_id.eq(cluster))
                 .filter(notification_deliveries::channel_id.eq(channel))
                 .into_boxed();
             if let Some(before) = before_id {
@@ -233,9 +249,11 @@ async fn list_rows(
     rows.into_iter().map(DeliveryRow::into_port).collect()
 }
 
+/// The rows of `cluster` (and of `channel` when given) with this origin from `since` on.
 async fn count_rows(
     conn: &mut Conn,
-    channel: Uuid,
+    cluster: Uuid,
+    channel: Option<Uuid>,
     origin: DeliveryOrigin,
     since: Timestamp,
 ) -> Result<u32, RepoError> {
@@ -243,13 +261,15 @@ async fn count_rows(
     let count: i64 = conn
         .transaction::<i64, RepoError, _>(async |tx: &mut AsyncPgConnection| {
             set_local_timeouts(tx, TxOptions::default()).await?;
-            Ok(notification_deliveries::table
-                .filter(notification_deliveries::channel_id.eq(channel))
+            let mut query = notification_deliveries::table
+                .filter(notification_deliveries::cluster_id.eq(cluster))
                 .filter(notification_deliveries::origin.eq(origin.as_str()))
                 .filter(notification_deliveries::created_at.ge(since))
-                .count()
-                .get_result(tx)
-                .await?)
+                .into_boxed();
+            if let Some(channel) = channel {
+                query = query.filter(notification_deliveries::channel_id.eq(channel));
+            }
+            Ok(query.count().get_result(tx).await?)
         })
         .await?;
     Ok(u32::try_from(count).unwrap_or(u32::MAX))

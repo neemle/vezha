@@ -8,16 +8,16 @@
 //! | `list_for_cluster` | `SELECT .. FROM notification_channels WHERE cluster_id = $1 ORDER BY created_at, id` (no sealed value is opened) |
 //! | `list_for_user` | `.. WHERE user_id = $1 AND kind IS NULL AND cluster_id IS NULL ORDER BY created_at, id`: the LEGACY rows, `type` mapped to its lowercase kind |
 //! | `get` | `.. WHERE id = $1`, no sealed value opened |
-//! | `open` | the same row, then every sealed secret OPENED for `(channel, field)`; one that does not open fails the whole call |
+//! | `open` | the same row, then every sealed secret OPENED for `(cluster, channel, field)`; one that does not open fails the whole call |
 //! | `create` | ONE transaction: `SELECT id FROM clusters WHERE id = $1 FOR NO KEY UPDATE` (it serialises the creates of a cluster and is the existence check), `SELECT count(*)` of the cluster's channels (the limit), the `INSERT .. RETURNING` of the row, the audit row |
 //! | `update` | ONE transaction: `SELECT .. WHERE id = $1 AND kind IS NOT NULL FOR UPDATE`, the version compared with the caller's, the old secrets opened (to say what changed, by name), `UPDATE .. SET .., version = version + 1 .. RETURNING`, the audit row |
-//! | `delete` | ONE transaction: `DELETE .. WHERE id = $1 AND kind IS NOT NULL RETURNING cluster_id, display_name, kind` and, only when it deleted a row, the audit row |
+//! | `delete` | ONE transaction: `DELETE .. WHERE id = $1 AND cluster_id = $2 AND kind IS NOT NULL RETURNING cluster_id, display_name, kind` (scoped by the cluster, no sealed column read) and, only when it deleted a row, the audit row |
 //!
 //! # Sealing
 //!
 //! The adapter splits a config by the secret fields the registry names for the kind (`vezha_application::seal_config`, the one
 //! implementation the double uses too): the non-secret fields go to `config_json` as an object of strings, each secret field is sealed
-//! through the [`SecretCipher`] for the context `channel/<id>/<field>` and goes to `secrets_sealed` as `{field: envelope}`. A secret is
+//! through the [`SecretCipher`] for the context `cluster/<cluster>/channel/<id>/<field>` and goes to `secrets_sealed` as `{field: envelope}`. A secret is
 //! in no other column, no audit row, no error text. Reading never opens a sealed value except [`ChannelRepo::open`].
 //!
 //! # Legacy rows
@@ -66,7 +66,7 @@ diesel::define_sql_function! {
 #[diesel(check_for_backend(diesel::pg::Pg))]
 struct ChannelRow {
     id: Uuid,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     type_: String,
     config_json: String,
     created_at: OffsetDateTime,
@@ -90,7 +90,7 @@ struct ChannelRow {
 #[diesel(table_name = notification_channels)]
 struct NewChannelRow<'a> {
     id: Uuid,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     #[diesel(column_name = type_)]
     channel_type: &'a str,
     config_json: &'a str,
@@ -203,7 +203,8 @@ impl ChannelRow {
             id: self.id,
             scope: match self.cluster_id {
                 Some(cluster) => ChannelScope::Cluster(cluster),
-                None => ChannelScope::Personal(self.user_id),
+                // (a legacy row always has its user: the owner constraint of the table says a row has a user or a cluster)
+                None => ChannelScope::Personal(self.user_id.unwrap_or_default()),
             },
             kind: self.kind.unwrap_or_else(|| legacy_kind(&self.type_)),
             legacy,
@@ -299,8 +300,9 @@ impl ChannelRepo for PgChannels {
             return Ok(None);
         };
         let sealed = parse_sealed(row.secrets_sealed.as_deref())?;
+        let cluster = row.cluster_id.unwrap_or_default();
         let stored = row.into_stored()?;
-        let config = open_config(self.cipher.as_ref(), id, &stored.config, &sealed)?;
+        let config = open_config(self.cipher.as_ref(), cluster, id, &stored.config, &sealed)?;
         Ok(Some(OpenChannel {
             channel: stored,
             config,
@@ -315,6 +317,7 @@ impl ChannelRepo for PgChannels {
         let split = seal_config(
             &self.registry,
             self.cipher.as_ref(),
+            new.cluster_id,
             new.id,
             &new.kind,
             &new.config,
@@ -354,12 +357,13 @@ impl ChannelRepo for PgChannels {
 
     async fn delete(
         &self,
+        cluster: Uuid,
         id: Uuid,
         actor: Uuid,
         client_ip: Option<&str>,
     ) -> Result<bool, ChannelStoreError> {
         let mut conn = checkout(&self.pool).await?;
-        let result = delete_channel(&mut conn, id, actor, client_ip).await;
+        let result = delete_channel(&mut conn, cluster, id, actor, client_ip).await;
         end(conn, result)
     }
 }
@@ -438,7 +442,9 @@ async fn create_channel(
 
         let row = NewChannelRow {
             id: new.id,
-            user_id: new.created_by,
+            // S7b-2: a cluster channel belongs to its cluster, not to a user: the creator is `created_by` (forgotten when the account
+            // goes), and the legacy `user_id` column (which cascades) stays empty
+            user_id: None,
             channel_type: &new.kind,
             config_json: &config_json,
             display_name: new.display_name.as_deref(),
@@ -528,12 +534,12 @@ async fn update_channel(
         let old_sealed = parse_sealed(current.secrets_sealed.as_deref())?;
         let old_channel = current.into_stored()?;
         let old = OpenChannel {
-            config: open_config(cipher, id, &old_channel.config, &old_sealed)?,
+            config: open_config(cipher, cluster, id, &old_channel.config, &old_sealed)?,
             channel: old_channel,
         };
         let changed = changed_fields(secret_fields, &old, update);
 
-        let split = seal_config(registry, cipher, id, &kind, &update.config)?;
+        let split = seal_config(registry, cipher, cluster, id, &kind, &update.config)?;
         let stored = diesel::update(notification_channels::table.find(id))
             .set((
                 notification_channels::display_name.eq(update.display_name.as_deref()),
@@ -576,17 +582,19 @@ async fn update_channel(
 /// The delete and its audit row, in one transaction.
 async fn delete_channel(
     conn: &mut Conn,
+    cluster: Uuid,
     id: Uuid,
     actor: Uuid,
     client_ip: Option<&str>,
 ) -> Result<bool, TxFail> {
     conn.transaction::<bool, TxFail, _>(async |tx: &mut AsyncPgConnection| {
         set_local_timeouts(tx, TxOptions::default()).await?;
+        // S7b-2 (S7b-1 QA F-10): scoped by the cluster, reads no sealed column and opens nothing
         let deleted = diesel::delete(
             notification_channels::table
                 .filter(notification_channels::id.eq(id))
                 .filter(notification_channels::kind.is_not_null())
-                .filter(notification_channels::cluster_id.is_not_null()),
+                .filter(notification_channels::cluster_id.eq(cluster)),
         )
         .returning((
             notification_channels::cluster_id,

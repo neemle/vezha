@@ -6,15 +6,18 @@
 //! # Authorization stays with the caller
 //!
 //! Nothing here asks WHO may do it: the handler decides, with the cluster role of the caller ([`crate::ClusterAccess`] and the role
-//! ladder of `vezha_domain::access`), BEFORE it calls a method, and passes the cluster the route names. The recommendation S7b-2 wires:
+//! ladder of `vezha_domain::access`), BEFORE it calls a method, and passes the cluster the route names. What S7b-2 wired
+//! (`http/notification_channels.rs`, the existing rule of the cluster objects of `http/access.rs`; the owner's veto applies as there):
 //!
-//! | role | list / read a channel and its delivery history | create, update, delete, test send |
-//! |---|---|---|
-//! | Owner | yes | yes |
-//! | Admin | yes | yes |
-//! | Manager | yes | yes |
-//! | Viewer | no (a channel's config names destinations and holds secrets, even redacted it shows what the cluster pages) | no |
-//! | a user who is not a member | no (answered as an unknown cluster) | no |
+//! | role | list / read a channel and its delivery history | create | update, delete, test send |
+//! |---|---|---|---|
+//! | Owner, Admin | yes | yes | yes |
+//! | Manager | yes | yes | only a channel it created |
+//! | Viewer | no (a channel's config names destinations and holds secrets, even redacted it shows what the cluster pages) | no | no |
+//! | a user who is not a member | no | no | no |
+//!
+//! A channel whose creator is gone (the account was deleted: `created_by` is forgotten, the channel is the cluster's) is changed by an
+//! Admin or above only.
 //!
 //! What the use cases DO enforce is that a channel is addressed THROUGH its cluster: every command carries the `cluster_id` of the route
 //! and a channel of another cluster (or a legacy personal channel) is [`ChannelServiceError::NotFound`], the same answer as an unknown id (no
@@ -66,8 +69,13 @@ use crate::secret_cipher::SecretError;
 /// How many test sends one channel takes in [`TEST_SEND_WINDOW`].
 pub const TEST_SEND_MAX_PER_WINDOW: u32 = 5;
 
-/// The window of the test-send rate limit.
+/// The window of the test-send rate limits.
 pub const TEST_SEND_WINDOW: Duration = Duration::from_secs(60);
+
+/// How many test sends ALL the channels of one cluster take in [`TEST_SEND_WINDOW`] (S7b-1 QA F-7: the per-channel limit alone is 250 a
+/// minute over the 50 channels of a cluster, and creating and deleting channels gave every new id a fresh five; this one counts the
+/// cluster, and the delivery log counts the rows of deleted channels too).
+pub const TEST_SEND_MAX_PER_CLUSTER_PER_WINDOW: u32 = 20;
 
 /// A channel as the use cases show it: no secret value in it (a secret that is set shows [`REDACTED_SECRET`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -287,6 +295,9 @@ pub struct TestSendReport {
 /// A message to deliver through a channel (what the worker calls with).
 #[derive(Clone, Debug)]
 pub struct SendThrough {
+    /// The cluster the notification belongs to (S7b-1 QA F-8): a channel of another cluster is never sent through, it is
+    /// [`SkipReason::Missing`] and the attempt is logged in THIS cluster's log.
+    pub cluster_id: Uuid,
     /// The channel.
     pub channel_id: Uuid,
     /// The message (its id is the notification's: stable across the retries).
@@ -384,9 +395,17 @@ pub struct ChannelService {
     registry: Arc<ChannelRegistry>,
     clock: Arc<dyn Clock>,
     limits: SendLimits,
-    /// The instants of the test sends this process made, by channel (the part of the rate limit that holds between the check and the
-    /// log row: concurrent callers of one process cannot both pass).
-    test_sends: Mutex<BTreeMap<Uuid, Vec<Timestamp>>>,
+    /// The instants of the test sends this process made, by channel and by cluster (the part of the rate limits that holds between the
+    /// check and the log row: concurrent callers of one process cannot both pass). Empty entries are swept at every take, so the maps
+    /// hold only what the last window made.
+    test_sends: Mutex<TestSends>,
+}
+
+/// What the process remembers of the test sends of the last window.
+#[derive(Default)]
+struct TestSends {
+    by_channel: BTreeMap<(Uuid, Uuid), Vec<Timestamp>>,
+    by_cluster: BTreeMap<Uuid, Vec<Timestamp>>,
 }
 
 fn invalid(detail: impl Into<String>) -> ChannelServiceError {
@@ -488,8 +507,18 @@ impl ChannelService {
             registry,
             clock,
             limits,
-            test_sends: Mutex::new(BTreeMap::new()),
+            test_sends: Mutex::new(TestSends::default()),
         }
+    }
+
+    /// How many channels and how many clusters the process still remembers test sends of (what the rate limits keep in memory).
+    #[cfg(test)]
+    pub(crate) fn tracked_test_sends(&self) -> (usize, usize) {
+        let taken = self
+            .test_sends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (taken.by_channel.len(), taken.by_cluster.len())
     }
 
     /// The kinds a channel can be created with, in registration order.
@@ -639,7 +668,8 @@ impl ChannelService {
         }
     }
 
-    /// Deletes a channel of the cluster.
+    /// Deletes a channel of the cluster. It reads no secret and reads no row first (S7b-1 QA F-10): the repository's delete is scoped by
+    /// the cluster itself, so a channel whose sealed column is damaged, or sealed under a key that is gone, can be deleted.
     pub async fn delete(
         &self,
         cluster: Uuid,
@@ -647,11 +677,7 @@ impl ChannelService {
         actor: Uuid,
         client_ip: Option<&str>,
     ) -> Result<(), ChannelServiceError> {
-        match self.repo.get(id).await? {
-            Some(stored) if stored.scope == ChannelScope::Cluster(cluster) && !stored.legacy => {}
-            _ => return Err(ChannelServiceError::NotFound),
-        }
-        if self.repo.delete(id, actor, client_ip).await? {
+        if self.repo.delete(cluster, id, actor, client_ip).await? {
             Ok(())
         } else {
             Err(ChannelServiceError::NotFound)
@@ -688,7 +714,7 @@ impl ChannelService {
         limit: u32,
     ) -> Result<Vec<DeliveryRecord>, ChannelServiceError> {
         self.get(cluster, id).await?;
-        Ok(self.log.list(id, before_id, limit).await?)
+        Ok(self.log.list(cluster, id, before_id, limit).await?)
     }
 
     /// The rate limit of the test send: at most [`TEST_SEND_MAX_PER_WINDOW`] in [`TEST_SEND_WINDOW`] per channel, counted from this
@@ -696,6 +722,7 @@ impl ChannelService {
     /// and the earlier runs').
     async fn take_test_slot(
         &self,
+        cluster: Uuid,
         channel: Uuid,
         now: Timestamp,
     ) -> Result<(), ChannelServiceError> {
@@ -713,42 +740,76 @@ impl ChannelService {
                 .test_sends
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let mine = taken.entry(channel).or_default();
-            // a send counts until the window has passed it by (inclusive, like the log's `count_since`)
-            mine.retain(|at| *at >= since);
-            if mine.len() >= TEST_SEND_MAX_PER_WINDOW as usize {
-                let oldest = mine.iter().min().copied().unwrap_or(now);
-                return Err(refuse(oldest));
+            // a send counts until the window has passed it by (inclusive, like the log's `count_since`); an entry with nothing left is
+            // dropped, so a channel that was tested once and deleted leaves nothing behind
+            let TestSends {
+                by_channel,
+                by_cluster,
+            } = &mut *taken;
+            for list in by_channel.values_mut().chain(by_cluster.values_mut()) {
+                list.retain(|at| *at >= since);
             }
-            mine.push(now);
-        }
-        let logged = self
-            .log
-            .count_since(channel, DeliveryOrigin::Test, since)
-            .await;
-        match logged {
-            Ok(count) if count >= TEST_SEND_MAX_PER_WINDOW => {
-                // the slot taken above is given back: nothing was sent
-                if let Some(mine) = self
-                    .test_sends
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_mut(&channel)
+            by_channel.retain(|_, list| !list.is_empty());
+            by_cluster.retain(|_, list| !list.is_empty());
+            // both limits are checked BEFORE either slot is taken: a refused call takes none
+            for (list, cap) in [
+                (
+                    taken.by_channel.get(&(cluster, channel)),
+                    TEST_SEND_MAX_PER_WINDOW,
+                ),
+                (
+                    taken.by_cluster.get(&cluster),
+                    TEST_SEND_MAX_PER_CLUSTER_PER_WINDOW,
+                ),
+            ] {
+                if let Some(mine) = list
+                    && mine.len() >= cap as usize
                 {
-                    mine.pop();
+                    let oldest = mine.iter().min().copied().unwrap_or(now);
+                    return Err(refuse(oldest));
                 }
+            }
+            taken
+                .by_channel
+                .entry((cluster, channel))
+                .or_default()
+                .push(now);
+            taken.by_cluster.entry(cluster).or_default().push(now);
+        }
+        // the slots taken above are given back when the log says the limit was reached before this process's own sends (other replicas,
+        // earlier runs, a channel that was deleted and made again) or cannot be read: nothing was sent
+        let give_back = || {
+            let mut taken = self
+                .test_sends
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(mine) = taken.by_channel.get_mut(&(cluster, channel)) {
+                mine.pop();
+            }
+            if let Some(mine) = taken.by_cluster.get_mut(&cluster) {
+                mine.pop();
+            }
+        };
+        let in_channel = self
+            .log
+            .count_since(cluster, channel, DeliveryOrigin::Test, since)
+            .await;
+        let in_cluster = self
+            .log
+            .count_cluster_since(cluster, DeliveryOrigin::Test, since)
+            .await;
+        match (in_channel, in_cluster) {
+            (Ok(count), _) if count >= TEST_SEND_MAX_PER_WINDOW => {
+                give_back();
                 Err(refuse(now))
             }
-            Ok(_) => Ok(()),
-            Err(error) => {
-                if let Some(mine) = self
-                    .test_sends
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get_mut(&channel)
-                {
-                    mine.pop();
-                }
+            (_, Ok(count)) if count >= TEST_SEND_MAX_PER_CLUSTER_PER_WINDOW => {
+                give_back();
+                Err(refuse(now))
+            }
+            (Ok(_), Ok(_)) => Ok(()),
+            (Err(error), _) | (_, Err(error)) => {
+                give_back();
                 Err(error.into())
             }
         }
@@ -764,7 +825,7 @@ impl ChannelService {
             .ok_or(ChannelServiceError::UnknownKind)?
             .clone();
         let started = self.clock.now();
-        self.take_test_slot(cmd.id, started).await?;
+        self.take_test_slot(cmd.cluster_id, cmd.id, started).await?;
         let message = NotificationMessage {
             id: cmd.message_id,
             severity: Severity::Warning,
@@ -913,6 +974,19 @@ impl ChannelService {
     pub async fn send(&self, cmd: SendThrough) -> Result<SendReport, ChannelServiceError> {
         let attempt = cmd.attempt.max(1);
         let message = &cmd.message;
+        // S7b-1 QA F-8: a notification of one cluster is never sent through the channel of another. The boundary is decided on the row
+        // WITHOUT its secrets (F-1), BEFORE anything is unsealed; a channel that is not this cluster's (another cluster's, a legacy
+        // personal one, a stale id) is `Missing`, and the attempt is logged in THIS cluster's log, never in the channel's own.
+        match self.repo.get(cmd.channel_id).await? {
+            Some(stored)
+                if stored.scope == ChannelScope::Cluster(cmd.cluster_id) && !stored.legacy => {}
+            _ => {
+                let mut row =
+                    self.skip_row(cmd.channel_id, None, message, attempt, SkipReason::Missing);
+                row.cluster_id = Some(cmd.cluster_id);
+                return Ok(self.skipped(row, SkipReason::Missing).await);
+            }
+        }
         let open = match self.repo.open(cmd.channel_id).await {
             Ok(open) => open,
             // QA (S7b-1, F-5): only a secret that is DAMAGED or sealed under another key is a fault of the channel's config. A process
@@ -937,7 +1011,10 @@ impl ChannelService {
             Err(error) => return Err(error.into()),
         };
         let Some(open) = open else {
-            let row = self.skip_row(cmd.channel_id, None, message, attempt, SkipReason::Missing);
+            // deleted between the read above and this one
+            let mut row =
+                self.skip_row(cmd.channel_id, None, message, attempt, SkipReason::Missing);
+            row.cluster_id = Some(cmd.cluster_id);
             return Ok(self.skipped(row, SkipReason::Missing).await);
         };
         let stored = &open.channel;

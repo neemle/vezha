@@ -12,18 +12,30 @@ use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use uuid::Uuid;
 
-/// The text of the down migration.
+/// The text of the S7b-1 down migration (the whole of the channel storage) and of the S7b-2 down migration (cluster-owned channels).
 const DOWN_SQL: &str = include_str!("../sql/notification-channels-s7b-down.sql");
+const DOWN2_SQL: &str = include_str!("../sql/notification-channels-s7b2-down.sql");
 
-/// The first and the last line of the S7b-1 block of the baseline (up to and including the last index of the log).
+/// The first line of the S7b-1 block of the baseline, the first line of the S7b-2 block that follows it, and the last line of that one
+/// (the index of the per-cluster count of the log).
 const BLOCK_START: &str = "-- VEZHA-208 S7b-1: storage of the channels of a CLUSTER";
-const BLOCK_END: &str = "ON notification_deliveries (created_at, id);\n";
+const BLOCK2_START: &str = "-- VEZHA-208 S7b-2: the channels of a cluster are the CLUSTER's";
+const BLOCK_END: &str =
+    "ON notification_deliveries (cluster_id, origin, created_at) WHERE cluster_id IS NOT NULL;\n";
 
-/// The baseline of the release BEFORE S7b-1: the baseline text with the S7b-1 block cut out.
+/// The baseline of the release BEFORE S7b-1: the baseline text with the S7b-1 and the S7b-2 blocks (one piece) cut out.
 fn baseline_before() -> String {
     let sql = baseline_schema_sql();
     let start = sql.find(BLOCK_START).expect("the S7b-1 block starts");
-    let end = sql.rfind(BLOCK_END).expect("the S7b-1 block ends") + BLOCK_END.len();
+    let end = sql.rfind(BLOCK_END).expect("the S7b-2 block ends") + BLOCK_END.len();
+    format!("{}{}", &sql[..start], &sql[end..])
+}
+
+/// The baseline of the S7b-1 release (before S7b-2): the baseline text with the S7b-2 block cut out.
+fn baseline_s7b1() -> String {
+    let sql = baseline_schema_sql();
+    let start = sql.find(BLOCK2_START).expect("the S7b-2 block starts");
+    let end = sql.rfind(BLOCK_END).expect("the S7b-2 block ends") + BLOCK_END.len();
     format!("{}{}", &sql[..start], &sql[end..])
 }
 
@@ -59,6 +71,16 @@ async fn legacy_rows(conn: &mut AsyncPgConnection) -> String {
         conn,
         "SELECT coalesce(string_agg((id, user_id, type, config_json, created_at, display_name, verified, verify_failures, verify_locked_until)::text, E'\\n' ORDER BY id), '') AS text \
          FROM notification_channels",
+    )
+    .await
+}
+
+/// The same columns of the LEGACY rows only (`kind IS NULL`): the S7b-2 migration changes a cluster channel's `user_id` on purpose.
+async fn legacy_channel_rows(conn: &mut AsyncPgConnection) -> String {
+    text(
+        conn,
+        "SELECT coalesce(string_agg((id, user_id, type, config_json, created_at, display_name, verified, verify_failures, verify_locked_until)::text, E'\\n' ORDER BY id), '') AS text \
+         FROM notification_channels WHERE kind IS NULL",
     )
     .await
 }
@@ -319,6 +341,61 @@ async fn the_new_columns_and_the_log_refuse_what_they_must_and_cascade_where_the
     )
     .await;
 
+    // S7b-2: a row has a user (a legacy row) or a cluster (a cluster channel), and the creator and the updater are accounts
+    refused(
+        &mut conn,
+        "INSERT INTO notification_channels (id, type, config_json) VALUES ('00000000-0000-0000-0000-000000000f07', 'x', '{}')",
+        "notification_channels_owner_chk",
+    )
+    .await;
+    for (column, check) in [
+        ("created_by", "notification_channels_created_by_fkey"),
+        ("updated_by", "notification_channels_updated_by_fkey"),
+    ] {
+        refused(
+            &mut conn,
+            &format!(
+                "INSERT INTO notification_channels (id, type, config_json, cluster_id, kind, secrets_sealed, {column}) \
+                 VALUES ('00000000-0000-0000-0000-000000000f08', 'x', '{{}}', '{CLUSTER_A}', 'slack', '{{}}', '00000000-0000-0000-0000-00000000dead')"
+            ),
+            check,
+        )
+        .await;
+    }
+    // a cluster channel with NO user, made by a second account: the account goes, the channel stays, the creator is forgotten
+    exec(
+        &mut conn,
+        &format!(
+            "INSERT INTO app_users (id, email, password, name) VALUES ('00000000-0000-0000-0000-0000000000b2', 'b@s7b.test', 'x', 'b'); \
+             INSERT INTO notification_channels (id, type, config_json, cluster_id, kind, secrets_sealed, created_by, updated_by) \
+               VALUES ('00000000-0000-0000-0000-000000000f09', 'slack', '{{}}', '{CLUSTER_A}', 'slack', '{{}}', \
+                       '00000000-0000-0000-0000-0000000000b2', '00000000-0000-0000-0000-0000000000b2')"
+        ),
+    )
+    .await;
+    exec(
+        &mut conn,
+        "DELETE FROM app_users WHERE id = '00000000-0000-0000-0000-0000000000b2'",
+    )
+    .await;
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT (user_id IS NULL AND created_by IS NULL AND updated_by IS NULL AND cluster_id IS NOT NULL)::text AS text \
+             FROM notification_channels WHERE id = '00000000-0000-0000-0000-000000000f09'"
+        )
+        .await,
+        "true",
+        "a cluster channel survives the account of its creator, which is forgotten (ON DELETE SET NULL)"
+    );
+    // the legacy rows still cascade with their user: a legacy row cannot lose its user (the owner constraint refuses the SET NULL it would need)
+    refused(
+        &mut conn,
+        "UPDATE notification_channels SET user_id = NULL WHERE id = '00000000-0000-0000-0000-000000000e01'",
+        "notification_channels_owner_chk",
+    )
+    .await;
+
     // the log
     let delivery = |columns: &str, values: &str| {
         format!(
@@ -383,7 +460,7 @@ async fn the_new_columns_and_the_log_refuse_what_they_must_and_cascade_where_the
     .await;
     assert_eq!(
         indexes,
-        "idx_notification_channels_cluster,idx_notification_deliveries_channel,idx_notification_deliveries_channel_origin_time,idx_notification_deliveries_created"
+        "idx_notification_channels_cluster,idx_notification_deliveries_channel,idx_notification_deliveries_channel_origin_time,idx_notification_deliveries_cluster_origin_time,idx_notification_deliveries_created"
     );
 
     // cascades: the channel goes with its cluster and (as the legacy rows always did) with its user; the log has no foreign key
@@ -489,4 +566,180 @@ fn the_down_script_is_one_transaction_that_drops_only_what_the_migration_added()
     }
     assert!(DOWN_SQL.contains("DROP TABLE IF EXISTS notification_deliveries;"));
     assert!(DOWN_SQL.contains("DELETE FROM notification_channels WHERE kind IS NOT NULL;"));
+}
+
+#[test]
+fn the_s7b1_baseline_is_the_baseline_minus_exactly_the_s7b_2_block() {
+    let s7b1 = baseline_s7b1();
+    let after = baseline_schema_sql();
+    assert!(after.len() > s7b1.len() + 1000, "the block is substantial");
+    assert!(
+        s7b1.contains("secrets_sealed") && s7b1.contains("notification_deliveries"),
+        "the S7b-1 block is still there"
+    );
+    assert!(!s7b1.contains("notification_channels_owner_chk"));
+    assert!(!s7b1.contains("idx_notification_deliveries_cluster_origin_time"));
+    assert!(after.contains("notification_channels_owner_chk"));
+    // S7b-2 follows S7b-1 as one piece, and what follows it follows the cut text
+    assert!(s7b1.contains(
+        "ON notification_deliveries (created_at, id);\n\n\n-- VEZHA-201: the verification mails"
+    ));
+}
+
+#[test]
+fn the_s7b2_down_script_is_one_transaction_that_deletes_nothing_and_removes_only_what_s7b2_added() {
+    assert!(DOWN2_SQL.contains("\nBEGIN;") && DOWN2_SQL.trim_end().ends_with("COMMIT;"));
+    for wanted in [
+        "DROP INDEX IF EXISTS idx_notification_deliveries_cluster_origin_time;",
+        "DROP CONSTRAINT IF EXISTS notification_channels_owner_chk;",
+        "DROP CONSTRAINT IF EXISTS notification_channels_created_by_fkey;",
+        "DROP CONSTRAINT IF EXISTS notification_channels_updated_by_fkey;",
+        "ALTER COLUMN user_id SET NOT NULL;",
+    ] {
+        assert!(DOWN2_SQL.contains(wanted), "the down script has `{wanted}`");
+    }
+    // it gives a cluster channel a user again (its creator, else its cluster's owner) and removes no row, column or table
+    assert!(DOWN2_SQL.contains(
+        "COALESCE(c.created_by, (SELECT k.owner_id FROM clusters k WHERE k.id = c.cluster_id))"
+    ));
+    // (the statements only: the comment lines say "ON DELETE CASCADE" about the shape they restore)
+    let statements: String = DOWN2_SQL
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in ["DELETE FROM", "DROP COLUMN", "DROP TABLE", "TRUNCATE"] {
+        assert!(
+            !statements.contains(forbidden),
+            "the S7b-2 down script must not contain `{forbidden}`"
+        );
+    }
+    // the S7b-1 down script puts `user_id` back to NOT NULL after it deleted the cluster channels
+    let delete_at = DOWN_SQL
+        .find("DELETE FROM notification_channels WHERE kind IS NOT NULL;")
+        .expect("deletes the cluster channels");
+    let not_null_at = DOWN_SQL
+        .find("ALTER COLUMN user_id SET NOT NULL;")
+        .expect("restores NOT NULL on user_id");
+    assert!(
+        delete_at < not_null_at,
+        "the cluster channels go first, then the column is NOT NULL again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_s7b2_migration_makes_channels_cluster_owned_and_goes_down_without_losing_one() {
+    let _ = NEEDS_DATABASE;
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+
+    // the S7b-1 release: a cluster channel as S7b-1 stored it (user_id = its creator), a second one whose creator is another account
+    exec(&mut conn, &baseline_s7b1()).await;
+    exec(&mut conn, LEGACY_ROWS).await;
+    exec(
+        &mut conn,
+        "INSERT INTO app_users (id, email, password, name) VALUES ('00000000-0000-0000-0000-0000000000b2', 'b@s7b.test', 'x', 'b'); \
+         INSERT INTO notification_channels (id, user_id, type, config_json, cluster_id, kind, secrets_sealed, created_by) VALUES \
+           ('00000000-0000-0000-0000-000000000f01', '00000000-0000-0000-0000-0000000000a1', 'slack', '{}', '00000000-0000-0000-0000-0000000000c1', 'slack', '{}', '00000000-0000-0000-0000-0000000000a1'), \
+           ('00000000-0000-0000-0000-000000000f02', '00000000-0000-0000-0000-0000000000b2', 'ntfy', '{}', '00000000-0000-0000-0000-0000000000c1', 'ntfy', '{}', '00000000-0000-0000-0000-0000000000b2');",
+    )
+    .await;
+    let s7b1_shape = shape(&mut conn).await;
+    let legacy_before = legacy_channel_rows(&mut conn).await;
+
+    // UP: the whole baseline
+    exec(&mut conn, baseline_schema_sql()).await;
+    let s7b2_shape = shape(&mut conn).await;
+    assert_ne!(s7b1_shape, s7b2_shape);
+    assert_eq!(
+        legacy_channel_rows(&mut conn).await,
+        legacy_before,
+        "the migration changed no column of any legacy row"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT string_agg((user_id IS NULL AND created_by IS NOT NULL)::text, ',' ORDER BY id) AS text \
+             FROM notification_channels WHERE kind IS NOT NULL"
+        )
+        .await,
+        "true,true",
+        "the cluster channels S7b-1 made have no user any more, and keep their creator"
+    );
+    // idempotent
+    exec(&mut conn, baseline_schema_sql()).await;
+    assert_eq!(
+        shape(&mut conn).await,
+        s7b2_shape,
+        "the migration is idempotent"
+    );
+
+    // an account of a creator goes: its channel stays
+    exec(
+        &mut conn,
+        "DELETE FROM app_users WHERE id = '00000000-0000-0000-0000-0000000000b2'",
+    )
+    .await;
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT count(*)::text AS text FROM notification_channels WHERE kind IS NOT NULL"
+        )
+        .await,
+        "2",
+        "the account of a creator takes no cluster channel with it"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT (created_by IS NULL)::text AS text FROM notification_channels WHERE id = '00000000-0000-0000-0000-000000000f02'"
+        )
+        .await,
+        "true"
+    );
+
+    // DOWN (S7b-2 only): every cluster channel has a user again, nothing is deleted, the shape is the S7b-1 one
+    exec(&mut conn, DOWN2_SQL).await;
+    assert_eq!(
+        shape(&mut conn).await,
+        s7b1_shape,
+        "after the S7b-2 down migration the shape is the S7b-1 one"
+    );
+    assert_eq!(legacy_channel_rows(&mut conn).await, legacy_before);
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT string_agg(id::text || '=' || user_id::text, ',' ORDER BY id) AS text FROM notification_channels WHERE kind IS NOT NULL"
+        )
+        .await,
+        "00000000-0000-0000-0000-000000000f01=00000000-0000-0000-0000-0000000000a1,\
+         00000000-0000-0000-0000-000000000f02=00000000-0000-0000-0000-0000000000a1",
+        "a channel gets its creator back, and the channel whose creator is gone gets its cluster's owner"
+    );
+    // DOWN twice is harmless
+    exec(&mut conn, DOWN2_SQL).await;
+    assert_eq!(shape(&mut conn).await, s7b1_shape);
+
+    // UP once more: the S7b-2 shape again; then the whole channel storage goes down and the legacy rows are still the same
+    exec(&mut conn, baseline_schema_sql()).await;
+    assert_eq!(shape(&mut conn).await, s7b2_shape);
+    exec(&mut conn, DOWN_SQL).await;
+    assert_eq!(
+        legacy_rows(&mut conn).await,
+        legacy_before,
+        "the S7b-1 down migration, run on the S7b-2 shape, still touches no legacy row"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT is_nullable AS text FROM information_schema.columns WHERE table_name = 'notification_channels' AND column_name = 'user_id'"
+        )
+        .await,
+        "NO",
+        "user_id is NOT NULL again after the whole channel storage went down"
+    );
+
+    drop(conn);
+    drop_database(&name, &admin_url).await;
 }
