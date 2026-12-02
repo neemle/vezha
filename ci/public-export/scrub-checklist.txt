@@ -35,6 +35,7 @@ C09 agent/src/qa8_tests.rs:117
 C09 agent/src/qa8_tests.rs:118
 C09 agent/src/vezha61bq_tests.rs:241
 C10 agent/src/adapters/declarative/binding_tests.rs:141
+C10 agent/src/adapters/declarative/qa_s4a_tests.rs:2004
 C10 agent/src/enrol.rs:632
 C10 agent/src/upgrade/tests/bundle.rs:852
 C10 agent/src/upgrade/tests/keyed.rs:493
