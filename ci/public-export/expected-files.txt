@@ -30,6 +30,9 @@ agent/collectors/examples/probe_http.toml
 agent/collectors/examples/probe_tcp.toml
 agent/collectors/examples/prometheus.toml
 agent/src/adapters/collectors/breadth_tests.rs
+agent/src/adapters/collectors/breadth_tests/s1c_golden_tests.rs
+agent/src/adapters/collectors/breadth_tests/s1c_tests.rs
+agent/src/adapters/collectors/cadence.rs
 agent/src/adapters/collectors/containers.rs
 agent/src/adapters/collectors/cpu.rs
 agent/src/adapters/collectors/cpu_detail.rs
@@ -38,6 +41,7 @@ agent/src/adapters/collectors/disk.rs
 agent/src/adapters/collectors/disk_detail.rs
 agent/src/adapters/collectors/filesystem.rs
 agent/src/adapters/collectors/golden_tests.rs
+agent/src/adapters/collectors/host_config.rs
 agent/src/adapters/collectors/inodes.rs
 agent/src/adapters/collectors/memory.rs
 agent/src/adapters/collectors/memory_detail.rs
