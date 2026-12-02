@@ -33,3 +33,5 @@ mod battery_tests;
 mod kat_tests;
 #[cfg(test)]
 mod keys_tests;
+#[cfg(test)]
+mod qa_tests;
