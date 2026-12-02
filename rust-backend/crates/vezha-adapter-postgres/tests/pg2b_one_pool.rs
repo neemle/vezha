@@ -174,8 +174,12 @@ fn a_port_method_takes_one_connection_and_the_helpers_on_a_connection_never_ask_
                     1,
                     "src/{file}: the port method `{name}` takes its connection ONCE"
                 );
+                // the call ends with `finish(conn, ..)`, or, in the channel repository (VEZHA-208 S7b-1, merged with this scan in
+                // batch integration 4), with its own `end(conn, ..)`, the one wrapper of `finish` that also maps the error and
+                // commits or rolls back a transaction: still exactly ONE end per method (a leading space keeps `append(conn` and
+                // the like out of the count)
                 assert_eq!(
-                    chunk.matches("finish(conn").count(),
+                    chunk.matches("finish(conn").count() + chunk.matches(" end(conn").count(),
                     1,
                     "src/{file}: the port method `{name}` ends its call (and gives the connection back) once"
                 );
