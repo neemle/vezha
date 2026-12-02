@@ -196,7 +196,23 @@ name = "vezha-adapter-notify-http"
 path = "rust-backend/crates/vezha-adapter-notify-http"
 layer = "adapters"
 
+# VEZHA-208 S7b-2: the secret cipher (`AesGcmCipher`: the SecretCipher port over AES-256-GCM and HKDF-SHA-256 from `ring`): the ONE crate of the workspace
+# that does application-layer cryptography (rulebook 810.1). Edges: adapters -> application only (the port), never the backend, never another adapter. The
+# `[[forbid]]` entry below keeps the cryptographic library out of the domain, the application and the backend layers; it cannot say "adapters except this
+# one", so scripts/ci/check-adapter-crypto-deps.sh is the closed dependency list for the other crates AND the pinned shape of the cipher (AES-256-GCM only, a
+# fresh SystemRandom nonce per seal, the context and the key id in the additional data, keys derived and wiped, no logging, no unsafe), run by
+# check-ci-guards.sh in every Rust job (item 13f).
+[[crate]]
+name = "vezha-adapter-crypto"
+path = "rust-backend/crates/vezha-adapter-crypto"
+layer = "adapters"
+
 # ---------------------------------------------------------------------------------------------- forbidden crates
+
+[[forbid]]
+layers = ["domain", "application", "backend"]
+crates = ["ring", "aes_gcm", "chacha20poly1305"]
+reason = "VEZHA-208 S7b-2 (rulebook 810.1): application-layer cryptography is the secret cipher adapter's alone; the business layers and the composition root see the SecretCipher port, never a cryptographic library (the TLS stacks bring ring by themselves)"
 
 [[forbid]]
 layers = ["domain", "application"]
@@ -670,6 +686,13 @@ note = "TokenVerifier: verify_admin_role (RS256 only, issuer required, audience 
 glob = "rust-backend/crates/vezha-adapter-notify-http/src/**"
 layer = "adapters"
 note = "the HTTP notification channels (one file each under channels/), the one SSRF-hardened client (client.rs), the address table (ssrf.rs), the guarded resolver (resolver.rs), the status table (classify.rs), the text and template helpers"
+
+# The secret-cipher adapter crate (VEZHA-208 S7b-2): one glob for the crate (single-layer: its files are ONE module for `same_layer = "deny"`); the
+# `kat_tests.rs`, `keys_tests.rs` and `battery_tests.rs` files are declared under #[cfg(test)] and are test code whatever the glob says.
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-crypto/src/**"
+layer = "adapters"
+note = "AES-256-GCM sealing of the secret fields of a channel: the AEAD (aead.rs), the versioned envelope (envelope.rs), the key ring and the key derivation (keys.rs), the SecretCipher port implementation (cipher.rs)"
 
 # The SMTP adapter crate (VEZHA-36 O4), one entry per production file. The crate is single-layer, so for `same_layer = "deny"` its files are one
 # module (tools/arch-check: `uniform` crates). A file a later slice adds is an `unmapped-file` until it is decided here.

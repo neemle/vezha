@@ -223,6 +223,13 @@ jobs:
         timeout-minutes: 8
         run: bash scripts/ci/test-adapter-notify-http-deps.sh
 
+      # VEZHA-208 S7b-2: the self-test of the secret cipher crate's dependency and safety guard (199 planted cases; item 15 of check-ci-guards.sh holds
+      # the step). 8 minutes: the cases are the same kind and size as the HTTP adapter's (167 cases measured 103 CPU seconds), so the limit keeps the
+      # 3x rule (rust-backend/TESTING.md, `## VEZHA-208 S7b-2`, the measurement).
+      - name: Crypto adapter dependency guard self-test
+        timeout-minutes: 8
+        run: bash scripts/ci/test-adapter-crypto-deps.sh
+
       - name: Conformance guard self-test
         timeout-minutes: 3
         run: bash scripts/ci/test-conformance-changes.sh

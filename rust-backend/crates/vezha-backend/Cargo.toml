@@ -70,6 +70,13 @@ vezha-adapter-redis = { path = "../vezha-adapter-redis" }
 # `notify.rs`: the alert mails) call the `Mailer` port. The backend no longer sends mail itself and names no mail library: the address
 # parser it needs (`channel_config.rs`, `http/notifications.rs`, `verification_mail_guard.rs`) is `vezha_adapter_smtp::parse_mailbox`.
 vezha-adapter-smtp = { path = "../vezha-adapter-smtp" }
+# VEZHA-208 S7b-2: the secret cipher (layer `adapters`, edge backend -> adapters: the composition root may name it). `bootstrap/notify_channels.rs`
+# builds the `AesGcmCipher` from the key ring of `VEZHA_SECRET_KEYS` / `VEZHA_SECRET_KEYS_FILE` (or the `DisabledSecretCipher` with none) and hands it
+# to the notification repositories as the `SecretCipher` port; no handler names it.
+vezha-adapter-crypto = { path = "../vezha-adapter-crypto" }
+# VEZHA-208 S7b-2: the HTTP notification channels (layer `adapters`, edge backend -> adapters). The composition root builds the registry of the fourteen
+# channels over ONE client with `HttpPolicy::strict()` and the operator's allow-list of private networks, once, and hands it to `ChannelService`.
+vezha-adapter-notify-http = { path = "../vezha-adapter-notify-http" }
 # VEZHA-36 O1b: the NATS adapter (layer `adapters`, edge backend -> adapters: the composition root may name it). The composition root
 # (`bootstrap/bus.rs`, `compose_bus`) builds ONE `NatsEventBus` over the process-wide sealer (or a `DisabledBus` with no `NATS_URL`) and
 # holds it as the bus port of `AppState::ports` (`MODE=enrollment`, `MODE=ingress`, `MODE=alert-evaluator` and `MODE=notifications`
