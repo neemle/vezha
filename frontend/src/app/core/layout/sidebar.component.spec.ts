@@ -43,6 +43,8 @@ describe('SidebarComponent', () => {
   afterEach(() => {
     lightLink.remove();
     darkLink.remove();
+    // Shared jsdom (isolate:false): the theme ThemeService wrote onto <html> outlives this file.
+    document.documentElement.removeAttribute('data-theme');
   });
 
   it('should create', () => {

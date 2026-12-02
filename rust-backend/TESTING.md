@@ -54698,3 +54698,89 @@ The floor file was restored from a copy after each run and compared (`cmp`: iden
 * The Docker network `r8i22-net` (made for the db tier and the NATS runner) was removed by name (`docker network rm r8i22-net` was accepted this time).
 * The target directories (`t`, `tc`, `tr`, `st`, `ta`, `ta2`, `te`: about 34 GiB in all) were cleaned with `cargo clean --target-dir`. The source trees of the volume `vezha165-target` (`/target/r8i22/src1` 92 MB, `/target/r8i22/fin` 617 MB with the frontend's `node_modules`) and the log files are removed only by a recursive delete, which the hook refuses: **hook-blocked leftovers: `/target/r8i22/{src1,fin}` and the `*.log` files in `/target/r8i22/`** (about 0.7 GB).
 * Deviations: commands that name `git` or `.github` in one line with a container call, with `python`/heredocs, or with `awk` field variables were refused by the worktree guard and the hook, and redone as scripts of the scratchpad (`r8i22-sc/sh`) or with the file tools; foreground `sleep` is refused (bounded `until` loops and background monitors were used).
+
+## CI fix: terminal reconnect specs isolation (2026-12-02)
+
+Branch `ci-fe-terminal-isolation`, cut from `origin/main` e3d179fb. Follow-up of "CI fix: metric-explorer QA spec (2026-12-02)" above, which named the same class as not fixed: `features/terminal/terminal.reconnect.spec.ts` (VEZHA-242) failed 16 of 16 tests in a one-worker run of the whole suite in path order, on pristine main too. It has not failed on the hosted runner yet; it is a latent flake of the same kind (the runner has 4 vCPUs and the assignment of spec files to workers varies). Specs only: no application code, no `stack/`, no `agent/`, no crate was changed.
+
+### 1. Root cause
+
+The Angular unit-test builder runs vitest with `isolate: false`: all spec files of one worker share one module registry and one jsdom. `TerminalComponent` imports `@xterm/xterm` and `@xterm/addon-fit` when its module is first evaluated and keeps whatever it got for the rest of the worker. Two specs mount it: `terminal.component.spec.ts` did NOT mock xterm, it used the REAL `Terminal`; `terminal.reconnect.spec.ts` mocked xterm with its own `vi.hoisted` `FakeTerminal` and its own `instances` list. In path order `terminal.component.spec.ts` comes first, evaluates the component with the real `Terminal`, and the reconnect spec then mounts the cached component, which builds real terminals and never touches the spec's list: `term()` is `undefined` and all 16 tests fail (`Cannot read properties of undefined (reading 'written')`, `'disposed'`, `'buffer'`). `container-exec.reconnect.spec.ts` has the same shape (its own fake and list, a different component): no spec fails today only because it is the single spec that evaluates `ContainerExecComponent`; any spec added before it (a route or a page test that mounts the exec view) would break it the same way (plant C below).
+
+### 2. Reproduction (node:24 container `r8fiso-1`, tree mounted read-only and copied, `--cpus 4 --memory 8g`, `npm ci`, `ng test --no-watch --runner-config=<file>`)
+
+The runner config lived only in the container: `maxWorkers: 1, minWorkers: 1` and a `BaseSequencer` subclass that sorts the files by path (`FISO_ORDER=rev`: reversed, `shuf:<seed>`: seeded shuffle). Host load average 6 to 19 during the runs (other containers of the batch were running); the bundle took 14 to 17 s.
+
+| Run on the pristine tree (e3d179fb) | Result |
+|---|---|
+| 3 files (`terminal/*`, `container-exec*`), one worker, path order (`container-exec`, `terminal.component`, `terminal.reconnect`) | **16 failed** (all of `terminal.reconnect`), 11 passed |
+| whole suite (131 files), one worker, path order, 94 s of vitest time | **16 failed**, 2074 passed, 1 skipped (2091); 1 file failed: `terminal.reconnect.spec.ts` only |
+| the same with the leak detector of section 5, reverse order | 131 files, 2090 passed, 1 skipped: reverse order is green (the real-xterm spec runs after the reconnect spec) |
+
+### 3. Fix
+
+* New `frontend/src/app/core/testing/fake-xterm.testing.ts`: ONE `FakeTerminal` class (the union of what the two reconnect specs recorded: options, rows, cols, written, resetCount, disposed, buffer), ONE `made.terminals` recorder, `fakeXtermModule` and `fakeFitAddonModule`. No vitest global in it (the application type-check includes every non-spec file). It is itself a module, evaluated once per worker, so whichever spec binds a terminal component first binds the same class and the same list (the pattern of `metric-explorer/testing/fake-chart.testing.ts`).
+* `terminal.reconnect.spec.ts`, `container-exec.reconnect.spec.ts`: the `vi.hoisted` fake and its list are gone; `vi.mock('@xterm/xterm', async () => (await import('.../fake-xterm.testing')).fakeXtermModule)` and the same for `@xterm/addon-fit`; `fake.instances` became `made.terminals` and the local `FakeTerm` interface the helper's class. Every assertion is unchanged (same lines, same expectations).
+* `terminal.component.spec.ts`: it now mocks xterm with the same helper (it used the real one; its three tests are smoke tests of the page and read nothing xterm-specific) and clears `made.terminals` in `beforeEach`. The real xterm engine stays covered by `core/services/terminal-session.xterm.spec.ts` (7 tests against the real `Terminal`); it imports no component and passes after and before the mocked specs in every order run below (the mock registry is per file; only an already-evaluated production module keeps its binding).
+
+### 4. The specs that share a module (all of `frontend/src`, found by `vi.mock` / `vi.hoisted` / `vi.doMock` grep, by the import graph of the application files that import the packages, and by the whole-suite runs)
+
+| Shared module (bound once by) | Specs | Risk class | State |
+|---|---|---|---|
+| `@xterm/xterm`, `@xterm/addon-fit` (`terminal.component.ts`) | `terminal.component.spec.ts` (REAL xterm), `terminal.reconnect.spec.ts` (own `vi.hoisted` fake) | module registry: real vs own fake, first spec in the worker wins | **was red 16/16** (path order); now one helper |
+| `@xterm/xterm`, `@xterm/addon-fit` (`container-exec.component.ts`) | `container-exec.reconnect.spec.ts` (own `vi.hoisted` fake) | module registry: own fake and list | latent (single importer today); plant C red 7/8; now the helper |
+| `chart.js` (`explorer-chart.component.ts`) | `explorer-chart.component.spec.ts`, `metric-explorer.component.spec.ts`, `metric-explorer.component.qa.spec.ts`, `app.routes.explorer.spec.ts` (lazy load) | module registry | fixed by `ci-fe-explorer` (`fake-chart.testing.ts`); now also guarded |
+| `chart.js` (`historical-view`, `incident-detail`, `live-view` components, real) | their specs (none mocks it) | module registry: all real, no mixing | consistent; guarded (rule 2) |
+| `@xterm/xterm` real (`terminal-session.xterm.spec.ts`) | imports the package directly, no component | none: the mock registry is per file | passes in path, reverse and both shuffles |
+| `jspdf`, `jspdf-autotable` (`integrity`, `web-stats`: lazy `import()`) | no spec mocks them | none | nothing to do |
+| websocket wrappers (`WebSocketService`) | provided by DI (`{ provide: WebSocketService, useValue }`) in the terminal and exec specs; `websocket.*.spec.ts` stub the global `WebSocket` with `vi.stubGlobal` | global stub | paired with `unstubAllGlobals` in `afterEach`; no leak seen (section 5) |
+| `rxjs/webSocket` | not used by the application | none | none |
+| `vi.stubGlobal` (21 specs), fake timers (20), `Storage.prototype` / `window` / `console` spies (about 10), `navigator.clipboard` (`mcp-tokens-card` x2, `prometheus-config`) | see section 5 | global state | restored in all of them (detector: no change after any file); five leaks found and fixed (section 5) |
+
+### 5. The other leaks (found by measurement, not by reading)
+
+A container-only detector (a block appended to the container copy of `src/test.polyfills.ts`, which runs in every file's context) snapshots before each file: the own properties and their values of `globalThis`, `navigator` and 21 prototypes (`Object`, `Array`, `Storage`, `HTMLElement`, `Element`, `Document`, `URL`, `Date`, `JSON`, `Math` and others), `localStorage`, `sessionStorage`, `document.cookie`, the children and attributes of `<body>`, `<head>` and `<html>`, `document.title`, `location.href` and `vi.isFakeTimers()`; in `afterAll` of the file it prints what differs (`FISOLEAK|file|what`). On the pristine tree, in path order and in reverse order, it found exactly these (the first file of each run also shows the `tslib` helpers the polyfill setup adds once: not a leak):
+
+| File | Left behind | Cleaned later by |
+|---|---|---|
+| `core/layout/header.component.spec.ts` | `localStorage.vezha_theme = dark`; `data-theme` on `<html>` | `theme.service.spec.ts` / `security-review.spec.ts` (their own clear) |
+| `core/layout/layout.component.spec.ts` | the `window.innerWidth` getter spy (600 / 1024); `data-theme` on `<html>` | nobody |
+| `core/layout/sidebar.component.spec.ts` | `data-theme=light` on `<html>` | nobody |
+| `features/auth/login.component.spec.ts` | `sessionStorage.vezha_login_attempts` | `mcp-tokens-card.component.spec.ts` / `security-review.spec.ts` |
+| `app.component.spec.ts` | `lang=en` on `<html>` | not fixed: set by application code on mount (not investigated further), no spec reads its absence |
+
+No test was red because of them (no other spec reads those keys before setting them), so they have no failing control; the control is the detector output (the lines above) before the fix and none after it. Fixes, one line each in an existing `afterEach`: `layout` `vi.restoreAllMocks()` and removing `data-theme`; `header` `localStorage.clear()` and removing `data-theme`; `sidebar` removing `data-theme`; `login` `sessionStorage.clear()`. No assertion changed. On the fixed tree the detector prints nothing for any file (apart from the tslib line of the first one).
+
+### 6. Guard
+
+New `frontend/src/app/core/testing/shared-module-mocks.spec.ts` (a source-scan spec in the style of `xss-sinks.spec.ts`: it reads `src/app` through `node:fs`, 8 tests). `SHARED_MODULES` lists `chart.js` (helper `fake-chart.testing`), `@xterm/xterm` and `@xterm/addon-fit` (helper `fake-xterm.testing`). Rule 1: every `vi.mock` / `vi.doMock` of a listed module must be built from its helper (the statement up to its first `;` names the helper). Rule 2: for every application file that value-imports a listed module (not `import type`), the specs whose static import closure reaches it (relative imports, barrels, `export ... from`) must either all mock the module or none; one spec leaving it real while another mocks it is exactly the terminal defect. A third test checks the scan is not vacuous (the known importers and mockers are still found). Five planted cases run in the spec itself on in-memory trees (own class flagged, helper accepted, `doMock`, `import type` and `chart.js/auto` not mistaken, real-vs-mocked pair flagged, barrel and indirect import followed, a type-only spec ignored). To add a package: write its `testing/fake-<x>.testing.ts`, add a row to `SHARED_MODULES`.
+
+### 7. Verification (fixed tree; same container, host load average 10 to 19; wall seconds of the whole `ng test` call, bundle included)
+
+| Command | Result |
+|---|---|
+| whole suite, one worker, path order (with the detector) | 132 files, **2098 passed**, 1 skipped (2099), 197 s; no `FISOLEAK` line |
+| whole suite, one worker, path order | 132 files, 2098 passed, 1 skipped, 103 s |
+| whole suite, one worker, reverse path order | 132 files, 2098 passed, 1 skipped, 164 s |
+| whole suite, one worker, shuffled, seeds 7 and 1234 (seed 1234 puts `terminal.component` and the real-xterm spec before `terminal.reconnect`) | 132 files, 2098 passed, 1 skipped each, about 100 s each |
+| `npm run test:ci` (default parallel workers) | 132 files, 2098 passed, 1 skipped, 79 s |
+| `npm run build` (production) | exit 0 (the known `html2canvas` CommonJS warning only), 30 s |
+| `tsc -p tsconfig.app.json --noEmit`, `tsc -p tsconfig.spec.json --noEmit` | no output (clean) |
+
+2098 = main's 2090 plus the 8 tests of the guard; 131 files plus the guard file = 132; 1 skipped as on main.
+
+### 8. Plant checks (container copy; the files were copied back from the fixed tree after each)
+
+| Plant | Result |
+|---|---|
+| A: `terminal.component.spec.ts` as on main (real xterm), the other two specs fixed; path order | `terminal.reconnect.spec.ts` 16 red; guard rule 2 red: "terminal.component.ts imports @xterm/xterm: mocked by [terminal.reconnect.spec.ts] but real in [terminal.component.spec.ts]" (and the same for `@xterm/addon-fit`) |
+| B: `terminal.reconnect.spec.ts` and `container-exec.reconnect.spec.ts` as on main (own fake), `terminal.component.spec.ts` fixed | `terminal.reconnect.spec.ts` 16 red (the component binds the helper's fake, the spec's own list stays empty); guard rule 1 red: both specs "mock @xterm/xterm, @xterm/addon-fit without its helper" |
+| C: a spec `a-fiso-plant.spec.ts` (path order first) that mounts `ContainerExecComponent` with the helper mock; `container-exec.reconnect.spec.ts` as on main | `container-exec.reconnect.spec.ts` 7 red of 8; with the fixed exec spec, the same plant: 9 passed (2 files) |
+| control: the whole pristine tree, one worker, path order | 16 red (section 2) |
+
+### 9. Gaps
+
+* No hosted run: the hosted job never failed on these specs; the proof is the one-worker, reverse and shuffled runs in a 4-CPU container, not the hosted runner.
+* The plants for the three leaked-state fixes (section 5) are detector lines, not red tests: no spec in the suite depends on those leaks. `lang=en` on `<html>` is left.
+* The guard knows three packages and static imports. A lazy `import()` is not followed (rule 1 still covers `app.routes.explorer.spec.ts`, which mocks `chart.js` itself); a `vi.mock` of a relative module (refused by the builder anyway, see `server-roles.ts`) and a package that is not in `SHARED_MODULES` are not seen. The detector of section 5 is not committed (it is a measurement tool, container only).
+* The default (parallel) run cannot show the defect: it ran green before the fix too (as on main), which is why it hid.

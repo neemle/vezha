@@ -40,6 +40,9 @@ describe('LayoutComponent', () => {
   afterEach(() => {
     lightLink.remove();
     darkLink.remove();
+    // Shared jsdom (isolate:false): the innerWidth spies and the theme ThemeService wrote onto <html> outlive this file.
+    vi.restoreAllMocks();
+    document.documentElement.removeAttribute('data-theme');
   });
 
   it('should create', () => {
