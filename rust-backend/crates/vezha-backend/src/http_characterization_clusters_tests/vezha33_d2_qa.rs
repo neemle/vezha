@@ -777,6 +777,39 @@ async fn parallel_mints_leave_one_legacy_row_holding_one_of_the_answered_codes()
     }
 }
 
+/// The app's repositories on pools built by the composition root's own configuration functions for an in-tree pool of
+/// `business_pool_size` (production sizes, lock bound and statement bound) with the DIRECTORY pool's acquire bound set to `acquire`;
+/// the router is rebuilt over them (VEZHA-35 PG2c-2, the storm below).
+fn rewire_directory_acquire(
+    built: &mut crate::characterization::Built,
+    business_pool_size: usize,
+    acquire: std::time::Duration,
+) -> vezha_adapter_postgres::PgRepositories {
+    let url = built.app.db.as_ref().expect("a database").url().to_string();
+    let mut directory = crate::bootstrap::config::repository_pool_config_with(
+        &url,
+        business_pool_size,
+        crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT,
+    )
+    .expect("the directory pool's configuration");
+    directory.acquire_timeout = acquire;
+    let favorites = crate::bootstrap::config::favorites_pool_config(&url, business_pool_size)
+        .expect("the favourites pool's configuration");
+    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
+        .expect("the repositories");
+    let mut state = (*built.app.state).clone();
+    state.ports = std::sync::Arc::new(vezha_application::Ports {
+        favorites: std::sync::Arc::new(repositories.favorites.clone()),
+        clusters: std::sync::Arc::new(repositories.clusters.clone()),
+        cluster_access: std::sync::Arc::new(repositories.access.clone()),
+        ..(*state.ports).clone()
+    });
+    let state = std::sync::Arc::new(state);
+    built.app.router = crate::build_router(state.clone(), false);
+    built.app.state = state;
+    repositories
+}
+
 /// Seeded storm over the converted routes on the four-place pool of the test app (the pool is the
 /// scarce resource: 2000 requests wait for 4 connections): reads of the cluster, the lists, the
 /// members, my-role, the server, the paths of the writes (rename, pause, the two mints, a member
@@ -788,7 +821,14 @@ async fn parallel_mints_leave_one_legacy_row_holding_one_of_the_answered_codes()
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn two_thousand_requests_on_the_converted_routes_are_all_answered_on_a_small_pool() {
     assert_clean_environment();
-    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    // VEZHA-35 PG2c-2: the gate is asked BEFORE a handler takes its in-tree connection (PG2c-1b QA F-1), so the directory pool is the
+    // first queue a gated request meets; before, the four in-tree connections were held across the gate and at most four requests
+    // waited at the directory. The storm is a test about the ANSWERS of the routes under a crowd on a small pool, so the directory
+    // pool's acquire bound covers the crowd here (the production bound of 2 s sheds what it cannot serve with the pool's 503, which
+    // is pinned where the bound is the subject: `db_a_crowd_at_the_production_bounds_...`). Nothing else of this test changed.
+    let _repositories =
+        rewire_directory_acquire(&mut built, 4, std::time::Duration::from_secs(300));
     let mut seed: u64 = 0x005E_EDD2_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut next = move || {
         seed ^= seed << 13;
