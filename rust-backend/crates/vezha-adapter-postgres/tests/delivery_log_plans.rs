@@ -264,3 +264,81 @@ async fn the_two_reads_of_the_log_use_an_index_and_read_blocks_that_do_not_depen
     assert!(page.iter().all(|r| r.entry.cluster_id == Some(cluster)));
     assert!(page.windows(2).all(|w| w[0].id > w[1].id));
 }
+
+/// QA (S7d-1, F-2): a channel id the statistics list as HOT (about 28 % of the table here: other clusters wrote rows under it, S7b-1 QA
+/// F-9) and that has NO row in this cluster. With `cluster_id = $1 AND channel_id = $2 ORDER BY id DESC` the planner multiplies the two
+/// shares, believes 50 rows are a few thousand rows away and walks the PRIMARY KEY backwards through the whole table (106 641 blocks and
+/// 4.3 s at 5.1 million rows, for a page with nothing in it). The page must read an index entry or two instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_hot_channel_id_with_no_row_in_the_cluster_does_not_walk_the_primary_key() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fx = RealChannelFixture::new(&db).await;
+    let owner = fx.user().await;
+    let cluster = fx.cluster(owner).await;
+    let mut conn = db.connection().await;
+    seed(&mut conn, cluster, owner).await;
+    let hot = Uuid::from_u128(0xa000_0000_0000_0000_0000_0000_0000_0001);
+    let foreign = 250_000 * scale();
+    conn.batch_execute(&format!(
+        "INSERT INTO notification_channels (id, user_id, type, config_json, cluster_id, kind, secrets_sealed, created_by)
+              VALUES ('{hot}', NULL, 'webhook', '{{}}', '{cluster}', 'webhook', '{{}}', '{owner}');
+         INSERT INTO notification_deliveries (channel_id, cluster_id, message_id, dedupe_key, severity, origin, attempt, outcome, retryable, latency_ms, created_at)
+              SELECT '{hot}', md5('other' || (g % 12))::uuid, gen_random_uuid(), 'k' || g, 'critical', 'alert', 1, 'skipped_missing', false, 0, NOW()
+                FROM generate_series(1, {foreign}) g;
+         ANALYZE notification_deliveries;"
+    ))
+    .await
+    .expect("the hot channel");
+    let store = channels(&db, 4, 11);
+    assert!(
+        store
+            .list_cluster(cluster, Some(hot), LogCursor::Newest, 50)
+            .await
+            .expect("page")
+            .is_empty(),
+        "no row of this cluster names the hot channel"
+    );
+    for (label, cursor) in [
+        ("newest", LogCursor::Newest),
+        ("older", LogCursor::Before(60_000)),
+        ("newer", LogCursor::After(60_000)),
+        ("oldest", LogCursor::After(0)),
+    ] {
+        let plan = explain(
+            &mut conn,
+            &cluster_page_statement(cluster, Some(hot), cursor, 50),
+        )
+        .await;
+        eprintln!(
+            "hot channel, no row here, {label}: {} blocks, {} ms, indexes {:?}",
+            plan.blocks, plan.millis, plan.indexes
+        );
+        assert!(!plan.sequential_on_log, "{label}: {}", plan.text);
+        assert!(
+            plan.indexes
+                .contains(&"idx_notification_deliveries_channel_cluster".to_string())
+                && !plan
+                    .indexes
+                    .contains(&"notification_deliveries_pkey".to_string()),
+            "{label}: the page is a range of the (channel, cluster) index, never the primary-key walk: {:?} {}",
+            plan.indexes,
+            plan.text
+        );
+        assert!(
+            plan.blocks < 100,
+            "{label}: {} blocks for a page with no row: {}",
+            plan.blocks,
+            plan.text
+        );
+    }
+    // the per-channel history of the S7b-2 route has the same form: the same answer (nothing), through the same index
+    assert!(
+        store
+            .list(cluster, hot, None, 50)
+            .await
+            .expect("the per-channel history")
+            .is_empty()
+    );
+}

@@ -5,12 +5,12 @@
 //! | method | what it runs |
 //! |---|---|
 //! | `append` | `INSERT INTO notification_deliveries (..) VALUES (..) RETURNING id`: always a new row (BIGSERIAL), `created_at` is the instant the use case stamped |
-//! | `list` | `.. WHERE cluster_id = $1 AND channel_id = $2 [AND id < $3] ORDER BY id DESC LIMIT $4` (the limit clamped to 1..=200) |
+//! | `list` | `.. WHERE cluster_id = $1 AND channel_id = $2 [AND id < $3] ORDER BY id DESC LIMIT $4` (the limit clamped to 1..=200; since the S7d-1 QA both equalities are ranges and the order is `channel_id, cluster_id, id`, see `channel_page_query`) |
 //! | `count_since` | `SELECT count(*) .. WHERE cluster_id = $1 AND channel_id = $2 AND origin = $3 AND created_at >= $4` |
 //! | `count_cluster_since` | `SELECT count(*) .. WHERE cluster_id = $1 AND origin = $2 AND created_at >= $3` (every channel of the cluster, the deleted ones included: `idx_notification_deliveries_cluster_origin_time`) |
 //! | `prune` | `DELETE .. WHERE id IN (SELECT id .. WHERE created_at < $1 ORDER BY created_at, id LIMIT $2)`: strictly before, oldest first, at most the limit |
 //! | `last_per_channel` | ONE statement: `.. WHERE id IN (SELECT (SELECT max(n.id) .. WHERE n.channel_id = c.id AND n.cluster_id = $1) FROM notification_channels c WHERE c.cluster_id = $1 AND c.kind IS NOT NULL)` (VEZHA-208 S7d-1; the query builder, an alias for the inner read): one index probe per channel of the cluster, at most 50 |
-//! | `list_cluster` | `.. WHERE cluster_id = $1 [AND channel_id = $2] [AND id < $3 \| id > $3] ORDER BY id DESC (ASC after a cursor, turned over) LIMIT $4` by `idx_notification_deliveries_cluster_id`, or `idx_notification_deliveries_channel` for one channel (S7d-1) |
+//! | `list_cluster` | `.. WHERE cluster_id = $1 [AND channel_id = $2] [AND id < $3 \| id > $3] ORDER BY id DESC (ASC after a cursor, turned over) LIMIT $4` by `idx_notification_deliveries_cluster_id`, or `idx_notification_deliveries_channel_cluster` for one channel (S7d-1; QA F-2: both as ranges, ORDER BY channel_id, cluster_id, id) |
 //!
 //! The bounds are applied AGAIN here, at the boundary, whatever the caller did: the dedupe key is cut to 200 characters, the error text
 //! goes through [`vezha_application::delivery_log::safe_error_text`] (control characters out, an address replaced, 200 bytes), the status
@@ -253,15 +253,10 @@ async fn list_rows(
     let rows = conn
         .transaction::<Vec<DeliveryRow>, RepoError, _>(async |tx: &mut AsyncPgConnection| {
             set_local_timeouts(tx, TxOptions::default()).await?;
-            let mut query = notification_deliveries::table
-                .filter(notification_deliveries::cluster_id.eq(cluster))
-                .filter(notification_deliveries::channel_id.eq(channel))
-                .into_boxed();
-            if let Some(before) = before_id {
-                query = query.filter(notification_deliveries::id.lt(before));
-            }
-            Ok(query
-                .order(notification_deliveries::id.desc())
+            // QA (S7d-1, F-2): the page of one channel is the same page as the cluster history's `channel=` one, with the same form (two
+            // equalities let the planner walk the primary key through the whole table for a channel id that is hot elsewhere)
+            let cursor = before_id.map_or(LogCursor::Newest, LogCursor::Before);
+            Ok(channel_page_query(cluster, channel, cursor)
                 .limit(i64::from(limit.clamp(1, MAX_LIST_LIMIT)))
                 .select(DeliveryRow::as_select())
                 .load(tx)
@@ -362,8 +357,7 @@ pub fn cluster_page_statement(
 /// `cluster_id >= $1 AND cluster_id <= $1 ORDER BY cluster_id ASC, id DESC` (the same rows: the range is one value), no index but
 /// `idx_notification_deliveries_cluster_id (cluster_id, id DESC)` gives that order without a sort, so the page is a range scan of `n`
 /// entries of that index whatever the table holds (a page after a cursor orders by `cluster_id DESC, id ASC`: the same index read
-/// backwards). With a channel the planner is left to choose: `idx_notification_deliveries_channel` when the channel's rows are few, the
-/// cluster index when they are many.
+/// backwards). With a channel, [`channel_page_query`] does the same with `idx_notification_deliveries_channel_cluster` (QA F-2).
 fn cluster_page_query(
     cluster: Uuid,
     channel: Option<Uuid>,
@@ -372,20 +366,12 @@ fn cluster_page_query(
 ) -> notification_deliveries::BoxedQuery<'static, diesel::pg::Pg> {
     let limit = i64::from(limit.clamp(1, MAX_LIST_LIMIT));
     if let Some(channel) = channel {
-        let query = notification_deliveries::table
-            .filter(notification_deliveries::cluster_id.eq(cluster))
-            .filter(notification_deliveries::channel_id.eq(channel))
-            .into_boxed();
-        return match cursor {
-            LogCursor::Newest => query.order(notification_deliveries::id.desc()),
-            LogCursor::Before(id) => query
-                .filter(notification_deliveries::id.lt(id))
-                .order(notification_deliveries::id.desc()),
-            LogCursor::After(id) => query
-                .filter(notification_deliveries::id.gt(id))
-                .order(notification_deliveries::id.asc()),
-        }
-        .limit(limit);
+        // QA (S7d-1, F-2): the same two lines of reasoning as for the cluster, for the channel. With two EQUALITIES the planner drops them
+        // from the order and may walk the PRIMARY KEY backwards and filter; it does so for a channel id that the statistics list as hot
+        // and whose rows in THIS cluster are few or none (rows other clusters wrote under it, S7b-1 QA F-9; a channel that was hot and went
+        // quiet before the next ANALYZE): 106 641 blocks and 4.3 s at 5.1 million rows for a page with no row to return. Both as ranges
+        // and the order `channel_id, cluster_id, id`, only `idx_notification_deliveries_channel_cluster` gives that order: 4 blocks.
+        return channel_page_query(cluster, channel, cursor).limit(limit);
     }
     let query = notification_deliveries::table
         .filter(notification_deliveries::cluster_id.ge(cluster))
@@ -408,9 +394,44 @@ fn cluster_page_query(
     .limit(limit)
 }
 
+/// The rows of ONE channel of one cluster from a keyset cursor, newest first (a page after a cursor ascending: the caller turns it over),
+/// without a limit. `channel_id` and `cluster_id` are RANGES of one value and the order is `channel_id, cluster_id, id`: the statistics of
+/// the table can make the planner believe a channel id is hot in the cluster when it is not (QA F-2: it then walks the primary key through
+/// the whole table), and with this form no index but `idx_notification_deliveries_channel_cluster (channel_id, cluster_id, id DESC)` can
+/// give the order, so the page is a range scan of at most `limit` entries whatever the statistics say.
+fn channel_page_query(
+    cluster: Uuid,
+    channel: Uuid,
+    cursor: LogCursor,
+) -> notification_deliveries::BoxedQuery<'static, diesel::pg::Pg> {
+    let query = notification_deliveries::table
+        .filter(notification_deliveries::channel_id.ge(channel))
+        .filter(notification_deliveries::channel_id.le(channel))
+        .filter(notification_deliveries::cluster_id.ge(cluster))
+        .filter(notification_deliveries::cluster_id.le(cluster))
+        .into_boxed();
+    match cursor {
+        LogCursor::Newest => query.order((
+            notification_deliveries::channel_id.asc(),
+            notification_deliveries::cluster_id.asc(),
+            notification_deliveries::id.desc(),
+        )),
+        LogCursor::Before(id) => query.filter(notification_deliveries::id.lt(id)).order((
+            notification_deliveries::channel_id.asc(),
+            notification_deliveries::cluster_id.asc(),
+            notification_deliveries::id.desc(),
+        )),
+        LogCursor::After(id) => query.filter(notification_deliveries::id.gt(id)).order((
+            notification_deliveries::channel_id.desc(),
+            notification_deliveries::cluster_id.desc(),
+            notification_deliveries::id.asc(),
+        )),
+    }
+}
+
 /// A page of the cluster-wide history: `WHERE cluster_id = $1 [AND channel_id = $2] [AND id < $3 | id > $3] ORDER BY id DESC (ASC for a
 /// page after a cursor, answered newest first) LIMIT $4`, by `idx_notification_deliveries_cluster_id` (the cluster's rows, newest first)
-/// or, for one channel, `idx_notification_deliveries_channel`.
+/// or, for one channel, `idx_notification_deliveries_channel_cluster` (QA F-2).
 async fn list_cluster_rows(
     conn: &mut Conn,
     cluster: Uuid,
