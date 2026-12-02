@@ -15,7 +15,7 @@
 
 use async_trait::async_trait;
 use diesel::prelude::*;
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use vezha_application::delivery_log::{MAX_LIST_LIMIT, clip_dedupe_key, safe_error_text};
@@ -30,6 +30,7 @@ use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::pool::Conn;
 use crate::schema::notification_deliveries;
+use crate::tx::{TxOptions, set_local_timeouts};
 
 /// A stored row as the database returns it.
 #[derive(Queryable, Selectable)]
@@ -191,11 +192,19 @@ async fn append_row(conn: &mut Conn, entry: &NewDelivery) -> Result<i64, RepoErr
         error_text: error_text.as_deref(),
         created_at: instant(entry.at)?,
     };
-    Ok(diesel::insert_into(notification_deliveries::table)
-        .values(&row)
-        .returning(notification_deliveries::id)
-        .get_result::<i64>(conn)
-        .await?)
+    // QA (S7b-1, F-3): every statement of the log runs in a transaction that sets the server-side lock, statement and idle limits
+    // (the way the channel writes do), so a lock another session holds on the table (a start-up schema transaction takes SHARE on it,
+    // `CREATE INDEX IF NOT EXISTS`; a `VACUUM FULL` or an `ALTER` takes ACCESS EXCLUSIVE) is a bounded error and not a connection of the
+    // two the notification pool has held for as long as the lock lasts.
+    conn.transaction::<i64, RepoError, _>(async |tx: &mut AsyncPgConnection| {
+        set_local_timeouts(tx, TxOptions::default()).await?;
+        Ok(diesel::insert_into(notification_deliveries::table)
+            .values(&row)
+            .returning(notification_deliveries::id)
+            .get_result::<i64>(tx)
+            .await?)
+    })
+    .await
 }
 
 async fn list_rows(
@@ -204,17 +213,22 @@ async fn list_rows(
     before_id: Option<i64>,
     limit: u32,
 ) -> Result<Vec<DeliveryRecord>, RepoError> {
-    let mut query = notification_deliveries::table
-        .filter(notification_deliveries::channel_id.eq(channel))
-        .into_boxed();
-    if let Some(before) = before_id {
-        query = query.filter(notification_deliveries::id.lt(before));
-    }
-    let rows = query
-        .order(notification_deliveries::id.desc())
-        .limit(i64::from(limit.clamp(1, MAX_LIST_LIMIT)))
-        .select(DeliveryRow::as_select())
-        .load(conn)
+    let rows = conn
+        .transaction::<Vec<DeliveryRow>, RepoError, _>(async |tx: &mut AsyncPgConnection| {
+            set_local_timeouts(tx, TxOptions::default()).await?;
+            let mut query = notification_deliveries::table
+                .filter(notification_deliveries::channel_id.eq(channel))
+                .into_boxed();
+            if let Some(before) = before_id {
+                query = query.filter(notification_deliveries::id.lt(before));
+            }
+            Ok(query
+                .order(notification_deliveries::id.desc())
+                .limit(i64::from(limit.clamp(1, MAX_LIST_LIMIT)))
+                .select(DeliveryRow::as_select())
+                .load(tx)
+                .await?)
+        })
         .await?;
     rows.into_iter().map(DeliveryRow::into_port).collect()
 }
@@ -225,12 +239,18 @@ async fn count_rows(
     origin: DeliveryOrigin,
     since: Timestamp,
 ) -> Result<u32, RepoError> {
-    let count: i64 = notification_deliveries::table
-        .filter(notification_deliveries::channel_id.eq(channel))
-        .filter(notification_deliveries::origin.eq(origin.as_str()))
-        .filter(notification_deliveries::created_at.ge(instant(since)?))
-        .count()
-        .get_result(conn)
+    let since = instant(since)?;
+    let count: i64 = conn
+        .transaction::<i64, RepoError, _>(async |tx: &mut AsyncPgConnection| {
+            set_local_timeouts(tx, TxOptions::default()).await?;
+            Ok(notification_deliveries::table
+                .filter(notification_deliveries::channel_id.eq(channel))
+                .filter(notification_deliveries::origin.eq(origin.as_str()))
+                .filter(notification_deliveries::created_at.ge(since))
+                .count()
+                .get_result(tx)
+                .await?)
+        })
         .await?;
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
@@ -239,23 +259,29 @@ async fn prune_rows(conn: &mut Conn, before: Timestamp, limit: u32) -> Result<u6
     // the oldest rows first (by time, then id), at most `limit`; diesel has no form for a subselect of the table being deleted from
     // (the table would appear twice), so the ids are read and then deleted by id (two pruners may read the same ids: the second one
     // deletes fewer rows, which is harmless). One array parameter, however many ids.
-    let doomed: Vec<i64> = notification_deliveries::table
-        .filter(notification_deliveries::created_at.lt(instant(before)?))
-        .order((
-            notification_deliveries::created_at.asc(),
-            notification_deliveries::id.asc(),
-        ))
-        .limit(i64::from(limit))
-        .select(notification_deliveries::id)
-        .load(conn)
+    let before = instant(before)?;
+    // QA (S7b-1, F-3): one transaction with the server-side limits (see `append_row`), the read of the ids and the delete together
+    conn.transaction::<u64, RepoError, _>(async |tx: &mut AsyncPgConnection| {
+        set_local_timeouts(tx, TxOptions::default()).await?;
+        let doomed: Vec<i64> = notification_deliveries::table
+            .filter(notification_deliveries::created_at.lt(before))
+            .order((
+                notification_deliveries::created_at.asc(),
+                notification_deliveries::id.asc(),
+            ))
+            .limit(i64::from(limit))
+            .select(notification_deliveries::id)
+            .load(tx)
+            .await?;
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let deleted = diesel::delete(
+            notification_deliveries::table.filter(notification_deliveries::id.eq_any(&doomed)),
+        )
+        .execute(tx)
         .await?;
-    if doomed.is_empty() {
-        return Ok(0);
-    }
-    let deleted = diesel::delete(
-        notification_deliveries::table.filter(notification_deliveries::id.eq_any(&doomed)),
-    )
-    .execute(conn)
-    .await?;
-    Ok(deleted as u64)
+        Ok(deleted as u64)
+    })
+    .await
 }
