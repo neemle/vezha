@@ -839,7 +839,7 @@ pub(crate) async fn send_channel_otp(
     let row = client
         .query_opt(
             "SELECT id, user_id, type, config_json, verified, verify_locked_until \
-             FROM notification_channels WHERE id = $1",
+             FROM notification_channels WHERE id = $1 AND kind IS NULL",
             &[&channel_id],
         )
         .await
@@ -1046,7 +1046,7 @@ pub(crate) async fn verify_channel_otp(
         .query_opt(
             "SELECT id, user_id, type, config_json, display_name, \
              verified, created_at, verify_locked_until \
-             FROM notification_channels WHERE id = $1",
+             FROM notification_channels WHERE id = $1 AND kind IS NULL",
             &[&channel_id],
         )
         .await

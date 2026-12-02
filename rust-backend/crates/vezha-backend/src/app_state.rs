@@ -66,6 +66,11 @@ pub(crate) struct AppState {
     /// is the first one a call site reads (`http/favorites.rs`); the other ports are still the placeholders of
     /// [`vezha_application::Ports::unwired`] until slices O1..O5.
     pub(crate) ports: Arc<vezha_application::Ports>,
+    /// The notification channel use cases of the clusters (VEZHA-208 S7b-2): create, update, delete, list, test send, the delivery log,
+    /// over the notification repositories (a pool of their own), the registry of the HTTP channels and the secret cipher. Built ONCE by
+    /// `bootstrap::notify_channels::compose_channel_service` from `open_pg_adapters`: only the business API has it (the other modes
+    /// build nothing of it). The routes of `http/notification_channels.rs` call it and hold no SQL.
+    pub(crate) channels: Arc<vezha_application::ChannelService>,
 }
 
 impl AppState {

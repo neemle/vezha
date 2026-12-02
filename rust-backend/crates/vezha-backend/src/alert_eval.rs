@@ -1716,7 +1716,7 @@ fn resolve_recipient_channels<'a>(
 /// leaves the database (pinned by a test that runs this very text).
 const RECIPIENT_CHANNELS_SQL: &str = "SELECT id, user_id, type, verified, \
             CASE WHEN user_id = $1 THEN config_json END AS config_json \
-     FROM notification_channels WHERE user_id = $1 OR id = ANY($2)";
+     FROM notification_channels WHERE (user_id = $1 OR id = ANY($2)) AND kind IS NULL";
 
 /// Whether the cluster is visible to `user` under the owner's standing (VEZHA-81): a cluster
 /// whose owner is DELETED is hidden from everyone but a platform admin, the owner and the

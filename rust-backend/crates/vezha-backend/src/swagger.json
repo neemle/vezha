@@ -15,6 +15,7 @@
     {"name": "Process Favorites", "description": "Process monitoring favorites"},
     {"name": "Incidents", "description": "Incident listing and details"},
     {"name": "Notifications", "description": "Notification channel management"},
+    {"name": "Cluster Notification Channels", "description": "The notification channels of a cluster: webhook, Slack, Teams, Discord, Mattermost, Rocket.Chat, Matrix, ntfy, Pushover, Gotify, Pushbullet, PagerDuty, Opsgenie, Twilio (VEZHA-208 S7b-2)"},
     {"name": "Audit", "description": "Audit log access"},
     {"name": "Platform Admin", "description": "Platform governance endpoints"},
     {"name": "Licenses", "description": "License lifecycle management (admin)"},
@@ -53,6 +54,84 @@
         "required": ["error"],
         "properties": {
           "error": {"type": "string"}
+        }
+      },
+      "ClusterNotificationChannel": {
+        "type": "object",
+        "description": "A notification channel of a cluster (VEZHA-208 S7b-2). A secret field that is set shows as ********; one that is not set is absent from config.",
+        "required": ["id", "kind", "config", "enabled", "minSeverity", "retry", "createdAt", "version"],
+        "properties": {
+          "id": {"type": "string", "format": "uuid"},
+          "clusterId": {"type": "string", "format": "uuid", "nullable": true},
+          "kind": {"type": "string", "description": "webhook, slack, teams, discord, mattermost, rocketchat, matrix, ntfy, pushover, gotify, pushbullet, pagerduty, opsgenie or twilio"},
+          "displayName": {"type": "string", "nullable": true},
+          "config": {"type": "object", "additionalProperties": {"type": "string"}},
+          "enabled": {"type": "boolean"},
+          "minSeverity": {"type": "string", "enum": ["warning", "critical"]},
+          "retry": {"type": "object", "required": ["maxAttempts", "backoffSeconds"], "properties": {"maxAttempts": {"type": "integer", "minimum": 1, "maximum": 10}, "backoffSeconds": {"type": "integer", "minimum": 1, "maximum": 3600}}},
+          "createdBy": {"type": "string", "format": "uuid", "nullable": true, "description": "Null when the creator's account is gone"},
+          "updatedBy": {"type": "string", "format": "uuid", "nullable": true},
+          "createdAt": {"type": "string", "format": "date-time"},
+          "updatedAt": {"type": "string", "format": "date-time", "nullable": true},
+          "version": {"type": "integer", "format": "int64", "description": "Send it back as expectedVersion in an update"}
+        }
+      },
+      "CreateClusterNotificationChannelRequest": {
+        "type": "object",
+        "required": ["kind", "config"],
+        "properties": {
+          "kind": {"type": "string"},
+          "displayName": {"type": "string", "nullable": true, "maxLength": 100},
+          "config": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Secret fields in clear; the server seals them and never returns them"},
+          "enabled": {"type": "boolean", "default": true},
+          "minSeverity": {"type": "string", "enum": ["warning", "critical"], "default": "warning"},
+          "retry": {"type": "object", "properties": {"maxAttempts": {"type": "integer"}, "backoffSeconds": {"type": "integer"}}}
+        }
+      },
+      "UpdateClusterNotificationChannelRequest": {
+        "type": "object",
+        "required": ["config", "expectedVersion"],
+        "properties": {
+          "expectedVersion": {"type": "integer", "format": "int64", "minimum": 1},
+          "displayName": {"type": "string", "nullable": true, "description": "Left out keeps the name, null clears it"},
+          "config": {"type": "object", "additionalProperties": {"type": "string"}, "description": "A secret sent as ******** or left out keeps its stored value; an empty string clears it"},
+          "enabled": {"type": "boolean"},
+          "minSeverity": {"type": "string", "enum": ["warning", "critical"]},
+          "retry": {"type": "object", "properties": {"maxAttempts": {"type": "integer"}, "backoffSeconds": {"type": "integer"}}}
+        }
+      },
+      "ClusterNotificationTestResult": {
+        "type": "object",
+        "required": ["delivered", "outcome", "latencyMs", "logged"],
+        "properties": {
+          "delivered": {"type": "boolean"},
+          "outcome": {"type": "string", "description": "delivered, or the class of the failure (invalid_config, rate_limited, unauthorized, timeout, ...)"},
+          "errorText": {"type": "string", "nullable": true},
+          "httpStatusClass": {"type": "integer", "nullable": true, "description": "The first digit of the destination's HTTP status"},
+          "latencyMs": {"type": "integer"},
+          "remoteId": {"type": "string", "nullable": true},
+          "logged": {"type": "boolean"}
+        }
+      },
+      "ClusterNotificationDelivery": {
+        "type": "object",
+        "required": ["id", "channelId", "messageId", "severity", "origin", "attempt", "outcome", "retryable", "latencyMs", "createdAt"],
+        "properties": {
+          "id": {"type": "integer", "format": "int64"},
+          "channelId": {"type": "string", "format": "uuid"},
+          "messageId": {"type": "string", "format": "uuid"},
+          "dedupeKey": {"type": "string"},
+          "severity": {"type": "string", "enum": ["warning", "critical", "clear"]},
+          "origin": {"type": "string", "enum": ["alert", "test"]},
+          "actorId": {"type": "string", "format": "uuid", "nullable": true},
+          "attempt": {"type": "integer"},
+          "outcome": {"type": "string"},
+          "retryable": {"type": "boolean"},
+          "retryAfterSeconds": {"type": "integer", "nullable": true},
+          "httpStatusClass": {"type": "integer", "nullable": true},
+          "latencyMs": {"type": "integer"},
+          "errorText": {"type": "string", "nullable": true},
+          "createdAt": {"type": "string", "format": "date-time"}
         }
       },
       "McpServerSettings": {
@@ -1241,6 +1320,110 @@
           "404": {"description": "0x00060012 channel not found, or a channel of another user (the same answer for both)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "429": {"description": "0x00060018 the code's 5 attempts are used up, request a new code (send-otp); 0x0006001B verification is locked for this channel for 24 h after 25 failed attempts, a new code does not clear it", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "500": {"description": "0x00FF0002 database error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/notification-channels": {
+      "get": {
+        "summary": "List the notification channels of a cluster (VEZHA-208 S7b-2)",
+        "description": "Owner, Admin and Manager only (a Viewer and a non-member get the one 403 0x00110002; an unknown cluster is 404 0x00110001). A secret that is set shows as ********, one that is not set is absent.",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "responses": {
+          "200": {"description": "Channels, oldest first", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ClusterNotificationChannel"}}}}},
+          "403": {"description": "Below Manager: 0x00110002", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "No such cluster: 0x00110001", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      },
+      "post": {
+        "summary": "Create a notification channel in a cluster",
+        "description": "Owner, Admin and Manager. The id is made by the server. The body is at most 32 KiB. 400 0x00110010 unknown kind, 0x00110011 invalid (the text names the field, never a value), 0x00110003 unreadable body; 409 0x00110014 the cluster has 50 channels; 503 0x00110017 when the server has no secret keys and the kind has a secret field (no Retry-After).",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateClusterNotificationChannelRequest"}}}},
+        "responses": {
+          "201": {"description": "Channel created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterNotificationChannel"}}}},
+          "400": {"description": "0x00110010, 0x00110011 or 0x00110003", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Below Manager: 0x00110002", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "The cluster has the most channels it may have: 0x00110014", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "413": {"description": "The body is larger than 32 KiB: 0x00110003", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/notification-channels/{channel_id}": {
+      "get": {
+        "summary": "Get one notification channel of a cluster",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/channelId"}],
+        "responses": {
+          "200": {"description": "The channel, secrets redacted", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterNotificationChannel"}}}},
+          "403": {"description": "Below Manager: 0x00110002", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "No such channel in this cluster (another cluster's included): 0x00110012", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      },
+      "put": {
+        "summary": "Change a notification channel at the version the caller read",
+        "description": "Only the creator of the channel or an Admin or above (403 0x00110016 otherwise; a channel whose creator is gone is changed by an Admin or above). A secret sent as ******** or left out keeps its stored value, an empty string clears it. An update that changes the destination while keeping a stored secret is refused (400 0x00110011): enter the secrets again. 409 0x00110013 when the channel changed (the text says the version), 409 0x00110018 when its stored secrets cannot be read.",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/channelId"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateClusterNotificationChannelRequest"}}}},
+        "responses": {
+          "200": {"description": "The channel after the change", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterNotificationChannel"}}}},
+          "400": {"description": "0x00110011 or 0x00110003", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "0x00110002 or 0x00110016", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "0x00110012", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "0x00110013 or 0x00110018", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      },
+      "delete": {
+        "summary": "Delete a notification channel",
+        "description": "Only the creator of the channel or an Admin or above. Opens no secret: a channel whose stored secrets cannot be read can be deleted.",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/channelId"}],
+        "responses": {
+          "204": {"description": "Channel deleted"},
+          "403": {"description": "0x00110002 or 0x00110016", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "0x00110012", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/notification-channels/{channel_id}/test": {
+      "post": {
+        "summary": "Send a test message through a notification channel",
+        "description": "Only the creator of the channel or an Admin or above. The destination's refusal is data in a 200 (delivered false), not an error. At most 5 a minute per channel and 20 a minute per cluster: 429 0x00110015 with Retry-After. A test to PagerDuty or Opsgenie raises a real incident there.",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [{"$ref": "#/components/parameters/clusterId"}, {"$ref": "#/components/parameters/channelId"}],
+        "responses": {
+          "200": {"description": "What the destination did", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterNotificationTestResult"}}}},
+          "403": {"description": "0x00110002 or 0x00110016", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "0x00110012", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "The stored secrets cannot be read: 0x00110018", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "Too many test sends: 0x00110015", "headers": {"Retry-After": {"description": "Seconds to wait", "schema": {"type": "integer"}}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/notification-channels/{channel_id}/deliveries": {
+      "get": {
+        "summary": "The delivery history of a notification channel (alerts and test sends), newest first",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"$ref": "#/components/parameters/channelId"},
+          {"name": "beforeId", "in": "query", "required": false, "schema": {"type": "integer", "format": "int64", "minimum": 1}},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}
+        ],
+        "responses": {
+          "200": {"description": "Attempts, newest first; the next page is beforeId = the id of the last row", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ClusterNotificationDelivery"}}}}},
+          "400": {"description": "A parameter that is not a number in range: 0x00110003", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Below Manager: 0x00110002", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "0x00110012", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "503": {"$ref": "#/components/responses/ServiceUnavailable"}
         }
       }

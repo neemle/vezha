@@ -307,6 +307,38 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel_origin_time
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_created
     ON notification_deliveries (created_at, id);
 
+-- VEZHA-208 S7b-2: the channels of a cluster are the CLUSTER's, not their creator's. S7b-1 stored a cluster channel with `user_id` = its
+-- creator (the legacy column is NOT NULL and `ON DELETE CASCADE`), so the account of a member who left deleted the cluster's pager,
+-- silently. From now on a cluster channel has NO `user_id` (NULL: the column accepts it, and a row must have an owner, a user for a
+-- legacy row or a cluster for a cluster channel, `notification_channels_owner_chk`); who made it is `created_by` and who changed it last
+-- `updated_by`, and both are forgotten when the account goes (`ON DELETE SET NULL`), the channel stays. A legacy row keeps its user and
+-- its cascade exactly as before. The rows S7b-1 made (none can exist in a deployment that never wired its routes) are brought to the new
+-- shape. The log gets the index of the per-CLUSTER count the test-send limit reads (`notification_deliveries (cluster_id, origin,
+-- created_at)`: the rows of deleted channels count too).
+-- REVERSIBLE: rust-backend/crates/vezha-adapter-postgres/sql/notification-channels-s7b2-down.sql (exercised by
+-- rust-backend/crates/vezha-adapter-postgres/tests/notification_channels_schema.rs); it puts `user_id` back from `created_by` (or the
+-- cluster's owner), makes the column NOT NULL again and drops what this block added, and touches no legacy row.
+ALTER TABLE notification_channels ALTER COLUMN user_id DROP NOT NULL;
+DO $vezha208b2$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_owner_chk') THEN
+        ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_owner_chk
+            CHECK (user_id IS NOT NULL OR cluster_id IS NOT NULL);
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_created_by_fkey') THEN
+        ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_created_by_fkey
+            FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE SET NULL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_updated_by_fkey') THEN
+        ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_updated_by_fkey
+            FOREIGN KEY (updated_by) REFERENCES app_users(id) ON DELETE SET NULL;
+    END IF;
+END
+$vezha208b2$;
+UPDATE notification_channels SET user_id = NULL WHERE cluster_id IS NOT NULL AND user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_cluster_origin_time
+    ON notification_deliveries (cluster_id, origin, created_at) WHERE cluster_id IS NOT NULL;
+
 -- VEZHA-201: the verification mails sent per destination address, across channels and users.
 -- One row per address, keyed by the SHA-256 of the normalised address (the table holds no second
 -- copy of third-party addresses); `sent_at` keeps the send times of the last 24 h only (at most

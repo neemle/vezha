@@ -284,6 +284,39 @@ pub(crate) const ERR_REQUEST_REJECTED_MEDIA_TYPE: u64 = 0x00FF0012;
 /// 422: the body is well-formed but does not fit the route's shape.
 pub(crate) const ERR_REQUEST_REJECTED_UNPROCESSABLE: u64 = 0x00FF0013;
 
+// ---------------------------------------------------------------------------------------------
+// 0x0011: the notification channels of a cluster (VEZHA-208 S7b-2, `http/notification_channels.rs`)
+// ---------------------------------------------------------------------------------------------
+
+/// 404: the cluster of the path does not exist (the same answer for every route of the family).
+pub(crate) const ERR_CHANNEL_CLUSTER_NOT_FOUND: u64 = 0x00110001;
+/// 403: a caller below Manager (a Viewer, an outsider): the one answer, logged as a role refusal.
+pub(crate) const ERR_CHANNEL_ROLE_DENIED: u64 = 0x00110002;
+/// 400 / 413 / 415: the request body is not usable (not JSON, not an object, too large, a field of the wrong type, an unknown field, a
+/// bad query); the text names the field and never a value.
+pub(crate) const ERR_CHANNEL_BODY: u64 = 0x00110003;
+/// 400: the kind is not one the server has.
+pub(crate) const ERR_CHANNEL_UNKNOWN_KIND: u64 = 0x00110010;
+/// 400: the channel is not acceptable (the text names the field, never a value).
+pub(crate) const ERR_CHANNEL_INVALID: u64 = 0x00110011;
+/// 404: no such channel in this cluster (another cluster's channel, a legacy personal one and an unknown id answer alike).
+pub(crate) const ERR_CHANNEL_NOT_FOUND: u64 = 0x00110012;
+/// 409: the channel changed since the caller read it (the text says the version it is at).
+pub(crate) const ERR_CHANNEL_VERSION_CONFLICT: u64 = 0x00110013;
+/// 409: the cluster has the most channels it may have (50).
+pub(crate) const ERR_CHANNEL_LIMIT_REACHED: u64 = 0x00110014;
+/// 429: too many test sends for the channel (5 a minute) or the cluster (20 a minute); `Retry-After` says when.
+pub(crate) const ERR_CHANNEL_TEST_RATE_LIMITED: u64 = 0x00110015;
+/// 403: a caller who is neither the creator of the channel nor an Admin or above may not change it (not a role refusal: ownership).
+pub(crate) const ERR_CHANNEL_MODIFY_DENIED: u64 = 0x00110016;
+/// 503: no secret keys are configured on this server (a channel with a secret field cannot be stored): an operator must configure
+/// them, so no `Retry-After`.
+pub(crate) const ERR_CHANNEL_SECRETS_NOT_CONFIGURED: u64 = 0x00110017;
+/// 409: the stored secrets of the channel cannot be read (a key that is gone, damage): it can be deleted and made again.
+pub(crate) const ERR_CHANNEL_SECRETS_UNREADABLE: u64 = 0x00110018;
+/// 500: the secret cipher failed.
+pub(crate) const ERR_CHANNEL_SECRETS_FAILED: u64 = 0x00110019;
+
 /// The name `codes.rs` gives the code written as `hex` (`"0x00050006"`), when it names it (for the
 /// source scans that look for a code at a call that may spell it either way).
 #[cfg(test)]

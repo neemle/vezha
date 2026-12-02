@@ -3556,6 +3556,13 @@ pub(crate) const DEFERRED_GROUPS: &[(&str, PathPredicate)] = &[
         "MCP routes (VEZHA-25: the administration is mcp_admin_tests, the protocol endpoint is the stub of A5)",
         |p| p == "/mcp" || p.ends_with("/mcp") || p.contains("/mcp/"),
     ),
+    // (VEZHA-208 S7b-2) the notification channels of a cluster have a suite of their own, `http_characterization_alerts_tests::s7b2_channels`
+    // (the role x route matrix, the tenancy, the secrets, the limits, the legacy routes unchanged: they need a world of their own, a stub
+    // destination and a cipher, not the snapshot matrix of this runner)
+    (
+        "cluster notification channels (VEZHA-208 S7b-2: s7b2_channels)",
+        |p| p.contains("/notification-channels"),
+    ),
 ];
 
 /// (VEZHA-78 F9) The text between the parenthesis that follows `marker` and its
@@ -3754,7 +3761,8 @@ mod tests {
             deferred,
             vec![
                 "prometheus scrape endpoints",
-                "MCP routes (VEZHA-25: the administration is mcp_admin_tests, the protocol endpoint is the stub of A5)"
+                "MCP routes (VEZHA-25: the administration is mcp_admin_tests, the protocol endpoint is the stub of A5)",
+                "cluster notification channels (VEZHA-208 S7b-2: s7b2_channels)"
             ]
         );
         let (_, matches) = DEFERRED_GROUPS[0];
