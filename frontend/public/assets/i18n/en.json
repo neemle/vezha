@@ -22,6 +22,7 @@
     "incidents": "Incidents",
     "incident": "Incident",
     "audit": "Audit Log",
+    "notificationChannels": "Notification Channels",
     "tool": {
       "live-view": "Live View",
       "historical": "Historical",
@@ -1011,6 +1012,315 @@
       "copyExample": "Copy command",
       "exampleCopied": "Command copied (it holds no token).",
       "done": "I have stored it, close"
+    }
+  },
+  "channels": {
+    "title": "Notification channels",
+    "subtitle": "Where this cluster's alerts are sent. Your personal email and Telegram channels are under Notifications in the menu.",
+    "backToCluster": "Back to cluster",
+    "add": "Add channel",
+    "loading": "Loading notification channels...",
+    "retry": "Try again",
+    "roleRefused": "Notification channels are managed by the Owners, Admins and Managers of this cluster. Your role in this cluster cannot view them.",
+    "empty": "No notification channels yet",
+    "emptyHint": "Add a channel such as Slack, Teams, PagerDuty or a webhook to receive this cluster's alerts.",
+    "limit": "This cluster has the most channels it may have ({{max}}). Delete one to add another.",
+    "created": "Channel created",
+    "saved": "Channel saved",
+    "deleted": "Channel deleted",
+    "cipher": {
+      "title": "Secret storage is not configured on this server",
+      "body": "Every kind of channel has a secret (a URL, a token or a key), and this server has no key to encrypt secrets with. Channels cannot be saved until an administrator provisions one. Existing channels are not affected and nothing you enter is stored."
+    },
+    "list": {
+      "caption": "Notification channels of this cluster",
+      "kind": "Kind",
+      "name": "Name",
+      "status": "Status",
+      "minSeverity": "Minimum severity",
+      "lastDelivery": "Last delivery",
+      "createdBy": "Created by",
+      "actions": "Actions",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "noDeliveries": "No deliveries yet",
+      "lastUnknown": "Unknown",
+      "lastLoading": "Loading...",
+      "creatorGone": "Account removed",
+      "creatorYou": "You",
+      "log": "Log",
+      "logFor": "Delivery log of {{name}}",
+      "test": "Test",
+      "testFor": "Send a test to {{name}}",
+      "editFor": "Edit {{name}}",
+      "deleteFor": "Delete {{name}}"
+    },
+    "delete": {
+      "title": "Delete channel",
+      "body": "Delete the channel \"{{name}}\"? Alerts will no longer be sent to it. This cannot be undone."
+    },
+    "test": {
+      "incidentTitle": "Test {{service}}?",
+      "incidentBody": "A test send to {{service}} raises a real incident there and may page the people on call. Send it only if that is acceptable.",
+      "send": "Send test",
+      "resultTitle": "Test send: {{name}}",
+      "delivered": "Delivered",
+      "notDelivered": "Not delivered",
+      "retryable": "A retry could succeed",
+      "message": "Message from the destination",
+      "remoteId": "Remote id",
+      "logged": "Recorded in the delivery log"
+    },
+    "form": {
+      "createTitle": "Add notification channel",
+      "editTitle": "Edit notification channel",
+      "kind": "Kind of channel",
+      "pickKind": "Choose a kind",
+      "fixErrors": "Some fields need attention. Nothing was sent.",
+      "reload": "Reload this channel",
+      "unsupportedKind": "This version of the page does not know this kind of channel, so it cannot be edited here. You can still test or delete it.",
+      "docsLink": "{{service}} documentation",
+      "incidentWarning": "A test send to {{service}} raises a real incident there and may page the people on call.",
+      "retypeNote": "You changed the destination. To keep a secret from going to a new address, enter these secrets again: {{fields}}.",
+      "name": "Name (optional)",
+      "required": "(required)",
+      "secretTag": "secret",
+      "unchanged": "Unchanged (stored encrypted, never shown)",
+      "replace": "Replace",
+      "remove": "Remove",
+      "willBeRemoved": "Will be removed when you save",
+      "undo": "Undo",
+      "cancelReplace": "Keep the stored value",
+      "defaultOption": "Default ({{value}})",
+      "delivery": "Delivery",
+      "enabled": "Send alerts to this channel",
+      "minSeverity": "Minimum severity",
+      "maxAttempts": "Attempts per message",
+      "backoff": "Seconds between attempts",
+      "create": "Create channel",
+      "save": "Save changes"
+    },
+    "field": {
+      "url": "Webhook URL",
+      "secret": "Signing secret",
+      "bearer_token": "Bearer token",
+      "body_template": "Body template",
+      "username": "Sender name",
+      "channel": "Channel",
+      "alias": "Sender name",
+      "homeserver": "Homeserver address",
+      "room_id": "Room ID",
+      "access_token": "Access token",
+      "server": "Server address",
+      "topic": "Topic",
+      "token": "Access token",
+      "app_token": "Application token",
+      "user_key": "User or group key",
+      "device": "Device name",
+      "sound": "Sound",
+      "device_iden": "Device ID",
+      "channel_tag": "Channel tag",
+      "email": "Email address",
+      "routing_key": "Integration (routing) key",
+      "source": "Source",
+      "api_key": "API key",
+      "region": "Region",
+      "account_sid": "Account SID",
+      "auth_token": "Auth token",
+      "api_key_sid": "API key SID",
+      "from": "Sender number or messaging service",
+      "to": "Recipient number"
+    },
+    "hint": {
+      "webhook": {
+        "url": "The address that receives each alert as a signed JSON request. https only; a private network address is refused unless the server administrator allowed that network.",
+        "secret": "Optional. 16 to 256 visible ASCII characters. Used to sign each request.",
+        "bearer_token": "Optional. 8 to 512 visible ASCII characters. Sent as an Authorization: Bearer header.",
+        "body_template": "Optional. A template for the JSON body; leave it empty for the default envelope."
+      },
+      "slack": {
+        "url": "The incoming webhook URL. It must be on hooks.slack.com (or hooks.slack-gov.com) with a path starting /services/."
+      },
+      "teams": {
+        "url": "The URL of the Workflows webhook (https)."
+      },
+      "discord": {
+        "url": "The webhook URL. It must be on discord.com, discordapp.com, ptb.discord.com or canary.discord.com with a path starting /api/webhooks/."
+      },
+      "mattermost": {
+        "url": "The incoming webhook URL of your Mattermost server (https). A server on a private network must be allowed by the server administrator.",
+        "channel": "Optional. A channel name, or @user for a direct message, if the server lets a webhook choose."
+      },
+      "rocketchat": {
+        "url": "The incoming webhook URL of your Rocket.Chat server (https). A server on a private network must be allowed by the server administrator."
+      },
+      "matrix": {
+        "homeserver": "The base address of your homeserver (https).",
+        "room_id": "The room ID, not a room alias.",
+        "access_token": "The access token of the account that posts the message."
+      },
+      "ntfy": {
+        "server": "Leave empty to use ntfy.sh. A self-hosted server needs https.",
+        "topic": "On a public server the topic acts like a password, so it is stored encrypted.",
+        "token": "Optional. An access token, when the topic needs authentication."
+      },
+      "gotify": {
+        "server": "The base address of your Gotify server (https)."
+      },
+      "pagerduty": {
+        "routing_key": "The integration key of an Events API v2 integration on a PagerDuty service."
+      },
+      "twilio": {
+        "auth_token": "The auth token of the account, or the secret of the API key when an API key SID is given.",
+        "api_key_sid": "Optional. Use it together with that key's secret as the auth token.",
+        "from": "A Twilio number, or a messaging service SID."
+      }
+    },
+    "kind": {
+      "webhook": {
+        "help": "Sends each alert as a signed JSON POST to any https address. Every request carries X-Vezha-Event-Id and X-Vezha-Timestamp, and X-Vezha-Signature when a signing secret is set: the HMAC-SHA256 of the timestamp, a dot and the body. A receiver should check the signature and refuse an old timestamp."
+      },
+      "slack": {
+        "help": "Posts to a Slack incoming webhook. Create the webhook in Slack and paste its URL; the channel and name are fixed by the Slack app behind it."
+      },
+      "teams": {
+        "help": "Posts an Adaptive Card to a Microsoft Teams Workflows webhook (\"When a Teams webhook request is received\"). The retired Office 365 connector webhooks are not used."
+      },
+      "discord": {
+        "help": "Posts to a Discord channel webhook. Mentions in an alert's text do not ping anybody."
+      },
+      "mattermost": {
+        "help": "Posts to a Mattermost incoming webhook. @channel, @here and @all in an alert's text are made inert."
+      },
+      "rocketchat": {
+        "help": "Posts to a Rocket.Chat incoming webhook. @all and @here in an alert's text are made inert."
+      },
+      "matrix": {
+        "help": "Sends a message to a Matrix room as the account of the access token. A retry does not post twice."
+      },
+      "ntfy": {
+        "help": "Publishes to an ntfy topic on ntfy.sh or your own server. Critical alerts use the urgent priority."
+      },
+      "pushover": {
+        "help": "Sends a push notification through Pushover with an application token and a user or group key. Critical alerts use high priority."
+      },
+      "gotify": {
+        "help": "Sends a message to your Gotify server with an application token."
+      },
+      "pushbullet": {
+        "help": "Sends a push through Pushbullet. With no target it goes to every device of the account; set at most one of device ID, channel tag or email."
+      },
+      "pagerduty": {
+        "help": "Opens, updates and resolves an incident through the PagerDuty Events API v2. The alert's key groups its warnings, criticals and the clear into one incident."
+      },
+      "opsgenie": {
+        "help": "Creates and closes alerts through the Opsgenie Alert API. The alert's key de-duplicates them."
+      },
+      "twilio": {
+        "help": "Sends an SMS through Twilio. An SMS is billed by the segment, so the text is short."
+      }
+    },
+    "rule": {
+      "tooShort": "At least {{min}} characters.",
+      "tooLong": "At most {{max}} characters.",
+      "visibleAscii": "Visible ASCII characters only, no spaces.",
+      "https": "Must be an https address without a user name or password.",
+      "host": "The address must be on: {{hosts}}.",
+      "path": "The path must start with {{prefix}}.",
+      "range": "Enter a whole number from {{min}} to {{max}}.",
+      "noQueryFragment": "Must not hold a query or a fragment (no ? or #). A token goes in its own secret field.",
+      "matrixRoomId": "A room ID starts with ! and holds a colon, for example !abc:example.org. No spaces and none of / ? # \\.",
+      "ntfyTopic": "Letters, digits, _ and -, at most 64.",
+      "pushoverKey": "20 to 40 letters and digits.",
+      "pushoverDevice": "Letters, digits, _ and -, at most 100.",
+      "pushoverSound": "Lowercase letters and _ only.",
+      "pagerdutyKey": "The key has 32 letters and digits.",
+      "twilioAccountSid": "AC followed by 32 hex digits.",
+      "twilioKeySid": "SK followed by 32 hex digits.",
+      "twilioFrom": "A number in E.164 form (+ and 7 to 15 digits), or a messaging service SID (MG and 32 hex digits).",
+      "e164": "A number in E.164 form: + and 7 to 15 digits, the first not 0."
+    },
+    "error": {
+      "required": "This field is required.",
+      "retype": "The destination changed: enter this secret again.",
+      "enterOrCancel": "Enter the new value, or keep the stored one.",
+      "controlChars": "No control characters.",
+      "atMostOne": "Set at most one of the target fields.",
+      "fieldRejected": "The server did not accept this value. Check it against the format shown.",
+      "retryAfter": "Try again in {{seconds}} s.",
+      "roleLoad": "Could not check your role in this cluster.",
+      "roleRefused": "Your role cannot do this in this cluster. Notification channels are managed by Owners, Admins and Managers.",
+      "notCreator": "A Manager can change only the channels they created. Ask an Admin or an Owner.",
+      "clusterNotFound": "This cluster no longer exists.",
+      "unknownKind": "The server does not support this kind of channel.",
+      "invalid": "The server did not accept the channel. Check the fields marked in the form.",
+      "badRequest": "The request was malformed. Reload the page and try again.",
+      "notFound": "This channel no longer exists. The list was out of date.",
+      "versionConflict": "The channel was changed after you opened it. Reload it to see the current settings; secrets you typed must be entered again.",
+      "limitReached": "This cluster already has the most channels it may have. Delete one first.",
+      "rateLimited": "Too many test sends. Wait a moment before trying again.",
+      "cipherNotConfigured": "Secret storage is not configured on this server, so the channel cannot be saved. An administrator must provision the secret key. Nothing was saved.",
+      "secretsUnreadable": "The stored secrets of this channel cannot be read (the key changed or the data is damaged). Delete the channel and create it again.",
+      "secretsFailed": "The server could not store the secrets. Try again; if it keeps failing, contact an administrator.",
+      "unavailable": "The service is busy or unavailable. Try again shortly.",
+      "server": "The server failed to process the request. Try again.",
+      "unauthorized": "Your session has ended. Sign in again.",
+      "network": "The server cannot be reached. Check your connection.",
+      "unknown": "Something went wrong."
+    },
+    "severity": {
+      "warning": "Warning",
+      "critical": "Critical",
+      "clear": "Clear",
+      "other": "Other"
+    },
+    "outcome": {
+      "delivered": "Delivered",
+      "skipped_disabled": "Skipped (channel disabled)",
+      "skipped_severity": "Skipped (below minimum severity)",
+      "skipped_missing": "Skipped (channel missing)",
+      "invalid_config": "Invalid configuration",
+      "blocked": "Blocked by address policy",
+      "unauthorized": "Credentials refused",
+      "rejected": "Rejected by the destination",
+      "redirected": "Redirected (not followed)",
+      "response_too_large": "Response too large",
+      "rate_limited": "Rate limited by the destination",
+      "unavailable": "Destination unavailable",
+      "network": "Network error",
+      "timeout": "Timed out",
+      "not_wired": "No sender configured",
+      "other": "Other"
+    },
+    "log": {
+      "title": "Delivery log",
+      "controls": "Delivery log controls",
+      "channel": "Channel",
+      "pickChannel": "Choose a channel",
+      "pageSize": "Rows per page",
+      "refresh": "Refresh",
+      "loading": "Loading the delivery log...",
+      "noneSelected": "Choose a channel to see its delivery log.",
+      "empty": "No deliveries recorded for this channel yet.",
+      "endOfLog": "No older deliveries.",
+      "caption": "Deliveries of the chosen channel, newest first",
+      "time": "Time",
+      "outcome": "Outcome",
+      "severity": "Severity",
+      "origin": "Origin",
+      "attempt": "Attempt",
+      "latency": "Latency",
+      "status": "HTTP status",
+      "detail": "Detail",
+      "retryable": "(retryable)",
+      "retryAfter": "Retry after {{seconds}} s.",
+      "newer": "Newer",
+      "older": "Older",
+      "page": "Page {{page}}",
+      "paging": "Delivery log pages",
+      "origin_alert": "Alert",
+      "origin_test": "Test",
+      "origin_other": "Other"
     }
   },
   "common": {

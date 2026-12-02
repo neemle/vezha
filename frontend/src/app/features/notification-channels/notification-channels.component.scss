@@ -1,0 +1,159 @@
+.page-header {
+  flex-wrap: wrap;
+  gap: 12px;
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+
+.subtitle {
+  margin: -12px 0 16px;
+  color: var(--vzh-text);
+  color: color-mix(in srgb, var(--vzh-text) 72%, transparent);
+}
+
+.sr-only,
+.sr-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.notice {
+  margin: 8px 0 16px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--vzh-divider);
+  background: var(--vzh-bg-subtle);
+  color: var(--vzh-text);
+
+  p {
+    margin: 4px 0 0;
+  }
+
+  button {
+    margin-left: 8px;
+  }
+
+  &.warn {
+    border-left-color: #faad14;
+    background: rgba(250, 173, 20, 0.1);
+  }
+
+  &.error {
+    border-left-color: var(--vzh-error);
+    color: #cf1322;
+    color: color-mix(in srgb, var(--vzh-error) 70%, var(--vzh-text));
+  }
+}
+
+// The table scrolls inside its own region on a phone: the page never scrolls sideways.
+.table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+
+  &:focus-visible {
+    outline: 2px solid var(--vzh-accent);
+  }
+}
+
+.channel-table {
+  width: 100%;
+  min-width: 760px;
+  border-collapse: collapse;
+  color: var(--vzh-text);
+
+  th,
+  td {
+    padding: 8px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--vzh-divider);
+    vertical-align: middle;
+  }
+
+  .nowrap {
+    white-space: nowrap;
+  }
+
+  .kind-label {
+    margin-left: 6px;
+  }
+
+  .actions-cell {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-bottom: 0;
+  }
+}
+
+.muted {
+  color: var(--vzh-text);
+  color: color-mix(in srgb, var(--vzh-text) 72%, transparent);
+}
+
+.test-result {
+  margin-top: 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--vzh-divider);
+  border-radius: 6px;
+  background: var(--vzh-bg-component);
+  color: var(--vzh-text);
+
+  .test-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+
+    h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 500;
+    }
+  }
+
+  .test-verdict {
+    margin: 8px 0;
+    font-weight: 500;
+
+    &.ok {
+      color: #237804;
+      color: color-mix(in srgb, #52c41a 60%, var(--vzh-text));
+    }
+
+    &.bad {
+      color: #cf1322;
+      color: color-mix(in srgb, var(--vzh-error) 70%, var(--vzh-text));
+    }
+  }
+
+  .test-facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 4px 16px;
+    margin: 0;
+
+    dt {
+      color: var(--vzh-text);
+      color: color-mix(in srgb, var(--vzh-text) 72%, transparent);
+    }
+
+    dd {
+      margin: 0;
+      overflow-wrap: anywhere;
+    }
+  }
+}
+
+@media (max-width: 480px) {
+  .test-result .test-facts {
+    grid-template-columns: 1fr;
+  }
+}

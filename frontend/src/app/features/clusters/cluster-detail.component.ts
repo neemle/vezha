@@ -35,6 +35,7 @@ import {
   roleAllows,
 } from '../../core/utils/server-roles';
 import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
+import { mayUseChannels } from '../../core/utils/channel-roles';
 import { McpTokensCardComponent } from './mcp-tokens-card.component';
 
 @Component({
@@ -98,6 +99,12 @@ export class ClusterDetailComponent implements OnInit {
     ),
   );
 
+  /** The Notification channels button (VEZHA-208 S7c): Owner, Admin, Manager, platform admin,
+   *  grant holder (`CHANNEL_USE_ROLES`). A Viewer would only get the 403 `0x00110002`. */
+  readonly canUseChannels = computed(() =>
+    mayUseChannels(this.myRole(), this.myRoleForbidden() && this.cluster() !== null),
+  );
+
   /** VEZHA-25 A6: what the MCP token card reads to decide what it shows (it asks the backend
    *  nothing until the role is one the backend answers). */
   readonly mcpMe = computed(() => this.myRole());
@@ -144,6 +151,13 @@ export class ClusterDetailComponent implements OnInit {
     const c = this.cluster();
     if (c) {
       void this.router.navigate(['/clusters', c.id, 'incidents']);
+    }
+  }
+
+  navigateToChannels(): void {
+    const c = this.cluster();
+    if (c) {
+      void this.router.navigate(['/clusters', c.id, 'notification-channels']);
     }
   }
 

@@ -103,6 +103,7 @@ describe('App Routes', () => {
     // Bump this when adding or removing a lazy-loaded feature route.
     // Current count reflects every feature page wired into app.routes.ts.
     // 35: the 33 before VEZHA-208 S13a plus the two routes of the metric explorer.
-    expect(lazyRoutes.length).toBe(35);
+    // 36: the 35 above plus the cluster notification channels route (VEZHA-208 S7c).
+    expect(lazyRoutes.length).toBe(36);
   });
 });
