@@ -73,6 +73,17 @@ pub(super) fn rewire_production(
     repositories
 }
 
+/// A call of the lock tests, bounded: a directory pool WITHOUT a `lock_timeout` (or a read that waits for ever for another reason) would
+/// hang the test with the lock held, and a regression must be a failure with a name, not a tier that never ends (the plant that removed
+/// the lock bound from the pool's configuration hung the first run of this file for 20 minutes).
+async fn bounded<T>(what: &str, call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(45), call)
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{what}: no answer within 45 s: a read of the directory pool waits for the lock with no bound of its own")
+        })
+}
+
 fn auth(user_id: uuid::Uuid) -> AuthContext {
     AuthContext {
         user_id,
@@ -183,7 +194,7 @@ async fn a_lock_on_the_member_rows_is_a_503_for_a_member_never_no_access() {
     // the helper, for a member and for an outsider
     for (label, user) in [("a member", viewer), ("an outsider", outsider)] {
         let asked = Instant::now();
-        let membership = has_cluster_membership(&state, cluster, &auth(user)).await;
+        let membership = bounded(label, has_cluster_membership(&state, cluster, &auth(user))).await;
         let took = asked.elapsed();
         let refusal = membership.expect_err(&format!(
             "{label}: a read that waits behind a lock is no verdict on the caller"
@@ -212,7 +223,7 @@ async fn a_lock_on_the_member_rows_is_a_503_for_a_member_never_no_access() {
         ),
     ] {
         let asked = Instant::now();
-        let response = call(&built, Some(who), "GET", path, None).await;
+        let response = bounded(label, call(&built, Some(who), "GET", path, None)).await;
         let took = asked.elapsed();
         assert_eq!(
             (response.status, response.header("retry-after")),
@@ -235,12 +246,15 @@ async fn a_lock_on_the_member_rows_is_a_503_for_a_member_never_no_access() {
     // waited 9.4 s, until the lock bound did not exist), while the favourites REPOSITORY, on its own pool, answers at once: the
     // isolation is the repository's and the route is as slow as every other route that reads the member rows, by design
     let asked = Instant::now();
-    let listed = call(
-        &built,
-        Some(Who::Viewer),
-        "GET",
-        "/api/clusters/{cluster_id}/process-favorites",
-        None,
+    let listed = bounded(
+        "the favourites route",
+        call(
+            &built,
+            Some(Who::Viewer),
+            "GET",
+            "/api/clusters/{cluster_id}/process-favorites",
+            None,
+        ),
     )
     .await;
     let took = asked.elapsed();
@@ -252,10 +266,7 @@ async fn a_lock_on_the_member_rows_is_a_503_for_a_member_never_no_access() {
     );
     assert!(took < bound, "{took:?}");
     let asked = Instant::now();
-    state
-        .ports
-        .favorites
-        .list(cluster)
+    bounded("the favourites repository", state.ports.favorites.list(cluster))
         .await
         .expect("the favourites repository is on a pool of its own: the lock on the member rows is not its lock");
     assert!(

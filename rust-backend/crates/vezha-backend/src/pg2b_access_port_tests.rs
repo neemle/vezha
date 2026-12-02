@@ -48,6 +48,9 @@ struct Script {
     /// Answers of `member_role` that come BEFORE `facts.member`, one per call (PG2c-1: a member row that is there at the membership gate
     /// and gone when the role is read: the race of PG2b QA F-2 and F-5).
     member_first: Mutex<std::collections::VecDeque<Result<Option<String>, RepoError>>>,
+    /// Answers of `owner` that come BEFORE `facts.owner`, one per call (PG2c-1b: the membership gate reads the owner and the role ladder
+    /// reads it again; a read that answers at the gate and FAILS at the ladder).
+    owner_first: Mutex<std::collections::VecDeque<Result<Option<ClusterOwner>, RepoError>>>,
     calls: Mutex<Vec<&'static str>>,
 }
 
@@ -57,6 +60,7 @@ impl Script {
             facts: Mutex::new(facts),
             server: Mutex::new(Ok(Some(CLUSTER))),
             member_first: Mutex::default(),
+            owner_first: Mutex::default(),
             calls: Mutex::new(Vec::new()),
         })
     }
@@ -74,6 +78,9 @@ impl Script {
 impl ClusterAccess for Script {
     async fn owner(&self, _cluster: Uuid) -> Result<Option<ClusterOwner>, RepoError> {
         self.record("owner");
+        if let Some(first) = self.owner_first.lock().unwrap().pop_front() {
+            return first;
+        }
         self.facts.lock().unwrap().owner.clone()
     }
 
@@ -1198,13 +1205,79 @@ fn a_caller_with_no_role_ranks_last_and_passes_no_gate() {
     assert!(caller_may_create_cluster_objects(rank("Manager")));
 }
 
+/// VEZHA-35 PG2c-1b (the plant `unwrap_or(Some(0))` on the ladder's read survived every test of the first plant batches): the role LADDER
+/// of a gate (`server_role_rank`, `verify_server_role`) reads the owner and the role AFTER the membership gate has let the caller in. A
+/// read that answers at the gate and FAILS at the ladder is the failure of the request: never a rank (the plant made it an Owner's, an
+/// admission to every role gate), never "no role" (a refusal that a member would read as a revoked right).
+#[tokio::test]
+async fn a_read_that_fails_at_the_role_ladder_after_the_gate_let_the_caller_in_is_the_failure_not_a_rank()
+ {
+    for (error, status) in [
+        (
+            RepoError::Unavailable("pool full".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (RepoError::LockNotAvailable, StatusCode::SERVICE_UNAVAILABLE),
+        (
+            RepoError::Internal("sqlstate 42703".into()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        for failing in ["the ladder's owner read", "the ladder's member read"] {
+            let script = Script::new(facts(owner_with(OwnerState::Active)));
+            {
+                // the gate: the owner read and the member row ANSWER (a Viewer)
+                script
+                    .owner_first
+                    .lock()
+                    .unwrap()
+                    .push_back(owner_with(OwnerState::Active));
+                let mut member = script.member_first.lock().unwrap();
+                member.push_back(Ok(Some("Viewer".into())));
+                if failing == "the ladder's member read" {
+                    // the ladder: the owner read answers, the member row fails
+                    drop(member);
+                    script
+                        .owner_first
+                        .lock()
+                        .unwrap()
+                        .push_back(owner_with(OwnerState::Active));
+                    script
+                        .member_first
+                        .lock()
+                        .unwrap()
+                        .push_back(Err(error.clone()));
+                } else {
+                    // the ladder: the owner read fails
+                    script
+                        .owner_first
+                        .lock()
+                        .unwrap()
+                        .push_back(Err(error.clone()));
+                }
+            }
+            let state = state_over(script.clone()).await;
+            let ranked = server_role_rank(&state, SERVER, &caller(false)).await;
+            let refusal = ranked.expect_err(&format!(
+                "{failing} fails with {error:?}: the failure of the request, never a rank"
+            ));
+            assert_eq!(refusal.status, status, "{failing} {error:?}");
+            assert!(
+                !format!("{refusal:?}").contains("42703"),
+                "the SQLSTATE stays in the log"
+            );
+        }
+    }
+}
+
 /// VEZHA-35 PG2c-1b: the redaction gate of the live-telemetry stream (`caller_sees_full_command_lines`: full process command lines for an
 /// Owner or an Admin, redacted for a Manager or a Viewer) stands on the same reads. A read that fails is the failure of the request, and
 /// in particular is never "yes, show the command lines" (the plant that folded it into `true` survived every test of the PG2c-1b
 /// first batch: command lines carry credentials) and never "no" either (a member of the cluster would get a stream redacted by a lock).
 /// A caller whose reads answer keeps the answers of the gate (`server_role_gate_tests`).
 #[tokio::test]
-async fn a_failed_read_of_the_redaction_gate_is_the_failure_of_the_request_never_the_command_lines() {
+async fn a_failed_read_of_the_redaction_gate_is_the_failure_of_the_request_never_the_command_lines()
+{
     use crate::http::telemetry_live::caller_sees_full_command_lines;
     for (error, status) in [
         (

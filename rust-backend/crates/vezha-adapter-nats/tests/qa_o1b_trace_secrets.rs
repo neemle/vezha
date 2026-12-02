@@ -431,7 +431,10 @@ async fn trace_a_slow_consumer_logs_no_secret_and_no_payload() {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         let counted = bus.counters().slow_consumers >= 1;
-        let warned = log.lock().unwrap().contains("vezha_nats_slow_consumer_total");
+        let warned = log
+            .lock()
+            .unwrap()
+            .contains("vezha_nats_slow_consumer_total");
         if counted && warned {
             break;
         }
