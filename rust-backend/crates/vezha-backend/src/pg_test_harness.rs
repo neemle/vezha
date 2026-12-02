@@ -61,7 +61,7 @@ const DB_TIER_HEADROOM_CONNECTIONS: i64 = 90;
 /// What the tier needs from the server's `max_connections` (VEZHA-238, raised from 100 to 200 by
 /// VEZHA-35 PG2c-1b). `scripts/ci/start-postgres.sh`, `scripts/test-db.sh` and `scripts/test-db.ps1` set
 /// it explicitly (`-c max_connections=200`) so no run depends on a default. (The PRODUCTION accounting
-/// is another thing: a business-api replica holds 20 connections of the stack's own Postgres.) A server below it is
+/// is another thing: a business-api replica holds 22 connections of the stack's own Postgres: 10 + 8 + 2 + 2 since the notification pool of VEZHA-208 S7b-2.) A server below it is
 /// refused by `TestDb` before the first database is made, with one message that names the fix, instead
 /// of `FATAL: sorry, too many clients already` in whichever test connects next and a database leaked
 /// by a cleanup that could not connect.

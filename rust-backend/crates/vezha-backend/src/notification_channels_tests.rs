@@ -608,7 +608,7 @@ async fn the_production_policy_refuses_http_and_private_addresses_unless_the_ope
 // ---------------------------------------------------------------------------------------------------------------------
 
 #[test]
-fn the_notification_pool_is_two_connections_and_a_replica_holds_eighteen() {
+fn the_notification_pool_is_two_connections_and_a_replica_holds_twenty_two() {
     use crate::bootstrap::config::{
         FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE, notification_pool_config,
     };
@@ -637,18 +637,16 @@ fn the_notification_pool_is_two_connections_and_a_replica_holds_eighteen() {
     );
     // a string that asks for TLS this build cannot give is refused here, as for the other pools
     assert!(notification_pool_config("postgres://u@h/db?sslmode=require", 10).is_err());
-    // the accounting of rust-backend/TESTING.md: the in-tree pool of a business-api replica (10), the directory pool (4), the favourites (2)
-    // and the notification pool (2); with the directory pool of 8 that PG2c-1b proposes it is 22
+    // the accounting of rust-backend/TESTING.md: the in-tree pool of a business-api replica (10), the directory pool (8 since VEZHA-35
+    // PG2c-1b; it was 4 when S7b-2 was written, and this test pinned 18 and 22 for the two), the favourites (2) and the notification
+    // pool (2): 22 per replica on the merged tree
     let in_tree = 10;
+    assert_eq!(REPOSITORY_POOL_MAX_SIZE, 8);
     let per_replica = in_tree
         + REPOSITORY_POOL_MAX_SIZE
         + FAVORITES_POOL_MAX_SIZE
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE;
-    assert_eq!(per_replica, 18);
-    assert_eq!(
-        in_tree + 8 + FAVORITES_POOL_MAX_SIZE + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE,
-        22
-    );
+    assert_eq!(per_replica, 22);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

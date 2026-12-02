@@ -54,7 +54,8 @@ fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
 /// DIRECTORY pool (it only reads, a gate reads on it) has EIGHT connections, a `lock_timeout` of 2 s on every connection and an acquire
 /// bound of 2 s; the FAVOURITES pool (its writes can wait for a lock and set their own `lock_timeout` in their transaction) has two
 /// connections, no `lock_timeout` of its own and the adapter's 5 s acquire bound. A business-api replica therefore holds at most
-/// 10 (in-tree) + 8 + 2 = **20** connections (TESTING.md, `## VEZHA-35 PG2c-1b`; the owner's DEPLOY.md line).
+/// 10 (in-tree) + 8 + 2 = **20** connections for the pools of THIS test (TESTING.md, `## VEZHA-35 PG2c-1b`; the owner's DEPLOY.md line);
+/// with the notification pool of 2 (VEZHA-208 S7b-2) the replica holds 22 (`notification_channels_tests`).
 #[test]
 fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acquire_bound_and_the_favourites_do_not()
  {
