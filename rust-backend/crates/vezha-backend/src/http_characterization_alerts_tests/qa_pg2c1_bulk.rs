@@ -471,24 +471,34 @@ async fn qa2c1_a_lock_on_the_member_rows_leaves_the_favourites_repository_fast_a
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         // the favourites ROUTE (its access check is on the directory pool) and a gate: asked once each, they wait for a place
+        // (each BOUNDED, VEZHA-35 PG2c-1b: the probes of the cluster list above leave the four connections of the IN-TREE pool of a test
+        // waiting for this lock (a pool with no statement bound: the PG2a QA F-1 note), and the lock is released only when these probes
+        // are done, so a request that needs the in-tree pool for its sign-in waits as long as the lock does. Before the directory pool had
+        // a lock bound the members lists above took 15 s and these probes met a pool that the release had already freed; now the lists end
+        // in 2 s and the probes would wait for ever. A request that gets no answer within 12 s is recorded as a 504, as the cluster list is.)
+        let bounded = |request| async move {
+            tokio::time::timeout(Duration::from_secs(12), request)
+                .await
+                .unwrap_or((StatusCode::GATEWAY_TIMEOUT, Duration::from_secs(12)))
+        };
         routes.push(
-            timed(
+            bounded(timed(
                 &built,
                 Who::Owner,
                 "GET",
                 "/api/clusters/{cluster_id}/process-favorites",
                 None,
-            )
+            ))
             .await,
         );
         gates.push(
-            timed(
+            bounded(timed(
                 &built,
                 Who::Viewer,
                 "GET",
                 "/api/clusters/{cluster_id}/servers/{server_id}",
                 None,
-            )
+            ))
             .await,
         );
         // (the upgrade of a tunnel reads three facts, each of which may wait for a place: the harness's client gives up after 10 s)

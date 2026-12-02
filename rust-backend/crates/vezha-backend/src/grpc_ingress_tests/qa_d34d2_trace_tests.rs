@@ -657,8 +657,15 @@ async fn qa_the_session_counter_counts_its_own_transactions_and_nobody_elses() {
         .await
         .expect("connect to the test database");
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // (VEZHA-35 PG2c-1b: the noise session counts its own commits where the test can read them, so that the precondition is waited
+    // for, not hoped for: the first form drove the noise for as long as the measurement took and asserted at the end that it had
+    // committed five times, which a loaded host (the hosted db tier, 4 vCPUs, `committed only 2 times`) did not give it. The counter
+    // is this session's own, not the process-global one and not `pg_stat_database`: nothing here asserts an equality or a delta on a
+    // counter that anything else moves.)
+    let committed = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let noise = {
         let stop = stop.clone();
+        let committed = committed.clone();
         tokio::spawn(async move {
             let mut statements = 0_u64;
             while !stop.load(Ordering::SeqCst) {
@@ -667,11 +674,22 @@ async fn qa_the_session_counter_counts_its_own_transactions_and_nobody_elses() {
                     .await
                     .expect("the noise statement");
                 statements += 1;
+                committed.store(statements, Ordering::SeqCst);
                 tokio::task::yield_now().await;
             }
             statements
         })
     };
+    // the other session is demonstrably committing before the first measurement starts (bounded: a session that never commits is a
+    // failure with a name, not a hang)
+    let waited = std::time::Instant::now();
+    while committed.load(Ordering::SeqCst) < 5 {
+        assert!(
+            waited.elapsed() < std::time::Duration::from_secs(120),
+            "the other session did not commit five times in 120 s: the test has nothing to tell it apart from"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     // what a read costs by itself
     let c0 = session.commits().await;
     let c1 = session.commits().await;
@@ -745,6 +763,16 @@ async fn qa_the_session_counter_counts_its_own_transactions_and_nobody_elses() {
         "a block that failed and was rolled back commits nothing"
     );
 
+    // ... and still committing after the last measurement: it ran through the whole of them (bounded as above)
+    let seen = committed.load(Ordering::SeqCst);
+    let waited = std::time::Instant::now();
+    while committed.load(Ordering::SeqCst) < seen + 3 {
+        assert!(
+            waited.elapsed() < std::time::Duration::from_secs(120),
+            "the other session stopped committing during the measurement"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     stop.store(true, Ordering::SeqCst);
     let noisy = noise.await.expect("the noise task");
     assert!(
