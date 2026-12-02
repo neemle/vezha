@@ -104,7 +104,13 @@ fn the_key_list_of_the_repository_parses_and_is_empty_until_the_owner_provisions
         keys.is_empty(),
         "a key is in the repository: update this test with the owner's step"
     );
-    // and the file holds public material only: comments, `key kid hex` (32 bytes), `revoke kid`
+    // S3b: nor is a version floor (the same pin, in s3b_tests.rs, fails when the owner sets one)
+    assert_eq!(
+        keys.floor(),
+        0,
+        "a floor is in the repository: update this test"
+    );
+    // and the file holds public material only: comments, `key kid hex` (32 bytes), `revoke kid`, `floor n`
     let text = include_str!("../../../collectors/pack-keys.txt");
     for line in text
         .lines()
@@ -113,7 +119,8 @@ fn the_key_list_of_the_repository_parses_and_is_empty_until_the_owner_provisions
         let parts: Vec<&str> = line.split_whitespace().collect();
         assert!(
             matches!(parts.as_slice(), ["key", _, hex] if hex.len() == 64)
-                || matches!(parts.as_slice(), ["revoke", _]),
+                || matches!(parts.as_slice(), ["revoke", _])
+                || matches!(parts.as_slice(), ["floor", n] if n.bytes().all(|b| b.is_ascii_digit())),
             "{line}"
         );
     }

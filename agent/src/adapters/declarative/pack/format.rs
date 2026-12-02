@@ -42,10 +42,20 @@
 //!
 //! # The keys
 //!
-//! `pack-keys.txt` (the repository's, compiled in): `key <kid> <64 hex>` and `revoke <kid>` lines, `#`
-//! comments, at most [`MAX_KEYS`] keys (the current one and the next: rotation by list). EMPTY by
-//! default: with no key no pack is ever loaded. A list that does not parse is an error and loads nothing
-//! (it never reads as "no key").
+//! `pack-keys.txt` (the repository's, compiled in): `key <kid> <64 hex>` and `revoke <kid>` lines, at
+//! most one `floor <n>` line, `#` comments, at most [`MAX_KEYS`] keys (the current one and the next:
+//! rotation by list). EMPTY by default: with no key no pack is ever loaded. A list that does not parse is
+//! an error and loads nothing (it never reads as "no key").
+//!
+//! # The version floor (VEZHA-208 S3b, the S3 QA's F-1)
+//!
+//! `floor <n>` is the lowest `pack_version` this BUILD accepts: a validly signed pack below it is refused
+//! (`BelowFloor`) whether or not the agent has a `state.toml`, so a fresh install, a wiped data directory or
+//! a deleted state file cannot take back an old, superseded (say, vulnerable) pack. The counter in the data
+//! directory still protects above the floor. The floor is the owner's lever: it is raised in the same
+//! reviewed commit as the fix that supersedes a pack, and it is read from the build, never from a file a
+//! local writer or a network input can change. No `floor` line is a floor of 0. A floor that is not a plain
+//! decimal number in `0..=2^63-1`, or a second `floor` line, makes the whole list invalid: nothing loads.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::Deserialize;
@@ -96,11 +106,16 @@ pub enum PackError {
     Definition(String),
     /// Older than the last pack this agent saw (store.rs).
     Rollback,
+    /// Older than the version floor of this build (the `floor` line of the key list).
+    BelowFloor,
     /// The same `pack_version` as the last pack, other content (store.rs).
     Replay,
     /// The pack state of this agent is not readable: nothing is installed or loaded (store.rs).
     State,
     Io(&'static str),
+    /// The pack directory or a pack file is writable by everyone, or belongs to neither root nor the agent's
+    /// user (store.rs): nothing is read from it, installed or loaded. The text is a fixed sentence.
+    Unsafe(&'static str),
 }
 
 impl PackError {
@@ -108,7 +123,7 @@ impl PackError {
         match self {
             PackError::NoKeys => "no pack key is configured in this build: packs are not loaded",
             PackError::BadKeyList => {
-                "the pack key list of this build does not parse: packs are not loaded"
+                "the pack key list of this build (keys, revocations, version floor) does not parse: packs are not loaded"
             }
             PackError::TooLarge => "the pack is larger than the limit",
             PackError::Truncated => "the pack is truncated",
@@ -128,6 +143,9 @@ impl PackError {
             PackError::Rollback => {
                 "the pack is older than the last pack this agent saw (rollback refused)"
             }
+            PackError::BelowFloor => {
+                "the pack is older than the minimum version this build accepts (version floor)"
+            }
             PackError::Replay => {
                 "the pack has the version of the last pack this agent saw but other content"
             }
@@ -135,6 +153,7 @@ impl PackError {
                 "the pack state file is not readable: no pack is installed or loaded"
             }
             PackError::Io(what) => what,
+            PackError::Unsafe(what) => what,
         }
     }
 }
@@ -205,6 +224,8 @@ pub fn hex_decode_lower(s: &str) -> Option<Vec<u8>> {
 pub struct PackKeys {
     keys: Vec<(String, VerifyingKey)>,
     revoked: Vec<String>,
+    /// The lowest `pack_version` this build accepts (0 = no floor): see the module documentation.
+    floor: u64,
 }
 
 impl PackKeys {
@@ -215,9 +236,11 @@ impl PackKeys {
     }
 
     /// Strict: a malformed kid or key, a weak key, a repeated kid or key, more than [`MAX_KEYS`] keys
-    /// or [`MAX_REVOKED`] revocations, and a line of any other shape are errors.
+    /// or [`MAX_REVOKED`] revocations, a malformed or repeated `floor` line, and a line of any other shape
+    /// are errors.
     pub fn parse(text: &str) -> Result<Self, PackError> {
         let mut set = PackKeys::default();
+        let mut floor_seen = false;
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -246,6 +269,23 @@ impl PackKeys {
                     }
                     set.revoked.push((*kid).to_string());
                 }
+                ["floor", n] => {
+                    // one floor, a plain decimal number: no sign, no leading zero, no padding, and
+                    // at most the largest TOML integer (the type of `pack_version`)
+                    if floor_seen
+                        || n.len() > 19
+                        || !n.bytes().all(|b| b.is_ascii_digit())
+                        || (n.len() > 1 && n.starts_with('0'))
+                    {
+                        return Err(PackError::BadKeyList);
+                    }
+                    let value: u64 = n.parse().map_err(|_| PackError::BadKeyList)?;
+                    if i64::try_from(value).is_err() {
+                        return Err(PackError::BadKeyList);
+                    }
+                    floor_seen = true;
+                    set.floor = value;
+                }
                 _ => return Err(PackError::BadKeyList),
             }
         }
@@ -254,6 +294,13 @@ impl PackKeys {
 
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
+    }
+
+    /// The lowest `pack_version` this build accepts (0 when the list has no `floor` line). `verify_pack` reads
+    /// the field itself; this accessor is for the tests and the signer.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn floor(&self) -> u64 {
+        self.floor
     }
 
     fn key_for(&self, kid: &str) -> Result<&VerifyingKey, PackError> {
@@ -436,6 +483,11 @@ pub fn verify_pack(bytes: &[u8], keys: &PackKeys) -> Result<VerifiedPack, PackEr
     }
     if !pack_name_ok(&manifest.name) {
         return Err(PackError::Manifest);
+    }
+    // the version floor of the BUILD (VEZHA-208 S3b): the version is the signed manifest's own, so this is
+    // judged after the signature and before a byte of an entry is cut; no file of the host is consulted
+    if manifest.pack_version < keys.floor {
+        return Err(PackError::BelowFloor);
     }
     if manifest.entries.is_empty() || manifest.entries.len() > MAX_ENTRIES {
         return Err(PackError::Limits);
