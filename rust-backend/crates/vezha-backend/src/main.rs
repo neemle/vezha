@@ -298,6 +298,8 @@ mod pg1_wiring_tests;
 #[cfg(test)]
 mod pg2b_access_port_tests;
 #[cfg(test)]
+mod qa_pg2c1b_matrix_tests;
+#[cfg(test)]
 mod pg2b_small_fixes_tests;
 mod pg_pool;
 #[cfg(test)]
