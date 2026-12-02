@@ -55794,3 +55794,555 @@ One line mutated in a copy of the QA tip, rebuilt, run against `s3b_tests`, `pac
 * **Targets**: `cargo clean --target-dir` of `/target/r8s3bqa/{t,tg,tg2,tf}` (4.2 + 1.0 + 1.1 + 3.9 GiB). **Left (policy: no recursive `rm`; the hook refuses it)**, in the volume `vezha165-target`: `/target/r8s3bqa/tip` (61 MB, the author's archive with my overlay), `fin1` (61 MB), `fin2` (91 MB, with the throw-away repository of the export) and `logs` (0.2 MB): safe to delete as a whole by the owner.
 * **Scratchpad** (shared with earlier sessions): the `r8s3bqa-*` scripts, the plant lists and the three archives were deleted by explicit name; the empty directory `r8s3bqa-tip` is hook-blocked (no recursive removal).
 * **Hook interventions** (none worked around): a command word taken from a variable (`$BIN`), twice (the paths were written out or put in a script), `git` named inside a `docker exec` string (split), a foreground `sleep` (bounded `until` loops instead), a `sed -i` compound line (the edit tool was used).
+
+## VEZHA-208 S1c
+
+Ticket VEZHA-208 "Netdata", slice S1c, the small agent slice that the orchestrator ordered after the S1b QA ("ORCHESTRATOR DECISION (delegated): `network_detail`, `disk_detail` and the slow-moving gauges default to 10 s, and about 45 low-value series are opt-in, to bound the doubling of the stored `metric_samples` rows"). Branch `run8-agent-s1c`, cut from `main` at `e3d179fb` (S1b with its QA, S2 with its QA, the split guard self-test). Only `agent/` changed (no `stack/`, `frontend/`, `rust-backend/crates`, `proto/`, no manifest or lock); this document is the one `rust-backend` file.
+
+### 1. What S1b left
+
+* **The volume**: the S1b QA measured 97 to 199 points a second on a container (rows of `metric_samples` 8.4 million to 17.2 million a day a server, rows of the 1-minute rollup 139 680 to 397 440 a day: 2.85 times). Four collectors (`cpu_detail`, `memory_detail`, `network_detail`, `disk_detail`) ran every second, 94 of the 191 points, and at the caps `network_detail` and `disk_detail` alone are 480 rows a second.
+* **The unit of cadence was the collector**, not the key: a collector had one period in its spec, so "the nine CPU states every second but `load.avg_*` every ten" could not be said. S1c moves the unit to the key (section 4) and does not touch a collector.
+* The 115 keys of `HOST_METRICS` had a unit, a kind, a group and a description; nothing said how often a key is worth sending, or that it is worth sending at all.
+
+### 2. Characterization first (commit `ada83773`, run on the unchanged tree)
+
+`adapters/collectors/breadth_tests/s1c_golden_tests.rs` (a child module of the breadth tests, so that it uses their scripted full host: `Probe`, `Rig`, `world`; one declaration line added to `breadth_tests.rs`): the default registry (the five natives and the seven breadth collectors, the process, container, service, web and certificate collectors left out) through the REAL `Scheduler` on a `FakeClock` moved by hand, 25 seconds, the counters of the world growing a step a second. The golden is the text of: every collector's period, jitter and budget, and for every host key its series count and the number of the 25 seconds it was in the sample (`GOLDEN_BEFORE`: 128 lines, **2 416 points in 25 seconds**: 24 or 25 seconds for the keys of a one-second collector, 2 or 3 for a ten-second one, whose first run is spread over five seconds by the hash of its id). A second test, `the_s1_keys_are_untouched`, pins the 17 keys of S1: their five collectors every second, no budget, no jitter, and every key in every sample (the disk rates from the second). Both ran green on the unchanged tree (`ada83773` is `e3d179fb` plus the test, checked in a container of its own); `GOLDEN_BEFORE` is kept as it was and the commit that changes the cadences adds `GOLDEN_AFTER`, so the difference of the two is the change; `the_change_only_takes_things_away_and_leaves_the_keys_of_s1_alone` states what that difference may be (no key is new, none has more series or more seconds, the 17 keys of S1 are line for line as they were, 19 keys are gone, the sample is smaller). The first test of that commit (`..._before_s1c`) is replaced by `..._after_s1c` in the next one: it is a test of this slice, not of an earlier one.
+
+### 3. The classes (`descriptors.rs`: ONE table, three new fields and a reason on every row)
+
+Every row of `HOST_METRICS` now says `default` (`always`, `slow`, `opt_in`), `interval_s` (`always` 1, `slow` 10, `opt_in` 10 once switched on), `extra_set` (the name of an opt-in key's group) and `why` (a sentence). The constructor of a row asks for the class and the reason, so a key cannot be added without them; `the_classes_are_pinned_key_by_key` pins the whole table (115 lines) so that a reclassification is a decision made in the test too; `every_key_has_a_class_an_interval_a_group_where_it_is_opt_in_and_a_reason` ties the fields together (a period of the class, a group only for opt-in, a reason of 40 characters or more that is a sentence); `the_counts_of_each_class` pins 30 / 66 / 19.
+
+**The rule behind the classes.** `always` (one second): the 17 keys of S1 (byte-identical, charted live, the stock alerts), the nine CPU states (the CPU chart stacks them: a state held back would be a hole), `swap.in_kib_s`, `swap.out_kib_s`, `vm.major_faults_s` (thrashing comes in bursts) and `vm.oom_kills_s` (an event: it must show at the second it happened). `slow` (ten seconds): what cannot move in a second or is for troubleshooting: all of `network_detail` and `disk_detail` (the S1 throughput keys keep the second; packet, error and drop counts and the iostat view do not need it), `load.avg_*` (the kernel recomputes them every 5 s), the task counts and system rates, the memory breakdown and swap sizes, paging, TCP and UDP counters, inodes, uptime, PSI `some`, sensors, fans, batteries. A rate sent every ten seconds is the growth over the ten seconds measured divided by them (section 4), so it loses the spikes inside the ten and keeps the average. `opt_in`: a detail of a detail, a counter few machines keep, or a series that is flat on most hosts: 19 keys in 7 groups, below. The orchestrator's list ("about 45 series") is these 19 keys on this container: 45 series (`disk.io_errors_s` 5, merged requests 10, `sock.in_use` 10, `psi.full_pct` 9, the five UDP and IP error rates 5, the entropy pool, the file-handle limit, allocated TCP sockets, UDP socket memory and the two slab parts 6; the three huge-page keys have no series here).
+
+| opt-in group (`extra`) | keys | why it is off |
+|---|---|---|
+| `disk_io_detail` | `disk.read_merged_s`, `disk.write_merged_s`, `disk.io_errors_s` | merges say little beyond iops and utilisation; the error count is a counter few drivers keep (flat zeros), a series per disk |
+| `hugepages` | `mem.hugepages_total`, `mem.hugepages_free`, `mem.hugepages_total_mib` | only hosts that reserve huge pages (databases, virtual machines) have a value |
+| `network_errors` | `udp.no_ports_s`, `udp.rcvbuf_errors_s`, `udp.sndbuf_errors_s`, `ip.in_discards_s`, `ip.out_discards_s` | rare counters, flat on healthy hosts (`udp.in_errors_s` and the TCP error rates stay on) |
+| `psi_full` | `psi.full_pct` | nine series that repeat the `some` line on most hosts (`psi.some_pct` stays on) |
+| `slab_detail` | `mem.slab_reclaimable_mib`, `mem.slab_unreclaimable_mib` | for someone chasing a kernel leak; `mem.slab_mib` stays on |
+| `socket_detail` | `sock.in_use`, `sock.tcp_allocated`, `sock.udp_mem_kib` | a split by protocol and two figures the totals cover |
+| `system_limits` | `sys.entropy_bits`, `sys.fd_max` | the entropy pool is constant on current kernels, the limit is a setting (`sys.fd_used_pct` and `sys.fd_allocated` stay on) |
+
+The classification of all 115 keys (generated from the table by the test's own text, 30 `always`, 66 `slow`, 19 `opt_in`):
+
+| key | collector | default | period | opt-in group |
+|---|---|---|---|---|
+| `cpu.total_pct` | cpu | always | 1 s |  |
+| `cpu.core_pct` | cpu | always | 1 s |  |
+| `cpu.iowait_pct` | cpu | always | 1 s |  |
+| `cpu.core_iowait_pct` | cpu | always | 1 s |  |
+| `mem.ram_used_mib` | memory | always | 1 s |  |
+| `mem.ram_total_mib` | memory | always | 1 s |  |
+| `mem.free_mib` | memory | always | 1 s |  |
+| `mem.free_pct` | memory | always | 1 s |  |
+| `net.rx_kib_s` | network | always | 1 s |  |
+| `net.tx_kib_s` | network | always | 1 s |  |
+| `disk.read_iops` | disk | always | 1 s |  |
+| `disk.write_iops` | disk | always | 1 s |  |
+| `disk.read_kib_s` | disk | always | 1 s |  |
+| `disk.write_kib_s` | disk | always | 1 s |  |
+| `fs.total_mib` | filesystem | always | 1 s |  |
+| `fs.free_mib` | filesystem | always | 1 s |  |
+| `fs.free_pct` | filesystem | always | 1 s |  |
+| `cpu.user_pct` | cpu_detail | always | 1 s |  |
+| `cpu.nice_pct` | cpu_detail | always | 1 s |  |
+| `cpu.system_pct` | cpu_detail | always | 1 s |  |
+| `cpu.idle_pct` | cpu_detail | always | 1 s |  |
+| `cpu.iowait_now_pct` | cpu_detail | always | 1 s |  |
+| `cpu.irq_pct` | cpu_detail | always | 1 s |  |
+| `cpu.softirq_pct` | cpu_detail | always | 1 s |  |
+| `cpu.steal_pct` | cpu_detail | always | 1 s |  |
+| `cpu.guest_pct` | cpu_detail | always | 1 s |  |
+| `load.avg_1m` | cpu_detail | slow | 10 s |  |
+| `load.avg_5m` | cpu_detail | slow | 10 s |  |
+| `load.avg_15m` | cpu_detail | slow | 10 s |  |
+| `sys.context_switches_s` | cpu_detail | slow | 10 s |  |
+| `sys.interrupts_s` | cpu_detail | slow | 10 s |  |
+| `sys.softirqs_s` | cpu_detail | slow | 10 s |  |
+| `proc.running` | cpu_detail | slow | 10 s |  |
+| `proc.blocked` | cpu_detail | slow | 10 s |  |
+| `proc.tasks_total` | cpu_detail | slow | 10 s |  |
+| `proc.forks_s` | cpu_detail | slow | 10 s |  |
+| `mem.available_mib` | memory_detail | slow | 10 s |  |
+| `mem.available_pct` | memory_detail | slow | 10 s |  |
+| `mem.buffers_mib` | memory_detail | slow | 10 s |  |
+| `mem.cached_mib` | memory_detail | slow | 10 s |  |
+| `mem.slab_mib` | memory_detail | slow | 10 s |  |
+| `mem.slab_reclaimable_mib` | memory_detail | opt_in | 10 s | slab_detail |
+| `mem.slab_unreclaimable_mib` | memory_detail | opt_in | 10 s | slab_detail |
+| `mem.dirty_mib` | memory_detail | slow | 10 s |  |
+| `mem.writeback_mib` | memory_detail | slow | 10 s |  |
+| `mem.shmem_mib` | memory_detail | slow | 10 s |  |
+| `mem.mapped_mib` | memory_detail | slow | 10 s |  |
+| `mem.anon_mib` | memory_detail | slow | 10 s |  |
+| `mem.committed_mib` | memory_detail | slow | 10 s |  |
+| `mem.hugepages_total` | memory_detail | opt_in | 10 s | hugepages |
+| `mem.hugepages_free` | memory_detail | opt_in | 10 s | hugepages |
+| `mem.hugepages_total_mib` | memory_detail | opt_in | 10 s | hugepages |
+| `swap.total_mib` | memory_detail | slow | 10 s |  |
+| `swap.free_mib` | memory_detail | slow | 10 s |  |
+| `swap.used_mib` | memory_detail | slow | 10 s |  |
+| `swap.used_pct` | memory_detail | slow | 10 s |  |
+| `swap.in_kib_s` | memory_detail | always | 1 s |  |
+| `swap.out_kib_s` | memory_detail | always | 1 s |  |
+| `vm.page_faults_s` | memory_detail | slow | 10 s |  |
+| `vm.major_faults_s` | memory_detail | always | 1 s |  |
+| `vm.paged_in_kib_s` | memory_detail | slow | 10 s |  |
+| `vm.paged_out_kib_s` | memory_detail | slow | 10 s |  |
+| `vm.oom_kills_s` | memory_detail | always | 1 s |  |
+| `net.rx_packets_s` | network_detail | slow | 10 s |  |
+| `net.tx_packets_s` | network_detail | slow | 10 s |  |
+| `net.rx_errors_s` | network_detail | slow | 10 s |  |
+| `net.tx_errors_s` | network_detail | slow | 10 s |  |
+| `net.rx_drops_s` | network_detail | slow | 10 s |  |
+| `net.tx_drops_s` | network_detail | slow | 10 s |  |
+| `disk.util_pct` | disk_detail | slow | 10 s |  |
+| `disk.await_ms` | disk_detail | slow | 10 s |  |
+| `disk.read_await_ms` | disk_detail | slow | 10 s |  |
+| `disk.write_await_ms` | disk_detail | slow | 10 s |  |
+| `disk.avg_queue` | disk_detail | slow | 10 s |  |
+| `disk.inflight` | disk_detail | slow | 10 s |  |
+| `disk.read_merged_s` | disk_detail | opt_in | 10 s | disk_io_detail |
+| `disk.write_merged_s` | disk_detail | opt_in | 10 s | disk_io_detail |
+| `disk.io_errors_s` | disk_detail | opt_in | 10 s | disk_io_detail |
+| `tcp.connections` | network_state | slow | 10 s |  |
+| `sock.total` | network_state | slow | 10 s |  |
+| `sock.in_use` | network_state | opt_in | 10 s | socket_detail |
+| `sock.tcp_orphans` | network_state | slow | 10 s |  |
+| `sock.tcp_allocated` | network_state | opt_in | 10 s | socket_detail |
+| `sock.tcp_mem_kib` | network_state | slow | 10 s |  |
+| `sock.udp_mem_kib` | network_state | opt_in | 10 s | socket_detail |
+| `tcp.retrans_segs_s` | network_state | slow | 10 s |  |
+| `tcp.active_opens_s` | network_state | slow | 10 s |  |
+| `tcp.passive_opens_s` | network_state | slow | 10 s |  |
+| `tcp.attempt_fails_s` | network_state | slow | 10 s |  |
+| `tcp.estab_resets_s` | network_state | slow | 10 s |  |
+| `tcp.in_errors_s` | network_state | slow | 10 s |  |
+| `tcp.out_resets_s` | network_state | slow | 10 s |  |
+| `udp.in_datagrams_s` | network_state | slow | 10 s |  |
+| `udp.out_datagrams_s` | network_state | slow | 10 s |  |
+| `udp.in_errors_s` | network_state | slow | 10 s |  |
+| `udp.no_ports_s` | network_state | opt_in | 10 s | network_errors |
+| `udp.rcvbuf_errors_s` | network_state | opt_in | 10 s | network_errors |
+| `udp.sndbuf_errors_s` | network_state | opt_in | 10 s | network_errors |
+| `ip.in_discards_s` | network_state | opt_in | 10 s | network_errors |
+| `ip.out_discards_s` | network_state | opt_in | 10 s | network_errors |
+| `net.speed_mbit` | network_state | slow | 10 s |  |
+| `fs.inodes_total` | inodes | slow | 10 s |  |
+| `fs.inodes_free` | inodes | slow | 10 s |  |
+| `fs.inodes_used_pct` | inodes | slow | 10 s |  |
+| `sys.uptime_s` | system | slow | 10 s |  |
+| `sys.entropy_bits` | system | opt_in | 10 s | system_limits |
+| `sys.fd_allocated` | system | slow | 10 s |  |
+| `sys.fd_max` | system | opt_in | 10 s | system_limits |
+| `sys.fd_used_pct` | system | slow | 10 s |  |
+| `psi.some_pct` | system | slow | 10 s |  |
+| `psi.full_pct` | system | opt_in | 10 s | psi_full |
+| `sensor.temp_celsius` | system | slow | 10 s |  |
+| `sensor.fan_rpm` | system | slow | 10 s |  |
+| `power.battery_pct` | system | slow | 10 s |  |
+| `power.ac_online` | system | slow | 10 s |  |
+
+### 4. The mechanism: a cadence layer over the families (`adapters/collectors/cadence.rs`)
+
+No collector was changed (the seven files of S1b are as they were; `git diff e3d179fb` has no line in `cpu_detail.rs`, `memory_detail.rs`, `network_detail.rs`, `disk_detail.rs`, `network_state.rs`, `inodes.rs`, `system.rs`, `rate.rs`, `run.rs`). A `Cadenced` collector stands in the registry in place of a family, under the **same id, feature, timeout and series budget** (so the backend's feature list, the byte cut's order and every id in a log are as they were), and holds one instance of the family per period its keys have, each instance keeping only the keys of that period:
+
+* a lane's keys come from the table: `always` and `slow` keys, and the opt-in keys the operator switched on (`keys_by_period`); a key with no row is sent by no lane (a new key without a classification would be dropped, not sent at a guess: `a_key_with_no_row_in_the_table_is_not_sent`);
+* the period of the `Cadenced` is the shortest of its lanes: `cpu_detail` and `memory_detail` (they have keys of the second) run every second, `network_detail`, `disk_detail`, `network_state`, `inodes` and `system` every ten, with the first run spread over five by the hash of the id like every other slow collector (`network_detail` first runs at second 5, `disk_detail` at second 1 on a clock started at 0: the hash, tested through the real scheduler);
+* a lane of a longer period runs on every tenth call (a call counter: the scheduler calls a collector at its period and a skipped tick only makes the next run a second later) and on the first call, so a collector that is switched on reports its levels at once; the phase is a hash of the family id (cpu_detail 9, memory_detail 0, modulo 10), so the slow lanes of the two families do not land on the same second;
+* each lane has an instance of the family of its own, with its own previous reading: **a ten-second rate is the growth over the ten seconds measured divided by them** (the rate helpers of S1b divide by measured time), not a one-second rate sampled once in ten (`a_ten_second_rate_is_the_average_of_the_ten_seconds_not_a_second_sampled`: a counter that moves 10 000 in one second of every ten and nothing between gives 1 000, not 0 or 10 000); the price is that a slow rate appears one period after the collector is switched on (the first reading is the baseline);
+* switching the collector off (the backend's feature list, the end of the stream) starts the count again; the hooks are forwarded to every instance;
+* **the selection is fixed when the registry is built**. The backend's `ConfigUpdate` carries a list of `CollectionFeature`s that switches whole collectors (S1, S1b); it has no way to name a key, so it can neither switch an opt-in key on nor off: `the_backends_feature_list_cannot_change_which_opt_in_keys_are_sent` runs five lists over two configurations. The `CollectionFeature` mechanism fits for what it is (a family follows its feature, as before) and is not asked to carry more; the `local_only` flag of S2 is for a collector the operator alone switches and is not used (no breadth collector is `local_only`, tested).
+
+`mod.rs`: `FAMILIES` (the seven ids with their constructors) is the one list; `host_cadenced` is what a stream registers; `default_collectors_with` and `native_registry_with` take the choice of opt-in keys; `native_registry(probe)` (the one `grpc/stream.rs` names: **the guard's list of composition points did not change**) reads the operator's table from the file store of the process. `host_breadth` and `default_collectors` stay as `#[cfg(test)]` (the S1b families as S1b registered them, and the default composition): the differential test below runs the families against the cadenced collectors. The registry of a stream has the same 18 collectors in the same order (`the_registry_of_a_stream_has_the_s1b_collectors_with_the_periods_of_the_classes`).
+
+### 5. The operator's table (`adapters/collectors/host_config.rs`)
+
+```toml
+[host_metrics]
+extra = ["psi_full", "hugepages", "disk_io_detail"]   # groups, single keys ("psi.full_pct") or "all"
+```
+
+In `agent.toml` or in a file of `conf.d/` (the files S2 reads, through the same `ConfigStore` port: `config_path()` and `conf_dir()`; the port is unchanged). Read once, when the registry of a stream is built, so a change takes effect at the next connection. Names are trimmed and not case sensitive; a group switches its keys on, a key switches itself on, `all` switches all 19 on; a switched-on key is sent every ten seconds. Nothing else is configurable: not the period of a key, not a key that is on by default (naming one is a note: "collected by default: there is nothing to switch on"). **Fail-safe and lenient** like the declarative tables: every problem rejects one thing and is logged at WARN with the file label and a sentence (a name is quoted cut to 40 characters, control characters dropped, nothing else of the file is ever logged): a file that does not parse (with the line number, never a value: tested with a secret-looking value in the broken line), `host_metrics` that is not a table, a key of the table other than `extra`, an `extra` that is not a list, entries that are not text (counted in one note), a name over 64 characters (64 is read, 65 refused: counted in characters), an unknown name (the note lists the groups), a key that is on anyway. The rest is used. Bounds: 256 names in all over all files (the rest ignored with one note; a million names take a fraction of a second), at most 8 notes of names then a count, `agent.toml` up to 1 MiB, 256 `conf.d` files of up to 256 KiB (not UTF-8, a directory, a symbolic link and a hidden file are each rejected or skipped without stopping the rest; a link is not followed in `conf.d`, `agent.toml` may be one, as in S2). `agent.toml` with any `[host_metrics]`, good or bad, still loads for the agent's own struct (`the_host_metrics_table_does_not_stop_agent_toml_from_loading`, in `config.rs`).
+
+### 6. Tests (all new; no existing test was changed or removed)
+
+`breadth_tests/s1c_tests.rs` (41 running tests and 2 probes) and `s1c_golden_tests.rs` (3), plus one in `config.rs`: **+45 passing tests (1259 to 1304)**. The classes: the three-field consistency, the pinned table, the counts, the 17 keys of S1, the periods against the constants of `spec.rs` (1 s and 10 s, jitter 5 s), the groups (each non-empty, a lower-case word that is neither `all` nor a key, every opt-in key in exactly one group), the periods of a family being multiples of its shortest, the family ids being the collectors'. The cadence on a fake clock: `cpu_detail` every second for the states and calls 0, 9, 19, 29 for the levels and 9, 19, 29 for the rates, `memory_detail` 0, 10, 20, 30 and 10, 20, 30, the two phases not colliding, the ten-second average, the five slow families due every ten seconds through the real scheduler (`network_detail` at 5, 15, 25, 35; `disk_detail` at 1, 11, 21, 31; none other), the two fast ones due every second, an opt-in key riding the slow lane (named as a group and as a key), unnamed ones never sent, the restart, the backend's lists, a default registry sending no opt-in key and a registry with `all` sending every one of the 98 breadth keys of a full host, **a differential test of every cadenced collector against its S1b family** (call 0: the family's output cut to the keys it may send, with `all` and without; every later call: the keys of the second with the family's values), the registry's ids, periods, jitters, features, timeouts and the natives. The table: 20 tests (section 5): valid, unknown names, wrong types of the table, of `extra` and of an entry, a file that does not parse, duplicates and case, groups, keys and `all`, hostile and long names, the 64-character limit, a huge list, no files, `agent.toml` with `conf.d`, files that cannot be used, the size limits, 300 files, `conf.d` that is a file, a link, the bound over all files, the logged load, and the registry reading the active `agent.toml`. The goldens: `GOLDEN_AFTER` (109 lines, **1 140 points in 25 seconds** against 2 416) and the relation test.
+
+### 7. Plants (single-text substitutions in a copy of the tip, one at a time, the file restored after each, `cargo test -- adapters::collectors config::tests` after it; the unmutated copy is the control and was green before every batch: 0 failed)
+
+**41 plants: 39 killed at once, 2 survived (P18, P38) and were killed after one new test each (the control after them: green, 0 failed; the two re-runs: killed, 1 red each); none survives.** The first test that goes red is the one named (the set that goes red is larger).
+
+| id | plant | result |
+|---|---|---|
+| P01 | the first call does not run the slow lane | killed, 7 red (`a_cadenced_collector_sends_what_its_family_sends_cut_to_its_keys`) |
+| P02 | the slow lane ignores its phase (runs on call 0 of every ten) | killed, 3 (`a_ten_second_rate_is_the_average_...`) |
+| P03 | phase = hash + 1 (never reached) | killed, 6 |
+| P04 | no key filter in a lane | killed, 12 |
+| P05 | the key filter inverted | killed, 12 |
+| P06 | switching off does not restart the count | killed, 1 (`switching_off_and_on_again_starts_the_count_afresh`) |
+| P07 | the period of a family always ten seconds | killed, 5 |
+| P08 | jitter only above ten seconds (`>`) | killed, 3 |
+| P09 | the period of a lane read as the number of calls (not its ratio to the base) | killed, 5 |
+| P10 | every opt-in key sent | killed, 7 |
+| P11 | no opt-in key ever sent (the config ignored) | killed, 4 |
+| P12 | `slow` keys not sent | killed, 12 |
+| P13 | only the first lane runs | killed, 10 |
+| P14 | 257 names | killed, 2 |
+| P15 | the 256-name limit of the list dropped | killed, 2 |
+| P16 | names not lower-cased | killed, 2 |
+| P17 | names not trimmed | killed, 1 |
+| P18 | the name length limit 64 read as 63 | **survived**; killed by `a_name_of_64_characters_is_read_and_one_of_65_is_refused` |
+| P19 | `all` not recognised | killed, 1 |
+| P20 | a key collected by default is accepted | killed, 1 |
+| P21 | control characters kept in a note | killed, 1 |
+| P22 | a name is not cut in a note (400, not 40) | killed, 1 |
+| P23 | `conf.d` links followed | killed, 1 |
+| P24 | `agent.toml` limit 2 MiB | killed, 1 |
+| P25 | hidden files of `conf.d` read | killed, 1 |
+| P26 | a key other than `extra` taken silently | killed, 1 |
+| P27 | the entries of one file not bounded | killed, 1 |
+| P28 | 257 `conf.d` files | killed, 1 |
+| P29 | the note count of bad names unbounded (800) | killed, 1 |
+| P30 | `psi.full_pct` made `slow` | killed, 13 |
+| P31 | `swap.in_kib_s` made `slow` | killed, 4 |
+| P32 | `cpu.steal_pct` made `slow` | killed, 4 (`the_classes_are_pinned_key_by_key`) |
+| P33 | `disk.util_pct` made `always` | killed, 5 |
+| P34 | `sock.in_use` in the group `psi_full` | killed, 8 |
+| P35 | `fs.free_pct` (S1) made `slow` | killed, 3 (`the_keys_of_s1_are_always_at_one_second`) |
+| P36 | the period of the class `slow` 20 s | killed, 9 |
+| P37 | `load.avg_1m` made `always` | killed, 6 |
+| P38 | `native_registry` ignores the files | **survived**; killed by `the_registry_of_a_stream_reads_the_table_of_the_active_agent_toml` |
+| P39 | `host_cadenced` ignores the config it is given | killed, 1 |
+| P40 | the family `disk_detail` built from the network collector | killed, 12 |
+| P41 | the breadth registered one place after the position it has | killed, 3 |
+
+The plants are the author's; they say what the author thought to test (section 11 lists what no plant covers).
+
+
+### 8. Measurements (this machine, image `vezha165-live:1`, `--network none`, RELEASE test binaries of the unchanged tree `ada83773` and of the S1c tip, one process at a time)
+
+**The load average of the host was 23 to 46 on 24 cores throughout** (other agents' builds and tests; each run's load is in the log, the range is in the table below): every figure is a difference of two binaries run in alternation, never a number from another day. The "before" binary is the tree of the golden commit (`e3d179fb` plus a test file: S1b with its QA); the S1 level is derived from the same samples (the always class minus the 13 one-second series S1b added), not measured by a third binary.
+
+| | before (S1b + QA) | after (S1c, default) | after, every opt-in key on | S1 level |
+|---|---|---|---|---|
+| points a second on the real machine, over a window of 55 to 60 s (`qa_probe_key_count`, `s1c_probe_volume`) | **192.2** (an ordinary second 185, a second with a slow collector up to 249) | **114.6** to **115.5** (an ordinary second 104, up to 167) | 120.0 | about 91 (the natives alone: 104 less the 13 one-second series of the detail families) |
+| points in 60 s | about 11 500 | **6 930** (the counted window of the probe) | 7 200 | about 5 500 |
+| by class (after) | | always 104.0 a second, slow 11.5 a second | + opt-in 4.5 | |
+| distinct series (70 s) | 264 | **219** | 264 | |
+| distinct keys (70 s) | 107 | 91 | 107 | 17 |
+
+**The default is 1.26 times the S1 level (it was 2.11 times)**: 192.2 to 115 points a second, **-40 %**; the target of "back near the S1 level and a modest increase" is met on points, not on series (section 9). The scripted full host of the golden shows the same direction: 2 416 to 1 140 points in 25 seconds (-53 %, the fixture has two cores and two interfaces, so the fixed part is smaller). The 13 000 to 13 500 points per 60 s of the S1b record counted a sink from the start of the process (warm-up included); the number of this table is the counted window.
+
+**Footprint of the default agent** (`qa_probe_footprint`: the real `sampling::run` over the real registry with a sink that counts and drops, 8 s of warm-up, then 60 s of the process's `utime + stime` and `VmRSS`; 8 runs of each binary, in alternation, the order flipped every round):
+
+| | CPU, % of one core, mean (range) | RSS, mean | anon part | threads |
+|---|---|---|---|---|
+| before | **1.98** (1.78 to 2.27) | 20.7 MB | 7.6 MB | 69.9 |
+| after | **1.85** (1.55 to 2.12) | 20.5 MB | 7.1 MB | 68.2 |
+
+CPU -0.13 points, RSS -0.2 MB, threads -1.7. **The honest reading: not higher, and the difference is inside the spread** (the ranges overlap; at a load of 23 to 46 one run means little). What the change saves is points built, merged and sent (40 % fewer), and that is a small part of a loop that is mostly the five natives and the scheduler; the work of the families themselves is 0.18 % of a core (S1b), and the opt-in keys are still computed inside their families and dropped by the lane (the reads are a few small files every ten seconds). The S1b QA's figures on a calmer day were 1.72 to 2.25 %.
+
+### 9. Estimate of the database volume (no database was run; points a second times 86 400, series times 1 440)
+
+| per server | S1 (QA of S1b) | S1b | **S1c default** | S1c, every opt-in on |
+|---|---|---|---|---|
+| rows of `metric_samples` a day | 8.4 million (97 a second) | 16.6 million (192.2 a second, measured today; the QA said 17.2) | **9.9 million** (114.6 a second; the probe's 115.5 gives 10.0) | 10.4 million |
+| raw rows kept (7 days) | 58.7 million | 116 million | **69 million** | 73 million |
+| distinct series, which is the rows of the 1-minute rollup a minute | 97 | 264 | **219** | 264 |
+| rows of `metric_samples_1m` a day / over its 90 days | 139 680 / 12.6 million | 380 160 / 34.2 million | **315 360 / 28.4 million** | 380 160 / 34.2 million |
+
+**The raw rows are back near S1 (x1.26) but the rollup is not: it is 2.26 times S1.** The rollup is a row a series a minute whatever the cadence of the series, so a key moved from one second to ten saves 90 % of its raw rows and not one rollup row; only a key that is not sent saves series, and the 19 opt-in keys are 45 of the 264. The rollup is the table that the S1b QA called the one that grows fastest (BUG-005: 12 GB when it had no policies; VEZHA-2's production host is 4 cores and 8 GB). **S1c bounds the doubling of the raw rows and cuts the rollup by 17 %; it does not bound the rollup.** The levers left are S12's: an "emit on change, and at least once a minute" rule in the agent (the flat series of `lo`, `veth` and idle disks are most of the rest), a rollup policy by key class (the `slow` class is already 10 s: its rollup needs no 1-minute row for a key that cannot move in a minute: load, sizes), more opt-in keys, and a series budget per server. The byte figures (about 100 to 130 bytes a raw row with its index, an estimate of the S1b QA) are not claimed here either.
+
+### 10. Floors and gates (fresh copies of the committed tree, `git archive`, a throw-away repository where a script wants a work tree, own target directory, image `vezha165-live:1`, `--network none`, `CARGO_HOME=/cargo-home`; load average 11 to 36 when each step started)
+
+| What | Result |
+|---|---|
+| agent tests (`agent-tests.sh`, `VEZHA_CI_AGENT_TIMEOUT=3600`) | **1304 passed, 0 failed, 28 ignored** over 6 test binaries (1277 + 0 + 11 + 9 + 6 + 1), 115 s warm; the floor **1259 -> 1304 in both copies** (`ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt`); the 1259 of `main` were all green on the tip before the new ones were added (an earlier full run: 1301 passed with 42 of the 45) |
+| `clippy-gate.sh agent` | first run **26 in 18** (3 x `clippy::manual_repeat_n` in `s1c_tests.rs`: fixed, not baselined); then **23 in 17** = the baseline, nothing new |
+| `fmt-gate.sh agent` | **1133 in 23** = the baseline (the new files were formatted with `rustfmt`; `collectors/mod.rs` had one diff on the first run: fixed) |
+| `arch-gate.sh` | **1070 in 189** = the baseline |
+| `check-agent-ports.sh` | OK (13 port files, 93 adapter files, `stream.rs` production text checked). **The guard and its self-test are unchanged** (the new files are named by no rule: `host_config.rs` reads files, which rule 3d only forbids in the twelve host collectors and their helpers; `cadence.rs` names no OS API; `native_registry` is still the one composition point `stream.rs` names); the five self-test groups were not re-run |
+| `check-ci-guards.sh`, `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check` | all three OK on a copy of the final tree: `check-ci-guards.sh` "3 guard steps, 6 setup-rust.sh steps and 6 audit / waiver-scope / architecture-gate calls unconditional and 19 self-test steps (item 15) and 3 pull-request jobs intact" (its check of the conformance changes is skipped on a throw-away repository, as before); `export-standalone.sh --check-only` **OK, 439 files** (435 before: the four files of S1c), structure and floors in step (both floor files say 1304); `gen-scrub-checklist.sh --check` reproduces the checklist exactly (765 entry lines). The whole `export-standalone.sh` job (the standalone build and tests of the export) was NOT run |
+
+### 11. Findings and decisions
+
+* **D-1: the rollup is not bounded** (section 9): a decision for S12, stated in numbers.
+* **D-2: a slow rate shows up one period after the switch** (the first reading is a baseline): a collector switched on by the backend has its levels at once and its ten-second rates ten seconds later. A one-second rate (swap, faults, the CPU states) shows from the second second as before.
+* **D-3: the second is not configurable** (the S1b QA's "one second only by a cluster setting"): a key's period is its class and the operator can only switch opt-in keys on. A `fast = [..]` or a per-key period in `[host_metrics]` is a small addition to the same table (the lanes already group keys by period) and was not built: the order was the opt-in table; a decision for the orchestrator if an operator needs `disk.util_pct` at one second.
+* **D-4: the opt-in keys are still read by their family** and dropped at the lane: no row, no series, no wire bytes, but the file read and the parse stay (about 0.18 % of a core for all seven families together, S1b). Moving the selection into the collectors would save the parse of 19 keys and would change seven files that S1b and its QA covered with 63 plants; not done.
+* **D-5: `host_breadth` and `default_collectors` are `#[cfg(test)]`**: the production composition is `host_cadenced` / `native_registry`. The S1b tests that call them keep calling the families as S1b registered them, which is why no existing assertion changed.
+* **D-6: the S1c classes make `network_detail` and `disk_detail` ten-second collectors, so the disk and interface keys of the S1b catalog (`disk.util_pct`, `disk.await_ms`, `net.*_errors_s`, `net.*_drops_s`) have one point in ten seconds**: an alert rule over them must look at a window of at least 20 to 30 seconds to see two points (handover 2).
+* **D-7: no existing test, assertion or fixture was changed, loosened or removed**; the only edits to existing test files are the declaration of the two child modules at the end of `breadth_tests.rs` (six lines) and one new test in `config.rs`. The first test of the golden commit (`..._before_s1c`) is replaced in the third commit by `..._after_s1c` because it is this slice's own test of the behaviour this slice changes.
+* **Open, not S1c's**: the S1 `disk` collector's `wrapping_sub` spike (S1b N-2), the S1b QA notes F-3 to F-6, F-8, F-9, the hook order of the registry (S1 QA F-7): unchanged.
+
+### 12. Not verified
+
+* `cfg(windows)` and macOS: not compiled (the image has the Linux target only). By reading: the new code names no `cfg` except `#[cfg(unix)]` on one test (the symbolic link) and `#[cfg(test)]`; the reading of `agent.toml` and `conf.d` is `std::fs` with the same bounds as S2's.
+* A real agent connected to a real backend (`run_stream`): the registry's composition is tested, the stream is not; the effect on the backend's ingest and the database are estimated, not measured (no database was run).
+* The classes on hardware this machine does not have: huge pages, a link speed, sensors, fans, a battery, PSI `full` for the CPU: the opt-in and slow lanes are tested on the scripted full host, not on those sources.
+* A scheduler that skips ticks (a family still busy): the call counter then makes the slow lane run a second later; tested only by the counter's definition, not by a collector that blocks.
+* A third binary (S1) in the alternation: the S1 level is derived.
+* The guard's mutation run and the self-test groups (the guard is unchanged); `audit-gate.sh` (needs the network; no dependency changed: `agent/Cargo.lock` and `Cargo.toml` are as on `main`).
+
+### 13. Handover
+
+1. **S13a / the frontend catalog**: `cargo test s1c_probe_catalog -- --ignored --nocapture` prints one JSON object per host key with the old fields and `default` (`always` / `slow` / `opt_in`), `interval_s`, `extra_set` and `why`. The catalog should (a) **mark the 19 opt-in keys as "off by default"** and name the group the operator writes: `[host_metrics] extra = ["<group>"]` in `agent.toml` or `conf.d/*.toml`, applied at the next connection (the chart of such a key is empty on a default agent and that is not a fault); (b) show that the `slow` keys have a point every 10 seconds (a live chart of `load.avg_1m` or `net.rx_errors_s` steps; the default bucket of a historical chart of a `slow` key should not be below 10 s); (c) keep `cpu.iowait_pct` "since boot" and `cpu.iowait_now_pct` as the S1b handover says. The opt-in keys by group: `disk_io_detail` (`disk.read_merged_s`, `disk.write_merged_s`, `disk.io_errors_s`), `hugepages` (`mem.hugepages_total`, `mem.hugepages_free`, `mem.hugepages_total_mib`), `network_errors` (`udp.no_ports_s`, `udp.rcvbuf_errors_s`, `udp.sndbuf_errors_s`, `ip.in_discards_s`, `ip.out_discards_s`), `psi_full` (`psi.full_pct`), `slab_detail` (`mem.slab_reclaimable_mib`, `mem.slab_unreclaimable_mib`), `socket_detail` (`sock.in_use`, `sock.tcp_allocated`, `sock.udp_mem_kib`), `system_limits` (`sys.entropy_bits`, `sys.fd_max`); `all` takes every one.
+2. **S11 / alert rules**: the stock-pack keys of the S1b handover are `slow` except `swap.in_kib_s` and `vm.oom_kills_s` (`always`): `load.avg_*`, `mem.available_pct`, `swap.used_pct`, `fs.inodes_used_pct`, `disk.util_pct`, `disk.await_ms`, `net.*_errors_s`, `net.*_drops_s`, `tcp.connections`, `tcp.retrans_segs_s`, `psi.some_pct`, `sys.fd_used_pct`, `sensor.temp_celsius`. A rule's "for" window over them should hold at least two points (20 s and more); `psi.full_pct` and the other opt-in keys exist only where the operator switched them on, so a stock rule on one of them needs the group on or it never fires (no data, not zero).
+3. **S12 / storage**: section 9. Raw rows 9.9 million a day a server on this container (it was 16.6 million); the rollup is 315 360 rows a day, unchanged in kind: a row a series a minute. The per-class retention and the "emit on change" rule are the levers; the class of a key is a column of the descriptor table and the lanes are the one place a key's cadence is carried out.
+4. **S2 / S3 (declarative collectors, packs)**: nothing changes for them: `local_only` and the operator's `[collectors.<id>]` tables are as they were; `[host_metrics]` is a sibling table of the same files. A new host key needs a row with a class and a reason (the build fails without them and a test pins the table).
+5. **Operator documentation** (none was written: the repository has no operator document for `conf.d`): the text of section 5 and the module text of `host_config.rs` are the specification of the table.
+
+### 14. Housekeeping
+
+* **Commits** on `run8-agent-s1c` (author Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing of `.claude/`): `ada83773` characterization first, `1f3df7b5` the classes, the cadence layer and the opt-in table, `cea57639` two tests for the plants that survived, `0fc17ba5` the clippy fix of the tests, `6ba16b09` the floors, `33c04a75` the golden list of the export and the scrub checklist, and the commit of this document. Not pushed.
+* **Containers**: every one a `docker run --rm --network none` of `vezha165-live:1`, named `r8s1c-*`, one after the other, with the shared cargo volume and the volume `vezha165-target` written under `/target/r8s1c/` only; no container of another agent was stopped, killed or removed; no `docker rm`, no volume or builder prune. The sources were copies of the worktree or of `git archive` (every `.rs` touched), never the working tree, except `rustfmt` of the S1c files themselves through a read-write mount of the worktree.
+* **Target directories**: `cargo clean --target-dir` of `t`, `tb`, `tp` (3.7 GiB each: the tests, the golden tree, the plants), `gt` (4.3 GiB: the gates) and `rel` (1.1 GiB: the two release builds); the two kept release test binaries (40.7 and 41.1 MB), the plant results and the two regenerated lists deleted by explicit name. **`C:` had 107 GB free at the start and 106 GB at the end** (the stop line is 40 GB). **Left (policy: no recursive `rm`; hook-blocked), about 386 MB under `/target/r8s1c/` in the volume `vezha165-target`: the source copies `src`, `base` (the tree of the golden commit), `plant` and the three gate trees `gates1` to `gates3` (a `git archive` each, with a throw-away repository inside), and an empty `bin`; safe to delete as a whole by the owner.**
+* **Scratchpad**: the logs, scripts, tables and archives of S1c are in `scratchpad/r8s1c/` (the scripts: `sync.sh`, `test.sh`, `plants.py`, `build_bin.sh`, `measure.sh`, `gates.sh` and the like); the large files (`base.tar`, `full.tar` .. `full3.tar`, the logs) were deleted by name, the small ones and the directory are leftovers.
+* **Hook interventions** (none worked around): commands with a heredoc or a pipeline that named the repository tool were refused as "too complex to verify": redone with script files written by the editor and plain commands; foreground waits over three minutes were moved to the background by the harness.
+
+## VEZHA-208 S1c QA and TL review
+
+Independent QA and TL review of VEZHA-208 S1c (`run8-agent-s1c`, tip `1a481c29`, 7 commits cut from `e3d179fb`), by a reviewer who is not the author. Branch `run8-agent-s1c-qa`, cut from the tip. The method: everything the author claims was re-measured or re-derived on my own binaries (RELEASE test binaries of the S1b tree `e3d179fb` and of the S1c tip, image `vezha165-live:1`, `--network none`, one process at a time, the load average of the container's VM noted with each run), every plant is mine (46 of them, none of the author's), the floors are on a fresh copy of the committed QA tree. The author's section above is not edited; where it is wrong this section says so.
+
+### 1. Verdict: APPROVE WITH NOTES
+
+S1c does what its agent-side brief says, and for what it changes it is clean: the 17 keys of S1 are byte-identical and at one second, the 13 other `always` keys are at one second, the points and the bytes fall by the amounts claimed, nothing new is in the footprint, the opt-in reader cannot be made to panic, hang or take a wrong key by anything this review could construct, and 43 of 46 plants are killed, the other three explained (section 10). It is mergeable as it is. **Three of the author's statements are wrong or untested and one of them matters a great deal**: a key of the class `slow` can never be alerted on, with a window of any length (F-1); the `[host_metrics]` table of `agent.toml` is lost by `join` and `reconnect` until S3 lands (F-2, S3 fixes it: verified on a trial merge); and the CPU figure "1.85 % against 1.98 %" is not reproduced (F-4). None is a defect of the agent code; F-1 is a consequence of the class decision that S1c carried out and must reach S11 before a stock alert on a slow key is written.
+
+| | |
+|---|---|
+| F-1 | **HIGH (S11, a wrong handover).** The evaluator's window ignores a slow key: no rule on one of the 85 non-`always` keys can ever fire or resolve. Existing rules are not touched (section 3). |
+| F-2 | MEDIUM. `[host_metrics]` in `agent.toml` is dropped by the rewrite of `join` and `reconnect` on this branch; kept after S3 (trial merge, tested); safe in `conf.d`. |
+| F-3 | LOW to MEDIUM (S13a). The live view plots a key that is missing from a message as 0: a live chart of a slow key would be a sawtooth to zero. No chart has one today. |
+| F-4 | LOW. The author's CPU saving is inside the noise: 2.14 % before and 2.24 % after in 6 alternating runs each (the author: 1.98 and 1.85). The honest sentence is "unchanged". |
+| F-5 | LOW. The slow families land on 5 seconds of 10 and two of them are paired (`disk_detail` with `inodes`: 45 points on one second; `network_state` with `system`: 36): the largest message is 149 points against 104, 5.7 KB against 3.8 KB, and S1b's was 249 and 8.8 KB. Not a problem; the jitter of 5 seconds has five slots for five families. |
+| F-6 | LOW. D-2 ("a slow rate shows up one period after the switch") is true of a new registry only; after a feature cycle the families keep their previous readings and the first ten-second rate is an average over the whole time the collector was off (up to the 300 s that `rate.rs` accepts). Same as S1b; pinned by `qa_f6_...`. |
+| F-7 | LOW. The guard's rule 3d names its files one by one: `cadence.rs` (pure) and `host_config.rs` (reads the operator's files) are in no list, so a later edit that makes the cadence layer read `/proc` is not flagged (probe, section 11). |
+| F-8 | INFO, not S1c's. The order of the devices inside the S1 `disk` keys changes from second to second in one process (S1b's binary too): the set and the key order are identical, the full order is not. |
+| F-9 | INFO. The point count is a function of the machine: this container has 24 cores, so the two per-core keys of S1 are 48 of the 104 `always` points (46 %) and 4.1 million of the 10.0 million raw rows a day. |
+| F-10 | INFO. Every stream connect reads and parses `agent.toml` and `conf.d` twice (the S2 loader and the S1c reader): bounded at 65 MiB by the caps, 6 s per 10 MiB in a debug build, release not measured (section 7). |
+
+### 2. What was verified and how (the brief's seven points)
+
+1. **Existing output unchanged** (section 3): golden tests not touched, catalogs equal, release dumps of both binaries equal for the `always` keys.
+2. **Cadence correctness** (sections 4, 5 and 9: F-1, F-3, F-5, F-6).
+3. **The opt-in table** (section 7, F-2).
+4. **Footprint** (section 6, F-4).
+5. **Database volume and the levers of S12** (section 8).
+6. **Plants** (section 10): 46, with a control before every batch.
+7. **Floors and gates** (section 11).
+
+### 3. Existing output unchanged
+
+* **No existing test changed.** `git diff e3d179fb 1a481c29 --stat` lists no line of `golden_tests.rs`, `pin_tests.rs`, `s1b_qa_tests.rs`, `qa_tests.rs`, `tests.rs`, the seven family files, `rate.rs` or `run.rs`; `breadth_tests.rs` gains six lines (two `mod` declarations), `config.rs` one test, `spec.rs` a comment. The 28 tests of the S1 golden and the S1b golden run in the floor run of section 11 (all green).
+* **The catalog.** The probe `qa_probe_catalog` of S1b run on both release binaries prints the 115 rows with the old fields (key, unit, kind, group, labels, description, collector): the two outputs are identical (`diff`: no line). The new fields: 30 `always`, 66 `slow`, 19 `opt_in`, as claimed.
+* **The wire.** A probe that builds on BOTH trees (`breadth_tests/s1c_qa_probe.rs`, `qa_s1c_dump`: the default registry of a stream through the real scheduler on a one-second grid, every second's points in order with their identity and value, and the size of the assembled `TelemetrySample`) was run for 75 seconds twice on each binary, in alternation, on the real machine:
+
+| | S1b (`e3d179fb`) | S1c tip |
+|---|---|---|
+| points a second, seconds 16 to 75 | **192.9** (min 185, p50 185, p90 249, max 249) | **115.5** (min 104, p50 110, p90 149, max 149) |
+| message bytes (protobuf of the assembled sample), mean | 6 780 (6 366 to 8 784) | **4 242** (3 824 to 5 703) |
+| per day, uncompressed, one server | 586 MB | 366 MB |
+| distinct series (60 s) | 264 | 219 |
+
+  The two runs of each binary are identical second for second (the count of points in each of the 60 seconds is the same list), which also shows that the phases are deterministic: every agent of a fleet starts its slow families at the same seconds after its own connect.
+
+* **The `always` points.** The class of every point comes from the classes of the tip's catalog. For the 73 seconds from 3 to 75: the **set** of `always` series is the same in every second between the S1b binary and the S1c binary (73 of 73, both rounds, and also between the two processes of one binary), the **order of the keys** is the same in every second (73 of 73 in all six pairings), the 17 keys of S1 are present in every second from the third in both binaries. The full order inside a key is not the same from second to second even in one process of one binary (1 of 72 equal for the S1b binary and 1 of 72 for the S1c binary): that is the order of the devices in the S1 `disk` keys (`sda`, `sdc`, ...), a property of the S1 collector that S1b has too (F-8), not of S1c.
+* **Order across lanes.** In a call that runs a slow lane, the slow points follow the always points of the family (the lanes are in the order of their periods), and inside each class the order is the family's (`qa_a_lane_keeps_the_order_of_the_family_and_the_slow_lane_follows_the_second`, 20 calls of `cpu_detail`). The backend's size cut keeps the first points of a message: the always points are the last it would cut.
+* **The alert picker and the live charts.** `frontend/.../metric-catalog.seed.ts` and `chart-groups.ts` name only the 17 keys of S1 and the non-host keys (licence, process, ssl, web): all the host keys of the picker and of the charts are `always`, at one second, byte-identical. No stored alert rule can name a slow key unless an operator typed one into the API (the S1b keys are not yet in the catalog: S13a is not built). The backend (`rust-backend`, not the mock agent and its tests) names none of the 98 breadth keys.
+
+### 4. Cadence matrix (what a consumer sees)
+
+| situation | what happens | evidence |
+|---|---|---|
+| an `always` key | one point a second from the second second (rates) or the first (levels); never missing | dump: 73 of 73 seconds, both rounds |
+| a `slow` key | one point in ten seconds; its `seq` in the message goes up by 10 between two points | dump; F-1 |
+| where the slow points land | seconds 0, 1, 2, 5 and 6 of ten (+10 `cpu_detail`, +18 `memory_detail`, +45 `disk_detail` and `inodes`, +36 `network_state` and `system`, +6 `network_detail`); five seconds of ten carry none; points a second over a period of ten: 110, 104, 104, 104, 114, 122, 149, 104, 104, 140 | dump; `qa_the_slow_points_do_not_land_on_one_second` (the scripted host: no second has more than two slow families, at least three seconds are used) |
+| the first seconds of a stream | second 1: 92 points (natives and the levels of the two fast families), 2: 119, 5: 130; the first ten-second RATES of the five slow families arrive at seconds 10 (`cpu_detail`), 11, 12 (`disk_detail`), 15 (`network_state`) and 16 (`network_detail`): up to 16 s after the connect | dump, both processes identical |
+| a counter that goes backwards in a slow lane | that interface or device loses that run (a hole of 20 s between two points) and the next run is right over its own ten seconds | `qa_a_counter_reset_costs_a_slow_lane_one_run_and_the_rate_after_it_is_right` |
+| a gap of more than five minutes (a suspended machine) | no point for that run (a new baseline, not a rate over the sleep), normal at the next | `qa_a_gap_of_more_than_five_minutes_...`; the production clock is `MonotonicClock`: it does not go backwards (a clock that did would keep the older baseline until it caught up: `rate.rs` `exchange`; not reachable) |
+| a feature cycle (`on_disable`, `on_enable`) | the call count restarts (every lane runs on the first call) but the families keep their previous readings: the first slow rate is the average over the time off (up to 300 s), at once, not a period later (F-6) | `qa_f6_after_a_feature_cycle_...` |
+| a reconnect | `grpc/stream.rs` builds a new registry per stream: the counts, the schedule and the readings start again; phases are a function of the family id and of the connect time, so after a backend restart the agents of a fleet that reconnect together have their spikes within the same second or two | read of `stream.rs`; dump (deterministic phases) |
+| a slow family that times out | the scheduler drops that run, the grid does not move (fixed rate, a missed run is not replayed): a 20 s hole; the next run's rate is over its own 10 s because the reading of the dropped run was kept; a family still running is skipped as busy and the call count does not move. For `cpu_detail` and `memory_detail` the always lane shares the call with the slow lane, so a timeout of the call drops both (S1b dropped the whole family too). Not provoked: by reading only | `ports/scheduler.rs`, `cadence.rs` |
+| the alert evaluator | **a slow key is indeterminate for ever** | F-1 |
+| the live view | **a key missing from a message is plotted as 0** | F-3 |
+| historical charts and the Prometheus read | the 1-minute rollup of a slow key is the average of its 6 points; `metrics_routes.rs` reads the raw rows of a window of `minutes`: a slow key has a tenth of the rows | read |
+
+### 5. Findings in detail
+
+**F-1: a slow key is never evaluated (HIGH).** The author's handover (item 2, and D-6) says that a rule on a slow key "should hold at least two points (20 s and more)". No window length helps. The evaluator (`vezha-domain/src/alerting_window.rs`, read only) averages the last `DEFAULT_WINDOW_SAMPLES` (10) samples of a series, **by count**, and `Series::push` continues a window only when the new sample is the direct successor of the stored one in the same session: `window_continues` demands `seq == stored_seq + 1`, and `seq` is the agent's tick counter (`sampling.rs`: `seq += 1` every second), the same for every metric of a message. A slow key is in the messages whose `seq` differ by 10, so **every push restarts the ring**, the count never reaches the warm-up of 3 (`window_size.min(3)`), and `push` answers `None` for ever; `judge_message` skips a metric whose average is `None` ("indeterminate: it fires and resolves nothing"). A scratch test in a copy of `vezha-domain` (not committed: the crate is not mine to change) pushed 30 samples of one series at `seq` 5, 15, 25, ...: **0 averages in 30** (a control at `seq` 1, 2, 3, ...: 28 of 30; the two missing are the warm-up), and the same through `Shard::push` (the structure the evaluator uses): **0 of 40**. The window size is not a rule property (`windows.push(..., DEFAULT_WINDOW_SAMPLES)`), so there is nothing to configure.
+
+What it means: the 17 keys of S1 and the other 13 `always` keys are alertable as before. The 66 `slow` keys, and the 19 opt-in ones once switched on (they ride the slow lane), are not: `load.avg_*`, `mem.available_pct`, `swap.used_pct`, `fs.inodes_used_pct`, `disk.util_pct`, `disk.await_ms`, `net.*_errors_s`, `net.*_drops_s`, `tcp.connections`, `tcp.retrans_segs_s`, `psi.some_pct`, `sys.fd_used_pct`, `sensor.temp_celsius`, which are the stock pack of the S1b handover. No rule on them exists today (section 3), so nothing regresses; S11 would write dead rules. Options, with their costs:
+
+* **Backend (best)**: the window learns the cadence of a key: `window_continues` takes the expected step (`seq == stored + step`), the step coming from the catalog's `interval_s` (the column the descriptor table already has). The 10 samples of a slow key then span 100 s and the warm-up 30 s: for a rule that needs a shorter reaction the window count is the other knob. A change in `vezha-domain` and in the evaluator's call (`alert_eval.rs`), with the characterization tests of the window as the guard. Owner: S11 or the next backend slice.
+* **Agent**: promote the stock keys to `always`: 46 series on this container (3 load, 1 `mem.available_pct`, 1 `swap.used_pct`, 5 `fs.inodes_used_pct`, 5 `disk.util_pct`, 5 `disk.await_ms`, 4 `net` error and drop keys, 11 `tcp.connections`, 1 `tcp.retrans_segs_s`, 9 `psi.some_pct`, 1 `sys.fd_used_pct`) = **+46 points a second (115.5 to 161.5, +40 %)**, which gives back 40 % of what S1c saved. One-line table edits.
+* An evaluator on time (the last N seconds) instead of count would also work and is a larger change.
+
+**F-2: `[host_metrics]` in `agent.toml` is dropped by `join` and `reconnect` (MEDIUM).** `AgentConfig::save_to` is `toml::to_string_pretty(self)`: a table the struct does not own is not written. The probe `qa_probe_f2_...` (ignored; `--ignored --nocapture`) writes an `agent.toml` with `[host_metrics] extra = ["all"]`, rewrites it with `save_to` as `join` does, and reads it with the S1c reader: **no opt-in key is on after the rewrite** (`QA-F2 ... []`). The author's test (`the_host_metrics_table_does_not_stop_agent_toml_from_loading`) tests the load and not the rewrite. **S3 fixes it for every table the struct does not own** (`render_keeping_operator_tables`: any top-level key outside `OWN_KEYS` is carried). Verified on a **trial merge** (`git merge-tree` of `run8-agent-s1c` and `run8-agent-s3`: the source merges without a conflict; `config.rs` auto-merges, both branches append tests at the end of the module): a scratch test on the merged tree (not committed) wrote `[host_metrics] extra = ["all"]` and `[collectors.x]`, rewrote with the S3 `save_to`, and the reader found **all 19 opt-in keys**; a `conf.d/a.toml` table is never rewritten and was read. The integration risk list for S1c + S3 is in section 13 (item 4). Until S3 is on `main`: tell operators to put the table in `conf.d/` (it is read from there and nothing rewrites it).
+
+**F-3: the live view zero-fills (LOW to MEDIUM, S13a).** `frontend/.../live-view.component.ts` (`pushTelemetry`) builds `values = group.datasets.map(ds => aggregated.get(ds.metricKey) ?? 0)` for every message: a dataset whose key is not in the message is pushed as 0. A chart group that holds a slow key would draw its value for one second and 0 for nine. The groups of `chart-groups.ts` hold S1 keys only. S13a must either keep slow keys out of live charts or carry the last value (or skip the push) for a key whose class is not `always`; the catalog's `default` and `interval_s` are the information it needs. The historical charts read the 1-minute rollup and are not affected.
+
+**F-4: the footprint claim.** Section 6.
+
+**F-6, F-7, F-8, F-9**: sections 4, 11, 3 and 8.
+
+### 6. Footprint (release, `qa_probe_footprint`, 8 s warm-up and 60 s window, 6 alternating rounds of each binary, the order flipped every round)
+
+The container's own load average (the VM that runs the containers, `/proc/loadavg`) was 6 to 12 at the start of each run (one run 18.6); the host's other jobs are not visible to it.
+
+| | CPU, % of one core, mean (range) | RSS, mean | anon part | threads | points counted |
+|---|---|---|---|---|---|
+| S1b | **2.14** (1.93 to 2.33) | 21.3 MB | 7.8 MB | 69.3 | 13 027 to 13 212 |
+| S1c | **2.24** (1.87 to 2.52) | 21.7 MB | 7.4 MB | 68.2 | 7 791 to 7 895 |
+
+The pairs (after minus before, by round): +0.14, +0.30, -0.18, +0.42, +0.15, -0.21: mean +0.10 points, standard error about 0.11: **no difference**. The author's 1.85 against 1.98 (8 runs of each at a load of 23 to 46 on another day) is the same non-result with the opposite sign: the sentence "CPU 1.85 against 1.98" should read "unchanged". RSS: the anonymous memory is 0.4 MB lower and the resident file part 0.5 MB higher (the binary is 41.2 MB against 40.6 MB): the total is the same to within the spread. Threads: 1.1 fewer. The points fall 40 % (counted in the sink, as the S1c table says); the cost of a point is too small to see against the rest of the loop (what the rest is was not attributed here).
+
+The cost of one run of each collector (`qa_probe_collect_cost`, 500 runs, release): `cpu_detail` 0.10 ms, `memory_detail` 0.13, `network_detail` 0.02, `disk_detail` 0.24, **`network_state` 5.4 to 5.7 ms**, `inodes` 1.2 to 1.4, `system` 0.11 to 0.13 ms. Per second of wall time the seven families cost about 0.12 % of a core in S1b (four of them every second) and about 0.09 % in S1c: **the saving is 0.03 % of a core**, which is why the footprint cannot show it. `network_state` (the TCP table) is 80 % of the family cost and `tcp.connections` is a kept slow key.
+
+**D-4 (opt-in keys are still read and dropped): can the reads be skipped?** Almost none can. Of the 19 opt-in keys, the huge pages and the two slab parts come out of `/proc/meminfo`, which the family reads for the keys that stay; `sock.*`, `udp.*` and `ip.*` come out of `/proc/net/sockstat` and `/proc/net/snmp`, read for `sock.total`, the TCP and UDP rates; `psi.full_pct` is the second line of the file that `psi.some_pct` reads; `sys.fd_max` is the third field of `file-nr`, which gives `sys.fd_allocated` and `sys.fd_used_pct`. The reads that only an opt-in key needs are `sys.entropy_bits` (one file) and `disk.io_errors_s` (one sysfs file per disk): about one read in ten seconds plus one per disk, a few microseconds each against the 0.24 ms of the whole `disk_detail` run. **Recommendation: leave D-4 as it is**; moving the selection into the probe would change the port for under 0.001 % of a core.
+
+### 7. The opt-in table (point 3 of the brief)
+
+The reader (`host_config.rs`) was read line by line and attacked with 7 new tests (`breadth_tests/s1c_qa_tests.rs`: nesting, spellings, look-alikes, a seeded fuzz, a full `conf.d`, the exact bounds and file names, the count of the notes), all green:
+
+* **Nesting.** `extra = [[[[...` 200 000 deep (open and closed), 50 000 inline tables, a header of 20 000 dotted segments, each in a file under the 1 MiB bound, read on a thread with a 2 MiB stack: the `toml` parser (0.8.23) refuses them with an error before the stack is used (`qa_deeply_nested_input_cannot_overflow_the_stack_of_the_reader`): one note, no name, no abort.
+* **Every spelling.** 21 spellings of the table with their outcomes (`qa_every_spelling_of_the_table_has_a_defined_outcome`): `[host_metrics]`, dotted (`host_metrics.extra = [..]`) and inline (`host_metrics = { extra = [..] }`) forms are read; `[host_metrics.extra]`, `[[host_metrics]]`, a string, a number, an array for `host_metrics` and a scalar for `extra` are one note each and no name; mixed entries cost only the ones that are not text; a second `[host_metrics]` or a repeated `extra` is a TOML error and the file is refused with the line (`syntax error at line 3`) and no value; a BOM and CRLF are read; the table name and `extra` are case sensitive (TOML).
+* **Look-alikes.** Full-width letters, a zero-width space, a combining mark, the Kelvin sign (which a Unicode `to_lowercase` would turn into `k`: `soc\u{212a}.in_use` would have switched `sock.in_use` on), the Turkish dotted capital I, a NUL, a bidi override, a no-break space inside a name: each is one unknown name, none switches a key (`qa_look_alike_names_...`); ASCII case, ASCII whitespace and the no-break space AROUND a name are folded (Unicode `trim`, ASCII `to_ascii_lowercase`: pinned).
+* **Seeded fuzz.** 30 000 random mutations (range deletes, inserts of syntax and of odd characters, repeated slices) of four valid and invalid tables: no panic, at most 257 names per file, at most 8 notes per file, at most 10 from the names, no key that is not opt-in; the test demands that more than a tenth of the files still parse, so that the fuzz is not only a test of the syntax error (`qa_a_seeded_fuzz_...`).
+* **Size and cost.** An 800 KB `agent.toml` of 200 000 entries and 256 `conf.d` files of 36 KiB (10 MiB in all): read in **6.0 s in a debug build** on an idle container (`QA-READ`; the test allows 60 s), 256 names taken, notes bounded (`qa_a_mebibyte_of_names_...`). The reader parses every file whole, so the cost is the bounds times the speed of the parser: the most the bounds allow (a 1 MiB `agent.toml` and 256 files of 256 KiB, 65 MiB) is about 40 s in a debug build; **release was not measured** (a parser is typically ten times faster or more), and the S2 loader reads the same files at the same moment, so a stream pays it twice (F-10). The bounds themselves are exact (`qa_the_size_bounds_are_inclusive_...`: 1 MiB and 256 KiB are read, one byte more is refused; 256 files give no note, 257 do; `notoml`, `.toml.bak` and `.TOML` are not table files; the order is `agent.toml`, then `conf.d` by name; a file of 257 names notes the 257th). The author's tests cover 100 000 entries in one text, 300 files, the symbolic links, the sizes and the 64-character limit.
+* **`local_only` and the backend.** Read in `registry.rs`, `grpc/stream.rs` and `cadence.rs`: `Cadenced::describe` returns the family's own spec (`local_only: false`, the family's feature), so the backend's `ConfigUpdate` switches whole families (an opt-in key of a family that is switched off is not sent) and has no way to name a key: it can neither switch an opt-in key on nor off, as the author says. The registry is built per stream: the operator's change applies at the next connection.
+* **Group names** are pinned by `the_classes_are_pinned_key_by_key` (every row's group, 115 lines) and by the check that every opt-in key is in exactly one group of `EXTRA_SETS`; plants Q33, Q34, Q45 and Q46 go through them. **A key without a classification**: Q43 adds a key to `system.rs` that no row names: killed by `every_emitted_key_has_a_descriptor_with_its_labels_and_its_collector`; Q44 renames a row so that its key is emitted by nobody: killed by `every_descriptor_is_emitted_by_a_full_host`; a row cannot be written without a class and a reason (the constructor `d()` takes them).
+* **The rewrite of `agent.toml`**: F-2 above.
+
+### 8. Database volume (recomputed from my own point counts; no database was run)
+
+Points a second from the dumps of section 3 (60 counted seconds, seconds 16 to 75) and series from the same window; rows a day are points a second times 86 400, rollup rows a day are series times 1 440 (`metric_samples_1m` is `time_bucket('1 minute') ... GROUP BY bucket, server_id, metric_key, labels_json`: one row per series per minute whatever the cadence, `bootstrap/schema.rs`).
+
+| per server, this container | S1b | S1c default | S1c, `all` opt-in |
+|---|---|---|---|
+| points a second | 192.9 | **115.5** (104.0 always + 11.5 slow) | 120.1 (+4.5 opt-in) |
+| raw rows a day (`metric_samples`) | 16.67 M | **9.98 M** | 10.38 M |
+| raw rows kept, 7 days | 116.7 M | **69.9 M** | 72.6 M |
+| series = rows of `metric_samples_1m` a minute | 264 | **219** (104 always + 115 slow) | 264 |
+| rollup rows a day / over 90 days | 380 160 / 34.2 M | **315 360 / 28.4 M** | 380 160 / 34.2 M |
+
+These are the author's figures to three digits (9.9 million and 315 360): the estimate is confirmed. **Where the rows are**: the `always` class is 90 % of the raw rows (8.99 million of 9.98) and 47.5 % of the rollup (149 760); the `slow` class is 10 % of the raw rows (0.99 million) and 52.5 % of the rollup (165 600). The per-core keys of S1 (`cpu.core_pct`, `cpu.core_iowait_pct`: 48 series on this 24-core container) are 4.15 million raw rows a day, 41.6 % of all of them, and 69 120 rollup rows. The series by key (largest first): the two per-core keys 24 each; `tcp.connections` 11; `psi.some_pct` 9; the six `disk_detail` keys and the seven `disk` and `filesystem` keys of S1 and the three inode keys 5 each (five disks and five mounts here); all the rest 1. **A production host differs** (the VEZHA-2 host is 4 cores): the raw rows are about 56 + 2 x cores + 11.5 points a second on a host with this container's disks and mounts.
+
+**The levers for S12, with their payoff on this container and their risk** (all numbers are derived from the dumps; none was run against a database):
+
+| lever | payoff | risk | verdict |
+|---|---|---|---|
+| **1. Raw retention 7 days to 3 days** (`add_retention_policy('metric_samples', INTERVAL '7 days')`: one value; the 1-minute rollup keeps 90 days of everything) | raw rows kept 69.9 M to 29.9 M (**-57 %**), and the uncompressed day (compression is after 1 day) is untouched | low: the readers of the raw table are the incident snapshot and detail (a cooldown window of hours) and the exporter's window of `minutes` (the caller's bound); an owner decision, a one-line migration | **best payoff for the least risk**, no code |
+| **2. More opt-in rows** in the S1c table (agent only, the mechanism exists): `disk.avg_queue`, `disk.inflight`, `disk.read_await_ms`, `disk.write_await_ms` (20 series), `fs.inodes_total`, `fs.inodes_free` (10 series; `fs.inodes_used_pct` stays) | rollup -30 series = -43 200 rows a day (**-13.7 %**), raw -3 points a second (-2.6 %) | none: two class edits, the pinned table and the golden move with them | cheap and safe; small |
+| **3. A coarser rollup for the `slow` class** (a second tier, 5 minutes, for the keys whose `interval_s` is 10: one row per 5 minutes) | slow rollup 165 600 to 33 120 rows a day (**-132 480, -42 % of the rollup**), raw unchanged | medium: a second aggregate (or a policy by key), and the range reader must choose a tier by the class of the key (the class is a column of the agent's table, not a database fact: a catalog of classes in the database) | worth it after lever 2; a backend slice |
+| **4. Emit on change** (send a key only when its value changed, and at least once a minute) | measured over 60 s: **33 % of the `always` samples (2 027 of 6 240) and 49 % of the `slow` samples (341 of 690) equal the previous one** on this idle container; slow only: -5.7 points a second (-0.49 M rows a day, **-4.9 %**), all: -39.5 points a second (-3.4 M, **-34 %**); the rollup does not change (a flat series still has a row a minute) | **high** for the `always` class: the evaluator's window needs `seq + 1` for EVERY key (F-1), so an `always` key that skips a second restarts its window and the 17 keys of S1 would stop being alertable; and the live view zero-fills (F-3). For `slow` it is the same fix as F-1 | not before F-1 is fixed, and then only for `slow`; the figures are for an idle container, a loaded host is less flat |
+| **5. A series dictionary** (an integer `series_id` for `(server_id, metric_key, labels_json)`) | bytes, not rows: the three text columns are the larger part of an uncompressed row (the S1b QA's estimate of 100 to 130 bytes a row with its index); not measured here | **high**: a schema change, the ingest and every reader of `metric_samples` and the rollup | last |
+
+My order: **1, then 2, then 3**; 4 only for the slow class once F-1 is fixed; 5 not before the first three have been measured on a database. The only lever that bounds the raw table by itself is the retention (1) or the cadence of the `always` class (the per-core keys, which S1 fixed); the rollup is bounded by series (2) or by tiers (3).
+
+### 9. Where the slow points land (F-5)
+
+The five slow families first run at `hash(id) mod 5` seconds after the stream starts (the scheduler's jitter) and then every ten, and the two fast families run their slow lanes on calls 0, 9, 19, ... (`cpu_detail`, phase 9) and 0, 10, 20, ... (`memory_detail`, phase 0): the families land on seconds 6, 0, 1, 2 and 5 of ten (real clock; 5, 9, 0, 1 and 4 on the scripted clock, which starts a second earlier). Two pairs share a second: `disk_detail` and `inodes` (+45 points), `network_state` and `system` (+36). The messages: 104 points (3.8 KB) on 5 seconds of ten and 110, 114, 122, 140, 149 (4.0 to 5.7 KB) on the others: the largest message of S1c is 60 % (points) and 65 % (bytes) of the largest of S1b (249 points, 8.8 KB). A jitter of ten seconds (seven families on seven seconds) would bring the maximum to about 134 points (`disk_detail` alone); not worth a change. What the pair means for the fleet: the phases are the same in every agent, so a backend restart that makes the agents reconnect together aligns their spikes to the second; the spike is 43 % above the plain message, small.
+
+### 10. Plants (46 single-line substitutions of mine, a copy of the committed QA tree, the file restored after each, `cargo test -- adapters::collectors config::tests` in a debug build after it; a control (an identical substitution) before every batch of 12 and one at the end)
+
+None of the author's 41 was repeated. The first run of the four batches (46 plants, 5 controls): **35 killed at once, 11 survived**; the survivors were analysed, three of them are equivalent mutants or logging, and **eight needed a new test**: three tests were added (the hooks, the inclusive bounds and exact file names with the 257th name, the count of the notes) and the eight plants re-run (second round, below). The control of the last batch, an unchanged tree, FAILED once: a test of mine (the read of a full `conf.d`, 100 KiB files, 20 s) over its bound at a load of 20 in a debug build; that is a flaw of the test, fixed (36 KiB files, 60 s), and reported here because a green control is the claim of the method.
+
+| id | plant (file) | first run |
+|---|---|---|
+| Q01 | the phase hash adds the byte instead of xor (`cadence.rs`) | killed, 7 (`the_default_sample_..._after_s1c`) |
+| Q02 | every phase 0 | killed, 3 |
+| Q03 | `on_enable` is not forwarded to the lanes | **survived**: no family overrides the hook; new test `qa_the_hooks_reach_the_instance_of_every_lane` |
+| Q04 | `on_disable` is not forwarded | **survived**, the same test |
+| Q05 | `on_disable` sets the count to 1, not 0 | killed, 1 (`switching_off_and_on_again_starts_the_count_afresh`) |
+| Q06 | the lanes' outputs are replaced, not merged | killed, 4 |
+| Q07 | every key is of the period 1 | killed, 12 |
+| Q08 | the opt-in test inverted | killed, 9 |
+| Q09 | the ratio of a lane `+ 1` | killed, 11 |
+| Q10 | the first call is call 1, not 0 | killed, 9 |
+| Q11 | the period of a family with base 1 is ten | killed, 5 |
+| Q12 | a fast family gets the slow jitter | killed, 4 |
+| Q13 | the base period is the longest lane | killed, 10 |
+| Q14 | every lane runs on every call | killed, 8 |
+| Q15 | names lower-cased with Unicode `to_lowercase` (the Kelvin sign turns into `k`) | killed, 1 (**my** look-alike test: the author's had no case for it) |
+| Q16 | the name limit counted in bytes | killed, 1 |
+| Q17 | a file of exactly the size limit is refused (`meta.len() >=`) | **survived**; killed by `qa_the_size_bounds_are_inclusive_...` |
+| Q18 | the same on the bytes read (`bytes.len() >=`) | **survived**; the same test |
+| Q19 | the read stops at the limit and not at limit + 1 (the guard against a file that grows between the `stat` and the read) | **survived, equivalent in a single thread**: needs a race to see; left |
+| Q20 | a missing `agent.toml` is read (`if true`) | killed, 3 |
+| Q21 | `agent.toml` is not followed when it is a link | killed, 1 |
+| Q22 | the notes of unknown names are nine | killed, 2 (**my** note-count case in the look-alike test) |
+| Q23 | the count note starts at the tenth name | **survived**; killed by `qa_the_notes_of_unknown_names_are_eight_then_a_count_exactly` |
+| Q24 | a `conf.d` file may end in `toml` without the dot | **survived**; killed by the file-name case |
+| Q25 | `conf.d` read in reverse name order | killed, 1 |
+| Q26 | one name fewer is read per file (the 257th is not seen, so a file of 300 names has no "more than 256" note) | **survived**; killed by the 257-name case |
+| Q27 | the line number of a syntax error is off by one | killed, 1 (**my** spelling test) |
+| Q28 | exactly 256 files give the "more than 256" note | **survived**; killed by the 256-files case |
+| Q29 | the INFO line that lists the keys switched on is written when there are none | **survived: logging only**, no test reads the log; left |
+| Q30 | the family `inodes` is built from `SystemCollector` | killed, 17 |
+| Q31 | the breadth is registered before `web_stats`, not `ssl` | killed, 3 |
+| Q32 | `FAST_S` is 2 | killed, 11 |
+| Q33 | an opt-in key of the table has no group | killed, 15 |
+| Q34 | the catalog name of the class `slow` is `fast` | killed, 1 (`the_classes_are_pinned_key_by_key`) |
+| Q35 | the slow jitter is 4 s | killed, 5 |
+| Q36 | `mem.available_pct` made `always` | killed, 4 |
+| Q37 | `cpu.irq_pct` made `slow` | killed, 4 |
+| Q38 | `vm.oom_kills_s` made `slow` | killed, 4 |
+| Q39 | `sys.fd_used_pct` made `always` | killed, 7 |
+| Q40 | the spec of a `Cadenced` is taken from the last lane, not the first | **survived, equivalent**: every instance of a family describes the same spec |
+| Q41 | `host_cadenced` ignores the configuration it is given | killed, 2 |
+| Q42 | a lane also sends the unlabelled points of its family | killed, 13 |
+| Q43 | a key without a row is emitted by `system.rs` | killed, 6 (`a_typical_container_reports_...`, `every_emitted_key_has_a_descriptor_...`) |
+| Q44 | a row names a key nobody emits | killed (`every_descriptor_is_emitted_by_a_full_host`) |
+| Q45 | the name of the group `psi_full` is misspelt in `EXTRA_SETS` | killed, 12 |
+| Q46 | `mem.hugepages_free` made `slow` (it is an opt-in key) | killed, 11 |
+
+Most of the cadence plants are killed first by the author's broad golden (`the_default_sample_of_the_host_collectors_after_s1c`) and by many tests besides; the ones the golden cannot see (the hooks, the exact bounds and names of the reader, the Unicode fold) are the survivors and my additions.
+
+**Second round** (the eight survivors against the tests committed after the first round, in a fresh copy, a control first and last): Q03 and Q04 killed by `qa_the_hooks_reach_the_instance_of_every_lane`, Q17, Q18, Q24, Q26 and Q28 by `qa_the_size_bounds_are_inclusive_...` (1 red each), Q23 by `qa_the_notes_of_unknown_names_are_eight_then_a_count_exactly`; **the controls are green** (`C05` twice, and `C00`, `C02`, `C03`, `C04` of the first round). Q19, Q29 and Q40 survive again and are left on purpose (an equivalent mutant of a race guard, a log line, an equivalent mutant of a spec read from another instance of the same family). **Final: 46 plants, 43 killed, 3 left and explained, 8 of the 46 needed a new test.**
+
+### 11. Floors and gates (fresh copies of the committed QA tree: `git archive`, a throw-away repository where a script wants a work tree, every `.rs` touched, own target directories `r8s1cqa*`, image `vezha165-live:1`, `--network none`, `CARGO_HOME=/cargo-home`, `--memory 12g`, one heavy container at a time; the load average of the container's VM when each step started: 12 to 63, the 63 being the start of the test step, other jobs)
+
+| What | Result |
+|---|---|
+| agent tests (`agent-tests.sh`, `VEZHA_CI_AGENT_TIMEOUT=3600`) | **1320 passed, 0 failed, 30 ignored** over 6 test binaries (1293 + 0 + 11 + 9 + 6 + 1), 346 s at a load of 63; **the floor 1304 -> 1320 in both copies** (`ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt`, both `agent 1320`): the 1304 of S1c and the 16 tests of this review (13 + 3 for the survivors); the author's 1304 are all in it. The two probes of `breadth_tests/` are `#[ignore]` (the 30 ignored are the 28 of S1c and these two) |
+| `clippy-gate.sh agent` | **23 in 17** = the baseline: the QA tests add no warning (135 s) |
+| `fmt-gate.sh agent` | **1133 in 23** = the baseline: the two new files are formatted with `rustfmt` (on copies; the worktree is mounted read-only) |
+| `arch-gate.sh` | **1070 in 189** = the baseline |
+| `check-agent-ports.sh` | **OK** (13 port files, 95 adapter files: the 93 of S1c and the two QA files). No new case is needed for what S1c added: `cadence.rs` and `host_config.rs` hold no process-wide state (rule 3b, probed: a `static` planted in `host_config.rs` is reported, rc 1), name no subsystem of the agent and sit under `adapters/collectors` like the families. **But rule 3d does not cover them (F-7)**: a probe that appends `std::fs::read(..)` and `libc::getpid()` to `cadence.rs` leaves the guard **OK (rc 0)**; the rule lists the twelve host collectors and four helpers by file name |
+| golden list and scrub checklist | regenerated on the archive of the tree after the floors (`export-standalone.sh --update-manifest`, `gen-scrub-checklist.sh`): **441 files** (439 + the two QA test files), **767 entries** (765 + two `T01` WARN lines, the tracker tag in the first line of each); the difference to the committed lists is exactly those two lines each |
+| `check-ci-guards.sh`, `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check`, the floors again | on the final tree: see the last paragraph of section 14 |
+
+### 12. Not verified
+
+* `cfg(windows)` and macOS: not compiled (the image has the Linux target only). By reading: the new files name no `cfg` but `#[cfg(test)]` and one `#[cfg(unix)]` test; `host_config.rs` is `std::fs` over the paths the port gives, as the S2 loader is; the QA tests name none (the symbolic-link test of the author is `cfg(unix)`).
+* A real agent connected to a real backend (`run_stream`): the registry's composition is tested, the stream is not. The consequences for the evaluator (F-1) were shown on the evaluator's own structure (`Series`, `Shard`), not by an agent talking to a backend. No database was run: the volumes are counts of points times the schema's grouping, the levers are derived.
+* The host's real load: the footprint is on a container whose VM had a load average of 6 to 12 (one run 18.6) while other jobs ran on the host; the pairs alternate, which is the control, and the result is "no difference", not a precise number.
+* A slow family that really hangs (a timeout in the lane): by reading `ports/scheduler.rs` and `cadence.rs`; no collector that blocks was built.
+* Hardware this container does not have (huge pages, a link speed, sensors, fans, a battery, PSI `full`): the classes of those keys are tested on the scripted full host only (as the author says).
+* The whole `export-standalone.sh` job (the standalone build and the tests of the export) and `audit-gate.sh` (needs the network; no dependency changed).
+* The guard's five self-test groups: the guard is unchanged; only the probe of F-7 was run.
+
+### 13. Handover
+
+1. **S11 / alert rules (F-1, the one that matters).** Do not write a stock rule on a `slow` key until the evaluator's window knows the cadence of a key (the best change: `window_continues` takes the step; `interval_s` is in the catalog) or the keys are `always`. The 30 `always` keys (the 17 of S1 and 13 more: the nine CPU states, `swap.in_kib_s`, `swap.out_kib_s`, `vm.major_faults_s`, `vm.oom_kills_s`) are alertable now. The sentence "a rule over a slow key should look at a window of at least 20 to 30 seconds" in the S1c handover (item 2) and in D-6 is wrong: no window length works.
+2. **S13a / the frontend catalog (F-3).** Mark the 19 opt-in keys "off by default" with the group name the operator writes; mark the 66 slow keys "a point every 10 seconds"; **do not put a slow key in a live chart** (the live view plots a missing key as 0) or fix `pushTelemetry` to carry the last value; the default bucket of a historical chart of a slow key is not below 10 seconds.
+3. **S12 / storage (section 8).** The order of the levers: raw retention (7 to 3 days: -57 % of the raw rows kept), more opt-in rows (-14 % of the rollup), a coarser rollup tier for the slow class (-42 % of the rollup); emit on change only for the slow class and only after F-1.
+4. **Merging S1c and S3 (the integration risks).** (a) The source merges without a conflict (`git merge-tree`: `config.rs` auto-merges, both branches append tests at the end of the module); the conflicts are in the bookkeeping files only: `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt` (S3 1375, S1c 1304 and this branch 1320, all from the same 1259: the merged number is to be measured, not added; the 16 tests of this branch are in `s1c_qa_tests.rs` and the probe file, which S3 does not touch), `ci/public-export/scrub-checklist.txt` and `rust-backend/TESTING.md`; `ci/public-export/expected-files.txt` merges textually but must be regenerated with `export-standalone.sh --update-manifest` and the checklist with `gen-scrub-checklist.sh`, as in every batch. (b) `[host_metrics]` survives S3's rewrite (tested on the merged tree) and is read from `conf.d/` either way; **until S3 is on `main` the table must be written in `conf.d/`** (F-2). (c) The S2 and S3 loaders read only the `collectors` key of the same files and ignore `host_metrics`; a syntax error in a shared file is reported by both readers (two warnings, harmless). (d) S3's two new default methods of `ConfigStore` (`pack_dir`, `suggestions_path`) do not break S1c's test stores (the merged tree compiled and ran). (e) The guard: S3's rule 3h and the 398-case self-test do not touch S1c's files; if F-7 is taken (the file list of rule 3d), it is a one-word edit of the same script plus a case in the self-test. (f) The registry's composition call in `grpc/stream.rs` is S1c-free (`native_registry(probe)` unchanged), so S2 and S3's composition lines do not meet S1c's.
+5. **F-7.** Add `cadence.rs` to the file list of rule 3d of `check-agent-ports.sh` (it is pure: it names no OS API) and a case to the self-test; `host_config.rs` is the one file of the directory that is meant to read files (the operator's), so it stays out, or gets its own rule that allows `std::fs` and nothing else of the OS.
+6. **F-6.** If a collector that is switched on should report a slow rate only one period later (D-2 as written), the families must forget their previous reading on `on_disable`; it is a change to seven files that S1b covered with 63 plants. Not recommended: the average over the time off is a true average.
+7. **D-4**: leave it (section 6).
+8. **Operator documentation** (the author's item 5): still none; the text of `host_config.rs` and section 5 of S1c are the specification.
+
+### 14. Housekeeping
+
+* **Commits** on `run8-agent-s1c-qa` (cut from `1a481c29`; author Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing of `.claude/`, `stack/`, `frontend/` or the backend crates; no amend, no history rewrite, not pushed): `a726982c` the QA tests and the two probes, `7fdf4e9f` a test renamed, `9e855da0` three tests for the survivors and the smaller read test, `9664c78a` the floors 1304 -> 1320 in both copies, `f4ddf2dc` the golden list and the scrub checklist, `9cfd566d` this section, and the commit that adds this paragraph.
+* **How to reproduce**: `cargo test --release --no-run` on a tree with `breadth_tests/s1c_qa_probe.rs` (it builds on `e3d179fb` too: copy the file and add `#[cfg(test)] mod s1c_qa_probe;` to `breadth_tests.rs`), then `QA_DUMP_SECS=75 <binary> adapters::collectors::breadth_tests::s1c_qa_probe::qa_s1c_dump --exact --ignored --nocapture`; the footprint is `sampling::qa_tests::qa_probe_footprint` and the cost `qa_probe_collect_cost`, as in S1b.
+* **The scratch tests** that are NOT in the branch: the evaluator's window with a ten-second series (a test file added to a copy of `vezha-domain`, 2 tests, in the volume) and the S1c + S3 rewrite (a test added to a copy of the `git merge-tree` result of the two branches). Their texts are in the section above (F-1, F-2); the numbers are theirs.
+* **Containers** (all `docker run --rm --network none` of `vezha165-live:1`, named `r8s1cqa-*`: `build` (stopped by name by me once, to change to one shared target directory), `build2`, `meas`, `misc`, `qtest`, `be`, `fmt`, `plants`, `plants2`, `gates1` to `gates3`, `clean`), one heavy container at a time with `--memory 12g`; the containers of the other jobs on the host (`r8i22-*`, `r8s7c-dev`, `r8s3qa-w`) were not touched; no `docker rm`, no volume or builder prune. The first build of the tip failed (my own mistake: the script removed the `mod` line of the QA tests and left its `#[cfg(test)]` attribute behind) and was rebuilt.
+* **Target directories**: `cargo clean --target-dir` of `t_base` (1.1 GiB, the two release builds), `t_dbg` (4.0 GiB, the QA tests, the plants, the merged tree), `t_be` (288 MiB) and `gt` (4.3 GiB, the gates); the two kept release binaries removed by name. **`C:` had 106 GB free at the start and 106 GB at the end** (the stop line is 40 GB). **Left (policy: no recursive delete; hook-blocked), about 640 MB under `/target/r8s1cqa/` in the volume `vezha165-target`: the source copies `base` (the S1b tree with the probe), `tip`, `qa`, `plant`, `be` (the backend copy with the scratch test), `merged` (the trial merge with the scratch test) and the three gate trees `gates1` to `gates3` (each a `git archive` with a throw-away repository inside), and an empty `bin`; safe to delete as a whole by the owner.**
+* **Scratchpad**: five archives (`base.tar`, `full1.tar` to `full3.tar`, `merged.tar`) and the four dumps were deleted by name; about 0.7 MB of scripts, logs and tables remain in `scratchpad/r8s1cqa/`.
+* **Hook interventions** (none worked around): one-liners with `perl` or a heredoc that held `$` and a one-liner that ran `cargo clean` and `rm` with a variable path were refused ("unresolved indirection", "recursive or wildcard deletion") and redone with script files written by the editor and plain commands; commands that named `git` together with a container call or a pipe were refused by the worktree guard and split; foreground `sleep` is refused (bounded `until` loops in background commands instead).
+* **The final run on the final tree** (the archive of `9cfd566d`, a throw-away repository, own target directory, load average of the container's VM 25 to 21): `check-agent-ports.sh` OK (13 port files, 95 adapter files); `check-ci-guards.sh` OK (3 guard steps, 6 `setup-rust.sh` steps and 6 audit / waiver-scope / architecture-gate calls unconditional, 19 self-test steps and 3 pull-request jobs intact; its check of the conformance changes is skipped on a throw-away repository, as in every batch); `export-standalone.sh --check-only` OK (441 files, structure and floors in step); `gen-scrub-checklist.sh --check` reproduces the checklist exactly (767 entry lines); `agent-tests.sh` **1320 passed, 0 failed, 30 ignored, floor 1320** in 165 s. The whole `export-standalone.sh` job and `audit-gate.sh` were not run.

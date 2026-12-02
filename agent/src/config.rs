@@ -735,6 +735,22 @@ mod tests {
         assert!(AgentConfig::load(path.to_str().unwrap()).is_ok());
     }
 
+    /// VEZHA-208 S1c: the `[host_metrics]` table is read by `adapters::collectors::host_config`, not by this
+    /// struct: a file with it, good or bad, still loads here, so an optional table can never stop the agent.
+    #[test]
+    fn the_host_metrics_table_does_not_stop_agent_toml_from_loading() {
+        for table in [
+            "[host_metrics]\nextra = [\"psi_full\", \"hugepages\"]\n",
+            "[host_metrics]\nextra = \"psi_full\"\nbogus = [1, 2, 3]\n",
+            "[host_metrics]\nextra = [1, true, [2]]\n",
+            "host_metrics = 5\n",
+        ] {
+            let text = format!("{OLD_HTTPS}\n{table}");
+            let cfg = parse(&text);
+            assert_eq!(cfg.server_id, "srv-1", "{table}");
+        }
+    }
+
     #[test]
     fn the_flag_round_trips_through_the_file() {
         let dir = tempfile::tempdir().unwrap();
