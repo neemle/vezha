@@ -90,7 +90,11 @@
         </tbody>
       </table>
     </div>
+  }
 
+  <!-- the pager is drawn beside rows AND on a page after the first even when it is empty or failed: a full final page makes
+       "Older" lead to an empty page, and without "Newer" there the user would be stuck there (S7c QA F-5) -->
+  @if (selected() !== '' && (rows().length > 0 || hasNewer())) {
     <nav class="log-pager" [attr.aria-label]="'channels.log.paging' | translate">
       <button type="button" nz-button [disabled]="!hasNewer() || loading()" (click)="newer()"
               data-testid="log-newer">

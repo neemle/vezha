@@ -266,6 +266,31 @@ describe('ChannelDeliveryLogComponent (VEZHA-208 S7c)', () => {
       pending(slack.id).req.flush([]);
       await settle();
       expect(q('log-empty')?.textContent).toContain('No older deliveries');
+      // S7c QA F-5: the title promised "Newer is still there" and the assertion never looked; the pager was drawn only
+      // beside rows, so a full final page left the user on an empty page with no way back
+      const newer = q('log-newer') as HTMLButtonElement;
+      expect(newer).not.toBeNull();
+      expect(newer.disabled).toBe(false);
+      expect((q('log-older') as HTMLButtonElement).disabled).toBe(true); // nothing older than nothing
+      expect(q('log-page')?.textContent).toContain('Page 2');
+      newer.click();
+      await settle();
+      const back = pending(slack.id);
+      expect(back.beforeId).toBeNull(); // the first page's own cursor
+      back.req.flush(page(100, 50));
+      await settle();
+      expect(rows().length).toBe(50);
+      expect(q('log-page')?.textContent).toContain('Page 1');
+    });
+
+    it('an error on an older page keeps the way back (Newer) beside the message', async () => {
+      await twoPages();
+      (q('log-older') as HTMLButtonElement).click();
+      await settle();
+      pending(slack.id).req.flush({ error: 'x', code: '0x00090001' }, { status: 503, statusText: 'x', headers: { 'Retry-After': '5' } });
+      await settle();
+      expect(q('log-error')).not.toBeNull();
+      expect((q('log-newer') as HTMLButtonElement).disabled).toBe(false);
     });
   });
 
