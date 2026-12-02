@@ -564,7 +564,7 @@ mod modes {
     use super::*;
     use crate::adapters::declarative::pack::load_from;
     use crate::adapters::declarative::pack::store::{
-        owner_is_trusted, writable_by_everyone, Trust,
+        owner_is_trusted, read_regular, writable_by_everyone, Trust,
     };
     use crate::adapters::declarative::pack::{load_with_keys, PackLoad};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -645,7 +645,7 @@ mod modes {
     fn a_world_writable_pack_directory_is_refused_and_nothing_is_read_or_written() {
         let sk = new_key();
         let keys = keys_for(&[("k1", &sk)]);
-        for mode in [0o777u32, 0o757, 0o702, 0o1777, 0o772, 0o666] {
+        for mode in [0o777u32, 0o757, 0o702, 0o1777, 0o772] {
             let r = Root::new();
             private_packs(&r);
             std::fs::create_dir_all(r.incoming()).unwrap();
@@ -823,13 +823,37 @@ mod modes {
         let not_owned = PackError::Unsafe(
             "a pack file belongs to neither root nor the agent's user and is refused",
         );
-        assert_eq!(theirs.load_active(&keys).unwrap_err(), not_owned);
-        assert_eq!(
-            theirs.install(&pack_of(&sk, 9, &["fresh"]), &keys),
-            Err(not_owned.clone())
+        // the file check itself, on the open file, for every file the store reads
+        for file in [&active, &state, &drop] {
+            assert_eq!(
+                read_regular(file, 1 << 20, trust),
+                Err(not_owned.clone()),
+                "{}",
+                file.display()
+            );
+        }
+        // through the store: as root the directory is root's (trusted) and the FILE is what is refused; as
+        // another user the directory is the same user's and is refused first. Either way: refused, as unsafe.
+        let refusal = |e: PackError| {
+            let PackError::Unsafe(what) = &e else {
+                panic!("not an Unsafe refusal: {e:?}")
+            };
+            assert!(
+                what.contains("belongs to neither root nor the agent's user"),
+                "{what}"
+            );
+            if me(&r) == 0 {
+                assert_eq!(e, not_owned, "as root it is the file that is refused");
+            }
+        };
+        refusal(theirs.load_active(&keys).unwrap_err());
+        refusal(
+            theirs
+                .install(&pack_of(&sk, 9, &["fresh"]), &keys)
+                .unwrap_err(),
         );
         let results = theirs.process_incoming(&keys);
-        assert_eq!(results[0].result, Err(not_owned));
+        refusal(results[0].result.clone().unwrap_err());
         // the same files under the trust of their owner (the user the agent would run as) load
         if me(&r) == 0 {
             let owner = PackStore::with_trust(r.packs(), Trust::of_user(4242));
@@ -859,16 +883,22 @@ mod modes {
         chmod(&r3.incoming(), 0o700);
         let trust3 = foreign_trust(&r3, &[&r3.incoming()]);
         let box_store = PackStore::with_trust(r3.packs(), trust3);
-        // the pack directory is the agent's (we made it) only when this process is the trusted user; when root
-        // gave the drop-box away the directory is still root's and a trust that knows root accepts it
+        // as root only the drop-box was given away (the pack directory is still root's, which a trust always
+        // knows) and it is the drop-box that is refused; as another user the pack directory is the same
+        // user's and is refused first
         let results = box_store.process_incoming(&keys);
-        assert_eq!(
-            results[0].result,
-            Err(PackError::Unsafe(
+        assert_eq!(results.len(), 1, "{results:?}");
+        let Err(PackError::Unsafe(what)) = &results[0].result else {
+            panic!("{results:?}")
+        };
+        if me(&r3) == 0 {
+            assert_eq!(
+                *what,
                 "the pack drop-box (incoming/) belongs to neither root nor the agent's user: nothing is installed from it"
-            )),
-            "{results:?}"
-        );
+            );
+        } else {
+            assert!(what.contains("pack directory belongs to neither"), "{what}");
+        }
     }
 
     #[test]

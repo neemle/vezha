@@ -189,7 +189,11 @@ fn is_link_refusal(_e: &std::io::Error) -> bool {
 }
 
 /// A regular file (not a link, not a pipe) of at most `max` bytes, read whole.
-fn read_regular(path: &Path, max: u64, trust: Trust) -> Result<Vec<u8>, PackError> {
+pub(in crate::adapters::declarative) fn read_regular(
+    path: &Path,
+    max: u64,
+    trust: Trust,
+) -> Result<Vec<u8>, PackError> {
     // The type is judged on the OPEN file (fstat), not on a path that can change between a check and the
     // open (VEZHA-208 S3 QA F-6): on Unix the open does not follow a link (`O_NOFOLLOW`) and does not
     // block on a FIFO swapped in at that name (`O_NONBLOCK`), which would hold the loader for ever.

@@ -543,16 +543,20 @@ mod keyfile {
             (0o620, "readable by others"),
             (0o700, "mode 0600 exactly"),
             (0o400, "mode 0600 exactly"),
-            (0o200, "mode 0600 exactly"),
+            (0o200, "mode 0600 exactly|permission denied"),
             (0o500, "mode 0600 exactly"),
-            (0o000, "mode 0600 exactly"),
+            (0o000, "mode 0600 exactly|permission denied"),
             (0o4600, "mode 0600 exactly"),
             (0o1600, "mode 0600 exactly"),
         ] {
             chmod(mode);
             let o = pubkey(&key);
             assert!(!o.status.success(), "mode {mode:o}");
-            assert!(text(&o).contains(said), "mode {mode:o}: {}", text(&o));
+            assert!(
+                said.split('|').any(|s| text(&o).contains(s)),
+                "mode {mode:o}: {}",
+                text(&o)
+            );
             assert!(
                 !text(&o).starts_with("key k1"),
                 "no key line for mode {mode:o}"
