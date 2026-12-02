@@ -445,7 +445,8 @@ pub fn load_with(
             Ok(config) => {
                 // the discovery looks at the hints of every definition: parse the rest of the catalog now
                 for (id, _) in catalog::BUILTIN {
-                    if out.origins.get(*id) == Some(&Origin::Builtin) && !definitions.contains_key(*id)
+                    if out.origins.get(*id) == Some(&Origin::Builtin)
+                        && !definitions.contains_key(*id)
                     {
                         match catalog::parse_one(id) {
                             Ok(def) => {
