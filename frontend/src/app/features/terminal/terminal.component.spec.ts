@@ -6,6 +6,13 @@ import { TerminalComponent } from './terminal.component';
 import { ServerService } from '../../core/api/server.service';
 import { WebSocketService } from '../../core/services/websocket.service';
 import { of, throwError } from 'rxjs';
+import { made } from '../../core/testing/fake-xterm.testing';
+
+// One shared fake for every spec that mounts an xterm view (see the helper: isolate:false). This
+// spec used the real xterm, so when it ran first in a worker it bound the REAL Terminal into
+// TerminalComponent and terminal.reconnect.spec.ts then saw no terminal of its own fake.
+vi.mock('@xterm/xterm', async () => (await import('../../core/testing/fake-xterm.testing')).fakeXtermModule);
+vi.mock('@xterm/addon-fit', async () => (await import('../../core/testing/fake-xterm.testing')).fakeFitAddonModule);
 
 describe('TerminalComponent', () => {
   let component: TerminalComponent;
@@ -41,6 +48,7 @@ describe('TerminalComponent', () => {
   });
 
   beforeEach(async () => {
+    made.terminals.length = 0;
     serverServiceSpy = { getById: vi.fn() };
     webSocketServiceSpy = {
       connect: vi.fn(),
