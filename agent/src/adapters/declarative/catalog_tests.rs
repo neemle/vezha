@@ -873,8 +873,13 @@ fn the_whole_catalog_is_known_and_disabled_with_no_table_of_the_operator() {
     );
     assert_eq!(loaded.origins.len(), 18);
     assert!(loaded.origins.values().all(|o| *o == Origin::Builtin));
+    assert_eq!(
+        loaded.parsed, 0,
+        "an agent with no table parses none of the catalog (its text sits in the binary)"
+    );
     assert!(registry.enabled().is_empty(), "nothing runs by itself");
-    // and a table that names a catalog definition without enabling it registers it switched off
+    // and a table that names a catalog definition without enabling it registers it switched off, and only
+    // that definition is parsed
     store.put(
         "agent.toml",
         "[collectors.cache]\ndefinition = \"redis\"\ntarget = \"http://127.0.0.1:9\"\n",
@@ -883,7 +888,13 @@ fn the_whole_catalog_is_known_and_disabled_with_no_table_of_the_operator() {
     let loaded = loader::register(&registry, &store);
     assert!(loaded.rejected.is_empty(), "{:?}", loaded.rejected);
     assert_eq!(loaded.collectors.len(), 1);
+    assert_eq!(loaded.parsed, 1);
     assert!(registry.enabled().is_empty(), "enabled defaults to false");
+    // the discovery reads the hints of every definition: it parses the rest
+    store.put("agent.toml", "[discovery]\nenabled = false\n");
+    let loaded = loader::load(&store);
+    assert_eq!(loaded.parsed, 18);
+    assert!(loaded.discovery.is_some() && loaded.rejected.is_empty());
 }
 
 #[test]
@@ -950,24 +961,38 @@ fn s3_probe_footprint() {
             .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
             .unwrap_or(0)
     };
-    let store = DirStore::new();
-    store.put(
-        "agent.toml",
-        "server_id = \"s\"\nendpoint = \"https://e.test\"\n",
-    );
     let text_bytes: usize = BUILTIN.iter().map(|(_, t)| t.len()).sum();
-    let before = rss();
-    let started = Instant::now();
-    let runs = 200;
-    for _ in 0..runs {
-        let loaded = loader::load(&store);
-        assert_eq!(loaded.origins.len(), 18);
+    // two configurations: the default agent (no table: the catalog is not parsed) and one with a [discovery]
+    // table (all 18 definitions are parsed for their hints). Three phases of growing length each: a leak shows
+    // as an RSS that keeps growing with the number of loads, a heap high-water mark as one that stops.
+    for (label, agent_toml) in [
+        (
+            "no table",
+            "server_id = \"s\"\nendpoint = \"https://e.test\"\n",
+        ),
+        (
+            "a [discovery] table (parses the catalog)",
+            "[discovery]\nenabled = false\n",
+        ),
+    ] {
+        let store = DirStore::new();
+        store.put("agent.toml", agent_toml);
+        let before = rss();
+        let mut done = 0u32;
+        for runs in [100u32, 300, 600] {
+            let started = Instant::now();
+            for _ in 0..runs {
+                let loaded = loader::load(&store);
+                assert_eq!(loaded.origins.len(), 18);
+            }
+            done += runs;
+            let per_load = started.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
+            println!(
+                "S3-FOOTPRINT loader::load, {label}: {per_load:.3} ms per load (debug build), {done} loads so far, catalog text {text_bytes} bytes, rss {before} -> {} kB",
+                rss()
+            );
+        }
     }
-    let per_load = started.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
-    println!(
-        "S3-FOOTPRINT loader::load with the 18-definition catalog and no table: {per_load:.3} ms per load (debug build), catalog text {text_bytes} bytes, rss {before} -> {} kB",
-        rss()
-    );
     // the discovery on this machine's own /proc, with and without the engine's socket
     let defs = catalog::definitions().0;
     for (label, docker) in [

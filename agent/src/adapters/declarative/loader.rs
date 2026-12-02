@@ -83,6 +83,9 @@ pub struct Loaded {
     /// The local discovery, when the operator has a `[discovery]` table: the collector and whether the
     /// table switches it on.
     pub discovery: Option<(Arc<DiscoveryCollector>, bool)>,
+    /// How many definitions were parsed in all: the operator's own files, the pack's, and the built-in
+    /// ones that a table or the discovery asked for (an agent with no table parses none of the catalog).
+    pub parsed: usize,
 }
 
 /// Read a text file of at most `max` bytes (a regular file, not a link).
@@ -258,18 +261,11 @@ pub fn load_with(
         }
     }
 
-    // 1c. the built-in catalog: known, never started
-    let (builtin, bad) = catalog::definitions();
-    for (id, reason) in bad {
-        out.rejected.push(Rejection {
-            subject: format!("catalog/{id}"),
-            reason,
-        });
-    }
-    for def in builtin {
-        if !definitions.contains_key(&def.id) {
-            out.origins.insert(def.id.clone(), Origin::Builtin);
-            definitions.insert(def.id.clone(), Arc::new(def));
+    // 1c. the built-in catalog: known by id, never started, and PARSED only when something asks for a
+    // definition (an operator's table, the discovery): an agent with no table parses none of it
+    for (id, _) in catalog::BUILTIN {
+        if !definitions.contains_key(*id) {
+            out.origins.insert((*id).to_string(), Origin::Builtin);
         }
     }
 
@@ -382,7 +378,27 @@ pub fn load_with(
             }
         };
         let definition_id = binding.definition.clone().unwrap_or_else(|| id.clone());
-        let Some(definition) = definitions.get(&definition_id) else {
+        let found = match definitions.get(&definition_id) {
+            Some(d) => Some(Arc::clone(d)),
+            None if out.origins.get(&definition_id) == Some(&Origin::Builtin) => {
+                match catalog::parse_one(&definition_id) {
+                    Ok(def) => {
+                        let def = Arc::new(def);
+                        definitions.insert(definition_id.clone(), Arc::clone(&def));
+                        Some(def)
+                    }
+                    Err(reason) => {
+                        out.rejected.push(Rejection {
+                            subject,
+                            reason: format!("the built-in definition does not load: {reason}"),
+                        });
+                        continue;
+                    }
+                }
+            }
+            None => None,
+        };
+        let Some(definition) = found else {
             out.rejected.push(Rejection {
                 subject,
                 reason: format!(
@@ -397,7 +413,7 @@ pub fn load_with(
             continue;
         };
         let enabled = binding.enabled;
-        let built = Plan::new(&id, Arc::clone(definition), binding).and_then(|plan| {
+        let built = Plan::new(&id, Arc::clone(&definition), binding).and_then(|plan| {
             let budget = plan.series_budget + OWN_POINTS;
             if enabled && enabled_budget + budget > TOTAL_BUDGET_CAP {
                 return Err(
@@ -427,6 +443,21 @@ pub fn load_with(
             .and_then(|c| c.validate().map(|()| c))
         {
             Ok(config) => {
+                // the discovery looks at the hints of every definition: parse the rest of the catalog now
+                for (id, _) in catalog::BUILTIN {
+                    if out.origins.get(*id) == Some(&Origin::Builtin) && !definitions.contains_key(*id)
+                    {
+                        match catalog::parse_one(id) {
+                            Ok(def) => {
+                                definitions.insert((*id).to_string(), Arc::new(def));
+                            }
+                            Err(reason) => out.rejected.push(Rejection {
+                                subject: format!("catalog/{id}"),
+                                reason,
+                            }),
+                        }
+                    }
+                }
                 let hinted: Vec<Definition> = definitions
                     .values()
                     .filter(|d| d.discovery.is_some())
@@ -443,6 +474,7 @@ pub fn load_with(
             Err(reason) => out.rejected.push(Rejection { subject, reason }),
         }
     }
+    out.parsed = definitions.len();
     out
 }
 

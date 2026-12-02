@@ -46,6 +46,19 @@ pub const BUILTIN: &[(&str, &str)] = builtin![
     "traefik",
 ];
 
+/// One built-in definition, parsed (the loader parses a definition when a table or the discovery asks).
+pub fn parse_one(id: &str) -> Result<Definition, String> {
+    let (_, text) = BUILTIN
+        .iter()
+        .find(|(i, _)| *i == id)
+        .ok_or_else(|| "not a built-in definition".to_string())?;
+    match Definition::from_toml(text) {
+        Ok(def) if def.id == id => Ok(def),
+        Ok(_) => Err("the id is not the file name".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// The built-in definitions, parsed. A text that does not parse is a defect of the build (a test fails on
 /// it); at run time it is skipped and named in the second list, never fatal.
 pub fn definitions() -> (Vec<Definition>, Vec<(&'static str, String)>) {
