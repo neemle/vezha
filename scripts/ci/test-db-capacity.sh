@@ -9,7 +9,7 @@
 # The server is the pinned pg.lite of start-postgres.sh (the image is read from that file) started with
 # `-c max_connections=CAP` on 127.0.0.1:${PG_CAP_PORT:-54331}, stopped on exit. Without Docker (or to use
 # a server you started yourself) set VEZHA_LOWCAP_DATABASE_URL to the admin URL of a server whose
-# max_connections is below 100; the script then starts and stops nothing. Needs bash, cargo (the pinned
+# max_connections is below 200; the script then starts and stops nothing. Needs bash, cargo (the pinned
 # toolchain), psql (optional: without it the leftover-database check is skipped with a notice). Not part
 # of the CI workflow (it needs a second Postgres); run it when the harness or the gate changes.
 # Exit 0 when every check holds.

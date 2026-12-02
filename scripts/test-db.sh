@@ -116,14 +116,14 @@ case "$1" in
           exit 1
         fi
         echo "Creating ${CONTAINER} from ${IMAGE} ..."
-        # `-c max_connections=100` is passed to postgres: the DB tier peaks at about 60 connections and
-        # needs at least 100 (VEZHA-238; the harness refuses a server below it). It is Postgres's
-        # default too, but a run must not depend on a default. A container made by an older version
-        # of this script has the default (100) and needs no change.
+        # `-c max_connections=200` is passed to postgres: the DB tier needs at least 200 since the
+        # repositories' pools (VEZHA-238 sized it at 100; VEZHA-35 PG2c-1b measured the peak, see
+        # rust-backend/TESTING.md; the harness refuses a server below it). A container made by an
+        # older version of this script has 100 and is too small: remove it and run the script again.
         docker run -d --name "$CONTAINER" \
           -p "${HOST_ADDR}:${PORT}:5432" \
           -e POSTGRES_HOST_AUTH_METHOD=trust \
-          "$IMAGE" -c max_connections=100 >/dev/null
+          "$IMAGE" -c max_connections=200 >/dev/null
         ;;
       running)
         echo "${CONTAINER} is already running."
