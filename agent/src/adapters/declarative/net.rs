@@ -210,7 +210,10 @@ pub fn get(req: &Request) -> Result<Response, NetError> {
             .await
             .map_err(|_| NetError("timeout"))?
             .map_err(|e| classify(&e))?;
-        if response.content_length().is_some_and(|n| n > max as u64) {
+        // a size bound is for a body that is read: a check that stops after the headers (the expiry probe,
+        // the status probe) must not fail on the length of a page it never downloads (VEZHA-208 S3 QA F-8:
+        // `probe_tls` was down on every site whose front page is over 1 KiB)
+        if read_body && response.content_length().is_some_and(|n| n > max as u64) {
             return Err(NetError("too_large"));
         }
         let status = response.status().as_u16();

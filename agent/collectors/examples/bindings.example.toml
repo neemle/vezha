@@ -1,16 +1,21 @@
-# Example of the operator's side (VEZHA-208 S2): the [collectors.<id>] tables that turn the example
-# definitions of this directory into collectors. They go into agent.toml, or into a file of the
-# conf.d/ directory next to it (conf.d/collectors.toml), and the definitions go into the collectors/
-# directory next to agent.toml. NOTHING IN THIS DIRECTORY IS LOADED BY DEFAULT: the agent reads only
-# its own configuration directory, and only the tables with `enabled = true` run.
+# Example of the operator's side (VEZHA-208 S2, reworked in S3): the [collectors.<id>] tables that turn
+# definitions of the built-in catalog (agent/collectors/catalog/, compiled into the agent; the catalog's
+# list is in rust-backend/TESTING.md, "VEZHA-208 S3") into collectors. They go into agent.toml, or into a
+# file of the conf.d/ directory next to it (conf.d/collectors.toml).
+#
+# EVERY TABLE HERE IS DISABLED (`enabled = false`) AND ITS TARGET IS THIS MACHINE'S OWN LOOPBACK.
+# NOTHING IN THIS DIRECTORY IS LOADED BY DEFAULT: the agent reads only its own configuration directory, and
+# only the tables with `enabled = true` run. To use a table: copy it, point `target` at YOUR service,
+# change `enabled` to true, restart the agent. (The discovery of S3 writes suggestions.toml next to
+# agent.toml with the tables worth trying on THIS host; it never enables one either.)
 #
 # This file is the ONLY place a target, an address, a file or a credential file comes from. A definition
-# cannot carry one, and neither the cloud nor a command can set one.
+# cannot carry one, a signed pack cannot carry one, and neither the cloud nor a command can set one.
 
 # A Prometheus exporter on this machine (the generic process and runtime metrics).
 [collectors.billing_api]
 definition = "prometheus"
-enabled = true
+enabled = false
 target = "http://127.0.0.1:9102/metrics"
 interval_secs = 15                      # optional: overrides the definition's numbers
 # A token, when the exporter wants one: the PATH of a file that holds it, never the token itself.
@@ -18,19 +23,19 @@ interval_secs = 15                      # optional: overrides the definition's n
 # but to this target, and not sent over plain http to a host that is not this machine.
 # auth = { kind = "bearer", token_file = "/etc/vezha/secrets/billing_api.token" }
 
-# nginx, through the nginx project's Prometheus exporter (see nginx.toml for why).
+# nginx, through the nginx project's Prometheus exporter (see the header of nginx.toml for why).
 [collectors.nginx_main]
 definition = "nginx"
-enabled = true
+enabled = false
 target = "http://127.0.0.1:9113"        # a bare origin: the definition's default path /metrics is added
 
-# HTTP checks of three sites. `name` is the value of the `target` label of the points.
+# HTTP checks of three local services. `name` is the value of the `target` label of the points.
 [collectors.site_checks]
 definition = "probe_http"
-enabled = true
+enabled = false
 series_budget = 20                      # 3 targets x 3 metrics = 9 points, plus the 3 of the collector
 targets = [
-  { name = "home", address = "https://www.example.com/", expect_status = ["200-299"] },
+  { name = "home", address = "http://127.0.0.1:8080/", expect_status = ["200-299"] },
   { name = "api_health", address = "http://127.0.0.1:8080/health", expect_body = "\"status\":\\s*\"ok\"" },
   { name = "legacy", address = "http://127.0.0.1:8081/", expect_status = ["200", "301-302"] },
 ]
@@ -38,8 +43,15 @@ targets = [
 # TCP checks of two services.
 [collectors.service_ports]
 definition = "probe_tcp"
-enabled = true
+enabled = false
 targets = [
   { name = "postgres", address = "127.0.0.1:5432" },
   { name = "redis", address = "127.0.0.1:6379" },
 ]
+
+# The local discovery (S3): reads the host's listening sockets (and, if there is a Docker socket, the
+# containers' images) and writes suggestions.toml next to agent.toml. Off by default. It scans nothing
+# outside this machine, never sets a target or a credential, and never enables a collector.
+[discovery]
+enabled = false
+interval_secs = 300                     # 60..=86400

@@ -30,15 +30,19 @@
 //! and delays no other collector (the scheduler's timeouts); invalid configuration is rejected, never
 //! fatal.
 
+pub mod atomic;
 pub mod binding;
+pub mod catalog;
 pub mod collector;
 pub mod definition;
+pub mod discovery;
 pub mod emit;
 pub mod jsonpath;
 pub mod loader;
 pub mod naming;
 pub mod net;
 pub mod openmetrics;
+pub mod pack;
 pub mod pattern;
 pub mod sources;
 
@@ -47,7 +51,11 @@ pub use loader::register;
 #[cfg(test)]
 mod binding_tests;
 #[cfg(test)]
+mod catalog_tests;
+#[cfg(test)]
 mod definition_tests;
+#[cfg(test)]
+mod discovery_tests;
 #[cfg(test)]
 mod examples_tests;
 #[cfg(test)]
@@ -59,9 +67,21 @@ mod loader_tests;
 #[cfg(test)]
 mod log_tests;
 #[cfg(test)]
+mod pack_fuzz_tests;
+#[cfg(test)]
+mod pack_tests;
+#[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
+mod qa_s3_tests;
+#[cfg(test)]
 mod qa_tests;
+#[cfg(test)]
+mod s3_tests;
+#[cfg(test)]
+mod s3b_tests;
+#[cfg(test)]
+mod s3bqa_tests;
 #[cfg(test)]
 mod scrape_tests;
 #[cfg(test)]

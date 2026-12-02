@@ -45,6 +45,61 @@ pub fn valid_label_name(s: &str) -> bool {
         && chars.all(|c| matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9' | '_'))
 }
 
+/// Words that mark a name as the carrier of a credential or of a request header. A label (or the name
+/// in the path that gives a label) that contains one is refused in a definition (VEZHA-208 S2 QA F-12,
+/// decided in S3): a target that echoes the headers it was sent (an `Authorization`, a cookie) into the
+/// labels of a metric would put the operator's token into the metric store, and an allow-list of labels
+/// must not be able to ask for it. Compared on the lower-cased name with `-` and `.` read as `_`.
+const SECRET_NAME_WORDS: &[&str] = &[
+    "authoriz",
+    "authenticat",
+    "cookie",
+    "token",
+    "secret",
+    "passw",
+    "passwd",
+    "credential",
+    "apikey",
+    "api_key",
+    "bearer",
+    "private_key",
+    "session_id",
+    "sessionid",
+    "jwt",
+    "signature",
+    "x_csrf",
+    "x_auth",
+    "x_api",
+];
+
+/// Prefixes of a name that is a request or response header as a metric label.
+const HEADER_NAME_PREFIXES: &[&str] = &[
+    "header",
+    "headers",
+    "http_header",
+    "http_headers",
+    "req_header",
+    "request_header",
+    "response_header",
+    "hdr",
+];
+
+/// True for a label name (or a path segment) that a definition may not select because it names a
+/// credential or a header (see [`SECRET_NAME_WORDS`]).
+pub fn is_secret_or_header_name(name: &str) -> bool {
+    let n: String = name
+        .chars()
+        .map(|c| match c {
+            '-' | '.' => '_',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect();
+    SECRET_NAME_WORDS.iter().any(|w| n.contains(w))
+        || HEADER_NAME_PREFIXES
+            .iter()
+            .any(|p| n == *p || n.starts_with(&format!("{p}_")))
+}
+
 /// The metric key of a definition's metric: `app.<definition id>.<name>`.
 pub fn metric_key(definition_id: &str, name: &str) -> String {
     format!("app.{definition_id}.{name}")

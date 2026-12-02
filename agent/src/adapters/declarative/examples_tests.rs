@@ -13,10 +13,10 @@ use crate::ports::collector::{CollectCtx, Platform};
 use crate::ports::config::ConfigStore;
 use crate::ports::registry::CollectorRegistry;
 
-const PROMETHEUS: &str = include_str!("../../../collectors/examples/prometheus.toml");
-const NGINX: &str = include_str!("../../../collectors/examples/nginx.toml");
-const PROBE_HTTP: &str = include_str!("../../../collectors/examples/probe_http.toml");
-const PROBE_TCP: &str = include_str!("../../../collectors/examples/probe_tcp.toml");
+const PROMETHEUS: &str = include_str!("../../../collectors/catalog/prometheus.toml");
+const NGINX: &str = include_str!("../../../collectors/catalog/nginx.toml");
+const PROBE_HTTP: &str = include_str!("../../../collectors/catalog/probe_http.toml");
+const PROBE_TCP: &str = include_str!("../../../collectors/catalog/probe_tcp.toml");
 const BINDINGS: &str = include_str!("../../../collectors/examples/bindings.example.toml");
 
 #[test]
@@ -142,15 +142,18 @@ fn store_with_examples(
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
-    put("collectors/prometheus.toml", PROMETHEUS);
-    put("collectors/nginx.toml", NGINX);
-    put("collectors/probe_http.toml", PROBE_HTTP);
-    put("collectors/probe_tcp.toml", PROBE_TCP);
-    let bindings = BINDINGS
+    // (S3) the definitions are the built-in catalog's: no file of collectors/ is needed, and the tables
+    // ship `enabled = false` (F-17): the test switches the four collector tables on, not the discovery
+    let (head, _discovery) = BINDINGS.split_once("# The local discovery (S3)").unwrap();
+    let bindings = head
+        .replace("enabled = false", "enabled = true")
         .replace("http://127.0.0.1:9102/metrics", &prom.url("/metrics"))
         .replace("http://127.0.0.1:9113", &format!("http://{}", nginx.addr))
-        .replace("https://www.example.com/", &web.url("/"))
         .replace("http://127.0.0.1:8080/health", &web.url("/health"))
+        .replace(
+            "\"http://127.0.0.1:8080/\"",
+            &format!("\"{}\"", web.url("/")),
+        )
         .replace("http://127.0.0.1:8081/", &web.url("/legacy"))
         .replace("127.0.0.1:5432", &tcp.to_string())
         .replace("127.0.0.1:6379", "127.0.0.1:1");

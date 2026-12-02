@@ -1,0 +1,63 @@
+# Built-in catalog definition (VEZHA-208 S3): the days left on the TLS certificate of a list of HTTPS addresses.
+#
+# Source (public documentation): the X.509 certificate profile, RFC 5280 (`notAfter`)
+#   https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5
+# The certificate the server presents is MEASURED and not trusted (an expired or self-signed one is
+# reported, not refused). It reads the certificate of an HTTPS endpoint; STARTTLS services (SMTP, IMAP) are
+# not reachable in engine v1.
+#
+# The addresses are the operator's [collectors.<id>] table (`definition = "probe_tls"`, `targets = [{ name =
+# "...", address = "https://host:port/" }]`); a definition never names a host. Every point carries the
+# label `target` = the name the operator gave the target.
+
+schema = 1
+id = "probe_tls"
+name = "TLS certificate expiry"
+category = "synthetic monitoring"
+interval_secs = 3600
+timeout_secs = 10
+series_budget = 96   # 3 metrics x the probe's 32 targets
+
+[source]
+kind = "probe"
+check = "tls"
+
+[metrics.reachable]
+unit = "boolean"
+expr = "up"
+description = "1 when a certificate was read from the server's HTTPS answer and its expiry could be computed (the connection, the handshake and a response happened; the HTTP status is not judged)."
+
+[metrics.handshake_ms]
+unit = "ms"
+expr = "latency_ms"
+description = "Milliseconds of the whole exchange: the connection, the TLS handshake and the response headers (the name is the key's, kept for the frontend: it is not the handshake alone)."
+
+[metrics.days_until_expiry]
+unit = "days"
+expr = "days_until_expiry"
+description = "Days until the certificate's notAfter (negative when it has expired)."
+
+[[hints.charts]]
+id = "expiry"
+title = "Days until certificate expiry"
+metrics = ["days_until_expiry"]
+unit = "days"
+style = "line"
+
+[[hints.alerts]]
+id = "expires_soon"
+metric = "days_until_expiry"
+op = "lt"
+threshold = 14
+for_secs = 0
+severity = "warning"
+summary = "A TLS certificate expires in less than 14 days."
+
+[[hints.alerts]]
+id = "expires_very_soon"
+metric = "days_until_expiry"
+op = "lt"
+threshold = 3
+for_secs = 0
+severity = "critical"
+summary = "A TLS certificate expires in less than 3 days."

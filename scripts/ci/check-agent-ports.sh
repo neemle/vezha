@@ -316,6 +316,25 @@ while IFS= read -r f; do
   fi
 done < <(grep -rlw --include='*.rs' declarative "$src" 2>/dev/null | sort || true)
 
+# 3h. (VEZHA-208 S3) a signed definition pack, the built-in catalog and the local discovery can never enable a collector: in the production text
+# of adapters/declarative only loader.rs names `set_enabled` (the one place that switches on what an operator's `[collectors.<id>]` table
+# says is enabled), and the files of adapters/declarative/{pack,catalog,discovery}/ name neither `CollectorRegistry` nor the registry's module
+# at all. A pack and a discovery answer are data for the loader; a file of those directories that could reach the registry could turn a
+# definition or a suggestion into a running collector. (The test files are exempt: they build registries to test the loader.)
+while IFS= read -r f; do
+  case "${f##*/}" in tests.rs | *_tests.rs | testkit.rs) continue ;; esac
+  rel=${f#"$root"/}
+  text=$(code_of "$f" | flat)
+  case "$f" in
+    "$src/adapters/declarative/loader.rs") ;;
+    *) has '(^|[^A-Za-z_0-9])set_enabled([^A-Za-z_0-9]|$)' "$text" && report "$rel names set_enabled (rule 3h: only the loader of the declarative engine switches a collector on; a pack, the catalog and the discovery enable nothing)" ;;
+  esac
+  case "$f" in
+    "$src/adapters/declarative/pack/"* | "$src/adapters/declarative/catalog/"* | "$src/adapters/declarative/discovery/"*)
+      has '(^|[^A-Za-z_0-9])CollectorRegistry([^A-Za-z_0-9]|$)|crate::ports::registry|ports::registry' "$text" && report "$rel names the collector registry (rule 3h: a pack, the catalog and the discovery cannot reach the registry that enables collectors)" ;;
+  esac
+done < <(find -L "$src/adapters/declarative" \( -type f -o -type l \) -name '*.rs' | sort)
+
 # 4. grpc/stream.rs
 stream="$src/grpc/stream.rs"
 srel=agent/src/grpc/stream.rs

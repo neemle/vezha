@@ -93,6 +93,45 @@ pub fn check_definition_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The files a definition from OUTSIDE (a signed pack, S3) may name: an ALLOWLIST (S2 QA F-5: a denylist of
+/// kernel files had already been found short once). It is the rule above AND a path under one of these
+/// prefixes, which are the places a monitoring definition reads. `/proc/net` is there with its
+/// per-protocol tables; `/proc/<pid>` and the debug and firmware parts are not, nor is anything else.
+const PACK_ALLOWED: [&str; 19] = [
+    "/proc/stat",
+    "/proc/meminfo",
+    "/proc/loadavg",
+    "/proc/uptime",
+    "/proc/vmstat",
+    "/proc/diskstats",
+    "/proc/pressure/",
+    "/proc/net/",
+    "/proc/sys/vm/",
+    "/proc/sys/fs/",
+    "/proc/sys/net/",
+    "/proc/interrupts",
+    "/proc/softirqs",
+    "/proc/swaps",
+    "/sys/class/net/",
+    "/sys/class/hwmon/",
+    "/sys/class/thermal/",
+    "/sys/class/power_supply/",
+    "/sys/devices/system/",
+];
+
+/// The rule for a path named by a definition of a pack: [`check_definition_path`] and the allowlist.
+pub fn check_pack_path(path: &str) -> Result<(), String> {
+    check_definition_path(path)?;
+    if PACK_ALLOWED
+        .iter()
+        .any(|p| path == p.trim_end_matches('/') || (p.ends_with('/') && path.starts_with(p)))
+        || path.starts_with("/sys/block/")
+    {
+        return Ok(());
+    }
+    Err("a definition from a pack may name only the files of the allowlist (host counters under /proc and /sys)".into())
+}
+
 /// The path a definition's file really has (after symbolic links) must still be under `/proc/` or
 /// `/sys/`: a link there that leads elsewhere does not turn the file into any other.
 pub fn real_path_allowed(real: &str) -> bool {
