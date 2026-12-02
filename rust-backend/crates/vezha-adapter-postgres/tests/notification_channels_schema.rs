@@ -619,7 +619,9 @@ fn the_s7b2_baseline_is_the_baseline_minus_exactly_the_s7d_1_block() {
 fn the_s7d1_down_script_is_one_transaction_that_drops_only_the_two_indexes_s7d1_added() {
     assert!(DOWN3_SQL.contains("\nBEGIN;") && DOWN3_SQL.trim_end().ends_with("COMMIT;"));
     assert!(DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_cluster_id;"));
-    assert!(DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_channel_cluster;"));
+    assert!(
+        DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_channel_cluster;")
+    );
     let statements: String = DOWN3_SQL
         .lines()
         .filter(|line| !line.trim_start().starts_with("--"))
@@ -702,11 +704,11 @@ async fn the_s7d1_migration_adds_one_index_is_idempotent_goes_down_and_touches_n
         "{added:?}"
     );
     assert!(
-        added
-            .iter()
-            .any(|l| l.contains("idx_notification_deliveries_channel_cluster")
+        added.iter().any(
+            |l| l.contains("idx_notification_deliveries_channel_cluster")
                 && l.contains("(channel_id, cluster_id, id DESC)")
-                && l.contains("WHERE (cluster_id IS NOT NULL)")),
+                && l.contains("WHERE (cluster_id IS NOT NULL)")
+        ),
         "{added:?}"
     );
     assert_eq!(s7b2_shape.lines().count() + 2, s7d1_shape.lines().count());

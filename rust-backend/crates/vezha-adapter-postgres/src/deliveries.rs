@@ -396,18 +396,14 @@ fn cluster_page_query(
             notification_deliveries::cluster_id.asc(),
             notification_deliveries::id.desc(),
         )),
-        LogCursor::Before(id) => query
-            .filter(notification_deliveries::id.lt(id))
-            .order((
-                notification_deliveries::cluster_id.asc(),
-                notification_deliveries::id.desc(),
-            )),
-        LogCursor::After(id) => query
-            .filter(notification_deliveries::id.gt(id))
-            .order((
-                notification_deliveries::cluster_id.desc(),
-                notification_deliveries::id.asc(),
-            )),
+        LogCursor::Before(id) => query.filter(notification_deliveries::id.lt(id)).order((
+            notification_deliveries::cluster_id.asc(),
+            notification_deliveries::id.desc(),
+        )),
+        LogCursor::After(id) => query.filter(notification_deliveries::id.gt(id)).order((
+            notification_deliveries::cluster_id.desc(),
+            notification_deliveries::id.asc(),
+        )),
     }
     .limit(limit)
 }
