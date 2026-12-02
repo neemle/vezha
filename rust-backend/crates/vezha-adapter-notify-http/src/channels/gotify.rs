@@ -12,7 +12,7 @@ use vezha_application::{ChannelConfig, ChannelError, NotificationMessage, Severi
 
 use super::{Ctx, Spec, join_path, post_json};
 use crate::client::HttpRequest;
-use crate::config::{token, url};
+use crate::config::{plain_url, token};
 use crate::ssrf::HttpPolicy;
 use crate::text::{clean, one_line, severity_tag, truncate_chars, usable_labels, usable_links};
 
@@ -27,8 +27,12 @@ impl Spec for Gotify {
         &["app_token"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["server"]
+    }
+
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
-        url(config, "server", policy)?;
+        plain_url(config, "server", policy)?;
         token(config, "app_token", 8, 128)?;
         Ok(())
     }
@@ -65,7 +69,7 @@ impl Spec for Gotify {
             "priority": priority,
             "extras": { "client::display": { "contentType": "text/plain" } },
         });
-        let target = join_path(&url(config, "server", ctx.policy)?, &["message"])?;
+        let target = join_path(&plain_url(config, "server", ctx.policy)?, &["message"])?;
         let key = token(config, "app_token", 8, 128)?.to_string();
         Ok(post_json(target, vec![("X-Gotify-Key", key)], &payload))
     }

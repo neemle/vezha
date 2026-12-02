@@ -449,6 +449,25 @@ fn check_shape(config: &ChannelConfig) -> Result<(), ChannelServiceError> {
     Ok(())
 }
 
+/// QA (S7b-2, F-1, the mass-assignment hole): every name of `config` is one the KIND declares, secret or plain
+/// ([`NotificationChannel::secret_fields`], [`NotificationChannel::plain_fields`]). A name the kind does not know used to be kept as
+/// plain config, stored unsealed and shown back by GET: a token sent under a misspelt name (`api_key` for a kind whose secret is
+/// `access_token`) would have been stored in clear. Called after [`check_shape`], so the name is a plain word of at most 64 characters:
+/// the refusal names it (never a value).
+fn check_known_fields(
+    channel: &dyn NotificationChannel,
+    config: &ChannelConfig,
+) -> Result<(), ChannelServiceError> {
+    let (secret, plain) = (channel.secret_fields(), channel.plain_fields());
+    match config
+        .names()
+        .find(|name| !secret.contains(name) && !plain.contains(name))
+    {
+        Some(name) => Err(invalid(format!("config.{name}: unknown field"))),
+        None => Ok(()),
+    }
+}
+
 fn check_retry(retry: RetryPolicy) -> Result<(), ChannelServiceError> {
     if retry.is_valid() {
         Ok(())
@@ -559,6 +578,7 @@ impl ChannelService {
         let display_name = clean_name(cmd.display_name)?;
         check_retry(cmd.retry)?;
         check_shape(&cmd.config)?;
+        check_known_fields(channel.as_ref(), &cmd.config)?;
         let mut config = ChannelConfig::new();
         for name in cmd.config.names() {
             let value = cmd.config.get(name).unwrap_or_default();
@@ -604,6 +624,7 @@ impl ChannelService {
         let display_name = clean_name(cmd.display_name)?;
         check_retry(cmd.retry)?;
         check_shape(&cmd.config)?;
+        check_known_fields(channel.as_ref(), &cmd.config)?;
         let secrets = channel.secret_fields();
         let mut config = ChannelConfig::new();
         // the secrets this update keeps (placeholder or left out) and does not replace

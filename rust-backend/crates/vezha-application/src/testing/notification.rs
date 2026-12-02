@@ -89,6 +89,10 @@ impl NotificationChannel for RecordingChannel {
         self.secrets
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        self.plain_required
+    }
+
     fn validate_config(&self, config: &ChannelConfig) -> Result<(), ChannelError> {
         for name in self.required.iter().chain(self.plain_required) {
             match config.get(name) {

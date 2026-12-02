@@ -151,6 +151,38 @@ pub(crate) fn opt_url(
     Ok(Some(url))
 }
 
+/// The required URL field `name` that is NOT a secret (the address of a self-hosted server: Matrix `homeserver`, ntfy and Gotify `server`),
+/// under the address rules of `policy` and with NO query and NO fragment (VEZHA-208 S7b-2 QA, F-2). Such a field is stored UNSEALED and
+/// shown back by GET; a token pasted into its query (`https://gotify.example/message?token=...`, the form the servers' own documentation
+/// shows) would be stored in clear, and the channel never sends it (the path is rebuilt from the base). The token has its own secret field.
+pub(crate) fn plain_url(
+    config: &ChannelConfig,
+    name: &str,
+    policy: &HttpPolicy,
+) -> Result<Url, ChannelError> {
+    match opt_plain_url(config, name, policy)? {
+        Some(value) => Ok(value),
+        None => Err(ChannelError::invalid_config(format!("{name} is required"))),
+    }
+}
+
+/// The optional URL field `name` that is not a secret: see [`plain_url`].
+pub(crate) fn opt_plain_url(
+    config: &ChannelConfig,
+    name: &str,
+    policy: &HttpPolicy,
+) -> Result<Option<Url>, ChannelError> {
+    let Some(value) = opt_url(config, name, policy)? else {
+        return Ok(None);
+    };
+    if value.query().is_some() || value.fragment().is_some() {
+        return Err(ChannelError::invalid_config(format!(
+            "{name} must not hold a query or a fragment (a token goes in its own secret field)"
+        )));
+    }
+    Ok(Some(value))
+}
+
 /// The field `name` as one of `allowed` (compared as given, lowercase), or `default` when it is absent.
 pub(crate) fn one_of<'a>(
     config: &'a ChannelConfig,

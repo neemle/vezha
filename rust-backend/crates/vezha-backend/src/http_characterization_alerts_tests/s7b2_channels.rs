@@ -1012,20 +1012,14 @@ async fn a_refusal_never_echoes_a_value_a_field_name_or_a_secret_the_client_sent
         if status == 201 {
             // some of the single-field bodies are VALID (an https address is a good webhook): then the answer is the redacted channel, and
             // the channel is removed again (the cluster holds at most fifty)
+            // QA (S7b-2, F-1): "every field is the canary" is NEVER accepted any more. It was a known residual (a field the kind does not
+            // know was kept as plain config and shown back by GET); the kinds now declare their plain fields and the use cases refuse
+            // every other name, so a body that carries a name the kind does not know is a 400 whatever else it holds.
             assert!(
-                name.contains(": only ") || name.contains("every field"),
+                name.contains(": only "),
                 "{name}: accepted: {}",
                 response.text()
             );
-            if name.contains("every field") {
-                // KNOWN RESIDUAL (TESTING.md, S7b-2 security results): a field the kind does not know is kept as plain config and shown
-                // back; what the kind DECLARES secret is sealed and redacted, so at least one of the canary fields reads "********"
-                let shown = response.json()["config"].to_string();
-                assert!(
-                    shown.contains("********"),
-                    "{name}: no secret field redacted: {shown}"
-                );
-            }
             let made = response.json()["id"].as_str().expect("an id").to_string();
             expect(
                 &call(
@@ -1048,9 +1042,7 @@ async fn a_refusal_never_echoes_a_value_a_field_name_or_a_secret_the_client_sent
             );
         }
         let headers = format!("{:?}", response.headers);
-        if !(status == 201 && name.contains("every field")) {
-            must_not_contain(&format!("{name}: the body"), &response.text(), &[echo]);
-        }
+        must_not_contain(&format!("{name}: the body"), &response.text(), &[echo]);
         must_not_contain(&format!("{name}: the headers"), &headers, &[echo]);
         refused += 1;
     }
@@ -1778,3 +1770,6 @@ async fn the_legacy_routes_list_only_their_own_rows_and_cannot_touch_a_cluster_c
         "the legacy delete still deletes a legacy channel",
     );
 }
+
+// the QA round's tests (VEZHA-208 S7b-2 QA and TL review)
+mod qa;

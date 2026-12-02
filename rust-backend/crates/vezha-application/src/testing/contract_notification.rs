@@ -119,6 +119,24 @@ pub async fn port_contract_notification_channel(
             "channel `{kind}`: a secret field name is a plain word"
         );
     }
+    // QA (S7b-2, F-1): the vocabulary of a kind is its secret fields and its plain fields, which never overlap, and the valid config the
+    // suite is given uses nothing else
+    for name in channel.plain_fields() {
+        assert!(
+            !name.is_empty() && !name.chars().any(char::is_whitespace),
+            "channel `{kind}`: a plain field name is a plain word"
+        );
+        assert!(
+            !channel.secret_fields().contains(name),
+            "channel `{kind}`: `{name}` is declared both secret and plain"
+        );
+    }
+    for name in valid.names() {
+        assert!(
+            channel.secret_fields().contains(&name) || channel.plain_fields().contains(&name),
+            "channel `{kind}`: the valid config uses `{name}`, a field the kind does not declare"
+        );
+    }
     channel
         .validate_config(valid)
         .unwrap_or_else(|e| panic!("channel `{kind}`: the valid config passes validation: {e}"));

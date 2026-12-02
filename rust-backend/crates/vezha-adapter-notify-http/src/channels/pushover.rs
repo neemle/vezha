@@ -63,6 +63,10 @@ impl Spec for Pushover {
         &["app_token", "user_key"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["device", "sound"]
+    }
+
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {
         alnum_token(config, "app_token")?;
         alnum_token(config, "user_key")?;

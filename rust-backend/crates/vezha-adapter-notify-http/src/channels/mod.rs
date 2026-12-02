@@ -46,6 +46,9 @@ pub(crate) struct Ctx<'a> {
 pub(crate) trait Spec: Send + Sync + 'static {
     fn kind(&self) -> &'static str;
     fn secret_fields(&self) -> &'static [&'static str];
+    /// The names of the config fields that are NOT secret (see `NotificationChannel::plain_fields`): with the secret ones, the only names a
+    /// config of this kind may carry.
+    fn plain_fields(&self) -> &'static [&'static str];
     /// Pure. `Blocked` for an address the policy refuses at once, `InvalidConfig` for anything else.
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError>;
     /// Pure: the ONE request that delivers `message` (the config is validated before this is called).
@@ -86,6 +89,10 @@ impl<S: Spec> NotificationChannel for HttpChannel<S> {
 
     fn secret_fields(&self) -> &'static [&'static str] {
         self.spec.secret_fields()
+    }
+
+    fn plain_fields(&self) -> &'static [&'static str] {
+        self.spec.plain_fields()
     }
 
     fn validate_config(&self, config: &ChannelConfig) -> Result<(), ChannelError> {

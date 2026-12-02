@@ -46,6 +46,10 @@ impl Spec for Slack {
         &["url"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
         target(config, policy).map(|_| ())
     }

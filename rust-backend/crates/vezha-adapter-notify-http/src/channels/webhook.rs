@@ -50,6 +50,10 @@ impl Spec for Webhook {
         &["url", "secret", "bearer_token"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["body_template"]
+    }
+
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {
         url(config, "url", policy)?;
         opt_token(config, "secret", 16, 256)?;

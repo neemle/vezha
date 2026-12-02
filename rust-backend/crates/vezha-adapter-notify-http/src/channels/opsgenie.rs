@@ -33,6 +33,10 @@ impl Spec for Opsgenie {
         &["api_key"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["region"]
+    }
+
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {
         token(config, "api_key", 8, 128)?;
         one_of(config, "region", &["us", "eu"], "us")?;

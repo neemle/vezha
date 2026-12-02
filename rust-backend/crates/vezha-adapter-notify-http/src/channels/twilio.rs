@@ -88,6 +88,10 @@ impl Spec for Twilio {
         &["auth_token", "account_sid", "api_key_sid", "to"]
     }
 
+    fn plain_fields(&self) -> &'static [&'static str] {
+        &["from"]
+    }
+
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {
         account_sid(config)?;
         token(config, "auth_token", 8, 128)?;

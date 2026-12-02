@@ -458,3 +458,111 @@ fn a_delete_opens_no_secret_and_reads_no_row_first() {
         "the second delete is NotFound"
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// QA (S7b-2, F-1): a name the kind does not declare is refused, never kept as plain config
+// ---------------------------------------------------------------------------------------------------------------------
+
+fn create_with(rig: &Rig, id: u128, config: ChannelConfig) -> Result<(), ChannelServiceError> {
+    block_on(rig.svc.create(CreateChannel {
+        id: Uuid::from_u128(id),
+        cluster_id: rig.cluster,
+        actor: rig.owner,
+        client_ip: None,
+        kind: KIND.to_string(),
+        display_name: None,
+        config,
+        enabled: true,
+        min_severity: MinSeverity::Warning,
+        retry: RetryPolicy::DEFAULT,
+    }))
+    .map(|_| ())
+}
+
+#[test]
+fn qa_f1_an_unknown_field_name_is_refused_on_create_naming_the_field_and_never_the_value() {
+    let rig = rig();
+    let canary = "qa-f1-canary-value-5c2e7a91";
+    // the kind (`hook`) declares the secret `url` and the plain `room`; a token under a misspelt or invented name is not kept
+    for misspelt in ["api_key", "token", "uRl", "URL", "url_", "room2", "x"] {
+        let config = ChannelConfig::new()
+            .with("url", "https://hooks.example/qa-f1")
+            .with("room", "ops")
+            .with(misspelt, canary);
+        let error = create_with(&rig, 1, config).expect_err(misspelt);
+        let ChannelServiceError::Invalid(detail) = &error else {
+            panic!("{misspelt}: {error:?}");
+        };
+        assert!(
+            detail.detail.contains(misspelt),
+            "{misspelt}: {}",
+            detail.detail
+        );
+        assert!(detail.detail.contains("unknown field"), "{}", detail.detail);
+        for text in [
+            format!("{error}"),
+            format!("{error:?}"),
+            detail.detail.clone(),
+        ] {
+            assert!(!text.contains(canary), "the value is echoed: {text}");
+        }
+    }
+    // nothing was stored by the refusals
+    assert!(
+        block_on(rig.store.get(Uuid::from_u128(1)))
+            .unwrap()
+            .is_none()
+    );
+    // the declared names, secret and plain, are accepted
+    create_with(
+        &rig,
+        2,
+        ChannelConfig::new()
+            .with("url", "https://hooks.example/qa-f1")
+            .with("room", "ops"),
+    )
+    .expect("the declared fields");
+}
+
+#[test]
+fn qa_f1_an_unknown_field_name_is_refused_on_update_and_the_channel_is_untouched() {
+    let rig = rig();
+    made(&rig, 1);
+    let version_before = block_on(rig.svc.get(rig.cluster, Uuid::from_u128(1)))
+        .unwrap()
+        .version;
+    let update = |extra: Option<(&str, &str)>| {
+        let mut config = ChannelConfig::new()
+            .with("url", "********")
+            .with("room", "ops");
+        if let Some((name, value)) = extra {
+            config = config.with(name, value);
+        }
+        block_on(rig.svc.update(crate::channels::UpdateChannel {
+            cluster_id: rig.cluster,
+            id: Uuid::from_u128(1),
+            actor: rig.owner,
+            client_ip: None,
+            expected_version: version_before,
+            display_name: None,
+            config,
+            enabled: true,
+            min_severity: MinSeverity::Warning,
+            retry: RetryPolicy::DEFAULT,
+        }))
+    };
+    let error = update(Some(("api_key", "qa-f1-canary-value-5c2e7a91"))).expect_err("refused");
+    assert!(
+        matches!(error, ChannelServiceError::Invalid(_)),
+        "{error:?}"
+    );
+    assert!(!format!("{error}").contains("qa-f1-canary-value-5c2e7a91"));
+    let view = block_on(rig.svc.get(rig.cluster, Uuid::from_u128(1))).unwrap();
+    assert_eq!(
+        view.version, version_before,
+        "a refused update changes nothing"
+    );
+    assert!(!view.config.contains_key("api_key"));
+    // the same update without the stranger is accepted
+    update(None).expect("the declared fields");
+}

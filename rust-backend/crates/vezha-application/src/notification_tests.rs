@@ -285,6 +285,9 @@ impl NotificationChannel for Mutant {
     fn secret_fields(&self) -> &'static [&'static str] {
         self.inner.secret_fields()
     }
+    fn plain_fields(&self) -> &'static [&'static str] {
+        self.inner.plain_fields()
+    }
     fn validate_config(&self, config: &ChannelConfig) -> Result<(), ChannelError> {
         if matches!(self.flaw, Flaw::AcceptsAnything) {
             return Ok(());
