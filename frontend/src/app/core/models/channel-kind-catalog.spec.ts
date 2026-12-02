@@ -16,6 +16,9 @@ import {
 import {
   CONTRACT_BODY_ERRORS,
   CONTRACT_ERROR_TABLE,
+  CONTRACT_FIELD_TABLE,
+  CONTRACT_FIELD_TABLE_INTRO,
+  CONTRACT_PLAIN_URL_REFUSAL,
   CONTRACT_KINDS_PARAGRAPH,
   CONTRACT_ROLE_INTRO,
   CONTRACT_ROLE_PARAGRAPH,
@@ -57,30 +60,23 @@ function names(text: string): string[] {
   return [...text.matchAll(/`([a-z][a-z_]*)`/g)].map((m) => m[1]).filter((n) => !NOT_A_FIELD.has(n));
 }
 
-/** Reads "`kind` (secret ...; plain ...)" entries of the contract paragraph. */
-function parseContractKinds(paragraph: string): ContractKind[] {
+/**
+ * Reads the rows of the QA tip's corrected field table: "| kind[, kind] | `secret`, ... | `plain`, ... |".
+ * A row naming two kinds ("slack, teams") gives one entry per kind.
+ */
+function parseContractKinds(table: readonly string[]): ContractKind[] {
   const out: ContractKind[] = [];
-  for (const m of paragraph.matchAll(/`([a-z]+)` \(([^)]*)\)/g)) {
-    const [secretPart, plainPart = ''] = m[2].split(';');
-    out.push({ kind: m[1], secret: names(secretPart), plain: names(plainPart) });
+  for (const line of table.slice(2)) {
+    const cells = line.split('|').map((c) => c.trim()).filter((c) => c !== '');
+    for (const kind of cells[0].split(',').map((k) => k.trim())) {
+      out.push({ kind, secret: names(cells[1]), plain: cells[2] === 'none' ? [] : names(cells[2]) });
+    }
   }
   return out;
 }
 
-/**
- * Plain fields the catalog carries that the contract's table does NOT list. They come from the
- * adapters' own documentation (vezha-adapter-notify-http/src/channels/*.rs), which the contract
- * points at ("plain: the sender fields in channels/twilio.rs"); the table itself is shorter. Adding
- * a field here is a decision that needs its adapter line.
- */
-const EXTRA_PLAIN_FIELDS: Record<string, string[]> = {
-  discord: ['username'], // discord.rs: `username` (optional, at most 80 characters)
-  pushover: ['sound'], // pushover.rs: `sound` (optional, lowercase letters and `_`)
-  twilio: ['from'], // twilio.rs: `from` (an E.164 number, or a messaging service SID)
-};
-
 describe('the kinds table is pinned to the backend contract', () => {
-  const contract = parseContractKinds(CONTRACT_KINDS_PARAGRAPH);
+  const contract = parseContractKinds(CONTRACT_FIELD_TABLE);
 
   it('reads fourteen kinds out of the contract text (the parser is not looking at nothing)', () => {
     expect(contract.length).toBe(14);
@@ -105,7 +101,16 @@ describe('the kinds table is pinned to the backend contract', () => {
     expect(CHANNEL_KINDS.length).toBe(14);
   });
 
-  for (const row of parseContractKinds(CONTRACT_KINDS_PARAGRAPH)) {
+  it('reads the table of the QA tip (its own words), not a stale copy', () => {
+    expect(CONTRACT_FIELD_TABLE_INTRO).toContain('400 `config.<name>: unknown field`');
+    expect(CONTRACT_FIELD_TABLE.length).toBe(15);
+    // the three fields S7b-2's QA added to the author's table
+    expect(contract.find((k) => k.kind === 'discord')!.plain).toEqual(['username']);
+    expect(contract.find((k) => k.kind === 'pushover')!.plain).toEqual(['device', 'sound']);
+    expect(contract.find((k) => k.kind === 'twilio')!.plain).toEqual(['from']);
+  });
+
+  for (const row of parseContractKinds(CONTRACT_FIELD_TABLE)) {
     describe(row.kind, () => {
       const spec = channelKind(row.kind)!;
 
@@ -115,14 +120,52 @@ describe('the kinds table is pinned to the backend contract', () => {
         expect(secretFieldNames(spec).length).toBe(row.secret.length);
       });
 
-      it('has every plain field of the contract, and no other than the documented extras', () => {
-        const plain = new Set(plainFieldNames(spec));
-        for (const name of row.plain) expect(plain.has(name)).toBe(true);
-        const extras = [...plain].filter((n) => !row.plain.includes(n)).sort();
-        expect(extras).toEqual((EXTRA_PLAIN_FIELDS[row.kind] ?? []).sort());
+      it('has EXACTLY the plain fields of the contract (the server refuses any other name with a 400, and drops none)', () => {
+        expect(plainFieldNames(spec).slice().sort()).toEqual(row.plain.slice().sort());
       });
     });
   }
+
+  describe('a query or a fragment on a PLAIN address field (S7b-2 QA F-2)', () => {
+    const cases: [string, string][] = [
+      ['matrix', 'homeserver'],
+      ['ntfy', 'server'],
+      ['gotify', 'server'],
+    ];
+    it('the contract names exactly these three fields', () => {
+      const marked = CONTRACT_FIELD_TABLE.filter((l) => l.includes('(no query, no fragment)'));
+      expect(marked.length).toBe(3);
+      for (const [kind, field] of cases) {
+        expect(marked.some((l) => l.startsWith(`| ${kind} |`) && l.includes(`\`${field}\` (no query, no fragment)`))).toBe(true);
+      }
+    });
+    for (const [kind, field] of cases) {
+      it(`${kind}.${field} refuses ?, #, an empty ? and an empty # with the server's message`, () => {
+        const spec = channelKind(kind)!.fields.find((f) => f.name === field)!;
+        expect(spec.secret).toBe(false);
+        const refused = { key: 'channels.rule.noQueryFragment' };
+        expect(checkField(spec, 'https://host.example/?token=CANARYQ')).toEqual(refused);
+        expect(checkField(spec, 'https://host.example/message?token=CANARYQ')).toEqual(refused);
+        expect(checkField(spec, 'https://host.example/#frag')).toEqual(refused);
+        expect(checkField(spec, 'https://host.example/?')).toEqual(refused);
+        expect(checkField(spec, 'https://host.example/#')).toEqual(refused);
+        expect(checkField(spec, 'https://host.example')).toBeNull();
+        expect(checkField(spec, 'https://host.example/base/path')).toBeNull();
+      });
+    }
+    it('the refusal says what the server says (the words of CONTRACT_PLAIN_URL_REFUSAL, minus the field name)', () => {
+      const tail = CONTRACT_PLAIN_URL_REFUSAL.replace('{name} must not hold a query or a fragment ', '');
+      expect(tail).toBe('(a token goes in its own secret field)');
+      const text = (en as unknown as { channels: { rule: Record<string, string> } }).channels.rule['noQueryFragment'];
+      expect(text).toContain('query or a fragment');
+      expect(text).toContain('A token goes in its own secret field');
+    });
+    it('the secret URL fields keep their query (a webhook may carry ?key=, and it is sealed whole)', () => {
+      const webhookUrl = channelKind('webhook')!.fields.find((f) => f.name === 'url')!;
+      expect(webhookUrl.secret).toBe(true);
+      expect(checkField(webhookUrl, 'https://hooks.example/path?key=abc#x')).toBeNull();
+    });
+  });
 
   it('every kind has a secret field (the contract: 503 0x00110017 for all fourteen)', () => {
     for (const kind of CHANNEL_KINDS) expect(secretFieldNames(kind).length).toBeGreaterThan(0);
@@ -399,7 +442,12 @@ describe('the catalog is well formed', () => {
   it('uses a length rule as the input\'s maxlength', () => {
     const webhook = channelKind('webhook')!;
     expect(fieldMaxLength(webhook.fields.find((f) => f.name === 'secret')!)).toBe(256);
-    expect(fieldMaxLength(webhook.fields.find((f) => f.name === 'url')!)).toBeNull();
+    // S7c QA: every URL field carries the server's 2048-character limit (the adapters' MAX_URL_CHARS)
+    expect(fieldMaxLength(webhook.fields.find((f) => f.name === 'url')!)).toBe(2048);
+    expect(fieldMaxLength(webhook.fields.find((f) => f.name === 'body_template')!)).toBeNull();
+    for (const [kind, name] of [['slack', 'url'], ['discord', 'url'], ['matrix', 'homeserver'], ['ntfy', 'server'], ['gotify', 'server']]) {
+      expect(fieldMaxLength(channelKind(kind)!.fields.find((f) => f.name === name)!), `${kind}.${name}`).toBe(2048);
+    }
   });
 });
 
@@ -458,6 +506,30 @@ describe('checkField (the hints that spare a round trip; the server stays the au
     ['matrix', 'room_id', '!abc:example.org', true],
     ['matrix', 'room_id', '#alias:example.org', false],
     ['matrix', 'room_id', '!abc', false],
+    // S7c QA: the adapters' own validators (matrix.rs room_id, config.rs token / opt_token, pagerduty.rs is_alnum)
+    ['matrix', 'room_id', '!abc/def:example.org', false],
+    ['matrix', 'room_id', '!abc:example.org?x', false],
+    ['matrix', 'room_id', '!abc:example.org#x', false],
+    ['matrix', 'room_id', '!abc\\def:example.org', false],
+    ['matrix', 'room_id', '!abc def:example.org', false],
+    ['matrix', 'room_id', '!:example.org', true], // the server only needs "!" and a ":"
+    ['matrix', 'room_id', '!' + 'a'.repeat(253) + ':b', false], // 255 characters at most (this one has 256)
+    ['matrix', 'access_token', 'a'.repeat(7), false],
+    ['matrix', 'access_token', 'a'.repeat(8), true],
+    ['matrix', 'access_token', 'a'.repeat(512), true],
+    ['matrix', 'access_token', 'a'.repeat(513), false],
+    ['matrix', 'access_token', 'tok en12345', false],
+    ['ntfy', 'token', 'a'.repeat(7), false],
+    ['ntfy', 'token', 'a'.repeat(8), true],
+    ['ntfy', 'token', 'tk_' + 'a'.repeat(512), false],
+    ['mattermost', 'channel', 'c'.repeat(64), true],
+    ['mattermost', 'channel', 'c'.repeat(65), false],
+    ['mattermost', 'username', 'u'.repeat(65), false],
+    ['pushbullet', 'email', 'e'.repeat(255), false],
+    ['pushbullet', 'device_iden', 'd'.repeat(254), true],
+    ['pagerduty', 'routing_key', 'r'.repeat(31) + '!', false], // 32 characters but not letters and digits
+    ['pagerduty', 'routing_key', 'R0'.repeat(16), true],
+    ['webhook', 'url', 'https://h.example/' + 'a'.repeat(2031), false], // 2049 characters
     ['ntfy', 'topic', 'my-alerts_01', true],
     ['ntfy', 'topic', 'a'.repeat(64), true],
     ['ntfy', 'topic', 'a'.repeat(65), false],

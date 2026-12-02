@@ -1,13 +1,48 @@
 ﻿/**
  * VEZHA-208 S7c: LITERAL COPIES of the parts of the route contract the page depends on, taken from
  * `rust-backend/TESTING.md` `## VEZHA-208 S7b-2` section 5 (branch `run8-notify-s7b2` at the time of writing,
- * lines 51964-51969 the role table, 51975-51988 the one error table, 52006 the kinds and their fields).
+ * lines 51964-51969 the role table, 51975-51988 the one error table, 52006 the kinds and their fields), AND the
+ * corrected field table of the QA tip `run8-notify-s7b2-qa` (`CONTRACT_FIELD_TABLE`: the field names are the QA tip's,
+ * the rest of the section is unchanged there; the S7c QA compared every line below with that tip's file).
  * `channel-kind-catalog.spec.ts` fails when the catalog, the error table or the role rules diverge from them.
  *
  * One line per array element, byte for byte (markdown escapes included). When the backend contract changes,
  * paste the new text here FIRST: the specs then name what the frontend has to follow. This file uses no vitest
  * global, so the application type-check accepts it.
  */
+
+/**
+ * The CORRECTED field table of the QA tip `run8-notify-s7b2-qa` (`rust-backend/TESTING.md` `## VEZHA-208 S7b-2 QA and TL
+ * review`, section 5 "Contract for the frontend, corrected"). It SUPERSEDES the kinds paragraph below for the field names:
+ * since the QA's F-1 (mass assignment) the server declares every plain field of a kind and answers 400
+ * `config.<name>: unknown field` for any other name, and since F-2 a query or a fragment on Matrix `homeserver` and on ntfy
+ * and Gotify `server` is a 400. The table equals `secret_fields()` / `plain_fields()` of the 14 adapters
+ * (`vezha-adapter-notify-http/src/channels/*.rs`, read on that tip by the QA of S7c).
+ */
+export const CONTRACT_FIELD_TABLE_INTRO: string =
+  'Every field name of a kind, secret and plain (the server answers 400 `config.<name>: unknown field` for any other):';
+
+export const CONTRACT_FIELD_TABLE: readonly string[] = [
+  '| kind | secret | plain |',
+  '|---|---|---|',
+  '| webhook | `url`, `secret`, `bearer_token` | `body_template` |',
+  '| slack, teams | `url` | none |',
+  '| discord | `url` | `username` |',
+  '| mattermost | `url` | `channel`, `username` |',
+  '| rocketchat | `url` | `alias` |',
+  '| matrix | `access_token` | `homeserver` (no query, no fragment), `room_id` |',
+  '| ntfy | `topic`, `token` | `server` (no query, no fragment) |',
+  '| pushover | `app_token`, `user_key` | `device`, `sound` |',
+  '| gotify | `app_token` | `server` (no query, no fragment) |',
+  '| pushbullet | `access_token` | `device_iden`, `channel_tag`, `email` (at most one) |',
+  '| pagerduty | `routing_key` | `source` |',
+  '| opsgenie | `api_key` | `region` |',
+  '| twilio | `auth_token`, `account_sid`, `api_key_sid`, `to` | `from` |',
+];
+
+/** The server's own words for a refused query or fragment on a plain address field (`opt_plain_url` of the adapters' config reader). */
+export const CONTRACT_PLAIN_URL_REFUSAL: string =
+  '{name} must not hold a query or a fragment (a token goes in its own secret field)';
 
 export const CONTRACT_ROLE_TABLE: readonly string[] = [
   '| role | list, get, history | create | update, delete, test send |',

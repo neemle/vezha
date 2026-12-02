@@ -28,6 +28,13 @@ export type FieldRule =
   | { readonly type: 'https' }
   /** An https URL on one of these hosts, optionally with a path prefix. */
   | { readonly type: 'host'; readonly hosts: readonly string[]; readonly pathPrefix?: string }
+  /**
+   * No `?` and no `#` anywhere: a PLAIN address field (Matrix `homeserver`, ntfy and Gotify `server`)
+   * is stored unsealed and shown back, so a token pasted into its query would sit in clear (S7b-2 QA F-2;
+   * the Gotify documentation's own form is `https://host/message?token=...`). The server answers
+   * `<name> must not hold a query or a fragment (a token goes in its own secret field)`.
+   */
+  | { readonly type: 'noQueryFragment' }
   /** Must match; `hintKey` is the i18n key of what is expected. */
   | { readonly type: 'pattern'; readonly pattern: RegExp; readonly hintKey: string };
 
@@ -95,6 +102,9 @@ export interface ChannelKindSpec {
 const https = { type: 'https' } as const;
 const ascii = { type: 'visibleAscii' } as const;
 const len = (min: number | undefined, max: number): FieldRule => ({ type: 'length', min, max });
+/** The longest URL the server takes (`MAX_URL_CHARS` of the adapters' config reader). */
+const urlMax = len(undefined, 2048);
+const noQueryFragment = { type: 'noQueryFragment' } as const;
 
 /** E.164: `+`, 7 to 15 digits, the first not 0 (the Twilio adapter's rule). */
 const E164 = /^\+[1-9][0-9]{6,14}$/;
@@ -105,7 +115,7 @@ const url = (extra: Partial<ChannelFieldSpec> = {}): ChannelFieldSpec => ({
   required: true,
   input: 'password',
   address: true,
-  rules: [https],
+  rules: [https, urlMax],
   placeholder: 'https://',
   ...extra,
 });
@@ -155,7 +165,7 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
     docsUrl: 'https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks',
     fields: [
       url({
-        rules: [{ type: 'host', hosts: ['hooks.slack.com', 'hooks.slack-gov.com'], pathPrefix: '/services/' }],
+        rules: [{ type: 'host', hosts: ['hooks.slack.com', 'hooks.slack-gov.com'], pathPrefix: '/services/' }, urlMax],
         placeholder: 'https://hooks.slack.com/services/…',
         hint: true,
       }),
@@ -182,6 +192,7 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
             hosts: ['discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com'],
             pathPrefix: '/api/webhooks/',
           },
+          urlMax,
         ],
         placeholder: 'https://discord.com/api/webhooks/…',
         hint: true,
@@ -194,7 +205,11 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
     label: 'Mattermost',
     icon: 'message',
     docsUrl: 'https://docs.mattermost.com/developers/integrate/webhooks/incoming',
-    fields: [url({ hint: true }), plain('channel', { hint: true }), plain('username')],
+    fields: [
+      url({ hint: true }),
+      plain('channel', { hint: true, rules: [len(undefined, 64)] }),
+      plain('username', { rules: [len(undefined, 64)] }),
+    ],
   },
   {
     kind: 'rocketchat',
@@ -213,17 +228,21 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
         required: true,
         input: 'url',
         address: true,
-        rules: [https],
+        rules: [https, noQueryFragment, urlMax],
         placeholder: 'https://matrix.example.org',
         hint: true,
       }),
       plain('room_id', {
         required: true,
         placeholder: '!opaque:example.org',
-        rules: [{ type: 'pattern', pattern: /^![^\s:]+:\S+$/, hintKey: 'channels.rule.matrixRoomId' }],
+        // the server's own shape: starts with `!`, holds a `:`, no white space and none of / ? # \ (at most 255 characters)
+        rules: [
+          { type: 'pattern', pattern: /^!(?=[^:]*:)[^\s/?#\\]*$/, hintKey: 'channels.rule.matrixRoomId' },
+          len(undefined, 255),
+        ],
         hint: true,
       }),
-      secretToken('access_token', [], { hint: true }),
+      secretToken('access_token', [len(8, 512), ascii], { hint: true }),
     ],
   },
   {
@@ -235,7 +254,7 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
       plain('server', {
         input: 'url',
         address: true,
-        rules: [https],
+        rules: [https, noQueryFragment, urlMax],
         defaultValue: 'https://ntfy.sh',
         placeholder: 'https://ntfy.sh',
         hint: true,
@@ -243,7 +262,7 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
       secretToken('topic', [{ type: 'pattern', pattern: /^[A-Za-z0-9_-]{1,64}$/, hintKey: 'channels.rule.ntfyTopic' }], {
         hint: true,
       }),
-      secretToken('token', [], { required: false, hint: true }),
+      secretToken('token', [len(8, 512), ascii], { required: false, hint: true }),
     ],
   },
   {
@@ -272,7 +291,7 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
         required: true,
         input: 'url',
         address: true,
-        rules: [https],
+        rules: [https, noQueryFragment, urlMax],
         placeholder: 'https://gotify.example.org',
         hint: true,
       }),
@@ -287,9 +306,9 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
     atMostOneOf: ['device_iden', 'channel_tag', 'email'],
     fields: [
       secretToken('access_token', [len(8, 128), ascii]),
-      plain('device_iden'),
-      plain('channel_tag'),
-      plain('email', { input: 'text' }),
+      plain('device_iden', { rules: [len(undefined, 254)] }),
+      plain('channel_tag', { rules: [len(undefined, 254)] }),
+      plain('email', { input: 'text', rules: [len(undefined, 254)] }),
     ],
   },
   {
@@ -299,7 +318,7 @@ export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
     docsUrl: 'https://docs.pagerduty.com/developer/send-alert-event',
     raisesIncident: true,
     fields: [
-      secretToken('routing_key', [{ type: 'pattern', pattern: /^\S{32}$/, hintKey: 'channels.rule.pagerdutyKey' }], {
+      secretToken('routing_key', [{ type: 'pattern', pattern: /^[A-Za-z0-9]{32}$/, hintKey: 'channels.rule.pagerdutyKey' }], {
         hint: true,
       }),
       plain('source', { rules: [len(undefined, 255)], defaultValue: 'vezha' }),
@@ -422,6 +441,9 @@ function checkRule(rule: FieldRule, value: string): FieldIssue | null {
       }
       return null;
     }
+    case 'noQueryFragment':
+      // the server's test is `Url::query().is_some() || fragment().is_some()`: an empty `?` or `#` counts, so the raw text is read
+      return /[?#]/.test(value) ? { key: 'channels.rule.noQueryFragment' } : null;
     case 'pattern':
       return rule.pattern.test(value) ? null : { key: rule.hintKey };
   }

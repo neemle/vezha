@@ -127,6 +127,10 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
             expect(control.getAttribute('type')).not.toBe('password');
           }
           expect(control.getAttribute('autocomplete')).toBe('off');
+          // S7c QA: a password manager (LastPass, 1Password, Bitwarden) is told to leave a secret alone; chrome ignores autocomplete=off on a password input
+          for (const attr of ['data-lpignore', 'data-1p-ignore', 'data-bwignore']) {
+            expect(control.getAttribute(attr), `${kind.kind}.${f.name} ${attr}`).toBe(f.secret ? 'true' : null);
+          }
           if (control instanceof HTMLInputElement && f.secret) expect(control.getAttribute('spellcheck')).toBe('false');
           // required fields are announced
           if (f.required) expect(row.querySelector('.sr-only')?.textContent).toContain('required');
@@ -185,8 +189,33 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       await pick('webhook');
       expect(input('secret')!.getAttribute('maxlength')).toBe('256');
       expect(input('bearer_token')!.getAttribute('maxlength')).toBe('512');
-      expect(input('url')!.hasAttribute('maxlength')).toBe(false);
+      // S7c QA: an address carries the server's 2048-character limit too (the adapters' MAX_URL_CHARS)
+      expect(input('url')!.getAttribute('maxlength')).toBe('2048');
+      expect(input('body_template')!.hasAttribute('maxlength')).toBe(false);
     });
+
+    for (const [kindId, name] of [['matrix', 'homeserver'], ['ntfy', 'server'], ['gotify', 'server']]) {
+      it(`${kindId}.${name}: a query or a fragment is refused on the spot with the server's words, and nothing is sent (S7b-2 QA F-2)`, async () => {
+        await open();
+        await pick(kindId);
+        await fillRequired(kindId);
+        const target = input(name)!;
+        await typeInto(target, `https://host.example/message?token=${CANARY}`);
+        target.dispatchEvent(new Event('blur'));
+        await submit();
+        http.expectNone(() => true); // the dialog sent nothing
+        const err = q(`channel-error-${name}`)!;
+        expect(err.textContent).toContain('query or a fragment');
+        expect(err.textContent).toContain('A token goes in its own secret field');
+        expect(err.textContent).not.toContain(CANARY);
+        expect(target.getAttribute('aria-invalid')).toBe('true');
+        expect(q('channel-form-summary')).not.toBeNull();
+        await typeInto(target, 'https://host.example/#frag');
+        expect(q(`channel-error-${name}`)).not.toBeNull();
+        await typeInto(target, 'https://host.example/base');
+        expect(q(`channel-error-${name}`)).toBeNull();
+      });
+    }
 
     it('has the delivery options: enabled, minimum severity, retry bounds and a 100 character name', async () => {
       await open();
