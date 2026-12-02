@@ -43,7 +43,18 @@ pub fn compile(pattern: &str) -> Result<Regex, String> {
 /// The most a pattern of a pack may take on [`COST_PROBE_BYTES`] of text (S2 QA F-11: the regex engine
 /// is linear in the input but its constant is the size of the compiled program, and `[a-z]{1000}{2,}x`
 /// costs 1.2 s a 16 KiB line in a release build while being inside every size limit).
-pub const COST_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
+///
+/// S4a QA: the limit depends on the build. The 100 ms were calibrated in the test build (opt-level 0 of the
+/// `regex` crate), where `[a-z]{1000}{2,}x` takes 250 ms or more for 4 KiB; in the RELEASE build the agent
+/// ships as, the same pattern takes about 98 ms (25 s for a MiB of letters) and was ACCEPTED by the gate that
+/// was written to refuse it (measured: `a_pattern_that_is_slow_on_a_page_is_refused_in_a_pack...` failed 3 of
+/// 3 runs in a release test build). An ordinary pattern takes 0.01 to 0.3 ms for the same text in a release
+/// build, so 12 ms there is 40x over an ordinary pattern and 8x under the slow one.
+pub const COST_LIMIT: std::time::Duration = if cfg!(debug_assertions) {
+    std::time::Duration::from_millis(100)
+} else {
+    std::time::Duration::from_millis(12)
+};
 pub const COST_PROBE_BYTES: usize = 4096;
 
 /// Time `re` on a line of letters and on a line of digits and blanks, each [`COST_PROBE_BYTES`] long (the
