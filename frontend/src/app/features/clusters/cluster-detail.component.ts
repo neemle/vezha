@@ -25,7 +25,8 @@ import {
   ClusterInvitation,
   AddClusterMemberDto,
 } from '../../core/models/cluster.model';
-import { CHART_GROUPS, DEFAULT_CHART_IDS } from '../../core/models/chart-groups';
+import { DEFAULT_CHART_IDS } from '../../core/models/chart-groups';
+import { MetricCatalog } from '../../core/services/metric-catalog.service';
 import { getApiErrorMessage } from '../../core/utils/type-guards';
 import {
   AUDIT_READ_ROLES,
@@ -77,7 +78,8 @@ export class ClusterDetailComponent implements OnInit {
   readonly members = signal<ClusterMember[]>([]);
   readonly invitations = signal<ClusterInvitation[]>([]);
 
-  readonly chartGroups = CHART_GROUPS;
+  /** The curated live-view charts, from the metric catalog; their ids are the ones the server validates (BR-012). */
+  readonly chartGroups = inject(MetricCatalog).chartGroups;
 
   /** The caller's role in this cluster (`my-role`), null while it loads and when it cannot be
    *  read, so the Audit button stays hidden (fail closed) until it is known (VEZHA-207). The

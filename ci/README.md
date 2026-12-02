@@ -85,7 +85,7 @@ in plain scripts so they can be run in a container:
   Windows agent build jobs do not call `setup-rust.sh` (they use `dtolnay/rust-toolchain`); the
   pin guard of the other jobs covers them, they have none of their own.
 - `scripts/ci/check-ci-guards.sh` item 14 (VEZHA-36 O1a QA) holds the dependency-rule guards and the conformance guard of the
-  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, adapter-smtp, agent-ports, conformance): the block that runs each is still there
+  same script (domain, application, adapter-postgres, adapter-nats, adapter-redis, adapter-keycloak, adapter-smtp, agent-ports, adapter-notify-http, conformance): the block that runs each is still there
   (`<var>=scripts/ci/<guard>` at column 0 and a `bash "$<var>"` call within 14 lines), the guard and its self-test are on disk,
   `ci.yml` has the plain line `bash scripts/ci/<self-test>`, no `exit` / `return` at column 0 hides the blocks, and **every
   `scripts/ci/check-*-deps.sh` and `check-*-ports.sh` on disk is in the table of that item: a new adapter slice adds its guard's row there** (and its block
@@ -313,7 +313,7 @@ starting); it fails with a clear message after the timeout and never hangs.
 **Zero-test floor and time bound.** A tier only counts as green when it really ran tests: the
 `test result:` lines must exist and the summed `passed` count must reach the committed floor in
 `ci/baselines/test-floor.txt` (`plain 755`, `db 527`, `agent 116`, measured at the TRAIN 1 gate of 403d8c2; the train-2 gate measured `plain 1053`, `db 751`, `agent 121` at d2e46ee; the train-3 gate measured `plain 1167`, `db 901`, `agent 127` at 9d477b2; the train-4 gate measured `plain 1288` (1286 passed and the 2 failures of VEZHA-144, fixed in the gate fix: 1288), `db 977`, `agent 147` at e62bd37, which are the floors now committed; since VEZHA-193 a count ABOVE the floor fails the backend tiers too: the floor is raised in the commit that adds tests, the allowance is `FLOOR_SLACK` (default 0, strict), and the failure prints the line to set. THE RULE: on main (and the integration / gate branches) the floor equals the exact count; the integrator re-sets the floors in the merge commit after the last merge; any other branch or pull request may lag by at most FLOOR_SLACK (25 per tier, set in `ci.yml`, job `test-backend`), and a tier BELOW its floor fails everywhere. The agent script still only prints the line to raise the floor to). Each tier runs under GNU `timeout`
-(`VEZHA_CI_PLAIN_TIMEOUT`, 1200 s, and `VEZHA_CI_DB_TIMEOUT`, 2400 s: the database tier passed 1100 tests and took about 22 minutes on a hosted runner, which is why 1200 s timed it out on the run of 1794e329), so a Postgres that accepts TCP
+(`VEZHA_CI_PLAIN_TIMEOUT`, 1200 s, and `VEZHA_CI_DB_TIMEOUT`, 3900 s since 2026-12-01 (2071 tests: 2078 s on the first full hosted run, a timeout at 2400 s on the second): the database tier passed 1100 tests and took about 22 minutes on a hosted runner, which is why 1200 s timed it out on the run of 1794e329), so a Postgres that accepts TCP
 and never answers fails the step with "TIMED OUT after N s" instead of hanging until the job limit;
 the workflow also sets `timeout-minutes` on every long step.
 `backend-tests.sh` refuses to run when an environment switch that changes what the tests record
@@ -1005,6 +1005,29 @@ number that passed is the number the binaries list; since O4b the same runner al
 `vezha-backend`: the two send paths through `Ports` into the adapter over real STARTTLS, against the scripted relay and the python one) and counts them the same way; they are not wired into the workflows yet (the proposal is in `rust-backend/TESTING.md`,
 `## VEZHA-36 O4`).
 
+**The HTTP notification adapter crate has a closed dependency list and a pinned client** (VEZHA-208 S7a). `rust-backend/crates/vezha-adapter-notify-http`
+(layer `adapters`: fourteen `NotificationChannel`s, one file each under `src/channels/`, over ONE SSRF-hardened `reqwest` client in `src/client.rs`) may
+depend on the sibling crates `vezha-application` and `vezha-domain`, on the ONE client crate `reqwest` (the workspace entry as it is: `json` and
+`rustls-tls`, the defaults off; the guard refuses `cookies`, `http2`, `socks`, `blocking`, `stream`, `native-tls`, `hickory-dns`, which would replace the
+guarded resolver or bring a C TLS stack), on `async-trait`, `hex`, `hmac`, `serde_json`, `sha2`, `tokio` (`time` and `net`: the outer bound and the
+system lookup), `tracing` and `uuid` (no features); dev additionally `tracing-subscriber` (the test that captures a failed send's log) and `vezha-application`
+with `test-support`. `check-adapter-keycloak-deps.sh` allows this crate to name `reqwest` (and only `reqwest`) next to the backend and the Keycloak
+adapter; every other crate naming it, and every crate but the backend naming this one, is red. Beyond the manifests the script pins the client: ONE
+`Client::builder()` with `redirect::Policy::none()` (reqwest's default follows ten redirects to any host, which walks around every address rule),
+`.no_proxy()` (an environment proxy would do the connecting), `.dns_resolver(..)` (the guarded resolver of `src/resolver.rs` is the only way a name becomes
+an address, and the connection goes to the addresses it vetted), `.https_only(..)`, `.pool_max_idle_per_host(0)`, the caller's connect and total
+timeouts, the cap on the answer, and `check_url(..)` before every request; no `danger_*`, `.proxy(`, `.resolve(` / `.resolve_to_addrs(` (a pinned address
+skips the resolver), second client, TLS floor or extra root; `reqwest::Error` is named once, as the argument of `classify_error`, and never formatted (its
+text holds the URL); the ONE `tracing` call of the crate names a class word, the channel kind and a fixed detail; `HttpRequest` derives no `Debug`; the
+address ranges are spelled in `src/ssrf.rs` only; `unsafe`, `#[path]`, `include!`, environment / file / process access, a raw socket and conditional
+compilation but `#[cfg(test)]` are refused. The override that loosens the address rules for the loopback stub servers of the tests,
+`HttpPolicy::local_test`, may be named only in test code (a crate-level `tests/` target or a module declared under `#[cfg(test)]`), in this crate and in every
+other. `check-ci-guards.sh` runs the guard (item 13d) in every Rust job and item 14 holds its row; `check-adapter-notify-http-deps.sh --cargo-tree` is the
+same rule against the resolved graph (it compares the features cargo resolves for `reqwest` in this crate's and the backend's graph);
+`scripts/ci/test-adapter-notify-http-deps.sh` is its self-test (167 planted evasions on a copy; one of the fourteen split steps of `ci.yml`, item 15 holds
+it). The crate's own tests (108) run in the plain tier of `backend-tests.sh`: the stub servers are on loopback inside the test process, so they need no network
+and are not `#[ignore]`d.
+
 **The domain crate has a closed dependency list** (VEZHA-34 D1). `rust-backend/crates/vezha-domain` (layer `domain`) may depend
 on `time`, `uuid`, `serde`, `serde_json` and `sha2` (the last two since VEZHA-34 D3a2: `default-features = false`, `serde_json` with the feature `alloc` only, `sha2` with none, pinned by the script; its `--cargo-tree` mode also reads the whole tree for a random source and a runtime and the features cargo resolves) and, behind the optional feature `postgres` (recorded exception **E1**, below), `postgres-types`
 and `bytes`; nothing else. The `[[forbid]]` list of the arch gate names the crates it knows (`tokio*`, `anyhow`, a driver, an
@@ -1265,18 +1288,25 @@ Locally, in a Linux container with this repository as a git checkout:
 `bash scripts/ci/export-standalone.sh [--keep DIR] [--check-only]`; `scripts/ci/test-export-standalone.sh` is the
 self-test of the structural checks (planted broken allow-list, overlay and floor).
 
-## Agent ports and adapters (VEZHA-208 S0)
+## Agent ports and adapters (VEZHA-208 S0, S1)
 
-The host agent is one crate, so its layers are directories of `agent/src`: `ports/` (the traits the rest is written against),
-`adapters/` (their implementations: the command handlers behind `CommandExecutor`, the `ChannelSink` behind `MetricSink`), `wire.rs` (the
-generated contract messages, the only thing the ports speak) and `grpc/` (the transport, which calls the ports). `scripts/ci/check-agent-ports.sh`
+The host agent is one crate, so its layers are directories of `agent/src`: `ports/` (the traits the rest is written against: the command
+and metric ports of S0, the `Collector` port with its registry and scheduler, the `PlatformProbe` and the `ConfigStore` of S1),
+`adapters/` (their implementations: the command handlers behind `CommandExecutor`, the `ChannelSink` behind `MetricSink`, the native
+collectors, the platform probe per OS, the clock and the configuration store of S1), `wire.rs` (the generated contract messages, the only
+thing the ports speak) and `grpc/` (the transport, which calls the ports). `scripts/ci/check-agent-ports.sh`
 is the rule, in the text of the sources (bash and awk, no Python): `ports/` names only `crate::ports` and `crate::wire` and no `tonic`,
-`tokio::net`, `std::net`, `hyper`, `reqwest`, no `#[path]` / `include!`, no process-wide state; `adapters/` never names `crate::grpc`;
-`grpc/stream.rs` (production text, no inline `#[cfg(test)]` item) calls none of the command families, of `crate::mcp` only `capabilities`,
-no `CommandType::`, and names `CommandExecutor`. `check-ci-guards.sh` item 13d runs it in every Rust job when the tree has the agent's
-sources, item 14 keeps its block, call, scripts and `ci.yml` line in place and item 15 holds the step `Agent ports dependency guard
-self-test` (`test-agent-ports.sh`: planted violations of each rule, and the harmless shapes that must stay green). A new subsystem the
-stream must not call is a word in the list of rule 4; a new port file is a row in rule 1.
+`tokio::net`, `std::net`, `hyper`, `reqwest`, no `#[path]` / `include!`, no process-wide state; `adapters/` never names `crate::grpc`, and
+`adapters/collectors` and `adapters/platform` hold no process-wide state either (a collector owns its caches; `tests.rs` / `*_tests.rs` files
+are test code, exempt on the condition that they are declared under `#[cfg(test)]`); `grpc/stream.rs` (production text, no inline
+`#[cfg(test)]` item) calls none of the command families or the collectors (no `crate::metrics`), of `crate::mcp` only `capabilities`, of
+`crate::adapters` only the composition points (`commands::build`, `commands::fs::arm`, `collectors::native_registry`, `platform::HostProbe`,
+`sink::ChannelSink`, `scheduling::MonotonicClock`, `config::FileConfigStore`), no `CommandType` (alias or not), and names `CommandExecutor`;
+`sampling.rs` names only `crate::ports` and `crate::wire`; `wire.rs` is the generated include and nothing else. `check-ci-guards.sh`
+item 13d runs it in every Rust job when the tree has the agent's sources, item 14 keeps its block, call, scripts and `ci.yml` line in place
+and item 15 holds the step `Agent ports dependency guard self-test` (`test-agent-ports.sh`: planted violations of each rule, and the harmless
+shapes that must stay green; `AGENT_PORTS_FILTER=<regex on the case name>` runs only the matching cases, which is how the guard is run
+against mutants of itself). A new subsystem the stream must not call is a word in the list of rule 4; a new port file is a row in rule 1.
 
 ## Running the scripts locally
 

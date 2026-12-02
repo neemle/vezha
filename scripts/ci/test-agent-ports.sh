@@ -56,6 +56,8 @@ run() {
 # check NAME green|red [needle]
 check() {
   local name=$1 want=$2 needle=${3:-}
+  # (the mutation runs of the guard itself name the cases that must kill a mutant: AGENT_PORTS_FILTER is a regex on the case name)
+  if [ -n "${AGENT_PORTS_FILTER:-}" ] && ! grep -qE -- "$AGENT_PORTS_FILTER" <<<"$name"; then return; fi
   total=$((total + 1))
   run
   if [ "$want" = green ]; then
@@ -74,7 +76,9 @@ reset
 check "the real tree" green
 
 # ── rule 1: the layer exists ────────────────────────────────────────────────────────────────────
-for f in ports/mod.rs ports/command.rs ports/metric.rs adapters/mod.rs adapters/sink.rs adapters/commands/mod.rs wire.rs sampling.rs grpc/stream.rs; do
+for f in ports/mod.rs ports/command.rs ports/metric.rs ports/collector.rs ports/registry.rs ports/scheduler.rs ports/clock.rs ports/platform.rs \
+  ports/config.rs adapters/mod.rs adapters/sink.rs adapters/commands/mod.rs adapters/collectors/mod.rs adapters/platform/mod.rs wire.rs sampling.rs \
+  grpc/stream.rs; do
   reset
   rm "$src/$f"
   check "rule 1: $f deleted" red "agent/src/$f is missing"
@@ -152,11 +156,13 @@ for path in process::docker::docker_action integrity::cmd_watch_list terminal::T
   check "rule 4: stream.rs names crate::$path" red "rule 4"
 done
 reset; plant grpc/stream.rs 'fn extra() { let _ = crate::mcp::capabilities(&Default::default()); }'; check "harmless: stream.rs names crate::mcp::capabilities (the Hello)" green
-reset; plant grpc/stream.rs 'fn extra() { let _ = crate::metrics::collect_telemetry_sample; }'; check "harmless: stream.rs names the sampler (S1 moves it)" green
+# (S1 flipped this one: it was "harmless" while the sampler was still `crate::metrics::collect_telemetry_sample`; the collectors are behind the
+# port now and stream.rs may not name crate::metrics at all)
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::metrics::collect_telemetry_sample; }'; check "rule 4 (S1): stream.rs names the old sampler" red "names crate::metrics"
 reset; plant grpc/stream.rs 'use crate::{terminal::TerminalManager};'; check "rule 4: a brace import hides a subsystem" red "rule 4"
 reset; plant grpc/stream.rs 'use crate as c;'; check "rule 4: use crate as" red "rule 4"
 reset; plant grpc/stream.rs 'use super::super::process::docker;'; check "rule 4: super::super" red "rule 4"
-reset; plant grpc/stream.rs 'fn extra(c: &Command) { match c.command_type() { CommandType::TerminalStart => {} _ => {} } }'; check "rule 4: a match on CommandType in stream.rs" red "CommandType::"
+reset; plant grpc/stream.rs 'fn extra(c: &Command) { match c.command_type() { CommandType::TerminalStart => {} _ => {} } }'; check "rule 4: a match on CommandType in stream.rs" red "names CommandType"
 reset; subst grpc/stream.rs 'CommandExecutor' 'CommandRunner'; check "rule 4: stream.rs no longer names CommandExecutor" red "does not name CommandExecutor"
 reset; plant grpc/stream.rs '#[cfg(test)]
 mod late_tests {
@@ -224,6 +230,133 @@ reset; plant ports/command.rs 'const MULTI: &str = "first line
 crate::grpc::proto and tonic::Status
 last line";'; check "QA harmless: a string that spans lines" green
 reset; plant adapters/commands/docker.rs 'fn f<'"'"'a>(x: &'"'"'a str) -> &'"'"'a str { x } // crate::grpc'; check "QA harmless: lifetimes are not char literals" green
+
+# ── S1 (VEZHA-208 S1): the collector layer, the six probes the S0 QA left open, and rules 5 and 6 ──────────────────────────────────
+# rule 3b: the collector adapters hold no process-wide state
+reset; plant adapters/collectors/cpu.rs 'static CACHE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);'; check "rule 3b: a static in a collector" red "process-wide state"
+reset; plant adapters/collectors/memory.rs 'fn s() -> &'"'"'static std::sync::OnceLock<u8> { todo!() }'; check "rule 3b: OnceLock in a collector" red "process-wide state"
+reset; plant adapters/collectors/network.rs 'thread_local! { static X: u8 = 0; }'; check "rule 3b: thread_local in a collector" red "process-wide state"
+reset; plant adapters/collectors/disk.rs 'use std::sync::LazyLock;'; check "rule 3b: LazyLock in a collector" red "process-wide state"
+reset; plant adapters/collectors/web.rs 'lazy_static::lazy_static! { }'; check "rule 3b: lazy_static in a collector" red "process-wide state"
+reset; plant adapters/platform/mod.rs 'static HANDLE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);'; check "rule 3b: a static in the platform adapters" red "process-wide state"
+reset; plant adapters/platform/linux.rs 'static ROOT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();'; check "rule 3b: a static in the Linux adapter" red "process-wide state"
+reset; printf 'static X: u8 = 0;\n' >"$src/adapters/collectors/helper.rs"; check "rule 3b: a NEW file in adapters/collectors is scanned" red "collectors/helper.rs"
+reset; mkdir "$src/adapters/collectors/sub"; printf 'static X: u8 = 0;\n' >"$src/adapters/collectors/sub/deep.rs"; check "rule 3b: a file in a subdirectory of adapters/collectors is scanned" red "sub/deep.rs"
+reset; printf 'static X: u8 = 0;\n' >"$src/adapters/collectors/tests.rs"; check "rule 3b harmless: a static in tests.rs (test code)" green
+reset; printf 'static SERIAL: u8 = 0;\n' >"$src/adapters/collectors/golden_tests.rs"; check "rule 3b harmless: a static in *_tests.rs (test code)" green
+reset; plant adapters/collectors/mod.rs 'mod fake_tests;'; check "rule 3c: a test module declared without #[cfg(test)]" red "without #[cfg(test)]"
+reset; plant adapters/collectors/mod.rs 'mod tests;'; check "rule 3c: mod tests; without #[cfg(test)]" red "without #[cfg(test)]"
+reset; plant adapters/platform/mod.rs '#[allow(dead_code)]
+mod more_tests;'; check "rule 3c: an attribute that is not cfg(test) in between" red "without #[cfg(test)]"
+reset; plant adapters/collectors/mod.rs '#[cfg(test)]
+mod fake_tests;'; check "rule 3c harmless: a test module declared under #[cfg(test)]" green
+reset; plant adapters/platform/mod.rs '#[cfg(all(test, target_os = "linux"))]
+mod linux_tests;'; check "rule 3c harmless: cfg(all(test, ..))" green
+# QA of S1: the four shapes of a test module that the line-by-line check of 3c did not see, so that a file named *_tests.rs got the exemption
+# although it was compiled into the agent
+reset; printf 'static HIDDEN: u8 = 0;\n' >"$src/adapters/collectors/state_tests.rs"; plant adapters/collectors/mod.rs 'pub mod state_tests;'; check "rule 3c: pub mod NAME_tests; without cfg(test)" red "without #[cfg(test)]"
+reset; printf 'static HIDDEN: u8 = 0;\n' >"$src/adapters/collectors/state_tests.rs"; plant adapters/collectors/mod.rs 'pub(crate) mod state_tests;'; check "rule 3c: pub(crate) mod NAME_tests; without cfg(test)" red "without #[cfg(test)]"
+reset; printf 'static HIDDEN: u8 = 0;\n' >"$src/adapters/collectors/state_tests.rs"; plant adapters/collectors/mod.rs '#[cfg(not(test))]
+mod state_tests;'; check "rule 3c: a test module declared under cfg(not(test))" red "without #[cfg(test)]"
+reset; printf 'static HIDDEN: u8 = 0;\n' >"$src/adapters/collectors/state_tests.rs"; plant adapters/collectors/mod.rs 'mod
+state_tests;'; check "rule 3c: the module name on the line after mod" red "without #[cfg(test)]"
+reset; plant adapters/collectors/mod.rs '#[cfg(test)]
+pub mod fake_tests;'; check "rule 3c harmless: pub mod under #[cfg(test)]" green
+reset; plant adapters/collectors/mod.rs '#[cfg(test)]
+#[allow(dead_code)]
+mod fake_tests;'; check "rule 3c harmless: #[cfg(test)] and another attribute" green
+reset; plant adapters/collectors/cpu.rs '// static CACHE: u8 = 0;'; check "rule 3b harmless: a static in a comment" green
+reset; plant adapters/collectors/cpu.rs 'const NOTE: &str = "static OnceLock thread_local";'; check "rule 3b harmless: the words in a string" green
+reset; plant adapters/collectors/cpu.rs 'pub fn f(x: &'"'"'static str) -> &'"'"'static str { x }'; check "rule 3b harmless: a 'static lifetime" green
+reset; plant adapters/commands/docker.rs 'static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);'; check "rule 3b scope: a static in the command adapters is not this rule's" green
+reset; plant adapters/collectors/cpu.rs 'use crate::grpc::stream;'; check "rule 3: the collector adapters obey rule 3 too" red "rule 3"
+reset; plant adapters/platform/linux.rs 'use crate::grpc::proto::Command;'; check "rule 3: the platform adapters obey rule 3 too" red "rule 3"
+reset; plant adapters/collectors/process.rs 'use crate::process::docker as d;'; check "rule 3 harmless: a collector names a subsystem (that is its job)" green
+reset; plant adapters/collectors/ssl.rs 'use crate::metrics::ssl::SslScanner as S;'; check "rule 3 harmless: a collector names crate::metrics" green
+
+# rule 4: the collectors, the other adapters, the alias (probes 3 and 4 of the S0 QA)
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::metrics::ssl::SslScanner::new(); }'; check "rule 4 (S1): stream.rs names crate::metrics::ssl" red "names crate::metrics"
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::metrics::streamweb::discovery(); }'; check "rule 4 (S1): stream.rs names crate::metrics::streamweb" red "names crate::metrics"
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate :: metrics :: webstats :: WebStatsCache::default(); }'; check "rule 4 (S1): crate :: metrics with spaces" red "names crate::metrics"
+reset; plant grpc/stream.rs 'use crate::metrics;'; check "rule 4 (S1): use crate::metrics" red "names crate::metrics"
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::adapters::commands::docker::DockerHandler::new(); }'; check "rule 4 (S1): stream.rs names another command adapter" red "composition points"
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::adapters::collectors::cpu::CpuCollector::new; }'; check "rule 4 (S1): stream.rs names a collector adapter" red "composition points"
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::adapters::platform::linux::ProcfsCounters::at; }'; check "rule 4 (S1): stream.rs names a platform adapter internals" red "composition points"
+reset; plant grpc/stream.rs 'use crate::adapters::{commands, sink};'; check "rule 4 (S1): a brace import of adapters" red "rule 4"
+reset; plant grpc/stream.rs 'use crate::adapters::commands;
+fn extra() { let _ = commands::docker::DockerHandler::new(); }'; check "rule 4 (S1): the module imported, the adapter named through it" red "composition points"
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::adapters::sink::ChannelSink::new; }'; check "rule 4 (S1) harmless: the sink adapter is a composition point" green
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::adapters::collectors::native_registry; }'; check "rule 4 (S1) harmless: native_registry is a composition point" green
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::adapters::platform::HostProbe::native; }'; check "rule 4 (S1) harmless: HostProbe is a composition point" green
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::adapters::scheduling::MonotonicClock::new; }'; check "rule 4 (S1) harmless: MonotonicClock is a composition point" green
+reset; plant grpc/stream.rs 'fn extra() { let _ = crate::adapters::config::FileConfigStore; }'; check "rule 4 (S1) harmless: FileConfigStore is a composition point" green
+reset; plant grpc/stream.rs '// crate::adapters::commands::docker::DockerHandler and crate::metrics::ssl'; check "rule 4 (S1) harmless: both in a comment" green
+reset; plant grpc/stream.rs 'const NOTE: &str = "crate::adapters::commands::docker::DockerHandler crate::metrics";'; check "rule 4 (S1) harmless: both in a string" green
+reset; plant grpc/stream.rs 'use crate::wire::CommandType as T;'; check "rule 4 (S1): CommandType behind an alias (crate::wire)" red "names CommandType"
+reset; plant grpc/stream.rs 'use super::proto::CommandType as Kind;'; check "rule 4 (S1): CommandType behind an alias (proto)" red "names CommandType"
+reset; plant grpc/stream.rs 'fn extra(c: &Command) -> bool { matches!(c.command_type(), CommandType::TerminalStart) }'; check "rule 4 (S1): CommandType:: still seen" red "names CommandType"
+reset; plant grpc/stream.rs 'fn extra() { let _ = "CommandType"; } // CommandType'; check "rule 4 (S1) harmless: the word in a string and a comment" green
+reset; plant grpc/stream.rs 'fn command_type_of(c: &Command) -> i32 { c.command_type() as i32 }'; check "rule 4 (S1) harmless: command_type() is a method, not the type" green
+
+# rule 5: sampling.rs (probe 1 of the S0 QA)
+for path in grpc::stream::run_stream metrics::ssl::SslScanner process::docker::collect_docker_groups terminal::TerminalManager vnc::VncManager \
+  integrity::cmd_watch_list upgrade::perform_upgrade_scoped mcp::McpFsConfig adapters::sink::ChannelSink adapters::collectors::native_registry \
+  config::AgentConfig events::watch_events; do
+  reset
+  plant sampling.rs "fn extra() { let _ = crate::$path; }"
+  check "rule 5: sampling.rs names crate::$path" red "rule 5"
+done
+reset; plant sampling.rs 'use crate::{ports::metric::MetricSink};'; check "rule 5: a brace import of crate" red "rule 5"
+reset; plant sampling.rs 'use crate::*;'; check "rule 5: a glob import of crate" red "rule 5"
+reset; plant sampling.rs 'use crate as c;'; check "rule 5: use crate as" red "rule 5"
+reset; plant sampling.rs 'use super::grpc::stream::run_stream;'; check "rule 5: super:: reaches the crate root" red "rule 5"
+reset; plant sampling.rs '#[path = "../grpc/stream.rs"]
+mod s;'; check "rule 5: #[path]" red "rule 5"
+reset; plant sampling.rs 'use tonic::Status;'; check "rule 5: tonic" red "rule 5"
+reset; plant sampling.rs 'use tokio::net::TcpStream;'; check "rule 5: tokio::net" red "rule 5"
+reset; plant sampling.rs 'fn f() { let _u = "http://x"; let _g = crate::grpc::reconnect::StreamEnd::Closed; }'; check "rule 5: a // in a string, then crate::grpc" red "rule 5"
+reset; plant sampling.rs 'fn f() { let _s = "/*"; }
+use crate::process::docker;'; check "rule 5: a \"/*\" string does not swallow the lines after it" red "rule 5"
+reset; plant sampling.rs 'crate :: grpc :: proto :: Command;'; check "rule 5: spaces in the path" red "rule 5"
+reset; plant sampling.rs '#[cfg(test)]
+mod late_tests {
+    use crate::process::docker;
+}'; check "rule 5: an inline #[cfg(test)] module" red "inline #[cfg(test)]"
+reset; plant sampling.rs '#[cfg(test)]'; check "rule 5: a dangling #[cfg(test)]" red "inline #[cfg(test)]"
+reset; plant sampling.rs '#[cfg(test)]
+mod more_tests;'; check "rule 5 harmless: a test module declared the allowed way" green
+reset; plant sampling.rs '// crate::grpc::stream::run_stream and crate::metrics'; check "rule 5 harmless: paths in a comment" green
+reset; plant sampling.rs 'const NOTE: &str = "crate::grpc::proto crate::metrics tonic::Status";'; check "rule 5 harmless: paths in a string" green
+reset; plant sampling.rs 'use crate::ports::collector::CollectCtx as C; use crate::wire::TelemetrySample as T;'; check "rule 5 harmless: ports and wire with aliases" green
+reset; mkdir -p "$src/sampling"; printf 'use crate::process::docker;\nuse crate::adapters::sink::ChannelSink;\n' >"$src/sampling/tests.rs"; check "rule 5 harmless: sampling/tests.rs names adapters and subsystems" green
+
+# rule 6: wire.rs (probe 2 of the S0 QA)
+reset; plant wire.rs 'pub use crate::process::docker::*;'; check "rule 6: wire.rs re-exports a subsystem" red "rule 6"
+reset; plant wire.rs 'pub fn helper() { let _ = crate::grpc::reconnect::StreamEnd::Closed; }'; check "rule 6: wire.rs holds a function" red "rule 6"
+reset; plant wire.rs 'mod extra;'; check "rule 6: wire.rs declares a module" red "rule 6"
+reset; plant wire.rs 'include!("../grpc/stream.rs");'; check "rule 6: wire.rs includes a file" red "rule 6"
+reset; plant wire.rs '#[path = "../process/docker.rs"]
+mod docker;'; check "rule 6: wire.rs takes a module by path" red "rule 6"
+reset; printf '//! only a comment\n' >"$src/wire.rs"; check "rule 6: wire.rs without the generated include" red "rule 6"
+reset; plant wire.rs '// pub use crate::process::docker::*;'; check "rule 6 harmless: a comment" green
+reset; plant wire.rs 'const _NOTE: &str = "";'; check "rule 6: a constant is code too" red "rule 6"
+reset; printf '//! the contract\n\ntonic :: include_proto!(\n    "vezha.v1"\n);\n' >"$src/wire.rs"; check "rule 6 harmless: the include spelled over lines" green
+
+# QA of S1: the crate root under another name, a symlinked directory, and a module file that the production text of stream.rs and sampling.rs
+# would not have scanned
+reset; plant adapters/collectors/cpu.rs 'extern crate self as c;'; check "rule 3: extern crate self as c; in an adapter" red "extern crate"
+reset; plant grpc/stream.rs 'extern crate self as k;'; check "rule 4: extern crate self as k; in stream.rs" red "extern crate"
+reset; plant sampling.rs 'extern crate self as k;'; check "rule 5: extern crate self as k; in sampling.rs" red "extern crate"
+reset; mkdir -p "$tmp/outside"; printf 'use crate::grpc::proto::Command;\n' >"$tmp/outside/mod.rs"; ln -s "$tmp/outside" "$src/adapters/collectors/ext"; plant adapters/collectors/mod.rs 'mod ext;'; check "rule 3: a symlinked directory is scanned" red "names crate::grpc"
+reset; mkdir -p "$tmp/outside2"; printf 'use crate::process::docker;\n' >"$tmp/outside2/mod.rs"; ln -s "$tmp/outside2" "$src/ports/ext"; plant ports/mod.rs 'mod ext;'; check "rule 2: a symlinked directory is scanned" red "rule 2"
+reset; plant grpc/stream.rs 'mod helper;'; check "rule 4: a production submodule of stream.rs (its file would not be scanned)" red "not under #[cfg(test)]"
+reset; plant grpc/stream.rs '#[cfg(not(test))]
+mod helper;'; check "rule 4: a submodule of stream.rs under cfg(not(test))" red "not under #[cfg(test)]"
+reset; plant grpc/stream.rs 'pub mod
+helper;'; check "rule 4: the name of a submodule on the next line" red "not under #[cfg(test)]"
+reset; plant sampling.rs 'mod helper;'; check "rule 5: a production submodule of sampling.rs" red "not under #[cfg(test)]"
+reset; plant grpc/stream.rs '#[cfg(test)]
+mod more_tests;'; check "rule 4 harmless: a test submodule of stream.rs" green
 
 echo
 if [ "$fail" -ne 0 ]; then

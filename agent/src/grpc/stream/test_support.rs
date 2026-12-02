@@ -4,17 +4,32 @@
 use super::super::proto::AgentToServer;
 use super::StreamSession;
 use crate::mcp::McpFsConfig;
-use crate::metrics::CollectorManager;
+use crate::ports::collector::Platform;
 use crate::ports::command::CommandExecutor;
+use crate::ports::registry::CollectorRegistry;
+use crate::sampling::LoopKnobs;
 use std::sync::atomic::{AtomicI32, AtomicU32};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// A session over `commands`, the ingest mode starting at `Active`; returns it with the shared mode
-/// cell.
+/// cell. Its collector registry is empty (no collector runs in these tests).
 pub(super) fn session_with(
     tx: mpsc::Sender<AgentToServer>,
     commands: Arc<dyn CommandExecutor>,
+) -> (StreamSession, Arc<AtomicI32>) {
+    session_with_collectors(
+        tx,
+        commands,
+        Arc::new(CollectorRegistry::new(Platform::current())),
+    )
+}
+
+/// The same over a registry of the test's own.
+pub(super) fn session_with_collectors(
+    tx: mpsc::Sender<AgentToServer>,
+    commands: Arc<dyn CommandExecutor>,
+    collectors: Arc<CollectorRegistry>,
 ) -> (StreamSession, Arc<AtomicI32>) {
     let ingest = Arc::new(AtomicI32::new(
         super::super::proto::IngestMode::Active as i32,
@@ -22,13 +37,14 @@ pub(super) fn session_with(
     let session = StreamSession {
         tx,
         commands,
-        shared_topn: Arc::new(AtomicU32::new(10)),
-        shared_entry_limit: Arc::new(AtomicU32::new(200)),
-        shared_ingest: ingest.clone(),
-        shared_watches: Arc::new(Mutex::new(Vec::new())),
-        shared_favorites: Arc::new(Mutex::new(Vec::new())),
-        shared_active_features: Arc::new(Mutex::new(Vec::new())),
-        collector_mgr: Arc::new(CollectorManager::new()),
+        knobs: LoopKnobs {
+            topn: Arc::new(AtomicU32::new(10)),
+            ingest: ingest.clone(),
+            watches: Arc::new(Mutex::new(Vec::new())),
+            entry_limit: Arc::new(AtomicU32::new(200)),
+            favorites: Arc::new(Mutex::new(Vec::new())),
+        },
+        collectors,
     };
     (session, ingest)
 }

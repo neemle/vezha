@@ -33,7 +33,8 @@
 #      `[replace]` / `[registries]` table in ANY `.cargo/config(.toml)` cargo can read from where it runs: the repository root,
 #      rust-backend/ and each crate directory;
 #   5. no other workspace crate (`rust-backend/crates/*/Cargo.toml`) names `reqwest` or `jsonwebtoken` in any table, under any name,
-#      except `vezha-backend` (see the ratchet above) and the adapter itself; and only `vezha-backend` may name
+#      except `vezha-backend` (see the ratchet above) and the adapter itself (and, for `reqwest` only, `vezha-adapter-notify-http`: VEZHA-208 S7a,
+#      under its own guard check-adapter-notify-http-deps.sh); and only `vezha-backend` may name
 #      `vezha-adapter-keycloak` (an adapter never depends on another adapter, the application and the domain never on an adapter);
 #   6. the SOURCE of the crate (every `.rs` file of `src/`, `tests/`, `benches/`, `examples/`; a comment line is not code, a trailing
 #      comment after code is): in `src/` nothing that turns a check off or lets a call leave the configured host: the reqwest `danger_*`
@@ -131,6 +132,9 @@ CLIENTS = {
 }
 # only the backend (until O3b has moved the last call site) and the adapter may name a client; only the backend may name the adapter
 CLIENT_USERS = {"vezha-backend", ME}
+# VEZHA-208 S7a: the HTTP notification adapter is the third user of `reqwest` (and of `reqwest` only: `jsonwebtoken` stays the identity adapter's and the backend's),
+# under its own guard (check-adapter-notify-http-deps.sh pins the client it builds and its feature set)
+CLIENT_USERS_OF = {"reqwest": CLIENT_USERS | {"vezha-adapter-notify-http"}, "jsonwebtoken": CLIENT_USERS}
 ADAPTER_USERS = {"vezha-backend"}
 BANNED = {
     "chrono": "banned on the lock (ci/baselines/banned-crates.txt): the time crate is the project's",
@@ -374,10 +378,10 @@ for other in sorted(glob.glob(os.path.join(root, "rust-backend", "crates", "*", 
                 # QA of O3: cargo UNIFIES features across the workspace, so a backend entry that adds a feature to a client
                 # (gzip, brotli, cookies, socks, hickory-dns, native-tls ..) changes the adapter's client too; the pinned
                 # workspace entry is the only place the features of a client are set
-                if candidate in CLIENTS and crate_name in CLIENT_USERS and crate_name != ME and (member_features or says_default):
+                if candidate in CLIENTS and crate_name in CLIENT_USERS_OF[candidate] and crate_name != ME and (member_features or says_default):
                     violation(f"{label} gives '{candidate}' features or a default-features key of its own in [{kind}-dependencies] ({sorted(member_features)}): cargo unifies the features of one package across the workspace, so the adapter's client would get them too; the entry must be `{{ workspace = true }}` as it is")
-                if candidate in CLIENTS and crate_name not in CLIENT_USERS:
-                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend and {ME} may depend on the identity provider clients")
+                if candidate in CLIENTS and crate_name not in CLIENT_USERS_OF[candidate]:
+                    violation(f"{label} names '{candidate}' in [{kind}-dependencies]: only vezha-backend and {ME} may depend on the identity provider clients (and the HTTP notification adapter on reqwest)")
                 # VEZHA-36 O3b (the ratchet of the header, one notch): the local check of a token is the adapter's; the backend keeps
                 # `jsonwebtoken` only as a DEV-dependency (its OIDC stub and QA suites MINT tokens with it) and may not name it in a normal
                 # or build table again (that would be a second verifier next to the adapter's)
@@ -472,7 +476,7 @@ for p in packages:
         continue  # a registry package: not a workspace member
     for dep in p.get("dependencies") or []:
         dname = norm(dep.split(" ")[0])
-        if dname in CLIENTS and p["name"] not in CLIENT_USERS:
+        if dname in CLIENTS and p["name"] not in CLIENT_USERS_OF[dname]:
             violation(f"Cargo.lock: the workspace package '{p['name']}' depends on '{dname}': only vezha-backend and {ME} may")
         if dname == ME and p["name"] not in ADAPTER_USERS:
             violation(f"Cargo.lock: the workspace package '{p['name']}' depends on '{ME}': only vezha-backend may")

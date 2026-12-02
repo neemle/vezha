@@ -69,7 +69,7 @@
     <nz-card [nzTitle]="'clusters.liveViewCharts' | translate" class="charts-card">
       <p class="charts-hint">{{ 'clusters.chartsHint' | translate }}</p>
       <div class="charts-grid">
-        @for (group of chartGroups; track group.id) {
+        @for (group of chartGroups(); track group.id) {
           <label nz-checkbox
                  [nzChecked]="selectedChartSet().has(group.id)"
                  (nzCheckedChange)="toggleChart(group.id, $event)">

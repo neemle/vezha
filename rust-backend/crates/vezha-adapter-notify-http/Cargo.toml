@@ -1,0 +1,39 @@
+[package]
+name = "vezha-adapter-notify-http"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+# VEZHA-208 S7a: the HTTP notification adapter of the hexagon (layer `adapters` of ci/arch/architecture.toml): the fourteen channels
+# of `NotificationChannel` (vezha-application) that speak HTTP (generic webhook with an HMAC signature, Slack, Microsoft Teams,
+# Discord, Mattermost, Rocket.Chat, Matrix, ntfy, Pushover, Gotify, Pushbullet, PagerDuty, Opsgenie, Twilio SMS) over ONE
+# SSRF-hardened client. Allowed dependencies (scripts/ci/check-adapter-notify-http-deps.sh pins them against Cargo.lock and the
+# text of the source): the sibling crates `vezha-application` and `vezha-domain` (the closed edge set: adapters -> application +
+# domain; never the backend, never another adapter), the ONE client crate `reqwest` (the workspace entry's feature set, the backend's:
+# `json` + `rustls-tls`: rustls with ring and the webpki roots, no native-tls, no hickory-dns, no proxy-by-environment use), and
+# `async-trait`, `hmac`, `hex`, `serde_json`, `sha2`, `tokio` (the timers of the outer bound, the system name lookup) and
+# `tracing`. All of them are workspace entries the backend already uses: this crate adds NO package to Cargo.lock, only itself and
+# its edges.
+
+[dependencies]
+async-trait = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+# `time`: the outer bound on one send; `net`: the system name lookup (`lookup_host`) behind the guarded resolver.
+tokio = { workspace = true, features = ["time", "net"] }
+tracing = { workspace = true }
+# No `features` key: the ids come in as arguments (`NotificationMessage::id`), this crate mints none.
+uuid = { workspace = true }
+vezha-application = { path = "../vezha-application" }
+vezha-domain = { path = "../vezha-domain" }
+
+[dev-dependencies]
+# TEST ONLY: `#[tokio::test]` and the loopback HTTP stub server of `tests/support` (raw TCP: `net`, `io-util`, `sync`).
+tokio = { workspace = true, features = ["time", "macros", "rt", "rt-multi-thread", "net", "io-util", "sync"] }
+# TEST ONLY: the logs of a failing send are captured and searched for a secret (`fmt` writer into a buffer).
+tracing-subscriber = { workspace = true }
+# TEST ONLY: the in-memory double and the contract suites (`port_contract_*`) the stub-server tests run the adapter through.
+vezha-application = { path = "../vezha-application", features = ["test-support"] }

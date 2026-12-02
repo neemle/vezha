@@ -237,6 +237,10 @@ impl ClusterAccess for Unwired {
     async fn holds_grant(&self, _cluster: Uuid, _user: Uuid) -> Result<bool, RepoError> {
         Err(RepoError::NotWired(nw("cluster_access", "holds_grant")))
     }
+
+    async fn server_cluster(&self, _server: Uuid) -> Result<Option<Uuid>, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_access", "server_cluster")))
+    }
 }
 
 #[async_trait]

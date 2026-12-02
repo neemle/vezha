@@ -65,10 +65,12 @@ fn a_connection_string_that_sets_options_still_builds_the_pool_without_the_bound
 }
 
 /// PG2b: the cluster access port of the state is the adapter too (a typed refusal of the pool with the cause, not `NotWired`), and the
-/// three repositories are on ONE pool: after the first failed connect (the call of the access port) the pool is held off and says so
-/// to a caller of every other repository without dialling; a pool of its own would dial for itself and say that the connect failed.
+/// access port and the cluster directory are on ONE pool (PG2c-1: the DIRECTORY pool; the favourites have a pool of their own): after the
+/// first failed connect (the call of the access port) the pool is held off and says so to a caller of the directory without dialling; a
+/// pool of its own would dial for itself and say that the connect failed, which is what the FAVOURITES' call says (the bulkhead; at
+/// PG2b the favourites were held off too).
 #[tokio::test]
-async fn the_state_carries_the_adapter_for_the_cluster_access_port_on_the_one_pool_of_the_repositories()
+async fn the_state_carries_the_adapter_for_the_cluster_access_port_on_the_one_pool_of_the_directory_and_the_favourites_on_their_own()
  {
     let app = crate::http_harness::TestApp::unconnected().await;
     let (cluster, user) = (uuid::Uuid::nil(), uuid::Uuid::nil());
@@ -114,15 +116,21 @@ async fn the_state_carries_the_adapter_for_the_cluster_access_port_on_the_one_po
             .expect_err("nothing listens"),
         "the cluster directory",
     );
-    held_off(
-        app.state
-            .ports
-            .favorites
-            .list(cluster)
-            .await
-            .expect_err("nothing listens"),
-        "the favourites",
-    );
+    // the favourites' pool is another one: never dialled, it dials for itself and says that ITS connect failed
+    match app
+        .state
+        .ports
+        .favorites
+        .list(cluster)
+        .await
+        .expect_err("nothing listens")
+    {
+        RepoError::Unavailable(why) => assert!(
+            why.contains("connect") && !why.contains("held off"),
+            "the favourites' own pool dials for itself: {why}"
+        ),
+        wrong => panic!("the favourites' own refusal, not {wrong:?}"),
+    }
 }
 
 /// Everything logged at any level on this thread.

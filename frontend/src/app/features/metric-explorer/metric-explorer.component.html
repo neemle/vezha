@@ -1,0 +1,183 @@
+<div class="page-container explorer">
+  <div class="page-header">
+    <h1>{{ 'explorer.title' | translate }}@if (server(); as srv) {<span class="server-name">: {{ srv.name || srv.hostname }}</span>}</h1>
+  </div>
+
+  <div class="controls" role="group" [attr.aria-label]="'explorer.controls' | translate">
+    <div class="field">
+      <label for="explorer-cluster">{{ 'explorer.cluster' | translate }}</label>
+      <nz-select nzId="explorer-cluster" class="control-select" nzShowSearch
+                 [ngModel]="pickCluster() || null"
+                 (ngModelChange)="onClusterPicked($event)"
+                 [nzPlaceHolder]="'explorer.pickCluster' | translate">
+        @for (cluster of clusters(); track cluster.id) {
+          <nz-option [nzValue]="cluster.id" [nzLabel]="cluster.name" />
+        }
+      </nz-select>
+    </div>
+
+    <div class="field">
+      <label for="explorer-server">{{ 'explorer.server' | translate }}</label>
+      <nz-select nzId="explorer-server" class="control-select" nzShowSearch
+                 [ngModel]="serverId() || null"
+                 (ngModelChange)="onServerPicked($event)"
+                 [nzDisabled]="!pickCluster()"
+                 [nzPlaceHolder]="'explorer.pickServer' | translate">
+        @for (srv of servers(); track srv.id) {
+          <nz-option [nzValue]="srv.id" [nzLabel]="serverName(srv)" />
+        }
+      </nz-select>
+    </div>
+
+    @if (serverId()) {
+      <div class="field">
+        <label for="explorer-range">{{ 'explorer.range' | translate }}</label>
+        <nz-select nzId="explorer-range" class="control-select"
+                   [ngModel]="rangeId()"
+                   (ngModelChange)="onRange($event)">
+          @for (preset of presets; track preset.id) {
+            <nz-option [nzValue]="preset.id"
+                       [nzDisabled]="presetDisabled(preset.hours)"
+                       [nzLabel]="preset.labelKey | translate" />
+          }
+          @if (span()) {
+            <nz-option [nzValue]="customRangeId" [nzLabel]="'explorer.rangeCustom' | translate" />
+          }
+        </nz-select>
+      </div>
+
+      @if (rangeId() === customRangeId && span()) {
+        <div class="field">
+          <label for="explorer-from">{{ 'explorer.rangeFrom' | translate }}</label>
+          <input id="explorer-from" type="date" class="range-date"
+                 [min]="customMin()" [max]="customMax()" [value]="customFrom()"
+                 (change)="onCustomFrom($event)" />
+        </div>
+        <div class="field">
+          <label for="explorer-to">{{ 'explorer.rangeTo' | translate }}</label>
+          <input id="explorer-to" type="date" class="range-date"
+                 [min]="customMin()" [max]="customMax()" [value]="customTo()"
+                 (change)="onCustomTo($event)" />
+        </div>
+      }
+
+      <div class="field">
+        <label for="explorer-resolution">{{ 'explorer.resolution' | translate }}</label>
+        <nz-select nzId="explorer-resolution" class="control-select"
+                   [ngModel]="resolution()"
+                   (ngModelChange)="onResolution($event)">
+          <nz-option nzValue="auto" [nzLabel]="'explorer.resolutionAuto' | translate" />
+          @for (minutes of resolutions; track minutes) {
+            <nz-option [nzValue]="minutes"
+                       [nzDisabled]="resolutionDisabled(minutes)"
+                       [nzLabel]="'explorer.resolutionMinutes' | translate: { count: minutes }" />
+          }
+        </nz-select>
+      </div>
+
+      <div class="actions">
+        <button nz-button nzType="primary" type="button"
+                (click)="load()"
+                [disabled]="status() === 'loading' || status() === 'meta' || noHistory() || customInvalid()">
+          <span nz-icon nzType="search" aria-hidden="true"></span>
+          {{ 'explorer.load' | translate }}
+        </button>
+        <button nz-button type="button"
+                (click)="exportCsv()"
+                [disabled]="chartSeries().length === 0">
+          <span nz-icon nzType="download" aria-hidden="true"></span>
+          {{ 'explorer.exportCsv' | translate }}
+        </button>
+      </div>
+    }
+  </div>
+
+  @if (customInvalid()) {
+    <p class="notice notice-warn" role="alert">{{ 'explorer.customInvalid' | translate }}</p>
+  }
+
+  @if (!serverId()) {
+    <app-empty-state icon="line-chart"
+                     [title]="'explorer.pickTitle' | translate"
+                     [message]="'explorer.pickHint' | translate" />
+  } @else if (status() === 'meta') {
+    <div role="status">
+      <app-loading-spinner [message]="'explorer.loadingServer' | translate" />
+    </div>
+  } @else if (status() === 'error' && server() === null) {
+    <div class="notice notice-error" role="alert">
+      <span>{{ errorKey() | translate }}</span>
+      <button nz-button type="button" (click)="retry()">{{ 'explorer.retry' | translate }}</button>
+    </div>
+  } @else if (noHistory()) {
+    <app-empty-state class="no-history" icon="bar-chart"
+                     [title]="'explorer.noDataTitle' | translate"
+                     [message]="'explorer.noHistoryHint' | translate" />
+  } @else {
+    <div class="explorer-grid">
+      <aside class="side">
+        <app-metric-picker [keys]="availableKeys()"
+                           [selected]="selectedKeys()"
+                           [max]="maxSeries"
+                           [disabled]="status() !== 'loaded'"
+                           (toggled)="onToggleKey($event)"
+                           (cleared)="onClearKeys()" />
+        <p class="limit-note">{{ 'explorer.keysNote' | translate }}</p>
+      </aside>
+
+      <section class="results" [attr.aria-label]="'explorer.results' | translate" [attr.aria-busy]="status() === 'loading'">
+        @if (status() === 'loading') {
+          <div role="status">
+            <app-loading-spinner [message]="'explorer.loading' | translate" />
+          </div>
+        } @else if (status() === 'error') {
+          <div class="notice notice-error" role="alert">
+            <span>{{ errorKey() | translate }}</span>
+            <button nz-button type="button" (click)="retry()">{{ 'explorer.retry' | translate }}</button>
+          </div>
+        } @else if (status() === 'loaded') {
+          @if (loadedWindow(); as win) {
+            <p class="loaded-info" role="status">
+              {{ 'explorer.loadedInfo' | translate: { points: pointCount(), minutes: win.minutes } }}
+              @if (win.adjusted) {
+                <span class="adjusted">{{ 'explorer.adjusted' | translate: { minutes: win.minutes, max: maxBuckets } }}</span>
+              }
+            </p>
+          }
+
+          @if (pointCount() === 0) {
+            <app-empty-state icon="bar-chart"
+                             [title]="'explorer.noDataTitle' | translate"
+                             [message]="'explorer.noDataHint' | translate" />
+          } @else if (selectedKeys().length === 0) {
+            <app-empty-state icon="line-chart"
+                             [title]="'explorer.noSeriesTitle' | translate"
+                             [message]="'explorer.noSeriesHint' | translate" />
+          } @else {
+            <div class="chart-tools">
+              <label class="band-toggle">
+                <input type="checkbox" [checked]="showBand()" (change)="onBand($event)" />
+                {{ 'explorer.showBand' | translate }}
+              </label>
+            </div>
+
+            @if (chartSeries().length > 0) {
+              @if (dataset(); as ds) {
+                <app-explorer-chart [dataset]="ds"
+                                    [series]="chartSeries()"
+                                    [showBand]="showBand()"
+                                    [label]="'explorer.chartLabel' | translate: { count: chartSeries().length, keys: chartKeysText() }" />
+              }
+            } @else {
+              <p class="notice" role="status">{{ 'explorer.allHidden' | translate }}</p>
+            }
+
+            <app-series-table [rows]="seriesRows()"
+                              (toggled)="onToggleVisible($event)"
+                              (removed)="onRemoveKey($event)" />
+          }
+        }
+      </section>
+    </div>
+  }
+</div>

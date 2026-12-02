@@ -242,11 +242,12 @@ async fn session_frames_reach_the_executor_whole_and_other_payloads_do_not() {
 }
 
 /// The end of the stream stops the sessions: once when the server closes the stream, once on an
-/// eviction (which returns before it reads anything after it). A transport error does NOT call it
-/// (as before the move: the error returns from the loop at once; the session managers end with the
-/// stream's channel).
+/// eviction (which returns before it reads anything after it), and once on a transport error, which
+/// then returns the error to the reconnect loop. (VEZHA-208 S1 flipped the last one: the S0 test pinned
+/// "a transport error does NOT call it", as the old loop behaved, and the QA of S0 measured a live
+/// shell for 59.99 s after such an error.)
 #[tokio::test]
-async fn the_sessions_are_stopped_when_the_stream_closes_or_is_evicted_not_on_an_error() {
+async fn the_sessions_are_stopped_when_the_stream_closes_is_evicted_or_fails() {
     let spy = Arc::new(SpyExecutor::unhandled());
     let (end, _rx, _) = serve(spy.clone(), vec![]).await;
     assert_eq!(end, Ok(StreamEnd::Closed));
@@ -279,5 +280,33 @@ async fn the_sessions_are_stopped_when_the_stream_closes_or_is_evicted_not_on_an
     )
     .await;
     assert!(end.is_err());
-    assert_eq!(spy.stop_calls(), 0);
+    assert_eq!(
+        spy.stop_calls(),
+        1,
+        "the sessions are stopped on a transport error too"
+    );
+}
+
+/// A transport error after some commands: what came before it was handled, the sessions are stopped
+/// once (not once per message), and the error that reaches the reconnect loop is the transport's own.
+#[tokio::test]
+async fn a_transport_error_after_commands_stops_the_sessions_once_and_is_returned_as_it_was() {
+    let spy = Arc::new(SpyExecutor::unhandled());
+    let (end, _rx, _) = serve(
+        spy.clone(),
+        vec![
+            command(CommandType::FsRead, "before", &[]),
+            Err(tonic::Status::unavailable("connection reset")),
+            command(CommandType::FsRead, "after", &[]),
+        ],
+    )
+    .await;
+    let message = end.expect_err("the error is returned");
+    assert!(message.contains("connection reset"), "{message}");
+    assert_eq!(
+        spy.commands.lock().unwrap().len(),
+        1,
+        "nothing after the error is read"
+    );
+    assert_eq!(spy.stop_calls(), 1);
 }

@@ -184,6 +184,18 @@ name = "vezha-adapter-smtp"
 path = "rust-backend/crates/vezha-adapter-smtp"
 layer = "adapters"
 
+# VEZHA-208 S7a: the HTTP notification adapter (fourteen `NotificationChannel`s over ONE SSRF-hardened reqwest client: generic webhook, Slack, Teams,
+# Discord, Mattermost, Rocket.Chat, Matrix, ntfy, Pushover, Gotify, Pushbullet, PagerDuty, Opsgenie, Twilio). The third crate that may name `reqwest`
+# (next to the backend and the Keycloak adapter). Edges: adapters -> application + domain only (the domain for `Timestamp` of the webhook signature),
+# never the backend, never another adapter. scripts/ci/check-adapter-notify-http-deps.sh is the closed dependency list AND the pinned shape of the client
+# (no redirect, no environment proxy, the guarded resolver, https only, no reqwest error text in any message, the one tracing call, the local-test
+# override in test code only), run by check-ci-guards.sh in every Rust job (item 13d). The `[[forbid]]` entries keep the client out of the domain and
+# application layers; they cannot say "adapters except these crates", so the guard is the rule for the other crates.
+[[crate]]
+name = "vezha-adapter-notify-http"
+path = "rust-backend/crates/vezha-adapter-notify-http"
+layer = "adapters"
+
 # ---------------------------------------------------------------------------------------------- forbidden crates
 
 [[forbid]]
@@ -641,6 +653,13 @@ note = "the key-set cache: lifetime, single-flight fetch, failure back-off, the 
 glob = "rust-backend/crates/vezha-adapter-keycloak/src/verify.rs"
 layer = "adapters"
 note = "TokenVerifier: verify_admin_role (RS256 only, issuer required, audience rule, the verdicts) and userinfo"
+
+# The HTTP notification adapter crate (VEZHA-208 S7a): one glob for the crate (it is single-layer: its files are ONE module for `same_layer = "deny"`);
+# the `stub.rs`, `*_tests.rs` and `channels/tests.rs` files are declared under #[cfg(test)] and are test code whatever the glob says.
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-notify-http/src/**"
+layer = "adapters"
+note = "the HTTP notification channels (one file each under channels/), the one SSRF-hardened client (client.rs), the address table (ssrf.rs), the guarded resolver (resolver.rs), the status table (classify.rs), the text and template helpers"
 
 # The SMTP adapter crate (VEZHA-36 O4), one entry per production file. The crate is single-layer, so for `same_layer = "deny"` its files are one
 # module (tools/arch-check: `uniform` crates). A file a later slice adds is an `unmapped-file` until it is decided here.

@@ -1,0 +1,51 @@
+<div class="table-wrap" role="region" tabindex="0" [attr.aria-label]="'explorer.legendRegion' | translate">
+  <table class="series-table">
+    <caption class="sr-only">{{ 'explorer.legendCaption' | translate }}</caption>
+    <thead>
+      <tr>
+        <th scope="col">{{ 'explorer.colSeries' | translate }}</th>
+        <th scope="col">{{ 'explorer.colUnit' | translate }}</th>
+        <th scope="col" class="num">{{ 'explorer.colMin' | translate }}</th>
+        <th scope="col" class="num">{{ 'explorer.colAvg' | translate }}</th>
+        <th scope="col" class="num">{{ 'explorer.colMax' | translate }}</th>
+        <th scope="col" class="num">{{ 'explorer.colLast' | translate }}</th>
+        <th scope="col"><span class="sr-only">{{ 'explorer.colActions' | translate }}</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      @for (row of rows(); track row.key) {
+        <tr [class.hidden-series]="!row.visible" [class.no-data]="!row.hasData">
+          <th scope="row">
+            <button type="button" class="legend-toggle"
+                    [attr.aria-pressed]="row.visible"
+                    [attr.aria-label]="'explorer.showSeries' | translate: { key: row.key }"
+                    [title]="'explorer.showSeries' | translate: { key: row.key }"
+                    (click)="toggled.emit(row.key)">
+              <span class="swatch" [style.background-color]="row.color" aria-hidden="true"></span>
+              <span class="series-text">
+                <span class="series-label">{{ row.label }}</span>
+                <code class="series-key">{{ row.key }}</code>
+              </span>
+            </button>
+            @if (!row.hasData) {
+              <span class="no-data-note">{{ 'explorer.noDataForKey' | translate }}</span>
+            }
+          </th>
+          <td>{{ row.unitSymbol }}</td>
+          <td class="num">{{ format(row.stats?.min ?? null) }}</td>
+          <td class="num">{{ format(row.stats?.avg ?? null) }}</td>
+          <td class="num">{{ format(row.stats?.max ?? null) }}</td>
+          <td class="num">{{ format(row.stats?.last ?? null) }}</td>
+          <td class="actions">
+            <button type="button" class="remove"
+                    [attr.aria-label]="'explorer.removeSeries' | translate: { key: row.key }"
+                    [title]="'explorer.removeSeries' | translate: { key: row.key }"
+                    (click)="removed.emit(row.key)">
+              <span aria-hidden="true">&times;</span>
+            </button>
+          </td>
+        </tr>
+      }
+    </tbody>
+  </table>
+</div>

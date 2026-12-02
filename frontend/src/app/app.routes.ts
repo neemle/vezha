@@ -122,6 +122,31 @@ export const routes: Routes = [
     },
   },
   {
+    path: 'clusters/:clusterId/servers/:serverId/explorer',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/metric-explorer/metric-explorer.component').then(
+        (m) => m.MetricExplorerComponent,
+      ),
+    data: {
+      breadcrumb: 'Metric Explorer',
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+        { label: 'Servers', path: '/clusters/:clusterId/servers' },
+      ],
+    },
+  },
+  {
+    // The explorer without a server: the page asks for a cluster and a server first.
+    path: 'explorer',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/metric-explorer/metric-explorer.component').then(
+        (m) => m.MetricExplorerComponent,
+      ),
+    data: { breadcrumb: 'Metric Explorer' },
+  },
+  {
     path: 'clusters/:clusterId/servers/:serverId/terminal',
     canActivate: [authGuard],
     loadComponent: () =>

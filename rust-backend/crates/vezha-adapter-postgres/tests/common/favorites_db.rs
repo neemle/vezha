@@ -432,4 +432,25 @@ impl vezha_application::testing::AccessFixture for RealAccessFixture {
         ))
         .await;
     }
+
+    async fn server(&self, cluster: Uuid) -> Uuid {
+        let server = Uuid::new_v4();
+        self.run(format!(
+            "INSERT INTO servers (id, cluster_id, name) VALUES ('{server}', '{cluster}', 'pg2c1')"
+        ))
+        .await;
+        server
+    }
+
+    async fn move_server(&self, server: Uuid, cluster: Uuid) {
+        self.run(format!(
+            "UPDATE servers SET cluster_id = '{cluster}' WHERE id = '{server}'"
+        ))
+        .await;
+    }
+
+    async fn remove_server(&self, server: Uuid) {
+        self.run(format!("DELETE FROM servers WHERE id = '{server}'"))
+            .await;
+    }
 }

@@ -35,10 +35,8 @@ import { AuthService } from '../../core/auth/auth.service';
 import { probeServerAccess, serverAccessProbeUrl } from '../../core/services/access-probe';
 import { ThemeService } from '../../core/services/theme.service';
 import { Server } from '../../core/models/server.model';
-import {
-  ChartGroupDef,
-  resolveChartGroups,
-} from '../../core/models/chart-groups';
+import { ChartGroupDef } from '../../core/models/chart-groups';
+import { MetricCatalog } from '../../core/services/metric-catalog.service';
 import {
   HistoricalHostMetricDto,
   HistoricalMetricsResponse,
@@ -106,6 +104,7 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
   private readonly clusterService = inject(ClusterService);
   private readonly authService = inject(AuthService);
   private readonly themeService = inject(ThemeService);
+  private readonly catalog = inject(MetricCatalog);
 
   readonly clusterId = input.required<string>();
   readonly serverId = input.required<string>();
@@ -452,14 +451,14 @@ export class HistoricalViewComponent implements OnInit, OnDestroy {
         this.clusterService.getById(server.clusterId).subscribe({
           next: (cluster) => {
             this.activeGroups.set(
-              resolveChartGroups(cluster.selectedCharts).filter(
+              this.catalog.resolveChartGroups(cluster.selectedCharts).filter(
                 (g) => g.chartType !== 'bar',
               ),
             );
           },
           error: () => {
             this.activeGroups.set(
-              resolveChartGroups(null).filter(
+              this.catalog.resolveChartGroups(null).filter(
                 (g) => g.chartType !== 'bar',
               ),
             );

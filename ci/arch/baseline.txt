@@ -62,9 +62,9 @@
 1 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/services.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/services.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/util.rs
-3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/access.rs
-6 raw-sql-call rust-backend/crates/vezha-backend/src/http/access.rs
-6 raw-sql-literal rust-backend/crates/vezha-backend/src/http/access.rs
+2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/access.rs
+1 raw-sql-call rust-backend/crates/vezha-backend/src/http/access.rs
+1 raw-sql-literal rust-backend/crates/vezha-backend/src/http/access.rs
 20 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/alerts.rs
 42 raw-sql-call rust-backend/crates/vezha-backend/src/http/alerts.rs
 39 raw-sql-literal rust-backend/crates/vezha-backend/src/http/alerts.rs
