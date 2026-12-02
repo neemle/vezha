@@ -558,7 +558,7 @@ pub(crate) async fn update_alert_rule(
     let existing_rule = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         let existing = read_client
             .query_opt("SELECT * FROM alert_rules WHERE id = $1", &[&rule_id])
             .await
@@ -757,7 +757,7 @@ pub(crate) async fn delete_alert_rule(
     let (owner_id, rule_cluster): (Uuid, Uuid) = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         let owner_row = read_client
             .query_opt(
                 "SELECT user_id, cluster_id FROM alert_rules WHERE id = $1",
@@ -926,7 +926,7 @@ pub(crate) async fn get_incident(
     let incident_row = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         read_client
             .query_opt(
                 format!("{INCIDENT_WITH_SERVER_NAME_SQL} WHERE id = $1").as_str(),
@@ -982,7 +982,7 @@ pub(crate) async fn get_incident_events(
     let incident_row = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         read_client
             .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
             .await
@@ -1054,7 +1054,7 @@ pub(crate) async fn get_incident_metric_snapshots(
     let incident_row = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         read_client
             .query_opt("SELECT * FROM incidents WHERE id = $1", &[&incident_id])
             .await
@@ -1259,7 +1259,7 @@ pub(crate) async fn acknowledge_incident(
     let incident_row = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         read_client
             .query_opt(
                 "SELECT * FROM incidents WHERE id = $1 AND cluster_id = $2",
@@ -1443,7 +1443,7 @@ pub(crate) async fn get_alert_rule_group(
     let row = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         read_client
             .query_opt(
                 "SELECT g.id, g.user_id, g.cluster_id, g.name, g.cooldown_seconds, \
@@ -1592,7 +1592,7 @@ pub(crate) async fn update_alert_rule_group(
     let meta = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         read_client
             .query_opt(
                 "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",
@@ -1679,7 +1679,7 @@ pub(crate) async fn delete_alert_rule_group(
     let meta = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         read_client
             .query_opt(
                 "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",

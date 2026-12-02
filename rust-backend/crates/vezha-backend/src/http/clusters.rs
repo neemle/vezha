@@ -1115,7 +1115,7 @@ pub(crate) async fn get_cluster_stats(
     let cluster = {
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
-        let read_client: &tokio_postgres::Client = &*read_guard;
+        let read_client = &*read_guard;
         let cluster_row = read_client
             .query_opt(
                 "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
