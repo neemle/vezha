@@ -54698,3 +54698,213 @@ The floor file was restored from a copy after each run and compared (`cmp`: iden
 * The Docker network `r8i22-net` (made for the db tier and the NATS runner) was removed by name (`docker network rm r8i22-net` was accepted this time).
 * The target directories (`t`, `tc`, `tr`, `st`, `ta`, `ta2`, `te`: about 34 GiB in all) were cleaned with `cargo clean --target-dir`. The source trees of the volume `vezha165-target` (`/target/r8i22/src1` 92 MB, `/target/r8i22/fin` 617 MB with the frontend's `node_modules`) and the log files are removed only by a recursive delete, which the hook refuses: **hook-blocked leftovers: `/target/r8i22/{src1,fin}` and the `*.log` files in `/target/r8i22/`** (about 0.7 GB).
 * Deviations: commands that name `git` or `.github` in one line with a container call, with `python`/heredocs, or with `awk` field variables were refused by the worktree guard and the hook, and redone as scripts of the scratchpad (`r8i22-sc/sh`) or with the file tools; foreground `sleep` is refused (bounded `until` loops and background monitors were used).
+
+## VEZHA-208 S11a
+
+The backend and domain half of the alert-semantics work of VEZHA-208 (plan criteria 9, 11, 12; finding F-1 of the S1c QA: a `slow` key is never evaluated by the alert window). Branch `run8-alert-s11a`, cut from `origin/main` = `6be09e6d` (batch 4). Commits: `627a7ec5` (domain: the cadence window, the catalog, the alert semantics), `3fdd07f2` (backend: the rule-form refusal, the runner, swagger and its snapshot, the scan tests), `337f0122` (comments inside 120 columns), `b847d6e7` (the tests for the plants that survived), `fc2387b5` (`baseline:` plain floor 4221 -> 4344) and the commit of this section. Everything was measured on a copy of the worktree (`tar` of `rust-backend agent ci scripts proto stack docker tools`, never the working tree except for `cargo fmt` through a read-write mount), in containers of `vezha165-live:1`, `bash -c`, `CARGO_HOME=/cargo-home`, offline, `--locked`, `--memory 12g`, one heavy container at a time named `r8s11a-*`, own target directory `/target/r8s11a/{t,tp}`. **Machine load: high all along** (`/proc/loadavg` 14 to 18 on 24 logical CPUs at the start of the gate runs; four to five containers of other agents were running), so the wall times are slow.
+
+### 1. What the slice is and what it is not
+
+It delivers, in order of value: (b) the cadence-aware alert window, the one change on the live evaluation path; (a) the refusal of a rule on a key the catalog does not offer; (c) the alert semantics of criterion 12 (fractional thresholds, hysteresis, a window of the rule, no-data) as PURE domain functions with their differential against the code in force. It does NOT wire (c) into the evaluator: wiring needs a column, two struct changes, the raw SQL of `alert_eval.rs` and the inline SQL of `http/alerts.rs` (the files in flux of VEZHA-35/37), so what remains is stated exactly in section 9 (S11b). No migration, no SQL, nothing in `alert_eval.rs`, `stack/`, `agent/` or `frontend/`. The notification policy engine of S9a is a separate concern and untouched.
+
+**Existing tests changed: one file, none of its assertions.** `snapshots/health_auth/swagger_spec.snap` records the size and the sha256 of `swagger.json` (the document is not stored); the 400 descriptions of the two alert-rule routes now name the new codes, so the document grew by 603 bytes (146,695 to 147,298) and the hash is the new one, computed with the same method that reproduces the old one. Reason: the API document must say the new refusal. No test source of an existing test was edited; the registrations are one line in `vezha-domain/src/lib.rs` (the new modules) and one in `vezha-backend/src/main.rs` (the new test module).
+
+### 2. Decisions
+
+**(b) The window learns the cadence of a series** (`vezha_domain::alerting_cadence`; `Series::push_with`, `Shard::push_with`, `WindowSpec`).
+* The successor of a sample is `seq + cadence` instead of `seq + 1`. The cadence is learned: the forward steps of one session (same session, seq up, seq not 0) are kept, the last five; after three of them the cadence is their MEDIAN, but only when it is one of {1, 2, 5, 10, 15, 30, 60} (a hostile agent that sends steps of 7 changes nothing). A step that is not the cadence restarts the window, as a hole always did. A step longer than three cadences that is not itself a possible cadence is a long absence: the evidence is dropped, the step is not kept, the learned cadence stays (a key that comes back at its rhythm continues at once). A new session keeps the cadence and drops the evidence.
+* **WHO learns is the design decision, and the first design was wrong.** The first design learned for every series. The first run of the unchanged tests found that it was not safe: nine existing differentials of the window failed (`alert_window::tests::differential_*` x5, `alert_window::tests::qa421` x2, `alert_eval::tests::vezha21` and `alerting_d3a2_qa_tests::qa_d3a2_series_push_matches_the_old_series_on_random_streams`), because their generated streams are a one-second key with scattered holes (70 % steps of 1, 7 % holes of 2 to 5), and three of five steps of the same hole size flip a learning series to cadence 2, after which it restarts on every step of 1. That is a regression for a one-second key and it cannot be excluded by a bound on a probability. So: a series learns ONLY when its caller says so (`CadencePolicy::Learn { start }`); `Series::push` and `Shard::push` are `CadencePolicy::Fixed`, which is the old `window_continues` rule verbatim (no state is read or written); the runner (`ClusterWindows::push`) asks the catalog (`alerting_catalog::cadence_policy_for`): a key the catalog lists as `slow` or `opt-in` gets `Learn { start: 10 }` (the interval its class has: no step has to be learned before the window continues, the first average is on the THIRD push like for a one-second key, and a wrong start is corrected by three steps), every other key, the one-second keys and the keys the catalog does not know, gets `Fixed`. Result: for every key that works today the output is the old output on EVERY stream (differential, section 4), by construction and not by luck.
+* Consequence to know: a key the catalog does not list and that the agent sends every ten seconds (an application collector of S2/S3) is still `Fixed` and still never averaged; it is made right by adding its row to the catalog (data). The code to learn it is there and tested.
+* The rule window keeps meaning N SAMPLES of the key whatever its cadence: the ring is unchanged (ten samples of a ten-second key are a hundred seconds).
+* Memory: a `Cadence` is 14 bytes in a `Series` (pinned by a test); the history is five `u16`; nothing grows with what an agent sends; the 20,000-series cap, the quota of a server, the sweeps and the ring are untouched (fuzz, section 4).
+
+**(a) The rule form refuses a key the catalog does not offer** (`vezha_domain::alerting_catalog`, `alert_rule::validate_alert_rule_metric`, `http/alerts.rs`).
+* `ALERT_CATALOG` is DATA: 129 rows with the key, the default class (always, slow, opt-in) and the flag `alertable` (default: the key is `always`). The owner flips a slow key by editing its row; nothing else changes, because (b) evaluates it. It holds the 115 rows of the agent's `HOST_METRICS` (30 always, 66 slow, 19 opt-in: the S1c classification) and 14 `always` keys that are not host metrics: the ssl key, the seven web keys, the five process keys (all of them are sent every second and are offered by the alert picker today) and the licence key the evaluator injects. The list of 30 `always` host keys was taken from the agent's descriptor table of `run8-agent-s1c-qa` (`15899718`), read only.
+* A rule is refused when its key is KNOWN and not alertable: 400, code `0x00050026`, one fixed text that does not repeat the key. The refusal is a `KeyRefusal` of its own, not a new variant of `AlertRuleError` (an existing test matches that enum exhaustively: a variant would have forced an edit of it). On an UPDATE the key is looked at only when the request CHANGES it (the edit form sends every field back): a rule stored before the check stays editable and is never rewritten (the precedent of VEZHA-115). The check runs after every other check of the route, so no existing refusal changes.
+* **Decision I took and you should look at: a key the catalog does not know is ALLOWED** (`UNKNOWN_KEYS = Allow`; `Refuse` is one constant and the code `0x00050027`, both tested). Your decision (a) read "a key that is not a 1 s key"; an unknown key is not KNOWN not to be one. Reasons: nothing proves a rule on it never fires (it is a one-second key, or it is a key whose catalog row is missing); refusing it stops alerting on every application collector of S2/S3 and on the mock agent until their rows exist; and about 95 payloads of 20 files of the existing HTTP characterization tests (in flux in VEZHA-35/37) name keys that no agent sends (`cpu.total`, `mem.used`, `load.1m`): `Refuse` means editing all of them (701.1), which I did not do without approval. To switch: one constant, then those payloads.
+* **The source scan** (`alert_catalog_scan_tests.rs`, the crates are separate trees): it reads `agent/src/adapters/collectors/descriptors.rs`, parses every row (`d("collector", "key", ...)` and the class token `ALWAYS` / `SLOW` / `opt_in(..)` of S1c) and compares: the key set always, and the class of every key once the agent's table carries the classification (on `main` it does not yet: the scan then compares the 115 key names and says so; the classes are compared from the day S1c lands: shown in section 4 against the S1c table). It also checks that the other 14 keys are the literals the agent's ssl, web and process sources send and that every `ssl.`/`web.`/`proc.` literal those files send is in the catalog as an `always` key, and that the licence key is the one `alert_eval.rs` injects. It passes, and says so, when the agent tree is not next to the backend (the precedent of the version test of `mcp_hard_qa_tests.rs`).
+
+**(c) The alert semantics as pure functions** (`vezha_domain::alert_semantics`): section 5.
+
+### 3. What was measured on the OLD code first (characterization before any change)
+
+On `6be09e6d` unchanged (a `git archive`): `vezha-domain` **483 passed, 0 failed**; the backend tests whose name contains `alert` (`cargo test -p vezha-backend --bin vezha-backend -- alert`) **302 passed, 0 failed, 472 ignored** (the database tier). The same two commands on the final tree: domain **589 passed (483 + 106)**, backend `alert` **318 passed** (the 302 unchanged and green, plus 16 of this slice). The nine existing tests of the window and the evaluator that failed on the first design (above) pass UNCHANGED on the final one.
+### 4. Differential and fuzz of the window (`alerting_cadence_tests.rs`, 44 tests)
+
+The OLD `Series::push` is copied verbatim from `6be09e6d` into the test file (`OldSeries`); every average is compared as `f64::to_bits`.
+
+| What | Streams, pushes | Result |
+|---|---|---|
+| `Series::push` (the policy `Fixed`) against the old series, seeded one-second streams with holes of 2 to 6, repeats, steps back, the restart marker 0, new sessions and non-finite values | 2,500 seeds x 6 configurations (loss 0 to 8 %, windows 0, 1, 3, 10, 1024) = **15,000 streams**, 400 pushes each = 6,000,000 pushes | **identical on every push** |
+| the same on HOSTILE streams: any seq (0, `u64::MAX`, near it, repeats, steps back, jumps to 2^32, 65,536, 100,000), five session names (the empty one, an emoji), NaN, both infinities, `f64::MAX`, `-0.0` | 6,000 seeds x 150 = **900,000 pushes**, windows 0 to 64 | **identical on every push** |
+| clean one-second stream, both policies | 7 windows (0, 1, 2, 3, 4, 10, 1024) x 3,000 pushes | identical, cadence stays 1 |
+| a LEARNING series (`Learn { start: 1 }`) against the old one on the 15,000 streams, up to the push at which its cadence leaves 1 | 15,000 streams | identical before that push in all; **1,057 streams (7.0 %) left cadence 1** (three of the last five forward steps were the same step other than 1: this is exactly the effect that made the first design unsafe) |
+| a key that loses every other message (steps of 2), 100 pushes | | old window 0 averages, `Fixed` 0, learning series 96 |
+| the S1c QA measurement, reproduced on the old code | 30, 40, 200 pushes of a ten-second key | **0 averages** (the QA said 0 of 30 and 0 of 40) |
+| the one-second control | 30 pushes | 28 on the old series, `Fixed` and learning |
+
+The new behaviour of a slow key, with literal numbers (values 0, 1, 2, ...): a learning series from scratch gets its first average on the **5th** push (3.0 = the mean of 2, 3, 4: the pushes 0 and 1 and 2 restart while the cadence is not yet learned), then 3.5, 4.0, ... 6.5 at ten samples, 7.5 and 8.5 as the oldest leaves; a series told the interval (`start: 10`, what the runner does for a `slow` key) gets it on the **3rd** push (1.0, 1.5, ... 5.5 at ten samples). Every cadence of the set gives the same shape (first average on the 5th push from scratch). A lost message restarts the window once (the cadence stays); an absence of more than three cadences restarts it and the next step continues at once; a reconnect keeps the cadence, drops the evidence, and needs only the three samples of the warm-up; a key that goes from ten seconds to one is relearned in three steps; seq 0, a repeat, a step back, a non-finite value and another session restart the ring of a slow key as they do for a fast one. A series told 10 whose key is really sent every 30 corrects itself in three steps. Each of these is a test.
+
+**Fuzz** (thousands of patterns, `the_fuzz_of_hostile_patterns_keeps_every_bound`): 3,000 seeds x 120 pushes = **360,000 patterns** through a shard of cap 40 (quota 10) with three servers, two keys, three label sets, five session names, windows 0, 1, 3, 10, 64 and 5,000, a clock that jumps forward past the retention, back, and by a sweep interval, hostile seq and values, under all three policies by seed. After EVERY push: `Shard::inconsistency()` is `None`, the series count is within the cap, the samples held are at most series x (the window bounded to 1 to 1,024), every cadence is a member of {1, 2, 5, 10, 15, 30, 60}, a `Fixed` series is at cadence 1, an average comes only from a series that is held. A hostile agent that sends only steps that are not a cadence (3, 7, 11, 13, 17, 19, 23, 4, 6, 8, 9) for 20,000 pushes keeps the ring at 10 and the evidence at 5 and the cadence at 1; 40 distinct slow series into a shard of 20: 20 held, the rest refused and counted, nothing evicted.
+
+### 5. The alert semantics of criterion 12 (pure, `vezha_domain::alert_semantics`, 45 tests)
+
+All of it is optional and additive; the stored form is one JSON text (`RuleExtras`: `warnThreshold`, `critThreshold`, `clearThreshold`, `windowSamples`, `noDataSeconds`; an absent field is not stored; unknown fields, a JSON array, `null` and a text over 512 bytes are refused; in S11b it goes in one nullable column).
+
+* **Fractional thresholds.** `f64`; an integer column is read as `f64::from(i32)`, exact for every `i32`. A threshold of the extras replaces the column of ITS level only, and a level that is switched off has none whatever the extras say. Limit: a finite number within 1e15. Comparators, `>=` / `<=` and "critical first" are unchanged.
+* **Hysteresis.** One clear threshold per rule. `judge(avg)` answers `Breach(level)`, `Clear` or `Hold`. A rule with no clear threshold never holds, and then `Clear` is exactly "not breaching" (today). With one, `Hold` means not breaching and not yet past the clear value: nothing fires and an open incident is NOT auto-resolved (a held dimension is recorded as neither breaching nor clear, which `Verdicts::may_resolve` already reads as "do not resolve": a test records a held, a clear and a breaching dimension and asks it). A clear value equal to the level is the rule without hysteresis (proved on 54,000 pairs); a clear value on the wrong side (above the level for Above, below it for Below), on a rule with no level or with an unknown comparator, is refused. A not-a-number average is `Clear` with or without a clear threshold, as before.
+* **Window of a rule.** `windowSamples` 1 to 1,024, default 10, in SAMPLES of the key whatever its cadence. `Series::tail_average(k)` averages the newest k samples of a ring that holds the largest window; for the whole ring it returns the running sum of `push` (**bit for bit on 72,000 seeded pushes**); the warm-up is `min(k, 3)` samples as before.
+* **No data** (`judge_no_data`: a pure function of the rule's period and four facts). DECISION: it fires ONLY while the agent is connected (an offline agent has its own alert; a rule per metric must not add an incident per series to every outage); only for a series that was seen at least once; the silence is counted from the LATER of the last sample and the moment the agent connected (an agent that reconnects after a long outage gets a full period to deliver: no burst at every reconnect); the period is at least three cadences of the key (a ten-second key is not silent after ten seconds); a clock that goes backwards is no silence; off unless the rule sets it. It says "fire" for as long as the silence lasts; one incident per outage and the repeat period are the cooldown of the rule, as for every other breach. Bounds 30 to 600 s (the window forgets a series idle for 600 s, and it is the only place the last sample is known today). The timeline test: no verdict while the agent is away (0), none after a reconnect that delivers the key (0), 84 (one per 10 s tick) from one period after a reconnect that does not.
+* **Differential against the code in force.** A rule with no extras is judged by `RuleSemantics::judge` exactly as by `evaluate_threshold` over **4,000 seeded rules** (every comparator spelling including unknown ones, enabled and disabled levels, the integer edges `i32::MIN` to `i32::MAX`) and the averages around each threshold (the float neighbours, NaN, both infinities, `f64::MAX`): more than 60,000 (the test asserts the bound) pairs compared, no difference, and a held verdict never appears without a clear threshold. `judge_message` with the semantics in the place of `evaluate_threshold` (the ONE call S11b replaces; the test double is in the test file) gives the same triggers and the same verdicts as the real one on **1,500 seeded messages** of up to five rules and eight metrics. The integer order check of the rule form (`AlertThresholds::warning_is_unreachable`) and the check on `f64` agree on 5,000 seeded pairs of integers (the edges included). 20,000 random texts never panic the parser.
+
+### 6. Plants (hand-made mutants of the production code, one at a time on a copy of the tree, the domain and backend tests of the area re-run)
+
+Runner: a script of the scratchpad (`plants.py`: it asserts that the text to change occurs exactly once, writes the mutant, runs `cargo test -p vezha-domain --lib -- <the new test modules and the existing window and rule tests>` or the backend equivalent, restores the file in a `finally`). A mutant that does not compile would be reported as a build error and is not counted. The first three plants ran against the whole domain test filter, the rest against the filter named above (the existing window tests of the heavy `qa_tests` generators left out: they are the whole of the old differential and were run as a whole on the final tree).
+
+| plant | what was broken | result | tests failed | first failing test |
+|---|---|---|---|---|
+| 1 | 10 is no cadence | KILLED | 22 | a_rule_window_of_a_slow_key_counts_samples_not_seconds |
+| 2 | 60 is 61 | KILLED | 2 | a_cadence_can_start_at_a_member_of_the_set_and_at_nothing_else |
+| 3 | history of 3 | KILLED | 6 | a_cadence_is_fourteen_bytes |
+| 4 | history of 7 | KILLED | 3 | a_cadence_is_fourteen_bytes |
+| 5 | learn after 2 | KILLED | 8 | a_rhythm_of_ten_is_learned_on_the_third_step_and_that_step_continues |
+| 6 | learn after 4 | KILLED | 9 | a_rhythm_of_ten_is_learned_on_the_third_step_and_that_step_continues |
+| 7 | gap at 2 cadences | KILLED | 2 | a_step_that_is_not_in_the_set_is_never_a_cadence |
+| 8 | gap at 4 cadences | KILLED | 3 | a_gap_drops_the_evidence_keeps_the_cadence_and_is_itself_not_kept |
+| 9 | a possible cadence is a gap (the first design: nothing is learned) | KILLED | 18 | a_gap_drops_the_evidence_keeps_the_cadence_and_is_itself_not_kept |
+| 10 | the gap step is kept | KILLED | 4 | a_gap_drops_the_evidence_keeps_the_cadence_and_is_itself_not_kept |
+| 11 | the maximum, not the median | KILLED | 4 | a_key_that_changes_its_interval_is_relearned_in_three_steps |
+| 12 | the minimum, not the median | KILLED | 2 | a_key_that_changes_its_interval_is_relearned_in_three_steps |
+| 13 | no sort | KILLED | 2 | the_cadence_is_the_median_not_the_mean_or_the_last |
+| 14 | any median is a cadence | KILLED | 2 | a_step_that_is_not_in_the_set_is_never_a_cadence |
+| 15 | a longer step continues | KILLED | 12 | a_lost_message_of_a_slow_key_restarts_the_window_once |
+| 16 | the evidence count is unbounded | KILLED | 24 | a_rule_window_of_a_slow_key_counts_samples_not_seconds |
+| 17 | a new session keeps the evidence | KILLED | 1 | a_new_session_keeps_the_cadence_and_drops_the_evidence |
+| 18 | a new session forgets the cadence | KILLED | 2 | a_new_session_keeps_the_cadence_and_drops_the_evidence |
+| 19 | the restart marker is a step | SURVIVED | 0 |  |
+| 20 | a repeat is a step of 0 | KILLED | 1 | only_a_forward_step_of_the_same_session_is_a_step |
+| 21 | another session is a step | KILLED | 3 | only_a_forward_step_of_the_same_session_is_a_step |
+| 22 | a fresh series ignores its start | KILLED | 3 | a_fresh_series_starts_at_its_policy_whatever_it_was_before |
+| 23 | a non-finite sample does not restart | KILLED | 2 | a_learning_series_gives_the_old_averages_until_its_cadence_leaves_one |
+| 24 | the old successor rule | KILLED | 15 | a_rule_window_of_a_slow_key_counts_samples_not_seconds |
+| 25 | a new session never drops the evidence | SURVIVED | 0 |  |
+| 25 (rerun) | a new session never drops the evidence | KILLED | 1 | a_reconnect_drops_the_evidence_of_the_old_session_and_keeps_the_cadenc |
+| 26 | a rule window warms up to its size | KILLED | 3 | a_rule_window_warms_up_by_its_own_size_up_to_three_samples |
+| 27 | a full window is summed again | KILLED | 1 | the_tail_average_of_the_full_window_is_the_number_push_answers_bit_for |
+| 28 | the oldest samples, not the newest | KILLED | 2 | a_rule_window_of_a_slow_key_counts_samples_not_seconds |
+| 29 | divided by the ring | KILLED | 2 | a_rule_window_of_a_slow_key_counts_samples_not_seconds |
+| 30 | a zero window | KILLED | 1 | a_zero_window_averages_what_the_ring_holds |
+| 31 | every key alertable | KILLED | 6 | a_key_is_alertable_exactly_when_it_is_collected_every_second |
+| 32 | the class, not the flag | KILLED | 1 | the_data_flag_is_the_switch_a_slow_key_becomes_alertable_by_its_row |
+| 33 | allow refuses | KILLED | 2 | the_policy_for_unknown_keys_is_allow_today_and_can_refuse |
+| 34 | the form refuses unknown keys | KILLED | 2 | the_rule_form_refuses_a_slow_key_on_create_with_the_not_alertable_erro |
+| 35 | load.avg_1m is always | KILLED | 6 | a_slow_key_is_not_alertable_and_says_it_is_slow |
+| 36 | a key is missing | KILLED | 3 | the_catalog_is_115_host_rows_and_14_other_always_rows |
+| 37 | opt-in as slow | KILLED | 3 | an_opt_in_key_is_not_alertable_and_says_it_is_opt_in |
+| 38 | an unchanged key is looked at | KILLED | 1 | an_update_looks_at_the_key_only_when_it_changes |
+| 39 | only an unchanged key is looked at | KILLED | 2 | an_update_looks_at_the_key_only_when_it_changes |
+| 40 | the form never refuses | KILLED | 2 | an_update_looks_at_the_key_only_when_it_changes |
+| 41 | above is strict | KILLED | 4 | a_fractional_threshold_is_met_at_the_fraction_and_not_below_it |
+| 42 | below is strict | KILLED | 5 | a_below_rule_with_a_clear_threshold_holds_between_the_two |
+| 43 | warning before critical | KILLED | 7 | a_clear_threshold_equal_to_the_threshold_is_the_rule_without_one |
+| 44 | hold below the clear value | KILLED | 6 | a_hold_is_recorded_as_neither_breaching_nor_clear |
+| 45 | a level that is off has a threshold | KILLED | 3 | a_level_that_is_off_has_no_threshold_whatever_the_extras_say |
+| 46 | the default window is 5 | KILLED | 2 | the_extras_of_a_plain_rule_validate |
+| 47 | a window of 0 | KILLED | 1 | the_window_of_a_rule_is_its_own_bounded_or_the_default_of_ten |
+| 48 | a clear equal to the level is refused | KILLED | 1 | the_clear_threshold_must_be_on_the_safe_side_of_the_innermost_level |
+| 49 | a clear equal to the level is refused (below) | KILLED | 1 | the_clear_threshold_must_be_on_the_safe_side_of_the_innermost_level |
+| 50 | equal levels are reachable (above) | KILLED | 2 | the_order_check_agrees_with_the_integer_check_of_the_rule_form_on_inte |
+| 51 | equal levels are reachable (below) | KILLED | 2 | the_order_check_agrees_with_the_integer_check_of_the_rule_form_on_inte |
+| 52 | no-data minimum 10 | KILLED | 1 | a_no_data_period_is_from_thirty_seconds_to_the_retention_of_the_window |
+| 53 | limit 1e16 | KILLED | 1 | a_threshold_must_be_a_finite_number_within_the_limit |
+| 54 | size bound 1024 | SURVIVED | 0 |  |
+| 54 (rerun) | size bound 1024 | KILLED | 1 | the_constants_of_the_semantics_are_what_the_module_text_says |
+| 55 | unknown fields accepted | KILLED | 1 | a_text_that_is_not_the_extras_is_malformed |
+| 56 | silence counted from the last sample only | KILLED | 2 | an_agent_that_comes_back_without_the_key_fires_one_period_after_it_con |
+| 57 | fires one second late | KILLED | 3 | no_data_fires_at_the_period_exactly_and_not_a_second_before |
+| 58 | no cadence floor | KILLED | 2 | the_no_data_period_cannot_overflow_with_the_largest_inputs |
+| 59 | a disconnected agent is counted | KILLED | 3 | an_agent_that_comes_back_without_the_key_fires_one_period_after_it_con |
+| 60 | a null in the stored text | KILLED | 1 | the_stored_form_is_camel_case_and_holds_only_what_is_set |
+| 61 | two cadences | KILLED | 1 | the_period_is_at_least_three_cadences_of_the_key |
+| 62 | learning never continues | KILLED | 20 | a_rule_window_of_a_slow_key_counts_samples_not_seconds |
+| 63 | slow keys fixed, always keys learn | KILLED | 2 | a_slow_or_opt_in_key_learns_its_cadence_starting_at_ten_and_every_othe |
+| 64 | unknown keys learn | KILLED | 2 | the_cadence_policy_follows_the_class_and_not_the_alertable_flag |
+| 65 | slow interval 5 | KILLED | 3 | the_cadence_policy_follows_the_class_and_not_the_alertable_flag |
+| 66 | any start accepted | KILLED | 2 | a_cadence_can_start_at_a_member_of_the_set_and_at_nothing_else |
+| 67 | Series::push learns | KILLED | 4 | for_a_stream_that_is_not_one_second_the_difference_is_the_new_averages |
+| 68 | Shard::push learns | KILLED | 1 | a_shard_told_the_interval_averages_the_slow_key_on_the_third_push_and_ |
+| 69 | an array is read as the extras | KILLED | 1 | a_text_that_is_not_the_extras_is_malformed |
+| 101 | equivalent: 3 x 60 does not wrap | SURVIVED | 0 |  |
+| 102 | equivalent: only steps up to 180 are kept | SURVIVED | 0 |  |
+| 103 | no change | SURVIVED | 0 |  |
+| 103 (rerun) | no change | SURVIVED | 0 |  |
+| 104 | a comment | SURVIVED | 0 |  |
+| 201 | the create does not look at the key | KILLED | 3 | a_create_on_a_slow_key_is_refused_with_the_one_code_and_text |
+| 202 | the update looks at an unchanged key | KILLED | 1 | an_update_of_a_rule_stored_on_a_slow_key_stays_possible_while_the_key_ |
+| 203 | the wrong code | KILLED | 3 | a_create_on_an_opt_in_key_is_refused_too |
+| 204 | control: a comment | SURVIVED | 0 |  |
+| 205 | the unknown-key code (no test reaches it: a survivor by design) | SURVIVED | 0 |  |
+| 205 (rerun) | the unknown-key code (no test reaches it: a survivor by design) | KILLED | 1 | the_two_refusals_of_a_metric_key_have_their_codes_and_texts |
+| 206 | the runner never learns | KILLED | 1 | the_runner_gives_a_slow_key_its_cadence_and_every_other_key_the_old_ru |
+| 207 | the runner always learns | KILLED | 2 | the_runner_gives_a_slow_key_its_cadence_and_every_other_key_the_old_ru |
+| 208 (rerun) | the text of the refusal | KILLED | 3 | a_create_on_a_slow_key_is_refused_with_the_one_code_and_text |
+
+**Result: 76 mutants, 75 killed, 1 equivalent; 5 controls green.** On the first run 71 were killed at once and **four survived: three were real gaps in the tests and each got a test, one is equivalent**:
+
+* plant 25 (the call that drops the evidence of the old session removed from `Series`): nothing looked at the evidence of a series after a reconnect, only `Cadence::new_session` itself; new test `a_reconnect_drops_the_evidence_of_the_old_session_and_keeps_the_cadence` (and that a repeat or a step back in one session keeps it); killed on the rerun;
+* plant 54 (the size bound of the stored text doubled): the size tests were written against the constant itself; new test `the_constants_of_the_semantics_are_what_the_module_text_says` pins the five constants and the largest text read and the smallest refused in literal sizes; killed on the rerun;
+* plant 205 (the code of the second refusal of a metric key, which no request reaches while unknown keys are allowed): `metric_key_refusal` became `pub(crate)` and `the_two_refusals_of_a_metric_key_have_their_codes_and_texts` pins both rows; killed on the rerun (489 s: a backend rebuild);
+* **plant 19 is EQUIVALENT**: `forward_step` without `seq != 0`. `seq > stored_seq` already excludes 0 (a `u64` greater than something is at least 1), so the guard documents the restart marker and changes nothing. Left in the code on purpose (it is the sentence of the protocol), left alone in the test.
+
+Plant 208 (the text of the refusal) was first reported as a bad plant (the text occurs twice: in the code and in the doc table) and ran on the rerun with a unique anchor: killed. The no-op control, the two comment controls and the two equivalent mutants (a wrapping multiply that cannot wrap, a cast of a value that is never above 180) stayed green. A first version of the runner reported a plant that never ran (cargo was started in the wrong directory) as killed; the runner now reports "no run" when no test result was read, and that plant ran again.
+
+### 7. The scan against the S1c table (the post-S1c mode of `alert_catalog_scan_tests.rs`)
+
+`descriptors.rs` of `run8-agent-s1c-qa` (15899718), 381 lines, 115 rows, put in place of the one of `main` in the scratch copy of the tree:
+
+| Agent table | Result |
+|---|---|
+| `main` (no classification) | 17 of 17 tests pass; "115 host rows, key set compared (the agent table has not yet the S1c classification)" |
+| S1c table as it is | 17 of 17 pass; "115 host rows, key set and classes compared" |
+| mutant 1: the class of `load.avg_1m` `SLOW` -> `ALWAYS` | **red**: "the class of load.avg_1m differs from the agent's" (and the always-keys test) |
+| mutant 2: a row `cpu.new_key_pct` added | **red**: "the catalog has 115 host rows, the agent 116" |
+| mutant 3: the row `mem.free_pct` removed | **red**: "the catalog has 115 host rows, the agent 114" |
+
+So the day S1c merges, the scan starts comparing classes without a change, and a key or a class that drifts on either side fails the plain tier.
+
+### 8. Gates and floors (the final tree, `FLOOR_SLACK` 99 to MEASURE, the floor set from the measurement, then re-run with 0)
+
+| What | Result |
+|---|---|
+| `vezha-domain` | **589 passed**, 0 failed (483 before + 106) |
+| `cargo test -p vezha-backend --bin vezha-backend -- alert` | **319 passed**, 0 failed, 472 ignored (302 before + 17) |
+| plain tier (`backend-tests.sh plain`, `--network none`, no `VEZHA_TEST_*`) | **4344 passed, 0 failed, 2328 ignored = the floor 4344 with `FLOOR_SLACK=0`** (81 test binaries, 371 s; floor 4221 + 106 + 17 = 4344, set in its own `baseline:` commit). Three runs: the first 4341 green (before the last three tests); the second stopped at three load-sensitive tests at a load average of 46 to 51: `channel_config_qa_tests::every_accepted_address_is_one_the_sender_builds_a_message_for`, `grpc_modes::nats_dispatch::qa_o2b_diff_tests::qa_o2b_diff_the_call_sites_against_the_old_transcript` (a 16 MiB value) and `pg_pool_qa_tests::qa_a_seeded_storm_..` (the storm the batch notes already list); each passed alone, three times in a row; the third full run, with the floor committed and slack 0, passed all. The snapshot drift check of the script needs a git work tree that the copy does not have: replaced by `diff -r` of the 1,041 snapshot files before and after the run: identical |
+| db tier (`backend-tests.sh db`, Postgres `max_connections=200` on a private network, 8 threads) | **2140 = the floor, unchanged** (this slice adds no database test), but NOT in one clean run: the command stops at the first failing binary. The backend unit-test binary gave **2055 passed, 1 failed** in 4,008 s at a load average of 36 to 49 on 24 CPUs: `http_characterization_alerts_tests::d33_d1_qa_fix::writers_stalled_in_the_nats_announcement_hold_no_pooled_connection` got `503 database temporarily unavailable` (`0x00090001`) at the creation of the rule of its own set-up (the test fills the pool and stalls NATS for 2 s: a timing test; the rule body names the unknown key `cpu.total`, which the new check allows; the create path has no new database access). **Run alone, three times, on the same tree and server: pass (9.7 to 10.0 s each, load 20)**. Cargo did not reach the rest, which was run on its own: the three integration test binaries of the backend (2 passed), the `vezha-adapter-postgres` ignored tests (82 passed). 2055 + 1 + 2 + 82 = 2140. The hosted CI run is the clean confirmation; this one is not |
+| `fmt-gate.sh backend` | OK |
+| `clippy-gate.sh backend` | **114 in 33** (baseline 114 in 33): nothing new (the first run found two findings in my tests, `neg_multiply` and `manual_clamp`, fixed) |
+| `arch-gate.sh` | **1070 in 189** (baseline 1070 in 189), no slack |
+| `check-domain-deps.sh` | OK (domain depends on bytes postgres-types serde serde_json sha2 time uuid; no clock read, async or runtime in its source) |
+| not run | `check-ci-guards.sh` (the copy lacks the Dockerfiles and a git work tree; no CI file changed), agent tests and gates (`agent/` untouched), the export job, `audit-gate.sh`, the frontend, `cfg(windows)` |
+
+### 9. Handover: what remains, exactly
+
+**S11b (backend wiring of (c); the evaluator, SQL and the migration: files in flux).** Everything below is wiring: the rules are pure, tested and in `vezha_domain::alert_semantics`.
+
+1. **One additive column, no other storage change.** `ALTER TABLE alert_rules ADD COLUMN IF NOT EXISTS semantics_json TEXT NULL` in `bootstrap/schema.rs` (the form of the existing `ALTER .. ADD COLUMN IF NOT EXISTS` lines there: a NULL column, no rewrite, no backfill), with its down (`DROP COLUMN IF EXISTS semantics_json`, in the style of `notification-channels-s7b-down.sql`) and an up/up/down/down/up test on the schema fingerprint as the S7b migrations have. NULL (and `{}`) is today's rule. The integer columns stay: an old reader sees them; the fractional value lives only in `semantics_json`, and the integer column of such a rule keeps the value truncated toward zero so a list shows a plausible number.
+2. **Types.** `entities::AlertRule` and `alerting::EvaluatorRule` gain `semantics_json: Option<String>`; the evaluator parses it ONCE when it loads a rule (`RuleExtras::parse`, `validate_rule_extras`; a text that does not parse is logged and the rule is judged as before, never dropped). Both are built as struct literals in tests (22 sites of `EvaluatorRule {`, 11 of `AlertRule {`): add the field there.
+3. **Rule CRUD** (`http/alerts.rs`: inline SQL, the PG2e queue): the two request DTOs take `warnThreshold` / `critThreshold` as numbers (an `f64` field reads `80` as before), `clearThreshold`, `windowSamples`, `noDataSeconds`; the validator is `validate_rule_extras` (its `SemanticsError` maps to four 400 codes next to `0x00050026` / `0x00050027`), run after the existing checks; the SQL gets the one column; the response keeps the integer and adds the semantics.
+4. **Hysteresis and fractions** are ONE change in `alerting_judge::judge_message`: `let breach = evaluate_threshold(rule, avg)` becomes `semantics.judge(avg)`; a `Hold` is recorded as neither breaching nor clear (`Verdicts` needs no new code). The test double `outcome_with_semantics` of `alert_semantics_tests.rs` is that change, equal to the real judge on 1,500 seeded messages.
+5. **Per-rule window.** The ring of a series must hold the LARGEST window any rule of that key asks for (`effective_window`) and each rule averages its newest part (`Series::tail_average`). `judge_message`'s `average` closure takes the metric and the dimension today; it must take the window too, and `ClusterWindows::push` must be called with the maximum (a series is rebuilt when `window_size` changes: today every caller passes 10, so two rules with two windows would restart each other's ring until this is done).
+6. **No-data.** Needs what the window and the hub do not give yet: (a) an observer `Shard::last_sample_ms(key)` (the ring has `last_ms`: one line), (b) the time the agent of a server connected (the agent hub), (c) a TIMER in the evaluator loop (with no sample there is no message to judge on), one pass per cluster every few seconds over the rules that set `noDataSeconds`. `judge_no_data` is the decision. Behind a runtime toggle (rulebook 403), default OFF. The period is capped at 600 s because the window forgets a series idle for 600 s; to allow longer, read the last sample from the metrics table and raise `NO_DATA_MAX_SECONDS`.
+7. **The catalog as data for the frontend.** `ALERT_CATALOG` is the one table; the rule form of the frontend must not keep a second copy: serve it (a read-only route) or generate a TypeScript file checked by a spec (as S13a did for BR-012), and make the metric catalog's `alertable` read it. TODAY `metric-matcher.ts` says `alertable ?? true` for every key, so after S1c the alert picker still OFFERS the 85 slow and opt-in keys that the backend now refuses (400 `0x00050026`): the 85 keys are the rows of the table with class slow or opt-in. That is a frontend defect of the S1c / S13a seam, not of this slice, and it is the first thing S11b/frontend must close.
+8. **Frontend rule form (after 3).** Fields: a threshold with a fraction (step 0.1), a clear threshold (shown once set, validated on the right side of the level), window samples (1 to 1,024, default 10, "samples of the metric, not seconds"), no-data seconds (30 to 600, off by default, "only while the agent is connected"); error codes `0x00050026` now, the new ones with S11b.
+9. **Owner decisions left.** Which slow keys become alertable (flip `alertable` in a row: the runner already learns them); whether `UNKNOWN_KEYS` becomes `Refuse` once the catalog lists the keys of the S2/S3 collectors (one constant; the roughly 95 payloads of 20 files that name `cpu.total`, `mem.used`, `load.1m` must then be edited with approval); rows for application collectors whose keys arrive slower than every second (a row with class `slow` makes their window learn).
+
+**For S9b (notification policy).** Nothing here touches `vezha_domain::notification_policy` or the notification path; the engine of S9a stays independent of the evaluator's judgement. When S11b gives an incident a `Hold`, a no-data cause or a hysteresis clear, those are facts of the incident (`metadata_json`), not inputs the policy engine needs.
+
+### 10. Not verified, and clean-up
+
+* **Not verified:** a real agent sending a slow key (no agent with S1c is running; the stream is simulated by seq steps); a hosted CI run; `cfg(windows)` and macOS; the frontend (untouched); `check-ci-guards.sh` and the export job on this copy; the S11b wiring (not written).
+* **What the tests cannot say about (b):** the learning of a key the catalog does not list is exercised in the domain and not in production until a row lists it; a `slow` key sent at a rhythm that is not in the set {1, 2, 5, 10, 15, 30, 60} is never averaged (a window restarts on each of its steps, as before).
+* **Containers** (all `r8s11a-*`, `--rm`, `--memory 12g`, one heavy one at a time): `base` (the old code), `new`, `gates`, `plants` .. `plants4`, `db`, the small `fmt` and `cat` helpers, and the disposable Postgres `r8s11a-pg` on the private network `r8s11a-net`, both stopped / removed by name at the end. No `docker kill`, no `docker rm -f`, no volume or builder prune, no other agent's container touched. One `docker stop r8s11a-plants` by name to restart a plant run with a smaller test filter; the file it was mutating lives in a scratch copy and was extracted again.
+* **Build output:** `cargo clean --target-dir` of `/target/r8s11a/t` (27.3 GiB) and `/target/r8s11a/tp` (6.1 GiB). `C:` has 103 GB free (above 40 GB). **Hook-blocked leftovers** (a recursive delete is refused), about 180 MB on the shared volume `vezha165-target`: the source copies `/target/r8s11a/{old,new,plant,snapcheck}`, the logs `/target/r8s11a/logs` and `/target/r8s11a/descriptors-main.rs`; the scratch files of the session (`tar` archives, scripts, logs) stay in the session's scratchpad directory. The private network `r8s11a-net` and the Postgres `r8s11a-pg` were removed / stopped by name.
