@@ -13,8 +13,10 @@ use std::sync::{Mutex, MutexGuard};
 use sysinfo::{CpuRefreshKind, Disks, Networks, System};
 
 use crate::ports::platform::{
-    CoreTimes, CpuUsage, DiskCounters, FilesystemUsage, MemoryUsage, NetInterface, PlatformProbe,
-    SensorReading,
+    CoreTimes, CpuUsage, DiskCounters, DiskDetail, FanReading, FileHandles, FilesystemUsage,
+    InodeUsage, LoadAverage, MemoryDetail, MemoryUsage, NetCounters, NetInterface, NetLink,
+    PlatformProbe, PowerSupply, PressureReading, SensorReading, SnmpCounters, SocketStats,
+    SystemCounters, TcpStates, Uptime, VmCounters,
 };
 use crate::wire::ServiceInfo;
 
@@ -40,12 +42,71 @@ fn native_counters() -> Box<dyn KernelCounters> {
     Box::new(stub::NoCounters)
 }
 
-/// The two readings that are the operating system's own.
+/// The readings that are the operating system's own.
+///
+/// `cpu_times` and `disk_counters` are what S1 moved here; the rest is the host-metric breadth of S1b.
+/// Every method of the breadth has the default answer "nothing", so a platform that has no adapter for
+/// a source (macOS, Windows, `stub::NoCounters`) is silent about it without a line of code.
 pub(crate) trait KernelCounters: Send + Sync {
     /// Per-core time counters; empty = the platform has none.
     fn cpu_times(&self) -> Vec<CoreTimes>;
     /// Counters of the whole block devices; empty = the platform has none.
     fn disk_counters(&self) -> Vec<DiskCounters>;
+
+    fn load_average(&self) -> Option<LoadAverage> {
+        None
+    }
+    fn uptime(&self) -> Option<Uptime> {
+        None
+    }
+    fn memory_detail(&self) -> Option<MemoryDetail> {
+        None
+    }
+    fn system_counters(&self) -> Option<SystemCounters> {
+        None
+    }
+    fn vm_counters(&self) -> Option<VmCounters> {
+        None
+    }
+    fn disk_detail(&self) -> Vec<DiskDetail> {
+        Vec::new()
+    }
+    fn net_counters(&self) -> Vec<NetCounters> {
+        Vec::new()
+    }
+    fn net_links(&self) -> Vec<NetLink> {
+        Vec::new()
+    }
+    fn tcp_states(&self) -> Option<TcpStates> {
+        None
+    }
+    fn socket_stats(&self) -> Option<SocketStats> {
+        None
+    }
+    fn snmp_counters(&self) -> Option<SnmpCounters> {
+        None
+    }
+    fn pressure(&self) -> Vec<PressureReading> {
+        Vec::new()
+    }
+    fn entropy_bits(&self) -> Option<u64> {
+        None
+    }
+    fn file_handles(&self) -> Option<FileHandles> {
+        None
+    }
+    fn sensors(&self) -> Vec<SensorReading> {
+        Vec::new()
+    }
+    fn fans(&self) -> Vec<FanReading> {
+        Vec::new()
+    }
+    fn power_supplies(&self) -> Vec<PowerSupply> {
+        Vec::new()
+    }
+    fn inode_usage(&self, _mount: &str) -> Option<InodeUsage> {
+        None
+    }
 }
 
 /// The probe of the machine the agent runs on.
@@ -141,7 +202,59 @@ impl PlatformProbe for HostProbe {
     }
 
     fn sensors(&self) -> Vec<SensorReading> {
-        Vec::new()
+        self.counters.sensors()
+    }
+
+    fn load_average(&self) -> Option<LoadAverage> {
+        self.counters.load_average()
+    }
+    fn uptime(&self) -> Option<Uptime> {
+        self.counters.uptime()
+    }
+    fn memory_detail(&self) -> Option<MemoryDetail> {
+        self.counters.memory_detail()
+    }
+    fn system_counters(&self) -> Option<SystemCounters> {
+        self.counters.system_counters()
+    }
+    fn vm_counters(&self) -> Option<VmCounters> {
+        self.counters.vm_counters()
+    }
+    fn disk_detail(&self) -> Vec<DiskDetail> {
+        self.counters.disk_detail()
+    }
+    fn net_counters(&self) -> Vec<NetCounters> {
+        self.counters.net_counters()
+    }
+    fn net_links(&self) -> Vec<NetLink> {
+        self.counters.net_links()
+    }
+    fn tcp_states(&self) -> Option<TcpStates> {
+        self.counters.tcp_states()
+    }
+    fn socket_stats(&self) -> Option<SocketStats> {
+        self.counters.socket_stats()
+    }
+    fn snmp_counters(&self) -> Option<SnmpCounters> {
+        self.counters.snmp_counters()
+    }
+    fn pressure(&self) -> Vec<PressureReading> {
+        self.counters.pressure()
+    }
+    fn entropy_bits(&self) -> Option<u64> {
+        self.counters.entropy_bits()
+    }
+    fn file_handles(&self) -> Option<FileHandles> {
+        self.counters.file_handles()
+    }
+    fn fans(&self) -> Vec<FanReading> {
+        self.counters.fans()
+    }
+    fn power_supplies(&self) -> Vec<PowerSupply> {
+        self.counters.power_supplies()
+    }
+    fn inode_usage(&self, mount: &str) -> Option<InodeUsage> {
+        self.counters.inode_usage(mount)
     }
 }
 

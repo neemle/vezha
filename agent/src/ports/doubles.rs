@@ -243,6 +243,8 @@ pub struct ScriptedProbe {
     pub filesystems: Mutex<Vec<FilesystemUsage>>,
     pub disks: Mutex<Vec<DiskCounters>>,
     pub services: Mutex<Vec<ServiceInfo>>,
+    /// Every `services()` call: when, and on which thread (the restart tests tell workers apart).
+    pub service_calls: Mutex<Vec<(std::time::Instant, std::thread::ThreadId)>>,
 }
 
 fn read<T: Clone>(m: &Mutex<T>) -> T {
@@ -269,6 +271,10 @@ impl PlatformProbe for ScriptedProbe {
         read(&self.disks)
     }
     fn services(&self) -> Vec<ServiceInfo> {
+        self.service_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((std::time::Instant::now(), std::thread::current().id()));
         read(&self.services)
     }
     fn sensors(&self) -> Vec<SensorReading> {

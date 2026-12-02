@@ -1,11 +1,11 @@
-# Golden list of the files the public export publishes (VEZHA-59 QA Q2/Q4): one path per line, sorted (LC_ALL=C).
-# scripts/ci/export-standalone.sh compares the file list of the export (allow-list + overlay) with this file in step 2
-# and fails on ANY difference. A file that starts to be published, or stops being published, therefore needs an edit of
-# THIS file in the same commit: that edit is the review point of what leaves the private repository.
 #
-# CODEOWNERS-style: changes to this file need the review of the repository owner (the publication decision).
-# Regenerate (never edit by hand, never to make a red check green without reading the diff):
 #   bash scripts/ci/export-standalone.sh --update-manifest
+# CODEOWNERS-style: changes to this file need the review of the repository owner (the publication decision).
+# Golden list of the files the public export publishes (VEZHA-59 QA Q2/Q4): one path per line, sorted (LC_ALL=C).
+# Regenerate (never edit by hand, never to make a red check green without reading the diff):
+# THIS file in the same commit: that edit is the review point of what leaves the private repository.
+# and fails on ANY difference. A file that starts to be published, or stops being published, therefore needs an edit of
+# scripts/ci/export-standalone.sh compares the file list of the export (allow-list + overlay) with this file in step 2
 .gitattributes
 .github/CODEOWNERS
 .github/ISSUE_TEMPLATE/bug_report.yml
@@ -24,18 +24,33 @@ agent/Cargo.toml
 agent/README.md
 agent/build.rs
 agent/clippy.toml
+agent/src/adapters/collectors/breadth_tests.rs
 agent/src/adapters/collectors/containers.rs
 agent/src/adapters/collectors/cpu.rs
+agent/src/adapters/collectors/cpu_detail.rs
+agent/src/adapters/collectors/descriptors.rs
 agent/src/adapters/collectors/disk.rs
+agent/src/adapters/collectors/disk_detail.rs
 agent/src/adapters/collectors/filesystem.rs
 agent/src/adapters/collectors/golden_tests.rs
+agent/src/adapters/collectors/inodes.rs
 agent/src/adapters/collectors/memory.rs
+agent/src/adapters/collectors/memory_detail.rs
 agent/src/adapters/collectors/mod.rs
 agent/src/adapters/collectors/network.rs
+agent/src/adapters/collectors/network_detail.rs
+agent/src/adapters/collectors/network_state.rs
+agent/src/adapters/collectors/pin_tests.rs
 agent/src/adapters/collectors/process.rs
 agent/src/adapters/collectors/qa_tests.rs
+agent/src/adapters/collectors/rate.rs
+agent/src/adapters/collectors/restart_tests.rs
+agent/src/adapters/collectors/run.rs
+agent/src/adapters/collectors/s1b_qa_tests.rs
 agent/src/adapters/collectors/services.rs
+agent/src/adapters/collectors/spec.rs
 agent/src/adapters/collectors/ssl.rs
+agent/src/adapters/collectors/system.rs
 agent/src/adapters/collectors/tests.rs
 agent/src/adapters/collectors/web.rs
 agent/src/adapters/commands/dirwatch.rs
@@ -50,7 +65,14 @@ agent/src/adapters/commands/upgrade.rs
 agent/src/adapters/config.rs
 agent/src/adapters/mod.rs
 agent/src/adapters/platform/linux.rs
+agent/src/adapters/platform/linux/breadth_tests.rs
+agent/src/adapters/platform/linux/diskstat.rs
+agent/src/adapters/platform/linux/network.rs
+agent/src/adapters/platform/linux/qa_tests.rs
+agent/src/adapters/platform/linux/sensors.rs
+agent/src/adapters/platform/linux/system.rs
 agent/src/adapters/platform/linux/tests.rs
+agent/src/adapters/platform/linux/text.rs
 agent/src/adapters/platform/macos.rs
 agent/src/adapters/platform/mod.rs
 agent/src/adapters/platform/qa_tests.rs

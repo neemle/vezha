@@ -120,6 +120,21 @@ fn proc_numbers() -> (u64, u64, u64, u64) {
     (cpu, kb("VmRSS:"), kb("VmHWM:"), kb("Threads:"))
 }
 
+/// `(RssAnon, RssFile)` in kB of this process: the heap and the stacks, and the pages of the binary and
+/// the libraries that were touched (S1b: told apart when the footprint of the breadth was measured).
+fn rss_split() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |key: &str| {
+        status
+            .lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (kb("RssAnon:"), kb("RssFile:"))
+}
+
 fn secs_from_env(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -148,12 +163,13 @@ async fn qa_probe_footprint() {
     let t0 = std::time::Instant::now();
     tokio::time::sleep(Duration::from_secs(window)).await;
     let (cpu1, rss, hwm, threads) = proc_numbers();
+    let (anon, file) = rss_split();
     let wall = t0.elapsed().as_secs_f64();
     let frames = sink.frames.load(Ordering::Relaxed) - frames0;
     let points = sink.points.load(Ordering::Relaxed);
     println!(
         "QA-FOOTPRINT new: window {wall:.1} s, samples {frames}, cpu {:.3} s ({:.2} % of one core), \
-         rss {rss} kB, hwm {hwm} kB, threads {threads}, points {points}",
+         rss {rss} kB (anon {anon}, file {file}), hwm {hwm} kB, threads {threads}, points {points}",
         (cpu1 - cpu0) as f64 / 100.0,
         (cpu1 - cpu0) as f64 / wall
     );
