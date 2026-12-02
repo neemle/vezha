@@ -466,6 +466,11 @@ fn the_sweep_finds_a_new_handler_however_it_reaches_the_agent() {
         planted("async fn run_terminal_restart", sender),
         planted("async fn execute_agent_command_batch", sender),
         planted("async fn run_agent_json_command_unaudited", sender),
+        // VEZHA-36 O5c QA, F-5: a tunnel opened on the gateway by the handler itself (the browser sessions open theirs in `run_browser_session`)
+        planted(
+            "async fn open_a_shell_for_a_script",
+            "    let t = state.ports.agents.open_tunnel(server_id, session, kind, start).await;\n    drop(t);",
+        ),
     ];
     for plant in &plants {
         assert!(
