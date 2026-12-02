@@ -1109,13 +1109,13 @@ fn a_name_of_64_characters_is_read_and_one_of_65_is_refused() {
 fn a_huge_list_is_read_up_to_256_names_with_one_note_and_no_delay() {
     let start = std::time::Instant::now();
     // a million names: the first 256 are looked at
-    let names: Vec<&str> = std::iter::repeat("nope").take(1_000_000).collect();
+    let names: Vec<&str> = std::iter::repeat_n("nope", 1_000_000).collect();
     let (config, notes) = HostMetricsConfig::from_names(&names);
     assert!(config.keys().is_empty());
     assert!(notes.len() <= 10, "{} notes", notes.len());
     assert!(notes.iter().any(|n| n.contains("more than 256 names")));
     // good names after the 256th are not read
-    let mut late: Vec<&str> = std::iter::repeat("nope").take(MAX_NAMES).collect();
+    let mut late: Vec<&str> = std::iter::repeat_n("nope", MAX_NAMES).collect();
     late.push("psi_full");
     assert!(HostMetricsConfig::from_names(&late).0.keys().is_empty());
     // and the same through a file text of a hundred thousand entries
@@ -1351,7 +1351,7 @@ fn a_link_in_conf_d_is_not_followed() {
 #[test]
 fn the_256_names_are_a_bound_over_all_the_files() {
     let dir = tempfile::tempdir().unwrap();
-    let nope: Vec<&str> = std::iter::repeat("nope").take(MAX_NAMES).collect();
+    let nope: Vec<&str> = std::iter::repeat_n("nope", MAX_NAMES).collect();
     std::fs::write(dir.path().join("agent.toml"), table(&nope)).unwrap();
     std::fs::create_dir(dir.path().join("conf.d")).unwrap();
     std::fs::write(dir.path().join("conf.d/a.toml"), table(&["psi_full"])).unwrap();
