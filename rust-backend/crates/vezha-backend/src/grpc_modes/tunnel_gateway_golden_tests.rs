@@ -1418,12 +1418,16 @@ async fn diff_relay_rows(count: u64) -> Vec<String> {
 }
 
 /// Dumps the generated scenarios to `VEZHA_TUNNEL_DIFF_OUT` (a file): run on the tree before the move and on the tree after, and `cmp` the two.
-/// Not part of any tier (`#[ignore]`): the comparison is between two builds.
+/// `#[ignore]`d: the comparison is between two builds, and it is the dump that is compared. The database tier runs every ignored test of the
+/// crate, so without the variable the test only RUNS the 360 scenarios (they must all complete) and writes nothing.
 #[tokio::test]
 #[ignore = "a dump for the comparison between two builds: VEZHA_TUNNEL_DIFF_OUT=<file> ... -- --ignored"]
 async fn the_generated_tunnel_scenarios_dump_for_the_comparison_of_two_trees() {
-    let path = std::env::var("VEZHA_TUNNEL_DIFF_OUT").expect("VEZHA_TUNNEL_DIFF_OUT");
+    let path = std::env::var("VEZHA_TUNNEL_DIFF_OUT").ok();
     let mut rows = diff_local_rows(60).await;
     rows.extend(diff_relay_rows(60).await);
-    std::fs::write(path, rows.join("\n") + "\n").expect("write the dump");
+    assert_eq!(rows.len(), 360, "60 scenarios x 3 kinds x 2 shapes");
+    if let Some(path) = path {
+        std::fs::write(path, rows.join("\n") + "\n").expect("write the dump");
+    }
 }
