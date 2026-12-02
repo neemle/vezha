@@ -246,10 +246,10 @@ jobs:
         timeout-minutes: 30
         run: bash scripts/ci/test-agent-ports.sh rules_3f_3g
 
-      # VEZHA-208 S4a: rule 3i (the declarative engine starts no program) has a group of its own, so the S3 group above does not grow: 47 cases
-      # and the real tree. Measured (rust-backend/TESTING.md, `## VEZHA-208 S4a`, one container on a volume, load average 10, nothing else of
-      # mine running): 139 s wall, user 113 + sys 72 = 185 CPU seconds for the 48 checks (3.9 s a check, the guard's scan of the 111 adapter
-      # files). 20 minutes are 6.5x that, and 3.8x the 317 CPU seconds the same 48 checks would take at the 6.6 s a check of S3's load-62
+      # VEZHA-208 S4a: rule 3i (the declarative engine starts no program) has a group of its own, so the S3 group above does not grow: 46 planted cases
+      # and the real tree (47 checks). Measured (rust-backend/TESTING.md, `## VEZHA-208 S4a`, one container on a volume, load average 10, nothing else of
+      # mine running): 139 s wall, user 113 + sys 72 = 185 CPU seconds for the 47 checks (3.9 s a check, the guard's scan of the 111 adapter
+      # files). 20 minutes are 6.5x that, and 3.9x the 310 CPU seconds the same 47 checks would take at the 6.6 s a check of S3's load-62
       # measurement: above the 3x rule in both.
       - name: Agent ports guard self-test, rule 3i
         timeout-minutes: 20
