@@ -1161,9 +1161,10 @@ fn every_pattern_agrees_with_the_validation_on_what_it_accepts_and_refuses() {
         let b = base(kind);
         for value in &good {
             // the pattern has the sample and so has the validation (the sample is made to also fit the declared length)
-            if value.chars().count() > field.max_length.unwrap_or(u32::MAX) as usize {
-                continue;
-            }
+            assert!(
+                value.chars().count() <= field.max_length.unwrap_or(u32::MAX) as usize,
+                "{kind}.{field_name}: a sample the validation takes is longer than the declared maximum: `{value}`"
+            );
             assert!(
                 pattern_matches(pattern, value),
                 "{kind}.{field_name}: the pattern refuses `{value}`, which the validation takes"
