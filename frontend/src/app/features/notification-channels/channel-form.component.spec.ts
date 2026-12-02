@@ -398,6 +398,17 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       expect(Array.from(el().querySelectorAll('input,textarea')).map((i) => (i as HTMLInputElement).value).join('')).not.toContain('*');
     });
 
+    it('the bullets of a kept secret are decoration for a screen reader (aria-hidden), the group has the field\'s name (S7c QA: plant E07 survived)', async () => {
+      await open(apiChannel('webhook'));
+      for (const name of ['url', 'secret', 'bearer_token']) {
+        const row = field(name)!;
+        expect(row.querySelector('.mask')?.getAttribute('aria-hidden'), name).toBe('true');
+        const group = row.querySelector('[data-testid="channel-secret-kept"]')!;
+        expect(group.getAttribute('role')).toBe('group');
+        expect(group.getAttribute('aria-label') ?? '').not.toBe('');
+      }
+    });
+
     it('starts from the stored plain fields and delivery options', async () => {
       const channel = apiChannel('mattermost', { displayName: 'chat', minSeverity: 'critical', enabled: false, retry: { maxAttempts: 2, backoffSeconds: 60 } });
       await open(channel);

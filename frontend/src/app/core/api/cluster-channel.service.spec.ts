@@ -183,6 +183,32 @@ describe('ClusterChannelService (route contract of S7b-2)', () => {
     req.flush(channel);
   });
 
+  it('escapes the ids in EVERY route that carries one: get, update, delete, test and deliveries (S7c QA: the plant on delete survived)', () => {
+    const ESC = '/api/clusters/a%2F..%2Fb/notification-channels/c%3Fd%23e';
+    const dto = { expectedVersion: 1, config: {}, displayName: null };
+    const cases: [string, string, () => void][] = [
+      ['get', ESC, () => service.get('a/../b', 'c?d#e').subscribe()],
+      ['update', ESC, () => service.update('a/../b', 'c?d#e', dto).subscribe()],
+      ['delete', ESC, () => service.delete('a/../b', 'c?d#e').subscribe()],
+      ['test', `${ESC}/test`, () => service.test('a/../b', 'c?d#e').subscribe()],
+      ['deliveries', `${ESC}/deliveries`, () => service.deliveries('a/../b', 'c?d#e').subscribe()],
+    ];
+    for (const [name, url, call] of cases) {
+      call();
+      const req = http.expectOne((r) => r.url.startsWith('/api/clusters/'));
+      expect(req.request.url, name).toBe(url);
+      req.flush(name === 'delete' ? null : name === 'deliveries' ? [] : channel);
+    }
+    service.list('a/../b').subscribe();
+    const list = http.expectOne((r) => r.url.startsWith('/api/clusters/'));
+    expect(list.request.url).toBe('/api/clusters/a%2F..%2Fb/notification-channels');
+    list.flush([]);
+    service.create('a/../b', { kind: 'slack', config: {} }).subscribe();
+    const created = http.expectOne((r) => r.url.startsWith('/api/clusters/'));
+    expect(created.request.url).toBe('/api/clusters/a%2F..%2Fb/notification-channels');
+    created.flush(channel);
+  });
+
   it('leaves the error to the caller: a refusal arrives as an HttpErrorResponse with its body and headers', () => {
     let error: unknown = null;
     service.test(CLUSTER, CHANNEL).subscribe({ error: (e) => (error = e) });

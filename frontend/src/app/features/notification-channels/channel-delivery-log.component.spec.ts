@@ -248,6 +248,47 @@ describe('ChannelDeliveryLogComponent (VEZHA-208 S7c)', () => {
       expect((q('log-older') as HTMLButtonElement).disabled).toBe(true);
     });
 
+    it('a page-size change on a LATER page goes back to page 1: the old cursors are dropped (S7c QA: plant H07 survived)', async () => {
+      await twoPages();
+      (q('log-older') as HTMLButtonElement).click();
+      await settle();
+      pending(slack.id).req.flush(page(50, 50));
+      await settle();
+      expect(q('log-page')?.textContent).toContain('Page 2');
+      const size = q('log-page-size') as HTMLSelectElement;
+      size.value = '25';
+      size.dispatchEvent(new Event('change'));
+      await settle();
+      const req = pending(slack.id);
+      expect(req.beforeId).toBeNull();
+      expect(req.limit).toBe('25');
+      req.req.flush(page(100, 25));
+      await settle();
+      expect(q('log-page')?.textContent).toContain('Page 1');
+      expect((q('log-newer') as HTMLButtonElement).disabled).toBe(true); // nothing before the newest page
+    });
+
+    it('switching channel on a LATER page starts the other channel at page 1: its Newer is off and it reads from the top (S7c QA: plant H06 survived)', async () => {
+      await open([slack, ntfy], slack.id); // both channels in the filter
+      pending(slack.id).req.flush(page(100, 50));
+      await settle();
+      (q('log-older') as HTMLButtonElement).click();
+      await settle();
+      pending(slack.id).req.flush(page(50, 50));
+      await settle();
+      expect((q('log-newer') as HTMLButtonElement).disabled).toBe(false);
+      const select = q('log-channel') as HTMLSelectElement;
+      select.value = ntfy.id;
+      select.dispatchEvent(new Event('change'));
+      await settle();
+      const other = pending(ntfy.id);
+      expect(other.beforeId).toBeNull();
+      other.req.flush(page(9, 5));
+      await settle();
+      expect(q('log-page')?.textContent).toContain('Page 1');
+      expect((q('log-newer') as HTMLButtonElement).disabled).toBe(true);
+    });
+
     it('Refresh re-reads the current page', async () => {
       await twoPages();
       (q('log-older') as HTMLButtonElement).click();

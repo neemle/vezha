@@ -575,6 +575,9 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
         expect(q('channels-error')).toBeNull();
         expect(q('channels-reload')).toBeNull();
         expect((inRow('c-slack', 'channel-test') as HTMLButtonElement).disabled).toBe(true);
+        // the block is in the method too, not only in the button's disabled attribute (S7c QA: plant F03 survived)
+        component.requestTest(slack);
+        http.expectNone(`${BASE}/c-slack/test`);
         // the other channels are not blocked
         expect((inRow('c-ntfy', 'channel-test') as HTMLButtonElement).disabled).toBe(false);
         const unblock = timeouts.find((t) => t.ms === 17000);
