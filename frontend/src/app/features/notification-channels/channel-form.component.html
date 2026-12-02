@@ -1,0 +1,234 @@
+<form class="channel-form" novalidate autocomplete="off" (submit)="submit($event)"
+      data-testid="channel-form">
+  @if (summaryVisible()) {
+    <div class="form-summary" role="alert" tabindex="-1" data-testid="channel-form-summary">
+      {{ 'channels.form.fixErrors' | translate }}
+    </div>
+  }
+
+  @if (error(); as err) {
+    <div class="form-error" role="alert" tabindex="-1" data-testid="channel-form-error"
+         [attr.data-kind]="err.kind">
+      <span>{{ err.messageKey | translate }}</span>
+      @if (err.retryAfterSeconds) {
+        <span data-testid="channel-form-retry">
+          {{ 'channels.error.retryAfter' | translate: { seconds: err.retryAfterSeconds } }}
+        </span>
+      }
+      @if (err.kind === 'versionConflict') {
+        <button type="button" nz-button nzSize="small" class="inline-action"
+                data-testid="channel-form-reload" [disabled]="saving()" (click)="reload()">
+          {{ 'channels.form.reload' | translate }}
+        </button>
+      }
+    </div>
+  }
+
+  @if (creating) {
+    <div class="field">
+      <label [for]="id('kind')">{{ 'channels.form.kind' | translate }}</label>
+      <nz-select [nzId]="id('kind')" class="full" nzShowSearch
+                 [ngModel]="kindId() || null" [ngModelOptions]="{ standalone: true }"
+                 (ngModelChange)="onKind($event)"
+                 [nzPlaceHolder]="'channels.form.pickKind' | translate"
+                 data-testid="channel-form-kind">
+        @for (k of kinds; track k.kind) {
+          <nz-option [nzValue]="k.kind" [nzLabel]="k.label" />
+        }
+      </nz-select>
+    </div>
+  }
+
+  @if (unsupportedKind()) {
+    <div class="form-error" role="alert" data-testid="channel-form-unsupported">
+      {{ 'channels.form.unsupportedKind' | translate }}
+    </div>
+  }
+
+  @if (kind(); as k) {
+    <p class="kind-help" data-testid="channel-form-help">
+      {{ helpKey(k) | translate }}
+      @if (k.docsUrl) {
+        <a [href]="k.docsUrl" target="_blank" rel="noopener noreferrer" data-testid="channel-form-docs">
+          {{ 'channels.form.docsLink' | translate: { service: k.label } }}
+        </a>
+      }
+    </p>
+
+    @if (k.raisesIncident) {
+      <div class="form-note" role="note" data-testid="channel-form-incident">
+        <span nz-icon nzType="warning" nzTheme="outline" aria-hidden="true"></span>
+        {{ 'channels.form.incidentWarning' | translate: { service: k.label } }}
+      </div>
+    }
+
+    @if (retypeLabels()) {
+      <div class="form-note warn" role="alert" data-testid="channel-form-retype">
+        {{ 'channels.form.retypeNote' | translate: { fields: retypeLabels() } }}
+      </div>
+    }
+
+    <div class="field">
+      <label [for]="id('displayName')">{{ 'channels.form.name' | translate }}</label>
+      <input [id]="id('displayName')" class="text-input" type="text" autocomplete="off"
+             [maxLength]="nameMax" [value]="form()!.displayName"
+             [attr.aria-invalid]="nameIssue ? 'true' : null"
+             [attr.aria-describedby]="nameIssue ? id('displayName-err') : null"
+             (input)="setDisplayName($event)" data-testid="channel-form-name" />
+      @if (nameIssue; as issue) {
+        <div class="field-error" [id]="id('displayName-err')" data-testid="channel-form-name-error">
+          {{ issueText(issue) }}
+        </div>
+      }
+    </div>
+
+    @for (f of k.fields; track f.name) {
+      <div class="field" [attr.data-field]="f.name" [class.secret]="f.secret">
+        <label [for]="id(f.name)">
+          {{ 'channels.field.' + f.name | translate }}
+          @if (f.required) { <span class="req" aria-hidden="true">*</span> }
+          @if (f.required) { <span class="sr-only">{{ 'channels.form.required' | translate }}</span> }
+          @if (f.secret) { <span class="tag-secret">{{ 'channels.form.secretTag' | translate }}</span> }
+        </label>
+
+        @if (showKept(f)) {
+          <div class="secret-kept" role="group" [id]="id(f.name)" tabindex="-1"
+               [attr.aria-label]="'channels.field.' + f.name | translate"
+               data-testid="channel-secret-kept">
+            <span class="mask" aria-hidden="true">••••••••</span>
+            <span class="kept-text">{{ 'channels.form.unchanged' | translate }}</span>
+            <button type="button" nz-button nzSize="small" (click)="setSecretMode(f, 'replace')"
+                    data-testid="channel-secret-replace">
+              {{ 'channels.form.replace' | translate }}
+            </button>
+            @if (!f.required) {
+              <button type="button" nz-button nzSize="small" (click)="setSecretMode(f, 'cleared')"
+                      data-testid="channel-secret-clear">
+                {{ 'channels.form.remove' | translate }}
+              </button>
+            }
+          </div>
+        } @else if (showCleared(f)) {
+          <div class="secret-kept" role="group" [id]="id(f.name)" tabindex="-1"
+               data-testid="channel-secret-cleared">
+            <span class="kept-text">{{ 'channels.form.willBeRemoved' | translate }}</span>
+            <button type="button" nz-button nzSize="small" (click)="setSecretMode(f, 'kept')"
+                    data-testid="channel-secret-undo">
+              {{ 'channels.form.undo' | translate }}
+            </button>
+          </div>
+        } @else {
+          @switch (f.input) {
+            @case ('textarea') {
+              <textarea [id]="id(f.name)" class="text-input" rows="4" spellcheck="false"
+                        autocomplete="off" autocapitalize="off"
+                        [attr.data-testid]="'channel-input-' + f.name"
+                        [value]="value(f.name)"
+                        [attr.aria-invalid]="fieldIssue(f) ? 'true' : null"
+                        [attr.aria-describedby]="describedBy(f)"
+                        (blur)="touch(f.name)" (input)="onInput(f, $event)"></textarea>
+            }
+            @case ('select') {
+              <select [id]="id(f.name)" class="text-input" autocomplete="off"
+                      [attr.data-testid]="'channel-input-' + f.name"
+                      [value]="value(f.name)"
+                      [attr.aria-describedby]="describedBy(f)"
+                      (change)="onInput(f, $event)">
+                <option value="">{{ 'channels.form.defaultOption' | translate: { value: f.defaultValue ?? '' } }}</option>
+                @for (o of f.options ?? []; track o) {
+                  <option [value]="o" [selected]="value(f.name) === o">{{ o }}</option>
+                }
+              </select>
+            }
+            @default {
+              <input [id]="id(f.name)" class="text-input"
+                     [attr.type]="f.secret ? 'password' : (f.input === 'url' ? 'url' : 'text')"
+                     autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+                     [attr.data-testid]="'channel-input-' + f.name"
+                     [attr.placeholder]="f.placeholder ?? f.defaultValue ?? null"
+                     [attr.maxlength]="maxLength(f)"
+                     [value]="value(f.name)"
+                     [attr.aria-required]="f.required ? 'true' : null"
+                     [attr.aria-invalid]="fieldIssue(f) ? 'true' : null"
+                     [attr.aria-describedby]="describedBy(f)"
+                     (blur)="touch(f.name)" (input)="onInput(f, $event)" />
+              @if (f.secret && mode(f) === 'replace' && !retypeNeeded(f)) {
+                <button type="button" nz-button nzSize="small" class="inline-action"
+                        (click)="setSecretMode(f, 'kept')" data-testid="channel-secret-cancel">
+                  {{ 'channels.form.cancelReplace' | translate }}
+                </button>
+              }
+            }
+          }
+        }
+
+        @if (hintKey(f); as hk) {
+          <div class="field-hint" [id]="id(f.name + '-hint')">{{ hk | translate }}</div>
+        }
+        @if (fieldIssue(f); as issue) {
+          <div class="field-error" [id]="id(f.name + '-err')"
+               [attr.data-testid]="'channel-error-' + f.name">{{ issueText(issue) }}</div>
+        }
+      </div>
+    }
+
+    @if (atMostOneIssue; as issue) {
+      <div class="field-error" data-testid="channel-form-atmostone">{{ issueText(issue) }}</div>
+    }
+
+    <fieldset class="options">
+      <legend>{{ 'channels.form.delivery' | translate }}</legend>
+      <div class="field inline">
+        <input type="checkbox" [id]="id('enabled')" [checked]="form()!.enabled"
+               (change)="setEnabled($event)" data-testid="channel-form-enabled" />
+        <label [for]="id('enabled')">{{ 'channels.form.enabled' | translate }}</label>
+      </div>
+      <div class="field">
+        <label [for]="id('minSeverity')">{{ 'channels.form.minSeverity' | translate }}</label>
+        <nz-select [nzId]="id('minSeverity')" class="full"
+                   [ngModel]="form()!.minSeverity" [ngModelOptions]="{ standalone: true }"
+                   (ngModelChange)="setSeverity($event)" data-testid="channel-form-severity">
+          @for (s of severities; track s) {
+            <nz-option [nzValue]="s" [nzLabel]="severityKeys[s] | translate" />
+          }
+        </nz-select>
+      </div>
+      <div class="field">
+        <label [for]="id('maxAttempts')">{{ 'channels.form.maxAttempts' | translate }}</label>
+        <input [id]="id('maxAttempts')" class="text-input short" type="number" inputmode="numeric"
+               autocomplete="off" [min]="retryLimits.maxAttempts.min" [max]="retryLimits.maxAttempts.max"
+               [value]="form()!.maxAttempts ?? ''"
+               [attr.aria-invalid]="retryIssue('maxAttempts') ? 'true' : null"
+               [attr.aria-describedby]="retryIssue('maxAttempts') ? id('maxAttempts-err') : null"
+               (blur)="touch('maxAttempts')" (input)="setRetry('maxAttempts', $event)"
+               data-testid="channel-form-attempts" />
+        @if (retryIssue('maxAttempts'); as issue) {
+          <div class="field-error" [id]="id('maxAttempts-err')">{{ issueText(issue) }}</div>
+        }
+      </div>
+      <div class="field">
+        <label [for]="id('backoffSeconds')">{{ 'channels.form.backoff' | translate }}</label>
+        <input [id]="id('backoffSeconds')" class="text-input short" type="number" inputmode="numeric"
+               autocomplete="off" [min]="retryLimits.backoffSeconds.min" [max]="retryLimits.backoffSeconds.max"
+               [value]="form()!.backoffSeconds ?? ''"
+               [attr.aria-invalid]="retryIssue('backoffSeconds') ? 'true' : null"
+               [attr.aria-describedby]="retryIssue('backoffSeconds') ? id('backoffSeconds-err') : null"
+               (blur)="touch('backoffSeconds')" (input)="setRetry('backoffSeconds', $event)"
+               data-testid="channel-form-backoff" />
+        @if (retryIssue('backoffSeconds'); as issue) {
+          <div class="field-error" [id]="id('backoffSeconds-err')">{{ issueText(issue) }}</div>
+        }
+      </div>
+    </fieldset>
+  }
+
+  <div class="form-actions">
+    <button type="button" nz-button (click)="cancel()" data-testid="channel-form-cancel">
+      {{ 'common.cancel' | translate }}
+    </button>
+    <button type="submit" nz-button nzType="primary" [disabled]="saving() || !kind()"
+            data-testid="channel-form-save">
+      {{ (creating ? 'channels.form.create' : 'channels.form.save') | translate }}
+    </button>
+  </div>
+</form>

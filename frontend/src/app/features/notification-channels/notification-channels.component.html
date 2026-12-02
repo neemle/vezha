@@ -1,0 +1,207 @@
+<div class="page-container channels-page">
+  <div class="page-header">
+    <h1>{{ 'channels.title' | translate }}</h1>
+    <div class="actions">
+      <a nz-button [routerLink]="['/clusters', clusterId()]" data-testid="channels-back">
+        <span nz-icon nzType="arrow-left" nzTheme="outline" aria-hidden="true"></span>
+        {{ 'channels.backToCluster' | translate }}
+      </a>
+      @if (canUse()) {
+        <button type="button" nz-button nzType="primary" [disabled]="atLimit() || !loaded()"
+                (click)="openCreate()" data-testid="channels-add">
+          <span nz-icon nzType="plus" nzTheme="outline" aria-hidden="true"></span>
+          {{ 'channels.add' | translate }}
+        </button>
+      }
+    </div>
+  </div>
+
+  <p class="subtitle" data-testid="channels-subtitle">{{ 'channels.subtitle' | translate }}</p>
+
+  <div class="sr-live" role="status" aria-live="polite" data-testid="channels-status">{{ statusText() }}</div>
+
+  @if (roleState() === 'loading') {
+    <app-loading-spinner [message]="'channels.loading' | translate" />
+  } @else if (roleState() === 'failed') {
+    <div class="notice error" role="alert" data-testid="channels-role-failed">
+      {{ 'channels.error.roleLoad' | translate }}
+      <button type="button" nz-button nzSize="small" (click)="loadRole()" data-testid="channels-role-retry">
+        {{ 'channels.retry' | translate }}
+      </button>
+    </div>
+  } @else if (roleRefused()) {
+    <div class="notice" role="note" data-testid="channels-role-refused">
+      <p>{{ 'channels.roleRefused' | translate }}</p>
+    </div>
+  } @else {
+    @if (cipherMissing()) {
+      <div class="notice warn" role="alert" data-testid="channels-cipher">
+        <strong>{{ 'channels.cipher.title' | translate }}</strong>
+        <p>{{ 'channels.cipher.body' | translate }}</p>
+      </div>
+    }
+
+    @if (error(); as err) {
+      @if (err.kind !== 'cipherNotConfigured') {
+        <div class="notice error" role="alert" data-testid="channels-error" [attr.data-kind]="err.kind">
+          {{ err.messageKey | translate }}
+          @if (err.retryAfterSeconds) {
+            {{ 'channels.error.retryAfter' | translate: { seconds: err.retryAfterSeconds } }}
+          }
+          <button type="button" nz-button nzSize="small" (click)="loadChannels()" data-testid="channels-reload">
+            {{ 'channels.retry' | translate }}
+          </button>
+        </div>
+      }
+    }
+
+    @if (atLimit()) {
+      <div class="notice" role="note" data-testid="channels-limit">
+        {{ 'channels.limit' | translate: { max: maxChannels } }}
+      </div>
+    }
+
+    @if (loading() && !loaded()) {
+      <app-loading-spinner [message]="'channels.loading' | translate" />
+    } @else if (loaded() && channels().length === 0 && !error()) {
+      <app-empty-state icon="notification"
+                       [title]="'channels.empty' | translate"
+                       [message]="'channels.emptyHint' | translate" />
+    } @else if (channels().length > 0) {
+      <nz-card>
+        <div class="table-scroll" role="region" tabindex="0" [attr.aria-label]="'channels.title' | translate"
+             data-testid="channels-scroll">
+          <table class="channel-table" data-testid="channels-table">
+            <caption class="sr-only">{{ 'channels.list.caption' | translate }}</caption>
+            <thead>
+              <tr>
+                <th scope="col">{{ 'channels.list.kind' | translate }}</th>
+                <th scope="col">{{ 'channels.list.name' | translate }}</th>
+                <th scope="col">{{ 'channels.list.status' | translate }}</th>
+                <th scope="col">{{ 'channels.list.minSeverity' | translate }}</th>
+                <th scope="col">{{ 'channels.list.lastDelivery' | translate }}</th>
+                <th scope="col">{{ 'channels.list.createdBy' | translate }}</th>
+                <th scope="col">{{ 'channels.list.actions' | translate }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              @for (c of channels(); track c.id) {
+                <tr data-testid="channel-row" [attr.data-channel-id]="c.id">
+                  <td class="nowrap">
+                    <span nz-icon [nzType]="kindIcon(c)" nzTheme="outline" aria-hidden="true"></span>
+                    <span class="kind-label">{{ kindLabel(c) }}</span>
+                  </td>
+                  <td data-testid="channel-name">{{ c.displayName ?? '—' }}</td>
+                  <td>
+                    <nz-tag [nzColor]="c.enabled ? 'green' : 'default'" data-testid="channel-enabled">
+                      {{ (c.enabled ? 'channels.list.enabled' : 'channels.list.disabled') | translate }}
+                    </nz-tag>
+                  </td>
+                  <td>{{ severityKey(c.minSeverity) | translate }}</td>
+                  <td data-testid="channel-last">
+                    @let l = last(c);
+                    @if (l.state === 'row') {
+                      <nz-tag [nzColor]="outcomeColor(l.row.outcome)">{{ outcomeKey(l.row.outcome) | translate }}</nz-tag>
+                      <span class="muted nowrap">{{ l.row.createdAt | localDatetime }}</span>
+                    } @else if (l.state === 'none') {
+                      <span class="muted">{{ 'channels.list.noDeliveries' | translate }}</span>
+                    } @else if (l.state === 'unknown') {
+                      <span class="muted">{{ 'channels.list.lastUnknown' | translate }}</span>
+                    } @else {
+                      <span class="muted">{{ 'channels.list.lastLoading' | translate }}</span>
+                    }
+                  </td>
+                  <td data-testid="channel-creator">{{ creatorLabel(c) }}</td>
+                  <td class="actions-cell">
+                    <button type="button" nz-button nzSize="small" (click)="showLog(c)"
+                            [attr.aria-label]="'channels.list.logFor' | translate: { name: channelName(c) }"
+                            data-testid="channel-log">
+                      {{ 'channels.list.log' | translate }}
+                    </button>
+                    @if (canModify(c)) {
+                      <button type="button" nz-button nzSize="small"
+                              [disabled]="isTesting(c) || isTestBlocked(c)" (click)="requestTest(c)"
+                              [attr.aria-label]="'channels.list.testFor' | translate: { name: channelName(c) }"
+                              data-testid="channel-test">
+                        {{ 'channels.list.test' | translate }}
+                      </button>
+                      @if (canEdit(c)) {
+                        <button type="button" nz-button nzSize="small" (click)="openEdit(c)"
+                                [attr.aria-label]="'channels.list.editFor' | translate: { name: channelName(c) }"
+                                data-testid="channel-edit">
+                          {{ 'common.edit' | translate }}
+                        </button>
+                      }
+                      <button type="button" nz-button nzSize="small" nzDanger (click)="confirmDelete(c)"
+                              [attr.aria-label]="'channels.list.deleteFor' | translate: { name: channelName(c) }"
+                              data-testid="channel-delete">
+                        {{ 'common.delete' | translate }}
+                      </button>
+                    }
+                  </td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      </nz-card>
+    }
+
+    @if (testOutcome(); as t) {
+      <section class="test-result" aria-labelledby="channels-test-title" data-testid="channels-test-result">
+        <div class="test-head">
+          <h2 id="channels-test-title">{{ 'channels.test.resultTitle' | translate: { name: t.name } }}</h2>
+          <button type="button" nz-button nzSize="small" (click)="dismissTestOutcome()"
+                  data-testid="channels-test-dismiss">{{ 'common.close' | translate }}</button>
+        </div>
+        <div role="status" aria-live="polite">
+          @if (t.result; as r) {
+            <p class="test-verdict" [class.ok]="r.delivered" [class.bad]="!r.delivered" data-testid="test-verdict">
+              {{ (r.delivered ? 'channels.test.delivered' : 'channels.test.notDelivered') | translate }}
+            </p>
+            <dl class="test-facts">
+              <dt>{{ 'channels.log.outcome' | translate }}</dt>
+              <dd data-testid="test-outcome">{{ outcomeKey(r.outcome) | translate }}</dd>
+              <dt>{{ 'channels.test.retryable' | translate }}</dt>
+              <dd data-testid="test-retryable">
+                {{ (outcomeRetryable(r.outcome) ? 'common.yes' : 'common.no') | translate }}
+              </dd>
+              <dt>{{ 'channels.log.latency' | translate }}</dt>
+              <dd>{{ r.latencyMs }} ms</dd>
+              @if (statusClass(r.httpStatusClass); as sc) {
+                <dt>{{ 'channels.log.status' | translate }}</dt>
+                <dd data-testid="test-status">{{ sc }}</dd>
+              }
+              @if (text(r.errorText); as et) {
+                <dt>{{ 'channels.test.message' | translate }}</dt>
+                <dd data-testid="test-message">{{ et }}</dd>
+              }
+              @if (text(r.remoteId, 120); as rid) {
+                <dt>{{ 'channels.test.remoteId' | translate }}</dt>
+                <dd data-testid="test-remote">{{ rid }}</dd>
+              }
+              <dt>{{ 'channels.test.logged' | translate }}</dt>
+              <dd>{{ (r.logged ? 'common.yes' : 'common.no') | translate }}</dd>
+            </dl>
+          } @else if (t.error; as e) {
+            <p class="test-verdict bad" data-testid="test-error" [attr.data-kind]="e.kind">
+              {{ e.messageKey | translate }}
+              @if (e.retryAfterSeconds) {
+                <span data-testid="test-retry">
+                  {{ 'channels.error.retryAfter' | translate: { seconds: e.retryAfterSeconds } }}
+                </span>
+              }
+            </p>
+          }
+        </div>
+      </section>
+    }
+
+    @if (loaded() && channels().length > 0) {
+      <div id="channel-log-anchor">
+        <app-channel-delivery-log [clusterId]="clusterId()" [channels]="channels()"
+                                  [(channelId)]="logChannelId" />
+      </div>
+    }
+  }
+</div>
