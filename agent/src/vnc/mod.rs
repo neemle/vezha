@@ -221,6 +221,14 @@ impl VncManager {
             return;
         }
 
+        // Unit tests on Windows never start the live GDI grabber: its blocking thread keeps the test
+        // runtime from shutting down (three `idle_tests` hung until killed) and it would read the
+        // screen of the machine that runs them. Off Windows the grabber fails at once, so nothing
+        // changes there; the `#[ignore]`d smoke test in capture.rs drives the real grabber by hand.
+        if cfg!(all(test, windows)) {
+            return;
+        }
+
         tokio::spawn(async move {
             if let Err(e) = capture::capture_loop(&sid, tx.clone(), quality, fps, capture_cancel).await {
                 // A failed capture does NOT end the session (VEZHA-222 QA, decided):

@@ -73,6 +73,13 @@ impl HostGuard {
     /// manager, one process-wide state.
     #[cfg(windows)]
     pub async fn acquire() -> Result<HostGuard, String> {
+        // A unit test that reaches the bridge (an `rdp_login` sent to a `VncManager`) must never touch
+        // the real registry, TermService or loopback RDP port of the machine that runs it (VEZHA-26
+        // native Windows run: `idle_tests` sends a real login). Tests of the guard build it with
+        // `acquire_on` / `acquire_with` and a fake host.
+        if cfg!(test) {
+            return Err("the real host is not available in unit tests".to_owned());
+        }
         Self::acquire_on(Arc::new(WindowsHost(RealSystem)), process_state()).await
     }
 
