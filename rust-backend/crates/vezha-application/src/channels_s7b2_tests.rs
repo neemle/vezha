@@ -525,6 +525,27 @@ fn qa_f1_an_unknown_field_name_is_refused_on_create_naming_the_field_and_never_t
 }
 
 #[test]
+fn qa_the_number_of_config_fields_is_bounded_exactly_at_the_cap() {
+    // the cap is checked BEFORE the names are (a config of any size is refused cheaply): at the cap the refusal is the unknown name, one
+    // over it is the count (a limit of cap + 1 survived the author's plants)
+    let rig = rig();
+    let cap = crate::channel_repo::MAX_CONFIG_FIELDS;
+    let many = |n: usize| {
+        (0..n).fold(ChannelConfig::new(), |config, i| {
+            config.with(&format!("extra_{i}"), "x")
+        })
+    };
+    let Err(ChannelServiceError::Invalid(at_cap)) = create_with(&rig, 1, many(cap)) else {
+        panic!("a config of the cap's size with unknown names is refused");
+    };
+    assert!(at_cap.detail.contains("unknown field"), "{}", at_cap.detail);
+    let Err(ChannelServiceError::Invalid(over)) = create_with(&rig, 2, many(cap + 1)) else {
+        panic!("one field over the cap is refused");
+    };
+    assert!(over.detail.contains("too many fields"), "{}", over.detail);
+}
+
+#[test]
 fn qa_f1_an_unknown_field_name_is_refused_on_update_and_the_channel_is_untouched() {
     let rig = rig();
     made(&rig, 1);

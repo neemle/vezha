@@ -220,3 +220,75 @@ async fn qa_an_address_written_in_any_spelling_is_refused_when_the_channel_is_ma
             .unwrap_or_else(|e| panic!("`{url}` is a private address the operator allowed: {e:?}"));
     }
 }
+
+/// The real ntfy over the production composition: `server` is OPTIONAL (the default is ntfy.sh), so a channel can be stored with no address
+/// at all. An update that ADDS one while it keeps the topic and the token would send both to the new server: a plant that looked only at the
+/// old value (`before != after && is_address(before)`) survived the whole suite (QA, S7b-2: the author's double has `server` required).
+#[tokio::test]
+async fn qa_a_server_that_appears_where_the_default_was_does_not_carry_the_kept_secrets_along() {
+    use vezha_application::UpdateChannel;
+    let w = world(&["93.184.216.34"]).await;
+    let id = next_id();
+    let token = "tk_qa_s7b2_abcdefgh12345678";
+    w.service
+        .create(CreateChannel {
+            id,
+            cluster_id: w.cluster,
+            actor: w.actor,
+            client_ip: None,
+            kind: "ntfy".to_string(),
+            display_name: None,
+            config: ChannelConfig::new()
+                .with("topic", "qa_alerts")
+                .with("token", token),
+            enabled: true,
+            min_severity: MinSeverity::Warning,
+            retry: RetryPolicy::DEFAULT,
+        })
+        .await
+        .expect("an ntfy channel with the default server");
+    let update = |config: ChannelConfig| UpdateChannel {
+        cluster_id: w.cluster,
+        id,
+        actor: w.actor,
+        client_ip: None,
+        expected_version: 1,
+        display_name: None,
+        config,
+        enabled: true,
+        min_severity: MinSeverity::Warning,
+        retry: RetryPolicy::DEFAULT,
+    };
+    // an address appears (the placeholders, or the secrets left out): refused, naming the secrets that would have followed, no value
+    for keep in [
+        ChannelConfig::new()
+            .with("topic", "********")
+            .with("token", "********")
+            .with("server", "https://attacker.example.test"),
+        ChannelConfig::new().with("server", "https://attacker.example.test"),
+    ] {
+        let Err(ChannelServiceError::Invalid(error)) = w.service.update(update(keep)).await else {
+            panic!("the topic and the token must not follow a server that was not there");
+        };
+        assert!(
+            error.detail.contains("token") && error.detail.contains("topic"),
+            "{}",
+            error.detail
+        );
+        assert!(
+            !error.detail.contains(token) && !error.detail.contains("attacker"),
+            "{}",
+            error.detail
+        );
+    }
+    // the caller who KNOWS the secrets enters them again: fine
+    w.service
+        .update(update(
+            ChannelConfig::new()
+                .with("topic", "qa_alerts")
+                .with("token", token)
+                .with("server", "https://ntfy.example.test"),
+        ))
+        .await
+        .expect("a new server with the secrets retyped");
+}
