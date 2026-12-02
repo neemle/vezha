@@ -1,0 +1,135 @@
+# Built-in catalog definition (VEZHA-208 S3): Redis, through the Redis exporter.
+#
+# Source (public documentation): the INFO command of Redis
+#   https://redis.io/docs/latest/commands/info/
+# and the metric names of the Redis exporter
+#   https://github.com/oliver006/redis_exporter
+# The exporter, not this agent, holds the Redis password (its own configuration): a definition has no field
+# for a credential.
+#
+# DATA ONLY: the exporter's address is the operator's [collectors.<id>] table (`definition = "redis"`).
+
+schema = 1
+id = "redis"
+name = "Redis (through the Redis exporter)"
+category = "cache"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 60
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.exporter_up]
+unit = "boolean"
+expr = "redis_up"
+description = "1 when the exporter could reach Redis."
+
+[metrics.clients_connected]
+unit = "clients"
+expr = "redis_connected_clients"
+
+[metrics.clients_blocked]
+unit = "clients"
+expr = "redis_blocked_clients"
+
+[metrics.memory_used_bytes]
+unit = "bytes"
+expr = "redis_memory_used_bytes"
+
+[metrics.memory_max_bytes]
+unit = "bytes"
+expr = "redis_memory_max_bytes"
+description = "The maxmemory setting (0 = no limit)."
+
+[metrics.commands_per_s]
+unit = "commands/s"
+kind = "rate"
+expr = "redis_commands_processed_total"
+
+[metrics.keyspace_hits_per_s]
+unit = "lookups/s"
+kind = "rate"
+expr = "redis_keyspace_hits_total"
+
+[metrics.keyspace_misses_per_s]
+unit = "lookups/s"
+kind = "rate"
+expr = "redis_keyspace_misses_total"
+
+[metrics.evicted_keys_per_s]
+unit = "keys/s"
+kind = "rate"
+expr = "redis_evicted_keys_total"
+
+[metrics.expired_keys_per_s]
+unit = "keys/s"
+kind = "rate"
+expr = "redis_expired_keys_total"
+
+[metrics.rejected_connections_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "redis_rejected_connections_total"
+
+[metrics.net_input_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "redis_net_input_bytes_total"
+
+[metrics.net_output_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "redis_net_output_bytes_total"
+
+[metrics.replicas_connected]
+unit = "replicas"
+expr = "redis_connected_slaves"
+
+[metrics.keys]
+unit = "keys"
+expr = "redis_db_keys"
+labels = ["db"]
+
+[metrics.uptime_seconds]
+unit = "s"
+expr = "redis_uptime_in_seconds"
+
+[[hints.charts]]
+id = "memory"
+title = "Redis memory"
+metrics = ["memory_used_bytes", "memory_max_bytes"]
+unit = "bytes"
+style = "line"
+
+[[hints.charts]]
+id = "hits"
+title = "Redis keyspace lookups"
+metrics = ["keyspace_hits_per_s", "keyspace_misses_per_s"]
+unit = "lookups/s"
+style = "stacked"
+
+[[hints.alerts]]
+id = "redis_down"
+metric = "exporter_up"
+op = "lt"
+threshold = 1
+for_secs = 60
+severity = "critical"
+summary = "The exporter cannot reach Redis."
+
+[[hints.alerts]]
+id = "evictions"
+metric = "evicted_keys_per_s"
+op = "gt"
+threshold = 0
+for_secs = 300
+severity = "warning"
+summary = "Redis is evicting keys: it is out of memory for its limit."
+
+[discovery]
+ports = [6379]
+exporter_ports = [9121]
+processes = ["redis-server"]
+images = ["redis"]

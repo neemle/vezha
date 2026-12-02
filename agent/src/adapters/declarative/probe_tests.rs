@@ -284,7 +284,7 @@ fn the_certificate_expiry_is_read_from_a_der_certificate() {
 /// A TLS server made by the `openssl` of the machine (the test is skipped when there is none): a
 /// self-signed certificate valid between two dates, and `s_server -www` answering HTTP over it.
 #[cfg(unix)]
-mod tls_server {
+pub(super) mod tls_server {
     use std::process::{Child, Command, Stdio};
 
     pub struct Server {
@@ -361,7 +361,7 @@ mod tls_server {
 
 /// YYYYMMDDHHMMSSZ of a unix time (civil from days: no date library).
 #[cfg(unix)]
-fn stamp(t: i64) -> String {
+pub(super) fn stamp(t: i64) -> String {
     let days = t.div_euclid(86400);
     let secs = t.rem_euclid(86400);
     let z = days + 719_468;

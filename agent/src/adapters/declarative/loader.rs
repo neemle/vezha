@@ -18,16 +18,26 @@
 //!
 //! ORDER. `agent.toml` first, then the files of `conf.d/` by name; the first table of an id wins, a
 //! later one with the same id is rejected. Definitions: by file name; the first of an id wins.
+//!
+//! WHERE DEFINITIONS COME FROM (S3), in this order, the first of an id winning: the operator's own
+//! `collectors/*.toml`; the active signed pack of the data directory (verified again here, after the
+//! drop-box `packs/incoming/` is processed; the first thing the loader does with a pack is verify its
+//! signature, see `pack/`); the built-in catalog compiled into the agent. None of them can enable
+//! anything: a definition has no field for it, so a collector exists only through an operator's table.
+//! The `[discovery]` table (off by default) registers the local discovery.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::binding::{Binding, Plan};
+use super::catalog;
 use super::collector::{DeclarativeCollector, OWN_POINTS};
 use super::definition::Definition;
+use super::discovery::{DiscoveryCollector, DiscoveryConfig, LocalSources};
 use super::naming::valid_id;
+use super::pack::{self, format::PackKeys};
 use crate::ports::collector::Collector;
 use crate::ports::config::ConfigStore;
 use crate::ports::registry::{CollectorRegistry, Registered};
@@ -49,12 +59,30 @@ pub struct Rejection {
     pub reason: String,
 }
 
+/// Where a definition came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Local,
+    Pack,
+    Builtin,
+}
+
 #[derive(Default)]
 pub struct Loaded {
     /// The collectors built, in the order of their tables, with whether the operator enabled them.
     pub collectors: Vec<(String, Arc<DeclarativeCollector>, bool)>,
     pub rejected: Vec<Rejection>,
+    /// The definitions of the operator's own `collectors/` directory (as in S2).
     pub definitions: usize,
+    /// Every definition known to the loader, by id, and where it came from (S3).
+    pub origins: BTreeMap<String, Origin>,
+    /// The name and version of the active signed pack that was loaded.
+    pub pack_active: Option<(String, u64)>,
+    /// The packs installed from `packs/incoming/` by this load: `(name, version)`.
+    pub pack_installed: Vec<(String, u64)>,
+    /// The local discovery, when the operator has a `[discovery]` table: the collector and whether the
+    /// table switches it on.
+    pub discovery: Option<(Arc<DiscoveryCollector>, bool)>,
 }
 
 /// Read a text file of at most `max` bytes (a regular file, not a link).
@@ -153,11 +181,19 @@ fn describe(message: &str) -> String {
     }
 }
 
-/// Read everything the operator configured and build the collectors.
+/// Read everything the operator configured and build the collectors, under the pack keys of this build.
 pub fn load(store: &dyn ConfigStore) -> Loaded {
+    load_with(store, PackKeys::embedded())
+}
+
+/// [`load`] with the pack key list given (the tests give their own).
+pub fn load_with(
+    store: &dyn ConfigStore,
+    pack_keys: Result<PackKeys, pack::format::PackError>,
+) -> Loaded {
     let mut out = Loaded::default();
 
-    // 1. the definitions
+    // 1. the definitions: the operator's own directory first
     let mut definitions: HashMap<String, Arc<Definition>> = HashMap::new();
     let def_dir = store.collector_definitions_dir();
     for (name, path) in toml_files(&def_dir, MAX_DEFINITION_FILES, &mut out.rejected) {
@@ -172,6 +208,7 @@ pub fn load(store: &dyn ConfigStore) -> Loaded {
                         reason: format!("a definition with the id `{}` was already loaded", def.id),
                     });
                 } else {
+                    out.origins.insert(def.id.clone(), Origin::Local);
                     definitions.insert(def.id.clone(), Arc::new(def));
                 }
             }
@@ -182,6 +219,59 @@ pub fn load(store: &dyn ConfigStore) -> Loaded {
         }
     }
     out.definitions = definitions.len();
+
+    // 1b. the signed pack: verified FIRST (pack::format::verify_pack: the signature before any parsing),
+    // then policed; a rejected pack leaves nothing of itself here
+    let packs = pack::load_with_keys(&store.pack_dir(), pack_keys);
+    for incoming in packs.incoming {
+        let subject = format!(
+            "packs/incoming/{}",
+            incoming
+                .file
+                .chars()
+                .take(48)
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        );
+        match incoming.result {
+            Ok(installed) if !installed.unchanged => out
+                .pack_installed
+                .push((installed.name, installed.pack_version)),
+            Ok(_) => {}
+            Err(e) => out.rejected.push(Rejection {
+                subject,
+                reason: e.class().to_string(),
+            }),
+        }
+    }
+    if let Some(e) = &packs.error {
+        out.rejected.push(Rejection {
+            subject: "packs".into(),
+            reason: e.class().to_string(),
+        });
+    }
+    out.pack_active = packs.active;
+    for def in packs.definitions {
+        if !definitions.contains_key(&def.id) {
+            out.origins.insert(def.id.clone(), Origin::Pack);
+            definitions.insert(def.id.clone(), Arc::new(def));
+        }
+    }
+
+    // 1c. the built-in catalog: known, never started
+    let (builtin, bad) = catalog::definitions();
+    for (id, reason) in bad {
+        out.rejected.push(Rejection {
+            subject: format!("catalog/{id}"),
+            reason,
+        });
+    }
+    for def in builtin {
+        if !definitions.contains_key(&def.id) {
+            out.origins.insert(def.id.clone(), Origin::Builtin);
+            definitions.insert(def.id.clone(), Arc::new(def));
+        }
+    }
 
     // 2. the tables: agent.toml, then conf.d/*.toml
     let mut sources: Vec<(String, String)> = Vec::new();
@@ -211,6 +301,7 @@ pub fn load(store: &dyn ConfigStore) -> Loaded {
     }
 
     let mut tables: Vec<(String, String, toml::Value)> = Vec::new();
+    let mut discovery_table: Option<(String, toml::Value)> = None;
     for (label, text) in &sources {
         let root: toml::Table = match text.parse() {
             Ok(t) => t,
@@ -239,6 +330,12 @@ pub fn load(store: &dyn ConfigStore) -> Loaded {
                 subject: label.clone(),
                 reason: "`collectors` is not a table of [collectors.<id>] tables".into(),
             }),
+        }
+        // the first [discovery] table wins, like the first table of an id
+        if discovery_table.is_none() {
+            if let Some(value) = root.get("discovery") {
+                discovery_table = Some((label.clone(), value.clone()));
+            }
         }
     }
 
@@ -289,7 +386,7 @@ pub fn load(store: &dyn ConfigStore) -> Loaded {
             out.rejected.push(Rejection {
                 subject,
                 reason: format!(
-                    "no definition with the id `{}` in the collectors directory",
+                    "no definition with the id `{}` (not in collectors/, a pack or the built-in catalog)",
                     definition_id
                         .chars()
                         .take(48)
@@ -320,6 +417,32 @@ pub fn load(store: &dyn ConfigStore) -> Loaded {
             Err(reason) => out.rejected.push(Rejection { subject, reason }),
         }
     }
+
+    // 4. the local discovery: only with a [discovery] table, registered switched off unless it says so
+    if let Some((label, value)) = discovery_table {
+        let subject = format!("{label} [discovery]");
+        match value
+            .try_into::<DiscoveryConfig>()
+            .map_err(|e| describe(e.message()))
+            .and_then(|c| c.validate().map(|()| c))
+        {
+            Ok(config) => {
+                let hinted: Vec<Definition> = definitions
+                    .values()
+                    .filter(|d| d.discovery.is_some())
+                    .map(|d| (**d).clone())
+                    .collect();
+                let collector = DiscoveryCollector::new(
+                    &config,
+                    hinted,
+                    Box::new(LocalSources::host(config.docker)),
+                    Some(store.suggestions_path()),
+                );
+                out.discovery = Some((Arc::new(collector), config.enabled));
+            }
+            Err(reason) => out.rejected.push(Rejection { subject, reason }),
+        }
+    }
     out
 }
 
@@ -333,6 +456,22 @@ pub fn register(registry: &CollectorRegistry, store: &dyn ConfigStore) -> Loaded
             "declarative collector configuration rejected: {}",
             rejection.reason
         );
+    }
+    for (name, version) in &loaded.pack_installed {
+        tracing::info!(pack = %name, version, "definition pack installed");
+    }
+    if let Some((name, version)) = &loaded.pack_active {
+        tracing::info!(pack = %name, version, "definition pack loaded");
+    }
+    if let Some((collector, enabled)) = &loaded.discovery {
+        let spec = collector.describe();
+        let handle: Arc<dyn Collector> = collector.clone();
+        if registry.register(handle) == Registered::Added {
+            if *enabled {
+                registry.set_enabled(&spec.id, true);
+            }
+            tracing::info!(collector = %spec.id, enabled = *enabled, "local discovery registered");
+        }
     }
     let mut accepted = Vec::new();
     for (id, collector, enabled) in std::mem::take(&mut loaded.collectors) {

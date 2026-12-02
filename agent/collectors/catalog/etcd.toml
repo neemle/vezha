@@ -1,0 +1,79 @@
+# Built-in catalog definition (VEZHA-208 S3): an etcd member's own metrics.
+#
+# Source (public documentation): the etcd metrics reference
+#   https://etcd.io/docs/latest/metrics/
+# etcd serves Prometheus text at /metrics on its client port.
+#
+# DATA ONLY: the member's address (and a client certificate setup, which is not read by engine v1: use a
+# plain-http listener for metrics, `listen-metrics-urls`) is the operator's [collectors.<id>] table
+# (`definition = "etcd"`).
+
+schema = 1
+id = "etcd"
+name = "etcd member"
+category = "key-value store"
+interval_secs = 15
+timeout_secs = 5
+series_budget = 30
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.has_leader]
+unit = "boolean"
+expr = "etcd_server_has_leader"
+description = "1 when the member sees a cluster leader."
+
+[metrics.leader_changes_per_s]
+unit = "changes/s"
+kind = "rate"
+expr = "etcd_server_leader_changes_seen_total"
+
+[metrics.proposals_failed_per_s]
+unit = "proposals/s"
+kind = "rate"
+expr = "etcd_server_proposals_failed_total"
+
+[metrics.proposals_committed_per_s]
+unit = "proposals/s"
+kind = "rate"
+expr = "etcd_server_proposals_committed_total"
+
+[metrics.proposals_pending]
+unit = "proposals"
+expr = "etcd_server_proposals_pending"
+
+[metrics.db_size_bytes]
+unit = "bytes"
+expr = "etcd_mvcc_db_total_size_in_bytes"
+
+[metrics.grpc_received_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "etcd_network_client_grpc_received_bytes_total"
+
+[metrics.grpc_sent_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "etcd_network_client_grpc_sent_bytes_total"
+
+[[hints.charts]]
+id = "proposals"
+title = "etcd proposals"
+metrics = ["proposals_committed_per_s", "proposals_failed_per_s", "proposals_pending"]
+style = "line"
+
+[[hints.alerts]]
+id = "no_leader"
+metric = "has_leader"
+op = "lt"
+threshold = 1
+for_secs = 60
+severity = "critical"
+summary = "The etcd member sees no leader."
+
+[discovery]
+ports = [2379]
+processes = ["etcd"]
+images = ["etcd"]

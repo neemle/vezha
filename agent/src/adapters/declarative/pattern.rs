@@ -40,6 +40,24 @@ pub fn compile(pattern: &str) -> Result<Regex, String> {
         })
 }
 
+/// The most a pattern of a pack may take on [`COST_PROBE_BYTES`] of text (S2 QA F-11: the regex engine
+/// is linear in the input but its constant is the size of the compiled program, and `[a-z]{1000}{2,}x`
+/// costs 1.2 s a 16 KiB line in a release build while being inside every size limit).
+pub const COST_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
+pub const COST_PROBE_BYTES: usize = 4096;
+
+/// Time `re` on a line of letters and on a line of digits and blanks, each [`COST_PROBE_BYTES`] long (the
+/// shapes that keep the most automaton states alive); `true` = within [`COST_LIMIT`] on both.
+pub fn cost_is_acceptable(re: &Regex) -> bool {
+    let letters = "a".repeat(COST_PROBE_BYTES);
+    let mixed = "a1 b2 ".repeat(COST_PROBE_BYTES / 6 + 1);
+    [letters.as_str(), mixed.as_str()].iter().all(|text| {
+        let started = std::time::Instant::now();
+        let _ = re.captures_iter(text).take(1000).count();
+        started.elapsed() <= COST_LIMIT
+    })
+}
+
 /// The names of the named capture groups of `re`.
 pub fn group_names(re: &Regex) -> Vec<String> {
     re.capture_names().flatten().map(str::to_string).collect()

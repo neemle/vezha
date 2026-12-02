@@ -1,0 +1,97 @@
+# Built-in catalog definition (VEZHA-208 S3): a PHP-FPM pool's status page, as JSON.
+#
+# Source (public documentation): the PHP manual, FPM configuration, `pm.status_path`
+#   https://www.php.net/manual/en/install.fpm.configuration.php
+# With `pm.status_path = /status` in the pool, the page answers JSON when asked with `?json` (the keys have
+# spaces: "accepted conn", "listen queue", "idle processes", ...). The page is served through a web server
+# (a location that passes /status to the pool), so the operator's target is the web server's URL for it.
+#
+# DATA ONLY: the URL is the operator's [collectors.<id>] table (`definition = "php_fpm"`).
+
+schema = 1
+id = "php_fpm"
+name = "PHP-FPM pool status"
+category = "application server"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 30
+
+[source]
+kind = "http_json"
+default_path = "/status?json"
+
+[metrics.accepted_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "$['accepted conn']"
+
+[metrics.listen_queue]
+unit = "requests"
+expr = "$['listen queue']"
+description = "Requests waiting for a free process: above 0 the pool is saturated."
+
+[metrics.listen_queue_max]
+unit = "requests"
+expr = "$['max listen queue']"
+
+[metrics.listen_queue_len]
+unit = "requests"
+expr = "$['listen queue len']"
+
+[metrics.processes_idle]
+unit = "processes"
+expr = "$['idle processes']"
+
+[metrics.processes_active]
+unit = "processes"
+expr = "$['active processes']"
+
+[metrics.processes_total]
+unit = "processes"
+expr = "$['total processes']"
+
+[metrics.processes_active_max]
+unit = "processes"
+expr = "$['max active processes']"
+
+[metrics.max_children_reached]
+unit = "times"
+kind = "counter"
+expr = "$['max children reached']"
+description = "How many times the pool hit pm.max_children (cumulative since the pool started)."
+
+[metrics.slow_requests_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "$['slow requests']"
+
+[metrics.uptime_seconds]
+unit = "s"
+expr = "$['start since']"
+
+[[hints.charts]]
+id = "processes"
+title = "PHP-FPM processes"
+metrics = ["processes_active", "processes_idle"]
+unit = "processes"
+style = "stacked"
+
+[[hints.charts]]
+id = "queue"
+title = "PHP-FPM listen queue"
+metrics = ["listen_queue", "listen_queue_max"]
+unit = "requests"
+style = "line"
+
+[[hints.alerts]]
+id = "listen_queue"
+metric = "listen_queue"
+op = "gt"
+threshold = 0
+for_secs = 120
+severity = "warning"
+summary = "Requests are queueing for a PHP-FPM process: raise pm.max_children."
+
+[discovery]
+processes = ["php-fpm", "php-fpm8.4", "php-fpm8.3", "php-fpm8.2", "php-fpm8.1", "php-fpm8.0", "php-fpm7.4"]
+images = ["php"]

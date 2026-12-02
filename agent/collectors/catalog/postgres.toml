@@ -1,0 +1,137 @@
+# Built-in catalog definition (VEZHA-208 S3): PostgreSQL, through the postgres exporter.
+#
+# Source (public documentation): the cumulative statistics views of PostgreSQL (pg_stat_database)
+#   https://www.postgresql.org/docs/current/monitoring-stats.html
+# and the metric names of the Prometheus postgres exporter
+#   https://github.com/prometheus-community/postgres_exporter
+# The exporter, not this agent, holds the database credentials (a monitoring role of its own): a definition
+# has no field for a credential.
+#
+# DATA ONLY: the exporter's address is the operator's [collectors.<id>] table (`definition = "postgres"`).
+# The series are per database: raise `series_budget` in the table for a server with many databases.
+
+schema = 1
+id = "postgres"
+name = "PostgreSQL (through the postgres exporter)"
+category = "database"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 300
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.exporter_up]
+unit = "boolean"
+expr = "pg_up"
+description = "1 when the exporter could connect to the server."
+
+[metrics.backends]
+unit = "connections"
+expr = "pg_stat_database_numbackends"
+labels = ["datname"]
+
+[metrics.commits_per_s]
+unit = "transactions/s"
+kind = "rate"
+expr = "pg_stat_database_xact_commit"
+labels = ["datname"]
+
+[metrics.rollbacks_per_s]
+unit = "transactions/s"
+kind = "rate"
+expr = "pg_stat_database_xact_rollback"
+labels = ["datname"]
+
+[metrics.blocks_read_per_s]
+unit = "blocks/s"
+kind = "rate"
+expr = "pg_stat_database_blks_read"
+labels = ["datname"]
+
+[metrics.blocks_hit_per_s]
+unit = "blocks/s"
+kind = "rate"
+expr = "pg_stat_database_blks_hit"
+labels = ["datname"]
+
+[metrics.rows_returned_per_s]
+unit = "rows/s"
+kind = "rate"
+expr = "pg_stat_database_tup_returned"
+labels = ["datname"]
+
+[metrics.rows_fetched_per_s]
+unit = "rows/s"
+kind = "rate"
+expr = "pg_stat_database_tup_fetched"
+labels = ["datname"]
+
+[metrics.rows_inserted_per_s]
+unit = "rows/s"
+kind = "rate"
+expr = "pg_stat_database_tup_inserted"
+labels = ["datname"]
+
+[metrics.rows_updated_per_s]
+unit = "rows/s"
+kind = "rate"
+expr = "pg_stat_database_tup_updated"
+labels = ["datname"]
+
+[metrics.rows_deleted_per_s]
+unit = "rows/s"
+kind = "rate"
+expr = "pg_stat_database_tup_deleted"
+labels = ["datname"]
+
+[metrics.deadlocks_per_s]
+unit = "deadlocks/s"
+kind = "rate"
+expr = "pg_stat_database_deadlocks"
+labels = ["datname"]
+
+[metrics.temp_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "pg_stat_database_temp_bytes"
+labels = ["datname"]
+
+[[hints.charts]]
+id = "connections"
+title = "PostgreSQL connections"
+metrics = ["backends"]
+unit = "connections"
+style = "line"
+
+[[hints.charts]]
+id = "transactions"
+title = "PostgreSQL transactions"
+metrics = ["commits_per_s", "rollbacks_per_s"]
+unit = "transactions/s"
+style = "line"
+
+[[hints.alerts]]
+id = "postgres_down"
+metric = "exporter_up"
+op = "lt"
+threshold = 1
+for_secs = 60
+severity = "critical"
+summary = "The exporter cannot connect to PostgreSQL."
+
+[[hints.alerts]]
+id = "deadlocks"
+metric = "deadlocks_per_s"
+op = "gt"
+threshold = 0
+for_secs = 300
+severity = "warning"
+summary = "PostgreSQL is detecting deadlocks."
+
+[discovery]
+ports = [5432]
+exporter_ports = [9187]
+processes = ["postgres", "postmaster"]
+images = ["postgres"]

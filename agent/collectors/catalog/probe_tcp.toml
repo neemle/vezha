@@ -1,12 +1,14 @@
-# Example collector definition (VEZHA-208 S2, engine v1): a TCP connect check of a list of
-# `host:port` addresses (a database, a cache, a mail server, any listening service).
+# Built-in catalog definition (VEZHA-208 S3; first written as an example in S2): a TCP connect check of a
+# list of `host:port` addresses (a database, a cache, a mail server, any listening service).
+#
+# Source (public documentation): the TCP connection establishment of RFC 9293
+#   https://www.rfc-editor.org/rfc/rfc9293#name-establishing-a-connection
 #
 # The addresses and their names are in the operator's [collectors.<id>] table (see
 # bindings.example.toml); a definition never names an address. Every point carries the label `target`
 # = the name the operator gave the target.
 #
-# Copy this file to <config dir>/collectors/probe_tcp.toml; nothing runs until a table with
-# `enabled = true` names it. (An HTTP variant is probe_http.toml.)
+# Nothing runs until a table with `enabled = true` names it. (An HTTP variant is probe_http.toml.)
 
 schema = 1
 id = "probe_tcp"                        # the keys are app.probe_tcp.<metric>

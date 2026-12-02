@@ -1,0 +1,51 @@
+# Built-in catalog definition (VEZHA-208 S3): a DNS lookup check of a list of names.
+#
+# Source (public documentation): the DNS protocol, RFC 1035 (https://www.rfc-editor.org/rfc/rfc1035), as
+# the system resolver of the host speaks it: a lookup of each name with the host's own resolver settings.
+#
+# The names to look up, and what answer is expected, are the operator's [collectors.<id>] table
+# (`definition = "probe_dns"`, `targets = [{ name = "...", address = "..." , expect_address = "..." }]`): a
+# definition never names a host. Every point carries the label `target` = the name the operator gave the
+# target (never the name looked up).
+
+schema = 1
+id = "probe_dns"
+name = "DNS lookup check"
+category = "synthetic monitoring"
+interval_secs = 30
+timeout_secs = 5
+series_budget = 64
+
+[source]
+kind = "probe"
+check = "dns"
+
+[metrics.resolves]
+unit = "boolean"
+expr = "up"
+description = "1 when the name resolved (and to the expected address, if one is set)."
+
+[metrics.lookup_ms]
+unit = "ms"
+expr = "latency_ms"
+
+[metrics.answers]
+unit = "addresses"
+expr = "answers"
+description = "How many addresses the lookup returned."
+
+[[hints.charts]]
+id = "lookup_time"
+title = "DNS lookup time"
+metrics = ["lookup_ms"]
+unit = "ms"
+style = "line"
+
+[[hints.alerts]]
+id = "no_resolution"
+metric = "resolves"
+op = "lt"
+threshold = 1
+for_secs = 120
+severity = "critical"
+summary = "A name does not resolve as expected."
