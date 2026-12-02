@@ -682,6 +682,40 @@ mod modes {
     }
 
     #[test]
+    fn the_store_refuses_a_world_writable_directory_on_every_entry_point() {
+        // the loader's seam checks first, but install, load and the drop-box are public too and a later
+        // command of the backend (S4) will call them without the seam: each refuses by itself
+        let sk = new_key();
+        let keys = keys_for(&[("k1", &sk)]);
+        let r = Root::new();
+        private_packs(&r);
+        r.store().install(&pack_of(&sk, 1, &["a"]), &keys).unwrap();
+        std::fs::create_dir_all(r.incoming()).unwrap();
+        chmod(&r.incoming(), 0o700);
+        std::fs::write(r.incoming().join("p.vpack"), pack_of(&sk, 2, &["a"])).unwrap();
+        chmod(&r.packs(), 0o777);
+        let dir = PackError::Unsafe(
+            "the pack directory is writable by everyone: no pack is read, installed or loaded",
+        );
+        assert_eq!(r.store().load_active(&keys).unwrap_err(), dir);
+        assert_eq!(
+            r.store().install(&pack_of(&sk, 3, &["a"]), &keys),
+            Err(dir.clone())
+        );
+        let results = r.store().process_incoming(&keys);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].result, Err(dir));
+        assert!(
+            r.incoming().join("p.vpack").exists(),
+            "nothing was renamed or installed"
+        );
+        assert_eq!(
+            r.store().check_dir().unwrap_err(),
+            results[0].result.clone().unwrap_err()
+        );
+    }
+
+    #[test]
     fn a_group_writable_directory_and_the_usual_modes_are_fine() {
         let sk = new_key();
         let keys = keys_for(&[("k1", &sk)]);
@@ -1153,6 +1187,34 @@ mod engine {
             );
             assert!(connect(&p, 50).is_err(), "{why}");
         }
+    }
+
+    #[test]
+    fn a_path_with_a_nul_never_connects_to_the_socket_it_is_cut_to() {
+        // `sockaddr_un` ends a name at the first NUL: a path `<real socket>\0junk` would connect to the real
+        // socket if it were copied as it is
+        use std::os::unix::ffi::OsStringExt;
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&connections);
+        let (path, _d) = serve(move |mut s| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            read_request(&mut s);
+            let _ = s.write_all(&http(ONE));
+        });
+        // control: the real path works
+        assert_eq!(ask(&path, quick(), Duration::from_secs(5)).0.len(), 1);
+        let before = connections.load(Ordering::SeqCst);
+        let mut bytes = path.clone().into_os_string().into_vec();
+        bytes.extend_from_slice(b"\0junk");
+        let tricky = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        let (got, _) = ask(&tricky, quick(), Duration::from_secs(5));
+        assert!(got.is_empty(), "the NUL path reached the socket before it");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            before,
+            "no connection was made"
+        );
+        assert!(connect(&tricky, 50).is_err());
     }
 
     #[test]
