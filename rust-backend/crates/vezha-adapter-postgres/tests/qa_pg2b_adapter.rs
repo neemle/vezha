@@ -17,7 +17,7 @@ use diesel::sql_types::Text;
 use diesel_async::{AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use uuid::Uuid;
 use vezha_application::testing::{AccessFixture, ClusterFixture};
-use vezha_application::{ClusterAccess, RepoError};
+use vezha_application::{ClusterAccess, ClusterDirectory, RepoError};
 use vezha_domain::access::{OwnerState, cluster_role_rank};
 
 #[derive(diesel::QueryableByName)]
@@ -328,7 +328,79 @@ async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision(
     // server", the 404 of every server route, where the route owes the 5xx of a failed read.)
     let server = fixture.server(cluster).await;
     assert_eq!(access.server_cluster(server).await, Ok(Some(cluster)));
+    // (PG2c-2: the three reads of the licence gates and the directory's `server_owner`, each working first so that the failure below
+    // is the cached statement re-analysed against a changed schema, as for the four above)
+    let (start, end) = (
+        vezha_domain::datetime::parse_day("2020-01-01").unwrap(),
+        vezha_domain::datetime::parse_day("2099-12-31").unwrap(),
+    );
+    let licence = fixture
+        .licence(
+            owner,
+            &vezha_application::testing::LicenceSpec::new("Total", start, end),
+        )
+        .await;
+    fixture.assign(server, licence, start).await;
+    let directory = db.directory(2);
+    assert_eq!(access.server_paused(server).await, Ok(Some(false)));
+    assert!(access.server_licences(server).await.unwrap().is_some());
+    assert_eq!(
+        access.licence_of_server_owner(server, licence).await,
+        Ok(Some(true))
+    );
+    assert_eq!(
+        directory
+            .server_owner(server)
+            .await
+            .unwrap()
+            .map(|s| s.owner),
+        Some(owner)
+    );
     let mut admin = db.connection().await;
+
+    admin
+        .batch_execute(
+            "ALTER TABLE servers RENAME COLUMN platform_paused TO platform_paused_qa_renamed",
+        )
+        .await
+        .unwrap();
+    let paused_read = access.server_paused(server).await;
+    admin
+        .batch_execute(
+            "ALTER TABLE servers RENAME COLUMN platform_paused_qa_renamed TO platform_paused",
+        )
+        .await
+        .unwrap();
+
+    admin
+        .batch_execute("ALTER TABLE licenses RENAME COLUMN level TO level_qa_renamed")
+        .await
+        .unwrap();
+    let licences_read = access.server_licences(server).await;
+    admin
+        .batch_execute("ALTER TABLE licenses RENAME COLUMN level_qa_renamed TO level")
+        .await
+        .unwrap();
+
+    admin
+        .batch_execute("ALTER TABLE licenses RENAME COLUMN customer_id TO customer_id_qa_renamed")
+        .await
+        .unwrap();
+    let licence_owner_read = access.licence_of_server_owner(server, licence).await;
+    admin
+        .batch_execute("ALTER TABLE licenses RENAME COLUMN customer_id_qa_renamed TO customer_id")
+        .await
+        .unwrap();
+
+    admin
+        .batch_execute("ALTER TABLE clusters RENAME COLUMN owner_id TO owner_id_qa_renamed")
+        .await
+        .unwrap();
+    let server_owner_read = directory.server_owner(server).await;
+    admin
+        .batch_execute("ALTER TABLE clusters RENAME COLUMN owner_id_qa_renamed TO owner_id")
+        .await
+        .unwrap();
 
     admin
         .batch_execute("CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL)")
@@ -381,6 +453,22 @@ async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision(
             "server_cluster",
             server_read.map(|_| ()).map_err(|e| format!("{e:?}")),
         ),
+        (
+            "server_paused",
+            paused_read.map(|_| ()).map_err(|e| format!("{e:?}")),
+        ),
+        (
+            "server_licences",
+            licences_read.map(|_| ()).map_err(|e| format!("{e:?}")),
+        ),
+        (
+            "licence_of_server_owner",
+            licence_owner_read.map(|_| ()).map_err(|e| format!("{e:?}")),
+        ),
+        (
+            "server_owner",
+            server_owner_read.map(|_| ()).map_err(|e| format!("{e:?}")),
+        ),
     ] {
         let error = result.expect_err(&format!(
             "{what}: a failing statement must be an error, not an answer"
@@ -407,4 +495,19 @@ async fn qa_a_statement_that_fails_is_an_error_of_the_port_and_never_a_decision(
         Some("Viewer")
     );
     assert_eq!(access.server_cluster(server).await, Ok(Some(cluster)));
+    // (PG2c-2) and the four new reads
+    assert_eq!(access.server_paused(server).await, Ok(Some(false)));
+    assert!(access.server_licences(server).await.unwrap().is_some());
+    assert_eq!(
+        access.licence_of_server_owner(server, licence).await,
+        Ok(Some(true))
+    );
+    assert_eq!(
+        directory
+            .server_owner(server)
+            .await
+            .unwrap()
+            .map(|s| s.owner),
+        Some(owner)
+    );
 }

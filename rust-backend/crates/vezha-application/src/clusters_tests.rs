@@ -227,6 +227,14 @@ impl ClusterDirectory for Flawed {
             _ => Ok(owner),
         }
     }
+
+    // (PG2c-2: `server_owner` is broken by `pg2c2_mutants_tests`, not here)
+    async fn server_owner(
+        &self,
+        server: Uuid,
+    ) -> Result<Option<crate::clusters::ServerOwner>, RepoError> {
+        self.inner.server_owner(server).await
+    }
 }
 
 #[async_trait]

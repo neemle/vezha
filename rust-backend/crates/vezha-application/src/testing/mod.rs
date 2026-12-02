@@ -48,8 +48,10 @@ pub use contract_channel_repo::{
     KIND_VAULT, RawChannel, contract_registry, port_contract_channel_repo,
     port_contract_delivery_log,
 };
-pub use contract_cluster_access::{AccessFixture, port_contract_cluster_access};
-pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};
+pub use contract_cluster_access::{AccessFixture, LicenceSpec, port_contract_cluster_access};
+pub use contract_clusters::{
+    ClusterFixture, port_contract_cluster_directory, port_contract_cluster_directory_servers,
+};
 pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_gateway::{
     AbsentAgent, port_contract_agent_gateway_absent, port_contract_agent_gateway_absent_commands,

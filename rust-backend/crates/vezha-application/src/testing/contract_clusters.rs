@@ -10,8 +10,9 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use super::contract_cluster_access::AccessFixture;
 use super::exec::join_all;
-use crate::clusters::ClusterDirectory;
+use crate::clusters::{ClusterDirectory, ServerOwner};
 
 /// What the contract needs from the environment of the implementation under test.
 #[async_trait]
@@ -40,6 +41,100 @@ async fn owner_of(port: &dyn ClusterDirectory, cluster: Uuid) -> Option<Uuid> {
     port.owner(cluster)
         .await
         .unwrap_or_else(|e| panic!("cluster directory: owner failed: {e}"))
+}
+
+async fn server_owner_of(port: &dyn ClusterDirectory, server: Uuid) -> Option<ServerOwner> {
+    port.server_owner(server)
+        .await
+        .unwrap_or_else(|e| panic!("cluster directory: server_owner failed: {e}"))
+}
+
+/// The owner of a server (PG2c-2): the cluster the server row names and that cluster's maker, read now. Needs servers, which the
+/// access fixture makes: an implementation runs this with the same fixture it runs the access contract with.
+pub async fn port_contract_cluster_directory_servers(
+    port: &dyn ClusterDirectory,
+    fx: &dyn AccessFixture,
+) {
+    let (first, second) = (fx.user().await, fx.user().await);
+    let (a, b) = (fx.cluster(first).await, fx.cluster(second).await);
+    let (on_a, also_on_a, on_b) = (fx.server(a).await, fx.server(a).await, fx.server(b).await);
+    for (server, cluster, owner) in [(on_a, a, first), (also_on_a, a, first), (on_b, b, second)] {
+        assert_eq!(
+            server_owner_of(port, server).await,
+            Some(ServerOwner { cluster, owner }),
+            "cluster directory: a server is in the cluster its row names, owned by that cluster's maker"
+        );
+        assert_eq!(
+            server_owner_of(port, server).await.map(|s| s.owner),
+            owner_of(port, cluster).await,
+            "cluster directory: the owner of a server is the owner of its cluster, by either question"
+        );
+    }
+    for not_a_server in [fx.id().await, Uuid::nil(), a, first] {
+        assert_eq!(
+            server_owner_of(port, not_a_server).await,
+            None,
+            "cluster directory: an id that is no server has no owner (the id of a cluster or of a user included)"
+        );
+    }
+    // a change of hands is seen at once, and a move of the server too
+    fx.change_owner(a, second).await;
+    assert_eq!(
+        server_owner_of(port, on_a).await,
+        Some(ServerOwner {
+            cluster: a,
+            owner: second
+        }),
+        "cluster directory: a cluster that changed hands is read with its new owner at once, through its server"
+    );
+    fx.change_owner(a, first).await;
+    fx.move_server(on_a, b).await;
+    assert_eq!(
+        server_owner_of(port, on_a).await,
+        Some(ServerOwner {
+            cluster: b,
+            owner: second
+        }),
+        "cluster directory: a server that moved is read in its new cluster, with ITS maker"
+    );
+    assert_eq!(
+        server_owner_of(port, also_on_a).await.map(|s| s.cluster),
+        Some(a),
+        "cluster directory: a move touches that server only"
+    );
+    fx.remove_server(on_b).await;
+    assert_eq!(
+        server_owner_of(port, on_b).await,
+        None,
+        "cluster directory: a deleted server has no owner"
+    );
+    fx.remove_cluster(a).await;
+    assert_eq!(
+        server_owner_of(port, also_on_a).await,
+        None,
+        "cluster directory: the servers go with their cluster"
+    );
+    // thirty-two callers at once, each with ITS server
+    let mut world = Vec::new();
+    for _ in 0..4 {
+        let owner = fx.user().await;
+        let cluster = fx.cluster(owner).await;
+        world.push((fx.server(cluster).await, ServerOwner { cluster, owner }));
+    }
+    let asks: Vec<_> = (0..32).map(|i| world[i % world.len()]).collect();
+    let answers = join_all(
+        asks.iter()
+            .map(|&(server, _)| async move { port.server_owner(server).await })
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    for ((server, expected), answer) in asks.iter().zip(answers) {
+        assert_eq!(
+            answer.unwrap_or_else(|e| panic!("cluster directory: a call of the crowd failed: {e}")),
+            Some(*expected),
+            "cluster directory: the answer to the server {server} in a crowd is its own"
+        );
+    }
 }
 
 /// The cluster directory port: the owner of a cluster of either shape, of several clusters of one user and of several users, a

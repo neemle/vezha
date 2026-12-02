@@ -198,6 +198,10 @@ async fn the_servers_columns_the_access_repository_declares_are_in_the_baseline_
         assert_eq!(column.data_type, "uuid", "{name}");
         assert!(column.required, "{name} is NOT NULL");
     }
+    // (PG2c-2: the pause flag the tunnels' gate reads)
+    let paused = find("platform_paused").expect("the baseline `servers` has no `platform_paused`");
+    assert_eq!(paused.data_type, "boolean", "platform_paused");
+    assert!(paused.required, "platform_paused is NOT NULL");
     #[derive(diesel::QueryableByName)]
     struct Count {
         #[diesel(sql_type = diesel::sql_types::BigInt)]
@@ -225,6 +229,77 @@ async fn the_servers_columns_the_access_repository_declares_are_in_the_baseline_
     assert_eq!(access.server_cluster(server).await, Ok(None));
 }
 
+/// PG2c-2: the licence tables the licence reads declare PRIVATELY (`licences_read` of `access.rs`), with the columns they read. What
+/// keeps those declarations honest is this test: every declared column is in the baseline with the declared type and nullability, and
+/// the two foreign keys the joins rely on (an assignment names its server and its licence; the rows go with either) are there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_columns_the_access_repository_declares_are_in_the_baseline_with_those_types() {
+    use diesel_async::RunQueryDsl;
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let mut conn = db.connection().await;
+    let expected: [(&str, &str, &str, bool); 14] = [
+        ("licenses", "id", "uuid", true),
+        ("licenses", "customer_id", "uuid", true),
+        ("licenses", "level", "text", true),
+        ("licenses", "start_date", "date", true),
+        ("licenses", "end_date", "date", true),
+        ("licenses", "paused_at", "timestamp with time zone", false),
+        ("licenses", "is_active", "boolean", true),
+        ("licenses", "deleted_at", "timestamp with time zone", false),
+        ("server_license_assignments", "id", "uuid", true),
+        ("server_license_assignments", "server_id", "uuid", true),
+        ("server_license_assignments", "license_id", "uuid", true),
+        ("server_license_assignments", "activates_at", "date", true),
+        (
+            "server_license_assignments",
+            "deactivated_at",
+            "date",
+            false,
+        ),
+        (
+            "server_license_assignments",
+            "created_at",
+            "timestamp with time zone",
+            true,
+        ),
+    ];
+    for (table, name, data_type, required) in expected {
+        let columns: Vec<ServerColumn> = diesel::sql_query(format!(
+            "SELECT column_name::text AS column_name, data_type::text AS data_type, (is_nullable = 'NO') AS required \
+             FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = '{table}' AND column_name = '{name}'"
+        ))
+        .load(&mut conn)
+        .await
+        .unwrap();
+        let column = columns
+            .first()
+            .unwrap_or_else(|| panic!("the baseline `{table}` has no `{name}`"));
+        assert_eq!(column.data_type, data_type, "{table}.{name}");
+        assert_eq!(column.required, required, "{table}.{name} NOT NULL");
+    }
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    for (child, column) in [
+        ("server_license_assignments", "server_id"),
+        ("server_license_assignments", "license_id"),
+    ] {
+        let references: Count = diesel::sql_query(format!(
+            "SELECT count(*)::bigint AS n FROM information_schema.table_constraints c \
+             JOIN information_schema.key_column_usage k ON k.constraint_name = c.constraint_name AND k.table_schema = c.table_schema \
+             WHERE c.table_name = '{child}' AND c.constraint_type = 'FOREIGN KEY' AND k.column_name = '{column}'"
+        ))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(references.n, 1, "{child}.{column} is a foreign key");
+    }
+}
+
 /// VEZHA-35 PG2c-1b, ONE CHECKOUT PER CALL: a pool of ONE connection serves every call of the port, one after the other and thirty-two
 /// at once. A port call that held its connection while it asked for another (a nested checkout) would wait for itself until the
 /// acquire bound and fail as `Unavailable`: no call of this port does, so a gate (which makes up to four calls one after the other)
@@ -239,10 +314,48 @@ async fn a_pool_of_one_connection_serves_every_call_of_the_port_so_no_call_nests
     let member = ClusterFixture::user(&fixture).await;
     let cluster = ClusterFixture::cluster(&fixture, owner).await;
     let server = AccessFixture::server(&fixture, cluster).await;
+    // (PG2c-2: the three new reads and the directory's `server_owner`, each on the ONE connection, with a licence to read)
+    let (start, end) = (
+        vezha_domain::datetime::parse_day("2020-01-01").unwrap(),
+        vezha_domain::datetime::parse_day("2099-12-31").unwrap(),
+    );
+    let licence = fixture
+        .licence(
+            owner,
+            &vezha_application::testing::LicenceSpec::new("Total", start, end),
+        )
+        .await;
+    fixture.assign(server, licence, start).await;
     let mut config = db.config(1);
     config.acquire_timeout = Duration::from_secs(2);
-    let access = std::sync::Arc::new(PgClusterAccess::new(PgPool::build(&config).unwrap()));
+    let pool = PgPool::build(&config).unwrap();
+    let directory = std::sync::Arc::new(vezha_adapter_postgres::PgClusterDirectory::new(
+        pool.clone(),
+    ));
+    let access = std::sync::Arc::new(PgClusterAccess::new(pool));
     for round in 0..3 {
+        assert_eq!(
+            access.server_paused(server).await,
+            Ok(Some(false)),
+            "round {round}"
+        );
+        assert!(
+            access.server_licences(server).await.unwrap().is_some(),
+            "round {round}"
+        );
+        assert_eq!(
+            access.licence_of_server_owner(server, licence).await,
+            Ok(Some(true)),
+            "round {round}"
+        );
+        assert_eq!(
+            directory
+                .server_owner(server)
+                .await
+                .map(|found| found.map(|s| s.owner)),
+            Ok(Some(owner)),
+            "round {round}"
+        );
         assert!(
             access.owner(cluster).await.unwrap().is_some(),
             "round {round}"
@@ -264,16 +377,33 @@ async fn a_pool_of_one_connection_serves_every_call_of_the_port_so_no_call_nests
         );
     }
     let mut crowd = Vec::new();
-    for n in 0..32 {
+    for n in 0..56 {
         let access = access.clone();
+        let directory = directory.clone();
         crowd.push(tokio::spawn(async move {
-            match n % 4 {
+            match n % 8 {
                 0 => access.owner(cluster).await.map(|found| found.is_some()),
                 1 => access
                     .member_role(cluster, member)
                     .await
                     .map(|r| r.is_none()),
                 2 => access.holds_grant(cluster, member).await.map(|held| !held),
+                3 => access
+                    .server_paused(server)
+                    .await
+                    .map(|paused| paused == Some(false)),
+                4 => access
+                    .server_licences(server)
+                    .await
+                    .map(|facts| facts.is_some_and(|f| f.assignments.len() == 1)),
+                5 => access
+                    .licence_of_server_owner(server, licence)
+                    .await
+                    .map(|owned| owned == Some(true)),
+                6 => directory
+                    .server_owner(server)
+                    .await
+                    .map(|found| found.is_some_and(|s| s.owner == owner)),
                 _ => access
                     .server_cluster(server)
                     .await
@@ -375,6 +505,22 @@ async fn an_access_repository_whose_database_cannot_be_reached_is_unavailable() 
             .await
             .expect("the bounds of the pool end the call")
             .unwrap_err(),
+        // (PG2c-2)
+        tokio::time::timeout(Duration::from_secs(20), access.server_paused(cluster))
+            .await
+            .expect("the bounds of the pool end the call")
+            .unwrap_err(),
+        tokio::time::timeout(Duration::from_secs(20), access.server_licences(cluster))
+            .await
+            .expect("the bounds of the pool end the call")
+            .unwrap_err(),
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            access.licence_of_server_owner(cluster, user),
+        )
+        .await
+        .expect("the bounds of the pool end the call")
+        .unwrap_err(),
     ] {
         assert!(error.is_unavailable(), "{error:?}");
         assert!(!format!("{error}").contains("nobody"), "{error}");
