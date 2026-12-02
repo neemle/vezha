@@ -1,7 +1,7 @@
 # Built-in catalog definition (VEZHA-208 S4a): PHP-FPM, read DIRECTLY from its status page: no exporter.
 #
 # Source (public documentation): the FastCGI Process Manager status page of PHP
-#   https://www.php.net/manual/en/install.fpm.status.php
+#   https://www.php.net/manual/en/fpm.status.php
 # With `pm.status_path` set in the pool's configuration and the location passed to FPM by the web server, the
 # plain-text page is `name: value` lines (`pool`, `process manager`, `start since`, `accepted conn`,
 # `listen queue`, `max listen queue`, `listen queue len`, `idle processes`, `active processes`,
@@ -67,7 +67,7 @@ expr = "kv max active processes"
 unit = "events/s"
 kind = "rate"
 expr = "kv max children reached"
-description = "Times the pool wanted more processes than pm.max_children allows."
+description = "How often the pool reached pm.max_children (FPM counts one occurrence each time it is reached, not each request that had to wait)."
 
 [metrics.slow_requests_per_s]
 unit = "requests/s"
@@ -86,7 +86,7 @@ id = "children_limit"
 metric = "max_children_reached_per_s"
 op = "gt"
 threshold = 0
-for_secs = 60
+for_secs = 0
 severity = "warning"
 summary = "PHP-FPM has reached pm.max_children: requests are waiting for a free process."
 

@@ -4,9 +4,10 @@
 # Source (public documentation): the mod_status module of the Apache HTTP Server, the `?auto` form of its page
 #   https://httpd.apache.org/docs/2.4/mod/mod_status.html
 # The page is plain text, one `Name: value` per line (`Total Accesses`, `Total kBytes`, `CPULoad`, `Uptime`,
-# `BusyWorkers`, `IdleWorkers`, `ConnsTotal`, ...). The request, byte, CPU and uptime counters need
-# `ExtendedStatus On` (the default since Apache 2.3.6); the `Conns*` lines are printed by the event MPM only, so
-# a server without them simply has no such point. The definition `apache` of this catalog reads the same numbers
+# `BusyWorkers`, `IdleWorkers`, `ConnsTotal`, ...; the page above documents `?auto` and `ExtendedStatus` but does
+# not list these names: they are the ones modules/generators/mod_status.c prints). The request, byte, CPU and
+# uptime counters need `ExtendedStatus On` (the default since Apache 2.3.6); the `Conns*` lines are printed by an
+# MPM that reports async connections (the event MPM), so a server without them simply has no such point. The definition `apache` of this catalog reads the same numbers
 # through the Apache exporter instead.
 #
 # DATA ONLY: the page's address is the operator's [collectors.<id>] table (`definition = "apache_status"`,
@@ -41,15 +42,15 @@ kind = "rate"
 expr = "kv Total Accesses"
 
 [metrics.sent_kb_per_s]
-unit = "kB/s"
+unit = "KiB/s"
 kind = "rate"
 expr = "kv Total kBytes"
-description = "Data sent to clients."
+description = "Data sent to clients, in kibibytes (Apache's `Total kBytes` is the byte count shifted right by 10 bits, so 1024-byte units, whole numbers)."
 
 [metrics.cpu_load]
 unit = "%"
 expr = "kv CPULoad"
-description = "The server's own CPU load, in percent, as mod_status reports it."
+description = "The server's own CPU use in percent, averaged over its whole uptime (mod_status divides the CPU time since start by the uptime), so it moves slowly: do not alert on it as a live figure. Absent while the CPU total is zero."
 
 [metrics.uptime_seconds]
 unit = "s"
