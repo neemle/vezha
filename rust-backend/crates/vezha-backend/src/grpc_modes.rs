@@ -178,6 +178,9 @@ mod tunnel_closed_tests;
 mod tunnel_end_tests;
 
 #[cfg(test)]
+mod tunnel_gateway_golden_tests;
+
+#[cfg(test)]
 mod tunnel_generation_tests;
 
 #[cfg(test)]

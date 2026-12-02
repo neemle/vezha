@@ -1,0 +1,121 @@
+local: terminal open => cmd 8 {"session_id": "<S>"} registry_at_start=1
+local: terminal counts while open => (1, 0, 0)
+local: terminal in => term action=1 session=true "ls -la\r"
+local: terminal in => term action=2 session=true "{\"action\":\"resize\",\"cols\":80,\"rows\":24,\"pad\":\"\"}"
+local: terminal in => term action=2 session=true "{\"action\":\"resize\",\"cols\":80,\"rows\":24,\"pad\":\"\"}"
+local: terminal in => term action=1 session=true "\0�\u{1}"
+local: terminal in => term action=1 session=true "{\"action\":\"nope\"}"
+local: terminal in => term action=1 session=true "END"
+local: terminal out => ["bin \"out-1\"", "bin \"\\0�\"", "bin \"out-3\""]
+local: terminal stray frame => ["bin \"after-stray\""]
+local: terminal browser close => ended (no close frame) stops=["stop 9 session=true"] left registry=0 counts=(0, 0, 0)
+local: terminal stream ends => ["bin \"queued\""] close 1000 "the agent's connection ended" stops=[] left registry=0 counts=(0, 0, 0)
+local: terminal stream replaced => [] close 1000 "the agent's connection ended" left registry=0 counts=(0, 0, 0)
+local: terminal session ended by the agent => ["bin \"last words\""] close 1000 "the session ended" stops=[] left registry=0 counts=(0, 0, 0)
+local: terminal oversized resize text => ["term action=1 session=true \"END\""]
+local: terminal oversized data frame => [] ended (no close frame) stops=["stop 9 session=true"] left registry=0 counts=(0, 0, 0)
+local: terminal largest frame => term action=1 session=true "\u{7}\u{7}\u .. (20951069 chars) | term action=1 session=true "END"
+local: terminal start cannot be sent => [] close (no body) left registry=0 counts=(0, 0, 0)
+local: vnc open => cmd 3 {"session_id": "<S>"} registry_at_start=1
+local: vnc counts while open => (0, 1, 0)
+local: vnc in => vnc action=2 session=true "ls -la\r"
+local: vnc in => vnc action=2 session=true "{\"action\":\"resize\",\"cols\":80,\"rows\":24,\"pad\":\"\"}"
+local: vnc in => vnc action=2 session=true "{\"action\":\"resize\",\"cols\":80,\"rows\":24,\"pad\":\"\"}"
+local: vnc in => vnc action=2 session=true "plain text"
+local: vnc in => vnc action=2 session=true "{\"action\":\"nope\"}"
+local: vnc in => vnc action=2 session=true "\0�\u{1}"
+local: vnc in => vnc action=2 session=true "{\"action\":\"nope\"}"
+local: vnc in => vnc action=2 session=true "{\"action\":\"resize\"}"
+local: vnc in => vnc action=2 session=true "END"
+local: vnc out => ["bin \"out-1\"", "bin \"\\0�\"", "bin \"out-3\""]
+local: vnc stray frame => ["bin \"after-stray\""]
+local: vnc browser close => ended (no close frame) stops=["stop 4 session=true"] left registry=0 counts=(0, 0, 0)
+local: vnc stream ends => ["bin \"queued\""] close 1000 "the agent's connection ended" stops=[] left registry=0 counts=(0, 0, 0)
+local: vnc stream replaced => [] close 1000 "the agent's connection ended" left registry=0 counts=(0, 0, 0)
+local: vnc session ended by the agent => ["bin \"last words\""] close 1000 "the session ended" stops=[] left registry=0 counts=(0, 0, 0)
+local: vnc oversized resize text => ["vnc action=2 session=true \"END\""]
+local: vnc oversized data frame => [] ended (no close frame) stops=["stop 4 session=true"] left registry=0 counts=(0, 0, 0)
+local: vnc largest frame => vnc action=2 session=true "\u{7}\u{7}\u{ .. (20951068 chars) | vnc action=2 session=true "END"
+local: vnc start cannot be sent => [] close (no body) left registry=0 counts=(0, 0, 0)
+local: docker open => cmd 16 {"container_id": "c0ffee", "session_id": "<S>"} registry_at_start=1
+local: docker counts while open => (0, 0, 1)
+local: docker in => term action=1 session=true "ls -la\r"
+local: docker in => term action=2 session=true "{\"action\":\"resize\",\"cols\":80,\"rows\":24,\"pad\":\"\"}"
+local: docker in => term action=2 session=true "{\"action\":\"resize\",\"cols\":80,\"rows\":24,\"pad\":\"\"}"
+local: docker in => term action=1 session=true "\0�\u{1}"
+local: docker in => term action=1 session=true "{\"action\":\"nope\"}"
+local: docker in => term action=1 session=true "END"
+local: docker out => ["bin \"out-1\"", "bin \"\\0�\"", "bin \"out-3\""]
+local: docker stray frame => ["bin \"after-stray\""]
+local: docker browser close => ended (no close frame) stops=["stop 17 session=true"] left registry=0 counts=(0, 0, 0)
+local: docker stream ends => ["bin \"queued\""] close 1000 "the agent's connection ended" stops=[] left registry=0 counts=(0, 0, 0)
+local: docker stream replaced => [] close 1000 "the agent's connection ended" left registry=0 counts=(0, 0, 0)
+local: docker session ended by the agent => ["bin \"last words\""] close 1000 "the session ended" stops=[] left registry=0 counts=(0, 0, 0)
+local: docker oversized resize text => ["term action=1 session=true \"END\""]
+local: docker oversized data frame => [] ended (no close frame) stops=["stop 17 session=true"] left registry=0 counts=(0, 0, 0)
+local: docker largest frame => term action=1 session=true "\u{7}\u{7}\u .. (20951069 chars) | term action=1 session=true "END"
+local: docker start cannot be sent => [] close (no body) left registry=0 counts=(0, 0, 0)
+local: three sessions counts => (1, 1, 1)
+local: terminal closed counts => (0, 1, 1)
+local: all closed => left registry=0 counts=(0, 0, 0)
+relay: terminal open => sub vezha.tunnel-out.<S>.>
+relay: terminal open => sub vezha.tunnel-mode.<S>.>
+relay: terminal open => pub vezha.tunnel.<SRV>.to-agent.<S>.start-terminal ""
+relay: terminal counts while open => (1, 0, 0)
+relay: terminal in => ["start-terminal \"\"", "terminal-data \"ls -la\\r\"", "terminal-resize \"{\\\"action\\\":\\\"resize\\\",\\\"cols\\\":80,\\\"rows\\\":24,\\\"pad\\\":\\\"\\\"}\"", "terminal-resize \"{\\\"action\\\":\\\"resize\\\",\\\"cols\\\":80,\\\"rows\\\":24,\\\"pad\\\":\\\"\\\"}\"", "terminal-data \"\\0�\\u{1}\"", "terminal-data \"{\\\"action\\\":\\\"nope\\\"}\"", "terminal-data \"END\""]
+relay: terminal out => ["bin \"out-1\"", "bin \"legacy\"", "bin \"out-vnc\"", "bin \"out-4\""]
+relay: terminal closed markers of nobody => ["bin \"still-open\""]
+relay: terminal owner gate => wrong_owner=2 legacy=1 closed_unattributed_ignored=1
+relay: terminal browser close => ended (no close frame) stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: terminal stream ended => ["bin \"before\""] close 1000 "the agent's connection ended" stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: terminal session ended => ["bin \"before\""] close 1000 "the session ended" stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: terminal oversized resize text => ["start-terminal \"\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\""]
+DIFF-OLD relay: terminal oversized data frame => session ended=false frames=["start-terminal \"\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\"", "terminal-data (4190209 bytes)", "terminal-data \"END2\""]
+relay: terminal subscribe refused => [] close (no body) events=0 left counts=(0, 0, 0) subscriptions=0
+relay: terminal start refused => [] close (no body) subs=2 left counts=(0, 0, 0) subscriptions=0
+relay: vnc open => sub vezha.tunnel-out.<S>.>
+relay: vnc open => pub vezha.tunnel.<SRV>.to-agent.<S>.start-vnc ""
+relay: vnc counts while open => (0, 1, 0)
+relay: vnc in => ["start-vnc \"\"", "vnc \"ls -la\\r\"", "vnc \"{\\\"action\\\":\\\"resize\\\",\\\"cols\\\":80,\\\"rows\\\":24,\\\"pad\\\":\\\"\\\"}\"", "vnc \"{\\\"action\\\":\\\"resize\\\",\\\"cols\\\":80,\\\"rows\\\":24,\\\"pad\\\":\\\"\\\"}\"", "vnc \"plain text\"", "vnc \"{\\\"action\\\":\\\"nope\\\"}\"", "vnc \"\\0�\\u{1}\"", "vnc \"{\\\"action\\\":\\\"nope\\\"}\"", "vnc \"{\\\"action\\\":\\\"resize\\\"}\"", "vnc \"END\""]
+relay: vnc out => ["bin \"out-1\"", "bin \"legacy\"", "bin \"out-vnc\"", "bin \"out-4\""]
+relay: vnc closed markers of nobody => ["bin \"still-open\""]
+relay: vnc owner gate => wrong_owner=2 legacy=1 closed_unattributed_ignored=1
+relay: vnc browser close => ended (no close frame) stops=["stop-vnc \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: vnc stream ended => ["bin \"before\""] close 1000 "the agent's connection ended" stops=["stop-vnc \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: vnc session ended => ["bin \"before\""] close 1000 "the session ended" stops=["stop-vnc \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: vnc oversized resize text => ["start-vnc \"\"", "vnc \"END\""]
+DIFF-OLD relay: vnc oversized data frame => session ended=false frames=["start-vnc \"\"", "vnc \"END\"", "vnc (4190209 bytes)", "vnc \"END2\""]
+relay: vnc subscribe refused => [] close (no body) events=0 left counts=(0, 0, 0) subscriptions=0
+relay: vnc start refused => [] close (no body) subs=1 left counts=(0, 0, 0) subscriptions=0
+relay: docker open => sub vezha.tunnel-out.<S>.>
+relay: docker open => pub vezha.tunnel.<SRV>.to-agent.<S>.start-docker-exec "c0ffee"
+relay: docker counts while open => (0, 0, 1)
+relay: docker in => ["start-docker-exec \"c0ffee\"", "terminal-data \"ls -la\\r\"", "terminal-resize \"{\\\"action\\\":\\\"resize\\\",\\\"cols\\\":80,\\\"rows\\\":24,\\\"pad\\\":\\\"\\\"}\"", "terminal-resize \"{\\\"action\\\":\\\"resize\\\",\\\"cols\\\":80,\\\"rows\\\":24,\\\"pad\\\":\\\"\\\"}\"", "terminal-data \"\\0�\\u{1}\"", "terminal-data \"{\\\"action\\\":\\\"nope\\\"}\"", "terminal-data \"END\""]
+relay: docker out => ["bin \"out-1\"", "bin \"legacy\"", "bin \"out-vnc\"", "bin \"out-4\""]
+relay: docker closed markers of nobody => ["bin \"still-open\""]
+relay: docker owner gate => wrong_owner=2 legacy=1 closed_unattributed_ignored=1
+relay: docker browser close => ended (no close frame) stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: docker stream ended => ["bin \"before\""] close 1000 "the agent's connection ended" stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: docker session ended => ["bin \"before\""] close 1000 "the session ended" stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
+relay: docker oversized resize text => ["start-docker-exec \"c0ffee\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\""]
+DIFF-OLD relay: docker oversized data frame => session ended=false frames=["start-docker-exec \"c0ffee\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\"", "terminal-data (4190209 bytes)", "terminal-data \"END2\""]
+relay: docker subscribe refused => [] close (no body) events=0 left counts=(0, 0, 0) subscriptions=0
+relay: docker start refused => [] close (no body) subs=1 left counts=(0, 0, 0) subscriptions=0
+relay: three sessions counts => (1, 1, 1)
+relay: terminal closed counts => (0, 1, 1)
+relay: all closed => left counts=(0, 0, 0) subscriptions=0
+resub: terminal => frame ["bin \"after\""]
+resub: terminal subscriptions made => ["sub vezha.tunnel-out.<S>.>", "sub vezha.tunnel-mode.<S>.>", "sub vezha.tunnel-out.<S>.>"]
+resub: terminal closed => stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
+resub: vnc => frame ["bin \"after\""]
+resub: vnc subscriptions made => ["sub vezha.tunnel-out.<S>.>", "sub vezha.tunnel-out.<S>.>"]
+resub: vnc closed => stops=["stop-vnc \"\""] left counts=(0, 0, 0) subscriptions=0
+resub: docker => frame ["bin \"after\""]
+resub: docker subscriptions made => ["sub vezha.tunnel-out.<S>.>", "sub vezha.tunnel-out.<S>.>"]
+resub: docker closed => stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
+silence: terminal => frame ["bin \"after-silence\""]
+silence: terminal subscriptions => ["sub vezha.tunnel-out.<S>.>", "sub vezha.tunnel-mode.<S>.>", "sub vezha.tunnel-out.<S>.>"]
+silence: terminal closed => left counts=(0, 0, 0) subscriptions=0
+lost: terminal => [] ended (no close frame) stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
+lost: vnc => [] ended (no close frame) stops=["stop-vnc \"\""] left counts=(0, 0, 0) subscriptions=0
+lost: docker => [] ended (no close frame) stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
