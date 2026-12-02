@@ -43,6 +43,7 @@ pub(super) fn fast(id: &str, feature: CollectionFeature, series_budget: usize) -
         series_budget: Some(series_budget),
         platforms: Platforms::ALL,
         feature: Some(feature as i32),
+        local_only: false,
     }
 }
 
@@ -61,5 +62,6 @@ pub(super) fn slow(
         series_budget: Some(series_budget),
         platforms: Platforms::ALL,
         feature: feature.map(|f| f as i32),
+        local_only: false,
     }
 }
