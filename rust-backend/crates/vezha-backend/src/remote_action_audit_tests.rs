@@ -213,7 +213,7 @@ fn functions(source: &str) -> Vec<(String, &str)> {
 
 /// What puts something on a host through an agent: a command (over the local stream, the NATS
 /// relay or a tunnel), a fire-and-forget command or a session.
-const REACHES_AN_AGENT: [&str; 11] = [
+const REACHES_AN_AGENT: [&str; 12] = [
     "execute_agent_command(",
     "execute_command_via_nats(",
     "run_agent_json_command(",
@@ -225,6 +225,8 @@ const REACHES_AN_AGENT: [&str; 11] = [
     "run_docker_exec_session(",
     "run_terminal_session_with_audit(",
     "run_browser_session(",
+    // (VEZHA-36 O5c QA, F-5: a handler that opens a tunnel on the gateway itself reaches an agent too; the one that does is `run_browser_session`)
+    ".open_tunnel(",
 ];
 
 /// The `impl` blocks that send an agent a command in a column-zero-invisible place. VEZHA-36 O5c: none any more. The drop guard that told the
