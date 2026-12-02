@@ -8,11 +8,14 @@ use std::time::Duration;
 
 use super::clock::Clock;
 use super::collector::{CollectCtx, CollectorSpec, Platform, Samples};
-use super::doubles::{FakeClock, ScriptedCollector};
+use super::doubles::{FakeClock, Gate, ScriptedCollector};
 use super::registry::CollectorRegistry;
 use super::scheduler::Scheduler;
 
 const SEC: Duration = Duration::from_secs(1);
+/// The bound on waiting for an EVENT of a test that has gone wrong (a thread that never started): minutes,
+/// never a measure of how long something should take.
+const EVENT_LIMIT: Duration = Duration::from_secs(180);
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -254,29 +257,40 @@ async fn a_run_over_the_series_budget_is_cut_to_it_and_reported() {
     assert_eq!(kept, vec!["0", "1", "2"]);
 }
 
+/// LOAD-PROOF (VEZHA-208 S4a; it failed at a load average of 100): the hung collector used to be a run of
+/// 600 ms against a timeout of 60 ms, with "the call returned in under 450 ms", "the run has ended after a
+/// sleep of 700 ms" and a count of its runs read at a moment of the test's choosing: three wall-clock
+/// margins a loaded host loses. Now the hung run is held at a [`Gate`] that nothing opens until the
+/// collector's end of the story, so the claim "the scheduler does not wait for it" is PROVED by the call
+/// returning at all (a scheduler that waited would never return, and a bound of minutes turns that into a
+/// failure), the count of runs is read after the event "the run has come to the gate", and "the old run has
+/// ended" is the event of the open gate followed by polling the scheduler until it no longer reports the
+/// collector busy. Same claims, no margin.
 #[tokio::test]
 async fn a_collector_that_overruns_its_timeout_is_given_up_on_and_does_not_hold_the_others() {
     let mut rig = Rig::new();
     let mut hung = every("hung", SEC);
     hung.timeout = ms(60);
+    let gate = Gate::shut();
     let mut hung_c = ScriptedCollector::with_points(hung, 1);
-    hung_c.delay = ms(600);
+    hung_c.gate = Some(gate.clone());
     let hung_c = Arc::new(hung_c);
     rig.registry.register(hung_c.clone());
     rig.add(every("fine", SEC), 1);
 
-    let started = std::time::Instant::now();
-    let (samples, report) = rig.scheduler.collect(CollectCtx::default()).await;
-    assert!(
-        started.elapsed() < ms(450),
-        "the scheduler waited for the hung collector: {:?}",
-        started.elapsed()
-    );
+    let (samples, report) =
+        tokio::time::timeout(EVENT_LIMIT, rig.scheduler.collect(CollectCtx::default()))
+            .await
+            .expect("the scheduler waited for the hung collector: it never came back");
     assert_eq!(report.timed_out, vec!["hung"]);
     assert_eq!(report.ran, vec!["fine"]);
     assert!(
         samples.metrics.iter().all(|m| m.metric_key == "m.fine"),
         "its result is dropped"
+    );
+    assert!(
+        gate.wait_for_runs(1, EVENT_LIMIT),
+        "the run never started on its worker thread"
     );
 
     // due again while the old run is still on its thread: skipped, not started a second time
@@ -285,11 +299,26 @@ async fn a_collector_that_overruns_its_timeout_is_given_up_on_and_does_not_hold_
     assert_eq!(report.skipped_busy, vec!["hung"]);
     assert_eq!(hung_c.runs.load(Ordering::SeqCst), 1);
 
-    // once the run has ended the collector runs again
-    tokio::time::sleep(ms(700)).await;
-    rig.clock.advance(SEC);
-    let (_, report) = rig.scheduler.collect(CollectCtx::default()).await;
-    assert!(report.skipped_busy.is_empty());
+    // once the run has ended the collector runs again: the gate opens, and the scheduler is asked until it
+    // no longer finds the old run on its thread
+    gate.open();
+    let end = std::time::Instant::now() + EVENT_LIMIT;
+    loop {
+        rig.clock.advance(SEC);
+        let (_, report) = rig.scheduler.collect(CollectCtx::default()).await;
+        if report.skipped_busy.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "the old run never ended after the gate was opened"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        gate.wait_for_runs(2, EVENT_LIMIT),
+        "the collector did not run again"
+    );
     assert_eq!(hung_c.runs.load(Ordering::SeqCst), 2);
 }
 
