@@ -13,10 +13,12 @@ use uuid::Uuid;
 use crate::testing::{
     AbsentAgent, AgentEnd, InMemoryAgents, block_on, port_contract_agent_gateway_absent,
     port_contract_agent_gateway_commands, port_contract_agent_gateway_session,
+    port_contract_agent_gateway_tunnel,
 };
 use crate::{
-    AgentGateway, Command, CommandReply, GatewayError, InputMode, LiveSessionCounts, SessionId,
-    Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelTx, TunnelWatch,
+    AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, InputMode,
+    LiveSessionCounts, Route, SessionId, TUNNEL_FRAME_MAX_BYTES, Tunnel, TunnelEnd, TunnelFrame,
+    TunnelKind, TunnelTx, TunnelWatch,
 };
 
 const ONLINE: Uuid = Uuid::from_u128(1);
@@ -50,6 +52,12 @@ enum Break {
     ModeFollowsTheBrowser,
     /// `stalled` resolves at once.
     AlwaysStalled,
+    /// (O5b, Q7) A frame over the limit is acknowledged and goes nowhere (a relay that publishes it and lets the ingress node drop it).
+    NoFrameLimit,
+    /// (O5b, Q7) The limit is one byte too low: the largest frame is refused.
+    FrameLimitOneLow,
+    /// (O5b, Q7) A frame over the limit ends the tunnel instead of being refused alone.
+    OversizedFrameEndsTheTunnel,
 }
 
 struct Mutant {
@@ -83,6 +91,20 @@ struct MutantTx {
 impl TunnelTx for MutantTx {
     async fn send(&self, frame: TunnelFrame) -> Result<(), GatewayError> {
         self.typed.store(true, Ordering::SeqCst);
+        match self.mode {
+            Break::NoFrameLimit if frame.payload.len() > TUNNEL_FRAME_MAX_BYTES => return Ok(()),
+            Break::FrameLimitOneLow if frame.payload.len() >= TUNNEL_FRAME_MAX_BYTES => {
+                return Err(GatewayError {
+                    kind: GatewayErrorKind::Other,
+                    route: Route::Local,
+                    message: "Tunnel frame too large".into(),
+                });
+            }
+            Break::OversizedFrameEndsTheTunnel if frame.payload.len() > TUNNEL_FRAME_MAX_BYTES => {
+                let _ = self.inner.close().await;
+            }
+            _ => {}
+        }
         self.inner.send(frame).await
     }
     async fn close(&self) -> Result<(), GatewayError> {
@@ -199,6 +221,9 @@ impl AgentEnd for DoubleStops {
     fn supported_ends(&self) -> Vec<TunnelEnd> {
         self.0.supported_ends()
     }
+    fn stop_follows_agent_side_end(&self) -> bool {
+        self.0.stop_follows_agent_side_end()
+    }
 }
 
 fn session_suite(mode: Break) -> Option<String> {
@@ -290,6 +315,86 @@ fn o5a_an_agent_that_is_sent_two_stops_fails_the_session_contract() {
         ))
     });
     assert!(text.contains("ONE stop"), "{text}");
+}
+
+/// (O5b, Q7) The frame-size line of the tunnel contract is red on a gateway without the limit, with the limit one byte low, and on one
+/// whose refusal ends the tunnel; the real double passes it.
+#[test]
+fn o5b_the_frame_limit_line_of_the_tunnel_contract_is_red_on_the_three_broken_limits() {
+    let run = |mode: Break| {
+        let (gateway, agent) = Mutant::new(mode);
+        catch_unwind(AssertUnwindSafe(|| {
+            block_on(port_contract_agent_gateway_tunnel(
+                &gateway, &*agent, ONLINE, "o5b",
+            ))
+        }))
+        .err()
+        .map(|caught| {
+            caught
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| caught.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default()
+        })
+    };
+    assert_eq!(run(Break::None), None, "the real double passes the suite");
+    for (mode, needle) in [
+        (Break::NoFrameLimit, "one byte over the limit is refused"),
+        (Break::FrameLimitOneLow, "the largest size is taken"),
+        (
+            Break::OversizedFrameEndsTheTunnel,
+            "the refusal is of the frame",
+        ),
+    ] {
+        let text = run(mode).expect("the broken limit must fail the suite");
+        assert!(text.contains(needle), "{text}");
+    }
+}
+
+/// (O5b, Q6) A relay harness that says a local link's stop rule, and the other way round, is red in the session contract.
+#[test]
+fn o5b_the_session_contract_is_red_for_the_wrong_stop_rule_of_a_shape() {
+    struct WrongRule(Arc<InMemoryAgents>);
+    #[async_trait]
+    impl AgentEnd for WrongRule {
+        async fn frames_received(&self, s: &SessionId) -> Vec<TunnelFrame> {
+            self.0.frames_received(s).await
+        }
+        async fn send_to_browser(&self, s: &SessionId, f: TunnelFrame) {
+            self.0.send_to_browser(s, f).await
+        }
+        async fn end(&self, s: &SessionId, r: TunnelEnd) {
+            self.0.end(s, r).await
+        }
+        async fn commands_received(&self, s: Uuid) -> Vec<Command> {
+            self.0.commands_received(s).await
+        }
+        async fn stops_received(&self, s: &SessionId) -> usize {
+            self.0.stops_received(s).await
+        }
+        async fn tunnel_started(&self, s: &SessionId) -> Option<(TunnelKind, Bytes)> {
+            self.0.tunnel_started(s).await
+        }
+        async fn report_input_mode(&self, s: &SessionId, m: InputMode) {
+            self.0.report_input_mode(s, m).await
+        }
+        fn supported_ends(&self) -> Vec<TunnelEnd> {
+            self.0.supported_ends()
+        }
+        fn stop_follows_agent_side_end(&self) -> bool {
+            !self.0.stop_follows_agent_side_end()
+        }
+    }
+    let (gateway, agent) = Mutant::new(Break::None);
+    let text = red(|| {
+        block_on(port_contract_agent_gateway_session(
+            &gateway,
+            &WrongRule(agent),
+            ONLINE,
+            "o5b",
+        ))
+    });
+    assert!(text.contains("is sent"), "{text}");
 }
 
 #[test]

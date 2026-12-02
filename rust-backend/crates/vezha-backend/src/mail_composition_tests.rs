@@ -351,6 +351,7 @@ async fn business_ports_carries_the_composed_mailer_not_the_placeholder() {
         cache: crate::redis_stub::disabled_cache(),
         mailer: mailer.clone(),
         bus: crate::nats_stub::disabled_bus(),
+        agent_hub: crate::grpc_modes::AgentHub::new(),
     });
     assert!(ports.mailer.is_configured());
     ports

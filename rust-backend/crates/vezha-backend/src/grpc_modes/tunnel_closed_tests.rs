@@ -475,11 +475,26 @@ fn the_stream_task_publishes_and_both_relay_loops_end_on_the_closed_verdict() {
         grpc.contains("StreamCleanup::new(hub.clone(), nats.clone(), sid, generation, permit)")
     );
     assert!(grpc.contains(".deregister_relaying(self.server_id, self.generation, &self.nats)"));
+    // (VEZHA-36 O5c: the two relay loops are ONE tunnel, the relay's: its `recv` ends on the gate's `Closed` verdict, the hub's gate says
+    // `Closed` for the `closed` marker, and the session loop tells the browser why)
+    let tunnel = include_str!("../agent_relay/tunnel.rs");
+    assert_eq!(
+        tunnel
+            .matches("OutVerdict::Closed => return Err(self.finish(TunnelEnd::AgentStreamEnded))")
+            .count(),
+        1,
+        "the relay's tunnel ends on `closed`"
+    );
+    let hub = crate::source_corpus::grpc_modes_file("grpc_modes/local_tunnel.rs");
+    assert!(
+        hub.contains("TunnelOutVerdict::Closed => crate::agent_relay::OutVerdict::Closed,"),
+        "the hub's gate hands the `closed` verdict to the relay"
+    );
     let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
     assert_eq!(
-        main.matches("grpc_modes::TunnelOutVerdict::Closed => {")
+        main.matches("Some(TunnelEnd::AgentStreamEnded) => tell_browser_agent_gone(socket).await")
             .count(),
-        2,
-        "the terminal loop and the loop of the other tunnels each end on `closed`"
+        1,
+        "the session loop tells the browser that the agent's stream ended"
     );
 }

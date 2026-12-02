@@ -391,6 +391,11 @@ layer = "adapters"
 note = "the VZN1 message authentication (the envelope MAC, the replay memory, the process-wide key) handed to the NATS adapter as its `Sealer` (AuthSealer), and the NATS settings the composition root reads (since VEZHA-36 O1b the client's connect options are vezha-adapter-nats's; the layer is unchanged: a remap is a weakening the baseline guard asks the owner for)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-backend/src/agent_relay/**"
+layer = "adapters"
+note = "VEZHA-36 O5b: the relay of the agent gateway port over the event bus (`RelayAgentLink`: a command or a fire for an agent whose connection is on another node) and its JSON wire, shared with the ingress node's handler; names application types and `nats_calls` only, no backend type (the wire can become a crate when the grpc side does; O5a decision Q1)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-backend/src/nats_calls.rs"
 layer = "application"
 note = "VEZHA-36 O1b: one function per kind of NATS message over the EventBus port and the subject registry (it spells no subject); the SharedBus alias the evaluator, the notification worker and the handlers hold"

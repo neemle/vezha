@@ -36,15 +36,17 @@ pub use channel_repo::{InMemoryChannels, port_contract_channel_repo};
 pub use clock::ManualClock;
 pub use clusters::InMemoryClusters;
 pub use contract::{
-    port_contract_agent_gateway, port_contract_cache, port_contract_clock, port_contract_event_bus,
-    port_contract_identity_admin, port_contract_mailer, port_contract_token_verifier,
+    port_contract_agent_gateway, port_contract_agent_gateway_online,
+    port_contract_agent_gateway_tunnel_count, port_contract_cache, port_contract_clock,
+    port_contract_event_bus, port_contract_identity_admin, port_contract_mailer,
+    port_contract_token_verifier,
 };
 pub use contract_cluster_access::{AccessFixture, port_contract_cluster_access};
 pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};
 pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_gateway::{
-    AbsentAgent, port_contract_agent_gateway_absent, port_contract_agent_gateway_commands,
-    port_contract_agent_gateway_session,
+    AbsentAgent, port_contract_agent_gateway_absent, port_contract_agent_gateway_absent_commands,
+    port_contract_agent_gateway_commands, port_contract_agent_gateway_session,
 };
 pub use contract_kinds::port_contract_event_bus_kinds;
 pub use contract_notification::{

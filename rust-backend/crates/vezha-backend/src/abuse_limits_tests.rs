@@ -1445,13 +1445,10 @@ async fn a_tunnel_that_reaches_its_maximum_age_is_closed_with_a_frame_and_a_reas
                 rig.user,
                 recheck,
                 crate::run_tunnel_session(
-                    rig.state.agent_hub.clone(),
-                    None,
+                    rig.state.ports.agents.clone(),
                     rig.server,
                     &mut socket,
-                    3,
-                    4,
-                    "vnc",
+                    vezha_application::TunnelKind::Vnc,
                 ),
             )
             .await;

@@ -14,8 +14,6 @@ impl AgentHub {
             command_waiters: Arc::new(RwLock::new(HashMap::new())),
             tunnel_senders: Arc::new(RwLock::new(HashMap::new())),
             nats_sessions: RwLock::new(HashMap::new()),
-            remote_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            next_remote_session: AtomicU64::new(0),
             tunnel_relay: TunnelRelayCounters::default(),
             telemetry_ingest: TelemetryIngestCounters::default(),
             ingest_mode_drops: Default::default(),

@@ -597,6 +597,7 @@ pub(crate) async fn assemble_app_state_with(
         cache,
         mailer,
         bus: composed_bus.bus.clone(),
+        agent_hub: agent_hub.clone(),
     });
     info!(
         issuer = %oidc.issuer_url,

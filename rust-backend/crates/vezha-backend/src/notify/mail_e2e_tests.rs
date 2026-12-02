@@ -52,15 +52,10 @@ fn ports_over(settings: SmtpSettings) -> Arc<Ports> {
     )
     .expect("the identity adapter")
     .identity;
-    crate::app_state::business_ports(crate::app_state::BusinessAdapters {
-        favorites: crate::app_state::unwired_ports().favorites.clone(),
-        clusters: crate::app_state::unwired_ports().clusters.clone(),
-        cluster_access: crate::app_state::unwired_ports().cluster_access.clone(),
+    crate::app_state::business_ports(crate::app_state::BusinessAdapters::for_tests(
         identity,
-        cache: crate::redis_stub::disabled_cache(),
-        mailer: Arc::new(SmtpMailer::new(settings)),
-        bus: crate::nats_stub::disabled_bus(),
-    })
+        Arc::new(SmtpMailer::new(settings)),
+    ))
 }
 
 fn tls_relay_settings(server: &Server, ca: &pki::Ca) -> SmtpSettings {

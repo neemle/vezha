@@ -163,7 +163,12 @@ const AUDITED_SURFACE: &[&str] = &[
     "#[cfg(test)] pub(crate) policy_probes::lookup_geo_place_probe",
     "#[cfg(test)] pub(crate) policy_probes::resolve_server_policy_probe",
     "pub(crate) runtime_state::GrpcRuntimeState",
-    "pub(crate) tunnel_guard::TunnelGuard",
+    // VEZHA-36 O5c: the browser sessions no longer take a guard of the hub (the local link's tunnel keeps it): only the hub's own tests read it
+    "#[cfg(test)] pub(crate) tunnel_guard::TunnelGuard",
+    // VEZHA-36 O5b: the local link of the agent gateway port (composed by `app_state::agent_gateway`) and, for the tests of the
+    // facades, the hub-text-to-gateway-error function the facade `hub_command_error` delegates to
+    "pub(crate) local_link::LocalAgentLink",
+    "#[cfg(test)] pub(crate) local_link::hub_error",
     "#[cfg(test)] pub(crate) nats_dispatch::command_reply_json",
     "#[cfg(test)] pub(crate) nats_dispatch::handle_nats_command",
     "#[cfg(test)] pub(crate) nats_dispatch::handle_nats_tunnel",

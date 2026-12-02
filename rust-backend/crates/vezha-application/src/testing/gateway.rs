@@ -24,8 +24,8 @@ use uuid::Uuid;
 use super::queue::Queue;
 use crate::gateway::{
     AgentGateway, Command, CommandReply, GatewayError, GatewayErrorKind, InputMode,
-    LiveSessionCounts, Route, SessionId, Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelRx,
-    TunnelTx, TunnelWatch,
+    LiveSessionCounts, Route, SessionId, TUNNEL_FRAME_MAX_BYTES, Tunnel, TunnelEnd, TunnelFrame,
+    TunnelKind, TunnelRx, TunnelTx, TunnelWatch,
 };
 
 /// Why a tunnel ended, set once: the first reason wins (a later close or disconnect does not rewrite it).
@@ -33,6 +33,9 @@ type EndCell = Arc<Mutex<Option<TunnelEnd>>>;
 
 struct TunnelRecord {
     server: Uuid,
+    /// Which shape opened it: a relay publishes a stop after every end (VEZHA-36 O5b, Q6), a local link only for the ends this
+    /// side causes.
+    route: Route,
     kind: TunnelKind,
     start: Bytes,
     /// Whether the agent was held by this gateway's side when the tunnel was opened: a relay tunnel to an agent nobody holds is
@@ -49,8 +52,24 @@ struct TunnelRecord {
 }
 
 impl TunnelRecord {
-    /// Ends the tunnel for `reason` (the first reason stays); the browser side reads what is queued and then the reason.
+    /// Ends the tunnel for `reason` (the first reason stays); the browser side reads what is queued and then the reason. ONE stop
+    /// goes to the agent, at the first ending, by the stop rule of the port (`TunnelTx::close`): for an ending this side causes
+    /// (`Closed`, the gateway's own cut of a stalled consumer `Stalled`) on every shape, for the endings the agent's side causes
+    /// (`AgentStreamEnded`, `AgentEndedSession`, `Lost`) on a RELAY only (its loop publishes the stop after every end: the
+    /// behaviour of today, kept by decision Q6) and on a local link only for `Lost`, which a local link never makes. An agent the
+    /// tunnel never reached sees none.
     fn finish(&mut self, reason: TunnelEnd) {
+        if self.open && self.reached {
+            let stop = match reason {
+                TunnelEnd::Closed | TunnelEnd::Stalled | TunnelEnd::Lost => true,
+                TunnelEnd::AgentStreamEnded | TunnelEnd::AgentEndedSession => {
+                    self.route == Route::Relay
+                }
+            };
+            if stop {
+                self.stops += 1;
+            }
+        }
         self.end
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -217,9 +236,6 @@ impl InMemoryAgents {
     /// gateway queues it itself, `close_stalled_tunnel`). Only a local link does this: a relay never cuts a consumer.
     pub fn stall(&self, session: &SessionId) {
         if let Some(tunnel) = lock(&self.shared).tunnels.get_mut(session) {
-            if tunnel.open && tunnel.reached {
-                tunnel.stops += 1;
-            }
             tunnel.finish(TunnelEnd::Stalled);
         }
     }
@@ -234,9 +250,6 @@ impl InMemoryAgents {
     /// queued, then `Err(`[`TunnelEnd::Lost`]`)`, and the relay publishes its stop on the way out.
     pub fn lose(&self, session: &SessionId) {
         if let Some(tunnel) = lock(&self.shared).tunnels.get_mut(session) {
-            if tunnel.open && tunnel.reached {
-                tunnel.stops += 1;
-            }
             tunnel.finish(TunnelEnd::Lost);
         }
     }
@@ -257,8 +270,10 @@ pub trait AgentEnd: Send + Sync {
     /// The agent sends `frame` towards the browser of `session`.
     async fn send_to_browser(&self, session: &SessionId, frame: TunnelFrame);
     /// Ends `session` from the agent's side for `reason`: [`TunnelEnd::AgentEndedSession`] (the agent reports the session over),
-    /// [`TunnelEnd::AgentStreamEnded`] (its stream goes away) or [`TunnelEnd::Stalled`] (the gateway cuts a consumer that does
-    /// not read). [`TunnelEnd::Closed`] is made from the browser side, by `TunnelTx::close`.
+    /// [`TunnelEnd::AgentStreamEnded`] (its stream goes away), [`TunnelEnd::Stalled`] (the gateway cuts a consumer that does
+    /// not read) or, for a relay, [`TunnelEnd::Lost`] (the way to the agent is gone for good: the harness ends the subscription
+    /// and refuses the next ones; the tunnel reads what was queued and then ends after its attempts, which a harness over a real
+    /// relay runs on a paused clock). [`TunnelEnd::Closed`] is made from the browser side, by `TunnelTx::close`.
     async fn end(&self, session: &SessionId, reason: TunnelEnd);
     /// The commands `server`'s agent has received so far, in order, whichever call sent them (`send_command` or
     /// `fire_command`: the agent cannot tell them apart on the wire). The start and stop of a session are NOT in it.
@@ -272,6 +287,11 @@ pub trait AgentEnd: Send + Sync {
     /// The endings this implementation can produce from the agent's side, for [`AgentEnd::end`]: a local link has all three; a
     /// relay has no [`TunnelEnd::Stalled`] (it never cuts a consumer). A contract line runs for each of these only.
     fn supported_ends(&self) -> Vec<TunnelEnd>;
+    /// Whether this implementation sends the agent a stop for a session that ended on the AGENT's side
+    /// ([`TunnelEnd::AgentStreamEnded`], [`TunnelEnd::AgentEndedSession`]) once the browser side lets go of it: a RELAY does (its
+    /// loop publishes the stop after every end, VEZHA-36 O5b decision Q6: the behaviour of today is kept), a local link does not
+    /// (the stream's end took the agent's sessions with it, and a stop now would reach a newer stream).
+    fn stop_follows_agent_side_end(&self) -> bool;
 }
 
 #[async_trait]
@@ -331,10 +351,17 @@ impl AgentEnd for InMemoryAgents {
 
     fn supported_ends(&self) -> Vec<TunnelEnd> {
         let mut ends = vec![TunnelEnd::AgentEndedSession, TunnelEnd::AgentStreamEnded];
-        if self.route != Route::Relay {
+        if self.route == Route::Relay {
+            // a relay loses the way to its agent (VEZHA-36 O5c, the O5a QA's F-8: the way to make one is a harness's business)
+            ends.push(TunnelEnd::Lost);
+        } else {
             ends.push(TunnelEnd::Stalled);
         }
         ends
+    }
+
+    fn stop_follows_agent_side_end(&self) -> bool {
+        self.route == Route::Relay
     }
 }
 
@@ -353,15 +380,10 @@ impl DoubleTx {
         }
     }
 
-    /// This side ends the tunnel: ONE stop for the agent, and only for a session still open (a session the agent's side ended
-    /// needs none, one the gateway cut for a stall was stopped by the gateway).
+    /// This side ends the tunnel: `finish(Closed)` sends ONE stop, and only for a session still open (a session the agent's side
+    /// ended was stopped, or not, by the rule of `finish`; one the gateway cut for a stall was stopped by the gateway).
     fn end(&self) {
-        if let Some(tunnel) = lock(&self.shared).tunnels.get_mut(&self.session)
-            && tunnel.open
-        {
-            if tunnel.reached {
-                tunnel.stops += 1;
-            }
+        if let Some(tunnel) = lock(&self.shared).tunnels.get_mut(&self.session) {
             tunnel.finish(TunnelEnd::Closed);
         }
     }
@@ -370,6 +392,17 @@ impl DoubleTx {
 #[async_trait]
 impl TunnelTx for DoubleTx {
     async fn send(&self, frame: TunnelFrame) -> Result<(), GatewayError> {
+        // one limit on every shape (VEZHA-36 O5b, Q7); the tunnel stays open: the refusal is of this frame
+        if frame.payload.len() > TUNNEL_FRAME_MAX_BYTES {
+            return Err(GatewayError {
+                kind: GatewayErrorKind::Other,
+                route: self.route,
+                message: format!(
+                    "Tunnel frame too large: {} bytes, at most {TUNNEL_FRAME_MAX_BYTES}",
+                    frame.payload.len()
+                ),
+            });
+        }
         let mut state = lock(&self.shared);
         match state.tunnels.get_mut(&self.session) {
             Some(tunnel) if tunnel.open => {
@@ -509,6 +542,7 @@ impl AgentGateway for InMemoryAgents {
             session.clone(),
             TunnelRecord {
                 server,
+                route: self.route,
                 kind,
                 start,
                 reached,

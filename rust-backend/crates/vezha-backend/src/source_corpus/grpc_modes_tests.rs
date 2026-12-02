@@ -690,7 +690,6 @@ fn the_corpus_holds_the_code_the_scans_look_for() {
         // since G1i (step d6a)
         ("grpc_modes/hub_tunnels.rs", "async fn live_session_counts("),
         ("grpc_modes/hub_tunnels.rs", "async fn count_live_sessions("),
-        ("grpc_modes/hub_tunnels.rs", "fn track_remote_session("),
         ("grpc_modes/hub_tunnels.rs", "async fn pass_tunnel_gate("),
         (
             "grpc_modes/hub_tunnels.rs",

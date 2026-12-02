@@ -58,6 +58,60 @@ pub(crate) mod seam {
         )
     }
 
+    /// O5c DIFFERENCE: the browser's frame to the agent, as the call site makes it now: `handle_ws_to_tunnel` over the sending half of a relay
+    /// tunnel (before, `http::ws::handle_ws_to_nats` published it itself). The half is NOT opened (no subscription, no start) and is not armed, so
+    /// what reaches the bus is the frame and nothing else. `kind` is `terminal` or `vnc`.
+    pub(crate) async fn handle_ws_to_nats(
+        nats: &Nats,
+        server: Uuid,
+        session: &str,
+        kind: &str,
+        msg: Option<Result<axum::extract::ws::Message, axum::Error>>,
+    ) -> bool {
+        let kind = tunnel_kind(kind);
+        let tx = crate::agent_relay::tunnel_tx_for_tests(nats, server, session, kind, false);
+        crate::http::ws::handle_ws_to_tunnel(&*tx, kind, msg, None).await
+    }
+
+    /// O5c DIFFERENCE: the text frame of the browser, the same way.
+    pub(crate) async fn handle_ws_text_to_nats(
+        nats: &Nats,
+        server: Uuid,
+        session: &str,
+        kind: &str,
+        text: &str,
+    ) -> bool {
+        let kind = tunnel_kind(kind);
+        let tx = crate::agent_relay::tunnel_tx_for_tests(nats, server, session, kind, false);
+        crate::http::ws::handle_ws_text_to_tunnel(&*tx, kind, text).await
+    }
+
+    /// O5c DIFFERENCE: the stop guard of a session as it is now: the sending half of the tunnel, ARMED (dropped without a close it publishes the
+    /// stop; `close` publishes it and disarms). Before, `AgentStopOnDrop::nats`.
+    pub(crate) fn stop_guard(
+        nats: &Nats,
+        server: Uuid,
+        session: &str,
+    ) -> Box<dyn vezha_application::TunnelTx> {
+        crate::agent_relay::tunnel_tx_for_tests(
+            nats,
+            server,
+            session,
+            vezha_application::TunnelKind::Terminal,
+            true,
+        )
+    }
+
+    fn tunnel_kind(kind: &str) -> vezha_application::TunnelKind {
+        match kind {
+            "vnc" => vezha_application::TunnelKind::Vnc,
+            "terminal" => vezha_application::TunnelKind::Terminal,
+            other => {
+                panic!("the browser side has no frame kind {other:?} (closed set, VEZHA-36 O5b Q7)")
+            }
+        }
+    }
+
     /// The `Option` the listeners and the hub take.
     pub(crate) fn some(nats: &Nats) -> Option<Nats> {
         Some(nats.clone())
@@ -132,7 +186,7 @@ async fn golden_the_browser_side_publishes_its_frames_on_the_to_agent_subjects_u
     let server = Uuid::new_v4();
     let session = "5b0c1a3e-1111-4222-8333-444455556666";
     let base = format!("vezha.tunnel.{server}.to-agent.{session}");
-    use crate::http::ws::{handle_ws_text_to_nats, handle_ws_to_nats};
+    use seam::{handle_ws_text_to_nats, handle_ws_to_nats};
 
     // a terminal's binary frame is terminal data, a resize document in a binary frame is a resize
     assert!(
@@ -231,15 +285,15 @@ async fn o1b_a_session_or_kind_the_registry_refuses_is_a_failed_publish_and_noth
     let stub = NatsStub::start().await;
     let nats = seam::connect(&stub).await;
     let server = Uuid::new_v4();
-    use crate::http::ws::{handle_ws_text_to_nats, handle_ws_to_nats};
+    use seam::{handle_ws_text_to_nats, handle_ws_to_nats};
     for (session, kind) in [
         ("a.b", "terminal"),
         ("a*", "terminal"),
         ("a>", "terminal"),
         ("a b", "terminal"),
         ("", "terminal"),
-        ("sess", "vnc.x"),
-        ("sess", "v*"),
+        // (O5c DIFFERENCE: the rows `("sess", "vnc.x")` and `("sess", "v*")` are gone: a frame kind with a dot or a wildcard cannot be made any
+        // more, the kind is the closed `FrameKind` set of the port, VEZHA-36 O5b Q7)
     ] {
         let refused = !handle_ws_to_nats(
             &nats,
@@ -250,9 +304,8 @@ async fn o1b_a_session_or_kind_the_registry_refuses_is_a_failed_publish_and_noth
         )
         .await;
         // (a "terminal" binary frame is published as terminal-data whatever the kind; the session is what is refused there)
-        let published_kind = kind == "terminal" || kind == "vnc.x" || kind == "v*";
         assert!(
-            refused || !published_kind,
+            refused,
             "{session:?} / {kind:?}: a refused subject must end the loop (the publish failed)"
         );
         // a text frame is `let _ =`: the loop goes on, nothing is published
@@ -269,28 +322,36 @@ async fn o1b_a_session_or_kind_the_registry_refuses_is_a_failed_publish_and_noth
 #[tokio::test]
 async fn golden_the_stop_guard_publishes_an_empty_message_on_its_subject_when_dropped_and_none_when_disarmed()
  {
-    use crate::http::ws_terminal::AgentStopOnDrop;
     let stub = NatsStub::start().await;
     let nats = seam::connect(&stub).await;
     let server = Uuid::new_v4();
     let subject = format!("vezha.tunnel.{server}.to-agent.sess-stop.stop-terminal");
-    // (O1b DIFFERENCE, the seam: the guard takes the server, the session and the kind, and the registry builds the subject)
-    drop(AgentStopOnDrop::nats(
-        &nats,
-        server,
-        "sess-stop",
-        "stop-terminal",
-    ));
-    let mut disarmed = AgentStopOnDrop::nats(&nats, Uuid::new_v4(), "sess-quiet", "stop-terminal");
-    disarmed.disarm();
-    drop(disarmed);
-    wait_published(&stub, "vezha.tunnel.", 1).await;
-    // give a (wrong) second publish the time it would need
+    // (O5c DIFFERENCE, the seam: the guard is the sending half of the tunnel, armed; "disarmed" is a CLOSE, which publishes the stop itself
+    // (the loop of before published it explicitly and then disarmed the guard): exactly ONE stop either way, never two)
+    drop(seam::stop_guard(&nats, server, "sess-stop"));
+    let other = Uuid::new_v4();
+    let closed = seam::stop_guard(&nats, other, "sess-quiet");
+    closed.close().await.expect("close publishes the stop");
+    drop(closed);
+    wait_published(&stub, "vezha.tunnel.", 2).await;
+    // give a (wrong) third publish the time it would need
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let message = only(&stub, "vezha.tunnel.");
-    assert_eq!(message.subject, subject);
-    assert_eq!(message.reply, None);
-    assert!(message.payload.is_empty(), "the stop message has no body");
+    let mut got = stub.published_on("vezha.tunnel.");
+    got.sort_by(|a, b| a.subject.cmp(&b.subject));
+    let mut expected = [
+        subject,
+        format!("vezha.tunnel.{other}.to-agent.sess-quiet.stop-terminal"),
+    ];
+    expected.sort();
+    assert_eq!(
+        got.iter().map(|m| m.subject.clone()).collect::<Vec<_>>(),
+        expected,
+        "one stop for the dropped half, one for the closed one, nothing from the drop after the close"
+    );
+    for message in got {
+        assert_eq!(message.reply, None);
+        assert!(message.payload.is_empty(), "the stop message has no body");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -350,8 +411,8 @@ fn golden_keyed_the_browser_frames_are_sealed_and_the_plain_families_stay_plain(
 }
 
 mod child {
+    use super::seam::{handle_ws_text_to_nats, handle_ws_to_nats};
     use super::*;
-    use crate::http::ws::{handle_ws_text_to_nats, handle_ws_to_nats};
 
     /// With the key installed: the browser frames carry an envelope that verifies for their own subject (no reply subject), the
     /// rule-change announcement and the presence beat do NOT (plain families), and a stop guard's message is sealed (empty body).
@@ -386,7 +447,7 @@ mod child {
             )
             .await
         );
-        crate::http::ws_terminal::AgentStopOnDrop::nats(&nats, server, session, "stop-terminal");
+        drop(super::seam::stop_guard(&nats, server, session));
         wait_published(&stub, "vezha.tunnel.", 3).await;
         let sent = stub.published_on("vezha.tunnel.");
         let expect: [(&str, Vec<u8>); 3] = [

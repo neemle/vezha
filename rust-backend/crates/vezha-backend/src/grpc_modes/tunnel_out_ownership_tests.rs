@@ -481,24 +481,32 @@ async fn what_the_publisher_sends_the_consumer_of_that_session_admits_and_no_oth
 /// or a refactor from skipping the gate.)
 #[test]
 fn the_relay_loops_ask_the_gate_and_the_publisher_asks_the_registry() {
-    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
-    let relay = "socket.send(Message::Binary(payload.to_vec().into()))";
-    let sites: Vec<usize> = main.match_indices(relay).map(|(at, _)| at).collect();
+    // (VEZHA-36 O5c: the two NATS relay loops are the relay's ONE tunnel, `agent_relay/tunnel.rs`: its `recv` is the only code that hands a
+    // `vezha.tunnel-out.*` payload on, and it asks the gate first; the session loop of `main.rs`'s corpus sends what `recv` returned, and a
+    // payload that did not come from a tunnel to the socket is nowhere)
+    let tunnel = include_str!("../agent_relay/tunnel.rs");
+    let sites: Vec<usize> = tunnel
+        .match_indices("return Ok(TunnelFrame { kind: self.kind, payload: msg.payload })")
+        .map(|(at, _)| at)
+        .collect();
     assert_eq!(
         sites.len(),
-        2,
-        "the two NATS relay loops (terminal, other tunnels) are the only senders of a NATS payload to a socket"
+        1,
+        "the relay's recv is the only place that hands a NATS payload on"
     );
     for at in sites {
-        // (VEZHA-240: the gate is `classify_tunnel_out`, which runs `admit_tunnel_out` and also
-        // recognises the `closed` message, so the payload is only sent on a `Payload` verdict)
-        let before = &main[at.saturating_sub(1200)..at];
+        // (VEZHA-240: the gate is `classify`, which runs the hub's `classify_tunnel_out`, so the payload is only handed on a `Payload` verdict)
+        let before = &tunnel[at.saturating_sub(1200)..at];
         assert!(
-            before.contains("hub.classify_tunnel_out(")
-                && before.contains("TunnelOutVerdict::Payload => {}"),
-            "a relay loop sends a NATS payload to the browser without asking the gate: {before}"
+            before.contains("self.gate.classify(") && before.contains("OutVerdict::Payload => {}"),
+            "the relay hands a NATS payload to the browser without asking the gate: {before}"
         );
     }
+    let main = crate::source_corpus::MAIN.replace("\r\n", "\n");
+    assert!(
+        !main.contains("subscribe_tunnel_out("),
+        "a session loop outside the relay subscribes to tunnel-out and would bypass the gate"
+    );
 
     let grpc = crate::source_corpus::GRPC_MODES.replace("\r\n", "\n");
     let body = grpc

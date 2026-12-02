@@ -8,9 +8,14 @@
 //! * [`port_contract_agent_gateway_commands`]: a command reaches the agent intact (kind and parameters, whatever the text), in
 //!   order, whether it was sent with `send_command` or with `fire_command`;
 //! * [`port_contract_agent_gateway_session`]: the agent is started with the kind and the payload the tunnel was opened with,
-//!   ONE stop reaches it for a session the browser side ends and none for one the agent's side ended (the stop of a stalled
-//!   consumer is the gateway's own, one), the echo mode of a terminal's PTY is the agent's report only, and
+//!   ONE stop reaches it for a session the browser side ends, and for one the agent's side ended none from a local link and ONE
+//!   from a relay ([`AgentEnd::stop_follows_agent_side_end`]: the stop rule of `TunnelTx::close`, decision Q6 of VEZHA-36 O5b; the
+//!   stop of a stalled consumer is the gateway's own, one), the echo mode of a terminal's PTY is the agent's report only, and
 //!   [`crate::TunnelWatch::stalled`] resolves for a cut consumer and for nothing else.
+//!
+//! An implementation that has no tunnels yet (VEZHA-36 O5b: the real local link and relay before O5c) runs the COMMAND halves,
+//! [`port_contract_agent_gateway_absent_commands`] and [`port_contract_agent_gateway_commands`] (with
+//! [`crate::testing::port_contract_agent_gateway_online`]); only [`AgentEnd::commands_received`] of its harness is called.
 //!
 //! Like the other suites they are `async fn`s that panic with the line of the contract, use no timer and no runtime, and run
 //! unchanged on the double and on an adapter behind a harness that implements [`AgentEnd`]. The harness answers the questions of
@@ -24,7 +29,7 @@ use uuid::Uuid;
 use super::exec::is_pending;
 use super::gateway::AgentEnd;
 use crate::gateway::{
-    AgentGateway, Command, InputMode, SessionId, TunnelEnd, TunnelFrame, TunnelKind,
+    AgentGateway, Command, FrameKind, InputMode, SessionId, TunnelEnd, TunnelFrame, TunnelKind,
 };
 
 /// What a gateway does for an agent nobody holds, for [`port_contract_agent_gateway_absent`].
@@ -39,13 +44,15 @@ pub enum AbsentAgent {
 
 fn frame(kind: &str, payload: &'static [u8]) -> TunnelFrame {
     TunnelFrame {
-        kind: kind.to_string(),
+        kind: FrameKind::parse(kind).expect("the contract names a frame kind of the closed set"),
         payload: Bytes::from_static(payload),
     }
 }
 
-/// An agent nobody holds. `absent` is a server the harness has NOT connected.
-pub async fn port_contract_agent_gateway_absent(
+/// The COMMAND half of [`port_contract_agent_gateway_absent`] (VEZHA-36 O5b: an implementation that has no tunnels yet runs this
+/// one): an agent nobody holds is not online, a command always learns it, and a fire is refused ([`AbsentAgent::Refuses`]) or
+/// published into the void ([`AbsentAgent::RelaysIntoTheVoid`]).
+pub async fn port_contract_agent_gateway_absent_commands(
     gateway: &dyn AgentGateway,
     absent: Uuid,
     policy: AbsentAgent,
@@ -67,7 +74,6 @@ pub async fn port_contract_agent_gateway_absent(
         "gateway: a command to an agent nobody holds is Offline or NoResponders, got {:?}",
         err.kind
     );
-    let session = SessionId("contract-absent".to_string());
     match policy {
         AbsentAgent::Refuses => {
             let err = gateway
@@ -79,6 +85,25 @@ pub async fn port_contract_agent_gateway_absent(
                 "gateway: a fire to an agent nobody holds is Offline or NoResponders, got {:?}",
                 err.kind
             );
+        }
+        AbsentAgent::RelaysIntoTheVoid => {
+            gateway.fire_command(absent, command).await.expect(
+                "gateway: a fire through a relay succeeds whether or not a node holds the agent (a publish cannot know)",
+            );
+        }
+    }
+}
+
+/// An agent nobody holds. `absent` is a server the harness has NOT connected.
+pub async fn port_contract_agent_gateway_absent(
+    gateway: &dyn AgentGateway,
+    absent: Uuid,
+    policy: AbsentAgent,
+) {
+    port_contract_agent_gateway_absent_commands(gateway, absent, policy).await;
+    let session = SessionId("contract-absent".to_string());
+    match policy {
+        AbsentAgent::Refuses => {
             let err = gateway
                 .open_tunnel(absent, session, TunnelKind::Terminal, Bytes::new())
                 .await
@@ -91,9 +116,6 @@ pub async fn port_contract_agent_gateway_absent(
             );
         }
         AbsentAgent::RelaysIntoTheVoid => {
-            gateway.fire_command(absent, command).await.expect(
-                "gateway: a fire through a relay succeeds whether or not a node holds the agent (a publish cannot know)",
-            );
             let before = gateway.live_session_counts(Some(absent)).await;
             let mut tunnel = gateway
                 .open_tunnel(absent, session, TunnelKind::Terminal, Bytes::new())
@@ -241,11 +263,15 @@ pub async fn port_contract_agent_gateway_session(
             .close()
             .await
             .expect("gateway: closing a tunnel that already ended is not an error");
-        let stops = usize::from(reason == TunnelEnd::Stalled);
+        // ONE stop in all for an ending this side caused or the gateway's own cut of a stalled consumer; for the endings of the
+        // agent's side none from a local link (the stream's end took the sessions with it) and ONE from a relay, whose loop
+        // publishes a stop after every end (decision Q6 of VEZHA-36 O5b: the behaviour of today is kept)
+        let stops =
+            usize::from(reason == TunnelEnd::Stalled || agent.stop_follows_agent_side_end());
         assert_eq!(
             agent.stops_received(&session(&name)).await,
             stops,
-            "gateway: a session that ended for {reason:?} is sent {stops} stop in all (the gateway's own for a cut consumer, none for the others)"
+            "gateway: a session that ended for {reason:?} is sent {stops} stop in all (the gateway's own for a cut consumer, one from a relay after any end, none from a local link for an end of the agent's side)"
         );
     }
 

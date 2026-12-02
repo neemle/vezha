@@ -261,11 +261,14 @@ fn the_text_the_hub_error_kinds_read_is_matched_exactly() {
         HubErrorKind::NotConnected
     );
     // a word is compared exactly
-    assert_eq!(HubErrorKind::from_wire("timeout "), HubErrorKind::Other);
-    assert_eq!(HubErrorKind::from_wire("Timeout"), HubErrorKind::Other);
-    assert_eq!(HubErrorKind::from_wire("timeouts"), HubErrorKind::Other);
-    assert_eq!(HubErrorKind::Other.wire(), "send_failed");
-    assert_eq!(HubErrorKind::WaiterDropped.wire(), "waiter_dropped");
+    // (VEZHA-36 O5b: the words are the relay wire's, over the port's kinds)
+    use crate::agent_relay::wire::{kind_of_word, transport_word};
+    use vezha_application::GatewayErrorKind as Kind;
+    assert_eq!(kind_of_word("timeout "), Kind::Other);
+    assert_eq!(kind_of_word("Timeout"), Kind::Other);
+    assert_eq!(kind_of_word("timeouts"), Kind::Other);
+    assert_eq!(transport_word(Kind::Other), "send_failed");
+    assert_eq!(transport_word(Kind::WaiterDropped), "waiter_dropped");
 }
 
 /// A bad envelope must not echo the reply back in the answer or in the logs: the text of a serde type

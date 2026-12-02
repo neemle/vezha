@@ -33,6 +33,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::proto::v1 as grpc;
@@ -292,9 +293,15 @@ pub(crate) struct Frame {
     redact: Option<RedactReason>,
 }
 
+/// Where the parser reads the echo mode of the PTY from: a cell (the tests) or the tunnel's watch (production, VEZHA-36 O5c).
+enum ModeSource {
+    Cell(Arc<AtomicU8>),
+    Watch(Arc<dyn vezha_application::TunnelWatch>),
+}
+
 /// The state of the typed-input policy of one terminal session (a field of `TerminalAuditCtx`).
 pub(crate) struct InputAudit {
-    mode: Arc<AtomicU8>,
+    mode: ModeSource,
     policy: InputPolicy,
     /// Redacted characters of the pending line: counted, never kept.
     secret_len: usize,
@@ -317,7 +324,7 @@ impl Default for InputAudit {
 impl InputAudit {
     pub(crate) fn new(policy: InputPolicy) -> Self {
         Self {
-            mode: Arc::new(AtomicU8::new(InputMode::Unknown.as_u8())),
+            mode: ModeSource::Cell(Arc::new(AtomicU8::new(InputMode::Unknown.as_u8()))),
             policy,
             secret_len: 0,
             reason: None,
@@ -334,13 +341,23 @@ impl InputAudit {
 
     /// Reads the mode from the cell the agent side of the tunnel writes (the hub's entry of a
     /// local session, the NATS consumer of a relayed one). Nothing but that side holds a writer.
+    #[cfg(test)]
     pub(crate) fn bind_mode(&mut self, mode: Arc<AtomicU8>) {
-        self.mode = mode;
+        self.mode = ModeSource::Cell(mode);
+    }
+
+    /// Reads the mode from the tunnel the session runs on (VEZHA-36 O5c: `TunnelWatch::input_mode`, the agent's report as the local hub or
+    /// the relay's mode subscription keeps it). Nothing but the agent side of the tunnel writes it.
+    pub(crate) fn bind_watch(&mut self, watch: Arc<dyn vezha_application::TunnelWatch>) {
+        self.mode = ModeSource::Watch(watch);
     }
 
     /// The mode as the agent side last reported it.
     pub(crate) fn mode(&self) -> InputMode {
-        InputMode::from_u8(self.mode.load(Ordering::SeqCst))
+        match &self.mode {
+            ModeSource::Cell(cell) => InputMode::from_u8(cell.load(Ordering::SeqCst)),
+            ModeSource::Watch(watch) => InputMode::from_u8(watch.input_mode().as_byte()),
+        }
     }
 
     /// TEST ONLY: the policy of the session.
@@ -472,43 +489,25 @@ impl InputAudit {
 // (the subject of the mode message and the subscription of the browser node are the registry's: `Subjects::tunnel_mode` and
 // `Subjects::tunnel_mode_session`, called through `nats_calls::publish_tunnel_mode` / `subscribe_tunnel_mode`; VEZHA-36 O1b)
 
-/// Why the browser node dropped a mode message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ModeRefusal {
-    /// Not `vezha.tunnel-mode.<this session>.<a server id>`.
-    Subject,
-    /// The owner is another server than the one the session was opened for (or names none).
-    WrongOwner,
-    /// The body is not one byte of 0, 1 or 2.
-    Payload,
-}
+// (VEZHA-36 O5c: the admission of a mode message moved to the relay's tunnel with the subscription that reads them
+// (`agent_relay::admit_mode_message`, `ModeRefusal`); the audit parser only READS the mode, from the tunnel's `TunnelWatch`)
+#[cfg(test)]
+pub(crate) use crate::agent_relay::ModeRefusal;
 
 /// The mode a `vezha.tunnel-mode.*` message carries, if it is the session's own agent's: the
 /// subject must be exactly `<prefix><session>.<server id>` of the server the session was opened
 /// for (an owner is REQUIRED, unlike the legacy payload frames of `tunnel-out`: the mode decides
-/// what is stored) and the body one byte of 0, 1 or 2.
+/// what is stored) and the body one byte of 0, 1 or 2. The relay's own function, in this spelling
+/// of the mode.
+#[cfg(test)]
 pub(crate) fn admit_mode_message(
     subject: &str,
     session_id: &str,
     expected_server: Uuid,
     payload: &[u8],
 ) -> Result<InputMode, ModeRefusal> {
-    // VEZHA-36 O1b: the shape is the registry's (`vezha.tunnel-mode.<session>.<server>`, the server in its one canonical spelling: no
-    // braces, no urn, no simple form), the session is the one this browser node opened
-    let (session, owner) = vezha_application::Subject::new(subject)
-        .ok()
-        .and_then(|subject| vezha_application::Subjects::parse_tunnel_mode(&subject))
-        .ok_or(ModeRefusal::Subject)?;
-    if session != session_id {
-        return Err(ModeRefusal::Subject);
-    }
-    if owner != expected_server {
-        return Err(ModeRefusal::WrongOwner);
-    }
-    match payload {
-        [value @ 0..=2] => Ok(InputMode::from_u8(*value)),
-        _ => Err(ModeRefusal::Payload),
-    }
+    crate::agent_relay::admit_mode_message(subject, session_id, expected_server, payload)
+        .map(|mode| InputMode::from_u8(mode.as_byte()))
 }
 
 /// What the browser node does with one message of `vezha.tunnel-mode.*`: admit it
@@ -516,7 +515,10 @@ pub(crate) fn admit_mode_message(
 /// cell the audit parser reads. A repeated message (the ingress node re-publishes the CURRENT
 /// mode every few seconds, VEZHA-205 F4: NATS is at-most-once and the mode is otherwise only
 /// published on a change) stores the same value again: it is idempotent, and a message that is
-/// not admitted changes nothing.
+/// not admitted changes nothing. (TEST ONLY since O5c: the production arm is the relay tunnel's
+/// `recv`, which `agent_relay::tunnel_tests` drives; this is the same two steps for the tests of
+/// the loss model below.)
+#[cfg(test)]
 pub(crate) fn apply_mode_message(
     cell: &AtomicU8,
     subject: &str,

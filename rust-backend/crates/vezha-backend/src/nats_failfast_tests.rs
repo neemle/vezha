@@ -153,9 +153,9 @@ fn the_relay_error_table_keeps_the_code_of_every_step() {
 /// What the routes of the browser-session rigs need (shared with `nats_start_golden_tests`).
 #[derive(Clone)]
 pub(crate) struct RigState {
-    pub(crate) hub: Arc<AgentHub>,
     pub(crate) server: Uuid,
-    pub(crate) nats: Option<crate::SharedBus>,
+    /// The agent gateway of the rig (VEZHA-36 O5c): the hub and, behind the bus of the rig, the relay.
+    pub(crate) gateway: Arc<dyn vezha_application::AgentGateway>,
     pub(crate) relays_ended: Arc<AtomicUsize>,
 }
 
@@ -183,35 +183,29 @@ async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Respon
             writer: None,
             input: Default::default(),
         };
-        crate::run_terminal_session_with_audit(
-            state.hub,
-            state.nats,
-            state.server,
-            socket,
-            &mut audit,
-        )
-        .await;
+        crate::run_terminal_session_with_audit(state.gateway, state.server, socket, &mut audit)
+            .await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }
 
 async fn vnc(State(state): State<RigState>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| async move {
-        crate::run_tunnel_session(state.hub, state.nats, state.server, socket, 3, 4, "vnc").await;
+        crate::run_tunnel_session(
+            state.gateway,
+            state.server,
+            socket,
+            vezha_application::TunnelKind::Vnc,
+        )
+        .await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }
 
 async fn docker(State(state): State<RigState>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| async move {
-        crate::run_docker_exec_session(
-            state.hub,
-            state.nats,
-            state.server,
-            "c0ffee".to_string(),
-            socket,
-        )
-        .await;
+        crate::run_docker_exec_session(state.gateway, state.server, "c0ffee".to_string(), socket)
+            .await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }
@@ -226,10 +220,10 @@ async fn a_browser_session_opened_while_nats_is_down_closes_promptly_for_every_k
     let hub = AgentHub::new();
     let relays_ended = Arc::new(AtomicUsize::new(0));
     let server = Uuid::new_v4();
+    let gateway = crate::app_state::test_gateway(&hub, Some(bus));
     let http = SocketServer::start(router(RigState {
-        hub: hub.clone(),
         server,
-        nats: Some(bus),
+        gateway: gateway.clone(),
         relays_ended: relays_ended.clone(),
     }))
     .await;
@@ -257,7 +251,7 @@ async fn a_browser_session_opened_while_nats_is_down_closes_promptly_for_every_k
             }
         })
         .await;
-        let counts = hub.live_session_counts().await;
+        let counts = gateway.live_session_counts(None).await;
         assert_eq!(
             (counts.terminals, counts.vnc, counts.docker_exec),
             (0, 0, 0),

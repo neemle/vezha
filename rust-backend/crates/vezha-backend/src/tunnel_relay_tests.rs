@@ -72,8 +72,8 @@ async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Respon
             writer: None,
             input: Default::default(),
         };
-        crate::run_terminal_session_with_audit(state.hub, None, state.server, socket, &mut audit)
-            .await;
+        let gateway = crate::app_state::test_gateway(&state.hub, None);
+        crate::run_terminal_session_with_audit(gateway, state.server, socket, &mut audit).await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }
@@ -437,28 +437,26 @@ fn the_business_api_serves_on_the_listener_that_sets_the_lowat_and_the_relays_se
         main.contains("axum::serve(browser_socket::browser_listener(listener), service)"),
         "the business API must serve through BrowserListener (TCP_NOTSENT_LOWAT, VEZHA-241)"
     );
-    for relay in [
-        "async fn run_terminal_local_with_audit(",
-        "async fn relay_local_loop(",
-    ] {
-        let start = main.find(relay).expect("the relay is in main.rs");
-        let rest = &main[start + relay.len()..];
-        let end = rest.find("\nasync fn ").unwrap_or(rest.len());
-        let body = &rest[..end];
-        assert!(
-            !body.contains("socket.send("),
-            "{relay} must send through `relay_send` (a send to a browser that stopped reading \
-             cannot be interrupted any other way)"
-        );
-        assert!(
-            body.contains("relay_send("),
-            "{relay} sends nothing through relay_send"
-        );
-        assert!(
-            body.contains("tell_stalled_browser("),
-            "{relay} never tells the browser"
-        );
-    }
+    // (VEZHA-36 O5c: the local relays of the three kinds are ONE loop, `run_browser_session`, over the tunnel of the gateway)
+    let relay = "async fn run_browser_session(";
+    let start = main.find(relay).expect("the relay is in main.rs");
+    let rest = &main[start + relay.len()..];
+    // (the corpus drops `pub(crate) `: the next function starts at column zero with `async fn`)
+    let end = rest.find("\nasync fn ").unwrap_or(rest.len());
+    let body = &rest[..end];
+    assert!(
+        !body.contains("socket.send("),
+        "{relay} must send through `relay_send` (a send to a browser that stopped reading \
+         cannot be interrupted any other way)"
+    );
+    assert!(
+        body.contains("relay_send("),
+        "{relay} sends nothing through relay_send"
+    );
+    assert!(
+        body.contains("tell_stalled_browser("),
+        "{relay} never tells the browser"
+    );
     let harness = include_str!("socket_harness.rs");
     assert!(
         harness.contains("browser_socket::browser_listener(listener)"),

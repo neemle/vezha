@@ -7,6 +7,10 @@ build = "build.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+# VEZHA-36 O5b: the two production implementations of the application's `AgentGateway` port (the local link over the hub, the relay over
+# the event bus) implement an object-safe async trait. The workspace entry the application crate and every adapter crate already use
+# (no new package in Cargo.lock, only this edge); until O5b the backend implemented no async trait of the application's.
+async-trait = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
@@ -88,6 +92,11 @@ protoc-bin-vendored = "3.1.0"
 tonic-prost-build = "0.14.9"
 
 [dev-dependencies]
+# TEST ONLY (VEZHA-36 O5b): the in-memory doubles and the contract suites of the application's ports (feature `test-support`), which run
+# unchanged against the REAL `LocalAgentLink` and relay (`agent_gateway_contract_tests`): a double of the event bus the relay talks to, the
+# contract suites, the double the routing rules are compared with. The same entry as the five adapter crates' `[dev-dependencies]`; the
+# backend's normal dependency above has no feature (the guard `check-application-deps.sh` refuses the feature outside a dev table).
+vezha-application = { path = "../vezha-application", features = ["test-support"] }
 # TEST ONLY (VEZHA-36 O1b): the raw NATS client of the tests: the in-process NATS stub (`nats_stub.rs`) is a server the REAL client talks
 # to, and the tests build the `NatsEventBus` over a client they made (`NatsEventBus::with_sealer`), read what a call site published with a
 # raw subscriber on a real server, and hand-make the messages of the old call shapes. The same workspace entry as ever (no feature of its

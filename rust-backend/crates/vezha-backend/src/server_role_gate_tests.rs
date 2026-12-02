@@ -946,9 +946,18 @@ fn every_handler_that_sends_an_agent_command_calls_the_gate_of_its_command_first
     );
     // (O1b: the subject is the registry's: the upgrade publishes through `nats_calls::publish_cmd`, the relay asks the bus with
     // `Subjects::cmd(server_id)`; nothing else builds a `cmd` subject in these files)
+    // (VEZHA-36 O5b: the two publishers moved into the relay client, `agent_relay/client.rs`, which the corpus does not hold: the
+    // handlers' files build no `cmd` subject any more, and the relay client has exactly the two it had)
     assert_eq!(
         source.matches("nats_calls::publish_cmd(").count()
             + source.matches("Subjects::cmd(server_id)").count(),
+        0,
+        "a handler publishes on vezha.cmd.* itself: it goes through the agent gateway"
+    );
+    let relay = include_str!("agent_relay/client.rs");
+    assert_eq!(
+        relay.matches("nats_calls::publish_cmd(").count()
+            + relay.matches("Subjects::cmd(server)").count(),
         2,
         "a second publisher on vezha.cmd.*"
     );

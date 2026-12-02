@@ -148,8 +148,9 @@ pub(crate) const HUB_COMMAND_TIMED_OUT: &str = "Command timed out";
 /// What a hub error (`AgentHub::send_command`) says, as a kind (VEZHA-151 fix batch): the one place
 /// that reads the texts above, shared by the local answer (`hub_command_error`) and by the NATS
 /// relay, where the ingress node tells the business node the kind in the reply
-/// (`transport_error`, see [`HubErrorKind::wire`]) so a hub failure is not mistaken for a command
-/// the agent ran and failed.
+/// (`transport_error`, the words of `agent_relay::wire`: since VEZHA-36 O5b they are the wire's, over
+/// the port's `GatewayErrorKind`, and this enum only reads the hub's texts: `local_link::hub_error`)
+/// so a hub failure is not mistaken for a command the agent ran and failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HubErrorKind {
     /// No agent is registered, or it stopped reading and was dropped ([`AGENT_STUCK_ERROR`]).
@@ -176,29 +177,6 @@ impl HubErrorKind {
             Self::WaiterDropped
         } else {
             Self::Other
-        }
-    }
-
-    /// The word the relay reply carries in `transport_error`. An unknown hub text travels as
-    /// `send_failed` (the local answer of that text is the same 502 `0x000D0008`).
-    pub(crate) fn wire(self) -> &'static str {
-        match self {
-            Self::NotConnected => "not_connected",
-            Self::TimedOut => "timeout",
-            Self::SendFailed | Self::Other => "send_failed",
-            Self::WaiterDropped => "waiter_dropped",
-        }
-    }
-
-    /// The kind a `transport_error` word names; a word this version does not know is [`Self::Other`]
-    /// (still a transport failure: the sender said so).
-    pub(crate) fn from_wire(word: &str) -> Self {
-        match word {
-            "not_connected" => Self::NotConnected,
-            "timeout" => Self::TimedOut,
-            "send_failed" => Self::SendFailed,
-            "waiter_dropped" => Self::WaiterDropped,
-            _ => Self::Other,
         }
     }
 }
@@ -273,17 +251,6 @@ impl TunnelKind {
             _ => Self::Other,
         }
     }
-
-    /// The kind of the session a NATS `stop-*` message (`stop-terminal`, `stop-vnc`,
-    /// `stop-docker-exec`) stops.
-    pub(crate) fn from_nats_stop_kind(stop_kind: &str) -> Self {
-        match stop_kind {
-            "stop-terminal" => Self::Terminal,
-            "stop-vnc" => Self::Vnc,
-            "stop-docker-exec" => Self::DockerExec,
-            _ => Self::Other,
-        }
-    }
 }
 
 /// The live browser sessions of one server, or of every server, by kind (VEZHA-149). Each is the
@@ -303,31 +270,6 @@ impl LiveSessionCounts {
             TunnelKind::DockerExec => self.docker_exec += 1,
             TunnelKind::Other => {}
         }
-    }
-}
-
-/// One session whose browser socket is on this node while the agent's stream is on another
-/// (relayed over NATS), as [`AgentHub::track_remote_session`] records it (VEZHA-149).
-pub(super) struct RemoteSession {
-    pub(super) server_id: Uuid,
-    pub(super) kind: TunnelKind,
-}
-
-/// RAII record of a NATS-relayed browser session (VEZHA-149): the session is counted from
-/// [`AgentHub::track_remote_session`] until this is dropped, whichever way the relay ends
-/// (a close, an error, a panic, the `closed` message of an ended stream, the watchdog dropping
-/// the future).
-pub(crate) struct RemoteSessionGuard {
-    pub(super) sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,
-    pub(super) id: u64,
-}
-
-impl Drop for RemoteSessionGuard {
-    fn drop(&mut self) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
     }
 }
 

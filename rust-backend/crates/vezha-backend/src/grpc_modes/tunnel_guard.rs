@@ -54,10 +54,13 @@ pub struct TunnelGuard {
     pub(super) input_mode: Arc<AtomicU8>,
 }
 
+// The flags below are read by the tests of the hub through these methods; the production reader of a local tunnel is `local_tunnel` (VEZHA-36
+// O5c), which keeps the `Arc`s of the entry's flags itself (the guard goes with the close, the flags must outlive it).
 impl TunnelGuard {
     /// The echo mode of the session's PTY as the agent last reported it
     /// ([`AgentHub::note_input_mode`]); the audit parser of the relay reads it. Nothing else
     /// writes it: not the browser's frames, not a stream that does not own the session.
+    #[cfg(test)]
     pub(crate) fn input_mode(&self) -> Arc<AtomicU8> {
         self.input_mode.clone()
     }
@@ -70,6 +73,7 @@ impl TunnelGuard {
     /// goes to whichever stream is registered NOW, which never ran the session).
     /// Read it after the relay loop has ended: the hub sets the flag before it drops the
     /// sender that ends the loop.
+    #[cfg(test)]
     pub fn agent_stream_ended(&self) -> bool {
         self.stream_ended.load(Ordering::SeqCst)
     }
@@ -77,25 +81,29 @@ impl TunnelGuard {
     /// True when the hub closed this tunnel because its consumer stopped reading (VEZHA-241):
     /// the output still queued for it was not taken and will not be, and the browser has to be
     /// told ([`TunnelGuard::stalled`] wakes the relay that is stuck sending to it).
+    #[cfg(test)]
     pub fn closed_for_stall(&self) -> bool {
         self.stall.closed.load(Ordering::SeqCst)
     }
 
-    /// True when the hub closed this tunnel because the AGENT reported the session over
-    /// (VEZHA-147: an exited terminal or docker exec, a stopped VNC capture), not because its
-    /// stream ended. The relay then tells the browser [`SESSION_ENDED_CLOSE_REASON`] (no
-    /// reconnect) instead of the stream-end reason. Read after the relay loop has ended: the hub
-    /// sets it before it drops the sender that ends the loop.
-    pub fn agent_ended_session(&self) -> bool {
-        self.stall.session_over.load(Ordering::SeqCst)
-    }
+    // (`agent_ended_session`, true when the AGENT reported the session over, VEZHA-147, is the `session_over` flag of the entry's `StallSignal`: the
+    // tunnel of the local link reads it from there, `local_tunnel::Shared::end_of_agent_side`)
 
     /// Resolves when the hub closes this tunnel because its consumer stopped reading
-    /// (VEZHA-241), at once if it already has (the wake is kept). The relay races its
-    /// `socket.send` against this: a send to a browser whose window is closed would otherwise
-    /// never end, and the socket would linger until the browser read again.
+    /// (VEZHA-241), at once if it already has, and on EVERY later call: the flag the hub sets BEFORE
+    /// it signals is read first (VEZHA-36 O5c, the O5a QA's F-2: the `Notify` permit alone is spent
+    /// by the first call that completes and a second would wait for ever; the port's
+    /// `TunnelWatch::stalled` is level-triggered). The relay races its `socket.send` against this: a
+    /// send to a browser whose window is closed would otherwise never end, and the socket would
+    /// linger until the browser read again.
+    #[cfg(test)]
     pub async fn stalled(&self) {
-        self.stall.wake.notified().await;
+        loop {
+            if self.stall.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            self.stall.wake.notified().await;
+        }
     }
 
     /// TEST ONLY: the generation of the agent stream this tunnel was recorded on, `None` when

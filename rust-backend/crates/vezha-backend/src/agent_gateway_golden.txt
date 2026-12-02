@@ -1,0 +1,73 @@
+hub error / not connected => 502 0x000D0012 "Agent not connected"
+hub error / the stuck agent => 502 0x000D0012 "Agent not connected: it stopped reading its stream and the stream was dropped"
+hub error / not connected with a tail => 502 0x000D0012 "Agent not connected: custom"
+hub error / a text that only contains it => 502 0x000D0008 "the Agent not connected"
+hub error / timed out => 504 0x000D0013 "Command timed out" [outcome unknown: timeout]
+hub error / timed out with a full stop => 502 0x000D0008 "Command timed out."
+hub error / send failed => 502 0x000D0008 "Send to agent failed"
+hub error / waiter dropped => 502 0x000D0008 "Command waiter dropped" [outcome unknown: reply_lost]
+hub error / the moved tunnel => 502 0x000D0008 "The agent stream that owns the tunnel has ended"
+hub error / an oversized frame => 502 0x000D0008 "Tunnel frame too large: 5 bytes, at most 4"
+hub error / the stuck text with a tail => 502 0x000D0012 "Agent not connected: it stopped reading its stream and the stream was dropped (and more)"
+hub error / an empty text => 502 0x000D0008 ""
+hub error / another case => 502 0x000D0008 "agent not connected"
+hub error / hostile => 502 0x000D0008 "<script>alert(1)</script>\n\0secret"
+relay error / no responders => 502 0x000D0011 "Agent not connected"
+relay error / not configured => 502 0x000D0011 "Agent not connected"
+relay error / timeout => 504 0x000D0015 "Command timed out" [outcome unknown: timeout]
+relay error / reply lost => 502 0x000D0014 "Agent reply lost" [outcome unknown: reply_lost]
+relay error / subscribe failed => 502 0x000D0009 "NATS subscribe: boom"
+relay error / flush failed => 502 0x000D000A "NATS flush: boom"
+relay error / publish failed => 502 0x000D000B "NATS publish: boom"
+relay error / payload too large => 502 0x000D000B "NATS publish: big"
+relay error / down => 502 0x000D000B "NATS publish: gone"
+relay error / not wired => 502 0x000D000B "NATS publish: port `event_bus` is not wired to an adapter (operation `request`)"
+relay reply / a result => ok success=true output=Some("out") error=None
+relay reply / a failure of the command => ok success=false output=None error=Some("it failed")
+relay reply / empty fields => ok success=true output=None error=None
+relay reply / extra fields => ok success=true output=Some("o") error=None
+relay reply / not connected => 502 0x000D0012 "Agent not connected"
+relay reply / not connected, no text => 502 0x000D0012 "not_connected"
+relay reply / timeout => 504 0x000D0015 "Command timed out" [outcome unknown: timeout]
+relay reply / timeout, no text => 504 0x000D0015 "timeout" [outcome unknown: timeout]
+relay reply / send failed => 502 0x000D0008 "Send to agent failed"
+relay reply / waiter dropped keeps the hub's text => 502 0x000D0008 "Command waiter dropped" [outcome unknown: reply_lost]
+relay reply / waiter dropped, no text => 502 0x000D0008 "Command waiter dropped" [outcome unknown: reply_lost]
+relay reply / an unknown word => 502 0x000D0008 "from a newer node"
+relay reply / an unknown word, no text => 502 0x000D0008 "from_the_future"
+relay reply / a typo of a word => 502 0x000D0008 "hub text"
+relay reply / a word next to success true => 504 0x000D0015 "text" [outcome unknown: timeout]
+relay reply / a null word => ok success=true output=Some("o") error=None
+relay reply / not json => 502 0x00FF000D "bad NATS result: invalid reply (Syntax error at line 1 column 2)" [outcome unknown: unparsable_reply]
+relay reply / empty body => 502 0x00FF000D "bad NATS result: invalid reply (Eof error at line 1 column 0)" [outcome unknown: unparsable_reply]
+relay reply / a missing field => 502 0x00FF000D "bad NATS result: invalid reply (Data error at line 1 column 45)" [outcome unknown: unparsable_reply]
+relay reply / a field of the wrong type => 502 0x00FF000D "bad NATS result: invalid reply (Data error at line 1 column 16)" [outcome unknown: unparsable_reply]
+relay reply / a word of the wrong type => 502 0x00FF000D "bad NATS result: invalid reply (Data error at line 1 column 59)" [outcome unknown: unparsable_reply]
+relay reply / an array => 502 0x00FF000D "bad NATS result: invalid reply (Data error at line 1 column 2)" [outcome unknown: unparsable_reply]
+relay reply / a hostile value in the wrong place => 502 0x00FF000D "bad NATS result: invalid reply (Data error at line 1 column 21)" [outcome unknown: unparsable_reply]
+relay reply / a 70000 byte text => 502 0x000D0008 len=70000
+ingress reply / the agent's result => {"error":"err","output":"out","success":true}
+ingress reply / hub error not connected => {"error":"Agent not connected","output":"","success":false,"transport_error":"not_connected"}
+ingress reply / hub error the stuck agent => {"error":"Agent not connected: it stopped reading its stream and the stream was dropped","output":"","success":false,"transport_error":"not_connected"}
+ingress reply / hub error not connected with a tail => {"error":"Agent not connected: custom","output":"","success":false,"transport_error":"not_connected"}
+ingress reply / hub error a text that only contains it => {"error":"the Agent not connected","output":"","success":false,"transport_error":"send_failed"}
+ingress reply / hub error timed out => {"error":"Command timed out","output":"","success":false,"transport_error":"timeout"}
+ingress reply / hub error timed out with a full stop => {"error":"Command timed out.","output":"","success":false,"transport_error":"send_failed"}
+ingress reply / hub error send failed => {"error":"Send to agent failed","output":"","success":false,"transport_error":"send_failed"}
+ingress reply / hub error waiter dropped => {"error":"Command waiter dropped","output":"","success":false,"transport_error":"waiter_dropped"}
+ingress reply / hub error the moved tunnel => {"error":"The agent stream that owns the tunnel has ended","output":"","success":false,"transport_error":"send_failed"}
+ingress reply / hub error an oversized frame => {"error":"Tunnel frame too large: 5 bytes, at most 4","output":"","success":false,"transport_error":"send_failed"}
+ingress reply / hub error the stuck text with a tail => {"error":"Agent not connected: it stopped reading its stream and the stream was dropped (and more)","output":"","success":false,"transport_error":"not_connected"}
+ingress reply / hub error an empty text => {"error":"","output":"","success":false,"transport_error":"send_failed"}
+ingress reply / hub error another case => {"error":"agent not connected","output":"","success":false,"transport_error":"send_failed"}
+ingress reply / hub error hostile => {"error":"<script>alert(1)</script>\n\u0000secret","output":"","success":false,"transport_error":"send_failed"}
+routing / the hub holds the agent, no bus => the stream saw type=10 params=[("path", "/tmp/über")]; answer 504 0x000D0013 "Command timed out" [outcome unknown: timeout]
+routing / the hub holds the agent, a bus => answer 502 0x000D0008 "Send to agent failed"; published on cmd: 0 []
+routing / no hub, no bus => answer 502 0x000D0011 "Agent not connected"
+routing / no hub, a bus that answers => answer ok success=true output=Some("from the relay") error=None; published on cmd: 1 [vezha.cmd.<server> reply=true body={"command_type":10,"params":{"path":"/tmp/über"}}]
+routing / no hub, a bus with no responders => answer 502 0x000D0011 "Agent not connected"
+routing / no hub, a bus whose node says not connected => answer 502 0x000D0012 "Agent not connected"
+relay wire / no parameters => answer ok success=true output=Some("from the relay") error=None
+relay wire / one parameter => answer ok success=true output=Some("from the relay") error=None
+relay wire / the requests => published on cmd: 2 [vezha.cmd.<server> reply=true body={"command_type":14,"params":{}} | vezha.cmd.<server> reply=true body={"command_type":14,"params":{"k":"v \"q\" &?#"}}]
+relay wait / a silent bus => answer 504 0x000D0015 "Command timed out" [outcome unknown: timeout]; waited 30 s: true

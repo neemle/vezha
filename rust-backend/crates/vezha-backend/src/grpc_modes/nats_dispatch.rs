@@ -312,17 +312,12 @@ pub(crate) async fn handle_nats_command(
     msg: vezha_application::BusMessage,
     nats: &crate::SharedBus,
 ) {
-    #[derive(serde::Deserialize)]
-    struct CmdReq {
-        command_type: i32,
-        #[serde(default)]
-        params: HashMap<String, String>,
-    }
-    let Ok(req) = serde_json::from_slice::<CmdReq>(&msg.payload) else {
+    // (VEZHA-36 O5b: the request is the relay wire's, `agent_relay::wire`, the one both halves read and write)
+    let Some(command) = crate::agent_relay::wire::decode_request(&msg.payload) else {
         return;
     };
     let result = hub
-        .send_command(server_id, req.command_type, req.params)
+        .send_command(server_id, command.kind, command.params)
         .await;
     let reply_json = command_reply_json(result);
     let bytes = serde_json::to_vec(&reply_json).unwrap_or_default();
@@ -340,15 +335,8 @@ pub(crate) async fn handle_nats_command(
 /// `error`), so a business node of the version before this field reads the reply as it always did
 /// (a domain failure), and a reply of an old ingress node, which has no field, stays one.
 pub(crate) fn command_reply_json(result: Result<grpc::CommandResult, String>) -> serde_json::Value {
-    match result {
-        Ok(r) => serde_json::json!({
-            "success": r.success, "output": r.output, "error": r.error,
-        }),
-        Err(e) => serde_json::json!({
-            "success": false, "output": "", "error": e,
-            "transport_error": HubErrorKind::classify(&e).wire(),
-        }),
-    }
+    // (VEZHA-36 O5b: the hub's text becomes a gateway error by the local link's one function, and the relay wire writes it)
+    crate::agent_relay::wire::encode_reply(&super::local_link::hub_result(result))
 }
 
 /// The tunnel listener's handler for ONE message of `vezha.tunnel.<id>.>` (VEZHA-210, O1b): the bus has already opened it (a tunnel
