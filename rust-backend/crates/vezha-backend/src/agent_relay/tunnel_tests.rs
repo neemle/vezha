@@ -850,13 +850,18 @@ async fn a_frame_received_starts_the_count_of_attempts_again() {
         rig.bus.inner.set_down(Some("the test"));
         rig.bus.inner.set_down(None);
         // wait until the relay has taken the subscription again (it is waiting in `recv`)
+        // (bounded: a relay that gave up never takes the subscription again, and the test must fail then, not wait for it)
         let publish = async {
-            loop {
-                if rig.bus.subs("tunnel-out") > round + 1 {
-                    break;
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    if rig.bus.subs("tunnel-out") > round + 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            })
+            .await
+            .expect("the relay took the subscription again");
             rig.agent("flap", "vnc", b"alive").await;
         };
         let (got, ()) = tokio::join!(tunnel.rx.recv(), publish);
