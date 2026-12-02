@@ -4,6 +4,10 @@
 //! catalog definitions cite (nginx `stub_status`, Apache `?auto`, HAProxy `;csv`, Redis `INFO`, memcached
 //! `stats`, PHP-FPM status).
 
+// The limits of the engine are written here as the NUMBERS the documentation gives (20 000 lines, 16 KiB a line,
+// 512 columns, 10 000 matches), not as the constants of `sources/text.rs`: a test that reads the constant it checks
+// cannot see the constant change (the first plant of S4a, a line cap of twenty million, survived for that reason).
+
 use std::time::{Duration, Instant};
 
 use super::definition::Definition;
@@ -296,9 +300,21 @@ fn the_expression_grammar_table() {
     }
     // a key or a word of unbounded length is refused
     assert!(parse_expr(&format!("kv {}", "k".repeat(129))).is_err());
-    assert!(
-        parse_expr(&format!("kv k is {}", "w".repeat(33))).is_ok(),
-        "a long word is part of the key"
+    assert_eq!(
+        parse_expr(&format!("kv k is {}", "w".repeat(33))),
+        Ok(Expr::Kv {
+            key: format!("k is {}", "w".repeat(33)),
+            is: None
+        }),
+        "a word over 32 characters is part of the key"
+    );
+    assert_eq!(
+        parse_expr(&format!("kv k is {}", "w".repeat(32))),
+        Ok(Expr::Kv {
+            key: "k".into(),
+            is: Some("w".repeat(32))
+        }),
+        "a word of 32 is the word"
     );
     assert!(parse_expr(&format!("csv {}", "c".repeat(65))).is_err());
     assert!(
@@ -400,7 +416,7 @@ fn csv_cells_are_split_with_quotes_and_bounds() {
     );
     // at most 512 cells a row
     let wide = vec!["x"; 2000].join(",");
-    assert_eq!(split_csv(&wide, ',').len(), MAX_COLUMNS);
+    assert_eq!(split_csv(&wide, ',').len(), 512);
     // a multi-byte delimiter's width is respected
     assert_eq!(cells("a\u{a6}b", '\u{a6}'), ["a", "b"]);
 }
@@ -916,13 +932,13 @@ fn invalid_utf8_is_read_as_replacement_characters_not_a_failure() {
 #[test]
 fn a_line_over_16_kib_is_skipped_and_counted_and_the_others_are_read() {
     let e = kv_engine();
-    let huge = format!("a: {}\n", "9".repeat(MAX_LINE_BYTES + 10));
+    let huge = format!("a: {}\n", "9".repeat(16 * 1024 + 10));
     let (r, got, counts) = map(&e, &format!("{huge}b: 4\n"));
     assert_eq!(r, Ok(()));
     assert_eq!(got, "app.txt.b {instance=inst} 4.0000\n");
     assert_eq!(counts, (0, 1));
     // a line at exactly the limit is read (as text: its number is too long to be one)
-    let ok = format!("a: {}\nb: 4\n", "9".repeat(MAX_LINE_BYTES - 3));
+    let ok = format!("a: {}\nb: 4\n", "9".repeat(16 * 1024 - 3));
     let (_, _, counts) = map(&e, &ok);
     assert_eq!(counts, (0, 0));
 }
@@ -931,7 +947,7 @@ fn a_line_over_16_kib_is_skipped_and_counted_and_the_others_are_read() {
 fn at_most_twenty_thousand_lines_are_read() {
     let e = kv_engine();
     let mut doc = String::new();
-    for i in 0..MAX_LINES + 500 {
+    for i in 0..20_000 + 500 {
         doc.push_str(&format!("k{i}: 1\n"));
     }
     doc.push_str("b: 9\n");
@@ -947,6 +963,65 @@ fn at_most_twenty_thousand_lines_are_read() {
     let (r, got, _) = map(&e, &format!("b: 9\n{doc}"));
     assert_eq!(r, Ok(()));
     assert_eq!(got, "app.txt.b {instance=inst} 9.0000\n");
+}
+
+#[test]
+fn the_twenty_thousandth_line_is_read_and_the_next_one_is_not() {
+    let e = kv_engine();
+    let filler = |n: usize| -> String { (0..n).map(|i| format!("k{i}: 1\n")).collect() };
+    // b is line 20 000
+    let (r, got, counts) = map(&e, &format!("{}b: 9\n", filler(20_000 - 1)));
+    assert_eq!(r, Ok(()));
+    assert_eq!(got, "app.txt.b {instance=inst} 9.0000\n");
+    assert_eq!(counts, (0, 0));
+    // b is line 20 001
+    let (r, got, counts) = map(&e, &format!("{}b: 9\n", filler(20_000)));
+    assert_eq!((r, got.as_str()), (Err(SourceError("parse")), ""));
+    assert_eq!(counts, (0, 1));
+}
+
+#[test]
+fn a_csv_header_that_repeats_a_name_reads_its_first_column() {
+    let e = engine(&definition(
+        "kind = \"http_text\"",
+        "[metrics.n]\nexpr = \"csv n\"\n",
+    ));
+    let (r, got, _) = map(&e, "# n,n\n1,2\n");
+    assert_eq!(r, Ok(()));
+    assert_eq!(got, "app.txt.n {instance=inst} 1.0000\n");
+}
+
+#[test]
+fn at_most_ten_thousand_matches_of_a_pattern_are_read() {
+    let e = engine(&definition(
+        "kind = \"http_text\"",
+        "[metrics.m]\nexpr = 're (?m)^(?P<k>[a-z]+\\d+)=(?P<value>\\d+)'\nlabels = [\"k\"]\n",
+    ));
+    let doc: String = (0..10_000 + 2000)
+        .map(|i| format!("k{i}=1\n"))
+        .collect();
+    let (r, got, counts) = map_at(&e, doc.as_bytes(), Instant::now(), 50_000);
+    assert_eq!(r, Ok(()));
+    assert_eq!(got.lines().count(), 10_000);
+    assert_eq!(counts, (0, 0));
+}
+
+#[test]
+fn the_patterns_of_an_engine_go_on_emitting_over_many_runs() {
+    // the circuit breaker of regex_metric.rs switches a pattern off after a few SLOW uses (a second a page);
+    // ordinary pages are microseconds, so the patterns of a catalog definition are still there at the hundredth run
+    let e = engine(catalog_text("nginx_status"));
+    let t0 = Instant::now();
+    for i in 0..100 {
+        let (r, got, _) = map_at(&e, NGINX.as_bytes(), t0 + Duration::from_secs(i), 100);
+        assert_eq!(r, Ok(()), "run {i}");
+        assert!(
+            got.contains("app.txt.connections_reading {instance=inst} 6.0000")
+                && got.contains("app.txt.connections_writing {instance=inst} 179.0000")
+                && got.contains("app.txt.connections_waiting {instance=inst} 106.0000"),
+            "run {i}: {got}"
+        );
+    }
 }
 
 #[test]
@@ -1373,7 +1448,7 @@ fn fuzz_the_grammar_the_format_and_the_csv_splitter() {
         let _ = TextFormat::new(Some(&s), Some(&s), Some(&s));
         let delimiter = [',', ';', '\t', '|', '\u{a6}'][rng.below(5)];
         let cells = split_csv(&s, delimiter);
-        assert!(cells.len() <= MAX_COLUMNS && !cells.is_empty());
+        assert!(cells.len() <= 512 && !cells.is_empty());
     }
     assert!(
         accepted > 500,
@@ -1384,7 +1459,7 @@ fn fuzz_the_grammar_the_format_and_the_csv_splitter() {
         let body = random_text(&mut rng, 80);
         let line = String::from_utf8_lossy(&body);
         let cells = split_csv(&line, ',');
-        assert!(cells.len() <= MAX_COLUMNS);
+        assert!(cells.len() <= 512);
     }
 }
 

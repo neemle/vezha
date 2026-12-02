@@ -12,7 +12,14 @@
 //! max_response_bytes = 1048576      # 1 KiB..=32 MiB, default 1 MiB
 //! insecure_skip_verify = false      # https: accept any certificate (a self-signed exporter)
 //! auth = { kind = "bearer", token_file = "/etc/vezha/secrets/web1.token" }
+//! max_packets_per_sec = 20000       # statsd: the datagrams parsed a second, the rest dropped and counted (S4a)
 //! ```
+//!
+//! (S4a) `target` is a URL for `openmetrics`, `http_json` and `http_text`, and `host:port` for `tcp_text`; `auth`
+//! of a `tcp_text` collector is `{ kind = "password", password_file = ".." }` or `{ kind = "basic", username =
+//! "..", password_file = ".." }` (a Redis ACL user), only when its definition has a `login`, and the password
+//! goes to this machine only. Every credential file must be private (mode 0600 or tighter, owned by root or the
+//! agent's user) or the collector does not run (S2 QA F-9).
 //!
 //! This is the ONLY place a target comes from: a scrape or JSON URL (`target`), the addresses of a
 //! probe (`targets`), the UDP address of a statsd listener (`listen`), a log or `/proc` file (`file`)

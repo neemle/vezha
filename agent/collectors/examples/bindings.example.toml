@@ -49,6 +49,36 @@ targets = [
   { name = "redis", address = "127.0.0.1:6379" },
 ]
 
+# (S4a) The text sources, read DIRECTLY (no exporter). Shown as comments, like the credentials: copy one, remove the
+# `#`, point `target` at YOUR service and set `enabled = true`.
+#
+# nginx's stub_status page (the location that has `stub_status` in nginx's configuration):
+# [collectors.nginx_direct]
+# definition = "nginx_status"
+# enabled = false
+# target = "http://127.0.0.1/basic_status"
+#
+# Redis, with the INFO command (a fixed, read-only command written to the socket: not a shell). A password is a FILE
+# (mode 0600, owned by root or the agent's user), sent only to a Redis on this machine:
+# [collectors.cache]
+# definition = "redis_info"
+# enabled = false
+# target = "127.0.0.1:6379"
+# auth = { kind = "password", password_file = "/etc/vezha/secrets/redis.password" }
+#
+# memcached, with the `stats` command:
+# [collectors.memcache]
+# definition = "memcached_stats"
+# enabled = false
+# target = "127.0.0.1:11211"
+#
+# HAProxy's statistics page as CSV (the `stats uri` of its configuration, with `;csv`), with a password in a file:
+# [collectors.lb]
+# definition = "haproxy_stats"
+# enabled = false
+# target = "http://127.0.0.1:8404/stats;csv"
+# auth = { kind = "basic", username = "monitor", password_file = "/etc/vezha/secrets/haproxy.password" }
+
 # The local discovery (S3): reads the host's listening sockets (and, if there is a Docker socket, the
 # containers' images) and writes suggestions.toml next to agent.toml. Off by default. It scans nothing
 # outside this machine, never sets a target or a credential, and never enables a collector.

@@ -737,7 +737,9 @@ fn memcached_stub() -> TcpStub {
     TcpStub::start(|mut conn| {
         let got = read_until(&mut conn, b"stats\r\n");
         let _ = conn.write_all(MEMCACHED.as_bytes());
-        // the server keeps the connection OPEN, as memcached does: only the client's close ends this
+        // the server keeps the connection OPEN, as memcached does: only the client's close ends this (no read
+        // timeout: a client that waited for the server to close would wait until its own deadline, and fail)
+        let _ = conn.set_read_timeout(None);
         let mut rest = [0u8; 64];
         while matches!(conn.read(&mut rest), Ok(n) if n > 0) {}
         got
@@ -1192,6 +1194,44 @@ fn each_of_the_six_new_definitions_gives_exactly_its_declared_keys_from_its_samp
         run_once(&c)
     });
     assert_eq!(checked, 6);
+}
+
+#[test]
+fn the_descriptors_export_lists_the_new_definitions_and_shows_what_a_tcp_text_definition_sends() {
+    use super::catalog::descriptors;
+    let entries = descriptors::builtin_entries();
+    let find = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+    for id in TEXT_FIXTURES {
+        let e = find(id);
+        assert_eq!(e.origin, "builtin");
+        assert!(!e.metrics.is_empty() && !e.charts.is_empty(), "{id}");
+        assert!(e.metrics.iter().all(|m| m.key.starts_with(&format!("app.{id}."))), "{id}");
+    }
+    let redis = find("redis_info");
+    assert_eq!(redis.source, "tcp_text");
+    assert_eq!(redis.command.as_deref(), Some("INFO\r\nQUIT\r\n"));
+    assert_eq!(redis.login, Some("redis_auth"));
+    let keys = redis.metrics.iter().find(|m| m.name == "keys").unwrap();
+    assert_eq!(keys.labels, vec!["db", "instance"]);
+    let memcached = find("memcached_stats");
+    assert_eq!((memcached.command.as_deref(), memcached.login), (Some("stats\r\n"), None));
+    let haproxy = find("haproxy_stats");
+    assert_eq!(haproxy.source, "http_text");
+    assert_eq!((haproxy.command.as_deref(), haproxy.login), (None, None));
+    let server_up = haproxy.metrics.iter().find(|m| m.name == "server_up").unwrap();
+    assert_eq!(server_up.labels, vec!["instance", "pxname", "svname"]);
+    // the JSON: the two fields are there for a tcp_text definition and nowhere else (the shape of the other 22 is unchanged)
+    let json: serde_json::Value = serde_json::from_str(&descriptors::export_json(&entries)).unwrap();
+    let defs = json["definitions"].as_array().unwrap();
+    assert_eq!(defs.len(), 24);
+    for d in defs {
+        let id = d["id"].as_str().unwrap();
+        let tcp = id == "redis_info" || id == "memcached_stats";
+        assert_eq!(d.get("command").is_some(), tcp, "{id}");
+        assert_eq!(d.get("login").is_some(), id == "redis_info", "{id}");
+    }
+    assert_eq!(defs.iter().filter(|d| d["source"] == "http_text").count(), 4);
+    assert_eq!(defs.iter().filter(|d| d["source"] == "tcp_text").count(), 2);
 }
 
 // ── the refusal of exec ──────────────────────────────────────────────────────────────────────────
@@ -1717,6 +1757,13 @@ fn a_flood_of_datagrams_is_parsed_up_to_the_budget_and_the_rest_is_dropped_and_c
         "{parsed} parsed in {windows} windows of 20"
     );
     if burst_took < ms(200) {
+        // 100 datagrams into a budget of 20 take at least three windows to read: the thread RESTS when a window is
+        // used up (a lower bound, which a loaded host only makes longer)
+        assert!(
+            started.elapsed() >= ms(1500),
+            "the listener read the burst without resting: {:?}",
+            started.elapsed()
+        );
         // the burst fell into one window, as it does unless the host stalled the sender: then the budget bit
         assert!(
             dropped >= 30,
