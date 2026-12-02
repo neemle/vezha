@@ -519,6 +519,30 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       http.expectNone(() => true);
     });
 
+    it('an optional secret that is not wanted any more can be removed instead of typed again', async () => {
+      await open(apiChannel('webhook'));
+      field('url')!.querySelector<HTMLButtonElement>('[data-testid="channel-secret-replace"]')!.click();
+      await settle();
+      await typeInto(input('url')!, 'https://new.example.org/in');
+      // the required secret is only "keep" or "type": no Remove for url; the two optional ones have it
+      expect(field('url')!.querySelector('[data-testid="channel-secret-remove-retype"]')).toBeNull();
+      for (const name of ['secret', 'bearer_token']) {
+        (field(name)!.querySelector('[data-testid="channel-secret-remove-retype"]') as HTMLElement).click();
+        await settle();
+        expect(field(name)!.textContent).toContain('Will be removed');
+      }
+      expect(q('channel-form-retype')).toBeNull();
+      await submit();
+      const req = http.expectOne(`/api/clusters/${CLUSTER}/notification-channels/chan-webhook`);
+      expect((req.request.body as { config: Record<string, string> }).config).toEqual({
+        url: 'https://new.example.org/in',
+        secret: '',
+        bearer_token: '',
+        body_template: '{"text":"x"}',
+      });
+      req.flush(apiChannel('webhook'));
+    });
+
     it('putting the old address back removes the demand (nothing was typed, so the secrets are "unchanged" again)', async () => {
       const channel = apiChannel('ntfy');
       await open(channel);

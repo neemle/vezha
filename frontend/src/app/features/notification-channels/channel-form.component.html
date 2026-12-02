@@ -158,6 +158,13 @@
                   {{ 'channels.form.cancelReplace' | translate }}
                 </button>
               }
+              @if (f.secret && !f.required && retypeNeeded(f)) {
+                <!-- the destination changed and this optional secret is not wanted any more: remove it instead of typing it again -->
+                <button type="button" nz-button nzSize="small" class="inline-action"
+                        (click)="setSecretMode(f, 'cleared')" data-testid="channel-secret-remove-retype">
+                  {{ 'channels.form.remove' | translate }}
+                </button>
+              }
             }
           }
         }
