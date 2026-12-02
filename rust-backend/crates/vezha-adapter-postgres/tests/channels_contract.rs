@@ -411,6 +411,15 @@ async fn with_no_cipher_a_channel_with_a_secret_is_refused_and_one_without_is_st
     let db = FavoritesDb::create().await;
     let (fixture, user, cluster) = world(&db).await;
     let none = channels_with(&db, 2, contract_registry(), Arc::new(DisabledSecretCipher));
+    // S7d-1: the repository says so BEFORE a save, and a repository with a cipher says the opposite
+    assert!(
+        !none.secrets_storable(),
+        "no cipher: a secret cannot be stored"
+    );
+    assert!(
+        channels(&db, 2, 11).secrets_storable(),
+        "a configured cipher can seal"
+    );
     let id = Uuid::new_v4();
     assert_eq!(
         none.create(vault(id, cluster, user), None).await,

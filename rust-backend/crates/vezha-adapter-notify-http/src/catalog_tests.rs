@@ -523,6 +523,25 @@ fn an_https_field_refuses_http_and_credentials_and_the_hosts_and_the_path_are_th
                         field.name
                     );
                 }
+                // the declared hosts are EXACTLY the ones the validation takes, of every host either kind names
+                for candidate in [
+                    "hooks.slack.com",
+                    "hooks.slack-gov.com",
+                    "discord.com",
+                    "discordapp.com",
+                    "ptb.discord.com",
+                    "canary.discord.com",
+                    "hooks.slack.org",
+                    "discord.gg",
+                ] {
+                    let url = format!("https://{candidate}{prefix}T0/B0/x");
+                    assert_eq!(
+                        ok(channel.as_ref(), &b, &[(field.name, Some(url))]),
+                        field.hosts.contains(&candidate),
+                        "{kind}.{}: `{candidate}` is declared or accepted, not both",
+                        field.name
+                    );
+                }
                 let other_host = format!("https://other.example.test{prefix}T0/B0/x");
                 assert!(
                     !ok(channel.as_ref(), &b, &[(field.name, Some(other_host))]),
@@ -614,6 +633,19 @@ fn options_and_defaults_are_what_the_validation_takes() {
                             &[(field.name, Some(option.to_string()))]
                         ),
                         "{kind}.{}: the option `{option}` is refused",
+                        field.name
+                    );
+                }
+                // the options are exactly the words the validation takes, of every word a region could be
+                for candidate in ["us", "eu", "ap", "uk", "global"] {
+                    assert_eq!(
+                        ok(
+                            channel.as_ref(),
+                            &b,
+                            &[(field.name, Some(candidate.to_string()))]
+                        ),
+                        field.options.contains(&candidate),
+                        "{kind}.{}: `{candidate}` is an option or accepted, not both",
                         field.name
                     );
                 }
@@ -976,6 +1008,8 @@ fn shape_samples() -> Vec<(&'static str, &'static str, Vec<String>, Vec<String>)
                 s("!a:b:c"),
                 s("!:"),
                 s("!room_id.with-dots:matrix.org"),
+                // exactly the declared 255 characters
+                format!("!{}:x", "a".repeat(252)),
             ],
             vec![
                 s("abc:example.org"),
@@ -987,6 +1021,7 @@ fn shape_samples() -> Vec<(&'static str, &'static str, Vec<String>, Vec<String>)
                 s("!a\\b:c"),
                 s("!a\tb:c"),
                 s("#alias:example.org"),
+                format!("!{}:x", "a".repeat(253)),
                 format!("!{}:x", "a".repeat(260)),
             ],
         ),
