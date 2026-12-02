@@ -743,3 +743,244 @@ async fn the_s7b2_migration_makes_channels_cluster_owned_and_goes_down_without_l
     drop(conn);
     drop_database(&name, &admin_url).await;
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// QA round (VEZHA-208 S7b-2 QA and TL review)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// What a start of a service runs: the advisory lock of the start-up phases and the whole baseline, in one transaction
+/// (`startup.rs`: `STARTUP_LOCK_SQL`, `BUSINESS_SCHEMA_SQL`).
+fn start_of_a_service() -> String {
+    format!(
+        "BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('vezha:startup:business-database', 0)); {} COMMIT;",
+        baseline_schema_sql()
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_s7b2_migration_survives_a_row_whose_updater_account_is_gone_and_every_up_and_down_order()
+ {
+    let _ = NEEDS_DATABASE;
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+
+    // the S7b-1 release stored `updated_by` with NO foreign key: a cluster channel last changed by an account that was deleted since
+    // (the channel is its creator's, so the creator's cascade did not take it) is a row the new foreign key must not choke on
+    exec(&mut conn, &baseline_s7b1()).await;
+    exec(&mut conn, LEGACY_ROWS).await;
+    exec(
+        &mut conn,
+        "INSERT INTO app_users (id, email, password, name) VALUES ('00000000-0000-0000-0000-0000000000b2', 'b@s7b.test', 'x', 'b'); \
+         INSERT INTO notification_channels (id, user_id, type, config_json, cluster_id, kind, secrets_sealed, created_by, updated_by, version) VALUES \
+           ('00000000-0000-0000-0000-000000000f01', '00000000-0000-0000-0000-0000000000a1', 'slack', '{}', '00000000-0000-0000-0000-0000000000c1', 'slack', '{}', \
+            '00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000b2', 2); \
+         DELETE FROM app_users WHERE id = '00000000-0000-0000-0000-0000000000b2';",
+    )
+    .await;
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT count(*)::text AS text FROM notification_channels WHERE kind IS NOT NULL"
+        )
+        .await,
+        "1"
+    );
+    let legacy_before = legacy_channel_rows(&mut conn).await;
+    let s7b1_shape = shape(&mut conn).await;
+
+    // UP on that data: it must start (an error here is a service that does not come up after the release)
+    exec(&mut conn, &start_of_a_service()).await;
+    let s7b2_shape = shape(&mut conn).await;
+    assert_eq!(
+        legacy_channel_rows(&mut conn).await,
+        legacy_before,
+        "no legacy row changed"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT (user_id IS NULL AND created_by IS NOT NULL AND updated_by IS NULL AND version = 2)::text AS text \
+             FROM notification_channels WHERE kind IS NOT NULL"
+        )
+        .await,
+        "true",
+        "the channel keeps its creator, forgets the updater whose account is gone, keeps its version"
+    );
+
+    // every order of the two down scripts and the up, three times round: the shape and the legacy rows are always the expected ones
+    for round in 0..3 {
+        exec(&mut conn, DOWN2_SQL).await;
+        assert_eq!(
+            shape(&mut conn).await,
+            s7b1_shape,
+            "round {round}: S7b-2 down"
+        );
+        exec(&mut conn, &start_of_a_service()).await;
+        assert_eq!(shape(&mut conn).await, s7b2_shape, "round {round}: up");
+        exec(&mut conn, DOWN_SQL).await;
+        // the S7b-1 down script drops the `kind` column: every row left is a legacy row (it deleted the cluster channels, as it always
+        // did), and the legacy rows are byte for byte what they were
+        assert_eq!(
+            legacy_rows(&mut conn).await,
+            legacy_before,
+            "round {round}: S7b-1 down leaves the legacy rows, and only those"
+        );
+        exec(&mut conn, &start_of_a_service()).await;
+        assert_eq!(
+            shape(&mut conn).await,
+            s7b2_shape,
+            "round {round}: up again"
+        );
+        exec(
+            &mut conn,
+            "INSERT INTO notification_channels (id, type, config_json, cluster_id, kind, secrets_sealed, created_by) VALUES \
+               ('00000000-0000-0000-0000-000000000f01', 'slack', '{}', '00000000-0000-0000-0000-0000000000c1', 'slack', '{}', \
+                '00000000-0000-0000-0000-0000000000a1');",
+        )
+        .await;
+    }
+
+    drop(conn);
+    drop_database(&name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_three_replicas_starting_at_once_on_the_s7b1_shape_all_come_up_and_the_shape_is_the_expected_one()
+ {
+    let _ = NEEDS_DATABASE;
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, &baseline_s7b1()).await;
+    exec(&mut conn, LEGACY_ROWS).await;
+    exec(
+        &mut conn,
+        "INSERT INTO notification_channels (id, user_id, type, config_json, cluster_id, kind, secrets_sealed, created_by) VALUES \
+           ('00000000-0000-0000-0000-000000000f01', '00000000-0000-0000-0000-0000000000a1', 'slack', '{}', '00000000-0000-0000-0000-0000000000c1', 'slack', '{}', \
+            '00000000-0000-0000-0000-0000000000a1');",
+    )
+    .await;
+    let legacy_before = legacy_channel_rows(&mut conn).await;
+
+    // a REFERENCE shape from a database migrated alone
+    let (ref_url, ref_name, _) = empty_database().await;
+    let mut reference = AsyncPgConnection::establish(&ref_url).await.unwrap();
+    exec(&mut reference, &start_of_a_service()).await;
+    let reference_shape = shape(&mut reference).await;
+    drop(reference);
+
+    // three starts at once (the replicas of a rolling update, or a business API next to the migrate command), each its own connection and
+    // transaction with the one advisory lock; a reader and a writer of the channel table run alongside: nobody deadlocks, every start commits
+    let mut starts = Vec::new();
+    for i in 0..3 {
+        let url = url.clone();
+        starts.push(tokio::spawn(async move {
+            let mut c = AsyncPgConnection::establish(&url).await.unwrap();
+            c.batch_execute("SET lock_timeout = '20s'").await.unwrap();
+            let began = std::time::Instant::now();
+            let result = c.batch_execute(&start_of_a_service()).await;
+            (i, result.map_err(|e| e.to_string()), began.elapsed())
+        }));
+    }
+    let traffic = {
+        let url = url.clone();
+        tokio::spawn(async move {
+            let mut c = AsyncPgConnection::establish(&url).await.unwrap();
+            c.batch_execute("SET lock_timeout = '20s'").await.unwrap();
+            for _ in 0..50 {
+                c.batch_execute(
+                    "SELECT count(*) FROM notification_channels; \
+                     UPDATE notification_channels SET enabled = enabled WHERE id = '00000000-0000-0000-0000-000000000f01';",
+                )
+                .await
+                .expect("traffic on the channel table during the starts");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+    };
+    for start in starts {
+        let (i, result, took) = start.await.unwrap();
+        assert!(
+            result.is_ok(),
+            "start {i} failed after {took:?}: {result:?}"
+        );
+    }
+    traffic.await.unwrap();
+    assert_eq!(
+        shape(&mut conn).await,
+        reference_shape,
+        "three racing starts leave the shape of a start alone"
+    );
+    assert_eq!(legacy_channel_rows(&mut conn).await, legacy_before);
+
+    drop(conn);
+    drop_database(&name, &admin_url).await;
+    drop_database(&ref_name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_notification_repositories_hold_at_most_two_connections_whatever_the_load() {
+    use std::sync::Arc;
+    use vezha_adapter_postgres::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories};
+    use vezha_application::ChannelRepo;
+    use vezha_application::testing::{TestCipher, contract_registry};
+
+    let _ = NEEDS_DATABASE;
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, baseline_schema_sql()).await;
+    exec(&mut conn, LEGACY_ROWS).await;
+    let config = vezha_adapter_postgres::PgConfig::new(&url, NOTIFICATION_POOL_MAX_SIZE)
+        .expect("a pool config");
+    let repos = PgNotificationRepositories::lazy(
+        &config,
+        contract_registry(),
+        Arc::new(TestCipher::new(3)),
+    )
+    .expect("the repositories");
+    assert_eq!(NOTIFICATION_POOL_MAX_SIZE, 2);
+    // before the first call nothing is dialled (lazy)
+    let sessions = || async {
+        let mut probe = AsyncPgConnection::establish(&url).await.unwrap();
+        text(
+            &mut probe,
+            "SELECT count(*)::text AS text FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        )
+        .await
+    };
+    assert_eq!(
+        sessions().await,
+        "1",
+        "the migration's own connection only (it is `conn`)"
+    );
+    // forty concurrent reads on a pool of two
+    let cluster = Uuid::parse_str(CLUSTER_A).unwrap();
+    let mut reads = Vec::new();
+    for _ in 0..40 {
+        let channels = repos.channels.clone();
+        reads.push(tokio::spawn(async move {
+            channels
+                .list_for_cluster(cluster)
+                .await
+                .map(|rows| rows.len())
+        }));
+    }
+    for read in reads {
+        assert_eq!(read.await.unwrap().expect("a read"), 0);
+    }
+    let held: usize = sessions().await.parse().unwrap();
+    assert!(
+        held <= 1 + NOTIFICATION_POOL_MAX_SIZE,
+        "{held} sessions: `conn` and at most two of the pool"
+    );
+    assert!(
+        held >= 2,
+        "the pool dialled at least one connection: {held}"
+    );
+
+    drop(repos);
+    drop(conn);
+    drop_database(&name, &admin_url).await;
+}

@@ -325,11 +325,19 @@ BEGIN
         ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_owner_chk
             CHECK (user_id IS NOT NULL OR cluster_id IS NOT NULL);
     END IF;
+    -- QA (S7b-2, F-3): S7b-1 stored `created_by` / `updated_by` with NO foreign key, so a cluster channel last changed by an account that
+    -- was deleted since (`updated_by`; `created_by` cannot be orphaned there: it was the row's `user_id`, which cascaded) would make the
+    -- foreign key below fail, and since every service applies this script at start, NO service of the stack would come up. The
+    -- account is forgotten first, exactly what ON DELETE SET NULL does from now on (inside the same IF, so it runs once).
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_created_by_fkey') THEN
+        UPDATE notification_channels SET created_by = NULL
+         WHERE created_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM app_users u WHERE u.id = notification_channels.created_by);
         ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_created_by_fkey
             FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE SET NULL;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'notification_channels_updated_by_fkey') THEN
+        UPDATE notification_channels SET updated_by = NULL
+         WHERE updated_by IS NOT NULL AND NOT EXISTS (SELECT 1 FROM app_users u WHERE u.id = notification_channels.updated_by);
         ALTER TABLE notification_channels ADD CONSTRAINT notification_channels_updated_by_fkey
             FOREIGN KEY (updated_by) REFERENCES app_users(id) ON DELETE SET NULL;
     END IF;
