@@ -2047,3 +2047,6 @@ fn the_largest_run_of_each_collector_is_inside_its_budget() {
 
 #[cfg(test)]
 mod s1c_golden_tests;
+
+#[cfg(test)]
+mod s1c_tests;

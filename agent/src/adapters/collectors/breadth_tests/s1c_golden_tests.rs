@@ -9,10 +9,11 @@
 //! `world` of the breadth tests (a full host: PSI, sensors, a battery, huge pages, swap, driver error counts),
 //! its counters growing a step every second.
 //!
-//! The first commit of S1c holds this file with the expectation of the unchanged tree; the commit that
-//! changes the cadences changes `GOLDEN_AFTER` and keeps `GOLDEN_BEFORE`, so the difference of the two is the
-//! change and nothing else. `the_s1_keys_are_untouched` is the part that never changes: the 17 keys of S1 and
-//! their collectors, at one second, in every sample.
+//! The first commit of S1c held this file with the expectation of the unchanged tree (`GOLDEN_BEFORE`, kept
+//! as it was); the commit that changes the cadences added `GOLDEN_AFTER`, so the difference of the two is the
+//! change and nothing else (`the_change_only_takes_things_away_and_leaves_the_keys_of_s1_alone` states it).
+//! `the_s1_keys_are_untouched` is the part that never changes: the 17 keys of S1 and their collectors, at
+//! one second, in every sample.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -247,13 +248,175 @@ system sys.uptime_s series=1 seconds=3
 points in 25 seconds: 2416
 ";
 
+/// What the tree of S1c sends by default (no `[host_metrics]` table): the same collectors, the CPU states
+/// and swapping every second, the rest every ten seconds, the 19 opt-in keys not at all.
+const GOLDEN_AFTER: &str = r"
+cpu every 1s jitter 0s budget none
+memory every 1s jitter 0s budget none
+network every 1s jitter 0s budget none
+disk every 1s jitter 0s budget none
+filesystem every 1s jitter 0s budget none
+cpu_detail every 1s jitter 0s budget 64
+memory_detail every 1s jitter 0s budget 64
+network_detail every 10s jitter 5s budget 256
+disk_detail every 10s jitter 5s budget 320
+network_state every 10s jitter 5s budget 160
+inodes every 10s jitter 5s budget 192
+system every 10s jitter 5s budget 256
+cpu cpu.core_iowait_pct series=2 seconds=25
+cpu cpu.core_pct series=2 seconds=25
+cpu cpu.iowait_pct series=1 seconds=25
+cpu cpu.total_pct series=1 seconds=25
+memory mem.free_mib series=1 seconds=25
+memory mem.free_pct series=1 seconds=25
+memory mem.ram_total_mib series=1 seconds=25
+memory mem.ram_used_mib series=1 seconds=25
+network net.rx_kib_s series=2 seconds=25
+network net.tx_kib_s series=2 seconds=25
+disk disk.read_iops series=1 seconds=24
+disk disk.read_kib_s series=1 seconds=24
+disk disk.write_iops series=1 seconds=24
+disk disk.write_kib_s series=1 seconds=24
+filesystem fs.free_mib series=2 seconds=25
+filesystem fs.free_pct series=2 seconds=25
+filesystem fs.total_mib series=2 seconds=25
+cpu_detail cpu.guest_pct series=1 seconds=24
+cpu_detail cpu.idle_pct series=1 seconds=24
+cpu_detail cpu.iowait_now_pct series=1 seconds=24
+cpu_detail cpu.irq_pct series=1 seconds=24
+cpu_detail cpu.nice_pct series=1 seconds=24
+cpu_detail cpu.softirq_pct series=1 seconds=24
+cpu_detail cpu.steal_pct series=1 seconds=24
+cpu_detail cpu.system_pct series=1 seconds=24
+cpu_detail cpu.user_pct series=1 seconds=24
+cpu_detail load.avg_15m series=1 seconds=3
+cpu_detail load.avg_1m series=1 seconds=3
+cpu_detail load.avg_5m series=1 seconds=3
+cpu_detail proc.blocked series=1 seconds=3
+cpu_detail proc.forks_s series=1 seconds=2
+cpu_detail proc.running series=1 seconds=3
+cpu_detail proc.tasks_total series=1 seconds=3
+cpu_detail sys.context_switches_s series=1 seconds=2
+cpu_detail sys.interrupts_s series=1 seconds=2
+cpu_detail sys.softirqs_s series=1 seconds=2
+memory_detail mem.anon_mib series=1 seconds=3
+memory_detail mem.available_mib series=1 seconds=3
+memory_detail mem.available_pct series=1 seconds=3
+memory_detail mem.buffers_mib series=1 seconds=3
+memory_detail mem.cached_mib series=1 seconds=3
+memory_detail mem.committed_mib series=1 seconds=3
+memory_detail mem.dirty_mib series=1 seconds=3
+memory_detail mem.mapped_mib series=1 seconds=3
+memory_detail mem.shmem_mib series=1 seconds=3
+memory_detail mem.slab_mib series=1 seconds=3
+memory_detail mem.writeback_mib series=1 seconds=3
+memory_detail swap.free_mib series=1 seconds=3
+memory_detail swap.in_kib_s series=1 seconds=24
+memory_detail swap.out_kib_s series=1 seconds=24
+memory_detail swap.total_mib series=1 seconds=3
+memory_detail swap.used_mib series=1 seconds=3
+memory_detail swap.used_pct series=1 seconds=3
+memory_detail vm.major_faults_s series=1 seconds=24
+memory_detail vm.oom_kills_s series=1 seconds=24
+memory_detail vm.page_faults_s series=1 seconds=2
+memory_detail vm.paged_in_kib_s series=1 seconds=2
+memory_detail vm.paged_out_kib_s series=1 seconds=2
+network_detail net.rx_drops_s series=2 seconds=1
+network_detail net.rx_errors_s series=2 seconds=1
+network_detail net.rx_packets_s series=2 seconds=1
+network_detail net.tx_drops_s series=2 seconds=1
+network_detail net.tx_errors_s series=2 seconds=1
+network_detail net.tx_packets_s series=2 seconds=1
+disk_detail disk.avg_queue series=1 seconds=2
+disk_detail disk.await_ms series=1 seconds=2
+disk_detail disk.inflight series=1 seconds=2
+disk_detail disk.read_await_ms series=1 seconds=2
+disk_detail disk.util_pct series=1 seconds=2
+disk_detail disk.write_await_ms series=1 seconds=2
+network_state net.speed_mbit series=1 seconds=3
+network_state sock.tcp_mem_kib series=1 seconds=3
+network_state sock.tcp_orphans series=1 seconds=3
+network_state sock.total series=1 seconds=3
+network_state tcp.active_opens_s series=1 seconds=2
+network_state tcp.attempt_fails_s series=1 seconds=2
+network_state tcp.connections series=11 seconds=3
+network_state tcp.estab_resets_s series=1 seconds=2
+network_state tcp.in_errors_s series=1 seconds=2
+network_state tcp.out_resets_s series=1 seconds=2
+network_state tcp.passive_opens_s series=1 seconds=2
+network_state tcp.retrans_segs_s series=1 seconds=2
+network_state udp.in_datagrams_s series=1 seconds=2
+network_state udp.in_errors_s series=1 seconds=2
+network_state udp.out_datagrams_s series=1 seconds=2
+inodes fs.inodes_free series=2 seconds=3
+inodes fs.inodes_total series=2 seconds=3
+inodes fs.inodes_used_pct series=2 seconds=3
+system power.ac_online series=1 seconds=3
+system power.battery_pct series=1 seconds=3
+system psi.some_pct series=9 seconds=3
+system sensor.fan_rpm series=1 seconds=3
+system sensor.temp_celsius series=1 seconds=3
+system sys.fd_allocated series=1 seconds=3
+system sys.fd_used_pct series=1 seconds=3
+system sys.uptime_s series=1 seconds=3
+points in 25 seconds: 1140
+";
+
 #[tokio::test(flavor = "multi_thread")]
-async fn the_default_sample_of_the_host_collectors_before_s1c() {
+async fn the_default_sample_of_the_host_collectors_after_s1c() {
     let r = Rig::new();
     let registry = registry(&r);
     let samples = samples(registry.clone(), &r).await;
     let got = summary(&registry, &samples).join("\n");
-    assert_eq!(got.trim(), GOLDEN_BEFORE.trim(), "\n{got}\n");
+    assert_eq!(got.trim(), GOLDEN_AFTER.trim(), "\n{got}\n");
+}
+
+/// The part of a golden that is a key's line: `collector key series=S seconds=M`.
+fn keys_of_golden(golden: &str) -> BTreeMap<(String, String), (usize, usize)> {
+    golden
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let number = |s: &str, name: &str| s.strip_prefix(name)?.parse::<usize>().ok();
+            if w.len() == 4 {
+                Some((
+                    (w[0].to_string(), w[1].to_string()),
+                    (number(w[2], "series=")?, number(w[3], "seconds=")?),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The change from the golden of S1b to the golden of S1c is what the decision said and nothing else: no
+/// key is added, no key has more series or is in more seconds, the 17 keys of S1 are exactly as they were,
+/// and the sample is smaller.
+#[test]
+fn the_change_only_takes_things_away_and_leaves_the_keys_of_s1_alone() {
+    let (before, after) = (keys_of_golden(GOLDEN_BEFORE), keys_of_golden(GOLDEN_AFTER));
+    assert_eq!(before.len(), 115);
+    for (key, (series, seconds)) in &after {
+        let (was_series, was_seconds) = before.get(key).unwrap_or_else(|| panic!("{key:?} is new"));
+        assert!(series <= was_series && seconds <= was_seconds, "{key:?}");
+    }
+    let natives = ["cpu", "memory", "network", "disk", "filesystem"];
+    for (key, was) in before
+        .iter()
+        .filter(|((c, _), _)| natives.contains(&c.as_str()))
+    {
+        assert_eq!(after.get(key), Some(was), "{key:?}: a key of S1 changed");
+    }
+    // 19 keys are gone, 96 are left
+    assert_eq!(before.len() - after.len(), 19);
+    let points = |g: &str| -> usize {
+        g.lines()
+            .find_map(|l| l.strip_prefix(&format!("points in {SECONDS} seconds: ")))
+            .and_then(|n| n.parse().ok())
+            .expect("the total")
+    };
+    assert!(points(GOLDEN_AFTER) < points(GOLDEN_BEFORE));
 }
 
 /// The 17 keys of S1: their five collectors run every second with no budget and no jitter, and every
