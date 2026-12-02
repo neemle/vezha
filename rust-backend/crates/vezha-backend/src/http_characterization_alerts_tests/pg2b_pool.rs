@@ -7,7 +7,7 @@
 //! for the directory pool, `pg2b-favourites` for the favourites'), so the server can tell each pool from the other and from the in-tree
 //! pool, whatever the latter does under the same load.
 //! What must hold: no connection of their own at the start, one per pool after sequential callers of the repositories on it, never more
-//! than `REPOSITORY_POOL_MAX_SIZE` (4) for the cluster directory and the access port together and `FAVORITES_POOL_MAX_SIZE` (2) for the
+//! than `REPOSITORY_POOL_MAX_SIZE` (8: PG2c-1b) for the cluster directory and the access port together and `FAVORITES_POOL_MAX_SIZE` (2) for the
 //! favourites under a crowd, and the same under a crowd of real requests, each of which asks the access port several times.
 
 use std::cell::Cell;
@@ -23,7 +23,7 @@ const DIRECTORY_CONNECTIONS: &str = "SELECT count(*)::bigint FROM pg_stat_activi
 const FAVORITES_CONNECTIONS: &str = "SELECT count(*)::bigint FROM pg_stat_activity \
      WHERE datname = current_database() AND backend_type = 'client backend' AND application_name = 'pg2b-favourites'";
 
-/// The repositories of the state (the composition root's own constructor: two pools, lazy, at most four and two connections) on
+/// The repositories of the state (the composition root's own constructor: two pools, lazy, at most `REPOSITORY_POOL_MAX_SIZE` and `FAVORITES_POOL_MAX_SIZE` connections) on
 /// connection strings whose sessions name themselves, apart; the router is rebuilt over them.
 fn name_the_repositories_sessions(built: &mut Built) {
     let url = built.app.db.as_ref().expect("a database").url().to_string();
@@ -65,10 +65,10 @@ async fn count(probe: &tokio_postgres::Client, sql: &str) -> usize {
 }
 
 /// The three repositories, one after the other and then in a crowd of 30 callers: one connection per pool after the sequential calls (the
-/// directory pool for the cluster directory and the access port, the favourites' own for the favourites), at most four and two at the peak.
+/// directory pool for the cluster directory and the access port, the favourites' own for the favourites), at most the two pools' sizes (8 and 2) at the peak.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_three_repositories_are_on_two_pools_of_four_and_two_connections() {
+async fn the_three_repositories_are_on_two_pools_of_the_configured_sizes() {
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     name_the_repositories_sessions(&mut built);
@@ -181,7 +181,7 @@ async fn the_three_repositories_are_on_two_pools_of_four_and_two_connections() {
     assert!(
         (1..=crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE).contains(&after)
             && peak <= crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
-        "{after} connections of the directory pool after the crowd, peak {peak}: at most 4 for the cluster directory and the access port together"
+        "{after} connections of the directory pool after the crowd, peak {peak}: at most REPOSITORY_POOL_MAX_SIZE for the cluster directory and the access port together"
     );
     assert!(
         (1..=crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE).contains(&favorites_after)
@@ -194,12 +194,12 @@ async fn the_three_repositories_are_on_two_pools_of_four_and_two_connections() {
 }
 
 /// A crowd of real requests: 8 callers for each of 5 routes that ask the access port (members, servers, rules, groups, my-role) at once (40
-/// in flight), 10 rounds of them (400 requests). Every answer is a 200 (the pool of four serves them all: a helper holds a connection for the length of ONE
-/// statement), and the repositories' pool never goes over four connections while it runs.
+/// in flight), 10 rounds of them (400 requests). Every answer is a 200 (the directory pool serves them all: a helper holds a connection for the length of ONE
+/// statement), and the repositories' pool never goes over its size while it runs.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_crowd_of_requests_through_the_access_helpers_holds_at_most_four_repository_connections()
-{
+async fn a_crowd_of_requests_through_the_access_helpers_holds_at_most_the_directory_pools_size_in_connections()
+ {
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     name_the_repositories_sessions(&mut built);
@@ -258,7 +258,7 @@ async fn a_crowd_of_requests_through_the_access_helpers_holds_at_most_four_repos
     let peak = peak.get().max(repository_connections(&probe).await);
     assert!(
         peak <= crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
-        "{peak} connections of the repositories' pool under {total} requests: at most 4"
+        "{peak} connections of the repositories' pool under {total} requests: at most REPOSITORY_POOL_MAX_SIZE"
     );
     // none of these routes touches a favourite: the access reads are on the directory pool and the favourites' pool was never dialled
     assert_eq!(

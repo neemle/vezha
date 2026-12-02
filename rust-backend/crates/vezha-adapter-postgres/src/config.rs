@@ -79,6 +79,12 @@ pub struct PgConfig {
     /// `None` (the in-tree default: no per-connection limit; the transactions set their own with
     /// [`crate::TxOptions`]).
     pub statement_timeout: Option<Duration>,
+    /// The server-side `lock_timeout` of EVERY connection of the pool (sent in the startup packet with the `statement_timeout`, no
+    /// SQL), or `None`: how long a statement may WAIT for a lock before the server ends it with SQLSTATE 55P03 (the port's
+    /// `LockNotAvailable`, a 503 to retry). A pool that only READS sets it (VEZHA-35 PG2c-1b, PG2c-1 QA F-2): a read behind a table
+    /// lock then ends in seconds, not at the statement bound, and the backend of a call that was dropped meanwhile does not wait for
+    /// the lock for longer than this. A transaction's own `SET LOCAL lock_timeout` ([`crate::TxOptions`]) overrides it for its length.
+    pub lock_timeout: Option<Duration>,
     /// The deadline of a standard caller (`CallerClass::Standard`): a free place and the connect that may follow it.
     pub acquire_timeout: Duration,
     /// The bound of ONE connect attempt, whoever makes it.
@@ -98,6 +104,7 @@ impl fmt::Debug for PgConfig {
             .field("max_size", &self.max_size)
             .field("max_lifetime", &self.max_lifetime)
             .field("statement_timeout", &self.statement_timeout)
+            .field("lock_timeout", &self.lock_timeout)
             .field("acquire_timeout", &self.acquire_timeout)
             .field("connect_timeout", &self.connect_timeout)
             .field("unauthenticated_timeout", &self.unauthenticated_timeout)
@@ -116,6 +123,7 @@ impl PgConfig {
             max_size: max_size.max(1),
             max_lifetime: DEFAULT_MAX_LIFETIME,
             statement_timeout: None,
+            lock_timeout: None,
             acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             unauthenticated_timeout: DEFAULT_UNAUTHENTICATED_TIMEOUT,
@@ -131,14 +139,21 @@ impl PgConfig {
         self
     }
 
+    /// The same with a per-connection `lock_timeout` (see [`PgConfig::lock_timeout`]).
+    #[must_use]
+    pub fn with_lock_timeout(mut self, limit: Duration) -> Self {
+        self.lock_timeout = Some(limit);
+        self
+    }
+
     /// The connection string the pool dials: the normalised one, with the `options` parameter that carries the
-    /// per-connection `statement_timeout` when there is one. A string that already sets `options` is refused (two
-    /// settings of the same parameter would leave the winner to the driver).
+    /// per-connection `statement_timeout` and `lock_timeout` when there are any. A string that already sets `options` is
+    /// refused (two settings of the same parameter would leave the winner to the driver).
     pub fn dial_string(&self) -> Result<String, ConfigError> {
-        let Some(limit) = self.statement_timeout else {
+        if self.statement_timeout.is_none() && self.lock_timeout.is_none() {
             return Ok(self.connection.clone());
-        };
-        with_statement_timeout(&self.connection, limit)
+        }
+        with_server_settings(&self.connection, self.statement_timeout, self.lock_timeout)
     }
 }
 
@@ -154,22 +169,37 @@ pub fn resolve_max_size(mode_default: usize, env_value: Option<&str>) -> usize {
     }
 }
 
-/// `options='-c statement_timeout=<ms>'` for a libpq key/value string, `?options=-c%20statement_timeout%3D<ms>` for a
-/// URL. The value is in milliseconds, which is what the server's `statement_timeout` takes without a unit.
-fn with_statement_timeout(connection: &str, limit: Duration) -> Result<String, ConfigError> {
-    let ms = limit.as_millis().max(1);
+/// `options='-c statement_timeout=<ms> -c lock_timeout=<ms>'` for a libpq key/value string,
+/// `?options=-c%20statement_timeout%3D<ms>%20-c%20lock_timeout%3D<ms>` for a URL (the settings that are set, the statement bound
+/// first). The values are in milliseconds, which is what the server's two timeouts take without a unit; a bound below a millisecond
+/// is one millisecond, never 0 (0 means NO limit for both).
+fn with_server_settings(
+    connection: &str,
+    statement: Option<Duration>,
+    lock: Option<Duration>,
+) -> Result<String, ConfigError> {
     if has_options_parameter(connection) {
         return Err(ConfigError::new(
-            "the connection string already sets `options`; the per-connection statement_timeout cannot be added to it",
+            "the connection string already sets `options`; the per-connection statement_timeout and lock_timeout cannot be added to it",
         ));
     }
+    let settings: Vec<(&str, u128)> = [("statement_timeout", statement), ("lock_timeout", lock)]
+        .into_iter()
+        .filter_map(|(name, limit)| limit.map(|limit| (name, limit.as_millis().max(1))))
+        .collect();
     if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
         let sep = if connection.contains('?') { '&' } else { '?' };
-        Ok(format!(
-            "{connection}{sep}options=-c%20statement_timeout%3D{ms}"
-        ))
+        let options: Vec<String> = settings
+            .iter()
+            .map(|(name, ms)| format!("-c%20{name}%3D{ms}"))
+            .collect();
+        Ok(format!("{connection}{sep}options={}", options.join("%20")))
     } else {
-        Ok(format!("{connection} options='-c statement_timeout={ms}'"))
+        let options: Vec<String> = settings
+            .iter()
+            .map(|(name, ms)| format!("-c {name}={ms}"))
+            .collect();
+        Ok(format!("{connection} options='{}'", options.join(" ")))
     }
 }
 
@@ -513,6 +543,67 @@ mod tests {
         assert!(c.dial_string().is_ok());
     }
 
+    /// VEZHA-35 PG2c-1b (PG2c-1 QA F-2): the `lock_timeout` travels in the same `options` as the statement bound, in the startup packet.
+    #[test]
+    fn the_lock_timeout_goes_into_the_options_with_the_statement_timeout() {
+        let both = |raw: &str| {
+            PgConfig::new(raw, 2)
+                .unwrap()
+                .with_statement_timeout(Duration::from_secs(15))
+                .with_lock_timeout(Duration::from_secs(2))
+                .dial_string()
+                .unwrap()
+        };
+        assert_eq!(
+            both("postgres://u@h/db"),
+            "postgres://u@h/db?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000"
+        );
+        assert_eq!(
+            both("postgres://u@h/db?sslmode=disable"),
+            "postgres://u@h/db?sslmode=disable&options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000"
+        );
+        assert!(
+            both("Host=h;Database=d;Username=u")
+                .ends_with(" options='-c statement_timeout=15000 -c lock_timeout=2000'")
+        );
+        // the lock bound alone
+        let only_lock = PgConfig::new("postgres://u@h/db", 2)
+            .unwrap()
+            .with_lock_timeout(Duration::from_millis(250))
+            .dial_string()
+            .unwrap();
+        assert_eq!(
+            only_lock,
+            "postgres://u@h/db?options=-c%20lock_timeout%3D250"
+        );
+        let only_lock_kv = PgConfig::new("Host=h;Database=d;Username=u", 2)
+            .unwrap()
+            .with_lock_timeout(Duration::from_millis(250))
+            .dial_string()
+            .unwrap();
+        assert!(
+            only_lock_kv.ends_with(" options='-c lock_timeout=250'"),
+            "{only_lock_kv}"
+        );
+        // a bound below a millisecond is one millisecond: `lock_timeout = 0` means NO limit
+        let tiny = PgConfig::new("postgres://u@h/db", 1)
+            .unwrap()
+            .with_lock_timeout(Duration::from_micros(10))
+            .dial_string()
+            .unwrap();
+        assert!(tiny.ends_with("lock_timeout%3D1"), "{tiny}");
+        // a string that sets `options` refuses the lock bound as it refuses the statement bound
+        for raw in [
+            "postgres://u@h/db?options=-c%20work_mem%3D1MB",
+            "postgres://u@h/db?sslmode=disable&options=x",
+        ] {
+            let c = PgConfig::new(raw, 1)
+                .unwrap()
+                .with_lock_timeout(Duration::from_secs(1));
+            assert!(c.dial_string().is_err(), "{raw}");
+        }
+    }
+
     #[test]
     fn a_sub_millisecond_statement_timeout_is_one_millisecond_not_zero() {
         // `statement_timeout = 0` means NO limit: a limit that rounds down to it would remove the guard
@@ -534,6 +625,10 @@ mod tests {
         assert_eq!(c.max_lifetime, Duration::from_secs(30 * 60));
         assert_eq!(c.reconnect_backoff, Duration::from_secs(3));
         assert_eq!(c.statement_timeout, None);
+        assert_eq!(
+            c.lock_timeout, None,
+            "no lock bound unless a pool asks for it"
+        );
     }
 
     #[test]

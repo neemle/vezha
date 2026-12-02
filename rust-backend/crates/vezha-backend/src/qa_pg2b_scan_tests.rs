@@ -19,7 +19,7 @@ const HELPERS: [&str; 7] = [
     "cluster_hidden_from_caller_db(",
     "require_may_modify_cluster_object_db(",
     "require_server_cluster_admin_db(",
-    "server_role_rank_with(",
+    "server_role_rank(",
 ];
 
 /// The files whose handlers call them.

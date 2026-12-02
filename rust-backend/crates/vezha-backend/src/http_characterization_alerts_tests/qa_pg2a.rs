@@ -12,7 +12,7 @@
 //! | `qa_sixteen_identical_creates_*` | 16 identical creates around a table lock that is released early, then one held past the `lock_timeout` | one favourite, one audit row, the rest 409 or 503, and a retry of every 503 ends in 409 |
 //! | `qa_a_client_that_gives_up_*` | the client's future is dropped while the create waits for a lock | what the server and the pool are left with, and what the retry answers |
 //! | `qa_writes_that_wait_for_a_lock_*` | eight writes wait for a lock with the pool of four | a read behind them is a 503 at the acquire bound, not a hang |
-//! | `qa_the_owner_lookup_*` | `ACCESS EXCLUSIVE` on `clusters` for 17 s | finding F-1: the lookup had no bound of its own (200 after 17 s); since PG2b it is the 500 after the pool's 15 s `statement_timeout` |
+//! | `qa_the_owner_lookup_*` | `ACCESS EXCLUSIVE` on `clusters` for 17 s | finding F-1: the lookup had no bound of its own (200 after 17 s); since PG2b it was the 500 after the pool's 15 s `statement_timeout`, since PG2c-1b the 503 `Retry-After: 5` after the directory pool's 2 s `lock_timeout` |
 
 use std::time::{Duration, Instant};
 
@@ -820,10 +820,16 @@ async fn qa_writes_that_wait_for_a_lock_make_a_read_behind_them_a_503_at_the_acq
 /// served when the lock is released (the old code behaved the same on the favourites port: PG1 QA, L2). A client that gave up has its
 /// connection held until the lock goes; four such requests hold the whole pool of both repositories (every other call is then the pool's 503).
 /// VEZHA-35 PG2b closed F-1: the pool is given the `statement_timeout` of 15 s, so this test (it was `..._has_no_bound_of_its_own`, 200
-/// after 17 s) is the 500 `failed to load cluster` after 15 s, with no `Retry-After` (57014 stays the fixed 500, `## VEZHA-35 PG2a` section 2).
+/// after 17 s) was the 500 `failed to load cluster` after 15 s, with no `Retry-After` (57014 stays the fixed 500, `## VEZHA-35 PG2a` section 2).
+/// VEZHA-35 PG2c-1b (PG2c-1 QA F-2): the DIRECTORY pool the lookup reads on also carries a `lock_timeout` of 2 s, which a lock that is
+/// held reaches first: the lookup ends after about 2 s as the lock class, the 503 `0x00090001` with `Retry-After: 5` (a retry may find
+/// the lock gone), not the 500 after 15 s (this test was `..._ends_at_the_statement_timeout`; the statement bound is still the bound of
+/// every read that waits for something else than a lock, and `pg2b_small_fixes` pins that a read behind the same lock ends at a
+/// statement bound that is shorter than the lock bound).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_the_owner_lookup_under_an_exclusive_lock_on_clusters_ends_at_the_statement_timeout() {
+async fn qa_the_owner_lookup_under_an_exclusive_lock_on_clusters_ends_at_the_lock_timeout_as_a_503()
+{
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let holder = probe(&built, "qa-holder").await;
@@ -857,21 +863,20 @@ async fn qa_the_owner_lookup_under_an_exclusive_lock_on_clusters_ends_at_the_sta
         "qa: the owner lookup under ACCESS EXCLUSIVE on clusters (released only when it ended): {} after {took:?}",
         listed.status
     );
-    // PG2b (F-1 closed): the pool's `statement_timeout` of 15 s ends the lookup (57014, the port's `Timeout`): the route's fixed 500
-    assert_eq!(
-        status_code_text(&listed),
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "0x00FF0002".to_string(),
-            "failed to load cluster".to_string()
-        ),
-        "{}",
-        listed.text()
+    // PG2c-1b (F-2): the directory pool's `lock_timeout` of 2 s ends the lookup (55P03, the port's `LockNotAvailable`): the pool's 503
+    // with `Retry-After: 5`. It was the statement bound's fixed 500 after 15 s (PG2b F-1 closed).
+    assert_busy(
+        &listed,
+        "5",
+        "the owner lookup behind the lock ends at the lock bound",
     );
-    assert_eq!(listed.header("retry-after"), None);
+    // (the server's own clock: not before the lock bound; the ceiling is derived from the bounds, with slack, and a lookup that no bound
+    // ended is answered by the release at 40 s, the 200 the status above refuses)
+    let lock_bound = crate::bootstrap::config::DIRECTORY_LOCK_TIMEOUT;
+    let acquire_bound = crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT;
     assert!(
-        took >= Duration::from_secs(14) && took < Duration::from_secs(35),
-        "the statement_timeout (15 s) ended the lookup, not the release of the lock (40 s): {took:?}"
+        took >= lock_bound - Duration::from_millis(100) && took < (lock_bound + acquire_bound) * 3,
+        "the lock_timeout ({lock_bound:?}) ended the lookup, not the statement bound (15 s) and not the release of the lock (40 s): {took:?}"
     );
     // the connection is not left held: the same request is served once the lock is gone
     let again = call(&built, Some(Who::Owner), "GET", FAVORITES, None).await;

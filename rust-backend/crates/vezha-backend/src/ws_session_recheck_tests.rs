@@ -15,7 +15,7 @@
 //! `session_tick` directly (VEZHA-33 F1 removed the in-memory `Store` path):
 //!
 //! * the plain tier: the answers of the gate that are not refusals (`gate_verdict`), a failed
-//!   membership lookup (`LookupFailure`) and the interval constant;
+//!   membership lookup (an error for every gate) and the interval constant;
 //! * the database tier: the same table on Postgres (membership, roles, grants with and without the
 //!   legacy grants table, blocked, deleted, a deleted or moved server), and an outage: a tick
 //!   that cannot reach the database keeps the session, the next one that can ends it.
@@ -387,11 +387,13 @@ fn only_a_refusal_of_the_gate_ends_the_session() {
     assert!(!is_access_refusal(&ApiError::internal(1, "x")));
 }
 
-/// A membership lookup that FAILS is "no access" for a request (the gates fail closed, as they
-/// always did) and an error for the watchdog, which must not end a session over it. Both a pool
-/// whose statements fail and a pool that cannot connect.
+/// A membership lookup that FAILS is an error, for a request and for the watchdog alike (VEZHA-35 PG2c-1b, PG2c-1 QA F-1): the request
+/// gates used to read it as "no access" (VEZHA-139's fail-closed `Deny`) and told a legitimate member so when a pool was busy; the failure
+/// is the failure of the request now (it still fails closed: nobody is let in), and the watchdog, which must not end a session over it,
+/// tells it from a refusal by its status. Both a pool whose statements fail and a pool that cannot connect.
 #[tokio::test]
-async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_the_watchdog() {
+async fn a_failed_membership_lookup_is_an_error_for_a_request_and_for_the_watchdog_never_no_access()
+{
     // VEZHA-35 PG2c-1: the membership lookup reads through the access port (its own pools), not the in-tree pool this test used to put
     // on a fault endpoint (a fake server that answers the simple protocol only: it cannot play a database for the repositories' driver).
     // The two failures are the port's own: a statement that failed (`Internal`) and a pool that cannot connect (the composition root's
@@ -457,16 +459,9 @@ async fn a_failed_membership_lookup_is_no_access_for_a_request_and_an_error_for_
                     .expect("the adapters");
             state_with(ports.cluster_access)
         };
-        assert!(
-            matches!(
-                has_cluster_membership_with(&state, cluster, &auth, LookupFailure::Deny).await,
-                Ok(false)
-            ),
-            "{round}: a request gate fails closed (no access, never an error)"
-        );
-        let err = has_cluster_membership_with(&state, cluster, &auth, LookupFailure::Surface)
+        let err = has_cluster_membership(&state, cluster, &auth)
             .await
-            .expect_err("the watchdog is told the lookup failed");
+            .expect_err("a failed lookup is the failure of the request (and the watchdog is told it failed), never a verdict");
         // a failed statement is the lookup's own 500; no connection is the pool's 503 (VEZHA-214)
         let expected = if round == "no connection" {
             StatusCode::SERVICE_UNAVAILABLE
@@ -1565,7 +1560,7 @@ async fn db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree() {
 /// middle of a tick looks like: the verdict is KEEP for both kinds of session, and the next tick,
 /// with the table back, decides again. The Owner row (membership by `clusters`) and the Admin row
 /// (membership by `cluster_members`) are the ones a gate that folded the failure into "no access"
-/// (the request gates' fail-closed `LookupFailure::Deny`) would END.
+/// (the request gates' former fail-closed `Deny`) would END.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_a_gate_whose_lookup_fails_keeps_the_session_and_the_next_tick_decides() {

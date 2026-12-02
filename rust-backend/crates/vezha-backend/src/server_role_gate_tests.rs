@@ -9,7 +9,7 @@
 //! in-memory path is gone with the Store). The HTTP characterization suites only reach these gates
 //! through the database tier, so the platform-admin / grant-holder combinations are pinned here,
 //! by calling the gates directly. Both gates share
-//! `server_role_allows_with`; a change of the ladder, of the membership-first order or of the
+//! `server_role_allows`; a change of the ladder, of the membership-first order or of the
 //! platform-admin / grant rules shows up in both tables below.
 
 use super::*;

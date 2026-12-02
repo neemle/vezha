@@ -461,7 +461,7 @@ use codes::ERR_ACCOUNT_STATUS_UNAVAILABLE;
 use codes::ERR_REMOTE_SESSION_GATE_UNAVAILABLE;
 
 /// `ERR_MEMBERSHIP_LOOKUP_FAILED` (`codes.rs`) is the code of the error a lookup that failed
-/// answers in [`LookupFailure::Surface`] mode.
+/// answers: the failure of a read of the membership gate that is not the pool's 503 (VEZHA-35 PG2c-1b: for the request gates and the watchdog alike).
 use codes::ERR_MEMBERSHIP_LOOKUP_FAILED;
 
 #[cfg(test)]

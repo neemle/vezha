@@ -286,15 +286,32 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
     }
 }
 
-/// The most connections the DIRECTORY pool may open (VEZHA-35 PG1, PG2a, PG2c-1): the pool of the cluster directory and the access
-/// port, the READS every cluster route asks before it does anything (no repository on it writes, so nothing on it waits for a table
-/// lock). The pools of one process share one Postgres (`max_connections`, the rule of `PoolConfig::default_max_size`: the sum of the
-/// sizes over all replicas stays at 70 or below). The pool is lazy and grows on demand, and this is its ceiling FOR THE REPOSITORIES
-/// ON IT TOGETHER; the adapter has no idle timeout: once calls have opened them, up to this many connections stay, until the in-tree
-/// pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other ceiling (`DB_POOL_MAX_SIZE` makes
-/// both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a business-api replica holds at most
-/// 10 (in-tree) + 4 + 2 = 16 connections.
-pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 4;
+/// The most connections the DIRECTORY pool may open (VEZHA-35 PG1, PG2a, PG2c-1, PG2c-1b): the pool of the cluster directory and the
+/// access port, the READS every cluster route asks before it does anything (no repository on it writes, so nothing on it waits for a
+/// table lock for longer than [`DIRECTORY_LOCK_TIMEOUT`]). The pools of one process share one Postgres (`max_connections`, the rule of
+/// `PoolConfig::default_max_size`: the sum of the sizes over all replicas stays at 70 or below). The pool is lazy and grows on demand,
+/// and this is its ceiling FOR THE REPOSITORIES ON IT TOGETHER; the adapter has no idle timeout: once calls have opened them, up to this
+/// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
+/// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
+/// business-api replica holds at most 10 (in-tree) + 8 + 2 = **20** connections.
+///
+/// **Eight, not four (PG2c-1 QA F-1, measured in `## VEZHA-35 PG2c-1b`)**: every gate of the platform reads on this pool, up to four
+/// checkouts one after the other (the server's cluster, the owner, the member row, the grant: never two held at once, so a pool of ONE
+/// serves every gate), and a crowd of 2000 gate calls at once on a host under load refused 40 to 200 of every 500 at a pool of four.
+pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 8;
+
+/// How long a call of the DIRECTORY pool waits for a free connection (and the connect that may follow) before the pool refuses it as
+/// `Unavailable`, a 503 to retry (PG2c-1 QA F-1: the in-tree default is 5 s per checkout, and a gate makes up to four of them, so a
+/// refused gate could wait 20 s before it answered; at 2 s the worst case is 8 s).
+pub(crate) const DIRECTORY_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The server-side `lock_timeout` of EVERY connection of the DIRECTORY pool (PG2c-1 QA F-2): the pool only READS, so a lock on a table
+/// it reads (a migration's `ACCESS EXCLUSIVE`, a `TRUNCATE`) is never its own and waiting for it is never useful. A read that cannot
+/// get its lock in this long ends with SQLSTATE 55P03, the port's `LockNotAvailable`, which a route answers with the pool's 503 and
+/// `Retry-After: 5` (within about 4 s: two waves of the in-tree pool in the QA's prototype) instead of the fixed 500 after the 15 s
+/// statement bound; the backend of a call that was DROPPED meanwhile ends with it, so the sessions of the pool do not outlive the
+/// lock by more than this. The favourites pool does not get it: its writes set their own `lock_timeout` (5 s) in their transaction.
+pub(crate) const DIRECTORY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The most connections the FAVOURITES pool may open (VEZHA-35 PG2c-1, PG2b QA F-1, the bulkhead): a repository whose WRITES can wait
 /// for a table lock holds a connection for the whole `lock_timeout` (5 s) and its callers retry, so it gets a pool no read of another
@@ -341,12 +358,17 @@ pub(crate) fn repository_pool_config_with(
     business_pool_size: usize,
     statement_timeout: std::time::Duration,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
-    pool_config_with(
+    // the directory pool only READS: a lock bound of seconds on its connections and an acquire bound shorter than the in-tree 5 s (a
+    // gate makes up to four checkouts one after the other: PG2c-1 QA F-1, F-2)
+    let mut config = pool_config_with(
         connection,
         business_pool_size.min(REPOSITORY_POOL_MAX_SIZE),
         statement_timeout,
+        Some(DIRECTORY_LOCK_TIMEOUT),
         "directory",
-    )
+    )?;
+    config.acquire_timeout = DIRECTORY_ACQUIRE_TIMEOUT;
+    Ok(config)
 }
 
 /// [`favorites_pool_config`] with the statement bound given (the seam of the tests; the `options` fallback is the directory pool's).
@@ -355,31 +377,38 @@ pub(crate) fn favorites_pool_config_with(
     business_pool_size: usize,
     statement_timeout: std::time::Duration,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
+    // (no lock bound and the in-tree acquire bound: the favourites' writes set their own `lock_timeout` in their transaction)
     pool_config_with(
         connection,
         business_pool_size.min(FAVORITES_POOL_MAX_SIZE),
         statement_timeout,
+        None,
         "favourites",
     )
 }
 
-/// The one place that builds the adapter's configuration of a repositories' pool: `size` connections at most, the statement bound in the
-/// connection string, or, for a string that sets `options` itself, the string as it is and a warning naming the pool.
+/// The one place that builds the adapter's configuration of a repositories' pool: `size` connections at most, the statement bound (and
+/// the lock bound, when the pool has one) in the connection string, or, for a string that sets `options` itself, the string as it is and
+/// a warning naming the pool.
 fn pool_config_with(
     connection: &str,
     size: usize,
     statement_timeout: std::time::Duration,
+    lock_timeout: Option<std::time::Duration>,
     pool: &str,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
     let config = vezha_adapter_postgres::PgConfig::new(connection, size)
         .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?;
-    let bounded = config.clone().with_statement_timeout(statement_timeout);
+    let mut bounded = config.clone().with_statement_timeout(statement_timeout);
+    if let Some(lock_timeout) = lock_timeout {
+        bounded = bounded.with_lock_timeout(lock_timeout);
+    }
     if bounded.dial_string().is_ok() {
         return Ok(bounded);
     }
     warn!(
         "the business database connection string sets `options`: the repositories' {pool} pool runs without its own statement_timeout \
-         (a repository read waits for a table lock for as long as the lock is held)"
+         and lock_timeout (a repository read waits for a table lock for as long as the lock is held)"
     );
     Ok(config)
 }

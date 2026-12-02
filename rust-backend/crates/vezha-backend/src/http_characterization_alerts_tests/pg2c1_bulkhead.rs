@@ -141,11 +141,11 @@ async fn writers_that_wait_for_a_lock_on_process_favorites_do_not_delay_the_acce
 }
 
 /// The favourites repository's connections: sixteen callers at once on it open at most TWO (its own pool), whatever the other
-/// repositories do; the cluster directory and the access port together open at most four more, never the favourites' places.
+/// repositories do; the cluster directory and the access port together open at most the directory pool's size more (4 at PG2c-1, 8 since PG2c-1b), never the favourites' places.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_favourites_repository_holds_at_most_two_connections_and_the_others_at_most_four_more()
-{
+async fn the_favourites_repository_holds_at_most_two_connections_and_the_others_at_most_the_directory_pools_size_more()
+ {
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     name_the_repositories_sessions(&mut built);
@@ -183,7 +183,7 @@ async fn the_favourites_repository_holds_at_most_two_connections_and_the_others_
         "the favourites alone: peak {favourites_peak} connections, the bulkhead gives them two"
     );
 
-    // the directory and the access port: a crowd of 24, four at most on top of what the favourites hold
+    // the directory and the access port: a crowd of 24, the directory pool's size at most on top of what the favourites hold
     let held = sessions(&probe).await;
     let mut jobs = Vec::new();
     for i in 0..24 {
@@ -218,8 +218,8 @@ async fn the_favourites_repository_holds_at_most_two_connections_and_the_others_
         "pg2c1 pools: favourites peak {favourites_peak}; held {held}; with the directory and the access port: peak {peak}"
     );
     assert!(
-        peak <= held + 4,
-        "the directory and the access port: {peak} connections with {held} held by the favourites, at most four more"
+        peak <= held + crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
+        "the directory and the access port: {peak} connections with {held} held by the favourites, at most the directory pool's size more"
     );
 }
 

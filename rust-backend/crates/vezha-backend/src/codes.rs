@@ -71,7 +71,7 @@ pub(crate) const ERR_CLUSTER_ACCESS_DENIED: u64 = 0x00020036;
 /// 404: the server (or the server under the path's cluster) does not exist. (`0x00030025`, the
 /// same answer from the in-memory store, went with the store, VEZHA-33 F2.)
 pub(crate) const ERR_SERVER_NOT_FOUND: u64 = 0x00030024;
-/// 500: a membership lookup failed under `LookupFailure::Surface` (VEZHA-125).
+/// 500: a membership lookup failed with a statement that is not the pool's 503 (VEZHA-125; VEZHA-35 PG2c-1b: every gate, not the watchdog alone).
 pub(crate) const ERR_MEMBERSHIP_LOOKUP_FAILED: u64 = 0x00030026;
 /// 501: service start / stop / restart is not implemented by the agent (VEZHA-198); answered at
 /// once, after the role and input gates, instead of a 30 s wait and a 504.

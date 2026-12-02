@@ -30,14 +30,15 @@ fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
     assert_eq!(REPOSITORY_STATEMENT_TIMEOUT, Duration::from_secs(15));
     let url = repository_pool_config("postgres://u@h/d", 10).unwrap();
     assert_eq!(url.statement_timeout, Some(REPOSITORY_STATEMENT_TIMEOUT));
+    // (PG2c-1b: the DIRECTORY pool's connections carry the `lock_timeout` of 2 s in the same `options`, after the statement bound)
     assert_eq!(
         url.dial_string().unwrap(),
-        "postgres://u@h/d?options=-c%20statement_timeout%3D15000"
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000"
     );
     let key_value = repository_pool_config(&dotnet("SSL Mode=Disable"), 10).unwrap();
     let dialled = key_value.dial_string().unwrap();
     assert!(
-        dialled.ends_with(" options='-c statement_timeout=15000'"),
+        dialled.ends_with(" options='-c statement_timeout=15000 -c lock_timeout=2000'"),
         "{dialled}"
     );
     let short = repository_pool_config_with("postgres://u@h/d", 4, Duration::from_secs(1)).unwrap();
@@ -45,7 +46,62 @@ fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
         short
             .dial_string()
             .unwrap()
-            .ends_with("statement_timeout%3D1000")
+            .contains("statement_timeout%3D1000%20")
+    );
+}
+
+/// VEZHA-35 PG2c-1b (PG2c-1 QA F-1, F-2): what the composition root says of the two repository pools, in the one place a test reads it. The
+/// DIRECTORY pool (it only reads, a gate reads on it) has EIGHT connections, a `lock_timeout` of 2 s on every connection and an acquire
+/// bound of 2 s; the FAVOURITES pool (its writes can wait for a lock and set their own `lock_timeout` in their transaction) has two
+/// connections, no `lock_timeout` of its own and the adapter's 5 s acquire bound. A business-api replica therefore holds at most
+/// 10 (in-tree) + 8 + 2 = **20** connections (TESTING.md, `## VEZHA-35 PG2c-1b`; the owner's DEPLOY.md line).
+#[test]
+fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acquire_bound_and_the_favourites_do_not()
+ {
+    use crate::bootstrap::config::{
+        DIRECTORY_ACQUIRE_TIMEOUT, DIRECTORY_LOCK_TIMEOUT, FAVORITES_POOL_MAX_SIZE,
+        REPOSITORY_POOL_MAX_SIZE, favorites_pool_config,
+    };
+    assert_eq!(REPOSITORY_POOL_MAX_SIZE, 8);
+    assert_eq!(FAVORITES_POOL_MAX_SIZE, 2);
+    assert_eq!(DIRECTORY_LOCK_TIMEOUT, Duration::from_secs(2));
+    assert_eq!(DIRECTORY_ACQUIRE_TIMEOUT, Duration::from_secs(2));
+    // the accounting of one business-api replica: the in-tree pool's default (10) and the two repository pools
+    assert_eq!(10 + REPOSITORY_POOL_MAX_SIZE + FAVORITES_POOL_MAX_SIZE, 20);
+
+    let directory = repository_pool_config("postgres://u@h/d", 10).unwrap();
+    assert_eq!(directory.max_size, 8);
+    assert_eq!(directory.lock_timeout, Some(DIRECTORY_LOCK_TIMEOUT));
+    assert_eq!(directory.acquire_timeout, DIRECTORY_ACQUIRE_TIMEOUT);
+    assert_eq!(
+        directory.statement_timeout,
+        Some(REPOSITORY_STATEMENT_TIMEOUT)
+    );
+    // the lock bound ends a wait for a lock BEFORE the statement bound does (else it would never be the class that answers)
+    assert!(DIRECTORY_LOCK_TIMEOUT < REPOSITORY_STATEMENT_TIMEOUT);
+
+    let favorites = favorites_pool_config("postgres://u@h/d", 10).unwrap();
+    assert_eq!(favorites.max_size, 2);
+    assert_eq!(
+        favorites.lock_timeout, None,
+        "the favourites' writes set their own lock_timeout in their transaction"
+    );
+    assert_eq!(favorites.acquire_timeout, Duration::from_secs(5));
+    assert_eq!(
+        favorites.statement_timeout,
+        Some(REPOSITORY_STATEMENT_TIMEOUT)
+    );
+    assert_eq!(
+        favorites.dial_string().unwrap(),
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000",
+        "the favourites' connections carry the statement bound alone"
+    );
+    // `DB_POOL_MAX_SIZE` makes both smaller
+    assert_eq!(
+        repository_pool_config("postgres://u@h/d", 3)
+            .unwrap()
+            .max_size,
+        3
     );
 }
 
@@ -59,6 +115,7 @@ fn a_connection_string_that_sets_options_still_builds_the_pool_without_the_bound
     ] {
         let config = repository_pool_config(raw, 10).expect(raw);
         assert_eq!(config.statement_timeout, None, "{raw}");
+        assert_eq!(config.lock_timeout, None, "{raw}");
         assert_eq!(config.dial_string().unwrap(), raw);
         assert!(open_pg_adapters(raw, 10).is_ok(), "{raw}");
     }

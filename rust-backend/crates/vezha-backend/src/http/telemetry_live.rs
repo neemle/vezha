@@ -354,19 +354,18 @@ pub(crate) const FULL_COMMAND_LINE_MIN_ROLE: &str = "Admin";
 /// [`FULL_COMMAND_LINE_MIN_ROLE`]: `Ok(true)` for an Owner, an Admin, a platform admin and a
 /// grant holder, `Ok(false)` for a Manager, a Viewer and a role the ladder does not know. The
 /// same ladder, platform-admin and grant-holder rules as the container-logs gate
-/// (`verify_server_container_logs_access`), asked through `server_role_allows_with` so that a
+/// (`verify_server_container_logs_access`), asked through `server_role_allows` so that a
 /// caller below the level is not refused but redacted.
 pub(crate) async fn caller_sees_full_command_lines(
     state: &AppState,
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<bool, ApiError> {
-    let (_cluster_id, allowed) = server_role_allows_with(
+    let (_cluster_id, allowed) = server_role_allows(
         state,
         server_id,
         auth,
         cluster_role_rank(FULL_COMMAND_LINE_MIN_ROLE),
-        LookupFailure::Deny,
     )
     .await?;
     Ok(allowed)

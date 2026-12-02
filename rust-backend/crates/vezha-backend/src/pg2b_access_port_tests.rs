@@ -26,11 +26,10 @@ use vezha_domain::access::{OwnerState, cluster_role_rank};
 
 use crate::AppState;
 use crate::http::access::{
-    LookupFailure, caller_may_create_cluster_objects, caller_may_mint_otp,
-    cluster_hidden_from_caller_db, get_caller_cluster_role_db, get_member_role_db,
-    has_cluster_access_db, has_cluster_membership_with, lookup_server_cluster,
-    rank_of_a_caller_with_no_role_last, require_may_modify_cluster_object_db,
-    server_role_rank_with, verify_server_access_with,
+    caller_may_create_cluster_objects, caller_may_mint_otp, cluster_hidden_from_caller_db,
+    get_caller_cluster_role_db, get_member_role_db, has_cluster_access_db, has_cluster_membership,
+    lookup_server_cluster, rank_of_a_caller_with_no_role_last,
+    require_may_modify_cluster_object_db, server_role_rank, verify_server_access,
 };
 use crate::http::auth_support::AuthContext;
 
@@ -791,7 +790,7 @@ async fn the_owner_read_of_a_membership_change_is_a_500_for_a_cluster_that_vanis
 
 const SERVER: Uuid = Uuid::from_u128(0x5E);
 
-/// The ladder of `has_cluster_membership_with`: which reads it makes, in which order, and where it stops. (It was four statements of
+/// The ladder of `has_cluster_membership`: which reads it makes, in which order, and where it stops. (It was four statements of
 /// the request's connection with an undefined-table fallback; it is the port's three methods now, the hidden-owner read and the owner
 /// read being ONE `owner` call.)
 #[tokio::test]
@@ -912,22 +911,21 @@ async fn the_membership_helper_reads_the_owner_then_the_member_row_then_the_gran
         ),
     ];
     for (name, f, is_admin, expected, expected_calls) in cases {
-        for mode in [LookupFailure::Deny, LookupFailure::Surface] {
-            let (answer, calls) = over!(f.clone(), |state| {
-                has_cluster_membership_with(&state, CLUSTER, &caller(is_admin), mode).await
-            });
-            assert_eq!(answer.unwrap(), expected, "{name} ({mode:?})");
-            assert_eq!(calls, expected_calls, "{name} ({mode:?})");
-        }
+        let (answer, calls) = over!(f.clone(), |state| {
+            has_cluster_membership(&state, CLUSTER, &caller(is_admin)).await
+        });
+        assert_eq!(answer.unwrap(), expected, "{name}");
+        assert_eq!(calls, expected_calls, "{name}");
     }
 }
 
-/// A read that FAILS: `Deny` (the request gates, the upgrade of a tunnel) is "no access" and stops reading; `Surface` (the session
-/// watchdog) gives the failure up so that a tick that could not ask is not read as a revocation: the pool's own 503 for a connection
-/// that could not be had, the fixed 500 `ERR_MEMBERSHIP_LOOKUP_FAILED` for a statement that failed. A failed read is never "access".
+/// A read that FAILS stops the ladder at the failure and is the failure of the request (VEZHA-35 PG2c-1b, PG2c-1 QA F-1: the request
+/// gates' `Deny` used to fold it into "no access" and the watchdog's `Surface` gave it up; the one behaviour is the second now): the
+/// pool's own 503 for a connection that could not be had, the fixed 500 `ERR_MEMBERSHIP_LOOKUP_FAILED` for a statement that failed. A
+/// failed read is never "access" and never "no access" (the classes of each gate are pinned by
+/// `a_failed_gate_read_is_the_failure_of_the_request_never_no_access_and_never_access`; this one pins WHICH reads were made).
 #[tokio::test]
-async fn a_failed_membership_read_is_no_access_for_a_gate_and_the_failure_for_the_watchdog_and_never_access()
- {
+async fn a_failed_membership_read_stops_the_reads_at_the_failure_and_is_never_access() {
     let classes: Vec<(RepoError, bool)> = vec![
         (RepoError::Unavailable("pool full".into()), true),
         (RepoError::Overloaded, true),
@@ -965,21 +963,16 @@ async fn a_failed_membership_read_is_no_access_for_a_gate_and_the_failure_for_th
                     vec!["owner", "member_role", "holds_grant"]
                 }
             };
-            let (denied, calls) = over!(f.clone(), |state| {
-                has_cluster_membership_with(&state, CLUSTER, &caller(false), LookupFailure::Deny)
-                    .await
+            let (answer, calls) = over!(f, |state| {
+                has_cluster_membership(&state, CLUSTER, &caller(false)).await
             });
-            assert!(!denied.unwrap(), "{read:?} {error:?} under Deny: no access");
             assert_eq!(
                 calls, expected_reads,
-                "{read:?} {error:?} under Deny stops at the failure"
+                "{read:?} {error:?} stops at the failure"
             );
-            let (surfaced, _) = over!(f, |state| {
-                has_cluster_membership_with(&state, CLUSTER, &caller(false), LookupFailure::Surface)
-                    .await
-            });
-            let refusal =
-                surfaced.expect_err(&format!("{read:?} {error:?} under Surface: the failure"));
+            let refusal = answer.expect_err(&format!(
+                "{read:?} {error:?}: the failure, never a verdict on the caller"
+            ));
             if pool_refusal {
                 assert_eq!(
                     refusal.status,
@@ -1111,7 +1104,7 @@ async fn the_server_lookup_is_the_cluster_of_the_row_or_the_routes_404_and_a_fai
     }
 }
 
-/// PG2b QA F-5 (the plant `unwrap_or(1)` of `server_role_rank_with` survived 72 tests): a caller with NO role ranks LAST, never as an
+/// PG2b QA F-5 (the plant `unwrap_or(1)` of `server_role_rank` survived 72 tests): a caller with NO role ranks LAST, never as an
 /// Owner. Reachable only in the race of F-2 (the member row is there at the membership gate and gone when the role is read), which
 /// this test makes by script: the first `member_role` answers `Viewer`, the next ones nothing.
 #[tokio::test]
@@ -1125,10 +1118,9 @@ async fn a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_
         .unwrap()
         .push_back(Ok(Some("Viewer".into())));
     let state = state_over(script.clone()).await;
-    let (cluster, rank) =
-        server_role_rank_with(&state, SERVER, &caller(false), LookupFailure::Deny)
-            .await
-            .expect("the gate let the caller in");
+    let (cluster, rank) = server_role_rank(&state, SERVER, &caller(false))
+        .await
+        .expect("the gate let the caller in");
     assert_eq!(cluster, CLUSTER);
     assert_eq!(
         rank,
@@ -1156,7 +1148,7 @@ async fn a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_
         f
     });
     let state = state_over(script).await;
-    let (_, rank) = server_role_rank_with(&state, SERVER, &caller(false), LookupFailure::Deny)
+    let (_, rank) = server_role_rank(&state, SERVER, &caller(false))
         .await
         .unwrap();
     assert_eq!(rank, cluster_role_rank("Manager"));
@@ -1164,7 +1156,7 @@ async fn a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_
     // membership
     let script = Script::new(facts(owner_with(OwnerState::Active)));
     let state = state_over(script).await;
-    let refused = verify_server_access_with(&state, SERVER, &caller(false), LookupFailure::Deny)
+    let refused = verify_server_access(&state, SERVER, &caller(false))
         .await
         .expect_err("an outsider");
     assert_eq!(
@@ -1177,7 +1169,7 @@ async fn a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_
     let script = Script::new(facts(owner_with(OwnerState::Active)));
     let state = state_over(script.clone()).await;
     assert_eq!(
-        verify_server_access_with(&state, SERVER, &caller(true), LookupFailure::Deny)
+        verify_server_access(&state, SERVER, &caller(true))
             .await
             .unwrap(),
         CLUSTER
@@ -1189,7 +1181,7 @@ async fn a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_
     );
 }
 
-/// PG2b QA F-5 (the plant `unwrap_or(1)` of `server_role_rank_with` survived 72 tests): a caller the role ladder found NO role for ranks
+/// PG2b QA F-5 (the plant `unwrap_or(1)` of `server_role_rank` survived 72 tests): a caller the role ladder found NO role for ranks
 /// LAST, which no gate admits, never as an Owner. (The race that reaches it, a member row removed between the membership gate and the
 /// role read, is scripted in `a_caller_whose_member_row_vanishes_between_the_gate_and_the_role_ranks_last` once the gate reads through the
 /// port; this pins the rule and its two sister predicates.)
@@ -1283,23 +1275,15 @@ async fn a_failed_gate_read_is_the_failure_of_the_request_never_no_access_and_ne
                     }
                 }
                 let label = format!("{who}, the {read:?} read fails with {error:?}");
-                // the gates that stand on the membership helper, each as the request gates call it (Deny)
+                // the gates that stand on the membership helper
                 let (membership, _) = over!(f.clone(), |state| {
-                    has_cluster_membership_with(
-                        &state,
-                        CLUSTER,
-                        &caller(false),
-                        LookupFailure::Deny,
-                    )
-                    .await
+                    has_cluster_membership(&state, CLUSTER, &caller(false)).await
                 });
                 let (gate, _) = over!(f.clone(), |state| {
-                    verify_server_access_with(&state, SERVER, &caller(false), LookupFailure::Deny)
-                        .await
+                    verify_server_access(&state, SERVER, &caller(false)).await
                 });
                 let (ladder, _) = over!(f.clone(), |state| {
-                    server_role_rank_with(&state, SERVER, &caller(false), LookupFailure::Deny)
-                        .await
+                    server_role_rank(&state, SERVER, &caller(false)).await
                 });
                 let answers = [
                     ("the helper", membership.map(|_| ())),

@@ -1,8 +1,8 @@
-//! VEZHA-35 PG2c-1: the WebSocket differential the PG2b QA handover demands BEFORE the membership helper moves (`has_cluster_membership_with`
+//! VEZHA-35 PG2c-1: the WebSocket differential the PG2b QA handover demands BEFORE the membership helper moves (`has_cluster_membership`
 //! and the server-to-cluster lookups). The PG2b differentials (`qa_pg2b_diff`, the golden) run every route over `Router::oneshot`; a
 //! WebSocket upgrade, the live-telemetry stream and the re-check of an open session (`session_tick`, the watchdog) are not among them,
-//! and they are the callers of the helper being moved (`verify_server_access_with`, `server_role_rank_with`, `has_cluster_membership_with`
-//! under `LookupFailure::Deny` at the upgrade and `Surface` in the tick).
+//! and they are the callers of the helper being moved (`verify_server_access`, `server_role_rank`, `has_cluster_membership`
+//! at the upgrade and in the tick).
 //!
 //! Over the REAL router served on a loopback port, against a real Postgres, with a real WebSocket client, for 9 callers (anonymous,
 //! platform admin, owner, cluster Admin, Manager, Viewer, outsider, blocked, deleted) in 15 situations (the fixture; a server nobody has;

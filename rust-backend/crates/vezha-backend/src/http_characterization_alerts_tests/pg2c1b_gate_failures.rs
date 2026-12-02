@@ -24,7 +24,7 @@ use axum::http::StatusCode;
 
 use super::qa_pg2c1_bulk::{SERIAL, holder, ws_terminal};
 use super::{Built, Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call};
-use crate::http::access::{LookupFailure, has_cluster_membership_with, verify_server_access_with};
+use crate::http::access::{has_cluster_membership, verify_server_access};
 use crate::http::auth_support::AuthContext;
 
 /// The directory pool's sessions on the server that are doing something (a statement waiting for a lock is `active`): the backends of
@@ -101,7 +101,7 @@ async fn a_member_is_not_told_he_has_no_access_when_the_directory_pool_refuses_a
     let state = built.app.state.clone();
     // warm: the member is let in while the pool serves
     assert!(
-        has_cluster_membership_with(&state, cluster, &auth(viewer), LookupFailure::Deny)
+        has_cluster_membership(&state, cluster, &auth(viewer))
             .await
             .expect("the pool serves")
     );
@@ -111,8 +111,7 @@ async fn a_member_is_not_told_he_has_no_access_when_the_directory_pool_refuses_a
     ];
     for (label, user) in [("a member", viewer), ("an outsider", outsider)] {
         let asked = Instant::now();
-        let membership =
-            has_cluster_membership_with(&state, cluster, &auth(user), LookupFailure::Deny).await;
+        let membership = has_cluster_membership(&state, cluster, &auth(user)).await;
         let took = asked.elapsed();
         let refusal = membership.expect_err(&format!(
             "{label}: a refused checkout is no verdict on the caller (Ok(_) here is a gate that answers without a read)"
@@ -122,13 +121,15 @@ async fn a_member_is_not_told_he_has_no_access_when_the_directory_pool_refuses_a
             (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001, Some(5)),
             "{label}: {refusal:?}"
         );
+        // (the bound is the pool's own, 2 s since PG2c-1b, derived here: the refusal waited for a place for that long and the ceiling is
+        // three times it; with the in-tree 5 s bound it would be over)
+        let acquire = crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT;
         assert!(
-            took < Duration::from_secs(5),
-            "{label}: the refusal took {took:?}: the directory pool's acquire bound is shorter than the in-tree 5 s"
+            took >= acquire - Duration::from_millis(100) && took < acquire * 3,
+            "{label}: the refusal took {took:?}: the directory pool's acquire bound is {acquire:?}"
         );
         // the gate of the server routes: the lookup of the server's cluster is the first read and is refused too
-        let gate =
-            verify_server_access_with(&state, server, &auth(user), LookupFailure::Deny).await;
+        let gate = verify_server_access(&state, server, &auth(user)).await;
         let refusal = gate.expect_err(&format!("{label}: the gate"));
         assert_eq!(
             (refusal.status, refusal.code),
@@ -138,13 +139,13 @@ async fn a_member_is_not_told_he_has_no_access_when_the_directory_pool_refuses_a
     }
     drop(held);
     assert!(
-        has_cluster_membership_with(&state, cluster, &auth(viewer), LookupFailure::Deny)
+        has_cluster_membership(&state, cluster, &auth(viewer))
             .await
             .expect("the pool serves again"),
         "the member is let in again once the connections are back"
     );
     assert!(
-        !has_cluster_membership_with(&state, cluster, &auth(outsider), LookupFailure::Deny)
+        !has_cluster_membership(&state, cluster, &auth(outsider))
             .await
             .expect("the pool serves again"),
         "an outsider is still refused"
@@ -182,8 +183,7 @@ async fn a_lock_on_the_member_rows_is_a_503_for_a_member_never_no_access() {
     // the helper, for a member and for an outsider
     for (label, user) in [("a member", viewer), ("an outsider", outsider)] {
         let asked = Instant::now();
-        let membership =
-            has_cluster_membership_with(&state, cluster, &auth(user), LookupFailure::Deny).await;
+        let membership = has_cluster_membership(&state, cluster, &auth(user)).await;
         let took = asked.elapsed();
         let refusal = membership.expect_err(&format!(
             "{label}: a read that waits behind a lock is no verdict on the caller"
@@ -230,9 +230,42 @@ async fn a_lock_on_the_member_rows_is_a_503_for_a_member_never_no_access() {
         "the terminal's upgrade: the member's 403 'No access to this server' would be the folded failure (after {took:?})"
     );
     assert!(took < bound, "{took:?}");
+    // the favourites (a Viewer: the owner is decided by the owner read alone and never reads the member rows): the ROUTE needs the access
+    // check of the directory pool, so it is the 503 within the same bound (F-7 of the QA: it
+    // waited 9.4 s, until the lock bound did not exist), while the favourites REPOSITORY, on its own pool, answers at once: the
+    // isolation is the repository's and the route is as slow as every other route that reads the member rows, by design
+    let asked = Instant::now();
+    let listed = call(
+        &built,
+        Some(Who::Viewer),
+        "GET",
+        "/api/clusters/{cluster_id}/process-favorites",
+        None,
+    )
+    .await;
+    let took = asked.elapsed();
+    assert_eq!(
+        (listed.status, listed.header("retry-after")),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("5")),
+        "the favourites route (its access check reads the member rows): {} after {took:?}",
+        listed.text()
+    );
+    assert!(took < bound, "{took:?}");
+    let asked = Instant::now();
+    state
+        .ports
+        .favorites
+        .list(cluster)
+        .await
+        .expect("the favourites repository is on a pool of its own: the lock on the member rows is not its lock");
+    assert!(
+        asked.elapsed() < Duration::from_secs(1),
+        "the favourites repository answered after {:?}",
+        asked.elapsed()
+    );
     lock.batch_execute("ROLLBACK").await.expect("release");
     assert!(
-        has_cluster_membership_with(&state, cluster, &auth(viewer), LookupFailure::Deny)
+        has_cluster_membership(&state, cluster, &auth(viewer))
             .await
             .expect("served once the lock is gone"),
         "the member is let in once the lock is gone"
@@ -326,7 +359,10 @@ async fn a_directory_pool_of_one_connection_serves_every_gate_so_no_gate_nests_a
         ("GET", "/api/clusters/{cluster_id}/servers".to_string()),
         ("GET", "/api/clusters/{cluster_id}/stats".to_string()),
         ("GET", "/api/clusters/{cluster_id}/audit".to_string()),
-        ("GET", "/api/clusters/{cluster_id}/process-favorites".to_string()),
+        (
+            "GET",
+            "/api/clusters/{cluster_id}/process-favorites".to_string(),
+        ),
         ("GET", base.to_string()),
         ("GET", format!("{base}/services")),
         ("GET", format!("{base}/docker/containers")),

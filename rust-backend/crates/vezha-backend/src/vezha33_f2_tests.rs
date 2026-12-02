@@ -268,24 +268,14 @@ async fn db_role_server_and_owner_changes_in_sql_are_seen_by_the_very_next_gate_
         ))
         .await;
     assert!(
-        !has_cluster_membership_with(
-            state,
-            other,
-            &caller(world.fixture.owner.id),
-            LookupFailure::Deny
-        )
-        .await
-        .unwrap()
+        !has_cluster_membership(state, other, &caller(world.fixture.owner.id))
+            .await
+            .unwrap()
     );
     assert!(
-        has_cluster_membership_with(
-            state,
-            other,
-            &caller(world.fixture.viewer.id),
-            LookupFailure::Deny
-        )
-        .await
-        .unwrap()
+        has_cluster_membership(state, other, &caller(world.fixture.viewer.id))
+            .await
+            .unwrap()
     );
     // the server deleted: the lookup is the unknown-server 404
     world
@@ -300,15 +290,52 @@ async fn db_role_server_and_owner_changes_in_sql_are_seen_by_the_very_next_gate_
     );
 }
 
-/// 2000 gate calls at once on the pool of a test (4 connections): every one is answered, with the
-/// answer of its caller, none is refused for the pool (the acquire wait covers the crowd) and
-/// none is slow enough to be starved; a connection is held for one small lookup only.
+/// The state of `world` with its repositories on pools built by the composition root's own configuration (`repository_pool_config_with`,
+/// the production lock bound and statement bound), for an in-tree pool of `business_pool_size`, and the DIRECTORY pool's acquire bound
+/// set to `acquire`. The production bound is 2 s (VEZHA-35 PG2c-1b); the crowd test below is about the ANSWERS of a crowd, so it asks
+/// for a bound that covers the crowd, and the refusals at the production bound are the business of `db_a_crowd_at_the_production_bounds_..`.
+fn state_with_directory_acquire(
+    world: &World,
+    business_pool_size: usize,
+    acquire: StdDuration,
+) -> Arc<AppState> {
+    let url = world.app.db.as_ref().expect("a database").url();
+    let mut directory = crate::bootstrap::config::repository_pool_config_with(
+        url,
+        business_pool_size,
+        crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT,
+    )
+    .expect("the directory pool's configuration");
+    directory.acquire_timeout = acquire;
+    let favorites = crate::bootstrap::config::favorites_pool_config(url, business_pool_size)
+        .expect("the favourites pool's configuration");
+    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
+        .expect("the repositories");
+    let mut state = (*world.app.state).clone();
+    state.ports = Arc::new(vezha_application::Ports {
+        favorites: Arc::new(repositories.favorites.clone()),
+        clusters: Arc::new(repositories.clusters.clone()),
+        cluster_access: Arc::new(repositories.access.clone()),
+        ..(*state.ports).clone()
+    });
+    Arc::new(state)
+}
+
+/// 2000 gate calls at once on a directory pool of four connections: every one is answered, with the answer of its caller, none is
+/// refused for the pool (the acquire bound of this pool is the crowd's, 300 s: with the production bound of 2 s a crowd this size at a
+/// host load refuses a part of itself with the pool's 503, which `db_a_crowd_at_the_production_bounds_...` pins) and none is slow enough
+/// to be starved; a connection is held for one small lookup only.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_two_thousand_gate_calls_on_a_pool_of_four_are_all_answered_correctly() {
     let world = World::new().await;
-    let state = world.state();
-    assert_eq!(state.business_db.stats().max_size, 4, "the pool of a test");
+    assert_eq!(
+        world.state().business_db.stats().max_size,
+        4,
+        "the pool of a test"
+    );
+    let state_arc = state_with_directory_acquire(&world, 4, StdDuration::from_secs(300));
+    let state = &*state_arc;
     let (cluster, server) = (world.fixture.cluster_id, world.server);
     let f = &world.fixture;
     let started = Instant::now();
@@ -319,29 +346,14 @@ async fn db_two_thousand_gate_calls_on_a_pool_of_four_are_all_answered_correctly
                 0 => lookup_server_cluster(state, server, None)
                     .await
                     .map(|c| c == cluster),
-                1 => {
-                    server_role_rank_with(state, server, &caller(f.manager.id), LookupFailure::Deny)
-                        .await
-                        .map(|(c, rank)| c == cluster && rank == cluster_role_rank("Manager"))
-                }
-                2 => has_cluster_membership_with(
-                    state,
-                    cluster,
-                    &caller(f.outsider.id),
-                    LookupFailure::Deny,
-                )
-                .await
-                .map(|member| !member),
-                3 => {
-                    has_cluster_membership_with(
-                        state,
-                        cluster,
-                        &caller(f.viewer.id),
-                        LookupFailure::Deny,
-                    )
+                1 => server_role_rank(state, server, &caller(f.manager.id))
                     .await
-                }
-                _ => server_role_rank_with(state, server, &caller(f.owner.id), LookupFailure::Deny)
+                    .map(|(c, rank)| c == cluster && rank == cluster_role_rank("Manager")),
+                2 => has_cluster_membership(state, cluster, &caller(f.outsider.id))
+                    .await
+                    .map(|member| !member),
+                3 => has_cluster_membership(state, cluster, &caller(f.viewer.id)).await,
+                _ => server_role_rank(state, server, &caller(f.owner.id))
                     .await
                     .map(|(c, rank)| c == cluster && rank == cluster_role_rank("Owner")),
             }
@@ -364,4 +376,81 @@ async fn db_two_thousand_gate_calls_on_a_pool_of_four_are_all_answered_correctly
         stats.in_use, 0,
         "every connection was given back: {stats:?}"
     );
+}
+
+/// VEZHA-35 PG2c-1b (PG2c-1 QA F-1 / F-8): the same crowd at the PRODUCTION acquire bound of the directory pool (2 s), on pools of 4 and
+/// of 8. How many calls a crowd of 2000 refuses depends on the host's load and is not asserted (it is MEASURED: `qa_pg2c1_bulk`,
+/// `## VEZHA-35 PG2c-1b`); what is asserted holds at any load: **no answer is wrong, and every refusal is the pool's 503 `0x00090001`**. A
+/// member is never denied (the refusal of a checkout used to be "no access" for the membership helper: F-1), an outsider is never
+/// admitted, a lookup is the right cluster or the 503, and a refusal is the whole of the failure: the 2000 calls all end.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn db_a_crowd_at_the_production_bounds_is_answered_correctly_or_refused_with_a_503_never_wrong()
+ {
+    let world = World::new().await;
+    let (cluster, server) = (world.fixture.cluster_id, world.server);
+    let f = &world.fixture;
+    for size in [4usize, 8] {
+        let state_arc = state_with_directory_acquire(
+            &world,
+            size,
+            crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT,
+        );
+        let state = &*state_arc;
+        let started = Instant::now();
+        let answers = tokio::time::timeout(
+            StdDuration::from_secs(300),
+            join_all((0..2000usize).map(|n| async move {
+                // (what it was, the answer: Ok(true) = the right one, Ok(false) = a wrong one, Err = the failure)
+                match n % 4 {
+                    0 => (
+                        "lookup",
+                        lookup_server_cluster(state, server, None)
+                            .await
+                            .map(|c| c == cluster),
+                    ),
+                    1 => (
+                        "member",
+                        has_cluster_membership(state, cluster, &caller(f.viewer.id)).await,
+                    ),
+                    2 => (
+                        "outsider",
+                        has_cluster_membership(state, cluster, &caller(f.outsider.id))
+                            .await
+                            .map(|admitted| !admitted),
+                    ),
+                    _ => (
+                        "manager ladder",
+                        server_role_rank(state, server, &caller(f.manager.id))
+                            .await
+                            .map(|(c, rank)| c == cluster && rank == cluster_role_rank("Manager")),
+                    ),
+                }
+            })),
+        )
+        .await
+        .expect("every call of the crowd ends");
+        let mut right = 0;
+        let mut refused = 0;
+        for (what, answer) in &answers {
+            match answer {
+                Ok(true) => right += 1,
+                Ok(false) => panic!("pool {size}: a WRONG answer to a {what} call"),
+                Err(error) => {
+                    assert_eq!(
+                        (error.status, error.code),
+                        (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001),
+                        "pool {size}: a {what} call failed with something other than the pool's refusal"
+                    );
+                    refused += 1;
+                }
+            }
+        }
+        eprintln!(
+            "pg2c1b crowd of 2000 at the production acquire bound, directory pool {size}: {right} right, {refused} refused with the 503, in {:?}",
+            started.elapsed()
+        );
+        assert_eq!(right + refused, 2000);
+        assert!(right > 0, "pool {size}: not one call was served");
+    }
 }

@@ -225,13 +225,9 @@ async fn db_qa_the_grants_arm_is_seen_by_the_very_next_gate_call() {
     let outsider = caller(world.fixture.outsider.id);
     let viewer = caller(world.fixture.viewer.id);
     let member = |who: AuthContext| async move {
-        has_cluster_membership_with(state, cluster, &who, LookupFailure::Deny)
-            .await
-            .unwrap()
+        has_cluster_membership(state, cluster, &who).await.unwrap()
     };
-    let rank = |who: AuthContext| async move {
-        server_role_rank_with(state, server, &who, LookupFailure::Deny).await
-    };
+    let rank = |who: AuthContext| async move { server_role_rank(state, server, &who).await };
 
     // no grants table: the fallback arm
     assert!(!member(outsider.clone()).await);
@@ -304,7 +300,8 @@ fn pct(sorted: &[StdDur], n: usize) -> StdDur {
 /// the identity provider (the role change of a platform admin, held at the provider's token call;
 /// it holds no connection). Phase 1 is a realistic crowd (40 in flight): all answered, rightly,
 /// none refused. Phase 2 is the burst (all at once): on a loaded host the queue may outlast the
-/// bound, so refusals are allowed, but only the pool's own 503 or the gate's fail-closed 403, never
+/// bound, so refusals are allowed, but only the pool's own 503 (VEZHA-35 PG2c-1b: the gate's former fail-closed 403 for a member whose
+/// lookup the pool refused is a WRONG answer now, not an allowed refusal: F-1), never
 /// a wrong positive or another error; every connection is back at the end and the pool serves
 /// again. No time is asserted; the numbers are printed (`QA_F2_STARVATION`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -399,7 +396,7 @@ async fn db_qa_gates_at_the_production_pool_size_are_not_starved_by_a_crowd_and_
     let steady = run_phase(&app, &ids, Some(40)).await;
     // phase 2: the burst (2000 + 200 at once, nothing limits the queue) while the call to the
     // identity provider is still parked: on a loaded host the queue can outlast the 5 s bound, and
-    // then the refusal must be the pool's own (a 503, or the gate's fail-closed 403): never a wrong
+    // then the refusal must be the pool's own (a 503; a 403 for a member is a wrong answer since PG2c-1b): never a wrong
     // positive, never another error
     let burst = run_phase(&app, &ids, None).await;
     let after = app.state.business_db.stats();
@@ -413,13 +410,8 @@ async fn db_qa_gates_at_the_production_pool_size_are_not_starved_by_a_crowd_and_
         app.state.business_db.open_connections(),
     );
     assert_eq!(
-        (
-            steady.wrong,
-            steady.refused_503,
-            steady.refused_deny,
-            steady.req_not_ok
-        ),
-        (0, 0, 0, 0),
+        (steady.wrong, steady.refused_503, steady.req_not_ok),
+        (0, 0, 0),
         "the steady crowd: {}",
         steady.summary()
     );
@@ -468,11 +460,14 @@ struct Phase {
     wrong: usize,
     /// the pool's own refusal (503 `0x00090001`) of a gate call
     refused_503: usize,
-    /// the gate's fail-closed answer (no access) where a member asked
-    refused_deny: usize,
     req_not_ok: usize,
-    /// a request that failed with neither the pool's 503 nor the gate's fail-closed 403
+    /// a request that failed otherwise than with a pool's own 503: the directory pool's `0x00090001` or the IN-TREE pool's refusal of the
+    /// account-status read, `0x00010028` (the burst of 2200 holds the in-tree pool of ten for seconds, and a request that waited longer than
+    /// its 5 s bound for the status read is refused by THAT pool: the hosted run of 2026-12-02 on 4 vCPUs met 4 of them; both are the retry-able
+    /// 503 of a busy pool, and neither is a verdict on the caller)
     req_other: usize,
+    /// the first three requests counted in `req_other`, status and text, so that a failure says what it was
+    req_other_samples: Vec<String>,
     wall: StdDur,
 }
 
@@ -482,18 +477,18 @@ impl Phase {
         g.sort();
         r.sort();
         format!(
-            "gate p50={:?} p99={:?} max={:?} wrong={} refused_503={} refused_deny={}; req p50={:?} p99={:?} max={:?} not_ok={} other={}; wall={:?}",
+            "gate p50={:?} p99={:?} max={:?} wrong={} refused_503={}; req p50={:?} p99={:?} max={:?} not_ok={} other={} {:?}; wall={:?}",
             pct(&g, 50),
             pct(&g, 99),
             g.last().unwrap(),
             self.wrong,
             self.refused_503,
-            self.refused_deny,
             pct(&r, 50),
             pct(&r, 99),
             r.last().unwrap(),
             self.req_not_ok,
             self.req_other,
+            self.req_other_samples,
             self.wall,
         )
     }
@@ -512,12 +507,12 @@ async fn run_phase(app: &Arc<TestApp>, ids: &Ids, cap: Option<usize>) -> Phase {
             let t = std::time::Instant::now();
             let (cluster, server) = (ids.cluster, ids.server);
             let pool_503 = |e: &ApiError| e.code == 0x0009_0001;
-            let deny_403 = |e: &ApiError| e.code == 0x0003_0022;
-            // (right, refused by the pool, refused by the fail-closed gate)
-            let verdict: (bool, bool, bool) = match n % 5 {
+            // (right, refused by the pool): anything else is wrong. A member told "no access" (`Ok(false)`, or the 403 of the gate) is
+            // WRONG since PG2c-1b (PG2c-1 QA F-1: it was the allowed "fail-closed" refusal of a lookup the pool refused)
+            let verdict: (bool, bool) = match n % 5 {
                 0 => match lookup_server_cluster(&state, server, None).await {
-                    Ok(c) => (c == cluster, false, false),
-                    Err(e) => (false, pool_503(&e), false),
+                    Ok(c) => (c == cluster, false),
+                    Err(e) => (false, pool_503(&e)),
                 },
                 1 | 4 => {
                     let (who, rank) = if n % 5 == 1 {
@@ -525,37 +520,19 @@ async fn run_phase(app: &Arc<TestApp>, ids: &Ids, cap: Option<usize>) -> Phase {
                     } else {
                         (ids.owner, cluster_role_rank("Owner"))
                     };
-                    match server_role_rank_with(&state, server, &caller(who), LookupFailure::Deny)
-                        .await
-                    {
-                        Ok((c, r)) => (c == cluster && r == rank, false, false),
-                        Err(e) => (false, pool_503(&e), deny_403(&e)),
+                    match server_role_rank(&state, server, &caller(who)).await {
+                        Ok((c, r)) => (c == cluster && r == rank, false),
+                        Err(e) => (false, pool_503(&e)),
                     }
                 }
-                2 => match has_cluster_membership_with(
-                    &state,
-                    cluster,
-                    &caller(ids.outsider),
-                    LookupFailure::Deny,
-                )
-                .await
-                {
+                2 => match has_cluster_membership(&state, cluster, &caller(ids.outsider)).await {
                     // an outsider is never a member: `true` is the wrong positive
-                    Ok(member) => (!member, false, false),
-                    Err(e) => (false, pool_503(&e), false),
+                    Ok(member) => (!member, false),
+                    Err(e) => (false, pool_503(&e)),
                 },
-                _ => match has_cluster_membership_with(
-                    &state,
-                    cluster,
-                    &caller(ids.viewer),
-                    LookupFailure::Deny,
-                )
-                .await
-                {
-                    Ok(true) => (true, false, false),
-                    // the fail-closed answer of a member whose lookup the pool refused
-                    Ok(false) => (false, false, true),
-                    Err(e) => (false, pool_503(&e), false),
+                _ => match has_cluster_membership(&state, cluster, &caller(ids.viewer)).await {
+                    Ok(member) => (member, false),
+                    Err(e) => (false, pool_503(&e)),
                 },
             };
             (verdict, t.elapsed())
@@ -587,13 +564,12 @@ async fn run_phase(app: &Arc<TestApp>, ids: &Ids, cap: Option<usize>) -> Phase {
     }
     let mut phase = Phase::default();
     for task in gate_tasks {
-        let ((right, pool, deny), took) = task.await.unwrap();
+        let ((right, pool), took) = task.await.unwrap();
         phase.gate_times.push(took);
-        match (right, pool, deny) {
-            (true, _, _) => {}
-            (false, true, _) => phase.refused_503 += 1,
-            (false, false, true) => phase.refused_deny += 1,
-            (false, false, false) => phase.wrong += 1,
+        match (right, pool) {
+            (true, _) => {}
+            (false, true) => phase.refused_503 += 1,
+            (false, false) => phase.wrong += 1,
         }
     }
     for task in request_tasks {
@@ -601,8 +577,14 @@ async fn run_phase(app: &Arc<TestApp>, ids: &Ids, cap: Option<usize>) -> Phase {
         phase.req_times.push(took);
         if status != StatusCode::OK {
             phase.req_not_ok += 1;
-            if !(text.contains("0x00090001") || text.contains("0x00030022")) {
+            if !(text.contains("0x00090001") || text.contains("0x00010028")) {
                 phase.req_other += 1;
+                if phase.req_other_samples.len() < 3 {
+                    phase.req_other_samples.push(format!(
+                        "{status} {}",
+                        text.chars().take(160).collect::<String>()
+                    ));
+                }
             }
         }
     }
@@ -612,12 +594,13 @@ async fn run_phase(app: &Arc<TestApp>, ids: &Ids, cap: Option<usize>) -> Phase {
 
 /// The membership query itself fails (here: a `cluster_access_grants` that exists without the column
 /// the query reads, an error that is NOT "table does not exist", so the fallback arm is not taken):
-/// under `Deny` nobody is let in (fail closed, members included), under `Surface` the answer is the
-/// 500 `ERR_MEMBERSHIP_LOOKUP_FAILED`. A planted `Err(..) => true` on this arm survived the dev's
-/// tests (QA mutation M9).
+/// the 500 `ERR_MEMBERSHIP_LOOKUP_FAILED` for the caller who reaches it (an outsider): NOT "no access" (VEZHA-35 PG2c-1b, PG2c-1 QA F-1:
+/// the request gates used to read a failed lookup as "no access", `LookupFailure::Deny`, and told a member so when the pool was busy; the
+/// failure is the failure of the request for every gate now, and the answer says nothing about who the caller is). A planted
+/// `Err(..) => true` on this arm survived the dev's tests (QA mutation M9); a planted `Err(..) => false` is red here too.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn db_qa_a_failing_membership_query_is_no_access_under_deny_and_a_500_under_surface() {
+async fn db_qa_a_failing_membership_query_is_a_500_for_an_outsider_and_never_reaches_a_member() {
     let world = World::new().await;
     let state = world.state();
     let cluster = world.fixture.cluster_id;
@@ -625,49 +608,32 @@ async fn db_qa_a_failing_membership_query_is_no_access_under_deny_and_a_500_unde
         .run("CREATE TABLE cluster_access_grants (cluster_id UUID NOT NULL)")
         .await;
     // VEZHA-35 PG2c-1: the member row and the grant are two reads of the access port now (`member_role`, then `holds_grant`), not one
-    // `UNION ALL` statement. An outsider reaches the failing read and keeps the old answer (no access under Deny, the 500 under
-    // Surface: a planted `Err(..) => true` on this arm is still red). A MEMBER is found by the first read and never reaches the
-    // grant, so a malformed legacy table no longer takes a legitimate member's access away (the whole statement used to fail for
-    // him): the one behaviour difference of the move on this path, pinned here (TESTING.md, PG2c-1 section 6, D2).
-    for (who, label) in [(world.fixture.outsider.id, "an outsider")] {
-        let denied = has_cluster_membership_with(state, cluster, &caller(who), LookupFailure::Deny)
+    // `UNION ALL` statement. An outsider reaches the failing read and gets the 500 (PG2c-1b: for every gate; it was "no access" under
+    // the request gates' `Deny`). A MEMBER is found by the first read and never reaches the grant, so a malformed legacy table no
+    // longer takes a legitimate member's access away (the whole statement used to fail for him): the one behaviour difference of the
+    // move on this path, pinned here (TESTING.md, PG2c-1 section 6, D2).
+    let surfaced = has_cluster_membership(state, cluster, &caller(world.fixture.outsider.id))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (surfaced.status, surfaced.code),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            codes::ERR_MEMBERSHIP_LOOKUP_FAILED
+        ),
+        "an outsider reaches the failing read: the 500, never a verdict"
+    );
+    assert!(
+        has_cluster_membership(state, cluster, &caller(world.fixture.viewer.id))
             .await
-            .unwrap();
-        assert!(
-            !denied,
-            "{label}: a failing membership query is no access under Deny"
-        );
-        let surfaced =
-            has_cluster_membership_with(state, cluster, &caller(who), LookupFailure::Surface)
-                .await
-                .unwrap_err();
-        assert_eq!(
-            (surfaced.status, surfaced.code),
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                codes::ERR_MEMBERSHIP_LOOKUP_FAILED
-            ),
-            "{label}: Surface"
-        );
-    }
-    for mode in [LookupFailure::Deny, LookupFailure::Surface] {
-        assert!(
-            has_cluster_membership_with(state, cluster, &caller(world.fixture.viewer.id), mode)
-                .await
-                .unwrap(),
-            "a member is found by the member row and never reaches the grant that fails ({mode:?})"
-        );
-    }
+            .unwrap(),
+        "a member is found by the member row and never reaches the grant that fails"
+    );
     // the owner never reaches that query: still a member
     assert!(
-        has_cluster_membership_with(
-            state,
-            cluster,
-            &caller(world.fixture.owner.id),
-            LookupFailure::Deny
-        )
-        .await
-        .unwrap()
+        has_cluster_membership(state, cluster, &caller(world.fixture.owner.id))
+            .await
+            .unwrap()
     );
 }
 
@@ -720,9 +686,11 @@ async fn db_qa_no_gated_route_needs_a_second_connection_while_it_holds_one() {
     ];
     let mut nested = Vec::new();
     // (caller, may legitimately be refused with 0x00030022): an outsider is refused with that code
-    // by design; for a member it is the fail-closed answer of the membership gate
-    // (`LookupFailure::Deny`) to a pool that could not give a connection, i.e. the signature of a
-    // nested checkout inside a Deny gate, which `0x00090001` alone does not show (TL finding 4).
+    // by design; for a member it was the fail-closed answer of the membership gate (the former
+    // `LookupFailure::Deny`) to a pool that could not give a connection, i.e. the signature of a
+    // nested checkout inside a Deny gate, which `0x00090001` alone did not show (TL finding 4). Since
+    // PG2c-1b a refused read is the pool's 503 from every gate, so the 503 alone shows it; the 403
+    // check stays: a member told "no access" is wrong for any reason.
     for (who, refused_by_design) in [
         (&fixture.owner, false),
         (&fixture.cluster_admin, false),

@@ -113,3 +113,61 @@ fn the_favourites_have_a_pool_of_their_own_and_the_reads_of_the_routes_are_not_o
         "lazy and connect build the directory pool from `directory` and the favourites pool from `favorites`"
     );
 }
+
+/// VEZHA-35 PG2c-1b, ONE CHECKOUT PER CALL (PG2c-1 QA F-1: every gate of the platform reads on the directory pool, so a repository that
+/// held a connection while it asked for another could deadlock a busy pool against itself, and the pool is sized on the arithmetic of
+/// one connection per call at a time). Every port method of the three repositories takes ONE connection (`checkout(&self.pool)`, once,
+/// ended by `finish(`), and the helpers that run on a connection (`conn: &mut Conn`) never ask the pool for one: no `checkout(`, `get(`,
+/// `get_as(` or `self.pool` in them. The behaviour is pinned on a real database (`access_contract`: a pool of ONE connection serves
+/// every call of the port, one after the other and thirty-two at once); this is the shape it stands on (plain tier: reads the sources).
+#[test]
+fn a_port_method_takes_one_connection_and_the_helpers_on_a_connection_never_ask_for_another() {
+    let mut port_methods = 0;
+    let mut helpers = 0;
+    for file in REPOSITORIES {
+        let source = production_source(file);
+        // the functions of the file: from one `async fn ` to the next
+        for chunk in source.split("async fn ").skip(1) {
+            let name: String = chunk
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let signature_end = chunk.find('{').unwrap_or(chunk.len());
+            let signature = &chunk[..signature_end];
+            if signature.contains("&self") {
+                port_methods += 1;
+                assert_eq!(
+                    chunk.matches("checkout(&self.pool)").count(),
+                    1,
+                    "src/{file}: the port method `{name}` takes its connection ONCE"
+                );
+                assert_eq!(
+                    chunk.matches("finish(conn").count(),
+                    1,
+                    "src/{file}: the port method `{name}` ends its call (and gives the connection back) once"
+                );
+                for forbidden in ["get_as(", "pool.get(", "PgPool::"] {
+                    assert!(
+                        !chunk.contains(forbidden),
+                        "src/{file}: the port method `{name}` names `{forbidden}`: it asks the pool for a connection by hand"
+                    );
+                }
+            } else if signature.contains("&mut Conn") {
+                helpers += 1;
+                for forbidden in ["checkout(", "get_as(", "pool.get(", "self.pool", "PgPool"] {
+                    assert!(
+                        !chunk.contains(forbidden),
+                        "src/{file}: `{name}` runs on a connection it was given and names `{forbidden}`: a second checkout while one is held"
+                    );
+                }
+            }
+        }
+    }
+    // the four of the access port, the one of the directory and the four of the favourites (create, delete, list and the one that
+    // reads the row): a method that is added is a method whose shape is checked, so the count is pinned too
+    assert!(
+        port_methods >= 9,
+        "{port_methods} port methods scanned (the repositories have at least 9)"
+    );
+    assert!(helpers >= 8, "{helpers} helpers scanned");
+}
