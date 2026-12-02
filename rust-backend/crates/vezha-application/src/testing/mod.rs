@@ -46,7 +46,7 @@ pub use contract::{
 pub use contract_channel_repo::{
     CANARY_TOKEN, CANARY_TOKEN_2, CANARY_URL, ChannelAuditEntry, ChannelFixture, KIND_OPEN,
     KIND_VAULT, RawChannel, contract_registry, port_contract_channel_repo,
-    port_contract_delivery_log,
+    port_contract_delivery_log, port_contract_delivery_log_cluster, port_contract_last_delivery,
 };
 pub use contract_cluster_access::{AccessFixture, port_contract_cluster_access};
 pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};

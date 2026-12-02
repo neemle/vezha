@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod channel_catalog;
 pub mod channel_repo;
 pub mod channels;
 pub mod clock;
@@ -39,19 +40,23 @@ pub mod subjects;
 mod unwired;
 
 pub use cache::{CacheError, CacheStore, NonceClaim};
+pub use channel_catalog::{
+    Bounds, CHANNEL_CATALOG_VERSION, CatalogLimits, ChannelCatalog, FieldInput, FieldSpec, KindSpec,
+};
 pub use channel_repo::{
     ChannelCreateOutcome, ChannelRepo, ChannelScope, ChannelStoreError, ChannelUpdate,
     ChannelUpdateOutcome, MinSeverity, NewChannel, OpenChannel, REDACTED_SECRET, RetryPolicy,
     StoredChannel,
 };
 pub use channels::{
-    ChannelService, ChannelServiceError, ChannelView, CreateChannel, GiveUp, RetryDecision,
-    SendOutcome, SendReport, SendThrough, SkipReason, TestSend, TestSendReport, UpdateChannel,
+    ChannelService, ChannelServiceError, ChannelView, ChannelWithLastDelivery, CreateChannel,
+    GiveUp, LastDelivery, RetryDecision, SendOutcome, SendReport, SendThrough, SkipReason,
+    TestSend, TestSendReport, UpdateChannel,
 };
 pub use clock::Clock;
 pub use cluster_access::{ClusterAccess, ClusterOwner};
 pub use clusters::ClusterDirectory;
-pub use delivery_log::{DeliveryLog, DeliveryOrigin, DeliveryRecord, NewDelivery};
+pub use delivery_log::{DeliveryLog, DeliveryOrigin, DeliveryRecord, LogCursor, NewDelivery};
 pub use error::NotWired;
 pub use event_bus::{BusError, BusMessage, EventBus, Subscription};
 pub use favorites::{
@@ -93,6 +98,8 @@ mod channel_repo_tests;
 mod channels_qa_tests;
 #[cfg(test)]
 mod channels_s7b2_tests;
+#[cfg(test)]
+mod channels_s7d1_tests;
 #[cfg(test)]
 mod channels_tests;
 #[cfg(test)]
