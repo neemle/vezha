@@ -369,6 +369,14 @@ impl TunnelWatch for RelayWatch {
     }
 }
 
+/// A subscribe to the session's `tunnel-out` subjects that has been started and has not answered yet.
+type SubscribeInFlight = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<BusSubscription, vezha_application::BusError>>
+            + Send,
+    >,
+>;
+
 struct RelayRx {
     shared: Arc<Shared>,
     gate: Arc<dyn TunnelOutGate>,
@@ -381,6 +389,8 @@ struct RelayRx {
     /// A subscription to take again: when, and whether the silence asked for it (a failure then ends the tunnel at once; after the
     /// subscription ended, the next attempt goes on).
     resubscribe: Option<(Instant, bool)>,
+    /// The subscribe of that attempt while it is in flight (kept so that a dropped `recv` does not lose it).
+    pending: Option<SubscribeInFlight>,
     end: Option<TunnelEnd>,
 }
 
@@ -397,6 +407,7 @@ impl RelayRx {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.resubscribe = None;
+        self.pending = None;
         end
     }
 
@@ -421,10 +432,18 @@ impl TunnelRx for RelayRx {
             // a subscription is being taken again: wait out the backoff, then subscribe (the wait is kept, so a dropped call resumes it)
             if let Some((at, from_silence)) = self.resubscribe {
                 tokio::time::sleep_until(at).await;
+                // the subscribe is started ONCE and kept in the struct (VEZHA-36 O5c QA, F-3): a call dropped while it is in flight (the consumer's
+                // `select!` took another arm) goes on from the same point; before, the attempt was spent by the drop (the pending wait was cleared
+                // before the await) and, after a silence, the tunnel had no subscription at all until the next check, five seconds later
+                let pending = self.pending.get_or_insert_with(|| {
+                    let bus = self.shared.bus.clone();
+                    let session = self.shared.session.clone();
+                    Box::pin(async move { nats_calls::subscribe_tunnel_out(&*bus, &session).await })
+                });
+                let result = pending.await;
+                self.pending = None;
                 self.resubscribe = None;
-                match nats_calls::subscribe_tunnel_out(&*self.shared.bus, &self.shared.session)
-                    .await
-                {
+                match result {
                     Ok(sub) => {
                         self.sub = Some(sub);
                         self.last_rx_at = Instant::now();
@@ -605,6 +624,7 @@ pub(super) async fn open(
             refresh,
             attempts: 0,
             resubscribe: None,
+            pending: None,
             end: None,
         }),
         watch: Arc::new(RelayWatch { shared }),
