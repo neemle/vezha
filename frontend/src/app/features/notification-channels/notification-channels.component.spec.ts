@@ -452,6 +452,19 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       const text = String(message.error.mock.lastCall![0]);
       expect(text).toContain('only the channels they created');
       expect(text).not.toContain(CANARY);
+      // S7c QA F-4: a failed ACTION is not the list's failure: no red list banner with a "reload" that stays up
+      expect(q('channels-error')).toBeNull();
+    });
+
+    it('the name sits in a bidi isolate, so a right-to-left override in it cannot reorder the rest of the question (S7c QA)', async () => {
+      const spoof = apiChannel('slack', { id: 'c-rlo', displayName: 'evil‮ txt.exe' });
+      await boot(OWNER, [spoof]);
+      (inRow('c-rlo', 'channel-delete') as HTMLButtonElement).click();
+      const html = String(confirmOptions().nzContent);
+      expect(html).toContain('<bdi>');
+      expect(html).toContain('</bdi>');
+      expect(html.indexOf('<bdi>')).toBeLessThan(html.indexOf('‮'));
+      expect(html.indexOf('‮')).toBeLessThan(html.indexOf('</bdi>'));
     });
   });
 
@@ -558,6 +571,9 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
         fixture.detectChanges();
         expect(q('test-error')?.getAttribute('data-kind')).toBe('rateLimited');
         expect(q('test-retry')?.textContent).toContain('17 s');
+        // S7c QA F-4: the test says its own result; the LIST's red banner (and its reload button) is not raised
+        expect(q('channels-error')).toBeNull();
+        expect(q('channels-reload')).toBeNull();
         expect((inRow('c-slack', 'channel-test') as HTMLButtonElement).disabled).toBe(true);
         // the other channels are not blocked
         expect((inRow('c-ntfy', 'channel-test') as HTMLButtonElement).disabled).toBe(false);
@@ -566,6 +582,30 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
         unblock!.fn();
         fixture.detectChanges();
         expect((inRow('c-slack', 'channel-test') as HTMLButtonElement).disabled).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('a Retry-After beyond what a timer can hold blocks for an hour at most (a timer over 2^31 ms fires AT ONCE and would end the block)', async () => {
+      await boot(OWNER);
+      const timeouts: { fn: () => void; ms: number }[] = [];
+      const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
+        timeouts.push({ fn, ms: ms ?? 0 });
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }) as typeof setTimeout);
+      try {
+        component.requestTest(slack);
+        http.expectOne(`${BASE}/c-slack/test`).flush(
+          { error: 'x', code: '0x00110015' },
+          { status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '3000000' } }, // 34 days
+        );
+        fixture.detectChanges();
+        expect((inRow('c-slack', 'channel-test') as HTMLButtonElement).disabled).toBe(true);
+        const blocks = timeouts.filter((t) => t.ms >= 1000);
+        expect(blocks.length).toBeGreaterThan(0);
+        for (const t of blocks) expect(t.ms).toBeLessThanOrEqual(3600 * 1000);
+        expect(blocks.some((t) => t.ms === 3600 * 1000)).toBe(true);
       } finally {
         spy.mockRestore();
       }
@@ -702,6 +742,84 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
     it('has no positive tabindex', async () => {
       await boot(OWNER);
       expect(el().querySelector('[tabindex]:not([tabindex="-1"]):not([tabindex="0"])')).toBeNull();
+    });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  describe('another cluster through the same route instance (S7c QA F-3)', () => {
+    const OTHER = 'cluster-2';
+    const OTHER_BASE = `/api/clusters/${OTHER}/notification-channels`;
+
+    it('an answer for cluster A that arrives after the switch to B is never drawn under B, and every request names the CURRENT cluster', async () => {
+      await create();
+      fixture.detectChanges();
+      http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+      await settle();
+      const slowList = http.expectOne(BASE); // the list of A is still in flight ...
+      http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
+
+      fixture.componentRef.setInput('clusterId', OTHER); // ... when the route hands this instance cluster B
+      await settle();
+      expect(slowList.cancelled).toBe(true); // the old request is cancelled, not merely ignored
+      http.expectOne(`/api/clusters/${OTHER}/my-role`).flush(OWNER);
+      await settle();
+      http.expectOne(OTHER_BASE).flush([ntfy]);
+      http.match(`/api/clusters/${OTHER}/members`).forEach((r) => r.flush([]));
+      await settle();
+      await answerLast();
+
+      const names = Array.from(el().querySelectorAll('[data-testid="channel-row"]')).map((r) => r.getAttribute('data-channel-id'));
+      expect(names).toEqual([ntfy.id]); // nothing of A
+      expect(q('channels-back')?.getAttribute('href')).toBe(`/clusters/${OTHER}`);
+    });
+
+    it('the state of A (list, test result, log choice, role) is dropped on the switch, and a role of B that is a Viewer asks for nothing', async () => {
+      await boot(OWNER);
+      component.testOutcome.set({ channelId: slack.id, name: 'x', result: null, error: null });
+      component.logChannelId.set(slack.id);
+      fixture.componentRef.setInput('clusterId', OTHER);
+      await settle();
+      expect(component.channels()).toEqual([]);
+      expect(component.testOutcome()).toBeNull();
+      expect(component.logChannelId()).toBe('');
+      http.expectOne(`/api/clusters/${OTHER}/my-role`).flush(VIEWER);
+      await settle();
+      expect(q('channels-role-refused')).not.toBeNull();
+      expect(http.match((r) => r.url.includes(OTHER_BASE)).length).toBe(0); // a Viewer of B: no channel request
+      expect(q('channels-add')).toBeNull();
+    });
+
+    it('a test send of A that is answered after the switch writes nothing into B\'s page', async () => {
+      await boot(OWNER);
+      component.runTest(slack);
+      const pending = http.expectOne(`${BASE}/${slack.id}/test`);
+      fixture.componentRef.setInput('clusterId', OTHER);
+      await settle();
+      expect(pending.cancelled).toBe(true);
+      expect(component.testOutcome()).toBeNull();
+      http.expectOne(`/api/clusters/${OTHER}/my-role`).flush(OWNER);
+      await settle();
+      http.expectOne(OTHER_BASE).flush([]);
+      http.match(`/api/clusters/${OTHER}/members`).forEach((r) => r.flush([]));
+      await settle();
+    });
+
+    it('a dialog open for A is closed on the switch, and a channel it saves late is not added to B\'s list', async () => {
+      await boot(OWNER);
+      const closeAll = vi.fn();
+      ((component as unknown as { modal: NzModalService }).modal as unknown as Record<string, unknown>)['closeAll'] = closeAll;
+      component.openCreate();
+      fixture.componentRef.setInput('clusterId', OTHER);
+      await settle();
+      expect(closeAll).toHaveBeenCalled();
+      afterClose.next(apiChannel('slack', { id: 'late', createdBy: ME }));
+      expect(component.channels().some((c) => c.id === 'late')).toBe(false);
+      http.expectOne(`/api/clusters/${OTHER}/my-role`).flush(OWNER);
+      await settle();
+      http.expectOne(OTHER_BASE).flush([]);
+      http.match(`/api/clusters/${OTHER}/members`).forEach((r) => r.flush([]));
+      await settle();
+      expect(component.channels().some((c) => c.id === 'late')).toBe(false);
     });
   });
 

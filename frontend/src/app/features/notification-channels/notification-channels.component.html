@@ -91,7 +91,7 @@
                     <span nz-icon [nzType]="kindIcon(c)" nzTheme="outline" aria-hidden="true"></span>
                     <span class="kind-label">{{ kindLabel(c) }}</span>
                   </td>
-                  <td data-testid="channel-name">{{ c.displayName ?? '—' }}</td>
+                  <td data-testid="channel-name"><bdi>{{ c.displayName ?? '—' }}</bdi></td>
                   <td>
                     <nz-tag [nzColor]="c.enabled ? 'green' : 'default'" data-testid="channel-enabled">
                       {{ (c.enabled ? 'channels.list.enabled' : 'channels.list.disabled') | translate }}

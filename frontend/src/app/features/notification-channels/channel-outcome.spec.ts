@@ -95,6 +95,12 @@ describe('channel outcomes', () => {
       expect(plainServerText(42 as unknown as string)).toBe('');
     });
 
+    it('drops the bidirectional formatting characters: an override cannot show txt.exe as exe.txt (S7c QA)', () => {
+      expect(plainServerText('evil‮txt.exe')).toBe('eviltxt.exe');
+      expect(plainServerText('a‪b‫c‬d‮e⁦f⁧g⁨h⁩i‎j‏k؜l')).toBe('abcdefghijkl');
+      expect(plainServerText('‮' + 'x'.repeat(300), 5)).toBe('xxxxx'); // the bound counts what is kept
+    });
+
     it('does not change markup (the template escapes it; the text is shown as it is)', () => {
       expect(plainServerText('<b>x</b>')).toBe('<b>x</b>');
     });

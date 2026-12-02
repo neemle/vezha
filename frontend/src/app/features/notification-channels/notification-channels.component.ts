@@ -1,7 +1,18 @@
-import { Component, DestroyRef, OnDestroy, OnInit, computed, inject, input, signal } from '@angular/core';
+import {
+  Component,
+  DestroyRef,
+  OnDestroy,
+  OnInit,
+  computed,
+  effect,
+  inject,
+  input,
+  signal,
+  untracked,
+} from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { RouterLink } from '@angular/router';
-import { Subject, catchError, from, map, mergeMap, of, switchMap } from 'rxjs';
+import { Subject, catchError, from, map, mergeMap, of, switchMap, takeUntil } from 'rxjs';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzIconModule } from 'ng-zorro-antd/icon';
@@ -53,6 +64,9 @@ export interface TestOutcome {
 
 /** Parallel reads of "the last delivery" (one request per channel; at most 50 channels). */
 const LAST_DELIVERY_PARALLEL = 4;
+
+/** The longest a Retry-After may disable a Test button (one hour). */
+const MAX_TEST_BLOCK_SECONDS = 3600;
 
 /**
  * VEZHA-208 S7c: the notification channels of a cluster (route `clusters/:clusterId/notification-channels`).
@@ -135,7 +149,24 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
 
   private readonly lastRequests = new Subject<readonly ClusterChannel[]>();
 
+  /**
+   * Fires when the route hands this component ANOTHER cluster (a param-only navigation reuses the
+   * instance): every request of the old cluster is cancelled, so an answer for cluster A is never
+   * drawn under cluster B (S7c QA F-3). The cluster of a request is always the one read from the
+   * route input at the time, never state kept from before.
+   */
+  private readonly clusterChanged = new Subject<void>();
+  private activeCluster: string | null = null;
+
   constructor() {
+    effect(() => {
+      const id = this.clusterId();
+      untracked(() => {
+        if (this.activeCluster !== null && this.activeCluster !== id) this.restartForCluster();
+        this.activeCluster = id;
+      });
+    });
+
     this.lastRequests
       .pipe(
         switchMap((channels) =>
@@ -167,13 +198,37 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.unblockTimers.clear();
   }
 
+  /** Another cluster arrived through the route: forget the old one entirely and start over. */
+  private restartForCluster(): void {
+    this.clusterChanged.next();
+    this.lastRequests.next([]); // cancels the "last delivery" reads still running
+    this.modal.closeAll(); // a form open for the old cluster must not save into it from under the new page
+    for (const timer of this.unblockTimers.values()) clearTimeout(timer);
+    this.unblockTimers.clear();
+    this.me.set(null);
+    this.grantHolder.set(false);
+    this.channels.set([]);
+    this.loading.set(false);
+    this.loaded.set(false);
+    this.error.set(null);
+    this.cipherMissing.set(false);
+    this.members.set(new Map());
+    this.lastDelivery.set(new Map());
+    this.testing.set(new Set());
+    this.testBlocked.set(new Map());
+    this.testOutcome.set(null);
+    this.logChannelId.set('');
+    this.statusText.set('');
+    this.loadRole();
+  }
+
   // ---- role ----
 
   loadRole(): void {
     this.roleState.set('loading');
     this.clusters
       .getMyRole(this.clusterId())
-      .pipe(takeUntilDestroyed(this.destroyRef))
+      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (me) => {
           this.me.set(me);
@@ -205,7 +260,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     // A convenience (names for "created by"): without it the column shows "you" or a short id.
     this.clusters
       .getMembers(this.clusterId())
-      .pipe(takeUntilDestroyed(this.destroyRef))
+      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (list) =>
           this.members.set(new Map(list.map((m) => [m.userId, m.name || m.email || m.userId]))),
@@ -220,7 +275,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.error.set(null);
     this.api
       .list(this.clusterId())
-      .pipe(takeUntilDestroyed(this.destroyRef))
+      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (channels) => {
           this.channels.set(channels);
@@ -240,9 +295,20 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
 
   /** Reads the failure of a request and keeps the notices the whole page needs. */
   private setError(err: unknown): ChannelErrorInfo {
+    const info = this.noteFailure(err);
+    this.error.set(info);
+    return info;
+  }
+
+  /**
+   * Reads the failure of an ACTION (a delete, a test send): it keeps only the notice the whole page needs (no key
+   * on the server) and leaves the page-level error banner, which belongs to the LIST and offers a reload, alone.
+   * The action says its own result (a toast for a delete, the result panel for a test). S7c QA F-4: a 429 on a test
+   * used to raise the list's red banner with a "Try again" that reloads the list, and left it up after the wait.
+   */
+  private noteFailure(err: unknown): ChannelErrorInfo {
     const info = classifyChannelError(err);
     if (info.kind === 'cipherNotConfigured') this.cipherMissing.set(true);
-    this.error.set(info);
     return info;
   }
 
@@ -314,8 +380,10 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
       nzWidth: 640,
     });
     labelDialog(ref, title);
+    const cluster = this.clusterId();
     ref.afterClose.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((saved) => {
-      if (saved) this.onSaved(saved, channel === null);
+      // a channel saved for another cluster than the one the page shows now is not this list's
+      if (saved && cluster === this.clusterId()) this.onSaved(saved, channel === null);
     });
   }
 
@@ -343,7 +411,10 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.modal.confirm({
       nzTitle: this.translate.instant('channels.delete.title'),
       // a string content is rendered as HTML: the name is user text
-      nzContent: this.translate.instant('channels.delete.body', { name: escapeHtml(this.channelName(channel)) }),
+      // <bdi>: a right-to-left override in the name must not reorder the rest of the question
+      nzContent: this.translate.instant('channels.delete.body', {
+        name: `<bdi>${escapeHtml(this.channelName(channel))}</bdi>`,
+      }),
       nzOkText: this.translate.instant('common.delete'),
       nzOkDanger: true,
       nzCancelText: this.translate.instant('common.cancel'),
@@ -354,7 +425,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   private doDelete(channel: ClusterChannel): void {
     this.api
       .delete(this.clusterId(), channel.id)
-      .pipe(takeUntilDestroyed(this.destroyRef))
+      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: () => {
           this.removeLocal(channel.id);
@@ -362,7 +433,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
           this.statusText.set(this.translate.instant('channels.deleted'));
         },
         error: (err: unknown) => {
-          const info = this.setError(err);
+          const info = this.noteFailure(err);
           // gone already: the list was stale
           if (info.kind === 'notFound') this.removeLocal(channel.id);
           // the page's own words (a key of en.json), never the server's text; escaped like every toast text
@@ -400,7 +471,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.testing.update((s) => new Set(s).add(channel.id));
     this.api
       .test(this.clusterId(), channel.id)
-      .pipe(takeUntilDestroyed(this.destroyRef))
+      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (result) => {
           this.finishTest(channel.id);
@@ -412,7 +483,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
         },
         error: (err: unknown) => {
           this.finishTest(channel.id);
-          const info = this.setError(err);
+          const info = this.noteFailure(err);
           if (info.kind === 'rateLimited' && info.retryAfterSeconds) this.blockTest(channel.id, info.retryAfterSeconds);
           if (info.kind === 'notFound') this.removeLocal(channel.id);
           this.testOutcome.set({ channelId: channel.id, name: this.channelName(channel), result: null, error: info });
@@ -429,7 +500,10 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   }
 
   /** Disables the Test button of a channel for the time the server asked for (Retry-After). */
-  private blockTest(id: string, seconds: number): void {
+  private blockTest(id: string, requested: number): void {
+    // A timer longer than 2^31 ms (24.8 days) fires at once in a browser, which would END the block instead of
+    // extending it, and a test send is never worth an hour's wait (the server's own limit is 60 s): clamp (S7c QA).
+    const seconds = Math.min(requested, MAX_TEST_BLOCK_SECONDS);
     this.testBlocked.update((m) => new Map(m).set(id, Date.now() + seconds * 1000));
     const old = this.unblockTimers.get(id);
     if (old) clearTimeout(old);
@@ -449,7 +523,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   private refreshLast(id: string): void {
     this.api
       .deliveries(this.clusterId(), id, { limit: 1 })
-      .pipe(takeUntilDestroyed(this.destroyRef))
+      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
       .subscribe({
         next: (rows) =>
           this.lastDelivery.update((m) =>

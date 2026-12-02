@@ -36,6 +36,13 @@ export function statusClassText(value: number | null | undefined): string | null
 }
 
 /**
+ * Bidirectional formatting characters (the marks, embeddings, OVERRIDES and isolates): a destination's text that
+ * holds a right-to-left override would show `txt.exe` as `exe.txt` or reorder what follows it. They carry no
+ * meaning in a status text, so they are dropped (S7c QA).
+ */
+const BIDI_CONTROLS = /^[؜‎‏‪-‮⁦-⁩]$/;
+
+/**
  * Text from the server for display: control characters become spaces and the length is bounded
  * (the destination's own words reach the page in `errorText`). Interpolation escapes markup; this
  * keeps a long or odd text from breaking the layout. Never used for anything but a text node.
@@ -44,6 +51,7 @@ export function plainServerText(text: string | null | undefined, max = 200): str
   if (typeof text !== 'string') return '';
   return Array.from(text)
     .map((c) => (/[\u0000-\u001f\u007f-\u009f]/.test(c) ? ' ' : c))
+    .filter((c) => !BIDI_CONTROLS.test(c))
     .slice(0, max)
     .join('')
     .trim();
