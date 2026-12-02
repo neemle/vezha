@@ -77,22 +77,55 @@ pub struct PackStore {
     dir: PathBuf,
 }
 
+/// `O_NOFOLLOW` on a link fails with `ELOOP`.
+#[cfg(unix)]
+fn is_link_refusal(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ELOOP)
+}
+
+#[cfg(not(unix))]
+fn is_link_refusal(_e: &std::io::Error) -> bool {
+    false
+}
+
 /// A regular file (not a link, not a pipe) of at most `max` bytes, read whole.
 fn read_regular(path: &Path, max: u64) -> Result<Vec<u8>, PackError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+    // The type is judged on the OPEN file (fstat), not on a path that can change between a check and the
+    // open (VEZHA-208 S3 QA F-6): on Unix the open does not follow a link (`O_NOFOLLOW`) and does not
+    // block on a FIFO swapped in at that name (`O_NONBLOCK`), which would hold the loader for ever.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    {
+        // no `O_NOFOLLOW` here (not built or run in this review): the link is refused by its own metadata
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if !m.is_file() => return Err(PackError::Io("the file is not a regular file")),
+            _ => {}
+        }
+    }
+    let file = options.open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             PackError::Io("the file is not there")
+        } else if is_link_refusal(&e) {
+            PackError::Io("the file is not a regular file")
         } else {
             PackError::Io("the file cannot be read")
         }
     })?;
+    let meta = file
+        .metadata()
+        .map_err(|_| PackError::Io("the file cannot be read"))?;
     if !meta.is_file() {
         return Err(PackError::Io("the file is not a regular file"));
     }
     if meta.len() > max {
         return Err(PackError::TooLarge);
     }
-    let file = std::fs::File::open(path).map_err(|_| PackError::Io("the file cannot be read"))?;
     let mut bytes = Vec::new();
     file.take(max + 1)
         .read_to_end(&mut bytes)

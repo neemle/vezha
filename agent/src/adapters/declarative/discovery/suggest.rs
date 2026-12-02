@@ -156,6 +156,29 @@ pub fn suggest(
     out
 }
 
+/// A TOML basic string for `s`, with the quote, the backslash and every control character escaped (VEZHA-208
+/// S3 QA F-4: a definition's `default_path` may hold `"` or `\`, which made the file invalid TOML).
+fn quoted(s: &str) -> String {
+    // always ONE line (the library's own writer may choose a multi-line string for a value with a newline)
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `s` for a comment line: no control character can end the line.
+fn comment_safe(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// The text of `suggestions.toml` for the operator: valid TOML, deterministic (no time in it, so an
 /// unchanged host rewrites nothing), and NOT configuration: the agent never reads it.
 pub fn render(suggestions: &[Suggestion]) -> String {
@@ -171,10 +194,10 @@ pub fn render(suggestions: &[Suggestion]) -> String {
     );
     for s in suggestions {
         out.push_str("\n[[suggestion]]\n");
-        out.push_str(&format!("definition = \"{}\"\n", s.definition));
+        out.push_str(&format!("definition = {}\n", quoted(&s.definition)));
         out.push_str(&format!("confidence = {}\n", s.confidence));
         match &s.target {
-            Some(t) => out.push_str(&format!("target = \"{t}\"\n")),
+            Some(t) => out.push_str(&format!("target = {}\n", quoted(t))),
             None => out.push_str(
                 "# target: not known: the address of the service's status page is the operator's\n",
             ),
@@ -182,11 +205,14 @@ pub fn render(suggestions: &[Suggestion]) -> String {
         out.push_str(&format!("needs_exporter = {}\n", s.needs_exporter));
         let ev: Vec<String> = s.evidence.iter().map(|e| format!("\"{e}\"")).collect();
         out.push_str(&format!("evidence = [{}]\n", ev.join(", ")));
-        out.push_str(&format!("# [collectors.{}]\n", s.definition));
-        out.push_str(&format!("# definition = \"{}\"\n", s.definition));
+        out.push_str(&format!("# [collectors.{}]\n", comment_safe(&s.definition)));
+        out.push_str(&format!(
+            "# definition = {}\n",
+            comment_safe(&quoted(&s.definition))
+        ));
         out.push_str("# enabled = false\n");
         if let Some(t) = &s.target {
-            out.push_str(&format!("# target = \"{t}\"\n"));
+            out.push_str(&format!("# target = {}\n", comment_safe(&quoted(t))));
         }
     }
     out

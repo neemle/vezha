@@ -82,7 +82,10 @@ pub fn dechunk(mut raw: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if out.len() + size > MAX_BODY_BYTES || raw.len() < size + 2 {
+        // `size` is whatever 16 hex digits the engine (or a hostile socket) wrote: compare it by
+        // subtraction, never by `out.len() + size` or `size + 2`, which wrap in a release build and
+        // then slice out of range (VEZHA-208 S3 QA F-3). `out.len()` never exceeds the cap.
+        if size > MAX_BODY_BYTES - out.len() || raw.len() < size + 2 {
             return None;
         }
         out.extend_from_slice(&raw[..size]);

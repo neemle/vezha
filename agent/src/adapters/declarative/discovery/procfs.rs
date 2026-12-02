@@ -113,13 +113,15 @@ pub fn listeners(proc_root: &Path) -> Vec<Listener> {
 
 /// Fill in `process` of each listener from `proc_root/<pid>/fd` and `comm`. Stops at `deadline` and at
 /// the bounds of the module documentation; a listener whose owner could not be found keeps `None`.
-pub fn attach_owners(proc_root: &Path, listeners: &mut [Listener], deadline: Instant) {
+/// Returns how many descriptor entries were looked at (what a test pins the per-process and total bounds
+/// with: S3 QA F-7).
+pub fn attach_owners(proc_root: &Path, listeners: &mut [Listener], deadline: Instant) -> usize {
     let mut wanted: HashSet<u64> = listeners.iter().map(|l| l.inode).collect();
     if wanted.is_empty() {
-        return;
+        return 0;
     }
     let Ok(dir) = std::fs::read_dir(proc_root) else {
-        return;
+        return 0;
     };
     let mut owners: HashMap<u64, String> = HashMap::new();
     let mut fds_seen = 0usize;
@@ -176,4 +178,5 @@ pub fn attach_owners(proc_root: &Path, listeners: &mut [Listener], deadline: Ins
     for l in listeners.iter_mut() {
         l.process = owners.get(&l.inode).cloned();
     }
+    fds_seen
 }
