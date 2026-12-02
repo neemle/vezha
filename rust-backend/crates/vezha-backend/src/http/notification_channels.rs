@@ -31,6 +31,10 @@
 // absent when not; sent back as `********` (or left out) in an update they keep the stored value; an empty string clears one.
 // Everything the use cases refuse is a 400 with the field name (0x00110011); the full table is in `rust-backend/TESTING.md`
 // (`## VEZHA-208 S7b-2`, the route contract for the frontend).
+//
+// VEZHA-208 S7d-1 added, behind the SAME gate (`require_channel_access`: Manager or above): the `lastDelivery` of every item of the list
+// (one read of the log for the whole list), the cluster-wide delivery history (`.../notification-deliveries`, keyset paging both ways) and,
+// in `notification_channel_kinds.rs`, the catalog of the kinds. The contract is in `rust-backend/TESTING.md` (`## VEZHA-208 S7d-1`).
 
 use axum::body::Body;
 use axum::extract::RawQuery;
