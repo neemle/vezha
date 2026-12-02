@@ -51466,3 +51466,54 @@ The floor file was restored from a copy of the committed file after each run and
 * Targets: `cargo clean` of the target subdirectories `full`, `gate`, `scripts`, `rel`, `flt`, `agent` of `/target/r8i20` in the volume `vezha165-target` (21.7 + 2.2 + 0.2 + 1.0 + 0.8 + 4.0 GiB removed). The source trees `fin`, `fin3`, `pre`, `fl`, `fe` (the frontend copy with `node_modules`, 530 MB) and the `logs` directory stay: removing a tree is a recursive delete, which the CRR-3 hook blocks and which was not worked around. The scratchpad tars of the archives were removed by explicit file name.
 * No volume, builder or image prune; the Docker volumes were not removed; `C:` stayed above 90 GB free (stop line 40 GB).
 * Deviations: the first `fe.sh` container started without the scripts mount and ended at once (rerun with it); the first plain tier and the first floor mutants stopped on load-sensitive tests and were repeated (sections 4 and 5); the plain tier ran twice on the fixed tree because the source of the S7a test fix came after the first run (the db tier, the agent tests and the gates ran on the tree before the test fix and the two script fixes, which touch neither the db tier nor the agent: the clippy, fmt, arch, plain, check-ci-guards and self-test runs of sections 2 and 4 were repeated on the final tree; the tree under test was brought to the archive of the tip before the floor commit by copying the five changed files and was compared with it: identical; the floor file of the next commit was copied the same way and compared with the committed file).
+
+## CI fix: metric-explorer QA spec (2026-12-02)
+
+Branch `ci-fe-explorer`, cut from `origin/main` b769d566. The hosted job `Frontend tests` of CI run 46768328599 (commit b769d566) failed: `131 files | 2 failed`, `9 failed | 2082 passed (2091)`: 3 tests of `metric-explorer.component.qa.spec.ts` ("gives the chart the keys as plain dataset labels", "leaves no subscription, no chart and no late write behind when the page is destroyed", "does not keep one chart per toggle") and 6 of the 7 tests of `explorer-chart.component.spec.ts`. The messages: `Cannot read properties of undefined (reading 'config')`, `expected 0 to be greater than 0`, `expected +0 to be 1`, i.e. the list of charts the spec's fake Chart.js records was EMPTY. The same specs passed in the S13a QA run (131 files, 2090 passed) and pass alone.
+
+### Root cause
+
+Not timing and not a leaked stub. The Angular unit-test builder runs vitest with `isolate: false` (`@angular/build`, `runners/vitest/plugins.js`), so all spec files of one worker share one module registry. Three specs (`explorer-chart.component.spec.ts`, `metric-explorer.component.spec.ts`, `metric-explorer.component.qa.spec.ts`) each did `vi.mock('chart.js', ...)` with THEIR OWN `FakeChart` class and THEIR OWN `made.charts` list. `ExplorerChartComponent` imports `chart.js` once, when its module is first evaluated, and the module is then cached for the rest of the worker: the first spec of the worker that evaluates it fixes which `Chart` it uses. A later spec of the same worker mounts the cached component, which builds its charts with the FIRST spec's class and pushes them to the first spec's list; the later spec's own list stays empty. (A spec that evaluates the component with the REAL `chart.js` first, as `app.routes.explorer.spec.ts` does when it lazy-loads the page, poisons the later ones the same way.) Which spec comes first depends on how vitest spreads the files over the workers, so the result depends on the machine: the local container and the QA run put them in separate workers or in a lucky order, the 4-vCPU runner did not. The failure of 6 of 7 tests of `explorer-chart.component.spec.ts` in the same run, a spec the QA run did not touch, is what pointed at the sharing and away from a timing assumption.
+
+### Reproduction (node:24 container, `--cpus 4 --memory 8g`, `npm ci`, then `ng test --no-watch` with a runner config of `maxWorkers: 1` and a sequencer that sorts the files by path; the config lived only in the container)
+
+| Run (tree before the fix) | Result |
+|---|---|
+| the three specs in the default run (several workers) | 3 files, 22 passed (each in its own worker: no sharing) |
+| `app.routes.explorer.spec.ts` first, one worker, then `explorer-chart` and `qa` | **9 failed**: 6 of `explorer-chart`, 3 of `qa`: the CI failures, the same messages (the real `chart.js` bound first) |
+| the `metric-explorer/` directory only, one worker, path order (no route spec) | **9 failed**: `qa` 3 (the same three tests) and `metric-explorer.component.spec.ts` 6; `explorer-chart` (first) passed: the first mock wins, the other two see an empty list |
+
+So the main page spec had the same defect (it passed in CI only because it ran first, or alone, in its worker).
+
+### Fix (specs only; no application code changed)
+
+* New `frontend/src/app/features/metric-explorer/testing/fake-chart.testing.ts`: ONE `FakeChart` class and ONE `made.charts` recorder (no vitest global in it: the application type-check includes every non-spec file). It is a module too, so it is evaluated once per worker: whichever spec binds the component first binds the same recorder as every other spec.
+* `explorer-chart.component.spec.ts`, `metric-explorer.component.spec.ts`, `metric-explorer.component.qa.spec.ts`: `vi.mock('chart.js', async () => (await import('.../testing/fake-chart.testing')).fakeChartModule)` and `import { made }` from the same module; their `beforeEach` already clears `made.charts`. The assertions are unchanged.
+* `app.routes.explorer.spec.ts`: the same `vi.mock` (its lazy load evaluates the real page, hence the component); its five tests are unchanged.
+
+### Verification
+
+Container, the same tree; host CPU load 60 to 62 % during the runs, the bundle took 61 to 105 s.
+
+| Command | Result |
+|---|---|
+| plain `npm run test:ci` (default workers) | 131 files, **2090 passed**, 1 skipped (2091), 100 s |
+| one worker, path order, `metric-explorer/` plus `app.routes.explorer.spec.ts` (the order that gave 9 red) | 12 files, **280 passed** |
+| the same, reverse path order (route spec last) | 12 files, 280 passed |
+| whole suite, one worker, reverse path order | 131 files, 2090 passed, 1 skipped, 113 s |
+| `tsc -p tsconfig.app.json --noEmit`, `tsc -p tsconfig.spec.json --noEmit` | no output (clean) |
+
+Plant checks (planted in the container copy of the component code, the qa spec alone; the files were then copied back from the clean tree and the plants counted as 0):
+
+| Plant | Red tests |
+|---|---|
+| P1: the dataset label is HTML-escaped (`s.key.replace(/</g, '&lt;')` in `chart-config.ts`) | "gives the chart the keys as plain dataset labels" (only that one of the three) |
+| P2: `ExplorerChartComponent.ngOnDestroy` no longer destroys the chart | "leaves no subscription, no chart and no late write behind when the page is destroyed" |
+| P3: `draw()` no longer destroys the old chart before a redraw | "does not keep one chart per toggle: only the last chart is alive" |
+| control: the tree before the fix, the file order above | the same three tests red with the CI messages (see the reproduction table): the tests need the recorder to be the one the component uses |
+
+### Other S13a specs and the other findings
+
+* The other specs of the S13a directory touch no shared global: `csv-export.spec.ts` stubs `URL`, uses fake timers and spies on `HTMLAnchorElement.prototype.click`, and undoes all three in `afterEach` (`useRealTimers`, `unstubAllGlobals`, `restoreAllMocks`); `explorer-qa`, `explorer-i18n`, `explorer-series`, `explorer-state`, `chart-config`, `metric-picker` and `series-table` have no `vi.mock`, no global override and no timer. Nothing else to fix there.
+* **Not fixed, same class, found by the whole-suite one-worker run in path order**: `features/terminal/terminal.reconnect.spec.ts` (VEZHA-242, not an S13a spec) failed 16 of 16 in the one-worker path-order run of the whole suite, where `terminal.component.spec.ts` (the only other spec that imports `TerminalComponent`; the cause was not isolated further) runs before it (it mocks `@xterm/xterm` with its own `FakeTerminal` and its own instance list, while the first spec of the worker has bound `TerminalComponent`); it passes in reverse order and in the default run. It has not failed on the hosted runner so far and is outside this fix; `container-exec.reconnect.spec.ts` has the same shape (its own `vi.mock('@xterm/xterm')` and list, a different component, so no collision with the terminal spec; not provoked). The remedy is the same: one shared recorder module.
+* `Error: Not implemented: navigation (except hash changes)` (3 lines in the hosted log): jsdom noise, not a failure. `auth.service.spec.ts` (lines 655 and 658 and one more) calls `AuthService.beginLogin()`, which sets `window.location.href`; jsdom cannot navigate and prints the error to its virtual console. Present before this change, unrelated to the three tests, left as is (the `Could not parse CSS stylesheet` and `AggregateError` lines are the same kind of jsdom noise).
