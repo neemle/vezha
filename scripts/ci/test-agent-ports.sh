@@ -618,5 +618,21 @@ reset; printf 'use std::process::Command;\n' >"$src/adapters/declarative/foo_tes
 reset; printf 'use std::process::Command;\n' >"$src/adapters/declarative/testkit.rs.new"; check "rule 3i harmless: a file that is not .rs is not code" green
 reset; plant adapters/sink.rs 'use std::process::Command;'; check "rule 3i harmless: outside the engine (the command handlers call programs on purpose)" green
 reset; plant adapters/collectors/containers.rs 'fn x() { let _ = std::process::Command::new("docker"); }'; check "rule 3i harmless: a native collector outside the engine" green
+# S4a QA: the ways round a list of names (each of these passed the guard of the first S4a text: 10 of the 25 variants tried): a brace import of libc, an alias,
+# a raw system call, raw identifiers, a nix glob, an extern block with no ABI string, dlsym, a SYS_ constant; the engine's own four names stay green
+reset; plant adapters/declarative/pattern.rs 'use libc::{fork, execv}; fn x() { unsafe { fork(); } }'; check "rule 3i: a brace import of libc" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use libc::{self, geteuid}; fn x() {}'; check "rule 3i: libc::{self, ..} is a brace import too" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use libc::*; fn x() { unsafe { fork(); } }'; check "rule 3i: a glob import of libc" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use libc as l; fn x() { unsafe { l::system(std::ptr::null()); } }'; check "rule 3i: libc under another name" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::syscall(libc::SYS_execve, 0, 0, 0); } }'; check "rule 3i: libc::syscall with SYS_execve" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { let _ = libc::SYS_clone; }'; check "rule 3i: a SYS_ constant" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::dlsym(libc::RTLD_DEFAULT, std::ptr::null()); } }'; check "rule 3i: libc::dlsym finds system by its name" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use nix::{unistd::{fork}}; fn x() { let _ = fork(); }'; check "rule 3i: nested braces of nix" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use nix::unistd::*; fn x() { let _ = fork(); }'; check "rule 3i: a glob import of nix::unistd" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { let _ = std::r#process::r#Command::r#new("sh"); }'; check "rule 3i: raw identifiers spell the path without the words" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'extern { fn system(c: *const u8) -> i32; }'; check "rule 3i: an extern block with no ABI string" red "rule 3i"
+reset; plant adapters/declarative/emit.rs 'fn x() { let _ = libc::O_NOFOLLOW | libc::O_NONBLOCK; let e = libc::ELOOP; let u = unsafe { libc::geteuid() }; }'; check "rule 3i harmless: the four names of libc the engine uses" green
+reset; plant adapters/declarative/emit.rs 'fn x() { let r = 1; let br = 2; let _ = r + br; let s = "r#process and libc::{fork} and extern"; }'; check "rule 3i harmless: r, br, a string that names the tricks" green
+reset; plant adapters/declarative/emit.rs 'fn x() { let external = 1; let my_libc = 2; let _ = (external, my_libc, crate::wire::nix_like()); }'; check "rule 3i harmless: words that only contain extern, libc and nix" green
 
 #@endgroup

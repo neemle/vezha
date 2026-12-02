@@ -353,6 +353,20 @@ while IFS= read -r f; do
   text=$(code_of "$f" | flat)
   has '(^|[^A-Za-z_0-9])(std|tokio|async_std)::process([^A-Za-z_0-9]|$)|(std|tokio|async_std)::\{([^}]*[^A-Za-z_0-9])?process([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])process::Command|(^|[^A-Za-z_0-9:])Command::new|(^|[^A-Za-z_0-9])CommandExt([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])(libc|nix)::(unistd::)?(system|fork|vfork|exec[a-z]*|posix_spawn[a-z]*|popen)([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])nix::unistd::\{([^}]*[^A-Za-z_0-9])?(fork|exec[a-z]*)([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])extern[[:space:]]+""' "$text" \
     && report "$rel names a process API or declares an extern block (rule 3i: the declarative engine starts no program: no std::process, tokio::process, Command::new, exec*, fork, system, popen, posix_spawn, extern \"C\")"
+  # (S4a QA, the ways round a list of names) a raw identifier (`std::r#process::r#Command::r#new` names none of the words above), any `extern`
+  # item (`extern { fn system(..); }` has no ABI string) and an alias of libc or nix (`use libc as l; l::system(..)`) are refused, and so is every
+  # path of libc or nix but the four the engine uses (`use libc::{fork, execv};`, `libc::syscall(libc::SYS_execve, ..)`, `use nix::unistd::*;`,
+  # `libc::dlsym` are not on a deny list of names, they are simply not on the allow list: O_NONBLOCK, O_NOFOLLOW, ELOOP, geteuid)
+  has '(^|[^A-Za-z_0-9])r#[A-Za-z_]|(^|[^A-Za-z_0-9])extern([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])(libc|nix)[[:space:]]+as[[:space:]]' "$text" \
+    && report "$rel uses a raw identifier, an extern item or an alias of libc or nix (rule 3i: the engine's text must say what it calls, so no r#name, no extern, no use libc as ..)"
+  if has '(^|[^A-Za-z_0-9])(libc|nix)::' "$text"; then
+    while IFS= read -r used; do
+      case "${used#*::}" in
+        O_NONBLOCK | O_NOFOLLOW | ELOOP | geteuid) ;;
+        *) report "$rel names $used (rule 3i: the engine uses of libc only O_NONBLOCK, O_NOFOLLOW, ELOOP and geteuid, and of nix nothing: a brace import, a glob, syscall, SYS_*, dlsym and the rest are refused)" ;;
+      esac
+    done < <(grep -oE '(^|[^A-Za-z_0-9])(libc|nix)::[{*A-Za-z_][A-Za-z_0-9]*' <<<"$text" | sed -E 's/^[^A-Za-z]+//' | sort -u || true)
+  fi
 done < <(find -L "$src/adapters/declarative" \( -type f -o -type l \) -name '*.rs' | sort)
 
 # 4. grpc/stream.rs
