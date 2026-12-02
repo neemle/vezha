@@ -3,7 +3,12 @@
 # PLANTED violations. The real tree must pass; every plant below must make the script fail with the named rule; the harmless variants
 # (a path in a comment, in a string, a `'static` lifetime, a test module declared the allowed way) must keep it green.
 #
-#   test-agent-ports.sh
+#   test-agent-ports.sh [GROUP...]
+#
+# GROUP is one of the case groups below (agent_ports_groups: the rules of the guard, in the order of the file); no GROUP runs them all.
+# CI runs ONE group per step (.github/workflows/ci.yml, job lint-rust, check-ci-guards.sh item 15 demands every group): the whole
+# self-test (about 350 cases, 20 to 40 minutes at the load of a shared builder) does not fit one step's limit; a red step names its rules.
+# AGENT_PORTS_FILTER (a regex on the case name) still selects single cases, for the mutation runs of the guard.
 #
 # Runs on a copy (mktemp directory, removed on exit) of the layer's files (agent/src/ports, adapters, wire.rs, sampling.rs,
 # grpc/stream.rs), so the working tree is never touched; no compile, no cargo. Needs bash, awk, sed, grep, find. Exit 0 when every
@@ -14,6 +19,9 @@
 # shellcheck disable=SC2016
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -uo pipefail
+
+# the case groups, one `#@group NAME` ... `#@endgroup` block of this file each (check-ci-guards.sh item 15 reads this line: one CI step per name)
+agent_ports_groups="rules_1_2 rules_3_4 rules_3b_3e rules_4_6 rules_3f_3g"
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 script=${AGENT_PORTS_SCRIPT:-$root/scripts/ci/check-agent-ports.sh} # the override is for the mutation run of this self-test
@@ -78,6 +86,52 @@ check() {
 reset
 check "the real tree" green
 
+# ── the groups (batch integration 3) ──────────────────────────────────────────────────────────────────────────────────────
+# The cases BELOW this dispatcher are in blocks between `#@group NAME` and `#@endgroup` lines (comment lines; the dispatcher ends in `exit`, so
+# bash never reads the blocks as script lines). Only the blocks of the groups asked for are run: each is read out of this file and evaluated here, after the
+# preamble (the helpers and the real-tree case, which every group runs). No argument runs ALL groups in the order of agent_ports_groups.
+# Three checks keep the split from losing a case: every name of agent_ports_groups has exactly one block, there is no block that the list
+# does not name, and no `check "..."` call sits outside the blocks (it would run in no group); a group that ran no case fails.
+self=${BASH_SOURCE[0]}
+[ "$#" -gt 0 ] || set -- $agent_ports_groups
+for g in "$@"; do
+  case " $agent_ports_groups " in
+    *" $g "*) ;;
+    *)
+      echo "usage: test-agent-ports.sh [GROUP...]   (no GROUP runs all; the groups are: $agent_ports_groups)" >&2
+      exit 2
+      ;;
+  esac
+done
+marked=$(grep -c '^#@group ' "$self" || true)
+listed=0
+for g in $agent_ports_groups; do
+  listed=$((listed + 1))
+  [ "$(grep -cx "#@group $g" "$self" || true)" = 1 ] || { echo "test-agent-ports: FAIL: the group $g has no block, or more than one, in $self" >&2; exit 2; }
+done
+[ "$marked" = "$listed" ] || { echo "test-agent-ports: FAIL: $marked '#@group' blocks in $self for $listed names in agent_ports_groups" >&2; exit 2; }
+[ "$(grep -c '^#@endgroup$' "$self" || true)" = "$marked" ] || { echo "test-agent-ports: FAIL: a '#@group' block of $self is not closed by '#@endgroup'" >&2; exit 2; }
+stray=$(awk '/^#@group /{b=1} /^#@endgroup$/{b=0; next} !b && !/^[[:space:]]*#/ && /(^|[;[:space:]])check "/ && !/check "the real tree" green/' "$self")
+[ -z "$stray" ] || { echo "test-agent-ports: FAIL: a case outside every group block (it would run in no group): $stray" >&2; exit 2; }
+for g in "$@"; do
+  block=$(awk -v g="$g" '$0 == "#@group " g { on = 1; next } on && $0 == "#@endgroup" { exit } on { print }' "$self")
+  [ -n "$block" ] || { echo "test-agent-ports: FAIL: the block of the group $g is empty" >&2; exit 2; }
+  before=$total
+  echo "== group $g"
+  eval "$block"
+  [ "$total" -gt "$before" ] || [ -n "${AGENT_PORTS_FILTER:-}" ] || { echo "test-agent-ports: FAIL: the group $g ran no case" >&2; exit 2; }
+done
+
+echo
+if [ "$fail" -ne 0 ]; then
+  echo "test-agent-ports: $fail of $total cases FAILED (groups: $*)" >&2
+  exit 1
+fi
+echo "test-agent-ports: OK ($total cases, groups: $*)"
+exit 0
+
+
+#@group rules_1_2
 # ── rule 1: the layer exists ────────────────────────────────────────────────────────────────────
 for f in ports/mod.rs ports/command.rs ports/metric.rs ports/collector.rs ports/registry.rs ports/scheduler.rs ports/clock.rs ports/platform.rs \
   ports/config.rs adapters/mod.rs adapters/sink.rs adapters/commands/mod.rs adapters/collectors/mod.rs adapters/platform/mod.rs adapters/declarative/mod.rs \
@@ -140,6 +194,8 @@ reset; plant ports/command.rs 'use crate::wire::CommandType as T;'; check "harml
 reset; plant ports/metric.rs 'use super::command::BoxFuture as B;'; check "harmless: super:: inside ports/" green
 reset; plant ports/command.rs 'use tokio::sync::mpsc;'; check "harmless: tokio::sync is allowed" green
 
+#@endgroup
+#@group rules_3_4
 # ── rule 3: adapters/ ───────────────────────────────────────────────────────────────────────────
 reset; plant adapters/commands/docker.rs 'use crate::grpc::stream;'; check "rule 3: an adapter names crate::grpc::stream" red "rule 3"
 reset; plant adapters/sink.rs 'use crate::grpc::proto::AgentToServer;'; check "rule 3: an adapter names crate::grpc::proto (the messages are crate::wire)" red "rule 3"
@@ -234,6 +290,8 @@ crate::grpc::proto and tonic::Status
 last line";'; check "QA harmless: a string that spans lines" green
 reset; plant adapters/commands/docker.rs 'fn f<'"'"'a>(x: &'"'"'a str) -> &'"'"'a str { x } // crate::grpc'; check "QA harmless: lifetimes are not char literals" green
 
+#@endgroup
+#@group rules_3b_3e
 # ── S1 (VEZHA-208 S1): the collector layer, the six probes the S0 QA left open, and rules 5 and 6 ──────────────────────────────────
 # rule 3b: the collector adapters hold no process-wide state
 reset; plant adapters/collectors/cpu.rs 'static CACHE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);'; check "rule 3b: a static in a collector" red "process-wide state"
@@ -323,6 +381,8 @@ reset; plant adapters/platform/linux.rs 'use crate::grpc::proto::Command;'; chec
 reset; plant adapters/collectors/process.rs 'use crate::process::docker as d;'; check "rule 3 harmless: a collector names a subsystem (that is its job)" green
 reset; plant adapters/collectors/ssl.rs 'use crate::metrics::ssl::SslScanner as S;'; check "rule 3 harmless: a collector names crate::metrics" green
 
+#@endgroup
+#@group rules_4_6
 # rule 4: the collectors, the other adapters, the alias (probes 3 and 4 of the S0 QA)
 reset; plant grpc/stream.rs 'fn extra() { let _ = crate::metrics::ssl::SslScanner::new(); }'; check "rule 4 (S1): stream.rs names crate::metrics::ssl" red "names crate::metrics"
 reset; plant grpc/stream.rs 'fn extra() { let _ = crate::metrics::streamweb::discovery(); }'; check "rule 4 (S1): stream.rs names crate::metrics::streamweb" red "names crate::metrics"
@@ -407,6 +467,8 @@ reset; plant sampling.rs 'mod helper;'; check "rule 5: a production submodule of
 reset; plant grpc/stream.rs '#[cfg(test)]
 mod more_tests;'; check "rule 4 harmless: a test submodule of stream.rs" green
 
+#@endgroup
+#@group rules_3f_3g
 # VEZHA-208 S2: the declarative collector engine (rules 1, 3b, 3c, 3f, 3g and the composition call of rule 4)
 reset; rm "$src/adapters/declarative/mod.rs"; check "rule 1: adapters/declarative/mod.rs deleted" red "adapters/declarative/mod.rs is missing"
 reset; plant adapters/declarative/emit.rs 'static CACHE: std::sync::Mutex<u8> = std::sync::Mutex::new(0);'; check "rule 3b: a static in the declarative engine" red "process-wide state"
@@ -460,9 +522,4 @@ reset; plant adapters/declarative/collector.rs 'impl PlatformProbe for X {}'; ch
 reset; plant adapters/declarative/emit.rs 'use std::fs;'; check "rule 3d scope: the declarative engine is not in the list of the host collectors (it reads files through its own sources)" green
 reset; plant adapters/collectors/cpu.rs 'use crate::adapters::declarative::register;'; check "rule 3g and 3d together: a host collector naming the engine is red for the engine" red "rule 3g"
 
-echo
-if [ "$fail" -ne 0 ]; then
-  echo "test-agent-ports: $fail of $total cases FAILED" >&2
-  exit 1
-fi
-echo "test-agent-ports: OK ($total cases)"
+#@endgroup

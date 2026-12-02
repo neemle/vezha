@@ -466,7 +466,7 @@ meta_says 'scripts/ci/check-agent-ports.sh is missing' "item 14: the missing age
 fresh; rm "$tmp/t/scripts/ci/test-agent-ports.sh";                          meta "item 14: the self-test of the agent ports guard deleted" 1
 fresh; edit $ci '/bash scripts\/ci\/test-agent-ports.sh/d';                 meta "item 14: the self-test line of the agent ports guard deleted from ci.yml" 1
 meta_says "plain step line 'bash scripts/ci/test-agent-ports.sh'" "item 14: the missing agent ports self-test line is named"
-fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-agent-ports.sh$|\1# bash scripts/ci/test-agent-ports.sh|'; meta "item 14: the agent ports self-test line commented out" 1
+fresh; edit $ci 's|^\( *\(run: \)\{0,1\}\)bash scripts/ci/test-agent-ports.sh\( [A-Za-z0-9_]*\)$|\1# bash scripts/ci/test-agent-ports.sh\3|'; meta "item 14: the agent ports self-test lines (one per case group, batch integration 3) commented out" 1
 fresh; edit $cg 's|agent_ports_script:check-agent-ports.sh:test-agent-ports.sh ||'; meta "item 14: the agent ports row removed from the table" 1
 meta_says 'check-agent-ports.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted agent ports guard is named"
 fresh; edit $cg '/^notify_http_adapter_manifest=/,/^fi$/d'; meta "item 14: the block of the HTTP notification adapter guard deleted from check-ci-guards.sh" 1
@@ -490,7 +490,6 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
   'Application dependency guard self-test:test-application-deps.sh' 'Postgres adapter dependency guard self-test:test-adapter-postgres-deps.sh' \
   'NATS adapter dependency guard self-test:test-adapter-nats-deps.sh' 'Redis adapter dependency guard self-test:test-adapter-redis-deps.sh' \
   'Keycloak adapter dependency guard self-test:test-adapter-keycloak-deps.sh' 'SMTP adapter dependency guard self-test:test-adapter-smtp-deps.sh' \
-  'Agent ports dependency guard self-test:test-agent-ports.sh' \
   'Notify HTTP adapter dependency guard self-test:test-adapter-notify-http-deps.sh' \
   'Conformance guard self-test:test-conformance-changes.sh'; do
   st_name=${st%%:*}; st_script=${st#*:}; st_esc=${st_script//./\\.}
@@ -504,7 +503,14 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
   fresh; edit $ci "s|^      - name: ${st_name}.*\$|&\n        if: false|"; meta "item 15: the step of $st_script conditional (if: false)" 1
 done
 fresh; edit $ci 's|^        run: bash scripts/ci/test-ci-paths.sh$|&\n\n      - name: A decoy\n        run: bash scripts/ci/test-ci-paths.sh|'; meta "item 15: a second step calling test-ci-paths.sh (a decoy next to the real one)" 1
-fresh; meta "item 15: the tree as committed passes (fourteen split steps, each with a limit of its own)" 0
+# item 15b (batch integration 3): the agent ports self-test is one step per case group; each step deleted in whole is red and named
+for st in 'rules 1 and 2:rules_1_2' 'rules 3 and 4:rules_3_4' 'rules 3b to 3e:rules_3b_3e' 'rules 4 to 6:rules_4_6' 'rules 3f and 3g:rules_3f_3g'; do
+  st_name=${st%%:*}; st_group=${st#*:}
+  fresh; edit $ci "/^      - name: Agent ports guard self-test, ${st_name}\$/,/^        run: bash scripts\/ci\/test-agent-ports\.sh ${st_group}\$/d"; meta "item 15b: the whole step of the agent ports group $st_group deleted from ci.yml" 1
+  meta_says "no step of job lint-rust calls .bash scripts/ci/test-agent-ports.sh ${st_group}." "item 15b: the deleted step of the group $st_group is named"
+done
+fresh; edit $ci 's|^        run: bash scripts/ci/test-agent-ports.sh rules_3b_3e$|        run: bash scripts/ci/test-agent-ports.sh rules_3b_3e \|\| true|'; meta "item 15b: the step of an agent ports group made non-fatal with || true" 1
+fresh; meta "item 15: the tree as committed passes (fourteen split steps and the five case groups of the agent ports self-test, each with a limit of its own)" 0
 fresh; edit $ci 's|^        timeout-minutes: 3$|        timeout-minutes: 4|'; meta "item 15 control: a changed limit of a step passes" 0
 fresh; : >"$tmp/t/scripts/ci/check-adapter-zzplant-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1
 meta_says 'check-adapter-zzplant-deps.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted guard is named"

@@ -78,7 +78,38 @@ guards() {
 
 fresh; guards
 check "PASS the real tree: 6 audit / waiver-scope / architecture-gate / export-standalone calls found" 0 "6 audit / waiver-scope / architecture-gate calls"
-check "PASS the real tree: the 15 split self-test steps (item 15) found" 0 "15 self-test steps \(item 15\)"
+check "PASS the real tree: the 19 split self-test steps (item 15: 14 scripts and the 5 case groups of the agent ports self-test) found" 0 "19 self-test steps \(item 15\)"
+
+# batch integration 3, item 15b: the agent ports self-test is split into case groups, ONE STEP PER GROUP (`bash scripts/ci/test-agent-ports.sh GROUP`)
+AP='name: Agent ports guard self-test, rules'
+fresh; edit "/${AP} 3b to 3e/,/run: bash scripts\\/ci\\/test-agent-ports\\.sh rules_3b_3e\$/d"; guards
+check "PLANTED the step of one case group deleted (a missing group is a guard failure)" 1 'no step of job lint-rust calls `bash scripts/ci/test-agent-ports\.sh rules_3b_3e`'
+fresh; edit "/${AP} 1 and 2/,/run: bash scripts\\/ci\\/test-agent-ports\\.sh rules_1_2\$/d"; guards
+check "PLANTED the first group's step deleted" 1 'no step of job lint-rust calls `bash scripts/ci/test-agent-ports\.sh rules_1_2`'
+fresh; edit "/${AP} 3f and 3g/,/run: bash scripts\\/ci\\/test-agent-ports\\.sh rules_3f_3g\$/d"; guards
+check "PLANTED the last group's step deleted (the S2 rules)" 1 'no step of job lint-rust calls `bash scripts/ci/test-agent-ports\.sh rules_3f_3g`'
+fresh; edit "s#^        run: bash scripts/ci/test-agent-ports\\.sh rules_3_4\$#        run: bash scripts/ci/test-agent-ports.sh rules_3_4 || true#"; guards
+check "PLANTED '|| true' after one group's call" 1 'test-agent-ports\.sh rules_3_4 in job lint-rust'
+fresh; edit "s#^        run: bash scripts/ci/test-agent-ports\\.sh rules_4_6\$#        run: \# bash scripts/ci/test-agent-ports.sh rules_4_6#"; guards
+check "PLANTED one group's call commented out" 1 'no step of job lint-rust calls `bash scripts/ci/test-agent-ports\.sh rules_4_6`'
+fresh; edit "/${AP} 4 to 6/a\\        continue-on-error: true"; guards
+check "PLANTED continue-on-error on one group's step" 1 'test-agent-ports\.sh rules_4_6 in job lint-rust'
+fresh; edit "/${AP} 3 and 4/a\\        if: always()"; guards
+check "PLANTED an if: on one group's step" 1 'test-agent-ports\.sh rules_3_4 in job lint-rust'
+fresh; edit 's#^        run: bash scripts/ci/test-agent-ports\.sh rules_1_2$#&\n\n      - name: A decoy\n        continue-on-error: true\n        run: bash scripts/ci/test-agent-ports.sh rules_1_2#'; guards
+check "PLANTED a second step calling the same group (a decoy next to the real one)" 1 'invokes test-agent-ports\.sh rules_1_2 2 times'
+fresh; edit 's#^        run: bash scripts/ci/test-agent-ports\.sh rules_3_4$#        run: bash scripts/ci/test-agent-ports.sh#'; guards
+check "PLANTED a group's step that runs the script with no group (all groups in one step is not a step of the group)" 1 'no step of job lint-rust calls `bash scripts/ci/test-agent-ports\.sh rules_3_4`'
+fresh; edit 's#^        run: bash scripts/ci/test-agent-ports\.sh rules_3_4$#        run: bash scripts/ci/test-agent-ports.sh rules_3_4 rules_4_6#'; guards
+check "PLANTED two groups in one call (the exact one-word call is required)" 1 'no step of job lint-rust calls `bash scripts/ci/test-agent-ports\.sh rules_3_4`'
+fresh; sed -i 's#^agent_ports_groups="rules_1_2 #agent_ports_groups="zz_new rules_1_2 #' "$tmp/g/scripts/ci/test-agent-ports.sh"; guards
+check "PLANTED a group added to the self-test's agent_ports_groups line without a step" 1 "declares the case groups 'zz_new rules_1_2 "
+fresh; sed -i 's#^agent_ports_groups="\(.*\) rules_3f_3g"#agent_ports_groups="\1"#' "$tmp/g/scripts/ci/test-agent-ports.sh"; guards
+check "PLANTED a group removed from the self-test's list (its step stays)" 1 "declares the case groups 'rules_1_2 rules_3_4 rules_3b_3e rules_4_6' in its agent_ports_groups line"
+fresh; sed -i 's#^agent_ports_groups=.*$#agent_ports_groups=rules_1_2#' "$tmp/g/scripts/ci/test-agent-ports.sh"; guards
+check "PLANTED the agent_ports_groups line written another way (it must be read, or the check fails closed)" 1 "declares the case groups '' in its agent_ports_groups line"
+fresh; edit 's#^        timeout-minutes: 15$#        timeout-minutes: 16#'; guards
+check "PASS a changed limit of the group steps passes (the guard binds the calls, not the limits)" 0 'OK:'
 
 fresh; edit 's#bash scripts/ci/audit-gate\.sh all#bash scripts/ci/audit-gate.sh backend#'; guards
 check "PASS a call with another plain argument (backend) still counts" 0 'OK:'
