@@ -1044,6 +1044,31 @@ fn qa_the_password_goes_to_a_loopback_address_and_to_nothing_else() {
             "{target}"
         );
     }
+    // a name with several addresses: the next one is tried when the first does not answer, and no more than four are
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead: SocketAddr = free.local_addr().unwrap();
+    drop(free);
+    for (name, addrs, class) in [
+        ("second.test", vec![dead, loop_v4], ""),
+        (
+            "fifth.test",
+            vec![dead, dead, dead, dead, loop_v4],
+            "connect",
+        ),
+    ] {
+        let src = source_for(cmd, &format!("target = \"{name}:{port}\"\n{auth}"))
+            .with_lookups(Lookups::scripted(move |_, _| Ok(addrs.clone())));
+        assert_eq!(class_of(&src), class, "{name}");
+        if class.is_empty() {
+            reached += 1;
+        }
+        let records = stub.settle_partial(reached);
+        assert_eq!(
+            records.iter().filter(|r| !r.is_empty()).count(),
+            reached,
+            "{name}"
+        );
+    }
     // the odd spellings of an IPv4 address go to the system resolver; whatever it makes of them, the
     // password reaches a loopback address or nothing
     for spelling in [
@@ -1970,6 +1995,33 @@ fn qa_http_text_targets_redirects_caps_and_credentials() {
         assert_eq!(bouncer.hits(), 1, "{location}: followed more than once");
     }
     assert_eq!(other.hits(), 0, "a redirect reached another origin");
+    // the same port under another NAME of the same machine is another origin: a redirect from 127.0.0.1 to
+    // localhost is not followed (a token or a password would go to a host the operator did not name)
+    let twin = Stub::start(|head| {
+        let host = head
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("host: ")
+                    .or_else(|| l.strip_prefix("Host: "))
+            })
+            .unwrap_or("127.0.0.1:1")
+            .trim()
+            .to_string();
+        redirect(&format!(
+            "http://{}/x",
+            host.replace("127.0.0.1", "localhost")
+        ))
+    });
+    let src = http_src(&format!(
+        "target = \"{}\"\ntimeout_secs = 1",
+        twin.url("/status")
+    ));
+    assert_eq!(class_of(&src), "status");
+    assert_eq!(
+        twin.hits(),
+        1,
+        "a redirect to another name of the same port was followed"
+    );
     // a loop on the same origin ends at the redirect limit
     let looper = Stub::start(|_| redirect("/status"));
     let src = http_src(&format!(
