@@ -987,7 +987,7 @@ fn shape_samples() -> Vec<(&'static str, &'static str, Vec<String>, Vec<String>)
                 s("!a\\b:c"),
                 s("!a\tb:c"),
                 s("#alias:example.org"),
-                "!".repeat(1) + &"a".repeat(260) + ":x",
+                format!("!{}:x", "a".repeat(260)),
             ],
         ),
         (
