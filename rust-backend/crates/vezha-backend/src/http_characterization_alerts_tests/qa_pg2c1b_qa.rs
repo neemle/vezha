@@ -884,12 +884,12 @@ async fn qa_a_replica_holds_at_most_its_three_pools_connections_under_a_crowd_of
         crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE,
     );
     assert_eq!(
-        defaults[0] + directory + favorites,
+        defaults[0] + defaults[0].min(directory) + defaults[0].min(favorites),
         20,
         "a business-api replica: in-tree 10 + 8 + 2"
     );
     assert_eq!(
-        defaults.iter().sum::<usize>() + directory + favorites,
+        defaults.iter().sum::<usize>() + defaults[0].min(directory) + defaults[0].min(favorites),
         41,
         "one container per mode"
     );
@@ -930,61 +930,148 @@ async fn qa_a_replica_holds_at_most_its_three_pools_connections_under_a_crowd_of
     let in_tree = state.business_db.stats().max_size;
     let at_start = server_side().await;
     let nil = uuid::Uuid::nil();
-    // the tables the directory pool and the favourites pool read are locked for 1.2 s (their lock bound is 2 s, the in-tree pool has none:
-    // it is held by sleeping statements instead), so that every call of a crowd takes its own connection and the pools fill to their size
+    // (the two repository pools are capped by the in-tree pool's size, `DB_POOL_MAX_SIZE` makes all three smaller together: in a test process
+    // the in-tree pool is 4, so the ceiling is 4 + 4 + 2 = 10; in production 10 + 8 + 2 = 20)
+    let ceiling = in_tree + in_tree.min(directory) + in_tree.min(favorites);
+    // Rounds of a crowd of the three kinds. A pool opens a connection only when a call finds none idle, one connect at a time, and
+    // keeps what it opened (no idle timeout): so each round holds the tables the directory pool and the favourites pool read locked
+    // for 1.9 s (their lock bound is 2 s; the in-tree pool has none and is held by a sleeping statement instead), every call of the
+    // crowd takes a connection of its own, and the pools grow round by round until they are full. Sampled every 5 ms.
     let lock = crate::connect_postgres(db.url(), "qa-acct-lock")
         .await
         .expect("a lock holder");
-    lock.batch_execute(
-        "SET application_name = 'qa-acct-lock'; BEGIN; LOCK TABLE clusters IN ACCESS EXCLUSIVE MODE; LOCK TABLE cluster_members IN ACCESS EXCLUSIVE MODE; \
-         LOCK TABLE process_favorites IN ACCESS EXCLUSIVE MODE",
-    )
-    .await
-    .expect("the locks");
-    let mut jobs = Vec::new();
-    for i in 0..96usize {
-        let state = state.clone();
-        jobs.push(tokio::spawn(async move {
-            match i % 3 {
-                0 => {
-                    let _ = state.ports.cluster_access.owner(nil).await;
-                    let _ = state.ports.cluster_access.member_role(nil, nil).await;
-                }
-                1 => {
-                    let _ = state.ports.favorites.list(nil).await;
-                }
-                _ => {
-                    if let Ok(conn) = state.business_db.get().await {
-                        let _ = conn.query("SELECT pg_sleep(1.2)", &[]).await;
+    lock.batch_execute("SET application_name = 'qa-acct-lock'")
+        .await
+        .expect("the name");
+    let (mut peak, mut over, mut rounds) = (0usize, 0usize, 0usize);
+    while rounds < 8 && peak < ceiling {
+        rounds += 1;
+        lock.batch_execute(
+            "BEGIN; LOCK TABLE clusters IN ACCESS EXCLUSIVE MODE; LOCK TABLE cluster_members IN ACCESS EXCLUSIVE MODE; \
+             LOCK TABLE process_favorites IN ACCESS EXCLUSIVE MODE",
+        )
+        .await
+        .expect("the locks");
+        let mut jobs = Vec::new();
+        for i in 0..96usize {
+            let state = state.clone();
+            jobs.push(tokio::spawn(async move {
+                // 8 sleepers on the in-tree pool (four wait one wave of 1.9 s, inside its 5 s bound), 48 directory reads, 40 favourites
+                match i {
+                    0..8 => {
+                        if let Ok(conn) = state.business_db.get().await {
+                            let _ = conn.query("SELECT pg_sleep(1.9)", &[]).await;
+                        }
+                    }
+                    8..56 => {
+                        let _ = state.ports.cluster_access.owner(nil).await;
+                    }
+                    _ => {
+                        let _ = state.ports.favorites.list(nil).await;
                     }
                 }
+            }));
+        }
+        let released = Instant::now() + Duration::from_millis(1900);
+        let mut released_already = false;
+        while !jobs.iter().all(|job| job.is_finished()) {
+            let n = server_side().await;
+            peak = peak.max(n);
+            if n > ceiling {
+                over += 1;
             }
-        }));
-    }
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        lock.batch_execute("ROLLBACK").await.expect("release");
-    });
-    let mut peak = 0;
-    while !jobs.iter().all(|job| job.is_finished()) {
-        peak = peak.max(server_side().await);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    release.await.expect("the release");
-    for job in jobs {
-        job.await.expect("a job");
+            if !released_already && Instant::now() >= released {
+                lock.batch_execute("ROLLBACK").await.expect("release");
+                released_already = true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if !released_already {
+            lock.batch_execute("ROLLBACK").await.expect("release");
+        }
+        for job in jobs {
+            job.await.expect("a job");
+        }
     }
     let after = server_side().await;
-    let ceiling = in_tree + directory + favorites;
     eprintln!(
-        "qa pg2c1b accounting: in-tree pool {in_tree}, directory {directory}, favourites {favorites}: ceiling {ceiling}; on the server after the start {at_start}, peak under the crowd {peak}, after it {after}"
+        "qa pg2c1b accounting: in-tree pool {in_tree}, directory {directory}, favourites {favorites}: ceiling {ceiling}; on the server after the start {at_start}, peak {peak} after {rounds} round(s) of the crowd, samples above the ceiling {over}, after it {after}"
     );
-    assert!(
-        peak <= ceiling && after <= ceiling,
-        "the replica held {peak} (peak) / {after} (after) connections: at most {ceiling}"
+    assert_eq!(
+        over, 0,
+        "the replica held more than {ceiling} connections at {over} samples (peak {peak})"
     );
     assert_eq!(
         peak, ceiling,
-        "the crowd did not fill the three pools to their sizes: the measurement proved nothing"
+        "the crowd did not fill the three pools to their sizes in {rounds} rounds: the measurement proved nothing"
+    );
+    assert!(after <= ceiling, "{after} connections after the crowd");
+}
+
+/// The gate of the routes that still hold an in-tree connection (`require_server_cluster_admin_db`: 11 call sites) reads the server's
+/// cluster on the directory pool: when that read FAILS (a lock on the `servers` table, here) the answer is the failure of the request,
+/// the pool's 503 with `Retry-After`, not the 404 "server not found" of a server that is not there (found by the plant `q22` of the
+/// PG2c-1b QA, which no test of the tip killed: a failed read mapped to "no such server" for a cluster Admin).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_failed_server_read_of_the_admin_gate_is_a_503_never_a_404() {
+    assert_clean_environment();
+    let _serial = SERIAL.lock().await;
+    let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let _repositories = rewire_production(&mut built, 10, Duration::from_secs(5));
+    let base = "/api/clusters/{cluster_id}/servers/{server_id}";
+    let routes = [
+        ("PUT", format!("{base}/pause")),
+        ("GET", format!("{base}/license-assignments")),
+        ("GET", format!("{base}/license-log")),
+    ];
+    // warm: the sign-in of the caller, and the healthy answers (a cluster Admin is let through the gate)
+    for (method, path) in &routes {
+        let body = (*method == "PUT").then_some(r#"{"platformPaused":false}"#);
+        let healthy = call(&built, Some(Who::ClusterAdmin), method, path, body).await;
+        assert_ne!(
+            healthy.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {path} while healthy: {}",
+            healthy.text()
+        );
+        assert_ne!(
+            healthy.status,
+            StatusCode::NOT_FOUND,
+            "{method} {path} while healthy: {}",
+            healthy.text()
+        );
+    }
+    let lock = holder(&built, "servers IN ACCESS EXCLUSIVE MODE").await;
+    let mut seen = Vec::new();
+    for (method, path) in &routes {
+        let body = (*method == "PUT").then_some(r#"{"platformPaused":false}"#);
+        let asked = Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            call(&built, Some(Who::ClusterAdmin), method, path, body),
+        )
+        .await;
+        let took = asked.elapsed();
+        match response {
+            Err(_) => seen.push(format!("{method} {path}: no answer in 20 s")),
+            Ok(response) => {
+                if response.status != StatusCode::SERVICE_UNAVAILABLE
+                    || response.header("retry-after") != Some("5")
+                {
+                    seen.push(format!(
+                        "{method} {path}: {} {} after {took:?}",
+                        response.status,
+                        response.text()
+                    ));
+                }
+            }
+        }
+    }
+    lock.batch_execute("ROLLBACK").await.expect("release");
+    assert!(
+        seen.is_empty(),
+        "a failed server read of the admin gate must be the pool's 503 with Retry-After: 5:\n{}",
+        seen.join("\n")
     );
 }
