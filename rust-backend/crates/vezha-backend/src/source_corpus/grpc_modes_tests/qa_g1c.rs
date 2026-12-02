@@ -588,8 +588,6 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
                 "TunnelEntry",
                 "TunnelKind",
                 "LiveSessionCounts",
-                "RemoteSession",
-                "RemoteSessionGuard",
                 "NatsSession",
                 "NatsSessionRecord",
                 "TunnelFrameRoute",
@@ -673,7 +671,7 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
             );
         }
         let count = match child {
-            "grpc_modes/hub_types.rs" => 53,
+            "grpc_modes/hub_types.rs" => 51,
             "grpc_modes/cleanup.rs" => 2,
             "grpc_modes/eviction.rs" => 5,
             "grpc_modes/agent_hub.rs" => 4,

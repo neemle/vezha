@@ -46,36 +46,33 @@ const GOLDEN: &str = include_str!("tunnel_gateway_golden.txt");
 /// What the routes of the rigs need.
 #[derive(Clone)]
 struct RigState {
-    hub: Arc<AgentHub>,
     server: Uuid,
-    nats: Option<crate::SharedBus>,
+    gateway: Arc<dyn vezha_application::AgentGateway>,
     ended: Arc<AtomicUsize>,
 }
 
 /// SHIM: the three entry points of the browser sessions. The only lines that differ between the tree of before O5c and the tree after.
 async fn session_terminal(state: RigState, socket: WebSocket, audit: &mut crate::TerminalAuditCtx) {
-    crate::run_terminal_session_with_audit(state.hub, state.nats, state.server, socket, audit)
-        .await;
+    crate::run_terminal_session_with_audit(state.gateway, state.server, socket, audit).await;
 }
 
 async fn session_vnc(state: RigState, socket: WebSocket) {
-    crate::run_tunnel_session(state.hub, state.nats, state.server, socket, 3, 4, "vnc").await;
-}
-
-async fn session_docker(state: RigState, socket: WebSocket) {
-    crate::run_docker_exec_session(
-        state.hub,
-        state.nats,
+    crate::run_tunnel_session(
+        state.gateway,
         state.server,
-        "c0ffee".to_string(),
         socket,
+        vezha_application::TunnelKind::Vnc,
     )
     .await;
 }
 
+async fn session_docker(state: RigState, socket: WebSocket) {
+    crate::run_docker_exec_session(state.gateway, state.server, "c0ffee".to_string(), socket).await;
+}
+
 /// SHIM: what the dashboard counts (terminals, vnc, docker exec) for every server of this node.
 async fn dashboard_counts(state: &RigState) -> (i64, i64, i64) {
-    let counts = state.hub.live_session_counts().await;
+    let counts = state.gateway.live_session_counts(None).await;
     (counts.terminals, counts.vnc, counts.docker_exec)
 }
 
@@ -273,9 +270,8 @@ async fn local() -> LocalRig {
     let (tx, agent) = mpsc::channel(256);
     let registration = hub.register(server, tx).await;
     let state = RigState {
-        hub: hub.clone(),
         server,
-        nats: None,
+        gateway: crate::app_state::test_gateway(&hub, None),
         ended: Arc::new(AtomicUsize::new(0)),
     };
     let http = SocketServer::start(router(state.clone())).await;
@@ -694,9 +690,8 @@ async fn relayed() -> RelayRig {
     let bus = RecBus::new();
     let shared: crate::SharedBus = bus.clone();
     let state = RigState {
-        hub: hub.clone(),
         server,
-        nats: Some(shared),
+        gateway: crate::app_state::test_gateway(&hub, Some(shared)),
         ended: Arc::new(AtomicUsize::new(0)),
     };
     let http = SocketServer::start(router(state.clone())).await;
@@ -935,7 +930,7 @@ async fn relay_rows() -> Vec<String> {
         })
         .await;
         rows.push(format!(
-            "DIFF-OLD relay: {k} oversized data frame => session ended={} frames={:?}",
+            "relay: {k} oversized data frame => session ended={} frames={:?}",
             rig.state.ended.load(AtomicOrdering::SeqCst) > 0,
             outcome
         ));
@@ -1147,10 +1142,33 @@ fn golden_of(section: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// What the rows tagged `DIFF-OLD` say after O5c (the one deliberate difference: the relay refuses an oversized frame at the sender, as the local
-/// link always did; the old relay published it and the ingress node dropped it, so a data frame over the limit ended a local session and was
-/// ignored on a relayed one). Empty until the move: the rows are compared as they are.
-const EXPECTED_DIFFERENCES: &[(&str, &str)] = &[];
+/// What the rows tagged `DIFF-OLD` say after O5c, by scenario: the ONE deliberate difference of the slice (decision Q7 of O5b, the handover
+/// item 6 of the O5b record): the relay refuses a frame over `TUNNEL_FRAME_MAX_BYTES` at the SENDER, as the local link always did. The old
+/// relay published it and the ingress node dropped it silently, so a data frame over the limit ended a LOCAL session and was ignored on a
+/// RELAYED one; a resize-shaped one was published on the relay and refused (and ignored) on the local link. Now both shapes refuse the frame:
+/// a data frame ends the session, a resize-shaped one is ignored, and nothing over the limit is published.
+const EXPECTED_DIFFERENCES: &[(&str, &str)] = &[
+    (
+        "relay: terminal oversized resize text",
+        "relay: terminal oversized resize text => [\"start-terminal \\\"\\\"\", \"terminal-data \\\"END\\\"\"]",
+    ),
+    (
+        "relay: docker oversized resize text",
+        "relay: docker oversized resize text => [\"start-docker-exec \\\"c0ffee\\\"\", \"terminal-data \\\"END\\\"\"]",
+    ),
+    (
+        "relay: terminal oversized data frame",
+        "relay: terminal oversized data frame => session ended=true frames=[\"start-terminal \\\"\\\"\", \"terminal-data \\\"END\\\"\", \"stop-terminal \\\"\\\"\"]",
+    ),
+    (
+        "relay: vnc oversized data frame",
+        "relay: vnc oversized data frame => session ended=true frames=[\"start-vnc \\\"\\\"\", \"vnc \\\"END\\\"\", \"stop-vnc \\\"\\\"\"]",
+    ),
+    (
+        "relay: docker oversized data frame",
+        "relay: docker oversized data frame => session ended=true frames=[\"start-docker-exec \\\"c0ffee\\\"\", \"terminal-data \\\"END\\\"\", \"stop-docker-exec \\\"\\\"\"]",
+    ),
+];
 
 fn check(section: &str, rows: Vec<String>) {
     let text = rows.join("\n") + "\n";
@@ -1165,10 +1183,14 @@ fn check(section: &str, rows: Vec<String>) {
     let golden = golden_of(section);
     for (i, row) in rows.iter().enumerate() {
         let expected = golden.get(i).copied().unwrap_or("<no such row>");
-        let changed = EXPECTED_DIFFERENCES
-            .iter()
-            .find(|(old, _)| *old == expected)
-            .map(|(_, new)| *new);
+        let changed = expected.strip_prefix("DIFF-OLD ").map(|old| {
+            let scenario = old.split(" => ").next().unwrap_or(old);
+            EXPECTED_DIFFERENCES
+                .iter()
+                .find(|(name, _)| *name == scenario)
+                .map(|(_, new)| *new)
+                .unwrap_or_else(|| panic!("{scenario}: a row tagged DIFF-OLD has no new text"))
+        });
         assert_eq!(
             row.as_str(),
             changed.unwrap_or(expected),

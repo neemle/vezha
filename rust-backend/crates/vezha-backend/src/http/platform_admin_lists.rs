@@ -248,27 +248,33 @@ pub(crate) async fn list_admin_servers(
         list_admin_servers_db(client, owner_id, cluster_id, sort).await?
     };
 
-    // The live sessions come from the hub of THIS node (VEZHA-93), after the connection is given back.
-    mark_live_sessions(&state.agent_hub, &mut rows).await;
+    // The live sessions come from the agent gateway of THIS node (VEZHA-93), after the connection is given back.
+    mark_live_sessions(&*state.ports.agents, &state.agent_hub, &mut rows).await;
     Ok(Json(rows))
 }
 
-/// Sets `activeSshSession` / `activeVncSession` of each row from the hub's live sessions of that
-/// server on this node ([`grpc_modes::AgentHub::live_session_counts_of`], VEZHA-149: the terminal
-/// and VNC tunnels of the registry plus the sessions relayed over NATS whose browser socket is
-/// here): true when at least one is open. A session whose browser socket is on another node of a
-/// multi-node deployment is that node's to show, so this is a per-node view (as the dashboard's
-/// counters are). Docker-exec tunnels are in neither field (as on the dashboard).
+/// Sets `activeSshSession` / `activeVncSession` of each row from the live sessions of that server
+/// on this node (`AgentGateway::live_session_counts`, VEZHA-149: the terminal and VNC tunnels of
+/// the hub's registry plus the sessions the relay opened for the browsers of this node whose
+/// agent is on another one; VEZHA-36 O5c: the gateway's sum, each session once): true when at
+/// least one is open. A session whose browser socket is on another node of a multi-node
+/// deployment is that node's to show, so this is a per-node view (as the dashboard's counters
+/// are). Docker-exec tunnels are in neither field (as on the dashboard).
 ///
 /// The same live merge sets `ipMismatchIgnored` (VEZHA-1 TL review, F1): true while an ingress
 /// stream of the server on this node is decided Ignore with the reason IP_MISMATCH
-/// ([`grpc_modes::AgentHub::ip_mismatch_ignored_of`]); a server with no stream here is false.
-pub(crate) async fn mark_live_sessions(hub: &grpc_modes::AgentHub, rows: &mut [AdminServerRow]) {
+/// ([`grpc_modes::AgentHub::ip_mismatch_ignored_of`], a read of the hub's ingest state, not the
+/// gateway's); a server with no stream here is false.
+pub(crate) async fn mark_live_sessions(
+    gateway: &dyn vezha_application::AgentGateway,
+    hub: &grpc_modes::AgentHub,
+    rows: &mut [AdminServerRow],
+) {
     for row in rows {
         let Ok(server_id) = Uuid::parse_str(&row.id) else {
             continue;
         };
-        let live = hub.live_session_counts_of(server_id).await;
+        let live = gateway.live_session_counts(Some(server_id)).await;
         row.active_ssh_session = live.terminals > 0;
         row.active_vnc_session = live.vnc > 0;
         row.ip_mismatch_ignored = hub.ip_mismatch_ignored_of(server_id);
@@ -950,11 +956,11 @@ pub(crate) async fn build_admin_dashboard_snapshot_db(
         );
     }
 
-    // The live terminal / VNC sessions are counted from the hub's tunnel registry, one entry per
-    // session (VEZHA-149), not from the audit log: an open/close row pair cannot tell two
+    // The live terminal / VNC sessions are counted from the gateway's tunnels (the hub's registry plus the relay's own sessions), one
+    // entry per session (VEZHA-149), not from the audit log: an open/close row pair cannot tell two
     // concurrent sessions of one user and server apart, VNC writes no audit row, and a session
     // that died with its process never got a close row.
-    let live = state.agent_hub.live_session_counts().await;
+    let live = state.ports.agents.live_session_counts(None).await;
 
     Ok(AdminDashboardSnapshotResponse {
         total_users,

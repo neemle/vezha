@@ -82,10 +82,10 @@ async fn every_start_site_of_the_browser_nodes_relay_publishes_one_start_on_the_
         let bus = connect_bus(&stub.url()).await;
         let server = Uuid::new_v4();
         let relays_ended = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hub = AgentHub::new();
         let http = SocketServer::start(router(RigState {
-            hub: AgentHub::new(),
+            gateway: crate::app_state::test_gateway(&hub, Some(bus)),
             server,
-            nats: Some(bus),
             relays_ended: relays_ended.clone(),
         }))
         .await;

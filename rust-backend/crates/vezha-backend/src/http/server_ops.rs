@@ -1232,7 +1232,7 @@ pub(crate) async fn execute_command_via_nats(
     cmd_type: i32,
     params: HashMap<String, String>,
 ) -> Result<Json<CommandResultDto>, ApiError> {
-    let relay = crate::agent_relay::RelayAgentLink::new(nats.clone());
+    let relay = crate::agent_relay::RelayAgentLink::for_tests(nats.clone());
     let reply = vezha_application::AgentGateway::send_command(
         &relay,
         server_id,

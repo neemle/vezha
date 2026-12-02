@@ -149,7 +149,7 @@ async fn real_nats_golden_a_browser_frame_is_published_on_the_to_agent_subject_a
     raw_ready(&observer, &subject, &mut sub).await;
     let nats = site_handle().await;
     assert!(
-        crate::http::ws::handle_ws_to_nats(
+        crate::nats_o1b_golden_tests::seam::handle_ws_to_nats(
             &nats,
             server,
             session,
@@ -365,7 +365,7 @@ async fn real_nats_failfast_a_command_while_the_server_is_cut_is_a_502_at_once_a
     );
     assert!(relay_took < Duration::from_secs(1), "{relay_took:?}");
     let frame = std::time::Instant::now();
-    let kept = crate::http::ws::handle_ws_to_nats(
+    let kept = crate::nats_o1b_golden_tests::seam::handle_ws_to_nats(
         &nats,
         server,
         "cut-sess",

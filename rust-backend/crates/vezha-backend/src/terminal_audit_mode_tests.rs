@@ -155,12 +155,20 @@ fn the_policy_is_read_once_at_start_into_the_app_state() {
 /// path that forgot it, or a removed bind, would audit with an unknown mode (typed secrets stored
 /// as commands), so the count is pinned: a change to it is a decision.
 #[test]
-fn bind_mode_is_called_exactly_twice_in_main_rs() {
+fn the_echo_mode_is_bound_once_in_main_rs_from_the_tunnel_of_either_shape() {
+    // (VEZHA-36 O5c: the two relay paths are ONE loop over the gateway's tunnel; the local tunnel and the relay's keep the mode in their
+    // `TunnelWatch`, and the loop binds that watch to the audit parser once. A removed bind, or a second path that forgot it, would audit with an
+    // unknown mode: the count is still pinned)
     let source = crate::source_corpus::MAIN;
     assert_eq!(
+        source.matches("bind_watch(").count(),
+        1,
+        "the session loop binds the tunnel's echo mode to the audit parser once, for the local tunnel and the relayed one alike"
+    );
+    assert_eq!(
         source.matches("bind_mode(").count(),
-        2,
-        "the local tunnel and the NATS relay each bind the echo mode once"
+        0,
+        "no path binds a bare mode cell any more"
     );
 }
 
@@ -923,15 +931,31 @@ fn the_audit_context_has_no_way_to_write_the_mode() {
         .nth(1)
         .unwrap();
     assert!(apply.contains(".store("), "the one write is the consumer's");
+    // (VEZHA-36 O5c: the NATS consumer is the relay's tunnel, `agent_relay/tunnel.rs`: it writes the cell in `drain_mode`, once for an admitted
+    // message and once, with 0, when its subscription is lost; nothing in `main.rs`'s corpus writes it any more)
     let main = crate::source_corpus::MAIN;
-    let writers: Vec<&str> = main
-        .lines()
-        .filter(|l| l.contains("mode_cell.store("))
-        .collect();
     assert_eq!(
-        writers.len(),
-        1,
-        "the NATS consumer writes it directly only when its subscription is lost"
+        main.lines()
+            .filter(|l| l.contains("mode_cell.store("))
+            .count(),
+        0,
+        "the browser node's session loop writes no mode cell"
+    );
+    let tunnel = include_str!("agent_relay/tunnel.rs");
+    let drain = tunnel
+        .split("fn drain_mode(&self)")
+        .nth(1)
+        .and_then(|rest| rest.split("\n    }\n").next())
+        .expect("drain_mode");
+    assert_eq!(
+        drain.matches("self.mode.store(").count(),
+        2,
+        "the relay's consumer writes it for an admitted message and, with 0, when its subscription is lost"
+    );
+    assert_eq!(
+        tunnel.matches(".mode.store(").count(),
+        2,
+        "no other write of the relay's mode cell"
     );
 }
 
@@ -1066,22 +1090,22 @@ fn the_browser_node_subscribes_to_its_session_on_the_mode_family_only() {
             .as_str(),
         "vezha.tunnel-mode.abc.>"
     );
-    // the wiring of the NATS relay: subscribed before the start message, to the mode family,
-    // never to the tunnel-out family's mode
-    let main = crate::source_corpus::MAIN;
-    let nats = main
-        .split("async fn run_terminal_nats_with_audit")
+    // the wiring of the NATS relay (VEZHA-36 O5c: the relay's tunnel, `agent_relay/tunnel.rs`, which is no part of the corpus of `main.rs`): the
+    // mode family is subscribed before the start message is published, the admission is the one function, and nothing reads a mode off
+    // the tunnel-out family
+    let tunnel = include_str!("agent_relay/tunnel.rs");
+    let open = tunnel
+        .split("pub(super) async fn open(")
         .nth(1)
-        .and_then(|rest| rest.split("// ───── Tunnel session helpers").next())
-        .expect("the relay function");
-    let subscribe_at = nats.find("nats_calls::subscribe_tunnel_mode").unwrap();
-    let start_at = nats.find("start-terminal").unwrap();
+        .expect("the open of the relay's tunnel");
+    let subscribe_at = open.find("nats_calls::subscribe_tunnel_mode").unwrap();
+    let start_at = open.find("nats_calls::publish_to_agent").unwrap();
     assert!(
         subscribe_at < start_at,
         "the mode is heard from the first frame"
     );
-    assert!(nats.contains("terminal_audit_mode::apply_mode_message"));
-    assert!(!nats.contains("tunnel-out.{session_id}.mode"));
+    assert!(tunnel.contains("admit_mode_message("));
+    assert!(!tunnel.contains("tunnel-out.{session_id}.mode"));
 }
 
 // ---- the wire: `TerminalData.input_mode = 4` is additive ----------------------------------------

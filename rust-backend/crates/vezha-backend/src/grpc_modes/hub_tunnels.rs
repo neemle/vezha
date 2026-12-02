@@ -1,12 +1,12 @@
 use super::*;
 
 impl AgentHub {
-    /// The live browser sessions of every server on this node by kind (VEZHA-149), what the
-    /// dashboard shows: the tunnels of the registry (a session is counted while its entry is
-    /// there, so one close takes ONE session off, and a stream that ends or is replaced takes
-    /// the entries it closes off) plus the sessions relayed over NATS whose browser socket is on
-    /// this node ([`AgentHub::track_remote_session`]). A session is in one of the two, so none is
-    /// counted twice.
+    /// The live browser sessions of every server whose agent's stream is on this node, by kind
+    /// (VEZHA-149): the tunnels of the registry (a session is counted while its entry is there, so
+    /// one close takes ONE session off, and a stream that ends or is replaced takes the entries it
+    /// closes off). The sessions relayed over the bus (the browser socket here, the agent's stream
+    /// on another node) are the relay's own (`agent_relay`, VEZHA-36 O5c: the hub used to count
+    /// them through `track_remote_session`); the routing gateway's sum counts each session once.
     pub(crate) async fn live_session_counts(&self) -> LiveSessionCounts {
         self.count_live_sessions(None).await
     }
@@ -24,36 +24,7 @@ impl AgentHub {
                 counts.add(tunnel.kind);
             }
         }
-        for session in self
-            .remote_sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-        {
-            if only.is_none_or(|server_id| session.server_id == server_id) {
-                counts.add(session.kind);
-            }
-        }
         counts
-    }
-
-    /// Records a session relayed over NATS (the browser socket is on this node, the agent's
-    /// stream on another) for the dashboard counters, until the returned guard is dropped
-    /// (VEZHA-149).
-    pub(crate) fn track_remote_session(
-        &self,
-        server_id: Uuid,
-        kind: TunnelKind,
-    ) -> RemoteSessionGuard {
-        let id = self.next_remote_session.fetch_add(1, Ordering::Relaxed);
-        self.remote_sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id, RemoteSession { server_id, kind });
-        RemoteSessionGuard {
-            sessions: self.remote_sessions.clone(),
-            id,
-        }
     }
 
     /// TEST ONLY (VEZHA-199): how many tunnels the hub holds (a leak shows as a count that
@@ -192,6 +163,23 @@ impl AgentHub {
                 tx,
                 vec![Ok(stop_message(stop_cmd, &stalled.session_id))],
             );
+        }
+    }
+
+    /// TEST ONLY (VEZHA-36 O5c): the hub cuts the consumer of `session_id` as if its wait for room had run out ([`AgentHub::close_stalled_tunnel`]:
+    /// the entry goes, the flag is set before the sender is dropped, the stall wakes the relay, the stop of the session is queued to the stream
+    /// that runs it), without filling a channel and waiting out the bound. The contract suites of the port ask the stall as an ending the
+    /// agent's side can cause.
+    #[cfg(test)]
+    pub(crate) async fn cut_stalled_tunnel(&self, server_id: Uuid, session_id: &str) {
+        let handle = self
+            .tunnel_senders
+            .read()
+            .await
+            .get(session_id)
+            .map(|tunnel| TunnelHandle::of(session_id, tunnel));
+        if let Some(handle) = handle {
+            self.close_stalled_tunnel(server_id, handle).await;
         }
     }
 }

@@ -26,7 +26,6 @@ use pbkdf2::pbkdf2_hmac;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 use tokio_postgres::error::SqlState;
 use tracing::{error, info, warn};
 use uuid::Uuid;

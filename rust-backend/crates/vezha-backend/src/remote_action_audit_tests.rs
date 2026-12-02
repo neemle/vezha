@@ -138,14 +138,11 @@ const INFRASTRUCTURE: &[&str] = &[
     "execute_command_via_nats",
     "run_agent_json_command",
     "run_agent_json_command_audited",
+    // VEZHA-36 O5c: the six `run_*_local` / `run_*_nats` / `run_tunnel_via_nats` functions are ONE loop over the gateway's tunnel
+    "run_browser_session",
     "run_terminal_session_with_audit",
-    "run_terminal_local_with_audit",
-    "run_terminal_nats_with_audit",
     "run_tunnel_session",
-    "run_tunnel_local",
-    "run_tunnel_via_nats",
     "run_docker_exec_session",
-    "run_docker_exec_local",
     "audit_server_write",
     "remote_session_has_agent",
     // VEZHA-25 A5: the sender of the MCP file tools. Not a handler: it is reached only through
@@ -216,7 +213,7 @@ fn functions(source: &str) -> Vec<(String, &str)> {
 
 /// What puts something on a host through an agent: a command (over the local stream, the NATS
 /// relay or a tunnel), a fire-and-forget command or a session.
-const REACHES_AN_AGENT: [&str; 10] = [
+const REACHES_AN_AGENT: [&str; 11] = [
     "execute_agent_command(",
     "execute_command_via_nats(",
     "run_agent_json_command(",
@@ -227,11 +224,13 @@ const REACHES_AN_AGENT: [&str; 10] = [
     "run_tunnel_session(",
     "run_docker_exec_session(",
     "run_terminal_session_with_audit(",
+    "run_browser_session(",
 ];
 
-/// The one `impl` that sends an agent a command: the drop guard that tells the agent to stop a
-/// tunnel session its handler started (the session's rows are written by `RemoteSessionAudit`).
-const BLOCKS_THAT_STOP_A_SESSION: &[&str] = &["impl AgentStopOnDrop {"];
+/// The `impl` blocks that send an agent a command in a column-zero-invisible place. VEZHA-36 O5c: none any more. The drop guard that told the
+/// agent to stop a session (`AgentStopOnDrop`) is the sending half of the gateway's tunnel now (`grpc_modes::local_tunnel`,
+/// `agent_relay::tunnel`: production modules outside the sweep, which the next test keeps from naming the hub's agent calls).
+const BLOCKS_THAT_STOP_A_SESSION: &[&str] = &[];
 
 /// The handlers of `source` that reach an agent (the infrastructure functions are not handlers).
 fn reaching_handlers(source: &str) -> Vec<String> {

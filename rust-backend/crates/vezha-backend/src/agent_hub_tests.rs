@@ -3058,19 +3058,27 @@ async fn flag_before_close_body() {
 /// guards of suite 6 do for the tests of other tickets.
 #[test]
 fn the_three_tunnel_kinds_start_their_session_through_fire_command_on_tunnel() {
-    let main = crate::source_corpus::MAIN;
+    // (VEZHA-36 O5c: the three kinds start through ONE call site, the local link's `open`, and a table of the start command of each kind)
+    let local = crate::source_corpus::grpc_modes_file("grpc_modes/local_tunnel.rs");
     assert_eq!(
-        main.matches("fire_command_on_tunnel(&tunnel_guard").count(),
-        3,
-        "a tunnel kind lost its start command through fire_command_on_tunnel (terminal, VNC, exec)"
+        local.matches("fire_command_on_tunnel(&guard").count(),
+        1,
+        "the local tunnel lost its start command through fire_command_on_tunnel"
     );
+    for kind in ["TerminalStart", "VncStart", "DockerExecStart"] {
+        assert!(
+            local.contains(&format!("grpc::CommandType::{kind} as i32")),
+            "a tunnel kind has no start command: {kind}"
+        );
+    }
     for plain in [
-        "fire_command(server_id, 8, params)",
+        "hub.fire_command(server, start_cmd",
         "fire_command(server_id, start_cmd, params)",
+        "fire_command(server_id, 8, params)",
         "fire_command(server_id, 16, params)",
     ] {
         assert!(
-            !main.contains(plain),
+            !local.contains(plain) && !crate::source_corpus::MAIN.contains(plain),
             "a start command is sent to whichever stream is current again: {plain}"
         );
     }
@@ -4051,20 +4059,26 @@ async fn breaker_stress_body() {
 /// behavioural test can swap, so the source is pinned.
 #[test]
 fn the_three_tunnel_kinds_register_with_the_stop_command_of_their_session() {
-    let main = crate::source_corpus::MAIN;
+    // (VEZHA-36 O5c: ONE registration, the local link's `open`, with the stop command of the kind's row of the table `commands_of`)
+    let local = crate::source_corpus::grpc_modes_file("grpc_modes/local_tunnel.rs");
     assert_eq!(
-        main.matches(".register_tunnel_with_stop(").count(),
-        3,
+        local.matches(".register_tunnel_with_stop(").count(),
+        1,
         "a tunnel kind registers without a stop command (terminal, VNC, exec)"
     );
     assert!(
-        !main.contains(".register_tunnel_guarded("),
+        !local.contains(".register_tunnel_guarded(")
+            && !crate::source_corpus::MAIN.contains(".register_tunnel_guarded("),
         "a tunnel kind registers without a stop command"
     );
-    for stop in ["Some(9)", "Some(stop_cmd)", "Some(17)"] {
+    assert!(
+        local.contains("frames_tx, Some(stop_cmd))"),
+        "the tunnel is registered with the stop command of its kind"
+    );
+    for stop in ["TerminalStop", "VncStop", "DockerExecStop"] {
         assert!(
-            main.contains(&format!("session_id.clone(), tunnel_tx, {stop})")),
-            "no tunnel registers with {stop}"
+            local.contains(&format!("grpc::CommandType::{stop} as i32")),
+            "no tunnel kind stops with {stop}"
         );
     }
 }

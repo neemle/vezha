@@ -6,9 +6,9 @@
 //!   subscribe, flush, publish and the wait; a server with nobody listening answers at once ("no responders").
 //! * `fire_command`: ONE publish of the SAME request on the same subject (no reply subject: the ingress node runs it as a command
 //!   with a waiter and drops the answer; O-1 of the O5a QA: a new "fire" message would be ignored by an older ingress node).
-//! * `open_tunnel`: not wired until O5c (the tunnels move with `http/ws*.rs`); `is_online` is `false` (a relay never knows);
-//!   `live_session_counts` is zero until the relay opens tunnels of its own (the relayed sessions of today are still counted by
-//!   the hub's `track_remote_session`, which the routing gateway's local half reports, so the sum is what it was).
+//! * `open_tunnel`: the relayed browser sessions ([`super::tunnel`], O5c); `is_online` is `false` (a relay never knows);
+//!   `live_session_counts` is the sessions this relay opened and that are not over (the hub no longer counts them: the routing gateway's
+//!   sum counts each once).
 //!
 //! No backend type appears here, only the application's port types and the bus port. A failed step of the bus is ONE
 //! [`GatewayError`] by [`bus_error`], whose text is the text the backend has always answered (`NATS subscribe: ...`).
@@ -21,9 +21,10 @@ use bytes::Bytes;
 use uuid::Uuid;
 use vezha_application::{
     AgentGateway, BusError, Command, CommandReply, EventBus, GatewayError, GatewayErrorKind,
-    LiveSessionCounts, NotWired, Route, SessionId, Subjects, Tunnel, TunnelKind,
+    LiveSessionCounts, Route, SessionId, Subjects, Tunnel, TunnelKind,
 };
 
+use super::tunnel::{self, RelaySessions, TunnelOutGate};
 use super::wire;
 
 /// The one deadline of a relayed command: subscribe, flush, publish and the wait for the reply (O1b: the 30 s used to start after the
@@ -71,14 +72,27 @@ pub(crate) fn bus_error(error: &BusError) -> GatewayError {
 pub(crate) struct RelayAgentLink {
     bus: Arc<dyn EventBus>,
     timeout: Duration,
+    /// The owner gate of the frames the tunnels receive (the hub's: its counters and its switch stay where `/metrics` reads them).
+    gate: Arc<dyn TunnelOutGate>,
+    /// The sessions this relay opened (the dashboard counts them: [`AgentGateway::live_session_counts`]).
+    sessions: Arc<RelaySessions>,
 }
 
 impl RelayAgentLink {
-    pub(crate) fn new(bus: Arc<dyn EventBus>) -> Self {
+    pub(crate) fn new(bus: Arc<dyn EventBus>, gate: Arc<dyn TunnelOutGate>) -> Self {
         RelayAgentLink {
             bus,
             timeout: RELAY_COMMAND_TIMEOUT,
+            gate,
+            sessions: Arc::default(),
         }
+    }
+
+    /// TEST ONLY: a relay whose tunnels take every message of the agent for a payload (no hub behind the owner gate): the tests of the
+    /// commands, which open no tunnel.
+    #[cfg(test)]
+    pub(crate) fn for_tests(bus: Arc<dyn EventBus>) -> Self {
+        Self::new(bus, Arc::new(super::tunnel::AdmitEverything))
     }
 }
 
@@ -109,26 +123,28 @@ impl AgentGateway for RelayAgentLink {
 
     async fn open_tunnel(
         &self,
-        _server: Uuid,
-        _session: SessionId,
-        _kind: TunnelKind,
-        _start: Bytes,
+        server: Uuid,
+        session: SessionId,
+        kind: TunnelKind,
+        start: Bytes,
     ) -> Result<Tunnel, GatewayError> {
-        Err(GatewayError {
-            kind: GatewayErrorKind::NotWired(NotWired {
-                port: "agent_gateway",
-                operation: "open_tunnel",
-            }),
-            route: Route::Relay,
-            message: String::new(),
-        })
+        tunnel::open(
+            &self.bus,
+            &self.gate,
+            &self.sessions,
+            server,
+            session,
+            kind,
+            start,
+        )
+        .await
     }
 
     async fn is_online(&self, _server: Uuid) -> bool {
         false
     }
 
-    async fn live_session_counts(&self, _server: Option<Uuid>) -> LiveSessionCounts {
-        LiveSessionCounts::default()
+    async fn live_session_counts(&self, server: Option<Uuid>) -> LiveSessionCounts {
+        self.sessions.counts(server)
     }
 }

@@ -69,7 +69,7 @@ relay: terminal owner gate => wrong_owner=2 legacy=1 closed_unattributed_ignored
 relay: terminal browser close => ended (no close frame) stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
 relay: terminal stream ended => ["bin \"before\""] close 1000 "the agent's connection ended" stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
 relay: terminal session ended => ["bin \"before\""] close 1000 "the session ended" stops=["stop-terminal \"\""] left counts=(0, 0, 0) subscriptions=0
-relay: terminal oversized resize text => ["start-terminal \"\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\""]
+DIFF-OLD relay: terminal oversized resize text => ["start-terminal \"\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\""]
 DIFF-OLD relay: terminal oversized data frame => session ended=false frames=["start-terminal \"\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\"", "terminal-data (4190209 bytes)", "terminal-data \"END2\""]
 relay: terminal subscribe refused => [] close (no body) events=0 left counts=(0, 0, 0) subscriptions=0
 relay: terminal start refused => [] close (no body) subs=2 left counts=(0, 0, 0) subscriptions=0
@@ -97,7 +97,7 @@ relay: docker owner gate => wrong_owner=2 legacy=1 closed_unattributed_ignored=1
 relay: docker browser close => ended (no close frame) stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
 relay: docker stream ended => ["bin \"before\""] close 1000 "the agent's connection ended" stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
 relay: docker session ended => ["bin \"before\""] close 1000 "the session ended" stops=["stop-docker-exec \"\""] left counts=(0, 0, 0) subscriptions=0
-relay: docker oversized resize text => ["start-docker-exec \"c0ffee\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\""]
+DIFF-OLD relay: docker oversized resize text => ["start-docker-exec \"c0ffee\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\""]
 DIFF-OLD relay: docker oversized data frame => session ended=false frames=["start-docker-exec \"c0ffee\"", "terminal-resize (4190256 bytes)", "terminal-data \"END\"", "terminal-data (4190209 bytes)", "terminal-data \"END2\""]
 relay: docker subscribe refused => [] close (no body) events=0 left counts=(0, 0, 0) subscriptions=0
 relay: docker start refused => [] close (no body) subs=1 left counts=(0, 0, 0) subscriptions=0

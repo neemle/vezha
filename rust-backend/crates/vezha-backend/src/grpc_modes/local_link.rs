@@ -5,9 +5,10 @@
 //! * `send_command` / `fire_command`: the hub's own (`send_command`, `fire_command`); a hub error is a `String`, and ONE function,
 //!   [`hub_error`], turns it into a [`GatewayError`] by the hub's classifier ([`HubErrorKind::classify`]); the text is the hub's, untouched
 //!   (the VEZHA-211 outcome classifier reads it).
-//! * `is_online` / `live_session_counts`: the hub's registry (and the relayed sessions the hub counts: `track_remote_session`).
-//! * `open_tunnel`: NOT WIRED until O5c (the tunnels move with `http/ws.rs` and `ws_terminal.rs`; when they do, the link needs the hub's
-//!   tunnel internals, which is why it lives here, in the tree that owns them). The call sites of the tunnels still use the hub directly.
+//! * `is_online` / `live_session_counts`: the hub's registry (the sessions whose agent's stream is on this node; the sessions relayed over the
+//!   bus are the relay's: since O5c the hub counts none of them, so the routing gateway's sum counts each session once).
+//! * `open_tunnel`: [`super::local_tunnel`] (O5c). It lives in this tree because it needs the hub's tunnel internals (the registration of a
+//!   tunnel, the start on its generation, the guard's flags).
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -84,21 +85,16 @@ impl app::AgentGateway for LocalAgentLink {
             .map_err(hub_error)
     }
 
+    /// The browser tunnels of the agents on this node ([`super::local_tunnel`]): register, arm the stop, THEN start, on the generation the tunnel
+    /// was recorded with.
     async fn open_tunnel(
         &self,
-        _server: Uuid,
-        _session: app::SessionId,
-        _kind: app::TunnelKind,
-        _start: Bytes,
+        server: Uuid,
+        session: app::SessionId,
+        kind: app::TunnelKind,
+        start: Bytes,
     ) -> Result<app::Tunnel, app::GatewayError> {
-        Err(app::GatewayError {
-            kind: app::GatewayErrorKind::NotWired(app::NotWired {
-                port: "agent_gateway",
-                operation: "open_tunnel",
-            }),
-            route: app::Route::Local,
-            message: String::new(),
-        })
+        super::local_tunnel::open(&self.hub, server, session, kind, start).await
     }
 
     async fn is_online(&self, server: Uuid) -> bool {
@@ -129,3 +125,9 @@ mod e2e_tests;
 
 #[cfg(test)]
 mod rules_tests;
+
+#[cfg(test)]
+mod tunnel_rules_tests;
+
+#[cfg(test)]
+mod real_tunnel_tests;

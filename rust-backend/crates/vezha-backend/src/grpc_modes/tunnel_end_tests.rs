@@ -101,9 +101,9 @@ impl Kind {
 /// What the routes of a rig need.
 #[derive(Clone)]
 struct RigState {
-    hub: Arc<AgentHub>,
     server: Uuid,
-    nats: Option<crate::SharedBus>,
+    /// The agent gateway of the rig (VEZHA-36 O5c): the hub, and the relay over the bus when the rig has one.
+    gateway: Arc<dyn vezha_application::AgentGateway>,
     relays_ended: Arc<AtomicUsize>,
 }
 
@@ -122,35 +122,29 @@ async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Respon
             writer: None,
             input: Default::default(),
         };
-        crate::run_terminal_session_with_audit(
-            state.hub,
-            state.nats,
-            state.server,
-            socket,
-            &mut audit,
-        )
-        .await;
+        crate::run_terminal_session_with_audit(state.gateway, state.server, socket, &mut audit)
+            .await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }
 
 async fn vnc(State(state): State<RigState>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| async move {
-        crate::run_tunnel_session(state.hub, state.nats, state.server, socket, 3, 4, "vnc").await;
+        crate::run_tunnel_session(
+            state.gateway,
+            state.server,
+            socket,
+            vezha_application::TunnelKind::Vnc,
+        )
+        .await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }
 
 async fn docker(State(state): State<RigState>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| async move {
-        crate::run_docker_exec_session(
-            state.hub,
-            state.nats,
-            state.server,
-            "c0ffee".to_string(),
-            socket,
-        )
-        .await;
+        crate::run_docker_exec_session(state.gateway, state.server, "c0ffee".to_string(), socket)
+            .await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }
@@ -231,9 +225,8 @@ async fn local() -> Local {
     let registration = hub.register(server, tx).await;
     let relays_ended = Arc::new(AtomicUsize::new(0));
     let http = SocketServer::start(router(RigState {
-        hub: hub.clone(),
         server,
-        nats: None,
+        gateway: crate::app_state::test_gateway(&hub, None),
         relays_ended: relays_ended.clone(),
     }))
     .await;
@@ -499,6 +492,7 @@ async fn a_local_user_close_is_unchanged_one_stop_to_the_agent_and_no_close_fram
 /// The browser node (no agent in its hub, NATS on the stub) and the node that holds the agent's
 /// stream (a second hub with the relay subscriptions), on one stub.
 struct Relayed {
+    gateway: Arc<dyn vezha_application::AgentGateway>,
     browser_hub: Arc<AgentHub>,
     ingress: IngressNode,
     agent: Agent,
@@ -522,14 +516,18 @@ async fn relayed() -> Relayed {
     .await;
     let browser_hub = AgentHub::new();
     let relays_ended = Arc::new(AtomicUsize::new(0));
+    let gateway = crate::app_state::test_gateway(
+        &browser_hub,
+        Some(crate::nats_stub::connect_bus(&stub.url()).await),
+    );
     let http = SocketServer::start(router(RigState {
-        hub: browser_hub.clone(),
         server,
-        nats: Some(crate::nats_stub::connect_bus(&stub.url()).await),
+        gateway: gateway.clone(),
         relays_ended: relays_ended.clone(),
     }))
     .await;
     Relayed {
+        gateway,
         browser_hub,
         ingress,
         agent,
@@ -601,7 +599,8 @@ impl Relayed {
     /// The live session count of the browser node is back to 0 (its guard dropped once with the
     /// relay) and the agent's node forgot the session.
     async fn assert_released(&self, what: &str) {
-        let counts = self.browser_hub.live_session_counts().await;
+        // (the relay counts the sessions it opened since O5c: the gateway's sum is what the dashboard shows)
+        let counts = self.gateway.live_session_counts(None).await;
         assert_eq!(
             (counts.terminals, counts.vnc, counts.docker_exec),
             (0, 0, 0),

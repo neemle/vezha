@@ -85,6 +85,7 @@ mod hub_types;
 pub(crate) mod identity_rotation;
 mod local_link;
 pub(crate) use local_link::LocalAgentLink;
+mod local_tunnel;
 #[cfg(test)]
 pub(crate) use local_link::hub_error;
 mod nats_dispatch;
@@ -143,6 +144,7 @@ pub(crate) use services::{
     ENROLLMENT_MAX_DECODING_MESSAGE_SIZE, TUNNEL_FRAME_MAX_BYTES,
 };
 pub(crate) use services::{run_enrollment_server, run_ingress_server};
+#[cfg(test)]
 pub(crate) use tunnel_guard::TunnelGuard;
 use tunnel_guard::*;
 use util::*;

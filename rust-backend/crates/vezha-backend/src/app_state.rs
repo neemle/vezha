@@ -64,8 +64,9 @@ pub(crate) struct AppState {
     /// the mailer, the clock and (VEZHA-35 PG1) the process favourites, as trait objects. ONE field: a later slice appends a
     /// field to `Ports` and replaces its placeholder in [`business_ports`]; it never touches this struct. The favourites port
     /// is the first one a call site reads (`http/favorites.rs`); since VEZHA-36 O5b the agent commands (`execute_agent_command`, the
-    /// agent upgrade) go through `ports.agents`, the routing gateway over the hub and, with a bus, the relay; the agent TUNNELS (the
-    /// `http/ws*.rs` sessions) still use the hub and `ports.bus` directly until O5c, and `open_tunnel` answers `NotWired`.
+    /// agent upgrade) go through `ports.agents`, the routing gateway over the hub and, with a bus, the relay; since O5c so do the agent
+    /// TUNNELS (the `http/ws*.rs` sessions: `open_tunnel`) and the dashboard's live session counts. What stays on the hub: the inbound
+    /// side of the agents (streams, ingest, policy) and its reads (`connected_count`, `latest_telemetry`: a read port is O6's).
     pub(crate) ports: Arc<vezha_application::Ports>,
 }
 
@@ -192,13 +193,26 @@ pub(crate) fn agent_gateway(
     agent_hub: Arc<grpc_modes::AgentHub>,
     bus: &SharedBus,
 ) -> Arc<dyn vezha_application::AgentGateway> {
+    // the relay asks the hub for its owner gate (VEZHA-174: the decision and its counters stay on the hub, shared by `Arc`, O5a decision Q3)
+    let gate: Arc<dyn crate::agent_relay::TunnelOutGate> = agent_hub.clone();
     let local: Arc<dyn vezha_application::AgentGateway> =
         Arc::new(grpc_modes::LocalAgentLink::new(agent_hub));
     let relay = configured(bus).map(|bus| {
-        Arc::new(crate::agent_relay::RelayAgentLink::new(bus))
+        Arc::new(crate::agent_relay::RelayAgentLink::new(bus, gate))
             as Arc<dyn vezha_application::AgentGateway>
     });
     Arc::new(vezha_application::RoutingGateway::new(local, relay))
+}
+
+/// TEST ONLY: [`agent_gateway`] over `hub` and an optional bus (`None`: the disabled bus, a single node), the gateway the session rigs of the tests
+/// hand to the real session functions (VEZHA-36 O5c). One value per rig: it is the relay that counts the sessions it opened.
+#[cfg(test)]
+pub(crate) fn test_gateway(
+    hub: &Arc<grpc_modes::AgentHub>,
+    nats: Option<SharedBus>,
+) -> Arc<dyn vezha_application::AgentGateway> {
+    let bus: SharedBus = nats.unwrap_or_else(|| Arc::new(vezha_adapter_nats::DisabledBus));
+    agent_gateway(hub.clone(), &bus)
 }
 
 /// Ports with EVERY port not wired (the tests of the placeholders).

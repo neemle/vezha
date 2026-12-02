@@ -136,3 +136,32 @@ fn the_frame_limit_of_the_port_is_the_hubs_limit() {
         crate::grpc_modes::TUNNEL_FRAME_MAX_BYTES
     );
 }
+
+/// F-2 of the O5b QA, the wire's own cap: a reply over `REPLY_MAX_BYTES` (64 MiB, the most a NATS server can carry in one message) is a
+/// `BadReply` with a fixed text that quotes no byte of it; one of exactly that size is read as any other (the bus's own `max_payload`, 1 MiB by
+/// default, is what a deployment meets first).
+#[test]
+fn a_reply_over_the_wires_own_cap_is_a_bad_reply_with_a_fixed_text_and_one_at_the_cap_is_read() {
+    let mut body = br#"{"success":true,"output":""#.to_vec();
+    let tail = br#"","error":""}"#;
+    body.resize(REPLY_MAX_BYTES - tail.len(), b'x');
+    body.extend_from_slice(tail);
+    assert_eq!(body.len(), REPLY_MAX_BYTES);
+    let reply = decode_reply(&body).expect("a reply of exactly the cap is read");
+    assert!(reply.success && reply.output.len() > 60 * 1024 * 1024);
+
+    body.push(b' ');
+    let err = decode_reply(&body).expect_err("a reply over the cap");
+    assert_eq!((err.kind, err.route), (Kind::BadReply, Route::Relay));
+    assert_eq!(
+        err.message,
+        format!(
+            "bad NATS result: invalid reply (too large: {} bytes, at most {REPLY_MAX_BYTES})",
+            REPLY_MAX_BYTES + 1
+        )
+    );
+    assert!(
+        !err.message.contains("xxxx"),
+        "no byte of the body is quoted"
+    );
+}

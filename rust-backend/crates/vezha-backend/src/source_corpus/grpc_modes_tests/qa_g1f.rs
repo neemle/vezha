@@ -138,13 +138,13 @@ fn qa_the_word_pub_occurs_in_the_hub_child_files_exactly_as_audited() {
         ("grpc_modes/hub_tunnels.rs", 29),
         ("grpc_modes/hub_config.rs", 11),
         ("grpc_modes/hub_registration.rs", 12),
-        // (131 since VEZHA-36 O5b: `HubErrorKind::wire` and `from_wire` moved to the relay wire, over the port's kinds)
-        ("grpc_modes/hub_types.rs", 131),
+        // (131 since VEZHA-36 O5b: `HubErrorKind::wire` and `from_wire` moved to the relay wire, over the ports kinds; 124 since O5c: `from_nats_stop_kind` and the two types of the hub's count of relayed sessions are gone)
+        ("grpc_modes/hub_types.rs", 124),
         ("grpc_modes/cleanup.rs", 3),
         ("grpc_modes/eviction.rs", 15),
-        ("grpc_modes/tunnel_guard.rs", 23),
+        ("grpc_modes/tunnel_guard.rs", 22),
         // VEZHA-37 G1k (step d8): the hub's struct with its 31 `pub(super)` fields, the gate and `RemoteOnDemand` (41 words)
-        ("grpc_modes/agent_hub.rs", 41),
+        ("grpc_modes/agent_hub.rs", 39),
         // the runtime state and the bootstrap-token block (45 words: 32 the compiler's, 13 the items' own)
         ("grpc_modes/runtime_state.rs", 45),
     ] {

@@ -251,17 +251,6 @@ impl TunnelKind {
             _ => Self::Other,
         }
     }
-
-    /// The kind of the session a NATS `stop-*` message (`stop-terminal`, `stop-vnc`,
-    /// `stop-docker-exec`) stops.
-    pub(crate) fn from_nats_stop_kind(stop_kind: &str) -> Self {
-        match stop_kind {
-            "stop-terminal" => Self::Terminal,
-            "stop-vnc" => Self::Vnc,
-            "stop-docker-exec" => Self::DockerExec,
-            _ => Self::Other,
-        }
-    }
 }
 
 /// The live browser sessions of one server, or of every server, by kind (VEZHA-149). Each is the
@@ -281,31 +270,6 @@ impl LiveSessionCounts {
             TunnelKind::DockerExec => self.docker_exec += 1,
             TunnelKind::Other => {}
         }
-    }
-}
-
-/// One session whose browser socket is on this node while the agent's stream is on another
-/// (relayed over NATS), as [`AgentHub::track_remote_session`] records it (VEZHA-149).
-pub(super) struct RemoteSession {
-    pub(super) server_id: Uuid,
-    pub(super) kind: TunnelKind,
-}
-
-/// RAII record of a NATS-relayed browser session (VEZHA-149): the session is counted from
-/// [`AgentHub::track_remote_session`] until this is dropped, whichever way the relay ends
-/// (a close, an error, a panic, the `closed` message of an ended stream, the watchdog dropping
-/// the future).
-pub(crate) struct RemoteSessionGuard {
-    pub(super) sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,
-    pub(super) id: u64,
-}
-
-impl Drop for RemoteSessionGuard {
-    fn drop(&mut self) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
     }
 }
 

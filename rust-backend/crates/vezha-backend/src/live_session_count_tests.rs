@@ -1,7 +1,7 @@
 //! The live browser sessions the dashboard counts (VEZHA-149). `activeTerminalSessions` and
 //! `activeVncSessions` are derived from the hub's tunnel registry, one entry per session
-//! ([`AgentHub::live_session_counts`]), plus the sessions relayed over NATS whose browser socket is
-//! on this node ([`AgentHub::track_remote_session`]).
+//! ([`AgentHub::live_session_counts`]), plus the sessions the RELAY opened for the browsers of this node whose agent is on another one (since
+//! VEZHA-36 O5c the relay counts its own: `AgentGateway::live_session_counts`, the routing gateway's sum).
 //!
 //! Before, `activeVncSessions` was the constant 0 and `activeTerminalSessions` paired a
 //! `TerminalClose` audit row with EVERY earlier `TerminalOpen` row of the same user and server, so
@@ -334,61 +334,105 @@ async fn a_storm_of_opens_and_closes_leaves_the_counts_equal_to_the_registry() {
     .await;
 }
 
-#[tokio::test]
-async fn a_session_relayed_over_nats_is_counted_until_its_guard_is_dropped() {
+/// The counts of the gateway of a rig (the hub's registry plus the sessions its relay opened), as the hub's own type, for the comparisons.
+async fn gateway_counts(
+    gateway: &dyn vezha_application::AgentGateway,
+    server: Option<Uuid>,
+) -> LiveSessionCounts {
+    let c = gateway.live_session_counts(server).await;
+    counts(c.terminals, c.vnc, c.docker_exec)
+}
+
+/// A relayed tunnel (the agent of `server` is on no node this hub knows, so the gateway goes over the bus: VEZHA-36 O5c, the RELAY counts the
+/// sessions it opens, the hub no longer does).
+async fn open_relayed(
+    gateway: &dyn vezha_application::AgentGateway,
+    server: Uuid,
+    kind: vezha_application::TunnelKind,
+) -> vezha_application::Tunnel {
+    gateway
+        .open_tunnel(
+            server,
+            vezha_application::SessionId(Uuid::new_v4().to_string()),
+            kind,
+            bytes::Bytes::new(),
+        )
+        .await
+        .map_err(|e| e.to_string())
+        .expect("a relayed tunnel opens whoever holds the agent")
+}
+
+fn relay_rig() -> (Arc<AgentHub>, Arc<dyn vezha_application::AgentGateway>) {
     let hub = AgentHub::new();
+    let bus: crate::SharedBus = Arc::new(vezha_application::testing::InMemoryBus::new());
+    let gateway = crate::app_state::test_gateway(&hub, Some(bus));
+    (hub, gateway)
+}
+
+#[tokio::test]
+async fn a_session_relayed_over_nats_is_counted_until_its_tunnel_is_dropped() {
+    use vezha_application::TunnelKind as Kind;
+    let (hub, gateway) = relay_rig();
     let server = Uuid::new_v4();
     let local = online_server(&hub).await;
     let _local = open(&hub, local, TERMINAL).await;
-    let first = hub.track_remote_session(server, TunnelKind::Terminal);
-    let second = hub.track_remote_session(server, TunnelKind::Terminal);
-    let vnc = hub.track_remote_session(server, TunnelKind::from_nats_stop_kind("stop-vnc"));
-    let exec =
-        hub.track_remote_session(server, TunnelKind::from_nats_stop_kind("stop-docker-exec"));
-    assert_eq!(hub.live_session_counts().await, counts(3, 1, 1));
-    assert_eq!(hub.live_session_counts_of(server).await, counts(2, 1, 1));
+    let first = open_relayed(&*gateway, server, Kind::Terminal).await;
+    let second = open_relayed(&*gateway, server, Kind::Terminal).await;
+    let vnc = open_relayed(&*gateway, server, Kind::Vnc).await;
+    let exec = open_relayed(&*gateway, server, Kind::DockerExec).await;
+    assert_eq!(gateway_counts(&*gateway, None).await, counts(3, 1, 1));
+    assert_eq!(
+        gateway_counts(&*gateway, Some(server)).await,
+        counts(2, 1, 1)
+    );
+    // the dashboard counts every session ONCE: the hub counts only the tunnels of its registry, the relay its own
+    assert_eq!(hub.live_session_counts().await, counts(1, 0, 0));
     drop(second);
-    assert_eq!(hub.live_session_counts().await, counts(2, 1, 1));
+    assert_eq!(gateway_counts(&*gateway, None).await, counts(2, 1, 1));
     drop(vnc);
     drop(exec);
-    assert_eq!(hub.live_session_counts_of(server).await, counts(1, 0, 0));
+    assert_eq!(
+        gateway_counts(&*gateway, Some(server)).await,
+        counts(1, 0, 0)
+    );
     drop(first);
-    assert_eq!(hub.live_session_counts().await, counts(1, 0, 0));
+    assert_eq!(gateway_counts(&*gateway, None).await, counts(1, 0, 0));
     // the relayed sessions are not tunnels of the registry
     assert_eq!(hub.tunnel_count().await, 1);
 }
 
 #[tokio::test]
 async fn a_relayed_session_whose_task_panics_or_is_dropped_is_not_counted_any_more() {
-    let hub = AgentHub::new();
+    use vezha_application::TunnelKind as Kind;
+    let (_hub, gateway) = relay_rig();
     let server = Uuid::new_v4();
     let panicking = {
-        let hub = hub.clone();
+        let gateway = gateway.clone();
         tokio::spawn(async move {
-            let _guard = hub.track_remote_session(server, TunnelKind::Terminal);
+            let _tunnel = open_relayed(&*gateway, server, Kind::Terminal).await;
             panic!("a relay loop that panics");
         })
     };
     assert!(panicking.await.is_err());
-    assert_eq!(hub.live_session_counts().await, counts(0, 0, 0));
+    assert_eq!(gateway_counts(&*gateway, None).await, counts(0, 0, 0));
     // the watchdog drops the whole future of a session that must end
     let parked = {
-        let hub = hub.clone();
+        let gateway = gateway.clone();
         tokio::spawn(async move {
-            let _guard = hub.track_remote_session(server, TunnelKind::Vnc);
+            let _tunnel = open_relayed(&*gateway, server, Kind::Vnc).await;
             std::future::pending::<()>().await;
         })
     };
     for _ in 0..10_000 {
-        if hub.live_session_counts().await.vnc == 1 {
+        if gateway_counts(&*gateway, None).await.vnc == 1 {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert_eq!(hub.live_session_counts().await, counts(0, 1, 0));
+    assert_eq!(gateway_counts(&*gateway, None).await, counts(0, 1, 0));
     parked.abort();
     let _ = parked.await;
-    assert_eq!(hub.live_session_counts().await, counts(0, 0, 0));
+    assert_eq!(gateway_counts(&*gateway, None).await, counts(0, 0, 0));
 }
 
 /// The kind is read from the stop command the three call sites register with, and from the NATS
@@ -401,14 +445,8 @@ fn the_kind_of_a_session_is_the_kind_of_its_stop_command() {
     assert_eq!(TunnelKind::from_stop_cmd(None), TunnelKind::Other);
     assert_eq!(TunnelKind::from_stop_cmd(Some(8)), TunnelKind::Other);
     assert_eq!(TunnelKind::from_stop_cmd(Some(3)), TunnelKind::Other);
-    for (stop, kind) in [
-        ("stop-terminal", TunnelKind::Terminal),
-        ("stop-vnc", TunnelKind::Vnc),
-        ("stop-docker-exec", TunnelKind::DockerExec),
-        ("start-vnc", TunnelKind::Other),
-    ] {
-        assert_eq!(TunnelKind::from_nats_stop_kind(stop), kind, "{stop}");
-    }
+    // (VEZHA-36 O5c: the relay's kinds are the port's `TunnelKind`, not read from a `stop-*` word: `from_nats_stop_kind` is gone with the hub's
+    // count of relayed sessions)
 }
 
 /// Where the dashboard takes its numbers is a few lines in a 21 000-line file and the payload keeps
@@ -418,10 +456,10 @@ fn the_kind_of_a_session_is_the_kind_of_its_stop_command() {
 fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() {
     let main = crate::source_corpus::MAIN;
     assert_eq!(
-        main.matches("state.agent_hub.live_session_counts().await")
+        main.matches("state.ports.agents.live_session_counts(None).await")
             .count(),
         1,
-        "the database snapshot reads the live sessions from the hub (VEZHA-33 D3: the in-memory snapshot is gone)"
+        "the database snapshot reads the live sessions from the agent gateway (VEZHA-33 D3: the in-memory snapshot is gone; VEZHA-36 O5c: the gateway's sum)"
     );
     assert!(main.contains("active_terminal_sessions: live.terminals,"));
     assert!(main.contains("active_vnc_sessions: live.vnc,"));
@@ -439,10 +477,12 @@ fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() 
         !builder.contains("active_vnc_sessions: 0"),
         "activeVncSessions is a constant again"
     );
+    // (VEZHA-36 O5c: the relay counts its own sessions; the hub's `track_remote_session` is gone, or every relayed session would be counted
+    // twice by the sum of the routing gateway)
     assert_eq!(
         main.matches(".track_remote_session(").count(),
-        2,
-        "a NATS relay (terminal, or VNC and exec) does not record its session"
+        0,
+        "the hub counts relayed sessions again: the dashboard would count each of them twice"
     );
 }
 
@@ -478,12 +518,13 @@ pub(crate) fn admin_row(server: Uuid) -> crate::AdminServerRow {
 /// local one, and a closed session takes its flag off.
 #[tokio::test]
 async fn the_server_list_flags_follow_the_live_sessions_of_each_server() {
-    let hub = AgentHub::new();
+    let (hub, gateway) = relay_rig();
+    // (the quiet server has no agent on this node: its session is the relay's, the way to an agent on another node)
     let (terminal_server, vnc_server, exec_server, quiet_server) = (
         online_server(&hub).await,
         online_server(&hub).await,
         online_server(&hub).await,
-        online_server(&hub).await,
+        Uuid::new_v4(),
     );
     let flags = |rows: &[crate::AdminServerRow]| -> Vec<(bool, bool)> {
         rows.iter()
@@ -494,25 +535,30 @@ async fn the_server_list_flags_follow_the_live_sessions_of_each_server() {
         .into_iter()
         .map(admin_row)
         .collect();
-    crate::mark_live_sessions(&hub, &mut rows).await;
+    crate::mark_live_sessions(&*gateway, &hub, &mut rows).await;
     assert_eq!(flags(&rows), vec![(false, false); 4], "nothing is open");
 
     let terminal = open(&hub, terminal_server, TERMINAL).await;
     let vnc = open(&hub, vnc_server, VNC).await;
     let _exec = open(&hub, exec_server, EXEC).await;
-    crate::mark_live_sessions(&hub, &mut rows).await;
+    crate::mark_live_sessions(&*gateway, &hub, &mut rows).await;
     assert_eq!(
         flags(&rows),
         vec![(true, false), (false, true), (false, false), (false, false)]
     );
 
     // a session whose browser socket is here and whose agent stream is on another node
-    let relayed = hub.track_remote_session(quiet_server, TunnelKind::Terminal);
-    crate::mark_live_sessions(&hub, &mut rows).await;
+    let relayed = open_relayed(
+        &*gateway,
+        quiet_server,
+        vezha_application::TunnelKind::Terminal,
+    )
+    .await;
+    crate::mark_live_sessions(&*gateway, &hub, &mut rows).await;
     assert!(rows[3].active_ssh_session, "a relayed session counts");
 
     drop((terminal, vnc, relayed));
-    crate::mark_live_sessions(&hub, &mut rows).await;
+    crate::mark_live_sessions(&*gateway, &hub, &mut rows).await;
     assert_eq!(
         flags(&rows),
         vec![(false, false); 4],

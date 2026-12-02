@@ -72,8 +72,8 @@ async fn terminal(State(state): State<RigState>, ws: WebSocketUpgrade) -> Respon
             writer: None,
             input: Default::default(),
         };
-        crate::run_terminal_session_with_audit(state.hub, None, state.server, socket, &mut audit)
-            .await;
+        let gateway = crate::app_state::test_gateway(&state.hub, None);
+        crate::run_terminal_session_with_audit(gateway, state.server, socket, &mut audit).await;
         state.relays_ended.fetch_add(1, Ordering::SeqCst);
     })
 }
@@ -437,12 +437,11 @@ fn the_business_api_serves_on_the_listener_that_sets_the_lowat_and_the_relays_se
         main.contains("axum::serve(browser_socket::browser_listener(listener), service)"),
         "the business API must serve through BrowserListener (TCP_NOTSENT_LOWAT, VEZHA-241)"
     );
-    for relay in [
-        "async fn run_terminal_local_with_audit(",
-        "async fn relay_local_loop(",
-    ] {
+    // (VEZHA-36 O5c: the local relays of the three kinds are ONE loop, `run_browser_session`, over the tunnel of the gateway)
+    for relay in ["async fn run_browser_session("] {
         let start = main.find(relay).expect("the relay is in main.rs");
         let rest = &main[start + relay.len()..];
+        // (the corpus drops `pub(crate) `: the next function starts at column zero with `async fn`)
         let end = rest.find("\nasync fn ").unwrap_or(rest.len());
         let body = &rest[..end];
         assert!(

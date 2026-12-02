@@ -21,7 +21,6 @@ use vezha_application::{
 use super::contract_tests::{HubAgents, serve_ingress};
 use super::*;
 use crate::agent_relay::RelayAgentLink;
-use crate::grpc_modes::TunnelKind;
 use crate::http::agent_answer::gateway_error_answer;
 
 fn command(kind: i32) -> app::Command {
@@ -92,7 +91,7 @@ async fn the_unrouted_answer_is_no_responders_with_the_route_unrouted_and_is_not
 #[tokio::test]
 async fn the_relay_says_no_responders_and_a_remote_hub_says_offline_each_with_the_relay_route() {
     let bus = Arc::new(InMemoryBus::new());
-    let relay = RelayAgentLink::new(bus.clone());
+    let relay = RelayAgentLink::for_tests(bus.clone());
     let err = relay
         .send_command(Uuid::new_v4(), command(7))
         .await
@@ -257,7 +256,7 @@ async fn the_two_lost_answers_stay_apart_on_the_real_adapters() {
         .subscribe(&SubjectPattern::exact(&Subjects::cmd(silent)))
         .await
         .unwrap();
-    let relay = Arc::new(RelayAgentLink::new(bus.clone()));
+    let relay = Arc::new(RelayAgentLink::for_tests(bus.clone()));
     let asking = {
         let relay = relay.clone();
         tokio::spawn(async move { relay.send_command(silent, command(7)).await })
@@ -285,7 +284,7 @@ async fn the_two_lost_answers_stay_apart_on_the_real_adapters() {
     let remote = Uuid::new_v4();
     let generation = ingress.connect_with(remote, false).await;
     let _listener = serve_ingress(bus.clone(), ingress.hub.clone(), remote).await;
-    let relay = Arc::new(RelayAgentLink::new(bus.clone()));
+    let relay = Arc::new(RelayAgentLink::for_tests(bus.clone()));
     let asking = {
         let relay = relay.clone();
         tokio::spawn(async move { relay.send_command(remote, command(7)).await })
@@ -333,7 +332,7 @@ async fn the_hubs_wait_and_the_relays_wait_end_as_two_timeouts_with_their_own_co
         .subscribe(&SubjectPattern::exact(&Subjects::cmd(server)))
         .await
         .unwrap();
-    let relay = Arc::new(RelayAgentLink::new(bus.clone()));
+    let relay = Arc::new(RelayAgentLink::for_tests(bus.clone()));
     let asking = {
         let relay = relay.clone();
         tokio::spawn(async move { relay.send_command(server, command(7)).await })
@@ -359,7 +358,7 @@ async fn the_hubs_wait_and_the_relays_wait_end_as_two_timeouts_with_their_own_co
 async fn a_command_arrives_with_its_kind_and_parameters_and_a_fire_is_the_same_request_without_a_reply_subject()
  {
     let bus = Arc::new(InMemoryBus::new());
-    let relay = RelayAgentLink::new(bus.clone());
+    let relay = RelayAgentLink::for_tests(bus.clone());
     let server = Uuid::new_v4();
     let ingress = hub_node();
     ingress.connect(server).await;
@@ -390,8 +389,8 @@ async fn a_command_arrives_with_its_kind_and_parameters_and_a_fire_is_the_same_r
 }
 
 /// Plants C6, C9, D5, E9 (the counts of the dashboard, VEZHA-149): the local link maps the hub's three counters to their own kinds, and the
-/// routing gateway adds the relay's to them kind by kind. Until O5c the relayed sessions are the hub's own (`track_remote_session`), so the
-/// sum is the hub's count and the relay adds nothing (no double count).
+/// routing gateway adds the relay's to them kind by kind. Since O5c the relay counts the sessions it opens (the hub's `track_remote_session` is
+/// gone), so the sum is the hub's registry plus the relay's own, and nothing is counted twice.
 #[tokio::test]
 async fn the_live_session_counts_keep_every_kind_to_its_own_kind_and_the_sum_counts_nothing_twice()
 {
@@ -418,32 +417,69 @@ async fn the_live_session_counts_keep_every_kind_to_its_own_kind_and_the_sum_cou
             rx,
         ));
     }
-    // and a relayed session of `a` (the browser is here, the agent elsewhere): a VNC one
-    let _remote = node.hub.track_remote_session(a, TunnelKind::Vnc);
-
     let local = LocalAgentLink::new(node.hub.clone());
     let counts = |terminals, vnc, docker_exec| app::LiveSessionCounts {
         terminals,
         vnc,
         docker_exec,
     };
-    assert_eq!(local.live_session_counts(Some(a)).await, counts(1, 3, 3));
+    assert_eq!(local.live_session_counts(Some(a)).await, counts(1, 2, 3));
     assert_eq!(local.live_session_counts(Some(b)).await, counts(1, 0, 0));
-    assert_eq!(local.live_session_counts(None).await, counts(2, 3, 3));
+    assert_eq!(local.live_session_counts(None).await, counts(2, 2, 3));
     assert_eq!(
         local.live_session_counts(Some(Uuid::new_v4())).await,
         counts(0, 0, 0)
     );
 
-    // the routing gateway with a relay adds the relay's (nothing until O5c) and so stays the hub's count
+    // the routing gateway with a relay ADDS the relay's (VEZHA-36 O5c, F-1 of the O5b QA: the survivor G03, "the sum ignores the relay's
+    // count", was equivalent while the relay counted 0 and is a rule of the backend now): the sessions the RELAY opened for a server whose
+    // agent is on another node, kind by kind; the hub counts none of them, so no session is counted twice
     let bus = Arc::new(InMemoryBus::new());
     let gateway = gateway_over(&node.hub, Some(&bus));
-    assert_eq!(gateway.live_session_counts(Some(a)).await, counts(1, 3, 3));
-    assert_eq!(gateway.live_session_counts(None).await, counts(2, 3, 3));
-    let relay = RelayAgentLink::new(bus);
-    assert_eq!(relay.live_session_counts(None).await, counts(0, 0, 0));
+    assert_eq!(gateway.live_session_counts(Some(a)).await, counts(1, 2, 3));
+    assert_eq!(gateway.live_session_counts(None).await, counts(2, 2, 3));
+    let elsewhere = Uuid::new_v4();
+    let mut relayed = Vec::new();
+    for (kind, how_many) in [
+        (app::TunnelKind::Terminal, 1),
+        (app::TunnelKind::Vnc, 2),
+        (app::TunnelKind::DockerExec, 3),
+    ] {
+        for n in 0..how_many {
+            relayed.push(
+                gateway
+                    .open_tunnel(
+                        elsewhere,
+                        app::SessionId(format!("relayed-{kind:?}-{n}")),
+                        kind,
+                        bytes::Bytes::new(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                    .expect("a relayed tunnel opens"),
+            );
+        }
+    }
+    assert_eq!(
+        gateway.live_session_counts(Some(elsewhere)).await,
+        counts(1, 2, 3)
+    );
+    assert_eq!(
+        gateway.live_session_counts(None).await,
+        counts(3, 4, 6),
+        "the sum is the hub's registry plus the relay's own sessions, kind by kind"
+    );
+    assert_eq!(
+        gateway.live_session_counts(Some(a)).await,
+        counts(1, 2, 3),
+        "a server's own count is its own"
+    );
+    // the hub does not see the relayed sessions: counting them there too would count each twice
+    assert_eq!(local.live_session_counts(None).await, counts(2, 2, 3));
+    drop(relayed);
+    assert_eq!(gateway.live_session_counts(None).await, counts(2, 2, 3));
     drop(guards);
-    assert_eq!(local.live_session_counts(None).await, counts(0, 1, 0));
+    assert_eq!(local.live_session_counts(None).await, counts(0, 0, 0));
 }
 
 /// Plant `SwallowsTheFire` and its opposite (F1): a fire is handed to the agent's stream and does NOT wait for an answer, on the hub and on
@@ -478,7 +514,7 @@ async fn a_fire_is_handed_over_and_does_not_wait_for_an_answer_on_either_impleme
         .unwrap();
     tokio::time::timeout(
         Duration::from_secs(5),
-        RelayAgentLink::new(bus.clone()).fire_command(server, command(19)),
+        RelayAgentLink::for_tests(bus.clone()).fire_command(server, command(19)),
     )
     .await
     .expect("a fire does not wait")

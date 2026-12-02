@@ -1,5 +1,11 @@
 // VEZHA-37: the WebSocket tunnels and the session tick (slice H10).
 
+use bytes::Bytes;
+use vezha_application::{
+    AgentGateway, FrameKind, SessionId, Tunnel, TunnelEnd, TunnelFrame, TunnelKind, TunnelTx,
+    TunnelWatch,
+};
+
 use crate::*;
 
 /// The gate of the three remote-control sessions (terminal, VNC, docker exec; VEZHA-146, an
@@ -91,8 +97,8 @@ pub(crate) async fn ws_terminal(
     // closure (or the session it starts) is dropped, whatever ends it.
     let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let watchdog_state = state.clone();
-    let hub = state.agent_hub.clone();
-    let nats = state.nats();
+    // the way to the agent (VEZHA-36 O5c): the local hub or the relay over the bus, chosen when the tunnel is opened
+    let gateway = state.ports.agents.clone();
     let audit_input_policy = state.audit_input_policy;
     let unknown_mode_rows = state.metrics.unknown_mode_rows.clone();
     // The audit rows go to the cluster that OWNS the server (VEZHA-138): the typed lines of
@@ -151,7 +157,7 @@ pub(crate) async fn ws_terminal(
                 watchdog_state,
                 user_id,
                 recheck,
-                run_terminal_session_with_audit(hub, nats, server_id, &mut socket, &mut audit_ctx),
+                run_terminal_session_with_audit(gateway, server_id, &mut socket, &mut audit_ctx),
             )
             .await;
             // VEZHA-22 (fix batch 2): the maximum age is told to the browser (close frame 1008,
@@ -206,19 +212,19 @@ pub(crate) async fn ws_vnc(
     let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
-    let hub = state.agent_hub.clone();
-    let nats = state.nats();
+    let gateway = state.ports.agents.clone();
+    let has_bus = state.nats().is_some();
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _stream_permit = stream_permit;
-        let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
+        let audited = remote_session_has_agent(&*gateway, has_bus, server_id).await;
         audit.open(audited, "VncOpen", serde_json::json!({})).await;
         let ended = run_ws_with_session_watchdog(
             watchdog_state,
             user_id,
             recheck,
-            run_tunnel_session(hub, nats, server_id, &mut socket, 3, 4, "vnc"),
+            run_tunnel_session(gateway, server_id, &mut socket, TunnelKind::Vnc),
         )
         .await;
         if ended == abuse_limits::SessionEnd::MaxAge {
@@ -297,11 +303,11 @@ impl RemoteSessionAudit {
 /// agent is on this node, or another node can relay to it. Otherwise the socket is closed at
 /// once and the upgrade, which already succeeded, did not open anything.
 pub(crate) async fn remote_session_has_agent(
-    hub: &grpc_modes::AgentHub,
+    gateway: &dyn AgentGateway,
     has_nats: bool,
     server_id: Uuid,
 ) -> bool {
-    hub.is_online(server_id).await || has_nats
+    gateway.is_online(server_id).await || has_nats
 }
 
 // ───── WebSocket: Docker Exec ─────
@@ -331,14 +337,14 @@ pub(crate) async fn ws_docker_exec(
     let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
-    let hub = state.agent_hub.clone();
-    let nats = state.nats();
+    let gateway = state.ports.agents.clone();
+    let has_bus = state.nats().is_some();
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let audited_id = audit_container_id(&container_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _stream_permit = stream_permit;
-        let audited = remote_session_has_agent(&hub, nats.is_some(), server_id).await;
+        let audited = remote_session_has_agent(&*gateway, has_bus, server_id).await;
         let metadata = serde_json::json!({ "container_id": audited_id });
         audit
             .open(audited, "DockerExecOpen", metadata.clone())
@@ -347,7 +353,7 @@ pub(crate) async fn ws_docker_exec(
             watchdog_state,
             user_id,
             recheck,
-            run_docker_exec_session(hub, nats, server_id, container_id, &mut socket),
+            run_docker_exec_session(gateway, server_id, container_id, &mut socket),
         )
         .await;
         if ended == abuse_limits::SessionEnd::MaxAge {
@@ -364,152 +370,159 @@ pub(crate) async fn ws_docker_exec(
 }
 
 // ───── Tunnel session helpers ─────
+//
+// VEZHA-36 O5c: ONE loop for the three browser tunnels (terminal, VNC, docker exec) on both shapes of the agent gateway (the agent's stream
+// on this node, or on another one behind the bus). The code of before had six near copies of it (`run_tunnel_local`,
+// `run_docker_exec_local`, `run_terminal_local_with_audit`, `run_tunnel_via_nats`, `run_terminal_nats_with_audit` and two relay loops); what
+// differed between the shapes (the registration of the tunnel, the start, the owner gate, the silence watchdog, the stop, the counts) is
+// `AgentGateway::open_tunnel` now (`grpc_modes::local_tunnel`, `agent_relay::tunnel`), and what the loop reads is `Tunnel`.
 
-pub(crate) async fn run_tunnel_session(
-    hub: Arc<grpc_modes::AgentHub>,
-    nats: Option<SharedBus>,
-    server_id: Uuid,
-    socket: impl std::borrow::BorrowMut<WebSocket>,
-    start_cmd: i32,
-    stop_cmd: i32,
-    kind: &str,
-) {
-    let mut socket = socket;
-    let socket: &mut WebSocket = socket.borrow_mut();
-    if hub.is_online(server_id).await {
-        run_tunnel_local(&hub, server_id, socket, start_cmd, stop_cmd, kind).await;
-    } else if let Some(nats) = nats {
-        let start_kind = nats_start_kind(start_cmd);
-        let stop_kind = nats_stop_kind(stop_cmd);
-        run_tunnel_via_nats(
-            &hub,
-            &nats,
-            server_id,
-            socket,
-            kind,
-            start_kind,
-            stop_kind,
-            &[],
-        )
-        .await;
-    } else {
-        let _ = socket.close().await;
-    }
-}
-
-pub(crate) fn nats_start_kind(cmd: i32) -> &'static str {
-    match cmd {
-        3 => "start-vnc",
-        16 => "start-docker-exec",
-        _ => "start-terminal",
-    }
-}
-
-pub(crate) fn nats_stop_kind(cmd: i32) -> &'static str {
-    match cmd {
-        4 => "stop-vnc",
-        17 => "stop-docker-exec",
-        _ => "stop-terminal",
-    }
-}
-
-pub(crate) async fn run_tunnel_local(
-    hub: &Arc<grpc_modes::AgentHub>,
+/// The way a session of `kind` reaches its agent is the gateway's: this is the loop that carries it between the browser's socket and the
+/// tunnel. `start` is the payload of the start message (the container id of a docker exec, empty for the others); `audit` is the terminal's
+/// command audit (the typed lines, VEZHA-156 / VEZHA-205), `None` for the sessions that have none.
+///
+/// The end of the session is told to the browser by why it ended (the close frames of VEZHA-147 / 240 / 241), the stop reaches the agent by the
+/// rule of the port (`TunnelTx::close`), and a session whose future is dropped (the watchdog ended it) stops the agent from the drop of the
+/// tunnel: the tail of this function is never reached then.
+pub(crate) async fn run_browser_session(
+    gateway: Arc<dyn AgentGateway>,
     server_id: Uuid,
     socket: &mut WebSocket,
-    start_cmd: i32,
-    stop_cmd: i32,
-    kind: &str,
+    kind: TunnelKind,
+    start: Bytes,
+    mut audit: Option<&mut TerminalAuditCtx>,
 ) {
-    let session_id = Uuid::new_v4().to_string();
-    // See run_terminal_local_with_audit for buffer-size rationale.
-    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(2048);
-    // RAII guard: see run_terminal_local_with_audit for rationale.
-    let tunnel_guard = hub
-        .register_tunnel_with_stop(server_id, session_id.clone(), tunnel_tx, Some(stop_cmd))
-        .await;
-    let mut stop_guard = AgentStopOnDrop::local(hub, server_id, stop_cmd, &session_id);
-    let params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-    // (to the stream the tunnel was recorded on, or to nobody: see run_terminal_local_with_audit)
-    if hub
-        .fire_command_on_tunnel(&tunnel_guard, start_cmd, params)
+    let session = SessionId(Uuid::new_v4().to_string());
+    tracing::info!(%server_id, ?kind, "ws: dispatching session");
+    let tunnel = match gateway
+        .open_tunnel(server_id, session.clone(), kind, start)
         .await
-        .is_err()
     {
-        let _ = socket.close().await;
-    } else {
-        relay_local_loop(
-            hub,
-            server_id,
-            &session_id,
-            socket,
-            tunnel_rx,
-            kind,
-            &tunnel_guard,
-        )
-        .await;
+        Ok(tunnel) => tunnel,
+        Err(error) => {
+            // no agent on this node and no bus, or a tunnel that could not be made: the upgrade succeeded already, so the socket just closes
+            // (the FE sees a very fast close; this line is the correlation with the hub's state)
+            tracing::warn!(
+                %server_id, session = %session.0, ?kind, %error,
+                "ws: closing socket: the tunnel could not be opened",
+            );
+            let _ = socket.close().await;
+            return;
+        }
+    };
+    let Tunnel {
+        tx, mut rx, watch, ..
+    } = tunnel;
+    // the echo mode of the PTY as the AGENT reports it (VEZHA-205): the audit parser reads it from the tunnel
+    if let Some(audit) = audit.as_deref_mut() {
+        audit.input.bind_watch(watch.clone());
     }
-    // no stop to a stream that never ran the session (see run_terminal_local_with_audit)
-    if !tunnel_guard.agent_stream_ended() {
-        let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-        let _ = hub.fire_command(server_id, stop_cmd, stop_params).await;
-    }
-    stop_guard.disarm();
-    // tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
-}
-
-pub(crate) async fn relay_local_loop(
-    hub: &grpc_modes::AgentHub,
-    server_id: Uuid,
-    session_id: &str,
-    socket: &mut WebSocket,
-    mut tunnel_rx: mpsc::Receiver<Vec<u8>>,
-    kind: &str,
-    tunnel_guard: &grpc_modes::TunnelGuard,
-) {
-    // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
+    // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout. Browsers auto-Pong these, so it doesn't surface to the user: it
+    // resets the middle-box read timer on both legs of the hop.
     let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
     ping_interval.tick().await; // skip immediate first tick
-    // the hub closed the channel: the agent's stream ended or the agent reported the session over
-    // (VEZHA-147)
-    let mut agent_side_over = false;
+    // why the tunnel ended, when the agent's side (or the way to it) ended it
+    let mut end: Option<TunnelEnd> = None;
+    // Reason that broke us out of the loop: set right before each `break` and logged once, a single greppable cause line
+    #[allow(unused_assignments)]
+    let mut break_reason: &'static str = "(unset)";
     loop {
         tokio::select! {
-            data = tunnel_rx.recv() => {
-                match data {
-                    Some(bytes) => {
-                        if !matches!(
-                            relay_send(socket, Message::Binary(bytes.into()), tunnel_guard).await,
-                            RelaySend::Sent
-                        ) {
-                            break;
+            frame = rx.recv() => {
+                match frame {
+                    Ok(frame) => {
+                        match relay_send(socket, Message::Binary(frame.payload), &*watch).await {
+                            RelaySend::Sent => {}
+                            RelaySend::Failed(error) => {
+                                tracing::debug!(
+                                    %server_id, session = %session.0, %error,
+                                    "ws: socket.send to client failed",
+                                );
+                                break_reason = "socket.send-failed";
+                                break;
+                            }
+                            RelaySend::Stalled => {
+                                break_reason = "tunnel-stalled";
+                                break;
+                            }
                         }
                     }
-                    None => {
-                        agent_side_over = true;
+                    Err(why) => {
+                        break_reason = "tunnel-ended";
+                        end = Some(why);
                         break;
                     }
                 }
             }
             msg = socket.next() => {
-                if !handle_ws_to_local(hub, server_id, session_id, msg, kind).await { break; }
+                if !handle_ws_to_tunnel(&*tx, kind, msg, audit.as_deref_mut()).await {
+                    break_reason = "client-closed-or-input-failed";
+                    break;
+                }
             }
             _ = ping_interval.tick() => {
                 if !matches!(
-                    relay_send(socket, Message::Ping(Vec::new().into()), tunnel_guard).await,
+                    relay_send(socket, Message::Ping(Vec::new().into()), &*watch).await,
                     RelaySend::Sent
                 ) {
+                    break_reason = "ping-send-failed";
                     break;
                 }
             }
         }
     }
-    // the hub closed the tunnel because this browser stopped reading (VEZHA-241): tell it
-    if tunnel_guard.closed_for_stall() {
+    tracing::info!(
+        %server_id, session = %session.0, reason = break_reason,
+        "ws: relay loop exited",
+    );
+    // the browser is told why it ended: a consumer the gateway cut because this browser stopped reading first (VEZHA-241: the flag, which stays
+    // set), then the agent's side (VEZHA-240: the stream ended, the frontend reconnects; VEZHA-147: the agent ended the session, it does not).
+    // A tunnel the relay lost, or this side closed, says nothing beyond the close.
+    if futures_util::FutureExt::now_or_never(watch.stalled()).is_some() {
         tell_stalled_browser(socket).await;
-    } else if agent_side_over {
-        tell_browser_agent_side_over(socket, tunnel_guard.agent_ended_session()).await;
+    } else {
+        match end {
+            Some(TunnelEnd::AgentStreamEnded) => tell_browser_agent_gone(socket).await,
+            Some(TunnelEnd::AgentEndedSession) => tell_browser_session_ended(socket).await,
+            Some(TunnelEnd::Stalled) => tell_stalled_browser(socket).await,
+            Some(TunnelEnd::Closed | TunnelEnd::Lost) | None => {}
+        }
     }
+    // the stop goes by the rule of the port, then the tunnel's drop removes what it holds
+    let _ = tx.close().await;
+}
+
+/// A VNC session (the remote desktop of `ws_vnc`): no start payload, no audit of its own.
+pub(crate) async fn run_tunnel_session(
+    gateway: Arc<dyn AgentGateway>,
+    server_id: Uuid,
+    socket: impl std::borrow::BorrowMut<WebSocket>,
+    kind: TunnelKind,
+) {
+    let mut socket = socket;
+    let socket: &mut WebSocket = socket.borrow_mut();
+    run_browser_session(gateway, server_id, socket, kind, Bytes::new(), None).await;
+}
+
+/// A shell in a container: the start payload is the container id (already validated by the route: it becomes an argument of `docker exec`
+/// on the host, VEZHA-196).
+pub(crate) async fn run_docker_exec_session(
+    gateway: Arc<dyn AgentGateway>,
+    server_id: Uuid,
+    container_id: String,
+    socket: impl std::borrow::BorrowMut<WebSocket>,
+) {
+    let mut socket = socket;
+    let socket: &mut WebSocket = socket.borrow_mut();
+    run_browser_session(
+        gateway,
+        server_id,
+        socket,
+        TunnelKind::DockerExec,
+        Bytes::from(container_id),
+        None,
+    )
+    .await;
 }
 
 /// How a send to the browser ended (see [`relay_send`]).
@@ -517,28 +530,29 @@ pub(crate) enum RelaySend {
     Sent,
     /// The socket is gone or broken.
     Failed(axum::Error),
-    /// The hub closed the tunnel because the browser stopped reading while this send was
+    /// The gateway cut the tunnel because the browser stopped reading while this send was
     /// waiting for it (VEZHA-241); the message was not sent.
     Stalled,
 }
 
-/// Sends `message` to the browser, or gives up when the hub closes the tunnel for a stall
+/// Sends `message` to the browser, or gives up when the gateway cuts the tunnel for a stall
 /// (VEZHA-241). A browser that has stopped reading holds `socket.send` for good once the kernel
 /// buffers are full, and the dropped sender of the channel cannot interrupt a send that is
 /// already in progress: without this the relay task and the socket stayed until the browser read
 /// again (the QA of VEZHA-241 saw no exit for 70 s). A send that is dropped half way leaves its
-/// frame whole in the WebSocket's write buffer, so a close frame can still follow it.
+/// frame whole in the WebSocket's write buffer, so a close frame can still follow it. A relayed
+/// tunnel never cuts its consumer (its `stalled` stays pending), so for it this is a plain send.
 pub(crate) async fn relay_send(
     socket: &mut WebSocket,
     message: Message,
-    tunnel_guard: &grpc_modes::TunnelGuard,
+    watch: &dyn TunnelWatch,
 ) -> RelaySend {
     tokio::select! {
         sent = socket.send(message) => match sent {
             Ok(()) => RelaySend::Sent,
             Err(error) => RelaySend::Failed(error),
         },
-        () = tunnel_guard.stalled() => RelaySend::Stalled,
+        () = watch.stalled() => RelaySend::Stalled,
     }
 }
 
@@ -594,16 +608,6 @@ pub(crate) async fn tell_browser_session_ended(socket: &mut WebSocket) {
     tell_browser_close(socket, grpc_modes::SESSION_ENDED_CLOSE_REASON).await;
 }
 
-/// The close frame of a local tunnel whose channel the hub closed (VEZHA-147): the session-ended
-/// one when the agent reported the session over, the stream-end one otherwise.
-pub(crate) async fn tell_browser_agent_side_over(socket: &mut WebSocket, session_ended: bool) {
-    if session_ended {
-        tell_browser_session_ended(socket).await;
-    } else {
-        tell_browser_agent_gone(socket).await;
-    }
-}
-
 pub(crate) async fn tell_browser_close(socket: &mut WebSocket, reason: &'static str) {
     let frame = axum::extract::ws::CloseFrame {
         code: AGENT_GONE_CLOSE_CODE,
@@ -616,357 +620,77 @@ pub(crate) async fn tell_browser_close(socket: &mut WebSocket, reason: &'static 
     .await;
 }
 
-pub(crate) async fn handle_ws_to_local(
-    hub: &grpc_modes::AgentHub,
-    server_id: Uuid,
-    session_id: &str,
+/// One message of the browser, carried to the agent through the tunnel: input is a frame by its kind, a resize (a JSON text, in a binary or a
+/// text message) is a resize frame, a VNC message is VNC traffic whatever it looks like. `false` ends the session: the browser closed or broke
+/// the socket, or a DATA frame could not be sent (the agent is gone, or the frame is over the limit of the port, which every shape refuses
+/// alike since O5c). A resize or a text message that could not be sent is ignored.
+pub(crate) async fn handle_ws_to_tunnel(
+    tx: &dyn TunnelTx,
+    kind: TunnelKind,
     msg: Option<Result<Message, axum::Error>>,
-    kind: &str,
+    audit: Option<&mut TerminalAuditCtx>,
 ) -> bool {
     match msg {
         Some(Ok(Message::Binary(data))) => {
-            if kind == "vnc" {
-                hub.send_vnc_data(server_id, session_id, data.to_vec(), 2)
-                    .await
-                    .is_ok()
+            if kind == TunnelKind::Vnc {
+                tx.send(TunnelFrame {
+                    kind: FrameKind::Vnc,
+                    payload: data,
+                })
+                .await
+                .is_ok()
             } else if is_resize_json(&data) {
-                let _ = hub
-                    .send_terminal_data(server_id, session_id, data.to_vec(), 2)
+                let _ = tx
+                    .send(TunnelFrame {
+                        kind: FrameKind::TerminalResize,
+                        payload: data,
+                    })
                     .await;
                 true
             } else {
-                hub.send_terminal_data(server_id, session_id, data.to_vec(), 1)
-                    .await
-                    .is_ok()
+                // the audit of the typed line, before the bytes go (a terminal only: the other kinds have none)
+                if let Some(audit) = audit {
+                    audit.feed(&data);
+                }
+                tx.send(TunnelFrame {
+                    kind: FrameKind::TerminalData,
+                    payload: data,
+                })
+                .await
+                .is_ok()
             }
         }
-        Some(Ok(Message::Text(text))) => {
-            handle_ws_text_to_local(hub, server_id, session_id, &text, kind).await
-        }
+        Some(Ok(Message::Text(text))) => handle_ws_text_to_tunnel(tx, kind, &text).await,
         Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => true,
         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
     }
 }
 
-pub(crate) async fn handle_ws_text_to_local(
-    hub: &grpc_modes::AgentHub,
-    server_id: Uuid,
-    session_id: &str,
+/// A text message of the browser: VNC traffic as it is; for a terminal only a resize command is carried, anything else is ignored. The session
+/// goes on whatever the send answered.
+pub(crate) async fn handle_ws_text_to_tunnel(
+    tx: &dyn TunnelTx,
+    kind: TunnelKind,
     text: &str,
-    kind: &str,
 ) -> bool {
-    if kind == "vnc" {
-        let _ = hub
-            .send_vnc_data(server_id, session_id, text.as_bytes().to_vec(), 2)
+    if kind == TunnelKind::Vnc {
+        let _ = tx
+            .send(TunnelFrame {
+                kind: FrameKind::Vnc,
+                payload: Bytes::copy_from_slice(text.as_bytes()),
+            })
             .await;
     } else if let Ok(r) = serde_json::from_str::<ResizeCommand>(text) {
         if r.action == "resize" {
-            let _ = hub
-                .send_terminal_data(server_id, session_id, text.as_bytes().to_vec(), 2)
+            let _ = tx
+                .send(TunnelFrame {
+                    kind: FrameKind::TerminalResize,
+                    payload: Bytes::copy_from_slice(text.as_bytes()),
+                })
                 .await;
         }
     }
     true
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_tunnel_via_nats(
-    hub: &grpc_modes::AgentHub,
-    nats: &SharedBus,
-    server_id: Uuid,
-    socket: &mut WebSocket,
-    kind: &str,
-    start_kind: &str,
-    stop_kind: &str,
-    start_payload: &[u8],
-) {
-    let session_id = Uuid::new_v4().to_string();
-    let Ok(mut sub) = nats_calls::subscribe_tunnel_out(&**nats, &session_id).await else {
-        let _ = socket.close().await;
-        return;
-    };
-    if nats_calls::publish_to_agent(
-        &**nats,
-        server_id,
-        &session_id,
-        start_kind,
-        start_payload.to_vec(),
-    )
-    .await
-    .is_err()
-    {
-        let _ = sub.unsubscribe().await;
-        let _ = socket.close().await;
-        return;
-    }
-    let mut stop_guard = AgentStopOnDrop::nats(nats, server_id, &session_id, stop_kind);
-    // counted by the dashboard until this function returns, however it ends (VEZHA-149)
-    let _live_session = hub.track_remote_session(
-        server_id,
-        grpc_modes::TunnelKind::from_nats_stop_kind(stop_kind),
-    );
-    let final_sub = relay_nats_loop(hub, nats, server_id, &session_id, kind, socket, sub).await;
-    let _ =
-        nats_calls::publish_to_agent(&**nats, server_id, &session_id, stop_kind, Vec::new()).await;
-    stop_guard.disarm();
-    if let Some(mut s) = final_sub {
-        let _ = s.unsubscribe().await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn relay_nats_loop(
-    hub: &grpc_modes::AgentHub,
-    nats: &SharedBus,
-    server_id: Uuid,
-    session_id: &str,
-    kind: &str,
-    socket: &mut WebSocket,
-    mut sub: crate::nats_calls::BusSubscription,
-) -> Option<crate::nats_calls::BusSubscription> {
-    // 10 s keeps us comfortably under a 60 s L7 ingress idle timeout.
-    let mut ping_interval = tokio::time::interval(tokio::time::Duration::from_secs(10));
-    ping_interval.tick().await;
-    // Re-subscribe if the NATS tunnel-out subject goes quiet — same
-    // reason as run_terminal_nats_with_audit (non-JetStream publishes
-    // during a NATS reconnect are dropped). Terminal agents emit a
-    // heartbeat every 15 s, VNC fires ~10 fps; 25 s of silence on
-    // either is evidence the sub missed traffic.
-    let mut refresh_interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
-    refresh_interval.tick().await;
-    let mut last_rx_at = std::time::Instant::now();
-    let silence_threshold = std::time::Duration::from_secs(25);
-    // See run_terminal_nats_with_audit for the rationale on backoff.
-    let mut resub_attempts: u32 = 0;
-    const RESUB_MAX_ATTEMPTS: u32 = 6;
-    loop {
-        tokio::select! {
-            msg = sub.next() => {
-                match msg {
-                    Some(msg) => {
-                        // VEZHA-174: see run_terminal_nats_with_audit
-                        // VEZHA-210: a frame that does not verify never gets here (the bus drops it, one bounded warn, counted)
-                        let payload = &msg.payload;
-                        match hub.classify_tunnel_out(
-                            msg.subject.as_str(), session_id, server_id, payload.len(),
-                        ) {
-                            grpc_modes::TunnelOutVerdict::Refused => continue,
-                            // VEZHA-240: see run_terminal_nats_with_audit
-                            grpc_modes::TunnelOutVerdict::Closed => {
-                                tell_browser_agent_gone(socket).await;
-                                break;
-                            }
-                            // VEZHA-147: the agent reported the session over: the close
-                            // reason the frontend does not reconnect on
-                            grpc_modes::TunnelOutVerdict::Ended => {
-                                tell_browser_session_ended(socket).await;
-                                break;
-                            }
-                            grpc_modes::TunnelOutVerdict::Payload => {}
-                        }
-                        last_rx_at = std::time::Instant::now();
-                        resub_attempts = 0;
-                        if socket.send(Message::Binary(payload.to_vec().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => {
-                        if resub_attempts >= RESUB_MAX_ATTEMPTS { break; }
-                        let delay = resub_backoff(resub_attempts);
-                        resub_attempts += 1;
-                        tokio::time::sleep(delay).await;
-                        match nats_calls::subscribe_tunnel_out(&**nats, session_id).await {
-                            Ok(new_sub) => {
-                                sub = new_sub;
-                                last_rx_at = std::time::Instant::now();
-                            }
-                            Err(_) => continue,
-                        }
-                    }
-                }
-            }
-            ws_msg = socket.next() => {
-                if !handle_ws_to_nats(nats, server_id, session_id, kind, ws_msg).await { break; }
-            }
-            _ = ping_interval.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
-            }
-            _ = refresh_interval.tick() => {
-                if last_rx_at.elapsed() > silence_threshold {
-                    if resub_attempts >= RESUB_MAX_ATTEMPTS { break; }
-                    let _ = sub.unsubscribe().await;
-                    let delay = resub_backoff(resub_attempts);
-                    resub_attempts += 1;
-                    tokio::time::sleep(delay).await;
-                    match nats_calls::subscribe_tunnel_out(&**nats, session_id).await {
-                        Ok(new_sub) => {
-                            sub = new_sub;
-                            last_rx_at = std::time::Instant::now();
-                            tracing::warn!(
-                                %session_id, %kind,
-                                "tunnel NATS sub re-subscribed after {}s silence",
-                                silence_threshold.as_secs()
-                            );
-                        }
-                        Err(e) => {
-                            tracing::warn!(%session_id, %kind, %e, "tunnel NATS re-subscribe failed");
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Some(sub)
-}
-
-/// Exponential backoff for NATS sub.next()→None resubscribe attempts.
-/// 0 → 0s (first attempt is immediate), then 250 ms doubling to a 5 s cap.
-/// Total wait through 6 attempts ≈ 0+0.25+0.5+1+2+4 = ~7.75 s, which is
-/// long enough to bridge a typical NATS reconnect without spinning the
-/// CPU when the connection is genuinely down.
-pub(crate) fn resub_backoff(attempt: u32) -> std::time::Duration {
-    if attempt == 0 {
-        return std::time::Duration::ZERO;
-    }
-    let ms = 250u64.saturating_mul(1u64 << (attempt - 1).min(5));
-    std::time::Duration::from_millis(ms.min(5_000))
-}
-
-pub(crate) async fn handle_ws_to_nats(
-    nats: &SharedBus,
-    server_id: Uuid,
-    session_id: &str,
-    kind: &str,
-    msg: Option<Result<Message, axum::Error>>,
-) -> bool {
-    match msg {
-        Some(Ok(Message::Binary(data))) => {
-            let suffix = if kind == "terminal" {
-                if is_resize_json(&data) {
-                    "terminal-resize"
-                } else {
-                    "terminal-data"
-                }
-            } else {
-                kind
-            };
-            nats_calls::publish_to_agent(&**nats, server_id, session_id, suffix, data.to_vec())
-                .await
-                .is_ok()
-        }
-        Some(Ok(Message::Text(text))) => {
-            handle_ws_text_to_nats(nats, server_id, session_id, kind, &text).await
-        }
-        Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => true,
-        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => false,
-    }
-}
-
-pub(crate) async fn handle_ws_text_to_nats(
-    nats: &SharedBus,
-    server_id: Uuid,
-    session_id: &str,
-    kind: &str,
-    text: &str,
-) -> bool {
-    if kind == "terminal" {
-        if let Ok(r) = serde_json::from_str::<ResizeCommand>(text) {
-            if r.action == "resize" {
-                let _ = nats_calls::publish_to_agent(
-                    &**nats,
-                    server_id,
-                    session_id,
-                    "terminal-resize",
-                    text.as_bytes().to_vec(),
-                )
-                .await;
-            }
-        }
-    } else {
-        let _ = nats_calls::publish_to_agent(
-            &**nats,
-            server_id,
-            session_id,
-            kind,
-            text.as_bytes().to_vec(),
-        )
-        .await;
-    }
-    true
-}
-
-pub(crate) async fn run_docker_exec_session(
-    hub: Arc<grpc_modes::AgentHub>,
-    nats: Option<SharedBus>,
-    server_id: Uuid,
-    container_id: String,
-    socket: impl std::borrow::BorrowMut<WebSocket>,
-) {
-    let mut socket = socket;
-    let socket: &mut WebSocket = socket.borrow_mut();
-    if hub.is_online(server_id).await {
-        run_docker_exec_local(&hub, server_id, container_id, socket).await;
-    } else if let Some(nats) = nats {
-        run_tunnel_via_nats(
-            &hub,
-            &nats,
-            server_id,
-            socket,
-            "terminal",
-            "start-docker-exec",
-            "stop-docker-exec",
-            container_id.as_bytes(),
-        )
-        .await;
-    } else {
-        let _ = socket.close().await;
-    }
-}
-
-pub(crate) async fn run_docker_exec_local(
-    hub: &Arc<grpc_modes::AgentHub>,
-    server_id: Uuid,
-    container_id: String,
-    socket: &mut WebSocket,
-) {
-    let session_id = Uuid::new_v4().to_string();
-    // See run_terminal_local_with_audit for buffer-size rationale.
-    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Vec<u8>>(2048);
-    // RAII guard: see run_terminal_local_with_audit for rationale.
-    let tunnel_guard = hub
-        .register_tunnel_with_stop(server_id, session_id.clone(), tunnel_tx, Some(17))
-        .await;
-    let mut stop_guard = AgentStopOnDrop::local(hub, server_id, 17, &session_id);
-    let params = HashMap::from([
-        ("session_id".to_string(), session_id.clone()),
-        ("container_id".to_string(), container_id),
-    ]);
-    if hub
-        .fire_command_on_tunnel(&tunnel_guard, 16, params)
-        .await
-        .is_err()
-    {
-        let _ = socket.close().await;
-    } else {
-        relay_local_loop(
-            hub,
-            server_id,
-            &session_id,
-            socket,
-            tunnel_rx,
-            "terminal",
-            &tunnel_guard,
-        )
-        .await;
-    }
-    // no stop to a stream that never ran the session (see run_terminal_local_with_audit)
-    if !tunnel_guard.agent_stream_ended() {
-        let stop_params = HashMap::from([("session_id".to_string(), session_id.clone())]);
-        let _ = hub.fire_command(server_id, 17, stop_params).await;
-    }
-    stop_guard.disarm();
-    // tunnel_guard's Drop deregisters the tunnel as it goes out of scope.
 }
 
 /// WebSocket / SSE auth — cookie + Authorization header only

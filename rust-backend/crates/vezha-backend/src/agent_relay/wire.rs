@@ -101,9 +101,25 @@ pub(crate) fn encode_reply(result: &Result<CommandReply, GatewayError>) -> serde
     }
 }
 
+/// The largest reply this side reads: 64 MiB, the most a NATS server can be configured to carry in one message (`max_payload`, 1 MiB by
+/// default). The bus is the bound of a reply today and a conformant one never gets here with more; the wire has a bound of its own so that
+/// an adapter or a server that does not hold the line (the O5b QA, F-2) cannot make the business node parse a body of any size. A reply over
+/// it is a [`GatewayErrorKind::BadReply`] with a fixed text.
+pub(crate) const REPLY_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// What a reply says: the agent's answer, or the failure it carries. A body that is not a reply is [`GatewayErrorKind::BadReply`]
 /// (the text never holds the serde message: it quotes the offending VALUE, and the answer goes to the HTTP caller).
 pub(crate) fn decode_reply(data: &[u8]) -> Result<CommandReply, GatewayError> {
+    if data.len() > REPLY_MAX_BYTES {
+        return Err(GatewayError {
+            kind: GatewayErrorKind::BadReply,
+            route: Route::Relay,
+            message: format!(
+                "bad NATS result: invalid reply (too large: {} bytes, at most {REPLY_MAX_BYTES})",
+                data.len()
+            ),
+        });
+    }
     #[derive(Deserialize)]
     struct Reply {
         success: bool,

@@ -75,14 +75,6 @@ pub struct AgentHub {
     /// together with it; `connections` is read under it only to take the generation (the order
     /// of `tunnel_senders` -> `connections`).
     pub(super) nats_sessions: RwLock<HashMap<String, NatsSession>>,
-    /// The sessions whose browser socket is on THIS node while the agent's stream is on another,
-    /// relayed over NATS (VEZHA-149): they have no entry in `tunnel_senders` (the node forwards
-    /// bytes), so the dashboard counters would miss every session of a deployment that splits the
-    /// browser node from the ingress node. A plain `std::sync::Mutex`, a LEAF: nothing is awaited
-    /// and no other lock is taken while it is held ([`RemoteSessionGuard`] removes its own entry).
-    pub(super) remote_sessions: Arc<std::sync::Mutex<HashMap<u64, RemoteSession>>>,
-    /// The ids of the entries of `remote_sessions`.
-    pub(super) next_remote_session: AtomicU64,
     /// What the NATS tunnel ownership checks did (VEZHA-174), for tests and operators.
     pub(super) tunnel_relay: TunnelRelayCounters,
     /// What the ingress validation of agent telemetry dropped (VEZHA-172), process-lifetime.
