@@ -293,7 +293,7 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
 /// and this is its ceiling FOR THE REPOSITORIES ON IT TOGETHER; the adapter has no idle timeout: once calls have opened them, up to this
 /// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
 /// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
-/// business-api replica holds at most 10 (in-tree) + 8 + 2 = **20** connections.
+/// business-api replica holds at most 10 (in-tree) + 8 + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) = **22** connections.
 ///
 /// **Eight, not four (PG2c-1 QA F-1, measured in `## VEZHA-35 PG2c-1b`)**: every gate of the platform reads on this pool, up to four
 /// checkouts one after the other (the server's cluster, the owner, the member row, the grant: never two held at once, so a pool of ONE
@@ -342,8 +342,8 @@ pub(crate) fn favorites_pool_config(
 /// The configuration of the NOTIFICATION pool (VEZHA-208 S7b-2, S7b-1 section 5): the same string and bounds as [`repository_pool_config`],
 /// at most [`vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE`] (2) connections and at most the in-tree pool's size. It has its OWN
 /// pool because its writes can wait for a lock (the delivery log's appends and prune, a start-up schema transaction), the rule of the
-/// bulkhead (PG2b QA F-1). A business-api replica holds at most 10 (in-tree) + 4 (directory) + 2 (favourites) + 2 (notification) = 18
-/// connections (22 with the directory pool of 8 that PG2c-1b proposes: 10 + 8 + 2 + 2).
+/// bulkhead (PG2b QA F-1). A business-api replica holds at most 10 (in-tree) + 8 (directory, since PG2c-1b) + 2 (favourites) + 2
+/// (notification) = 22 connections (it was 18 with the directory pool of 4 that S7b-2 was written against).
 pub(crate) fn notification_pool_config(
     connection: &str,
     business_pool_size: usize,
@@ -357,10 +357,13 @@ pub(crate) fn notification_pool_config_with(
     business_pool_size: usize,
     statement_timeout: std::time::Duration,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
+    // (no lock bound and the in-tree acquire bound, like the favourites: this pool's writes can wait for a lock, and a write that has one
+    // sets its own `lock_timeout` in its transaction; PG2c-1b gave the lock bound to the directory pool only, whose reads never write)
     pool_config_with(
         connection,
         business_pool_size.min(vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE),
         statement_timeout,
+        None,
         "notification",
     )
 }
