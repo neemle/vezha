@@ -105,7 +105,10 @@ fn statement_after(text: &str, head: &str) -> String {
         .find(head)
         .unwrap_or_else(|| panic!("`{head}` is not in the text"));
     let to = text[from..].find(';').expect("a statement ends with ;") + from;
-    text[from..to].split_whitespace().collect::<Vec<_>>().join(" ")
+    text[from..to]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// F-4: the owner-run `CONCURRENTLY` script of the two indexes has the start-up script's definitions word for word (it only adds the

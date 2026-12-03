@@ -16,7 +16,12 @@ use super::*;
 const KINDS: &str = "/api/clusters/{cluster_id}/notification-channel-kinds";
 const HISTORY: &str = "/api/clusters/{cluster_id}/notification-deliveries";
 
-async fn get(built: &Built, who: Option<Who>, path: &str, headers: &[(&str, &str)]) -> HttpResponse {
+async fn get(
+    built: &Built,
+    who: Option<Who>,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> HttpResponse {
     let fixture = built.fixture.as_ref().expect("a database app");
     let mut request = TestRequest::new("GET", &fixture.resolve(path)).client_ip(&next_client_ip());
     if let Some(who) = who {
@@ -51,7 +56,8 @@ async fn rows(built: &Built, cluster: Uuid, channel: Uuid, count: u32) {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_catalog_names_vary_authorization_on_the_answer_and_on_the_304_and_a_refusal_names_no_validator() {
+async fn the_catalog_names_vary_authorization_on_the_answer_and_on_the_304_and_a_refusal_names_no_validator()
+ {
     let (built, _stub) = world(&random_key_text("q1")).await;
     for who in [Who::Manager, Who::ClusterAdmin, Who::Owner, Who::Admin] {
         let first = get(&built, Some(who), KINDS, &[]).await;
@@ -88,7 +94,8 @@ async fn the_catalog_names_vary_authorization_on_the_answer_and_on_the_304_and_a
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_history_walked_older_and_newer_while_rows_are_appended_sees_every_row_once_and_shifts_nothing() {
+async fn the_history_walked_older_and_newer_while_rows_are_appended_sees_every_row_once_and_shifts_nothing()
+ {
     let (built, stub) = world(&random_key_text("q2")).await;
     let cluster = id_of(&built, "cluster_id");
     let channel = made_by(&built, &stub, "cluster_id", "manager_user_id", "walk").await;
@@ -109,7 +116,10 @@ async fn the_history_walked_older_and_newer_while_rows_are_appended_sees_every_r
         if page.is_empty() {
             break;
         }
-        assert!(page.windows(2).all(|w| w[0] > w[1]), "newest first: {page:?}");
+        assert!(
+            page.windows(2).all(|w| w[0] > w[1]),
+            "newest first: {page:?}"
+        );
         path = format!("{HISTORY}?limit=7&before={}", page.last().unwrap());
         seen.extend(page);
         mine(3).await;
@@ -135,7 +145,10 @@ async fn the_history_walked_older_and_newer_while_rows_are_appended_sees_every_r
         if page.is_empty() {
             break;
         }
-        assert!(page.windows(2).all(|w| w[0] > w[1]), "newest first: {page:?}");
+        assert!(
+            page.windows(2).all(|w| w[0] > w[1]),
+            "newest first: {page:?}"
+        );
         // the cursor of the next page is the id at the NEWER edge of this one
         path = format!("{HISTORY}?limit=7&after={}", page[0]);
         page.reverse();
@@ -148,9 +161,15 @@ async fn the_history_walked_older_and_newer_while_rows_are_appended_sees_every_r
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(sorted.len(), walked.len(), "newer: no row twice");
-    assert!(walked.windows(2).all(|w| w[0] < w[1]), "newer: oldest first");
+    assert!(
+        walked.windows(2).all(|w| w[0] < w[1]),
+        "newer: oldest first"
+    );
     // the rows of the start are the OLDEST ones, so the walk's first 53 rows are exactly them (the first rows of `total` were read at its start)
-    assert_eq!(&walked[..53.min(walked.len())], &total[..53.min(total.len())]);
+    assert_eq!(
+        &walked[..53.min(walked.len())],
+        &total[..53.min(total.len())]
+    );
     // and it caught up: the last row walked is the newest row of the log
     let newest = get(&built, Some(Who::Manager), &all(1), &[]).await.json();
     assert_eq!(walked.last(), ids_in(&newest).first());
@@ -158,7 +177,9 @@ async fn the_history_walked_older_and_newer_while_rows_are_appended_sees_every_r
         walked.len() as i64,
         scalar(
             &built,
-            &format!("SELECT count(*)::text FROM notification_deliveries WHERE cluster_id = '{cluster}'")
+            &format!(
+                "SELECT count(*)::text FROM notification_deliveries WHERE cluster_id = '{cluster}'"
+            )
         )
         .await
         .parse::<i64>()
@@ -169,7 +190,8 @@ async fn the_history_walked_older_and_newer_while_rows_are_appended_sees_every_r
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_largest_page_has_a_bounded_size_and_the_longest_texts_the_log_keeps_are_all_it_holds() {
+async fn the_largest_page_has_a_bounded_size_and_the_longest_texts_the_log_keeps_are_all_it_holds()
+{
     let (built, stub) = world(&random_key_text("q3")).await;
     let cluster = id_of(&built, "cluster_id");
     let channel = made_by(&built, &stub, "cluster_id", "manager_user_id", "big").await;
@@ -185,11 +207,20 @@ async fn the_largest_page_has_a_bounded_size_and_the_longest_texts_the_log_keeps
         ),
     )
     .await;
-    let page = get(&built, Some(Who::Manager), &format!("{HISTORY}?limit=200"), &[]).await;
+    let page = get(
+        &built,
+        Some(Who::Manager),
+        &format!("{HISTORY}?limit=200"),
+        &[],
+    )
+    .await;
     expect(&page, 200, None, "page");
     let body = page.text();
     assert_eq!(page.json().as_array().unwrap().len(), 200);
-    eprintln!("QA S7d-1: 200 rows with the longest texts: {} bytes", body.len());
+    eprintln!(
+        "QA S7d-1: 200 rows with the longest texts: {} bytes",
+        body.len()
+    );
     assert!(
         body.len() < 200 * 1024,
         "a page of 200 rows is {} bytes, more than 200 KiB",
@@ -238,7 +269,12 @@ async fn a_channel_that_is_not_the_clusters_answers_the_same_404_to_the_byte_wha
             &[],
         )
         .await;
-        expect(&response, 404, Some(0x00110012), &format!("channel={target}"));
+        expect(
+            &response,
+            404,
+            Some(0x00110012),
+            &format!("channel={target}"),
+        );
         let text = response.text();
         assert!(!text.contains(&target.to_string()), "the id is not echoed");
         bodies.push(text);
@@ -254,7 +290,8 @@ async fn a_channel_that_is_not_the_clusters_answers_the_same_404_to_the_byte_wha
 /// holds the keyed one is not told "not modified" by it (a rolling restart that makes two replicas disagree).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn two_replicas_and_a_restart_answer_the_same_etag_and_a_replica_with_no_key_answers_another() {
+async fn two_replicas_and_a_restart_answer_the_same_etag_and_a_replica_with_no_key_answers_another()
+{
     let mut answers = Vec::new();
     for key in ["r1", "r2", "after-a-restart"] {
         let (built, _stub) = world(&random_key_text(key)).await;
@@ -273,7 +310,10 @@ async fn two_replicas_and_a_restart_answer_the_same_etag_and_a_replica_with_no_k
     let keyed = answers[0].0.clone();
     // a replica that has no key (the composition root's refusing cipher)
     let (mut built, _stub) = world(&random_key_text("r4")).await;
-    super::install(&mut built, std::sync::Arc::new(vezha_application::DisabledSecretCipher));
+    super::install(
+        &mut built,
+        std::sync::Arc::new(vezha_application::DisabledSecretCipher),
+    );
     let keyless = get(&built, Some(Who::Manager), KINDS, &[]).await;
     expect(&keyless, 200, None, "keyless");
     assert_ne!(keyless.header("etag"), Some(keyed.as_str()));
@@ -301,7 +341,8 @@ async fn two_replicas_and_a_restart_answer_the_same_etag_and_a_replica_with_no_k
 /// list, the history and the catalog (and its 304) all stand on the one gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_failed_gate_read_is_a_503_for_the_list_the_history_and_the_catalog_never_a_403_and_never_an_answer() {
+async fn a_failed_gate_read_is_a_503_for_the_list_the_history_and_the_catalog_never_a_403_and_never_an_answer()
+ {
     let _serial = super::super::qa_pg2c1_bulk::SERIAL.lock().await;
     let (mut built, _stub) = world(&random_key_text("q5")).await;
     let _repositories = super::super::pg2c1b_gate_failures::rewire_production(
@@ -317,7 +358,12 @@ async fn a_failed_gate_read_is_a_503_for_the_list_the_history_and_the_catalog_ne
     // warm: every route answers for a Manager
     let etag = {
         for path in paths {
-            expect(&get(&built, Some(Who::Manager), path, &[]).await, 200, None, path);
+            expect(
+                &get(&built, Some(Who::Manager), path, &[]).await,
+                200,
+                None,
+                path,
+            );
         }
         get(&built, Some(Who::Manager), KINDS, &[])
             .await
@@ -325,7 +371,9 @@ async fn a_failed_gate_read_is_a_503_for_the_list_the_history_and_the_catalog_ne
             .expect("an ETag")
             .to_string()
     };
-    let lock = super::super::qa_pg2c1_bulk::holder(&built, "cluster_members IN ACCESS EXCLUSIVE MODE").await;
+    let lock =
+        super::super::qa_pg2c1_bulk::holder(&built, "cluster_members IN ACCESS EXCLUSIVE MODE")
+            .await;
     for who in [Who::Manager, Who::ClusterAdmin, Who::Viewer] {
         for path in paths {
             for headers in [vec![], vec![("if-none-match", etag.as_str())]] {
@@ -344,15 +392,25 @@ async fn a_failed_gate_read_is_a_503_for_the_list_the_history_and_the_catalog_ne
                     asked.elapsed()
                 );
                 assert!(
-                    response.header("etag").is_none() && !response.text().contains(etag.trim_matches('"')),
+                    response.header("etag").is_none()
+                        && !response.text().contains(etag.trim_matches('"')),
                     "{who:?} {path}: a failed gate tells nothing of the catalog"
                 );
-                assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+                assert!(
+                    asked.elapsed() < Duration::from_secs(5),
+                    "{:?}",
+                    asked.elapsed()
+                );
             }
         }
     }
     lock.batch_execute("ROLLBACK").await.expect("release");
     for path in paths {
-        expect(&get(&built, Some(Who::Manager), path, &[]).await, 200, None, path);
+        expect(
+            &get(&built, Some(Who::Manager), path, &[]).await,
+            200,
+            None,
+            path,
+        );
     }
 }
