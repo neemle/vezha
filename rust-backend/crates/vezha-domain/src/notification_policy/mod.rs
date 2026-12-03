@@ -43,6 +43,8 @@ mod routing_tests;
 #[cfg(test)]
 mod silence_tests;
 #[cfg(test)]
+mod qa_s9b_tests;
+#[cfg(test)]
 mod store_tests;
 
 pub use dispatch::MAX_GROUP_KEY_VALUES_BYTES;
