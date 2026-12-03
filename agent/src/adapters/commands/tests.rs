@@ -23,7 +23,14 @@ fn command(command_type: CommandType, id: &str, params: &[(&str, &str)]) -> Comm
 
 fn real_handlers() -> (Vec<Box<dyn CommandHandler>>, mpsc::Receiver<AgentToServer>) {
     let (tx, rx) = mpsc::channel(16);
-    (handlers(tx, McpFsConfig::default()), rx)
+    (
+        handlers(
+            tx,
+            McpFsConfig::default(),
+            crate::vnc::testing::platform().0,
+        ),
+        rx,
+    )
 }
 
 /// The command types the dispatch of `grpc/stream.rs` handled before the move, with the family of
@@ -111,7 +118,11 @@ async fn every_type_is_claimed_by_exactly_the_family_the_old_dispatch_gave_it() 
 async fn each_family_answers_in_line_or_defers_as_the_old_arms_did() {
     let _store = crate::integrity::test_root::TestRoot::new();
     let (tx, _rx) = mpsc::channel(16);
-    let registry = HandlerRegistry::new(handlers(tx, McpFsConfig::default()));
+    let registry = HandlerRegistry::new(handlers(
+        tx,
+        McpFsConfig::default(),
+        crate::vnc::testing::platform().0,
+    ));
     use CommandType::*;
     let bad = ("watch_id", "../x");
     let reply = [
@@ -255,7 +266,7 @@ async fn deferred_work_runs_without_a_stream_and_carries_the_command_id() {
 #[tokio::test]
 async fn the_session_family_streams_its_own_frames() {
     let (tx, mut rx) = mpsc::channel(16);
-    let session = session::SessionHandler::new(tx);
+    let session = session::SessionHandler::with_platform(tx, crate::vnc::testing::platform().0);
     let outcome = session
         .handle(command(
             CommandType::DockerExecStart,
@@ -426,4 +437,40 @@ fn result_builders_fill_only_what_their_name_says() {
     let json = json_result("c".into(), serde_json::json!({"a": 1}));
     assert!(json.success);
     assert_eq!(json.output, r#"{"a":1}"#);
+}
+
+/// VEZHA-26 R4a: the registry built on a platform hands it to the VNC manager, so a session started
+/// through the port runs its capture on that platform and an `rdp_login` asks THAT platform's host.
+/// A registry that dropped the platform (and built the manager on the real machine) would start the
+/// live screen capture and ask the real host: here neither double would see a call.
+#[tokio::test]
+async fn the_registry_built_on_a_platform_runs_its_vnc_sessions_on_it() {
+    let (tx, _rx) = mpsc::channel(64);
+    let (platform, doubles) = crate::vnc::testing::platform();
+    let registry = build_on(tx, McpFsConfig::default(), platform);
+    let start = command(
+        CommandType::VncStart,
+        "v",
+        &[("session_id", "v-1"), ("quality", "61"), ("fps", "7")],
+    );
+    assert!(matches!(registry.handle(start).await, Outcome::Done));
+    assert_eq!(doubles.capture.started(), [("v-1".to_owned(), 61, 7)]);
+
+    let login = br#"{"type":"rdp_login","username":"u","password":"p"}"#;
+    registry
+        .session_frame(SessionFrame::Vnc(VncData {
+            session_id: "v-1".into(),
+            action: crate::wire::VncAction::Input as i32,
+            data: login.to_vec(),
+        }))
+        .await;
+    // the bridge runs on a thread of its own: wait (real time) for it to ask the host
+    for _ in 0..500 {
+        if doubles.host.asked() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(doubles.host.asked(), 1);
+    registry.stop_all().await;
 }

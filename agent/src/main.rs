@@ -269,6 +269,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Shared by `run` (foreground) and `service` (Windows SCM).
 /// Returns on error, or with `Ok` after a stop signal (unix: SIGTERM, SIGINT).
 async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+    // Windows: before anything else, put back the Remote Desktop setting a previous run changed
+    // for the RDP bridge and did not get to restore (a crash, a kill, an upgrade restart: G1 of
+    // VEZHA-26). It reads a marker file and touches the registry only when the file is there.
+    #[cfg(windows)]
+    vnc::restore_rdp_on_start();
     let path = config_path.unwrap_or_else(|| {
         config::AgentConfig::config_dir()
             .join("agent.toml")

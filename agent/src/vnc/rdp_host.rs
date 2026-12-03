@@ -18,12 +18,31 @@
 //! on any platform against a recording fake, and the Windows implementation
 //! (`WindowsHost`, `cfg(windows)`) is the one the agent uses. Behaviour on
 //! Windows is unchanged.
+//!
+//! # Providers and the restore marker (VEZHA-26 R4a)
+//!
+//! Nothing in the bridge names the real machine any more. The bridge asks a [`HostProvider`] for
+//! a guard; the provider the agent uses on Windows is [`LocalHostProvider::real`], and a test
+//! hands the manager a fake one (`vnc::platform`), so no production function needs to know it is
+//! being tested and no `cfg!(test)` sits in this file.
+//!
+//! The guard's flip of `fDenyTSConnections` lived in memory only (G1): an agent that crashed, was
+//! killed or restarted for an upgrade in the middle of a session left Remote Desktop ENABLED. The
+//! agent now writes a small marker file (owner-only, atomic: [`FileMarkerStore`]) BEFORE it
+//! flips the setting, removes it after the setting is restored, and [`restore_on_start`] reads it
+//! as the first thing the agent does after a start and puts the setting back. If the marker
+//! cannot be written the setting is NOT flipped (fail closed: an exposure nobody could undo is
+//! worse than a refused login). TermService is not stopped on restore, as before: with
+//! `fDenyTSConnections` back at 1 the service does not accept connections.
 
 // Off Windows this module is compiled for the tests only; the Windows
 // implementation and its entry point are cfg(windows).
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(windows)]
 use std::time::Duration;
@@ -47,14 +66,116 @@ pub trait HostOps: Send + Sync {
     fn rdp_auto_enable(&self) -> bool;
 }
 
-/// (active guards, whether *we* flipped fDenyTSConnections and must undo it)
+/// What the agent keeps on disk about a Remote Desktop setting it changed: the value to put
+/// back. Written before the flip, removed after the restore, read once at the next start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marker {
+    /// `fDenyTSConnections` as it was (1 = Remote Desktop refused, the only value the guard
+    /// ever flips from).
+    pub deny_ts_connections: u32,
+}
+
+impl Marker {
+    /// The marker the guard writes: the host had Remote Desktop refused.
+    const ORIGINALLY_DENIED: Marker = Marker {
+        deny_ts_connections: 1,
+    };
+
+    fn to_json(self) -> String {
+        format!(
+            r#"{{"version":1,"deny_ts_connections":{}}}"#,
+            self.deny_ts_connections
+        )
+    }
+
+    /// The marker in `text`. A file that does not parse, or names a value other than 0 or 1, is
+    /// still a marker of the guard (nothing else writes the file): it restores to the safe
+    /// value, refused.
+    fn parse(text: &str) -> Marker {
+        let value = serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|v| v.get("deny_ts_connections")?.as_u64());
+        Marker {
+            deny_ts_connections: match value {
+                Some(0) => 0,
+                _ => 1,
+            },
+        }
+    }
+}
+
+/// Where the marker lives. All calls are blocking.
+pub trait MarkerStore: Send + Sync {
+    /// Record `marker`, replacing any earlier one. Atomic: a crash leaves the old file or the new.
+    fn save(&self, marker: Marker) -> Result<(), String>;
+    /// The recorded marker; `Ok(None)` when there is none, `Err` when it cannot be read.
+    fn load(&self) -> Result<Option<Marker>, String>;
+    /// Remove the marker (no marker is not an error).
+    fn clear(&self) -> Result<(), String>;
+}
+
+/// The name of the marker file in the agent's data directory.
+const MARKER_FILE: &str = "rdp-restore.json";
+
+/// The marker as a file, written through the agent's one private-file writer
+/// (`tls::write_atomic`: a private temporary file, flushed, renamed over the target; mode 0600
+/// where the platform has modes; on Windows the file inherits the ACL of the data directory,
+/// which the service installer locks down).
+pub struct FileMarkerStore {
+    path: PathBuf,
+}
+
+impl FileMarkerStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl MarkerStore for FileMarkerStore {
+    fn save(&self, marker: Marker) -> Result<(), String> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        crate::tls::write_atomic(&self.path, marker.to_json().as_bytes()).map_err(|e| e.to_string())
+    }
+
+    fn load(&self) -> Result<Option<Marker>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => Ok(Some(Marker::parse(&text))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// (active guards, whether *we* flipped fDenyTSConnections and must undo it), and the marker
+/// store that survives the process (none: nothing is persisted, the in-memory behaviour of
+/// before R4a, which the tests of the guard's logic use).
 #[derive(Default)]
-pub struct HostState(Mutex<(usize, bool)>);
+pub struct HostState {
+    counts: Mutex<(usize, bool)>,
+    store: Option<Arc<dyn MarkerStore>>,
+}
 
 impl HostState {
+    pub fn with_store(store: Arc<dyn MarkerStore>) -> Self {
+        Self {
+            counts: Mutex::new((0, false)),
+            store: Some(store),
+        }
+    }
+
     #[cfg(test)]
     fn snapshot(&self) -> (usize, bool) {
-        *self.0.lock().expect("state")
+        *self.counts.lock().expect("state")
     }
 }
 
@@ -64,23 +185,54 @@ pub struct HostGuard {
     state: Arc<HostState>,
 }
 
+/// What the bridge needs to get a guard on SOME host: the one seam between the bridge and the
+/// machine. The agent's provider is [`LocalHostProvider::real`]; a test gives the manager a fake
+/// (`vnc::platform`), and nothing reaches the registry or the service manager except through
+/// this call.
+pub trait HostProvider: Send + Sync {
+    /// A guard that keeps Remote Desktop available until it is dropped, or why it cannot.
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = Result<HostGuard, String>> + Send>>;
+}
+
+/// The provider over a [`HostOps`] and the guard state of the process.
+pub struct LocalHostProvider {
+    ops: Arc<dyn HostOps>,
+    state: Arc<HostState>,
+}
+
+impl LocalHostProvider {
+    pub fn new(ops: Arc<dyn HostOps>, state: Arc<HostState>) -> Self {
+        Self { ops, state }
+    }
+
+    /// A Windows host over `system`, sharing the process-wide guard state ([`process_state`]):
+    /// every manager of the process (a new one per gRPC connection) refcounts the SAME flip, so
+    /// the first bridge to leave never restores the setting under another one.
+    pub fn process_wide<S: System + 'static>(system: S) -> Self {
+        Self::new(Arc::new(WindowsHost(system)), process_state())
+    }
+
+    /// The agent's provider on a Windows host: the real registry and service manager.
+    #[cfg(windows)]
+    pub fn real() -> Self {
+        Self::process_wide(RealSystem)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &Arc<HostState> {
+        &self.state
+    }
+}
+
+impl HostProvider for LocalHostProvider {
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = Result<HostGuard, String>> + Send>> {
+        Box::pin(HostGuard::acquire_on(self.ops.clone(), self.state.clone()))
+    }
+}
+
 impl HostGuard {
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    /// The agent's guard on a Windows host: the real registry and service
-    /// manager, one process-wide state.
-    #[cfg(windows)]
-    pub async fn acquire() -> Result<HostGuard, String> {
-        // A unit test that reaches the bridge (an `rdp_login` sent to a `VncManager`) must never touch
-        // the real registry, TermService or loopback RDP port of the machine that runs it (VEZHA-26
-        // native Windows run: `idle_tests` sends a real login). Tests of the guard build it with
-        // `acquire_on` / `acquire_with` and a fake host.
-        if cfg!(test) {
-            return Err("the real host is not available in unit tests".to_owned());
-        }
-        Self::acquire_on(Arc::new(WindowsHost(RealSystem)), process_state()).await
     }
 
     /// [`HostGuard::acquire_with`] on the blocking pool (the calls it makes block).
@@ -98,15 +250,30 @@ impl HostGuard {
         let port = ops.read_dword(TCP_KEY, "PortNumber").unwrap_or(3389) as u16;
         let denied = ops.read_dword(TS_KEY, "fDenyTSConnections").unwrap_or(1) != 0;
 
-        let mut st = state.0.lock().map_err(|_| "state poisoned".to_owned())?;
+        let mut st = state
+            .counts
+            .lock()
+            .map_err(|_| "state poisoned".to_owned())?;
         if denied {
             if !ops.rdp_auto_enable() {
                 return Err(
                     "Remote Desktop is disabled on this host (rdp_auto_enable = false)".to_owned(),
                 );
             }
-            ops.set_deny_ts_connections(0)
-                .map_err(|e| format!("Could not enable Remote Desktop: {e}"))?;
+            // The marker first, the flip second: a crash between the two leaves a marker that
+            // restores a setting nobody changed (harmless); the other order leaves an enabled
+            // host nobody knows to restore (G1).
+            if let Some(store) = &state.store {
+                store.save(Marker::ORIGINALLY_DENIED).map_err(|e| {
+                    format!(
+                        "Remote Desktop was not enabled: the restore marker could not be written ({e})"
+                    )
+                })?;
+            }
+            if let Err(e) = ops.set_deny_ts_connections(0) {
+                clear_marker(&state, "the enable failed");
+                return Err(format!("Could not enable Remote Desktop: {e}"));
+            }
             st.1 = true;
             tracing::info!(
                 "RDP bridge: enabled Remote Desktop on the host (will restore afterwards)"
@@ -130,20 +297,97 @@ impl HostGuard {
 
 impl Drop for HostGuard {
     fn drop(&mut self) {
-        let Ok(mut st) = self.state.0.lock() else {
+        let Ok(mut st) = self.state.counts.lock() else {
             return;
         };
         st.0 = st.0.saturating_sub(1);
         if st.0 == 0 && st.1 {
             st.1 = false;
             match self.ops.set_deny_ts_connections(1) {
-                Ok(()) => tracing::info!("RDP bridge: restored Remote Desktop to disabled"),
+                Ok(()) => {
+                    tracing::info!("RDP bridge: restored Remote Desktop to disabled");
+                    clear_marker(&self.state, "the setting is restored");
+                }
+                // The marker stays: the next start of the agent retries the restore.
                 Err(e) => {
                     tracing::warn!("RDP bridge: could not restore Remote Desktop setting: {e}")
                 }
             }
         }
     }
+}
+
+/// Remove the marker of `state` (best effort: a marker that stays only makes the next start
+/// look at a setting that is already right).
+fn clear_marker(state: &HostState, why: &str) {
+    if let Some(store) = &state.store {
+        if let Err(e) = store.clear() {
+            tracing::warn!("RDP bridge: could not remove the restore marker ({why}): {e}");
+        }
+    }
+}
+
+/// What [`restore_pending`] found and did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restored {
+    /// No marker: the last run left nothing to undo.
+    NoMarker,
+    /// The marker was there and the setting was put back (the marker is gone).
+    Restored,
+    /// The marker was there and the setting was already at its value (the marker is gone).
+    AlreadyRestored,
+    /// The marker could not be read, or the setting could not be written: nothing was changed
+    /// and the marker, if any, stays for the next start.
+    Failed,
+}
+
+/// The start-up half of G1: if a marker exists, a previous run enabled Remote Desktop and did
+/// not get to put it back (crash, kill, restart for an upgrade). Put the setting back to the
+/// value in the marker and consume the marker. Blocking; touches the host only through `ops`.
+pub fn restore_pending(ops: &dyn HostOps, store: &dyn MarkerStore) -> Restored {
+    let marker = match store.load() {
+        Ok(None) => return Restored::NoMarker,
+        Ok(Some(marker)) => marker,
+        Err(e) => {
+            tracing::warn!("RDP restore marker could not be read, host setting not touched: {e}");
+            return Restored::Failed;
+        }
+    };
+    let want = marker.deny_ts_connections;
+    let already = ops.read_dword(TS_KEY, DENY_VALUE) == Some(want);
+    if !already {
+        if let Err(e) = ops.set_deny_ts_connections(want) {
+            tracing::warn!(
+                "RDP restore after an unclean stop failed (will retry at the next start): {e}"
+            );
+            return Restored::Failed;
+        }
+        tracing::warn!(
+            "RDP restore: the previous run left Remote Desktop enabled; set it back to {}",
+            if want == 0 { "enabled" } else { "disabled" }
+        );
+    }
+    if let Err(e) = store.clear() {
+        tracing::warn!("RDP restore marker could not be removed: {e}");
+    }
+    if already {
+        Restored::AlreadyRestored
+    } else {
+        Restored::Restored
+    }
+}
+
+/// The agent's start-up restore on a Windows host: the real registry, the marker file in the
+/// data directory. Called once, first thing after the process starts (`main::run_agent`).
+#[cfg(windows)]
+pub fn restore_on_start() {
+    let store = FileMarkerStore::new(marker_path());
+    restore_pending(&WindowsHost(RealSystem), &store);
+}
+
+/// The marker file of this host: in the agent's data directory.
+fn marker_path() -> PathBuf {
+    crate::config::AgentConfig::data_dir().join(MARKER_FILE)
 }
 
 /// `reg query KEY /v NAME` output → the REG_DWORD value, if present.
@@ -259,11 +503,23 @@ impl<S: System> HostOps for WindowsHost<S> {
     }
 }
 
-/// The process-wide guard state of the agent.
-#[cfg(windows)]
-fn process_state() -> Arc<HostState> {
-    static STATE: std::sync::OnceLock<Arc<HostState>> = std::sync::OnceLock::new();
-    STATE.get_or_init(|| Arc::new(HostState::default())).clone()
+/// The process-wide guard state of the agent: ONE state, with the marker file of this host.
+/// Building it touches nothing (the file is only written when a guard flips the setting).
+pub(crate) fn process_state() -> Arc<HostState> {
+    static STATE: OnceLock<Arc<HostState>> = OnceLock::new();
+    shared_state(&STATE, || {
+        Arc::new(HostState::with_store(Arc::new(FileMarkerStore::new(
+            marker_path(),
+        ))))
+    })
+}
+
+/// The state in `cell`, created by `init` the first time and the same one every time after.
+fn shared_state(
+    cell: &OnceLock<Arc<HostState>>,
+    init: impl FnOnce() -> Arc<HostState>,
+) -> Arc<HostState> {
+    cell.get_or_init(init).clone()
 }
 
 /// The real machine.
@@ -556,3 +812,8 @@ mod qa_r1_tests;
 #[cfg(test)]
 #[path = "rdp_host_fix_tests.rs"]
 mod fix_r1_tests;
+
+// VEZHA-26 R4a: the restore marker (G1), the provider seam and the process-wide state.
+#[cfg(test)]
+#[path = "rdp_host_marker_tests.rs"]
+mod marker_tests;

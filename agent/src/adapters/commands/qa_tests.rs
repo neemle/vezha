@@ -40,7 +40,11 @@ async fn reply_json(registry: &HandlerRegistry, command: Command) -> serde_json:
 async fn qa_the_in_line_integrity_commands_call_the_function_of_their_name() {
     let _store = crate::integrity::test_root::TestRoot::new();
     let (tx, _rx) = mpsc::channel(16);
-    let registry = HandlerRegistry::new(handlers(tx, McpFsConfig::default()));
+    let registry = HandlerRegistry::new(handlers(
+        tx,
+        McpFsConfig::default(),
+        crate::vnc::testing::platform().0,
+    ));
     let id = ("watch_id", "00000000-0000-0000-0000-000000000000");
     let none = serde_json::json!({"error": "watch not found"});
     assert_eq!(
@@ -113,7 +117,11 @@ async fn qa_a_valid_container_id_reaches_the_subsystem_under_its_parameter_name(
         return;
     }
     let (tx, mut rx) = mpsc::channel(16);
-    let registry = HandlerRegistry::new(handlers(tx, McpFsConfig::default()));
+    let registry = HandlerRegistry::new(handlers(
+        tx,
+        McpFsConfig::default(),
+        crate::vnc::testing::platform().0,
+    ));
     for (command_type, name) in [
         (CommandType::DockerContainerStart, "start"),
         (CommandType::DockerContainerStop, "stop"),
@@ -192,7 +200,11 @@ async fn qa_stop_all_ends_the_terminal_and_the_vnc_sessions() {
     use crate::ports::command::SessionFrame;
     use crate::wire::VncAction;
     let (tx, mut rx) = mpsc::channel(4096);
-    let registry = HandlerRegistry::new(handlers(tx, McpFsConfig::default()));
+    let registry = HandlerRegistry::new(handlers(
+        tx,
+        McpFsConfig::default(),
+        crate::vnc::testing::platform().0,
+    ));
     let started = |action: VncAction| {
         move |f: crate::wire::AgentToServer| match f.payload {
             Some(agent_to_server::Payload::VncData(v)) if v.action == action as i32 => {
@@ -278,7 +290,11 @@ async fn qa_stop_all_ends_the_terminal_and_the_vnc_sessions() {
 async fn qa_docker_exec_stop_ends_a_terminal_session() {
     use crate::ports::command::SessionFrame;
     let (tx, mut rx) = mpsc::channel(1024);
-    let registry = HandlerRegistry::new(handlers(tx, McpFsConfig::default()));
+    let registry = HandlerRegistry::new(handlers(
+        tx,
+        McpFsConfig::default(),
+        crate::vnc::testing::platform().0,
+    ));
     let input = |data: &[u8]| {
         SessionFrame::Terminal(crate::wire::TerminalData {
             session_id: "t-1".into(),

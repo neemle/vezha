@@ -24,9 +24,14 @@
 //! * `[0x02] + u32le rate + u8 channels + PCM s16le`: desktop audio.
 //! * `[0x03] + JSON`: status (`rdp_connecting|rdp_connected|rdp_error|
 //!   mic_open|mic_close`).
+//! * an EMPTY message (no tag, no bytes): the session's heartbeat, sent by the
+//!   VNC manager every 15 s whatever the session is doing (`heartbeat.rs`); a
+//!   viewer ignores it, its only job is to prove the pipeline is alive.
 //!
 //! The password arrives in `rdp_login`, is used for the NLA handshake and
-//! dropped; it is never logged or stored.
+//! dropped (wiped from memory, `secret.rs`); it is never logged or stored, and
+//! the failure texts of the connect are scrubbed of the login's values before
+//! they reach the log or the viewer (`scrub_credentials`).
 //!
 //! # Off-Windows tests (VEZHA-26 R1)
 //!
@@ -73,27 +78,44 @@ use tokio_util::sync::CancellationToken;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncAction, VncData};
 
+use super::rdp_host::HostProvider;
+use super::secret::Secret;
+
 const TAG_FRAME: u8 = 0x01;
 const TAG_AUDIO: u8 = 0x02;
 const TAG_STATUS: u8 = 0x03;
 
-/// Credentials + initial size supplied by the viewer.
+/// Credentials + initial size supplied by the viewer. The password is a [`Secret`] (wiped when
+/// the login is dropped), and `Debug` shows none of the three credential fields.
 pub struct Login {
     pub username: String,
-    pub password: String,
+    pub password: Secret,
     pub domain: Option<String>,
     pub width: u16,
     pub height: u16,
 }
 
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login")
+            .field("size", &(self.width, self.height))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Parse an `rdp_login` message; `None` if `data` is anything else.
 pub fn parse_login(data: &[u8]) -> Option<Login> {
-    let v: serde_json::Value = serde_json::from_slice(data).ok()?;
+    let mut v: serde_json::Value = serde_json::from_slice(data).ok()?;
     if v.get("type")?.as_str()? != "rdp_login" {
         return None;
     }
     let username = v.get("username")?.as_str()?.trim().to_owned();
-    let password = v.get("password")?.as_str()?.to_owned();
+    // MOVED out of the parsed value, not copied: the one heap string of the password goes into
+    // the `Secret` that wipes it, and no second copy is left behind in the JSON tree.
+    let password = match v.get_mut("password")?.take() {
+        serde_json::Value::String(text) => Secret::new(text),
+        _ => return None,
+    };
     if username.is_empty() {
         return None;
     }
@@ -354,7 +376,8 @@ fn build_config(login: &Login) -> Result<Config, String> {
     Ok(Config {
         credentials: Credentials::UsernamePassword {
             username: login.username.clone(),
-            password: login.password.clone(),
+            // The one plain copy: the library owns it from here (see secret.rs).
+            password: login.password.as_str().to_owned(),
         },
         domain: login.domain.clone(),
         enable_tls: true,
@@ -412,6 +435,44 @@ fn build_config(login: &Login) -> Result<Config, String> {
 struct Connected {
     result: ironrdp_connector::ConnectionResult,
     framed: Framed,
+}
+
+/// A user name or domain shorter than this is not redacted: replacing every `a` of a one-letter
+/// name would wreck the message for nothing. A password is redacted at any length.
+const MIN_REDACTED_NAME: usize = 3;
+/// What replaces a credential found in a failure text.
+const REDACTED: &str = "[redacted]";
+
+/// `text` with the password, the user name and the domain of `login` taken out. The failure texts
+/// of the connect come from IronRDP and from the server (an NLA failure can name the account), and
+/// they go to the agent log and to the viewer: neither may carry a credential. Applies to the
+/// connect only: once connected the login is dropped (its password wiped), and what the session
+/// reports afterwards is transport text of an established stream.
+fn scrub_credentials(text: &str, login: &Login) -> String {
+    let mut clean = text.to_owned();
+    let names = [Some(login.username.as_str()), login.domain.as_deref()];
+    let mut needles = vec![login.password.as_str()];
+    needles.extend(
+        names
+            .into_iter()
+            .flatten()
+            .filter(|n| n.len() >= MIN_REDACTED_NAME),
+    );
+    for needle in needles {
+        if !needle.is_empty() {
+            clean = clean.replace(needle, REDACTED);
+        }
+    }
+    clean
+}
+
+/// The `rdp_error` frame for a connect that failed with `message`, after the failure is logged.
+/// The text comes from IronRDP and the server: the log line and the frame both carry it with the
+/// login's values taken out ([`scrub_credentials`]).
+fn report_connect_failure(sid: &str, message: &str, login: &Login) -> Vec<u8> {
+    let message = scrub_credentials(message, login);
+    tracing::warn!("RDP bridge {}: {}", sid, message);
+    build_error(&message)
 }
 
 async fn connect(
@@ -700,7 +761,7 @@ fn encode_rgba_frame(
 /// Run one RDP bridge session until the viewer leaves, `cancel` fires or
 /// the RDP connection drops. Reports problems to the viewer as status
 /// messages; never returns an error to the caller.
-#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     sid: String,
     tx: mpsc::Sender<AgentToServer>,
@@ -709,10 +770,12 @@ pub async fn run(
     fps: u32,
     cancel: CancellationToken,
     input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    host: Arc<dyn HostProvider>,
 ) {
-    // Make sure the host's RDP service is on (and put it back afterwards).
+    // Make sure the host's RDP service is on (and put it back afterwards). `host` is the one
+    // seam to the machine: the agent passes the real provider, a test a fake (vnc/platform.rs).
     run_with_host(
-        super::rdp_host::HostGuard::acquire(),
+        host.acquire(),
         sid,
         tx,
         login,
@@ -768,14 +831,16 @@ async fn run_with_host<H>(
         },
         _ = cancel.cancelled() => return,
     };
-    // The password is not needed past this point.
-    drop(login);
-
     let Connected { result, framed } = match connected {
-        Ok(c) => c,
+        // The password is not needed past this point (and is wiped by its drop).
+        Ok(c) => {
+            drop(login);
+            c
+        }
         Err(message) => {
-            tracing::warn!("RDP bridge {}: {}", sid, message);
-            out.status(build_error(&message)).await;
+            let frame = report_connect_failure(&sid, &message, &login);
+            drop(login);
+            out.status(frame).await;
             return;
         }
     };
@@ -1716,12 +1781,12 @@ mod wire_tests {
         }
     }
 
-    struct Session {
+    pub(super) struct Session {
         host: Arc<TestHost>,
-        rx: mpsc::Receiver<AgentToServer>,
+        pub(super) rx: mpsc::Receiver<AgentToServer>,
         cancel: CancellationToken,
         input_tx: mpsc::UnboundedSender<Vec<u8>>,
-        done: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+        pub(super) done: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
     }
 
     /// Start `run_with_host` against a fake host that says RDP is DISABLED on `port` (so the guard
@@ -1730,7 +1795,7 @@ mod wire_tests {
         session_with(port, login(fixture!("login_full.json")).expect("login"))
     }
 
-    fn session_with(port: u16, login: Login) -> Session {
+    pub(super) fn session_with(port: u16, login: Login) -> Session {
         let host = Arc::new(TestHost {
             port,
             deny: Mutex::new(1),
@@ -1760,7 +1825,7 @@ mod wire_tests {
     }
 
     /// Everything the session sent, as `[tag] + body` frames.
-    fn drain(rx: &mut mpsc::Receiver<AgentToServer>) -> Vec<Vec<u8>> {
+    pub(super) fn drain(rx: &mut mpsc::Receiver<AgentToServer>) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         while let Ok(m) = rx.try_recv() {
             match m.payload {
@@ -1789,7 +1854,7 @@ mod wire_tests {
     /// Keep the returned socket alive until the session has ended (VEZHA-26 R1 QA-fix: the old
     /// version bound a listener, read its port and dropped it, which left a window for a parallel
     /// test's `bind("127.0.0.1:0")` to be handed the same port).
-    fn closed_port() -> (tokio::net::TcpSocket, u16) {
+    pub(super) fn closed_port() -> (tokio::net::TcpSocket, u16) {
         let socket = tokio::net::TcpSocket::new_v4().expect("socket");
         socket
             .bind("127.0.0.1:0".parse().expect("addr"))
@@ -1798,7 +1863,7 @@ mod wire_tests {
         (socket, port)
     }
 
-    async fn within<F: std::future::Future>(secs: u64, f: F) -> F::Output {
+    pub(super) async fn within<F: std::future::Future>(secs: u64, f: F) -> F::Output {
         tokio::time::timeout(Duration::from_secs(secs), f)
             .await
             .expect("the session did not end in time")
@@ -2056,14 +2121,14 @@ mod wire_tests {
 
     // Finding 3: nothing the session logs carries the login.
 
-    const PLANTED_PASSWORD: &str = "r1-S3cr3t-never-log-9f2c";
-    const PLANTED_USER: &str = "r1-planted-user-7d41";
-    const PLANTED_DOMAIN: &str = "r1-planted-domain-3b8e";
+    pub(super) const PLANTED_PASSWORD: &str = "r1-S3cr3t-never-log-9f2c";
+    pub(super) const PLANTED_USER: &str = "r1-planted-user-7d41";
+    pub(super) const PLANTED_DOMAIN: &str = "r1-planted-domain-3b8e";
 
-    fn planted_login() -> Login {
+    pub(super) fn planted_login() -> Login {
         Login {
             username: PLANTED_USER.to_owned(),
-            password: PLANTED_PASSWORD.to_owned(),
+            password: Secret::new(PLANTED_PASSWORD.to_owned()),
             domain: Some(PLANTED_DOMAIN.to_owned()),
             width: 1280,
             height: 720,
@@ -2073,7 +2138,7 @@ mod wire_tests {
     /// A tracing sink: everything logged on this thread (the tests run on a current-thread runtime,
     /// so the session and the tasks it spawns are on it) at any level, as text.
     #[derive(Clone, Default)]
-    struct LogSink(Arc<Mutex<Vec<u8>>>);
+    pub(super) struct LogSink(Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for LogSink {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -2093,22 +2158,22 @@ mod wire_tests {
     }
 
     impl LogSink {
-        fn text(&self) -> String {
+        pub(super) fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
         }
     }
 
     /// What was logged, in three views of the same events.
-    struct Logs {
+    pub(super) struct Logs {
         /// every event of every crate at every level (an operator running with `RUST_LOG=trace`)
-        all: LogSink,
+        pub(super) all: LogSink,
         /// the agent's own events (`vezha_agent::*`) at every level
-        agent: LogSink,
+        pub(super) agent: LogSink,
         /// every crate at INFO and above (the agent's default level)
-        default: LogSink,
+        pub(super) default: LogSink,
     }
 
-    fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+    pub(super) fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
         use tracing_subscriber::filter::{LevelFilter, Targets};
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::Layer;
@@ -2160,7 +2225,7 @@ mod wire_tests {
         }
     }
 
-    fn assert_no_login(what: &str, text: &str, secrets: &[&str]) {
+    pub(super) fn assert_no_login(what: &str, text: &str, secrets: &[&str]) {
         for secret in secrets {
             assert!(
                 !text.contains(secret),
@@ -2448,3 +2513,8 @@ mod wire_tests {
 #[cfg(test)]
 #[path = "rdp_qa_tests.rs"]
 mod qa_r1_tests;
+
+// VEZHA-26 R4a (G3): the credentials of a login in a log, in a frame, in `Debug`.
+#[cfg(test)]
+#[path = "rdp_hygiene_tests.rs"]
+mod hygiene_tests;
