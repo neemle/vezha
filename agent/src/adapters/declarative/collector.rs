@@ -65,6 +65,16 @@ impl DeclarativeCollector {
     fn note(&self, error: Option<SourceError>, over_budget: bool) {
         let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         match (error, log.failing) {
+            // a credential file the group or others can reach, or that a stranger owns, is refused LOUDLY (S2 QA
+            // F-9): the collector does not run until the operator has made the file the agent's own
+            (Some(e), previous) if previous != Some(e.0) && e.0.starts_with("auth_") => {
+                tracing::error!(
+                    collector = %self.spec.id,
+                    error = e.0,
+                    "the credential file of this collector is refused: it must be owned by root or the agent's user and not readable or writable by the group or others (chmod 600); the collector does not run until it is"
+                );
+                log.failing = Some(e.0);
+            }
             (Some(e), previous) if previous != Some(e.0) => {
                 tracing::warn!(collector = %self.spec.id, error = e.0, "declarative collector run failed");
                 log.failing = Some(e.0);

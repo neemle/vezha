@@ -168,7 +168,7 @@ fn a_target_that_echoes_the_request_headers_into_labels_cannot_get_them_out() {
     let canary = "S3-CANARY-TOKEN-7f3a9c";
     let dir = tempfile::tempdir().unwrap();
     let token_file = dir.path().join("t.token");
-    std::fs::write(&token_file, format!("{canary}\n")).unwrap();
+    write_secret(&token_file, format!("{canary}\n").as_bytes());
     let stub = Stub::start(|head| {
         // the target reflects what it got: the whole Authorization header, a cookie, the user agent
         let header = |name: &str| {

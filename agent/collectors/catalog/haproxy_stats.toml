@@ -1,0 +1,148 @@
+# Built-in catalog definition (VEZHA-208 S4a): HAProxy, read DIRECTLY from its statistics page in CSV form: no
+# exporter.
+#
+# Source (public documentation): the CSV format of HAProxy's statistics, in the management guide
+#   https://docs.haproxy.org/2.8/management.html#9.1
+# The statistics page (`stats uri`, `stats enable`) gives the same table as CSV when `;csv` is appended to its
+# address. The first line is the header (`# pxname,svname,qcur,qmax,scur,...`), then one row per frontend, per
+# backend and per server; the column `type` tells them apart (0 frontend, 1 backend, 2 server, 3 listener), so a
+# metric names the column it reads and the rows it wants by `type`. Counters (`stot`, `bin`, `bout`, `hrsp_5xx`,
+# ...) are read as per-second rates.
+#
+# DATA ONLY: the page's address is the operator's [collectors.<id>] table (`definition = "haproxy_stats"`,
+# `target = ...` with the `stats uri` of the configuration and `;csv`; a password goes in `auth`, as a file);
+# nothing runs until a table with `enabled = true` names it.
+
+schema = 1
+id = "haproxy_stats"                    # the keys are app.haproxy_stats.<metric>
+name = "HAProxy (statistics CSV)"
+category = "load balancer"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 400
+
+[source]
+kind = "http_text"
+default_path = "/haproxy?stats;csv"
+delimiter = ","
+
+[metrics.frontend_sessions]
+unit = "sessions"
+expr = "csv scur where type=0"
+labels = ["pxname"]
+description = "Current sessions of a frontend."
+
+[metrics.frontend_sessions_per_s]
+unit = "sessions/s"
+kind = "rate"
+expr = "csv stot where type=0"
+labels = ["pxname"]
+
+[metrics.frontend_bytes_in_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "csv bin where type=0"
+labels = ["pxname"]
+
+[metrics.frontend_bytes_out_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "csv bout where type=0"
+labels = ["pxname"]
+
+[metrics.frontend_http_5xx_per_s]
+unit = "responses/s"
+kind = "rate"
+expr = "csv hrsp_5xx where type=0"
+labels = ["pxname"]
+
+[metrics.frontend_denied_requests_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "csv dreq where type=0"
+labels = ["pxname"]
+description = "Requests denied by a security rule."
+
+[metrics.backend_up]
+unit = "boolean"
+expr = "csv status where type=1 is UP"
+labels = ["pxname"]
+description = "1 when the backend has at least one server up."
+
+[metrics.backend_sessions]
+unit = "sessions"
+expr = "csv scur where type=1"
+labels = ["pxname"]
+
+[metrics.backend_queue]
+unit = "requests"
+expr = "csv qcur where type=1"
+labels = ["pxname"]
+description = "Requests waiting for a server."
+
+[metrics.backend_http_5xx_per_s]
+unit = "responses/s"
+kind = "rate"
+expr = "csv hrsp_5xx where type=1"
+labels = ["pxname"]
+
+[metrics.backend_connection_errors_per_s]
+unit = "errors/s"
+kind = "rate"
+expr = "csv econ where type=1"
+labels = ["pxname"]
+description = "Requests that failed to connect to a server."
+
+[metrics.backend_response_errors_per_s]
+unit = "errors/s"
+kind = "rate"
+expr = "csv eresp where type=1"
+labels = ["pxname"]
+
+[metrics.server_up]
+unit = "boolean"
+expr = "csv status where type=2 is UP"
+labels = ["pxname", "svname"]
+description = "1 when the server's status is UP (DOWN, NOLB and MAINT are 0)."
+
+[metrics.server_sessions]
+unit = "sessions"
+expr = "csv scur where type=2"
+labels = ["pxname", "svname"]
+
+[metrics.server_queue]
+unit = "requests"
+expr = "csv qcur where type=2"
+labels = ["pxname", "svname"]
+
+[[hints.charts]]
+id = "frontend_sessions"
+title = "HAProxy frontend sessions"
+metrics = ["frontend_sessions", "frontend_sessions_per_s"]
+unit = "sessions"
+style = "line"
+
+[[hints.charts]]
+id = "backend_errors"
+title = "HAProxy backend errors"
+metrics = ["backend_http_5xx_per_s", "backend_connection_errors_per_s", "backend_response_errors_per_s"]
+unit = "per second"
+style = "line"
+
+[[hints.alerts]]
+id = "server_down"
+metric = "server_up"
+op = "lt"
+threshold = 1
+for_secs = 120
+severity = "critical"
+summary = "A HAProxy server is not UP (down, draining or in maintenance)."
+
+[[hints.alerts]]
+id = "backend_down"
+metric = "backend_up"
+op = "lt"
+threshold = 1
+for_secs = 60
+severity = "critical"
+summary = "A HAProxy backend has no server up."

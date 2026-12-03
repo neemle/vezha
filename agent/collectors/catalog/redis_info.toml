@@ -1,0 +1,175 @@
+# Built-in catalog definition (VEZHA-208 S4a): Redis, read DIRECTLY with the INFO command: no exporter.
+#
+# Source (public documentation): the INFO command of Redis
+#   https://redis.io/docs/latest/commands/info/
+# INFO answers with `name:value` lines in sections (`# Server`, `# Clients`, `# Memory`, `# Stats`,
+# `# Replication`, `# Keyspace`, ...), and one `dbN:keys=..,expires=..,avg_ttl=..` line per database. The command
+# is `INFO` and then `QUIT`, so that the server closes the connection when it has answered (engine v2, source
+# `tcp_text`: a fixed, read-only command written to a socket; NOT a shell and not an exec). The definition `redis`
+# of this catalog reads the same numbers through the Redis exporter instead.
+#
+# DATA ONLY: the server's address is the operator's [collectors.<id>] table (`definition = "redis_info"`,
+# `target = "host:port"`); a password is `auth = { kind = "password", password_file = ".." }` (or `kind = "basic"`
+# with a user name for an ACL user), a file the agent reads, only for a server on this machine. Nothing runs
+# until a table with `enabled = true` names it.
+
+schema = 1
+id = "redis_info"                       # the keys are app.redis_info.<metric>
+name = "Redis (INFO)"
+category = "cache"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 60
+
+[source]
+kind = "tcp_text"
+command = "INFO\r\nQUIT\r\n"
+login = "redis_auth"
+
+[metrics.uptime_seconds]
+unit = "s"
+expr = "kv uptime_in_seconds"
+
+[metrics.clients_connected]
+unit = "clients"
+expr = "kv connected_clients"
+
+[metrics.clients_blocked]
+unit = "clients"
+expr = "kv blocked_clients"
+
+[metrics.memory_used_bytes]
+unit = "bytes"
+expr = "kv used_memory"
+
+[metrics.memory_rss_bytes]
+unit = "bytes"
+expr = "kv used_memory_rss"
+
+[metrics.memory_max_bytes]
+unit = "bytes"
+expr = "kv maxmemory"
+description = "The maxmemory setting (0 = no limit)."
+
+[metrics.memory_fragmentation_ratio]
+unit = "ratio"
+expr = "kv mem_fragmentation_ratio"
+
+[metrics.ops_per_s]
+unit = "operations/s"
+expr = "kv instantaneous_ops_per_sec"
+description = "Operations per second as Redis itself samples them."
+
+[metrics.commands_per_s]
+unit = "commands/s"
+kind = "rate"
+expr = "kv total_commands_processed"
+
+[metrics.connections_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "kv total_connections_received"
+
+[metrics.rejected_connections_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "kv rejected_connections"
+
+[metrics.net_input_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "kv total_net_input_bytes"
+
+[metrics.net_output_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "kv total_net_output_bytes"
+
+[metrics.keyspace_hits_per_s]
+unit = "lookups/s"
+kind = "rate"
+expr = "kv keyspace_hits"
+
+[metrics.keyspace_misses_per_s]
+unit = "lookups/s"
+kind = "rate"
+expr = "kv keyspace_misses"
+
+[metrics.expired_keys_per_s]
+unit = "keys/s"
+kind = "rate"
+expr = "kv expired_keys"
+
+[metrics.evicted_keys_per_s]
+unit = "keys/s"
+kind = "rate"
+expr = "kv evicted_keys"
+
+[metrics.is_master]
+unit = "boolean"
+expr = "kv role is master"
+description = "1 for a master, 0 for a replica."
+
+[metrics.replicas_connected]
+unit = "replicas"
+expr = "kv connected_slaves"
+
+[metrics.replica_link_up]
+unit = "boolean"
+expr = "kv master_link_status is up"
+description = "On a replica: 1 when the link to its master is up (a master has no such line)."
+
+[metrics.changes_since_last_save]
+unit = "changes"
+expr = "kv rdb_changes_since_last_save"
+
+[metrics.last_save_ok]
+unit = "boolean"
+expr = "kv rdb_last_bgsave_status is ok"
+
+[metrics.keys]
+unit = "keys"
+expr = 're (?m)^db(?P<db>\d+):keys=(?P<value>\d+)'
+labels = ["db"]
+description = "Keys of a database (the line `dbN:keys=..` of the Keyspace section)."
+
+[[hints.charts]]
+id = "memory"
+title = "Redis memory"
+metrics = ["memory_used_bytes", "memory_rss_bytes", "memory_max_bytes"]
+unit = "bytes"
+style = "line"
+
+[[hints.charts]]
+id = "hits"
+title = "Redis keyspace lookups"
+metrics = ["keyspace_hits_per_s", "keyspace_misses_per_s"]
+unit = "lookups/s"
+style = "stacked"
+
+[[hints.alerts]]
+id = "evictions"
+metric = "evicted_keys_per_s"
+op = "gt"
+threshold = 0
+for_secs = 300
+severity = "warning"
+summary = "Redis is evicting keys: it is out of memory for its limit."
+
+[[hints.alerts]]
+id = "replica_link_down"
+metric = "replica_link_up"
+op = "lt"
+threshold = 1
+for_secs = 120
+severity = "critical"
+summary = "A Redis replica has lost the link to its master."
+
+[[hints.alerts]]
+id = "last_save_failed"
+metric = "last_save_ok"
+op = "lt"
+threshold = 1
+for_secs = 300
+severity = "warning"
+summary = "The last background save of Redis failed."

@@ -21,7 +21,7 @@
 set -uo pipefail
 
 # the case groups, one `#@group NAME` ... `#@endgroup` block of this file each (check-ci-guards.sh item 15 reads this line: one CI step per name)
-agent_ports_groups="rules_1_2 rules_3_4 rules_3b_3e rules_4_6 rules_3f_3g"
+agent_ports_groups="rules_1_2 rules_3_4 rules_3b_3e rules_4_6 rules_3f_3g rules_3i"
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 script=${AGENT_PORTS_SCRIPT:-$root/scripts/ci/check-agent-ports.sh} # the override is for the mutation run of this self-test
@@ -566,5 +566,73 @@ reset; plant grpc/stream.rs 'fn x() { crate::adapters::declarative::pack::load_w
 reset; plant grpc/stream.rs 'fn x() { crate::adapters::declarative::discovery::LocalSources::host; }'; check "rule 4: the stream names the discovery" red "rule 4"
 reset; plant adapters/declarative/discovery/mod.rs 'impl Collector for Extra {}'; check "rule 3e harmless: the discovery is a collector of the engine" green
 reset; plant adapters/declarative/discovery/procfs.rs 'impl PlatformProbe for X {}'; check "rule 3e: a probe in the discovery" red "rule 3e"
+
+#@endgroup
+#@group rules_3i
+# VEZHA-208 S4a: the declarative engine starts no program (rule 3i). Planted in production files of the engine at every depth; the
+# harmless ones are what the engine really names (libc::O_NONBLOCK, geteuid), a word that only looks like it, a comment, a string, a test file.
+reset; plant adapters/declarative/sources/scrape.rs 'use std::process::Command;'; check "rule 3i: use std::process::Command in a source" red "rule 3i"
+reset; plant adapters/declarative/net.rs 'fn x() { let _ = std::process::Command::new("sh"); }'; check "rule 3i: std::process::Command::new inline" red "rule 3i"
+reset; plant adapters/declarative/emit.rs 'use std::process;'; check "rule 3i: use std::process" red "rule 3i"
+reset; plant adapters/declarative/emit.rs 'use std::{fs, process};'; check "rule 3i: process in a std brace import" red "rule 3i"
+reset; plant adapters/declarative/emit.rs 'use std::{io, process::Command};'; check "rule 3i: process::Command in a std brace import" red "rule 3i"
+reset; plant adapters/declarative/sources/probe.rs 'use tokio::process::Command;'; check "rule 3i: tokio::process::Command" red "rule 3i"
+reset; plant adapters/declarative/sources/probe.rs 'use tokio::{net, process};'; check "rule 3i: process in a tokio brace import" red "rule 3i"
+reset; plant adapters/declarative/sources/probe.rs 'use async_std::process::Command;'; check "rule 3i: async_std::process" red "rule 3i"
+reset; plant adapters/declarative/collector.rs 'use std :: process :: Command ;'; check "rule 3i: spaces in the path" red "rule 3i"
+reset; plant adapters/declarative/collector.rs 'use std::
+process::Command;'; check "rule 3i: the path split over two lines" red "rule 3i"
+reset; plant adapters/declarative/binding.rs 'use Command as C; fn x() { let _ = Command::new("sh"); }'; check "rule 3i: a bare Command::new" red "rule 3i"
+reset; plant adapters/declarative/binding.rs 'use std::os::unix::process::CommandExt;'; check "rule 3i: CommandExt" red "rule 3i"
+reset; plant adapters/declarative/binding.rs 'fn x<T: CommandExt>(t: &mut T) {}'; check "rule 3i: CommandExt named after a glob import" red "rule 3i"
+reset; plant adapters/declarative/binding.rs 'use process::Command;'; check "rule 3i: process::Command after a use of the module" red "rule 3i"
+reset; plant adapters/declarative/binding.rs 'fn x() { let f = Command::new; }'; check "rule 3i: Command::new as a function value" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::system(std::ptr::null()); } }'; check "rule 3i: libc::system" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::fork(); } }'; check "rule 3i: libc::fork" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::vfork(); } }'; check "rule 3i: libc::vfork" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::execvp(a, b); } }'; check "rule 3i: libc::execvp" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::execve(a, b, c); } }'; check "rule 3i: libc::execve" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::posix_spawn(a, b, c, d, e, f); } }'; check "rule 3i: libc::posix_spawn" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::popen(a, b); } }'; check "rule 3i: libc::popen" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { let _ = nix::unistd::fork(); }'; check "rule 3i: nix::unistd::fork" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use nix::unistd::{getpid, execv};'; check "rule 3i: execv in a nix brace import" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'extern "C" { fn system(c: *const u8) -> i32; }'; check "rule 3i: an extern C block that could declare system itself" red "rule 3i"
+reset; plant adapters/declarative/pack/format.rs 'use std::process::Command;'; check "rule 3i: the pack format" red "rule 3i"
+reset; plant adapters/declarative/pack/policy.rs 'use std::process::Command;'; check "rule 3i: the pack policy" red "rule 3i"
+reset; plant adapters/declarative/discovery/docker.rs 'use std::process::Command;'; check "rule 3i: the discovery" red "rule 3i"
+reset; plant adapters/declarative/catalog/mod.rs 'use std::process::Command;'; check "rule 3i: the catalog" red "rule 3i"
+reset; plant adapters/declarative/loader.rs 'use std::process::Command;'; check "rule 3i: the loader" red "rule 3i"
+reset; plant adapters/declarative/mod.rs 'use std::process::Command;'; check "rule 3i: the module file of the engine" red "rule 3i"
+reset; printf 'use std::process::Command;\n' >"$src/adapters/declarative/helper.rs"; check "rule 3i: a NEW file in adapters/declarative is scanned" red "declarative/helper.rs"
+reset; mkdir "$src/adapters/declarative/sources/more"; printf 'use std::process::Command;\n' >"$src/adapters/declarative/sources/more/deep.rs"; check "rule 3i: a file two levels down is scanned" red "more/deep.rs"
+reset; plant adapters/declarative/sources/tcp_text.rs 'fn x() { let _ = std::process::Command::new("redis-cli"); }'; check "rule 3i: the tcp_text source cannot call redis-cli" red "rule 3i"
+reset; plant adapters/declarative/sources/http_text.rs 'fn x() { let _ = std::process::Command::new("curl"); }'; check "rule 3i: the http_text source cannot call curl" red "rule 3i"
+reset; plant adapters/declarative/emit.rs 'fn x() { let o = libc::O_NONBLOCK; let u = unsafe { libc::geteuid() }; }'; check "rule 3i harmless: libc::O_NONBLOCK and geteuid are what the engine uses" green
+reset; plant adapters/declarative/emit.rs 'fn process(x: u8) -> u8 { let process = x; process } fn exec_plan() {} fn spawn_lookup() {}'; check "rule 3i harmless: names that contain process, exec and spawn" green
+reset; plant adapters/declarative/emit.rs 'fn x() { let _ = MyCommand::new(); let _ = Commands::new(); let _ = crate::wire::Command::default; }'; check "rule 3i harmless: other types whose names end in Command" green
+reset; plant adapters/declarative/emit.rs 'use std::os::unix::fs::OpenOptionsExt; use std::io::{Read, Write};'; check "rule 3i harmless: the file and io extension traits" green
+reset; plant adapters/declarative/emit.rs '// use std::process::Command; Command::new("sh") libc::system'; check "rule 3i harmless: a comment" green
+reset; plant adapters/declarative/emit.rs 'const N: &str = "std::process::Command::new libc::fork extern";'; check "rule 3i harmless: a string" green
+reset; plant adapters/declarative/emit.rs '/* use std::process::Command; */ fn x() {}'; check "rule 3i harmless: a block comment" green
+reset; printf 'use std::process::Command;\n' >"$src/adapters/declarative/foo_tests.rs"; check "rule 3i harmless: a *_tests.rs file of the engine starts openssl for a fixture (test code)" green
+reset; printf 'use std::process::Command;\n' >"$src/adapters/declarative/testkit.rs.new"; check "rule 3i harmless: a file that is not .rs is not code" green
+reset; plant adapters/sink.rs 'use std::process::Command;'; check "rule 3i harmless: outside the engine (the command handlers call programs on purpose)" green
+reset; plant adapters/collectors/containers.rs 'fn x() { let _ = std::process::Command::new("docker"); }'; check "rule 3i harmless: a native collector outside the engine" green
+# S4a QA: the ways round a list of names (each of these passed the guard of the first S4a text: 10 of the 25 variants tried): a brace import of libc, an alias,
+# a raw system call, raw identifiers, a nix glob, an extern block with no ABI string, dlsym, a SYS_ constant; the engine's own four names stay green
+reset; plant adapters/declarative/pattern.rs 'use libc::{fork, execv}; fn x() { unsafe { fork(); } }'; check "rule 3i: a brace import of libc" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use libc::{self, geteuid}; fn x() {}'; check "rule 3i: libc::{self, ..} is a brace import too" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use libc::*; fn x() { unsafe { fork(); } }'; check "rule 3i: a glob import of libc" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use libc as l; fn x() { unsafe { l::system(std::ptr::null()); } }'; check "rule 3i: libc under another name" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::syscall(libc::SYS_execve, 0, 0, 0); } }'; check "rule 3i: libc::syscall with SYS_execve" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { let _ = libc::SYS_clone; }'; check "rule 3i: a SYS_ constant" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { unsafe { libc::dlsym(libc::RTLD_DEFAULT, std::ptr::null()); } }'; check "rule 3i: libc::dlsym finds system by its name" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use nix::{unistd::{fork}}; fn x() { let _ = fork(); }'; check "rule 3i: nested braces of nix" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'use nix::unistd::*; fn x() { let _ = fork(); }'; check "rule 3i: a glob import of nix::unistd" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'fn x() { let _ = std::r#process::r#Command::r#new("sh"); }'; check "rule 3i: raw identifiers spell the path without the words" red "rule 3i"
+reset; plant adapters/declarative/pattern.rs 'extern { fn system(c: *const u8) -> i32; }'; check "rule 3i: an extern block with no ABI string" red "rule 3i"
+reset; plant adapters/declarative/emit.rs 'fn x() { let _ = libc::O_NOFOLLOW | libc::O_NONBLOCK; let e = libc::ELOOP; let u = unsafe { libc::geteuid() }; }'; check "rule 3i harmless: the four names of libc the engine uses" green
+reset; plant adapters/declarative/emit.rs 'fn x() { let r = 1; let br = 2; let _ = r + br; let s = "r#process and libc::{fork} and extern"; }'; check "rule 3i harmless: r, br, a string that names the tricks" green
+reset; plant adapters/declarative/emit.rs 'fn x() { let external = 1; let my_libc = 2; let _ = (external, my_libc, crate::wire::nix_like()); }'; check "rule 3i harmless: words that only contain extern, libc and nix" green
 
 #@endgroup

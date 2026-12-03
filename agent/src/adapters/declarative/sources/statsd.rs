@@ -10,8 +10,19 @@
 //! BOUNDED MEMORY, DROP ON OVERFLOW. The listener keeps at most `max_series` distinct series (a name,
 //! a type and a tag set; default 1000); a new series over the cap is dropped and counted (the `dropped_series`
 //! point shows it), the ones it has go on. A timer keeps at most 512 values per interval (its count and
-//! sum stay exact), a set at most 512 members. A series not seen for 10 runs is forgotten. A flood
-//! of datagrams costs the thread's time and the kernel's socket buffer, which drops what does not fit.
+//! sum stay exact), a set at most 512 members. A series not seen for 10 runs is forgotten.
+//!
+//! A FLOOD HAS A BUDGET (S4a, S2 QA F-10). The listener is unauthenticated and any local process can
+//! flood it; measured before this change, two senders pinned 56 % of a core (4.7 CPU s in 8.4 s) for
+//! 3 499 datagrams parsed. Now a [`PacketBudget`] allows `max_packets_per_sec` datagrams a second to be
+//! PARSED (default 20 000, `max_packets_per_sec` of the operator's table); the next as many are read and
+//! DROPPED unparsed (counted: `dropped_series` of the run shows them), and past that the thread stops
+//! reading until the second ends, so the kernel's socket buffer drops the rest at no cost to the agent.
+//! The work of one second is therefore bounded, whatever is sent.
+//!
+//! A BIND THAT FAILED IS RETRIED (S4a, F-13): a port taken by another process when the collector is
+//! switched on is tried again at a later run, after 1, 2, 4, ... 60 seconds (the backoff is measured on
+//! the instant of the run, so a test moves it by hand), and the run fails with `bind` until it works.
 //!
 //! A metric of the definition names a stat in `expr`: `stat.name`, `prefix.*` (every stat under the
 //! prefix, the rest of the name in the label `name`), optionally `:agg` for timers (`count`, `sum`,
@@ -29,13 +40,20 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::{Source, SourceError};
-use crate::adapters::declarative::binding::{Plan, DEFAULT_MAX_STATSD_SERIES};
+use crate::adapters::declarative::binding::{
+    Plan, DEFAULT_MAX_PACKETS_PER_SEC, DEFAULT_MAX_STATSD_SERIES,
+};
 use crate::adapters::declarative::definition::{Aggregate, MetricKind};
 use crate::adapters::declarative::emit::{aggregate, pick_labels, Emitter, Groups};
 
 pub const MAX_DATAGRAM: usize = 8192;
 pub const MAX_VALUES_PER_LINE: usize = 64;
 pub const MAX_NAME_BYTES: usize = 200;
+/// The longest wait before a failed bind is tried again.
+pub const MAX_BIND_BACKOFF: Duration = Duration::from_secs(60);
+/// How long the listener's read waits before it looks at the stop flag: only a bound on how late a stop
+/// that lost its wake-up datagram is noticed (a test sets it very long to prove the wake-up works).
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(500);
 pub const MAX_TAGS: usize = 32;
 pub const TIMER_VALUES_CAP: usize = 512;
 pub const SET_MEMBERS_CAP: usize = 512;
@@ -303,6 +321,13 @@ impl Aggregator {
         self.series.len()
     }
 
+    /// The sum of every counter's total so far, without a drain (a drain ages series: a test that polls
+    /// must not make the series it is counting forgettable).
+    #[cfg(test)]
+    pub fn counters_total(&self) -> f64 {
+        self.series.values().map(|s| s.counter_total).sum()
+    }
+
     pub fn ingest(&mut self, event: Event) {
         let id = (event.name, event.kind, event.tags);
         if !self.series.contains_key(&id) && self.series.len() >= self.max_series {
@@ -402,6 +427,80 @@ fn timer_value(view: &View, stat: TimerStat) -> Option<f64> {
     })
 }
 
+// ── the packet budget ────────────────────────────────────────────────────────────────────────────
+
+/// What the listener does with the datagram it has just read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// Parse it.
+    Parse,
+    /// Drop it unparsed (counted).
+    Drop,
+    /// The second's allowance is used up: stop reading for this long (the kernel drops what arrives).
+    Sleep(Duration),
+}
+
+/// The per-second datagram budget (see the module text). A pure bookkeeping on the instants it is given,
+/// so the tests move the clock by hand.
+#[derive(Debug, Clone)]
+pub struct PacketBudget {
+    per_sec: u32,
+    window_start: Instant,
+    parsed: u32,
+    dropped: u32,
+}
+
+impl PacketBudget {
+    pub fn new(per_sec: u32, now: Instant) -> Self {
+        Self {
+            per_sec: per_sec.max(1),
+            window_start: now,
+            parsed: 0,
+            dropped: 0,
+        }
+    }
+
+    /// The decision for one datagram read at `now`.
+    pub fn admit(&mut self, now: Instant) -> Admit {
+        let age = now.saturating_duration_since(self.window_start);
+        if age >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.parsed = 0;
+            self.dropped = 0;
+        }
+        if self.parsed < self.per_sec {
+            self.parsed += 1;
+            return Admit::Parse;
+        }
+        // over the allowance: as many again are read and dropped unparsed (a read is cheap, a parse and a
+        // lock are not), then the thread rests until the window ends
+        if self.dropped < self.per_sec {
+            self.dropped += 1;
+            return Admit::Drop;
+        }
+        let left =
+            Duration::from_secs(1).saturating_sub(now.saturating_duration_since(self.window_start));
+        Admit::Sleep(left.max(Duration::from_millis(1)))
+    }
+
+    /// The window has datagrams over the allowance in it.
+    pub fn over(&self) -> bool {
+        self.parsed >= self.per_sec && self.dropped > 0
+    }
+}
+
+/// The wait before the `failures`-th failed bind is tried again: 1, 2, 4, ... seconds, at most 60.
+pub fn bind_backoff(failures: u32) -> Duration {
+    let secs = 1u64 << failures.saturating_sub(1).min(6);
+    Duration::from_secs(secs).min(MAX_BIND_BACKOFF)
+}
+
+#[derive(Default)]
+struct BindRetry {
+    failures: u32,
+    next_try: Option<Instant>,
+}
+
 // ── the source ───────────────────────────────────────────────────────────────────────────────────
 
 struct Metric {
@@ -427,10 +526,18 @@ pub struct StatsdSource {
     shared: Arc<Mutex<Aggregator>>,
     worker: Mutex<Option<Worker>>,
     bind_failed: AtomicBool,
+    /// The collector is switched on (`start` was called and `stop` was not): a missing listener is then
+    /// a bind to retry, not a collector that was never started.
+    switched_on: AtomicBool,
+    retry: Mutex<BindRetry>,
     last_drain: Mutex<Option<Instant>>,
     started_at: Mutex<Option<Instant>>,
     /// Datagrams taken by the listener (a counter for the tests and the probe).
     pub datagrams: Arc<AtomicU64>,
+    /// Datagrams read and dropped unparsed by the packet budget, since the last run.
+    pub budget_dropped: Arc<AtomicU64>,
+    max_packets_per_sec: u32,
+    read_timeout: Duration,
 }
 
 impl StatsdSource {
@@ -464,10 +571,85 @@ impl StatsdSource {
             shared: Arc::new(Mutex::new(Aggregator::new(max_series))),
             worker: Mutex::new(None),
             bind_failed: AtomicBool::new(false),
+            switched_on: AtomicBool::new(false),
+            retry: Mutex::new(BindRetry::default()),
             last_drain: Mutex::new(None),
             started_at: Mutex::new(None),
             datagrams: Arc::new(AtomicU64::new(0)),
+            budget_dropped: Arc::new(AtomicU64::new(0)),
+            max_packets_per_sec: plan
+                .binding
+                .max_packets_per_sec
+                .unwrap_or(DEFAULT_MAX_PACKETS_PER_SEC),
+            read_timeout: DEFAULT_READ_TIMEOUT,
         })
+    }
+
+    /// The listener's read timeout, replaced (a test makes it an hour: only the wake-up of `stop` can end
+    /// the read in time).
+    #[cfg(test)]
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
+    /// Switch on, as `start` does, with the instant the backoff of a failed bind starts from.
+    pub fn start_at(&self, now: Instant) {
+        self.switched_on.store(true, Ordering::Release);
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if worker.is_some() {
+            return;
+        }
+        self.bind(&mut worker, now);
+    }
+
+    /// Try to bind and start the listener; on failure remember when to try again.
+    fn bind(&self, worker: &mut Option<Worker>, now: Instant) {
+        let fail = |this: &Self| {
+            this.bind_failed.store(true, Ordering::Release);
+            let mut retry = this.retry.lock().unwrap_or_else(|e| e.into_inner());
+            retry.failures = retry.failures.saturating_add(1);
+            retry.next_try = Some(now + bind_backoff(retry.failures));
+        };
+        let socket = match UdpSocket::bind(self.listen) {
+            Ok(s) => s,
+            Err(_) => {
+                fail(self);
+                tracing::warn!(
+                    "statsd listener could not bind its address: it is tried again later"
+                );
+                return;
+            }
+        };
+        let Ok(local) = socket.local_addr() else {
+            fail(self);
+            return;
+        };
+        let _ = socket.set_read_timeout(Some(self.read_timeout));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(&self.shared);
+        let datagrams = Arc::clone(&self.datagrams);
+        let dropped = Arc::clone(&self.budget_dropped);
+        let flag = Arc::clone(&stop);
+        let wanted = Arc::clone(&self.wanted);
+        let per_sec = self.max_packets_per_sec;
+        let handle = std::thread::Builder::new()
+            .name("vezha-statsd".into())
+            .spawn(move || listen_loop(socket, flag, shared, datagrams, dropped, wanted, per_sec));
+        match handle {
+            Ok(handle) => {
+                self.bind_failed.store(false, Ordering::Release);
+                *self.retry.lock().unwrap_or_else(|e| e.into_inner()) = BindRetry::default();
+                *self.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+                *self.last_drain.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *worker = Some(Worker {
+                    stop,
+                    handle,
+                    local,
+                });
+            }
+            Err(_) => fail(self),
+        }
     }
 
     /// The address the listener is bound to (after `start`).
@@ -535,6 +717,22 @@ impl StatsdSource {
 
 impl Source for StatsdSource {
     fn run(&self, em: &mut Emitter, started: Instant) -> Result<(), SourceError> {
+        // a listener that is switched on and is not there is a bind that failed: tried again when its
+        // backoff is over (S4a F-13)
+        if self.switched_on.load(Ordering::Acquire) && self.local_addr().is_none() {
+            let due = self
+                .retry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .next_try
+                .is_none_or(|t| started >= t);
+            if due {
+                let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+                if worker.is_none() {
+                    self.bind(&mut worker, started);
+                }
+            }
+        }
         if self.bind_failed.load(Ordering::Acquire) {
             return Err(SourceError("bind"));
         }
@@ -556,52 +754,18 @@ impl Source for StatsdSource {
             (views, dropped)
         };
         self.map(&views, elapsed, em);
-        em.dropped += dropped as usize;
+        em.dropped += dropped as usize + self.budget_dropped.swap(0, Ordering::AcqRel) as usize;
         Ok(())
     }
 
     fn start(&self) {
-        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if worker.is_some() {
-            return;
-        }
-        let socket = match UdpSocket::bind(self.listen) {
-            Ok(s) => s,
-            Err(_) => {
-                self.bind_failed.store(true, Ordering::Release);
-                tracing::warn!("statsd listener could not bind its address");
-                return;
-            }
-        };
-        self.bind_failed.store(false, Ordering::Release);
-        let Ok(local) = socket.local_addr() else {
-            self.bind_failed.store(true, Ordering::Release);
-            return;
-        };
-        let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::clone(&self.shared);
-        let datagrams = Arc::clone(&self.datagrams);
-        let flag = Arc::clone(&stop);
-        let wanted = Arc::clone(&self.wanted);
-        let handle = std::thread::Builder::new()
-            .name("vezha-statsd".into())
-            .spawn(move || listen_loop(socket, flag, shared, datagrams, wanted));
-        match handle {
-            Ok(handle) => {
-                *self.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-                *self.last_drain.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *worker = Some(Worker {
-                    stop,
-                    handle,
-                    local,
-                });
-            }
-            Err(_) => self.bind_failed.store(true, Ordering::Release),
-        }
+        self.start_at(Instant::now());
     }
 
     fn stop(&self) {
+        self.switched_on.store(false, Ordering::Release);
+        *self.retry.lock().unwrap_or_else(|e| e.into_inner()) = BindRetry::default();
+        self.bind_failed.store(false, Ordering::Release);
         let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(worker) = worker {
             worker.stop.store(true, Ordering::Release);
@@ -617,14 +781,30 @@ impl Source for StatsdSource {
     }
 }
 
+/// Wait `total`, looking at the stop flag every 20 ms.
+fn rest_unless_stopped(total: Duration, stop: &AtomicBool) {
+    let end = Instant::now() + total;
+    while !stop.load(Ordering::Acquire) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
 fn listen_loop(
     socket: UdpSocket,
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<Aggregator>>,
     datagrams: Arc<AtomicU64>,
+    budget_dropped: Arc<AtomicU64>,
     wanted: Arc<Vec<StatExpr>>,
+    per_sec: u32,
 ) {
     let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut budget = PacketBudget::new(per_sec, Instant::now());
+    let mut warned = false;
     while !stop.load(Ordering::Acquire) {
         match socket.recv_from(&mut buf) {
             Ok((n, _)) => {
@@ -632,6 +812,29 @@ fn listen_loop(
                     break;
                 }
                 datagrams.fetch_add(1, Ordering::Relaxed);
+                match budget.admit(Instant::now()) {
+                    Admit::Parse => {}
+                    Admit::Drop => {
+                        budget_dropped.fetch_add(1, Ordering::Relaxed);
+                        if !warned {
+                            warned = true;
+                            tracing::warn!(
+                                per_sec,
+                                "statsd listener over its datagram budget: datagrams are dropped"
+                            );
+                        }
+                        continue;
+                    }
+                    Admit::Sleep(left) => {
+                        budget_dropped.fetch_add(1, Ordering::Relaxed);
+                        rest_unless_stopped(left, &stop);
+                        continue;
+                    }
+                }
+                if warned && !budget.over() {
+                    // a new window that is not over the budget: say it again if it recurs
+                    warned = false;
+                }
                 let mut bad = 0;
                 let events = parse_packet(&buf[..n], &mut bad);
                 let mut agg = shared.lock().unwrap_or_else(|e| e.into_inner());
