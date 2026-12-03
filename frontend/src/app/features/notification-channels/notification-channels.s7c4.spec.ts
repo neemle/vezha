@@ -47,6 +47,7 @@ describe('NotificationChannelsComponent: accessible confirms, the save in flight
   let fixture: ComponentFixture<NotificationChannelsComponent>;
   let component: NotificationChannelsComponent;
   let http: HttpTestingController;
+  let toast: { success: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> };
 
   async function settle(): Promise<void> {
     for (let i = 0; i < 3; i++) {
@@ -58,6 +59,7 @@ describe('NotificationChannelsComponent: accessible confirms, the save in flight
   }
 
   async function boot(channels: ClusterChannel[], catalog: Record<string, unknown> | 'failing' = catalogWire() as unknown as Record<string, unknown>): Promise<void> {
+    toast = { success: vi.fn(), error: vi.fn() };
     await TestBed.configureTestingModule({
       imports: [NotificationChannelsComponent, TranslateModule.forRoot()],
       providers: [
@@ -66,7 +68,7 @@ describe('NotificationChannelsComponent: accessible confirms, the save in flight
         provideHttpClient(),
         provideHttpClientTesting(),
         provideRouter([]),
-        { provide: NzMessageService, useValue: { success: vi.fn(), error: vi.fn() } },
+        { provide: NzMessageService, useValue: toast },
         { provide: AuthService, useValue: { currentUser: signal({ id: ME, email: 'me@example.org', name: 'Me', isPlatformAdmin: false }) } },
       ],
     }).compileComponents();
@@ -432,6 +434,31 @@ describe('NotificationChannelsComponent: accessible confirms, the save in flight
       expect(component.channels().map((c) => c.id)).toEqual(['c-new']);
       expect(component.saveUnknown()).toBe(false);
       expect(q('channels-save-unknown')).toBeNull();
+    });
+
+    it('the answer arrives after the dialog was left AND the page moved to ANOTHER cluster: nothing is added to the new cluster, no toast, no notice', async () => {
+      await boot([]);
+      await openCreateWebhook();
+      const post = await submitWithFakeTimers();
+      await flushFake(SAVE_STALL_MS);
+      escape();
+      await flushFake();
+      vi.useRealTimers();
+      await finishDialogAnimations();
+      fixture.componentRef.setInput('clusterId', OTHER);
+      fixture.detectChanges();
+      await settle();
+      http.expectOne(`/api/clusters/${OTHER}/my-role`).flush({ role: 'Owner', isPlatformAdmin: false });
+      await settle();
+      http.match((r) => r.url === `/api/clusters/${OTHER}/notification-channels`).forEach((r) => r.flush([]));
+      http.match(`/api/clusters/${OTHER}/notification-channel-kinds`).forEach((r) => r.flush(catalogWire()));
+      http.match(`/api/clusters/${OTHER}/members`).forEach((r) => r.flush([]));
+      await settle();
+      post.flush(created(), { status: 201, statusText: 'Created' }); // the old cluster's create finishes
+      await settle();
+      expect(component.channels()).toEqual([]);
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(component.saveUnknown()).toBe(false);
     });
 
     it('the Refresh of the notice (keyboard: focus, Enter) hands the focus to Add: the button that had it is removed with the notice', async () => {

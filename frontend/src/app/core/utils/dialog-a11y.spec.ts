@@ -75,6 +75,19 @@ describe('dialog accessibility helpers (VEZHA-208 S7c-4)', () => {
       expect(el.getAttribute('aria-describedby')).toBe(el.querySelector('.ant-modal-confirm-content')!.id);
     });
 
+    it('a container wired LATE stops watching once it has wired: a change after that does not move the references', async () => {
+      const el = container(false);
+      labelConfirmDialog(refOf(el));
+      render(el);
+      await tick();
+      const wired = el.getAttribute('aria-labelledby');
+      expect(wired).not.toBeNull();
+      el.querySelector('.ant-modal-confirm-title')!.id = 'changed-later';
+      el.appendChild(document.createElement('p')); // a mutation the watch would still see if it were alive
+      await tick();
+      expect(el.getAttribute('aria-labelledby')).toBe(wired);
+    });
+
     it('does not wire half a dialog: with the title alone nothing is pointed at until the content is there too', async () => {
       const el = container(false);
       labelConfirmDialog(refOf(el));
