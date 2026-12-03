@@ -13,11 +13,13 @@ use std::time::{Duration, Instant};
 use super::ber::{int_value, uint_value};
 use super::config::Community;
 use super::counter::{growth, CounterTracker};
+use super::expr::parse_expr;
 use super::message::{decode_response, RequestKind, Value, VarBind};
 use super::oid::Oid;
 use super::source::SnmpSource;
 use super::testkit::*;
-use super::transport::{OsIds, Session, UdpSession};
+use super::transport::{OsIds, Session, SnmpError, UdpSession};
+use super::walk::{get_scalars, Budget};
 use crate::adapters::declarative::catalog::BUILTIN;
 use crate::adapters::declarative::emit::Emitter;
 use crate::adapters::declarative::naming::MAX_LABEL_VALUE_BYTES;
@@ -306,6 +308,95 @@ fn qa_counter32_wrap_and_reset_at_the_edges_of_the_half_range() {
     assert!((next - 10.0).abs() < 1e-9);
 }
 
+/// The edges of three small rules whose boundary plants survived the author's tests: two readings
+/// exactly 100 ms apart ARE two readings (99 ms are one), a `scale` of exactly 1e12 and 1e-12 is
+/// allowed (a hair more or less is not), a `map` of exactly 32 entries is allowed (33 is not).
+#[test]
+fn qa_the_edges_of_the_span_the_scale_and_the_map() {
+    let t0 = Instant::now();
+    let mut tr = CounterTracker::new(10);
+    assert_eq!(tr.rate("a".into(), 1000, 64, t0), None);
+    tr.finish_run();
+    let r = tr
+        .rate("a".into(), 1100, 64, t0 + Duration::from_millis(100))
+        .unwrap();
+    assert!((r - 1000.0).abs() < 1e-6, "{r}");
+    let mut tr = CounterTracker::new(10);
+    assert_eq!(tr.rate("a".into(), 1000, 64, t0), None);
+    tr.finish_run();
+    assert_eq!(
+        tr.rate("a".into(), 1100, 64, t0 + Duration::from_millis(99)),
+        None
+    );
+
+    let ok = |e: &str| parse_expr(e).is_ok();
+    assert!(ok("get 1.3.6.1.2.1.1.3.0 scale 1000000000000"));
+    assert!(ok("get 1.3.6.1.2.1.1.3.0 scale 0.000000000001"));
+    assert!(ok("get 1.3.6.1.2.1.1.3.0 scale -1000000000000"));
+    assert!(!ok("get 1.3.6.1.2.1.1.3.0 scale 1000000000001"));
+    assert!(!ok("get 1.3.6.1.2.1.1.3.0 scale 0.00000000000099"));
+    assert!(!ok("get 1.3.6.1.2.1.1.3.0 scale 0"));
+    assert!(!ok("get 1.3.6.1.2.1.1.3.0 scale inf"));
+    assert!(!ok("get 1.3.6.1.2.1.1.3.0 scale NaN"));
+
+    let map = |n: usize| {
+        let pairs: Vec<String> = (0..n).map(|i| format!("{i}={i}")).collect();
+        format!("get 1.3.6.1.2.1.2.2.1.8.1 map {}", pairs.join(","))
+    };
+    assert!(ok(&map(32)));
+    assert!(!ok(&map(33)));
+}
+
+/// A session that answers its first request with `noSuchName` naming the LAST binding of the chunk (a
+/// v1-style agent) and every later one with a value for each name asked.
+struct NoSuchNameOnTheLast {
+    calls: usize,
+}
+
+impl Session for NoSuchNameOnTheLast {
+    fn exchange(
+        &mut self,
+        _kind: RequestKind,
+        oids: &[Oid],
+        _max: usize,
+    ) -> Result<super::message::Response, SnmpError> {
+        self.calls += 1;
+        let first = self.calls == 1;
+        Ok(super::message::Response {
+            request_id: 1,
+            error_status: if first { 2 } else { 0 },
+            error_index: if first { oids.len() as u32 } else { 0 },
+            varbinds: oids
+                .iter()
+                .map(|o| VarBind {
+                    name: o.clone(),
+                    value: if first {
+                        Value::Null
+                    } else {
+                        Value::Gauge32(7)
+                    },
+                })
+                .collect(),
+        })
+    }
+}
+
+#[test]
+fn qa_a_nosuchname_on_the_last_binding_of_a_chunk_drops_that_one_binding() {
+    let oids = vec![
+        oid("1.3.6.1.2.1.1.3.0"),
+        oid("1.3.6.1.2.1.25.1.5.0"),
+        oid("1.3.6.1.2.1.25.1.6.0"),
+    ];
+    let mut session = NoSuchNameOnTheLast { calls: 0 };
+    let mut budget = Budget::new(100);
+    let got = get_scalars(&mut session, &oids, &mut budget).unwrap();
+    assert_eq!(session.calls, 2);
+    assert_eq!(got.len(), 2);
+    assert!(got.contains_key(&oids[0]) && got.contains_key(&oids[1]));
+    assert!(!got.contains_key(&oids[2]));
+}
+
 // ---- devices over real UDP ------------------------------------------------------------------------------------------
 
 const QA_DEF: &str = r#"
@@ -392,6 +483,65 @@ fn qa_f2_a_generr_on_one_scalar_loses_the_whole_chunk() {
             .all(|(k, _, _)| !k.ends_with(".a") && !k.ends_with(".c")),
         "{rows:?}"
     );
+}
+
+/// A failure of the scalars that is not one of the failures that stop a run (an agent error) does not
+/// stop the TABLES: the rows are still read and emitted, and the run still reports its class (the plant
+/// that stopped the run at any scalar failure survived).
+#[test]
+fn qa_a_scalar_error_does_not_cost_the_tables() {
+    let responder = Responder::new(super::source_tests::demo_mib(), "demo-community");
+    let agent = FakeAgent::start(move |d, sock, src| {
+        let Some(req) = parse_request(d) else { return };
+        if req.tag == 0xA0 {
+            let echo: Vec<VarBind> = req
+                .oids
+                .iter()
+                .map(|o| VarBind {
+                    name: o.clone(),
+                    value: Value::Null,
+                })
+                .collect();
+            let _ = sock.send_to(
+                &encode_response(b"demo-community", req.request_id, 5, 1, &echo),
+                src,
+            );
+        } else if let Some(a) = responder.answer(&req) {
+            let _ = sock.send_to(&a, src);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = community_file(dir.path(), "demo-community");
+    let plan = try_plan(
+        "inst",
+        super::source_tests::DEMO,
+        &binding_toml(agent.addr, &file, ""),
+    )
+    .unwrap();
+    let source = SnmpSource::new(&plan).unwrap();
+    let (result, rows, _) = run(&source);
+    assert_eq!(result, Err(SourceError("snmp_error")));
+    let octets = rows
+        .iter()
+        .filter(|(k, _, _)| k.ends_with(".in_octets"))
+        .count();
+    assert_eq!(octets, 3, "{rows:?}");
+}
+
+/// A row whose name column is empty gets no name label at all (not `ifname=`).
+#[test]
+fn qa_an_empty_name_is_no_label() {
+    let mut mib = super::source_tests::demo_mib();
+    mib.set("1.3.6.1.2.1.31.1.1.1.1.3", s(""));
+    let rig = super::source_tests::Rig::new(super::source_tests::DEMO, mib);
+    let (result, rows) = rig.run_at(0);
+    assert_eq!(result, Ok(()));
+    let third: Vec<_> = rows
+        .iter()
+        .filter(|(k, l, _)| k.ends_with(".in_octets") && l.contains("ifindex=3"))
+        .collect();
+    assert_eq!(third.len(), 1, "{rows:?}");
+    assert!(!third[0].1.contains("ifname"), "{}", third[0].1);
 }
 
 /// OBSERVATION F-4: the socket is not connected (the source is checked in code), so on Linux the ICMP
@@ -489,6 +639,110 @@ expr = "col t 1.3.6.1.2.1.31.1.1.1.6"
             }
         }
     }
+}
+
+fn session_to(agent: &FakeAgent, total_ms: u64, ids: &[i32]) -> UdpSession {
+    UdpSession::open(
+        agent.addr,
+        Community::from_bytes(b"demo-community".to_vec()).unwrap(),
+        Duration::from_millis(total_ms),
+        Box::new(FixedIds(ids.iter().copied().collect())),
+    )
+    .unwrap()
+    .with_attempt(Duration::from_millis(total_ms / 3))
+}
+
+/// The flood bound at its edge: 256 datagrams are examined in an exchange and the 257th is the flood. An
+/// answer that is the 256th datagram is read, one that is the 257th is not (plants of the boundary
+/// survived the author's tests).
+#[test]
+fn qa_the_flood_bound_is_exactly_256_datagrams_an_exchange() {
+    for (junk, ok) in [(254usize, true), (255, true), (256, false)] {
+        let responder = Responder::new(
+            Mib::new().with("1.3.6.1.2.1.1.3.0", Value::TimeTicks(1)),
+            "demo-community",
+        );
+        let agent = FakeAgent::start(move |d, sock, src| {
+            let Some(req) = parse_request(d) else { return };
+            for _ in 0..junk {
+                let _ = sock.send_to(b"x", src);
+            }
+            if let Some(a) = responder.answer(&req) {
+                let _ = sock.send_to(&a, src);
+            }
+        });
+        let mut s = session_to(&agent, 3_000, &[11, 12, 13]);
+        let r = s.exchange(RequestKind::Get, &[oid("1.3.6.1.2.1.1.3.0")], 4);
+        if ok {
+            assert!(r.is_ok(), "{junk} junk datagrams then the answer: {r:?}");
+        } else {
+            assert_eq!(r, Err(SnmpError("flood")), "{junk}");
+        }
+    }
+}
+
+/// The run ends on its own a margin (250 ms) BEFORE the collector's timeout, so the class it reports is
+/// its own and not the scheduler's abandonment (the plant that removed the margin survived). A silent
+/// device, `timeout_secs = 2`: the run is over in 1.75 s; the best of two runs is under 1.95 s.
+#[test]
+fn qa_the_run_ends_a_margin_before_the_collectors_timeout() {
+    let agent = FakeAgent::start(|_d, _s, _src| {});
+    let mut best = Duration::from_secs(60);
+    for _ in 0..2 {
+        let dir = tempfile::tempdir().unwrap();
+        let source = rig(QA_DEF, &agent, &dir);
+        let (result, _rows, took) = run(&source);
+        assert_eq!(result, Err(SourceError("timeout")));
+        best = best.min(took);
+    }
+    assert!(best >= Duration::from_millis(1_600), "{best:?}");
+    assert!(best < Duration::from_millis(1_950), "{best:?}");
+}
+
+/// A device that floods the very first exchange ends the run: no table is walked after it, one request
+/// has been sent (the plant that dropped `flood` from the list of failures that stop a run survived).
+#[test]
+fn qa_a_flood_ends_the_run_after_one_request() {
+    let agent = FakeAgent::start(|d, sock, src| {
+        if parse_request(d).is_some() {
+            for _ in 0..300 {
+                let _ = sock.send_to(b"x", src);
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = community_file(dir.path(), "demo-community");
+    let plan = try_plan(
+        "inst",
+        super::source_tests::DEMO,
+        &binding_toml(agent.addr, &file, ""),
+    )
+    .unwrap();
+    let source = SnmpSource::new(&plan).unwrap();
+    let (result, _rows, took) = run(&source);
+    assert_eq!(result, Err(SourceError("flood")));
+    assert_eq!(agent.requests().len(), 1, "no second request after a flood");
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+}
+
+/// The retries of one exchange never reuse a request id, even when the generator repeats itself; a
+/// generator that repeats itself twice in a row is an error (`rng`), not a reused id.
+#[test]
+fn qa_the_retries_of_an_exchange_never_reuse_an_id() {
+    let agent = FakeAgent::start(|_d, _s, _src| {}); // silent
+    let mut s = session_to(&agent, 900, &[5, 5, 5, 6, 6, 7]);
+    let r = s.exchange(RequestKind::Get, &[oid("1.3.6.1.2.1.1.3.0")], 4);
+    // 5, then 5 again -> 5 again -> `rng`
+    assert_eq!(r, Err(SnmpError("rng")));
+    let ids: Vec<i32> = agent.requests().iter().map(|p| p.request_id).collect();
+    assert_eq!(ids, vec![5]);
+
+    let agent = FakeAgent::start(|_d, _s, _src| {});
+    let mut s = session_to(&agent, 900, &[5, 5, 6, 6, 7]);
+    let r = s.exchange(RequestKind::Get, &[oid("1.3.6.1.2.1.1.3.0")], 4);
+    assert_eq!(r, Err(SnmpError("timeout")));
+    let ids: Vec<i32> = agent.requests().iter().map(|p| p.request_id).collect();
+    assert_eq!(ids, vec![5, 6, 7], "three tries, three different ids");
 }
 
 /// The author ran no exchange over IPv6 (section 12). One request over the IPv6 loopback, if the host
