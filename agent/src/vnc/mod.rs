@@ -37,7 +37,8 @@ use heartbeat::VNC_HEARTBEAT_INTERVAL;
 pub(crate) use platform::VncPlatform;
 
 /// Windows: the start-up half of the RDP setting's restore (rdp_host.rs, "Providers and the
-/// restore marker"). Called first thing by `run_agent`.
+/// restore marker"). Called first thing by `main` (the `run` and
+/// `service` arms).
 #[cfg(windows)]
 pub fn restore_rdp_on_start() {
     rdp_host::restore_on_start();

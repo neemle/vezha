@@ -247,9 +247,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("Config saved. Run 'vezha-agent run' to start.");
         }
         Commands::Run { config: config_path } => {
+            // Windows: the first thing after a start (before the config is even read; here and not
+            // in `run_agent`, which the tests call): put back the Remote Desktop setting a previous
+            // run changed for the RDP bridge and did not get to restore (a crash, a kill, an upgrade
+            // restart: G1 of VEZHA-26). It reads a marker file and touches the registry only when
+            // the file is there.
+            #[cfg(windows)]
+            vnc::restore_rdp_on_start();
             run_agent(config_path).await?;
         }
         Commands::Service => {
+            // Same, for the service (the SCM then runs `run_agent` on its own thread).
+            #[cfg(windows)]
+            vnc::restore_rdp_on_start();
             #[cfg(target_os = "windows")]
             service::run_as_service()?;
             #[cfg(not(target_os = "windows"))]
@@ -269,11 +279,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// Shared by `run` (foreground) and `service` (Windows SCM).
 /// Returns on error, or with `Ok` after a stop signal (unix: SIGTERM, SIGINT).
 async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
-    // Windows: before anything else, put back the Remote Desktop setting a previous run changed
-    // for the RDP bridge and did not get to restore (a crash, a kill, an upgrade restart: G1 of
-    // VEZHA-26). It reads a marker file and touches the registry only when the file is there.
-    #[cfg(windows)]
-    vnc::restore_rdp_on_start();
     let path = config_path.unwrap_or_else(|| {
         config::AgentConfig::config_dir()
             .join("agent.toml")

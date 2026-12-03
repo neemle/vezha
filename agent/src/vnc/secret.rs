@@ -48,10 +48,13 @@ impl Secret {
         std::str::from_utf8(&self.0 .0).unwrap_or("")
     }
 
+    // Only the tests ask for the size of a password.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn len(&self) -> usize {
         self.0 .0.len()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         self.0 .0.is_empty()
     }

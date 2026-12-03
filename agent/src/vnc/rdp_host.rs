@@ -378,7 +378,7 @@ pub fn restore_pending(ops: &dyn HostOps, store: &dyn MarkerStore) -> Restored {
 }
 
 /// The agent's start-up restore on a Windows host: the real registry, the marker file in the
-/// data directory. Called once, first thing after the process starts (`main::run_agent`).
+/// data directory. Called once, first thing after the process starts (`main`, the `run` and `service` arms).
 #[cfg(windows)]
 pub fn restore_on_start() {
     let store = FileMarkerStore::new(marker_path());
