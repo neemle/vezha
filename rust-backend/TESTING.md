@@ -60592,3 +60592,113 @@ Each fix is its own commit; none loosens a check.
 * The target directories `tgt-be`, `tgt-clippy-be`, `tgt-arch`, `tgt-agent` and `tgt-clippy-ag` of the volume (about 21 GiB) were cleaned with `cargo clean --target-dir` and listed empty afterwards. The volume **`r8int11-v`** (the six extracted trees `m1` to `m6`, 100 MB each, the frontend copy `fe` with its `node_modules` and `dist`, the logs, the gate scripts: about 1.2 GB) and the volume `r8int10-cargo` of batch 6 (reused as the cargo home, now also holding the RustSec advisory database that `audit-gate.sh` fetched) can be removed only by `docker volume rm`, which the hook refuses: **hook-blocked leftovers: `r8int11-v`, `r8int10-cargo` and `r8int10-v` of batch 6** (the owner or the user removes them: `docker volume rm r8int11-v r8int10-cargo r8int10-v`). The shared volume `vezha-shared-cargo` was not touched. C: had 105 GB free at the end.
 * The branch `run8-be-int11` (this integration) stays in the worktree repository; no branch was deleted (`git branch -D` is hook-blocked) and no merged branch was touched.
 * Deviations: commands that name `git` with a loop or a pipe, or `perl` and `sed` programs with `$` variables, were refused by the guards and redone as scripts written with the file tools (`scratchpad/int11/*.sh`, `*.pl`); `git commit -m` with the word "restore" in its text was refused by the guard of `git restore` and redone with `-F`; `python3` is not on the host (it is in the image). A stray empty directory made in `AppData` by a wrong path was removed by name.
+
+## VEZHA-26 R1 (Windows job coverage)
+
+Slice R1 of VEZHA-26, second round (the first R1 is the section `## VEZHA-26 R1` above: the job that ran `vnc::rdp` only). Branch `run8-ci-r1`, cut from `origin/main` `542cb7c5` (batch 7). Author Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing pushed, no amend, no tracker ticket; no agent source file changed (no test needed a fix: every set passed natively as the code stands). Host: Windows 11 Pro 10.0.26300, NOT elevated (the token is Medium integrity). The finding it answers (r26-win-verify QA, R4a-2 QA, R4a-3): the hosted `Agent tests (Windows)` job still ran only `vnc::rdp`, so the Windows-only tests of S4c, R4a, R4a-2 and the native-fixed declarative tests were compiled by the MSVC job and never run.
+
+### 1. What changed
+
+| File | Change |
+|---|---|
+| `ci/windows-test-sets.txt` (new) | the allow-list: 8 sets, 26 entries (module paths ending in `::` and one full test name), each set with the reason it is there; the header says what was left out and why and what a new entry must satisfy |
+| `scripts/ci/windows-agent-tests.sh` (new) | the runner: one `cargo test --locked --bin vezha-agent -- <the entries of the set>` per set (the unit tests of the agent binary only, no integration executables), a `timeout` per set (480 s; the first set also compiles: 1800 s), every set runs even when one failed, an empty filter list, a one-segment entry (`vnc::`), a malformed line and a bound that is not a number are refused |
+| `scripts/ci/windows-agent-tests-check.sh` | rewritten for ONE set (`SET LOG [FLOOR_FILE [SETS_FILE]]`): a `test result:` line, no failure, EVERY test line inside the set's entries (the new check: cargo's filter is a substring match, so a widened filter would run more than the list says; this is what keeps the whole suite off a runner), at least one passing test per entry, the floor `agent-windows-<set>` |
+| `ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt` | `agent-windows-rdp 183` kept, seven lines added: `vnc 71`, `commands 1`, `log 82`, `statsd 45`, `files 140`, `engine 62`, `clock 16`; both copies equal |
+| `scripts/ci/export-standalone.sh`, `test-export-standalone.sh` | the exported floor file may carry `agent` and any `agent-windows-<set>` line; every such line of EITHER copy is compared (two new planted cases: a drift in `files`, a set that only the private copy has) |
+| `.github/workflows/ci.yml` | the job `test-agent-windows`: the one step is `bash scripts/ci/windows-agent-tests.sh` (there is no `cargo test` line in the job on purpose); step timeout 35 -> 45 minutes, job 45 -> 55; the `if: github.event_name != 'pull_request'` stays (not proven on GitHub) |
+| `scripts/ci/check-ci-guards.sh` (item 16), `test-ci-guard-calls.sh` | the shape of the Windows job is guarded: it exists once, has exactly one `run: bash scripts/ci/windows-agent-tests.sh` line, no `cargo test`/`cargo nextest` in it, no `continue-on-error`, and the workflow never sets `VEZHA_CI_WINDOWS_SETS_FILE` / `_FLOOR_FILE`; 8 planted cases and 2 controls (205 cases, 179 planted, was 195 and 171) |
+| `scripts/ci/test-agent-tests.sh` | the Windows part rewritten: the real sets file and the floor lines checked against each other (one line per set, none without a set, no duplicate entry, entries of two segments or more, no entry in a module that touches services, the upgrade, terminals, processes or Docker), the checker on fake logs (30 cases), the runner against a fake `cargo` (22 cases) |
+| `ci/README.md` | the job row, the "Owner decisions" paragraph, the `test-floor.txt` row, the export paragraph, and a new section "The Windows agent test job" (contract, how to add a module, cost estimate, what is not proven) |
+
+### 2. The sets, and why these modules
+
+Chosen by reading the test list of the Windows executable (1639 tests listed, 1 `--list` run, nothing executed) and the `cfg(windows)` / `cfg!(windows)` / path-handling code of the declarative tests.
+
+| Set | Entries | Why |
+|---|---|---|
+| `rdp` | `vnc::rdp::`, `vnc::rdp_host::` | the bridge, the host guard, the marker store, the start-up restore, the bounded `reg`/`sc` runner (the old set; all R4a/R4a-2/R4a-3 QA files are in these two modules) |
+| `vnc` | `vnc::idle_tests::`, `platform_tests`, `heartbeat_tests`, `heartbeat_r4a2_tests`, `heartbeat_r4a2qa_tests`, `secret_tests`, `r4aqa_tests` | the idle reaper (it hung for 35 minutes on the first hosted run; R4a replaced the real host with doubles), the platform seam, the heartbeat, the secret scrub, the source scans that pin that no test names the real host |
+| `commands` | one full test name: `adapters::commands::tests::the_registry_built_on_a_platform_runs_its_vnc_sessions_on_it` | the composition point; the other tests of the module dispatch every command family (upgrade, Docker) with the default handlers and stay out |
+| `log` | `adapters::declarative::log_tests::`, `rotation_tests::`, `qa_s4c_tests::` | S4c: rotation, truncation, delete-pending, the Windows file identity, handles left open |
+| `statsd` | `statsd_tests::`, `statsd_recv_tests::` | S4c: the datagram size, `WSAEMSGSIZE`, `WSAECONNRESET` |
+| `files` | `pack_tests::`, `discovery_tests::`, `loader_tests::`, `binding_tests::`, `s3_tests::`, `s3b_tests::`, `s3bqa_tests::`, `security_tests::` | packs and their store, the suggestions file and the paths it refuses (`/etc/shadow` is relative on Windows), config files, token-file paths, TOML paths, the source scans |
+| `engine` | `qa_tests::`, `scrape_tests::` | tests that failed on the first native runs and were fixed in the test code (TOML paths with backslashes, a drive letter) |
+| `clock` | `clock::tests::` | a Windows `SystemTime` counts 100 ns ticks (fixed in the first native verification) |
+
+Left out and written in the header of the sets file: `examples_tests` (an HTTP stub timing: failed in 1 of 4 runs of its set here, 1 of 7 in the r26-win-verify QA, 0 of 30 alone), `s4a_tests` and `qa_s4a_tests` (real-clock bind retries), the rest of `adapters::commands`, `vnc::capture` (its one test is `#[ignore]` and reads the real screen), every module that is Linux code.
+
+### 3. Safety of the sets: nothing can flip RDP or touch services, the registry or the firewall
+
+By reading, not by trust in the seam alone:
+
+* The only code that starts `reg`, `sc` or a service API is `vnc/rdp_host.rs` (`RealSystem`, `WindowsHost`, `restore_pending`) and `service/windows.rs`; a grep of `agent/src` for `OpenSCManager`, `"reg"`, `"sc"`, `netsh`, `fDenyTSConnections`, `winsvc`, `windows_service`, `RegSetValue` finds only those two files and tests that use doubles (`rdp_host_*_tests.rs`: fake `System`/`HostOps`; `commands/tests.rs` and `dispatch_golden_tests.rs` only name the command type `StartService`). `service/windows.rs` is in no set (`service::` is on the deny pattern of the self-test).
+* `VncPlatform::production()` (the real registry and service manager) is named in `adapters/commands/mod.rs` and in two tests of `platform_tests.rs` that BUILD it and never ask the host; `LocalHostProvider::real()` in `platform.rs` and one marker test that builds it; `RealSystem` only in `rdp_host.rs`; `commands::build(` only in `grpc/stream.rs`; `restore_on_start` only from `main.rs` and `vnc/mod.rs`. `vnc::r4aqa_tests` pins all of this by a scan of `agent/src` and ran in every native run (the source tree is on the path the executable was built from).
+* `wake_lock` (`SetThreadExecutionState`, a per-thread request that the system stay awake) IS reached by the idle tests on Windows (a session holds a guard); it is not a service, registry or firewall change, and the request ends with the thread/process. It is the one real OS call of the sets that I found.
+* The processes the tests start: `cmd /C echo`, `cmd /C exit 3`, `ping -n 30 127.0.0.1` killed after 300 ms, and a grandchild `ping -n 7 127.0.0.1` (`rdp_host_r4a2_tests`, `rdp_host_r4a2qa_tests`); the `sh` ones are `cfg(unix)`. No test of the sets starts `reg`, `sc`, `netsh` or `powershell`.
+* Host snapshots (a read-only script: `fDenyTSConnections`, the RDP port, the 3389 listeners, `TermService`, `SessionEnv`, `UmRdpService`, `VezhaAgent`, a hash of the Terminal Server key's values, the count and a hash of the 702 firewall rules, a count and a hash of the 315 services, `C:\ProgramData\Vezha\rdp-restore.json`, test processes left): before the first run and after the last (about an hour and 111 logged executable runs apart, plus 150 direct runs of one test): **identical in every line, the services hash included** (`44AB07D89C707A71`); `fDenyTSConnections` = 0 and the 3389 listener are this host's own configuration (the guard would have been a no-op), the installed `VezhaAgent` (pid 5464) ran throughout and was not touched; no `rdp-restore.json` in the real or any fake `ProgramData`; no `ping` or test process left.
+
+### 4. Native measurements (this host)
+
+Method: a throw-away container `r1-win` (`--memory 12g`, `--cpus 6`) on the image `qar4a3-win:1` of another agent (read only: `vezha165-live:1` + mingw-w64 + the `x86_64-pc-windows-gnu` target; I did not build or change an image), the volumes `vezha165-target` (target dir `/target/r1w`) and `vezha-shared-cargo`, `RUSTFLAGS="-C target-feature=+crt-static"`, the worktree mounted read-only at its host path without the drive letter (so `CARGO_MANIFEST_DIR` resolves on the host and the source scans find `agent/src`), `cargo test --no-run --locked --target x86_64-pc-windows-gnu --bin vezha-agent`: **10 min 37 s cold**; the executable (123.5 MB stripped) was run in PowerShell with `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and the working directory in a fresh throw-away folder for every run, loopback and temp files only, a `taskkill /T` timeout, exact filters only (the filters of each set, never the whole suite). GNU is a stand-in for the MSVC build of the job.
+
+| Set | Native result (4 runs, normal) | Time (24 logical CPUs) | On 2 logical CPUs, 2 test threads |
+|---|---|---|---|
+| `rdp` | 183 passed, 1 ignored (the old floor 183 reproduced) | 2.6 to 3.1 s | 7.5 to 8.7 s |
+| `vnc` | 71 passed | 0.7 to 1.5 s | 2.4 to 4.4 s |
+| `commands` | 1 passed | 0.2 s | 0.1 s |
+| `log` | 82 passed, 4 ignored | 19 to 28 s | 26 to 36 s |
+| `statsd` | 45 passed | 0.5 s | 0.8 s |
+| `files` | 140 passed | 19 to 20 s | 77 to 100 s |
+| `engine` | 62 passed, 6 ignored | 36 to 40 s | 98 to 110 s |
+| `clock` | 16 passed | 0.1 s | 0.2 s |
+
+* The floors are these numbers. Every set passed in 4 of 4 normal runs, except the set `files` as first drawn, which contained `examples_tests` (4 tests, 144 in all): that set failed once in 4.
+* The same executable built from a COPY of the sources with CRLF line ends (the `actions/checkout` result on `windows-latest` with `core.autocrlf=true`: every `agent/**` text file except `tests/fixtures`; `include_str!` of the sources and the runtime scans both see CRLF; built in `r1-win2`, 4 min 47 s warm): **all eight sets give the same counts, 0 failed**.
+* The same runs with `TEMP` set to the 8.3 short path (`...\2C2457~1\...`, as on a runner whose user name is short-named): all eight sets pass with the same counts.
+* Under load: the six sets then drawn, three copies of each at once (18 processes of 24 threads on 24 logical CPUs): 17 of 18 green; one `files` run failed `pack_tests::a_pack_file_parse_path_must_be_on_the_allowlist` (below).
+
+### 5. Native failures, with causes
+
+1. **`examples_tests::the_three_examples_run_through_the_loader_against_stubs_and_emit_what_they_promise`** failed in 1 of 4 runs of the set (`app.nginx.connections_active` was `None`: the nginx collector produced no reading), 0 of 30 when run alone (4.3 s each), and in 1 of 7 of the r26-win-verify QA. A timing assumption of the test under parallel load (a loopback scrape with a deadline), not a path or Windows assumption: the module is OUT of the allow-list (reason in the header of `ci/windows-test-sets.txt`). Not fixed here; no Windows-specific cause was found.
+2. **`pack_tests::a_pack_file_parse_path_must_be_on_the_allowlist`** failed once in the 18-process load run (`policed(...)` refused `/proc/net/dev`: panic at `pack_tests.rs:1021`), 0 of 150 alone. **Cause: a product behaviour**, `pattern::cost_is_acceptable`: a pack's regex must match a 4 KiB line within 100 ms (the debug build; 12 ms release) in one of three tries, measured on the wall clock; with the process starved three tries in a row can exceed it and a legitimate pack definition is refused. Reported, not changed (low: it needs starvation, and the agent only loads packs at start-up and on a reload; the allow-listed sets run one process at the runner's own thread count, where it was green in every run, also on 2 CPUs). If it flaps on the runner the entry to drop is `pack_tests::`.
+3. No test-code assumption failed: path separators, drive letters, uid, permissions and line endings are all green, so no test file was changed.
+
+### 6. Estimated hosted time and limits (estimates, nothing was run on GitHub)
+
+* The sets add about **4 to 8 minutes** of test time to the Windows job (this host on 2 logical CPUs: about 260 s in all; a hosted 2-vCPU runner with Defender and the MSVC debug code is slower, perhaps by a factor of 1.5 to 2).
+* The compile of the test executable dominates and is not new (the old job compiled the whole agent test target, five integration executables included; `--bin vezha-agent` compiles less): 10 min 37 s cold with 6 CPUs here (GNU, no cache), 4 min 47 s warm; on the hosted runner I estimate 8 to 12 minutes with the `windows-tests` cache restored from `main`, 25 to 35 cold. So the job is about 15 to 20 minutes warm, 35 to 45 cold, billed 2x. Earlier hosted evidence: the first run (2026-11-25) compiled and ran 342 tests and hit its 35-minute step limit in the `idle_tests` hang, so the cold compile was well under that.
+* Limits: step 45 minutes (was 35), job 55 (was 45); per set 480 s (measured 8 to 110 s on 2 CPUs), the build 1800 s; the step limit wins when the sum would exceed it.
+
+### 7. Gates (Linux containers `r1-lin`, `r1-lin2`, `r1-lin3`, `r1-mut`, `--network none`, offline, image `vezha165-live:1`, Rust 1.100.0)
+
+| Gate | Result |
+|---|---|
+| `test-agent-tests.sh` (the self-test, the real sets and floor files included) | all cases OK (112 `ok` lines, 26 to 35 s) |
+| mutation check of the new checker and runner (12 mutants, each against that self-test, on copies, final tree) | **11 killed, 1 survives and is equivalent**: M8, the empty-filter refusal of the runner cannot fire today (a set is listed only if it has an entry); it stays as a defence in depth and the code says why it has no test. Two mutants survived a first run and led to changes: M10 hit the echo line, not the call (redone on the call: killed), and M11 (the runner stops at the first failed set) was killed only after the case "a cargo failure in one set does not stop the other sets" was added |
+| `check-ci-guards.sh` (item 16 included) | OK (62 s; 136 s on a busier host) |
+| `test-ci-guard-calls.sh` | **205 cases, 179 planted failures red as expected, 0 unexpected** (195 and 171 on main: 8 planted cases and 2 controls for item 16) |
+| `test-toolchain-pin.sh` | OK (837 s). Its first run was RED in one case and found a defect of my item 16: "a ci.yml indented by two more columns under `jobs:` passes" (item 16 had the 2-space job indent hard-coded); fixed (the job's lines are found whatever the indentation) before the commit |
+| `check-agent-ports.sh`, `test-backend-tests.sh`, `test-baseline-guard.sh`, `test-ci-paths.sh` | OK |
+| `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check`, `test-export-standalone.sh` (on the committed tree, in a throw-away repository) | OK: **532 files** (the golden list is unchanged: neither new file is published, the overlay floor file already was), the scrub checklist reproduces exactly (nothing to regenerate), the export self-test OK (101 s) including the two new planted floor cases |
+| `fmt-gate.sh agent` | **1119 in 23**, the baseline, no slack |
+| `arch-gate.sh` | **1028 in 186**, the baseline, no slack |
+| `clippy-gate.sh agent` | **23 in 17**, the baseline, no slack (279 s) |
+| `agent-tests.sh` | **2020 passed (floor 2020)**, 0 failed, 44 ignored, 8 test binaries, 504 s. The first call timed out at the default bound of 900 s: the bound covers the cold build of a fresh target directory on a host running five other builds; rerun with `VEZHA_CI_AGENT_TIMEOUT=3600` on the warm directory. No agent source file changed, so the Linux floor is unchanged |
+| Windows native | the table of section 4 |
+
+### 8. NOT verified
+
+* **Nothing ran on a real hosted Windows runner.** Not the job, not the MSVC build of the tests (only the GNU cross-build), not `bash scripts/ci/windows-agent-tests.sh` in Git Bash on Windows (only on Linux against a fake `cargo`, and the filters by hand against the executable), not GNU `timeout` in Git Bash ending a native `cargo.exe` and its children (the step's `timeout-minutes` is the backstop), not the `windows-tests` cache. The floors are native GNU counts; the first hosted run decides them.
+* **An elevated account.** The runner runs as an administrator, this host as a standard user: tests that assume a denied write (read-only attribute: passes for an administrator too; ACL denials: none found in the sets) were read, not run elevated. The host guard that an elevated process could really run is reached by the sets only through doubles; that nothing reaches the real host rests on the reading of section 3 and the source scan that ran, not on an experiment on an elevated host.
+* Windows Defender and real disk speed of a runner; `cargo` output of the MSVC toolchain (the checker reads `test NAME ... ok` lines, which are libtest's and do not depend on the toolchain).
+* The 4 `#[ignore]` tests of `log`, 6 of `engine`, 1 of `rdp` (including the real-screen capture smoke) were not run.
+* Hosted flakiness beyond what 150 local runs and a 2-CPU pinning show: the timing tests of the sets (`rdp_host_r4a2*_tests` bounds, the handle-leak test `qa_rotations_do_not_leak_handles` that counts process handles beside other tests, `pack_tests`' cost gate) were green in every normal run and on 2 CPUs; the handle test has a margin of 150.
+
+### 9. Leftovers and cleanup
+
+* Containers: `r1-win` and `r1-win2` (the Windows cross-builds), `r1-cp`, `r1-cp2`, `r1-cp3` (copies in and out of the volume), `r1-lin`, `r1-lin2`, `r1-lin3`, `r1-mut`, `r1-clean`, `r1-clean2`: all removed or `--rm`, none left (`docker ps -a` lists no `r1-` name); one unnamed `alpine:3` container of mine that ran a `du` over the whole shared volume (a mistake: it was slow and useless) was stopped by its generated name `great_varahamihira` (it was `--rm`). The image `qar4a3-win:1` is another agent's: used as a base only, not changed or removed; I built no image.
+* The target directories `/target/r1w` (the Windows build, 6.1 GiB) and `/target/r1l` (the Linux agent gates, 4.7 GiB) of the volume `vezha165-target` were cleaned with `cargo clean --target-dir` and `ls` shows neither; the two build logs `/target/r1w-build.log` and `r1w-build2.log` were removed by name. **Not removable by me**: the crates that the Windows build downloaded into the shared `vezha-shared-cargo` volume (a cache shared with other agents).
+* The scratchpad `scratchpad/r1/` (outside the repository): the two test executables (123 MB each) and the large logs were deleted by name; the `iso-*` throw-away folders of every native run (temp files of the tests, a few KB each, about 370 entries with the outputs), the CRLF copy of the sources `crlf/` and the scripts (`snap.ps1`, `run.ps1`, `gates*.sh`, `mutants.sh`) stay: a recursive delete is hook-blocked and they hold no secret.
+* No branch was deleted (`git branch -D` is hook-blocked); the only branch of this work is `run8-ci-r1`; nothing was pushed. `.claude/` was not committed. No software was installed on the host, no host setting changed, no tracker ticket created.
+* Deviations: three commands (a `heredoc` with a `$` variable, `awk` programs with `$1` in a quoted string, a Python here-document) were refused by the guards or the isolation rule and redone as files written with the file tools or as plain commands; `git commit -F -` with a plain here-document was accepted.
