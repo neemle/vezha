@@ -110,6 +110,7 @@ mod qa_pg2c1_xdiff;
 mod qa_pg2c1b_qa;
 mod qa_pg2c2_hammer;
 mod qa_pg2c2_xdiff;
+mod qa_pg2c3_xdiff;
 mod qa_vezha125;
 mod qa_vezha33;
 mod s7b2_channels;
