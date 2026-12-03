@@ -10,9 +10,9 @@
 //! * `save_policy`: ONE transaction: `INSERT .. ON CONFLICT DO NOTHING` of the cluster's row (the existence check: a
 //!   missing cluster is the foreign key's refusal), then `UPDATE .. WHERE policy_version = $expected` that bumps both
 //!   versions and sets the full tick to `now`; no row updated: the stored version is read and answered as `Stale`.
-//! * `load_slice`: ONE read-only `REPEATABLE READ` transaction: the cluster's row FIRST (its version), then the rows
-//!   named, the groups, the due rows, the members of the groups that are due and the flap histories; or every row when
-//!   the full tick is due.
+//! * `load_slice`: ONE read-only `REPEATABLE READ` transaction: the cluster's row FIRST (its version and, when asked
+//!   for, its policy: ONE statement, so the policy is the one of the version), then the rows named, the groups, the
+//!   due rows, the members of the groups that are due and the flap histories; or every row when the full tick is due.
 //! * `commit`: ONE transaction: the cluster's row as above, then the COMPARE-AND-SET `UPDATE .. SET state_version =
 //!   state_version + 1 WHERE state_version = $expected` (no row updated: a conflict and nothing else ran), the deletes,
 //!   the upserts (`ON CONFLICT DO UPDATE`) per family, the cluster's `next_wakeup` as the `min(wake_at)` of its rows,
@@ -30,6 +30,9 @@
 //! `load_slice` reads the cluster's version before the rows, inside one snapshot, and `commit` compares it. A commit
 //! that lands between two calls of one evaluation bumps the version, so the later `commit` answers a conflict and the
 //! caller reads again: the evaluation never applies a decision made on rows another writer changed. There is no lock.
+//! The policy is read with the version (S9b QA F-3): `save_policy` bumps the state version, so a decision made under
+//! a policy that was replaced after the slice was read cannot be committed either. (A policy read by a SEPARATE
+//! `load_policy` call before the slice has no such guarantee; the evaluator does not make that read.)
 //!
 //! A conflict may leave the cluster's EMPTY bookkeeping row behind (version 0, no rows): the existence check and the
 //! compare-and-set are two statements of one transaction that commits with the answer.
@@ -44,7 +47,7 @@ use diesel::upsert::excluded;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::Value;
 use uuid::Uuid;
-use vezha_application::policy_repo::FULL_TICK_PERIOD_SECS;
+use vezha_application::policy_repo::{FULL_TICK_PERIOD_SECS, RETENTION_RETRY_SECS};
 use vezha_application::{
     CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry, Pruned,
     RepoError as PortError, Row, SaveOutcome, SliceRequest, StateChange, StateSlice, StoredPolicy,
@@ -284,12 +287,15 @@ async fn read_policy(conn: &mut Conn, cluster: Uuid) -> Result<StoredPolicy, Rep
         .first::<(Option<Value>, i64)>(conn)
         .await
         .optional()?;
-    let Some((json, version)) = stored else {
-        return Ok(StoredPolicy {
-            policy: PolicySet::routed(Vec::new()),
-            version: 0,
-        });
-    };
+    match stored {
+        Some((json, version)) => stored_policy(json, version),
+        None => Ok(StoredPolicy::default()),
+    }
+}
+
+/// The policy of a cluster's row: the envelope decoded (the empty routed policy when none was ever saved) and its
+/// version.
+fn stored_policy(json: Option<Value>, version: i64) -> Result<StoredPolicy, RepoError> {
     let policy = match json {
         Some(envelope) => decode!(PolicySet, envelope),
         None => PolicySet::routed(Vec::new()),
@@ -368,13 +374,14 @@ async fn read_slice(
     cluster: Uuid,
     request: &SliceRequest,
 ) -> Result<StateSlice, RepoError> {
-    let Some((version, wakeup, full_tick_at)) = read_head(tx, cluster).await? else {
+    let Some(head) = read_head(tx, cluster, request.policy).await? else {
         return Ok(StateSlice::default());
     };
-    let full = request.allow_full && full_tick_at <= request.now;
+    let full = request.allow_full && head.full_tick_at <= request.now;
     let mut slice = StateSlice {
-        version,
-        wakeup,
+        version: head.version,
+        policy: head.policy,
+        wakeup: head.wakeup,
         full,
         ..StateSlice::default()
     };
@@ -386,12 +393,34 @@ async fn read_slice(
     Ok(slice)
 }
 
-/// The cluster's version, earliest wake-up and next full tick; `None` for a cluster with no state.
+/// What the cluster's own row says: the state version, the earliest wake-up, the next full tick and, when asked for,
+/// the policy and its version (the SAME row as the state version: one statement, one snapshot).
+struct Head {
+    version: i64,
+    wakeup: Option<i64>,
+    full_tick_at: i64,
+    policy: StoredPolicy,
+}
+
+/// The cluster's row; `None` for a cluster with no state. The policy is read only when `with_policy`.
 async fn read_head(
     tx: &mut AsyncPgConnection,
     cluster: Uuid,
-) -> Result<Option<(i64, Option<i64>, i64)>, RepoError> {
-    let head = clusters::table
+    with_policy: bool,
+) -> Result<Option<Head>, RepoError> {
+    if with_policy {
+        read_head_with_policy(tx, cluster).await
+    } else {
+        read_head_alone(tx, cluster).await
+    }
+}
+
+/// The cluster's row without its policy (a legacy evaluation has no use for it).
+async fn read_head_alone(
+    tx: &mut AsyncPgConnection,
+    cluster: Uuid,
+) -> Result<Option<Head>, RepoError> {
+    let found = clusters::table
         .find(cluster)
         .select((
             clusters::state_version,
@@ -399,8 +428,43 @@ async fn read_head(
             clusters::full_tick_at,
         ))
         .first::<(i64, Option<i64>, i64)>(tx)
-        .await;
-    Ok(head.optional()?)
+        .await
+        .optional()?;
+    Ok(found.map(|(version, wakeup, full_tick_at)| Head {
+        version,
+        wakeup,
+        full_tick_at,
+        policy: StoredPolicy::default(),
+    }))
+}
+
+/// The cluster's row with its policy: ONE statement, so the policy is the one of the state version.
+async fn read_head_with_policy(
+    tx: &mut AsyncPgConnection,
+    cluster: Uuid,
+) -> Result<Option<Head>, RepoError> {
+    let found = clusters::table
+        .find(cluster)
+        .select((
+            clusters::state_version,
+            clusters::next_wakeup,
+            clusters::full_tick_at,
+            clusters::policy_json,
+            clusters::policy_version,
+        ))
+        .first::<(i64, Option<i64>, i64, Option<Value>, i64)>(tx)
+        .await
+        .optional()?;
+    found
+        .map(|(version, wakeup, full_tick_at, json, policy_version)| {
+            Ok(Head {
+                version,
+                wakeup,
+                full_tick_at,
+                policy: stored_policy(json, policy_version)?,
+            })
+        })
+        .transpose()
 }
 
 /// Runs `query` and puts the rows it finds in `slice`.
@@ -559,11 +623,37 @@ async fn apply_change(
     cluster: Uuid,
     change: &StateChange,
 ) -> Result<CommitOutcome, RepoError> {
-    let next_tick = change.now.saturating_add(FULL_TICK_PERIOD_SECS);
+    let next_tick = next_full_tick(change);
     ensure_cluster(tx, cluster, next_tick).await?;
     let Some(version) = bump_version(tx, cluster, change, next_tick).await? else {
         return Ok(CommitOutcome::Conflict);
     };
+    write_rows(tx, cluster, change).await?;
+    if !(change.alerts.is_empty() && change.groups.is_empty() && change.held_clears.is_empty()) {
+        refresh_wakeup(tx, cluster).await?;
+    }
+    write_outbox(tx, cluster, version, change).await?;
+    write_log(tx, cluster, change).await?;
+    Ok(CommitOutcome::Committed { version })
+}
+
+/// When the next full tick is after a commit that says it ran one: a day away, or only
+/// [`RETENTION_RETRY_SECS`] when its retention pass left rows behind.
+fn next_full_tick(change: &StateChange) -> Secs {
+    let after = if change.retention_unfinished {
+        RETENTION_RETRY_SECS
+    } else {
+        FULL_TICK_PERIOD_SECS
+    };
+    change.now.saturating_add(after)
+}
+
+/// The deletes and the upserts of every family of rows.
+async fn write_rows(
+    tx: &mut AsyncPgConnection,
+    cluster: Uuid,
+    change: &StateChange,
+) -> Result<(), RepoError> {
     write_family(tx, cluster, ALERT, &change.alerts, |v| Ok(encode!(v))).await?;
     write_family(tx, cluster, GROUP, &change.groups, |v| Ok(encode!(v))).await?;
     write_family(tx, cluster, FLAP, &change.flaps, |v| Ok(encode!(v))).await?;
@@ -571,13 +661,7 @@ async fn apply_change(
     write_family(tx, cluster, HELD_CLEAR, &change.held_clears, |v| {
         Ok(encode!(v))
     })
-    .await?;
-    if !(change.alerts.is_empty() && change.groups.is_empty() && change.held_clears.is_empty()) {
-        refresh_wakeup(tx, cluster).await?;
-    }
-    write_outbox(tx, cluster, version, change).await?;
-    write_log(tx, cluster, change).await?;
-    Ok(CommitOutcome::Committed { version })
+    .await
 }
 
 /// The compare-and-set: the new version, or `None` when the cluster is not at the expected one.

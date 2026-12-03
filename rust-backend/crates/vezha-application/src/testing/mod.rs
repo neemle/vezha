@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::ports::Ports;
 
+pub mod backoff;
 pub mod bus;
 pub mod cache;
 pub mod channel_repo;
@@ -35,6 +36,7 @@ pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
 
+pub use backoff::{RecordingPause, ScriptedJitter};
 pub use bus::InMemoryBus;
 pub use cache::InMemoryCache;
 pub use channel_repo::InMemoryChannels;

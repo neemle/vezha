@@ -9,12 +9,12 @@ use vezha_domain::notification_policy::{
 
 use super::contract_policy_repo::{
     PolicyFixture, T0, alert, all_keys, change_of, committed, due_request, full_request, id, key,
-    key_with_dim, keys_request, notice_for, rich_policy, rich_state,
+    key_with_dim, keys_request, notice_for, policy_request, rich_policy, rich_state,
 };
 use super::exec::join2;
 use crate::policy_repo::{
-    CommitOutcome, FULL_TICK_PERIOD_SECS, NewLogEntry, NewOutbox, NotificationPolicyRepo, RowWrite,
-    SaveOutcome, StateChange, StateSlice, StoredPolicy, Writes,
+    CommitOutcome, FULL_TICK_PERIOD_SECS, NewLogEntry, NewOutbox, NotificationPolicyRepo,
+    RETENTION_RETRY_SECS, RowWrite, SaveOutcome, StateChange, StateSlice, StoredPolicy, Writes,
 };
 use crate::repo::RepoError;
 
@@ -385,6 +385,131 @@ async fn the_full_tick_moves_a_day_away(repo: Repo<'_>, cluster: Uuid) {
     assert!(next.full, "the next full tick is a day later");
     let early = slice_of(repo, cluster, full_request(T0 + 9 + FULL_TICK_PERIOD_SECS)).await;
     assert!(!early.full, "and not a second before");
+}
+
+fn stored(policy: &PolicySet, version: i64) -> StoredPolicy {
+    StoredPolicy {
+        policy: policy.clone(),
+        version,
+    }
+}
+
+pub(super) async fn a_slice_carries_the_policy_of_its_version(
+    repo: Repo<'_>,
+    fixture: Fixture<'_>,
+) {
+    let cluster = fixture.cluster().await;
+    let (first, second) = (rich_policy(), PolicySet::routed(Vec::new()));
+    let bare = slice_of(repo, cluster, policy_request(T0)).await;
+    assert_eq!(
+        bare.policy,
+        StoredPolicy::default(),
+        "a cluster with no policy"
+    );
+    repo.save_policy(cluster, &first, 0, T0).await.unwrap();
+    let read = slice_of(repo, cluster, policy_request(T0)).await;
+    assert_eq!(
+        read.policy,
+        stored(&first, 1),
+        "the policy saved, at its version"
+    );
+    the_policy_is_read_only_when_asked_for(repo, cluster, read.version).await;
+    a_second_save_is_the_policy_of_the_next_slice(repo, cluster, &second, read.version).await;
+}
+
+async fn the_policy_is_read_only_when_asked_for(repo: Repo<'_>, cluster: Uuid, version: i64) {
+    let unasked = slice_of(repo, cluster, keys_request(T0, Vec::new())).await;
+    assert_eq!(
+        unasked.policy,
+        StoredPolicy::default(),
+        "not asked for, not read"
+    );
+    assert_eq!(unasked.version, version, "the same version either way");
+}
+
+async fn a_second_save_is_the_policy_of_the_next_slice(
+    repo: Repo<'_>,
+    cluster: Uuid,
+    second: &PolicySet,
+    first_version: i64,
+) {
+    repo.save_policy(cluster, second, 1, T0 + 1).await.unwrap();
+    let after = slice_of(repo, cluster, policy_request(T0 + 1)).await;
+    assert_eq!(
+        after.policy,
+        stored(second, 2),
+        "the next save is the next slice's"
+    );
+    assert!(
+        after.version > first_version,
+        "a save moves the version of the slice"
+    );
+    let late = repo
+        .commit(cluster, StateChange::empty(first_version, T0 + 2))
+        .await;
+    assert_eq!(
+        late.unwrap(),
+        CommitOutcome::Conflict,
+        "a decision made under the first policy cannot commit after the second was saved"
+    );
+    a_commit_of_state_leaves_the_policy_as_it_is(repo, cluster, second, after.version).await;
+}
+
+async fn a_commit_of_state_leaves_the_policy_as_it_is(
+    repo: Repo<'_>,
+    cluster: Uuid,
+    policy: &PolicySet,
+    version: i64,
+) {
+    let now = repo
+        .commit(cluster, StateChange::empty(version, T0 + 2))
+        .await;
+    assert!(matches!(now.unwrap(), CommitOutcome::Committed { .. }));
+    let kept = slice_of(repo, cluster, policy_request(T0 + 3)).await;
+    assert_eq!(
+        kept.policy,
+        stored(policy, 2),
+        "a commit of state leaves the policy as it is"
+    );
+}
+
+pub(super) async fn a_full_tick_that_left_retention_work_comes_back_soon(
+    repo: Repo<'_>,
+    fixture: Fixture<'_>,
+) {
+    let cluster = fixture.cluster().await;
+    repo.save_policy(cluster, &rich_policy(), 0, T0)
+        .await
+        .unwrap();
+    let full = slice_of(repo, cluster, full_request(T0)).await;
+    assert!(full.full);
+    let mut unfinished = StateChange::empty(full.version, T0);
+    unfinished.full_tick_done = true;
+    unfinished.retention_unfinished = true;
+    committed(repo, cluster, unfinished).await;
+    let soon = T0 + RETENTION_RETRY_SECS;
+    let early = repo.due_clusters(soon - 1, 100).await.unwrap();
+    assert!(!early.contains(&cluster), "not before the retry delay");
+    let due = repo.due_clusters(soon, 100).await.unwrap();
+    assert!(
+        due.contains(&cluster),
+        "due when the retry delay has passed"
+    );
+    a_finished_pass_is_a_day_away(repo, cluster, soon).await;
+}
+
+async fn a_finished_pass_is_a_day_away(repo: Repo<'_>, cluster: Uuid, soon: Secs) {
+    let again = slice_of(repo, cluster, full_request(soon)).await;
+    assert!(again.full, "the retry is a full tick");
+    let mut finished = StateChange::empty(again.version, soon);
+    finished.full_tick_done = true;
+    committed(repo, cluster, finished).await;
+    let day = soon + FULL_TICK_PERIOD_SECS;
+    assert!(slice_of(repo, cluster, full_request(day)).await.full);
+    assert!(
+        !slice_of(repo, cluster, full_request(day - 1)).await.full,
+        "a finished pass is a day away"
+    );
 }
 
 fn a_change_of_three_notices(cluster: Uuid) -> (StateChange, Vec<Notice>) {

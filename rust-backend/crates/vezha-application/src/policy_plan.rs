@@ -91,6 +91,7 @@ impl Run<'_> {
             expected_version: slice.version,
             now,
             full_tick_done: self.full,
+            retention_unfinished: false,
             alerts: diff(&slice.alerts, &after.alerts, |alert| {
                 alert_wakeup(policy, &after, alert, now)
             }),
