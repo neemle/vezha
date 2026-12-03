@@ -378,6 +378,9 @@ describe('no raw bidi or zero-width character in the channel sources (S7c-3)', (
       // the two places outside the feature that name the page
       `${APP}/features/clusters/cluster-detail.component.html`,
       `${APP}/core/layout/breadcrumb.component.ts`,
+      // S7c-4 QA (QA4-5): the shared dialog helper holds the confirm wiring of this page (QA3-6) and is not named channel-*
+      `${APP}/core/utils/dialog-a11y.ts`,
+      `${APP}/core/utils/dialog-a11y.spec.ts`,
     ];
     expect(files.length).toBeGreaterThan(30); // the scan did walk the feature (37 at the time of writing)
     const found: string[] = [];
