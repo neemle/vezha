@@ -271,6 +271,11 @@ impl ConnectGate {
         if class != CallerClass::SessionTick && self.failures_for(class) != failures_before {
             return Err(GateError::Shared);
         }
+        // the second look at the window, which only a session tick can make differ from the first: it does not adopt the failure above,
+        // so an attempt that failed while it queued is seen here (as the in-tree pool's `get_as` does after it has the connect lock)
+        if class == CallerClass::SessionTick && self.holding_off_for(class) {
+            return Err(GateError::HeldOff);
+        }
         let remaining = deadline
             .saturating_duration_since(TokioInstant::now())
             .min(self.limits.connect);
@@ -577,6 +582,53 @@ mod tests {
         assert_eq!(fake.attempts.load(Ordering::SeqCst), 1);
         // a failure of a tick's attempt holds off every class (it is a failure against the database, not a short one)
         assert!(gate.holding_off_for(CallerClass::Standard));
+    }
+
+    /// QA (VEZHA-35 PG2c-3 review): the text of `CallerClass::SessionTick` says the hold-off window "still refuses it, like any caller", and
+    /// the in-tree pool re-checks the window AFTER it has the connect lock (`PgPool::get_as`). A tick that queued behind another caller's
+    /// attempt that then failed has passed the first check (before it queued): inside the window it must be refused by the second one,
+    /// not make an attempt of its own against a database that has just refused one (with a black hole that attempt lasts the whole bound
+    /// and holds the single-flight lock for everybody; with a refused connection a crowd of ticks is a crowd of attempts per window).
+    #[tokio::test]
+    async fn qa_a_session_tick_that_queued_behind_a_failed_attempt_is_held_off_inside_the_window() {
+        let (clock, _now) = manual_clock(); // the clock never moves: the 3 s window is open for the whole test
+        let gate = Arc::new(ConnectGate::with_clock(
+            limits(),
+            Duration::from_secs(3),
+            clock,
+        ));
+        let fake = Fake::new(true, Duration::from_millis(200));
+        let leader = {
+            let (gate, fake) = (gate.clone(), fake.clone());
+            tokio::spawn(async move {
+                gate.run(CallerClass::Standard, in_secs(5), || fake.connect())
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await; // the leader holds the lock
+        let ticks: Vec<_> = (0..5)
+            .map(|_| {
+                let (gate, fake) = (gate.clone(), fake.clone());
+                tokio::spawn(async move {
+                    gate.run(CallerClass::SessionTick, in_secs(5), || fake.connect())
+                        .await
+                })
+            })
+            .collect();
+        assert!(matches!(leader.await.unwrap(), Err(GateError::Connect(_))));
+        for tick in ticks {
+            let answer = tick.await.unwrap();
+            assert!(
+                matches!(answer, Err(GateError::HeldOff)),
+                "a tick inside the window is held off: {:?}",
+                answer.err()
+            );
+        }
+        assert_eq!(
+            fake.attempts.load(Ordering::SeqCst),
+            1,
+            "five ticks that queued behind a failed attempt made no attempt of their own inside the window"
+        );
     }
 
     /// `as_session_tick` makes the ambient class a session tick inside the future (across awaits), and only there.
