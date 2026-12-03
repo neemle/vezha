@@ -67,6 +67,7 @@ D01 agent/src/terminal/pty_session.rs:618
 D02 agent/README.md:30
 D02 agent/README.md:31
 D02 agent/collectors/catalog/redis.toml:92
+D02 agent/collectors/catalog/redis_info.toml:114
 D02 agent/src/metrics/streamweb.rs:13
 D02 agent/src/metrics/streamweb.rs:240
 D02 agent/src/metrics/streamweb.rs:388
@@ -405,6 +406,7 @@ T01 agent/src/adapters/declarative/rotation_tests.rs:1
 T01 agent/src/adapters/declarative/s3_tests.rs:1
 T01 agent/src/adapters/declarative/s3b_tests.rs:1
 T01 agent/src/adapters/declarative/s3bqa_tests.rs:1
+T01 agent/src/adapters/declarative/s4a_tests.rs:1
 T01 agent/src/adapters/declarative/scrape_tests.rs:1
 T01 agent/src/adapters/declarative/security_tests.rs:1
 T01 agent/src/adapters/declarative/sources/file_identity.rs:1
