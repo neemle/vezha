@@ -42,7 +42,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 
 use super::jsonpath::Path;
-use super::naming::{valid_id, valid_label_name, valid_metric_name, INSTANCE_LABEL};
+use super::naming::{
+    is_secret_or_header_name, valid_id, valid_label_name, valid_metric_name, INSTANCE_LABEL,
+};
 use super::openmetrics::parse_selector;
 use super::pattern;
 use super::sources::{file_parse, probe, statsd};
@@ -90,7 +92,34 @@ pub struct Definition {
     pub metrics: BTreeMap<String, MetricDef>,
     #[serde(default)]
     pub hints: Hints,
+    /// (S3) What the local discovery looks for to suggest this definition: data only, no target.
+    #[serde(default)]
+    pub discovery: Option<DiscoveryHints>,
 }
+
+/// How a service that this definition reads is recognised on a host (VEZHA-208 S3): the ports it
+/// listens on, the process names and container images it runs as. DATA: a match is only ever a
+/// suggestion for the operator (`suggestions.toml`); it never enables a collector and never sets a
+/// target or a credential.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryHints {
+    /// Ports the service itself listens on by default.
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    /// Ports the exporter this definition reads listens on by default (openmetrics, http_json): a
+    /// listener there is a ready target.
+    #[serde(default)]
+    pub exporter_ports: Vec<u16>,
+    /// Process names (`comm`, compared lower-case and cut to the kernel's 15 characters).
+    #[serde(default)]
+    pub processes: Vec<String>,
+    /// Container image repository names (the last path segment, without registry, tag or digest).
+    #[serde(default)]
+    pub images: Vec<String>,
+}
+
+pub const MAX_DISCOVERY_ITEMS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -223,7 +252,7 @@ pub struct Hints {
 }
 
 /// A suggested chart: data only.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChartHint {
     pub id: String,
@@ -237,7 +266,7 @@ pub struct ChartHint {
 }
 
 /// A suggested alert rule: data only. `op` is `gt`, `ge`, `lt` or `le`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertHint {
     pub id: String,
@@ -397,7 +426,54 @@ impl Definition {
         if let SourceDef::FileParse { path: Some(path) } = &self.source {
             file_parse::check_definition_path(path).map_err(DefinitionError)?;
         }
+        self.validate_discovery()?;
         self.validate_hints()
+    }
+
+    fn validate_discovery(&self) -> Result<(), DefinitionError> {
+        let Some(d) = &self.discovery else {
+            return Ok(());
+        };
+        if d.ports.is_empty()
+            && d.exporter_ports.is_empty()
+            && d.processes.is_empty()
+            && d.images.is_empty()
+        {
+            return err("the discovery table names no port, process or image");
+        }
+        for ports in [&d.ports, &d.exporter_ports] {
+            if ports.len() > MAX_DISCOVERY_ITEMS
+                || ports.contains(&0)
+                || ports.iter().collect::<BTreeSet<_>>().len() != ports.len()
+            {
+                return err("discovery ports are 1 to 16 distinct numbers from 1 to 65535");
+            }
+        }
+        if !d.exporter_ports.is_empty()
+            && !matches!(
+                self.source,
+                SourceDef::Openmetrics { .. } | SourceDef::HttpJson { .. }
+            )
+        {
+            return err("exporter_ports belong to an openmetrics or http_json definition");
+        }
+        let name_ok = |s: &str, max: usize| {
+            let b = s.as_bytes();
+            !b.is_empty()
+                && b.len() <= max
+                && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+                && b.iter().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+                })
+        };
+        if d.processes.len() > MAX_DISCOVERY_ITEMS
+            || d.images.len() > MAX_DISCOVERY_ITEMS
+            || d.processes.iter().any(|p| !name_ok(p, 32))
+            || d.images.iter().any(|i| !name_ok(i, 64))
+        {
+            return err("discovery processes and images are up to 16 lower-case names");
+        }
+        Ok(())
     }
 
     fn validate_metric(&self, m: &MetricDef) -> Result<(), DefinitionError> {
@@ -541,6 +617,9 @@ fn check_label_list(spec: &LabelSpec) -> Result<(), DefinitionError> {
         if label == INSTANCE_LABEL {
             return err("the label `instance` is the collector's own");
         }
+        if is_secret_or_header_name(label) {
+            return err("a label may not carry a credential or a header (a name like authorization, cookie, token, secret or header_*)");
+        }
         if !seen.insert(label) {
             return err("a label is listed twice");
         }
@@ -562,6 +641,9 @@ fn check_label_map(spec: &LabelSpec, value_has_wildcard: bool) -> Result<(), Def
         if label == INSTANCE_LABEL {
             return err("the label `instance` is the collector's own");
         }
+        if is_secret_or_header_name(label) || path_names_secret(path) {
+            return err("a label may not carry a credential or a header (a name like authorization, cookie, token, secret or header_*)");
+        }
         if path == "@key" {
             if !value_has_wildcard {
                 return err("@key needs a wildcard in expr");
@@ -574,6 +656,13 @@ fn check_label_map(spec: &LabelSpec, value_has_wildcard: bool) -> Result<(), Def
         }
     }
     Ok(())
+}
+
+/// A label path (`$.request.headers.Authorization`, `['x-api-key']`) any word of which names a
+/// credential or a header.
+fn path_names_secret(path: &str) -> bool {
+    path.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .any(|word| !word.is_empty() && is_secret_or_header_name(word))
 }
 
 fn check_default_path(path: &str) -> Result<(), DefinitionError> {

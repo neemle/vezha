@@ -85,6 +85,12 @@ import {
   TeamOutline,
   ThunderboltOutline,
   ToolOutline,
+  AlertOutline,
+  ApiOutline,
+  CommentOutline,
+  MessageOutline,
+  MobileOutline,
+  PhoneOutline,
 } from '@ant-design/icons-angular/icons';
 import { routes } from './app.routes';
 import { authInterceptor } from './core/auth/auth.interceptor';
@@ -187,6 +193,12 @@ export const appConfig: ApplicationConfig = {
       TeamOutline,
       ThunderboltOutline,
       ToolOutline,
+      AlertOutline,
+      ApiOutline,
+      CommentOutline,
+      MessageOutline,
+      MobileOutline,
+      PhoneOutline,
     ]),
   ],
 };

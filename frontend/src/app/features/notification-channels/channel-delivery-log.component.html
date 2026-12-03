@@ -1,0 +1,112 @@
+<section class="delivery-log" [attr.aria-labelledby]="uid + '-title'" data-testid="delivery-log">
+  <h2 [id]="uid + '-title'">{{ 'channels.log.title' | translate }}</h2>
+
+  <div class="log-toolbar" role="group" [attr.aria-label]="'channels.log.controls' | translate">
+    <div class="field">
+      <label [for]="uid + '-channel'">{{ 'channels.log.channel' | translate }}</label>
+      <select [id]="uid + '-channel'" class="log-select" [value]="selected()"
+              (change)="onSelect($event)" data-testid="log-channel">
+        <option value="">{{ 'channels.log.pickChannel' | translate }}</option>
+        @for (c of channels(); track c.id) {
+          <option [value]="c.id" [selected]="c.id === selected()">{{ channelLabel(c) }}</option>
+        }
+      </select>
+    </div>
+    <div class="field">
+      <label [for]="uid + '-size'">{{ 'channels.log.pageSize' | translate }}</label>
+      <select [id]="uid + '-size'" class="log-select short" (change)="onPageSize($event)"
+              data-testid="log-page-size">
+        @for (n of pageSizes; track n) {
+          <option [value]="n" [selected]="n === pageSize()">{{ n }}</option>
+        }
+      </select>
+    </div>
+    <button type="button" nz-button [disabled]="selected() === '' || loading()" (click)="refresh()"
+            data-testid="log-refresh">
+      <span nz-icon nzType="reload" nzTheme="outline" aria-hidden="true"></span>
+      {{ 'channels.log.refresh' | translate }}
+    </button>
+  </div>
+
+  <div class="log-live" role="status" aria-live="polite">
+    @if (loading()) { {{ 'channels.log.loading' | translate }} }
+  </div>
+
+  @if (selected() === '') {
+    <p class="log-empty" data-testid="log-none">{{ 'channels.log.noneSelected' | translate }}</p>
+  } @else if (error(); as err) {
+    <div class="log-error" role="alert" data-testid="log-error">
+      {{ err.messageKey | translate }}
+      @if (err.retryAfterSeconds) {
+        {{ 'channels.error.retryAfter' | translate: { seconds: err.retryAfterSeconds } }}
+      }
+    </div>
+  } @else if (!loading() && rows().length === 0) {
+    <p class="log-empty" data-testid="log-empty">
+      {{ (hasNewer() ? 'channels.log.endOfLog' : 'channels.log.empty') | translate }}
+    </p>
+  } @else {
+    <div class="log-scroll" role="region" tabindex="0" [attr.aria-label]="'channels.log.title' | translate"
+         data-testid="log-scroll">
+      <table class="log-table" data-testid="log-table">
+        <caption class="sr-only">{{ 'channels.log.caption' | translate }}</caption>
+        <thead>
+          <tr>
+            <th scope="col">{{ 'channels.log.time' | translate }}</th>
+            <th scope="col">{{ 'channels.log.outcome' | translate }}</th>
+            <th scope="col">{{ 'channels.log.severity' | translate }}</th>
+            <th scope="col">{{ 'channels.log.origin' | translate }}</th>
+            <th scope="col">{{ 'channels.log.attempt' | translate }}</th>
+            <th scope="col">{{ 'channels.log.latency' | translate }}</th>
+            <th scope="col">{{ 'channels.log.status' | translate }}</th>
+            <th scope="col">{{ 'channels.log.detail' | translate }}</th>
+          </tr>
+        </thead>
+        <tbody>
+          @for (row of rows(); track row.id) {
+            <tr data-testid="log-row">
+              <td class="nowrap">{{ row.createdAt | localDatetime }}</td>
+              <td>
+                <nz-tag [nzColor]="outcomeColor(row.outcome)" data-testid="log-outcome">
+                  {{ outcomeKey(row.outcome) | translate }}
+                </nz-tag>
+                @if (outcomeRetryable(row.outcome)) {
+                  <span class="muted">{{ 'channels.log.retryable' | translate }}</span>
+                }
+              </td>
+              <td>{{ severityKey(row.severity) | translate }}</td>
+              <td>{{ originKey(row.origin) | translate }}</td>
+              <td>{{ row.attempt }}</td>
+              <td class="nowrap">{{ row.latencyMs }} ms</td>
+              <td>{{ statusClass(row.httpStatusClass) ?? '—' }}</td>
+              <td>
+                @if (row.retryAfterSeconds) {
+                  <span>{{ 'channels.log.retryAfter' | translate: { seconds: row.retryAfterSeconds } }}</span>
+                }
+                {{ text(row.errorText) }}
+              </td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  }
+
+  <!-- the pager is drawn beside rows AND on a page after the first even when it is empty or failed: a full final page makes
+       "Older" lead to an empty page, and without "Newer" there the user would be stuck there (S7c QA F-5) -->
+  @if (selected() !== '' && (rows().length > 0 || hasNewer())) {
+    <nav class="log-pager" [attr.aria-label]="'channels.log.paging' | translate">
+      <button type="button" nz-button [disabled]="!hasNewer() || loading()" (click)="newer()"
+              data-testid="log-newer">
+        <span nz-icon nzType="left" nzTheme="outline" aria-hidden="true"></span>
+        {{ 'channels.log.newer' | translate }}
+      </button>
+      <span class="muted" data-testid="log-page">{{ 'channels.log.page' | translate: { page: pageNumber() } }}</span>
+      <button type="button" nz-button [disabled]="!hasOlder() || loading()" (click)="older()"
+              data-testid="log-older">
+        {{ 'channels.log.older' | translate }}
+        <span nz-icon nzType="right" nzTheme="outline" aria-hidden="true"></span>
+      </button>
+    </nav>
+  }
+</section>

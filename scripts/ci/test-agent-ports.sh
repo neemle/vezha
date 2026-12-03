@@ -521,5 +521,50 @@ reset; plant adapters/declarative/sources/probe.rs 'impl crate::ports::collector
 reset; plant adapters/declarative/collector.rs 'impl PlatformProbe for X {}'; check "rule 3e: a probe in the declarative engine" red "rule 3e"
 reset; plant adapters/declarative/emit.rs 'use std::fs;'; check "rule 3d scope: the declarative engine is not in the list of the host collectors (it reads files through its own sources)" green
 reset; plant adapters/collectors/cpu.rs 'use crate::adapters::declarative::register;'; check "rule 3g and 3d together: a host collector naming the engine is red for the engine" red "rule 3g"
+# VEZHA-208 S3: signed packs, the catalog and the discovery (rule 3h, and 3b, 3f, 3g, 4 on their directories)
+reset; plant adapters/declarative/pack/store.rs 'fn x(r: &u8) { r.set_enabled("a", true); }'; check "rule 3h: a file of the pack store names set_enabled" red "rule 3h"
+reset; plant adapters/declarative/pack/format.rs 'fn x() { set_enabled(); }'; check "rule 3h: the pack format names set_enabled" red "rule 3h"
+reset; plant adapters/declarative/pack/policy.rs 'fn x(r: &u8) { r.set_enabled("a", true); }'; check "rule 3h: the pack policy names set_enabled" red "rule 3h"
+reset; plant adapters/declarative/discovery/mod.rs 'fn x(r: &u8) { r.set_enabled("a", true); }'; check "rule 3h: the discovery names set_enabled" red "rule 3h"
+reset; plant adapters/declarative/discovery/suggest.rs 'fn x(r: &u8) { r.set_enabled("a", true); }'; check "rule 3h: the suggestions name set_enabled" red "rule 3h"
+reset; plant adapters/declarative/catalog/mod.rs 'fn x(r: &u8) { r.set_enabled("a", true); }'; check "rule 3h: the catalog names set_enabled" red "rule 3h"
+reset; plant adapters/declarative/collector.rs 'fn x(r: &u8) { r.set_enabled("a", true); }'; check "rule 3h: the declarative collector names set_enabled" red "rule 3h"
+reset; plant adapters/declarative/sources/scrape.rs 'fn x(r: &u8) { r.set_enabled("a", true); }'; check "rule 3h: a source names set_enabled" red "rule 3h"
+reset; printf 'fn x(r: &u8) { r.set_enabled("a", true); }\n' >"$src/adapters/declarative/helper.rs"; check "rule 3h: a NEW file of the engine names set_enabled" red "declarative/helper.rs"
+reset; plant adapters/declarative/loader.rs 'fn y(r: &u8) { r.set_enabled("a", true); }'; check "rule 3h harmless: the loader names set_enabled (its job)" green
+reset; plant adapters/declarative/pack/mod.rs '// the pack never calls set_enabled'; check "rule 3h harmless: the word in a comment of the pack" green
+reset; plant adapters/declarative/pack/mod.rs 'const N: &str = "set_enabled";'; check "rule 3h harmless: the word in a string of the pack" green
+reset; plant adapters/declarative/pack/mod.rs 'fn set_enabled_count() {}'; check "rule 3h harmless: a longer identifier" green
+reset; printf 'fn x(r: &u8) { r.set_enabled("a", true); }\n' >"$src/adapters/declarative/pack_more_tests.rs"; check "rule 3h harmless: a *_tests.rs file of the engine" green
+reset; plant adapters/declarative/discovery/mod.rs 'use crate::ports::registry::CollectorRegistry;'; check "rule 3h: the discovery names CollectorRegistry" red "rule 3h"
+reset; plant adapters/declarative/discovery/suggest.rs 'use crate::ports::registry::Registered;'; check "rule 3h: the suggestions name the registry module" red "rule 3h"
+reset; plant adapters/declarative/pack/store.rs 'use crate::ports::registry::CollectorRegistry;'; check "rule 3h: the pack store names the registry" red "rule 3h"
+reset; plant adapters/declarative/pack/mod.rs 'fn x(r: &crate::ports::registry::CollectorRegistry) {}'; check "rule 3h: the pack module names the registry by a path" red "rule 3h"
+reset; plant adapters/declarative/catalog/descriptors.rs 'use crate::ports::registry::CollectorRegistry;'; check "rule 3h: the catalog descriptors name the registry" red "rule 3h"
+reset; plant adapters/declarative/loader.rs 'use crate::ports::registry::Registered;'; check "rule 3h harmless: the loader names the registry" green
+reset; plant adapters/declarative/discovery/mod.rs 'use crate::ports::collector::Samples;'; check "rule 3h harmless: the discovery names the collector port" green
+reset; plant adapters/declarative/pack/format.rs '// crate::ports::registry in a comment'; check "rule 3h harmless: the registry in a comment of the pack" green
+reset; plant adapters/declarative/pack/store.rs 'use crate::process::docker;'; check "rule 3f: the pack store names a subsystem" red "rule 3f"
+reset; plant adapters/declarative/pack/format.rs 'use crate::upgrade::signing::DOMAIN;'; check "rule 3f: the pack format names the update signing (it is its own pure file)" red "rule 3f"
+reset; plant adapters/declarative/discovery/docker.rs 'use crate::process::docker::list_running_containers;'; check "rule 3f: the discovery names the docker subsystem" red "rule 3f"
+reset; plant adapters/declarative/discovery/procfs.rs 'use crate::adapters::platform::HostProbe;'; check "rule 3f: the discovery names a platform adapter" red "rule 3f"
+reset; plant adapters/declarative/catalog/mod.rs 'use crate::config::AgentConfig;'; check "rule 3f: the catalog names the agent's config" red "rule 3f"
+reset; plant adapters/declarative/pack/store.rs 'use super::super::super::commands::docker;'; check "rule 3f: super::super::super out of the engine from the pack store" red "super::super::super (rule 3f)"
+reset; plant adapters/declarative/pack/store.rs 'use super::super::definition::Definition;'; check "rule 3f harmless: super::super inside the engine from the pack store" green
+reset; plant adapters/declarative/pack/policy.rs 'use crate::adapters::declarative::definition::Definition;'; check "rule 3f harmless: the engine's own path from the pack policy" green
+reset; plant adapters/declarative/pack/format.rs 'static KEYS: &str = "";'; check "rule 3b: a static in the pack format" red "process-wide state"
+reset; plant adapters/declarative/discovery/mod.rs 'static LAST: std::sync::Mutex<u8> = std::sync::Mutex::new(0);'; check "rule 3b: a static in the discovery" red "process-wide state"
+reset; plant adapters/declarative/catalog/mod.rs 'static CATALOG: std::sync::OnceLock<u8> = std::sync::OnceLock::new();'; check "rule 3b: a OnceLock in the catalog" red "process-wide state"
+reset; plant adapters/declarative/pack/store.rs 'thread_local! { static X: u8 = 0; }'; check "rule 3b: thread_local in the pack store" red "process-wide state"
+reset; plant adapters/declarative/pack/format.rs 'const K: &str = include_str!("../../../../collectors/pack-keys.txt");'; check "rule 3 harmless: include_str! of the key list is not include!" green
+reset; plant adapters/declarative/pack/format.rs 'include!("elsewhere.rs");'; check "rule 3: include! in the pack format" red "#[path], include!"
+reset; plant adapters/declarative/discovery/mod.rs '#[path = "../../../grpc/stream.rs"] mod stream;'; check "rule 3: #[path] in the discovery" red "#[path]"
+reset; plant adapters/commands/docker.rs 'use crate::adapters::declarative::pack::load_with_keys;'; check "rule 3g: a command handler names the pack loader" red "rule 3g"
+reset; plant adapters/commands/mod.rs 'fn x() { let _ = declarative::discovery::LocalSources::host; }'; check "rule 3g: the command registry names the discovery" red "rule 3g"
+reset; plant adapters/collectors/containers.rs 'use crate::adapters::declarative::catalog::BUILTIN;'; check "rule 3g: another adapter names the catalog" red "rule 3g"
+reset; plant grpc/stream.rs 'fn x() { crate::adapters::declarative::pack::load_with_keys; }'; check "rule 4: the stream names the pack loader" red "rule 4"
+reset; plant grpc/stream.rs 'fn x() { crate::adapters::declarative::discovery::LocalSources::host; }'; check "rule 4: the stream names the discovery" red "rule 4"
+reset; plant adapters/declarative/discovery/mod.rs 'impl Collector for Extra {}'; check "rule 3e harmless: the discovery is a collector of the engine" green
+reset; plant adapters/declarative/discovery/procfs.rs 'impl PlatformProbe for X {}'; check "rule 3e: a probe in the discovery" red "rule 3e"
 
 #@endgroup

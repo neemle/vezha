@@ -238,8 +238,12 @@ jobs:
         timeout-minutes: 20
         run: bash scripts/ci/test-agent-ports.sh rules_4_6
 
+      # VEZHA-208 S3: this group went from 61 to 105 cases (44 for the pack, catalog and discovery directories: rule 3h and the S3 files under
+      # rules 3b, 3e, 3f, 3g, 4). Measured at a load average of 62 on 24 CPUs, one container on a volume: 709 s wall, user 287 + sys 405 = 692
+      # CPU seconds (6.6 s a case; the sys time is the copy of the layer, the same case took about 1.6 s at a load of 5 to 20), so 20 minutes
+      # would have been 1.7x the loaded figure: the limit is 30 minutes (2.6x loaded, 7x quiet; rust-backend/TESTING.md, `## VEZHA-208 S3`).
       - name: Agent ports guard self-test, rules 3f and 3g
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: bash scripts/ci/test-agent-ports.sh rules_3f_3g
 
       # VEZHA-208 S7a: the self-test of the HTTP notification adapter's dependency and safety guard (167 planted cases; item 15 of check-ci-guards.sh

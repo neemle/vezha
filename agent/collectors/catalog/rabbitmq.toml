@@ -1,0 +1,104 @@
+# Built-in catalog definition (VEZHA-208 S3): RabbitMQ, through its management HTTP API.
+#
+# Source (public documentation): the RabbitMQ HTTP API reference, `GET /api/overview`
+#   https://www.rabbitmq.com/docs/http-api-reference
+# and the management plugin's page
+#   https://www.rabbitmq.com/docs/management
+# GET /api/overview answers a JSON object with `object_totals` (connections, channels, consumers, queues,
+# exchanges) and `queue_totals` (messages, messages_ready, messages_unacknowledged): both are described on
+# the reference page. `message_stats` is described there as a whole object; the names under it that this
+# definition reads (`publish_details.rate`, `deliver_get_details.rate`, `ack_details.rate`: the rate per
+# second that the management API reports beside each counter) are not named for this endpoint on the page.
+# `message_stats` is absent on a broker that has had no message traffic: those three metrics then have no
+# value (a gap, not a 0).
+#
+# DATA ONLY: the address and the credentials of a monitoring user (a file of the operator's, by path, in the
+# table's `auth = { kind = "basic", ... }`) are the operator's [collectors.<id>] table
+# (`definition = "rabbitmq"`).
+
+schema = 1
+id = "rabbitmq"
+name = "RabbitMQ (management API)"
+category = "message queue"
+interval_secs = 15
+timeout_secs = 5
+series_budget = 30
+
+[source]
+kind = "http_json"
+default_path = "/api/overview"
+
+[metrics.connections]
+unit = "connections"
+expr = "$.object_totals.connections"
+
+[metrics.channels]
+unit = "channels"
+expr = "$.object_totals.channels"
+
+[metrics.consumers]
+unit = "consumers"
+expr = "$.object_totals.consumers"
+
+[metrics.queues]
+unit = "queues"
+expr = "$.object_totals.queues"
+
+[metrics.exchanges]
+unit = "exchanges"
+expr = "$.object_totals.exchanges"
+
+[metrics.messages]
+unit = "messages"
+expr = "$.queue_totals.messages"
+description = "Ready plus unacknowledged messages in all queues."
+
+[metrics.messages_ready]
+unit = "messages"
+expr = "$.queue_totals.messages_ready"
+
+[metrics.messages_unacknowledged]
+unit = "messages"
+expr = "$.queue_totals.messages_unacknowledged"
+
+[metrics.publish_per_s]
+unit = "messages/s"
+expr = "$.message_stats.publish_details.rate"
+
+[metrics.deliver_per_s]
+unit = "messages/s"
+expr = "$.message_stats.deliver_get_details.rate"
+
+[metrics.ack_per_s]
+unit = "messages/s"
+expr = "$.message_stats.ack_details.rate"
+
+[[hints.charts]]
+id = "messages"
+title = "RabbitMQ queued messages"
+metrics = ["messages_ready", "messages_unacknowledged"]
+unit = "messages"
+style = "stacked"
+
+[[hints.charts]]
+id = "rates"
+title = "RabbitMQ message rates"
+metrics = ["publish_per_s", "deliver_per_s", "ack_per_s"]
+unit = "messages/s"
+style = "line"
+
+[[hints.alerts]]
+id = "backlog"
+metric = "messages_ready"
+op = "gt"
+threshold = 10000
+for_secs = 600
+severity = "warning"
+summary = "RabbitMQ has a large backlog of ready messages."
+
+# No process hint on purpose (S3 QA F-13): RabbitMQ runs as `beam.smp`, the name of the Erlang VM of every
+# Erlang service (CouchDB, ejabberd, ...), so the name alone would suggest RabbitMQ for any of them. The
+# management port and the image name are the evidence.
+[discovery]
+ports = [15672]
+images = ["rabbitmq"]

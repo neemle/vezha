@@ -67,6 +67,45 @@ pub struct AgentConfig {
     pub mcp_fs: crate::mcp::McpFsConfig,
 }
 
+/// Every top-level key [`AgentConfig`] owns (what a rewrite writes from the struct). KEEP IN STEP with
+/// the fields above: a test pins that each of them is written by `save_to` or is one of the two that are
+/// left out while they are at their default.
+const OWN_KEYS: [&str; 12] = [
+    "server_id",
+    "endpoint",
+    "ingress_endpoint",
+    "proxy",
+    "tls",
+    "topn_size",
+    "integrity_allowed_paths",
+    "kill_terminal_process_group",
+    "prevent_sleep",
+    "rdp_auto_enable",
+    "allow_insecure_transport",
+    "mcp_fs",
+];
+
+/// The existing `agent.toml` as a table: a regular file of at most 1 MiB that parses; `None` for anything
+/// else (the rewrite then writes the plain text, as it always did).
+fn read_existing_table(path: &std::path::Path) -> Option<toml::Table> {
+    const MAX: u64 = 1024 * 1024;
+    // links are followed, as the loader of the collector tables follows them for this one file
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    match text.parse::<toml::Table>() {
+        Ok(table) => Some(table),
+        Err(_) => {
+            tracing::warn!(
+                "the existing agent.toml is not valid TOML: nothing of it is carried over"
+            );
+            None
+        }
+    }
+}
+
 /// The key of [`AgentConfig::allow_insecure_transport`], for the misplacement check.
 const INSECURE_KEY: &str = "allow_insecure_transport";
 
@@ -301,9 +340,50 @@ impl AgentConfig {
     /// over `path`. The config holds the server id (the identity of the gRPC stream session) and
     /// the integrity allowlist. Windows: the ACL the file inherits; none is set here.
     pub fn save_to(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
-        let content = toml::to_string_pretty(self)?;
+        let content = self.render_keeping_operator_tables(path)?;
         crate::tls::write_atomic(path, content.as_bytes())?;
         Ok(())
+    }
+
+    /// The text of this config for `path`, with what the operator wrote there that this struct does not
+    /// own carried over (VEZHA-208 S2 QA F-2, fixed in S3). `join` and `reconnect` build a new config
+    /// and rewrite `agent.toml`; before this, every `[collectors.<id>]` and `[discovery]` table the
+    /// operator had written in it, and a customised `[mcp_fs]`, was dropped by the rewrite without a
+    /// word. The rule: a top-level key of the existing file that is NOT a field of [`AgentConfig`] is
+    /// kept as it is (any table of a later feature), and so is `[mcp_fs]` when the new config holds
+    /// the untouched default (which is not written). Everything the struct owns is written from the
+    /// struct, so an enrolment still resets what it always reset (the endpoints, the identity, the
+    /// opt-in flags: a stale `allow_insecure_transport` is never carried). Comments and the order of
+    /// the file are not kept (the file is parsed and written again); a file that cannot be read or
+    /// parsed gives the plain text, as before.
+    fn render_keeping_operator_tables(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let fresh = toml::to_string_pretty(self)?;
+        let Some(existing) = read_existing_table(path) else {
+            return Ok(fresh);
+        };
+        let mut carried: Vec<(String, toml::Value)> = Vec::new();
+        for (key, value) in existing {
+            let own = OWN_KEYS.contains(&key.as_str());
+            if !own || (key == "mcp_fs" && self.mcp_fs.is_default()) {
+                carried.push((key, value));
+            }
+        }
+        if carried.is_empty() {
+            return Ok(fresh);
+        }
+        let mut document: toml::Table = fresh.parse()?;
+        let mut kept = 0usize;
+        for (key, value) in carried {
+            if !document.contains_key(&key) {
+                document.insert(key, value);
+                kept += 1;
+            }
+        }
+        tracing::info!("{kept} operator table(s) of the existing agent.toml carried over");
+        Ok(toml::to_string_pretty(&document)?)
     }
 
     /// Windows: the agent runs as a LocalSystem service, whose profile
@@ -655,6 +735,22 @@ mod tests {
         assert!(AgentConfig::load(path.to_str().unwrap()).is_ok());
     }
 
+    /// VEZHA-208 S1c: the `[host_metrics]` table is read by `adapters::collectors::host_config`, not by this
+    /// struct: a file with it, good or bad, still loads here, so an optional table can never stop the agent.
+    #[test]
+    fn the_host_metrics_table_does_not_stop_agent_toml_from_loading() {
+        for table in [
+            "[host_metrics]\nextra = [\"psi_full\", \"hugepages\"]\n",
+            "[host_metrics]\nextra = \"psi_full\"\nbogus = [1, 2, 3]\n",
+            "[host_metrics]\nextra = [1, true, [2]]\n",
+            "host_metrics = 5\n",
+        ] {
+            let text = format!("{OLD_HTTPS}\n{table}");
+            let cfg = parse(&text);
+            assert_eq!(cfg.server_id, "srv-1", "{table}");
+        }
+    }
+
     #[test]
     fn the_flag_round_trips_through_the_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -671,5 +767,203 @@ mod tests {
             let back = AgentConfig::load(path.to_str().unwrap()).unwrap();
             assert_eq!(back.allow_insecure_transport, Some(flag));
         }
+    }
+
+    // ── VEZHA-208 S2 QA F-2 (fixed in S3): the rewrite keeps what the operator wrote ───────────
+
+    /// What an operator's `agent.toml` looks like after the S2 and S3 features were used.
+    const OPERATOR_FILE: &str = "\
+server_id = \"old-server\"
+endpoint = \"https://old.example\"
+ingress_endpoint = \"\"
+allow_insecure_transport = true
+custom_top_level_key = 7
+
+[collectors.cache]
+definition = \"redis\"
+enabled = true
+target = \"http://127.0.0.1:9121\"
+auth = { kind = \"bearer\", token_file = \"/etc/vezha/secrets/cache.token\" }
+
+[collectors.web]
+definition = \"nginx\"
+enabled = false
+target = \"http://127.0.0.1:9113\"
+
+[discovery]
+enabled = true
+interval_secs = 600
+
+[mcp_fs]
+enabled = true
+roots = [\"/srv/files\"]
+max_read_bytes = 4096
+max_list_entries = 50
+
+[future_feature]
+anything = [1, 2, 3]
+";
+
+    fn write(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
+        let path = dir.join("agent.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// BEFORE the fix the rewrite of `join` and `reconnect` was exactly `toml::to_string_pretty` of the new
+    /// config: this pins what that text lacks, so that the test below is not vacuous.
+    #[test]
+    fn the_plain_text_of_a_new_config_has_none_of_the_operators_tables() {
+        let plain =
+            toml::to_string_pretty(&AgentConfig::new_for_join("https://new.example")).unwrap();
+        let table: toml::Table = plain.parse().unwrap();
+        for key in [
+            "collectors",
+            "discovery",
+            "mcp_fs",
+            "future_feature",
+            "custom_top_level_key",
+        ] {
+            assert!(!table.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_rewrite_by_join_or_reconnect_keeps_the_collector_tables_the_discovery_table_and_mcp_fs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), OPERATOR_FILE);
+        // what `join` does: a new config from the endpoint, the identity of the new enrolment
+        let mut joined = AgentConfig::new_for_join("https://new.example");
+        joined.server_id = "new-server".to_string();
+        joined.allow_insecure_transport = Some(false);
+        joined.save_to(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let after: toml::Table = text.parse().unwrap();
+        let before: toml::Table = OPERATOR_FILE.parse().unwrap();
+        // every table of the operator is there, equal to what it was
+        for key in [
+            "collectors",
+            "discovery",
+            "mcp_fs",
+            "future_feature",
+            "custom_top_level_key",
+        ] {
+            assert_eq!(
+                after.get(key),
+                before.get(key),
+                "{key} after the rewrite:\n{text}"
+            );
+        }
+        // what the enrolment owns is the new enrolment's, nothing stale: the identity, the endpoint, and an
+        // opt-in the operator had made for the OLD endpoint is not carried (it was `true`)
+        assert_eq!(after["server_id"].as_str(), Some("new-server"));
+        assert_eq!(after["endpoint"].as_str(), Some("https://new.example"));
+        assert_eq!(after["allow_insecure_transport"].as_bool(), Some(false));
+        // the file is still one the agent loads, and the placement rule of the flag still holds
+        let back = AgentConfig::load(path.to_str().unwrap()).unwrap();
+        assert_eq!(back.server_id, "new-server");
+        assert_eq!(back.mcp_fs.roots, vec!["/srv/files".to_string()]);
+        assert!(!insecure_key_misplaced(&text), "{text}");
+        // and the file is still private and has no temporary file beside it
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_carried_tables_survive_a_second_rewrite_and_the_collector_loader_still_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), OPERATOR_FILE);
+        let cfg = AgentConfig::new_for_join("https://new.example");
+        cfg.save_to(&path).unwrap();
+        cfg.save_to(&path).unwrap();
+        let after: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        let before: toml::Table = OPERATOR_FILE.parse().unwrap();
+        assert_eq!(after.get("collectors"), before.get("collectors"));
+        assert_eq!(after.get("discovery"), before.get("discovery"));
+    }
+
+    /// A custom `[mcp_fs]` of the NEW config is the new config's: only the untouched default is "not written"
+    /// and left to the file.
+    #[test]
+    fn an_mcp_fs_the_new_config_sets_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), OPERATOR_FILE);
+        let mut cfg = AgentConfig::new_for_join("https://new.example");
+        cfg.mcp_fs.enabled = true;
+        cfg.mcp_fs.roots = vec!["/data".to_string()];
+        cfg.save_to(&path).unwrap();
+        let after: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(after["mcp_fs"]["roots"].as_array().unwrap().len(), 1);
+        assert_eq!(after["mcp_fs"]["roots"][0].as_str(), Some("/data"));
+        assert!(after.contains_key("collectors"));
+    }
+
+    /// The opt-in to plain http is the enrolment's: a config that does not set it (a legacy one) never inherits
+    /// the `true` an old file had for an old endpoint.
+    #[test]
+    fn a_stale_insecure_opt_in_is_never_carried_to_a_config_that_does_not_set_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), OPERATOR_FILE);
+        let mut cfg = AgentConfig::new_for_join("https://new.example");
+        cfg.allow_insecure_transport = None;
+        cfg.save_to(&path).unwrap();
+        let after: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(!after.contains_key("allow_insecure_transport"), "{after:?}");
+        assert!(after.contains_key("collectors"));
+    }
+
+    #[test]
+    fn with_no_usable_old_file_the_rewrite_is_the_plain_text_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AgentConfig::new_for_join("https://new.example");
+        let plain = toml::to_string_pretty(&cfg).unwrap();
+        // no file
+        let path = dir.path().join("agent.toml");
+        cfg.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plain);
+        // a file that is not TOML
+        write(dir.path(), "this is [not toml");
+        cfg.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plain);
+        // a file over the bound (1 MiB)
+        write(
+            dir.path(),
+            &format!(
+                "[collectors.x]\nenabled = true\n# {}\n",
+                "a".repeat(1024 * 1024)
+            ),
+        );
+        cfg.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), plain);
+        // a directory where the file should be is the writer's own error, as before
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(cfg.save_to(&path).is_err());
+    }
+
+    /// The keys the struct writes and the list of keys it owns are the same list: a field added to
+    /// `AgentConfig` without being added to `OWN_KEYS` would be carried over from an old file next to the new
+    /// value, so this test fails first.
+    #[test]
+    fn the_struct_and_its_list_of_own_keys_agree() {
+        let mut cfg = AgentConfig::new_for_join("https://x.example");
+        cfg.server_id = "s".into();
+        cfg.mcp_fs.enabled = true;
+        cfg.mcp_fs.roots = vec!["/r".into()];
+        cfg.allow_insecure_transport = Some(true);
+        let written: toml::Table = toml::to_string_pretty(&cfg).unwrap().parse().unwrap();
+        let mut keys: Vec<&str> = written.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut own: Vec<&str> = OWN_KEYS.to_vec();
+        own.sort_unstable();
+        assert_eq!(keys, own);
     }
 }

@@ -1,0 +1,105 @@
+# Built-in catalog definition (VEZHA-208 S3): HAProxy, through its own Prometheus endpoint.
+#
+# Source (public documentation): the HAProxy configuration manual, the `prometheus-exporter` service
+#   https://docs.haproxy.org/ (section "http-request use-service") and the list of exposed metrics in the
+#   HAProxy source tree's addons/promex/README (the metric names; it names the label `state` of the health
+#   checks and no other label). The labels `proxy`, `server`, `code` and the values of `state` are read from the
+#   exporter's source, addons/promex/service-prometheus.c, in the same tree.
+# The stats page's CSV is plain text, which engine v1 cannot read; HAProxy's built-in exporter serves the same
+# counters as Prometheus text, which this definition reads. It must be switched on in haproxy.cfg
+# (`http-request use-service prometheus-exporter if { path /metrics }` on a frontend).
+#
+# DATA ONLY: the address is the operator's [collectors.<id>] table (`definition = "haproxy"`). Series are per
+# proxy (and per server): raise `series_budget` in the table for a large configuration.
+
+schema = 1
+id = "haproxy"
+name = "HAProxy"
+category = "load balancer"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 300
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.frontend_sessions]
+unit = "sessions"
+expr = "haproxy_frontend_current_sessions"
+labels = ["proxy"]
+
+[metrics.frontend_requests_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "haproxy_frontend_http_requests_total"
+labels = ["proxy"]
+
+[metrics.frontend_bytes_in_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "haproxy_frontend_bytes_in_total"
+labels = ["proxy"]
+
+[metrics.frontend_bytes_out_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "haproxy_frontend_bytes_out_total"
+labels = ["proxy"]
+
+[metrics.backend_sessions]
+unit = "sessions"
+expr = "haproxy_backend_current_sessions"
+labels = ["proxy"]
+
+[metrics.backend_status]
+unit = "boolean"
+expr = "haproxy_backend_status"
+labels = ["proxy", "state"]
+description = "1 for the state the backend is in (one series per proxy and state, e.g. state UP or DOWN)."
+
+[metrics.backend_responses_per_s]
+unit = "responses/s"
+kind = "rate"
+expr = "haproxy_backend_http_responses_total"
+labels = ["proxy", "code"]
+
+[metrics.server_status]
+unit = "boolean"
+expr = "haproxy_server_status"
+labels = ["proxy", "server", "state"]
+description = "1 for the state the server is in (one series per proxy, server and state)."
+
+[metrics.server_check_failures_per_s]
+unit = "failures/s"
+kind = "rate"
+expr = "haproxy_server_check_failures_total"
+labels = ["proxy", "server"]
+
+[[hints.charts]]
+id = "frontend_sessions"
+title = "HAProxy frontend sessions"
+metrics = ["frontend_sessions"]
+unit = "sessions"
+style = "line"
+
+[[hints.charts]]
+id = "responses"
+title = "HAProxy backend responses"
+metrics = ["backend_responses_per_s"]
+unit = "responses/s"
+style = "stacked"
+
+[[hints.alerts]]
+id = "server_checks_failing"
+metric = "server_check_failures_per_s"
+op = "gt"
+threshold = 0
+for_secs = 300
+severity = "warning"
+summary = "HAProxy health checks of a server keep failing."
+
+[discovery]
+ports = [8404]
+processes = ["haproxy"]
+images = ["haproxy"]

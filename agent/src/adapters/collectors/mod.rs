@@ -13,17 +13,24 @@
 //! protocol counters, inodes, the host's own state), each with an interval, a timeout and a series
 //! budget (`spec.rs`), their rates measured on the clock they are given (`rate.rs`), and ONE table of
 //! descriptors of every host key (`descriptors.rs`) for the frontend's metric catalog.
-//! [`default_collectors`] is what a stream registers: the natives with the breadth right after the
+//! [`native_registry`] is what a stream registers: the natives with the breadth right after the
 //! five host collectors it extends. The natives themselves, and their output, are as S1 left them.
+//!
+//! VEZHA-208 S1c: the breadth is registered through [`host_cadenced`], which gives every KEY the cadence
+//! its row of `descriptors.rs` says (the CPU states and swapping every second, the rest every ten, 19
+//! low-value keys not at all until the operator's `[host_metrics] extra` names them: `host_config.rs`).
+//! The families are as S1b made them; the cadence and the selection are `cadence.rs`.
 
 use std::sync::Arc;
 
+use crate::adapters::config::FileConfigStore;
 use crate::adapters::scheduling::MonotonicClock;
 use crate::ports::clock::Clock;
 use crate::ports::collector::{Collector, Platform};
 use crate::ports::platform::PlatformProbe;
 use crate::ports::registry::CollectorRegistry;
 
+mod cadence;
 mod containers;
 mod cpu;
 mod cpu_detail;
@@ -31,6 +38,7 @@ mod descriptors;
 mod disk;
 mod disk_detail;
 mod filesystem;
+mod host_config;
 mod inodes;
 mod memory;
 mod memory_detail;
@@ -46,12 +54,14 @@ mod ssl;
 mod system;
 mod web;
 
+pub use cadence::Cadenced;
 pub use containers::ContainerCollector;
 pub use cpu::CpuCollector;
 pub use cpu_detail::CpuDetailCollector;
 pub use disk::DiskCollector;
 pub use disk_detail::DiskDetailCollector;
 pub use filesystem::FilesystemCollector;
+pub use host_config::HostMetricsConfig;
 pub use inodes::InodeCollector;
 pub use memory::MemoryCollector;
 pub use memory_detail::MemoryDetailCollector;
@@ -121,47 +131,105 @@ pub fn native(probe: Arc<dyn PlatformProbe>) -> Vec<Arc<dyn Collector>> {
     NativeSet::new(probe).collectors()
 }
 
-/// The host-metric breadth (VEZHA-208 S1b): the collectors that report what the five host collectors
-/// of S1 do not, over the same `PlatformProbe`. Four run every second (the CPU states and load, the
-/// memory breakdown and swap, the packet counters, the disk queues), three every ten (TCP states
-/// and the network's protocol counters, the inodes, the host's own state: sensors, pressure,
-/// uptime); all have a series budget (`spec.rs`). `clock` is what their rates are measured on.
+/// How one family of the breadth is built over a probe and a clock.
+type Make = fn(Arc<dyn PlatformProbe>, Arc<dyn Clock>) -> Arc<dyn Collector>;
+
+/// The seven families of the host-metric breadth (VEZHA-208 S1b) by id, in the order they run: what
+/// each reports from the same `PlatformProbe`, `clock` being what its rates are measured on. A family
+/// emits all of its keys on every run; WHEN each key is sent and which of them are (S1c) is
+/// `cadence.rs` over the classes of `descriptors.rs`.
+const FAMILIES: [(&str, Make); 7] = [
+    ("cpu_detail", |p, c| Arc::new(CpuDetailCollector::new(p, c))),
+    ("memory_detail", |p, c| {
+        Arc::new(MemoryDetailCollector::new(p, c))
+    }),
+    ("network_detail", |p, c| {
+        Arc::new(NetworkDetailCollector::new(p, c))
+    }),
+    ("disk_detail", |p, c| {
+        Arc::new(DiskDetailCollector::new(p, c))
+    }),
+    ("network_state", |p, c| {
+        Arc::new(NetworkStateCollector::new(p, c))
+    }),
+    ("inodes", |p, _| Arc::new(InodeCollector::new(p))),
+    ("system", |p, _| Arc::new(SystemCollector::new(p))),
+];
+
+/// The seven families as S1b registered them: every key on every run, the period of the family. Kept as the
+/// reference the cadenced collectors are tested against (a lane's output is the family's output cut to the
+/// keys of the lane); a stream registers [`host_cadenced`].
+#[cfg(test)]
 pub fn host_breadth(
     probe: Arc<dyn PlatformProbe>,
     clock: Arc<dyn Clock>,
 ) -> Vec<Arc<dyn Collector>> {
-    vec![
-        Arc::new(CpuDetailCollector::new(probe.clone(), clock.clone())),
-        Arc::new(MemoryDetailCollector::new(probe.clone(), clock.clone())),
-        Arc::new(NetworkDetailCollector::new(probe.clone(), clock.clone())),
-        Arc::new(DiskDetailCollector::new(probe.clone(), clock.clone())),
-        Arc::new(NetworkStateCollector::new(probe.clone(), clock)),
-        Arc::new(InodeCollector::new(probe.clone())),
-        Arc::new(SystemCollector::new(probe)),
-    ]
+    FAMILIES
+        .iter()
+        .map(|(_, make)| make(probe.clone(), clock.clone()))
+        .collect()
 }
 
-/// What a stream collects by default: the natives of S1, with the breadth of S1b right after the
-/// five host collectors it extends (so the system metrics stay first in the sample and the web
-/// points last, which is the order the backend's size cut relies on).
-pub fn default_collectors(
+/// The host-metric breadth of a stream (VEZHA-208 S1b, S1c): the seven families under their own ids,
+/// each with the cadence its keys have by default (`descriptors.rs`: the CPU states and swapping every
+/// second, the rest every ten) and the opt-in keys `config` switched on (`cadence.rs`).
+pub fn host_cadenced(
     probe: Arc<dyn PlatformProbe>,
     clock: Arc<dyn Clock>,
+    config: &HostMetricsConfig,
+) -> Vec<Arc<dyn Collector>> {
+    FAMILIES
+        .iter()
+        .map(|(id, make)| {
+            Arc::new(Cadenced::for_family(id, config, || {
+                make(probe.clone(), clock.clone())
+            })) as Arc<dyn Collector>
+        })
+        .collect()
+}
+
+/// What a stream collects: the natives of S1, with the breadth of S1b/S1c right after the five host
+/// collectors it extends (so the system metrics stay first in the sample and the web points last, which is
+/// the order the backend's size cut relies on).
+pub fn default_collectors_with(
+    probe: Arc<dyn PlatformProbe>,
+    clock: Arc<dyn Clock>,
+    config: &HostMetricsConfig,
 ) -> Vec<Arc<dyn Collector>> {
     let mut all = native(probe.clone());
     let at = all
         .iter()
         .position(|c| c.describe().id == "ssl")
         .unwrap_or(all.len());
-    all.splice(at..at, host_breadth(probe, clock));
+    all.splice(at..at, host_cadenced(probe, clock, config));
     all
 }
 
-/// A registry of this platform holding the default collectors (all switched off until a feature
-/// list or a direct call switches them on).
+/// [`default_collectors_with`] with no opt-in key switched on: what a host with no `[host_metrics]` table
+/// collects.
+#[cfg(test)]
+pub fn default_collectors(
+    probe: Arc<dyn PlatformProbe>,
+    clock: Arc<dyn Clock>,
+) -> Vec<Arc<dyn Collector>> {
+    default_collectors_with(probe, clock, &HostMetricsConfig::none())
+}
+
+/// A registry of this platform holding the default collectors (all switched off until a feature list or
+/// a direct call switches them on), with the opt-in host metrics the operator's `[host_metrics]` table
+/// names (`host_config.rs`: `agent.toml` and `conf.d/`, read now; a change takes effect with the next
+/// stream).
 pub fn native_registry(probe: Arc<dyn PlatformProbe>) -> Arc<CollectorRegistry> {
+    native_registry_with(probe, &host_config::load(&FileConfigStore))
+}
+
+/// [`native_registry`] with the choice of opt-in host metrics given.
+pub fn native_registry_with(
+    probe: Arc<dyn PlatformProbe>,
+    config: &HostMetricsConfig,
+) -> Arc<CollectorRegistry> {
     let registry = Arc::new(CollectorRegistry::new(Platform::current()));
-    for collector in default_collectors(probe, Arc::new(MonotonicClock::new())) {
+    for collector in default_collectors_with(probe, Arc::new(MonotonicClock::new()), config) {
         registry.register(collector);
     }
     registry

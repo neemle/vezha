@@ -36,6 +36,9 @@ describe('LoginComponent', () => {
     component = fixture.componentInstance;
   });
 
+  // Shared jsdom (isolate:false): the login-attempt log of the last test outlives this file.
+  afterEach(() => sessionStorage.clear());
+
   it('should create', () => {
     expect(component).toBeTruthy();
   });

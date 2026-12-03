@@ -1,0 +1,75 @@
+# Built-in catalog definition (VEZHA-208 S3): the Docker engine's own metrics endpoint.
+#
+# Source (public documentation): "Collect Docker metrics with Prometheus"
+#   https://docs.docker.com/engine/daemon/prometheus/
+# That page explains how to switch the endpoint on (`metrics-addr`) and does not list the `engine_daemon_*`
+# names. They are read from the engine's own source, the metrics registered by the daemon (namespace
+# `engine`, subsystem `daemon`: `container_states` with a `state` label, `health_checks`,
+# `health_checks_failed`, `events`)
+#   https://github.com/moby/moby/blob/master/daemon/internal/metrics/metrics.go
+# (read at the time of writing; the path inside the repository moves between releases).
+# The daemon serves Prometheus text on the address its `metrics-addr` setting names. This is the ENGINE's
+# counters (containers by state, health checks, events); the containers themselves (CPU, memory, I/O) are
+# already collected by the agent's native container collector. containerd's own endpoint is not in this
+# catalog (a later wave).
+#
+# DATA ONLY: the endpoint is the operator's [collectors.<id>] table (`definition = "docker"`).
+
+schema = 1
+id = "docker"
+name = "Docker engine"
+category = "containers"
+interval_secs = 15
+timeout_secs = 5
+series_budget = 20
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.containers_running]
+unit = "containers"
+expr = 'engine_daemon_container_states_containers{state="running"}'
+
+[metrics.containers_paused]
+unit = "containers"
+expr = 'engine_daemon_container_states_containers{state="paused"}'
+
+[metrics.containers_stopped]
+unit = "containers"
+expr = 'engine_daemon_container_states_containers{state="stopped"}'
+
+[metrics.health_checks_per_s]
+unit = "checks/s"
+kind = "rate"
+expr = "engine_daemon_health_checks_total"
+
+[metrics.health_checks_failed_per_s]
+unit = "checks/s"
+kind = "rate"
+expr = "engine_daemon_health_checks_failed_total"
+
+[metrics.events_per_s]
+unit = "events/s"
+kind = "rate"
+expr = "engine_daemon_events_total"
+
+[[hints.charts]]
+id = "containers"
+title = "Containers by state"
+metrics = ["containers_running", "containers_paused", "containers_stopped"]
+unit = "containers"
+style = "stacked"
+
+[[hints.alerts]]
+id = "health_checks_failing"
+metric = "health_checks_failed_per_s"
+op = "gt"
+threshold = 0
+for_secs = 300
+severity = "warning"
+summary = "Container health checks are failing."
+
+[discovery]
+ports = [9323]
+processes = ["dockerd"]

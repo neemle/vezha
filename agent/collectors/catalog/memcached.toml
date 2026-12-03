@@ -1,0 +1,111 @@
+# Built-in catalog definition (VEZHA-208 S3): memcached, through the memcached exporter.
+#
+# Source (public documentation): the memcached protocol's `stats` reference
+#   https://github.com/memcached/memcached/blob/master/doc/protocol.txt
+# and the metric names of the Prometheus memcached exporter
+#   https://github.com/prometheus/memcached_exporter
+# The exporter's README lists no metric; the names below are the ones its source registers
+#   https://github.com/prometheus/memcached_exporter/blob/master/pkg/exporter/exporter.go
+# (`memcached_commands_total` with the labels `command` and `status`, here `get` with `hit` and `miss`).
+#
+# DATA ONLY: the exporter's address is the operator's [collectors.<id>] table (`definition = "memcached"`).
+
+schema = 1
+id = "memcached"
+name = "memcached (through the memcached exporter)"
+category = "cache"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 30
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.exporter_up]
+unit = "boolean"
+expr = "memcached_up"
+description = "1 when the exporter could reach memcached."
+
+[metrics.connections_current]
+unit = "connections"
+expr = "memcached_current_connections"
+
+[metrics.connections_max]
+unit = "connections"
+expr = "memcached_max_connections"
+
+[metrics.connections_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "memcached_connections_total"
+
+[metrics.items]
+unit = "items"
+expr = "memcached_current_items"
+
+[metrics.bytes_used]
+unit = "bytes"
+expr = "memcached_current_bytes"
+
+[metrics.bytes_limit]
+unit = "bytes"
+expr = "memcached_limit_bytes"
+
+[metrics.evictions_per_s]
+unit = "items/s"
+kind = "rate"
+expr = "memcached_items_evicted_total"
+
+[metrics.gets_hit_per_s]
+unit = "gets/s"
+kind = "rate"
+expr = 'memcached_commands_total{command="get",status="hit"}'
+
+[metrics.gets_miss_per_s]
+unit = "gets/s"
+kind = "rate"
+expr = 'memcached_commands_total{command="get",status="miss"}'
+
+[metrics.read_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "memcached_read_bytes_total"
+
+[metrics.written_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "memcached_written_bytes_total"
+
+[metrics.uptime_seconds]
+unit = "s"
+expr = "memcached_uptime_seconds"
+
+[[hints.charts]]
+id = "hits"
+title = "memcached gets"
+metrics = ["gets_hit_per_s", "gets_miss_per_s"]
+unit = "gets/s"
+style = "stacked"
+
+[[hints.charts]]
+id = "memory"
+title = "memcached memory"
+metrics = ["bytes_used", "bytes_limit"]
+unit = "bytes"
+style = "line"
+
+[[hints.alerts]]
+id = "memcached_down"
+metric = "exporter_up"
+op = "lt"
+threshold = 1
+for_secs = 60
+severity = "critical"
+summary = "The exporter cannot reach memcached."
+
+[discovery]
+ports = [11211]
+exporter_ports = [9150]
+processes = ["memcached"]
+images = ["memcached"]

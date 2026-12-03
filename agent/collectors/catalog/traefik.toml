@@ -1,0 +1,69 @@
+# Built-in catalog definition (VEZHA-208 S3): the Traefik proxy, through its own Prometheus endpoint.
+#
+# Source (public documentation): Traefik's metrics, the Prometheus provider
+#   https://doc.traefik.io/traefik/v3.0/observability/metrics/overview/
+# (Traefik v3 names the open-connections gauge `traefik_open_connections`, with the labels `entrypoint` and
+# `protocol`; v2's `traefik_entrypoint_open_connections` is not read.)
+# Traefik serves Prometheus text on an entry point of its own (the documentation's example uses `:8082`), with
+# `metrics.prometheus` switched on in its static configuration.
+#
+# DATA ONLY: the address is the operator's [collectors.<id>] table (`definition = "traefik"`). The series are
+# per entry point, status code and service: raise `series_budget` in the table for a large setup.
+
+schema = 1
+id = "traefik"
+name = "Traefik"
+category = "load balancer"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 200
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.requests_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "traefik_entrypoint_requests_total"
+labels = ["entrypoint", "code"]
+
+[metrics.open_connections]
+unit = "connections"
+expr = "traefik_open_connections"
+labels = ["entrypoint", "protocol"]
+
+[metrics.service_requests_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "traefik_service_requests_total"
+labels = ["service", "code"]
+
+[metrics.config_reloads_per_s]
+unit = "reloads/s"
+kind = "rate"
+expr = "traefik_config_reloads_total"
+
+[metrics.config_last_reload_success]
+unit = "s"
+expr = "traefik_config_last_reload_success"
+description = "Unix time of the last successful configuration reload."
+
+[[hints.charts]]
+id = "requests"
+title = "Traefik requests by status"
+metrics = ["requests_per_s"]
+unit = "requests/s"
+style = "stacked"
+
+[[hints.charts]]
+id = "connections"
+title = "Traefik open connections"
+metrics = ["open_connections"]
+unit = "connections"
+style = "line"
+
+[discovery]
+ports = [8082]
+processes = ["traefik"]
+images = ["traefik"]

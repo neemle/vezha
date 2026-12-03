@@ -22,6 +22,20 @@ pub trait ConfigStore: Send + Sync {
     fn collector_definitions_dir(&self) -> PathBuf {
         sibling(&self.config_path(), "collectors")
     }
+
+    /// (S3) Where signed definition packs live: `packs/` under the agent's data directory (state the
+    /// agent keeps, not configuration the operator edits). `active.vpack` is the installed pack,
+    /// `state.toml` the highest pack version this agent has accepted, `incoming/` where a pack file is
+    /// dropped to be installed.
+    fn pack_dir(&self) -> PathBuf {
+        self.data_dir().join("packs")
+    }
+
+    /// (S3) The file the local discovery writes its suggestions to, `suggestions.toml` next to
+    /// `agent.toml`. The agent never reads it back.
+    fn suggestions_path(&self) -> PathBuf {
+        sibling(&self.config_path(), "suggestions.toml")
+    }
 }
 
 /// `name` in the directory of `file`.

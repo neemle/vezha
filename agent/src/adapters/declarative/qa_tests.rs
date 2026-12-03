@@ -953,10 +953,10 @@ fn qa_the_toml_bombs_do_not_overflow_the_stack_or_take_long() {
 #[test]
 fn qa_a_mutation_corpus_of_the_definitions_never_panics_and_stays_in_bounds() {
     let seeds: Vec<&str> = vec![
-        include_str!("../../../collectors/examples/prometheus.toml"),
-        include_str!("../../../collectors/examples/nginx.toml"),
-        include_str!("../../../collectors/examples/probe_http.toml"),
-        include_str!("../../../collectors/examples/probe_tcp.toml"),
+        include_str!("../../../collectors/catalog/prometheus.toml"),
+        include_str!("../../../collectors/catalog/nginx.toml"),
+        include_str!("../../../collectors/catalog/probe_http.toml"),
+        include_str!("../../../collectors/catalog/probe_tcp.toml"),
         SCRAPE_DEF,
         JSON_DEF,
         STATSD_DEF,

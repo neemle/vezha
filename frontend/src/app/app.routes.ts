@@ -327,6 +327,22 @@ export const routes: Routes = [
     data: { breadcrumb: 'Notifications' },
   },
   {
+    // VEZHA-208 S7c: the notification channels OF A CLUSTER (Slack, Teams, PagerDuty, ...). The
+    // per-user email / Telegram page stays at `notifications` above.
+    path: 'clusters/:clusterId/notification-channels',
+    canActivate: [authGuard],
+    loadComponent: () =>
+      import('./features/notification-channels/notification-channels.component').then(
+        (m) => m.NotificationChannelsComponent,
+      ),
+    data: {
+      breadcrumb: 'Notification Channels',
+      parents: [
+        { label: 'Clusters', path: '/clusters' },
+      ],
+    },
+  },
+  {
     path: 'clusters/:id/audit',
     canActivate: [authGuard],
     loadComponent: () =>

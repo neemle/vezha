@@ -395,10 +395,23 @@ pub fn resolve(
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Some(vec![SocketAddr::new(ip, port)]);
     }
-    if in_flight.fetch_add(1, Ordering::AcqRel) >= MAX_LOOKUPS_IN_FLIGHT {
+    // A slot is WAITED for, up to the lookup's own timeout (VEZHA-208 S3 QA F-9): `check_all` starts up to
+    // `MAX_PARALLEL` (16) targets at once, so a refusal at the first full counter made the fifth to the
+    // sixteenth name of one collector "not resolve" for as long as the first four took (milliseconds), and
+    // `probe_dns`' `no_resolution` alert fired for names that resolve. A stuck resolver still holds its
+    // slots (the lookups are abandoned, not cancelled), so a waiter gives up at its deadline.
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if in_flight.fetch_add(1, Ordering::AcqRel) < MAX_LOOKUPS_IN_FLIGHT {
+            break;
+        }
         in_flight.fetch_sub(1, Ordering::AcqRel);
-        return None;
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
+    let timeout = deadline.saturating_duration_since(std::time::Instant::now());
     let (tx, rx) = mpsc::channel();
     let host = host.to_string();
     let counter = Arc::clone(in_flight);

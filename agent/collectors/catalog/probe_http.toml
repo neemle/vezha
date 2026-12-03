@@ -1,4 +1,8 @@
-# Example collector definition (VEZHA-208 S2, engine v1): an HTTP check of a list of addresses.
+# Built-in catalog definition (VEZHA-208 S3; first written as an example in S2): an HTTP check of a list
+# of addresses.
+#
+# Source (public documentation): HTTP semantics, RFC 9110 (status codes)
+#   https://www.rfc-editor.org/rfc/rfc9110#name-status-codes
 #
 # An HTTP GET of each target, with the expectation of the target (the status codes that count as up,
 # an optional pattern the body must match). The targets, with their names and expectations, are in the
@@ -9,8 +13,7 @@
 # the 3xx is the answer. Budget: at least (number of targets) x (number of metrics) points, here 3 per
 # target; raise `series_budget` in the table for more than 33 targets.
 #
-# Copy this file to <config dir>/collectors/probe_http.toml; nothing runs until a table with
-# `enabled = true` names it. (A TCP-connect variant is probe_tcp.toml.)
+# Nothing runs until a table with `enabled = true` names it. (A TCP-connect variant is probe_tcp.toml.)
 
 schema = 1
 id = "probe_http"                       # the keys are app.probe_http.<metric>
@@ -32,6 +35,7 @@ description = "1 when the target answered as the operator expects."
 [metrics.response_ms]
 unit = "ms"
 expr = "latency_ms"                     # only when the target answered
+description = "Milliseconds until the response headers arrived, or until the end of the body when the target has an expect_body pattern (the body is read only then)."
 
 [metrics.status_code]
 expr = "status_code"

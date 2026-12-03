@@ -46,6 +46,9 @@ describe('HeaderComponent', () => {
   afterEach(() => {
     lightLink.remove();
     darkLink.remove();
+    // Shared jsdom (isolate:false): the stored choice and the theme ThemeService wrote onto <html> outlive this file.
+    localStorage.clear();
+    document.documentElement.removeAttribute('data-theme');
   });
 
   it('should create', () => {
