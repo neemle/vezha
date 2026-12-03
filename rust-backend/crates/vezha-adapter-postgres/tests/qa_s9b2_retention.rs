@@ -10,7 +10,9 @@ use common::qa_s9b::{Setup, chan, count, id};
 use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
 use uuid::Uuid;
 use vezha_application::testing::{POLICY_T0, PolicyFixture};
-use vezha_application::{Backoff, PolicyEvaluator, Pruned, SaveOutcome, TickSummary};
+use vezha_application::{
+    Backoff, NotificationPolicyRepo, PolicyEvaluator, Pruned, SaveOutcome, TickSummary,
+};
 use vezha_domain::notification_policy::{PolicySet, Route};
 
 const DAY: i64 = 86_400;
@@ -356,6 +358,63 @@ async fn two_evaluators_on_a_backlog(s: &Setup, rows: i64, round: usize) {
         took.is_some(),
         "{said}: still there after two more full ticks"
     );
+}
+
+/// S9b-3 (S9b-2 QA F-12): a prune skips the rows another prune holds and takes the NEXT ones, at once. Another
+/// connection holds (open transaction, `FOR UPDATE`) the oldest 5 000 decisions and the oldest 5 000 notices; a
+/// prune of batches of 5 000 must answer without waiting for them, remove the 5 000 after each and say there may be
+/// more. A plain `FOR UPDATE` would wait for the holder (and end in the lock timeout), a select with no lock would
+/// take the held rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_prune_skips_the_rows_another_call_holds_and_takes_the_next_ones_without_waiting() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    seed_spread(&s, s.cluster, 12_000).await;
+    let mut holder = hold_the_oldest_5000_of_each_kind(&s).await;
+    let store = policy_store(&s.db, 2);
+    let asked = store.prune(s.cluster, i64::MAX, i64::MAX, 5_000);
+    let batch = tokio::time::timeout(std::time::Duration::from_secs(60), asked)
+        .await
+        .expect("the prune waited for the rows another call holds")
+        .unwrap();
+    let removed = (batch.removed.decisions, batch.removed.outbox, batch.more);
+    assert_eq!(removed, (5_000, 5_000, true), "the next 5 000 of each kind");
+    the_held_rows_stayed(&s).await;
+    holder.batch_execute("COMMIT").await.unwrap();
+    let after = store
+        .prune(s.cluster, i64::MAX, i64::MAX, 5_000)
+        .await
+        .unwrap();
+    let again = (after.removed.decisions, after.removed.outbox, after.more);
+    assert_eq!(again, (5_000, 5_000, true), "the rows that were held");
+}
+
+/// A connection with an open transaction that holds the oldest 5 000 decisions and the oldest 5 000 sent notices.
+async fn hold_the_oldest_5000_of_each_kind(s: &Setup) -> AsyncPgConnection {
+    let mut holder = s.db.connection().await;
+    let (log, outbox) = ("notification_policy_log", "notification_policy_outbox");
+    let c = s.cluster;
+    holder
+        .batch_execute(&format!(
+            "BEGIN; \
+             SELECT id FROM {log} WHERE cluster_id = '{c}' ORDER BY logged_at, id LIMIT 5000 FOR UPDATE; \
+             SELECT id FROM {outbox} WHERE cluster_id = '{c}' ORDER BY sent_at, id LIMIT 5000 FOR UPDATE"
+        ))
+        .await
+        .unwrap();
+    holder
+}
+
+async fn the_held_rows_stayed(s: &Setup) {
+    let log = "SELECT min(logged_at) FROM notification_policy_log";
+    let sent = "SELECT min(sent_at) FROM notification_policy_outbox";
+    assert_eq!(count(&s.db, log).await, OLD + 1, "the held rows stayed");
+    assert_eq!(count(&s.db, sent).await, OLD + 1, "the held notices stayed");
+    let left = "SELECT count(*) FROM notification_policy_log";
+    assert_eq!(count(&s.db, left).await, 7_000);
+    let kept = "SELECT count(*) FROM notification_policy_outbox";
+    assert_eq!(count(&s.db, kept).await, 7_000);
 }
 
 /// `rows` decisions and `rows` sent notices for `cluster`, every one with a time of its own (`OLD + 1 ..= OLD + rows`).

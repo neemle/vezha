@@ -18,6 +18,11 @@
 //!   same snapshot as the rows (S9b QA F-3), so a policy saved meanwhile is a conflict and the decision is made again;
 //! * the keys and the labels of an event are cleaned before anything reads them (a NUL, a very long dimension: S9b QA
 //!   F-5, `vezha_domain::notification_policy::clean_event`), so the decisions name the cleaned keys;
+//! * the retention pass of a full tick is judged by the rows each batch SELECTED (two evaluators that prune one cluster
+//!   at once take different rows: S9b-2 QA F-12), a retention that keeps failing is asked again after 5 minutes, then
+//!   10, and so on up to a day, and [`TickSummary::retention_errors`] carries the failed passes (the first 16 of a
+//!   pass) as bounded text, the first of a streak ([`RetentionFailure::starts_a_streak`]) being the one line a caller
+//!   logs (S9b-3: F-16, F-17);
 //! * [`RulePolicy`] says how an alert's rule is judged: `Routed` under the cluster's stored policy, or the legacy
 //!   cooldown of the rule (what the evaluator does today), whose state lives beside the routed one and is never mixed
 //!   with it.

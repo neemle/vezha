@@ -37,7 +37,7 @@ fn nul_in_route(id_of_route: u128) -> Vec<PolicyIssue> {
 #[test]
 fn a_sound_policy_with_every_text_set_is_clean() {
     let issues = issues_after(|p| {
-        p.routes[0].name = "pager \u{FFFD} é 中 \u{1F4A5} \u{1}".to_string();
+        p.routes[0].name = "pager \u{FFFD} \u{e9} \u{4e2d} \u{1F4A5} \u{1}".to_string();
         p.routes[0].scope = scoped(vec![matcher("team", LabelOp::Eq("a b".to_string()))]);
         p.silences[0].comment = "maintenance\nwindow".to_string();
     });

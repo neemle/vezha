@@ -849,9 +849,28 @@ pub(super) async fn a_failing_retention_backs_off_and_a_clean_pass_resets_it(
         full = slice_of(repo, cluster, full_request(at)).await;
         assert!(full.full, "failure {failures}: the retry is a full tick");
         assert_eq!(full.retention_failures, failures);
+        the_slice_with_the_policy_carries_the_streak(repo, cluster, at, failures).await;
     }
     a_commit_that_is_no_full_tick_keeps_the_streak_and_a_clean_pass_resets_it(repo, cluster, at)
         .await;
+}
+
+/// The slice that also carries the policy (the evaluator's tick asks for it) carries the streak as well.
+async fn the_slice_with_the_policy_carries_the_streak(
+    repo: Repo<'_>,
+    cluster: Uuid,
+    at: Secs,
+    failures: u32,
+) {
+    let with_policy = crate::policy_repo::SliceRequest {
+        policy: true,
+        ..full_request(at)
+    };
+    let carried = slice_of(repo, cluster, with_policy).await;
+    assert_eq!(
+        carried.retention_failures, failures,
+        "the streak rides with the policy"
+    );
 }
 
 /// The cluster is due `wait` seconds after `at` and not one second before.

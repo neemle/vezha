@@ -254,7 +254,7 @@ fn the_first_failure_of_a_standalone_prune_is_the_first_of_a_streak() {
 #[test]
 fn the_text_of_a_failure_is_bounded_and_holds_no_control_character() {
     let long = RepoError::Internal("line one\n\tline two\r\u{0}\u{7f} ".repeat(60));
-    let wide = RepoError::Internal("é中\u{1F4A5}".repeat(200));
+    let wide = RepoError::Internal("\u{e9}\u{4e2d}\u{1F4A5}".repeat(200));
     let cases = [(long, true), (wide, false), (RepoError::Timeout, false)];
     for (error, text_has_controls) in cases {
         let w = world(0);
