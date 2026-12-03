@@ -298,6 +298,7 @@ describe('the cost model of a catalog pattern (QA3-1)', () => {
         if (ms > slowest.ms) slowest = { source, ms };
         if (ms >= best.ms) best = { parts, ms, source };
       }
+      console.info(`hill-climb: ${candidates} candidates, ${accepted} accepted, ${refusedByCost} refused by the cost model, ${refusedByShape} refused by shape, slowest accepted ${slowest.ms.toFixed(2)} ms (${slowest.source}), ${Math.round(performance.now() - started)} ms of search`);
       // the climb found accepted patterns, and refused many only for their cost (it went where the old grammar let seconds through)
       expect(accepted, 'accepted candidates').toBeGreaterThan(150);
       expect(refusedByCost, 'candidates refused by the cost model alone').toBeGreaterThan(150);
