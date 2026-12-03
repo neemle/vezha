@@ -1,9 +1,7 @@
-//! VEZHA-208 S9b QA: facts about the adapter that need a real database and are not about contention: the policy that
-//! is saved between two reads of one evaluation, the retention backlog, hostile text, the isolation of clusters, the
-//! cost of a commit in a large cluster, the locks of the migration. Database tier.
-//!
-//! The tests that reproduce a DEFECT (`QA_S9B_DEFECTS=1`) print what they found either way and assert the behaviour
-//! the documentation promises only when that variable is set.
+//! VEZHA-208 S9b QA and S9b-2: facts about the adapter that need a real database and are not about contention: the
+//! policy that is saved around the read of the rows of one evaluation (F-3), the retention backlog (F-2), hostile text
+//! (F-5), the isolation of clusters, the cost of a commit in a large cluster (F-8), the locks of the migration.
+//! Database tier. Since S9b-2 the tests that reproduced the open defects assert what the documentation promises.
 mod common;
 
 use std::collections::BTreeMap;
@@ -13,28 +11,62 @@ use async_trait::async_trait;
 use common::NEEDS_DATABASE;
 use common::favorites_db::{FavoritesDb, baseline_schema_sql, url_for_database};
 use common::policy_db::{alert_row, policy_store, world};
-use common::qa_s9b::{Setup, akey, breach, chan, count, defects_wanted, id};
+use common::qa_s9b::{Setup, akey, alert_rows, breach, chan, count, id};
 use diesel::QueryableByName;
 use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use uuid::Uuid;
+use vezha_application::SaveOutcome;
 use vezha_application::testing::{POLICY_T0, PolicyFixture};
+use vezha_application::{Backoff, PolicyError, PolicyEvaluator, Pruned, RepoError, RulePolicy};
 use vezha_application::{CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry};
-use vezha_application::{PolicyError, PolicyEvaluator, Pruned, RepoError, RulePolicy, SaveOutcome};
 use vezha_application::{RowWrite, SliceRequest, StateChange, StateSlice, StoredPolicy};
 use vezha_domain::notification_policy::{Alert, AlertKey, Decision, Event, HeldClear, Notified};
 use vezha_domain::notification_policy::{PolicySet, Route};
 use vezha_domain::notification_policy::{Scope, Secs, Severity, Silence};
 
-/// An evaluator that saves `policy` at `version` between its read of the policy and its read of the rows.
+const RUNBOOK_SQL: &str = include_str!("../sql/notification-policy-s9b2-up-concurrently.sql");
+
+/// A store that saves a policy right BEFORE the evaluator's read of the rows (`before_slice`) or right AFTER it
+/// (`after_slice`), and counts the reads of the policy by itself (the evaluator makes none: the policy comes with the
+/// rows).
 struct RaceRepo {
     inner: Arc<dyn NotificationPolicyRepo>,
     before_slice: tokio::sync::Mutex<Option<(PolicySet, i64)>>,
+    after_slice: tokio::sync::Mutex<Option<(PolicySet, i64)>>,
+    policy_reads: std::sync::atomic::AtomicUsize,
+}
+
+impl RaceRepo {
+    fn over(inner: Arc<dyn NotificationPolicyRepo>) -> Self {
+        let hook = || tokio::sync::Mutex::new(None);
+        RaceRepo {
+            inner,
+            before_slice: hook(),
+            after_slice: hook(),
+            policy_reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    async fn run(
+        hook: &tokio::sync::Mutex<Option<(PolicySet, i64)>>,
+        inner: &Arc<dyn NotificationPolicyRepo>,
+        cluster: Uuid,
+        now: Secs,
+    ) -> Result<(), RepoError> {
+        let taken = hook.lock().await.take();
+        if let Some((policy, version)) = taken {
+            inner.save_policy(cluster, &policy, version, now).await?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl NotificationPolicyRepo for RaceRepo {
     async fn load_policy(&self, cluster: Uuid) -> Result<StoredPolicy, RepoError> {
+        self.policy_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.load_policy(cluster).await
     }
     async fn save_policy(
@@ -51,13 +83,10 @@ impl NotificationPolicyRepo for RaceRepo {
         cluster: Uuid,
         request: &SliceRequest,
     ) -> Result<StateSlice, RepoError> {
-        let hook = self.before_slice.lock().await.take();
-        if let Some((policy, version)) = hook {
-            self.inner
-                .save_policy(cluster, &policy, version, request.now)
-                .await?;
-        }
-        self.inner.load_slice(cluster, request).await
+        Self::run(&self.before_slice, &self.inner, cluster, request.now).await?;
+        let slice = self.inner.load_slice(cluster, request).await?;
+        Self::run(&self.after_slice, &self.inner, cluster, request.now).await?;
+        Ok(slice)
     }
     async fn commit(&self, cluster: Uuid, change: StateChange) -> Result<CommitOutcome, RepoError> {
         self.inner.commit(cluster, change).await
@@ -98,18 +127,30 @@ fn silence_all(at: Secs) -> Silence {
     }
 }
 
-/// An alert opens while a silence is saved between the evaluator's read of the policy and its read of the rows; the
-/// notices that went out and the stored policy afterwards.
-async fn open_during_a_save(s: &Setup) -> (usize, StoredPolicy) {
+/// Where the silence is saved, relative to the evaluator's read of the rows (and the policy that comes with them).
+#[derive(Clone, Copy, Debug)]
+enum Moment {
+    BeforeTheRead,
+    AfterTheRead,
+    Never,
+}
+
+/// What an alert that opens while a silence is saved at `moment` did: the notices that went out, the stored policy
+/// afterwards and the number of reads of the policy by itself.
+async fn open_during_a_save(s: &Setup, moment: Moment) -> (usize, StoredPolicy, usize) {
     let store: Arc<dyn NotificationPolicyRepo> = policy_store(&s.db, 4);
     let mut silenced = store.load_policy(s.cluster).await.unwrap().policy;
     silenced.silences.push(silence_all(POLICY_T0));
-    let hook = tokio::sync::Mutex::new(Some((silenced, 1)));
-    let racing = Arc::new(RaceRepo {
-        inner: store.clone(),
-        before_slice: hook,
-    });
-    let eval = PolicyEvaluator::new(racing, s.clock.clone());
+    let racing = Arc::new(RaceRepo::over(store.clone()));
+    let hook = match moment {
+        Moment::BeforeTheRead => Some(&racing.before_slice),
+        Moment::AfterTheRead => Some(&racing.after_slice),
+        Moment::Never => None,
+    };
+    if let Some(hook) = hook {
+        *hook.lock().await = Some((silenced, 1));
+    }
+    let eval = PolicyEvaluator::new(racing.clone(), s.clock.clone(), Backoff::none());
     let event = breach(&akey(s.cluster, 1));
     let done = eval
         .on_event(s.cluster, &RulePolicy::Routed, event)
@@ -120,38 +161,66 @@ async fn open_during_a_save(s: &Setup) -> (usize, StoredPolicy) {
         .iter()
         .filter(|d| matches!(d, Decision::Send(_)))
         .count();
-    (sent, store.load_policy(s.cluster).await.unwrap())
+    let reads = racing
+        .policy_reads
+        .load(std::sync::atomic::Ordering::SeqCst);
+    (sent, store.load_policy(s.cluster).await.unwrap(), reads)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_policy_saved_between_the_policy_read_and_the_slice_read_is_not_applied_to_the_decision()
-{
+async fn a_policy_saved_before_the_rows_are_read_is_the_policy_of_the_decision() {
     let _ = NEEDS_DATABASE;
     let s = Setup::with_route(4, Route::new(id(1000), vec![chan(1)])).await;
-    let (sent, stored) = open_during_a_save(&s).await;
-    let silences = stored.policy.silences.len();
-    eprintln!(
-        "POLICY RACE: stored version {} holds {silences} silence(s); the evaluation sent {sent} notice(s)",
-        stored.version
+    let (sent, stored, reads) = open_during_a_save(&s, Moment::BeforeTheRead).await;
+    assert_eq!(stored.policy.silences.len(), 1, "the silence was saved");
+    assert_eq!(stored.version, 2);
+    assert_eq!(
+        sent, 0,
+        "a page went out inside a silence saved before the alert opened"
     );
-    if defects_wanted() {
-        assert_eq!(
-            sent, 0,
-            "a page went out inside a silence that was saved before the alert opened"
-        );
-    }
+    assert_eq!(
+        reads, 0,
+        "the policy comes with the rows, not by a read of its own"
+    );
 }
 
-async fn expired_rows(s: &Setup, old: i64) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_policy_saved_after_the_rows_were_read_makes_the_commit_a_conflict_and_nothing_pages() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, Route::new(id(1000), vec![chan(1)])).await;
+    let (sent, stored, reads) = open_during_a_save(&s, Moment::AfterTheRead).await;
+    assert_eq!(stored.policy.silences.len(), 1);
+    assert_eq!(sent, 0, "the decision under the old policy was committed");
+    assert_eq!(reads, 0);
+    let pending = count(&s.db, "SELECT count(*) FROM notification_policy_outbox").await;
+    assert_eq!(pending, 0, "no notice in the outbox either");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn without_a_policy_saved_around_the_read_the_same_alert_pages() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, Route::new(id(1000), vec![chan(1)])).await;
+    let (sent, stored, _) = open_during_a_save(&s, Moment::Never).await;
+    assert_eq!(
+        (sent, stored.policy.silences.len()),
+        (1, 0),
+        "the control of the two tests above"
+    );
+}
+
+/// `rows` decisions logged and `rows` notices sent, all at `at`; the outbox rows take the state versions after `base`.
+async fn rows_at(s: &Setup, rows: i64, at: i64, base: i64) {
     let mut conn = s.db.connection().await;
-    let (cluster, rows) = (s.cluster, 12_000);
+    let cluster = s.cluster;
     let log = "INSERT INTO notification_policy_log (cluster_id, logged_at, word, alert, decision)";
     let outbox = "INSERT INTO notification_policy_outbox \
                   (cluster_id, state_version, ordinal, identity, notice, created_at, sent_at)";
     conn.batch_execute(&format!(
-        "{log} SELECT '{cluster}', {old} + g, 'opened', 'x', '{{}}'::jsonb FROM generate_series(1, {rows}) g; \
-         {outbox} SELECT '{cluster}', 1000 + g, 0, 'i' || g, '{{}}'::jsonb, {old} + g, {old} + g \
+        "{log} SELECT '{cluster}', {at}, 'opened', 'x', '{{}}'::jsonb FROM generate_series(1, {rows}) g; \
+         {outbox} SELECT '{cluster}', {base} + g, 0, 'i{base}-' || g, '{{}}'::jsonb, {at}, {at} \
          FROM generate_series(1, {rows}) g;"
     ))
     .await
@@ -160,36 +229,105 @@ async fn expired_rows(s: &Setup, old: i64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_decision_log_older_than_its_retention_is_removed_by_the_daily_tick_even_when_it_is_large()
- {
+async fn twelve_thousand_expired_rows_of_each_kind_are_gone_after_the_first_daily_full_tick() {
     let _ = NEEDS_DATABASE;
     let s = Setup::with_route(4, Route::new(id(1000), vec![chan(1)])).await;
-    expired_rows(&s, POLICY_T0 - 40 * 86_400).await;
-    let mut left = Vec::new();
+    rows_at(&s, 12_000, POLICY_T0 - 40 * 86_400, 1_000).await;
     for day in 1..=3i64 {
         s.clock.advance_seconds(86_400 + 1);
-        s.eval.tick_due(10).await.unwrap();
-        left.push((day, expired_left(&s, day).await));
+        let summary = s.eval.tick_due(10).await.unwrap();
+        assert_eq!(summary.retention_failed, 0);
+        assert_eq!(expired_left(&s, day).await, (0, 0), "day {day}");
+        if day == 1 {
+            assert_eq!(summary.pruned.decisions, 12_000);
+            assert_eq!(summary.pruned.outbox, 12_000);
+        }
     }
-    eprintln!(
-        "PRUNE BACKLOG: 12 000 expired of each kind; after each daily full tick (day, (log, sent)): {left:?}"
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_backlog_beyond_the_budget_of_a_tick_is_finished_by_the_passes_five_minutes_apart() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, Route::new(id(1000), vec![chan(1)])).await;
+    rows_at(&s, 130_000, POLICY_T0 - 40 * 86_400, 1_000).await;
+    s.clock.advance_seconds(86_400 + 1);
+    s.eval.tick_due(10).await.unwrap();
+    assert_eq!(
+        expired_left(&s, 1).await,
+        (80_000, 80_000),
+        "50 000 of each kind per tick"
     );
-    if defects_wanted() {
-        assert_eq!(
-            left[0].1,
-            (0, 0),
-            "the first daily tick leaves expired rows behind"
+    s.clock.advance_seconds(299);
+    assert_eq!(
+        s.eval.tick_due(10).await.unwrap().ticked,
+        0,
+        "not before five minutes"
+    );
+    s.clock.advance_seconds(1);
+    s.eval.tick_due(10).await.unwrap();
+    assert_eq!(expired_left(&s, 1).await, (30_000, 30_000));
+    the_last_pass_finishes_and_the_next_full_tick_is_a_day_away(&s).await;
+}
+
+async fn the_last_pass_finishes_and_the_next_full_tick_is_a_day_away(s: &Setup) {
+    s.clock.advance_seconds(300);
+    let last = s.eval.tick_due(10).await.unwrap();
+    assert_eq!((last.retention_failed, last.retention_unfinished), (0, 0));
+    assert_eq!(expired_left(s, 1).await, (0, 0), "caught up in three ticks");
+    s.clock.advance_seconds(300);
+    assert_eq!(
+        s.eval.tick_due(10).await.unwrap().ticked,
+        0,
+        "and a day to the next full tick"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_cluster_that_logs_more_than_five_thousand_decisions_a_day_does_not_grow_without_bound() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, Route::new(id(1000), vec![chan(1)])).await;
+    let (per_day, mut now, mut most) = (6_000, POLICY_T0, (0, 0));
+    for day in 0..40i64 {
+        rows_at(&s, per_day, now, 1_000 + day * per_day).await;
+        s.clock.advance_seconds(86_401);
+        now += 86_401;
+        s.eval.tick_due(10).await.unwrap();
+        let (expired, sent) = (
+            log_before(&s, now - 30 * 86_400).await,
+            sent_total(&s).await,
         );
+        assert_eq!(expired, 0, "day {day}: expired decisions left");
+        let total = count(&s.db, "SELECT count(*) FROM notification_policy_log").await;
+        most = (most.0.max(total), most.1.max(sent));
     }
+    assert!(
+        most.0 <= 31 * per_day,
+        "{} decisions kept for 30 days of {per_day}",
+        most.0
+    );
+    assert!(
+        most.1 <= 8 * per_day,
+        "{} sent notices kept for 7 days of {per_day}",
+        most.1
+    );
+}
+
+async fn log_before(s: &Setup, bound: i64) -> i64 {
+    let log = "SELECT count(*) FROM notification_policy_log";
+    count(&s.db, &format!("{log} WHERE logged_at < {bound}")).await
+}
+
+async fn sent_total(s: &Setup) -> i64 {
+    let sent = "SELECT count(*) FROM notification_policy_outbox WHERE sent_at IS NOT NULL";
+    count(&s.db, sent).await
 }
 
 /// The expired log rows and the sent notices still there after the full tick of `day`.
 async fn expired_left(s: &Setup, day: i64) -> (i64, i64) {
-    let log = "SELECT count(*) FROM notification_policy_log";
-    let bound = POLICY_T0 + day * 86_400 - 30 * 86_400;
-    let expired = count(&s.db, &format!("{log} WHERE logged_at < {bound}")).await;
-    let sent = "SELECT count(*) FROM notification_policy_outbox WHERE sent_at IS NOT NULL";
-    (expired, count(&s.db, sent).await)
+    let expired = log_before(s, POLICY_T0 + day * 86_400 - 30 * 86_400).await;
+    (expired, sent_total(s).await)
 }
 
 type Case = (&'static str, AlertKey, BTreeMap<String, String>);
@@ -246,30 +384,68 @@ async fn try_event(
     cluster: Uuid,
     key: AlertKey,
     labels: BTreeMap<String, String>,
-) -> String {
+) -> Result<vezha_application::Evaluated, PolicyError> {
     let event = Event::Breach(Alert {
         key,
         severity: Severity::Warning,
         labels,
         flapping: false,
     });
-    match eval.on_event(cluster, &RulePolicy::Routed, event).await {
-        Ok(done) => format!("ok, {} notice(s)", done.notices),
-        Err(error) => format!("{error:?}"),
-    }
+    eval.on_event(cluster, &RulePolicy::Routed, event).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn hostile_text_in_a_key_or_a_label_is_stored_or_refused_without_poisoning_the_cluster() {
+async fn hostile_text_in_a_key_or_a_label_is_stored_cleaned_and_cleared_by_the_same_key() {
     let _ = NEEDS_DATABASE;
     let s = Setup::with_route(4, Route::new(id(1000), vec![chan(1)])).await;
-    for (name, key, labels) in hostile_cases(s.cluster) {
-        eprintln!(
-            "HOSTILE: {name}: {}",
-            try_event(&s.eval, s.cluster, key, labels).await
+    let cases = hostile_cases(s.cluster);
+    for (name, key, labels) in cases.clone() {
+        let done = try_event(&s.eval, s.cluster, key, labels).await;
+        assert_eq!(
+            done.unwrap_or_else(|e| panic!("{name}: {e:?}")).notices,
+            1,
+            "{name}"
         );
     }
+    assert_eq!(
+        alert_rows(&s.db).await,
+        cases.len() as i64,
+        "every hostile alert was stored"
+    );
+    let longest = count(
+        &s.db,
+        "SELECT max(octet_length(row_key)) FROM notification_policy_rows",
+    )
+    .await;
+    assert!(longest <= 2_000, "the longest row key is {longest} bytes");
+    the_clear_of_each_reaches_its_row_and_the_cluster_is_not_poisoned(&s, cases).await;
+}
+
+async fn the_clear_of_each_reaches_its_row_and_the_cluster_is_not_poisoned(
+    s: &Setup,
+    cases: Vec<Case>,
+) {
+    for (name, key, _) in cases {
+        let cleared = s
+            .eval
+            .on_event(s.cluster, &RulePolicy::Routed, Event::Clear(key))
+            .await;
+        assert_eq!(
+            cleared.unwrap_or_else(|e| panic!("{name}: {e:?}")).notices,
+            1,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        alert_rows(&s.db).await,
+        0,
+        "the clear of each reached the row its breach stored"
+    );
+    a_normal_alert_still_works_and_the_scheduler_does_not_fail(s).await;
+}
+
+async fn a_normal_alert_still_works_and_the_scheduler_does_not_fail(s: &Setup) {
     let normal = breach(&akey(s.cluster, 99));
     let sane = s
         .eval
@@ -318,6 +494,7 @@ async fn clusters_do_not_see_each_other_through_any_call() {
         due: true,
         due_limit: 100,
         allow_full: true,
+        policy: false,
     };
     let slice_b = store.load_slice(b, &ask).await.unwrap();
     assert!(slice_b.alerts.is_empty() && slice_b.groups.is_empty());
@@ -419,6 +596,7 @@ async fn held_clears_at(
         due: true,
         due_limit: 10,
         allow_full: false,
+        policy: false,
     };
     store
         .load_slice(cluster, &ask)
@@ -461,8 +639,17 @@ async fn one_alert_commits(
     store: &Arc<vezha_adapter_postgres::PgNotificationPolicy>,
     cluster: Uuid,
 ) -> Vec<u128> {
+    one_alert_commits_from(store, cluster, 0).await
+}
+
+/// The same for the 30 commits that start at the cluster's state version `first`.
+async fn one_alert_commits_from(
+    store: &Arc<vezha_adapter_postgres::PgNotificationPolicy>,
+    cluster: Uuid,
+    first: u128,
+) -> Vec<u128> {
     let mut times = Vec::new();
-    for n in 0..30u128 {
+    for n in first..first + 30 {
         let mut change = StateChange::empty(n as i64, POLICY_T0 + 5);
         let far = Some(POLICY_T0 + 100_000_000);
         change
@@ -483,7 +670,7 @@ async fn one_alert_commits(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_cost_of_a_small_commit_in_a_large_cluster_is_measured() {
+async fn the_refresh_of_the_wakeup_is_an_index_probe_and_was_a_scan_without_the_index() {
     let _ = NEEDS_DATABASE;
     let (db, _fixture, cluster) = world().await;
     let store = policy_store(&db, 4);
@@ -492,17 +679,64 @@ async fn the_cost_of_a_small_commit_in_a_large_cluster_is_measured() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(150_000);
     seed_rows(&db, cluster, rows).await;
-    let times = one_alert_commits(&store, cluster).await;
+    let with = one_alert_commits(&store, cluster).await;
+    let plan_with = refresh_plan(&db, cluster).await;
     eprintln!(
-        "COMMIT COST at {rows} rows: 30 one-alert commits, median {} ms, max {} ms",
-        times[15], times[29]
+        "WITH THE INDEX at {rows} rows: median {} ms, max {} ms\n{plan_with}",
+        with[15], with[29]
     );
+    assert!(
+        plan_with.contains("idx_notification_policy_rows_cluster_wake"),
+        "{plan_with}"
+    );
+    assert!(!plan_with.contains("Seq Scan"), "{plan_with}");
+    without_the_index_it_is_a_scan(&db, &store, cluster, rows).await;
+}
+
+async fn without_the_index_it_is_a_scan(
+    db: &FavoritesDb,
+    store: &Arc<vezha_adapter_postgres::PgNotificationPolicy>,
+    cluster: Uuid,
+    rows: i64,
+) {
+    let mut conn = db.connection().await;
+    conn.batch_execute("DROP INDEX idx_notification_policy_rows_cluster_wake")
+        .await
+        .unwrap();
+    let plan_without = refresh_plan(db, cluster).await;
+    let without = one_alert_commits_from(store, cluster, 30).await;
+    eprintln!(
+        "WITHOUT at {rows} rows: median {} ms, max {} ms\n{plan_without}",
+        without[15], without[29]
+    );
+    assert!(
+        plan_without.contains("Seq Scan"),
+        "the scan the index removes: {plan_without}"
+    );
+    the_owner_run_script_builds_the_index_back(db, cluster).await;
+}
+
+/// The owner-run script, as it is, on a table that holds the rows: the index is valid and the refresh is a probe again.
+async fn the_owner_run_script_builds_the_index_back(db: &FavoritesDb, cluster: Uuid) {
+    let mut conn = db.connection().await;
+    conn.batch_execute(RUNBOOK_SQL).await.expect("the runbook");
+    let plan = refresh_plan(db, cluster).await;
+    assert!(
+        plan.contains("idx_notification_policy_rows_cluster_wake"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    let valid = "SELECT count(*) FROM pg_index WHERE indisvalid \
+                 AND indexrelid = 'idx_notification_policy_rows_cluster_wake'::regclass";
+    assert_eq!(count(db, valid).await, 1, "a valid index");
+}
+
+/// The plan (with timings) of the statement every commit runs to refresh the cluster's `next_wakeup`.
+async fn refresh_plan(db: &FavoritesDb, cluster: Uuid) -> String {
     let query = format!(
         "SELECT min(wake_at) FROM notification_policy_rows WHERE cluster_id = ''{cluster}''"
     );
-    let plan =
-        common::policy_db::text_of(&db, &format!("SELECT qa_explain('{query}') AS text")).await;
-    eprintln!("PLAN of the next_wakeup refresh:\n{plan}");
+    common::policy_db::text_of(db, &format!("SELECT qa_explain('{query}') AS text")).await
 }
 
 async fn seed_rows(db: &FavoritesDb, cluster: Uuid, rows: i64) {

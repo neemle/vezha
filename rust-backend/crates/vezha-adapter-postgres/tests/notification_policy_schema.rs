@@ -33,6 +33,65 @@ fn baseline_before() -> String {
     format!("{}{}", &sql[..start], &sql[end..])
 }
 
+const RUNBOOK_SQL: &str = include_str!("../sql/notification-policy-s9b2-up-concurrently.sql");
+
+/// The `CREATE INDEX` statements of a script, each on one line with its whitespace collapsed, the comment lines gone
+/// and `CONCURRENTLY` left out (the one word the owner-run form adds).
+fn index_statements(script: &str) -> Vec<String> {
+    let code: Vec<&str> = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect();
+    code.join(" ")
+        .split(';')
+        .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|statement| statement.starts_with("CREATE INDEX"))
+        .map(|statement| statement.replace(" CONCURRENTLY", ""))
+        .collect()
+}
+
+#[test]
+fn the_owner_run_script_builds_the_index_the_start_up_script_does_word_for_word() {
+    let sql = baseline_schema_sql();
+    let start = sql.find(BLOCK_START).expect("the S9b block starts");
+    let end = sql.rfind(BLOCK_END).expect("the S9b block ends") + BLOCK_END.len();
+    let in_block = index_statements(&sql[start..end]);
+    let runbook = index_statements(RUNBOOK_SQL);
+    assert_eq!(runbook.len(), 1, "{runbook:?}");
+    assert!(RUNBOOK_SQL.contains("CREATE INDEX CONCURRENTLY IF NOT EXISTS"));
+    assert!(
+        in_block.contains(&runbook[0]),
+        "{runbook:?} is not in {in_block:?}"
+    );
+    assert_eq!(
+        runbook[0],
+        "CREATE INDEX IF NOT EXISTS idx_notification_policy_rows_cluster_wake \
+         ON notification_policy_rows (cluster_id, wake_at) WHERE wake_at IS NOT NULL"
+    );
+}
+
+#[test]
+fn the_owner_run_script_runs_outside_a_transaction_and_says_how_to_find_a_broken_build() {
+    let code: Vec<&str> = RUNBOOK_SQL
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect();
+    let code = code.join("\n");
+    for forbidden in ["BEGIN", "COMMIT", "DROP", "ALTER", "INSERT"] {
+        assert!(
+            !code.contains(forbidden),
+            "{forbidden}: CONCURRENTLY cannot run in a transaction"
+        );
+    }
+    assert!(
+        RUNBOOK_SQL.contains("indisvalid"),
+        "the INVALID index recipe"
+    );
+    assert!(
+        RUNBOOK_SQL.contains("DROP INDEX CONCURRENTLY idx_notification_policy_rows_cluster_wake")
+    );
+}
+
 #[derive(QueryableByName)]
 struct One {
     #[diesel(sql_type = Text)]
@@ -340,6 +399,7 @@ async fn the_indexes_the_queries_rely_on_exist() {
         "idx_notification_policy_clusters_wakeup",
         "idx_notification_policy_clusters_full_tick",
         "idx_notification_policy_rows_wake",
+        "idx_notification_policy_rows_cluster_wake",
         "idx_notification_policy_outbox_pending",
         "idx_notification_policy_outbox_sent",
         "idx_notification_policy_log_cluster",

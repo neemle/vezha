@@ -28,7 +28,10 @@
 //! * Rows are applied in the order of the change; a key in both lists of a [`Writes`] is a bug of the caller (the
 //!   deletes are applied first).
 //! * A saved policy asks for a FULL tick at once (every wake-up is recomputed under the new silences and routes), and a
-//!   commit that says it ran the full tick moves the next one a day away ([`FULL_TICK_PERIOD_SECS`]).
+//!   commit that says it ran the full tick moves the next one a day away ([`FULL_TICK_PERIOD_SECS`]), or only
+//!   [`RETENTION_RETRY_SECS`] away when it says the retention pass left rows behind
+//!   ([`StateChange::retention_unfinished`], S9b QA F-2).
+//! * A slice read with [`SliceRequest::policy`] carries the policy of the version it carries (S9b QA F-3).
 //! * Times are whole seconds (`Secs`) of the caller's clock; the store has no clock of its own for anything it decides.
 
 use std::collections::BTreeMap;
@@ -50,6 +53,10 @@ pub const FULL_TICK_PERIOD_SECS: i64 = 86_400;
 /// ([`StateSlice::more_due`]).
 pub const DEFAULT_DUE_LIMIT: usize = 500;
 
+/// How far away the next full tick is when the retention pass of the full tick did not finish (it hit its budget of
+/// rows or failed), in seconds: the cluster comes back for the rest soon and not a day later (S9b QA F-2).
+pub const RETENTION_RETRY_SECS: i64 = 300;
+
 /// The legacy incidents are forgotten by the full tick when they ended longer ago than this (seven days: the evaluator
 /// validates a cooldown to one day, and a rule stored before that check may hold a longer one).
 pub const LEGACY_RETENTION_SECS: i32 = 7 * 86_400;
@@ -61,6 +68,15 @@ pub struct StoredPolicy {
     pub policy: PolicySet,
     /// Compared and bumped by every save.
     pub version: i64,
+}
+
+impl Default for StoredPolicy {
+    fn default() -> Self {
+        StoredPolicy {
+            policy: PolicySet::routed(Vec::new()),
+            version: 0,
+        }
+    }
 }
 
 /// The answer of [`NotificationPolicyRepo::save_policy`].
@@ -85,6 +101,8 @@ pub struct SliceRequest {
     pub due_limit: usize,
     /// Load EVERYTHING of the cluster when its full tick is due (the maintenance pass).
     pub allow_full: bool,
+    /// Also load the stored policy, from the same snapshot and the same row as the version ([`StateSlice::policy`]).
+    pub policy: bool,
 }
 
 /// A row as stored: its value and the time it wants to be woken.
@@ -101,6 +119,10 @@ pub struct Row<T> {
 pub struct StateSlice {
     /// The version to hand back to [`NotificationPolicyRepo::commit`] (`0` for a cluster with no state yet).
     pub version: i64,
+    /// The policy of the cluster as it was AT `version` (S9b QA F-3): read in the same snapshot and the same row as
+    /// the version, so a policy saved afterwards bumps the version and the commit of a decision made under this one is
+    /// a conflict. Only when [`SliceRequest::policy`] asked for it; otherwise the empty policy at version `0`.
+    pub policy: StoredPolicy,
     /// The earliest `wake_at` of the whole cluster at the time of the read (`None`: nothing waits).
     pub wakeup: Option<Secs>,
     /// Everything of the cluster was loaded (the full tick).
@@ -205,6 +227,9 @@ pub struct StateChange {
     pub now: Secs,
     /// This change is the result of a full tick: the next one is [`FULL_TICK_PERIOD_SECS`] away.
     pub full_tick_done: bool,
+    /// With `full_tick_done`: the retention pass of the tick did not finish, so the next full tick is only
+    /// [`RETENTION_RETRY_SECS`] away.
+    pub retention_unfinished: bool,
     /// The alert rows.
     pub alerts: Writes<AlertState>,
     /// The group rows.
@@ -228,6 +253,7 @@ impl StateChange {
             expected_version,
             now,
             full_tick_done: false,
+            retention_unfinished: false,
             alerts: Writes::default(),
             groups: Writes::default(),
             flaps: Writes::default(),
@@ -301,6 +327,16 @@ pub struct Pruned {
     pub outbox: u64,
 }
 
+impl Pruned {
+    /// The sum of two counts (saturating).
+    pub fn plus(self, other: Pruned) -> Pruned {
+        Pruned {
+            decisions: self.decisions.saturating_add(other.decisions),
+            outbox: self.outbox.saturating_add(other.outbox),
+        }
+    }
+}
+
 /// The notification policy store.
 #[async_trait]
 pub trait NotificationPolicyRepo: Send + Sync {
@@ -318,7 +354,8 @@ pub trait NotificationPolicyRepo: Send + Sync {
     ) -> Result<SaveOutcome, RepoError>;
 
     /// The rows `request` asks for, and the version they were read at (read BEFORE the rows, so a commit in between
-    /// makes the later [`NotificationPolicyRepo::commit`] a conflict and never a lost update).
+    /// makes the later [`NotificationPolicyRepo::commit`] a conflict and never a lost update). The policy, when asked
+    /// for, comes from the same snapshot: a decision is made under the policy of the version it commits at.
     async fn load_slice(
         &self,
         cluster: Uuid,

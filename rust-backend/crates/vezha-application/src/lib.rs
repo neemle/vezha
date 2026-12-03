@@ -33,6 +33,7 @@ pub mod gateway;
 pub mod identity;
 pub mod mailer;
 pub mod notification;
+pub mod policy_backoff;
 pub mod policy_eval;
 pub mod policy_message;
 pub mod policy_plan;
@@ -83,8 +84,9 @@ pub use notification::{
     ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, Delivery, DuplicateKind,
     MessageLink, NotificationChannel, NotificationMessage, SendLimits, Severity,
 };
+pub use policy_backoff::{Backoff, Jitter, Pause};
 pub use policy_eval::{
-    DECISION_RETENTION_SECS, Evaluated, PolicyError, PolicyEvaluator, RulePolicy,
+    DECISION_RETENTION_SECS, Evaluated, PolicyError, PolicyEvaluator, Retention, RulePolicy,
     SENT_RETENTION_SECS, TickSummary,
 };
 pub use policy_message::{MessageText, message_for};
@@ -148,9 +150,13 @@ mod policy_message_tests;
 #[cfg(test)]
 mod policy_plan_tests;
 #[cfg(test)]
+mod policy_qa_s9b2_tests;
+#[cfg(test)]
 mod policy_repo_tests;
 #[cfg(test)]
 mod policy_s7_tests;
+#[cfg(test)]
+mod policy_s9b2_tests;
 #[cfg(test)]
 mod ports_tests;
 #[cfg(test)]

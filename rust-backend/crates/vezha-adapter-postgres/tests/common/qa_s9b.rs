@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use uuid::Uuid;
 use vezha_application::testing::{ManualClock, POLICY_T0};
-use vezha_application::{PolicyError, PolicyEvaluator};
+use vezha_application::{Backoff, Jitter, Pause, PolicyError, PolicyEvaluator};
 use vezha_domain::notification_policy::{
     Alert, AlertKey, Event, PolicySet, Route, Severity, Target,
 };
@@ -42,8 +43,44 @@ pub fn breach(key: &AlertKey) -> Event {
     })
 }
 
-pub fn defects_wanted() -> bool {
-    std::env::var("QA_S9B_DEFECTS").as_deref() == Ok("1")
+/// A pause that sleeps on the test's runtime: what a composition root hands the evaluator.
+pub struct TokioPause;
+
+#[async_trait]
+impl Pause for TokioPause {
+    async fn pause(&self, delay: Duration) {
+        tokio::time::sleep(delay).await;
+    }
+}
+
+/// A jitter from a xorshift64* generator that every task of a test shares (lock-free).
+pub struct XorJitter(AtomicU64);
+
+impl XorJitter {
+    pub fn seeded(seed: u64) -> Self {
+        XorJitter(AtomicU64::new(seed | 1))
+    }
+}
+
+impl Jitter for XorJitter {
+    fn below(&self, bound: u64) -> u64 {
+        let step = |mut x: u64| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            Some(x)
+        };
+        let drawn = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, step);
+        let state = drawn.unwrap_or(1);
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D) % bound.max(1)
+    }
+}
+
+/// The backoff a production caller would use: the default bounds, a real sleep, a random draw.
+pub fn real_backoff(seed: u64) -> Backoff {
+    Backoff::new(Arc::new(TokioPause), Arc::new(XorJitter::seeded(seed)))
 }
 
 /// One number out of the database (`sql` is a `SELECT` of one value).
@@ -84,9 +121,14 @@ pub struct Setup {
 impl Setup {
     /// The cluster has this `route` as its policy and its full tick has run.
     pub async fn with_route(pool: usize, route: Route) -> Self {
+        Self::with_backoff(pool, route, real_backoff(0x5eed)).await
+    }
+
+    /// The same, with the evaluator waiting between attempts as `backoff` says.
+    pub async fn with_backoff(pool: usize, route: Route, backoff: Backoff) -> Self {
         let (db, fixture, cluster) = world().await;
         let clock = Arc::new(ManualClock::at_unix(POLICY_T0));
-        let eval = PolicyEvaluator::new(policy_store(&db, pool), clock.clone());
+        let eval = PolicyEvaluator::new(policy_store(&db, pool), clock.clone(), backoff);
         eval.save_policy(cluster, &PolicySet::routed(vec![route]), 0)
             .await
             .expect("save");

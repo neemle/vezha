@@ -13,6 +13,7 @@ use vezha_domain::notification_policy::{
     Severity, Silence, Target,
 };
 
+use crate::policy_backoff::Backoff;
 use crate::policy_eval::{MAX_ATTEMPTS, PolicyError, PolicyEvaluator, RulePolicy};
 use crate::policy_repo::{
     CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry, Pruned, SaveOutcome,
@@ -36,7 +37,7 @@ fn world() -> World {
     let clock = Arc::new(ManualClock::at_unix(POLICY_T0));
     let store = Arc::new(InMemoryPolicyStore::new());
     let cluster = block_on(store.cluster());
-    let eval = PolicyEvaluator::new(store.clone(), clock.clone());
+    let eval = PolicyEvaluator::new(store.clone(), clock.clone(), Backoff::none());
     World {
         clock,
         store,
@@ -101,6 +102,7 @@ impl World {
             due: false,
             due_limit: 1,
             allow_full: false,
+            policy: false,
         };
         block_on(self.store.load_slice(self.cluster, &request))
             .unwrap()
@@ -114,6 +116,7 @@ impl World {
             due: false,
             due_limit: 1,
             allow_full: true,
+            policy: false,
         };
         block_on(self.store.load_slice(self.cluster, &request)).unwrap()
     }
@@ -408,7 +411,10 @@ impl NotificationPolicyRepo for Interfering {
 
 fn evaluator_over(w: &World, losses: usize) -> (PolicyEvaluator, Arc<Interfering>) {
     let store = Arc::new(Interfering::new(w.store.clone(), losses));
-    (PolicyEvaluator::new(store.clone(), w.clock.clone()), store)
+    (
+        PolicyEvaluator::new(store.clone(), w.clock.clone(), Backoff::none()),
+        store,
+    )
 }
 
 #[test]

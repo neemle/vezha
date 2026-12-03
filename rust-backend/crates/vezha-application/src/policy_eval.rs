@@ -2,31 +2,39 @@
 //! engine of `vezha_domain::notification_policy` against the stored state.
 //!
 //! Where this stands: it reads a slice through [`NotificationPolicyRepo`], plans the change with [`crate::policy_plan`]
-//! and commits it with the version it read at (a conflict is a re-read, not an error: [`MAX_ATTEMPTS`] times). It
-//! stops at the OUTBOX: the notices it decides to send are rows committed with the state that produced them.
-//! Nothing delivers them yet (S7d-2 wires the worker, which resolves each target into the verified channels at send
-//! time and sends through [`crate::NotificationChannel`]), and nothing calls [`PolicyEvaluator::on_event`] yet: the
-//! alert evaluator (`alert_eval.rs`) still decides alone, and its cut-over waits for the `alert_eval` cut (VEZHA-37)
-//! and for the side-by-side equivalence proof of the S9a handover.
+//! and commits it with the version it read at (a conflict is a re-read after a jittered wait, not an error:
+//! [`MAX_ATTEMPTS`] times). It stops at the OUTBOX: the notices it decides to send are rows committed with the state
+//! that produced them. Nothing delivers them yet (S7d-2 wires the worker, which resolves each target into the verified
+//! channels at send time and sends through [`crate::NotificationChannel`]), and nothing calls
+//! [`PolicyEvaluator::on_event`] yet: the alert evaluator (`alert_eval.rs`) still decides alone, and its cut-over waits
+//! for the `alert_eval` cut (VEZHA-37) and for the side-by-side equivalence proof of the S9a handover.
 //!
 //! What a caller may rely on:
 //!
 //! * a breach that is already known, a clear that finds nothing, a second tick at the same time: no write, no version
 //!   bump (a level-triggered feed costs reads only);
 //! * the decisions it returns are exactly the ones committed (a conflict discards the attempt and decides again);
+//! * the policy a decision is made under is the one stored at the version the decision commits at: it comes in the
+//!   same snapshot as the rows (S9b QA F-3), so a policy saved meanwhile is a conflict and the decision is made again;
+//! * the keys and the labels of an event are cleaned before anything reads them (a NUL, a very long dimension: S9b QA
+//!   F-5, `vezha_domain::notification_policy::clean_event`), so the decisions name the cleaned keys;
 //! * [`RulePolicy`] says how an alert's rule is judged: `Routed` under the cluster's stored policy, or the legacy
 //!   cooldown of the rule (what the evaluator does today), whose state lives beside the routed one and is never mixed
 //!   with it.
+//!
+//! What a caller MUST do: repeat a call that answers [`PolicyError::Busy`] (see there).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use uuid::Uuid;
 use vezha_domain::datetime;
 use vezha_domain::notification_policy::{
-    AlertKey, Decision, Event, PolicyIssue, PolicySet, Secs, Target, validate_policy,
+    AlertKey, Decision, Event, PolicyIssue, PolicySet, Secs, Target, clean_event, validate_policy,
 };
 
 use crate::clock::Clock;
+use crate::policy_backoff::Backoff;
 use crate::policy_plan::{Plan, plan_event, plan_full_tick};
 use crate::policy_repo::{
     CommitOutcome, DEFAULT_DUE_LIMIT, NotificationPolicyRepo, Pruned, SaveOutcome, SliceRequest,
@@ -39,6 +47,20 @@ pub const MAX_ATTEMPTS: usize = 5;
 
 /// How many rounds one cluster is ticked in a single pass when it has more due rows than a slice holds.
 pub const MAX_TICK_ROUNDS: usize = 20;
+
+/// How many rows of each kind one prune removes.
+pub const PRUNE_BATCH: usize = 5_000;
+
+/// How many prune batches one full tick runs at most: the retention pass of a tick removes at most
+/// `PRUNE_MAX_ROUNDS * PRUNE_BATCH` rows of each kind and leaves the rest for the next full tick, which is
+/// [`crate::policy_repo::RETENTION_RETRY_SECS`] away when rows were left.
+pub const PRUNE_MAX_ROUNDS: usize = 10;
+
+/// How long the decision log is kept, in seconds (30 days).
+pub const DECISION_RETENTION_SECS: i64 = 30 * 86_400;
+
+/// How long a sent notice is kept in the outbox, in seconds (7 days).
+pub const SENT_RETENTION_SECS: i64 = 7 * 86_400;
 
 /// How a rule's alerts are judged.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +78,13 @@ pub enum RulePolicy {
 pub enum PolicyError {
     /// The store failed.
     Repo(RepoError),
-    /// Another writer won [`MAX_ATTEMPTS`] times in a row; nothing was written, the call may be repeated.
+    /// Another writer won [`MAX_ATTEMPTS`] times in a row; NOTHING was written and nothing is queued anywhere.
+    ///
+    /// THE CALLER MUST REPEAT THE CALL (S9b QA F-7): `Busy` is capacity, not a verdict, and an event that is dropped
+    /// here is lost until the feed says it again. So the feed of the `alert_eval` cut must be LEVEL-TRIGGERED (every
+    /// message that breaches is a `Breach`, every message that clears is a `Clear`; a repeated one costs reads only)
+    /// and a `Busy` event is applied again, after a wait of the caller's own, by the same call with the same event.
+    /// A scheduler's tick needs no repeat of its own: the cluster is due again at its next pass.
     Busy,
     /// The policy cannot be stored; every issue.
     Invalid(Vec<PolicyIssue>),
@@ -70,6 +98,18 @@ impl From<RepoError> for PolicyError {
     }
 }
 
+/// What the retention pass of a full tick did (S9b QA F-2): the decision log and the sent notices older than their
+/// retention are removed in batches of [`PRUNE_BATCH`] until a batch is not full, at most [`PRUNE_MAX_ROUNDS`] batches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Retention {
+    /// What was removed.
+    pub pruned: Pruned,
+    /// Rows may be left (the budget ran out or a batch failed): the full tick is asked again soon.
+    pub unfinished: bool,
+    /// The failure that stopped the pass; the caller shows it. The full tick itself was committed all the same.
+    pub error: Option<RepoError>,
+}
+
 /// What an evaluation decided.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Evaluated {
@@ -81,6 +121,8 @@ pub struct Evaluated {
     pub notices: usize,
     /// The cluster has more due work than the slice held: tick it again.
     pub more_due: bool,
+    /// What the retention pass did, when the evaluation was a full tick.
+    pub retention: Option<Retention>,
 }
 
 /// What a pass over the due clusters did.
@@ -92,23 +134,66 @@ pub struct TickSummary {
     pub failed: usize,
     /// Notices put in the outbox.
     pub notices: usize,
+    /// Decision log rows and sent notices removed by the retention passes of the full ticks of this pass.
+    pub pruned: Pruned,
+    /// Full ticks whose retention pass failed (the tick was committed; the next one is asked for soon).
+    pub retention_failed: usize,
+    /// Full ticks whose retention pass left rows behind (a failure or the budget of the tick).
+    pub retention_unfinished: usize,
 }
 
-/// The evaluator: a store and a clock.
+/// What ticking one cluster until it has no more due rows did.
+#[derive(Default)]
+struct Ticked {
+    notices: usize,
+    retention: Option<Retention>,
+}
+
+impl TickSummary {
+    fn record(&mut self, ticked: Ticked) {
+        self.ticked += 1;
+        self.notices += ticked.notices;
+        let Some(retention) = ticked.retention else {
+            return;
+        };
+        self.pruned = self.pruned.plus(retention.pruned);
+        self.retention_failed += usize::from(retention.error.is_some());
+        self.retention_unfinished += usize::from(retention.unfinished);
+    }
+}
+
+/// The evaluator: a store, a clock and the wait between two attempts.
 #[derive(Clone)]
 pub struct PolicyEvaluator {
     repo: Arc<dyn NotificationPolicyRepo>,
     clock: Arc<dyn Clock>,
+    backoff: Backoff,
 }
 
 impl PolicyEvaluator {
-    /// An evaluator over `repo`, reading time from `clock`.
-    pub fn new(repo: Arc<dyn NotificationPolicyRepo>, clock: Arc<dyn Clock>) -> Self {
-        PolicyEvaluator { repo, clock }
+    /// An evaluator over `repo`, reading time from `clock`, waiting between two attempts as `backoff` says
+    /// ([`Backoff::none`]: not at all).
+    pub fn new(
+        repo: Arc<dyn NotificationPolicyRepo>,
+        clock: Arc<dyn Clock>,
+        backoff: Backoff,
+    ) -> Self {
+        PolicyEvaluator {
+            repo,
+            clock,
+            backoff,
+        }
     }
 
     fn now(&self) -> Secs {
         datetime::unix_secs(self.clock.now())
+    }
+
+    /// Waits before attempt `attempt` (the first attempt does not wait).
+    async fn before_attempt(&self, attempt: usize) {
+        if let Some(retry) = attempt.checked_sub(1) {
+            self.backoff.wait(retry).await;
+        }
     }
 
     /// Validates `policy` and stores it if the stored version is `expected_version`.
@@ -130,62 +215,83 @@ impl PolicyEvaluator {
     }
 
     /// Applies one event of an alert of `cluster`, judged as `rule` says. The slice is the event's alert, and for a
-    /// routed rule the rows that are due; a due step goes out BEFORE the event is applied (tick first).
+    /// routed rule the rows that are due and the stored policy (one snapshot); a due step goes out BEFORE the event
+    /// is applied (tick first). A [`PolicyError::Busy`] answer must be repeated by the caller.
     pub async fn on_event(
         &self,
         cluster: Uuid,
         rule: &RulePolicy,
         event: Event,
     ) -> Result<Evaluated, PolicyError> {
+        let event = clean_event(event);
         if keys_of(&event).iter().any(|key| key.cluster != cluster) {
             return Err(PolicyError::WrongCluster);
         }
-        for _ in 0..MAX_ATTEMPTS {
-            let now = self.now();
-            let policy = self.policy_for(cluster, rule).await?;
-            let routed = matches!(rule, RulePolicy::Routed);
-            let request = SliceRequest {
-                now,
-                keys: keys_of(&event),
-                due: routed,
-                due_limit: DEFAULT_DUE_LIMIT,
-                allow_full: false,
-            };
-            let slice = self.repo.load_slice(cluster, &request).await?;
-            let plan = plan_event(&policy, &slice, &event, now);
-            if let Some(done) = self.apply(cluster, &slice, plan).await? {
+        for attempt in 0..MAX_ATTEMPTS {
+            self.before_attempt(attempt).await;
+            if let Some(done) = self.event_attempt(cluster, rule, &event).await? {
                 return Ok(done);
             }
         }
         Err(PolicyError::Busy)
     }
 
+    async fn event_attempt(
+        &self,
+        cluster: Uuid,
+        rule: &RulePolicy,
+        event: &Event,
+    ) -> Result<Option<Evaluated>, PolicyError> {
+        let now = self.now();
+        let routed = matches!(rule, RulePolicy::Routed);
+        let request = SliceRequest {
+            now,
+            keys: keys_of(event),
+            due: routed,
+            due_limit: DEFAULT_DUE_LIMIT,
+            allow_full: false,
+            policy: routed,
+        };
+        let slice = self.repo.load_slice(cluster, &request).await?;
+        let plan = plan_event(&policy_of(rule, &slice), &slice, event, now);
+        self.apply(cluster, &slice, plan).await
+    }
+
     /// Ticks one cluster: the rows that are due, or everything when the cluster's full tick is due.
     pub async fn tick(&self, cluster: Uuid) -> Result<Evaluated, PolicyError> {
-        for _ in 0..MAX_ATTEMPTS {
-            let now = self.now();
-            let stored = self.repo.load_policy(cluster).await?;
-            let request = SliceRequest {
-                now,
-                keys: Vec::new(),
-                due: true,
-                due_limit: DEFAULT_DUE_LIMIT,
-                allow_full: true,
-            };
-            let slice = self.repo.load_slice(cluster, &request).await?;
-            let plan = if slice.full {
-                plan_full_tick(&stored.policy, &slice, now)
-            } else {
-                plan_event(&stored.policy, &slice, &Event::Tick, now)
-            };
-            if let Some(done) = self.apply(cluster, &slice, plan).await? {
-                if slice.full {
-                    let _ = self.prune(cluster).await;
-                }
+        for attempt in 0..MAX_ATTEMPTS {
+            self.before_attempt(attempt).await;
+            if let Some(done) = self.tick_attempt(cluster).await? {
                 return Ok(done);
             }
         }
         Err(PolicyError::Busy)
+    }
+
+    async fn tick_attempt(&self, cluster: Uuid) -> Result<Option<Evaluated>, PolicyError> {
+        let now = self.now();
+        let request = SliceRequest {
+            now,
+            keys: Vec::new(),
+            due: true,
+            due_limit: DEFAULT_DUE_LIMIT,
+            allow_full: true,
+            policy: true,
+        };
+        let slice = self.repo.load_slice(cluster, &request).await?;
+        let policy = &slice.policy.policy;
+        if !slice.full {
+            let plan = plan_event(policy, &slice, &Event::Tick, now);
+            return self.apply(cluster, &slice, plan).await;
+        }
+        let mut plan = plan_full_tick(policy, &slice, now);
+        let retention = self.retention_pass(cluster, now).await;
+        plan.change.retention_unfinished = retention.unfinished;
+        let done = self.apply(cluster, &slice, plan).await?;
+        Ok(done.map(|done| Evaluated {
+            retention: Some(retention),
+            ..done
+        }))
     }
 
     /// Ticks the clusters that are due, at most `limit` of them (each until it has no more due rows, at most
@@ -195,40 +301,24 @@ impl PolicyEvaluator {
         let mut summary = TickSummary::default();
         for cluster in due {
             match self.tick_until_done(cluster).await {
-                Ok(notices) => {
-                    summary.ticked += 1;
-                    summary.notices += notices;
-                }
+                Ok(ticked) => summary.record(ticked),
                 Err(_) => summary.failed += 1,
             }
         }
         Ok(summary)
     }
 
-    async fn tick_until_done(&self, cluster: Uuid) -> Result<usize, PolicyError> {
-        let mut notices = 0;
+    async fn tick_until_done(&self, cluster: Uuid) -> Result<Ticked, PolicyError> {
+        let mut ticked = Ticked::default();
         for _ in 0..MAX_TICK_ROUNDS {
             let done = self.tick(cluster).await?;
-            notices += done.notices;
+            ticked.notices += done.notices;
+            ticked.retention = ticked.retention.or(done.retention);
             if !done.more_due {
                 break;
             }
         }
-        Ok(notices)
-    }
-
-    async fn policy_for(&self, cluster: Uuid, rule: &RulePolicy) -> Result<PolicySet, RepoError> {
-        Ok(match rule {
-            RulePolicy::Routed => self.repo.load_policy(cluster).await?.policy,
-            RulePolicy::Legacy {
-                cooldown_secs,
-                target,
-            } => PolicySet::legacy_cooldown(*cooldown_secs, target.clone()),
-            RulePolicy::LegacyGroup {
-                cooldown_secs,
-                target,
-            } => PolicySet::legacy_group_cooldown(*cooldown_secs, target.clone()),
-        })
+        Ok(ticked)
     }
 
     /// Commits the plan; `None` when another writer got in first and the caller must decide again.
@@ -239,49 +329,79 @@ impl PolicyEvaluator {
         plan: Plan,
     ) -> Result<Option<Evaluated>, PolicyError> {
         let notices = plan.change.outbox.len();
-        let more_due = slice.more_due;
-        if plan.change.is_empty() {
-            return Ok(Some(Evaluated {
-                decisions: plan.decisions,
-                committed: false,
-                notices: 0,
-                more_due,
-            }));
+        let committed = !plan.change.is_empty();
+        let done = Evaluated {
+            decisions: plan.decisions,
+            committed,
+            notices: if committed { notices } else { 0 },
+            more_due: slice.more_due,
+            retention: None,
+        };
+        if !committed {
+            return Ok(Some(done));
         }
         match self.repo.commit(cluster, plan.change).await? {
-            CommitOutcome::Committed { .. } => Ok(Some(Evaluated {
-                decisions: plan.decisions,
-                committed: true,
-                notices,
-                more_due,
-            })),
+            CommitOutcome::Committed { .. } => Ok(Some(done)),
             CommitOutcome::Conflict => Ok(None),
         }
     }
 
-    /// Removes the decision log and the sent notices of `cluster` that are older than their retention (30 and 7 days),
-    /// at most [`PRUNE_BATCH`] of each per call.
-    pub async fn prune(&self, cluster: Uuid) -> Result<Pruned, PolicyError> {
-        let now = self.now();
-        let before = (
-            now.saturating_sub(DECISION_RETENTION_SECS),
-            now.saturating_sub(SENT_RETENTION_SECS),
-        );
-        Ok(self
-            .repo
-            .prune(cluster, before.0, before.1, PRUNE_BATCH)
-            .await?)
+    /// Removes the decision log and the sent notices of `cluster` that are older than their retention (30 and 7 days):
+    /// batches of [`PRUNE_BATCH`] until one is not full, at most [`PRUNE_MAX_ROUNDS`] of them.
+    pub async fn prune(&self, cluster: Uuid) -> Retention {
+        self.retention_pass(cluster, self.now()).await
+    }
+
+    async fn retention_pass(&self, cluster: Uuid, now: Secs) -> Retention {
+        let decisions_before = now.saturating_sub(DECISION_RETENTION_SECS);
+        let sent_before = now.saturating_sub(SENT_RETENTION_SECS);
+        let mut retention = Retention::default();
+        for _ in 0..PRUNE_MAX_ROUNDS {
+            let round = self
+                .repo
+                .prune(cluster, decisions_before, sent_before, PRUNE_BATCH)
+                .await;
+            match round {
+                Ok(batch) => {
+                    retention.pruned = retention.pruned.plus(batch);
+                    if !is_full(batch) {
+                        return retention;
+                    }
+                }
+                Err(error) => {
+                    retention.error = Some(error);
+                    break;
+                }
+            }
+        }
+        retention.unfinished = true;
+        retention
     }
 }
 
-/// How many rows of each kind one prune removes.
-pub const PRUNE_BATCH: usize = 5_000;
+/// Whether a prune batch removed a full batch of either kind (more may be left).
+fn is_full(batch: Pruned) -> bool {
+    let full = PRUNE_BATCH as u64;
+    batch.decisions >= full || batch.outbox >= full
+}
 
-/// How long the decision log is kept, in seconds (30 days).
-pub const DECISION_RETENTION_SECS: i64 = 30 * 86_400;
-
-/// How long a sent notice is kept in the outbox, in seconds (7 days).
-pub const SENT_RETENTION_SECS: i64 = 7 * 86_400;
+/// The policy a rule's alerts are judged under: the stored one (from the slice) or the legacy cooldown of the rule.
+fn policy_of<'a>(rule: &RulePolicy, slice: &'a StateSlice) -> Cow<'a, PolicySet> {
+    match rule {
+        RulePolicy::Routed => Cow::Borrowed(&slice.policy.policy),
+        RulePolicy::Legacy {
+            cooldown_secs,
+            target,
+        } => Cow::Owned(PolicySet::legacy_cooldown(*cooldown_secs, target.clone())),
+        RulePolicy::LegacyGroup {
+            cooldown_secs,
+            target,
+        } => Cow::Owned(PolicySet::legacy_group_cooldown(
+            *cooldown_secs,
+            target.clone(),
+        )),
+    }
+}
 
 fn keys_of(event: &Event) -> Vec<AlertKey> {
     match event {

@@ -10,13 +10,15 @@ use std::time::Duration;
 use common::NEEDS_DATABASE;
 use common::policy_db::{alert_row, policy_store, world};
 use common::qa_s9b::{Counters, Setup, akey, alert_rows, apply, breach, chan, count, id, race};
-use common::qa_s9b::{log_rows, outbox_of_kind, until_ok};
+use common::qa_s9b::{log_rows, outbox_of_kind, real_backoff, until_ok};
 use diesel::QueryableByName;
 use diesel::sql_types::BigInt;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 use vezha_application::testing::{ManualClock, POLICY_T0};
-use vezha_application::{CommitOutcome, NotificationPolicyRepo, PolicyEvaluator, RowWrite};
+use vezha_application::{
+    Backoff, CommitOutcome, NotificationPolicyRepo, PolicyEvaluator, RowWrite,
+};
 use vezha_application::{SaveOutcome, SliceRequest, StateChange};
 use vezha_domain::notification_policy::{AckSource, EscalationStep, Event, GroupState};
 use vezha_domain::notification_policy::{PolicySet, Route};
@@ -96,13 +98,12 @@ async fn one_writer(s: &Setup, counters: &Counters, first: usize, per_task: usiz
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn many_alerts_of_one_cluster_from_many_evaluators_lose_nothing() {
-    let _ = NEEDS_DATABASE;
+/// 16 evaluators on one cluster, 12 alerts each (breach, an acknowledgement for a third of them, clear), every caller
+/// repeating a `Busy` answer as the contract says; the number of `Busy` answers. Nothing may be lost or sent twice.
+async fn sixteen_writers_on_one_cluster(backoff: Backoff) -> usize {
     let mut route = Route::new(id(1000), vec![chan(1)]);
     route.steps = vec![one_step(60, 2)];
-    let s = Arc::new(Setup::with_route(6, route).await);
+    let s = Arc::new(Setup::with_backoff(6, route, backoff).await);
     let counters = Arc::new(Counters::default());
     let (writers, per_task) = (16usize, 12usize);
     race(writers, |task| {
@@ -111,15 +112,6 @@ async fn many_alerts_of_one_cluster_from_many_evaluators_lose_nothing() {
     })
     .await;
     let alerts = (writers * per_task) as i64;
-    let version = count(
-        &s.db,
-        "SELECT state_version FROM notification_policy_clusters",
-    )
-    .await;
-    eprintln!(
-        "CONCURRENT MANY ALERTS: {writers} evaluators x {per_task} alerts, Busy {}, state_version {version}",
-        counters.busy()
-    );
     assert_eq!(
         count(&s.db, OUTBOX).await,
         alerts * 2,
@@ -127,6 +119,28 @@ async fn many_alerts_of_one_cluster_from_many_evaluators_lose_nothing() {
     );
     assert_eq!(outbox_of_kind(&s.db, "Clear").await, alerts);
     assert_eq!(alert_rows(&s.db).await, 0);
+    counters.busy()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn many_alerts_of_one_cluster_from_many_evaluators_lose_nothing() {
+    let _ = NEEDS_DATABASE;
+    let busy = sixteen_writers_on_one_cluster(real_backoff(0x5eed)).await;
+    eprintln!("CONCURRENT MANY ALERTS: 16 evaluators x 12 alerts, with backoff, Busy {busy}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_jittered_backoff_cuts_the_busy_answers_of_sixteen_writers_on_one_cluster() {
+    let _ = NEEDS_DATABASE;
+    let without = sixteen_writers_on_one_cluster(Backoff::none()).await;
+    let with = sixteen_writers_on_one_cluster(real_backoff(0xbac0)).await;
+    eprintln!(
+        "BUSY under 16 writers on one cluster: without backoff {without}, with backoff {with}"
+    );
+    assert!(without > 0, "the baseline has contention to cut");
+    assert!(with * 2 <= without, "backoff: {with} Busy, none: {without}");
 }
 
 /// Kills the connections of the database that are busy, at random, until `stop`.
@@ -269,7 +283,7 @@ async fn racing_saves_of_a_policy_have_one_winner_per_version() {
     let _ = NEEDS_DATABASE;
     let (db, _fixture, cluster) = world().await;
     let clock = Arc::new(ManualClock::at_unix(POLICY_T0));
-    let eval = PolicyEvaluator::new(policy_store(&db, 8), clock);
+    let eval = PolicyEvaluator::new(policy_store(&db, 8), clock, real_backoff(0xfeed));
     for version in 0..6i64 {
         let mut saved = 0;
         for task in saves_of(&eval, cluster, version) {
@@ -415,6 +429,7 @@ async fn a_due_group_brings_every_member(
         due: true,
         due_limit: 100,
         allow_full: false,
+        policy: false,
     };
     let due_group = store.load_slice(cluster, &ask).await.unwrap();
     assert_eq!(

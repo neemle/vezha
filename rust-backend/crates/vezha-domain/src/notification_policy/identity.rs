@@ -2,10 +2,12 @@
 //! (the outbox of the policy store) and compared across replicas, so the algorithm, the field order and the encoding
 //! are a data migration, never a refactor (`the_identity_of_a_notice_is_pinned` holds a golden value).
 //!
-//! A notice is told apart by its kind, the alert keys it is about, the time the alert opened, the route, the target
-//! and the step: the tuple the S9a QA handover names. Two notices of one alert episode never share it (a repeat has its
-//! own step); the same notice evaluated twice has the same one.
-use super::types::{Notice, NoticeKind, Role, Target};
+//! A notice is told apart by its kind, the alert keys it is about, the time the alert opened, the route, the target,
+//! the step and the severity: the tuple the S9a QA handover names plus the severity (S9b QA F-1). A severity upgrade
+//! inside an episode rebuilds the chains of the alert from step 0 at the same `opened_at`, and a severity only rises
+//! inside an episode, so the severity separates every generation of the chains. Two notices of one alert episode never
+//! share an identity; the same notice evaluated twice has the same one.
+use super::types::{Notice, NoticeKind, Role, Severity, Target};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
@@ -17,6 +19,14 @@ pub fn kind_word(kind: NoticeKind) -> &'static str {
         NoticeKind::Repeat => "repeat",
         NoticeKind::Clear => "clear",
         NoticeKind::Digest => "digest",
+    }
+}
+
+/// The fixed word of a severity.
+pub fn severity_word(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Warning => "warning",
+        Severity::Critical => "critical",
     }
 }
 
@@ -40,19 +50,20 @@ pub fn target_text(target: &Target) -> String {
 }
 
 /// The identity of `notice`: 64 lower-case hex digits of the SHA-256 of
-/// `kind \n opened_at \n route-or-"-" \n target \n step \n` and then each alert key, one per line, in the order the
-/// notice lists them.
+/// `kind \n opened_at \n route-or-"-" \n target \n step \n severity \n` and then each alert key, one per line, in the
+/// order the notice lists them.
 pub fn notice_identity(notice: &Notice) -> String {
     let route = notice
         .route
         .map_or_else(|| "-".to_string(), |route| route.to_string());
     let mut text = format!(
-        "{}\n{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n",
         kind_word(notice.kind),
         notice.opened_at,
         route,
         target_text(&notice.target),
-        notice.step
+        notice.step,
+        severity_word(notice.severity)
     );
     for key in &notice.keys {
         text.push_str(&key.dedupe_key());

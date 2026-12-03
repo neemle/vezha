@@ -21,7 +21,8 @@ use common::policy_db::world as pg_world;
 use uuid::Uuid;
 use vezha_application::testing::{InMemoryPolicyStore, ManualClock, POLICY_T0, PolicyFixture};
 use vezha_application::{
-    NotificationPolicyRepo, OutboxEntry, PolicyEvaluator, RulePolicy, SaveOutcome, SliceRequest,
+    Backoff, NotificationPolicyRepo, OutboxEntry, PolicyEvaluator, RulePolicy, SaveOutcome,
+    SliceRequest,
 };
 use vezha_domain::datetime;
 use vezha_domain::notification_policy::{AckSource, ClearMode, Event, LabelMatcher, LabelOp};
@@ -616,7 +617,7 @@ struct World {
 impl World {
     fn new(repo: Arc<dyn NotificationPolicyRepo>, cluster: Uuid) -> Self {
         let clock = Arc::new(ManualClock::at_unix(POLICY_T0));
-        let eval = PolicyEvaluator::new(repo.clone(), clock.clone());
+        let eval = PolicyEvaluator::new(repo.clone(), clock.clone(), Backoff::none());
         World {
             clock,
             repo,
@@ -963,6 +964,7 @@ async fn final_state(world: &World, reference: &Reference, last: Secs) -> Result
         due: true,
         due_limit: 1_000_000,
         allow_full: true,
+        policy: false,
     };
     let slice = world.repo.load_slice(world.cluster, &request).await;
     let state = slice.map_err(|e| format!("final slice: {e:?}"))?.state();

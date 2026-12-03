@@ -2,7 +2,7 @@
 //! (the real tables have a foreign key to it); `fail_with` scripts a failing store. The double plays the
 //! [`PolicyFixture`] of the contract suite for itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -13,8 +13,8 @@ use super::clusters::InMemoryClusters;
 use super::contract_policy_repo::PolicyFixture;
 use crate::policy_repo::{
     CommitOutcome, FULL_TICK_PERIOD_SECS, LoggedDecision, NewLogEntry, NewOutbox,
-    NotificationPolicyRepo, OutboxEntry, Pruned, Row, RowWrite, SaveOutcome, SliceRequest,
-    StateChange, StateSlice, StoredPolicy, Writes,
+    NotificationPolicyRepo, OutboxEntry, Pruned, RETENTION_RETRY_SECS, Row, RowWrite, SaveOutcome,
+    SliceRequest, StateChange, StateSlice, StoredPolicy, Writes,
 };
 use crate::repo::RepoError;
 
@@ -65,6 +65,15 @@ impl InMemoryPolicyStore {
     /// `Some(error)`: every call fails with it until called again with `None`; nothing is changed by a failing call.
     pub fn fail_with(&self, error: Option<RepoError>) {
         self.lock().failing = error;
+    }
+
+    /// How many notices `cluster` holds in its outbox, sent or not (what a retention test counts).
+    pub fn outbox_len(&self, cluster: Uuid) -> usize {
+        let state = self.lock();
+        state
+            .clusters
+            .get(&cluster)
+            .map_or(0, |rows| rows.outbox.len())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -120,10 +129,35 @@ fn is_due(row: &Row<impl Sized>, now: Secs) -> bool {
     row.wake_at.is_some_and(|wake| wake <= now)
 }
 
+fn stored_policy(rows: &ClusterRows) -> StoredPolicy {
+    StoredPolicy {
+        policy: rows
+            .policy
+            .clone()
+            .unwrap_or_else(|| PolicySet::routed(Vec::new())),
+        version: rows.policy_version,
+    }
+}
+
+/// When the next full tick is, after a commit that says it ran one at `now`.
+fn next_full_tick(change: &StateChange) -> Secs {
+    let after = if change.retention_unfinished {
+        RETENTION_RETRY_SECS
+    } else {
+        FULL_TICK_PERIOD_SECS
+    };
+    change.now.saturating_add(after)
+}
+
 fn read(rows: &ClusterRows, request: &SliceRequest) -> StateSlice {
     let full = request.allow_full && rows.full_tick_at.is_some_and(|at| at <= request.now);
     let mut slice = StateSlice {
         version: rows.state_version,
+        policy: if request.policy {
+            stored_policy(rows)
+        } else {
+            StoredPolicy::default()
+        },
         wakeup: earliest(rows),
         full,
         ..StateSlice::default()
@@ -320,7 +354,7 @@ impl NotificationPolicyRepo for InMemoryPolicyStore {
             return Ok(CommitOutcome::Conflict);
         }
         rows.full_tick_at = match (change.full_tick_done, rows.full_tick_at) {
-            (true, _) | (false, None) => Some(change.now.saturating_add(FULL_TICK_PERIOD_SECS)),
+            (true, _) | (false, None) => Some(next_full_tick(&change)),
             (false, kept) => kept,
         };
         apply(&mut rows.state.alerts, change.alerts);
@@ -389,8 +423,9 @@ impl NotificationPolicyRepo for InMemoryPolicyStore {
             return Ok(0);
         };
         let mut marked = 0;
+        let wanted: BTreeSet<i64> = ids.iter().copied().collect();
         for entry in &mut rows.outbox {
-            if entry.sent_at.is_none() && ids.contains(&entry.id) {
+            if entry.sent_at.is_none() && wanted.contains(&entry.id) {
                 entry.sent_at = Some(now);
                 marked += 1;
             }
@@ -427,8 +462,12 @@ impl NotificationPolicyRepo for InMemoryPolicyStore {
         else {
             return Ok(Pruned::default());
         };
-        let log_ids = oldest_ids(logged_before(rows, decisions_before), limit);
-        let outbox_ids = oldest_ids(sent_before_the(rows, sent_before), limit);
+        let log_ids: BTreeSet<i64> = oldest_ids(logged_before(rows, decisions_before), limit)
+            .into_iter()
+            .collect();
+        let outbox_ids: BTreeSet<i64> = oldest_ids(sent_before_the(rows, sent_before), limit)
+            .into_iter()
+            .collect();
         rows.log.retain(|entry| !log_ids.contains(&entry.id));
         rows.outbox.retain(|entry| !outbox_ids.contains(&entry.id));
         Ok(Pruned {

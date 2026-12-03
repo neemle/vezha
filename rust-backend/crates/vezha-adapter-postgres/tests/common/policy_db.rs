@@ -128,6 +128,7 @@ pub fn request(keys: Vec<AlertKey>, now: Secs, due: bool) -> SliceRequest {
         due,
         due_limit: 1_000,
         allow_full: false,
+        policy: false,
     }
 }
 

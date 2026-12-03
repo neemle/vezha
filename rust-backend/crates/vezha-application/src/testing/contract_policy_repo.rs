@@ -230,6 +230,14 @@ pub(super) fn keys_request(now: Secs, keys: Vec<AlertKey>) -> SliceRequest {
         due: false,
         due_limit: 100,
         allow_full: false,
+        policy: false,
+    }
+}
+
+pub(super) fn policy_request(now: Secs) -> SliceRequest {
+    SliceRequest {
+        policy: true,
+        ..keys_request(now, Vec::new())
     }
 }
 
@@ -284,6 +292,8 @@ pub async fn port_contract_notification_policy_repo(
     scenarios::a_conflict_writes_nothing_and_a_commit_is_one_unit(repo, fixture).await;
     scenarios::two_commits_at_one_version_have_one_winner(repo, fixture).await;
     scenarios::a_saved_policy_invalidates_a_slice_and_asks_for_a_full_tick(repo, fixture).await;
+    scenarios::a_slice_carries_the_policy_of_its_version(repo, fixture).await;
+    scenarios::a_full_tick_that_left_retention_work_comes_back_soon(repo, fixture).await;
     scenarios::the_outbox_is_written_with_the_state_and_marked_sent(repo, fixture).await;
     scenarios::the_decision_log_is_newest_first(repo, fixture).await;
     scenarios::clusters_wake_when_their_earliest_row_is_due(repo, fixture).await;

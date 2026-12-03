@@ -4,6 +4,7 @@
 //! forgets a limit, and so on. Each flaw is the double with ONE thing wrong; a flaw the suite lets through is a hole in
 //! the suite.
 
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
@@ -58,9 +59,13 @@ enum Flaw {
     CommitDropsTheLog,
     FullTickNeverMoves,
     DueClustersIgnoresTheLimit,
+    SliceNeverCarriesThePolicy,
+    SliceCarriesTheFirstPolicyForEver,
+    SliceCarriesThePolicyUnasked,
+    RetentionHintIgnored,
 }
 
-const FLAWS: [Flaw; 18] = [
+const FLAWS: [Flaw; 22] = [
     Flaw::CommitIgnoresTheVersion,
     Flaw::RefusedCommitStillWritesItsNotices,
     Flaw::SaveIgnoresTheVersion,
@@ -79,6 +84,10 @@ const FLAWS: [Flaw; 18] = [
     Flaw::CommitDropsTheLog,
     Flaw::FullTickNeverMoves,
     Flaw::DueClustersIgnoresTheLimit,
+    Flaw::SliceNeverCarriesThePolicy,
+    Flaw::SliceCarriesTheFirstPolicyForEver,
+    Flaw::SliceCarriesThePolicyUnasked,
+    Flaw::RetentionHintIgnored,
 ];
 
 /// The double with one thing wrong.
@@ -86,6 +95,7 @@ struct Flawed {
     inner: Arc<InMemoryPolicyStore>,
     flaw: Flaw,
     seen: Mutex<Vec<Uuid>>,
+    first_policy: Mutex<BTreeMap<Uuid, StoredPolicy>>,
 }
 
 impl Flawed {
@@ -94,6 +104,22 @@ impl Flawed {
             inner: Arc::new(InMemoryPolicyStore::new()),
             flaw,
             seen: Mutex::new(Vec::new()),
+            first_policy: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The flaws of the policy a slice carries.
+    fn spoil_the_policy(&self, cluster: Uuid, slice: &mut StateSlice) {
+        match self.flaw {
+            Flaw::SliceNeverCarriesThePolicy => slice.policy = StoredPolicy::default(),
+            Flaw::SliceCarriesTheFirstPolicyForEver if slice.policy.version > 0 => {
+                let mut first = self.first_policy.lock().unwrap();
+                slice.policy = first
+                    .entry(cluster)
+                    .or_insert_with(|| slice.policy.clone())
+                    .clone();
+            }
+            _ => {}
         }
     }
 
@@ -140,6 +166,7 @@ impl Flawed {
             due: false,
             due_limit: 1,
             allow_full: false,
+            policy: false,
         };
         self.inner
             .load_slice(cluster, &request)
@@ -182,9 +209,13 @@ impl NotificationPolicyRepo for Flawed {
                 asked.now = i64::MAX;
             }
             Flaw::SliceIgnoresTheDueLimit => asked.due_limit = usize::MAX,
+            Flaw::SliceCarriesThePolicyUnasked => asked.policy = true,
             _ => {}
         }
         let mut slice = self.inner.load_slice(cluster, &asked).await?;
+        if request.policy {
+            self.spoil_the_policy(cluster, &mut slice);
+        }
         if self.flaw == Flaw::NoClusterWakeup {
             slice.wakeup = None;
         }
@@ -209,6 +240,7 @@ impl NotificationPolicyRepo for Flawed {
             Flaw::CommitDropsTheHeldClears => change.held_clears = Default::default(),
             Flaw::CommitDropsTheLog => change.log.clear(),
             Flaw::FullTickNeverMoves => change.full_tick_done = false,
+            Flaw::RetentionHintIgnored => change.retention_unfinished = false,
             Flaw::RefusedCommitStillWritesItsNotices => {
                 let current = self.version_of(cluster).await;
                 if current != change.expected_version {

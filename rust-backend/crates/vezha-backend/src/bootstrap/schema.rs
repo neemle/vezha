@@ -443,6 +443,16 @@ CREATE TABLE IF NOT EXISTS notification_policy_rows (
 );
 CREATE INDEX IF NOT EXISTS idx_notification_policy_rows_wake
     ON notification_policy_rows (cluster_id, family, wake_at) WHERE wake_at IS NOT NULL;
+-- VEZHA-208 S9b-2 (QA F-8): the cluster's `next_wakeup` is refreshed by every commit that changes an alert, a group
+-- or a held clear as `min(wake_at)` over ALL the rows of the cluster, which the index above (its second column is
+-- the family) cannot answer: a sequential scan of the cluster, 97 ms and 2 002 buffers at 150 000 rows. This one
+-- makes it one index probe (0.2 ms, 4 buffers).
+-- A plain build on the empty table of a deployment that never wired the evaluator costs nothing; on a table that
+-- already holds many rows run the owner-run script
+-- rust-backend/crates/vezha-adapter-postgres/sql/notification-policy-s9b2-up-concurrently.sql BEFORE the release that
+-- carries this line (the `IF NOT EXISTS` here then builds nothing; a test compares the two definitions).
+CREATE INDEX IF NOT EXISTS idx_notification_policy_rows_cluster_wake
+    ON notification_policy_rows (cluster_id, wake_at) WHERE wake_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS notification_policy_outbox (
     id BIGSERIAL PRIMARY KEY,
     cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
