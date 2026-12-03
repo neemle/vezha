@@ -343,7 +343,7 @@ fn breach_with(sim: &mut Sim, now: Secs, rule: u128, labels: &[(&str, &str)]) {
 #[test]
 fn a_group_key_stays_short_whatever_the_label_values_are() {
     let mut sim = grouped_sim();
-    let long = "v".repeat(4_096);
+    let long = format!("{}a", "v".repeat(4_095));
     breach_with(&mut sim, 0, 10, &[("team", &long), ("host", "h")]);
     breach_with(&mut sim, 1, 11, &[("team", &long), ("host", "h")]);
     assert_eq!(
@@ -356,7 +356,7 @@ fn a_group_key_stays_short_whatever_the_label_values_are() {
         name.contains("|sha256:") && name.len() <= 36 + 8 + 64,
         "{name}"
     );
-    let other = "w".repeat(4_096);
+    let other = format!("{}b", "v".repeat(4_095));
     breach_with(&mut sim, 2, 12, &[("team", &other), ("host", "h")]);
     assert_eq!(
         sim.state.groups.len(),
