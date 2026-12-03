@@ -154,7 +154,7 @@ fn variant(k: usize, server: Uuid) -> grpc::TelemetrySample {
     let mut sample = sample_telemetry(server);
     match k {
         0 => grpc::TelemetrySample {
-            timestamp: sample.timestamp.clone(),
+            timestamp: sample.timestamp,
             ..Default::default()
         },
         1 => sample,
