@@ -8,6 +8,7 @@
 //! | `member_role` | `SELECT role FROM cluster_members WHERE cluster_id = $1 AND user_id = $2` | the same statement, the first row of the primary key |
 //! | `holds_grant` | `SELECT 1 FROM cluster_access_grants WHERE cluster_id = $1 AND user_id = $2`, an undefined-table error answered as "no grant" | the same statement, the same answer |
 //! | `server_cluster` (PG2c-1) | `SELECT cluster_id FROM servers WHERE id = $1` (`lookup_server_cluster`) and `SELECT s.cluster_id, c.owner_id FROM servers s JOIN clusters c ON c.id = s.cluster_id WHERE s.id = $1` (`require_server_cluster_admin_db`) | the first statement, by the primary key; the join is gone (the foreign key `servers.cluster_id -> clusters(id)` makes every server have its cluster row, and `owner_id` was never read) |
+//! | `account_standing` (PG2c-3) | `SELECT u.id AS owner_row_id, u.blocked_at, u.deleted_at, u.platform_paused, u.is_admin FROM app_users u WHERE u.id = $1` (`owner_standing::read_user`, on a connection of the in-tree pool) | the row by its primary key in the DSL (the presence column is not needed: a returned row is a present account), classified by the domain's `OwnerState::classify`; the stored `is_admin` travels with it |
 //!
 //! One connection per port call, a read in no transaction (the helpers read through the request's own connection before; the
 //! repositories' pool carries the statement bound of the composition root, so no read waits for ever behind a table lock: PG2a QA F-1).
@@ -27,7 +28,7 @@ use diesel_async::RunQueryDsl;
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 use vezha_application::{ClusterAccess, ClusterOwner, RepoError as PortError};
-use vezha_domain::access::OwnerState;
+use vezha_domain::access::{OwnerStanding, OwnerState};
 use vezha_domain::datetime::Day;
 use vezha_domain::licence_resolver::Assignment;
 use vezha_domain::policy::LicenceFacts;
@@ -173,6 +174,42 @@ impl ClusterAccess for PgClusterAccess {
         let result = licence_owner_of_server(&mut conn, server, licence).await;
         finish(conn, result)
     }
+
+    async fn account_standing(&self, user: Uuid) -> Result<Option<OwnerStanding>, PortError> {
+        let mut conn = checkout(&self.pool).await?;
+        let result = account_of(&mut conn, user).await;
+        finish(conn, result)
+    }
+}
+
+/// What the statement reads of an account: the marks (`deleted_at`, `blocked_at`, `platform_paused`) and the stored platform-admin flag.
+/// The row exists when it is returned at all, so there is no presence column to read (the LEFT JOIN of `owner_of` needs one).
+type AccountRow = (Option<OffsetDateTime>, Option<OffsetDateTime>, bool, bool);
+
+/// `SELECT u.blocked_at, u.deleted_at, u.platform_paused, u.is_admin FROM app_users u WHERE u.id = $1` (`owner_standing::read_user`): the
+/// row by its primary key, classified by the domain's one rule. No row is `None` (the caller says what a missing account means); a
+/// timestamp outside the supported range is an `Internal` failure, never a guessed standing (the old statement panicked on it).
+async fn account_of(conn: &mut Conn, user: Uuid) -> Result<Option<OwnerStanding>, RepoError> {
+    let row: Option<AccountRow> = app_users::table
+        .find(user)
+        .select((
+            app_users::deleted_at,
+            app_users::blocked_at,
+            app_users::platform_paused,
+            app_users::is_admin,
+        ))
+        .first(conn)
+        .await
+        .optional()?;
+    let Some((deleted_at, blocked_at, paused, is_admin)) = row else {
+        return Ok(None);
+    };
+    let deleted_at = deleted_at.map(to_timestamp).transpose()?;
+    let blocked_at = blocked_at.map(to_timestamp).transpose()?;
+    Ok(Some(OwnerStanding {
+        state: OwnerState::classify(true, deleted_at, blocked_at, paused),
+        is_admin,
+    }))
 }
 
 /// `SELECT platform_paused FROM servers WHERE id = $1`: the flag of the row, `None` for no row. A NULL cannot occur (the column is NOT

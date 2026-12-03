@@ -375,13 +375,31 @@ async fn a_pool_of_one_connection_serves_every_call_of_the_port_so_no_call_nests
             Ok(Some(cluster)),
             "round {round}"
         );
+        // (PG2c-3: the account read, the first read of every authenticated request, on the same ONE connection)
+        assert_eq!(
+            access
+                .account_standing(member)
+                .await
+                .map(|a| a.map(|a| a.state)),
+            Ok(Some(OwnerState::Active)),
+            "round {round}"
+        );
+        assert_eq!(
+            access.account_standing(Uuid::new_v4()).await,
+            Ok(None),
+            "round {round}"
+        );
     }
     let mut crowd = Vec::new();
-    for n in 0..56 {
+    for n in 0..63 {
         let access = access.clone();
         let directory = directory.clone();
         crowd.push(tokio::spawn(async move {
-            match n % 8 {
+            match n % 9 {
+                8 => access
+                    .account_standing(member)
+                    .await
+                    .map(|a| a.is_some_and(|a| a.state == OwnerState::Active && !a.is_admin)),
                 0 => access.owner(cluster).await.map(|found| found.is_some()),
                 1 => access
                     .member_role(cluster, member)
@@ -521,6 +539,11 @@ async fn an_access_repository_whose_database_cannot_be_reached_is_unavailable() 
         .await
         .expect("the bounds of the pool end the call")
         .unwrap_err(),
+        // (PG2c-3)
+        tokio::time::timeout(Duration::from_secs(20), access.account_standing(user))
+            .await
+            .expect("the bounds of the pool end the call")
+            .unwrap_err(),
     ] {
         assert!(error.is_unavailable(), "{error:?}");
         assert!(!format!("{error}").contains("nobody"), "{error}");
