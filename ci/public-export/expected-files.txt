@@ -269,6 +269,7 @@ agent/src/vezha61bq_tests.rs
 agent/src/vnc/capture.rs
 agent/src/vnc/heartbeat.rs
 agent/src/vnc/heartbeat_r4a2_tests.rs
+agent/src/vnc/heartbeat_r4a2qa_tests.rs
 agent/src/vnc/heartbeat_tests.rs
 agent/src/vnc/idle_tests.rs
 agent/src/vnc/input.rs
@@ -282,6 +283,7 @@ agent/src/vnc/rdp_host_fix_tests.rs
 agent/src/vnc/rdp_host_marker_tests.rs
 agent/src/vnc/rdp_host_qa_tests.rs
 agent/src/vnc/rdp_host_r4a2_tests.rs
+agent/src/vnc/rdp_host_r4a2qa_tests.rs
 agent/src/vnc/rdp_host_r4aqa_tests.rs
 agent/src/vnc/rdp_hygiene_tests.rs
 agent/src/vnc/rdp_qa_tests.rs

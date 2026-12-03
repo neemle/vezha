@@ -703,6 +703,7 @@ T01 agent/src/vnc/capture.rs:561
 T01 agent/src/vnc/heartbeat.rs:1
 T01 agent/src/vnc/heartbeat.rs:14
 T01 agent/src/vnc/heartbeat_r4a2_tests.rs:1
+T01 agent/src/vnc/heartbeat_r4a2qa_tests.rs:1
 T01 agent/src/vnc/heartbeat_tests.rs:1
 T01 agent/src/vnc/heartbeat_tests.rs:21
 T01 agent/src/vnc/idle_tests.rs:1
@@ -717,6 +718,7 @@ T01 agent/src/vnc/mod.rs:549
 T01 agent/src/vnc/mod.rs:573
 T01 agent/src/vnc/mod.rs:584
 T01 agent/src/vnc/mod.rs:588
+T01 agent/src/vnc/mod.rs:592
 T01 agent/src/vnc/platform.rs:1
 T01 agent/src/vnc/platform.rs:14
 T01 agent/src/vnc/platform.rs:32
@@ -748,10 +750,13 @@ T01 agent/src/vnc/rdp_host.rs:1074
 T01 agent/src/vnc/rdp_host.rs:1079
 T01 agent/src/vnc/rdp_host.rs:1084
 T01 agent/src/vnc/rdp_host.rs:1089
+T01 agent/src/vnc/rdp_host.rs:1095
 T01 agent/src/vnc/rdp_host_fix_tests.rs:1
 T01 agent/src/vnc/rdp_host_marker_tests.rs:1
 T01 agent/src/vnc/rdp_host_qa_tests.rs:1
 T01 agent/src/vnc/rdp_host_r4a2_tests.rs:1
+T01 agent/src/vnc/rdp_host_r4a2qa_tests.rs:1
+T01 agent/src/vnc/rdp_host_r4a2qa_tests.rs:9
 T01 agent/src/vnc/rdp_host_r4aqa_tests.rs:1
 T01 agent/src/vnc/rdp_hygiene_tests.rs:1
 T01 agent/src/vnc/rdp_qa_tests.rs:1
