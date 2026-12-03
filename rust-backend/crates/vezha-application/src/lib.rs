@@ -137,6 +137,8 @@ mod policy_plan_tests;
 #[cfg(test)]
 mod policy_repo_tests;
 #[cfg(test)]
+mod policy_s7_tests;
+#[cfg(test)]
 mod ports_tests;
 #[cfg(test)]
 mod qa_fix_mutants_tests;
