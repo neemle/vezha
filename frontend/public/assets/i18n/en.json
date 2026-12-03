@@ -1066,6 +1066,8 @@
     "test": {
       "incidentTitle": "Test {{service}}?",
       "incidentBody": "A test send to {{service}} raises a real incident there and may page the people on call. Send it only if that is acceptable.",
+      "unknownTitle": "Test this channel?",
+      "unknownBody": "This page cannot tell what a test send to a channel of the kind \"{{kind}}\" does (the list of kinds could not be read, or the kind is new to this page). A test send to PagerDuty or Opsgenie raises a real incident and may page the people on call. Send it only if that is acceptable.",
       "send": "Send test",
       "resultTitle": "Test send: {{name}}",
       "delivered": "Delivered",

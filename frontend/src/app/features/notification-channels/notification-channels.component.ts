@@ -1,8 +1,11 @@
 import {
   Component,
   DestroyRef,
+  ElementRef,
+  Injector,
   OnDestroy,
   OnInit,
+  afterNextRender,
   computed,
   effect,
   inject,
@@ -12,7 +15,7 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { RouterLink } from '@angular/router';
-import { Subject, takeUntil } from 'rxjs';
+import { Subject, catchError, map, of, switchMap, takeUntil } from 'rxjs';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzIconModule } from 'ng-zorro-antd/icon';
@@ -100,6 +103,8 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   private readonly message = inject(NzMessageService);
   private readonly translate = inject(TranslateService);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly injector = inject(Injector);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
 
   readonly clusterId = input.required<string>();
 
@@ -158,7 +163,28 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   private readonly clusterChanged = new Subject<void>();
   private activeCluster: string | null = null;
 
+  /**
+   * Every read of the LIST goes through here, through one switchMap (QA-7): a newer read cancels the one in flight, so
+   * an answer that was asked for before a local change (a delete, a create) is never drawn over it. `listInFlight` says
+   * whether a read is out and whether it is the quiet kind (no spinner, no error banner).
+   */
+  private readonly listReads = new Subject<{ quiet: boolean }>();
+  private listInFlight: { quiet: boolean } | null = null;
+
   constructor() {
+    this.listReads
+      .pipe(
+        switchMap((read) =>
+          this.api.list(this.clusterId()).pipe(
+            takeUntil(this.clusterChanged),
+            map((channels) => ({ read, channels, error: null as unknown })),
+            catchError((error: unknown) => of({ read, channels: null, error })),
+          ),
+        ),
+        takeUntilDestroyed(this.destroyRef),
+      )
+      .subscribe(({ read, channels, error }) => this.applyListRead(read.quiet, channels, error));
+
     effect(() => {
       const id = this.clusterId();
       untracked(() => {
@@ -186,6 +212,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.me.set(null);
     this.grantHolder.set(false);
     this.channels.set([]);
+    this.listInFlight = null;
     this.loading.set(false);
     this.loaded.set(false);
     this.error.set(null);
@@ -250,12 +277,31 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
         next: (catalog) => {
           this.catalog.set(catalog);
           this.catalogState.set('ready');
+          if (catalog.secretStorageAvailable) this.cipherMissing.set(false);
         },
         error: (err: unknown) => {
           this.catalog.set(null);
           this.catalogState.set('failed');
           this.catalogError.set(classifyChannelError(err));
         },
+      });
+  }
+
+  /**
+   * Reads the catalog again without touching what is shown when it fails (QA-6): the administrator notice comes from the
+   * catalog (`secretStorage.available = false`) or from a 503, and a later read that says the key is there must clear it.
+   */
+  private refreshCatalogQuietly(): void {
+    this.api
+      .catalog(this.clusterId())
+      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (catalog) => {
+          this.catalog.set(catalog);
+          this.catalogState.set('ready');
+          if (catalog.secretStorageAvailable) this.cipherMissing.set(false);
+        },
+        error: () => undefined,
       });
   }
 
@@ -276,22 +322,42 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   loadChannels(): void {
     this.loading.set(true);
     this.error.set(null);
-    this.api
-      .list(this.clusterId())
-      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
-      .subscribe({
-        next: (channels) => {
-          this.channels.set(channels);
-          this.loading.set(false);
-          this.loaded.set(true);
-        },
-        error: (err: unknown) => {
-          this.loading.set(false);
-          this.loaded.set(true);
-          this.channels.set([]);
-          this.setError(err);
-        },
-      });
+    this.requestList(false);
+    // the notice about the secret key is read again with the list: a key provisioned since then clears it (QA-6)
+    if (this.cipherNotice()) this.refreshCatalogQuietly();
+  }
+
+  private requestList(quiet: boolean): void {
+    this.listInFlight = { quiet };
+    this.listReads.next({ quiet });
+  }
+
+  /** What an answer (or a failure) of the list read does; the read that was cancelled by a newer one never gets here. */
+  private applyListRead(quiet: boolean, channels: readonly ClusterChannel[] | null, error: unknown): void {
+    this.listInFlight = null;
+    if (channels !== null) {
+      this.channels.set(channels);
+      if (!quiet) {
+        this.loading.set(false);
+        this.loaded.set(true);
+      }
+      return;
+    }
+    // a failed quiet refresh leaves what is shown
+    if (quiet) return;
+    this.loading.set(false);
+    this.loaded.set(true);
+    this.channels.set([]);
+    this.setError(error);
+  }
+
+  /**
+   * A local change (a channel created, updated or deleted here) while a list read is out: that read was asked for BEFORE
+   * the change and its answer would undo it, so it is cancelled and asked again (a read asked now sees the change).
+   * With no read in flight nothing is read: the local change is the truth.
+   */
+  private reconcileListRead(): void {
+    if (this.listInFlight !== null) this.requestList(this.listInFlight.quiet);
   }
 
   /** Reads the failure of a request and keeps the notices the whole page needs. */
@@ -384,6 +450,10 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
       nzData: { clusterId: this.clusterId(), channel, catalog, onCipherMissing: () => this.cipherMissing.set(true) },
       nzFooter: null,
       nzMaskClosable: false,
+      // QA-8: Esc, the close button and the dialog's own Cancel go through nzOnCancel; while a save is in flight the
+      // dialog stays (closing it would hide a channel that is still being created). `undefined` closes as before;
+      // `true` would close with a truthy result that the page reads as a saved channel.
+      nzOnCancel: (form: ChannelFormComponent) => (form.saving() ? false : undefined),
       nzWidth: 640,
     });
     labelDialog(ref, title);
@@ -395,6 +465,11 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   }
 
   private onSaved(saved: ClusterChannel, created: boolean): void {
+    // the save went through, so the server holds a key now (a notice raised by an earlier 503 is stale), and the list
+    // read that may be in flight was asked for before this change (QA-6, QA-7)
+    this.cipherMissing.set(false);
+    if (this.catalog()?.secretStorageAvailable === false) this.refreshCatalogQuietly();
+    this.reconcileListRead();
     // a create and an update answer carry no `lastDelivery` (it is a field of the list): a new channel has none, an
     // updated one keeps the one the list showed
     this.channels.update((list) =>
@@ -439,18 +514,43 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
           this.removeLocal(channel.id);
           this.message.success(this.translate.instant('channels.deleted'));
           this.statusText.set(this.translate.instant('channels.deleted'));
+          this.focusAfterRemoval();
         },
         error: (err: unknown) => {
           const info = this.noteFailure(err);
           // gone already: the list was stale
-          if (info.kind === 'notFound') this.removeLocal(channel.id);
+          if (info.kind === 'notFound') {
+            this.removeLocal(channel.id);
+            this.focusAfterRemoval();
+          }
           // the page's own words (a key of en.json), never the server's text; escaped like every toast text
           this.message.error(escapeHtml(this.translate.instant(info.messageKey)));
         },
       });
   }
 
+  /**
+   * The row a keyboard user acted on is gone, and so is the button that had focus: left alone, focus falls to the page
+   * and the next Tab starts from the top (QA-9). It goes to the first control that is still there: Add (the place the
+   * dialog's own Esc and Save return to), else Refresh, else the page title. After the next render, when the old row
+   * has left the DOM.
+   */
+  private focusAfterRemoval(): void {
+    afterNextRender(
+      () => {
+        const root = this.host.nativeElement;
+        const target =
+          [root.querySelector<HTMLButtonElement>('[data-testid="channels-add"]'), root.querySelector<HTMLButtonElement>('[data-testid="channels-refresh"]')].find(
+            (b) => b !== null && !b.disabled,
+          ) ?? root.querySelector<HTMLElement>('h1');
+        target?.focus();
+      },
+      { injector: this.injector },
+    );
+  }
+
   private removeLocal(id: string): void {
+    this.reconcileListRead();
     this.channels.update((list) => list.filter((c) => c.id !== id));
     if (this.logChannelId() === id) this.logChannelId.set('');
     if (this.testOutcome()?.channelId === id) this.testOutcome.set(null);
@@ -458,16 +558,27 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
 
   // ---- test send ----
 
-  /** A test of a kind that raises a real incident asks first. */
+  /**
+   * A test of a kind that raises a real incident asks first, and so does a test of a kind the page cannot judge: the
+   * catalog could not be read (503, network) or does not carry the kind, and PagerDuty and Opsgenie raise a REAL incident
+   * and may page the people on call (QA-5). Only a kind the catalog knows NOT to raise one is sent without asking.
+   */
   requestTest(channel: ClusterChannel): void {
     if (!this.canModify(channel) || this.isTesting(channel) || this.isTestBlocked(channel)) return;
     const kind = this.kindOf(channel);
-    if (kind?.raisesIncident) {
+    if (kind === null || kind.raisesIncident) {
+      // a string title AND a string content are rendered as HTML (seen in the browser) and both the label and the kind
+      // id are the server's text (QA-4, QA-5): shown as plain text first, then escaped like the name in the delete body
+      const service = escapeHtml(plainServerText(kind?.label ?? channel.kind, 64));
       this.modal.confirm({
-        // a string title AND a string content are rendered as HTML (seen in the browser) and the label is the server's
-        // text (QA-4): escaped like the name in the delete body
-        nzTitle: this.translate.instant('channels.test.incidentTitle', { service: escapeHtml(kind.label) }),
-        nzContent: this.translate.instant('channels.test.incidentBody', { service: escapeHtml(kind.label) }),
+        nzTitle:
+          kind === null
+            ? this.translate.instant('channels.test.unknownTitle')
+            : this.translate.instant('channels.test.incidentTitle', { service }),
+        nzContent:
+          kind === null
+            ? this.translate.instant('channels.test.unknownBody', { kind: service })
+            : this.translate.instant('channels.test.incidentBody', { service }),
         nzOkText: this.translate.instant('channels.test.send'),
         nzCancelText: this.translate.instant('common.cancel'),
         nzOnOk: () => this.runTest(channel),
@@ -535,13 +646,8 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
    * last delivery of every channel is a field of the list, so a test send that was logged is shown by reading it.
    */
   refreshQuietly(): void {
-    this.api
-      .list(this.clusterId())
-      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
-      .subscribe({
-        next: (channels) => this.channels.set(channels),
-        error: () => undefined,
-      });
+    // a read of the loud kind that is out (the spinner is up) stays loud: asking quietly would cancel it and leave the spinner
+    this.requestList(this.listInFlight?.quiet ?? true);
   }
 
   dismissTestOutcome(): void {

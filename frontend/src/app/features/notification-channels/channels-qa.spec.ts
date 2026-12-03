@@ -132,19 +132,118 @@ describe('NotificationChannelsComponent: QA attacks (VEZHA-208 S7c-2)', () => {
     });
   });
 
-  describe('a test send of an incident kind when the page has no catalog (QA-5)', () => {
-    it.fails('KNOWN DEFECT QA-5: asks first even though the catalog could not be read: the confirm used to rest on a table of the page', async () => {
+  describe('a test send of a kind the page cannot judge always asks first (QA-5, fixed in S7c-3)', () => {
+    const confirmConfig = (): { nzContent: string; nzTitle: string; nzOnOk: () => void } => modalConfirm.mock.calls[0][0] as { nzContent: string; nzTitle: string; nzOnOk: () => void };
+    const testPosts = (id: string): TestRequest[] => http.match(`${BASE}/${id}/test`);
+
+    it('the catalog answered 503: a PagerDuty channel is not tested until the user confirms (no POST before the confirm)', async () => {
       await boot([pagerduty], { refuse: 503 });
       expect(component.catalog()).toBeNull();
       component.requestTest(pagerduty);
       // a PagerDuty or Opsgenie channel raises a REAL incident: with no catalog the page cannot know it is not one
       expect(modalConfirm).toHaveBeenCalledTimes(1);
-      expect(http.match(`${BASE}/c-pd/test`).length).toBe(0);
+      expect(testPosts('c-pd').length).toBe(0);
+    });
+
+    it('the catalog could not be reached at all (network error): the same', async () => {
+      await create();
+      fixture.detectChanges();
+      http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+      await settle();
+      http.expectOne(BASE).flush(listed([pagerduty]));
+      http.match(`/api/clusters/${CLUSTER}/members`).forEach((m) => m.flush([]));
+      open(CATALOG_URL).forEach((r) => r.error(new ProgressEvent('error')));
+      open(HISTORY_URL).forEach((r) => r.flush([]));
+      await settle();
+      expect(component.catalog()).toBeNull();
+      component.requestTest(pagerduty);
+      expect(modalConfirm).toHaveBeenCalledTimes(1);
+      expect(testPosts('c-pd').length).toBe(0);
+    });
+
+    it('the catalog has not answered YET (still in flight): the same', async () => {
+      await create();
+      fixture.detectChanges();
+      http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+      await settle();
+      http.expectOne(BASE).flush(listed([pagerduty]));
+      http.match(`/api/clusters/${CLUSTER}/members`).forEach((m) => m.flush([]));
+      open(HISTORY_URL).forEach((r) => r.flush([]));
+      await settle();
+      expect(component.catalogState()).toBe('loading');
+      component.requestTest(pagerduty);
+      expect(modalConfirm).toHaveBeenCalledTimes(1);
+      expect(testPosts('c-pd').length).toBe(0);
+    });
+
+    it('the kind is not in the catalog (a newer server, or a kind the page could not draw): the same, and the confirm names the kind id', async () => {
+      const wire = catalogWire();
+      wire.kinds = wire.kinds.filter((k) => k.kind !== 'opsgenie');
+      const opsgenie = apiChannel('opsgenie', { id: 'c-og', displayName: 'Ops', createdBy: ME });
+      await boot([opsgenie], wire);
+      expect(component.catalog()).not.toBeNull();
+      component.requestTest(opsgenie);
+      expect(modalConfirm).toHaveBeenCalledTimes(1);
+      expect(confirmConfig().nzContent).toContain('opsgenie');
+      expect(testPosts('c-og').length).toBe(0);
+    });
+
+    it('confirming sends the test (one POST), and the confirm text is the cautious one: it says the page cannot tell what a test does', async () => {
+      await boot([pagerduty], { refuse: 503 });
+      component.requestTest(pagerduty);
+      expect(confirmConfig().nzTitle).toBe('Test this channel?');
+      expect(confirmConfig().nzContent).toMatch(/cannot tell what a test send/i);
+      expect(confirmConfig().nzContent).toMatch(/real incident/i);
+      confirmConfig().nzOnOk();
+      expect(testPosts('c-pd').length).toBe(1);
+    });
+
+    it('the confirm text is safe: a hostile kind id is plain text, escaped, with no markup and no control or bidi characters', async () => {
+      const hostile = { ...apiChannel('slack', { id: 'c-x', displayName: 'X', createdBy: ME }), kind: '<img src=x onerror=alert(1)>‮\u0007' } as ClusterChannel;
+      await boot([hostile]);
+      component.requestTest(hostile);
+      expect(modalConfirm).toHaveBeenCalledTimes(1);
+      const { nzContent, nzTitle } = confirmConfig();
+      expect(nzContent).not.toMatch(/<img/i);
+      expect(nzContent).toContain('&lt;img');
+      expect(nzContent).not.toMatch(/[‮\u0007]/);
+      expect(nzTitle).not.toMatch(/[<&]/);
+    });
+
+    it('a kind that is in the catalog and raises no incident (Slack) is still tested without a question (the confirm is not on every test)', async () => {
+      await boot([slack]);
+      component.requestTest(slack);
+      expect(modalConfirm).not.toHaveBeenCalled();
+      expect(testPosts('c-slack').length).toBe(1);
+    });
+
+    it('a kind that raises an incident and is in the catalog asks with the service name (the incident text, not the cautious one)', async () => {
+      await boot([pagerduty]);
+      component.requestTest(pagerduty);
+      expect(modalConfirm).toHaveBeenCalledTimes(1);
+      expect(confirmConfig().nzTitle).toMatch(/^Test .*\?$/);
+      expect(confirmConfig().nzTitle).not.toBe('Test this channel?');
+      expect(testPosts('c-pd').length).toBe(0);
+    });
+
+    it('once the user confirmed, a second press while that test is in flight asks nothing and sends nothing more', async () => {
+      await boot([pagerduty], { refuse: 503 });
+      component.requestTest(pagerduty);
+      confirmConfig().nzOnOk();
+      component.requestTest(pagerduty); // in flight now
+      expect(modalConfirm).toHaveBeenCalledTimes(1);
+      expect(testPosts('c-pd').length).toBe(1); // the one POST of the confirm; the second press added none
     });
   });
 
-  describe('the administrator notice outlives its cause (QA-6)', () => {
-    it.fails('KNOWN DEFECT QA-6: a save that goes through after the 503 clears the notice (the key was provisioned in between)', async () => {
+  describe('the administrator notice clears when a later read shows the key (QA-6, fixed in S7c-3)', () => {
+    const unavailable = (): ReturnType<typeof catalogWire> => {
+      const wire = catalogWire();
+      wire.secretStorage.available = false;
+      return wire;
+    };
+
+    it('a save that goes through after the 503 clears the notice (the key was provisioned in between)', async () => {
       await boot([slack]);
       component.cipherMissing.set(true); // a 503 0x00110017 from a delete or a test
       await settle();
@@ -155,38 +254,223 @@ describe('NotificationChannelsComponent: QA attacks (VEZHA-208 S7c-2)', () => {
       expect(component.cipherNotice()).toBe(false);
       expect(text()).not.toContain('VEZHA_SECRET_KEYS_FILE');
     });
+
+    it('Refresh reads the catalog again while the notice is up, and the notice goes when it says available', async () => {
+      await boot([slack], unavailable());
+      expect(component.cipherNotice()).toBe(true);
+      component.loadChannels(); // the Refresh button
+      http.expectOne(BASE).flush(listed([slack]));
+      open(CATALOG_URL).forEach((r) => r.flush(catalogWire())); // available: true
+      await settle();
+      expect(component.cipherNotice()).toBe(false);
+      expect(text()).not.toContain('VEZHA_SECRET_KEYS_FILE');
+    });
+
+    it('a 503-raised notice also goes when the re-read catalog says available (the notice comes from two places)', async () => {
+      await boot([slack]);
+      component.cipherMissing.set(true);
+      component.loadCatalog();
+      open(CATALOG_URL).forEach((r) => r.flush(catalogWire()));
+      await settle();
+      expect(component.cipherNotice()).toBe(false);
+    });
+
+    it('Refresh while the catalog still says unavailable keeps the notice; a failed re-read changes nothing shown', async () => {
+      await boot([slack], unavailable());
+      component.loadChannels();
+      http.expectOne(BASE).flush(listed([slack]));
+      open(CATALOG_URL).forEach((r) => r.flush(unavailable()));
+      await settle();
+      expect(component.cipherNotice()).toBe(true);
+      component.loadChannels();
+      http.expectOne(BASE).flush(listed([slack]));
+      open(CATALOG_URL).forEach((r) => r.flush({ error: 'x' }, { status: 503, statusText: 'x' }));
+      await settle();
+      expect(component.cipherNotice()).toBe(true);
+      expect(component.catalogState()).toBe('ready'); // the page does not claim the catalog failed
+      expect(component.catalog()).not.toBeNull();
+    });
+
+    it('with no notice, Refresh reads only the list (the catalog is not read on every refresh)', async () => {
+      await boot([slack]);
+      component.loadChannels();
+      http.expectOne(BASE).flush(listed([slack]));
+      expect(open(CATALOG_URL).length).toBe(0);
+    });
+
+    it('a save while the catalog says unavailable re-reads it once; when it now says available the notice goes', async () => {
+      await boot([slack], unavailable());
+      component.cipherMissing.set(true);
+      expect(component.cipherNotice()).toBe(true);
+      component.openCreate();
+      afterClose.next(apiChannel('slack', { id: 'new', createdBy: ME }));
+      await settle();
+      expect(component.cipherMissing()).toBe(false); // a save went through: the notice of an earlier 503 is stale at once
+      expect(component.cipherNotice()).toBe(true); // the catalog's own word stands until it is read again
+      const reads = open(CATALOG_URL);
+      expect(reads.length).toBe(1);
+      reads[0].flush(catalogWire());
+      await settle();
+      expect(component.catalog()!.secretStorageAvailable).toBe(true);
+      expect(component.cipherNotice()).toBe(false);
+    });
+
+    it('a save with the catalog available reads no catalog (nothing to reconcile)', async () => {
+      await boot([slack]);
+      component.openCreate();
+      afterClose.next(apiChannel('slack', { id: 'new', createdBy: ME }));
+      await settle();
+      expect(open(CATALOG_URL).length).toBe(0);
+    });
   });
 
-  describe('a list answer that was asked for BEFORE a local change (QA-7)', () => {
-    it.fails('KNOWN DEFECT QA-7: a quiet refresh that answers after a delete does not bring the deleted channel back', async () => {
+  describe('a list answer that was asked for BEFORE a local change (QA-7, fixed in S7c-3)', () => {
+    const reads = (): TestRequest[] => http.match(BASE);
+    const logged = { delivered: true, outcome: 'delivered', latencyMs: 5, logged: true };
+
+    it('a quiet refresh in flight when a delete completes is cancelled by the switch, so its answer can never be drawn; the fresh read is the truth', async () => {
       await boot([slack, pagerduty]);
       component.runTest(slack);
-      http.expectOne(`${BASE}/c-slack/test`).flush({ delivered: true, outcome: 'delivered', latencyMs: 5, logged: true });
+      http.expectOne(`${BASE}/c-slack/test`).flush(logged);
       await settle();
-      const staleRead = http.expectOne(BASE); // the list the page asked for after the logged test send: still in flight
-      // meanwhile the user deletes the other channel
+      // the list the page asked for after the logged test send is still in flight (taken out of the controller: we keep the handle)
+      const inFlight = http.match(BASE);
+      expect(inFlight.length).toBe(1);
+      expect(inFlight[0].cancelled).toBe(false);
       (component as unknown as { doDelete(c: ClusterChannel): void }).doDelete(pagerduty);
       http.expectOne(`${BASE}/c-pd`).flush(null, { status: 204, statusText: 'No Content' });
       await settle();
-      expect(component.channels().map((c) => c.id)).toEqual(['c-slack']);
-      staleRead.flush(listed([slack, pagerduty])); // the answer computed before the delete arrives now
+      expect(inFlight[0].cancelled).toBe(true);
+      http.match(BASE).forEach((r) => r.flush(listed([slack])));
       await settle();
       expect(component.channels().map((c) => c.id)).toEqual(['c-slack']);
     });
 
-    it.fails('KNOWN DEFECT QA-7: a quiet refresh that answers after a create does not drop the created channel', async () => {
+    it('a quiet refresh in flight when a create completes is cancelled and the created channel stays', async () => {
       await boot([slack]);
       component.runTest(slack);
-      http.expectOne(`${BASE}/c-slack/test`).flush({ delivered: true, outcome: 'delivered', latencyMs: 5, logged: true });
+      http.expectOne(`${BASE}/c-slack/test`).flush(logged);
       await settle();
-      const staleRead = http.expectOne(BASE);
+      const inFlight = http.match(BASE);
+      expect(inFlight.length).toBe(1);
       component.openCreate();
       afterClose.next(pagerduty);
       await settle();
+      expect(inFlight[0].cancelled).toBe(true);
       expect(component.channels().map((c) => c.id)).toEqual(['c-slack', 'c-pd']);
-      staleRead.flush(listed([slack]));
+      http.match(BASE).forEach((r) => r.flush(listed([slack, pagerduty]))); // the fresh read sees it
       await settle();
       expect(component.channels().map((c) => c.id)).toEqual(['c-slack', 'c-pd']);
+    });
+
+    it('a quiet refresh in flight when an edit completes is cancelled and the edited channel stays', async () => {
+      await boot([slack]);
+      component.runTest(slack);
+      http.expectOne(`${BASE}/c-slack/test`).flush(logged);
+      await settle();
+      const inFlight = http.match(BASE);
+      component.openEdit(slack);
+      afterClose.next({ ...slack, displayName: 'Renamed', version: 2 });
+      await settle();
+      expect(inFlight[0].cancelled).toBe(true);
+      expect(component.channels()[0].displayName).toBe('Renamed');
+      http.match(BASE).forEach((r) => r.flush(listed([{ ...slack, displayName: 'Renamed', version: 2 }])));
+      await settle();
+      expect(component.channels()[0].displayName).toBe('Renamed');
+    });
+
+    it('with NO read in flight a delete or a create asks for nothing (the local change is the truth: no extra request)', async () => {
+      await boot([slack, pagerduty]);
+      (component as unknown as { doDelete(c: ClusterChannel): void }).doDelete(pagerduty);
+      http.expectOne(`${BASE}/c-pd`).flush(null, { status: 204, statusText: 'No Content' });
+      await settle();
+      expect(reads().length).toBe(0);
+      component.openCreate();
+      afterClose.next(pagerduty);
+      await settle();
+      expect(reads().length).toBe(0);
+    });
+
+    it('a quiet refresh with no local change is applied as before (the last delivery shows)', async () => {
+      await boot([slack]);
+      component.runTest(slack);
+      http.expectOne(`${BASE}/c-slack/test`).flush(logged);
+      await settle();
+      const withLast = { ...slack, lastDelivery: { at: '2026-12-03T10:00:00Z', outcome: 'delivered', severity: 'warning', origin: 'test', latencyMs: 5, httpClass: 2 } } as ClusterChannel;
+      http.match(BASE).forEach((r) => r.flush([withLast]));
+      await settle();
+      expect(component.channels()[0].lastDelivery?.outcome).toBe('delivered');
+    });
+
+    it('a LOUD read (Refresh, the spinner up) that a local change cancels stays loud: the spinner ends with the fresh answer, an error from it is shown', async () => {
+      await boot([slack, pagerduty]);
+      component.loadChannels(); // Refresh
+      expect(component.loading()).toBe(true);
+      const first = http.match(BASE);
+      (component as unknown as { doDelete(c: ClusterChannel): void }).doDelete(pagerduty);
+      http.expectOne(`${BASE}/c-pd`).flush(null, { status: 204, statusText: 'No Content' });
+      await settle();
+      expect(first[0].cancelled).toBe(true);
+      expect(component.loading()).toBe(true);
+      http.match(BASE).forEach((r) => r.flush({ error: 'x' }, { status: 500, statusText: 'x' }));
+      await settle();
+      expect(component.loading()).toBe(false);
+      expect(component.error()).not.toBeNull(); // a loud read reports its failure
+    });
+
+    it('a quiet refresh asked while a loud read is out becomes the loud read again (it does not cancel the spinner into nothing)', async () => {
+      await boot([slack]);
+      component.loadChannels();
+      component.refreshQuietly();
+      const all = http.match(BASE);
+      expect(all.filter((r) => !r.cancelled).length).toBe(1);
+      all.filter((r) => !r.cancelled).forEach((r) => r.flush(listed([slack])));
+      await settle();
+      expect(component.loading()).toBe(false);
+      expect(component.loaded()).toBe(true);
+    });
+
+    it('a FAILED quiet refresh leaves what is shown and raises no banner', async () => {
+      await boot([slack]);
+      component.refreshQuietly();
+      http.match(BASE).forEach((r) => r.flush({ error: 'x' }, { status: 500, statusText: 'x' }));
+      await settle();
+      expect(component.channels().map((c) => c.id)).toEqual(['c-slack']);
+      expect(component.error()).toBeNull();
+    });
+
+    it('a read in flight when the cluster changes is cancelled and its answer is never drawn under the new cluster', async () => {
+      await boot([slack]);
+      component.refreshQuietly();
+      const inFlight = http.match(BASE);
+      fixture.componentRef.setInput('clusterId', 'cluster-2');
+      fixture.detectChanges();
+      await settle();
+      expect(inFlight[0].cancelled).toBe(true);
+      expect(component.channels()).toEqual([]);
+      http.match('/api/clusters/cluster-2/my-role').forEach((r) => r.flush(OWNER));
+      await settle();
+      http.match('/api/clusters/cluster-2/notification-channels').forEach((r) => r.flush([]));
+      http.match('/api/clusters/cluster-2/notification-channel-kinds').forEach((r) => r.flush(catalogWire()));
+      http.match('/api/clusters/cluster-2/members').forEach((r) => r.flush([]));
+      await settle();
+      expect(component.channels()).toEqual([]);
+    });
+  });
+
+  describe('Esc, the close button and Cancel while a save is in flight (QA-8, fixed in S7c-3)', () => {
+    const createConfig = (): { nzOnCancel: (form: unknown) => unknown } => {
+      const create = (component as unknown as { modal: { create: ReturnType<typeof vi.fn> } }).modal.create;
+      return create.mock.calls[0][0] as { nzOnCancel: (form: unknown) => unknown };
+    };
+
+    it('the dialog asks the form: nzOnCancel answers false (stay open) while the form is saving and undefined (close) when it is not', async () => {
+      await boot([slack]);
+      component.openCreate();
+      const cancel = createConfig().nzOnCancel;
+      expect(cancel({ saving: () => true })).toBe(false);
+      // `undefined` closes with no result; `true` would close with a truthy result that onSaved reads as a channel
+      expect(cancel({ saving: () => false })).toBeUndefined();
     });
   });
 

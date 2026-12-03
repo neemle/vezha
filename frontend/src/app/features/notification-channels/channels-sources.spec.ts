@@ -67,6 +67,7 @@ const PARAMS: Record<string, string[]> = {
   'channels.delete.body': ['name'],
   'channels.test.incidentTitle': ['service'],
   'channels.test.incidentBody': ['service'],
+  'channels.test.unknownBody': ['kind'],
   'channels.test.resultTitle': ['name'],
   'channels.form.docsLink': ['service'],
   'channels.form.incidentWarning': ['service'],
