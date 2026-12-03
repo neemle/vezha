@@ -290,7 +290,7 @@ registry and firewall must not be touched by a test. The contract, in the order 
    `cargo test --locked --bin vezha-agent -- <the entries of the set>` (the unit tests of the agent binary only; the
    five integration-test executables are not built; default features, never `enigo`). It refuses an empty filter list,
    an entry that names a whole subtree, a malformed line and a bound that is not a number, runs every set even when an
-   earlier one failed, and bounds the set with `timeout` (`VEZHA_CI_WINDOWS_SET_TIMEOUT`, 480 s; the first set also compiles:
+   earlier one failed, and bounds the set with `timeout` (`VEZHA_CI_WINDOWS_SET_TIMEOUT`, 900 s; the first set also compiles:
    `VEZHA_CI_WINDOWS_BUILD_TIMEOUT`, 1800 s). `ci.yml` has no `cargo test` line for the job on purpose; its one step is
    `bash scripts/ci/windows-agent-tests.sh`.
 3. **The log of each set** is checked by `windows-agent-tests-check.sh`: a `test result:` line; no failure; every test line
@@ -306,7 +306,9 @@ registry and firewall must not be touched by a test. The contract, in the order 
    fake `cargo`.
 5. **The shape of the job** is guarded by `check-ci-guards.sh` item 16 (planted cases in `test-ci-guard-calls.sh`): the
    job `test-agent-windows` exists once, has exactly one `run: bash scripts/ci/windows-agent-tests.sh` step, no
-   `cargo test` or `cargo nextest` in it, no `continue-on-error`, and the workflow sets neither
+   line that names `cargo` (`cargo test`, `cargo t`, `cargo +stable test`, `cargo.exe`, `cargo nextest`: any of them would run
+   the whole suite), no `if:` on a step (only the job's own `if:` is allowed: a step `if:` could switch the one test step
+   off and leave the job green), no `continue-on-error`, and the workflow sets neither
    `VEZHA_CI_WINDOWS_SETS_FILE` nor `VEZHA_CI_WINDOWS_FLOOR_FILE` (the self-test's overrides). A widening of the sets file
    itself is a review point, not a guard.
 
@@ -319,11 +321,16 @@ the header of the sets file. Floors rise in the commit that adds tests and fall 
 **Cost (estimates, not measurements on GitHub; `windows-latest` is a 2-vCPU runner for a private repository, 4 for a
 public one, and counts 2x against the quota).** The eight sets together ran in about 230 to 280 s on a Windows 11 machine pinned to 2 logical CPUs
 with 2 test threads (`engine` about 100 s, `files` 75 to 100 s, `log` 25 to 35 s, `rdp` 8 s, the others under 5 s each), so the
-tests add an estimated 4 to 8 minutes to the job. The compile of the test executable dominates and is the same as before
-this change (it compiled the whole agent test target already; it now compiles the binary's unit tests only): about 8 to 12
-minutes with the `windows-tests` cache restored from `main` (only `main` saves it), 25 to 35 cold. So the job is about 15 to
-20 minutes warm, 35 to 45 cold, billed twice. Limits: step 45 minutes, job 55 (the earlier values were 35 and 45); a hung set
-is cut by its own `timeout` after 8 minutes and reported by name. None of these were measured on a hosted runner.
+tests add an estimated 4 to 9 minutes to the job (the QA round measured 365 to 484 s for the eight sets on 2 pinned CPUs
+of a busy host, `engine` 193 to 281 s). The compile and the cache are NOT estimates: the job as it was (the `vnc::rdp`
+filter) has run on `windows-latest` (Windows Server 2025, user `runneradmin`, private repository: 2 vCPU) in seven runs of
+2026-12-02 and 2026-12-03 (`gh run view`): the step took 10 min 18 s cold (`Finished test profile in 10m 10s`, then 81 tests in
+4.4 s) and 1 min 40 s to 6 min 8 s warm (the `windows-tests` cache restored from `main`; only `main` saves it, the save
+takes 1 to 3 minutes). So the job is about 8 to 12 minutes warm and 20 minutes cold with the sets, billed twice (the first
+version of this paragraph guessed 15 to 20 and 35 to 45). Limits: step 45 minutes, job 55 (the earlier values were 35 and
+45); a hung set is cut by its own `timeout` after 15 minutes (900 s; 480 s was too tight: pinned to 2 CPUs with six CPU
+burners beside it the `files` set took 463 s and `engine` was cut at 480 s) and reported by name. The sets themselves have
+not run on a hosted runner.
 
 **Not proven without a hosted run:** that the sets pass on `windows-latest` at all (the MSVC build, an ELEVATED runner
 account where the measurements were made as a normal user, Windows Defender and the real disk speed of the runner; a CRLF
