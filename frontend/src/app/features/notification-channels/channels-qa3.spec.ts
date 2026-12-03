@@ -18,8 +18,8 @@ import en from '../../../../public/assets/i18n/en.json';
  * QA-8). The real dialog and the real NzModalService, HTTP by HttpTestingController; `modal.confirm` is a spy where a
  * case reads the question.
  *
- * KNOWN DEFECT cases assert the CORRECT behaviour and are expected to fail (`it.fails`): each turns red the day the defect
- * is fixed, and the marker is then removed.
+ * The case that was marked KNOWN DEFECT (QA3-3, `it.fails`) is an ordinary case since S7c-4 fixed the defect (the catalog
+ * re-reads go through one switchMap); its older shape is kept as a comment where it stands.
  */
 describe('NotificationChannelsComponent: QA attacks on the S7c-3 fixes (VEZHA-208 S7c-3 QA)', () => {
   const CLUSTER = 'cluster-1';
@@ -286,7 +286,7 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-3 fixes (VEZHA-20
   });
 
   describe('QA-6: the administrator notice and the catalog re-reads', () => {
-    it.fails('KNOWN DEFECT QA3-3: catalog re-reads made by Refresh are not sequenced: an OLDER answer that arrives last ("no key") brings the notice back after the newer one ("key present") cleared it', async () => {
+    it('QA3-3 (fixed in S7c-4): catalog re-reads made by Refresh are sequenced: the older one is CANCELLED, so an older "no key" answer cannot bring the notice back after the newer "key present" one cleared it', async () => {
       const wire = catalogWire();
       wire.secretStorage.available = false;
       await boot([slack], wire as unknown as Record<string, unknown>);
@@ -295,19 +295,21 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-3 fixes (VEZHA-20
       component.loadChannels();
       await settle();
       const reads = catalogGets();
-      expect(live(reads).length).toBe(2); // one read of the catalog per click: they are not cancelled by the next
+      expect(reads.length).toBe(2); // one read of the catalog per click ...
+      expect(live(reads).length).toBe(1); // ... and the earlier one was cancelled by the later (it can never answer)
+      expect(reads[0].cancelled).toBe(true);
       const present = catalogWire();
       present.secretStorage.available = true;
-      const absent = catalogWire();
-      absent.secretStorage.available = false;
-      live(reads)[1].flush(present); // the later question is answered first
-      live(reads)[0].flush(absent); // the earlier one (asked before the key was provisioned) is answered last
+      live(reads)[0].flush(present);
       await settle();
-      // correct: the last QUESTION decides, so the notice is gone
+      // the last QUESTION decides, so the notice is gone, and there is no older answer left to bring it back
+      expect(component.cipherNotice()).toBe(false);
+      expect(() => reads[0].flush(catalogWire())).toThrow(); // a cancelled request takes no answer
+      await settle();
       expect(component.cipherNotice()).toBe(false);
     });
 
-    it('answered in order, the notice goes with the second answer (control for the case above)', async () => {
+    it('answered once, the notice goes with the answer of the last question (control for the case above)', async () => {
       const wire = catalogWire();
       wire.secretStorage.available = false;
       await boot([slack], wire as unknown as Record<string, unknown>);
@@ -315,12 +317,10 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-3 fixes (VEZHA-20
       component.loadChannels();
       await settle();
       const reads = live(catalogGets());
-      const absent = catalogWire();
-      absent.secretStorage.available = false;
+      expect(reads.length).toBe(1);
       const present = catalogWire();
       present.secretStorage.available = true;
-      reads[0].flush(absent);
-      reads[1].flush(present);
+      reads[0].flush(present);
       await settle();
       expect(component.cipherNotice()).toBe(false);
     });

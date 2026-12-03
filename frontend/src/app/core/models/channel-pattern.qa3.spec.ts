@@ -11,8 +11,8 @@ import { GOLDEN_CATALOG_WIRE } from '../../features/notification-channels/testin
  * grammar and takes over a second on 1024 characters; with sixteen alternatives of `a{300}` in the one allowed group it
  * takes seven seconds (measured on Node 24, a quiet host: 1.4 s and 7.4 s).
  *
- * The case marked KNOWN DEFECT asserts the CORRECT behaviour (a pattern the grammar accepts is cheap) and is expected to
- * fail: it turns red the day the grammar is tightened, and the `it.fails` marker is then removed.
+ * The case that was marked KNOWN DEFECT (QA3-1) asserted the CORRECT behaviour (a pattern the grammar accepts is cheap)
+ * and was expected to fail (`it.fails`); S7c-4 tightened the grammar with a cost model, so it is an ordinary case now.
  */
 describe('channel-pattern grammar: QA attacks (VEZHA-208 S7c-3 QA)', () => {
   const HOSTILE_VALUES = (): string[] => {
@@ -37,11 +37,12 @@ describe('channel-pattern grammar: QA attacks (VEZHA-208 S7c-3 QA)', () => {
   };
 
   describe('cost of an accepted pattern', () => {
-    it.fails('KNOWN DEFECT QA3-1: `^a*a*a{1000}$` is accepted and costs over a second on 1024 characters (the claim is "about a million steps")', () => {
+    it('QA3-1 (fixed in S7c-4): `^a*a*a{1000}$` cost over a second on 1024 characters; it is now outside the grammar (and anything accepted is cheap)', () => {
       const src = '^a*a*a{1000}$';
       const ms = worst(src);
       // correct behaviour: either the grammar refuses it, or it is cheap
       if (isSafePattern(src)) expect(ms, `${src} took ${Math.round(ms)} ms`).toBeLessThan(250);
+      expect(isSafePattern(src), 'the cost model refuses it').toBe(false);
     });
 
     it('control: the same shape with ONE variable quantifier is cheap, so the cost is the second one times the counted repeat', () => {

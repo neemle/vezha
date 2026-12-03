@@ -50,7 +50,21 @@ export interface ChannelFormData {
    * the catalog said the key was there).
    */
   onCipherMissing?: () => void;
+  /**
+   * Called when the dialog is left while its SAVE has no answer (S7c-4, QA3-7: allowed after `SAVE_STALL_MS`, or forced
+   * by a navigation): the channel may or may not exist, and the page says so and asks for a Refresh.
+   */
+  onSaveUnknown?: () => void;
+  /** Called with the saved channel when the answer of a save arrives AFTER the dialog was left (`onSaveUnknown` was called). */
+  onSavedAfterLeaving?: (saved: ClusterChannel) => void;
 }
+
+/**
+ * How long (ms) a save or a reload may have no answer before the dialog may be closed anyway (QA3-7). Until then the
+ * dialog cannot be closed (QA-8: a closed dialog would hide a channel that is being created); after it a hung request
+ * must not trap the user.
+ */
+export const SAVE_STALL_MS = 30_000;
 
 let nextFormId = 0;
 
@@ -106,6 +120,14 @@ export class ChannelFormComponent implements OnDestroy {
 
   readonly form = signal<ChannelFormValues | null>(this.startValues());
   readonly saving = signal(false);
+  /** A save (or a reload) has had no answer for `SAVE_STALL_MS`: the dialog may be closed now (QA3-7). */
+  readonly stalled = signal(false);
+  /** The dialog may be closed: nothing is in flight, or what is in flight has waited too long. */
+  readonly mayClose = computed(() => !this.saving() || this.stalled());
+  private busy: 'save' | 'reload' | null = null;
+  /** The page was told that the result of the save is unknown (once). */
+  private reported = false;
+  private stallTimer: ReturnType<typeof setTimeout> | null = null;
   readonly attempted = signal(false);
   private readonly touched = signal<ReadonlySet<string>>(new Set());
   readonly error = signal<ChannelErrorInfo | null>(null);
@@ -129,7 +151,39 @@ export class ChannelFormComponent implements OnDestroy {
   readonly summaryVisible = computed(() => this.attempted() && (this.issues()?.blocking ?? false));
 
   ngOnDestroy(): void {
+    this.abandon(); // a navigation took the dialog while a save had no answer
+    this.stopWaiting();
     this.wipe();
+  }
+
+  /**
+   * The dialog is being left. When a SAVE has no answer yet (the user waited out the stall, or a navigation took the
+   * dialog) the channel may or may not exist, which only the page can say: it is told once, AT THE MOMENT OF LEAVING, not
+   * when the dialog is destroyed after its leave animation (the answer can arrive in between, find no dialog and leave
+   * the page with neither the channel nor the notice: seen in the browser pass).
+   */
+  abandon(): void {
+    if (this.reported || !this.saving() || this.busy !== 'save') return;
+    this.reported = true;
+    this.data.onSaveUnknown?.();
+  }
+
+  /** A save or a reload goes out: the dialog is busy, and after `SAVE_STALL_MS` without an answer it may be closed. */
+  private startWaiting(kind: 'save' | 'reload'): void {
+    this.busy = kind;
+    this.saving.set(true);
+    this.stalled.set(false);
+    if (this.stallTimer !== null) clearTimeout(this.stallTimer);
+    this.stallTimer = setTimeout(() => this.stalled.set(true), SAVE_STALL_MS);
+  }
+
+  /** The answer came (or the request failed). */
+  private stopWaiting(): void {
+    this.busy = null;
+    this.saving.set(false);
+    this.stalled.set(false);
+    if (this.stallTimer !== null) clearTimeout(this.stallTimer);
+    this.stallTimer = null;
   }
 
   private startValues(): ChannelFormValues | null {
@@ -344,8 +398,10 @@ export class ChannelFormComponent implements OnDestroy {
 
   cancel(): void {
     // QA-8: not while a save is in flight (the page's nzOnCancel refuses Esc and the close button the same way): the
-    // channel is being created, and a closed dialog would hide it from the list
-    if (this.saving()) return;
+    // channel is being created, and a closed dialog would hide it from the list. After the stall (QA3-7) it may be closed:
+    // the page is then told that the result of the save is unknown.
+    if (!this.mayClose()) return;
+    this.abandon();
     this.wipe();
     this.ref?.close(null);
   }
@@ -371,23 +427,26 @@ export class ChannelFormComponent implements OnDestroy {
       return;
     }
     const existing = this.existing();
-    this.saving.set(true);
+    this.startWaiting('save');
     const call =
       existing === null
         ? this.api.create(this.clusterId, buildCreateDto(kind, form, this.limits))
         : this.api.update(this.clusterId, existing.id, buildUpdateDto(kind, existing, form, this.limits));
     call.subscribe({
       next: (saved) => {
-        this.saving.set(false);
+        const leftAlready = this.reported;
+        this.stopWaiting();
         this.wipe();
-        this.ref?.close(saved);
+        // a dialog that was left while this save had no answer is closing or gone: the page learns the result directly
+        if (leftAlready) this.data.onSavedAfterLeaving?.(saved);
+        else this.ref?.close(saved);
       },
       error: (err: unknown) => this.onSaveError(err, kind),
     });
   }
 
   private onSaveError(err: unknown, kind: ChannelKindSpec): void {
-    this.saving.set(false);
+    this.stopWaiting();
     const names = kind.fields.map((f) => f.name);
     const info = classifyChannelError(err, names);
     this.error.set(info);
@@ -416,10 +475,10 @@ export class ChannelFormComponent implements OnDestroy {
   reload(): void {
     const existing = this.existing();
     if (existing === null) return;
-    this.saving.set(true);
+    this.startWaiting('reload');
     this.api.get(this.clusterId, existing.id).subscribe({
       next: (fresh) => {
-        this.saving.set(false);
+        this.stopWaiting();
         const kind = findKind(this.catalog, fresh.kind);
         this.wipe();
         this.existing.set(fresh);
@@ -431,7 +490,7 @@ export class ChannelFormComponent implements OnDestroy {
         this.serverFields.set(new Set());
       },
       error: (err: unknown) => {
-        this.saving.set(false);
+        this.stopWaiting();
         this.error.set(classifyChannelError(err, this.kind()?.fields.map((f) => f.name) ?? []));
       },
     });

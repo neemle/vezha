@@ -193,3 +193,16 @@ textarea.text-input {
   justify-content: flex-end;
   gap: 8px;
 }
+
+.form-status {
+  min-height: 0;
+  color: var(--vzh-text);
+
+  .stalled {
+    display: block;
+    padding: 8px 12px;
+    border: 1px solid var(--vzh-divider);
+    border-radius: 6px;
+    background: var(--vzh-bg-component);
+  }
+}

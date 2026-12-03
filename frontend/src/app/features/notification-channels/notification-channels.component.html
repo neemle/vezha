@@ -47,6 +47,18 @@
       </div>
     }
 
+    @if (saveUnknown()) {
+      <!-- the create / edit dialog was left while the server had not answered: the channel may or may not exist -->
+      <div class="notice warn" role="alert" data-testid="channels-save-unknown">
+        <strong>{{ 'channels.saveUnknown.title' | translate }}</strong>
+        <p>{{ 'channels.saveUnknown.body' | translate }}</p>
+        <button type="button" nz-button nzSize="small" (click)="refreshAfterUnknown()" [disabled]="loading()"
+                data-testid="channels-save-unknown-refresh">
+          {{ 'channels.refresh' | translate }}
+        </button>
+      </div>
+    }
+
     @if (catalogState() === 'failed') {
       <div class="notice error" role="alert" data-testid="channels-catalog-failed"
            [attr.data-kind]="catalogError()?.kind">
