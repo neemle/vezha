@@ -1,5 +1,13 @@
 <form class="channel-form" novalidate autocomplete="off" (submit)="submit($event)"
       data-testid="channel-form">
+  @if (!secretStorageAvailable) {
+    <!-- the server says it holds no secret key: every kind has a secret field, so say it BEFORE anything is typed -->
+    <div class="form-note warn" role="alert" data-testid="channel-form-cipher">
+      <strong>{{ 'channels.cipher.title' | translate }}</strong>
+      <span>{{ 'channels.cipher.formBody' | translate }}</span>
+    </div>
+  }
+
   @if (summaryVisible()) {
     <div class="form-summary" role="alert" tabindex="-1" data-testid="channel-form-summary">
       {{ 'channels.form.fixErrors' | translate }}
@@ -47,7 +55,7 @@
 
   @if (kind(); as k) {
     <p class="kind-help" data-testid="channel-form-help">
-      {{ helpKey(k) | translate }}
+      @if (helpKey(k); as hk) { {{ hk | translate }} }
       @if (k.docsUrl) {
         <a [href]="k.docsUrl" target="_blank" rel="noopener noreferrer" data-testid="channel-form-docs">
           {{ 'channels.form.docsLink' | translate: { service: k.label } }}
@@ -85,7 +93,7 @@
     @for (f of k.fields; track f.name) {
       <div class="field" [attr.data-field]="f.name" [class.secret]="f.secret">
         <label [for]="id(f.name)">
-          {{ 'channels.field.' + f.name | translate }}
+          {{ fieldLabel(f) }}
           @if (f.required) { <span class="req" aria-hidden="true">*</span> }
           @if (f.required) { <span class="sr-only">{{ 'channels.form.required' | translate }}</span> }
           @if (f.secret) { <span class="tag-secret">{{ 'channels.form.secretTag' | translate }}</span> }
@@ -93,7 +101,7 @@
 
         @if (showKept(f)) {
           <div class="secret-kept" role="group" [id]="id(f.name)" tabindex="-1"
-               [attr.aria-label]="'channels.field.' + f.name | translate"
+               [attr.aria-label]="fieldLabel(f)"
                data-testid="channel-secret-kept">
             <span class="mask" aria-hidden="true">••••••••</span>
             <span class="kept-text">{{ 'channels.form.unchanged' | translate }}</span>
@@ -121,6 +129,7 @@
           @switch (f.input) {
             @case ('textarea') {
               <textarea [id]="id(f.name)" class="text-input" rows="4" spellcheck="false"
+                        [attr.maxlength]="maxLength(f)"
                         autocomplete="off" autocapitalize="off"
                         [attr.data-testid]="'channel-input-' + f.name"
                         [value]="value(f.name)"

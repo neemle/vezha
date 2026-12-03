@@ -14,24 +14,18 @@ import { NzSelectModule } from 'ng-zorro-antd/select';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { ClusterChannelService } from '../../core/api/cluster-channel.service';
 import {
-  CHANNEL_KINDS,
   CHANNEL_SEVERITY_LABEL_KEYS,
+  ChannelCatalog,
   ChannelFieldSpec,
   ChannelKindSpec,
   FieldIssue,
-  channelKind,
   fieldHintKey,
   fieldLabelKey,
   fieldMaxLength,
+  findKind,
   kindHelpKey,
 } from '../../core/models/channel-kind-catalog';
-import {
-  CHANNEL_MIN_SEVERITIES,
-  CHANNEL_NAME_MAX_CHARS,
-  CHANNEL_RETRY_LIMITS,
-  ChannelMinSeverity,
-  ClusterChannel,
-} from '../../core/models/notification-channel.model';
+import { ChannelMinSeverity, ClusterChannel } from '../../core/models/notification-channel.model';
 import {
   ChannelFormValues,
   SecretMode,
@@ -48,6 +42,14 @@ export interface ChannelFormData {
   clusterId: string;
   /** The channel to edit; null to create. */
   channel: ClusterChannel | null;
+  /** The server's catalog (kinds, fields, limits, whether secrets can be stored), read by the page. */
+  catalog: ChannelCatalog;
+  /**
+   * Called when a save was refused because the server holds no secret key (503 `0x00110017`), so the
+   * page can raise its own administrator notice (a rolling restart can make that answer appear after
+   * the catalog said the key was there).
+   */
+  onCipherMissing?: () => void;
 }
 
 let nextFormId = 0;
@@ -87,14 +89,18 @@ export class ChannelFormComponent implements OnDestroy {
   readonly existing = signal<ClusterChannel | null>(this.data.channel);
   readonly creating = this.data.channel === null;
 
-  readonly kinds = CHANNEL_KINDS;
-  readonly severities = CHANNEL_MIN_SEVERITIES;
+  readonly catalog = this.data.catalog;
+  readonly kinds = this.catalog.kinds;
+  readonly limits = this.catalog.limits;
+  readonly severities = this.limits.minSeverities;
   readonly severityKeys = CHANNEL_SEVERITY_LABEL_KEYS;
-  readonly retryLimits = CHANNEL_RETRY_LIMITS;
-  readonly nameMax = CHANNEL_NAME_MAX_CHARS;
+  readonly retryLimits = this.limits;
+  readonly nameMax = this.limits.nameMaxLength;
+  /** False: the server holds no secret key; the dialog says so before anything is typed. */
+  readonly secretStorageAvailable = this.catalog.secretStorageAvailable;
 
   readonly kindId = signal<string>(this.data.channel?.kind ?? '');
-  readonly kind = computed<ChannelKindSpec | null>(() => channelKind(this.kindId()));
+  readonly kind = computed<ChannelKindSpec | null>(() => findKind(this.catalog, this.kindId()));
   /** An existing channel of a kind this version of the page does not know. */
   readonly unsupportedKind = computed(() => !this.creating && this.kind() === null);
 
@@ -110,7 +116,7 @@ export class ChannelFormComponent implements OnDestroy {
   readonly issues = computed(() => {
     const kind = this.kind();
     const form = this.form();
-    return kind && form ? validateForm(kind, this.existing(), form) : null;
+    return kind && form ? validateForm(kind, this.existing(), form, this.limits) : null;
   });
 
   /** Labels (translated) of the kept secrets that must be typed again. */
@@ -127,8 +133,8 @@ export class ChannelFormComponent implements OnDestroy {
   }
 
   private startValues(): ChannelFormValues | null {
-    const kind = channelKind(this.data.channel?.kind ?? '');
-    return kind ? initialFormValues(kind, this.data.channel) : null;
+    const kind = findKind(this.catalog, this.data.channel?.kind ?? '');
+    return kind ? initialFormValues(kind, this.data.channel, this.limits) : null;
   }
 
   // ---- ids and labels ----
@@ -137,8 +143,11 @@ export class ChannelFormComponent implements OnDestroy {
     return `${this.uid}-${name}`;
   }
 
+  /** The label of a field: its text in en.json, or its name for a field of a newer server the page has no text for. */
   fieldLabel(field: ChannelFieldSpec): string {
-    return this.translate.instant(fieldLabelKey(field));
+    const key = fieldLabelKey(field);
+    const text: unknown = this.translate.instant(key);
+    return typeof text === 'string' && text !== key ? text : field.name;
   }
 
   hintKey(field: ChannelFieldSpec): string | null {
@@ -146,7 +155,7 @@ export class ChannelFormComponent implements OnDestroy {
     return kind ? fieldHintKey(kind, field) : null;
   }
 
-  helpKey(kind: ChannelKindSpec): string {
+  helpKey(kind: ChannelKindSpec): string | null {
     return kindHelpKey(kind);
   }
 
@@ -225,10 +234,10 @@ export class ChannelFormComponent implements OnDestroy {
   // ---- edits ----
 
   onKind(id: string | null): void {
-    const kind = channelKind(id ?? '');
+    const kind = findKind(this.catalog, id ?? '');
     this.wipe();
     this.kindId.set(kind ? kind.kind : '');
-    this.form.set(kind ? initialFormValues(kind, null) : null);
+    this.form.set(kind ? initialFormValues(kind, null, this.limits) : null);
     this.touched.set(new Set());
     this.attempted.set(false);
     this.error.set(null);
@@ -344,7 +353,7 @@ export class ChannelFormComponent implements OnDestroy {
     }
     this.error.set(null);
     this.attempted.set(true);
-    if (validateForm(kind, this.existing(), form).blocking) {
+    if (validateForm(kind, this.existing(), form, this.limits).blocking) {
       this.focusFirstProblem();
       return;
     }
@@ -352,8 +361,8 @@ export class ChannelFormComponent implements OnDestroy {
     this.saving.set(true);
     const call =
       existing === null
-        ? this.api.create(this.clusterId, buildCreateDto(kind, form))
-        : this.api.update(this.clusterId, existing.id, buildUpdateDto(kind, existing, form));
+        ? this.api.create(this.clusterId, buildCreateDto(kind, form, this.limits))
+        : this.api.update(this.clusterId, existing.id, buildUpdateDto(kind, existing, form, this.limits));
     call.subscribe({
       next: (saved) => {
         this.saving.set(false);
@@ -369,6 +378,7 @@ export class ChannelFormComponent implements OnDestroy {
     const names = kind.fields.map((f) => f.name);
     const info = classifyChannelError(err, names);
     this.error.set(info);
+    if (info.kind === 'cipherNotConfigured') this.data.onCipherMissing?.();
     this.retryWaitSeconds.set(info.retryAfterSeconds);
     this.serverFields.set(new Set(info.fields.filter((f) => f !== 'config')));
     if (info.retypeFields.length > 0) {
@@ -397,11 +407,11 @@ export class ChannelFormComponent implements OnDestroy {
     this.api.get(this.clusterId, existing.id).subscribe({
       next: (fresh) => {
         this.saving.set(false);
-        const kind = channelKind(fresh.kind);
+        const kind = findKind(this.catalog, fresh.kind);
         this.wipe();
         this.existing.set(fresh);
         this.kindId.set(fresh.kind);
-        this.form.set(kind ? initialFormValues(kind, fresh) : null);
+        this.form.set(kind ? initialFormValues(kind, fresh, this.limits) : null);
         this.touched.set(new Set());
         this.attempted.set(false);
         this.error.set(null);

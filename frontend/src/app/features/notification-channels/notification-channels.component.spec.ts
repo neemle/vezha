@@ -9,11 +9,11 @@ import { NzMessageService } from 'ng-zorro-antd/message';
 import { ModalOptions, NzModalService } from 'ng-zorro-antd/modal';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { NotificationChannelsComponent } from './notification-channels.component';
-import { ChannelFormComponent } from './channel-form.component';
+import { ChannelFormComponent, ChannelFormData } from './channel-form.component';
 import { AuthService } from '../../core/auth/auth.service';
-import { ChannelDelivery, ClusterChannel } from '../../core/models/notification-channel.model';
+import { ChannelDelivery, ChannelLastDelivery, ClusterChannel } from '../../core/models/notification-channel.model';
 import { MyRole } from '../../core/utils/server-roles';
-import { CANARY, apiChannel, delivery } from './testing/channel-fixtures.testing';
+import { CANARY, TEST_CATALOG, apiChannel, catalogWire, delivery, lastDelivery } from './testing/channel-fixtures.testing';
 import en from '../../../../public/assets/i18n/en.json';
 
 /**
@@ -87,26 +87,45 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
     fixture.detectChanges();
   }
 
-  const deliveryRequests = (): TestRequest[] => http.match((r) => r.url.endsWith('/deliveries') && r.params.get('limit') === '1');
+  const CATALOG_URL = `/api/clusters/${CLUSTER}/notification-channel-kinds`;
+  const HISTORY_URL = `/api/clusters/${CLUSTER}/notification-deliveries`;
 
-  /** Answers every pending "last delivery" read, however many waves the concurrency cap makes of them. */
-  async function answerLast(rows: Record<string, ChannelDelivery[]> = {}): Promise<void> {
-    for (let wave = 0; wave < 20; wave++) {
-      const reqs = deliveryRequests();
-      if (reqs.length === 0) break;
-      for (const r of reqs) {
-        const id = r.request.url.split('/').slice(-2)[0];
-        r.flush(rows[id] ?? []);
-      }
-      await settle();
-    }
+  /** The open (not cancelled) requests for a route of a cluster. */
+  const open = (url: string): TestRequest[] => http.match((r) => r.url === url).filter((r) => !r.cancelled);
+
+  /** The open catalog request(s) of the page. */
+  const catalogRequests = (): TestRequest[] => open(CATALOG_URL);
+
+  /** The open history requests of the page (the log component asks for the newest page when it appears). */
+  const historyRequests = (): TestRequest[] => open(HISTORY_URL);
+
+  /** A catalog answer that is a refusal. */
+  interface CatalogRefusal {
+    refuse: { status: number; body?: unknown; headers?: Record<string, string> };
+  }
+  const isRefusal = (a: unknown): a is CatalogRefusal => typeof a === 'object' && a !== null && 'refuse' in a;
+
+  /** Answers what the page asked for besides the list: the catalog (as given, or refused), and the first page of the history. */
+  async function answerRest(history: ChannelDelivery[] = [], catalog: unknown = catalogWire()): Promise<void> {
+    catalogRequests().forEach((r) =>
+      isRefusal(catalog)
+        ? r.flush(catalog.refuse.body ?? { error: 'x' }, { status: catalog.refuse.status, statusText: 'x', headers: catalog.refuse.headers })
+        : r.flush(catalog as Record<string, unknown>),
+    );
+    historyRequests().forEach((r) => r.flush(history));
+    await settle();
   }
 
-  /** Opens the page as `me` with `channels`; answers my-role, the list, the members and the last deliveries. */
+  /** The channels as the list route answers them: every item carries `lastDelivery` (null when nothing was sent). */
+  const listed = (channels: ClusterChannel[], last: Record<string, ChannelLastDelivery | null> = {}): ClusterChannel[] =>
+    channels.map((c) => ({ ...c, lastDelivery: last[c.id] ?? null }));
+
+  /** Opens the page as `me` with `channels`; answers my-role, the list, the catalog, the members and the first history page. */
   async function boot(
     me: MyRole | { status: number },
     channels: ClusterChannel[] = [slack, ntfy, pagerduty],
-    last: Record<string, ChannelDelivery[]> = {},
+    last: Record<string, ChannelLastDelivery | null> = {},
+    catalog: unknown = catalogWire(),
   ): Promise<void> {
     await create();
     fixture.detectChanges();
@@ -116,14 +135,19 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
     await settle();
     const list = http.match(BASE);
     if (list.length === 0) return;
-    list[0].flush(channels);
+    list[0].flush(listed(channels, last));
     const members = http.match(`/api/clusters/${CLUSTER}/members`);
     members.forEach((m) => m.flush([{ userId: 'user-2', email: 'two@example.org', name: 'Two', role: 'Manager', createdAt: '2030-01-01T00:00:00Z' }]));
     await settle();
-    await answerLast(last);
+    await answerRest([], catalog);
   }
 
-  afterEach(() => http.verify());
+  afterEach(() => {
+    // a test that drove the requests by hand leaves the catalog and the first history page unanswered: they are not its subject
+    catalogRequests().forEach((r) => r.flush(catalogWire()));
+    historyRequests().forEach((r) => r.flush([]));
+    http.verify();
+  });
 
   // ---------------------------------------------------------------------------------------------
   describe('who sees what (the contract\'s role table)', () => {
@@ -199,9 +223,9 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
   describe('the list', () => {
     it('shows kind, name, status, minimum severity, last delivery and creator for each channel', async () => {
       await boot(OWNER, [slack, ntfy, pagerduty], {
-        'c-slack': [delivery({ outcome: 'delivered', createdAt: '2030-05-06T07:08:09Z' })],
-        'c-ntfy': [delivery({ outcome: 'unauthorized' })],
-        'c-pd': [],
+        'c-slack': lastDelivery({ outcome: 'delivered', at: '2030-05-06T07:08:09Z' }),
+        'c-ntfy': lastDelivery({ outcome: 'unauthorized', httpClass: 4 }),
+        'c-pd': null,
       });
       const cells = (id: string): string[] =>
         Array.from(rowOf(id)!.querySelectorAll('td')).map((c) => c.textContent!.replace(/\s+/g, ' ').trim());
@@ -219,44 +243,92 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       expect(n[2]).toBe('Disabled');
       expect(n[3]).toBe('Critical');
       expect(n[4]).toContain('Credentials refused');
+      expect(n[4]).toContain('4xx'); // the status class of the failure
       expect(n[5]).toBe('Two'); // from the members list
       const p = cells('c-pd');
       expect(p[4]).toContain('No deliveries yet');
       expect(p[5]).toBe('Account removed');
     });
 
-    it('shows a short id for a creator it cannot name, and "Unknown" when the log cannot be read', async () => {
+    it('shows a short id for a creator it cannot name when the members list cannot be read', async () => {
       await create();
       fixture.detectChanges();
       http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
       await settle();
-      http.expectOne(BASE).flush([ntfy]);
+      http.expectOne(BASE).flush(listed([ntfy]));
       http.expectOne(`/api/clusters/${CLUSTER}/members`).flush({ error: 'x' }, { status: 403, statusText: 'Forbidden' });
       await settle();
-      deliveryRequests()[0].flush({ error: 'x' }, { status: 500, statusText: 'x' });
-      await settle();
       expect(inRow('c-ntfy', 'channel-creator')?.textContent?.trim()).toBe('user-2');
-      expect(inRow('c-ntfy', 'channel-last')?.textContent).toContain('Unknown');
       expect(q('channels-table')).not.toBeNull();
     });
 
-    it('reads the last delivery of each channel, at most four at a time', async () => {
-      const many = Array.from({ length: 7 }, (_, i) => apiChannel('slack', { id: `c${i}`, displayName: `n${i}` }));
-      await create();
-      fixture.detectChanges();
-      http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+    describe('the last delivery of each channel (S7d-1: a field of the list answer)', () => {
+      it('costs no request of its own: a list of 50 channels is ONE list request, then the catalog and the first history page', async () => {
+        const many = Array.from({ length: 50 }, (_, i) => apiChannel('slack', { id: `c${i}`, displayName: `n${i}` }));
+        await create();
+        fixture.detectChanges();
+        http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+        await settle();
+        http.expectOne(BASE).flush(listed(many, { c3: lastDelivery() }));
+        http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
+        await settle();
+        // no per-channel history read, however many channels
+        http.expectNone((r) => /\/notification-channels\/[^/]+\/deliveries/.test(r.url));
+        expect(historyRequests().length).toBe(1); // the one cluster-wide first page of the log
+        expect(rowOf('c3')?.querySelector('[data-testid="channel-last-outcome"]')).not.toBeNull();
+        expect(inRow('c4', 'channel-last')?.textContent).toContain('No deliveries yet');
+      });
+
+      it('shows the outcome, the time, a "(test)" mark for a test send and the status class of a failure', async () => {
+        await boot(OWNER, [slack, ntfy, pagerduty], {
+          'c-slack': lastDelivery({ outcome: 'delivered', origin: 'alert', httpClass: null, at: '2030-05-06T07:08:09Z' }),
+          'c-ntfy': lastDelivery({ outcome: 'rate_limited', origin: 'test', httpClass: 4 }),
+        });
+        const slackLast = inRow('c-slack', 'channel-last')!;
+        expect(slackLast.querySelector('[data-testid="channel-last-outcome"]')?.textContent?.trim()).toBe('Delivered');
+        expect(slackLast.querySelector('[data-testid="channel-last-at"]')?.textContent).toMatch(/2030-05-0\d \d\d:\d\d:09/);
+        expect(slackLast.querySelector('[data-testid="channel-last-test"]')).toBeNull(); // an alert's attempt is not marked
+        expect(slackLast.querySelector('[data-testid="channel-last-status"]')).toBeNull(); // a success has no status class
+        const ntfyLast = inRow('c-ntfy', 'channel-last')!;
+        expect(ntfyLast.querySelector('[data-testid="channel-last-outcome"]')?.textContent?.trim()).toBe('Rate limited by the destination');
+        expect(ntfyLast.querySelector('[data-testid="channel-last-test"]')?.textContent?.trim()).toBe('(test)');
+        expect(ntfyLast.querySelector('[data-testid="channel-last-status"]')?.textContent?.trim()).toBe('4xx');
+        expect(inRow('c-pd', 'channel-last')?.querySelector('[data-testid="channel-last-none"]')?.textContent).toContain('No deliveries yet');
+      });
+
+      it('an outcome word it does not know is shown as "Other", and a status class outside 1..5 is not shown', async () => {
+        await boot(OWNER, [slack], { 'c-slack': lastDelivery({ outcome: 'something_new', httpClass: 9 }) });
+        const cell = inRow('c-slack', 'channel-last')!;
+        expect(cell.querySelector('[data-testid="channel-last-outcome"]')?.textContent?.trim()).toBe('Other');
+        expect(cell.querySelector('[data-testid="channel-last-status"]')).toBeNull();
+      });
+
+      it('shows what the summary holds and nothing the server did not send (no error text, actor or dedupe key in the cell)', async () => {
+        const hostile = { ...lastDelivery(), errorText: `x ${CANARY}`, actorId: CANARY, dedupeKey: CANARY } as ChannelLastDelivery;
+        await boot(OWNER, [slack], { 'c-slack': hostile });
+        expect(el().innerHTML).not.toContain(CANARY);
+      });
+
+      it('a channel whose list answer has no lastDelivery field at all reads as "none" (an older server)', async () => {
+        await create();
+        fixture.detectChanges();
+        http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+        await settle();
+        http.expectOne(BASE).flush([slack]); // not through listed(): no lastDelivery key
+        http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
+        await settle();
+        expect(inRow('c-slack', 'channel-last')?.textContent).toContain('No deliveries yet');
+      });
+    });
+
+    it('Refresh reads the list again (the last deliveries are fresh), without hiding the table', async () => {
+      await boot(OWNER, [slack], { 'c-slack': null });
+      (q('channels-refresh') as HTMLButtonElement).click();
       await settle();
-      http.expectOne(BASE).flush(many);
-      http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
+      expect(q('channels-table')).not.toBeNull(); // the table stays while the list is read again
+      http.expectOne(BASE).flush(listed([slack], { 'c-slack': lastDelivery({ outcome: 'timeout' }) }));
       await settle();
-      const first = deliveryRequests();
-      expect(first.length).toBe(4);
-      first.forEach((r) => r.flush([]));
-      await settle();
-      const second = deliveryRequests();
-      expect(second.length).toBe(3);
-      second.forEach((r) => r.flush([]));
-      await settle();
+      expect(inRow('c-slack', 'channel-last')?.textContent).toContain('Timed out');
     });
 
     it('shows no secret and no placeholder: the list holds none', async () => {
@@ -292,9 +364,8 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       expect(el().innerHTML).not.toContain(CANARY);
       (q('channels-reload') as HTMLButtonElement).click();
       await settle();
-      http.expectOne(BASE).flush([slack]);
+      http.expectOne(BASE).flush(listed([slack]));
       await settle();
-      await answerLast();
       expect(q('channels-error')).toBeNull();
       expect(rowOf('c-slack')).not.toBeNull();
     });
@@ -328,6 +399,154 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
   });
 
   // ---------------------------------------------------------------------------------------------
+  describe('the server\'s catalog (S7d-1): kinds, limits and the cipher fact are read, not copied', () => {
+    it('asks for the catalog of the cluster after the role says the page is for this user, once', async () => {
+      await boot(OWNER);
+      expect(component.catalogState()).toBe('ready');
+      expect(component.catalog()).toEqual(TEST_CATALOG);
+    });
+
+    it('the Add button waits for the catalog: the form is generated from it', async () => {
+      await create();
+      fixture.detectChanges();
+      http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+      await settle();
+      http.expectOne(BASE).flush(listed([slack]));
+      http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
+      await settle();
+      expect(component.catalogState()).toBe('loading');
+      expect((q('channels-add') as HTMLButtonElement).disabled).toBe(true);
+      component.openCreate();
+      expect(modalCreate).not.toHaveBeenCalled(); // and the method refuses too
+      catalogRequests().forEach((r) => r.flush(catalogWire()));
+      await settle();
+      expect((q('channels-add') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    it('names the kinds with the server\'s labels (a catalog change shows without a release of the page)', async () => {
+      const wire = catalogWire();
+      wire.kinds.find((k) => k.kind === 'slack')!.label = 'Slack (renamed by the server)';
+      await boot(OWNER, [slack], {}, wire);
+      expect(rowOf('c-slack')?.querySelector('.kind-label')?.textContent).toBe('Slack (renamed by the server)');
+    });
+
+    it('shows the kind id while there is no catalog, and a generic icon for a kind it has no icon for', async () => {
+      await boot(OWNER, [slack, apiChannel('slack', { id: 'c-new', kind: 'signal', displayName: null })], {}, { refuse: { status: 503 } });
+      expect(rowOf('c-slack')?.querySelector('.kind-label')?.textContent).toBe('slack');
+      expect(rowOf('c-new')?.querySelector('.kind-label')?.textContent).toBe('signal');
+      expect(component.kindIcon(component.channels().find((c) => c.id === 'c-new')!)).toBe('notification');
+      expect(component.kindIcon(component.channels().find((c) => c.id === 'c-slack')!)).toBe('message');
+    });
+
+    it('takes the limit of channels per cluster from the catalog (not a number of the page)', async () => {
+      const wire = catalogWire();
+      wire.limits.maxChannelsPerCluster = 2;
+      await boot(OWNER, [slack, ntfy], {}, wire);
+      expect((q('channels-add') as HTMLButtonElement).disabled).toBe(true);
+      expect(q('channels-limit')?.textContent).toContain('(2)');
+      TestBed.resetTestingModule();
+      await boot(OWNER, [slack, ntfy]); // the recorded catalog says 50: the same two channels are far below it
+      expect((q('channels-add') as HTMLButtonElement).disabled).toBe(false);
+      expect(q('channels-limit')).toBeNull();
+    });
+
+    it('a channel of a kind the catalog does not list is shown, without Edit, but can be tested and deleted', async () => {
+      const wire = catalogWire();
+      wire.kinds = wire.kinds.filter((k) => k.kind !== 'ntfy');
+      await boot(OWNER, [slack, ntfy], {}, wire);
+      expect(inRow('c-ntfy', 'channel-edit')).toBeNull();
+      expect(inRow('c-ntfy', 'channel-test')).not.toBeNull();
+      expect(inRow('c-slack', 'channel-edit')).not.toBeNull();
+    });
+
+    describe('when it cannot be read', () => {
+      it('says so in the page\'s words, keeps the list, offers a retry, and the Add and Edit buttons are not usable', async () => {
+        await boot(OWNER, [slack], {}, { refuse: { status: 503, headers: { 'Retry-After': '5' }, body: { error: `x ${CANARY}`, code: '0x00090001' } } });
+        const box = q('channels-catalog-failed')!;
+        expect(box.getAttribute('role')).toBe('alert');
+        expect(box.textContent).toContain('could not be loaded');
+        expect(box.getAttribute('data-kind')).toBe('unavailable');
+        expect(el().innerHTML).not.toContain(CANARY);
+        expect(q('channels-table')).not.toBeNull(); // the list stays
+        expect((q('channels-add') as HTMLButtonElement).disabled).toBe(true);
+        expect(inRow('c-slack', 'channel-edit')).toBeNull();
+        expect(q('channels-cipher')).toBeNull(); // not mistaken for the cipher notice
+        component.openCreate();
+        expect(modalCreate).not.toHaveBeenCalled();
+      });
+
+      it('Try again asks again, and a good answer brings the form back and removes the notice', async () => {
+        await boot(OWNER, [slack], {}, { refuse: { status: 503 } });
+        (q('channels-catalog-retry') as HTMLButtonElement).click();
+        await settle();
+        expect(component.catalogState()).toBe('loading');
+        catalogRequests().forEach((r) => r.flush(catalogWire()));
+        await settle();
+        expect(q('channels-catalog-failed')).toBeNull();
+        expect((q('channels-add') as HTMLButtonElement).disabled).toBe(false);
+        expect(inRow('c-slack', 'channel-edit')).not.toBeNull();
+      });
+
+      it('a 403 or a 404 is said in the page\'s words too (the role changed, the cluster is gone)', async () => {
+        for (const [status, kind] of [[403, 'roleRefused'], [404, 'clusterNotFound']] as [number, string][]) {
+          TestBed.resetTestingModule();
+          await boot(OWNER, [slack], {}, { refuse: { status, body: { error: 'x', code: status === 403 ? '0x00110002' : '0x00110001' } } });
+          expect(q('channels-catalog-failed')?.getAttribute('data-kind'), String(status)).toBe(kind);
+        }
+      });
+
+      it('a 200 answer that is not a catalog is the same notice (never a form drawn from half of one)', async () => {
+        await boot(OWNER, [slack], {}, { kinds: [] });
+        expect(component.catalogState()).toBe('failed');
+        expect(q('channels-catalog-failed')).not.toBeNull();
+        expect((q('channels-add') as HTMLButtonElement).disabled).toBe(true);
+      });
+    });
+
+    describe('secretStorage.available = false (the administrator notice BEFORE the first save)', () => {
+      const noKey = (): ReturnType<typeof catalogWire> => {
+        const wire = catalogWire();
+        wire.secretStorage.available = false;
+        return wire;
+      };
+
+      it('shows the notice as soon as the page is read, in words that tell an administrator what to do, not as an error', async () => {
+        await boot(OWNER, [slack], {}, noKey());
+        const box = q('channels-cipher')!;
+        expect(box.getAttribute('role')).toBe('alert');
+        expect(box.textContent).toContain('Secret storage is not configured on this server');
+        expect(box.textContent).toContain('administrator');
+        expect(box.textContent).toContain('VEZHA_SECRET_KEYS_FILE');
+        expect(q('channels-error')).toBeNull();
+        expect(q('channels-catalog-failed')).toBeNull();
+      });
+
+      it('the list and the Add button still work (a rolling restart can disagree with the catalog), and the dialog is told', async () => {
+        await boot(OWNER, [slack], {}, noKey());
+        expect(rowOf('c-slack')).not.toBeNull();
+        expect((q('channels-add') as HTMLButtonElement).disabled).toBe(false);
+        (q('channels-add') as HTMLButtonElement).click();
+        expect((modalCreate.mock.lastCall![0] as ModalOptions).nzData).toMatchObject({ catalog: { secretStorageAvailable: false } });
+      });
+
+      it('is not shown when the server holds a key', async () => {
+        await boot(OWNER, [slack]);
+        expect(q('channels-cipher')).toBeNull();
+      });
+
+      it('a 503 0x00110017 from a save in the dialog raises the same notice on the page (the catalog said the key was there)', async () => {
+        await boot(OWNER, [slack]);
+        (q('channels-add') as HTMLButtonElement).click();
+        expect(q('channels-cipher')).toBeNull();
+        (modalCreate.mock.lastCall![0] as { nzData: ChannelFormData }).nzData.onCipherMissing!();
+        await settle();
+        expect(q('channels-cipher')).not.toBeNull();
+        expect(q('channels-error')).toBeNull();
+      });
+    });
+  });
+
+  // ---------------------------------------------------------------------------------------------
   describe('create and edit (the dialog)', () => {
     function options(): ModalOptions {
       return modalCreate.mock.lastCall![0] as ModalOptions;
@@ -338,7 +557,10 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       (q('channels-add') as HTMLButtonElement).click();
       expect(modalCreate).toHaveBeenCalledTimes(1);
       expect(options().nzContent).toBe(ChannelFormComponent);
-      expect(options().nzData).toEqual({ clusterId: CLUSTER, channel: null });
+      const data = options().nzData as ChannelFormData;
+      expect(data.clusterId).toBe(CLUSTER);
+      expect(data.channel).toBeNull();
+      expect(data.catalog).toEqual(TEST_CATALOG); // the form is generated from the catalog the page read
       expect(options().nzTitle).toBe('Add notification channel');
       expect(options().nzMaskClosable).toBe(false);
       expect(options().nzFooter).toBeNull();
@@ -347,7 +569,9 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
     it('Edit opens it with the channel as it was listed', async () => {
       await boot(OWNER);
       (inRow('c-slack', 'channel-edit') as HTMLButtonElement).click();
-      expect(options().nzData).toEqual({ clusterId: CLUSTER, channel: slack });
+      const data = options().nzData as ChannelFormData;
+      expect(data.channel).toEqual(listed([slack])[0]);
+      expect(data.catalog).toEqual(TEST_CATALOG);
       expect(options().nzTitle).toBe('Edit notification channel');
     });
 
@@ -363,13 +587,14 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       expect(inRow('c-new', 'channel-last')?.textContent).toContain('No deliveries yet');
     });
 
-    it('a saved edit replaces the row (the new version, the new name)', async () => {
-      await boot(OWNER, [slack]);
+    it('a saved edit replaces the row (the new version, the new name) and keeps the last delivery the list showed (an update answer carries none)', async () => {
+      await boot(OWNER, [slack], { 'c-slack': lastDelivery({ outcome: 'timeout' }) });
       (inRow('c-slack', 'channel-edit') as HTMLButtonElement).click();
-      afterClose.next({ ...slack, displayName: 'Renamed', version: 4 });
+      afterClose.next({ ...slack, displayName: 'Renamed', version: 4 }); // no lastDelivery key, as the update route answers
       await settle();
       expect(inRow('c-slack', 'channel-name')?.textContent).toBe('Renamed');
       expect(component.channels().find((c) => c.id === 'c-slack')?.version).toBe(4);
+      expect(inRow('c-slack', 'channel-last')?.textContent).toContain('Timed out');
       expect(message.success).toHaveBeenCalledWith('Channel saved');
     });
 
@@ -491,8 +716,8 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       expect(q('channels-test-result')?.textContent).toContain('145 ms');
       expect(q('channels-test-result')?.textContent).toContain('Recorded in the delivery log');
       expect(q('channels-test-result')?.textContent).toContain('Slack ops');
-      // it was logged, so the page re-reads the last delivery of the channel
-      http.expectOne((r) => r.url === `${BASE}/c-slack/deliveries` && r.params.get('limit') === '1').flush([]);
+      // it was recorded, so the page reads the list again (the last delivery is a field of it)
+      http.expectOne(BASE).flush(listed([slack, ntfy, pagerduty], { 'c-slack': lastDelivery() }));
     });
 
     it('the destination\'s refusal is DATA: shown, not thrown; a retryable outcome says a retry could succeed', async () => {
@@ -531,15 +756,35 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       expect(q('channels-test-result')?.textContent).not.toContain(CANARY);
     });
 
-    it('a logged test refreshes the last delivery of that channel', async () => {
+    it('a logged test reads the list again, so the last delivery of the channels is fresh (no per-channel read)', async () => {
       await boot(OWNER);
       await sendTest('c-slack');
       http.expectOne(`${BASE}/c-slack/test`).flush({ delivered: true, outcome: 'delivered', latencyMs: 1, logged: true });
       await settle();
-      const refresh = http.expectOne((r) => r.url === `${BASE}/c-slack/deliveries` && r.params.get('limit') === '1');
-      refresh.flush([delivery({ outcome: 'timeout' })]);
+      http.expectNone((r) => /\/c-slack\/deliveries/.test(r.url));
+      http.expectOne(BASE).flush(listed([slack, ntfy, pagerduty], { 'c-slack': lastDelivery({ outcome: 'timeout', origin: 'test' }) }));
       await settle();
       expect(inRow('c-slack', 'channel-last')?.textContent).toContain('Timed out');
+      expect(inRow('c-slack', 'channel-last')?.textContent).toContain('(test)');
+    });
+
+    it('a test that was NOT logged reads nothing again', async () => {
+      await boot(OWNER);
+      await sendTest('c-slack');
+      http.expectOne(`${BASE}/c-slack/test`).flush({ delivered: true, outcome: 'delivered', latencyMs: 1, logged: false });
+      await settle();
+      http.expectNone(BASE);
+    });
+
+    it('a failed read after a logged test leaves the page as it was (no banner, no blanked list)', async () => {
+      await boot(OWNER, [slack], { 'c-slack': lastDelivery({ outcome: 'delivered' }) });
+      await sendTest('c-slack');
+      http.expectOne(`${BASE}/c-slack/test`).flush({ delivered: true, outcome: 'delivered', latencyMs: 1, logged: true });
+      await settle();
+      http.expectOne(BASE).flush({ error: 'x', code: '0x00090001' }, { status: 503, statusText: 'x' });
+      await settle();
+      expect(q('channels-error')).toBeNull();
+      expect(inRow('c-slack', 'channel-last')?.textContent).toContain('Delivered');
     });
 
     it('while it runs the button is disabled, so one click is one test', async () => {
@@ -690,17 +935,62 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
   });
 
   // ---------------------------------------------------------------------------------------------
-  describe('the delivery log of a channel', () => {
-    it('the Log button of a row shows that channel\'s log, newest page first', async () => {
+  describe('the delivery history of the cluster', () => {
+    it('shows the newest page of ALL the channels as soon as the list is there (one request, the cluster route)', async () => {
+      await create();
+      fixture.detectChanges();
+      http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+      await settle();
+      http.expectOne(BASE).flush(listed([slack, ntfy]));
+      http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
+      catalogRequests().forEach((r) => r.flush(catalogWire()));
+      await settle();
+      const reqs = historyRequests();
+      expect(reqs.length).toBe(1);
+      expect(reqs[0].request.params.get('channel')).toBeNull();
+      expect(reqs[0].request.params.get('limit')).toBe('50');
+      expect(reqs[0].request.params.has('before')).toBe(false);
+      expect(reqs[0].request.params.has('after')).toBe(false);
+      reqs[0].flush([delivery({ id: 9, channelId: 'c-slack' }), delivery({ id: 8, channelId: 'c-ntfy', outcome: 'timeout' })]);
+      await settle();
+      const rows = Array.from(el().querySelectorAll('[data-testid="log-row"]'));
+      expect(rows.length).toBe(2);
+      expect(rows.map((r) => r.querySelector('[data-testid="log-row-channel"]')?.textContent?.trim())).toEqual(['Slack ops', 'ntfy']);
+    });
+
+    it('the Log button of a row filters the history to that channel (channel=, newest page first)', async () => {
       await boot(OWNER);
       (inRow('c-ntfy', 'channel-log') as HTMLButtonElement).click();
       await settle();
-      const req = http.expectOne((r) => r.url === `${BASE}/c-ntfy/deliveries` && r.params.get('limit') === '50');
-      expect(req.request.params.get('beforeId')).toBeNull();
+      const req = historyRequests()[0];
+      expect(req.request.params.get('channel')).toBe('c-ntfy');
+      expect(req.request.params.get('limit')).toBe('50');
+      expect(req.request.params.has('before')).toBe(false);
+      expect(req.request.params.has('after')).toBe(false);
+      // and never the per-channel route
+      http.expectNone((r) => /\/notification-channels\/[^/]+\/deliveries/.test(r.url));
       req.flush([delivery({ id: 3, outcome: 'timeout' })]);
       await settle();
       expect(el().querySelectorAll('[data-testid="log-row"]').length).toBe(1);
       expect((el().querySelector('[data-testid="log-channel"]') as HTMLSelectElement).value).toBe('c-ntfy');
+    });
+
+    it('a channel deleted under the filter returns the log to every channel', async () => {
+      await boot(OWNER);
+      (inRow('c-ntfy', 'channel-log') as HTMLButtonElement).click();
+      await settle();
+      historyRequests().forEach((r) => r.flush([]));
+      await settle();
+      component.confirmDelete(ntfy);
+      ((modalConfirm.mock.lastCall![0] as ModalOptions).nzOnOk as () => void)();
+      http.expectOne(`${BASE}/c-ntfy`).flush(null, { status: 204, statusText: 'No Content' });
+      await settle();
+      const reqs = historyRequests();
+      expect(reqs.length).toBe(1);
+      expect(reqs[0].request.params.get('channel')).toBeNull();
+      reqs[0].flush([]);
+      await settle();
+      expect((el().querySelector('[data-testid="log-channel"]') as HTMLSelectElement).value).toBe('');
     });
 
     it('is not shown while the cluster has no channel', async () => {
@@ -759,17 +1049,21 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
       await settle();
       const slowList = http.expectOne(BASE); // the list of A is still in flight ...
+      const slowCatalog = http.expectOne(CATALOG_URL); // ... and so is its catalog
       http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
 
       fixture.componentRef.setInput('clusterId', OTHER); // ... when the route hands this instance cluster B
       await settle();
       expect(slowList.cancelled).toBe(true); // the old request is cancelled, not merely ignored
+      expect(slowCatalog.cancelled).toBe(true); // a catalog of A is never the form of B
       http.expectOne(`/api/clusters/${OTHER}/my-role`).flush(OWNER);
       await settle();
-      http.expectOne(OTHER_BASE).flush([ntfy]);
+      http.expectOne(OTHER_BASE).flush(listed([ntfy]));
+      http.expectOne(`/api/clusters/${OTHER}/notification-channel-kinds`).flush(catalogWire());
       http.match(`/api/clusters/${OTHER}/members`).forEach((r) => r.flush([]));
       await settle();
-      await answerLast();
+      http.expectOne((r) => r.url === `/api/clusters/${OTHER}/notification-deliveries`).flush([]);
+      await settle();
 
       const names = Array.from(el().querySelectorAll('[data-testid="channel-row"]')).map((r) => r.getAttribute('data-channel-id'));
       expect(names).toEqual([ntfy.id]); // nothing of A
@@ -785,6 +1079,8 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       expect(component.channels()).toEqual([]);
       expect(component.testOutcome()).toBeNull();
       expect(component.logChannelId()).toBe('');
+      expect(component.catalog()).toBeNull(); // the catalog of A is dropped with the rest
+      expect(component.catalogState()).toBe('idle');
       http.expectOne(`/api/clusters/${OTHER}/my-role`).flush(VIEWER);
       await settle();
       expect(q('channels-role-refused')).not.toBeNull();
@@ -803,6 +1099,7 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       http.expectOne(`/api/clusters/${OTHER}/my-role`).flush(OWNER);
       await settle();
       http.expectOne(OTHER_BASE).flush([]);
+      http.expectOne(`/api/clusters/${OTHER}/notification-channel-kinds`).flush(catalogWire());
       http.match(`/api/clusters/${OTHER}/members`).forEach((r) => r.flush([]));
       await settle();
     });
@@ -820,6 +1117,7 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
       http.expectOne(`/api/clusters/${OTHER}/my-role`).flush(OWNER);
       await settle();
       http.expectOne(OTHER_BASE).flush([]);
+      http.expectOne(`/api/clusters/${OTHER}/notification-channel-kinds`).flush(catalogWire());
       http.match(`/api/clusters/${OTHER}/members`).forEach((r) => r.flush([]));
       await settle();
       expect(component.channels().some((c) => c.id === 'late')).toBe(false);
@@ -831,12 +1129,15 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
     fixture.detectChanges();
     http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
     await settle();
-    http.expectOne(BASE).flush([slack]);
+    http.expectOne(BASE).flush(listed([slack]));
     http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
     await settle();
-    const pendingReads = deliveryRequests();
-    expect(pendingReads.length).toBe(1);
+    const pendingHistory = http.match((r) => r.url === HISTORY_URL); // the first page of the log, still in flight
+    const pendingCatalog = http.match((r) => r.url === CATALOG_URL);
+    expect(pendingHistory.length).toBe(1);
+    expect(pendingCatalog.length).toBe(1);
     fixture.destroy();
-    expect(pendingReads[0].cancelled).toBe(true);
+    expect(pendingHistory[0].cancelled).toBe(true);
+    expect(pendingCatalog[0].cancelled).toBe(true);
   });
 });

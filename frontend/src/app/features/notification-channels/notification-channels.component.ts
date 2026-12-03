@@ -12,7 +12,7 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { RouterLink } from '@angular/router';
-import { Subject, catchError, from, map, mergeMap, of, switchMap, takeUntil } from 'rxjs';
+import { Subject, takeUntil } from 'rxjs';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzIconModule } from 'ng-zorro-antd/icon';
@@ -23,13 +23,9 @@ import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { AuthService } from '../../core/auth/auth.service';
 import { ClusterChannelService } from '../../core/api/cluster-channel.service';
 import { ClusterService } from '../../core/api/cluster.service';
-import { ChannelKindSpec, channelKind } from '../../core/models/channel-kind-catalog';
-import {
-  CHANNEL_MAX_PER_CLUSTER,
-  ChannelDelivery,
-  ChannelTestResult,
-  ClusterChannel,
-} from '../../core/models/notification-channel.model';
+import { ChannelCatalog, ChannelKindSpec, findKind } from '../../core/models/channel-kind-catalog';
+import { kindIcon } from '../../core/models/channel-kind-presentation';
+import { ChannelLastDelivery, ChannelTestResult, ClusterChannel } from '../../core/models/notification-channel.model';
 import { mayModifyChannel, mayUseChannels } from '../../core/utils/channel-roles';
 import { ChannelErrorInfo, classifyChannelError } from '../../core/utils/channel-errors';
 import { labelDialog } from '../../core/utils/dialog-a11y';
@@ -47,13 +43,6 @@ import {
   statusClassText,
 } from './channel-outcome';
 
-/** What the last delivery column shows for a channel. */
-export type LastDelivery =
-  | { state: 'loading' }
-  | { state: 'none' }
-  | { state: 'unknown' }
-  | { state: 'row'; row: ChannelDelivery };
-
 /** The most recent test send of this page, shown in a status panel under the list. */
 export interface TestOutcome {
   channelId: string;
@@ -62,26 +51,27 @@ export interface TestOutcome {
   error: ChannelErrorInfo | null;
 }
 
-/** Parallel reads of "the last delivery" (one request per channel; at most 50 channels). */
-const LAST_DELIVERY_PARALLEL = 4;
-
 /** The longest a Retry-After may disable a Test button (one hour). */
 const MAX_TEST_BLOCK_SECONDS = 3600;
 
 /**
- * VEZHA-208 S7c: the notification channels of a cluster (route `clusters/:clusterId/notification-channels`).
+ * VEZHA-208 S7c / S7c-2: the notification channels of a cluster (route `clusters/:clusterId/notification-channels`).
  * Not the legacy per-user email / Telegram page (`/notifications`, unchanged).
  *
  * - Role-aware, the server being the authority: Owner / Admin / Manager (and a platform admin or a
  *   legacy grant holder, who rank as Owner) list and create; update, delete and test send need
  *   Owner / Admin or, for a Manager, a channel it created. A Viewer is told the page is not for
  *   their role and no channel request is sent.
- * - A channel with a secret field cannot be stored when the server has no key: that answer
- *   (503 `0x00110017`) becomes an administrator notice.
+ * - The kinds, the fields of the form and the limits come from the server's catalog route (S7d-1),
+ *   read once per cluster after the role is known; without it the list still shows but nothing can be
+ *   created or edited, and the page says so with a retry.
+ * - A channel with a secret field cannot be stored when the server has no key: the catalog says so
+ *   BEFORE the first save (`secretStorage.available = false`), and a 503 `0x00110017` that still
+ *   comes (a rolling restart) raises the same administrator notice.
  * - The list never holds a secret: the API redacts them, and the page shows no placeholder text.
  * - A test send of PagerDuty or Opsgenie raises a REAL incident there: the user confirms first.
- * - The delivery log is per channel (the server has no cluster-wide log): the last delivery column
- *   reads one row per channel, a few at a time.
+ * - The last delivery of each channel is a field of the list answer (`lastDelivery`); the delivery
+ *   history is the cluster-wide route, paged by id in both directions (`channel-delivery-log`).
  */
 @Component({
   selector: 'app-notification-channels',
@@ -113,8 +103,6 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
 
   readonly clusterId = input.required<string>();
 
-  readonly maxChannels = CHANNEL_MAX_PER_CLUSTER;
-
   // ---- who the caller is ----
   readonly me = signal<MyRole | null>(null);
   readonly grantHolder = signal(false);
@@ -131,8 +119,22 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   /** The server answered 503 `0x00110017`: it holds no secret key. */
   readonly cipherMissing = signal(false);
   readonly members = signal<ReadonlyMap<string, string>>(new Map());
-  readonly lastDelivery = signal<ReadonlyMap<string, LastDelivery>>(new Map());
-  readonly atLimit = computed(() => this.channels().length >= CHANNEL_MAX_PER_CLUSTER);
+
+  // ---- the catalog (kinds, fields, limits, whether secrets can be stored) ----
+  readonly catalog = signal<ChannelCatalog | null>(null);
+  readonly catalogState = signal<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+  readonly catalogError = signal<ChannelErrorInfo | null>(null);
+  /** Most channels per cluster, from the catalog (null until it is read). */
+  readonly maxChannels = computed(() => this.catalog()?.limits.maxChannels ?? null);
+  readonly atLimit = computed(() => {
+    const max = this.maxChannels();
+    return max !== null && this.channels().length >= max;
+  });
+  /**
+   * The administrator notice: the catalog says the server holds no secret key (before the first save), or a save, a
+   * delete or a test was refused with 503 `0x00110017` (a rolling restart can say it later).
+   */
+  readonly cipherNotice = computed(() => this.cipherMissing() || this.catalog()?.secretStorageAvailable === false);
 
   // ---- test send ----
   readonly testing = signal<ReadonlySet<string>>(new Set());
@@ -146,8 +148,6 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
 
   /** Polite announcements for screen readers. */
   readonly statusText = signal('');
-
-  private readonly lastRequests = new Subject<readonly ClusterChannel[]>();
 
   /**
    * Fires when the route hands this component ANOTHER cluster (a param-only navigation reuses the
@@ -166,27 +166,6 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
         this.activeCluster = id;
       });
     });
-
-    this.lastRequests
-      .pipe(
-        switchMap((channels) =>
-          from(channels).pipe(
-            mergeMap(
-              (channel) =>
-                this.api.deliveries(this.clusterId(), channel.id, { limit: 1 }).pipe(
-                  map((rows): [string, LastDelivery] => [
-                    channel.id,
-                    rows.length > 0 ? { state: 'row', row: rows[0] } : { state: 'none' },
-                  ]),
-                  catchError(() => of<[string, LastDelivery]>([channel.id, { state: 'unknown' }])),
-                ),
-              LAST_DELIVERY_PARALLEL,
-            ),
-          ),
-        ),
-        takeUntilDestroyed(this.destroyRef),
-      )
-      .subscribe(([id, last]) => this.lastDelivery.update((m) => new Map(m).set(id, last)));
   }
 
   ngOnInit(): void {
@@ -201,7 +180,6 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   /** Another cluster arrived through the route: forget the old one entirely and start over. */
   private restartForCluster(): void {
     this.clusterChanged.next();
-    this.lastRequests.next([]); // cancels the "last delivery" reads still running
     this.modal.closeAll(); // a form open for the old cluster must not save into it from under the new page
     for (const timer of this.unblockTimers.values()) clearTimeout(timer);
     this.unblockTimers.clear();
@@ -213,7 +191,9 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.error.set(null);
     this.cipherMissing.set(false);
     this.members.set(new Map());
-    this.lastDelivery.set(new Map());
+    this.catalog.set(null);
+    this.catalogState.set('idle');
+    this.catalogError.set(null);
     this.testing.set(new Set());
     this.testBlocked.set(new Map());
     this.testOutcome.set(null);
@@ -253,7 +233,30 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   private afterRole(): void {
     if (!this.canUse()) return;
     this.loadChannels();
+    this.loadCatalog();
     this.loadMembers();
+  }
+
+  // ---- catalog ----
+
+  /** Reads the kinds, the fields and the limits; the form is generated from them. */
+  loadCatalog(): void {
+    this.catalogState.set('loading');
+    this.catalogError.set(null);
+    this.api
+      .catalog(this.clusterId())
+      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (catalog) => {
+          this.catalog.set(catalog);
+          this.catalogState.set('ready');
+        },
+        error: (err: unknown) => {
+          this.catalog.set(null);
+          this.catalogState.set('failed');
+          this.catalogError.set(classifyChannelError(err));
+        },
+      });
   }
 
   private loadMembers(): void {
@@ -281,8 +284,6 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
           this.channels.set(channels);
           this.loading.set(false);
           this.loaded.set(true);
-          this.lastDelivery.set(new Map(channels.map((c) => [c.id, { state: 'loading' } as LastDelivery])));
-          this.lastRequests.next(channels);
         },
         error: (err: unknown) => {
           this.loading.set(false);
@@ -315,7 +316,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   // ---- what a row may do ----
 
   kindOf(channel: ClusterChannel): ChannelKindSpec | null {
-    return channelKind(channel.kind);
+    return findKind(this.catalog(), channel.kind);
   }
 
   kindLabel(channel: ClusterChannel): string {
@@ -323,7 +324,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   }
 
   kindIcon(channel: ClusterChannel): string {
-    return this.kindOf(channel)?.icon ?? 'notification';
+    return kindIcon(channel.kind);
   }
 
   channelName(channel: ClusterChannel): string {
@@ -345,8 +346,9 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     return this.members().get(channel.createdBy) ?? channel.createdBy.slice(0, 8);
   }
 
-  last(channel: ClusterChannel): LastDelivery {
-    return this.lastDelivery().get(channel.id) ?? { state: 'loading' };
+  /** The newest attempt through the channel (a field of the list answer), or null when nothing was ever sent. */
+  last(channel: ClusterChannel): ChannelLastDelivery | null {
+    return channel.lastDelivery ?? null;
   }
 
   isTestBlocked(channel: ClusterChannel): boolean {
@@ -364,17 +366,22 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.openForm(null);
   }
 
+  /** The Add button needs the list (the limit) and the catalog (the form is generated from it). */
+  readonly canAdd = computed(() => this.loaded() && this.catalog() !== null && !this.atLimit());
+
   openEdit(channel: ClusterChannel): void {
     if (!this.canEdit(channel)) return;
     this.openForm(channel);
   }
 
   private openForm(channel: ClusterChannel | null): void {
+    const catalog = this.catalog();
+    if (catalog === null) return; // the form is generated from the server's catalog: no catalog, no form
     const title = this.translate.instant(channel ? 'channels.form.editTitle' : 'channels.form.createTitle');
     const ref = this.modal.create<ChannelFormComponent, ChannelFormData, ClusterChannel | null>({
       nzTitle: title,
       nzContent: ChannelFormComponent,
-      nzData: { clusterId: this.clusterId(), channel },
+      nzData: { clusterId: this.clusterId(), channel, catalog, onCipherMissing: () => this.cipherMissing.set(true) },
       nzFooter: null,
       nzMaskClosable: false,
       nzWidth: 640,
@@ -388,12 +395,13 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   }
 
   private onSaved(saved: ClusterChannel, created: boolean): void {
+    // a create and an update answer carry no `lastDelivery` (it is a field of the list): a new channel has none, an
+    // updated one keeps the one the list showed
     this.channels.update((list) =>
-      created ? [...list, saved] : list.map((c) => (c.id === saved.id ? saved : c)),
+      created
+        ? [...list, { ...saved, lastDelivery: null }]
+        : list.map((c) => (c.id === saved.id ? { ...saved, lastDelivery: c.lastDelivery ?? null } : c)),
     );
-    if (created) {
-      this.lastDelivery.update((m) => new Map(m).set(saved.id, { state: 'none' }));
-    }
     // (literal keys only: the toast guard of xss-sinks-qa.spec.ts accepts nothing computed)
     if (created) {
       this.message.success(this.translate.instant('channels.created'));
@@ -479,7 +487,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
           this.statusText.set(
             this.translate.instant(result.delivered ? 'channels.test.delivered' : 'channels.test.notDelivered'),
           );
-          if (result.logged) this.refreshLast(channel.id);
+          if (result.logged) this.refreshQuietly();
         },
         error: (err: unknown) => {
           this.finishTest(channel.id);
@@ -520,15 +528,16 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     );
   }
 
-  private refreshLast(id: string): void {
+  /**
+   * Reads the list again without the spinner or an error banner (a failed refresh leaves what is shown): the
+   * last delivery of every channel is a field of the list, so a test send that was logged is shown by reading it.
+   */
+  refreshQuietly(): void {
     this.api
-      .deliveries(this.clusterId(), id, { limit: 1 })
+      .list(this.clusterId())
       .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
       .subscribe({
-        next: (rows) =>
-          this.lastDelivery.update((m) =>
-            new Map(m).set(id, rows.length > 0 ? { state: 'row', row: rows[0] } : { state: 'none' }),
-          ),
+        next: (channels) => this.channels.set(channels),
         error: () => undefined,
       });
   }

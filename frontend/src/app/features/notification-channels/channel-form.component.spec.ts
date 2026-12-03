@@ -6,9 +6,9 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { NZ_MODAL_DATA, NzModalRef } from 'ng-zorro-antd/modal';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { ChannelFormComponent, ChannelFormData } from './channel-form.component';
-import { CHANNEL_KINDS, channelKind } from '../../core/models/channel-kind-catalog';
 import { ClusterChannel } from '../../core/models/notification-channel.model';
-import { ALL_KIND_IDS, CANARY, apiChannel, requiredValues, validValue } from './testing/channel-fixtures.testing';
+import { ALL_KIND_IDS, CANARY, TEST_CATALOG, apiChannel, catalogKind, catalogWire, requiredValues, validValue } from './testing/channel-fixtures.testing';
+import { decodeChannelCatalog } from '../../core/models/channel-kind-catalog';
 import en from '../../../../public/assets/i18n/en.json';
 
 /**
@@ -24,9 +24,9 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
   let ref: { close: ReturnType<typeof vi.fn> };
   let translate: TranslateService;
 
-  async function open(channel: ClusterChannel | null = null): Promise<void> {
+  async function open(channel: ClusterChannel | null = null, extra: Partial<ChannelFormData> = {}): Promise<void> {
     ref = { close: vi.fn() };
-    const data: ChannelFormData = { clusterId: CLUSTER, channel };
+    const data: ChannelFormData = { clusterId: CLUSTER, channel, catalog: TEST_CATALOG, ...extra };
     await TestBed.configureTestingModule({
       imports: [ChannelFormComponent, TranslateModule.forRoot()],
       providers: [
@@ -80,7 +80,7 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
   }
 
   async function fillRequired(kindId: string): Promise<void> {
-    const kind = channelKind(kindId)!;
+    const kind = catalogKind(kindId)!;
     for (const [name, value] of Object.entries(requiredValues(kind))) {
       const target = input(name);
       if (target) await typeInto(target, value);
@@ -106,7 +106,7 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       expect((q('channel-form-save') as HTMLButtonElement).disabled).toBe(true);
     });
 
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       it(`${kind.kind}: one labelled control per catalog field, masked when secret`, async () => {
         await open();
         await pick(kind.kind);
@@ -191,7 +191,8 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       expect(input('bearer_token')!.getAttribute('maxlength')).toBe('512');
       // S7c QA: an address carries the server's 2048-character limit too (the adapters' MAX_URL_CHARS)
       expect(input('url')!.getAttribute('maxlength')).toBe('2048');
-      expect(input('body_template')!.hasAttribute('maxlength')).toBe(false);
+      // S7d-1: the catalog states the template limit the S7c copy left out (4096), and the textarea carries it
+      expect(input('body_template')!.getAttribute('maxlength')).toBe('4096');
     });
 
     for (const [kindId, name] of [['matrix', 'homeserver'], ['ntfy', 'server'], ['gotify', 'server']]) {
@@ -337,7 +338,7 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       reqs[0].flush(apiChannel('slack'), { status: 201, statusText: 'Created' });
     });
 
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       it(`${kind.kind}: the minimum a user must type is accepted and sent as a flat string config`, async () => {
         await open();
         await pick(kind.kind);
@@ -807,6 +808,184 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
     it('turns off browser autofill for the whole form', async () => {
       await open();
       expect(el().querySelector('form')!.getAttribute('autocomplete')).toBe('off');
+    });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  describe('generated from the server\'s catalog, not from a table of the page (S7c-2)', () => {
+    /** Opens the dialog with a catalog the test changed (decoded the way the page decodes it). */
+    async function openWith(edit: (wire: ReturnType<typeof catalogWire>) => void, channel: ClusterChannel | null = null, extra: Partial<ChannelFormData> = {}): Promise<void> {
+      const wire = catalogWire();
+      edit(wire);
+      await open(channel, { catalog: decodeChannelCatalog(wire)!, ...extra });
+    }
+
+    it('offers the kinds of the catalog, in its order, with the server\'s labels, and no kind the catalog lacks', async () => {
+      await openWith((w) => {
+        w.kinds = w.kinds.filter((k) => k.kind !== 'ntfy');
+        w.kinds[0].label = 'Generic webhook';
+      });
+      expect(component.kinds.map((k) => k.kind)).not.toContain('ntfy');
+      expect(component.kinds[0].label).toBe('Generic webhook');
+      expect(component.kinds.length).toBe(13);
+      component.onKind('ntfy'); // a kind the catalog does not have selects nothing
+      await settle();
+      expect(component.kind()).toBeNull();
+      expect(el().querySelectorAll('[data-field]').length).toBe(0);
+    });
+
+    it('draws a field the page has no text for (a newer server) under its own name, with no hint and no help paragraph', async () => {
+      await openWith((w) => {
+        w.kinds.push({
+          kind: 'signal',
+          label: 'Signal',
+          docsUrl: null,
+          raisesIncident: false,
+          fields: [
+            { name: 'gateway_url', secret: false, required: true, input: 'url', address: true, https: true },
+            { name: 'bot_token', secret: true, required: true, input: 'text' },
+          ],
+        });
+      });
+      await pick('signal');
+      expect(field('gateway_url')?.querySelector('label')?.textContent).toContain('gateway_url');
+      expect(field('bot_token')?.querySelector('label')?.textContent).toContain('bot_token');
+      expect(input('bot_token')?.getAttribute('type')).toBe('password'); // a secret is masked whatever the answer said
+      expect(el().querySelector('.field-hint')).toBeNull();
+      expect(q('channel-form-help')?.textContent?.trim()).toBe('');
+      // the rules the answer gave still work
+      await typeInto(input('gateway_url')!, 'http://x.example');
+      await submit();
+      expect(q('channel-error-gateway_url')?.textContent).toContain('https');
+    });
+
+    it('uses the server\'s limits for the name, the retry fields and the severities (not numbers of the page)', async () => {
+      await openWith((w) => {
+        w.limits.displayNameMaxLength = 12;
+        w.limits.retry.maxAttempts = { min: 2, max: 7, default: 3 };
+        w.limits.retry.backoffSeconds = { min: 10, max: 90, default: 45 };
+        w.limits.minSeverity = { values: ['critical'], default: 'critical' };
+      });
+      await pick('slack');
+      expect((q('channel-form-name') as HTMLInputElement).maxLength).toBe(12);
+      expect((q('channel-form-attempts') as HTMLInputElement).value).toBe('3'); // the server's defaults, not 5 and 30
+      expect((q('channel-form-backoff') as HTMLInputElement).value).toBe('45');
+      expect((q('channel-form-attempts') as HTMLInputElement).min).toBe('2');
+      expect((q('channel-form-attempts') as HTMLInputElement).max).toBe('7');
+      expect((q('channel-form-backoff') as HTMLInputElement).max).toBe('90');
+      expect(component.severities).toEqual(['critical']);
+      expect(component.form()!.minSeverity).toBe('critical');
+      // the checks use them too: 8 attempts is over this server's bound and blocks the save
+      await fillRequired('slack');
+      await typeInto(q('channel-form-attempts') as HTMLInputElement, '8');
+      await typeInto(q('channel-form-name') as HTMLInputElement, 'x'.repeat(13));
+      await submit();
+      http.expectNone(() => true);
+      expect(q('channel-form-name-error')?.textContent).toContain('At most 12');
+      // and 7 attempts, a 12-character name go through, with the server's own default for what was left alone
+      await typeInto(q('channel-form-attempts') as HTMLInputElement, '7');
+      await typeInto(q('channel-form-name') as HTMLInputElement, 'x'.repeat(12));
+      await submit();
+      const body = http.expectOne(`/api/clusters/${CLUSTER}/notification-channels`).request.body as { retry: unknown; minSeverity: string };
+      expect(body.retry).toEqual({ maxAttempts: 7, backoffSeconds: 45 });
+      expect(body.minSeverity).toBe('critical');
+    });
+
+    it('takes the length limit of a field from the catalog: the textarea of the webhook has its own, the select none', async () => {
+      await openWith((w) => {
+        w.kinds.find((k) => k.kind === 'webhook')!.fields.find((f) => f.name === 'body_template')!.maxLength = 77;
+      });
+      await pick('webhook');
+      expect(input('body_template')?.getAttribute('maxlength')).toBe('77');
+    });
+
+    it('the docs link of a kind is the catalog\'s https address; one that is not https is not a link', async () => {
+      await openWith((w) => {
+        w.kinds.find((k) => k.kind === 'slack')!.docsUrl = 'javascript:alert(1)';
+      });
+      await pick('slack');
+      expect(q('channel-form-docs')).toBeNull();
+      await pick('teams');
+      const link = q('channel-form-docs') as HTMLAnchorElement;
+      expect(link.getAttribute('href')).toBe(catalogKind('teams')!.docsUrl);
+      expect(link.getAttribute('rel')).toBe('noopener noreferrer');
+    });
+
+    it('opens an EDIT of a channel whose kind the catalog lacks as unsupported (it may still be tested and deleted by the page)', async () => {
+      await openWith((w) => {
+        w.kinds = w.kinds.filter((k) => k.kind !== 'slack');
+      }, apiChannel('slack'));
+      expect(q('channel-form-unsupported')).not.toBeNull();
+      expect(el().querySelectorAll('[data-field]').length).toBe(0);
+    });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  describe('the administrator notice (secretStorage.available = false)', () => {
+    async function openNoKey(extra: Partial<ChannelFormData> = {}, channel: ClusterChannel | null = null): Promise<void> {
+      const wire = catalogWire();
+      wire.secretStorage.available = false;
+      await open(channel, { catalog: decodeChannelCatalog(wire)!, ...extra });
+    }
+
+    it('is shown at the top of the dialog BEFORE anything is typed, as an alert, in words an administrator can act on', async () => {
+      await openNoKey();
+      const box = q('channel-form-cipher')!;
+      expect(box.getAttribute('role')).toBe('alert');
+      expect(box.textContent).toContain('Secret storage is not configured on this server');
+      expect(box.textContent).toContain('administrator');
+      expect(box.textContent).toContain('VEZHA_SECRET_KEYS_FILE');
+      expect(q('channel-form-error')).toBeNull(); // not a generic error
+      expect(el().querySelectorAll('[data-field]').length).toBe(0); // nothing typed, no kind chosen yet
+    });
+
+    it('is not shown when the server holds a key', async () => {
+      await open();
+      expect(q('channel-form-cipher')).toBeNull();
+    });
+
+    it('does not stop the save (a rolling restart can disagree with the catalog): the request is sent and the server decides', async () => {
+      await openNoKey();
+      await pick('webhook');
+      await fillRequired('webhook');
+      await submit();
+      http.expectOne(`/api/clusters/${CLUSTER}/notification-channels`).flush(
+        { error: 'secret storage is not configured on this server', code: '0x00110017' },
+        { status: 503, statusText: 'Service Unavailable' },
+      );
+      await settle();
+      expect(q('channel-form-error')?.getAttribute('data-kind')).toBe('cipherNotConfigured');
+      expect(ref.close).not.toHaveBeenCalled();
+    });
+
+    it('tells the page when a save is refused with 503 0x00110017 (it raises its own notice), and only then', async () => {
+      const onCipherMissing = vi.fn();
+      await open(null, { onCipherMissing });
+      await pick('webhook');
+      await fillRequired('webhook');
+      await submit();
+      http.expectOne(`/api/clusters/${CLUSTER}/notification-channels`).flush({ error: 'x', code: '0x00090001' }, { status: 503, statusText: 'x', headers: { 'Retry-After': '5' } });
+      await settle();
+      expect(onCipherMissing).not.toHaveBeenCalled(); // an ordinary 503 is not the cipher
+      await submit();
+      http.expectOne(`/api/clusters/${CLUSTER}/notification-channels`).flush({ error: 'x', code: '0x00110017' }, { status: 503, statusText: 'x' });
+      await settle();
+      expect(onCipherMissing).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the typed secret out of the dialog\'s notice and error (the canary)', async () => {
+      await openNoKey();
+      await pick('webhook');
+      await fillRequired('webhook');
+      await typeInto(input('secret')!, CANARY.padEnd(20, 'x'));
+      await submit();
+      http.expectOne(`/api/clusters/${CLUSTER}/notification-channels`).flush(
+        { error: `not configured ${CANARY}`, code: '0x00110017' },
+        { status: 503, statusText: 'x' },
+      );
+      await settle();
+      expect(q('channel-form-cipher')?.textContent).not.toContain(CANARY);
+      expect(q('channel-form-error')?.textContent).not.toContain(CANARY);
     });
   });
 });

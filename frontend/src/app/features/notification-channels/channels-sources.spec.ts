@@ -1,5 +1,6 @@
 import en from '../../../../public/assets/i18n/en.json';
-import { CHANNEL_KINDS } from '../../core/models/channel-kind-catalog';
+import { TEST_CATALOG } from './testing/channel-fixtures.testing';
+import { DEFAULT_KIND_ICON, KIND_ICONS } from '../../core/models/channel-kind-presentation';
 
 /**
  * VEZHA-208 S7c: checks over the SOURCES of the cluster notification channel feature (what the
@@ -38,6 +39,7 @@ const FEATURE_DIR = `${APP}/features/notification-channels`;
 /** Other source files that carry channel texts or channel logic (relative to the project root). */
 const EXTRA_SOURCES = [
   `${APP}/core/models/channel-kind-catalog.ts`,
+  `${APP}/core/models/channel-kind-presentation.ts`,
   `${APP}/core/models/notification-channel.model.ts`,
   `${APP}/core/utils/channel-errors.ts`,
   `${APP}/core/utils/channel-form.ts`,
@@ -77,7 +79,7 @@ const PARAMS: Record<string, string[]> = {
   'channels.rule.range': ['min', 'max'],
   'channels.error.retryAfter': ['seconds'],
   'channels.log.retryAfter': ['seconds'],
-  'channels.log.page': ['page'],
+  'channels.log.shown': ['count'],
 };
 
 function leaves(value: unknown, path: string, out: Map<string, string>): void {
@@ -174,7 +176,7 @@ describe('cluster notification channel sources (rule 903, no sinks, links, icons
 
     it('has a field label for every field of the catalog and a help text for every kind', () => {
       const texts = leafMap();
-      for (const kind of CHANNEL_KINDS) {
+      for (const kind of TEST_CATALOG.kinds) {
         expect(texts.has(`channels.kind.${kind.kind}.help`), kind.kind).toBe(true);
         for (const f of kind.fields) expect(texts.has(`channels.field.${f.name}`), f.name).toBe(true);
       }
@@ -305,7 +307,7 @@ describe('cluster notification channel sources (rule 903, no sinks, links, icons
     });
 
     it('registers every icon the catalog gives a kind', () => {
-      const unregistered = [...new Set(CHANNEL_KINDS.map((k) => k.icon))].filter((t) => !registered(t));
+      const unregistered = [...new Set([...TEST_CATALOG.kinds.map((k) => k.icon), DEFAULT_KIND_ICON, ...Object.values(KIND_ICONS)])].filter((t) => !registered(t));
       expect(unregistered).toEqual([]);
       // the page's fallback icon for a kind it does not know
       expect(registered('notification')).toBe(true);
