@@ -167,9 +167,10 @@ pub(crate) use crate::nats_calls::SharedBus;
 
 /// The ports of the process, built in ONE place (`assemble_app_state`): the real clock, the process favourites over the Postgres
 /// adapter, the identity provider (VEZHA-36 O3b: ONE `KeycloakIdentity` behind BOTH identity ports, so the key-set cache and the
-/// HTTP client are shared by the admin side and the verifier), and every other port NOT WIRED
-/// ([`vezha_application::Ports::unwired`]: each call fails with a typed `NotWired` error naming the port). The adapter slices
-/// replace the placeholders here, one integration each, and the in-memory doubles are never constructed outside tests.
+/// HTTP client are shared by the admin side and the verifier), the cache, the mailer, the event bus, the agent gateway and the agent
+/// directory. EVERY field of `Ports` is named here and no port is left to the placeholder ([`vezha_application::Ports::unwired`] is for
+/// tests): a port that a later slice adds to `Ports` is wired here or the crate does not compile (VEZHA-36 O6b, F-2). The in-memory
+/// doubles are never constructed outside tests.
 pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_application::Ports> {
     // (an exhaustive destructure: a field a later slice adds to `BusinessAdapters` that is not put into `Ports` here does not compile)
     let BusinessAdapters {
@@ -185,19 +186,23 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
     // the reads and the viewer control of the hub (VEZHA-36 O6): ONE local implementation behind both ports, over the hub of the process
     // (the same one the gateway's local link and the gRPC ingress use)
     let directory = Arc::new(grpc_modes::LocalAgentDirectory::new(agent_hub.clone()));
+    // (EXHAUSTIVE: every field of `Ports` is named, `clock` too, and there is no `..Ports::unwired(..)` tail. A port that a later slice
+    // adds to `Ports` and forgets here does not compile, instead of being the placeholder of a test in production, which for an
+    // infallible port answered "no agent, no sample" without a word: VEZHA-36 O6b, F-2 of the O6 QA. `exhaustive_composition_tests` pins it.)
+    let agents = agent_gateway(agent_hub, &bus);
     Arc::new(vezha_application::Ports {
+        clock: Arc::new(BackendClock),
+        bus,
+        cache,
+        identity_admin: identity.clone(),
+        token_verifier: identity,
+        mailer,
+        agents,
+        agent_directory: directory.clone(),
+        telemetry_viewers: directory,
         favorites,
         clusters,
         cluster_access,
-        identity_admin: identity.clone(),
-        token_verifier: identity,
-        cache,
-        mailer,
-        agents: agent_gateway(agent_hub, &bus),
-        agent_directory: directory.clone(),
-        telemetry_viewers: directory,
-        bus,
-        ..vezha_application::Ports::unwired(Arc::new(BackendClock))
     })
 }
 

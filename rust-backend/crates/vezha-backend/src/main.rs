@@ -432,6 +432,8 @@ mod verification_mail_guard;
 #[cfg(test)]
 mod verification_mail_guard_tests;
 #[cfg(test)]
+mod viewer_join_stream_tests;
+#[cfg(test)]
 mod wire_compat_edge_tests;
 #[cfg(test)]
 mod wire_compat_tests;

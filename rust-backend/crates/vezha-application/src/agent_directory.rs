@@ -104,9 +104,19 @@ pub trait TelemetryViewers: Send + Sync {
     /// A viewer of `feature` of `server` arrived; returns how many viewers of it there are now (at least 1). The first one makes the
     /// agent be told to collect it. For a server with no agent on this node the count still moves (the agent may connect, or it is
     /// on another node and the push travels over the bus: the implementation's business).
+    ///
+    /// **Cancel safety (VEZHA-36 O6b, F-1 of the O6 QA).** The caller may drop the returned future at any of its await points (a
+    /// client that left, a timeout, a panic that unwinds through it), and the future of a join that waits for a slow agent is
+    /// exactly such a point. A join that is dropped before it returned is a join that did NOT happen: the count is what it was before
+    /// the call, so no viewer is kept that nobody holds a guard for (it would keep the on-demand collector switched on for as long
+    /// as the process lives). An implementation that takes the count before it awaits gives it back from the drop of the future
+    /// (from a task of the runtime, when giving it back needs to wait). A caller records a join only once the future has returned.
     async fn viewer_joined(&self, server: Uuid, feature: OnDemandFeature) -> u32;
 
     /// A viewer of `feature` of `server` left. The count never goes below zero (a leave with no join is a no-op on the count); when
-    /// it reaches zero the agent is told to stop collecting after a debounce, unless a viewer joins in the meantime.
+    /// it reaches zero the agent is told to stop collecting after a debounce, unless a viewer joins in the meantime. Unlike a join
+    /// a leave is not cancel safe in the hub's implementation (the count falls before the debounce is armed): the caller drives it
+    /// to the end from a task of its own (the `ViewerGuard` of the live-telemetry stream spawns it), never from a future that can
+    /// be dropped.
     async fn viewer_left(&self, server: Uuid, feature: OnDemandFeature);
 }

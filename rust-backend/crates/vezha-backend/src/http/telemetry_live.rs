@@ -253,11 +253,9 @@ pub(crate) async fn stream_live_telemetry(
     if incl_ws || incl_sw {
         features.push(OnDemandFeature::WebStats);
     }
-    for &f in &features {
-        viewers.viewer_joined(server_id, f).await;
-    }
-
-    let s = telemetry_event_stream(
+    // (the joins wait for the agents and the client can leave in the middle: `open_telemetry_stream` holds the guard BEFORE its first
+    // await, so whatever ends this future, the viewers it joined are given back; VEZHA-36 O6b, F-1)
+    let s = open_telemetry_stream(
         directory,
         viewers,
         cache,
@@ -271,7 +269,8 @@ pub(crate) async fn stream_live_telemetry(
         },
         full_command_lines.clone(),
         features,
-    );
+    )
+    .await;
     // VEZHA-139: the stream is authorised once, here; the watchdog asks the membership
     // gate again every `WS_REAUTH_INTERVAL` (and the account status, as for the sockets).
     // When it decides the access is gone the stream simply ENDS (a plain close of the body,
@@ -312,10 +311,33 @@ where
 }
 
 /// Guard that decrements viewer counts when dropped (SSE client disconnects).
+///
+/// It exists BEFORE the first join (VEZHA-36 O6b, F-1 of the O6 QA): [`ViewerGuard::new`] holds no feature, [`ViewerGuard::join`] joins
+/// one and records it only when the join has returned (a join dropped in the middle is given back by the port itself, see
+/// [`TelemetryViewers::viewer_joined`]), and there is no await between the return of a join and its record. So at every instant the
+/// features of the guard are exactly the joins this caller holds, and whatever ends the caller (the stream dropped, the client gone
+/// while a join waits, a timeout, a panic) gives them back.
 pub(crate) struct ViewerGuard {
     pub(crate) viewers: Arc<dyn TelemetryViewers>,
     pub(crate) server_id: Uuid,
     pub(crate) features: Vec<OnDemandFeature>,
+}
+
+impl ViewerGuard {
+    /// A guard that holds nothing yet.
+    pub(crate) fn new(viewers: Arc<dyn TelemetryViewers>, server_id: Uuid) -> Self {
+        ViewerGuard {
+            viewers,
+            server_id,
+            features: Vec::new(),
+        }
+    }
+
+    /// Joins `feature` as a viewer of the server; the guard holds it from the moment the join returns.
+    pub(crate) async fn join(&mut self, feature: OnDemandFeature) {
+        self.viewers.viewer_joined(self.server_id, feature).await;
+        self.features.push(feature);
+    }
 }
 
 impl Drop for ViewerGuard {
@@ -374,7 +396,12 @@ pub(crate) async fn caller_sees_full_command_lines(
     Ok(allowed)
 }
 
-pub(crate) fn telemetry_event_stream(
+/// Joins the viewers of `features` and builds the live-telemetry stream that owns them. The ONE place that does both, so that the guard
+/// is in the future's own state before the first await: the joins wait for the agents (a push to a stuck agent waits for room), the
+/// client can leave while they do, and the future is then dropped half way: the viewers joined so far are given back by the guard, the
+/// one in flight by the port (VEZHA-36 O6b, F-1 of the O6 QA: before it the loop ran in the handler, the guard was built after it and a
+/// drop in the middle kept every count it had taken, so the on-demand collector ran on the agent until the backend restarted).
+pub(crate) async fn open_telemetry_stream(
     directory: Arc<dyn AgentDirectory>,
     viewers: Arc<dyn TelemetryViewers>,
     cache: crate::SharedCache,
@@ -383,11 +410,30 @@ pub(crate) fn telemetry_event_stream(
     full_command_lines: Arc<AtomicBool>,
     features: Vec<OnDemandFeature>,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
-    let guard = Arc::new(ViewerGuard {
-        viewers,
+    let mut guard = ViewerGuard::new(viewers, server_id);
+    for feature in features {
+        guard.join(feature).await;
+    }
+    telemetry_event_stream(
+        directory,
+        guard,
+        cache,
         server_id,
-        features,
-    });
+        sections,
+        full_command_lines,
+    )
+}
+
+/// The stream of events of one viewer; it owns the `guard` (the viewers it joined), which is dropped with it whatever ends it.
+pub(crate) fn telemetry_event_stream(
+    directory: Arc<dyn AgentDirectory>,
+    guard: ViewerGuard,
+    cache: crate::SharedCache,
+    server_id: Uuid,
+    sections: TelemetrySections,
+    full_command_lines: Arc<AtomicBool>,
+) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
+    let guard = Arc::new(guard);
     stream::unfold(
         (directory, cache, guard, full_command_lines),
         move |(directory, cache, guard, full_command_lines)| async move {

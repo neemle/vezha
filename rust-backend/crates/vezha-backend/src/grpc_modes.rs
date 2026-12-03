@@ -100,6 +100,7 @@ mod runtime_state;
 mod services;
 mod tunnel_guard;
 mod util;
+mod viewer_join_guard;
 #[cfg(test)]
 pub(crate) use agent_frames::AgentFrameStats;
 use agent_frames::{AgentFrameCounters, LastSeenRefresher, UnconsumedFrame};
@@ -150,6 +151,7 @@ pub(crate) use services::{run_enrollment_server, run_ingress_server};
 pub(crate) use tunnel_guard::TunnelGuard;
 use tunnel_guard::*;
 use util::*;
+use viewer_join_guard::ViewerJoinGuard;
 
 // (TASK-039-A) The hardcoded DEV_CLIENT_CERT_PEM / DEV_CLIENT_KEY_PEM
 // / DEV_CA_CERT_PEM constants were removed in v1.11.25. Agent client
@@ -237,6 +239,9 @@ mod policy_probes;
 
 #[cfg(test)]
 mod policy_wire_tests;
+
+#[cfg(test)]
+mod viewer_join_tests;
 
 /// Test seam (VEZHA-37 G1k, step d8): no production event stays in the root, so the log target of the root itself
 /// (`vezha_backend::grpc_modes`) is pinned on this one `warn!` (`policy/qa_g1b_target_tests.rs`). It stands above the

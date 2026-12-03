@@ -78,6 +78,10 @@ impl AgentHub {
             _ => return 0,
         };
         let new_val = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        // The count is taken and the waits below can be dropped (a caller that left, a timeout, a panic): from here until the count
+        // is handed to the caller the guard gives it back (VEZHA-36 O6b, F-1: a join dropped in the push of a stuck agent kept its
+        // count, no leave ever reached zero and the collector ran until the restart).
+        let undo = ViewerJoinGuard::arm(self, server_id, feature);
 
         // Cancel any pending stop debounce for this feature
         {
@@ -91,6 +95,7 @@ impl AgentHub {
         if new_val == 1 {
             self.push_collection_config(server_id).await;
         }
+        undo.disarm();
         new_val
     }
 

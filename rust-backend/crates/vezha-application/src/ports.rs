@@ -52,10 +52,12 @@ pub struct Ports {
 
 impl Ports {
     /// Ports with the real clock (the composition root's) and every other port NOT WIRED: each call fails with
-    /// [`crate::NotWired`] naming the port and the operation (see `unwired.rs` for the two infallible answers). This is the
-    /// value `AppState` carries while no slice has replaced a port; a slice replaces ITS field after construction
-    /// (`Ports { bus: adapter, ..Ports::unwired(clock) }`). There is deliberately no constructor that fills the ports with
-    /// the in-memory doubles in a build without the `test-support` feature.
+    /// [`crate::NotWired`] naming the port and the operation (see `unwired.rs` for the infallible ones: the fail-closed answers of
+    /// the token verifier and the gateway reads, and the LOUD panic of the agent directory ports). This is the placeholder of a
+    /// test or of a slice that has not wired its port yet (`Ports { bus: adapter, ..Ports::unwired(clock) }`); the production
+    /// composition (`business_ports`) does NOT build on it: it names every field, so a port added later and forgotten there does
+    /// not compile (VEZHA-36 O6b, F-2). There is deliberately no constructor that fills the ports with the in-memory doubles in a
+    /// build without the `test-support` feature.
     pub fn unwired(clock: Arc<dyn Clock>) -> Ports {
         let unwired = Arc::new(Unwired);
         Ports {
