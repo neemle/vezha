@@ -116,6 +116,9 @@ describe('NotificationChannelsComponent: QA attacks (VEZHA-208 S7c-2)', () => {
       const config = modalConfirm.mock.calls[0][0] as { nzContent: string; nzTitle: string };
       expect(config.nzContent).not.toMatch(/<img/i);
       expect(config.nzContent).toContain('&lt;img');
+      // the TITLE of a confirm is an HTML sink as well (seen in the browser: <b>Bold</b> in a label rendered bold)
+      expect(config.nzTitle).not.toMatch(/<img/i);
+      expect(config.nzTitle).toContain('&lt;img');
     });
 
     it('the delete confirm escapes the name and the kind-label fallback (control)', async () => {
