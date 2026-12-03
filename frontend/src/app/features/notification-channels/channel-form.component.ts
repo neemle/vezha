@@ -139,8 +139,18 @@ export class ChannelFormComponent implements OnDestroy {
 
   // ---- ids and labels ----
 
+  /** The dialog's own controls (kind, name, enabled, severity, retry). */
   id(name: string): string {
     return `${this.uid}-${name}`;
+  }
+
+  /**
+   * The controls GENERATED from the catalog's fields: a separate prefix, so a field the server names `kind` or `enabled`
+   * cannot share a DOM id with the dialog's own control of that name (S7c-2 QA N-4: two elements with one id, and a label
+   * that names the wrong one).
+   */
+  fid(name: string): string {
+    return `${this.uid}-f-${name}`;
   }
 
   /** The label of a field: its text in en.json, or its name for a field of a newer server the page has no text for. */
@@ -165,8 +175,8 @@ export class ChannelFormComponent implements OnDestroy {
 
   describedBy(field: ChannelFieldSpec): string | null {
     const ids: string[] = [];
-    if (this.hintKey(field)) ids.push(this.id(`${field.name}-hint`));
-    if (this.fieldIssue(field)) ids.push(this.id(`${field.name}-err`));
+    if (this.hintKey(field)) ids.push(this.fid(`${field.name}-hint`));
+    if (this.fieldIssue(field)) ids.push(this.fid(`${field.name}-err`));
     return ids.length > 0 ? ids.join(' ') : null;
   }
 
@@ -317,7 +327,7 @@ export class ChannelFormComponent implements OnDestroy {
   // ---- focus ----
 
   private focusSoon(name: string): void {
-    setTimeout(() => this.host.nativeElement.querySelector<HTMLElement>(`#${this.id(name)}`)?.focus(), 0);
+    setTimeout(() => this.host.nativeElement.querySelector<HTMLElement>(`#${this.fid(name)}`)?.focus(), 0);
   }
 
   private focusFirstProblem(): void {
@@ -333,6 +343,9 @@ export class ChannelFormComponent implements OnDestroy {
   // ---- save ----
 
   cancel(): void {
+    // QA-8: not while a save is in flight (the page's nzOnCancel refuses Esc and the close button the same way): the
+    // channel is being created, and a closed dialog would hide it from the list
+    if (this.saving()) return;
     this.wipe();
     this.ref?.close(null);
   }

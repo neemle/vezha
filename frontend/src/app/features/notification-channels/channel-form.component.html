@@ -92,7 +92,7 @@
 
     @for (f of k.fields; track f.name) {
       <div class="field" [attr.data-field]="f.name" [class.secret]="f.secret">
-        <label [for]="id(f.name)">
+        <label [for]="fid(f.name)">
           {{ fieldLabel(f) }}
           @if (f.required) { <span class="req" aria-hidden="true">*</span> }
           @if (f.required) { <span class="sr-only">{{ 'channels.form.required' | translate }}</span> }
@@ -100,7 +100,7 @@
         </label>
 
         @if (showKept(f)) {
-          <div class="secret-kept" role="group" [id]="id(f.name)" tabindex="-1"
+          <div class="secret-kept" role="group" [id]="fid(f.name)" tabindex="-1"
                [attr.aria-label]="fieldLabel(f)"
                data-testid="channel-secret-kept">
             <span class="mask" aria-hidden="true">••••••••</span>
@@ -117,7 +117,7 @@
             }
           </div>
         } @else if (showCleared(f)) {
-          <div class="secret-kept" role="group" [id]="id(f.name)" tabindex="-1"
+          <div class="secret-kept" role="group" [id]="fid(f.name)" tabindex="-1"
                data-testid="channel-secret-cleared">
             <span class="kept-text">{{ 'channels.form.willBeRemoved' | translate }}</span>
             <button type="button" nz-button nzSize="small" (click)="setSecretMode(f, 'kept')"
@@ -128,7 +128,7 @@
         } @else {
           @switch (f.input) {
             @case ('textarea') {
-              <textarea [id]="id(f.name)" class="text-input" rows="4" spellcheck="false"
+              <textarea [id]="fid(f.name)" class="text-input" rows="4" spellcheck="false"
                         [attr.maxlength]="maxLength(f)"
                         autocomplete="off" autocapitalize="off"
                         [attr.data-testid]="'channel-input-' + f.name"
@@ -138,7 +138,7 @@
                         (blur)="touch(f.name)" (input)="onInput(f, $event)"></textarea>
             }
             @case ('select') {
-              <select [id]="id(f.name)" class="text-input" autocomplete="off"
+              <select [id]="fid(f.name)" class="text-input" autocomplete="off"
                       [attr.data-testid]="'channel-input-' + f.name"
                       [value]="value(f.name)"
                       [attr.aria-describedby]="describedBy(f)"
@@ -150,7 +150,7 @@
               </select>
             }
             @default {
-              <input [id]="id(f.name)" class="text-input"
+              <input [id]="fid(f.name)" class="text-input"
                      [attr.type]="f.secret ? 'password' : (f.input === 'url' ? 'url' : 'text')"
                      autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
                      [attr.data-lpignore]="f.secret ? 'true' : null"
@@ -183,10 +183,10 @@
         }
 
         @if (hintKey(f); as hk) {
-          <div class="field-hint" [id]="id(f.name + '-hint')">{{ hk | translate }}</div>
+          <div class="field-hint" [id]="fid(f.name + '-hint')">{{ hk | translate }}</div>
         }
         @if (fieldIssue(f); as issue) {
-          <div class="field-error" [id]="id(f.name + '-err')"
+          <div class="field-error" [id]="fid(f.name + '-err')"
                [attr.data-testid]="'channel-error-' + f.name">{{ issueText(issue) }}</div>
         }
       </div>
@@ -243,7 +243,7 @@
   }
 
   <div class="form-actions">
-    <button type="button" nz-button (click)="cancel()" data-testid="channel-form-cancel">
+    <button type="button" nz-button (click)="cancel()" [disabled]="saving()" data-testid="channel-form-cancel">
       {{ 'common.cancel' | translate }}
     </button>
     <button type="submit" nz-button nzType="primary" [disabled]="saving() || !kind()"

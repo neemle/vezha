@@ -991,4 +991,71 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       expect(q('channel-form-error')?.textContent).not.toContain(CANARY);
     });
   });
+
+  // ---------------------------------------------------------------------------------------------
+  describe('cancel during a save (VEZHA-208 S7c-3, QA-8)', () => {
+    it('cancel() does nothing while a save is in flight and closes with no result once it is not', async () => {
+      await open();
+      await pick('webhook');
+      await fillRequired('webhook');
+      await submit();
+      expect(component.saving()).toBe(true);
+      expect((q('channel-form-cancel') as HTMLButtonElement).disabled).toBe(true);
+      component.cancel();
+      expect(ref.close).not.toHaveBeenCalled();
+      http.expectOne(`/api/clusters/${CLUSTER}/notification-channels`).flush({ error: 'x' }, { status: 400, statusText: 'x' });
+      await settle();
+      expect((q('channel-form-cancel') as HTMLButtonElement).disabled).toBe(false);
+      component.cancel();
+      expect(ref.close).toHaveBeenCalledWith(null);
+    });
+  });
+
+  // ---------------------------------------------------------------------------------------------
+  describe('DOM ids when the server names a field like one of the dialog\'s own controls (S7c-3, N-4)', () => {
+    const odd = (): typeof TEST_CATALOG => {
+      const wire = catalogWire();
+      wire.kinds = [
+        {
+          kind: 'odd',
+          label: 'Odd',
+          docsUrl: null,
+          raisesIncident: false,
+          fields: [
+            { name: 'kind', secret: false, required: true, input: 'text' },
+            { name: 'enabled', secret: false, required: false, input: 'text' },
+            { name: 'token', secret: true, required: true, input: 'password' },
+          ],
+        },
+      ];
+      return decodeChannelCatalog(wire)!;
+    };
+
+    it('every id in the dialog is unique and every label names its own control', async () => {
+      await open(null, { catalog: odd() });
+      await pick('odd');
+      const ids = Array.from(el().querySelectorAll('[id]')).map((e) => e.id);
+      expect(ids.length).toBeGreaterThan(5);
+      expect(new Set(ids).size, `duplicate ids in ${ids.join(', ')}`).toBe(ids.length);
+      for (const name of ['kind', 'enabled', 'token']) {
+        const row = field(name)!;
+        const control = row.querySelector<HTMLElement>('input, textarea, select')!;
+        expect(row.querySelector('label')!.getAttribute('for'), name).toBe(control.id);
+      }
+      // the dialog's own kind chooser and its enabled box keep their own labels
+      const enabledBox = q('channel-form-enabled') as HTMLInputElement;
+      expect(el().querySelector(`label[for="${enabledBox.id}"]`)?.textContent).toContain('Send alerts to this channel');
+      expect(enabledBox.id).not.toBe((field('enabled')!.querySelector('input') as HTMLInputElement).id);
+    });
+
+    it('the field controls carry their own prefix and the hint and error ids follow it', async () => {
+      await open(null, { catalog: odd() });
+      await pick('odd');
+      await submit(); // the first save try shows the required errors
+      const kindInput = input('kind')!;
+      expect(kindInput.id).toBe(`${component.uid}-f-kind`);
+      expect(kindInput.getAttribute('aria-describedby')).toBe(`${component.uid}-f-kind-err`);
+      expect(el().querySelector(`#${component.uid}-f-kind-err`)).not.toBeNull();
+    });
+  });
 });
