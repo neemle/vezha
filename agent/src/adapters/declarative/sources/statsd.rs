@@ -581,8 +581,7 @@ impl Source for StatsdSource {
             self.bind_failed.store(true, Ordering::Release);
             return;
         };
-        let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = quiet_connreset(&socket);
+        configure_listener(&socket);
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&self.shared);
         let datagrams = Arc::clone(&self.datagrams);
@@ -737,6 +736,13 @@ pub fn classify(r: std::io::Result<usize>) -> Recv {
             },
         },
     }
+}
+
+/// What the listener's socket is given after the bind: a read timeout (so that the loop sees `stop`) and,
+/// on Windows, no reset reports.
+pub fn configure_listener(socket: &UdpSocket) {
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = quiet_connreset(socket);
 }
 
 /// Windows: stop the socket from reporting ICMP "port unreachable" as a receive error

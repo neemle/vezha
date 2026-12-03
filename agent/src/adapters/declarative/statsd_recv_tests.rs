@@ -295,11 +295,29 @@ fn the_listener_reads_a_65_kb_datagram_and_the_next_one_on_a_real_socket() {
     src.stop();
 }
 
+#[test]
+fn the_system_accepts_the_switch_on_a_udp_socket() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert!(quiet_connreset(&socket));
+}
+
+#[test]
+fn the_listener_socket_gets_a_read_timeout_so_that_the_loop_can_see_stop() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_eq!(socket.read_timeout().unwrap(), None);
+    configure_listener(&socket);
+    assert_eq!(
+        socket.read_timeout().unwrap(),
+        Some(Duration::from_millis(500))
+    );
+}
+
 /// A socket that sent a datagram to a port nobody listens on, and has had the time to be answered.
 fn socket_refused_once(quiet: bool) -> UdpSocket {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     if quiet {
-        assert!(quiet_connreset(&socket));
+        // what `start` gives the listener's socket
+        configure_listener(&socket);
     }
     socket
         .set_read_timeout(Some(Duration::from_millis(300)))

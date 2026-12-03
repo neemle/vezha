@@ -327,6 +327,19 @@ fn a_fingerprint_is_refreshed_from_the_handle_at_every_look() {
 }
 
 #[test]
+fn a_file_rewritten_in_place_without_an_index_is_the_same_file_because_the_held_head_follows_it() {
+    // copy and truncate on a file system with no file index: the head of the very file changes; the
+    // handle shows the new head and so does the path, so the file is not taken for another one
+    let s = Script::new()
+        .handle(vec![Ok(fp(Some(5), b"the new beginning of it"))])
+        .path(vec![Ok(fp(Some(5), b"the new beginning of it"))]);
+    assert_eq!(
+        looks(&s, fp(Some(5), b"the old beginning of it"), 1),
+        vec![Verdict::Keep]
+    );
+}
+
+#[test]
 fn a_handle_that_cannot_be_asked_keeps_the_identity_held() {
     let s = Script::new()
         .handle(vec![Err(io::ErrorKind::Other.into())])
