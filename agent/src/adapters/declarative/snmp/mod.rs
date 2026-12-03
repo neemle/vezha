@@ -46,6 +46,8 @@ mod fuzz_tests;
 #[cfg(test)]
 pub mod profile_tests;
 #[cfg(test)]
+mod qa_tests;
+#[cfg(test)]
 mod security_tests;
 #[cfg(test)]
 mod source_tests;
