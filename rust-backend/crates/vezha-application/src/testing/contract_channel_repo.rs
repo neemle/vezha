@@ -26,8 +26,8 @@ use crate::channel_repo::{
     RetryPolicy, StoredChannel,
 };
 use crate::delivery_log::{
-    DeliveryLog, DeliveryOrigin, MAX_DEDUPE_KEY_CHARACTERS, MAX_ERROR_TEXT_BYTES, MAX_LIST_LIMIT,
-    NewDelivery,
+    DeliveryLog, DeliveryOrigin, LogCursor, MAX_DEDUPE_KEY_CHARACTERS, MAX_ERROR_TEXT_BYTES,
+    MAX_LIST_LIMIT, NewDelivery,
 };
 use crate::notification::{ChannelConfig, ChannelRegistry, Severity};
 use crate::repo::RepoError;
@@ -1169,4 +1169,449 @@ pub async fn port_contract_delivery_log(log: &dyn DeliveryLog) {
         .await
         .expect("append");
     assert!(later > first_id, "log: an id is never reused");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the delivery log, S7d-1: the cluster-wide history and the last delivery of each channel
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// A row of the log written for `cluster` through `channel`.
+fn row_for(
+    cluster: Option<Uuid>,
+    channel: Uuid,
+    message: u128,
+    seconds: i64,
+    origin: DeliveryOrigin,
+) -> NewDelivery {
+    NewDelivery {
+        cluster_id: cluster,
+        ..delivery(channel, message, seconds, origin)
+    }
+}
+
+fn ids_of(rows: &[crate::delivery_log::DeliveryRecord]) -> Vec<i64> {
+    rows.iter().map(|r| r.id).collect()
+}
+
+/// The cluster-wide history of the log (S7d-1): `list_cluster`. A cluster the other parts of the contract never use, so the rows here are
+/// the only ones the cluster has.
+pub async fn port_contract_delivery_log_cluster(log: &dyn DeliveryLog) {
+    let c = Uuid::from_u128(0xc3_01);
+    let d = Uuid::from_u128(0xc3_02);
+    let (a, b, x) = (
+        Uuid::from_u128(0xe001),
+        Uuid::from_u128(0xe002),
+        Uuid::from_u128(0xe003),
+    );
+    let all = |cursor, limit| log.list_cluster(c, None, cursor, limit);
+    assert!(
+        all(LogCursor::Newest, 50).await.expect("list").is_empty(),
+        "cluster log: a cluster with no row has an empty history"
+    );
+
+    let append =
+        async |cluster: Option<Uuid>, channel: Uuid, message: u128, origin: DeliveryOrigin| {
+            log.append(row_for(cluster, channel, message, message as i64, origin))
+                .await
+                .expect("append")
+        };
+    let r1 = append(Some(c), a, 1, DeliveryOrigin::Alert).await;
+    let r2 = append(Some(c), b, 2, DeliveryOrigin::Alert).await;
+    let r3 = append(Some(c), a, 3, DeliveryOrigin::Test).await;
+    // other tenants' rows: another cluster's channel, the SAME channel id written for another cluster, and a row with no cluster
+    append(Some(d), x, 4, DeliveryOrigin::Alert).await;
+    let r5 = append(Some(c), b, 5, DeliveryOrigin::Alert).await;
+    let r6 = append(Some(c), a, 6, DeliveryOrigin::Alert).await;
+    append(Some(d), x, 7, DeliveryOrigin::Alert).await;
+    let r8 = append(Some(c), b, 8, DeliveryOrigin::Alert).await;
+    append(Some(d), a, 9, DeliveryOrigin::Alert).await;
+    append(None, a, 10, DeliveryOrigin::Alert).await;
+    assert!(r1 < r2 && r2 < r3 && r3 < r5 && r5 < r6 && r6 < r8);
+
+    // the whole history of the cluster: its rows only, whatever channel they name, newest first
+    let page = all(LogCursor::Newest, 50).await.expect("list");
+    assert_eq!(
+        ids_of(&page),
+        vec![r8, r6, r5, r3, r2, r1],
+        "cluster log: the cluster's rows only, newest first (another cluster's rows, a row with no cluster, and a row that names this cluster's channel but was written for another cluster are not in it)"
+    );
+    assert!(
+        page.iter().all(|r| r.entry.cluster_id == Some(c)),
+        "cluster log: every row is this cluster's"
+    );
+    // a row is the row the per-channel history shows
+    let own = log.list(c, a, None, 50).await.expect("list");
+    for row in &own {
+        assert!(
+            page.contains(row),
+            "cluster log: a row is exactly the row the history of its channel shows"
+        );
+    }
+
+    // one channel
+    assert_eq!(
+        ids_of(
+            &log.list_cluster(c, Some(a), LogCursor::Newest, 50)
+                .await
+                .expect("list")
+        ),
+        vec![r6, r3, r1],
+        "cluster log: one channel's rows"
+    );
+    assert!(
+        log.list_cluster(c, Some(x), LogCursor::Newest, 50)
+            .await
+            .expect("list")
+            .is_empty(),
+        "cluster log: another cluster's channel has no row in this cluster's history"
+    );
+    assert!(
+        log.list_cluster(c, Some(Uuid::from_u128(0xe0ff)), LogCursor::Newest, 50)
+            .await
+            .expect("list")
+            .is_empty(),
+        "cluster log: a channel nobody wrote for is empty"
+    );
+    assert_eq!(
+        ids_of(
+            &log.list_cluster(d, Some(a), LogCursor::Newest, 50)
+                .await
+                .expect("list")
+        )
+        .len(),
+        1,
+        "cluster log: the same channel id asked through the other cluster is that cluster's one row"
+    );
+
+    // older: strictly below the cursor
+    assert_eq!(
+        ids_of(&all(LogCursor::Newest, 2).await.expect("list")),
+        vec![r8, r6],
+        "cluster log: a page holds the newest rows"
+    );
+    assert_eq!(
+        ids_of(&all(LogCursor::Before(r6), 2).await.expect("list")),
+        vec![r5, r3],
+        "cluster log: the next page continues strictly below `before`"
+    );
+    assert_eq!(
+        ids_of(&all(LogCursor::Before(r3), 50).await.expect("list")),
+        vec![r2, r1]
+    );
+    assert!(
+        all(LogCursor::Before(r1), 50)
+            .await
+            .expect("list")
+            .is_empty(),
+        "cluster log: nothing is older than the oldest row"
+    );
+    assert!(
+        all(LogCursor::Before(0), 50)
+            .await
+            .expect("list")
+            .is_empty()
+            && all(LogCursor::Before(-5), 50)
+                .await
+                .expect("list")
+                .is_empty(),
+        "cluster log: a cursor at or below zero is before everything"
+    );
+    assert_eq!(
+        ids_of(&all(LogCursor::Before(i64::MAX), 50).await.expect("list")),
+        vec![r8, r6, r5, r3, r2, r1],
+        "cluster log: a cursor past the newest row is the newest page"
+    );
+    assert_eq!(
+        ids_of(
+            &log.list_cluster(c, Some(a), LogCursor::Before(r6), 50)
+                .await
+                .expect("list")
+        ),
+        vec![r3, r1],
+        "cluster log: one channel, older"
+    );
+
+    // newer: strictly above the cursor, the ones that follow it, answered newest first
+    assert_eq!(
+        ids_of(&all(LogCursor::After(r1), 2).await.expect("list")),
+        vec![r3, r2],
+        "cluster log: the rows right after the cursor, newest first (not the newest rows of all)"
+    );
+    assert_eq!(
+        ids_of(&all(LogCursor::After(r3), 2).await.expect("list")),
+        vec![r6, r5]
+    );
+    assert_eq!(
+        ids_of(&all(LogCursor::After(r6), 50).await.expect("list")),
+        vec![r8]
+    );
+    assert!(
+        all(LogCursor::After(r8), 50)
+            .await
+            .expect("list")
+            .is_empty()
+            && all(LogCursor::After(i64::MAX), 50)
+                .await
+                .expect("list")
+                .is_empty(),
+        "cluster log: nothing is newer than the newest row"
+    );
+    assert_eq!(
+        ids_of(&all(LogCursor::After(0), 50).await.expect("list")),
+        vec![r8, r6, r5, r3, r2, r1],
+        "cluster log: after zero is every row, newest first"
+    );
+    assert_eq!(
+        ids_of(
+            &log.list_cluster(c, Some(a), LogCursor::After(r1), 50)
+                .await
+                .expect("list")
+        ),
+        vec![r6, r3],
+        "cluster log: one channel, newer"
+    );
+
+    // walking the pages in either direction visits every row once
+    let mut seen = Vec::new();
+    let mut cursor = LogCursor::Newest;
+    loop {
+        let rows = all(cursor, 2).await.expect("list");
+        let Some(last) = rows.last() else { break };
+        cursor = LogCursor::Before(last.id);
+        seen.extend(ids_of(&rows));
+    }
+    assert_eq!(
+        seen,
+        vec![r8, r6, r5, r3, r2, r1],
+        "cluster log: older pages of two cover the history once"
+    );
+    let mut seen = Vec::new();
+    let mut cursor = LogCursor::After(0);
+    loop {
+        let rows = all(cursor, 2).await.expect("list");
+        let Some(first) = rows.first() else { break };
+        cursor = LogCursor::After(first.id);
+        let mut page = ids_of(&rows);
+        page.reverse();
+        seen.extend(page);
+    }
+    assert_eq!(
+        seen,
+        vec![r1, r2, r3, r5, r6, r8],
+        "cluster log: newer pages of two cover the history once, oldest first"
+    );
+
+    // keyset: a row appended while a user pages shifts nothing
+    let before_page = all(LogCursor::Before(r6), 2).await.expect("list");
+    let r11 = append(Some(c), b, 11, DeliveryOrigin::Test).await;
+    assert_eq!(
+        all(LogCursor::Before(r6), 2).await.expect("list"),
+        before_page,
+        "cluster log: a new row does not move the page below a cursor"
+    );
+    assert_eq!(
+        ids_of(&all(LogCursor::After(r8), 5).await.expect("list")),
+        vec![r11],
+        "cluster log: a new row is the page after the cursor"
+    );
+
+    // the limit: clamped to 1..=MAX_LIST_LIMIT
+    assert_eq!(
+        all(LogCursor::Newest, 0).await.expect("list").len(),
+        1,
+        "cluster log: a limit of 0 answers one row"
+    );
+    let busy = Uuid::from_u128(0xc3_03);
+    for n in 0..(MAX_LIST_LIMIT as u128 + 5) {
+        log.append(row_for(Some(busy), a, 1000 + n, 100, DeliveryOrigin::Alert))
+            .await
+            .expect("append");
+    }
+    assert_eq!(
+        log.list_cluster(busy, None, LogCursor::Newest, 100_000)
+            .await
+            .expect("list")
+            .len(),
+        MAX_LIST_LIMIT as usize,
+        "cluster log: a page holds at most {MAX_LIST_LIMIT} rows however many are asked for"
+    );
+    assert_eq!(
+        log.list_cluster(busy, None, LogCursor::After(0), 100_000)
+            .await
+            .expect("list")
+            .len(),
+        MAX_LIST_LIMIT as usize,
+        "cluster log: and a page after a cursor too"
+    );
+}
+
+/// The last delivery of each channel of a cluster (S7d-1): `last_per_channel` over a repository and the log it shares tables with.
+pub async fn port_contract_last_delivery(
+    repo: &dyn ChannelRepo,
+    log: &dyn DeliveryLog,
+    fx: &dyn ChannelFixture,
+) {
+    let owner = fx.user().await;
+    let c1 = fx.cluster(owner).await;
+    let c2 = fx.cluster(owner).await;
+    let (ch1, ch2, ch3, quiet) = (fx.id().await, fx.id().await, fx.id().await, fx.id().await);
+    assert!(
+        log.last_per_channel(c1).await.expect("last").is_empty(),
+        "last delivery: a cluster with no channel has none"
+    );
+    for (id, cluster) in [(ch1, c1), (ch2, c1), (quiet, c1), (ch3, c2)] {
+        created(repo, new_open(id, cluster, owner), None).await;
+    }
+    assert!(
+        log.last_per_channel(c1).await.expect("last").is_empty(),
+        "last delivery: channels with no row have no last delivery (they are absent)"
+    );
+
+    let mut older = row_for(Some(c1), ch1, 1, 10, DeliveryOrigin::Alert);
+    older.outcome = "unavailable".to_string();
+    older.retryable = true;
+    older.http_status_class = Some(5);
+    older.error_text = Some("http 503".to_string());
+    let mut newer = row_for(Some(c1), ch1, 2, 20, DeliveryOrigin::Test);
+    newer.latency_ms = 777;
+    newer.severity = Severity::Warning;
+    let i_older = log.append(older).await.expect("append");
+    let i_newer = log.append(newer.clone()).await.expect("append");
+    let other = row_for(Some(c1), ch2, 3, 5, DeliveryOrigin::Alert);
+    let i_other = log.append(other.clone()).await.expect("append");
+    log.append(row_for(Some(c2), ch3, 4, 1, DeliveryOrigin::Alert))
+        .await
+        .expect("append");
+
+    let last = log.last_per_channel(c1).await.expect("last");
+    let mut by_channel: Vec<(Uuid, i64)> =
+        last.iter().map(|r| (r.entry.channel_id, r.id)).collect();
+    by_channel.sort();
+    let mut expected = vec![(ch1, i_newer), (ch2, i_other)];
+    expected.sort();
+    assert_eq!(
+        by_channel, expected,
+        "last delivery: the newest row of each channel that has one, one row per channel, none for a channel with no row ({i_older} is older)"
+    );
+    let row = last.iter().find(|r| r.id == i_newer).expect("a row");
+    assert_eq!(
+        row.entry, newer,
+        "last delivery: the row is exactly what was appended"
+    );
+
+    // the newest is the highest id, whatever the instants say (an attempt of an old notification can be written late)
+    let late = log
+        .append(row_for(Some(c1), ch2, 5, -500, DeliveryOrigin::Alert))
+        .await
+        .expect("append");
+    let last = log.last_per_channel(c1).await.expect("last");
+    assert_eq!(
+        last.iter()
+            .find(|r| r.entry.channel_id == ch2)
+            .map(|r| r.id),
+        Some(late),
+        "last delivery: the newest row is the one with the highest id"
+    );
+
+    // tenancy: a row that names this cluster's channel but was written for another cluster is never its last delivery, and the other
+    // cluster does not see this one's channels
+    let foreign = log
+        .append(row_for(Some(c2), ch1, 6, 99, DeliveryOrigin::Alert))
+        .await
+        .expect("append");
+    let last = log.last_per_channel(c1).await.expect("last");
+    assert!(
+        !last.iter().any(|r| r.id == foreign),
+        "last delivery: another cluster's row is not this cluster's last delivery"
+    );
+    assert_eq!(
+        last.iter()
+            .find(|r| r.entry.channel_id == ch1)
+            .map(|r| r.id),
+        Some(i_newer)
+    );
+    let of_c2 = log.last_per_channel(c2).await.expect("last");
+    assert_eq!(
+        of_c2.iter().map(|r| r.entry.channel_id).collect::<Vec<_>>(),
+        vec![ch3],
+        "last delivery: another cluster has its own channels only (a row naming ch1 does not make ch1 its channel)"
+    );
+    assert!(
+        log.last_per_channel(fx.cluster(owner).await)
+            .await
+            .expect("last")
+            .is_empty(),
+        "last delivery: a cluster with no channel has none"
+    );
+
+    // a legacy personal channel is never one of the cluster's, whatever rows name it
+    let legacy = fx
+        .add_legacy(owner, "Email", "{}", ChannelConfig::new(), true)
+        .await;
+    let legacy_row = log
+        .append(row_for(Some(c1), legacy, 7, 50, DeliveryOrigin::Alert))
+        .await
+        .expect("append");
+    assert!(
+        !log.last_per_channel(c1)
+            .await
+            .expect("last")
+            .iter()
+            .any(|r| r.id == legacy_row),
+        "last delivery: a legacy channel is not a channel of the cluster"
+    );
+
+    // a channel that is deleted has no last delivery (its rows stay in the log)
+    assert_eq!(repo.delete(c1, ch2, owner, None).await, Ok(true));
+    let last = log.last_per_channel(c1).await.expect("last");
+    assert!(
+        !last.iter().any(|r| r.entry.channel_id == ch2),
+        "last delivery: a deleted channel has no last delivery"
+    );
+    assert_eq!(
+        log.list(c1, ch2, None, 50).await.expect("list").len(),
+        2,
+        "the rows of a deleted channel stay in the log"
+    );
+
+    // a cluster at the limit: one row per channel, at most the number of channels a cluster may have
+    let full = fx.cluster(owner).await;
+    let mut want = Vec::new();
+    for n in 0..MAX_CHANNELS_PER_CLUSTER {
+        let id = fx.id().await;
+        created(repo, new_open(id, full, owner), None).await;
+        log.append(row_for(
+            Some(full),
+            id,
+            100 + n as u128,
+            n as i64,
+            DeliveryOrigin::Alert,
+        ))
+        .await
+        .expect("append");
+        let second = log
+            .append(row_for(
+                Some(full),
+                id,
+                300 + n as u128,
+                500 + n as i64,
+                DeliveryOrigin::Test,
+            ))
+            .await
+            .expect("append");
+        want.push((id, second));
+    }
+    want.sort();
+    let mut got: Vec<(Uuid, i64)> = log
+        .last_per_channel(full)
+        .await
+        .expect("last")
+        .iter()
+        .map(|r| (r.entry.channel_id, r.id))
+        .collect();
+    got.sort();
+    assert_eq!(
+        got, want,
+        "last delivery: a cluster with {MAX_CHANNELS_PER_CLUSTER} channels gets {MAX_CHANNELS_PER_CLUSTER} rows, the newest of each"
+    );
 }

@@ -24,7 +24,8 @@ use crate::secret_cipher::{DisabledSecretCipher, SecretCipher, SecretError};
 use crate::testing::{
     CANARY_TOKEN, CANARY_URL, ChannelAuditEntry, ChannelFixture, IdentityCipher, InMemoryChannels,
     KIND_OPEN, KIND_VAULT, ManualClock, RawChannel, TestCipher, block_on, contract_registry,
-    port_contract_channel_repo, port_contract_delivery_log, port_contract_secret_cipher,
+    port_contract_channel_repo, port_contract_delivery_log, port_contract_delivery_log_cluster,
+    port_contract_last_delivery, port_contract_secret_cipher,
 };
 
 fn world_with(cipher: Arc<dyn SecretCipher>) -> (Arc<ManualClock>, Arc<InMemoryChannels>) {
@@ -67,6 +68,18 @@ fn the_double_passes_the_channel_repo_contract() {
 fn the_double_passes_the_delivery_log_contract() {
     let (_, store) = world();
     block_on(port_contract_delivery_log(store.as_ref()));
+}
+
+#[test]
+fn the_double_passes_the_cluster_log_and_last_delivery_contracts() {
+    let (_, store) = world();
+    block_on(port_contract_delivery_log_cluster(store.as_ref()));
+    let (_, store) = world();
+    block_on(port_contract_last_delivery(
+        store.as_ref(),
+        store.as_ref(),
+        store.as_ref(),
+    ));
 }
 
 #[test]
@@ -209,6 +222,10 @@ impl FlawedRepo {
 
 #[async_trait]
 impl ChannelRepo for FlawedRepo {
+    fn secrets_storable(&self) -> bool {
+        self.inner.secrets_storable()
+    }
+
     async fn list_for_cluster(
         &self,
         cluster: Uuid,
@@ -444,11 +461,49 @@ enum LogFlaw {
     ListIgnoresPaging,
     /// the error text is kept as given
     KeepsTheText,
+    /// `list_cluster` reads the rows of every cluster (S7d-1)
+    ClusterListIgnoresCluster,
+    /// `list_cluster` also reads the rows that have no cluster
+    ClusterListTakesRowsWithNoCluster,
+    /// `list_cluster` ignores the channel filter
+    ClusterListIgnoresChannel,
+    /// `list_cluster` with `Before` is inclusive
+    ClusterListBeforeInclusive,
+    /// `list_cluster` with `After` is inclusive
+    ClusterListAfterInclusive,
+    /// `list_cluster` with `After` answers the newest rows of all, not the ones that follow the cursor
+    ClusterListAfterTakesTheNewest,
+    /// `list_cluster` with `After` answers oldest first
+    ClusterListAfterOldestFirst,
+    /// `list_cluster` is oldest first
+    ClusterListOldestFirst,
+    /// `list_cluster` has no upper bound on the limit
+    ClusterListNoClamp,
+    /// `list_cluster` answers an empty page for a limit of 0
+    ClusterListZeroIsEmpty,
+    /// `last_per_channel` answers the OLDEST row of a channel
+    LastIsOldest,
+    /// `last_per_channel` answers the row with the latest instant, not the highest id
+    LastByTime,
+    /// `last_per_channel` takes a row written for another cluster
+    LastIgnoresCluster,
+    /// `last_per_channel` reads the channels from the rows of the log, not from the channel table (a deleted or legacy channel appears)
+    LastReadsChannelsFromTheLog,
+    /// `last_per_channel` also answers the row of a LEGACY personal channel the log names
+    LastIncludesLegacy,
+    /// `last_per_channel` also answers the row of a channel that was deleted
+    LastIncludesDeleted,
+    /// `last_per_channel` answers every row of a channel
+    LastAnswersEveryRow,
+    /// `last_per_channel` leaves out the channel that has the most rows
+    LastDropsABusyChannel,
 }
 
 struct FlawedLog {
     flaw: LogFlaw,
     rows: std::sync::Mutex<(i64, Vec<DeliveryRecord>)>,
+    /// the channel table `last_per_channel` reads (the double the contract's repository is)
+    channels: Option<Arc<InMemoryChannels>>,
 }
 
 impl FlawedLog {
@@ -456,6 +511,14 @@ impl FlawedLog {
         FlawedLog {
             flaw,
             rows: std::sync::Mutex::new((0, Vec::new())),
+            channels: None,
+        }
+    }
+
+    fn over(flaw: LogFlaw, channels: Arc<InMemoryChannels>) -> Self {
+        FlawedLog {
+            channels: Some(channels),
+            ..Self::new(flaw)
         }
     }
 }
@@ -591,6 +654,160 @@ impl DeliveryLog for FlawedLog {
         rows.retain(|r| !ids.contains(&r.id));
         Ok((before_len - rows.len()) as u64)
     }
+
+    async fn last_per_channel(&self, cluster: Uuid) -> Result<Vec<DeliveryRecord>, RepoError> {
+        // the channels of the cluster, from the channel table the repository of the contract is
+        let channel_ids: Vec<Uuid> = match &self.channels {
+            Some(channels) => channels
+                .list_for_cluster(cluster)
+                .await
+                .map_err(|_| RepoError::ConnectionLost)?
+                .into_iter()
+                .map(|c| c.id)
+                .collect(),
+            None => Vec::new(),
+        };
+        // the flaws that also take the channel ids of rows the channel table does not have as a channel of this cluster
+        let mut channel_ids = channel_ids;
+        if matches!(
+            self.flaw,
+            LogFlaw::LastIncludesLegacy | LogFlaw::LastIncludesDeleted
+        ) && let Some(channels) = &self.channels
+        {
+            let named: Vec<Uuid> = {
+                let guard = self.rows.lock().unwrap();
+                let mut seen: Vec<Uuid> = Vec::new();
+                for r in guard
+                    .1
+                    .iter()
+                    .filter(|r| r.entry.cluster_id == Some(cluster))
+                {
+                    if !seen.contains(&r.entry.channel_id) {
+                        seen.push(r.entry.channel_id);
+                    }
+                }
+                seen
+            };
+            for id in named {
+                match channels.get(id).await {
+                    Ok(Some(stored))
+                        if stored.legacy && self.flaw == LogFlaw::LastIncludesLegacy =>
+                    {
+                        channel_ids.push(id)
+                    }
+                    Ok(None) if self.flaw == LogFlaw::LastIncludesDeleted => channel_ids.push(id),
+                    _ => {}
+                }
+            }
+        }
+        let guard = self.rows.lock().unwrap();
+        let rows_of_cluster: Vec<&DeliveryRecord> = guard
+            .1
+            .iter()
+            .filter(|r| {
+                self.flaw == LogFlaw::LastIgnoresCluster || r.entry.cluster_id == Some(cluster)
+            })
+            .collect();
+        let ids: Vec<Uuid> = if self.flaw == LogFlaw::LastReadsChannelsFromTheLog {
+            let mut seen: Vec<Uuid> = Vec::new();
+            for r in &rows_of_cluster {
+                if !seen.contains(&r.entry.channel_id) {
+                    seen.push(r.entry.channel_id);
+                }
+            }
+            seen
+        } else {
+            channel_ids
+        };
+        let mut out: Vec<DeliveryRecord> = Vec::new();
+        for id in ids {
+            let mut mine: Vec<&&DeliveryRecord> = rows_of_cluster
+                .iter()
+                .filter(|r| r.entry.channel_id == id)
+                .collect();
+            if mine.is_empty() {
+                continue;
+            }
+            match self.flaw {
+                LogFlaw::LastAnswersEveryRow => out.extend(mine.iter().map(|r| (***r).clone())),
+                LogFlaw::LastIsOldest => {
+                    out.push((**mine.iter().min_by_key(|r| r.id).unwrap()).clone())
+                }
+                LogFlaw::LastByTime => {
+                    mine.sort_by_key(|r| (r.entry.at, r.id));
+                    out.push((**mine.last().unwrap()).clone());
+                }
+                _ => out.push((**mine.iter().max_by_key(|r| r.id).unwrap()).clone()),
+            }
+        }
+        if self.flaw == LogFlaw::LastDropsABusyChannel
+            && let Some(busiest) = out
+                .iter()
+                .map(|r| r.entry.channel_id)
+                .max_by_key(|id| guard.1.iter().filter(|r| r.entry.channel_id == *id).count())
+        {
+            out.retain(|r| r.entry.channel_id != busiest);
+        }
+        Ok(out)
+    }
+
+    async fn list_cluster(
+        &self,
+        cluster: Uuid,
+        channel: Option<Uuid>,
+        cursor: crate::LogCursor,
+        limit: u32,
+    ) -> Result<Vec<DeliveryRecord>, RepoError> {
+        use crate::LogCursor;
+        let guard = self.rows.lock().unwrap();
+        let mut rows: Vec<DeliveryRecord> = guard
+            .1
+            .iter()
+            .filter(|r| {
+                (self.flaw == LogFlaw::ClusterListIgnoresCluster
+                    || r.entry.cluster_id == Some(cluster)
+                    || (self.flaw == LogFlaw::ClusterListTakesRowsWithNoCluster
+                        && r.entry.cluster_id.is_none()))
+                    && (self.flaw == LogFlaw::ClusterListIgnoresChannel
+                        || channel.is_none_or(|c| r.entry.channel_id == c))
+                    && match cursor {
+                        LogCursor::Newest => true,
+                        LogCursor::Before(b) => {
+                            r.id < b
+                                || (self.flaw == LogFlaw::ClusterListBeforeInclusive && r.id == b)
+                        }
+                        LogCursor::After(a) => {
+                            r.id > a
+                                || (self.flaw == LogFlaw::ClusterListAfterInclusive && r.id == a)
+                        }
+                    }
+            })
+            .cloned()
+            .collect();
+        rows.sort_by_key(|r| r.id);
+        let after = matches!(cursor, LogCursor::After(_));
+        // newest first, except the flaws
+        let newest_first = match (after, self.flaw) {
+            (_, LogFlaw::ClusterListOldestFirst) => false,
+            (true, LogFlaw::ClusterListAfterTakesTheNewest) => true,
+            (true, _) => false,
+            (false, _) => true,
+        };
+        if newest_first {
+            rows.reverse();
+        }
+        let take = match self.flaw {
+            LogFlaw::ClusterListNoClamp => limit.max(1) as usize,
+            LogFlaw::ClusterListZeroIsEmpty => limit as usize,
+            _ => limit.clamp(1, 200) as usize,
+        };
+        rows.truncate(take);
+        // an `After` page is taken oldest first (the rows that follow the cursor) and answered newest first
+        if after && !newest_first && self.flaw != LogFlaw::ClusterListAfterOldestFirst {
+            rows.reverse();
+        }
+        Ok(rows)
+    }
 }
 
 #[test]
@@ -639,6 +856,118 @@ fn the_delivery_log_suite_is_green_on_a_correct_log_and_red_on_each_flaw() {
     for (flaw, expect) in cases {
         let log = FlawedLog::new(flaw);
         let text = red_text(port_contract_delivery_log(&log));
+        assert!(
+            text.contains(expect),
+            "{flaw:?}: the suite must go red for the right reason ({expect}), it said: {text}"
+        );
+    }
+}
+
+#[test]
+fn the_cluster_log_suite_is_green_on_a_correct_log_and_red_on_each_flaw() {
+    // the control: the flawed log with no flaw the suite looks at (`KeepsTheText` only changes the text kept) is green
+    block_on(port_contract_delivery_log_cluster(&FlawedLog::new(
+        LogFlaw::KeepsTheText,
+    )));
+    let cases = [
+        (
+            LogFlaw::ClusterListIgnoresCluster,
+            "cluster log: the cluster's rows only, newest first",
+        ),
+        (
+            LogFlaw::ClusterListTakesRowsWithNoCluster,
+            "cluster log: the cluster's rows only, newest first",
+        ),
+        (
+            LogFlaw::ClusterListOldestFirst,
+            "cluster log: the cluster's rows only, newest first",
+        ),
+        (
+            LogFlaw::ClusterListIgnoresChannel,
+            "cluster log: one channel's rows",
+        ),
+        (
+            LogFlaw::ClusterListBeforeInclusive,
+            "cluster log: the next page continues strictly below `before`",
+        ),
+        (
+            LogFlaw::ClusterListAfterInclusive,
+            "cluster log: the rows right after the cursor",
+        ),
+        (
+            LogFlaw::ClusterListAfterTakesTheNewest,
+            "cluster log: the rows right after the cursor",
+        ),
+        (
+            LogFlaw::ClusterListAfterOldestFirst,
+            "cluster log: the rows right after the cursor",
+        ),
+        (
+            LogFlaw::ClusterListNoClamp,
+            "cluster log: a page holds at most 200 rows however many are asked for",
+        ),
+        (
+            LogFlaw::ClusterListZeroIsEmpty,
+            "cluster log: a limit of 0 answers one row",
+        ),
+    ];
+    for (flaw, expect) in cases {
+        let log = FlawedLog::new(flaw);
+        let text = red_text(port_contract_delivery_log_cluster(&log));
+        assert!(
+            text.contains(expect),
+            "{flaw:?}: the suite must go red for the right reason ({expect}), it said: {text}"
+        );
+    }
+}
+
+#[test]
+fn the_last_delivery_suite_is_green_on_a_correct_log_and_red_on_each_flaw() {
+    let run = |flaw| {
+        let (_, store) = world();
+        let log = FlawedLog::over(flaw, store.clone());
+        red_text(
+            async move { port_contract_last_delivery(store.as_ref(), &log, store.as_ref()).await },
+        )
+    };
+    // the control: no flaw the suite looks at
+    assert_eq!(run(LogFlaw::KeepsTheText), "");
+    let cases = [
+        (
+            LogFlaw::LastIsOldest,
+            "last delivery: the newest row of each channel that has one",
+        ),
+        (
+            LogFlaw::LastAnswersEveryRow,
+            "last delivery: the newest row of each channel that has one",
+        ),
+        (
+            LogFlaw::LastDropsABusyChannel,
+            "last delivery: the newest row of each channel that has one",
+        ),
+        (
+            LogFlaw::LastByTime,
+            "last delivery: the newest row is the one with the highest id",
+        ),
+        (
+            LogFlaw::LastIgnoresCluster,
+            "last delivery: another cluster's row is not this cluster's last delivery",
+        ),
+        (
+            LogFlaw::LastReadsChannelsFromTheLog,
+            "last delivery: another cluster has its own channels only",
+        ),
+        (
+            LogFlaw::LastIncludesLegacy,
+            "last delivery: a legacy channel is not a channel of the cluster",
+        ),
+        (
+            LogFlaw::LastIncludesDeleted,
+            "last delivery: a deleted channel has no last delivery",
+        ),
+    ];
+    for (flaw, expect) in cases {
+        let text = run(flaw);
         assert!(
             text.contains(expect),
             "{flaw:?}: the suite must go red for the right reason ({expect}), it said: {text}"

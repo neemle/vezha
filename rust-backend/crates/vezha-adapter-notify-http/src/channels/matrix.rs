@@ -9,9 +9,11 @@
 //! Config: `homeserver` (required; the base URL, https; a sub-path is kept), `room_id` (required; `!opaque:server`: the send endpoint
 //! takes a room id, not an alias), `access_token` (required secret). The text is at most 8000 characters; the HTML is the escaped text.
 
-use vezha_application::{ChannelConfig, ChannelError, Delivery, NotificationMessage};
+use vezha_application::{
+    ChannelConfig, ChannelError, Delivery, FieldInput, FieldSpec, KindSpec, NotificationMessage,
+};
 
-use super::{Ctx, Spec, join_path, json_str};
+use super::{Ctx, Spec, URL_MAX, join_path, json_str, kind_spec};
 use crate::client::{Body, HttpRequest, HttpResponse, Method};
 use crate::config::{plain_url, text, token};
 use crate::ssrf::HttpPolicy;
@@ -49,6 +51,32 @@ impl Spec for Matrix {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["homeserver", "room_id"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "matrix",
+            "Matrix",
+            Some("https://spec.matrix.org/latest/client-server-api/"),
+            vec![
+                FieldSpec::plain("homeserver")
+                    .required()
+                    .input(FieldInput::Url)
+                    .https_address(URL_MAX)
+                    .no_query_fragment()
+                    .placeholder("https://matrix.example.org"),
+                // `!opaque:server`: starts with `!`, holds a `:`, no white space and none of `/ ? # \` (see `room_id`)
+                FieldSpec::plain("room_id")
+                    .required()
+                    .max_length(255)
+                    .pattern(r"^![^\s/?#\\]*:[^\s/?#\\]*$")
+                    .placeholder("!opaque:example.org"),
+                FieldSpec::secret("access_token")
+                    .required()
+                    .length(8, 512)
+                    .visible_ascii(),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

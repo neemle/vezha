@@ -293,6 +293,8 @@ mod nonce_cache_qa_o2_tests;
 #[cfg(test)]
 mod nonce_cache_tests;
 #[cfg(test)]
+mod notification_channel_kinds_tests;
+#[cfg(test)]
 mod notification_channels_tests;
 mod notify;
 #[cfg(test)]

@@ -8,9 +8,9 @@
 //! network on the client (`HttpPolicy::with_allowed_private_networks`).
 
 use serde_json::json;
-use vezha_application::{ChannelConfig, ChannelError, NotificationMessage};
+use vezha_application::{ChannelConfig, ChannelError, FieldSpec, KindSpec, NotificationMessage};
 
-use super::{Ctx, Spec, post_json};
+use super::{Ctx, Spec, URL_MAX, kind_spec, post_json};
 use crate::client::HttpRequest;
 use crate::config::{opt_text, url};
 use crate::ssrf::HttpPolicy;
@@ -31,6 +31,22 @@ impl Spec for Mattermost {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["channel", "username"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "mattermost",
+            "Mattermost",
+            Some("https://docs.mattermost.com/developers/integrate/webhooks/incoming"),
+            vec![
+                FieldSpec::secret("url")
+                    .required()
+                    .https_address(URL_MAX)
+                    .placeholder("https://"),
+                FieldSpec::plain("channel").max_length(64),
+                FieldSpec::plain("username").max_length(64),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

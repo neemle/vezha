@@ -1147,6 +1147,9 @@ struct WrongKey {
 
 #[async_trait]
 impl ChannelRepo for WrongKey {
+    fn secrets_storable(&self) -> bool {
+        self.inner.secrets_storable()
+    }
     async fn list_for_cluster(
         &self,
         c: Uuid,
@@ -1268,6 +1271,18 @@ impl DeliveryLog for DownLog {
         Ok(0)
     }
     async fn prune(&self, _b: Timestamp, _l: u32) -> Result<u64, RepoError> {
+        Err(RepoError::ConnectionLost)
+    }
+    async fn last_per_channel(&self, _k: Uuid) -> Result<Vec<DeliveryRecord>, RepoError> {
+        Err(RepoError::ConnectionLost)
+    }
+    async fn list_cluster(
+        &self,
+        _k: Uuid,
+        _c: Option<Uuid>,
+        _cursor: crate::LogCursor,
+        _l: u32,
+    ) -> Result<Vec<DeliveryRecord>, RepoError> {
         Err(RepoError::ConnectionLost)
     }
 }

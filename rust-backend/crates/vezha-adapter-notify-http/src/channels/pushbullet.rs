@@ -7,9 +7,11 @@
 //! Config: `access_token` (required secret, 8 to 128 visible ASCII characters), and at most one of `device_iden`, `channel_tag`, `email`.
 
 use serde_json::json;
-use vezha_application::{ChannelConfig, ChannelError, Delivery, NotificationMessage};
+use vezha_application::{
+    ChannelConfig, ChannelError, Delivery, FieldSpec, KindSpec, NotificationMessage,
+};
 
-use super::{Ctx, Spec, endpoint, json_str, post_json};
+use super::{Ctx, Spec, endpoint, json_str, kind_spec, post_json};
 use crate::client::{HttpRequest, HttpResponse};
 use crate::config::{opt_text, token};
 use crate::ssrf::HttpPolicy;
@@ -48,6 +50,26 @@ impl Spec for Pushbullet {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["device_iden", "channel_tag", "email"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        KindSpec {
+            at_most_one_of: TARGETS.to_vec(),
+            ..kind_spec(
+                "pushbullet",
+                "Pushbullet",
+                Some("https://docs.pushbullet.com/"),
+                vec![
+                    FieldSpec::secret("access_token")
+                        .required()
+                        .length(8, 128)
+                        .visible_ascii(),
+                    FieldSpec::plain("device_iden").max_length(254),
+                    FieldSpec::plain("channel_tag").max_length(254),
+                    FieldSpec::plain("email").max_length(254),
+                ],
+            )
+        }
     }
 
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {

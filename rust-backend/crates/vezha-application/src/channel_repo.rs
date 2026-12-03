@@ -126,9 +126,16 @@ impl RetryPolicy {
         backoff_seconds: 30,
     };
 
+    /// The bounds of `max_attempts` (inclusive): the catalog (S7d-1) publishes them from here.
+    pub const ATTEMPTS: (u32, u32) = (1, 10);
+
+    /// The bounds of `backoff_seconds` (inclusive).
+    pub const BACKOFF_SECONDS: (u32, u32) = (1, 3600);
+
     /// Whether the numbers are inside their bounds.
     pub fn is_valid(self) -> bool {
-        (1..=10).contains(&self.max_attempts) && (1..=3600).contains(&self.backoff_seconds)
+        (Self::ATTEMPTS.0..=Self::ATTEMPTS.1).contains(&self.max_attempts)
+            && (Self::BACKOFF_SECONDS.0..=Self::BACKOFF_SECONDS.1).contains(&self.backoff_seconds)
     }
 }
 
@@ -346,6 +353,11 @@ pub trait ChannelRepo: Send + Sync {
         actor: Uuid,
         client_ip: Option<&str>,
     ) -> Result<bool, ChannelStoreError>;
+
+    /// Whether this store can seal a secret NOW: its cipher is configured (VEZHA-208 S7d-1: the channel catalog tells the page before
+    /// the first save, so the administrator notice for the missing key is not a surprise at the 503 `0x00110017`). A fact about the
+    /// process only: it reads no row, makes no call and reveals no key id and no path.
+    fn secrets_storable(&self) -> bool;
 }
 
 /// The context a secret value is sealed for: bound into the envelope, so a sealed value cannot be moved to another channel, another

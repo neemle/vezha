@@ -347,6 +347,24 @@ UPDATE notification_channels SET user_id = NULL WHERE cluster_id IS NOT NULL AND
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_cluster_origin_time
     ON notification_deliveries (cluster_id, origin, created_at) WHERE cluster_id IS NOT NULL;
 
+-- VEZHA-208 S7d-1: the cluster-wide delivery history (`GET /api/clusters/{cluster_id}/notification-deliveries`) reads
+-- `WHERE cluster_id = $1 [AND channel_id = $2] [AND id < $3 | id > $3] ORDER BY id DESC LIMIT n`. The table is shared by every cluster,
+-- so without an index that starts with the cluster the planner has only the primary key (walked backwards through the rows of EVERY
+-- cluster until it has n of this one's) or the index of the per-cluster count (no order by id: a sort of the cluster's whole 30 days). This
+-- index is the cluster's rows, newest first: the page is an index range scan of n entries however large the table is.
+-- The channel list shows the LAST delivery of each channel (`last_per_channel`: for each of the cluster's channels, the newest row with
+-- `channel_id = $c AND cluster_id = $1`): `idx_notification_deliveries_channel (channel_id, id DESC)` answers it only by walking the
+-- channel's rows and filtering the cluster, and a row written for ANOTHER cluster that names this channel (what a notification of another
+-- cluster that points at this channel id leaves behind: S7b-1 QA F-9) sits in that walk, however many there are. The second index has
+-- both equalities, so the probe is one entry. Two more indexes on an append-only table (two more entries per attempt, a table kept 30
+-- days). Additive and idempotent; the per-channel history keeps `idx_notification_deliveries_channel`.
+-- REVERSIBLE: rust-backend/crates/vezha-adapter-postgres/sql/notification-deliveries-s7d1-down.sql (exercised by
+-- rust-backend/crates/vezha-adapter-postgres/tests/notification_channels_schema.rs).
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_cluster_id
+    ON notification_deliveries (cluster_id, id DESC) WHERE cluster_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel_cluster
+    ON notification_deliveries (channel_id, cluster_id, id DESC) WHERE cluster_id IS NOT NULL;
+
 -- VEZHA-201: the verification mails sent per destination address, across channels and users.
 -- One row per address, keyed by the SHA-256 of the normalised address (the table holds no second
 -- copy of third-party addresses); `sent_at` keeps the send times of the last 24 h only (at most

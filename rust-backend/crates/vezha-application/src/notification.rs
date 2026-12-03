@@ -30,6 +30,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::channel_catalog::KindSpec;
 use crate::error::NotWired;
 
 /// How serious a message is. `Clear` closes what a `Warning` or a `Critical` with the same dedupe key opened.
@@ -283,6 +284,14 @@ pub trait NotificationChannel: Send + Sync {
     /// every field its validation reads (the adapter's source scan pins that), and no name is in both lists.
     fn plain_fields(&self) -> &'static [&'static str];
 
+    /// How this kind describes itself to a form (VEZHA-208 S7d-1, the channel catalog): label, documentation link, and per field the
+    /// input and the rules of its value where they are data (see [`crate::channel_catalog`]). The fields are the names of
+    /// [`NotificationChannel::secret_fields`] and [`NotificationChannel::plain_fields`], nothing else (an adapter's test pins that, field
+    /// by field, together with every hint against `validate_config`). The default shows the names with no rule: a real adapter overrides it.
+    fn spec(&self) -> KindSpec {
+        KindSpec::derived(self.kind(), self.secret_fields(), self.plain_fields())
+    }
+
     /// Whether `config` describes a usable channel of this kind. Pure (no network, no clock). The error is
     /// [`ChannelErrorKind::InvalidConfig`] or [`ChannelErrorKind::Blocked`] (an address the policy refuses at once: a scheme, a literal
     /// private address; the names that only resolve to one are caught at send time).
@@ -335,5 +344,10 @@ impl ChannelRegistry {
     /// The kinds, in registration order.
     pub fn kinds(&self) -> Vec<&'static str> {
         self.channels.iter().map(|c| c.kind()).collect()
+    }
+
+    /// What every kind says about itself ([`NotificationChannel::spec`]), in registration order: the ONE source of the channel catalog.
+    pub fn specs(&self) -> Vec<KindSpec> {
+        self.channels.iter().map(|c| c.spec()).collect()
     }
 }

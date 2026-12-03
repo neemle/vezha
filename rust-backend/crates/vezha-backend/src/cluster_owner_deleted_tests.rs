@@ -504,6 +504,15 @@ fn every_cluster_route_handler_reaches_the_central_resolver() {
             "list_cluster_notification_channel_deliveries",
             "require_channel_access",
         ),
+        // VEZHA-208 S7d-1: the cluster-wide history and the catalog of the kinds ask the same gate
+        (
+            "list_cluster_notification_deliveries",
+            "require_channel_access",
+        ),
+        (
+            "get_cluster_notification_channel_kinds",
+            "require_channel_access",
+        ),
     ];
     let all = functions(MAIN_SOURCE);
     // every listed name ASKS the standing (a name cannot be listed because it sounds right)

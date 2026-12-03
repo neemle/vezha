@@ -24,7 +24,11 @@
 //! * `count_since` counts the rows of one channel of one cluster and one origin stamped at or after the instant, and
 //!   `count_cluster_since` those of every channel of the cluster (the rate limits of the test send read them);
 //! * `prune(before, limit)` deletes the rows stamped STRICTLY before `before`, oldest first, at most `limit`, and answers how many; a
-//!   row stamped at `before` stays.
+//!   row stamped at `before` stays;
+//! * (S7d-1) `last_per_channel(cluster)` answers the newest row of each channel the cluster has, in one read (the suite
+//!   `port_contract_last_delivery`: it needs the channels, so it runs over the repository and the log together);
+//! * (S7d-1) `list_cluster(cluster, channel, cursor, limit)` is the cluster-wide history, newest first, keyset-paged by id in both
+//!   directions (`port_contract_delivery_log_cluster`).
 
 use std::time::Duration;
 
@@ -170,6 +174,35 @@ pub trait DeliveryLog: Send + Sync {
 
     /// Deletes the rows stamped strictly before `before`, oldest first, at most `limit`; how many were deleted.
     async fn prune(&self, before: Timestamp, limit: u32) -> Result<u64, RepoError>;
+
+    /// The NEWEST row of each cluster channel `cluster` HAS now (the channels of the repository both ports belong to), in ONE read: the
+    /// "last delivery" of a channel list without a read per channel (VEZHA-208 S7d-1). A channel with no row of this cluster is absent from
+    /// the answer; at most one row per channel and at most [`crate::channel_repo::MAX_CHANNELS_PER_CLUSTER`] rows; a row of a channel the
+    /// cluster no longer has, and a row written for another cluster whatever channel id it names (S7b-1 QA F-9), is never in it. The order
+    /// of the rows is unspecified (the caller matches them by `entry.channel_id`).
+    async fn last_per_channel(&self, cluster: Uuid) -> Result<Vec<DeliveryRecord>, RepoError>;
+
+    /// The rows of ALL the channels of `cluster` (a row outlives its channel, so a deleted channel's rows are in it), optionally of one
+    /// `channel`, newest first, a page of at most `limit` (clamped to `1..=`[`MAX_LIST_LIMIT`]) from `cursor` (VEZHA-208 S7d-1, the
+    /// cluster-wide history the page reads Older and Newer). Only the rows written for this cluster, whatever channel id they name.
+    async fn list_cluster(
+        &self,
+        cluster: Uuid,
+        channel: Option<Uuid>,
+        cursor: LogCursor,
+        limit: u32,
+    ) -> Result<Vec<DeliveryRecord>, RepoError>;
+}
+
+/// Where a page of the cluster-wide history starts (keyset paging by the row's id: a row appended while the user pages never shifts a page).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogCursor {
+    /// The newest rows.
+    Newest,
+    /// The rows OLDER than this id (strictly below it): the next page of `Older`.
+    Before(i64),
+    /// The rows NEWER than this id (strictly above it): the `limit` of them that follow it, still answered newest first.
+    After(i64),
 }
 
 /// `text` without control characters (each becomes a space) and cut to at most `max_bytes` bytes on a character boundary.

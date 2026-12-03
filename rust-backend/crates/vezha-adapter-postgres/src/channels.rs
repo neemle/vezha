@@ -264,6 +264,10 @@ fn audit_detail(
 
 #[async_trait]
 impl ChannelRepo for PgChannels {
+    fn secrets_storable(&self) -> bool {
+        self.cipher.is_configured()
+    }
+
     async fn list_for_cluster(
         &self,
         cluster: Uuid,
