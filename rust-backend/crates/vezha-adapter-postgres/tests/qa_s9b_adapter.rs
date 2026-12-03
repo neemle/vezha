@@ -721,7 +721,10 @@ async fn the_owner_run_script_builds_the_index_back(db: &FavoritesDb, cluster: U
     let mut conn = db.connection().await;
     conn.batch_execute(RUNBOOK_SQL).await.expect("the runbook");
     let plan = refresh_plan(db, cluster).await;
-    assert!(plan.contains("idx_notification_policy_rows_cluster_wake"), "{plan}");
+    assert!(
+        plan.contains("idx_notification_policy_rows_cluster_wake"),
+        "{plan}"
+    );
     assert!(!plan.contains("Seq Scan"), "{plan}");
     let valid = "SELECT count(*) FROM pg_index WHERE indisvalid \
                  AND indexrelid = 'idx_notification_policy_rows_cluster_wake'::regclass";
