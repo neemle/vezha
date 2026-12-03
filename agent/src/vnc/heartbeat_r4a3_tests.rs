@@ -361,3 +361,47 @@ async fn the_replacement_of_a_session_does_not_inherit_the_stamp_of_the_old_brid
     assert_eq!(beats(&mut rx), 1, "the new session beats");
     mgr.stop_session("s").await;
 }
+
+/// Give session `id` a bridge: an input route and a fresh stamp (what `start_rdp` does); returns
+/// the route's receiving end (kept alive by the caller) and the weak handle its thread keeps.
+async fn attach_bridge(
+    mgr: &VncManager,
+    id: &str,
+) -> (
+    mpsc::UnboundedReceiver<Vec<u8>>,
+    mpsc::WeakUnboundedSender<Vec<u8>>,
+) {
+    let (route, receiver) = mpsc::unbounded_channel::<Vec<u8>>();
+    let weak = route.downgrade();
+    let mut map = mgr.sessions.write().await;
+    let entry = map.get_mut(id).unwrap();
+    entry.rdp_input = Some(route);
+    entry.bridge.set(BridgeStamp::new());
+    (receiver, weak)
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_bridge_that_owns_the_route_clears_the_slot_of_a_session() {
+    // the old bridge thread of a replaced session ends AFTER the replacement started a bridge of
+    // its own: it must not take away the stamp the replacement's heartbeat watches (the route is
+    // protected the same way: `old_bridge_ending_after_a_replace_leaves_the_replacements_rdp_input`)
+    let (tx, _rx) = mpsc::channel(8);
+    let mgr = VncManager::for_test(tx);
+    let far = tokio::time::Instant::now() + Duration::from_secs(3600);
+    mgr.register_session("s", 50, 10).await;
+    let (_old_rx, old) = attach_bridge(&mgr, "s").await;
+    mgr.register_session("s", 50, 10).await; // replaced: a new entry, an empty slot
+    let (_new_rx, new) = attach_bridge(&mgr, "s").await;
+    let mut map = mgr.sessions.write().await;
+    clear_rdp_input(&mut map, "s", &old);
+    let entry = map.get("s").unwrap();
+    assert!(entry.rdp_input.is_some(), "the replacement's route stands");
+    assert!(
+        entry.bridge.wedged_at(far),
+        "the replacement's stamp stands: the old bridge must not clear it"
+    );
+    clear_rdp_input(&mut map, "s", &new);
+    let entry = map.get("s").unwrap();
+    assert!(entry.rdp_input.is_none());
+    assert!(!entry.bridge.wedged_at(far), "its own end clears its stamp");
+}
