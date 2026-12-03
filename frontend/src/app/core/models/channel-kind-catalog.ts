@@ -299,7 +299,9 @@ function decodeKind(v: unknown): ChannelKindSpec | null {
     label,
     icon: kindIcon(kind),
     docsUrl: httpsLink(v['docsUrl']),
-    raisesIncident: v['raisesIncident'] === true,
+    // only an explicit `false` says the kind raises no incident: a missing or odd member is read as "may raise one", so the
+    // page asks before a test send and shows the warning (S7c-3 QA3-2; the server sends the boolean for every kind)
+    raisesIncident: v['raisesIncident'] !== false,
     help: KINDS_WITH_HELP.includes(kind),
     fields,
     ...(group && group.length > 0 ? { atMostOneOf: group } : {}),

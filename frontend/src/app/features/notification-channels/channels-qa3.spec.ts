@@ -100,26 +100,30 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-3 fixes (VEZHA-20
   });
 
   describe('QA-5: the page asks before a test it cannot judge', () => {
-    it.fails('KNOWN DEFECT QA3-2: a catalog that omits `raisesIncident` for PagerDuty (the decoder reads a missing member as false) lets a test send fire a real incident with no question', async () => {
+    it('QA3-2 (fixed in the QA tip): a catalog that omits `raisesIncident` for PagerDuty does not let a test send fire a real incident with no question (only an explicit false says "no incident")', async () => {
       const wire = catalogWire();
       const pd = wire.kinds.find((k) => k.kind === 'pagerduty') as unknown as Record<string, unknown>;
       delete pd['raisesIncident'];
       await boot([pagerduty], wire as unknown as Record<string, unknown>);
       expect(component.catalog()?.kinds.some((k) => k.kind === 'pagerduty')).toBe(true);
       component.requestTest(pagerduty);
-      // correct: the page asks (the catalog did not say that the kind raises no incident). Today: no question, one POST.
+      // the page asks (the catalog did not say that the kind raises no incident); before the fix: no question, one POST
       expect(confirm).toHaveBeenCalledTimes(1);
       expect(http.match(`${BASE}/c-pd/test`).length).toBe(0);
     });
 
-    it('`raisesIncident` sent as the string "true" or the number 1 is not read as true (control: documents the strict reading)', async () => {
-      for (const odd of ['true', 1]) {
+    it('`raisesIncident` that is not the boolean false (missing, null, the string "false", 0) is read as "may raise an incident"; only the boolean false is read as none', async () => {
+      for (const odd of [undefined, null, 'false', 0, 'true', 1]) {
         const wire = catalogWire();
-        (wire.kinds.find((k) => k.kind === 'slack') as unknown as Record<string, unknown>)['raisesIncident'] = odd;
+        const slackKind = wire.kinds.find((k) => k.kind === 'slack') as unknown as Record<string, unknown>;
+        if (odd === undefined) delete slackKind['raisesIncident'];
+        else slackKind['raisesIncident'] = odd;
         await boot([slack], wire as unknown as Record<string, unknown>);
-        expect(component.kindOf(slack)?.raisesIncident).toBe(false);
+        expect(component.kindOf(slack)?.raisesIncident, String(odd)).toBe(true);
         TestBed.resetTestingModule();
       }
+      await boot([slack]);
+      expect(component.kindOf(slack)?.raisesIncident).toBe(false);
     });
 
     it('a kind label full of markup, a template token and replacement patterns reaches the confirm as inert text', async () => {
