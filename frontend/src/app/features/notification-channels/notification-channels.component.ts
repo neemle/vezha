@@ -506,6 +506,15 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     });
   }
 
+  /**
+   * The Refresh button of the "result unknown" notice: reading the list clears the notice, and the button that had the
+   * focus goes with it (the browser pass saw the focus fall to the page), so the focus is moved as after a delete.
+   */
+  refreshAfterUnknown(): void {
+    this.loadChannels();
+    this.focusAfterRemoval();
+  }
+
   /** The dialog of `cluster` was left while its save had no answer (QA3-7): ask for a Refresh, unless the page moved on. */
   private markSaveUnknown(cluster: string): void {
     if (cluster !== this.clusterId()) return;

@@ -52,7 +52,7 @@
       <div class="notice warn" role="alert" data-testid="channels-save-unknown">
         <strong>{{ 'channels.saveUnknown.title' | translate }}</strong>
         <p>{{ 'channels.saveUnknown.body' | translate }}</p>
-        <button type="button" nz-button nzSize="small" (click)="loadChannels()" [disabled]="loading()"
+        <button type="button" nz-button nzSize="small" (click)="refreshAfterUnknown()" [disabled]="loading()"
                 data-testid="channels-save-unknown-refresh">
           {{ 'channels.refresh' | translate }}
         </button>

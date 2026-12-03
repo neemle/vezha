@@ -119,6 +119,23 @@ describe('the cost model of a catalog pattern (QA3-1)', () => {
       expect(MAX_PATTERN_COST).toBe(1_200_000);
     });
 
+    it('a pattern at EXACTLY the budget is accepted, one step more is refused (the comparison is "at most")', () => {
+      // cost = (1 + 2) + 453 + 453 * 662 * (1 + 3) = 1,200,000 exactly
+      const exact = '^a{2}a{0,452}a{0,661}a{3}$';
+      expect(patternCost(exact)).toBe(MAX_PATTERN_COST);
+      expect(isSafePattern(exact)).toBe(true);
+      const oneMore = '^a{3}a{0,452}a{0,661}a{3}$'; // one more step of fixed width in front: 1,200,001
+      expect(patternCost(oneMore)).toBe(MAX_PATTERN_COST + 1);
+      expect(isSafePattern(oneMore)).toBe(false);
+      expect(isSafePattern('^a{2}a{0,452}a{0,661}a{4}$')).toBe(false);
+    });
+
+    it('a plus walks its minimum before it chooses (`a+b` is not `a*b`: one step apart, and a single `a+` alone hides it)', () => {
+      expect(patternCost('^a+b$')).toBe(2 + L * 2);
+      expect(patternCost('^a*b$')).toBe(1 + CHOICES * 2);
+      expect(patternCost('^a+b$')).not.toBe(patternCost('^a*b$'));
+    });
+
     it('the model is coarse and says so: `^a*a*b$` takes 0.7 ms in V8 and is refused (two unbounded repeats and a tail cost twice the golden Matrix pattern)', () => {
       expect(patternCost('^a*a*b$')).toBe(1 + CHOICES + CHOICES * CHOICES * 2);
       expect(isSafePattern('^a*a*b$')).toBe(false);

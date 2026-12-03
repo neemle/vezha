@@ -434,6 +434,24 @@ describe('NotificationChannelsComponent: accessible confirms, the save in flight
       expect(q('channels-save-unknown')).toBeNull();
     });
 
+    it('the Refresh of the notice (keyboard: focus, Enter) hands the focus to Add: the button that had it is removed with the notice', async () => {
+      await boot([]);
+      await openCreateWebhook();
+      await submitWithFakeTimers();
+      await flushFake(SAVE_STALL_MS);
+      escape();
+      await flushFake();
+      vi.useRealTimers();
+      await finishDialogAnimations();
+      const refresh = q('channels-save-unknown-refresh') as HTMLButtonElement;
+      refresh.focus();
+      expect(document.activeElement).toBe(refresh);
+      refresh.click(); // Enter on a button is a click
+      await settle();
+      expect(q('channels-save-unknown')).toBeNull();
+      expect(document.activeElement).toBe(q('channels-add'));
+    });
+
     it('after the stall the "Close without waiting" button does the same as Esc', async () => {
       await boot([]);
       await openCreateWebhook();
