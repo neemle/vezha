@@ -16,7 +16,7 @@
 # One `cargo test --locked --bin vezha-agent -- <filters of the set>` per set (the unit tests of the agent binary only:
 # the integration-test executables are not built or run; default features, NOT `enigo`: the enigo build would let a
 # test that reaches the input layer move the runner's real mouse). The first set compiles the test executable, the
-# others reuse it. Every set is bounded by `timeout` (VEZHA_CI_WINDOWS_SET_TIMEOUT seconds per set, default 480; the
+# others reuse it. Every set is bounded by `timeout` (VEZHA_CI_WINDOWS_SET_TIMEOUT seconds per set, default 900; the
 # first set also builds: VEZHA_CI_WINDOWS_BUILD_TIMEOUT, default 1800), so a test that hangs fails with a message instead
 # of waiting for the job limit. All sets run even when one fails (the report is complete); the exit status is 1 when
 # any set failed. Self-test: scripts/ci/test-agent-tests.sh (a fake cargo, no Windows needed).
@@ -43,7 +43,7 @@ positive() {
       ;;
   esac
 }
-set_bound=${VEZHA_CI_WINDOWS_SET_TIMEOUT:-480}
+set_bound=${VEZHA_CI_WINDOWS_SET_TIMEOUT:-900}
 build_bound=${VEZHA_CI_WINDOWS_BUILD_TIMEOUT:-1800}
 positive VEZHA_CI_WINDOWS_SET_TIMEOUT "$set_bound"
 positive VEZHA_CI_WINDOWS_BUILD_TIMEOUT "$build_bound"

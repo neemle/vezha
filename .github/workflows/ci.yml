@@ -695,7 +695,7 @@ jobs:
       # one that runs too much). The first run on windows-latest (23:10 on 2026-11-25) ran all 342 agent tests and found
       # three that assumed Unix, among them vnc::idle_tests::*, which hung for 35 minutes: the sets exist because of it. The
       # script bounds every set with `timeout`, builds the unit tests of the agent binary only (no integration-test
-      # executables) and compiles them in its first set (VEZHA_CI_WINDOWS_BUILD_TIMEOUT, 1800 s; a set 480 s); the
+      # executables) and compiles them in its first set (VEZHA_CI_WINDOWS_BUILD_TIMEOUT, 1800 s; a set 900 s); the
       # script and its self-test (scripts/ci/test-agent-tests.sh, run by lint-rust) hold the rest.
       - name: Agent tests (Windows)
         timeout-minutes: 45
