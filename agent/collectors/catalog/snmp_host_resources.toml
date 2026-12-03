@@ -1,0 +1,121 @@
+# Built-in catalog definition (VEZHA-208 S4b): the load, processes and storage of a host over SNMP, from
+# the HOST-RESOURCES-MIB.
+#
+# Source (public documentation): RFC 2790, "Host Resources MIB" (section 4, Definitions: 4.2 the hrSystem
+# group, 4.3 the hrStorage group, 4.4 the hrDevice group with the hrProcessorTable):
+#   https://www.rfc-editor.org/rfc/rfc2790
+#   hrSystem (host 1, host = mib-2 25 = 1.3.6.1.2.1.25): hrSystemUptime 1.3.6.1.2.1.25.1.1.0 (TimeTicks),
+#     hrSystemNumUsers .25.1.5.0, hrSystemProcesses .25.1.6.0 (Gauge32), hrSystemMaxProcesses .25.1.7.0
+#   hrMemorySize 1.3.6.1.2.1.25.2.2.0 (KBytes)
+#   hrStorageTable 1.3.6.1.2.1.25.2.3 (hrStorageEntry .25.2.3.1: hrStorageDescr 3, hrStorageAllocationUnits 4
+#     (bytes per unit), hrStorageSize 5, hrStorageUsed 6, hrStorageAllocationFailures 7)
+#   hrProcessorTable 1.3.6.1.2.1.25.3.3 (hrProcessorEntry .25.3.3.1: hrProcessorLoad 2, Integer32 0..100:
+#     the percentage of time not idle over about the last minute)
+# Size and used are in ALLOCATION UNITS (hrStorageAllocationUnits bytes each): the engine does not multiply
+# two columns, so the three are exported as they are and a dashboard multiplies (bytes = size * unit).
+#
+# DATA ONLY: the device's address and the community string are the operator's [collectors.<id>] table
+# (`definition = "snmp_host_resources"`, `target = ".."`, `snmp = { community_file = ".." }`), never this file.
+
+schema = 1
+id = "snmp_host_resources"
+name = "Host resources (SNMP, HOST-RESOURCES-MIB)"
+category = "system"
+interval_secs = 30
+timeout_secs = 10
+series_budget = 400
+
+[source]
+kind = "snmp"
+max_repetitions = 10
+max_varbinds = 1500
+max_rows = 64
+
+[source.tables.processors]
+index_label = "device"
+
+[source.tables.storage]
+index_label = "storage"
+name_oid = "1.3.6.1.2.1.25.2.3.1.3"
+name_label = "descr"
+
+[metrics.system_uptime_s]
+unit = "s"
+expr = "get 1.3.6.1.2.1.25.1.1.0 scale 0.01"
+description = "hrSystemUptime in seconds: how long the host has been up."
+
+[metrics.system_users]
+unit = "users"
+expr = "get 1.3.6.1.2.1.25.1.5.0"
+description = "hrSystemNumUsers: users with sessions on the host."
+
+[metrics.system_processes]
+unit = "processes"
+expr = "get 1.3.6.1.2.1.25.1.6.0"
+description = "hrSystemProcesses: processes loaded or running."
+
+[metrics.system_max_processes]
+unit = "processes"
+expr = "get 1.3.6.1.2.1.25.1.7.0"
+description = "hrSystemMaxProcesses: the most processes the host supports (0 = no fixed limit)."
+
+[metrics.memory_size_bytes]
+unit = "bytes"
+expr = "get 1.3.6.1.2.1.25.2.2.0 scale 1024"
+description = "hrMemorySize: the physical memory, from kilobytes to bytes."
+
+[metrics.cpu_load_percent]
+unit = "%"
+expr = "col processors 1.3.6.1.2.1.25.3.3.1.2"
+description = "hrProcessorLoad: the percentage of time a processor was not idle over about the last minute, one series per processor."
+
+[metrics.storage_unit_bytes]
+unit = "bytes"
+expr = "col storage 1.3.6.1.2.1.25.2.3.1.4"
+description = "hrStorageAllocationUnits: the size in bytes of one unit of this storage."
+
+[metrics.storage_size_units]
+unit = "units"
+expr = "col storage 1.3.6.1.2.1.25.2.3.1.5"
+description = "hrStorageSize in allocation units."
+
+[metrics.storage_used_units]
+unit = "units"
+expr = "col storage 1.3.6.1.2.1.25.2.3.1.6"
+description = "hrStorageUsed in allocation units."
+
+[metrics.storage_failures_per_s]
+unit = "failures/s"
+kind = "rate"
+expr = "col storage 1.3.6.1.2.1.25.2.3.1.7"
+description = "hrStorageAllocationFailures: requests for this storage that could not be met, per second."
+
+[[hints.charts]]
+id = "cpu"
+title = "Processor load"
+metrics = ["cpu_load_percent"]
+unit = "%"
+
+[[hints.charts]]
+id = "storage"
+title = "Storage use"
+metrics = ["storage_used_units", "storage_size_units"]
+unit = "units"
+
+[[hints.alerts]]
+id = "cpu_busy"
+metric = "cpu_load_percent"
+op = "gt"
+threshold = 90.0
+for_secs = 300
+severity = "warning"
+summary = "A processor has been busy for five minutes."
+
+[[hints.alerts]]
+id = "allocation_failures"
+metric = "storage_failures_per_s"
+op = "gt"
+threshold = 0.0
+for_secs = 120
+severity = "warning"
+summary = "A storage area is refusing allocations."

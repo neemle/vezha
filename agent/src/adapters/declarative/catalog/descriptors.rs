@@ -87,6 +87,9 @@ fn labels_of(def: &Definition, metric: &MetricDef) -> Vec<String> {
     if matches!(def.source, SourceDef::Probe { .. }) {
         labels.push("target".to_string());
     }
+    labels.extend(crate::adapters::declarative::snmp::expr::label_names(
+        def, metric,
+    ));
     labels.sort();
     labels.dedup();
     labels

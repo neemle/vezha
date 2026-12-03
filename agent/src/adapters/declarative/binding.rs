@@ -40,6 +40,7 @@ use serde::Deserialize;
 use super::definition::{
     Definition, SourceDef, MAX_INTERVAL_SECS, MAX_SERIES_BUDGET, MAX_TIMEOUT_SECS,
 };
+use super::snmp::SnmpBinding;
 
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MIN_MAX_RESPONSE_BYTES: usize = 1024;
@@ -88,6 +89,10 @@ pub struct Binding {
     /// and counted. Default 20 000.
     #[serde(default)]
     pub max_packets_per_sec: Option<u32>,
+    /// `snmp` (S4b): the community file and the minimum interval per target; `target` is the device's IP
+    /// address (and port).
+    #[serde(default)]
+    pub snmp: Option<SnmpBinding>,
 }
 
 /// Credentials by reference: the path of a file that holds the secret (read at every run, so a
@@ -208,6 +213,7 @@ fn check_applicable_keys(source: &SourceDef, b: &Binding) -> Result<(), String> 
         SourceDef::FileParse { .. } => "file_parse",
         SourceDef::Probe { .. } => "probe",
         SourceDef::TcpText { .. } => "tcp_text",
+        SourceDef::Snmp { .. } => "snmp",
     };
     let mut misplaced = Vec::new();
     // a bare password is for a line protocol that has a login, and a line protocol that has one takes
@@ -226,8 +232,11 @@ fn check_applicable_keys(source: &SourceDef, b: &Binding) -> Result<(), String> 
         }
         _ => {}
     }
-    if b.target.is_some() && !matches!(kind, "scrape" | "tcp_text") {
+    if b.target.is_some() && !matches!(kind, "scrape" | "tcp_text" | "snmp") {
         misplaced.push("target");
+    }
+    if b.snmp.is_some() && kind != "snmp" {
+        misplaced.push("snmp");
     }
     if b.max_packets_per_sec.is_some() && kind != "statsd" {
         misplaced.push("max_packets_per_sec");

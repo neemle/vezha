@@ -1,0 +1,71 @@
+# Built-in catalog definition (VEZHA-208 S4b): the system group of any SNMP agent: uptime and who it is.
+#
+# Source (public documentation): RFC 3418, "Management Information Base (MIB) for the Simple Network
+# Management Protocol (SNMP)" (the SNMPv2-MIB module, the system group, section 2):
+#   https://www.rfc-editor.org/rfc/rfc3418
+#   system 1.3.6.1.2.1.1: sysDescr 1.3.6.1.2.1.1.1.0, sysObjectID 1.3.6.1.2.1.1.2.0, sysUpTime 1.3.6.1.2.1.1.3.0
+#   (TimeTicks: hundredths of a second since the agent started), sysName 1.3.6.1.2.1.1.5.0
+#   snmp 1.3.6.1.2.1.11: snmpInPkts 1.3.6.1.2.1.11.1.0, snmpInBadCommunityNames 1.3.6.1.2.1.11.4.0 (Counter32)
+# The three info metrics are the constant 1 with the text of the object as a label (an "info" series), so a
+# dashboard can print what the device says it is.
+#
+# DATA ONLY: the device's address and the community string are the operator's [collectors.<id>] table
+# (`definition = "snmp_system"`, `target = ".."`, `snmp = { community_file = ".." }`), never this file.
+
+schema = 1
+id = "snmp_system"
+name = "SNMP agent identity and uptime (SNMPv2-MIB system group)"
+category = "network"
+interval_secs = 60
+timeout_secs = 10
+series_budget = 20
+
+[source]
+kind = "snmp"
+
+[metrics.uptime_s]
+unit = "s"
+expr = "get 1.3.6.1.2.1.1.3.0 scale 0.01"
+description = "sysUpTime in seconds: how long the SNMP agent (usually the device) has been up."
+
+[metrics.in_packets_per_s]
+unit = "packets/s"
+kind = "rate"
+expr = "get 1.3.6.1.2.1.11.1.0"
+description = "snmpInPkts: SNMP messages delivered to the agent, per second."
+
+[metrics.bad_community_per_s]
+unit = "packets/s"
+kind = "rate"
+expr = "get 1.3.6.1.2.1.11.4.0"
+description = "snmpInBadCommunityNames: messages with a community the agent does not know, per second."
+
+[metrics.descr_info]
+unit = "info"
+expr = "get 1.3.6.1.2.1.1.1.0 info descr"
+description = "sysDescr as the label `descr` of a constant 1."
+
+[metrics.name_info]
+unit = "info"
+expr = "get 1.3.6.1.2.1.1.5.0 info sysname"
+description = "sysName as the label `sysname` of a constant 1."
+
+[metrics.object_id_info]
+unit = "info"
+expr = "get 1.3.6.1.2.1.1.2.0 info object_id"
+description = "sysObjectID (the vendor's identifier of the device type) as the label `object_id` of a constant 1."
+
+[[hints.charts]]
+id = "uptime"
+title = "Agent uptime"
+metrics = ["uptime_s"]
+unit = "s"
+
+[[hints.alerts]]
+id = "bad_community"
+metric = "bad_community_per_s"
+op = "gt"
+threshold = 0.0
+for_secs = 300
+severity = "info"
+summary = "Someone sent the device SNMP messages with a community it does not know."

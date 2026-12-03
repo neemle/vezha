@@ -76,6 +76,7 @@ pub fn build(plan: &Plan) -> Result<Box<dyn Source>, String> {
         SourceDef::Probe { check } => Box::new(probe::ProbeSource::new(plan, *check)?),
         SourceDef::HttpText { .. } => Box::new(http_text::HttpTextSource::new(plan)?),
         SourceDef::TcpText { .. } => Box::new(tcp_text::TcpTextSource::new(plan)?),
+        SourceDef::Snmp { .. } => Box::new(super::snmp::source::SnmpSource::new(plan)?),
     })
 }
 

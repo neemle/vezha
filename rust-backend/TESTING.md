@@ -58474,3 +58474,358 @@ Each fix is its own commit; none loosens a check.
 * Containers: `r8int10-w` (the worker, `--network none`), `r8int10-fe` (node:24), `r8int10-pg` (Postgres) and `r8int10-dbw` (the db worker) were stopped and removed by name, the network `r8int10-net` removed by name; the short `--rm` containers (`r8int10-fetch`, `-cp`, `-audit`, `-clean`) are gone; no other agent's container was touched. At the start five other agents' containers were running; none was stopped or removed.
 * The target directories `tgt-agent`, `tgt-be`, `tgt-clippy-be`, `tgt-clippy-ag` and `tgt-arch` (about 31 GiB) were cleaned with `cargo clean --target-dir`. The docker volumes `r8int10-v` (the four extracted trees `m1` to `m4`, the frontend copy `fe` with its `node_modules`, the logs and the three gate scripts: about 2 GB) and `r8int10-cargo` (the copy of the shared cargo home with the fetched crates: about 3.3 GB) can be removed only by `docker volume rm`, which the hook refuses: **hook-blocked leftovers: those two volumes** (the owner or the user removes them: `docker volume rm r8int10-v r8int10-cargo`). The shared cargo-home volume `vezha-shared-cargo` was only read (copied), never written.
 * Deviations: commands that name `git` with a container call or a pipe, or that carry a heredoc, were refused by the worktree guard and redone as scripts written with the file tools (`scratchpad/int10/*.sh`); `sed` with a replacement that contains `\n` or a `{...}` and `;` was refused as an unclassifiable command word and redone with the edit tool; `python3` is not on the host.
+
+
+## VEZHA-208 S4b
+
+Slice S4b of the Netdata-parity work (agent): DECLARATIVE ENGINE v2, SECOND PART: the `snmp` source kind (SNMP v2c, read only: GET, GETNEXT, GETBULK) with a codec WRITTEN BY HAND (the orchestrator decision of the S4a handover: no new crate, v3 deferred), four MIB profiles as data (IF-MIB, HOST-RESOURCES-MIB, SNMPv2-MIB system group, UCD-SNMP-MIB), and the tests that go with a parser of a hostile device's answer. Branch `run8-agent-s4b`, cut from `origin/main` `75db8afc` (batch 5; S4a and its QA branch are NOT in it): seven commits from `95e5be70` (the source) to `e7f2e530` (the floors and the export lists), and the commit of this section. Only `agent/`, `ci/` (the floors and the public-export lists) and this section changed; `agent/Cargo.toml` and `agent/Cargo.lock` have no diff (no new dependency), no file of S4a is touched (`check-agent-ports.sh`, `test-agent-ports.sh`, `ci.yml`, `sources/http_text.rs`, `sources/tcp_text.rs`, `sources/text.rs`, `pack/policy.rs`, `net.rs`, `testkit.rs`, `bindings.example.toml`). Not pushed. Written by the developer of the slice: an independent QA round has NOT happened, and the section says what the author measured and what the author could not.
+
+Environment: Docker `vezha165-live:1` (cargo 1.100.0), `bash -c`, `CARGO_HOME=/cargo-home`, container `r8s4b-w` with `--network none` and `--memory 12g` (one heavy container at a time), targets `/target/r8s4b*`, `MSYS_NO_PATHCONV=1`. Copies of the tree came from `git archive` (the committed state) for every number marked "clean archive"; the plant runs used a copy of the working tree. The host was shared with other agents' containers: the load average of the 24 logical CPUs is stated with each timing (10 to 35 during the builds, the test runs and the plants). `cfg(windows)` and macOS were NOT compiled or run here.
+
+### 1. What this slice does, in one table
+
+| Item | What | Where |
+|---|---|---|
+| source kind `snmp` | scalars (`get <oid>`), table columns (`col <table> <oid>`), scale, enumeration map, number-from-text, info label; caps on rows, varbinds and repetitions; tables with an index label and a name column | `snmp/expr.rs`, `snmp/source.rs`, `definition.rs` (one variant) |
+| BER codec | by hand, strict, bounded; `Reader` and writer primitives, OIDs, the SNMPv2c message | `snmp/ber.rs`, `snmp/oid.rs`, `snmp/message.rs` |
+| transport | one UDP socket a run to the operator's address, OS-random request ids, source checked in code, at most two retries, one deadline | `snmp/transport.rs` |
+| walks | GET in chunks, GETBULK over several columns, GETNEXT fallback, loop detection, caps (varbinds, requests, rows) | `snmp/walk.rs` |
+| operator side | `snmp = { community_file = .., min_interval_secs = .. }` and `target` (an IP address) in `[collectors.<id>]`; community read from a mode-checked file | `snmp/config.rs`, `binding.rs` (one field, one arm) |
+| counters | Counter32 wrap (RFC 1982 half-range rule), Counter64 reset, per-series baselines | `snmp/counter.rs` |
+| four profiles | `snmp_if_mib`, `snmp_host_resources`, `snmp_system`, `snmp_ucd_snmp`, disabled, no address, each citing its RFC or MIB | `agent/collectors/catalog/snmp_*.toml`, `catalog/mod.rs` (four ids), `catalog/descriptors.rs` (the labels a table gives) |
+| tests | known answers, a fake SNMP agent over real UDP, hostile agents, a differential fuzz of about a million cases, the canary for the community, 78 plants and 2 controls | `snmp/*_tests.rs`, `snmp/testkit.rs` |
+
+The only existing files of the engine that changed: `definition.rs` (the `Snmp` variant of `SourceDef`, the arm of `validate_metric`, one call in `validate`, one name in `kind_name`), `binding.rs` (the field `snmp`, the `snmp` arm of `check_applicable_keys`, `target` allowed for it), `sources/mod.rs` (one arm in `build`), `declarative/mod.rs` (`pub mod snmp;`), `catalog/mod.rs` (four ids), `catalog/descriptors.rs` (three lines), `catalog_tests.rs` (the counts 18 -> 22 and the fixture list), `definition_tests.rs` (`snmp` is no longer in the list of kinds that must be refused).
+
+### 2. The definition format of an `snmp` source
+
+```toml
+schema = 1
+id = "snmp_if_mib"
+...
+[source]
+kind = "snmp"
+max_repetitions = 10        # rows a GETBULK asks for: 1..=50, default 10
+max_varbinds = 2000         # bindings one run may receive: 1..=5000, default 1000
+max_rows = 100              # rows one table may have: 1..=1000, default 200
+
+[source.tables.interfaces]  # up to 16 tables
+index_label = "ifindex"     # the label of the row index (default `index`)
+name_oid = "1.3.6.1.2.1.31.1.1.1.1"   # optional: a column of text whose value is a second label
+name_label = "ifname"
+
+[metrics.if_in_bytes_per_s]
+kind = "rate"                # gauge | counter | rate, as for every source
+expr = "col interfaces 1.3.6.1.2.1.31.1.1.1.6"
+```
+
+| `expr` | Meaning |
+|---|---|
+| `get <oid>` | a scalar (the OID with its instance, usually `.0`); one series |
+| `col <table> <oid>` | a column of a declared table; one series per row, labelled with the row index (the OID suffix after the column, as dotted numbers) and the name column's text |
+| `scale <n>` | multiply (1e-12 <= abs <= 1e12, not 0): TimeTicks `scale 0.01` is seconds, kilobytes `scale 1024` is bytes |
+| `map 1=1,2=0,*=-1` | an enumeration to numbers (at most 32 entries); no entry and no `*` drops the reading and counts it |
+| `text` | an OCTET STRING read as a decimal number (laLoad is `"0.15"`) |
+| `info <label>` | the value is the constant 1 and the text of the OCTET STRING, address, OID or number is the label (sysDescr); binary text is `0x` and hex |
+
+Rules: the metric has no `labels` key (the table gives them); `rate` reads a Counter32 or Counter64 and nothing else; `info` is a gauge and cannot be scaled, mapped or read as a number; every declared table is read by a metric and every `col` names a declared table; a table has at most 32 columns; `deny_unknown_fields` everywhere. There is NO field for a target, an address, a port, a community, a credential or a version (tests `a_definition_cannot_carry_a_target_a_community_or_a_credential`: 16 spellings, and the error repeats no value).
+
+The binding (the operator's side), `snmp/config.rs`:
+
+```toml
+[collectors.sw1]
+definition = "snmp_if_mib"
+enabled = true
+target = "192.168.1.2"            # an IP address, optionally :port (default 161); IPv6 as [fe80::1]:161. NEVER a name
+interval_secs = 30                # not under the minimum interval per target
+timeout_secs = 10                 # the run's deadline is this less 250 ms
+snmp = { community_file = "/etc/vezha/secrets/sw1.community", min_interval_secs = 10 }
+```
+
+`community_file`: absolute path; one line of 1 to 255 octets without control characters; at most 4 KiB read; read at EVERY run (a rotated community is picked up; test `the_community_is_read_at_every_run_so_a_rotation_is_picked_up`); judged on the OPEN file: not readable or writable by the group or others (`auth_mode`), owned by root or the agent's user (`auth_owner`), a regular file (a FIFO is refused at once, not waited for). `min_interval_secs`: 1 to 86400, default 10; `interval_secs` under it is refused when the collector is built; a run that starts within 80% of it after the last (a restart of the collector, a catch-up burst of the scheduler) is not sent (`rate_limited`) and does not move the clock. The limit is per COLLECTOR: two instances naming one device are not coordinated, and the loader does not look across tables.
+
+### 3. The codec, as built
+
+Messages: `Message ::= SEQUENCE { version INTEGER (1), community OCTET STRING, PDU }` (RFC 3416, RFC 1901 / 3584 for the community message).
+
+| What | Rule | Test |
+|---|---|---|
+| requests that can be built | the closed enum `RequestKind { Get, GetNext, GetBulk }` (tags 0xA0, 0xA1, 0xA5); no write operation anywhere: no tag, no variant, no encoder, no value in a request (its bindings carry NULL); the production text of seven files holds no `setrequest`, `0xa3`, `0xa6`, `0xa7`, `inform`, `usm` outside comments | `the_codec_has_no_way_to_write_to_a_device`, `whatever_is_asked_the_pdu_tag_is_get_getnext_or_getbulk` (5,000 random requests), `only_read_operations_ever_reach_the_wire` (every datagram of a whole run) |
+| responses that are accepted | ONLY a GetResponse (0xA2), version 1, the echoed community, a request id of the exchange; a Report, trap, inform, request, write PDU or any other tag is refused by tag before its content is read | `only_a_get_response_is_accepted_any_other_pdu_is_refused_by_its_tag` (13 tags), `reports_traps_informs_requests_and_the_write_pdu_are_never_taken_for_an_answer` (over UDP, 7 tags) |
+| lengths | definite only (0x80 refused), at most 3 length octets, tags of one octet, a declared length is compared with the bytes that remain BEFORE anything is read or allocated; no `with_capacity` sized by a message in `ber.rs` or `message.rs` (a test reads the text) | `lengths_that_lie_or_use_forms_that_are_refused_are_refused`, `the_decoder_does_not_size_anything_by_a_declared_length`, `every_proper_prefix_of_a_good_message_is_refused` |
+| depth, size | nesting at most 5 (the message is 4 deep); a datagram at most 65,507 octets (read: exactly 65,507; 65,508 refused); a request at most 1,400 octets and 32 bindings | `nesting_deeper_than_the_message_shape_is_refused`, `a_datagram_over_the_largest_udp_payload_is_refused_and_one_at_it_is_read` |
+| integers | INTEGER of 1 to 8 octets and within 32 bits; Counter32, Gauge32, TimeTicks within 32 bits; Counter64 within 64; no empty INTEGER, no negative unsigned | `numbers_out_of_their_ranges_are_refused`, `values_that_do_not_fit_their_type_are_refused` (20 cases) |
+| header numbers | request-id in 32 bits; error-status 0..=18; error-index 0..=number of bindings | the same tests |
+| OIDs | 2 to 128 sub-identifiers, each at most 2^32 - 1, 5 octets at most each, no 0x80 padding, no cut-short, the first pair as X.690 8.19.4 | `oids_are_written_as_x690_8_19_says` (13 vectors incl. X.690's `{2 100 3}` = `81 34 03`), `oid_content_that_is_not_an_oid_is_refused` |
+| bindings | at most what the question allows (a response with more is refused as `too_many_varbinds`) | `a_response_with_more_bindings_than_were_asked_for_is_refused` |
+| known answers | GetRequest of sysDescr.0 (40 octets), GetBulkRequest of ifDescr (44 octets) and the GetResponse "Linux" (45 octets), hand-computed from X.690 and RFC 3416 | `a_get_request_for_sysdescr_is_these_40_octets`, `a_getbulk_request_carries_...`, `a_response_with_sysdescr_decodes_to_its_parts` |
+
+Error statuses and values are handled by `walk.rs`: `tooBig` halves the chunk or the repetitions (to 1, then the class `too_big`); `noSuchName` (v1 style) drops the named binding in a GET and ends the column in a GETNEXT walk; `noSuchObject`, `noSuchInstance` and `endOfMibView` are "no value" (a scalar is absent, a column ends); any other status is the class `snmp_error`; a GETBULK that is refused falls back to GETNEXT once.
+
+### 4. Security rules and where each is tested
+
+| Rule | How it is enforced | Test |
+|---|---|---|
+| a definition or pack never names a target, a community or a credential | no such field (`deny_unknown_fields`); the target and `snmp` key exist only in `Binding`; a pack may carry an `snmp` definition (it has nothing to point anywhere) | `a_definition_cannot_carry_...`; `the_four_profiles_are_in_the_catalog_valid_disabled_and_without_an_address` (also: no dotted quad that is not an OID; `check_definition` of the pack policy accepts them) |
+| the community is a secret | file path only; mode and owner checked on the open file; `Community` has no `Clone`, no `Display`, a `Debug` that prints `<not shown>`, is zeroed when dropped (not observable: plant G10 is the equivalent one); never in a log, error, label, metric or a `Debug` of the plan and the binding | `the_community_is_never_in_a_debug_an_error_a_log_or_a_point` (a canary through success, a silent device, a refused reply that echoes it, a loose file; logs at TRACE; positive control: the device is told it) and `files::*` (all 256 modes with the owner-read bit, owner, shape, FIFO, links) |
+| only the configured address is ever written to | `UdpSession` has no method with another address; the target is an IP address (no resolver), never unspecified, broadcast (255.255.255.255), multicast, 0.0.0.0/8 or port 0; loopback, private and link-local are allowed (devices live on LANs) | `the_target_is_one_ip_address_...` (15 accepted, 45 refused spellings), `nothing_is_sent_to_any_address_but_the_target` |
+| only the target is read | the source IP and port are compared in code (`same_endpoint`, an IPv4-mapped IPv6 source counts as its IPv4 address) BEFORE the message is decoded; one socket per run, bound to an ephemeral port | `a_reply_from_another_address_or_port_is_never_read`, `the_source_decision_is_made_before_the_message_is_read`, `same_endpoint_table` |
+| request ids | 31 random bits from the OS generator (`rand::rngs::OsRng`) per request; a response must echo an id of THIS exchange; a replay of an earlier exchange or a duplicate is dropped | `request_ids_come_from_the_os_generator_and_are_spread` (20,000 ids), `a_replayed_or_duplicated_reply_...`, `a_response_to_a_request_that_was_not_sent_is_dropped` |
+| work a hostile device can cause | at most 2 retries (3 requests), one deadline for the run (the timeout less 250 ms), at most 256 datagrams examined in an exchange (`flood`), at most 256 requests, `max_varbinds` bindings and `max_rows` rows a table per run, a walk that does not go forward is stopped (`walk_loop`) | `a_silent_device_gets_three_requests_and_never_a_fourth`, `the_run_deadline_cuts_a_wait_and_ends_the_sends`, `an_endless_stream_of_datagrams_is_bounded_work`, `a_slow_device_costs_the_deadline_and_no_more`, walk tests (loops, endless rows, huge tables, one binding at a time) |
+| nothing is decoded bigger than it was received | no allocation from a declared length; the output of a decode is at most the input | fuzz invariant (`octets_of`), `hostile_constructions_are_refused_fast_and_decode_to_no_more_than_they_hold` |
+| the rate to a device | a minimum interval per collector (default 10 s, 80% enforced at run time) | `a_run_too_soon_after_the_last_is_not_sent`, `the_binding_of_an_snmp_collector_is_checked_key_by_key` |
+
+### 5. The profiles
+
+Clean room: each file is written from the public RFC text it cites in its header (fetched while writing; the RFC numbers and column numbers below were read from the RFCs and from the net-snmp MIB file, not from any monitoring product), with no Netdata, vendor or product file or text; a test checks that the headers name none. Each ships disabled (the catalog never enables), with no address, with a hint for a chart and an alert. A second copy of every OID is typed in `profile_tests.rs` (`the_oids_of_the_profiles_are_the_ones_of_the_standards`): a typo in either is red.
+
+| Profile | Cites | Reads | Limits of what it says |
+|---|---|---|---|
+| `snmp_if_mib` | RFC 2863 section 6 | per interface (ifIndex + ifName): octets and unicast packets in and out from the 64-bit ifHC counters, errors and discards in and out (32-bit, the MIB has no 64-bit form), ifOperStatus raw and as `if_up`, ifAdminStatus as `if_admin_up`, ifHighSpeed in bit/s | 100 interfaces at most (`max_rows`), budget 1,500 series; a device without ifXTable gives states and errors by index and no traffic series |
+| `snmp_host_resources` | RFC 2790 | hrSystem (uptime, users, processes, max), hrMemorySize, per processor the load, per storage area descr, unit, size, used (in allocation units), allocation failures | the engine does not multiply or divide two columns: used percent and bytes are the dashboard's (the unit is exported beside) |
+| `snmp_system` | RFC 3418 | sysUpTime, snmpInPkts and snmpInBadCommunityNames as rates, sysDescr, sysName and sysObjectID as info labels | an info series changes when the text does |
+| `snmp_ucd_snmp` | UCD-SNMP-MIB (net-snmp) | laLoad (a string, read as a number) per window, memory and swap in bytes, dskTable per path (total, used, percent, inode percent), the raw CPU counters and interrupts and context switches as rates | CPU percent needs the sum of the five counters (the dashboard's); the dsk rows exist only for `disk` lines of snmpd.conf |
+
+The descriptors export lists them with their labels (`ifindex`, `ifname`, `instance` for an interface metric; `la`, `window` for load; `disk`, `path`; `device`; `storage`, `descr`; the info labels): `the_descriptors_of_the_profiles_list_the_labels_a_table_gives`.
+
+### 6. Counters
+
+`counter.rs` keeps the semantics of the S1b helper (`adapters/collectors/rate.rs`): readings closer than 100 ms are one reading and the older stays the baseline, a decrease is a reset (no rate, a new baseline), only the series seen in a run are remembered, with a cap. REUSE OF THE FILE ITSELF IS NOT POSSIBLE: `rate.rs` is `pub(super)` to `adapters/collectors` and guard rule 3f keeps the declarative engine from naming that directory; the decision recorded here is a second small copy (84 lines, with its own tests) instead of widening the guard. What SNMP adds is the width: a Counter32 that dropped by at least half its range (2^31) went forward through the wrap (serial-number arithmetic, RFC 1982), a smaller drop is a reset; every drop of a Counter64 is a reset. The limit, stated honestly: a reset of a busy 32-bit counter from the upper half of its range reads as one wrapped interval (a one-interval spike); the profiles therefore read the 64-bit counters wherever the MIB has them. A Counter32 that wraps twice between two readings (10 Gbit/s in 30 s) is undercounted by the wrap, which no reader of two readings can know.
+
+### 7. Tests, fuzz and plants
+
+**Tests.** The agent had 1534 passing tests at the base `75db8afc` and has 1682 now (148 new, none removed or loosened; the only existing test text that changed is one list entry, section 10). The new tests are in `snmp/`: `codec_tests.rs` (known answers, round trips, the refusal tables, the "no write operation" text scan), `walk_tests.rs` (GET and walks over an in-memory MIB: chunks, tooBig, GETNEXT fallback, loops, caps), `source_tests.rs` (the source over real UDP on the loopback: golden points, rates, wrap and reset, the rate limit, failure classes, the loader), `security_tests.rs` (who may answer, what a hostile device costs, the target table, the binding table, the canary, the credential file), `profile_tests.rs` (the format table and the four profiles on fake devices), `fuzz_tests.rs`, and `testkit.rs` (the fake agent, written for tests).
+
+**Fuzz** (seeded generators; `SNMP_FUZZ_CASES` scales them): 4 x 130,000 = **520,000 seeded mutations** of 61 valid responses (bit flips, byte changes to the awkward values, deletions, insertions, truncations, repeated spans of up to 30 times, long-form length markers, swaps, the whole message wrapped in another SEQUENCE, off-by-one lengths), 3 x 43,333 = **130,000 random datagrams** (a third of them with the first octets of a response so that the parser gets past the front door), more than 20,000 single-byte changes (12 valid messages, every position up to 120, all 256 values), 65,000 random valid messages round-tripped (what is built is what is read), 260,000 random OID contents, and 8 hostile constructions (30,000 nested indefinite lengths, 3,000 definite wrappers, a 16 MiB and a 4 GiB length over a few octets, a list that claims more than it holds, 9,000 empty bindings, 3,000 bindings, a string that claims 60,000), each decoded in under 250 ms. Every datagram goes through `transport::classify`, the function the session itself uses, and is judged against: another source is always `WrongSource`; the community and the request id must match, so nothing is accepted with a wrong one; what is accepted equals what the INDEPENDENT oracle reads; every canonical message the oracle reads is accepted (the codec is not stricter than the standard where the encoding is the canonical one); the decoded size is at most the received size. No panic, no hang, no failure.
+
+**Plants** (single-line or few-line mutations of the production code, each run against the whole `adapters::declarative::snmp` module with `SNMP_FUZZ_CASES=30000`; 80 plants including two controls; two runners in two copies of the tree): **78 plants and 2 controls**. First run: 68 plants killed, 10 survived; what the survivors taught: four were real test gaps (S08 and S09: a rate was never scaled and a Counter64 never read as a gauge in a test; K04: the width change of a counter was tested where a wrap could not show; E01: a table definition made for "too many map entries" was refused for another reason, the unused table declared beside it, and so were about forty other cases of the refusal table: the table now declares a table only where the expr reads one, and a check says no refusal is the "read by no metric" one unless it should be), the other six are EQUIVALENT mutants, left on purpose. Final state: **72 killed, 6 equivalent**; control C0 (a comment added) survives as it must, control C1 (any request id accepted) is killed by 8 tests.
+
+| Plants | What they change | Killed by (first test) |
+|---|---|---|
+| B01 to B10 (`ber.rs`) | the length-vs-remaining check, the indefinite form, 4 length octets, the high-tag form, the depth limit, the width bound of unsigned values (two), the sign check, the trailing-bytes error, the writer's size limit | `every_proper_prefix_...`, `lengths_that_lie_...` (4), `nesting_deeper_...`, `unsigned_values_over_...` (3), `lengths_use_the_short_form_...` |
+| M01 to M13 (`message.rs`) | the echoed community, the PDU type check, the version, the error-status range, the error-index bound, the binding limit, Counter32 width, the 65,507 limit, community, binding count and request size limits, the GetBulk parameters, the GetNext tag turned into the write tag 0xA3 | the refusal and KAT tests of `codec_tests.rs` (one or two each); M13 by `a_getnext_request_differs_from_the_get_in_the_pdu_tag_only` and the text scan |
+| M14 | a redundant `error_index < 0` test | EQUIVALENT: a negative index is `as usize` huge and refused by the next check |
+| O01, O03, O04, O06, O07 (`oid.rs`) | the 0x80 padding, the first sub-identifier, the second under 0 and 1, the split of the first number, the base-128 writer | `oid_content_that_is_not_an_oid_is_refused`, `oid_texts_are_...`, `oids_are_written_as_x690_8_19_says`, `every_value_type_round_trips_...` |
+| O02, O05 | a 6th octet allowed, the 129th sub-identifier allowed while decoding | EQUIVALENT: a 6-octet sub-identifier is padded or over 32 bits, and `Oid::from_subids` refuses more than 128 |
+| T01 to T06 (`transport.rs`) | the source check, the retry count, the flood bound, the deadline on a wait, the deadline on a send, the id range of the OS generator | `fuzz_random_datagrams_a`, `a_silent_device_is_a_timeout_...`, `an_endless_stream_...`, `the_run_deadline_cuts_a_wait_...` (2), `request_ids_come_from_the_os_generator_...` |
+| T07 | `ConnectionReset` no longer mapped to `refused` | EQUIVALENT on Linux (both are an error class; Windows only) |
+| W01 to W10 (`walk.rs`) | loop detection, the row cap, the request cap, the GET chunk, tooBig halving, the column of a position, the bulk tooBig floor, the varbind budget, the GETNEXT end of a column, the GET answer check | `a_device_that_loops_in_the_storage_table_...`, `snmp_if_mib_on_a_big_switch_...`, `a_device_that_answers_one_binding_at_a_time_...`, `many_names_go_in_chunks_of_sixteen`, `a_binding_too_big_on_its_own_...`, `a_load_that_is_not_a_number_...`, `a_bulk_binding_too_big_...`, `the_budget_counts_...`, `under_getnext_a_v1_...`, `an_answer_to_another_question_...` |
+| S01 to S09 (`source.rs`) | the rate limit (two), the truncation count, the invalid count, the scale, `stop`, Counter32 width, the scale of a rate, Counter64 as a gauge | `a_run_too_soon_...`, `a_counter32_that_wrapped_...` (2), `snmp_if_mib_on_a_big_switch_...`, `a_load_that_is_not_...`, `snmp_system_on_a_device_that_has_only_some_of_it`, `stopping_the_collector_...`, and for S08 and S09 the new `a_rate_is_scaled_...` |
+| G01 to G09 (`config.rs`) | the mode mask, the owner, port 0, multicast, broadcast, the port in `same_endpoint`, the IPv4-mapped form, the community length, the control-character check | `files::the_mode_decides_...`, `files::the_owner_must_be_...`, `the_target_is_one_ip_address_...` (3), `same_endpoint_table`, `a_community_is_one_to_255_...` (2) |
+| G10 | the zeroing of the community on drop | EQUIVALENT to a test: not observable from safe code (documented, section 4) |
+| K01 to K05 (`counter.rs`) | the 32-bit condition, the half range, the minimum span, the width change, the series cap | `growth_of_a_counter_is_...` (2), `the_tracker_needs_two_readings_...` (3) |
+| E01 to E06 (`expr.rs`) | the map size, the zero scale, the info gauge rule, the labels rule, the table count, the row limit | `what_an_snmp_definition_may_not_say` (E01, E03 to E06); E02 is EQUIVALENT (`scale 0` is also under 1e-12) |
+
+### 8. Floors and gates (clean `git archive` of the final tree, `--network none`)
+
+| Gate | Result |
+|---|---|
+| agent tests (`agent-tests.sh`, `cargo test --locked` in `agent/`) | **1682 passed, 0 failed**, 32 ignored, 8 test binaries (the base: 1534; 148 new, all in `snmp/`); 309 s at a load average of 34; the floor of BOTH floor files (`ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt`) is raised to 1682 in the same commit; a floor of 1683 in either file turns `export-standalone.sh --check-only` red with "floor drift" (both mutants run). The 148 also pass in a debug build of the working tree at loads of 10 to 35 in 3 to 5 s (the snmp module alone) |
+| clippy gate (agent) | 23 in 17 (lint, file) groups: the baseline, nothing new. The first run found 29 in 21: `manual_repeat_n` (2), `single_match`, `type_complexity` (3), all in the new test files, all fixed (none baselined) |
+| rustfmt gate (agent) | 1133 in 23: the baseline. The 17 new files were formatted with `rustfmt --edition 2021`; one long line of the edited `catalog_tests.rs` was reflowed by hand |
+| architecture gate | 1070 in 189: the baseline (the new files are in `adapters/declarative`) |
+| audit | `cargo audit --no-fetch` offline against the advisory database in the image: 1 vulnerability and 12 warnings, the 13 pairs of the other agent slices; `agent/Cargo.toml`, `agent/Cargo.lock` and the backend lock have no diff, so the baselines cannot have grown. The gate itself needs the network and was NOT run |
+| `check-agent-ports.sh` on the tree | OK (13 port files, 131 adapter files); the S4a version of the script (`run8-agent-s4a-qa`) run over this tree: no finding in `snmp/` (rule 3i: no process API, no `libc` name but `geteuid`, `O_NONBLOCK`) |
+| guard self-test | `test-agent-ports.sh rules_3f_3g rules_3b_3e`: OK, 191 cases as expected (they run the real tree first); the other groups' text is unchanged |
+| `check-ci-guards.sh`, `test-toolchain-pin.sh` | OK (20 self-test steps found), all cases as expected |
+| public export | `export-standalone.sh --update-manifest` on the archive in a throw-away repository: **498 files** (477 + 4 definitions + 17 `snmp/` files); `--check-only` OK ("structure and floors in step"); `gen-scrub-checklist.sh` **849 entries** (`--check` reproduces it exactly); both lists committed. The first export FAILED the scan: rule I05 on a private address in a doc comment of `config.rs` (the example address is now 192.0.2.10, the documentation range); the full standalone build and test (about 10 minutes cold) was NOT run |
+
+### 9. Footprint of the default agent
+
+Release profile (`cargo build --release --locked`, targets `/target/r8s4b-rel-base` and `-rel-tip`), baseline = the base `75db8afc`, tip = this branch (the clean archive of its final commit); the default agent is `vezha-agent run` against an unreachable loopback endpoint (`http://127.0.0.1:9`, a dummy `/etc/vezha/agent.toml` in the container) with no `[collectors.*]` table, as in the S3 and S4a measurements (the loader is not reached without a backend); 60 s windows after 5 s of warm-up, SIX windows of each build in the order base, tip, tip, base repeated three times, CPU from `/proc/<pid>/stat` (a 10 ms clock), RSS and threads from `/proc/<pid>/status`:
+
+| Build | CPU ticks (10 ms) per 60 s, in order | RSS kB, in order | Threads | Binary |
+|---|---|---|---|---|
+| base `75db8afc` | 2, 2, 2, 1, 3, 2 (mean 0.020 s) | 10 072, 9 580, 9 512, 9 408, 9 832, 9 972 (mean 9 729) | 27 in all six | 19 009 216 bytes |
+| tip | 2, 2, 2, 2, 3, 1 (mean 0.020 s) | 9 940, 10 012, 9 840, 9 872, 10 060, 9 676 (mean 9 900) | 27 in all six | 19 225 344 bytes (+216 128, +1.14 %) |
+
+Load average of the host 9.6 to 34.9 during the windows, and the two guard self-test groups of section 8 ran beside the first ten of them. Reading: no new thread and no new steady-state work (the CPU is the same 0.02 s a minute, at the resolution of the clock and inside the spread of the windows); RSS is 171 kB (1.8 %) higher in the mean, the spread of the base alone is 660 kB, and the binary is 1.14 % larger: the codec, the walks and the four profile texts (the profiles are parsed only when a table asks for one). **Not measured**: a default agent while STREAMING, an `snmp` collector ENABLED (the cost of a run was not separated from the loopback I/O; a run of `snmp_if_mib` over a 400-port fake switch sends under 60 requests, the bound of its test), and `loader::load` in a release build.
+
+### 10. Decisions, deviations and the merge with S4a
+
+* NO new crate (the orchestrator's decision): `agent/Cargo.toml` and `Cargo.lock` have no diff; the random ids use `rand` 0.9's `OsRng` (already a dependency).
+* The target is an IP address, not a host name: no resolver in the SNMP source (S2 QA F-8 was a resolver that held a worker), and a name is one more thing an attacker of the DNS could choose. An operator whose devices are named writes their addresses.
+* The community must be echoed by the response (the RFC says agents echo it; a response without it is dropped like any other junk). A device that does not echo cannot be read: not seen in any agent known to the author, not verified against real ones.
+* The S1b helper is not reused (section 6).
+* Credential-file check: S4a changes `net.rs::read_secret` to carry the mode and owner check; this slice cannot call it (it is not in the base), so `snmp/config.rs::read_community` has its own copy of the same rule (`auth_mode`, `auth_owner`, `auth`; only `libc::geteuid` and `O_NONBLOCK` through `net::open_regular_file`, both on the S4a guard's allow list). After the merge either can call the other; the two are tested separately.
+* `definition_tests.rs::there_is_no_exec_or_shell_source_kind` listed `snmp` among the kinds that must be unknown: removed from the list (one line, with a comment); the other nine stay.
+* The profiles are in `BUILTIN` (the loader's catalog), so the counts of `catalog_tests.rs` went from 18 to 22 and the fixture test takes the four ids from `snmp/profile_tests.rs` (`PROFILES`); the fixtures of these four are the device simulations in that file.
+
+Merge with S4a (`run8-agent-s4a-qa`), the places where git will report a conflict or the compiler will, and the resolution:
+
+| File | Conflict | Resolution |
+|---|---|---|
+| `definition.rs` | both add a `SourceDef` variant and arms | keep all; the `Snmp` variant is a struct variant at the end |
+| `binding.rs` | both add a field at the end of `Binding`, an arm in `check_applicable_keys`; S4a changes the `target` condition | `target` is allowed for `scrape`, `tcp_text` and `snmp`; `snmp` key allowed for `snmp` only; `auth` stays refused for `snmp` |
+| `sources/mod.rs` | both add arms | keep all |
+| `catalog/mod.rs` | S4a adds six ids next to `redis`, this slice four after it | merge the lists (sorted: `redis`, `redis_info`, `snmp_*`, `traefik`) |
+| `catalog_tests.rs` | counts: S4a 24, this slice +4 | 28; the fixture chain takes the S4a text fixtures and the four SNMP ids |
+| `pack/policy.rs` (S4a) | its exhaustive `source_allowed_in_pack` match does not compile without the new variant | add `SourceDef::Snmp { .. } => true` (a definition names no target; the tests of this slice run `check_definition` over the four profiles) |
+| `declarative/mod.rs` | `pub mod snmp;` and S4a's test modules | keep both |
+| `scripts/ci/check-agent-ports.sh` (S4a rule 3i) | not touched here | the S4a guard of the branch was run over this tree: no finding in `snmp/` (its findings are in `discovery/docker.rs` and `pack/store.rs` of the base, which S4a's own tree has dealt with) |
+| floors | both raise the agent floor | the sum: S4a's 1489 + this slice's 148 tests = 1637, to be measured on the merged tree (the main floor at the base is 1534, S4a QA's 1489 was measured on its own base); `ci/public-export/expected-files.txt` and `scrub-checklist.txt` are regenerated at the merge by the repo generators |
+
+### 11. Handover
+
+**S4d (SNMPv3 decision).** What is in place for it: the `Session` trait, the walks and the source are written against it, so a v3 session (USM: HMAC-SHA authentication, AES or DES privacy, engine discovery, time windows, the report PDUs) is a second `Session`; the codec's `RequestKind` and the decoder would need the v3 message (a different outer message and a ScopedPDU, and `Report` PDUs ACCEPTED in the discovery step: the v2c decoder refuses them by design, so v3 needs its own decoder, not a flag). The crypto crates are already in the lock through the RDP stack (`hmac` 0.12, `sha1`, `sha2`, `md-5`, `aes` 0.9, `des` 0.9, `cbc` 0.2, `cipher`): promoting them to direct dependencies changes `Cargo.toml` and not the package set or the audit pairs, but it is a dependency decision for the owner. The security questions that are new in v3 and were not answered here: key localisation and storing the passphrase (a mode-checked file like the community, or the localised key), replay windows (RFC 3414 time windows), the DES and MD5 legacy protocols (refuse them by default), the engine-ID discovery request that has no authentication, and the fuzz of a USM parser. Recommendation: v3 only with authPriv (SHA-2 where the device has it, AES-128), a codec of its own beside this one, the same differential fuzz with an independent reader, and a test against a real `snmpd` (net-snmp) in a container before it is enabled for anything.
+
+**S5 (waves).** A SNMP profile is one TOML file, one id in `catalog/mod.rs`, a device simulation in `profile_tests.rs` and the OID list typed a second time. For vendor MIBs (switch and router families) write the OID tables from the vendor's public MIB documentation and cite the page; no MIB parser is needed (numeric OIDs), and nothing vendor-specific is in the engine. What the engine cannot say yet and the profiles work around: a ratio or a product of two columns (storage percent, CPU percent), a column index that is not the row key (a table indexed by two columns of another table), `ifTable` rows keyed by a name rather than an index. These would be a small `derive` section in the definition (data, evaluated by the engine over one row) and not a script. Also open for S5: a sysObjectID-based choice of profile (the discovery of S3 has ports, processes and images, and SNMP is on UDP 161: a probe of a configured address is the operator's step), and an SNMP trap receiver (not here: no listening socket in v1).
+
+### 12. Not verified, and limits
+
+* `cfg(windows)` and macOS were not compiled or run. The Unix-only parts: the credential file check (on other systems the file is used as it is, as for every credential file of the engine), the tests with modes, FIFOs and `chown`. The owner rule was RUN only as root (the container); as another user that test returns early and the rule is only read. How Windows reports an ICMP "port unreachable" on an unconnected UDP socket (`WSAECONNRESET`, mapped to the class `refused`) is from the documentation, not seen.
+* No real SNMP agent was involved: no net-snmp `snmpd`, no switch, no router. The fake agent is written by the author from RFC 3416 section 4.2 (GET, GETNEXT, GETBULK with non-repeaters and repetitions, `tooBig`, exceptions), and so are the known answers; a misreading of the RFC would be in both. Quirks of real devices that the codec would REFUSE and that were not seen: a response that does not echo the community, an INTEGER wider than 32 bits, non-canonical lengths of more than three octets, a response that carries more bindings than were asked for, a GETBULK that answers rows out of the interleaved order. These make a device unreadable (a timeout or a class), not unsafe; the first thing to run against a real `snmpd` is `snmp_system` and `snmp_ucd_snmp`.
+* The fuzz oracle (`fuzz_tests.rs`) is an independent reader but has the same author; its leniency (superset of the codec's) is what lets it judge "nothing accepted that it refuses" and "nothing canonical refused". No allocator counter was used: "no over-allocation" is the invariants (decoded size at most the received size, no `with_capacity` from a declared length, a deadline on each hostile construction), not a measurement of the heap.
+* IPv6 targets are parsed and tested as text; no UDP exchange over IPv6 was run (the tests use 127.0.0.1).
+* The rate limit is per collector (section 2). The per-target `max_varbinds`, the request cap (256) and the row cap bound the work of a run, not the number of collectors an operator points at one device.
+* The info labels (`sysDescr`, `sysName`, `sysObjectID`) are device text: a device that changes it every run makes a new series every run; the series budget caps one run, the backend's own limits cap the rest.
+* The OIDs of the four profiles were checked against the RFC texts (IF-MIB, HOST-RESOURCES-MIB, SNMPv2-MIB: the tables of objects and the section numbers were read) and against the net-snmp `UCD-SNMP-MIB.txt` (read from the project's repository); the documentation page of the net-snmp project that the UCD profile also cites was NOT fetched. The fetch tool summarises a page with a small model: the first answer for RFC 2863 said `ifHighSpeed` (15) was inferred from the order of the `IfXEntry` sequence, and a second fetch of the later part of the RFC returned the `::= { ifXEntry 15 }` assignment (and 6, 7, 10, 11 for the HC counters, 1 for ifName, 18 for ifAlias). Every OID the profiles use was read at least once as an assignment, not guessed; a person should still check the four files against the cited pages before their first release (the section numbers 6, 4 and 2 were read from the tables of contents).
+* The loader was exercised for `snmp` tables from `agent.toml` (a good table runs; five tables, four bad, give four rejections with no value in the reason) but not from `conf.d/` or from a signed pack end to end; a definition in a pack is the same text as in the catalog.
+* Timing tests: a handful use real time (the silent device 1 s, the slow device 0.9 s per request, the rotation test 2 s, the loop and varbind tests): their bounds are loose (one to ten seconds) and they ran at the loads stated, not above 60.
+* A hosted CI run was not made; the full standalone export build (about ten minutes cold) was not run.
+
+### 13. Leftovers and cleanup
+
+* **Container**: one, `r8s4b-w` (image `vezha165-live:1`, `--network none`, `--memory 12g`, the volumes `vezha-shared-cargo` and `vezha165-target`, the shared scratchpad bound at `/sp`). It was stopped with `docker stop` and removed with `docker rm` (no `-f`), and took with it the working copies (`/w`, `/fin`, `/base`, `/plant`, `/plant2`, `/exp`, `/fm-base`, `/fm-repo`: all on the container's own file system, not the volume) and the dummy `/etc/vezha/agent.toml` of the footprint windows. Other agents' containers (`r8s7d1qa-*`, `r8pg2c2qa-*`, `r8o6-*`, `s9b-*`, `qas4c-t2`, `r8r4v2qa-*`) were present all along and were not touched.
+* **Target directories** of the volume `vezha165-target`: `/target/r8s4b`, `-plant`, `-plant2`, `-fin`, `-rel-base` and `-rel-tip` (about 17 GiB) were removed with `cargo clean --target-dir` (which removes the directory too: `ls /target | grep -c r8s4b` = 0). No recursive delete and no wildcard delete was used. `C:` has 101 GB free.
+* **Hook-blocked leftovers**: none of mine.
+* **Scratch**: the scripts, logs and drafts of this slice in the session scratchpad (`r8s4b_*`, `s4a_testing.md`, `s4aqa_testing.md`) were deleted by name after this section was committed; the scratchpad is shared with other agents' containers, and no file of anyone else was touched.
+* **Deviations from the brief**: none of the hard rules; the worktree guard refused several commands (a heredoc that appended to a file in the worktree, a `python3 -` heredoc, an `awk` with fields, a `sed` with `$` in it, a command line that names git beside a container call): they were redone as scripts written with the file tools or as edits. A foreground wait of more than 180 s moved itself to the background; the plant runner was started twice in two copies to shorten the run and the first copy was stopped with `pkill` at the first plant the second had already done.
+* **The worktree** `agent-a515426ddc44ac86c` and the branch `run8-agent-s4b` stay; nothing was pushed, no tracker ticket was created.
+
+## VEZHA-208 S4b QA and TL review
+
+Independent QA and tech-lead review of VEZHA-208 S4b (the `snmp` source, SNMP v2c, read only; branch `run8-agent-s4b`, tip `5dd7674b`, eight commits over `75db8afc`; the author's section is `## VEZHA-208 S4b` above). QA branch `run8-agent-s4b-qa`, cut from that tip: five commits by Pavlo Ratushnyi, no attribution lines (`9b68e53d` the QA tests, `285cd0f7` the tests for the plants that survived, `d6a12687` the pacing of two flood tests, `8c60a519` the floors and the two export lists, and the commit of this section). Only `agent/src/adapters/declarative/snmp/qa_tests.rs` (new), one `mod` line in `snmp/mod.rs`, the two floor files, the two export lists and this section changed; no production line was changed. Not pushed. Nothing was installed on the Windows host.
+
+Environment: Docker image `vezha165-live:1` (Debian 13, cargo 1.100.0). Container `qas4b-w` (`--network none`, `--memory 12g`; every number below except section 5 and the RFC fetch), `CARGO_TARGET_DIR=/target/qas4b`, copies of the tree from `git archive` of the committed state; container `qas4b-peer` (default bridge network, `--memory 2g`, started from the same image) where `apt-get install snmpd snmp` put net-snmp 5.9.4 INSIDE THE CONTAINER (nothing on the host) and `curl` fetched the four RFC texts. Host load average 20 to 50 of 24 logical CPUs during all runs. `cfg(windows)` and macOS were not built.
+
+### 1. Verdict: PASS WITH FINDINGS
+
+The slice does what the author says. I found **no security defect** and no wrong OID. The codec holds under 300,000 more hostile and mutated messages of my own, the four profiles read a REAL net-snmp 5.9.4 `snmpd` with no refused reading, and the 49 OIDs of the profiles equal the RFC texts and net-snmp's own MIB file. What needs action is outside the slice's own code: **the author's merge table for S4a is incomplete (F-1: one S4a test fails after the merge and the floor is not the author's sum)**; the rest are resilience notes for S5 and S4d (F-2 to F-8), and eleven boundary mutants that survived the author's suite and are now killed by tests of mine.
+
+| Item | Result |
+|---|---|
+| agent tests on the untouched tip (clean archive, `agent-tests.sh`) | **1682 passed, 0 failed**, 32 ignored, 8 binaries, 759 s: the author's number reproduces |
+| agent tests on the QA tip (clean archive) | **1700 passed, 0 failed**, 34 ignored, 8 binaries, 176 s (warm target): +18 passing QA tests, +2 ignored (the real-`snmpd` ones); floor 1682 -> 1700 in both copies |
+| clippy gate (agent) | 23 in 17: the baseline (my first version of the test file had one `manual_is_multiple_of`; fixed before the commit) |
+| rustfmt gate (agent) | 1133 in 23: the baseline (my first version had two groups of diff, fixed) |
+| architecture gate | 1070 in 189: the baseline |
+| `check-agent-ports.sh` | OK (13 port files, 132 adapter files); the S4a version of the script (`run8-agent-s4a-qa`, rule 3i) over this tree: no finding in `snmp/` (its 19 findings are in `discovery/docker.rs` and `pack/store.rs`, which S4a's own tree has dealt with) |
+| `check-ci-guards.sh` | OK (20 self-test steps found) |
+| public export, throw-away repository | `export-standalone.sh --check-only` OK: **499 files** (the author's 498 + `qa_tests.rs`); `gen-scrub-checklist.sh --check` reproduces **850** entries (849 + one `T01` for the new file); both lists regenerated with the repo generators and committed |
+| trial merge with `run8-agent-s4a-qa` | conflicts listed in section 6; the unit-test binary of the merged tree runs 1732 passed, 1 failed until a one-line fix (F-1); with the fix and the QA tests of this branch the whole script gives **1794 passed, 0 failed, 40 ignored** (639 s) |
+| real `snmpd` | four profiles, two runs each: all `Ok`, 0 refused readings (section 5) |
+| mutants | 32 plants of mine: 21 killed by the author's suite, 11 survived; after my tests 10 are killed and 1 is equivalent on Linux (section 7) |
+
+### 2. Findings, ranked
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| F-1 | **Medium (merge)** | The author's merge table is right in everything it lists (checked by a real trial merge, section 6) but **misses one S4a test and gives the wrong floor**. `s4a_tests.rs:1248` (`the_descriptors_export_lists_the_new_definitions_and_shows_what_a_tcp_text_definition_sends`) asserts `defs.len() == 24`: on the merged tree it fails with `left: 28, right: 24` (1732 passed, 1 failed, 38 ignored). And the floor is not "1489 + 148 = 1637": the merged tree totals 1776 tests (1794 with this branch's QA tests), because S4a's 1489 was measured on a base without batch 5 (S1c, S3b and the rest of it). The conflict list also has parts the table does not name: nine hunks in `catalog_tests.rs`, three in `definition.rs` (the new variant goes between S4a's `TcpText` and its `Login` enum, and git puts it inside), the two test-module lists of `declarative/mod.rs`, and two scripts that conflict only because S4a-qa is not on batch 5 (`test-ci-guard-calls.sh`, `test-toolchain-pin.sh`). | **Open: the integrator's** (fix text in section 6). Not changed here: S4a is not in this branch |
+| F-2 | Low (resilience) | A device that answers a GET with `genErr` (or `noAccess`) naming ONE binding costs the run every other scalar of that chunk of up to 16: only `noSuchName` is handled per binding, every other error status is the class `snmp_error` for the chunk (the tables still run). Some old and embedded agents do this for an object they cannot read, instead of `noSuchObject`. Reproduced: `qa_f2_a_generr_on_one_scalar_loses_the_whole_chunk` (it pins today's behaviour). The error index names the binding, so the same drop-and-ask-again as `noSuchName` is a small change. | Open (S5) |
+| F-3 | Low (availability) | The wait of one try is `total / 3` (3.25 s at `timeout_secs = 10`), not a retransmission timeout: ONE lost datagram costs 3.25 s and two lost datagrams in one run end it with `timeout`. Measured through a relay that dropped every third datagram to a real `snmpd`: runs of 3.4 s (the clean run takes 7 ms), 4 of 4 completed. A first retry after 1 s, then 2 s, would keep "at most 2 retries" and the one deadline. | Open (S5) |
+| F-4 | Low | The socket is not connected (the source is checked in code), so on Linux the ICMP "port unreachable" of a live host with SNMP off never reaches the run: it costs the whole deadline (9.75 s) every interval, class `timeout`; on Windows the same case is `refused` at once (`WSAECONNRESET`, from the documentation, not seen). `qa_f4_a_closed_port_on_a_live_host_costs_the_whole_deadline` pins it. | Note |
+| F-5 | Note | The source IP of a reply must equal the polled address. A multi-homed router or switch that answers from another of its addresses is unreadable (a `timeout`), and the operator has no switch for it. That is the price of the check and the right default; S5 should name it in the operator's text. | Note |
+| F-6 | Note | Rates use the instant the RUN started (the scheduler's `started`), not the instant a reading arrived, so a slow run puts its latency into the rate (a 5 s run at a 30 s interval is up to 17%); the device's own `sysUpTime` would remove it. A Counter32 reboot from the upper half of the range reads as one wrapped interval (the author's stated limit; `growth(3_500_000_000, 1000, 32)` = 794,968,296, tested). A BOM at the start of the community file is part of the community and ends in a silent timeout. | Note |
+| F-7 | Note (profiles) | `snmp_if_mib`: the `interface_down` hint (`if_up < 1`) fires for every unused port of a switch (the summary says so); `max_rows = 100` truncates a stack or a router with more interfaces (counted in `dropped_series`) and the binding has no key to raise it. `snmp_ucd_snmp`: `mem_available_bytes` is `memAvailReal`, which net-snmp fills with FREE memory (not `MemAvailable`): the label is the MIB's, the number is smaller than a user expects. `max_rows = 32` is below the number of mounts of a container host with `includeAllDisks` (the real run read 13 of them, dsk indexes up to 25). | Note |
+| F-8 | Note (hygiene) | The community is zeroed on drop, but the growth of the read buffer and the request datagrams hold copies that are not (the author's own limit on the zeroing, section 4 of the author's text, covers the `Vec` only). The community is on the wire in clear by the nature of v2c. | Note |
+| T-1 | Test gap, closed | Eleven plants of mine survived the author's suite: the flood bound at exactly 256, a repeated request id inside an exchange, `flood` as a failure that stops a run, the 250 ms margin of the run deadline, a scalar error keeping the tables, the 100 ms span of two readings, the edges of `scale` and `map`, a `noSuchName` on the LAST binding of a chunk, an empty name label, and `refused` as a stopping class (the half range of Counter32 at exactly 2^31 was killed by the author's tests too; my edge test pins it as well). | **Closed** by tests of mine in `qa_tests.rs` (10); `refused` is equivalent on Linux (an unconnected UDP socket never gets it) |
+| T-2 | Test hygiene | Two of my first flood tests failed once under a mutant run: a burst of 256 datagrams from a fake agent fills the default receive buffer of a loopback socket (256 x about 768 bytes of skb is about 196 kB of 212 kB) and the answer that comes last is dropped. The junk is paced (200 microseconds) now; the author's `an_endless_stream_of_datagrams_is_bounded_work` has the same shape and passed every time here, but a host with a smaller `rmem_default` could meet it. | Closed in my tests; note for the author's |
+
+### 3. The codec, read and attacked
+
+Read in full: `ber.rs`, `oid.rs`, `message.rs`, `transport.rs`, `walk.rs`, `source.rs`, `config.rs`, `counter.rs`, `expr.rs` and the edits to `definition.rs`, `binding.rs`, `sources/mod.rs`, `catalog/`. The edge cases of the brief:
+
+| Case | Where it is decided | Result |
+|---|---|---|
+| indefinite length (`0x80`) | `Reader::read` | refused (`indefinite_length`) at every level; my fuzz inserts `0x80` at random places |
+| long-form length: more than 3 octets, or longer than the bytes that remain | `read`: `n > 3` refused, then the declared length against `buf.len() - start` BEFORE the slice is taken; `start <= len` always (the header is checked by `rest.len() < n` first) | refused, no allocation, no panic; non-minimal long forms (`0x82 hh ll` for a short length) ARE accepted, tested: a whole message with every length rewritten that way decodes to the same response (`qa_a_message_with_every_length_in_the_long_form_reads_the_same`; legal BER, and a stricter reader would have refused it) |
+| negative INTEGER | `int_value` (two's complement, 1 to 8 octets, `i64`), then `i32::try_from` for INTEGER and request id; `uint_value` refuses a high bit without the zero pad | `i64::MIN` and `i64::MAX` read; 9 octets refused; a negative Counter32 refused (a real agent that omits the pad is therefore unreadable: not seen) |
+| OID sub-identifier overflow | `decode_content`: at most 5 octets, `value` is `u64`, `u32::try_from`; the first octets carry `40 * a + b` and the second is checked as `u32` | `4294967295` read, `4294967296` refused, `2.4294967295` read, `2^35 - 1` as the first number refused, a `0x80` pad at the start of ANY sub-identifier refused, 128 sub-identifiers read and 129 refused (`qa_oid_sub_identifier_boundaries`) |
+| truncated PDUs | every `read` checks the remaining bytes; `finish` after each level | refused; my fuzz truncates at random places (300,000 cases) |
+| nesting | `enter` counts levels; a message is 4 deep, the limit is 5; values are never entered (an Opaque is bytes) | refused when deeper |
+| trailing bytes after the message, a second PDU, a Report | `top.finish()`, `message.finish()`, the PDU tag is checked before its content | refused |
+| what is decoded is bounded by what arrived | a binding count over `max_varbinds` is refused before the next binding is read; no `with_capacity` from a declared size | the one inaccuracy: a decoded `Oid` is a `Vec<u32>`, so a 128-octet OID content is 512 bytes (4x): bounded (65,507 octets at most per datagram, one datagram at a time), not "at most the input" as the author's text says |
+| **my own fuzz (new)** | `qa_whatever_the_decoder_accepts_is_a_fixed_point_of_the_writer`: 300,000 mutations (bytes from a pool of awkward values, random bytes, deletions, duplicated bytes, truncations, inserted bytes; 1 to 3 edits) of five valid responses that carry every value type | whatever the decoder accepts, the (independent) writer writes again and the decoder reads back as the SAME response; no panic; at least 1,000 accepted and 100,000 refused (a fuzz that is neither is a bad fuzz) |
+
+Amplification and DoS: a hostile device costs, per run, at most 256 requests (the cap), 3 sends of each, at most 256 datagrams examined per exchange, one deadline. I added: a junk datagram every 5 ms from the right address and port for 4 s ends the run at its deadline (`flood` or `timeout`, under 2.2 s at `timeout_secs = 2`); a flood on the first exchange ends the run after ONE request (no table is walked after it); a row index of 100 sub-identifiers is cut to the label cap (256 bytes) and the run is fine. The agent sends only to the operator's address, so it is no reflector.
+
+Credential: read at every run from a file judged on the OPEN file (mode, owner, regular file), never in a log, error, label or `Debug`; the author's canary test and the 256-mode table are good. My check of the real run: the community file (`0600`, root-owned) was accepted, and the community string is in no log of this review (the real runs at `--nocapture`, the 32 mutant runs, the three full test runs: searched).
+
+Deadline and retry accounting: `attempt = total / 3`, every wait cut to the run deadline, ids drawn from the OS and de-duplicated inside an exchange (my test kills the plant that removes the de-duplication), the run deadline is the timeout less 250 ms (my test kills the plant that removes the margin: a silent device ends at 1.75 s at `timeout_secs = 2`). The only accounting weakness is F-3.
+
+### 4. The profiles against the standards (49 OIDs, checked three ways)
+
+1. **The RFC texts**, fetched with `curl` from `rfc-editor.org` (RFC 2863, 2790, 3418, 1213) and the assignments read with a script (`name ::= { parent n }`): IF-MIB `ifMIB` is `{ mib-2 31 }`, `ifMIBObjects` 1, `ifXTable` 1, `ifXEntry` 1, so ifName 1, ifHCInOctets 6, ifHCInUcastPkts 7, ifHCOutOctets 10, ifHCOutUcastPkts 11, ifHighSpeed 15 under `1.3.6.1.2.1.31.1.1.1`; `ifTable` `{ interfaces 2 }` (`interfaces` is `{ mib-2 2 }`), ifAdminStatus 7, ifOperStatus 8, ifInDiscards 13, ifInErrors 14, ifOutDiscards 19, ifOutErrors 20; HOST-RESOURCES `host` is `{ mib-2 25 }`, hrSystemUptime 1, hrSystemNumUsers 5, hrSystemProcesses 6, hrSystemMaxProcesses 7, hrMemorySize `{ hrStorage 2 }`, `hrStorageTable` `{ hrStorage 3 }` with columns 3 to 7, `hrProcessorTable` `{ hrDevice 3 }` with hrProcessorLoad 2; SNMPv2-MIB sysDescr 1, sysObjectID 2, sysUpTime 3, sysName 5 under `system` `{ mib-2 1 }`, snmpInPkts `{ snmp 1 }` and snmpInBadCommunityNames `{ snmp 4 }` under `snmp` `{ mib-2 11 }`. **All equal the profiles.**
+2. **net-snmp's own `UCD-SNMP-MIB.txt`** (the file the installed snmpd ships): memory `{ ucdavis 4 }` with memTotalSwap 3, memAvailSwap 4, memTotalReal 5, memAvailReal 6, memBuffer 14, memCached 15; dskTable columns dskPath 2, dskTotal 6, dskUsed 8, dskPercent 9, dskPercentNode 10; laTable columns laNames 2, laLoad 3; `systemStats` `{ ucdavis 11 }` with ssCpuRawUser 50, Nice 51, System 52, Idle 53, Wait 54, ssRawInterrupts 59, ssRawContexts 60. **All equal.**
+3. **A live `snmpd`** (section 5): the values are the machine's: `ssCpuRawUser` and `ssCpuRawIdle` equal the `user` and `idle` fields of `/proc/stat` (within the agent's cache), `hrMemorySize` x 1024, `memTotalReal` x 1024 and the `Physical memory` row of hrStorage (size x unit) are one number, 33,492,504,576 = `MemTotal` 32,707,524 kB x 1024 of `/proc/meminfo`, ifHCIn and ifHCOut octets of `lo` are equal and 4,912 packets/s at 397 kB/s is 81 bytes a packet.
+
+### 5. Against a REAL snmpd (the author could not)
+
+`qa_real_snmpd_all_four_profiles_two_runs` (ignored unless `QA_SNMPD_ADDR` and `QA_SNMPD_COMMUNITY_FILE` name a peer) in `qas4b-peer`: net-snmp 5.9.4, `rocommunity` for `127.0.0.1`, `disk /` and `includeAllDisks 10%`, community file `0600`; the test binary built in `qas4b-w` was run in the peer through the shared target volume.
+
+| Profile | Run 1 / run 2 | Notes |
+|---|---|---|
+| `snmp_system` | Ok, Ok; 6 points on the second; 0 refused | sysDescr, sysName and sysObjectID as info labels (the real strings); `in_packets_per_s` 0.499 |
+| `snmp_if_mib` | Ok, Ok; 8 then 24 points (2 interfaces x 12 metrics); 0 refused | GETBULK of 13 columns in two groups of 8 and 5; names `lo` and `eth0`; with traffic on `lo` (a loop of `snmpwalk`) `if_in_bytes_per_s` = `if_out_bytes_per_s` = 396,917.6 and 4,911.7 packets/s; `if_speed_bits_per_s` 10,000,000 and 10,000,000,000 |
+| `snmp_host_resources` | Ok, Ok; 89 points; 0 refused | 24 processors, the storage rows with their descriptions; `max_rows = 64` not reached |
+| `snmp_ucd_snmp` | Ok, Ok; 61 then 68 points; 0 refused | `laLoad` as text read as a number (21.79, 30.94, 30.66), disks with the `dskPath` label (13 rows of 32); the raw CPU counters give a rate of 0 when the two runs are 2 s apart: net-snmp caches those counters for a few seconds (three `snmpget`s 3 s apart returned the same value twice), at the profile's 30 s interval it is no issue |
+| through a lossy relay (every third datagram dropped), `snmp_if_mib` | 4 of 4 runs complete in 3.4 s | F-3 |
+
+Not seen against the real peer: a GETNEXT fallback (net-snmp answers GETBULK), `tooBig`, `noSuchName`, v1-style behaviour, a wrong community (silent: timeout), IPv6.
+
+### 6. The trial merge with `run8-agent-s4a-qa` (scratch branch `qas4b-trial`, commit `1b0a7eb6`, not for integration)
+
+`git merge run8-agent-s4b` into `run8-agent-s4a-qa` (`789931ad`). Text conflicts: `binding.rs` (2 hunks: the new field beside `max_packets_per_sec`; the kind table and the `target` condition), `catalog/mod.rs` (the id list), `catalog_tests.rs` (9 hunks: the count 24 to 28 in 8 places and the fixture chain), `definition.rs` (3 hunks: the import line, `kind_name`, and the variant list), `declarative/mod.rs` (the test modules: S4b's side carries batch 5's `s3b_tests` and `s3bqa_tests`), `sources/mod.rs` (one arm), the four floor and export files, `TESTING.md`, and (only because S4a-qa is not on batch 5) `scripts/ci/test-ci-guard-calls.sh` and `test-toolchain-pin.sh`. Auto-merged: `ci.yml`, `descriptors.rs`, `check-ci-guards.sh`.
+
+Resolution, and whether the author's table is right:
+
+| File | Author's table | Mine |
+|---|---|---|
+| `definition.rs` | keep all | right. The `Snmp` struct variant goes after `TcpText` and BEFORE the closing brace of `SourceDef`: git's hunk straddles that brace and S4a's `Login` enum, so keeping both sides as they stand puts `Snmp` inside `Login` (a compile error) |
+| `binding.rs` | `target` for `scrape`, `tcp_text`, `snmp`; `snmp` key for `snmp` only; `auth` refused | right; with S4a's `auth` match the password and Basic arms come first and `snmp` is refused there as it should be |
+| `pack/policy.rs` | `source_allowed_in_pack` needs `SourceDef::Snmp { .. } => true` | **right** (the match is exhaustive: without the arm S4a's code does not compile); the four profiles pass `check_definition` |
+| `catalog/mod.rs`, `catalog_tests.rs` | 28, fixtures chain both | right: 28 in `defs.len()` and `BUILTIN.len()`, the `loaded.origins`, `loaded.parsed`, `entries.len()`, the descriptors count and a comment |
+| **`s4a_tests.rs:1248`** | **not listed** | **`assert_eq!(defs.len(), 24)` must be 28** (F-1) |
+| floors | 1489 + 148 = 1637 | **wrong**: the merged tree totals **1776** (1733 in the unit-test binary, 43 in the seven others) with the fix, **1794** with the QA tests of this branch (measured, below) |
+
+Measured on the merged tree before the fix: the unit-test binary **1732 passed, 1 failed, 38 ignored** (717 s, load 20 to 30; cargo stops after a failing binary, so the other seven were not run). The one failure is the line above and nothing else. After the fix (`s4a_tests.rs:1248` to 28) and with this branch's `qa_tests.rs` added to the merged tree: **`agent-tests.sh` 1794 passed, 0 failed, 40 ignored, 8 binaries, 639 s** (1776 + 18); the floor of the merged tree is to be set from the integrator's own measurement. `check-agent-ports.sh` of S4a-qa over the merged tree: no finding in `snmp/`.
+
+### 7. Plants (32 of mine) and what survived
+
+Single-line mutations of the production code, each run against the whole `adapters::declarative::snmp` module (`SNMP_FUZZ_CASES=10000`; a control with a comment only survives as it must). The author's 78 plants are not repeated: mine are on the edges the author's list does not name.
+
+| Plant | What it changes | Author's suite | Now |
+|---|---|---|---|
+| M01 M02 M03 M04 M05 | `uint_value` one octet wider; `int_value` 9 octets; a NULL with content; `error_index >= len`; the request id not range-checked | killed | killed |
+| M07 M10 M11 M12 M13 | one attempt of the whole run; 257 requests; `limit` at exactly zero bindings left; `tooBig` decrements instead of halving (bulk and GET) | killed | killed |
+| M14 M15 M21 M22 M27 M28 | the walk may stand still; one row over the cap; `0.x.x.x` as a target; one line end stripped from the community; the column of a position; all columns in one request | killed | killed |
+| M38 M40 M41 M42 M43 | a short answer taken; the half range of Counter32 at `>`; the tracker cap `<=`; the group mode mask `0o027`; request ids of 8 bits | killed | killed |
+| M06 | the duplicate-id guard removed | **survived** | killed by `qa_the_retries_of_an_exchange_never_reuse_an_id` |
+| M09 | the flood bound at 255 instead of 256 | **survived** | killed by `qa_the_flood_bound_is_exactly_256_datagrams_an_exchange` |
+| M16 | `flood` no longer stops a run | **survived** | killed by `qa_a_flood_ends_the_run_after_one_request` |
+| M17 | `refused` no longer stops a run | survived | **survives: equivalent on Linux** (an unconnected UDP socket never reports it; Windows only) |
+| M18 | no 250 ms margin on the run deadline | **survived** | killed by `qa_the_run_ends_a_margin_before_the_collectors_timeout` |
+| M23 M24 M25 | two readings 100 ms apart are one; the `scale` limits at `>=`; the `map` size at `>=` | **survived** | killed by `qa_the_edges_of_the_span_the_scale_and_the_map` |
+| M26 | a `noSuchName` on the last binding refused | **survived** | killed by `qa_a_nosuchname_on_the_last_binding_of_a_chunk_drops_that_one_binding` |
+| M29 | a scalar error stops the tables | **survived** | killed by `qa_a_scalar_error_does_not_cost_the_tables` |
+| M33 | an empty name becomes a label `ifname=` | **survived** | killed by `qa_an_empty_name_is_no_label` |
+
+The tests that were written as observations of a weakness rather than as pass/fail on a requirement are marked: `qa_f2_...` and `qa_f4_...` assert TODAY'S behaviour (F-2, F-4) and will turn red when the weakness is fixed, which is the point.
+
+### 8. What was not verified
+
+* `cfg(windows)` and macOS were not built or run (the `WSAECONNRESET` path of F-4, the absence of the credential-file checks on Windows).
+* A real device other than net-snmp `snmpd`: no switch, no router, no embedded agent. Quirks the codec refuses (an INTEGER of more than 32 bits, a Counter32 with a high bit and no zero pad, a reply from another address, a response with more bindings than asked) were not seen on the one real agent and are not known to occur on others.
+* The GETNEXT fallback, `tooBig` and `noSuchName` against a real agent (net-snmp answers every GETBULK it is sent); the lossy relay tests only retries.
+* IPv6: one exchange over the IPv6 loopback in a test (`qa_an_exchange_over_the_ipv6_loopback`, which returns at once on a host without `::1`); no IPv6 walk and no link-local scope.
+* The full standalone build of the public export (about ten minutes cold) and a hosted CI run; the audit gate (it needs the network).
+* The release-profile footprint of the author (RSS, binary size): not repeated; the code does not start a thread or a timer that the author's text does not state, by reading.
+* The merged tree is S4a-qa plus S4b only (the scratch branch), with my edits in the places the table names; the integrator's merge of the whole batch (S4c and the others) is a different tree. The gates of the agent (clippy, rustfmt, architecture, export) were not run on the merged tree, only the tests and the S4a version of the ports guard.
+
+### 9. Leftovers and cleanup
+
+* **Containers (mine)**: `qas4b-w` and `qas4b-peer`, stopped and removed with `docker stop` / `docker rm` (no `-f`) after this section was committed; the working copies in them (`/w`, `/m`, `/f`, `/f2`, `/f3`, `/g1`, `/g3`) went with them. Other agents' containers (`r8s7d1qa-*`, `r8o6-*`, `s7c2-npm`, `s9b-*`, `r8pg2c2qa-*`) were present all along and were not touched.
+* **Target directories** of the volume `vezha165-target`: `/target/qas4b` removed with `cargo clean --target-dir`.
+* **Branches**: `qas4b-trial` (scratch, the trial merge) stays: `git branch -D` is hook-blocked, to be deleted by the owner. The worktree stays.
+* **Scratch**: the scripts, logs and drafts of this review in the session scratchpad (`qas4b/`) are removed by explicit name.

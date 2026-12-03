@@ -1241,11 +1241,11 @@ fn the_descriptors_export_lists_the_new_definitions_and_shows_what_a_tcp_text_de
         .find(|m| m.name == "server_up")
         .unwrap();
     assert_eq!(server_up.labels, vec!["instance", "pxname", "svname"]);
-    // the JSON: the two fields are there for a tcp_text definition and nowhere else (the shape of the other 22 is unchanged)
+    // the JSON: the two fields are there for a tcp_text definition and nowhere else (the shape of the other 26 is unchanged)
     let json: serde_json::Value =
         serde_json::from_str(&descriptors::export_json(&entries)).unwrap();
     let defs = json["definitions"].as_array().unwrap();
-    assert_eq!(defs.len(), 24);
+    assert_eq!(defs.len(), 28);
     for d in defs {
         let id = d["id"].as_str().unwrap();
         let tcp = id == "redis_info" || id == "memcached_stats";

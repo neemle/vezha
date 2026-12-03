@@ -62,7 +62,8 @@ fn source_allowed_in_pack(source: &SourceDef) -> bool {
         | SourceDef::FileParse { .. }
         | SourceDef::Probe { .. }
         | SourceDef::HttpText { .. }
-        | SourceDef::TcpText { .. } => true,
+        | SourceDef::TcpText { .. }
+        | SourceDef::Snmp { .. } => true,
     }
 }
 
