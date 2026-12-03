@@ -35,7 +35,9 @@
 #      *_tests.rs and testkit.rs, are exempt) names `std::process`, `tokio::process` or `async_std::process` (also inside a brace import),
 #      `process::Command`, `Command::new`, `CommandExt`, the C library's `system`, `fork`, `vfork`, `exec*`, `posix_spawn*` and `popen`
 #      (`libc::` or `nix::`), or declares an `extern "C"` block (which could declare them itself). A definition has no `exec` kind (the schema
-#      refuses it) and no source of the engine writes anything but bytes to a socket; this rule keeps the code from growing one.
+#      refuses it) and no source of the engine writes anything but bytes to a socket; this rule keeps the code from growing one. Of libc only
+#      O_NONBLOCK, O_NOFOLLOW, ELOOP and geteuid are named, plus (batch 6 integration, S3b) the unix socket names of the discovery's engine client in
+#      discovery/docker.rs alone, and of nix only `unistd::geteuid` in pack/store.rs alone.
 #   4. grpc/stream.rs (production text: everything outside `#[cfg(test)] mod NAME;` declarations; an inline `#[cfg(test)]` item is
 #      refused, the tests live in stream/*.rs) does not call the command families, the collectors or the subsystems behind them: no
 #      `crate::process`, `crate::integrity`, `crate::terminal`, `crate::vnc`, `crate::upgrade`, no `crate::metrics` at all (S1: the
@@ -361,9 +363,21 @@ while IFS= read -r f; do
     && report "$rel uses a raw identifier, an extern item or an alias of libc or nix (rule 3i: the engine's text must say what it calls, so no r#name, no extern, no use libc as ..)"
   if has '(^|[^A-Za-z_0-9])(libc|nix)::' "$text"; then
     while IFS= read -r used; do
-      case "${used#*::}" in
-        O_NONBLOCK | O_NOFOLLOW | ELOOP | geteuid) ;;
-        *) report "$rel names $used (rule 3i: the engine uses of libc only O_NONBLOCK, O_NOFOLLOW, ELOOP and geteuid, and of nix nothing: a brace import, a glob, syscall, SYS_*, dlsym and the rest are refused)" ;;
+      # (batch 6 integration) S3b, merged after S4a's QA, put two more users of libc and nix in the engine tree, and the list above did not
+      # know them: the discovery's engine client (discovery/docker.rs: a UNIX SOCKET client, bounded in connect, read and total: the socket
+      # constants and calls below, none starts a program) and the pack store's owner check (pack/store.rs: `nix::unistd::geteuid`). They are
+      # allowed IN THOSE FILES ONLY, so a second file that names them is still refused, and `nix::unistd::` in the store only for geteuid
+      case "${used#*::}:$used" in
+        O_NONBLOCK:* | O_NOFOLLOW:* | ELOOP:* | geteuid:*) ;;
+        AF_UNIX:libc::* | EAGAIN:libc::* | EINTR:libc::* | FD_CLOEXEC:libc::* | F_GETFL:libc::* | F_SETFD:libc::* | F_SETFL:libc::* | SOCK_CLOEXEC:libc::* | SOCK_NONBLOCK:libc::* | SOCK_STREAM:libc::* | c_char:libc::* | connect:libc::* | fcntl:libc::* | sa_family_t:libc::* | sockaddr:libc::* | sockaddr_un:libc::* | socket:libc::* | socklen_t:libc::*)
+          [ "$rel" = agent/src/adapters/declarative/discovery/docker.rs ] \
+            || report "$rel names $used (rule 3i: the unix socket names of libc are the discovery's engine client's alone, in discovery/docker.rs; the engine otherwise uses of libc only O_NONBLOCK, O_NOFOLLOW, ELOOP and geteuid)" ;;
+        unistd:nix::unistd)
+          if [ "$rel" = agent/src/adapters/declarative/pack/store.rs ] \
+            && ! grep -oE '(^|[^A-Za-z_0-9])nix::unistd::[{*A-Za-z_][A-Za-z_0-9]*' <<<"$text" | sed -E 's/^[^A-Za-z]+//' | grep -qvx 'nix::unistd::geteuid'; then :; else
+            report "$rel names $used (rule 3i: of nix only nix::unistd::geteuid in the pack store, pack/store.rs; a brace import, a glob and every other name are refused)"
+          fi ;;
+        *) report "$rel names $used (rule 3i: the engine uses of libc only O_NONBLOCK, O_NOFOLLOW, ELOOP and geteuid (and the discovery's unix socket names in discovery/docker.rs), and of nix only unistd::geteuid in pack/store.rs: a brace import, a glob, syscall, SYS_*, dlsym and the rest are refused)" ;;
       esac
     done < <(grep -oE '(^|[^A-Za-z_0-9])(libc|nix)::[{*A-Za-z_][A-Za-z_0-9]*' <<<"$text" | sed -E 's/^[^A-Za-z]+//' | sort -u || true)
   fi

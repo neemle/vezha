@@ -634,5 +634,21 @@ reset; plant adapters/declarative/pattern.rs 'extern { fn system(c: *const u8) -
 reset; plant adapters/declarative/emit.rs 'fn x() { let _ = libc::O_NOFOLLOW | libc::O_NONBLOCK; let e = libc::ELOOP; let u = unsafe { libc::geteuid() }; }'; check "rule 3i harmless: the four names of libc the engine uses" green
 reset; plant adapters/declarative/emit.rs 'fn x() { let r = 1; let br = 2; let _ = r + br; let s = "r#process and libc::{fork} and extern"; }'; check "rule 3i harmless: r, br, a string that names the tricks" green
 reset; plant adapters/declarative/emit.rs 'fn x() { let external = 1; let my_libc = 2; let _ = (external, my_libc, crate::wire::nix_like()); }'; check "rule 3i harmless: words that only contain extern, libc and nix" green
+# batch 6 integration: S3b's unix socket client (discovery/docker.rs) and pack store (pack/store.rs) are in the engine tree and name libc and nix;
+# their names are allowed in those two files ONLY (the real tree is the first control: it passes), and nothing else is
+reset; plant adapters/declarative/net.rs 'fn x() { let _ = libc::AF_UNIX; }'; check "rule 3i batch 6: a unix socket name of libc in another file of the engine" red "rule 3i"
+reset; plant adapters/declarative/sources/probe.rs 'fn x() { let _ = unsafe { libc::connect(0, std::ptr::null(), 0) }; }'; check "rule 3i batch 6: libc::connect in a source" red "rule 3i"
+reset; plant adapters/declarative/pack/store.rs 'fn x() { let _ = libc::SOCK_STREAM; }'; check "rule 3i batch 6: a socket name in the pack store (the file of the other allowance)" red "rule 3i"
+reset; plant adapters/declarative/discovery/docker.rs 'fn x() { let _ = unsafe { libc::syscall(libc::SYS_execve, 0, 0, 0) }; }'; check "rule 3i batch 6: libc::syscall in the discovery client" red "rule 3i"
+reset; plant adapters/declarative/discovery/docker.rs 'fn x() { let _ = unsafe { libc::execvp(a, b) }; }'; check "rule 3i batch 6: libc::execvp in the discovery client" red "rule 3i"
+reset; plant adapters/declarative/discovery/docker.rs 'fn x() { let _ = libc::dup2; }'; check "rule 3i batch 6: a name of libc that is on no list, in the discovery client" red "rule 3i"
+reset; plant adapters/declarative/discovery/docker.rs 'use nix::unistd::geteuid;'; check "rule 3i batch 6: nix in the discovery client (nix is the pack store's alone)" red "rule 3i"
+reset; plant adapters/declarative/pack/store.rs 'fn x() { let _ = nix::unistd::getpid(); }'; check "rule 3i batch 6: another name of nix::unistd in the pack store" red "rule 3i"
+reset; plant adapters/declarative/pack/store.rs 'use nix::unistd::{geteuid, getpid};'; check "rule 3i batch 6: a brace import of nix::unistd in the pack store" red "rule 3i"
+reset; plant adapters/declarative/pack/store.rs 'use nix::unistd::*;'; check "rule 3i batch 6: a glob import of nix::unistd in the pack store" red "rule 3i"
+reset; plant adapters/declarative/pack/store.rs 'fn x() { let _ = nix::unistd::fork(); }'; check "rule 3i batch 6: nix::unistd::fork in the pack store" red "rule 3i"
+reset; plant adapters/declarative/pack/policy.rs 'fn x() { let _ = nix::unistd::geteuid(); }'; check "rule 3i batch 6: nix::unistd::geteuid in another file than the pack store" red "rule 3i"
+reset; plant adapters/declarative/discovery/docker.rs 'fn x() { let _ = libc::AF_UNIX | libc::SOCK_CLOEXEC; }'; check "rule 3i batch 6 harmless: the socket names again in the discovery client" green
+reset; plant adapters/declarative/pack/store.rs 'fn x() { let _ = nix::unistd::geteuid().as_raw(); }'; check "rule 3i batch 6 harmless: nix::unistd::geteuid again in the pack store" green
 
 #@endgroup
