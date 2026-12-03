@@ -190,6 +190,34 @@ describe('NotificationChannelsComponent: QA attacks (VEZHA-208 S7c-2)', () => {
     });
   });
 
+  describe('survivors of the first round of plants', () => {
+    it('Add stays off until the LIST has answered, even when the catalog is already there (it needs the limit)', async () => {
+      await create();
+      fixture.detectChanges();
+      http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush(OWNER);
+      await settle();
+      open(CATALOG_URL).forEach((r) => r.flush(catalogWire()));
+      await settle();
+      const add = (): HTMLButtonElement => (fixture.nativeElement as HTMLElement).querySelector('[data-testid="channels-add"]') as HTMLButtonElement;
+      expect(component.catalog()).not.toBeNull();
+      expect(add().disabled).toBe(true);
+      http.expectOne(BASE).flush(listed([slack]));
+      http.match(`/api/clusters/${CLUSTER}/members`).forEach((m) => m.flush([]));
+      await settle();
+      expect(add().disabled).toBe(false);
+    });
+
+    it('the log shows the clear severity as Clear and a severity word it does not know as Other', async () => {
+      await boot(
+        [slack],
+        catalogWire(),
+        [delivery({ id: 2, severity: 'clear', channelId: 'c-slack' }), delivery({ id: 1, severity: 'bogus', channelId: 'c-slack' })],
+      );
+      const cells = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('[data-testid="log-row"]')).map((r) => r.querySelectorAll('td')[3].textContent!.trim());
+      expect(cells).toEqual(['Clear', 'Other']);
+    });
+  });
+
   describe('double actions', () => {
     it('a second Test press while the first is in flight sends nothing; the confirm path cannot send twice either', async () => {
       await boot([slack, pagerduty]);

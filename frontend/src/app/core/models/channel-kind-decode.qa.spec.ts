@@ -247,6 +247,30 @@ describe('QA: text the server controls stays a plain string (the markup guard is
   });
 });
 
+describe('QA: host and path rules', () => {
+  const hostField = (extra: Partial<ChannelFieldWire> = {}) =>
+    decodeChannelCatalog(withKinds([kind('k', [field({ name: 'url', hosts: ['hooks.example.org'], pathPrefix: '/services/', ...extra })])]))!.kinds[0].fields[0];
+
+  it('a host rule is an exact host name: a suffix, a prefix, a subdomain and a trailing-dot trick are refused', () => {
+    const f = hostField();
+    for (const url of [
+      'https://evilhooks.example.org/services/x', 'https://hooks.example.org.evil.example/services/x', 'https://x.hooks.example.org/services/x',
+      'https://hooks.example.org@evil.example/services/x', 'https://evil.example/https://hooks.example.org/services/x',
+    ]) {
+      expect(checkField(f, url)?.key, url).toMatch(/channels\.rule\.(host|https)/);
+    }
+    expect(checkField(f, 'https://HOOKS.example.org/services/x')).toBeNull();
+    expect(checkField(f, 'https://hooks.example.org:443/services/x')).toBeNull();
+  });
+
+  it('a path prefix that does not start with a slash is ignored: the host rule stays and no path is demanded (QA: survivor Q06)', () => {
+    const f = hostField({ pathPrefix: 'services/' });
+    const rule = (f.rules ?? []).find((r) => r.type === 'host')!;
+    expect(rule.type === 'host' && rule.pathPrefix).toBeUndefined();
+    expect(checkField(f, 'https://hooks.example.org/anything')).toBeNull();
+  });
+});
+
 describe('QA: regular expressions from the server', () => {
   const withPattern = (pattern: unknown) =>
     decodeChannelCatalog(withKinds([kind('k', [field({ name: 'url', pattern: pattern as string })])]))!.kinds[0].fields[0];
