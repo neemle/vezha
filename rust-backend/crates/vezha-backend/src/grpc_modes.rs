@@ -151,7 +151,7 @@ pub(crate) use services::{run_enrollment_server, run_ingress_server};
 pub(crate) use tunnel_guard::TunnelGuard;
 use tunnel_guard::*;
 use util::*;
-use viewer_join_guard::ViewerJoinGuard;
+use viewer_join_guard::{ViewerJoinGuard, counter_of, release_viewer};
 
 // (TASK-039-A) The hardcoded DEV_CLIENT_CERT_PEM / DEV_CLIENT_KEY_PEM
 // / DEV_CA_CERT_PEM constants were removed in v1.11.25. Agent client
@@ -240,6 +240,8 @@ mod policy_probes;
 #[cfg(test)]
 mod policy_wire_tests;
 
+#[cfg(test)]
+mod viewer_join_o6c_tests;
 #[cfg(test)]
 mod viewer_join_qa_tests;
 #[cfg(test)]

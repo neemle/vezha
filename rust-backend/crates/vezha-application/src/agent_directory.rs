@@ -109,8 +109,10 @@ pub trait TelemetryViewers: Send + Sync {
     /// client that left, a timeout, a panic that unwinds through it), and the future of a join that waits for a slow agent is
     /// exactly such a point. A join that is dropped before it returned is a join that did NOT happen: the count is what it was before
     /// the call, so no viewer is kept that nobody holds a guard for (it would keep the on-demand collector switched on for as long
-    /// as the process lives). An implementation that takes the count before it awaits gives it back from the drop of the future
-    /// (from a task of the runtime, when giving it back needs to wait). A caller records a join only once the future has returned.
+    /// as the process lives). An implementation that takes the count before it awaits gives it back from the drop of the future,
+    /// AT the drop (VEZHA-36 O6c, F-1 of the O6b QA): a viewer that joins right after must not see the count of the join that was
+    /// dropped, so only what has to wait (the debounce that switches the collector off again) may be left to a task of the runtime.
+    /// The contract suite asserts it (`port_contract_telemetry_viewers`). A caller records a join only once the future has returned.
     async fn viewer_joined(&self, server: Uuid, feature: OnDemandFeature) -> u32;
 
     /// A viewer of `feature` of `server` left. The count never goes below zero (a leave with no join is a no-op on the count); when

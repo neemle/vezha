@@ -25,8 +25,8 @@ use super::*;
 const TASK_BUDGET: u32 = 128;
 
 /// One drive of a future: a fresh task, `room` units of the cooperative budget, ONE poll of the future built by `make`. A future that is
-/// not done is DROPPED (the cancel) and `probe` reads the state right after the drop, before anything else can run (the compensation of
-/// a guard is a task of the runtime that has not run yet). Returns the output of a future that completed.
+/// not done is DROPPED (the cancel) and `probe` reads the state AT the cancel point, the future still alive and pending (O6c: the count
+/// is back inside the drop, so after it there is nothing left to see). Returns the output of a future that completed.
 async fn drive<F, T, P>(
     room: u32,
     make: impl FnOnce() -> F + Send + 'static,
@@ -46,8 +46,12 @@ where
         match poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await {
             Poll::Ready(output) => (Some(output), probe()),
             Poll::Pending => {
+                // the state AT the cancel point, the future still alive and pending: since O6c the guard gives the count back inside
+                // the drop, so a probe after it would no longer see what the join had taken (`viewer_join_o6c_tests` pins that the
+                // count is back right after the drop)
+                let at_the_cancel = probe();
                 drop(future);
-                (None, probe())
+                (None, at_the_cancel)
             }
         }
     })
@@ -148,12 +152,29 @@ fn counts_of(hub: &AgentHub, server: Uuid) -> [u32; 4] {
     })
 }
 
+/// The counts at a cancel point, the join still alive and pending. A join that pends while it waits for the viewer map itself (the
+/// future of an `RwLock` acquire that is queued) makes `try_read` fail: it has taken nothing yet, so `untaken` (what the counts were)
+/// is the answer there.
+fn counts_at_a_cancel(hub: &AgentHub, server: Uuid, untaken: [u32; 4]) -> [u32; 4] {
+    match hub.viewer_counts.try_read() {
+        Ok(map) => map.get(&server).map_or([0; 4], |counts| {
+            [
+                counts.processes.load(Ordering::Relaxed),
+                counts.services.load(Ordering::Relaxed),
+                counts.containers.load(Ordering::Relaxed),
+                counts.web_stats.load(Ordering::Relaxed),
+            ]
+        }),
+        Err(_) => untaken,
+    }
+}
+
 /// What a sweep over the rooms found.
 #[derive(Debug)]
 struct Swept {
     /// The rooms at which the future was dropped (cancel points that the sweep tried).
     cancelled: u32,
-    /// Of them: the rooms at which the count was already taken when the future was dropped (before the compensation ran).
+    /// Of them: the rooms at which the count was already taken when the future was dropped (the probe at the cancel point).
     taken: u32,
     /// The room at which the future first completed (`None`: it never did, the agent is stuck).
     completed_at: Option<u32>,
@@ -181,7 +202,7 @@ async fn sweep_the_join(
         let (done, right_after) = drive(
             room,
             move || async move { directory.viewer_joined(server, feature).await },
-            move || counts_of(&hub, server),
+            move || counts_at_a_cancel(&hub, server, before),
         )
         .await;
         settle().await;
@@ -294,7 +315,7 @@ async fn a_join_dropped_while_it_waits_for_a_stuck_agent_gives_its_count_back() 
         },
         {
             let hub = rig.hub.clone();
-            move || counts_of(&hub, server)
+            move || counts_at_a_cancel(&hub, server, [0; 4])
         },
     )
     .await;
@@ -399,7 +420,7 @@ async fn a_cancelled_join_does_not_keep_the_collector_running_after_the_last_vie
         },
         {
             let hub = rig.hub.clone();
-            move || counts_of(&hub, server)
+            move || counts_at_a_cancel(&hub, server, [0; 4])
         },
     )
     .await;
@@ -522,7 +543,7 @@ async fn a_stream_opened_over_the_real_hub_and_dropped_at_every_await_point_leav
             },
             {
                 let hub = rig.hub.clone();
-                move || counts_of(&hub, server)
+                move || counts_at_a_cancel(&hub, server, [0; 4])
             },
         )
         .await;

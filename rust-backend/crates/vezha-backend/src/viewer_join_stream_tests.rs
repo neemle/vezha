@@ -513,9 +513,11 @@ fn the_hub_arms_the_guard_of_a_join_right_after_it_takes_the_count() {
         ["new_val", "}"],
         "nothing but the return of the count follows the stand-down"
     );
-    // the guard gives the count back through the hub's own leave, from a task
+    // the guard gives the count back inside its drop (O6c: one atomic step) and spawns the stop debounce only; the position of the
+    // two is pinned by `viewer_join_o6c_tests`
     let guard = code(&read("src/grpc_modes/viewer_join_guard.rs"));
-    assert!(guard.contains("hub.decrement_viewers(server_id, feature)"));
+    assert!(guard.contains("release_viewer("));
+    assert!(guard.contains("hub.arm_stop_debounce(server_id, feature)"));
     assert!(guard.contains("runtime.spawn("));
 }
 

@@ -1196,7 +1196,7 @@ fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
 /// `std::process::Command`, `eprintln!`, `unsafe`) passed every other scan.
 #[test]
 fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
-    let audited: [(&str, &[(&str, usize)]); 6] = [
+    let audited: [(&str, &[(&str, usize)]); 7] = [
         // VEZHA-37 G1k (step d8): `runtime_state.rs`: one `.spawn(` (the drop guard `TakenToken` puts the bootstrap token back on
         // the runtime's handle: a drop cannot wait for the database), two `.expect(` (both of the test-only
         // `age_bootstrap_tokens`) and two `format!(` (the two token builders: `issue_bootstrap_token`,
@@ -1209,9 +1209,17 @@ fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
         // VEZHA-37 G1k (step d8): the struct of the hub and its companions hold none of the words (they are declarations)
         ("grpc_modes/agent_hub.rs", &[]),
         ("grpc_modes/hub_tunnels.rs", &[("Instant::now", 6)]),
+        // VEZHA-36 O6c: the stop debounce that `decrement_viewers` spawned (one of the two `tokio::spawn` of this file) lives in
+        // `viewer_join_guard.rs` now (`arm_stop_debounce`); what stays is the relay listener of `ensure_nats_relay`
         (
             "grpc_modes/hub_config.rs",
-            &[("tokio::spawn", 2), ("let _ =", 2)],
+            &[("tokio::spawn", 1), ("let _ =", 2)],
+        ),
+        // VEZHA-36 O6c: the debounce (one `tokio::spawn`) and the guard's drop, which arms it on the runtime handle it finds
+        // (`.spawn(`, none at all when there is no runtime): one of each, no other word
+        (
+            "grpc_modes/viewer_join_guard.rs",
+            &[("tokio::spawn", 1), (".spawn(", 1)],
         ),
         (
             "grpc_modes/hub_registration.rs",
