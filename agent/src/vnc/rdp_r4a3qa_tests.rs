@@ -10,8 +10,6 @@
 //!   going after a failed write passed too (the slice's pin only asked that the write goes
 //!   through `until_cancelled`).
 
-use super::*;
-
 /// The production text of this file (the same reading as `rdp_r4a3_tests`: nothing when the
 /// source tree is not there, as in a test executable that runs on another machine).
 fn session_source() -> Option<String> {
