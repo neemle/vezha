@@ -39,6 +39,8 @@ mod admin_server_sort;
 #[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
+mod agent_directory_golden_tests;
+#[cfg(test)]
 mod agent_gateway_differential_tests;
 #[cfg(test)]
 mod agent_gateway_golden_tests;

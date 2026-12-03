@@ -67,6 +67,7 @@ use super::pg_test_harness::TestDb;
 mod berserk2_qa151;
 mod berserk_s2_g1;
 mod berserk_s2g2b;
+mod o6_reach;
 mod qa151;
 mod qa198;
 mod qa205;
