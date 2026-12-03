@@ -1176,3 +1176,8 @@ mod r4a2qa_tests;
 #[cfg(test)]
 #[path = "rdp_host_r4a3_tests.rs"]
 mod r4a3_tests;
+
+// VEZHA-26 R4a-3 QA: forged markers, every transition of the guard, the bounded call under a thousand calls.
+#[cfg(test)]
+#[path = "rdp_host_r4a3qa_tests.rs"]
+mod r4a3qa_tests;

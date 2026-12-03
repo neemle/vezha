@@ -2612,3 +2612,8 @@ mod r4a2_tests;
 #[cfg(test)]
 #[path = "rdp_r4a3_tests.rs"]
 mod r4a3_tests;
+
+// VEZHA-26 R4a-3 QA: two pins of the bridge loop that the slice's own pins let through (the tick stamps unconditionally, a failed reactivation write ends the session).
+#[cfg(test)]
+#[path = "rdp_r4a3qa_tests.rs"]
+mod r4a3qa_tests;

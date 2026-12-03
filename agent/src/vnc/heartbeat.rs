@@ -199,3 +199,8 @@ pub(crate) fn spawn_watching(
         }
     })
 }
+
+// VEZHA-26 R4a-3 QA: the slot and the stamp attacked from inside (a poisoned lock, many writers, random schedules against an oracle).
+#[cfg(test)]
+#[path = "heartbeat_r4a3qa_tests.rs"]
+mod r4a3qa_tests;
