@@ -431,7 +431,12 @@ async fn qa_a_cancelled_read_never_leaves_its_answer_to_the_next_call() {
     let directory = db.directory(1);
     let mut cancelled = 0usize;
     let mut completed = 0usize;
-    for round in 0..400usize {
+    // 400 rounds at least; how many reads a cut hits depends on the speed of the host (11 of 400 on a hosted
+    // runner), so the storm goes on, up to 6000 rounds, until both kinds of outcome were seen 20 times
+    for round in 0..6000usize {
+        if round >= 400 && cancelled >= 20 && completed >= 20 {
+            break;
+        }
         let (victim, ..) = &expected[rng.below(expected.len() as u64) as usize];
         let victim = *victim;
         let micros = rng.below(6000);
