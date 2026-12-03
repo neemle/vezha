@@ -29,11 +29,13 @@ describe('ChannelFormComponent: the save that has no answer (VEZHA-208 S7c-4, QA
   let http: HttpTestingController;
   let ref: { close: ReturnType<typeof vi.fn> };
   let unknown: ReturnType<typeof vi.fn<() => void>>;
+  let late: ReturnType<typeof vi.fn<(saved: ClusterChannel) => void>>;
 
   async function open(channel: ClusterChannel | null = null): Promise<void> {
     ref = { close: vi.fn() };
     unknown = vi.fn<() => void>();
-    const data: ChannelFormData = { clusterId: CLUSTER, channel, catalog: TEST_CATALOG, onSaveUnknown: unknown };
+    late = vi.fn<(saved: ClusterChannel) => void>();
+    const data: ChannelFormData = { clusterId: CLUSTER, channel, catalog: TEST_CATALOG, onSaveUnknown: unknown, onSavedAfterLeaving: late };
     await TestBed.configureTestingModule({
       imports: [ChannelFormComponent, TranslateModule.forRoot()],
       providers: [
@@ -211,13 +213,82 @@ describe('ChannelFormComponent: the save that has no answer (VEZHA-208 S7c-4, QA
       expect(vi.getTimerCount()).toBe(0);
     });
 
-    it('a late answer after the dialog is gone harms nothing (no throw, the page is not told again)', async () => {
+    it('a late answer after the dialog is gone harms nothing: no throw, the page is not told "unknown" again, it gets the channel', async () => {
       await open();
       fillWebhook();
       component.submit();
       const post = http.expectOne({ method: 'POST', url: `/api/clusters/${CLUSTER}/notification-channels` });
       fixture.destroy();
-      expect(() => post.flush(apiChannel('webhook', { id: 'c-1', createdBy: 'u' }), { status: 201, statusText: 'Created' })).not.toThrow();
+      const saved = apiChannel('webhook', { id: 'c-1', createdBy: 'u' });
+      expect(() => post.flush(saved, { status: 201, statusText: 'Created' })).not.toThrow();
+      expect(unknown).toHaveBeenCalledTimes(1);
+      expect(late).toHaveBeenCalledTimes(1);
+      expect(late).toHaveBeenCalledWith(saved);
+      expect(ref.close).not.toHaveBeenCalled(); // nothing to close: the page was told directly
+    });
+  });
+
+  describe('the moment of leaving (a browser pass found the answer arriving between the close and the destroy)', () => {
+    const SAVED = (): ClusterChannel => apiChannel('webhook', { id: 'c-1', createdBy: 'u' });
+
+    it('abandon() with nothing in flight, with a reload, and after the answer tells the page nothing', async () => {
+      await open(apiChannel('webhook', { id: 'c-1', displayName: 'Hook', createdBy: 'u' }));
+      component.abandon();
+      expect(unknown).not.toHaveBeenCalled();
+      component.reload();
+      component.abandon();
+      expect(unknown).not.toHaveBeenCalled();
+    });
+
+    it('cancel() after the stall tells the page AT ONCE (not at the destroy); the destroy that follows does not tell it again', async () => {
+      await open();
+      fillWebhook();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      component.submit();
+      await tick(SAVE_STALL_MS);
+      component.cancel();
+      expect(unknown).toHaveBeenCalledTimes(1);
+      fixture.destroy();
+      expect(unknown).toHaveBeenCalledTimes(1);
+    });
+
+    it('abandon() twice tells the page once', async () => {
+      await open();
+      fillWebhook();
+      component.submit();
+      component.abandon();
+      component.abandon();
+      expect(unknown).toHaveBeenCalledTimes(1);
+    });
+
+    it('the answer arriving AFTER the leave and BEFORE the destroy reaches the page as a saved channel; the dialog is not closed a second time', async () => {
+      await open();
+      fillWebhook();
+      component.submit();
+      component.abandon(); // Esc after the stall
+      http.expectOne({ method: 'POST', url: `/api/clusters/${CLUSTER}/notification-channels` }).flush(SAVED(), { status: 201, statusText: 'Created' });
+      expect(late).toHaveBeenCalledTimes(1);
+      expect(ref.close).not.toHaveBeenCalled();
+      fixture.destroy();
+      expect(unknown).toHaveBeenCalledTimes(1);
+    });
+
+    it('an answer that comes while the dialog is still open closes it with the channel as before (the late path is only for a dialog that was left)', async () => {
+      await open();
+      fillWebhook();
+      component.submit();
+      http.expectOne({ method: 'POST', url: `/api/clusters/${CLUSTER}/notification-channels` }).flush(SAVED(), { status: 201, statusText: 'Created' });
+      expect(ref.close).toHaveBeenCalledTimes(1);
+      expect(late).not.toHaveBeenCalled();
+    });
+
+    it('a refusal after the leave tells the page nothing more (it already said "unknown"; a refusal is a known result nobody can show)', async () => {
+      await open();
+      fillWebhook();
+      component.submit();
+      component.abandon();
+      http.expectOne({ method: 'POST', url: `/api/clusters/${CLUSTER}/notification-channels` }).flush({ error: 'x' }, { status: 400, statusText: 'Bad Request' });
+      expect(late).not.toHaveBeenCalled();
       expect(unknown).toHaveBeenCalledTimes(1);
     });
   });

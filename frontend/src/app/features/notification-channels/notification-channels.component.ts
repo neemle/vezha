@@ -482,6 +482,9 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
         catalog,
         onCipherMissing: () => this.cipherMissing.set(true),
         onSaveUnknown: () => this.markSaveUnknown(cluster),
+        onSavedAfterLeaving: (saved: ClusterChannel) => {
+          if (cluster === this.clusterId()) this.onSaved(saved, channel === null);
+        },
       },
       nzFooter: null,
       nzMaskClosable: false,
@@ -489,7 +492,11 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
       // dialog stays (closing it would hide a channel that is still being created) ... until it has waited too long
       // (QA3-7: a request that hangs must not trap the user), when closing is allowed and the page says the result is
       // unknown. `undefined` closes as before; `true` would close with a truthy result that the page reads as a saved channel.
-      nzOnCancel: (form: ChannelFormComponent) => (form.mayClose() ? undefined : false),
+      nzOnCancel: (form: ChannelFormComponent) => {
+        if (!form.mayClose()) return false;
+        form.abandon(); // Esc and the x leave here: a save without an answer is reported unknown NOW, not when the dialog is destroyed
+        return undefined;
+      },
       nzWidth: 640,
     });
     labelDialog(ref, title);
@@ -510,12 +517,14 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     // the save went through, so the server holds a key now (a notice raised by an earlier 503 is stale), and the list
     // read that may be in flight was asked for before this change (QA-6, QA-7)
     this.cipherMissing.set(false);
+    this.saveUnknown.set(false); // the answer came (late, when the dialog had been left): the result is known now
     if (this.catalog()?.secretStorageAvailable === false) this.refreshCatalogQuietly();
     this.reconcileListRead();
     // a create and an update answer carry no `lastDelivery` (it is a field of the list): a new channel has none, an
-    // updated one keeps the one the list showed
+    // updated one keeps the one the list showed. A created channel the list already holds (a Refresh read it while the
+    // dialog was left) is replaced, not added twice.
     this.channels.update((list) =>
-      created
+      created && !list.some((c) => c.id === saved.id)
         ? [...list, { ...saved, lastDelivery: null }]
         : list.map((c) => (c.id === saved.id ? { ...saved, lastDelivery: c.lastDelivery ?? null } : c)),
     );

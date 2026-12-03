@@ -377,6 +377,63 @@ describe('NotificationChannelsComponent: accessible confirms, the save in flight
       void post;
     });
 
+    it('the answer arrives DURING the leave animation (the browser pass hit this): the channel is listed, the notice is gone, the toast is shown, no second close', async () => {
+      await boot([]);
+      await openCreateWebhook();
+      const post = await submitWithFakeTimers();
+      await flushFake(SAVE_STALL_MS);
+      escape();
+      await flushFake();
+      expect(component.saveUnknown(), 'told at the moment of leaving').toBe(true);
+      post.flush(created(), { status: 201, statusText: 'Created' }); // before the dialog is destroyed
+      await flushFake();
+      vi.useRealTimers();
+      await finishDialogAnimations();
+      expect(dialogOpen()).toBe(false);
+      expect(component.saveUnknown()).toBe(false);
+      expect(q('channels-save-unknown')).toBeNull();
+      expect(component.channels().map((c) => c.id)).toEqual(['c-new']);
+      expect(component.statusText()).toBe(en.channels.created);
+    });
+
+    it('the answer arrives AFTER the dialog is gone and after a Refresh that already listed the channel: one row, not two, the notice gone', async () => {
+      await boot([]);
+      await openCreateWebhook();
+      const post = await submitWithFakeTimers();
+      await flushFake(SAVE_STALL_MS);
+      escape();
+      await flushFake();
+      vi.useRealTimers();
+      await finishDialogAnimations();
+      expect(q('channels-save-unknown')).not.toBeNull();
+      (q('channels-save-unknown-refresh') as HTMLButtonElement).click();
+      await settle();
+      live(http.match((r) => r.method === 'GET' && r.url === BASE))[0].flush(listed([created()]));
+      await settle();
+      expect(component.channels().map((c) => c.id)).toEqual(['c-new']);
+      post.flush(created(), { status: 201, statusText: 'Created' });
+      await settle();
+      expect(component.channels().map((c) => c.id)).toEqual(['c-new']);
+      expect(component.saveUnknown()).toBe(false);
+    });
+
+    it('the answer arrives after the dialog is gone and nobody refreshed: the channel is added and the notice goes', async () => {
+      await boot([]);
+      await openCreateWebhook();
+      const post = await submitWithFakeTimers();
+      await flushFake(SAVE_STALL_MS);
+      escape();
+      await flushFake();
+      vi.useRealTimers();
+      await finishDialogAnimations();
+      expect(component.saveUnknown()).toBe(true);
+      post.flush(created(), { status: 201, statusText: 'Created' });
+      await settle();
+      expect(component.channels().map((c) => c.id)).toEqual(['c-new']);
+      expect(component.saveUnknown()).toBe(false);
+      expect(q('channels-save-unknown')).toBeNull();
+    });
+
     it('after the stall the "Close without waiting" button does the same as Esc', async () => {
       await boot([]);
       await openCreateWebhook();

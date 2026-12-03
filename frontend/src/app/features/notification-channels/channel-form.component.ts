@@ -55,6 +55,8 @@ export interface ChannelFormData {
    * by a navigation): the channel may or may not exist, and the page says so and asks for a Refresh.
    */
   onSaveUnknown?: () => void;
+  /** Called with the saved channel when the answer of a save arrives AFTER the dialog was left (`onSaveUnknown` was called). */
+  onSavedAfterLeaving?: (saved: ClusterChannel) => void;
 }
 
 /**
@@ -123,6 +125,8 @@ export class ChannelFormComponent implements OnDestroy {
   /** The dialog may be closed: nothing is in flight, or what is in flight has waited too long. */
   readonly mayClose = computed(() => !this.saving() || this.stalled());
   private busy: 'save' | 'reload' | null = null;
+  /** The page was told that the result of the save is unknown (once). */
+  private reported = false;
   private stallTimer: ReturnType<typeof setTimeout> | null = null;
   readonly attempted = signal(false);
   private readonly touched = signal<ReadonlySet<string>>(new Set());
@@ -147,11 +151,21 @@ export class ChannelFormComponent implements OnDestroy {
   readonly summaryVisible = computed(() => this.attempted() && (this.issues()?.blocking ?? false));
 
   ngOnDestroy(): void {
-    // the dialog was left while a save had no answer (the user waited out the stall, or a navigation took it): the
-    // channel may or may not exist, which only the page can say
-    if (this.saving() && this.busy === 'save') this.data.onSaveUnknown?.();
+    this.abandon(); // a navigation took the dialog while a save had no answer
     this.stopWaiting();
     this.wipe();
+  }
+
+  /**
+   * The dialog is being left. When a SAVE has no answer yet (the user waited out the stall, or a navigation took the
+   * dialog) the channel may or may not exist, which only the page can say: it is told once, AT THE MOMENT OF LEAVING, not
+   * when the dialog is destroyed after its leave animation (the answer can arrive in between, find no dialog and leave
+   * the page with neither the channel nor the notice: seen in the browser pass).
+   */
+  abandon(): void {
+    if (this.reported || !this.saving() || this.busy !== 'save') return;
+    this.reported = true;
+    this.data.onSaveUnknown?.();
   }
 
   /** A save or a reload goes out: the dialog is busy, and after `SAVE_STALL_MS` without an answer it may be closed. */
@@ -385,8 +399,9 @@ export class ChannelFormComponent implements OnDestroy {
   cancel(): void {
     // QA-8: not while a save is in flight (the page's nzOnCancel refuses Esc and the close button the same way): the
     // channel is being created, and a closed dialog would hide it from the list. After the stall (QA3-7) it may be closed:
-    // `ngOnDestroy` then tells the page that the result of the save is unknown.
+    // the page is then told that the result of the save is unknown.
     if (!this.mayClose()) return;
+    this.abandon();
     this.wipe();
     this.ref?.close(null);
   }
@@ -419,9 +434,12 @@ export class ChannelFormComponent implements OnDestroy {
         : this.api.update(this.clusterId, existing.id, buildUpdateDto(kind, existing, form, this.limits));
     call.subscribe({
       next: (saved) => {
+        const leftAlready = this.reported;
         this.stopWaiting();
         this.wipe();
-        this.ref?.close(saved);
+        // a dialog that was left while this save had no answer is closing or gone: the page learns the result directly
+        if (leftAlready) this.data.onSavedAfterLeaving?.(saved);
+        else this.ref?.close(saved);
       },
       error: (err: unknown) => this.onSaveError(err, kind),
     });
