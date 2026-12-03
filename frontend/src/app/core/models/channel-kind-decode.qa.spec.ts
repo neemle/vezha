@@ -162,8 +162,9 @@ describe('QA: wrong types and shapes inside an otherwise valid answer', () => {
       kind('x', []), { ...kind('x', []), fields: 'url' }, { ...kind('x', []), fields: {} }, { kind: 'x', label: 'X' },
     ];
     const cat = decodeChannelCatalog(withKinds([...(dropped as ChannelKindWire[]), good]))!;
-    // the bidi label is a finding (see QA-4): it is kept by the decoder, shown through <bdi>-less text
+    // the kind with the bidi label is kept and its label is stripped of the override (S7c-3, N-2)
     expect(cat.kinds.map((k) => k.kind)).toEqual(['x', 'good']);
+    expect(cat.kinds[0].label).toBe('ab');
   });
 
   it('duplicate kinds: the first one wins and the later one never replaces it', () => {
@@ -289,16 +290,22 @@ describe('QA: regular expressions from the server', () => {
     expect(checkField(f, 'a')).toBeNull();
   });
 
-  it('a pattern that is only a lookahead or a backreference compiles (the safe screen would have to refuse them: QA-2)', () => {
-    expect((withPattern('^(?=a)a$').rules ?? []).some((r) => r.type === 'pattern')).toBe(true);
-    expect((withPattern('^(a)\\1$').rules ?? []).some((r) => r.type === 'pattern')).toBe(true);
+  it('a pattern that is only a lookahead or a backreference is IGNORED (outside the safe grammar; S7c-3 QA-2): no rule, no error', () => {
+    for (const p of ['^(?=a)a$', '^(a)\\1$']) {
+      const f = withPattern(p);
+      expect((f.rules ?? []).some((r) => r.type === 'pattern'), p).toBe(false);
+      expect(checkField(f, 'zzz'), p).toBeNull();
+    }
   });
 
-  it('decoding a catastrophic pattern is instant (the cost is in checkField, QA-2)', () => {
+  it('decoding a catastrophic pattern is instant and the checks of it too: the pattern is ignored (QA-2; was 12.5 s and 30.5 s on 30 characters)', () => {
     const t = now();
-    const f = withPattern('^(a+)+$');
+    for (const [p, v] of [['^(a+)+$', `${'a'.repeat(30)}!`], ['^(a*)*b$', 'a'.repeat(30)]] as const) {
+      const f = withPattern(p);
+      expect((f.rules ?? []).some((r) => r.type === 'pattern'), p).toBe(false);
+      expect(checkField(f, v), p).toBeNull();
+    }
     expect(now() - t).toBeLessThan(250);
-    expect((f.rules ?? []).some((r) => r.type === 'pattern')).toBe(true);
   });
 });
 

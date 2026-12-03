@@ -1,5 +1,6 @@
 import { KINDS_WITH_HELP, hasHint, kindIcon, patternHintKey } from './channel-kind-presentation';
 import { ChannelMinSeverity, KNOWN_MIN_SEVERITIES } from './notification-channel.model';
+import { parseSafePattern, patternMatches } from './channel-pattern';
 
 /**
  * VEZHA-208 S7c-2: the typed catalog of the notification channel kinds, READ FROM THE SERVER
@@ -13,7 +14,8 @@ import { ChannelMinSeverity, KNOWN_MIN_SEVERITIES } from './notification-channel
  * The decoder reads an untrusted document: anything it does not recognise is dropped or
  * normalised toward the safe side (a secret field is ALWAYS a masked input, whatever `input` the
  * answer says; a documentation link must be an https URL; a default is never taken for a secret
- * field), and a document whose frame is wrong is refused whole (`null`), so the page says the
+ * field; a `pattern` is run only when it is in the small safe grammar of `channel-pattern.ts`, else
+ * it is ignored and the server decides; display texts lose bidi controls), and a document whose frame is wrong is refused whole (`null`), so the page says the
  * catalog could not be read instead of drawing a half form.
  *
  * What stays in the frontend is presentation (`channel-kind-presentation.ts`): an icon, which fields
@@ -126,7 +128,14 @@ const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null 
 const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
 const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const HOST = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+/**
+ * Bidirectional formatting characters (the marks, embeddings, OVERRIDES and isolates) and the zero-width ones that
+ * carry no meaning in a label: a label holding an unterminated right-to-left override would reorder what is drawn
+ * after it (S7c-2 QA N-2). A DISPLAY text has them stripped; a text that is compared or sent (an option, a host, a
+ * path prefix, a name) is refused when it holds one.
+ */
+const BIDI = /[؜​-‏‪-‮⁠-⁤⁦-⁩﻿]/g;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f؜​-‏‪-‮⁠-⁤⁦-⁩﻿]/;
 const INPUTS: readonly FieldInput[] = ['text', 'url', 'password', 'textarea', 'select'];
 /** The server has 14 kinds of at most 8 fields; a document past these is not this server's catalog (QA-3). */
 const MAX_KINDS = 256;
@@ -137,7 +146,17 @@ function text(v: unknown, max: number): string | null {
   return typeof v === 'string' && v.length > 0 && v.length <= max && !CONTROL.test(v) ? v : null;
 }
 
-/** An https URL without user name or password, as the server sent it, or null: a link is never anything else. */
+/** A short text for DISPLAY: bidi controls stripped first, then as `text` (null when nothing usable is left). */
+function displayText(v: unknown, max: number): string | null {
+  return typeof v === 'string' ? text(v.replace(BIDI, ''), max) : null;
+}
+
+/**
+ * An https URL without user name or password, as the server sent it, or null: a link is never anything else. The HOST is
+ * deliberately not checked (S7c-2 QA N-3, left as is in S7c-3): the catalog is the server's own document, the link is
+ * drawn with `rel="noopener noreferrer"` and `target="_blank"`, and a host list here would be a second copy of the
+ * server's registry that goes stale with every new kind.
+ */
 function httpsLink(v: unknown): string | null {
   if (typeof v !== 'string' || v.length > 512 || CONTROL.test(v)) return null;
   try {
@@ -233,14 +252,14 @@ function decodeField(v: unknown, kind: string): ChannelFieldSpec | null {
     rules.push({ type: 'length', ...(minLength !== undefined ? { min: minLength } : {}), ...(maxLength !== undefined ? { max: maxLength } : {}) });
   }
   if (v['visibleAscii'] === true) rules.push({ type: 'visibleAscii' });
-  const pattern = decodePattern(v['pattern']);
+  const pattern = parseSafePattern(v['pattern']);
   if (pattern) {
     rules.push({ type: 'pattern', pattern, hintKey: patternHintKey(kind, name) });
   }
 
-  const placeholder = v['placeholder'] === undefined ? null : text(v['placeholder'], 200);
+  const placeholder = v['placeholder'] === undefined ? null : displayText(v['placeholder'], 200);
   // a default exists for a plain field only: a secret that carried one is read without it
-  const defaultValue = secret || v['defaultValue'] === undefined ? null : text(v['defaultValue'], 2048);
+  const defaultValue = secret || v['defaultValue'] === undefined ? null : displayText(v['defaultValue'], 2048);
 
   return {
     name,
@@ -256,20 +275,10 @@ function decodeField(v: unknown, kind: string): ChannelFieldSpec | null {
   };
 }
 
-/** The server's shape expressions are anchored ECMAScript-compatible hints; one this browser cannot build is skipped. */
-function decodePattern(v: unknown): RegExp | null {
-  if (typeof v !== 'string' || v.length === 0 || v.length > 512) return null;
-  try {
-    return new RegExp(v);
-  } catch {
-    return null;
-  }
-}
-
 function decodeKind(v: unknown): ChannelKindSpec | null {
   if (!isObject(v)) return null;
   const kind = v['kind'];
-  const label = text(v['label'], 64);
+  const label = displayText(v['label'], 64);
   if (typeof kind !== 'string' || !NAME.test(kind) || label === null || !Array.isArray(v['fields'])) return null;
   // a kind with more fields than a form can show is not a kind of this server; bounded before the loop (QA-3)
   if (v['fields'].length > MAX_FIELDS_PER_KIND) return null;
@@ -402,7 +411,8 @@ function checkRule(rule: FieldRule, value: string): FieldIssue | null {
       // the server's test is `Url::query().is_some() || fragment().is_some()`: an empty `?` or `#` counts, so the raw text is read
       return /[?#]/.test(value) ? { key: 'channels.rule.noQueryFragment' } : null;
     case 'pattern':
-      return rule.pattern.test(value) ? null : { key: rule.hintKey };
+      // a screened expression (channel-pattern.ts), run on a bounded value, with a time breaker (QA-2)
+      return patternMatches(rule.pattern, value) ? null : { key: rule.hintKey };
   }
 }
 
