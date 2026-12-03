@@ -81,6 +81,6 @@ describe('catalog decoder: format and bidi characters (VEZHA-208 S7c-3 QA)', () 
   });
 
   it('INFORMATIONAL: a line separator (U+2028) in a label is kept as sent', () => {
-    expect(decodeChannelCatalog(oneKind({}, { label: 'a b' }))!.kinds[0].label).toBe('a b');
+    expect(decodeChannelCatalog(oneKind({}, { label: 'a' + String.fromCodePoint(0x2028) + 'b' }))!.kinds[0].label).toBe('a' + String.fromCodePoint(0x2028) + 'b');
   });
 });
