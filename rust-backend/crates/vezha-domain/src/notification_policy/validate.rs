@@ -1,6 +1,6 @@
 //! What a stored policy may hold (VEZHA-208 S9b, the S9a handover 7.4): the engine tolerates every one of these
-//! deterministically, a product should refuse them. [`validate_policy`] lists EVERY issue of a policy, in a fixed order,
-//! so a caller can show them all at once; an empty list means the policy may be stored.
+//! deterministically, a product should refuse them. [`validate_policy`] lists EVERY issue of a policy, in a fixed
+//! order, so a caller can show them all at once; an empty list means the policy may be stored.
 use super::flap::{FlapConfig, MAX_HISTORY};
 use super::routing::{Grouping, LabelMatcher, Repeat, Route, Scope};
 use super::silence::{DAY_SECS, MAX_UTC_OFFSET_SECS, Recurrence, Silence, WEEK_SECS, WeeklyWindow};

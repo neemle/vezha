@@ -211,13 +211,30 @@ fn the_wake_up_of_a_held_clear_is_the_end_of_its_silence_and_never_a_never() {
     assert_eq!(held_clear_wakeup(&sim.policy, held, 100), None);
 }
 
+/// The earliest wake-up of the rows of the simulation, each asked on its own.
+fn earliest_of_the_rows(sim: &Sim, now: Secs) -> Option<Secs> {
+    let (policy, state) = (&sim.policy, &sim.state);
+    let alerts = state
+        .alerts
+        .values()
+        .filter_map(|alert| alert_wakeup(policy, state, alert, now));
+    let groups = state.groups.values().filter_map(group_wakeup);
+    let clears = state
+        .held_clears
+        .values()
+        .filter_map(|held| held_clear_wakeup(policy, held, now));
+    alerts
+        .chain(groups)
+        .chain(clears)
+        .filter(|at| *at > now)
+        .min()
+}
+
 #[test]
 fn the_row_wake_ups_agree_with_the_wake_up_of_the_whole_state() {
-    let mut policy = PolicySet::routed(vec![{
-        let mut r = route(1, vec![ch(1)]);
-        r.steps = vec![step(120, vec![ch(2)])];
-        r
-    }]);
+    let mut route = route(1, vec![ch(1)]);
+    route.steps = vec![step(120, vec![ch(2)])];
+    let mut policy = PolicySet::routed(vec![route]);
     policy.silences.push(silence(7, 500, 900));
     let mut sim = Sim::new(policy);
     sim.breach(0, &key(10, "a"), Severity::Warning);
@@ -225,24 +242,7 @@ fn the_row_wake_ups_agree_with_the_wake_up_of_the_whole_state() {
     sim.breach(20, &key(12, "c"), Severity::Warning);
     sim.clear(600, &key(12, "c"));
     for now in [30, 130, 499, 600] {
-        let per_row: Vec<Secs> = sim
-            .state
-            .alerts
-            .values()
-            .filter_map(|alert| alert_wakeup(&sim.policy, &sim.state, alert, now))
-            .chain(sim.state.groups.values().filter_map(group_wakeup))
-            .chain(
-                sim.state
-                    .held_clears
-                    .values()
-                    .filter_map(|held| held_clear_wakeup(&sim.policy, held, now)),
-            )
-            .filter(|at| *at > now)
-            .collect();
-        assert_eq!(
-            per_row.iter().copied().min(),
-            next_wakeup(&sim.policy, &sim.state, now),
-            "at {now}"
-        );
+        let whole = next_wakeup(&sim.policy, &sim.state, now);
+        assert_eq!(earliest_of_the_rows(&sim, now), whole, "at {now}");
     }
 }
