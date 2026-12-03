@@ -789,6 +789,9 @@ mod files {
 
     fn write(dir: &std::path::Path, name: &str, bytes: &[u8], mode: u32) -> String {
         let p = dir.join(name);
+        // a file left by the earlier call has a mode without the owner's write bit (0o400): only root may
+        // write over it, so a non-root run (the hosted runner) takes it away first
+        let _ = std::fs::remove_file(&p);
         std::fs::write(&p, bytes).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         p.to_string_lossy().to_string()
