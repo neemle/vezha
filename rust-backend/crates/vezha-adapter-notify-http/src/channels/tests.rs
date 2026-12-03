@@ -1575,3 +1575,101 @@ fn every_field_name_a_channel_file_reads_is_declared_and_every_declared_name_is_
         );
     }
 }
+
+/// The `defaultValue` a kind declares for a plain field in the catalog (VEZHA-208 S7d-1 QA, F-7).
+fn declared_default<S: Spec>(spec: &S, field: &str) -> String {
+    spec.describe()
+        .fields
+        .iter()
+        .find(|f| f.name == field)
+        .and_then(|f| f.default_value)
+        .unwrap_or_else(|| panic!("`{field}` declares no default"))
+        .to_string()
+}
+
+/// QA (S7d-1, F-7): the catalog's `defaultValue` of a plain field is what the server USES when the field is left out. The first round
+/// proved only that each default is a value the validation takes (`vezha` and `Vezha` both are: a plant that changed the catalog's PagerDuty
+/// default survived), while the page shows the default as what a blank field means. A field left out and the same field set to its declared
+/// default build the SAME request, and the request holds the default where the field goes. The kinds with a default are exactly three; a
+/// fourth must be added here.
+#[test]
+fn a_plain_field_left_out_builds_the_request_the_catalog_declares_as_its_default() {
+    let message = sample_message(Severity::Critical);
+    // the kinds that declare a default, from the registry: no other
+    let clock = Arc::new(ManualClock::at_unix(NOW));
+    let client = Arc::new(crate::client::HttpClient::new(HttpPolicy::strict()));
+    let mut with_default: Vec<(String, String)> =
+        all_channels_at(client, clock, &Endpoints::production())
+            .iter()
+            .flat_map(|c| {
+                c.spec()
+                    .fields
+                    .iter()
+                    .filter(|f| f.default_value.is_some())
+                    .map(|f| (c.kind().to_string(), f.name.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    with_default.sort();
+    assert_eq!(
+        with_default,
+        [
+            ("ntfy".to_string(), "server".to_string()),
+            ("opsgenie".to_string(), "region".to_string()),
+            ("pagerduty".to_string(), "source".to_string()),
+        ],
+        "a kind that declares a default must be added to this test"
+    );
+
+    // PagerDuty: the `source` of the event
+    let left_out = cfg(&[("routing_key", KEY32)]);
+    let default = declared_default(&pd(), "source");
+    let set = cfg(&[("routing_key", KEY32), ("source", &default)]);
+    let request = build(&pd(), &left_out, &message);
+    assert_eq!(request, build(&pd(), &set, &message), "pagerduty source");
+    assert_eq!(json_of(&request)["payload"]["source"], default.as_str());
+
+    // Opsgenie: the `region` picks the host
+    let key = "11111111-2222-3333-4444-555555555555";
+    let default = declared_default(&og(), "region");
+    let request = build(&og(), &cfg(&[("api_key", key)]), &message);
+    assert_eq!(
+        request,
+        build(
+            &og(),
+            &cfg(&[("api_key", key), ("region", &default)]),
+            &message
+        ),
+        "opsgenie region"
+    );
+    assert_eq!(request.url.as_str(), "https://api.opsgenie.com/v2/alerts");
+    let other = if default == "us" { "eu" } else { "us" };
+    assert_ne!(
+        request.url,
+        build(
+            &og(),
+            &cfg(&[("api_key", key), ("region", other)]),
+            &message
+        )
+        .url,
+        "the other region is another host"
+    );
+
+    // ntfy: the `server` is the base of the URL
+    let default = declared_default(&Ntfy, "server");
+    let request = build(&Ntfy, &cfg(&[("topic", "t1")]), &message);
+    assert_eq!(
+        request,
+        build(
+            &Ntfy,
+            &cfg(&[("topic", "t1"), ("server", &default)]),
+            &message
+        ),
+        "ntfy server"
+    );
+    assert!(
+        default.starts_with("https://") && request.url.as_str().starts_with(&default),
+        "the URL {} starts with the declared default {default}",
+        request.url
+    );
+}
