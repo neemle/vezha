@@ -5,6 +5,7 @@ pub mod channels_db;
 pub mod fault;
 pub mod favorites_db;
 pub mod policy_db;
+pub mod qa_s9b;
 
 use std::time::Duration;
 
