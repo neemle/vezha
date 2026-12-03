@@ -11,12 +11,12 @@ import { catalogWire } from '../../features/notification-channels/testing/channe
  * Planted failures: drop the strip on the label (the label case), on the placeholder or default (their cases); strip an
  * option instead of refusing it (the option case); leave one of the characters out of the class (the sweep).
  */
-const RLO = '‮';
+const RLO = '\u202e';
 const BIDI_SAMPLE = [
-  '؜', '​', '‌', '‍', '‎', '‏',
-  '‪', '‫', '‬', '‭', '‮',
-  '⁠', '⁡', '⁢', '⁣', '⁤',
-  '⁦', '⁧', '⁨', '⁩', '﻿',
+  '\u061c', '\u200b', '\u200c', '\u200d', '\u200e', '\u200f',
+  '\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+  '\u2060', '\u2061', '\u2062', '\u2063', '\u2064',
+  '\u2066', '\u2067', '\u2068', '\u2069', '\ufeff',
 ];
 
 const field = (over: Partial<ChannelFieldWire> & { name: string }): ChannelFieldWire => ({ secret: false, required: false, input: 'text', ...over });
@@ -45,7 +45,7 @@ describe('bidi controls in the catalog text (S7c-3, N-2)', () => {
   });
 
   it('a label that is nothing but such characters is no label: the kind is not offered', () => {
-    const cat = decode(kind('only', [field({ name: 'url' })], { label: `${RLO}​` }), [kind('ok', [field({ name: 'url' })])])!;
+    const cat = decode(kind('only', [field({ name: 'url' })], { label: `${RLO}\u200b` }), [kind('ok', [field({ name: 'url' })])])!;
     expect(cat.kinds.map((k) => k.kind)).toEqual(['ok']);
   });
 

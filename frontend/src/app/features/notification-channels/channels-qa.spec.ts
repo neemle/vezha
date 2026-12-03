@@ -199,14 +199,14 @@ describe('NotificationChannelsComponent: QA attacks (VEZHA-208 S7c-2)', () => {
     });
 
     it('the confirm text is safe: a hostile kind id is plain text, escaped, with no markup and no control or bidi characters', async () => {
-      const hostile = { ...apiChannel('slack', { id: 'c-x', displayName: 'X', createdBy: ME }), kind: '<img src=x onerror=alert(1)>‮\u0007' } as ClusterChannel;
+      const hostile = { ...apiChannel('slack', { id: 'c-x', displayName: 'X', createdBy: ME }), kind: '<img src=x onerror=alert(1)>\u202e\u0007' } as ClusterChannel;
       await boot([hostile]);
       component.requestTest(hostile);
       expect(modalConfirm).toHaveBeenCalledTimes(1);
       const { nzContent, nzTitle } = confirmConfig();
       expect(nzContent).not.toMatch(/<img/i);
       expect(nzContent).toContain('&lt;img');
-      expect(nzContent).not.toMatch(/[‮\u0007]/);
+      expect(nzContent).not.toMatch(/[\u202e\u0007]/);
       expect(nzTitle).not.toMatch(/[<&]/);
     });
 
@@ -272,6 +272,17 @@ describe('NotificationChannelsComponent: QA attacks (VEZHA-208 S7c-2)', () => {
       component.loadCatalog();
       open(CATALOG_URL).forEach((r) => r.flush(catalogWire()));
       await settle();
+      expect(component.cipherNotice()).toBe(false);
+    });
+
+    it('Refresh clears a notice that BOTH the catalog and an earlier 503 raised when the catalog now says available', async () => {
+      await boot([slack], unavailable());
+      component.cipherMissing.set(true);
+      component.loadChannels();
+      http.expectOne(BASE).flush(listed([slack]));
+      open(CATALOG_URL).forEach((r) => r.flush(catalogWire()));
+      await settle();
+      expect(component.cipherMissing()).toBe(false);
       expect(component.cipherNotice()).toBe(false);
     });
 

@@ -158,7 +158,7 @@ describe('QA: wrong types and shapes inside an otherwise valid answer', () => {
       kind('Bad', [field({ name: 'url' })]), kind('a b', [field({ name: 'url' })]), kind('', [field({ name: 'url' })]),
       kind('a'.repeat(65), [field({ name: 'url' })]), kind('x', [field({ name: 'url' })], { label: '' }),
       kind('x', [field({ name: 'url' })], { label: 'x'.repeat(65) }), kind('x', [field({ name: 'url' })], { label: 'a\nb' }),
-      kind('x', [field({ name: 'url' })], { label: 'a‮b' as string }) /* bidi override is not a C0/C1 control: see below */,
+      kind('x', [field({ name: 'url' })], { label: 'a\u202eb' as string }) /* bidi override is not a C0/C1 control: see below */,
       kind('x', []), { ...kind('x', []), fields: 'url' }, { ...kind('x', []), fields: {} }, { kind: 'x', label: 'X' },
     ];
     const cat = decodeChannelCatalog(withKinds([...(dropped as ChannelKindWire[]), good]))!;

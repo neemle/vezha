@@ -118,9 +118,9 @@ function quantifier(cur: Cursor): boolean {
   } else {
     return true;
   }
-  // a lazy `?`, a stacked quantifier (`a+*`, `a{2}{3}`): refused
-  const next = cur.s[cur.i];
-  return next !== '*' && next !== '+' && next !== '?' && next !== '{';
+  // a lazy `?` or a stacked quantifier (`a+*`, `a{2}{3}`) is not looked for here: the next round of `sequence` reads that
+  // character, finds a quantifier character with no atom before it (they are all in SPECIAL) and refuses the pattern
+  return true;
 }
 
 /** One sequence; inside the group it stops at `|` or `)` (not consumed). */
@@ -130,10 +130,11 @@ function sequence(cur: Cursor, inGroup: boolean): boolean {
     const c = cur.s[cur.i];
     if (inGroup && (c === '|' || c === ')')) break;
     if (c === '(') {
-      if (inGroup || cur.groups > 0) return false;
+      // ONE group, never nested: a second `(` inside the group sees `groups` already at 1
+      if (cur.groups > 0) return false;
       cur.groups += 1;
       cur.i += 1;
-      if (cur.s[cur.i] === '?') return false; // (?:  (?=  (?<  ...
+      // `(?:`, `(?=`, `(?<` need no check of their own: the `?` is the first character of the group's sequence and is in SPECIAL
       let alternatives = 1;
       while (true) {
         if (!sequence(cur, true)) return false;
@@ -149,8 +150,7 @@ function sequence(cur: Cursor, inGroup: boolean): boolean {
           return false;
         }
       }
-      const next = cur.s[cur.i];
-      if (next === '*' || next === '+' || next === '?' || next === '{') return false; // a quantified group nests
+      // a quantifier after the group (`(a+)+`, `(a|b)*`) is not looked for here either: it is read next, with no atom before it, and refused
     } else if (c === '[') {
       if (!charClass(cur) || !quantifier(cur)) return false;
     } else if (c === '\\') {

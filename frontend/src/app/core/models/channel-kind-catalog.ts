@@ -134,8 +134,8 @@ const HOST = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
  * after it (S7c-2 QA N-2). A DISPLAY text has them stripped; a text that is compared or sent (an option, a host, a
  * path prefix, a name) is refused when it holds one.
  */
-const BIDI = /[؜​-‏‪-‮⁠-⁤⁦-⁩﻿]/g;
-const CONTROL = /[\u0000-\u001f\u007f-\u009f؜​-‏‪-‮⁠-⁤⁦-⁩﻿]/;
+const BIDI = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
 const INPUTS: readonly FieldInput[] = ['text', 'url', 'password', 'textarea', 'select'];
 /** The server has 14 kinds of at most 8 fields; a document past these is not this server's catalog (QA-3). */
 const MAX_KINDS = 256;

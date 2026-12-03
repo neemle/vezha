@@ -40,6 +40,7 @@ const FEATURE_DIR = `${APP}/features/notification-channels`;
 const EXTRA_SOURCES = [
   `${APP}/core/models/channel-kind-catalog.ts`,
   `${APP}/core/models/channel-kind-presentation.ts`,
+  `${APP}/core/models/channel-pattern.ts`,
   `${APP}/core/models/notification-channel.model.ts`,
   `${APP}/core/utils/channel-errors.ts`,
   `${APP}/core/utils/channel-form.ts`,
@@ -313,5 +314,63 @@ describe('cluster notification channel sources (rule 903, no sinks, links, icons
       // the page's fallback icon for a kind it does not know
       expect(registered('notification')).toBe(true);
     });
+  });
+});
+
+/**
+ * VEZHA-208 S7c-3: no RAW bidirectional or zero-width character in the sources of the feature. A raw right-to-left
+ * override in a string, a regular expression or a comment is invisible in an editor and in a review and reorders what is
+ * drawn around it ("Trojan source"); the specs that need one write it as an escape (a backslash, `u`, four hex digits).
+ * The first version of this slice had them raw: the tool that wrote the files had decoded the escapes.
+ *
+ * Planted failures: put one raw U+202E, U+200B or U+2066 into any file of the feature, of `core/models/channel-*`, of
+ * `core/utils/channel-*` or of the channel client (the scan names the file and the line); a byte order mark at the start
+ * of a file is allowed (one file has it).
+ */
+describe('no raw bidi or zero-width character in the channel sources (S7c-3)', () => {
+  /** ALM; the zero-width characters and the LRM / RLM marks; the embeddings and overrides; word joiner and invisible operators; the isolates; the BOM. */
+  const RANGES: [number, number][] = [[0x61c, 0x61c], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x2069], [0xfeff, 0xfeff]];
+  const isInvisible = (code: number): boolean => RANGES.some(([a, b]) => code >= a && code <= b);
+
+  /** The 1-based lines of `text` that hold one (a BOM as the very first character does not count). */
+  function rawLines(text: string): number[] {
+    const lines: number[] = [];
+    let line = 1;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 10) line += 1;
+      else if (isInvisible(code) && !(i === 0 && code === 0xfeff) && lines[lines.length - 1] !== line) lines.push(line);
+    }
+    return lines;
+  }
+
+  it('the scan finds each kind of character where it is, and ignores a leading byte order mark and plain text', () => {
+    const at = (code: number): string => `a\nb${String.fromCharCode(code)}c\nd`;
+    for (const code of [0x61c, 0x200b, 0x200e, 0x202a, 0x202e, 0x2060, 0x2066, 0x2069, 0xfeff]) {
+      expect(rawLines(at(code)), code.toString(16)).toEqual([2]);
+    }
+    expect(rawLines(`${String.fromCharCode(0xfeff)}/** x */\nconst a = 1;`)).toEqual([]);
+    expect(rawLines(`x${String.fromCharCode(0xfeff)}`)).toEqual([1]);
+    expect(rawLines('plain text, an em dash — and an ellipsis … are fine')).toEqual([]);
+    expect(rawLines('a\n\nb')).toEqual([]);
+  });
+
+  it('no file of the feature, of the channel models, utils and client holds one', async () => {
+    const fs = await loadFs();
+    const root = cwd();
+    const walk = (dir: string): string[] =>
+      fs.readdirSync(`${root}/${dir}`, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(`${dir}/${e.name}`) : [`${dir}/${e.name}`]));
+    const files = [
+      ...walk(FEATURE_DIR),
+      ...fs.readdirSync(`${root}/${APP}/core/models`, { withFileTypes: true }).map((e) => `${APP}/core/models/${e.name}`).filter((f) => /\/channel-[^/]*\.ts$/.test(f)),
+      ...fs.readdirSync(`${root}/${APP}/core/utils`, { withFileTypes: true }).map((e) => `${APP}/core/utils/${e.name}`).filter((f) => /\/channel-[^/]*\.ts$/.test(f)),
+      ...fs.readdirSync(`${root}/${APP}/core/api`, { withFileTypes: true }).map((e) => `${APP}/core/api/${e.name}`).filter((f) => /\/cluster-channel\.[^/]*\.ts$/.test(f)),
+    ];
+    expect(files.length).toBeGreaterThan(30); // the scan did walk the feature (37 at the time of writing)
+    const found: string[] = [];
+    for (const file of files) {
+      for (const line of rawLines(fs.readFileSync(`${root}/${file}`, 'utf8'))) found.push(`${file}:${line}`);
+    }
+    expect(found, 'a raw bidi or zero-width character: write it as an escape').toEqual([]);
   });
 });

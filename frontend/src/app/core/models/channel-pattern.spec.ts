@@ -129,8 +129,13 @@ describe('the safe pattern grammar (QA-2)', () => {
       ['^a$b$', 'an anchor in the middle'],
       // anchors
       ['a$', 'no start anchor'],
+      ['abc$', 'no start anchor (a longer body, so the anchors cannot be mistaken for the ends)'],
+      ['xabc$', 'no start anchor'],
       ['^a', 'no end anchor'],
+      ['^abc', 'no end anchor (a longer body)'],
+      ['^abcx', 'no end anchor'],
       ['abc', 'no anchors'],
+      ['abcde', 'no anchors (a longer body)'],
       ['^$', 'nothing between the anchors'],
       ['', 'empty'],
       ['^', 'only a caret'],

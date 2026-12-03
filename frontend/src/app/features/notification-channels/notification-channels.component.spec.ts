@@ -682,14 +682,14 @@ describe('NotificationChannelsComponent (VEZHA-208 S7c)', () => {
     });
 
     it('the name sits in a bidi isolate, so a right-to-left override in it cannot reorder the rest of the question (S7c QA)', async () => {
-      const spoof = apiChannel('slack', { id: 'c-rlo', displayName: 'evil‮ txt.exe' });
+      const spoof = apiChannel('slack', { id: 'c-rlo', displayName: 'evil\u202e txt.exe' });
       await boot(OWNER, [spoof]);
       (inRow('c-rlo', 'channel-delete') as HTMLButtonElement).click();
       const html = String(confirmOptions().nzContent);
       expect(html).toContain('<bdi>');
       expect(html).toContain('</bdi>');
-      expect(html.indexOf('<bdi>')).toBeLessThan(html.indexOf('‮'));
-      expect(html.indexOf('‮')).toBeLessThan(html.indexOf('</bdi>'));
+      expect(html.indexOf('<bdi>')).toBeLessThan(html.indexOf('\u202e'));
+      expect(html.indexOf('\u202e')).toBeLessThan(html.indexOf('</bdi>'));
     });
   });
 
