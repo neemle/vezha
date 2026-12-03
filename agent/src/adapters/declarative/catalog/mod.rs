@@ -43,6 +43,10 @@ pub const BUILTIN: &[(&str, &str)] = builtin![
     "prometheus",
     "rabbitmq",
     "redis",
+    "snmp_host_resources",
+    "snmp_if_mib",
+    "snmp_system",
+    "snmp_ucd_snmp",
     "traefik",
 ];
 

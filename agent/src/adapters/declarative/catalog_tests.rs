@@ -520,13 +520,13 @@ traefik_config_last_reload_success 1.7e+09
 const PROBES: [&str; 4] = ["probe_dns", "probe_http", "probe_tcp", "probe_tls"];
 
 #[test]
-fn the_catalog_lists_eighteen_definitions_each_named_after_its_file_and_each_valid() {
+fn the_catalog_lists_twenty_two_definitions_each_named_after_its_file_and_each_valid() {
     let (defs, bad) = catalog::definitions();
     assert!(bad.is_empty(), "{bad:?}");
-    assert_eq!(defs.len(), 18);
-    assert_eq!(BUILTIN.len(), 18);
+    assert_eq!(defs.len(), 22);
+    assert_eq!(BUILTIN.len(), 22);
     let ids: BTreeSet<&str> = BUILTIN.iter().map(|(i, _)| *i).collect();
-    assert_eq!(ids.len(), 18, "no id twice");
+    assert_eq!(ids.len(), 22, "no id twice");
     for (id, _) in BUILTIN {
         let d = definition(id);
         assert_eq!(d.id, *id);
@@ -650,7 +650,12 @@ fn every_definition_offers_a_chart_or_an_alert_and_every_alert_names_its_metric(
 
 #[test]
 fn every_definition_has_a_fixture_and_the_fixtures_name_only_definitions() {
-    let fixtures: BTreeSet<&str> = FIXTURES.iter().map(|f| f.id).chain(PROBES).collect();
+    let fixtures: BTreeSet<&str> = FIXTURES
+        .iter()
+        .map(|f| f.id)
+        .chain(PROBES)
+        .chain(super::snmp::profile_tests::PROFILES)
+        .collect();
     let ids: BTreeSet<&str> = BUILTIN.iter().map(|(i, _)| *i).collect();
     assert_eq!(
         fixtures, ids,
@@ -875,7 +880,7 @@ fn the_whole_catalog_is_known_and_disabled_with_no_table_of_the_operator() {
         loaded.discovery.is_none(),
         "no discovery without a [discovery] table"
     );
-    assert_eq!(loaded.origins.len(), 18);
+    assert_eq!(loaded.origins.len(), 22);
     assert!(loaded.origins.values().all(|o| *o == Origin::Builtin));
     assert_eq!(
         loaded.parsed, 0,
@@ -897,7 +902,7 @@ fn the_whole_catalog_is_known_and_disabled_with_no_table_of_the_operator() {
     // the discovery reads the hints of every definition: it parses the rest
     store.put("agent.toml", "[discovery]\nenabled = false\n");
     let loaded = loader::load(&store);
-    assert_eq!(loaded.parsed, 18);
+    assert_eq!(loaded.parsed, 22);
     assert!(loaded.discovery.is_some() && loaded.rejected.is_empty());
 }
 
@@ -967,7 +972,7 @@ fn s3_probe_footprint() {
     };
     let text_bytes: usize = BUILTIN.iter().map(|(_, t)| t.len()).sum();
     // two configurations: the default agent (no table: the catalog is not parsed) and one with a [discovery]
-    // table (all 18 definitions are parsed for their hints). Three phases of growing length each: a leak shows
+    // table (all 22 definitions are parsed for their hints). Three phases of growing length each: a leak shows
     // as an RSS that keeps growing with the number of loads, a heap high-water mark as one that stops.
     for (label, agent_toml) in [
         (
@@ -987,7 +992,7 @@ fn s3_probe_footprint() {
             let started = Instant::now();
             for _ in 0..runs {
                 let loaded = loader::load(&store);
-                assert_eq!(loaded.origins.len(), 18);
+                assert_eq!(loaded.origins.len(), 22);
             }
             done += runs;
             let per_load = started.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
@@ -1024,7 +1029,7 @@ fn s3_probe_footprint() {
 #[test]
 fn the_descriptors_list_every_metric_with_its_unit_kind_labels_and_hints() {
     let entries = descriptors::builtin_entries();
-    assert_eq!(entries.len(), 18);
+    assert_eq!(entries.len(), 22);
     let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     let mut sorted = ids.clone();
     sorted.sort_unstable();
@@ -1069,7 +1074,7 @@ fn the_descriptor_export_is_json_a_catalog_can_be_fed_from() {
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(value["descriptor_format"], 1);
     let defs = value["definitions"].as_array().unwrap();
-    assert_eq!(defs.len(), 18);
+    assert_eq!(defs.len(), 22);
     let nginx = defs.iter().find(|d| d["id"] == "nginx").unwrap();
     assert_eq!(nginx["source"], "openmetrics");
     assert_eq!(nginx["interval_secs"], 10);
@@ -1117,7 +1122,7 @@ fn the_discovery_hints_of_the_catalog_are_consistent() {
         .count();
     assert_eq!(
         with_hints, 13,
-        "13 of the 18 have something to look for on a host"
+        "13 of the 22 have something to look for on a host"
     );
     let _ = Arc::new(0); // (keeps the import list honest when a test above is removed)
 }

@@ -33,6 +33,7 @@ use serde::Deserialize;
 use super::definition::{
     Definition, SourceDef, MAX_INTERVAL_SECS, MAX_SERIES_BUDGET, MAX_TIMEOUT_SECS,
 };
+use super::snmp::SnmpBinding;
 
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MIN_MAX_RESPONSE_BYTES: usize = 1024;
@@ -74,6 +75,10 @@ pub struct Binding {
     /// `statsd`: the most distinct series the listener keeps.
     #[serde(default)]
     pub max_series: Option<usize>,
+    /// `snmp` (S4b): the community file and the minimum interval per target; `target` is the device's IP
+    /// address (and port).
+    #[serde(default)]
+    pub snmp: Option<SnmpBinding>,
 }
 
 /// Credentials by reference: the path of a file that holds the secret (read at every run, so a
@@ -181,10 +186,14 @@ fn check_applicable_keys(source: &SourceDef, b: &Binding) -> Result<(), String> 
         SourceDef::LogParse {} => "log_parse",
         SourceDef::FileParse { .. } => "file_parse",
         SourceDef::Probe { .. } => "probe",
+        SourceDef::Snmp { .. } => "snmp",
     };
     let mut misplaced = Vec::new();
-    if b.target.is_some() && kind != "scrape" {
+    if b.target.is_some() && !matches!(kind, "scrape" | "snmp") {
         misplaced.push("target");
+    }
+    if b.snmp.is_some() && kind != "snmp" {
+        misplaced.push("snmp");
     }
     if !b.targets.is_empty() && kind != "probe" {
         misplaced.push("targets");

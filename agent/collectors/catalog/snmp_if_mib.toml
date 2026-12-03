@@ -1,0 +1,140 @@
+# Built-in catalog definition (VEZHA-208 S4b): network interfaces over SNMP v2c, from the IF-MIB.
+#
+# Source (public documentation): RFC 2863, "The Interfaces Group MIB" (the IF-MIB module in section 6):
+#   https://www.rfc-editor.org/rfc/rfc2863
+#   ifTable  1.3.6.1.2.1.2.2     (ifEntry 1.3.6.1.2.1.2.2.1; columns: ifAdminStatus 7, ifOperStatus 8,
+#                                 ifInDiscards 13, ifInErrors 14, ifOutDiscards 19, ifOutErrors 20)
+#   ifXTable 1.3.6.1.2.1.31.1.1  (ifXEntry 1.3.6.1.2.1.31.1.1.1; columns: ifName 1, ifHCInOctets 6,
+#                                 ifHCInUcastPkts 7, ifHCOutOctets 10, ifHCOutUcastPkts 11, ifHighSpeed 15)
+#   ifOperStatus / ifAdminStatus enumerations: up(1), down(2), testing(3), ... (RFC 2863 section 6)
+# The 64-bit counters (ifHC*, Counter64) are read for octets and unicast packets because a 32-bit counter of a
+# fast interface wraps in seconds (RFC 2863 section 3.1.6 says why ifXTable exists); errors and discards are
+# the 32-bit counters of ifTable (the MIB has no 64-bit form of them). A device without ifXTable gives the
+# rows of the other columns and no traffic series.
+#
+# DATA ONLY: the device's address and the community string are the operator's [collectors.<id>] table
+# (`definition = "snmp_if_mib"`, `target = ".."`, `snmp = { community_file = ".." }`), never this file.
+
+schema = 1
+id = "snmp_if_mib"
+name = "Network interfaces (SNMP, IF-MIB)"
+category = "network"
+interval_secs = 30
+timeout_secs = 10
+series_budget = 1500
+
+[source]
+kind = "snmp"
+max_repetitions = 10
+max_varbinds = 2000
+max_rows = 100
+
+[source.tables.interfaces]
+index_label = "ifindex"
+name_oid = "1.3.6.1.2.1.31.1.1.1.1"
+name_label = "ifname"
+
+[metrics.if_in_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "col interfaces 1.3.6.1.2.1.31.1.1.1.6"
+description = "ifHCInOctets: octets received, per second."
+
+[metrics.if_out_bytes_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "col interfaces 1.3.6.1.2.1.31.1.1.1.10"
+description = "ifHCOutOctets: octets sent, per second."
+
+[metrics.if_in_packets_per_s]
+unit = "packets/s"
+kind = "rate"
+expr = "col interfaces 1.3.6.1.2.1.31.1.1.1.7"
+description = "ifHCInUcastPkts: unicast packets received, per second."
+
+[metrics.if_out_packets_per_s]
+unit = "packets/s"
+kind = "rate"
+expr = "col interfaces 1.3.6.1.2.1.31.1.1.1.11"
+description = "ifHCOutUcastPkts: unicast packets sent, per second."
+
+[metrics.if_in_errors_per_s]
+unit = "errors/s"
+kind = "rate"
+expr = "col interfaces 1.3.6.1.2.1.2.2.1.14"
+description = "ifInErrors: inbound packets with errors, per second."
+
+[metrics.if_out_errors_per_s]
+unit = "errors/s"
+kind = "rate"
+expr = "col interfaces 1.3.6.1.2.1.2.2.1.20"
+description = "ifOutErrors: outbound packets that could not be sent for an error, per second."
+
+[metrics.if_in_discards_per_s]
+unit = "packets/s"
+kind = "rate"
+expr = "col interfaces 1.3.6.1.2.1.2.2.1.13"
+description = "ifInDiscards: inbound packets dropped with no error."
+
+[metrics.if_out_discards_per_s]
+unit = "packets/s"
+kind = "rate"
+expr = "col interfaces 1.3.6.1.2.1.2.2.1.19"
+description = "ifOutDiscards: outbound packets dropped with no error."
+
+[metrics.if_oper_status]
+unit = "state"
+expr = "col interfaces 1.3.6.1.2.1.2.2.1.8"
+description = "ifOperStatus as the MIB numbers it: 1 up, 2 down, 3 testing, 4 unknown, 5 dormant, 6 notPresent, 7 lowerLayerDown."
+
+[metrics.if_up]
+unit = "boolean"
+expr = "col interfaces 1.3.6.1.2.1.2.2.1.8 map 1=1,*=0"
+description = "1 when ifOperStatus is up, 0 for any other state."
+
+[metrics.if_admin_up]
+unit = "boolean"
+expr = "col interfaces 1.3.6.1.2.1.2.2.1.7 map 1=1,*=0"
+description = "1 when ifAdminStatus is up (0: switched off on purpose)."
+
+[metrics.if_speed_bits_per_s]
+unit = "bit/s"
+expr = "col interfaces 1.3.6.1.2.1.31.1.1.1.15 scale 1000000"
+description = "ifHighSpeed (megabits per second) in bits per second."
+
+[[hints.charts]]
+id = "traffic"
+title = "Interface traffic"
+metrics = ["if_in_bytes_per_s", "if_out_bytes_per_s"]
+unit = "bytes/s"
+style = "area"
+
+[[hints.charts]]
+id = "packets"
+title = "Interface packets"
+metrics = ["if_in_packets_per_s", "if_out_packets_per_s"]
+unit = "packets/s"
+
+[[hints.charts]]
+id = "errors"
+title = "Interface errors and discards"
+metrics = ["if_in_errors_per_s", "if_out_errors_per_s", "if_in_discards_per_s", "if_out_discards_per_s"]
+unit = "packets/s"
+
+[[hints.alerts]]
+id = "interface_down"
+metric = "if_up"
+op = "lt"
+threshold = 1.0
+for_secs = 120
+severity = "warning"
+summary = "An interface is not up (an interface switched off on purpose is if_admin_up = 0: leave it out of the rule)."
+
+[[hints.alerts]]
+id = "interface_errors"
+metric = "if_in_errors_per_s"
+op = "gt"
+threshold = 1.0
+for_secs = 300
+severity = "warning"
+summary = "An interface receives packets with errors."

@@ -62,6 +62,7 @@ pub fn build(plan: &Plan) -> Result<Box<dyn Source>, String> {
         SourceDef::LogParse {} => Box::new(log_parse::LogSource::new(plan)?),
         SourceDef::FileParse { .. } => Box::new(file_parse::FileSource::new(plan)?),
         SourceDef::Probe { check } => Box::new(probe::ProbeSource::new(plan, *check)?),
+        SourceDef::Snmp { .. } => Box::new(super::snmp::source::SnmpSource::new(plan)?),
     })
 }
 

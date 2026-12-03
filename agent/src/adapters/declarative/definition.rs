@@ -47,6 +47,7 @@ use super::naming::{
 };
 use super::openmetrics::parse_selector;
 use super::pattern;
+use super::snmp;
 use super::sources::{file_parse, probe, statsd};
 use crate::ports::collector::Platforms;
 
@@ -145,6 +146,18 @@ pub enum SourceDef {
     },
     /// A check of targets named in the local configuration: TCP connect, HTTP GET, DNS, TLS expiry.
     Probe { check: ProbeCheck },
+    /// (S4b) SNMP v2c, read only (GET, GETNEXT, GETBULK): the shape of what to read (OIDs, tables, units, label
+    /// mappings) and the caps; the target and the community are the operator's (`snmp/config.rs`).
+    Snmp {
+        #[serde(default)]
+        max_repetitions: Option<u32>,
+        #[serde(default)]
+        max_varbinds: Option<u32>,
+        #[serde(default)]
+        max_rows: Option<u32>,
+        #[serde(default)]
+        tables: BTreeMap<String, snmp::SnmpTable>,
+    },
 }
 
 impl SourceDef {
@@ -156,6 +169,7 @@ impl SourceDef {
             SourceDef::LogParse {} => "log_parse",
             SourceDef::FileParse { .. } => "file_parse",
             SourceDef::Probe { .. } => "probe",
+            SourceDef::Snmp { .. } => "snmp",
         }
     }
 }
@@ -426,6 +440,7 @@ impl Definition {
         if let SourceDef::FileParse { path: Some(path) } = &self.source {
             file_parse::check_definition_path(path).map_err(DefinitionError)?;
         }
+        snmp::expr::validate_source(self).map_err(DefinitionError)?;
         self.validate_discovery()?;
         self.validate_hints()
     }
@@ -533,6 +548,9 @@ impl Definition {
                     return err("a probe metric is a gauge");
                 }
                 Ok(())
+            }
+            SourceDef::Snmp { tables, .. } => {
+                snmp::expr::validate_metric(m, tables).map_err(DefinitionError)
             }
         }
     }

@@ -44,6 +44,7 @@ pub mod net;
 pub mod openmetrics;
 pub mod pack;
 pub mod pattern;
+pub mod snmp;
 pub mod sources;
 
 pub use loader::register;
