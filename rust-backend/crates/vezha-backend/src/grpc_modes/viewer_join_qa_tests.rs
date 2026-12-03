@@ -474,7 +474,7 @@ async fn clients_cut_at_random_instants_leave_no_viewer_and_the_collector_off() 
         let features: Vec<OnDemandFeature> = OnDemandFeature::ALL
             .iter()
             .copied()
-            .filter(|_| next(&mut seed) % 2 == 0)
+            .filter(|_| next(&mut seed).is_multiple_of(2))
             .collect();
         let start = Duration::from_micros(next(&mut seed) % 3000);
         let patience = Duration::from_micros(next(&mut seed) % 4000);
@@ -493,7 +493,7 @@ async fn clients_cut_at_random_instants_leave_no_viewer_and_the_collector_off() 
             let _ = tokio::time::timeout(patience, work).await;
             drop(guard);
         });
-        if client % 4 == 0 {
+        if client.is_multiple_of(4) {
             // an abort: the whole task is dropped where it stands (inside a join, or holding)
             let after = Duration::from_micros(next(&mut seed) % 5000);
             let abort = handle.abort_handle();
