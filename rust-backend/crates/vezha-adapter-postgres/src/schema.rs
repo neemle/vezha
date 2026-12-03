@@ -133,6 +133,60 @@ diesel::table! {
 }
 
 diesel::table! {
+    /// The bookkeeping of a cluster's notification policy store (VEZHA-208 S9b): the stored policy (an envelope), the two versions
+    /// (the policy's, and the state's that every commit compares and bumps), the next full tick and the earliest wake-up of the
+    /// cluster's rows. Times are whole seconds since the epoch.
+    notification_policy_clusters (cluster_id) {
+        cluster_id -> Uuid,
+        policy_json -> Nullable<Jsonb>,
+        policy_version -> Int8,
+        state_version -> Int8,
+        full_tick_at -> Int8,
+        next_wakeup -> Nullable<Int8>,
+    }
+}
+
+diesel::table! {
+    /// The state rows of the policy engine: one row per alert, group, flap history, legacy incident list or held clear
+    /// (`family`), `row_key` the key of the engine's map, `body` an envelope, `wake_at` when the engine wants to look at it again.
+    notification_policy_rows (cluster_id, family, row_key) {
+        cluster_id -> Uuid,
+        family -> Text,
+        row_key -> Text,
+        body -> Jsonb,
+        wake_at -> Nullable<Int8>,
+    }
+}
+
+diesel::table! {
+    /// The outbox of the policy store: a notice to send, committed with the state that produced it. `state_version` and `ordinal`
+    /// name the commit and the place in it (unique), `identity` is what a receiver deduplicates on, `sent_at` is NULL while it waits.
+    notification_policy_outbox (id) {
+        id -> Int8,
+        cluster_id -> Uuid,
+        state_version -> Int8,
+        ordinal -> Int4,
+        identity -> Text,
+        notice -> Jsonb,
+        created_at -> Int8,
+        sent_at -> Nullable<Int8>,
+    }
+}
+
+diesel::table! {
+    /// The decision log of the policy store: what happened to an alert (opened, escalated, acknowledged, resolved) and why a notice
+    /// was held or dropped (`suppressed`).
+    notification_policy_log (id) {
+        id -> Int8,
+        cluster_id -> Uuid,
+        logged_at -> Int8,
+        word -> Text,
+        alert -> Text,
+        decision -> Jsonb,
+    }
+}
+
+diesel::table! {
     /// The process favourites of a cluster.
     process_favorites (id) {
         id -> Uuid,
@@ -151,5 +205,9 @@ diesel::allow_tables_to_appear_in_same_query!(
     clusters,
     notification_channels,
     notification_deliveries,
+    notification_policy_clusters,
+    notification_policy_log,
+    notification_policy_outbox,
+    notification_policy_rows,
     process_favorites
 );

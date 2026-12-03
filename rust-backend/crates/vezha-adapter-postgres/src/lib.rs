@@ -23,6 +23,8 @@ mod deliveries;
 pub mod error;
 pub mod favorites;
 pub mod gate;
+pub mod policy;
+mod policy_json;
 pub mod pool;
 pub mod repositories;
 pub mod schema;
@@ -38,6 +40,7 @@ pub use config::{
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits};
+pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use repositories::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories, PgRepositories};
 pub use tx::{TxOptions, set_config, set_local_timeouts};

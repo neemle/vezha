@@ -470,6 +470,16 @@ layer = "adapters"
 note = "PgChannels as the application's DeliveryLog port (VEZHA-208 S7b-1): the append-only log of the delivery attempts, bounds applied again at the boundary, the prune by age; no raw SQL"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/policy.rs"
+layer = "adapters"
+note = "PgNotificationPolicy: the application's NotificationPolicyRepo port on diesel (VEZHA-208 S9b): the policy of a cluster, the engine's state as one row per alert, the outbox and the decision log; a commit is one transaction with a compare-and-set on the cluster's state version, a slice is one read-only snapshot with the version read first; no raw SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/policy_json.rs"
+layer = "adapters"
+note = "the envelope of the policy tables' JSON values (VEZHA-208 S9b): version 1, a version this build does not know is an error; the encode and decode macros the repository uses (the crate has no serde dependency)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/clusters.rs"
 layer = "adapters"
 note = "PgClusterDirectory: the application's ClusterDirectory port on diesel (VEZHA-35 PG2a): the owner of a cluster, moved off the favourites repository; no raw SQL"
@@ -492,7 +502,7 @@ note = "PgRepositories: every repository of the crate on ONE pool, the only plac
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
 layer = "adapters"
-note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, notification_channels, notification_deliveries, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b, VEZHA-208 S7b-1)"
+note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, notification_channels, notification_deliveries, the four notification_policy_* tables, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b, VEZHA-208 S7b-1, S9b)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"

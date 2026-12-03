@@ -31,6 +31,7 @@ use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::favorites::PgProcessFavorites;
+use crate::policy::PgNotificationPolicy;
 use crate::pool::PgPool;
 
 /// The connections the notification pool needs: the channel writes and the delivery log (see [`PgNotificationRepositories`]). The sizes
@@ -52,6 +53,10 @@ pub const NOTIFICATION_POOL_MAX_SIZE: usize = 2;
 pub struct PgNotificationRepositories {
     /// The channel repository and the delivery log, on the notification pool.
     pub channels: PgChannels,
+    /// The notification policy store (VEZHA-208 S9b: the policy, the state of the alerts as rows, the outbox), on the same pool: its
+    /// writes wait for the same locks. Nothing calls it yet; when the evaluator is wired the pool's size is to be accounted again (a
+    /// commit per telemetry message that changes an alert).
+    pub policy: PgNotificationPolicy,
     pool: PgPool,
 }
 
@@ -65,6 +70,7 @@ impl PgNotificationRepositories {
     ) -> Self {
         Self {
             channels: PgChannels::new(pool.clone(), registry, cipher),
+            policy: PgNotificationPolicy::new(pool.clone()),
             pool,
         }
     }
