@@ -1311,7 +1311,7 @@
       "empty": "No deliveries recorded in this cluster yet.",
       "emptyChannel": "No deliveries recorded for this channel yet.",
       "endOfLog": "No older deliveries.",
-      "newestReached": "No newer deliveries: this is the newest page.",
+      "newestReached": "No newer deliveries were found. A delivery recorded a moment ago can be missing here: use Refresh to read the newest page again.",
       "caption": "Deliveries of this cluster, newest first",
       "time": "Time",
       "outcome": "Outcome",

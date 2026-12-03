@@ -399,7 +399,7 @@ describe('ChannelDeliveryLogComponent (VEZHA-208 S7c-2)', () => {
       expect(button('log-older').disabled).toBe(false);
     });
 
-    it('a Newer answer that holds no row says this is the newest page, and the page stays as it was', async () => {
+    it('a Newer answer that holds no row says none was found and points at Refresh (not "this is the newest": S7d-1 F-3), and the page stays as it was', async () => {
       await openFull();
       button('log-older').click();
       await settle();
@@ -417,7 +417,9 @@ describe('ChannelDeliveryLogComponent (VEZHA-208 S7c-2)', () => {
       await settle();
       expect(rows().length).toBe(50); // not blanked
       expect(button('log-newer').disabled).toBe(true);
-      expect(q('log-live')?.textContent).toContain('this is the newest page');
+      expect(q('log-live')?.textContent).toContain('No newer deliveries were found');
+      expect(q('log-live')?.textContent).toContain('Refresh');
+      expect(q('log-live')?.textContent).not.toContain('this is the newest');
     });
 
     it('a Newer answer shorter than a page is the newest page: Newer goes off at once', async () => {
