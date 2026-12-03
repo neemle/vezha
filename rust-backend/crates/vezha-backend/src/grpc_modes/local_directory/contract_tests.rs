@@ -176,6 +176,30 @@ async fn the_double_passes_the_same_contracts_through_the_same_harness_shape() {
     port_contract_telemetry_viewers(&*double, Uuid::new_v4(), Uuid::new_v4()).await;
 }
 
+/// A newer stream of a connected server replaces the REGISTRATION and not the sample: the hub removes a sample only when the current stream
+/// ENDS (`end_registration`), so the last sample stays until the newer stream sends its own. Not a line of the port's contract (another
+/// implementation could do otherwise), the behaviour of the hub that the golden's `replaced, no new sample` rows pin and that the double keeps.
+#[tokio::test]
+async fn a_replacement_keeps_the_last_sample_until_the_newer_stream_sends_one() {
+    let hub = AgentHub::new();
+    let directory = LocalAgentDirectory::new(hub.clone());
+    let end = HubEnd::new(hub);
+    let server = Uuid::new_v4();
+    end.connect(server).await;
+    let first = end.report(server, 1).await;
+    end.connect(server).await;
+    assert_eq!(directory.connected_count().await, 1, "one agent, not two");
+    assert_eq!(
+        directory.latest_telemetry(server).await,
+        Some(first),
+        "the replaced stream's sample stays"
+    );
+    let second = end.report(server, 2).await;
+    assert_eq!(directory.latest_telemetry(server).await, Some(second));
+    end.disconnect(server).await;
+    assert!(directory.latest_telemetry(server).await.is_none());
+}
+
 /// The sample the port hands out IS the sample the hub holds: decoded again it is equal, and the bytes are the wire form of it (a decoded
 /// message encodes to the bytes it was decoded from, as prost keeps no unknown field).
 #[tokio::test]

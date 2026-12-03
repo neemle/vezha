@@ -73,6 +73,37 @@ fn the_double_passes_the_directory_contract() {
     ));
 }
 
+/// A newer stream of a connected server REPLACES the registration but not the sample: the hub removes a sample only when the current stream
+/// ENDS (the golden's `replaced, no new sample` rows), so the last sample stays until the newer stream sends one. The double does the same.
+#[test]
+fn the_double_keeps_the_last_sample_across_a_replacement_as_the_hub_does() {
+    let double = InMemoryAgentDirectory::new();
+    double.connect(A);
+    assert!(double.report(A, Bytes::from_static(b"first")));
+    double.ignore_for_address(A, true);
+    double.connect(A);
+    block_on(async {
+        assert_eq!(double.connected_count().await, 1, "still one agent");
+        assert_eq!(
+            double.latest_telemetry(A).await,
+            Some(Bytes::from_static(b"first")),
+            "the sample of the stream that was replaced stays until the newer one sends its own"
+        );
+    });
+    assert!(double.ip_mismatch_ignored(A), "the policy stays too: the newer stream has not told its own yet");
+    assert!(double.report(A, Bytes::from_static(b"second")));
+    block_on(async {
+        assert_eq!(double.latest_telemetry(A).await, Some(Bytes::from_static(b"second")));
+    });
+    // ... and an ending is what removes it
+    double.disconnect(A);
+    double.connect(A);
+    block_on(async {
+        assert!(double.latest_telemetry(A).await.is_none());
+    });
+    assert!(!double.ip_mismatch_ignored(A));
+}
+
 #[test]
 fn the_double_passes_the_viewers_contract() {
     block_on(port_contract_telemetry_viewers(
