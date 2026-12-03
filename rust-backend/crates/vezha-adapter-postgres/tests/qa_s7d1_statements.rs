@@ -158,6 +158,28 @@ fn the_owner_run_concurrent_script_defines_the_two_indexes_exactly_as_the_start_
     );
 }
 
+/// The down script is ONE transaction: `BEGIN`, the two drops, `COMMIT`, nothing else. `psql` ends a session that has an open transaction by
+/// rolling it back, so a script without its `COMMIT` drops nothing and says nothing (the author's plant that removed it survived: no test read
+/// it), and one without its `BEGIN` is two separate drops.
+#[test]
+fn the_down_script_is_one_transaction_that_drops_the_two_indexes_and_commits() {
+    const DOWN: &str = include_str!("../sql/notification-deliveries-s7d1-down.sql");
+    let statements: Vec<&str> = DOWN
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("--"))
+        .collect();
+    assert_eq!(
+        statements,
+        [
+            "BEGIN;",
+            "DROP INDEX IF EXISTS idx_notification_deliveries_channel_cluster;",
+            "DROP INDEX IF EXISTS idx_notification_deliveries_cluster_id;",
+            "COMMIT;",
+        ]
+    );
+}
+
 #[test]
 fn a_limit_is_always_bound_and_never_beyond_the_maximum() {
     let (cluster, channel) = ids();
