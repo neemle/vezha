@@ -1,10 +1,7 @@
 import en from '../../../../public/assets/i18n/en.json';
 import {
-  CHANNEL_KINDS,
-  CHANNEL_KIND_IDS,
   ChannelFieldSpec,
   ChannelKindSpec,
-  channelKind,
   checkField,
   fieldHintKey,
   fieldLabelKey,
@@ -13,6 +10,7 @@ import {
   plainFieldNames,
   secretFieldNames,
 } from './channel-kind-catalog';
+import { GOLDEN_CATALOG_WIRE, TEST_CATALOG, catalogKind } from '../../features/notification-channels/testing/channel-fixtures.testing';
 import {
   CONTRACT_BODY_ERRORS,
   CONTRACT_ERROR_TABLE,
@@ -25,27 +23,25 @@ import {
   CONTRACT_ROLE_TABLE,
   CONTRACT_ROUTES,
 } from './channel-kind-contract.testing';
-import {
-  CHANNEL_MAX_PER_CLUSTER,
-  CHANNEL_RETRY_LIMITS,
-  DELIVERIES_DEFAULT_LIMIT,
-  DELIVERIES_MAX_LIMIT,
-  REDACTED_SECRET,
-} from './notification-channel.model';
+import { DELIVERIES_DEFAULT_LIMIT, DELIVERIES_MAX_LIMIT } from './notification-channel.model';
 import { CHANNEL_ERROR_TABLE } from '../utils/channel-errors';
 import { mayModifyChannel, mayUseChannels } from '../utils/channel-roles';
 
 /**
- * VEZHA-208 S7c: the frontend's copy of the backend's route contract is PINNED to a literal copy of
- * the contract text (`channel-kind-contract.testing.ts`, from rust-backend/TESTING.md `## VEZHA-208
- * S7b-2` section 5). These cases fail when the kinds, the secret fields of a kind, the error codes
- * or the role rules of the frontend diverge from it.
+ * VEZHA-208 S7c / S7c-2: the frontend is PINNED to a literal copy of the contract text
+ * (`channel-kind-contract.testing.ts`, from rust-backend/TESTING.md `## VEZHA-208 S7b-2` section 5). Since S7c-2 the
+ * kinds are not a table of the frontend any more: the specs read the RECORDED answer of the catalog route (the
+ * backend's golden file, decoded as the page decodes it) and compare THAT with the contract text, so a change of the
+ * catalog (or of the decoder) that diverges from the contract fails here. The error table and the role rules are
+ * still the frontend's own code. These cases fail when the kinds, the secret fields of a kind, the error codes or the
+ * role rules diverge.
  *
- * Planted failures (each turns a case red): rename a kind in `CHANNEL_KINDS`, drop one, mark a
- * secret field plain (or the reverse), add a plain field the contract does not list without
- * listing it in EXTRA_PLAIN_FIELDS, change a status or code in `CHANNEL_ERROR_TABLE`, let a
- * Manager change a channel it did not create.
+ * Planted failures (each turns a case red): rename a kind in the golden copy, drop one, mark a secret field plain
+ * (or the reverse), add a plain field the contract does not list, change a status or code in
+ * `CHANNEL_ERROR_TABLE`, let a Manager change a channel it did not create.
  */
+
+const CHANNEL_KIND_IDS: readonly string[] = TEST_CATALOG.kinds.map((k) => k.kind);
 
 interface ContractKind {
   kind: string;
@@ -98,7 +94,7 @@ describe('the kinds table is pinned to the backend contract', () => {
 
   it('has exactly the kinds of the contract, in its order', () => {
     expect([...CHANNEL_KIND_IDS]).toEqual(contract.map((k) => k.kind));
-    expect(CHANNEL_KINDS.length).toBe(14);
+    expect(TEST_CATALOG.kinds.length).toBe(14);
   });
 
   it('reads the table of the QA tip (its own words), not a stale copy', () => {
@@ -112,7 +108,7 @@ describe('the kinds table is pinned to the backend contract', () => {
 
   for (const row of parseContractKinds(CONTRACT_FIELD_TABLE)) {
     describe(row.kind, () => {
-      const spec = channelKind(row.kind)!;
+      const spec = catalogKind(row.kind)!;
 
       it('has the same SECRET fields as the contract (a plain field would be stored and shown unsealed)', () => {
         expect(spec).not.toBeNull();
@@ -141,7 +137,7 @@ describe('the kinds table is pinned to the backend contract', () => {
     });
     for (const [kind, field] of cases) {
       it(`${kind}.${field} refuses ?, #, an empty ? and an empty # with the server's message`, () => {
-        const spec = channelKind(kind)!.fields.find((f) => f.name === field)!;
+        const spec = catalogKind(kind)!.fields.find((f) => f.name === field)!;
         expect(spec.secret).toBe(false);
         const refused = { key: 'channels.rule.noQueryFragment' };
         expect(checkField(spec, 'https://host.example/?token=CANARYQ')).toEqual(refused);
@@ -161,31 +157,31 @@ describe('the kinds table is pinned to the backend contract', () => {
       expect(text).toContain('A token goes in its own secret field');
     });
     it('the secret URL fields keep their query (a webhook may carry ?key=, and it is sealed whole)', () => {
-      const webhookUrl = channelKind('webhook')!.fields.find((f) => f.name === 'url')!;
+      const webhookUrl = catalogKind('webhook')!.fields.find((f) => f.name === 'url')!;
       expect(webhookUrl.secret).toBe(true);
       expect(checkField(webhookUrl, 'https://hooks.example/path?key=abc#x')).toBeNull();
     });
   });
 
   it('every kind has a secret field (the contract: 503 0x00110017 for all fourteen)', () => {
-    for (const kind of CHANNEL_KINDS) expect(secretFieldNames(kind).length).toBeGreaterThan(0);
+    for (const kind of TEST_CATALOG.kinds) expect(secretFieldNames(kind).length).toBeGreaterThan(0);
     expect(CONTRACT_KINDS_PARAGRAPH).toContain('every one of the fourteen has');
   });
 
   it('keeps pushbullet\'s "at most one of" group as the contract states it', () => {
     expect(CONTRACT_KINDS_PARAGRAPH).toContain('plain at most one of `device_iden`, `channel_tag`, `email`');
-    expect(channelKind('pushbullet')!.atMostOneOf).toEqual(['device_iden', 'channel_tag', 'email']);
-    for (const other of CHANNEL_KINDS.filter((k) => k.kind !== 'pushbullet')) {
+    expect(catalogKind('pushbullet')!.atMostOneOf).toEqual(['device_iden', 'channel_tag', 'email']);
+    for (const other of TEST_CATALOG.kinds.filter((k) => k.kind !== 'pushbullet')) {
       expect(other.atMostOneOf).toBeUndefined();
     }
   });
 
   it('keeps the address rules the contract names for Slack and Discord', () => {
-    const slack = channelKind('slack')!.fields[0];
+    const slack = catalogKind('slack')!.fields[0];
     expect(checkField(slack, 'https://hooks.slack.com/services/T0/B0/xyz')).toBeNull();
     expect(checkField(slack, 'https://example.com/services/T0/B0/xyz')).not.toBeNull();
     expect(checkField(slack, 'https://hooks.slack.com/other/path')).not.toBeNull();
-    const discord = channelKind('discord')!.fields[0];
+    const discord = catalogKind('discord')!.fields[0];
     expect(checkField(discord, 'https://discord.com/api/webhooks/1/abc')).toBeNull();
     expect(checkField(discord, 'https://discord.com/other')).not.toBeNull();
     expect(CONTRACT_KINDS_PARAGRAPH).toContain('host `hooks.slack.com`, path `/services/..`');
@@ -193,7 +189,7 @@ describe('the kinds table is pinned to the backend contract', () => {
   });
 
   it('keeps the visible-ASCII length rules the contract states for the webhook secrets', () => {
-    const webhook = channelKind('webhook')!;
+    const webhook = catalogKind('webhook')!;
     const secret = webhook.fields.find((f) => f.name === 'secret')!;
     const bearer = webhook.fields.find((f) => f.name === 'bearer_token')!;
     expect(CONTRACT_KINDS_PARAGRAPH).toContain('`secret` 16-256 visible ASCII');
@@ -320,18 +316,20 @@ describe('the role rules are pinned to the backend contract', () => {
 describe('the route contract numbers the page relies on', () => {
   const text = CONTRACT_ROUTES.join('\n');
 
+  // the numbers below are no longer constants of the page: the decoded catalog answer must carry the contract's
+
   it('the placeholder of a redacted secret', () => {
     expect(text).toContain('`********`');
-    expect(REDACTED_SECRET).toBe('********');
+    expect(GOLDEN_CATALOG_WIRE.limits.secretPlaceholder).toBe('********');
   });
 
   it('retry bounds and defaults', () => {
     expect(text).toContain('retry? {maxAttempts (1..10; 5), backoffSeconds (1..3600; 30)}');
-    expect(CHANNEL_RETRY_LIMITS.maxAttempts).toEqual({ min: 1, max: 10, default: 5 });
-    expect(CHANNEL_RETRY_LIMITS.backoffSeconds).toEqual({ min: 1, max: 3600, default: 30 });
+    expect(TEST_CATALOG.limits.maxAttempts).toEqual({ min: 1, max: 10, default: 5 });
+    expect(TEST_CATALOG.limits.backoffSeconds).toEqual({ min: 1, max: 3600, default: 30 });
   });
 
-  it('the delivery log limit', () => {
+  it('the delivery log limit of the per-channel route (the page keeps the bounds of the history route)', () => {
     expect(text).toContain('`limit` 1..200 (50), `beforeId` >= 1');
     expect(DELIVERIES_MAX_LIMIT).toBe(200);
     expect(DELIVERIES_DEFAULT_LIMIT).toBe(50);
@@ -339,7 +337,7 @@ describe('the route contract numbers the page relies on', () => {
 
   it('50 channels per cluster', () => {
     expect(CONTRACT_ERROR_TABLE.join('\n')).toContain('50 channels per cluster');
-    expect(CHANNEL_MAX_PER_CLUSTER).toBe(50);
+    expect(TEST_CATALOG.limits.maxChannels).toBe(50);
   });
 
   it('the update semantics the form is built on', () => {
@@ -353,7 +351,7 @@ describe('the route contract numbers the page relies on', () => {
 describe('the catalog is well formed', () => {
   it('has unique kinds, unique field names per kind, a label and an icon for each', () => {
     expect(new Set(CHANNEL_KIND_IDS).size).toBe(CHANNEL_KIND_IDS.length);
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       const fieldNames = kind.fields.map((f) => f.name);
       expect(new Set(fieldNames).size, kind.kind).toBe(fieldNames.length);
       expect(kind.label.length).toBeGreaterThan(0);
@@ -362,7 +360,7 @@ describe('the catalog is well formed', () => {
   });
 
   it('masks every secret input and never a plain one', () => {
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       for (const f of kind.fields) {
         if (f.secret) expect(f.input, `${kind.kind}.${f.name}`).toBe('password');
         else expect(f.input, `${kind.kind}.${f.name}`).not.toBe('password');
@@ -371,7 +369,7 @@ describe('the catalog is well formed', () => {
   });
 
   it('marks every address field (the destination), and only fields that hold a URL', () => {
-    const addresses = CHANNEL_KINDS.flatMap((k) =>
+    const addresses = TEST_CATALOG.kinds.flatMap((k) =>
       k.fields.filter((f) => f.address).map((f) => `${k.kind}.${f.name}`),
     );
     expect(addresses.sort()).toEqual(
@@ -381,7 +379,7 @@ describe('the catalog is well formed', () => {
       ].sort(),
     );
     // the server's rule is "a value that contains ://": every address field is https-only here
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       for (const f of kind.fields.filter((x) => x.address)) {
         expect(checkField(f, 'ftp://example.org/x'), `${kind.kind}.${f.name}`).not.toBeNull();
         expect(checkField(f, 'http://example.org/x'), `${kind.kind}.${f.name}`).not.toBeNull();
@@ -390,10 +388,10 @@ describe('the catalog is well formed', () => {
   });
 
   it('never carries a default value for a secret, and defaults only where the server has one', () => {
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       for (const f of kind.fields) if (f.secret) expect(f.defaultValue).toBeUndefined();
     }
-    const withDefault = CHANNEL_KINDS.flatMap((k) =>
+    const withDefault = TEST_CATALOG.kinds.flatMap((k) =>
       k.fields.filter((f) => f.defaultValue !== undefined).map((f) => `${k.kind}.${f.name}=${f.defaultValue}`),
     );
     expect(withDefault.sort()).toEqual(['ntfy.server=https://ntfy.sh', 'opsgenie.region=us', 'pagerduty.source=vezha']);
@@ -415,7 +413,7 @@ describe('the catalog is well formed', () => {
       opsgenie: 'docs.opsgenie.com',
       twilio: 'www.twilio.com',
     };
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       if (kind.kind === 'webhook') {
         expect(kind.docsUrl).toBeNull();
         continue;
@@ -429,24 +427,26 @@ describe('the catalog is well formed', () => {
 
   it('warns about a real incident for exactly PagerDuty and Opsgenie (the contract says so)', () => {
     expect(CONTRACT_ROUTES.join('\n')).toContain('a test to PagerDuty or Opsgenie raises a REAL incident there');
-    expect(CHANNEL_KINDS.filter((k) => k.raisesIncident).map((k) => k.kind)).toEqual(['pagerduty', 'opsgenie']);
+    expect(TEST_CATALOG.kinds.filter((k) => k.raisesIncident).map((k) => k.kind)).toEqual(['pagerduty', 'opsgenie']);
   });
 
   it('looks a kind up by id and answers null for an unknown one', () => {
-    expect(channelKind('slack')?.label).toBe('Slack');
-    expect(channelKind('')).toBeNull();
-    expect(channelKind('carrier-pigeon')).toBeNull();
-    expect(channelKind('__proto__')).toBeNull();
+    expect(catalogKind('slack')?.label).toBe('Slack');
+    expect(catalogKind('')).toBeNull();
+    expect(catalogKind('carrier-pigeon')).toBeNull();
+    expect(catalogKind('__proto__')).toBeNull();
   });
 
   it('uses a length rule as the input\'s maxlength', () => {
-    const webhook = channelKind('webhook')!;
+    const webhook = catalogKind('webhook')!;
     expect(fieldMaxLength(webhook.fields.find((f) => f.name === 'secret')!)).toBe(256);
     // S7c QA: every URL field carries the server's 2048-character limit (the adapters' MAX_URL_CHARS)
     expect(fieldMaxLength(webhook.fields.find((f) => f.name === 'url')!)).toBe(2048);
-    expect(fieldMaxLength(webhook.fields.find((f) => f.name === 'body_template')!)).toBeNull();
+    // S7d-1: the catalog states the template limit the S7c copy left out
+    expect(fieldMaxLength(webhook.fields.find((f) => f.name === 'body_template')!)).toBe(4096);
+    expect(fieldMaxLength(catalogKind('opsgenie')!.fields.find((f) => f.name === 'region')!)).toBeNull();
     for (const [kind, name] of [['slack', 'url'], ['discord', 'url'], ['matrix', 'homeserver'], ['ntfy', 'server'], ['gotify', 'server']]) {
-      expect(fieldMaxLength(channelKind(kind)!.fields.find((f) => f.name === name)!), `${kind}.${name}`).toBe(2048);
+      expect(fieldMaxLength(catalogKind(kind)!.fields.find((f) => f.name === name)!), `${kind}.${name}`).toBe(2048);
     }
   });
 });
@@ -463,8 +463,10 @@ describe('the catalog texts exist in en.json', () => {
     );
 
   it('has a label for every field, a hint for every field that declares one, and a help text per kind', () => {
-    for (const kind of CHANNEL_KINDS) {
-      expect(isText(kindHelpKey(kind)), kindHelpKey(kind)).toBe(true);
+    for (const kind of TEST_CATALOG.kinds) {
+      const help = kindHelpKey(kind);
+      expect(help, kind.kind).not.toBeNull();
+      expect(isText(help!), help!).toBe(true);
       for (const f of kind.fields) {
         expect(isText(fieldLabelKey(f)), fieldLabelKey(f)).toBe(true);
         const hint = fieldHintKey(kind, f);
@@ -475,13 +477,13 @@ describe('the catalog texts exist in en.json', () => {
   });
 
   it('has no hint, help or field label in en.json that the catalog does not use', () => {
-    const fieldNames = new Set(CHANNEL_KINDS.flatMap((k) => k.fields.map((f) => f.name)));
+    const fieldNames = new Set(TEST_CATALOG.kinds.flatMap((k) => k.fields.map((f) => f.name)));
     const labels = Object.keys((en as { channels: { field: Record<string, string> } }).channels.field);
     expect(labels.sort()).toEqual([...fieldNames].sort());
 
     const hints = (en as { channels: { hint: Record<string, Record<string, string>> } }).channels.hint;
     const declared = new Set(
-      CHANNEL_KINDS.flatMap((k) => k.fields.filter((f) => f.hint).map((f) => `${k.kind}.${f.name}`)),
+      TEST_CATALOG.kinds.flatMap((k) => k.fields.filter((f) => f.hint).map((f) => `${k.kind}.${f.name}`)),
     );
     const present = new Set(Object.entries(hints).flatMap(([kind, fields]) => Object.keys(fields).map((n) => `${kind}.${n}`)));
     expect([...present].sort()).toEqual([...declared].sort());
@@ -493,7 +495,7 @@ describe('the catalog texts exist in en.json', () => {
 
 describe('checkField (the hints that spare a round trip; the server stays the authority)', () => {
   const field = (kind: string, name: string): ChannelFieldSpec =>
-    channelKind(kind)!.fields.find((f) => f.name === name)!;
+    catalogKind(kind)!.fields.find((f) => f.name === name)!;
 
   const cases: [string, string, string, boolean][] = [
     // kind, field, value, ok
@@ -577,7 +579,7 @@ describe('checkField (the hints that spare a round trip; the server stays the au
 
   it('never puts the value into the issue it returns (a refused secret is not echoed)', () => {
     const canary = 'CANARY-secret-value-9f3a';
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       for (const f of kind.fields) {
         const issue = checkField(f, canary);
         expect(JSON.stringify(issue ?? {})).not.toContain(canary);

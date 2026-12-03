@@ -1,21 +1,27 @@
-import { ChannelMinSeverity } from './notification-channel.model';
+import { KINDS_WITH_HELP, hasHint, kindIcon, patternHintKey } from './channel-kind-presentation';
+import { ChannelMinSeverity, KNOWN_MIN_SEVERITIES } from './notification-channel.model';
+import { parseSafePattern, patternMatches } from './channel-pattern';
 
 /**
- * VEZHA-208 S7c: the typed catalog of the fourteen notification channel kinds, the frontend's copy
- * of the backend's "kinds and their fields" table (rust-backend/TESTING.md `## VEZHA-208 S7b-2`,
- * section 5; the server has no catalog route yet). The create / edit dialog is GENERATED from it.
+ * VEZHA-208 S7c-2: the typed catalog of the notification channel kinds, READ FROM THE SERVER
+ * (`GET /api/clusters/{cluster}/notification-channel-kinds`, rust-backend/TESTING.md
+ * `## VEZHA-208 S7d-1`). The create / edit dialog is GENERATED from it; this module holds no table
+ * of kinds, fields or limits (S7c had a copy; the catalog route replaced it).
  *
  * The server is the authority: it validates every field and answers 400 naming the field. The
- * rules here are hints that spare a round trip, read from the adapters' own documentation
- * (`vezha-adapter-notify-http/src/channels/*.rs`); a rule the adapters do not state is not here.
+ * rules decoded here are hints that spare a round trip.
  *
- * `channel-kind-catalog.spec.ts` holds a literal copy of the contract text
- * (`channel-kind-contract.testing.ts`) and fails when the kinds, or the secret fields of any kind,
- * differ from it.
+ * The decoder reads an untrusted document: anything it does not recognise is dropped or
+ * normalised toward the safe side (a secret field is ALWAYS a masked input, whatever `input` the
+ * answer says; a documentation link must be an https URL; a default is never taken for a secret
+ * field; a `pattern` is run only when it is in the small safe grammar of `channel-pattern.ts`, else
+ * it is ignored and the server decides; display texts lose bidi controls), and a document whose frame is wrong is refused whole (`null`), so the page says the
+ * catalog could not be read instead of drawing a half form.
  *
- * The labels of the kinds are brand names and stay as they are; the label and the hint of a FIELD
- * are i18n keys (`channels.field.<name>`, `channels.hint.<kind>.<name>`), the help of a kind is
- * `channels.kind.<kind>.help`.
+ * What stays in the frontend is presentation (`channel-kind-presentation.ts`): an icon, which fields
+ * have a hint text, which i18n key explains a pattern. The label and the hint of a FIELD are i18n
+ * keys (`channels.field.<name>`, `channels.hint.<kind>.<name>`), the help of a kind is
+ * `channels.kind.<kind>.help`. The labels of the kinds are brand names and come from the server.
  */
 
 /** A check of one field value. `max`, when a field has one, is also the `maxlength` of the input. */
@@ -68,25 +74,10 @@ export interface ChannelFieldSpec {
   readonly hint?: boolean;
 }
 
-export type ChannelKindId =
-  | 'webhook'
-  | 'slack'
-  | 'teams'
-  | 'discord'
-  | 'mattermost'
-  | 'rocketchat'
-  | 'matrix'
-  | 'ntfy'
-  | 'pushover'
-  | 'gotify'
-  | 'pushbullet'
-  | 'pagerduty'
-  | 'opsgenie'
-  | 'twilio';
-
 export interface ChannelKindSpec {
-  readonly kind: ChannelKindId;
-  /** The service's own name (not translated). */
+  /** The kind id the API uses (`slack`, `webhook`, ...). */
+  readonly kind: string;
+  /** The service's own name (the server's label; not translated). */
   readonly label: string;
   /** An ng-zorro icon type (registered in `app.config.ts`). */
   readonly icon: string;
@@ -94,280 +85,257 @@ export interface ChannelKindSpec {
   readonly docsUrl: string | null;
   /** A test send raises a REAL incident at the destination: the page warns first. */
   readonly raisesIncident?: boolean;
+  /** Whether the page has a help paragraph for this kind (`channels.kind.<kind>.help`). */
+  readonly help: boolean;
   readonly fields: readonly ChannelFieldSpec[];
   /** At most one of these plain fields may be set. */
   readonly atMostOneOf?: readonly string[];
 }
 
-const https = { type: 'https' } as const;
-const ascii = { type: 'visibleAscii' } as const;
-const len = (min: number | undefined, max: number): FieldRule => ({ type: 'length', min, max });
-/** The longest URL the server takes (`MAX_URL_CHARS` of the adapters' config reader). */
-const urlMax = len(undefined, 2048);
-const noQueryFragment = { type: 'noQueryFragment' } as const;
+export interface ChannelBounds {
+  readonly min: number;
+  readonly max: number;
+  readonly default: number;
+}
 
-/** E.164: `+`, 7 to 15 digits, the first not 0 (the Twilio adapter's rule). */
-const E164 = /^\+[1-9][0-9]{6,14}$/;
+/** The numbers the server enforces, read from the catalog (never copied into the page). */
+export interface ChannelLimits {
+  /** Most channels per cluster. */
+  readonly maxChannels: number;
+  /** Most characters of a display name. */
+  readonly nameMaxLength: number;
+  readonly maxAttempts: ChannelBounds;
+  readonly backoffSeconds: ChannelBounds;
+  /** The minimum severities the page can offer, in the server's order. */
+  readonly minSeverities: readonly ChannelMinSeverity[];
+  readonly defaultMinSeverity: ChannelMinSeverity;
+}
 
-const url = (extra: Partial<ChannelFieldSpec> = {}): ChannelFieldSpec => ({
-  name: 'url',
-  secret: true,
-  required: true,
-  input: 'password',
-  address: true,
-  rules: [https, urlMax],
-  placeholder: 'https://',
-  ...extra,
-});
+export interface ChannelCatalog {
+  /** `catalogVersion` of the answer. */
+  readonly version: number;
+  /** False: the server holds no secret key, so no channel can be saved until an administrator provisions one. */
+  readonly secretStorageAvailable: boolean;
+  readonly limits: ChannelLimits;
+  readonly kinds: readonly ChannelKindSpec[];
+}
 
-const secretToken = (
-  name: string,
-  rules: readonly FieldRule[],
-  extra: Partial<ChannelFieldSpec> = {},
-): ChannelFieldSpec => ({
-  name,
-  secret: true,
-  required: true,
-  input: 'password',
-  rules,
-  ...extra,
-});
+// ---- decoding the answer ----
 
-const plain = (name: string, extra: Partial<ChannelFieldSpec> = {}): ChannelFieldSpec => ({
-  name,
-  secret: false,
-  required: false,
-  input: 'text',
-  ...extra,
-});
+type Json = Record<string, unknown>;
+
+const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+const NAME = /^[a-z][a-z0-9_]{0,63}$/;
+const HOST = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
+/**
+ * Bidirectional formatting characters (the marks, embeddings, OVERRIDES and isolates) and the zero-width ones that
+ * carry no meaning in a label: a label holding an unterminated right-to-left override would reorder what is drawn
+ * after it (S7c-2 QA N-2). A DISPLAY text has them stripped; a text that is compared or sent (an option, a host, a
+ * path prefix, a name) is refused when it holds one.
+ */
+const BIDI = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/;
+const INPUTS: readonly FieldInput[] = ['text', 'url', 'password', 'textarea', 'select'];
+/** The server has 14 kinds of at most 8 fields; a document past these is not this server's catalog (QA-3). */
+const MAX_KINDS = 256;
+const MAX_FIELDS_PER_KIND = 64;
+
+/** A short display string without control characters, or null. */
+function text(v: unknown, max: number): string | null {
+  return typeof v === 'string' && v.length > 0 && v.length <= max && !CONTROL.test(v) ? v : null;
+}
+
+/** A short text for DISPLAY: bidi controls stripped first, then as `text` (null when nothing usable is left). */
+function displayText(v: unknown, max: number): string | null {
+  return typeof v === 'string' ? text(v.replace(BIDI, ''), max) : null;
+}
 
 /**
- * The fourteen kinds, in the order the contract lists them. A kind that is not here is not
- * offered (the server answers 400 `0x00110010` for an unknown kind).
+ * An https URL without user name or password, as the server sent it, or null: a link is never anything else. The HOST is
+ * deliberately not checked (S7c-2 QA N-3, left as is in S7c-3): the catalog is the server's own document, the link is
+ * drawn with `rel="noopener noreferrer"` and `target="_blank"`, and a host list here would be a second copy of the
+ * server's registry that goes stale with every new kind.
  */
-export const CHANNEL_KINDS: readonly ChannelKindSpec[] = [
-  {
-    kind: 'webhook',
-    label: 'Webhook',
-    icon: 'api',
-    docsUrl: null,
-    fields: [
-      url({ hint: true }),
-      secretToken('secret', [len(16, 256), ascii], { required: false, hint: true }),
-      secretToken('bearer_token', [len(8, 512), ascii], { required: false, hint: true }),
-      plain('body_template', { input: 'textarea', hint: true }),
-    ],
-  },
-  {
-    kind: 'slack',
-    label: 'Slack',
-    icon: 'message',
-    docsUrl: 'https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks',
-    fields: [
-      url({
-        rules: [{ type: 'host', hosts: ['hooks.slack.com', 'hooks.slack-gov.com'], pathPrefix: '/services/' }, urlMax],
-        placeholder: 'https://hooks.slack.com/services/…',
-        hint: true,
-      }),
-    ],
-  },
-  {
-    kind: 'teams',
-    label: 'Microsoft Teams',
-    icon: 'team',
-    docsUrl:
-      'https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook',
-    fields: [url({ hint: true })],
-  },
-  {
-    kind: 'discord',
-    label: 'Discord',
-    icon: 'comment',
-    docsUrl: 'https://docs.discord.com/developers/resources/webhook',
-    fields: [
-      url({
-        rules: [
-          {
-            type: 'host',
-            hosts: ['discord.com', 'discordapp.com', 'ptb.discord.com', 'canary.discord.com'],
-            pathPrefix: '/api/webhooks/',
-          },
-          urlMax,
-        ],
-        placeholder: 'https://discord.com/api/webhooks/…',
-        hint: true,
-      }),
-      plain('username', { rules: [len(undefined, 80)] }),
-    ],
-  },
-  {
-    kind: 'mattermost',
-    label: 'Mattermost',
-    icon: 'message',
-    docsUrl: 'https://docs.mattermost.com/developers/integrate/webhooks/incoming',
-    fields: [
-      url({ hint: true }),
-      plain('channel', { hint: true, rules: [len(undefined, 64)] }),
-      plain('username', { rules: [len(undefined, 64)] }),
-    ],
-  },
-  {
-    kind: 'rocketchat',
-    label: 'Rocket.Chat',
-    icon: 'comment',
-    docsUrl: 'https://docs.rocket.chat/docs/integrations',
-    fields: [url({ hint: true }), plain('alias', { rules: [len(undefined, 64)] })],
-  },
-  {
-    kind: 'matrix',
-    label: 'Matrix',
-    icon: 'cluster',
-    docsUrl: 'https://spec.matrix.org/latest/client-server-api/',
-    fields: [
-      plain('homeserver', {
-        required: true,
-        input: 'url',
-        address: true,
-        rules: [https, noQueryFragment, urlMax],
-        placeholder: 'https://matrix.example.org',
-        hint: true,
-      }),
-      plain('room_id', {
-        required: true,
-        placeholder: '!opaque:example.org',
-        // the server's own shape: starts with `!`, holds a `:`, no white space and none of / ? # \ (at most 255 characters)
-        rules: [
-          { type: 'pattern', pattern: /^!(?=[^:]*:)[^\s/?#\\]*$/, hintKey: 'channels.rule.matrixRoomId' },
-          len(undefined, 255),
-        ],
-        hint: true,
-      }),
-      secretToken('access_token', [len(8, 512), ascii], { hint: true }),
-    ],
-  },
-  {
-    kind: 'ntfy',
-    label: 'ntfy',
-    icon: 'notification',
-    docsUrl: 'https://docs.ntfy.sh/publish/',
-    fields: [
-      plain('server', {
-        input: 'url',
-        address: true,
-        rules: [https, noQueryFragment, urlMax],
-        defaultValue: 'https://ntfy.sh',
-        placeholder: 'https://ntfy.sh',
-        hint: true,
-      }),
-      secretToken('topic', [{ type: 'pattern', pattern: /^[A-Za-z0-9_-]{1,64}$/, hintKey: 'channels.rule.ntfyTopic' }], {
-        hint: true,
-      }),
-      secretToken('token', [len(8, 512), ascii], { required: false, hint: true }),
-    ],
-  },
-  {
-    kind: 'pushover',
-    label: 'Pushover',
-    icon: 'mobile',
-    docsUrl: 'https://pushover.net/api',
-    fields: [
-      secretToken('app_token', [{ type: 'pattern', pattern: /^[A-Za-z0-9]{20,40}$/, hintKey: 'channels.rule.pushoverKey' }]),
-      secretToken('user_key', [{ type: 'pattern', pattern: /^[A-Za-z0-9]{20,40}$/, hintKey: 'channels.rule.pushoverKey' }]),
-      plain('device', {
-        rules: [{ type: 'pattern', pattern: /^[A-Za-z0-9_-]{1,100}$/, hintKey: 'channels.rule.pushoverDevice' }],
-      }),
-      plain('sound', {
-        rules: [{ type: 'pattern', pattern: /^[a-z_]+$/, hintKey: 'channels.rule.pushoverSound' }],
-      }),
-    ],
-  },
-  {
-    kind: 'gotify',
-    label: 'Gotify',
-    icon: 'notification',
-    docsUrl: 'https://gotify.net/docs/pushmsg',
-    fields: [
-      plain('server', {
-        required: true,
-        input: 'url',
-        address: true,
-        rules: [https, noQueryFragment, urlMax],
-        placeholder: 'https://gotify.example.org',
-        hint: true,
-      }),
-      secretToken('app_token', [len(8, 128), ascii]),
-    ],
-  },
-  {
-    kind: 'pushbullet',
-    label: 'Pushbullet',
-    icon: 'mobile',
-    docsUrl: 'https://docs.pushbullet.com/',
-    atMostOneOf: ['device_iden', 'channel_tag', 'email'],
-    fields: [
-      secretToken('access_token', [len(8, 128), ascii]),
-      plain('device_iden', { rules: [len(undefined, 254)] }),
-      plain('channel_tag', { rules: [len(undefined, 254)] }),
-      plain('email', { input: 'text', rules: [len(undefined, 254)] }),
-    ],
-  },
-  {
-    kind: 'pagerduty',
-    label: 'PagerDuty',
-    icon: 'alert',
-    docsUrl: 'https://docs.pagerduty.com/developer/send-alert-event',
-    raisesIncident: true,
-    fields: [
-      secretToken('routing_key', [{ type: 'pattern', pattern: /^[A-Za-z0-9]{32}$/, hintKey: 'channels.rule.pagerdutyKey' }], {
-        hint: true,
-      }),
-      plain('source', { rules: [len(undefined, 255)], defaultValue: 'vezha' }),
-    ],
-  },
-  {
-    kind: 'opsgenie',
-    label: 'Opsgenie',
-    icon: 'alert',
-    docsUrl: 'https://docs.opsgenie.com/docs/alert-api',
-    raisesIncident: true,
-    fields: [
-      secretToken('api_key', [len(8, 128), ascii]),
-      plain('region', { input: 'select', options: ['us', 'eu'], defaultValue: 'us' }),
-    ],
-  },
-  {
-    kind: 'twilio',
-    label: 'Twilio SMS',
-    icon: 'phone',
-    docsUrl: 'https://www.twilio.com/docs/messaging/api/message-resource',
-    fields: [
-      secretToken('account_sid', [{ type: 'pattern', pattern: /^AC[0-9a-fA-F]{32}$/, hintKey: 'channels.rule.twilioAccountSid' }]),
-      secretToken('auth_token', [len(8, 128), ascii], { hint: true }),
-      secretToken(
-        'api_key_sid',
-        [{ type: 'pattern', pattern: /^SK[0-9a-fA-F]{32}$/, hintKey: 'channels.rule.twilioKeySid' }],
-        { required: false, hint: true },
-      ),
-      plain('from', {
-        required: true,
-        rules: [
-          { type: 'pattern', pattern: /^(\+[1-9][0-9]{6,14}|MG[0-9a-fA-F]{32})$/, hintKey: 'channels.rule.twilioFrom' },
-        ],
-        placeholder: '+15550100',
-        hint: true,
-      }),
-      secretToken('to', [{ type: 'pattern', pattern: E164, hintKey: 'channels.rule.e164' }], {
-        placeholder: '+15550100',
-      }),
-    ],
-  },
-];
+function httpsLink(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length > 512 || CONTROL.test(v)) return null;
+  try {
+    const url = new URL(v);
+    return url.protocol === 'https:' && url.username === '' && url.password === '' && url.hostname !== '' ? v : null;
+  } catch {
+    return null;
+  }
+}
 
-/** The kind ids, in order. */
-export const CHANNEL_KIND_IDS: readonly ChannelKindId[] = CHANNEL_KINDS.map((k) => k.kind);
+function bounds(v: unknown): ChannelBounds | null {
+  if (!isObject(v) || !isCount(v['min']) || !isCount(v['max']) || !isCount(v['default'])) return null;
+  const { min, max } = { min: v['min'], max: v['max'] };
+  const def = v['default'];
+  return min >= 1 && min <= def && def <= max && max <= 1_000_000 ? { min, max, default: def } : null;
+}
 
-export function channelKind(kind: string): ChannelKindSpec | null {
-  return CHANNEL_KINDS.find((k) => k.kind === kind) ?? null;
+function decodeLimits(v: unknown): ChannelLimits | null {
+  if (!isObject(v) || !isObject(v['retry']) || !isObject(v['minSeverity'])) return null;
+  const maxChannels = v['maxChannelsPerCluster'];
+  const nameMax = v['displayNameMaxLength'];
+  const maxAttempts = bounds(v['retry']['maxAttempts']);
+  const backoffSeconds = bounds(v['retry']['backoffSeconds']);
+  const severityValues = v['minSeverity']['values'];
+  if (
+    !isCount(maxChannels) || maxChannels < 1 ||
+    !isCount(nameMax) || nameMax < 1 ||
+    !maxAttempts || !backoffSeconds ||
+    !Array.isArray(severityValues)
+  ) {
+    return null;
+  }
+  const minSeverities = KNOWN_MIN_SEVERITIES.filter((s) => severityValues.includes(s));
+  const def = v['minSeverity']['default'];
+  if (minSeverities.length === 0 || !minSeverities.includes(def as ChannelMinSeverity)) return null;
+  return {
+    maxChannels,
+    nameMaxLength: nameMax,
+    maxAttempts,
+    backoffSeconds,
+    minSeverities,
+    defaultMinSeverity: def as ChannelMinSeverity,
+  };
+}
+
+function strings(v: unknown, count: number, each: number): string[] | null {
+  if (!Array.isArray(v) || v.length > count) return null;
+  const out: string[] = [];
+  for (const item of v) {
+    const t = text(item, each);
+    if (t === null) return null;
+    out.push(t);
+  }
+  return out;
+}
+
+function decodeField(v: unknown, kind: string): ChannelFieldSpec | null {
+  if (!isObject(v)) return null;
+  const name = v['name'];
+  // `constructor` passes the name rule and is a member of every object: the form's value, mode and issue tables are
+  // plain objects indexed by the field name, so such a name would read an inherited function (QA-1)
+  if (typeof name !== 'string' || !NAME.test(name) || name in Object.prototype) return null;
+  if (typeof v['secret'] !== 'boolean' || typeof v['required'] !== 'boolean') return null;
+  const secret = v['secret'];
+
+  const minLength = v['minLength'];
+  const maxLength = v['maxLength'];
+  if ((minLength !== undefined && !isCount(minLength)) || (maxLength !== undefined && !isCount(maxLength))) return null;
+
+  // a secret is ALWAYS a masked input, whatever the answer says; a plain field is never masked
+  let input: FieldInput = 'text';
+  if (secret) {
+    input = 'password';
+  } else if (typeof v['input'] === 'string' && (INPUTS as readonly string[]).includes(v['input']) && v['input'] !== 'password') {
+    input = v['input'] as FieldInput;
+  }
+
+  let options: string[] | undefined;
+  if (input === 'select') {
+    options = strings(v['options'], 32, 64) ?? undefined;
+    if (!options || options.length === 0) input = 'text';
+  }
+
+  const hosts = v['hosts'] === undefined ? [] : strings(v['hosts'], 32, 253);
+  if (hosts === null || hosts.some((h) => !HOST.test(h))) return null;
+  const pathPrefix = typeof v['pathPrefix'] === 'string' && v['pathPrefix'].startsWith('/') ? text(v['pathPrefix'], 200) : null;
+
+  const rules: FieldRule[] = [];
+  if (hosts.length > 0) rules.push(pathPrefix ? { type: 'host', hosts, pathPrefix } : { type: 'host', hosts });
+  else if (v['https'] === true) rules.push({ type: 'https' });
+  if (v['noQueryFragment'] === true) rules.push({ type: 'noQueryFragment' });
+  if (minLength !== undefined || maxLength !== undefined) {
+    rules.push({ type: 'length', ...(minLength !== undefined ? { min: minLength } : {}), ...(maxLength !== undefined ? { max: maxLength } : {}) });
+  }
+  if (v['visibleAscii'] === true) rules.push({ type: 'visibleAscii' });
+  const pattern = parseSafePattern(v['pattern']);
+  if (pattern) {
+    rules.push({ type: 'pattern', pattern, hintKey: patternHintKey(kind, name) });
+  }
+
+  const placeholder = v['placeholder'] === undefined ? null : displayText(v['placeholder'], 200);
+  // a default exists for a plain field only: a secret that carried one is read without it
+  const defaultValue = secret || v['defaultValue'] === undefined ? null : displayText(v['defaultValue'], 2048);
+
+  return {
+    name,
+    secret,
+    required: v['required'] as boolean,
+    input,
+    ...(v['address'] === true ? { address: true } : {}),
+    ...(rules.length > 0 ? { rules } : {}),
+    ...(options ? { options } : {}),
+    ...(defaultValue !== null ? { defaultValue } : {}),
+    ...(placeholder !== null ? { placeholder } : {}),
+    ...(hasHint(kind, name) ? { hint: true } : {}),
+  };
+}
+
+function decodeKind(v: unknown): ChannelKindSpec | null {
+  if (!isObject(v)) return null;
+  const kind = v['kind'];
+  const label = displayText(v['label'], 64);
+  if (typeof kind !== 'string' || !NAME.test(kind) || label === null || !Array.isArray(v['fields'])) return null;
+  // a kind with more fields than a form can show is not a kind of this server; bounded before the loop (QA-3)
+  if (v['fields'].length > MAX_FIELDS_PER_KIND) return null;
+  const fields: ChannelFieldSpec[] = [];
+  const seen = new Set<string>();
+  for (const raw of v['fields']) {
+    const field = decodeField(raw, kind);
+    // one field the page cannot draw safely, or a repeated name: the kind is not offered (the server still knows it)
+    if (field === null || seen.has(field.name)) return null;
+    seen.add(field.name);
+    fields.push(field);
+  }
+  if (fields.length === 0) return null;
+  const group = v['atMostOneOf'] === undefined ? undefined : strings(v['atMostOneOf'], 16, 64);
+  if (group === null || (group && !group.every((n) => fields.some((f) => f.name === n && !f.secret)))) return null;
+  return {
+    kind,
+    label,
+    icon: kindIcon(kind),
+    docsUrl: httpsLink(v['docsUrl']),
+    // only an explicit `false` says the kind raises no incident: a missing or odd member is read as "may raise one", so the
+    // page asks before a test send and shows the warning (S7c-3 QA3-2; the server sends the boolean for every kind)
+    raisesIncident: v['raisesIncident'] !== false,
+    help: KINDS_WITH_HELP.includes(kind),
+    fields,
+    ...(group && group.length > 0 ? { atMostOneOf: group } : {}),
+  };
+}
+
+/**
+ * Reads the answer of the catalog route. Null when its frame is wrong (not an object, no version, no
+ * `secretStorage.available` boolean, unusable limits, no usable kind); a kind or field the page cannot
+ * draw safely is left out, the rest is kept (the order of the server is kept).
+ */
+export function decodeChannelCatalog(raw: unknown): ChannelCatalog | null {
+  if (!isObject(raw)) return null;
+  const version = raw['catalogVersion'];
+  const storage = raw['secretStorage'];
+  if (!isCount(version) || version < 1 || !isObject(storage) || typeof storage['available'] !== 'boolean') return null;
+  const limits = decodeLimits(raw['limits']);
+  if (!limits || !Array.isArray(raw['kinds']) || raw['kinds'].length > MAX_KINDS) return null;
+  const kinds: ChannelKindSpec[] = [];
+  const seen = new Set<string>();
+  for (const k of raw['kinds']) {
+    const kind = decodeKind(k);
+    if (kind && !seen.has(kind.kind)) {
+      seen.add(kind.kind);
+      kinds.push(kind);
+    }
+  }
+  if (kinds.length === 0) return null;
+  return { version, secretStorageAvailable: storage['available'], limits, kinds };
+}
+
+/** The kind with this id in the catalog, or null (no catalog yet, an unknown or a not drawable kind). */
+export function findKind(catalog: ChannelCatalog | null, id: string): ChannelKindSpec | null {
+  return catalog?.kinds.find((k) => k.kind === id) ?? null;
 }
 
 export function secretFieldNames(kind: ChannelKindSpec): string[] {
@@ -385,8 +353,8 @@ export function fieldLabelKey(field: ChannelFieldSpec): string {
 export function fieldHintKey(kind: ChannelKindSpec, field: ChannelFieldSpec): string | null {
   return field.hint ? `channels.hint.${kind.kind}.${field.name}` : null;
 }
-export function kindHelpKey(kind: ChannelKindSpec): string {
-  return `channels.kind.${kind.kind}.help`;
+export function kindHelpKey(kind: ChannelKindSpec): string | null {
+  return kind.help ? `channels.kind.${kind.kind}.help` : null;
 }
 
 /** The input's `maxlength` for a field: its length rule's `max`, else null. */
@@ -445,7 +413,8 @@ function checkRule(rule: FieldRule, value: string): FieldIssue | null {
       // the server's test is `Url::query().is_some() || fragment().is_some()`: an empty `?` or `#` counts, so the raw text is read
       return /[?#]/.test(value) ? { key: 'channels.rule.noQueryFragment' } : null;
     case 'pattern':
-      return rule.pattern.test(value) ? null : { key: rule.hintKey };
+      // a screened expression (channel-pattern.ts), run on a bounded value, with a time breaker (QA-2)
+      return patternMatches(rule.pattern, value) ? null : { key: rule.hintKey };
   }
 }
 

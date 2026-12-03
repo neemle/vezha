@@ -1,12 +1,11 @@
 import {
   ChannelFieldSpec,
   ChannelKindSpec,
+  ChannelLimits,
   FieldIssue,
   checkField,
 } from '../models/channel-kind-catalog';
 import {
-  CHANNEL_NAME_MAX_CHARS,
-  CHANNEL_RETRY_LIMITS,
   ChannelMinSeverity,
   ClusterChannel,
   CreateClusterChannelDto,
@@ -48,6 +47,7 @@ export interface ChannelFormValues {
 export function initialFormValues(
   kind: ChannelKindSpec,
   existing: ClusterChannel | null,
+  limits: ChannelLimits,
 ): ChannelFormValues {
   const values: Record<string, string> = {};
   const secretModes: Record<string, SecretMode> = {};
@@ -66,9 +66,9 @@ export function initialFormValues(
   return {
     displayName: existing?.displayName ?? '',
     enabled: existing?.enabled ?? true,
-    minSeverity: existing?.minSeverity ?? 'warning',
-    maxAttempts: existing?.retry.maxAttempts ?? CHANNEL_RETRY_LIMITS.maxAttempts.default,
-    backoffSeconds: existing?.retry.backoffSeconds ?? CHANNEL_RETRY_LIMITS.backoffSeconds.default,
+    minSeverity: existing?.minSeverity ?? limits.defaultMinSeverity,
+    maxAttempts: existing?.retry.maxAttempts ?? limits.maxAttempts.default,
+    backoffSeconds: existing?.retry.backoffSeconds ?? limits.backoffSeconds.default,
     values,
     secretModes,
   };
@@ -137,6 +137,7 @@ export function validateForm(
   kind: ChannelKindSpec,
   existing: ClusterChannel | null,
   form: ChannelFormValues,
+  limits: ChannelLimits,
 ): FormIssues {
   const fields: Record<string, FieldIssue> = {};
   const retype = mustRetype(kind, existing, form);
@@ -162,8 +163,8 @@ export function validateForm(
   }
 
   let displayName: FieldIssue | null = null;
-  if (form.displayName.trim().length > CHANNEL_NAME_MAX_CHARS) {
-    displayName = { key: 'channels.rule.tooLong', params: { max: CHANNEL_NAME_MAX_CHARS } };
+  if (form.displayName.trim().length > limits.nameMaxLength) {
+    displayName = { key: 'channels.rule.tooLong', params: { max: limits.nameMaxLength } };
   } else if (/[\u0000-\u001f\u007f]/.test(form.displayName)) {
     displayName = { key: 'channels.error.controlChars' };
   }
@@ -175,8 +176,8 @@ export function validateForm(
     value !== null && Number.isInteger(value) && value >= limit.min && value <= limit.max
       ? null
       : { key: 'channels.rule.range', params: { min: limit.min, max: limit.max } };
-  const maxAttempts = number(form.maxAttempts, CHANNEL_RETRY_LIMITS.maxAttempts);
-  const backoffSeconds = number(form.backoffSeconds, CHANNEL_RETRY_LIMITS.backoffSeconds);
+  const maxAttempts = number(form.maxAttempts, limits.maxAttempts);
+  const backoffSeconds = number(form.backoffSeconds, limits.backoffSeconds);
 
   let atMostOne: FieldIssue | null = null;
   if (kind.atMostOneOf) {
@@ -219,20 +220,24 @@ export function buildConfig(
   return config;
 }
 
-function retryOf(form: ChannelFormValues): { maxAttempts: number; backoffSeconds: number } {
+function retryOf(form: ChannelFormValues, limits: ChannelLimits): { maxAttempts: number; backoffSeconds: number } {
   return {
-    maxAttempts: form.maxAttempts ?? CHANNEL_RETRY_LIMITS.maxAttempts.default,
-    backoffSeconds: form.backoffSeconds ?? CHANNEL_RETRY_LIMITS.backoffSeconds.default,
+    maxAttempts: form.maxAttempts ?? limits.maxAttempts.default,
+    backoffSeconds: form.backoffSeconds ?? limits.backoffSeconds.default,
   };
 }
 
-export function buildCreateDto(kind: ChannelKindSpec, form: ChannelFormValues): CreateClusterChannelDto {
+export function buildCreateDto(
+  kind: ChannelKindSpec,
+  form: ChannelFormValues,
+  limits: ChannelLimits,
+): CreateClusterChannelDto {
   const dto: CreateClusterChannelDto = {
     kind: kind.kind,
     config: buildConfig(kind, form, true),
     enabled: form.enabled,
     minSeverity: form.minSeverity,
-    retry: retryOf(form),
+    retry: retryOf(form, limits),
   };
   const name = form.displayName.trim();
   if (name !== '') dto.displayName = name;
@@ -243,6 +248,7 @@ export function buildUpdateDto(
   kind: ChannelKindSpec,
   existing: ClusterChannel,
   form: ChannelFormValues,
+  limits: ChannelLimits,
 ): UpdateClusterChannelDto {
   const name = form.displayName.trim();
   return {
@@ -251,6 +257,6 @@ export function buildUpdateDto(
     displayName: name === '' ? null : name,
     enabled: form.enabled,
     minSeverity: form.minSeverity,
-    retry: retryOf(form),
+    retry: retryOf(form, limits),
   };
 }

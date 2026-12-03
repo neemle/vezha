@@ -84,6 +84,14 @@
     margin-left: 6px;
   }
 
+  // the last delivery cell: outcome, time, "(test)" and the status class are separate words
+  td[data-testid='channel-last'] {
+    nz-tag + span,
+    span + span {
+      margin-left: 6px;
+    }
+  }
+
   .actions-cell {
     display: flex;
     flex-wrap: wrap;

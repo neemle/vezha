@@ -1,13 +1,18 @@
 <div class="page-container channels-page">
   <div class="page-header">
-    <h1>{{ 'channels.title' | translate }}</h1>
+    <h1 tabindex="-1">{{ 'channels.title' | translate }}</h1>
     <div class="actions">
       <a nz-button [routerLink]="['/clusters', clusterId()]" data-testid="channels-back">
         <span nz-icon nzType="arrow-left" nzTheme="outline" aria-hidden="true"></span>
         {{ 'channels.backToCluster' | translate }}
       </a>
       @if (canUse()) {
-        <button type="button" nz-button nzType="primary" [disabled]="atLimit() || !loaded()"
+        <button type="button" nz-button (click)="loadChannels()" [disabled]="loading()"
+                data-testid="channels-refresh">
+          <span nz-icon nzType="reload" nzTheme="outline" aria-hidden="true"></span>
+          {{ 'channels.refresh' | translate }}
+        </button>
+        <button type="button" nz-button nzType="primary" [disabled]="!canAdd()"
                 (click)="openCreate()" data-testid="channels-add">
           <span nz-icon nzType="plus" nzTheme="outline" aria-hidden="true"></span>
           {{ 'channels.add' | translate }}
@@ -34,10 +39,24 @@
       <p>{{ 'channels.roleRefused' | translate }}</p>
     </div>
   } @else {
-    @if (cipherMissing()) {
+    @if (cipherNotice()) {
+      <!-- the catalog says the server holds no secret key (before the first save), or a save was refused with 503 0x00110017 -->
       <div class="notice warn" role="alert" data-testid="channels-cipher">
         <strong>{{ 'channels.cipher.title' | translate }}</strong>
         <p>{{ 'channels.cipher.body' | translate }}</p>
+      </div>
+    }
+
+    @if (catalogState() === 'failed') {
+      <div class="notice error" role="alert" data-testid="channels-catalog-failed"
+           [attr.data-kind]="catalogError()?.kind">
+        {{ 'channels.catalog.failed' | translate }}
+        @if (catalogError(); as ce) {
+          {{ ce.messageKey | translate }}
+        }
+        <button type="button" nz-button nzSize="small" (click)="loadCatalog()" data-testid="channels-catalog-retry">
+          {{ 'channels.retry' | translate }}
+        </button>
       </div>
     }
 
@@ -57,7 +76,7 @@
 
     @if (atLimit()) {
       <div class="notice" role="note" data-testid="channels-limit">
-        {{ 'channels.limit' | translate: { max: maxChannels } }}
+        {{ 'channels.limit' | translate: { max: maxChannels() } }}
       </div>
     }
 
@@ -99,16 +118,17 @@
                   </td>
                   <td>{{ severityKey(c.minSeverity) | translate }}</td>
                   <td data-testid="channel-last">
-                    @let l = last(c);
-                    @if (l.state === 'row') {
-                      <nz-tag [nzColor]="outcomeColor(l.row.outcome)">{{ outcomeKey(l.row.outcome) | translate }}</nz-tag>
-                      <span class="muted nowrap">{{ l.row.createdAt | localDatetime }}</span>
-                    } @else if (l.state === 'none') {
-                      <span class="muted">{{ 'channels.list.noDeliveries' | translate }}</span>
-                    } @else if (l.state === 'unknown') {
-                      <span class="muted">{{ 'channels.list.lastUnknown' | translate }}</span>
+                    @if (last(c); as l) {
+                      <nz-tag [nzColor]="outcomeColor(l.outcome)" data-testid="channel-last-outcome">{{ outcomeKey(l.outcome) | translate }}</nz-tag>
+                      <span class="muted nowrap" data-testid="channel-last-at">{{ l.at | localDatetime }}</span>
+                      @if (l.origin === 'test') {
+                        <span class="muted" data-testid="channel-last-test">{{ 'channels.list.lastTest' | translate }}</span>
+                      }
+                      @if (statusClass(l.httpClass); as sc) {
+                        <span class="muted" data-testid="channel-last-status">{{ sc }}</span>
+                      }
                     } @else {
-                      <span class="muted">{{ 'channels.list.lastLoading' | translate }}</span>
+                      <span class="muted" data-testid="channel-last-none">{{ 'channels.list.noDeliveries' | translate }}</span>
                     }
                   </td>
                   <td data-testid="channel-creator">{{ creatorLabel(c) }}</td>

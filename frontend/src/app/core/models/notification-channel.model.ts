@@ -1,38 +1,46 @@
 /**
- * VEZHA-208 S7c: the wire types of the cluster notification channel routes
- * (`/api/clusters/{cluster}/notification-channels`, slice S7b-2; the route contract is section 5 of
- * `rust-backend/TESTING.md` `## VEZHA-208 S7b-2`). JSON, camelCase. Not to be confused with the
- * legacy per-user channels of `notification.model.ts` (email / Telegram, unchanged).
+ * VEZHA-208 S7c / S7c-2: the wire types of the cluster notification channel routes
+ * (`/api/clusters/{cluster}/notification-channels`, slices S7b-2 and S7d-1; the route contracts are
+ * section 5 of `rust-backend/TESTING.md` `## VEZHA-208 S7b-2` and section 2 of `## VEZHA-208 S7d-1`).
+ * JSON, camelCase. Not to be confused with the legacy per-user channels of `notification.model.ts`
+ * (email / Telegram, unchanged).
+ *
+ * Since S7c-2 the page carries NO copy of the server's numbers (kinds, fields, limits): they arrive
+ * in the catalog answer (`ChannelCatalogWire`) and are read through `decodeChannelCatalog`
+ * (`channel-kind-catalog.ts`).
  */
-
-/** What an API answer shows in place of a secret field that is set (the server's `REDACTED_SECRET`). */
-export const REDACTED_SECRET = '********';
 
 export type ChannelMinSeverity = 'warning' | 'critical';
 
-export const CHANNEL_MIN_SEVERITIES: readonly ChannelMinSeverity[] = ['warning', 'critical'];
+/** The minimum severities the page has a text for; a value of a newer server outside this list is dropped. */
+export const KNOWN_MIN_SEVERITIES: readonly ChannelMinSeverity[] = ['warning', 'critical'];
 
 export interface ChannelRetry {
-  /** 1..10 (server default 5). */
   maxAttempts: number;
-  /** 1..3600 (server default 30). */
   backoffSeconds: number;
 }
 
-export const CHANNEL_RETRY_LIMITS = {
-  maxAttempts: { min: 1, max: 10, default: 5 },
-  backoffSeconds: { min: 1, max: 3600, default: 30 },
-} as const;
-
-/** Most characters of a display name (`MAX_DISPLAY_NAME_CHARACTERS`). */
-export const CHANNEL_NAME_MAX_CHARS = 100;
-
-/** Most channels per cluster (`MAX_CHANNELS_PER_CLUSTER`). */
-export const CHANNEL_MAX_PER_CLUSTER = 50;
+export type DeliveryOrigin = 'alert' | 'test';
 
 /**
- * A channel. In `config` every SECRET field that is set shows `REDACTED_SECRET` and one that is
- * not set is ABSENT; a secret value never comes back from the server.
+ * The newest attempt through a channel, as the channel LIST shows it (S7d-1): no error text, no actor, no
+ * dedupe key. `httpClass` is the first digit of the HTTP status of a failure, else null.
+ */
+export interface ChannelLastDelivery {
+  at: string;
+  outcome: string;
+  severity: string;
+  origin: DeliveryOrigin;
+  latencyMs: number;
+  httpClass: number | null;
+}
+
+/**
+ * A channel. In `config` every SECRET field that is set shows the server's placeholder and one that
+ * is not set is ABSENT; a secret value never comes back from the server.
+ *
+ * `lastDelivery` is a field of the LIST answer only: `null` when nothing was ever sent through the
+ * channel. A single read, a create and an update do not carry it (it is then `undefined`).
  */
 export interface ClusterChannel {
   id: string;
@@ -49,6 +57,7 @@ export interface ClusterChannel {
   createdAt: string;
   updatedAt: string | null;
   version: number;
+  lastDelivery?: ChannelLastDelivery | null;
 }
 
 /** POST body: `kind` and `config` are required; a field left out takes the server default. */
@@ -64,8 +73,8 @@ export interface CreateClusterChannelDto {
 /**
  * PUT body: `config` and `expectedVersion` are required. A field left out keeps its stored value
  * (`displayName: null` clears the name). In `config`: a PLAIN field left out is removed; a SECRET
- * sent as `REDACTED_SECRET` or left out keeps its stored value, `""` clears it, anything else
- * replaces it. An update that changes an address field while it keeps a stored secret is refused.
+ * left out keeps its stored value, `""` clears it, anything else replaces it. An update that
+ * changes an address field while it keeps a stored secret is refused.
  */
 export interface UpdateClusterChannelDto {
   expectedVersion: number;
@@ -89,9 +98,7 @@ export interface ChannelTestResult {
   logged: boolean;
 }
 
-export type DeliveryOrigin = 'alert' | 'test';
-
-/** One row of the delivery log (`GET .../{channel}/deliveries`), newest first. */
+/** One row of the delivery log (`GET .../notification-deliveries`), newest first. */
 export interface ChannelDelivery {
   id: number;
   channelId: string;
@@ -110,10 +117,16 @@ export interface ChannelDelivery {
   createdAt: string;
 }
 
-/** The query of the delivery log: `limit` 1..200 (default 50), `beforeId` >= 1. */
-export interface DeliveryQuery {
+/**
+ * The query of the cluster-wide delivery history (S7d-1): `limit` 1..200 (server default 50), `channel` a channel of
+ * THIS cluster, `before` = the id of the last row of the page before (Older), `after` = the id of the first row of
+ * the page after (Newer; 0 is the oldest page). `before` and `after` are never sent together.
+ */
+export interface ClusterDeliveryQuery {
+  channel?: string;
+  before?: number;
+  after?: number;
   limit?: number;
-  beforeId?: number;
 }
 
 export const DELIVERIES_DEFAULT_LIMIT = 50;
@@ -141,3 +154,55 @@ export const DELIVERY_OUTCOMES: Readonly<Record<string, { retryable: boolean }>>
   timeout: { retryable: true },
   not_wired: { retryable: false },
 };
+
+// ---- the catalog answer (`GET .../notification-channel-kinds`, S7d-1) ----
+
+export interface ChannelBoundsWire {
+  min: number;
+  max: number;
+  default: number;
+}
+
+/** One field of a kind, as the server sends it; every rule is present only when the field has it. */
+export interface ChannelFieldWire {
+  name: string;
+  secret: boolean;
+  required: boolean;
+  input: string;
+  address?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  visibleAscii?: boolean;
+  https?: boolean;
+  hosts?: string[];
+  pathPrefix?: string;
+  noQueryFragment?: boolean;
+  pattern?: string;
+  options?: string[];
+  defaultValue?: string;
+  placeholder?: string;
+}
+
+export interface ChannelKindWire {
+  kind: string;
+  label: string;
+  docsUrl: string | null;
+  raisesIncident: boolean;
+  atMostOneOf?: string[];
+  fields: ChannelFieldWire[];
+}
+
+export interface ChannelCatalogWire {
+  catalogVersion: number;
+  /** `available: false`: the server holds no secret key, so no channel (every kind has a secret field) can be saved. */
+  secretStorage: { available: boolean };
+  limits: {
+    maxChannelsPerCluster: number;
+    displayNameMaxLength: number;
+    retry: { maxAttempts: ChannelBoundsWire; backoffSeconds: ChannelBoundsWire };
+    minSeverity: { values: string[]; default: string };
+    secretPlaceholder: string;
+    testSend: { perChannel: number; perCluster: number; windowSeconds: number };
+  };
+  kinds: ChannelKindWire[];
+}

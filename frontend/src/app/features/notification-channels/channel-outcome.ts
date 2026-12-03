@@ -40,7 +40,7 @@ export function statusClassText(value: number | null | undefined): string | null
  * holds a right-to-left override would show `txt.exe` as `exe.txt` or reorder what follows it. They carry no
  * meaning in a status text, so they are dropped (S7c QA).
  */
-const BIDI_CONTROLS = /^[؜‎‏‪-‮⁦-⁩]$/;
+const BIDI_CONTROLS = /^[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]$/;
 
 /**
  * Text from the server for display: control characters become spaces and the length is bounded
