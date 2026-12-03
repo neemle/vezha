@@ -225,6 +225,44 @@ async fn the_debounce_of_a_cancelled_last_join_is_registered_at_the_drop_when_th
     );
 }
 
+/// The drop at a free lock registers a debounce only when the count REACHED zero: a first join that waits in the push and is dropped
+/// after a later viewer joined (the count goes 2 -> 1) leaves the collector on and the map empty.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_first_join_registers_no_debounce_while_a_later_viewer_holds_the_count() {
+    let hub = AgentHub::new();
+    let directory = Arc::new(LocalAgentDirectory::new(hub.clone()));
+    let server = Uuid::new_v4();
+    let (tx, _inbox) = mpsc::channel(1);
+    let _registration = hub.register(server, tx).await;
+    directory
+        .viewer_joined(server, OnDemandFeature::Containers)
+        .await;
+
+    let mut first = Box::pin(directory.viewer_joined(server, OnDemandFeature::Processes));
+    assert!(
+        poll_once(&mut first).await.is_pending(),
+        "the first viewer waits for room in the push"
+    );
+    assert_eq!(
+        directory
+            .viewer_joined(server, OnDemandFeature::Processes)
+            .await,
+        2,
+        "a later viewer joins at once: it is not the first and pushes nothing"
+    );
+    drop(first);
+    assert_eq!(
+        hub.viewers_held(server).await,
+        2,
+        "containers and the later viewer of processes"
+    );
+    assert_eq!(
+        hub.pending_stop_debounces().await,
+        0,
+        "a viewer of processes is still there: nothing is to be stopped"
+    );
+}
+
 /// The lock is held by somebody else (the join was dropped while it waited for it, the usual case): the count goes back at the drop
 /// all the same, and the debounce is registered by the task the drop spawned, once the lock is free.
 #[tokio::test(start_paused = true)]
