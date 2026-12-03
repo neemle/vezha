@@ -661,6 +661,20 @@ check "PLANTED the runner script deleted" 1 'windows-agent-tests\.sh or scripts/
 fresh; edit '/^  test-agent-windows:/,/^  [a-z-]*:$/s|^(        shell: bash)$|\1\n        # cargo test --locked is not run here|'; guards
 check "PASS a comment that names cargo test in the Windows job is not a call (control)" 0 'OK:'
 
+# ---- run8-ci-r1-qa: forms of the whole suite and of a skipped step that the first version of item 16 let through
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#&\n\n      - name: Everything, by the alias\n        shell: bash\n        run: cd agent \&\& cargo t --locked#'; guards
+check "PLANTED a second step in the Windows job that runs the whole agent suite as cargo t (the alias of cargo test)" 1 'job test-agent-windows runs cargo test itself'
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#&\n\n      - name: Everything, with a toolchain\n        shell: bash\n        run: cd agent \&\& cargo +stable test --locked#'; guards
+check "PLANTED a second step that runs cargo +stable test" 1 'job test-agent-windows runs cargo test itself'
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#&\n\n      - name: Everything, as an exe\n        shell: bash\n        run: cd agent \&\& cargo.exe --locked test#'; guards
+check "PLANTED a second step that runs cargo.exe --locked test" 1 'job test-agent-windows runs cargo test itself'
+fresh; edit 's#^(        run: bash scripts/ci/windows-agent-tests\.sh)$#        if: ${{ false }}\n\1#'; guards
+check "PLANTED the one test step of the Windows job switched off by an if: (the job would be green having run nothing)" 1 'job test-agent-windows has an if: on a step'
+fresh; edit '/^  test-agent-windows:/,/^  [a-z-]*:$/s#^(      - name: Read the pinned Rust version)$#      - if: github.ref == '"'"'refs/heads/never'"'"'\n        name: Read the pinned Rust version#'; guards
+check "PLANTED an if: on another step of the Windows job (in the list-item form)" 1 'job test-agent-windows has an if: on a step'
+fresh; guards
+check "PASS the job's own if: (one level under the job) is not a step if: (control)" 0 'OK:'
+
 
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"

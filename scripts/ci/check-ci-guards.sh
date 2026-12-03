@@ -1366,8 +1366,13 @@ if [ -f "$workflow" ]; then
       i = ind($0)
       if (jobind < 0) jobind = i
       if (i < jobind) { injobs = 0; inj = 0; next }
-      if (i == jobind) { inj = ($0 ~ "^ *" job ":[ \t]*$"); if (inj) n++; next }
-      if (inj) print
+      if (i == jobind) { inj = ($0 ~ "^ *" job ":[ \t]*$"); if (inj) { n++; keyind = -1 }; next }
+      if (inj) {
+        # the first line under the job header is a key of the JOB: an `if:` deeper than that belongs to a step
+        if (keyind < 0) keyind = i
+        if ($0 ~ /^ *(- +)?if:/ && i > keyind) print "@@STEPIF"
+        print
+      }
     }
     END { if (n != 1) print "@@JOBCOUNT " n + 0 }')
   if printf '%s\n' "$win_block" | grep -q '^@@JOBCOUNT'; then
@@ -1375,8 +1380,15 @@ if [ -f "$workflow" ]; then
   else
     win_runs=$(printf '%s\n' "$win_block" | grep -Ec '^[[:space:]]+run:[[:space:]]+bash scripts/ci/windows-agent-tests\.sh[[:space:]]*$' || true)
     [ "$win_runs" = 1 ] || report "$workflow: the job $win_job has $win_runs steps 'run: bash scripts/ci/windows-agent-tests.sh', exactly one is required (item 16)"
-    if printf '%s\n' "$win_block" | grep -Eq 'cargo[[:space:]]+(test|nextest)'; then
-      report "$workflow: the job $win_job runs cargo test itself (item 16): it would run the whole agent suite on a Windows runner; the sets are run by scripts/ci/windows-agent-tests.sh from ci/windows-test-sets.txt"
+    # QA (run8-ci-r1-qa): any `cargo` word, not only `cargo test`/`cargo nextest`: `cargo t` (the alias), `cargo +stable test`,
+    # `cargo --locked test` and `cargo.exe test` all run the whole suite and none of them matched the narrower pattern
+    if printf '%s\n' "$win_block" | grep -Eq '(^|[^[:alnum:]_/.-])cargo(\.exe|-nextest)?([[:space:]]|$)'; then
+      report "$workflow: the job $win_job runs cargo test itself (item 16): it would run the whole agent suite on a Windows runner; the sets are run by scripts/ci/windows-agent-tests.sh from ci/windows-test-sets.txt (no line of the job may name cargo)"
+    fi
+    # QA (run8-ci-r1-qa): an `if:` on a STEP of the job (the job's own `if:` is the line under its header, one level in)
+    # would switch the one test step off and the job would be green having run nothing
+    if printf '%s\n' "$win_block" | grep -q '^@@STEPIF'; then
+      report "$workflow: the job $win_job has an if: on a step (item 16): the test step could be skipped and the job would be green having run nothing"
     fi
     if printf '%s\n' "$win_block" | grep -q 'continue-on-error'; then
       report "$workflow: the job $win_job has a continue-on-error (item 16): the allow-list check could never fail it"
