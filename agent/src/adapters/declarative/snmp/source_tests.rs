@@ -697,8 +697,11 @@ fn the_tracker_needs_two_readings_keeps_the_baseline_of_a_too_close_one_and_forg
         "{r}: from the first reading, 10 s ago"
     );
     t.finish_run();
-    // the width changed (the device was replaced): no rate, a new baseline
-    assert_eq!(t.rate("a".into(), 5, 32, at(20_000)), None);
+    // the width changed (the device was replaced): no rate, a new baseline, even where the new reading read
+    // against the old would be a 32-bit wrap
+    assert!(t.rate("a".into(), 3_000_000_000, 64, at(15_000)).is_some());
+    t.finish_run();
+    assert_eq!(t.rate("a".into(), 100, 32, at(20_000)), None);
     t.finish_run();
     // two series fit, a third does not (the cap), and one that was not seen is dropped at the end of a run
     t.rate("b".into(), 1, 64, at(30_000));

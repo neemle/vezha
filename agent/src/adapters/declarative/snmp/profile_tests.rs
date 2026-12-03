@@ -142,7 +142,16 @@ fn what_an_snmp_definition_may_say() {
 
 #[test]
 fn what_an_snmp_definition_may_not_say() {
-    let g = |expr: &str| def_text(TABLES, &format!("[metrics.a]\nexpr = \"{expr}\""));
+    // a table is declared only for an expr that reads one (an unused table is an error of its own, and
+    // would make every other case fail for that reason)
+    let g = |expr: &str| {
+        let source = if expr.starts_with("col t ") {
+            TABLES
+        } else {
+            ""
+        };
+        def_text(source, &format!("[metrics.a]\nexpr = \"{expr}\""))
+    };
     let mut bad: Vec<(String, String)> = Vec::new();
     for expr in [
         "",
@@ -248,7 +257,13 @@ fn what_an_snmp_definition_may_not_say() {
         def_text(&tables, &metrics)
     }));
     for (what, t) in bad {
-        assert!(Definition::from_toml(&t).is_err(), "{what} was accepted");
+        let e = Definition::from_toml(&t)
+            .err()
+            .unwrap_or_else(|| panic!("{what} was accepted"));
+        // refused for its own reason, not because a table nobody reads was declared beside it
+        if !what.contains("unused table") && !what.contains("16 tables") {
+            assert!(!e.0.contains("is read by no metric"), "{what}: {}", e.0);
+        }
     }
 }
 
