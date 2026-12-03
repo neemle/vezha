@@ -53,9 +53,9 @@ pub const NOTIFICATION_POOL_MAX_SIZE: usize = 2;
 pub struct PgNotificationRepositories {
     /// The channel repository and the delivery log, on the notification pool.
     pub channels: PgChannels,
-    /// The notification policy store (VEZHA-208 S9b: the policy, the state of the alerts as rows, the outbox), on the same pool: its
-    /// writes wait for the same locks. Nothing calls it yet; when the evaluator is wired the pool's size is to be accounted again (a
-    /// commit per telemetry message that changes an alert).
+    /// The notification policy store (VEZHA-208 S9b: the policy, the state of the alerts as rows, the outbox), on the
+    /// same pool: its writes wait for the same locks. Nothing calls it yet; when the evaluator is wired the pool's size
+    /// is to be accounted again (a commit per telemetry message that changes an alert).
     pub policy: PgNotificationPolicy,
     pool: PgPool,
 }

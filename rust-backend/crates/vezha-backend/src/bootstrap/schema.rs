@@ -378,25 +378,31 @@ CREATE TABLE IF NOT EXISTS email_verification_daily_total (
     sent BIGINT NOT NULL
 );
 
--- VEZHA-208 S9b: the NOTIFICATION POLICY STORE: the memory of the policy engine (`vezha_domain::notification_policy`), additive (four
--- new tables, no existing table is read, rewritten or locked) and written by nothing yet: the evaluator that fills it is wired by a
--- later slice. Times are whole seconds since the epoch (BIGINT, the engine's `Secs`), every stored value is an ENVELOPE
--- `{"v": 1, "body": ..}` (`policy_json.rs` of the adapter reads it and refuses a version it does not know).
---   notification_policy_clusters: one row per cluster with state: the stored policy (routes, silences, flap settings), the policy
---     version, the STATE VERSION every commit compares and bumps (compare-and-set: one writer wins, the other re-reads; no lock),
---     the next FULL TICK (`full_tick_at`: the daily maintenance pass, or at once after a policy is saved) and `next_wakeup`, the
---     earliest `wake_at` of the cluster's rows (what the scheduler reads instead of polling every cluster).
---   notification_policy_rows: the state, ONE ROW PER ALERT (family `alert`), per group, per flap history, per legacy incident list and
---     per clear a silence holds (`held_clear`): a telemetry message reads the rows of its alert and the rows that are due, not a
---     document of every open alert (the S9a QA measured one document at 17 MB for 10 000 alerts). `wake_at` is when the engine wants
---     the row again (partial index: only rows that wait).
---   notification_policy_outbox: the notices to send, committed WITH the state that produced them (one transaction), so a crash between
---     "saved" and "sent" loses no page; `identity` is what a receiver deduplicates on, `(cluster_id, state_version, ordinal)` is
---     unique (one commit writes its notices once), `sent_at` is NULL while a notice waits.
+-- VEZHA-208 S9b: the NOTIFICATION POLICY STORE: the memory of the policy engine (`vezha_domain::notification_policy`),
+-- additive (four new tables, no existing table is read or rewritten) and written by nothing yet: the evaluator that
+-- fills it is wired by a later slice. LOCKS (QA S9b F-4): the four foreign keys to `clusters(id)` make the FIRST run
+-- take a SHARE ROW EXCLUSIVE lock on `clusters` that is held to the end of the start-up transaction (writes to
+-- `clusters` wait; reads do not); a re-run, with the tables in place, takes no lock on it. Times are whole seconds
+-- since the epoch (BIGINT, the engine's `Secs`), every stored value is an ENVELOPE `{"v": 1, "body": ..}`
+-- (`policy_json.rs` of the adapter reads it and refuses a version it does not know).
+--   notification_policy_clusters: one row per cluster with state: the stored policy (routes, silences, flap settings),
+--     the policy version, the STATE VERSION every commit compares and bumps (compare-and-set: one writer wins, the
+--     other re-reads; no lock), the next FULL TICK (`full_tick_at`: the daily maintenance pass, or at once after a
+--     policy is saved) and `next_wakeup`, the earliest `wake_at` of the cluster's rows (what the scheduler reads
+--     instead of polling every cluster).
+--   notification_policy_rows: the state, ONE ROW PER ALERT (family `alert`), per group, per flap history, per legacy
+--     incident list and per clear a silence holds (`held_clear`): a telemetry message reads the rows of its alert and
+--     the rows that are due, not a document of every open alert (the S9a QA measured one document at 17 MB for 10 000
+--     alerts). `wake_at` is when the engine wants the row again (partial index: only rows that wait).
+--   notification_policy_outbox: the notices to send, committed WITH the state that produced them (one transaction),
+--     so a crash between "saved" and "sent" loses no page; `identity` is what a receiver deduplicates on,
+--     `(cluster_id, state_version, ordinal)` is unique (one commit writes its notices once), `sent_at` is NULL while a
+--     notice waits.
 --   notification_policy_log: the decisions worth keeping (what happened to an alert, why a notice was held), 30 days.
 -- Every table is removed with its cluster (ON DELETE CASCADE). REVERSIBLE: the down script is
 -- rust-backend/crates/vezha-adapter-postgres/sql/notification-policy-s9b-down.sql (exercised by
--- rust-backend/crates/vezha-adapter-postgres/tests/notification_policy_schema.rs); it drops the four tables and nothing else.
+-- rust-backend/crates/vezha-adapter-postgres/tests/notification_policy_schema.rs); it drops the four tables and
+-- nothing else.
 CREATE TABLE IF NOT EXISTS notification_policy_clusters (
     cluster_id UUID PRIMARY KEY REFERENCES clusters(id) ON DELETE CASCADE,
     policy_json JSONB NULL,

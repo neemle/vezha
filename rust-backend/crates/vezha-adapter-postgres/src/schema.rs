@@ -133,9 +133,9 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// The bookkeeping of a cluster's notification policy store (VEZHA-208 S9b): the stored policy (an envelope), the two versions
-    /// (the policy's, and the state's that every commit compares and bumps), the next full tick and the earliest wake-up of the
-    /// cluster's rows. Times are whole seconds since the epoch.
+    /// The bookkeeping of a cluster's notification policy store (VEZHA-208 S9b): the stored policy (an envelope), the
+    /// two versions (the policy's, and the state's that every commit compares and bumps), the next full tick and the
+    /// earliest wake-up of the cluster's rows. Times are whole seconds since the epoch.
     notification_policy_clusters (cluster_id) {
         cluster_id -> Uuid,
         policy_json -> Nullable<Jsonb>,
@@ -148,7 +148,8 @@ diesel::table! {
 
 diesel::table! {
     /// The state rows of the policy engine: one row per alert, group, flap history, legacy incident list or held clear
-    /// (`family`), `row_key` the key of the engine's map, `body` an envelope, `wake_at` when the engine wants to look at it again.
+    /// (`family`), `row_key` the key of the engine's map, `body` an envelope, `wake_at` when the engine wants to look
+    /// at it again.
     notification_policy_rows (cluster_id, family, row_key) {
         cluster_id -> Uuid,
         family -> Text,
@@ -159,8 +160,9 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// The outbox of the policy store: a notice to send, committed with the state that produced it. `state_version` and `ordinal`
-    /// name the commit and the place in it (unique), `identity` is what a receiver deduplicates on, `sent_at` is NULL while it waits.
+    /// The outbox of the policy store: a notice to send, committed with the state that produced it. `state_version`
+    /// and `ordinal` name the commit and the place in it (unique), `identity` is what a receiver deduplicates on,
+    /// `sent_at` is NULL while it waits.
     notification_policy_outbox (id) {
         id -> Int8,
         cluster_id -> Uuid,
@@ -174,8 +176,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// The decision log of the policy store: what happened to an alert (opened, escalated, acknowledged, resolved) and why a notice
-    /// was held or dropped (`suppressed`).
+    /// The decision log of the policy store: what happened to an alert (opened, escalated, acknowledged, resolved) and
+    /// why a notice was held or dropped (`suppressed`).
     notification_policy_log (id) {
         id -> Int8,
         cluster_id -> Uuid,
