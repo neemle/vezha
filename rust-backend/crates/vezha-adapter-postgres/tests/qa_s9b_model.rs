@@ -99,7 +99,11 @@ fn legacy_key(cluster: Uuid, alert: usize) -> AlertKey {
 }
 
 fn labels_of(alert: usize) -> BTreeMap<String, String> {
-    let env = if alert % 2 == 0 { "prod" } else { "dev" };
+    let env = if alert.is_multiple_of(2) {
+        "prod"
+    } else {
+        "dev"
+    };
     BTreeMap::from([
         ("env".to_string(), env.to_string()),
         ("tier".to_string(), format!("t{}", alert % 3)),
@@ -278,7 +282,9 @@ struct ModelPolicy {
     silences: Vec<(Secs, Secs)>,
 }
 
-fn model_route(rng: &mut Rng) -> (Route, Vec<(i64, Target)>, Option<(i64, u32)>) {
+type ModelRoute = (Route, Vec<(i64, Target)>, Option<(i64, u32)>);
+
+fn model_route(rng: &mut Rng) -> ModelRoute {
     let recipients: Vec<Target> = (1..=1 + rng.below(2)).map(|n| chan(n as u128)).collect();
     let mut route = Route::new(id(1000), recipients);
     let mut steps = Vec::new();
@@ -356,6 +362,7 @@ fn model_policy(seed: u64) -> (ModelPolicy, PolicySet, Timed) {
 }
 
 type Sent = (Secs, NoticeKind, Target, u32, usize);
+type Difference = (u64, Vec<Sent>, Vec<Sent>, Timed);
 
 #[derive(Default)]
 struct ModelAlert {
@@ -584,7 +591,7 @@ fn model_totals(wanted: u64) -> (usize, usize) {
 #[test]
 fn an_independent_model_agrees_with_the_engine() {
     let wanted = scenarios_wanted(1500);
-    let differences: Vec<(u64, Vec<Sent>, Vec<Sent>, Timed)> = (1..=wanted)
+    let differences: Vec<Difference> = (1..=wanted)
         .filter_map(|seed| one_model_scenario(seed).map(|(e, a, o)| (seed, e, a, o)))
         .collect();
     let (notices, clears) = model_totals(wanted);
