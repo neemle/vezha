@@ -119,7 +119,12 @@ fn the_reader_of_the_declarations_finds_every_table_and_column() {
             table("notification_policy_log").len(),
             table("process_favorites").len()
         ),
-        (12, 10, 3, 8, 20, 16, 6, 5, 8, 6, 6)
+        (12, 10, 3, 8, 20, 16, 7, 5, 8, 6, 6)
+    );
+    let policy_clusters = table("notification_policy_clusters");
+    assert!(
+        policy_clusters.contains(&("retention_failures".into(), "integer".into(), false)),
+        "S9b-3: the retention failure streak column is declared, an integer that is not null"
     );
     // VEZHA-208 S7b-1: the keyword column is read under its SQL name, and the two new integer widths are read
     let channels = table("notification_channels");
