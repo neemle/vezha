@@ -104,6 +104,8 @@ first=1
 total_started=$SECONDS
 for set_name in $wanted; do
   # the filters of the set: its entries, nothing else. An empty list is refused: `cargo test` with no filter runs everything.
+  # (A set is listed only when it has an entry, so today the refusal below cannot fire and has no test; it stays so that
+  # a later change of how the sets are read cannot run cargo unfiltered.)
   filters=()
   while IFS= read -r entry; do
     [ -n "$entry" ] && filters+=("$entry")
