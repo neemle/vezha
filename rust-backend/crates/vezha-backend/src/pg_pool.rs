@@ -1069,6 +1069,45 @@ impl PgPool {
         first
     }
 
+    /// Every connection with an id up to `up_to` is suspect: the connections that existed when something that reaches the
+    /// same database (a session tick, VEZHA-35 PG2c-3) ran out of its bound are the ones a database or a network that
+    /// drops packets can have left behind a statement that never answers, and nothing in this pool verifies an idle
+    /// connection before it is handed out. The idle ones are closed now; a connection a caller holds is closed when it lets
+    /// go of it and its place is given back at once (as [`mark_stalled`](Self::mark_stalled) does for the one it names);
+    /// no connection with a bigger id (one made after `up_to` was read) is touched: ids are never reused. Returns whether
+    /// this is the FIRST report about `up_to`, so that an outage is logged once.
+    pub(crate) fn mark_generation_stalled(&self, up_to: u64) -> bool {
+        self.health.stalled.fetch_max(up_to, Ordering::SeqCst);
+        self.shared
+            .min_live_id
+            .fetch_max(up_to + 1, Ordering::SeqCst);
+        let mut state = self.shared.lock();
+        let first = state.record_report(up_to);
+        let (stale, fresh): (Vec<Slot>, Vec<Slot>) =
+            state.idle.drain(..).partition(|slot| slot.id <= up_to);
+        state.idle = fresh;
+        let held: Vec<u64> = state
+            .checked_out
+            .iter()
+            .copied()
+            .filter(|id| *id <= up_to)
+            .collect();
+        let mut newly_condemned = 0;
+        for id in held {
+            if state.condemned.insert(id) {
+                newly_condemned += 1;
+            }
+        }
+        drop(state);
+        drop(stale);
+        if newly_condemned > 0 {
+            // the holders may never let go (statements that never end): their places are given back now, and their
+            // permits are forgotten when they do
+            self.shared.permits.add_permits(newly_condemned);
+        }
+        first
+    }
+
     /// A connection made by this pool is about to be used: the next id.
     fn next_id(&self) -> u64 {
         self.health.generation.fetch_add(1, Ordering::SeqCst) + 1

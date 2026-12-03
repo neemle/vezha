@@ -20,9 +20,10 @@
 //!   away from a slow-but-alive database;
 //! * the line about a failed attempt is logged once per window with the count of those it stands for.
 //!
-//! Not ported: the session tick's `own_attempt` (the re-check of a revoked user's session does not adopt another
-//! caller's failure, VEZHA-33 S1). It belongs to the backend's TICK scope; PG2+ adds a third class when the first
-//! session query moves.
+//! * the session tick's `own_attempt` (the re-check of a revoked user's session does not adopt another caller's failure,
+//!   VEZHA-33 S1) is the third class, [`CallerClass::SessionTick`] (VEZHA-35 PG2c-3, when the account read of the tick
+//!   moved onto this pool): the backend's tick wraps its reads in [`as_session_tick`], the class is ambient (a task-local),
+//!   so the port methods need no argument for it.
 
 use std::fmt;
 use std::future::Future;
@@ -43,6 +44,34 @@ pub enum CallerClass {
     /// A call that is made before any credential (`JoinWithOtp`, `ReconnectWithOtp`, `MintCert`, the hello admission
     /// of an agent stream): anybody on the network can make one, so it is not worth a long wait.
     Unauthenticated,
+    /// The re-check of an open session (VEZHA-35 PG2c-3: the account read and the gate reads of the session watchdog's tick,
+    /// the backend wraps them in [`as_session_tick`]): a standard caller's bound, and it does NOT adopt the failure of a
+    /// connect another caller made (the in-tree pool's `TickScope::session_tick`, VEZHA-33 S1). One caller's connect into a
+    /// database that does not answer holds the single-flight lock for the whole bound of THAT caller; a tick that queued
+    /// behind it must not be turned away with its failure when the database is back by the time the lock is free: it is the
+    /// one question that ends a revoked session. The hold-off window after a failed attempt still refuses it, like any caller.
+    SessionTick,
+}
+
+tokio::task_local! {
+    /// Set by [`as_session_tick`]: every connection the future takes from a pool of this crate is taken as a
+    /// [`CallerClass::SessionTick`].
+    static SESSION_TICK: ();
+}
+
+/// Runs `work` with every connection it takes from a pool of this crate taken as a [`CallerClass::SessionTick`] (see there).
+/// The scope follows the future, not the thread; a task `work` spawns is outside it.
+pub async fn as_session_tick<F: Future>(work: F) -> F::Output {
+    SESSION_TICK.scope((), work).await
+}
+
+/// The class of a caller that did not choose one: a session tick inside [`as_session_tick`], a standard caller otherwise.
+pub(crate) fn ambient_class() -> CallerClass {
+    if SESSION_TICK.try_with(|()| ()).is_ok() {
+        CallerClass::SessionTick
+    } else {
+        CallerClass::Standard
+    }
 }
 
 /// The source of time of a hold-off: `Instant::now` in production, a test's own clock in the tests.
@@ -136,7 +165,7 @@ impl GateLimits {
     /// The deadline of a caller of `class`.
     pub fn limit_for(&self, class: CallerClass) -> Duration {
         match class {
-            CallerClass::Standard => self.standard.min(self.connect),
+            CallerClass::Standard | CallerClass::SessionTick => self.standard.min(self.connect),
             CallerClass::Unauthenticated => self.unauthenticated.min(self.connect),
         }
     }
@@ -206,7 +235,7 @@ impl ConnectGate {
     fn failures_for(&self, class: CallerClass) -> u64 {
         let shared = self.failures.load(Ordering::SeqCst);
         match class {
-            CallerClass::Standard => shared,
+            CallerClass::Standard | CallerClass::SessionTick => shared,
             CallerClass::Unauthenticated => {
                 shared + self.unauthenticated_failures.load(Ordering::SeqCst)
             }
@@ -237,7 +266,9 @@ impl ConnectGate {
         // an attempt that failed while this caller queued: its failure is this caller's answer. (The in-tree pool checks
         // the hold-off a second time here; every way to arm the hold-off, `attempt_failed`, also counts the failure, so
         // after the first check and this one the second look at the window could never differ.)
-        if self.failures_for(class) != failures_before {
+        // (a session tick does not adopt it: it makes an attempt of its own below, which the hold-off window still refuses right
+        // after a failed one, see `CallerClass::SessionTick`)
+        if class != CallerClass::SessionTick && self.failures_for(class) != failures_before {
             return Err(GateError::Shared);
         }
         let remaining = deadline
@@ -462,6 +493,107 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// VEZHA-35 PG2c-3, the third class: a session tick that queued behind another caller's attempt, which then FAILED, makes an
+    /// attempt of its own (the database may be back by the time the lock is free: it is the one question that ends a revoked
+    /// session), where a standard caller in the same place gets the failure. The window is zero so that nothing but the class
+    /// decides; the connector fails for the first attempt only.
+    #[tokio::test]
+    async fn a_session_tick_that_queued_behind_a_failed_attempt_makes_its_own_and_a_standard_caller_adopts_the_failure()
+     {
+        for (class, adopts) in [
+            (CallerClass::Standard, true),
+            (CallerClass::SessionTick, false),
+        ] {
+            let gate = Arc::new(ConnectGate::new(limits(), Duration::ZERO));
+            let fake = Fake::new(true, Duration::from_millis(200));
+            let leader = {
+                let (gate, fake) = (gate.clone(), fake.clone());
+                tokio::spawn(async move {
+                    gate.run(CallerClass::Standard, in_secs(5), || fake.connect())
+                        .await
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await; // the leader holds the lock
+            let waiter = {
+                let (gate, fake) = (gate.clone(), fake.clone());
+                tokio::spawn(async move { gate.run(class, in_secs(5), || fake.connect()).await })
+            };
+            tokio::time::sleep(Duration::from_millis(50)).await; // the waiter queued
+            // the database comes back while the leader's attempt is still running; the leader's attempt fails all the same (it
+            // is the one that was already in flight), the next attempt the connector sees succeeds
+            let after = fake.clone();
+            tokio::spawn(async move {
+                // (100 ms into the test now: the leader's attempt ends at 200 ms, still failing; the waiter's own attempt, begun
+                // then, answers at 400 ms, after the switch at 280 ms)
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                after.fail.store(false, Ordering::SeqCst);
+            });
+            assert!(matches!(leader.await.unwrap(), Err(GateError::Connect(_))));
+            let answer = waiter.await.unwrap();
+            if adopts {
+                assert!(
+                    matches!(answer, Err(GateError::Shared)),
+                    "{class:?}: {:?}",
+                    answer.err()
+                );
+                assert_eq!(fake.attempts.load(Ordering::SeqCst), 1, "{class:?}");
+            } else {
+                assert!(answer.is_ok(), "{class:?}: {:?}", answer.err());
+                assert_eq!(
+                    fake.attempts.load(Ordering::SeqCst),
+                    2,
+                    "{class:?}: an attempt of its own"
+                );
+            }
+        }
+    }
+
+    /// The third class has the standard bound and is held off like every caller: its own attempt does not make a hold-off
+    /// window a thing a tick can step over.
+    #[tokio::test]
+    async fn a_session_tick_has_the_standard_bound_and_is_held_off_after_a_failed_attempt() {
+        let l = limits();
+        assert_eq!(
+            l.limit_for(CallerClass::SessionTick),
+            l.limit_for(CallerClass::Standard)
+        );
+        let (clock, now) = manual_clock();
+        let gate = ConnectGate::with_clock(l, Duration::from_secs(3), clock);
+        let fake = Fake::new(true, Duration::ZERO);
+        assert!(matches!(
+            gate.run(CallerClass::SessionTick, in_secs(5), || fake.connect())
+                .await,
+            Err(GateError::Connect(_))
+        ));
+        assert!(gate.holding_off_for(CallerClass::SessionTick));
+        advance(&now, Duration::from_secs(1));
+        assert!(matches!(
+            gate.run(CallerClass::SessionTick, in_secs(5), || fake.connect())
+                .await,
+            Err(GateError::HeldOff)
+        ));
+        assert_eq!(fake.attempts.load(Ordering::SeqCst), 1);
+        // a failure of a tick's attempt holds off every class (it is a failure against the database, not a short one)
+        assert!(gate.holding_off_for(CallerClass::Standard));
+    }
+
+    /// `as_session_tick` makes the ambient class a session tick inside the future (across awaits), and only there.
+    #[tokio::test]
+    async fn the_ambient_class_is_a_session_tick_inside_the_scope_and_standard_outside_it() {
+        assert_eq!(ambient_class(), CallerClass::Standard);
+        let inside = as_session_tick(async {
+            tokio::task::yield_now().await;
+            ambient_class()
+        })
+        .await;
+        assert_eq!(inside, CallerClass::SessionTick);
+        assert_eq!(ambient_class(), CallerClass::Standard);
+        // a task the scope spawns is outside it (documented)
+        let spawned =
+            as_session_tick(async { tokio::spawn(async { ambient_class() }).await.unwrap() }).await;
+        assert_eq!(spawned, CallerClass::Standard);
     }
 
     #[tokio::test]

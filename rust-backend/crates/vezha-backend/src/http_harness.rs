@@ -495,6 +495,14 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
     let mut favorites = crate::bootstrap::config::favorites_pool_config(url, size)
         .expect("the favourites pool's configuration");
     favorites.reconnect_backoff = std::time::Duration::ZERO;
+    // the in-tree pool of a test process waits and connects for 60 s (`DB_POOL_ACQUIRE_TIMEOUT`, `POSTGRES_CONNECT_TIMEOUT` of the
+    // test environment), so that in the tests that cut and black-hole a database the bound that ends a hung step is the one under
+    // test (the session tick's 10 s), not the pool's own: the repositories get the same, or a tick that waits for a connect through
+    // a black hole is ended by the directory pool's 3 s, as an unanswered read, before its own bound runs out
+    for config in [&mut directory, &mut favorites] {
+        config.acquire_timeout = std::time::Duration::from_secs(60);
+        config.connect_timeout = std::time::Duration::from_secs(60);
+    }
     let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
         .expect("the repositories");
     let mut owned = (*state).clone();

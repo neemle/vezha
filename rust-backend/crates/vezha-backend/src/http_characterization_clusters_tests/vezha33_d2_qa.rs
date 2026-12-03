@@ -793,6 +793,12 @@ fn rewire_directory_acquire(
     )
     .expect("the directory pool's configuration");
     directory.acquire_timeout = acquire;
+    // A caller's deadline is `min(acquire_timeout, connect_timeout)` (`GateLimits::limit_for`): with the production 10 s connect bound a
+    // 300 s acquire bound is 10 s, and on a host whose CPU is taken (a hosted runner running the tier's 8 threads) ONE connect that
+    // takes longer than that ends with a failure the whole queue shares (`GateError::Shared`), which was 1275 of the storm's 2000
+    // answers with the 503 `0x00090001` at one CPU (VEZHA-35 PG2c-3, hosted run 47100278180). The storm is about the routes' answers
+    // under a crowd, not about the connect bound (pinned in the adapter's gate tests), so the bound covers the crowd here too.
+    directory.connect_timeout = acquire;
     let favorites = crate::bootstrap::config::favorites_pool_config(&url, business_pool_size)
         .expect("the favourites pool's configuration");
     let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)

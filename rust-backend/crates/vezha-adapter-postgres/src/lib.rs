@@ -37,7 +37,7 @@ pub use config::{
 };
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
-pub use gate::{CallerClass, ConnectGate, GateError, GateLimits};
+pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use repositories::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories, PgRepositories};
 pub use tx::{TxOptions, set_config, set_local_timeouts};

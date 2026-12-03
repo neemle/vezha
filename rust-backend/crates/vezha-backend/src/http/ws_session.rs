@@ -282,9 +282,15 @@ pub(crate) async fn session_tick_outcome_within(
     // the connection the tick asked last is the one to condemn, and one the tick's future drops
     // when the bound runs out is closed, not put back in the pool (see `TICK_CONNECTION`)
     let scope = pg_pool::TickScope::session_tick(limit);
+    // the newest in-tree connection that exists now (0: none yet): see the sweep below
+    let generation_at_start = state.business_db.generation();
+    // (VEZHA-35 PG2c-3: every read of a tick is a call of the access port on the directory pool; as `own_attempt` of the in-tree
+    // scope above does for the in-tree pool, `as_session_tick` makes the adapter's pool take its connections as the third caller
+    // class: a tick that queued behind another caller's failed connect makes an attempt of its own instead of adopting the
+    // failure: the first tick after a database that dropped packets is reachable again ends the sessions it must end)
     let tick = TICK_CONNECTION.scope(
         scope.clone(),
-        ask_the_session_gates(state, user_id, recheck),
+        vezha_adapter_postgres::as_session_tick(ask_the_session_gates(state, user_id, recheck)),
     );
     match tokio::time::timeout(limit, tick).await {
         Ok(outcome) => outcome,
@@ -293,15 +299,26 @@ pub(crate) async fn session_tick_outcome_within(
             let asked = scope.asked();
             // VEZHA-35 PG2c-3: every read of a tick is a call of the access port (the account's included): its connection is one
             // of the DIRECTORY pool, which closes the connection of a call that was dropped under it (`checkout` hands it out
-            // condemned until the call ends), so there is nothing to condemn here. The in-tree pool is told only about a
-            // statement the tick really put on one of ITS connections (`asked` is its id; 0 is "none", and the default of
-            // `mark_stalled(0)`, "the newest connection", would condemn a connection of a request that has nothing to do with
-            // this tick). Every timed-out tick is its own stall: one warning each, as before (each tick had a connection of its
-            // own, each its own "first report").
-            let first_report = if asked == 0 {
-                true
-            } else {
+            // condemned until the call ends). The IN-TREE pool is still told: it is the pool of the ordinary requests, it has no
+            // bound on a statement and no check of an idle connection, and until this slice the tick's own in-tree read was what
+            // found out that a database that dropped packets had left it connections that never answer (`asked` is the id of
+            // the one the tick asked, and everything older goes with it). The tick asks it nothing now (`asked` is 0), so the
+            // sweep is of the connections that EXISTED WHEN THE TICK BEGAN (`generation_at_start`): they are the ones the outage
+            // the tick ran into can have left dead, and the first request after the network is back finds a replacement instead of
+            // a connection that never answers
+            // (`db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_first_tick_that_can_ask`). A connection made
+            // after the tick began is never condemned for it (the rule of `a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone`),
+            // and `mark_stalled(0)`, "the newest connection", is not used for that reason. The price: a tick that times out for another
+            // reason (the directory pool under a crowd) also retires the in-tree pool's older connections, which are opened again at
+            // once (one attempt at a time); one warning per outage (per generation), not per tick.
+            let first_report = if asked != 0 {
                 state.business_db.mark_stalled(asked)
+            } else if generation_at_start != 0 {
+                state
+                    .business_db
+                    .mark_generation_stalled(generation_at_start)
+            } else {
+                true
             };
             if first_report {
                 tracing::warn!(

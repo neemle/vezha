@@ -821,8 +821,9 @@ async fn the_tick_bound_is_named_and_a_refused_connection_does_not_wait_for_it()
 /// What happens to the connection after a tick (VEZHA-218; VEZHA-35 PG2c-3: the tick's connection is a connection of the access
 /// adapter, whose call is condemned until it ends: a call that is dropped when the bound runs out closes its connection, it is not
 /// handed out again). One that did not answer in time is replaced by the next tick's call (a statement may sit unanswered in front
-/// of every later one, on a socket that looks open); the in-tree pool is not asked by a tick, so a tick neither replaces nor marks
-/// its connection, whatever happens to the tick; one that ANSWERED, even with an error, is the same verdict as ever.
+/// of every later one, on a socket that looks open); the in-tree pool is not asked by a tick, but a tick that GAVE UP retires the
+/// in-tree connections that existed when it began (they are the ones an outage can have left dead), and one that ANSWERED, even
+/// with an error, leaves it alone: the same verdict as ever.
 #[tokio::test]
 async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_kept() {
     // stalled: replaced
@@ -845,18 +846,22 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
         in_tree + 2,
         "the next tick asked on a new connection: the stalled one was closed, not handed out again"
     );
-    // the in-tree pool was never asked, so it was never replaced or marked, and a caller that only looks at it gets its own,
-    // kept connection again and again
+    // the in-tree pool was never asked by a tick, but a tick that gave up tells it (the connections that existed when the tick
+    // began are not to be trusted: the first request after the network is back must find a replacement, not a connection that
+    // never answers): the connection of `first` is retired, nothing was replaced yet, and the next caller gets a NEW connection,
+    // which it keeps
     assert_eq!(pool.generation(), first);
     assert_eq!(
         pool.health
             .stalled
             .load(std::sync::atomic::Ordering::SeqCst),
-        0
+        first,
+        "the in-tree connection that existed when the ticks began is retired"
     );
     assert!(pool.get().await.is_ok());
     assert!(pool.get().await.is_ok());
-    assert_eq!(silent.accepted(), in_tree + 2);
+    assert_eq!(pool.generation(), first + 1, "one replacement, then kept");
+    assert_eq!(silent.accepted(), in_tree + 3);
 
     // answered, with an error: the verdict is the one of a 503 for every kind of session, the in-tree pool is untouched
     let failing = FaultyPostgres::answering_every_query_with_an_error().await;
@@ -911,10 +916,11 @@ async fn a_statement_stuck_on_a_stalled_connection_does_not_hold_back_its_replac
     stuck.abort();
 }
 
-/// An outage is logged once per STALLED CONNECTION, not once per report: since VEZHA-33 every tick
-/// has a connection of its own (exclusive checkout), so two sessions whose ticks give up together
-/// warn once each, and a second report about the same connection is at debug (see
-/// `a_report_about_a_replaced_connection_does_not_condemn_its_replacement`).
+/// An outage is logged once per STALLED CONNECTION, not once per report (see
+/// `a_report_about_a_replaced_connection_does_not_condemn_its_replacement`). Since VEZHA-33 every tick had a connection of its own
+/// (exclusive checkout), so two sessions whose ticks gave up together warned once each; since VEZHA-35 PG2c-3 the tick's connections
+/// are the access adapter's and the in-tree pool is told about the stall by the newest connection that existed when the tick began,
+/// the same for both sessions: ONE warning for the outage, the second report is at debug.
 #[tokio::test]
 async fn sessions_that_stall_on_connections_of_their_own_log_one_warning_each() {
     let log = crate::enrolment_otp_tests::capture_warnings();
@@ -935,10 +941,13 @@ async fn sessions_that_stall_on_connections_of_their_own_log_one_warning_each() 
         .filter(|line| line.contains(&first.to_string()) || line.contains(&second.to_string()))
         .map(str::to_string)
         .collect();
+    // VEZHA-35 PG2c-3: the ticks' connections are the access adapter's, each its own, and the in-tree pool is told about the
+    // outage by the connection that existed when the tick began (the same one for both sessions): one warning per OUTAGE, the
+    // second session's report about the same stall is at debug ("one warning per stalled connection, not one per open session")
     assert_eq!(
         warnings.len(),
-        2,
-        "one warning per stalled connection, each session's own: {warnings:#?}"
+        1,
+        "one warning per outage, the other session's report is at debug: {warnings:#?}"
     );
     for warning in &warnings {
         assert!(
@@ -947,11 +956,6 @@ async fn sessions_that_stall_on_connections_of_their_own_log_one_warning_each() 
             "{warnings:#?}"
         );
     }
-    assert!(
-        warnings.iter().any(|w| w.contains(&first.to_string()))
-            && warnings.iter().any(|w| w.contains(&second.to_string())),
-        "each session's own line: {warnings:#?}"
-    );
 }
 
 /// The real watchdog, both wrappers, on a database that connects and never answers, on a paused
@@ -1075,11 +1079,75 @@ async fn a_report_about_a_replaced_connection_does_not_condemn_its_replacement()
     assert!(!pool.mark_stalled(0));
 }
 
+/// VEZHA-35 PG2c-3: `mark_generation_stalled(n)` retires EVERY connection with an id up to `n` (the idle ones now, the ones a
+/// caller holds when it lets go, its place given back at once) and no connection made after `n` was read; a first report is
+/// answered once per id. Three connections are open (1, 2, 3): the report at 2 closes the two older ones, the newest is kept.
+#[tokio::test]
+async fn a_generation_report_retires_every_older_connection_and_only_those() {
+    let fake = FaultyPostgres::never_answering_a_query().await;
+    let (state, _, _) = state_on(&fake).await;
+    let pool = state.business_db.clone();
+    // three connections at once (ids x, x + 1, x + 2; the pool of `state_on` is big enough) and then two of them idle
+    let (a, b, c) = (
+        pool.get().await.unwrap(),
+        pool.get().await.unwrap(),
+        pool.get().await.unwrap(),
+    );
+    let (x, c_id) = (
+        a.id().min(b.id()).min(c.id()),
+        a.id().max(b.id()).max(c.id()),
+    );
+    let opened = fake.accepted();
+    assert_eq!(
+        c_id,
+        pool.generation(),
+        "the newest connection is the third"
+    );
+    drop(a);
+    drop(b);
+    // the report at the second: the two idle ones (the older two) are closed, the held one (the newest, made after the id that was read) is not touched
+    assert!(pool.mark_generation_stalled(c_id - 1), "the first report");
+    assert!(!pool.mark_generation_stalled(c_id - 1), "the second is not");
+    assert_eq!(
+        pool.health
+            .stalled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        c_id - 1
+    );
+    assert_eq!(fake.accepted(), opened, "retiring opens nothing");
+    drop(c);
+    // the newest connection goes back to the pool and is the one handed out again: nothing is opened
+    let again = pool.get().await.unwrap();
+    assert_eq!(
+        again.id(),
+        c_id,
+        "the connection made after the report's id is kept"
+    );
+    assert_eq!(fake.accepted(), opened);
+    // a connection a caller HOLDS when its id is reported is closed when it is let go, and its place is free at once
+    let second = pool.get().await.unwrap();
+    assert!(
+        second.id() > c_id,
+        "a second connection is a new one: {}",
+        second.id()
+    );
+    assert!(pool.mark_generation_stalled(second.id()));
+    drop(again);
+    drop(second);
+    let after = pool.get().await.unwrap();
+    assert!(
+        after.id() > c_id + 1,
+        "no connection reported up to the last id is handed out again: {} (the oldest was {x})",
+        after.id()
+    );
+}
+
 /// The same, through a real tick: it is waiting on its connection when something replaces the in-tree pool's connection
 /// (`force_reconnect`, as the enrolment retry does), its bound runs out, and the connection that was put in place meanwhile is left
 /// alone. VEZHA-35 PG2c-3: the tick's statement is on the access adapter's connection, not on the in-tree pool's, so the tick has no
-/// connection of the in-tree pool to condemn: the replacement stays, is not marked, and the tick's own connection is the one that is
-/// closed (the next call of the adapter opens a new one).
+/// connection of its own in the in-tree pool to condemn; what it reports is the newest in-tree connection that existed when it began
+/// (`first`), which `force_reconnect` has already replaced: the replacement, made after the tick began, stays and is not marked, and
+/// the tick's own connection is the one that is closed (the next call of the adapter opens a new one).
 #[tokio::test]
 async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone() {
     let fake = FaultyPostgres::never_answering_a_query().await;
@@ -1115,8 +1183,8 @@ async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone(
         pool.health
             .stalled
             .load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "the tick asked nothing of the in-tree pool: nothing of it is marked"
+        first,
+        "the tick retired the connection that existed when it began (`first`, already replaced by `force_reconnect`: nothing to close); the replacement, made after the tick began, is not marked"
     );
     assert_eq!(
         fake.accepted(),
@@ -1278,8 +1346,8 @@ async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warn
     assert!(fake.swallowed() >= 1, "{}", fake.swallowed());
     assert_eq!(
         mine(&log.text()),
-        24,
-        "one warning per tick that gave up (each tick's own), however many of them wait on the same connection"
+        1,
+        "one warning for the outage (the stall is reported once, by the in-tree connection that existed when the ticks began), however many ticks gave up"
     );
 
     let verdicts = round().await;
@@ -1289,10 +1357,12 @@ async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warn
         "the stalled connections were closed, not handed out again: the second round needed new ones ({} after {first_round})",
         fake.accepted()
     );
+    // (the in-tree pool was told about the outage once, by the connection that existed when the first round began; the second
+    // round's ticks gave up on the same one: still the one warning of the outage)
     assert_eq!(
         mine(&log.text()),
-        48,
-        "the second round's ticks gave up too: one warning each"
+        1,
+        "the second round's ticks gave up too, about the same outage: no second warning"
     );
 }
 

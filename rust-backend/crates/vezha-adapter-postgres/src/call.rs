@@ -10,15 +10,15 @@
 use vezha_application::RepoError as PortError;
 
 use crate::error::RepoError;
-use crate::gate::CallerClass;
 use crate::pool::{PgPool, PooledConn};
 
-/// A connection for a standard caller (verified when handed out: PG1 decision F3, see TESTING.md), refused as the port's error.
+/// A connection for a standard caller (a session tick inside `as_session_tick`: the ambient class), verified when handed out
+/// (PG1 decision F3, see TESTING.md), refused as the port's error.
 /// It is condemned until [`finish`] ends the call: a call dropped half way closes the connection instead of returning it to the
 /// pool with a transaction open (PG2a QA F-2).
 pub(crate) async fn checkout(pool: &PgPool) -> Result<PooledConn, PortError> {
     let mut conn = pool
-        .get_as(CallerClass::Standard)
+        .get_as(crate::gate::ambient_class())
         .await
         .map_err(PortError::from)?;
     conn.condemn();

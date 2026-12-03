@@ -593,3 +593,29 @@ fn no_handler_reads_an_account_on_the_in_tree_pool() {
         "an account is read through `ClusterAccess::account_standing`, not on the in-tree pool: {found:#?}"
     );
 }
+
+/// VEZHA-35 PG2c-3 (found by the first full database-tier run, `db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_first_tick_that_can_ask`):
+/// every read of a session tick is a call of the access port on the directory pool, and a tick that queued behind another
+/// caller's failed connect must make an attempt of its own, not adopt the failure (`CallerClass::SessionTick`, the third class of
+/// the adapter's gate, the port of the in-tree `TickScope::session_tick` rule of VEZHA-33 S1). The adapter takes the class from
+/// the scope the tick runs in, so the tick's body must be inside `as_session_tick`: a tick that is not is a standard caller, and
+/// the first tick after an outage can be turned away with a failure it never made.
+#[test]
+fn the_session_tick_asks_the_access_port_as_a_session_tick() {
+    let source = include_str!("http/ws_session.rs");
+    let at = source
+        .find("pub(crate) async fn session_tick_outcome_within(")
+        .expect("the tick");
+    let body = &source[at..];
+    let body = &body[..body.find("\n}\n").expect("the end of the function")];
+    let scoped = body
+        .find("vezha_adapter_postgres::as_session_tick(ask_the_session_gates(")
+        .expect("the tick's body runs inside `as_session_tick`");
+    let bounded = body
+        .find("tokio::time::timeout(limit, tick)")
+        .expect("the bound of the tick");
+    assert!(
+        scoped < bounded,
+        "the scope is part of the future the bound wraps"
+    );
+}
