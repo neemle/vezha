@@ -43,8 +43,6 @@ mod agent_directory_handlers_tests;
 #[cfg(test)]
 mod agent_directory_scan_tests;
 #[cfg(test)]
-mod qa_o6_tests;
-#[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
 mod agent_gateway_differential_tests;
@@ -324,6 +322,8 @@ mod qa_o3b_diff_tests;
 mod qa_o3b_real_diff_tests;
 #[cfg(test)]
 mod qa_o3b_wiring_tests;
+#[cfg(test)]
+mod qa_o6_tests;
 #[cfg(test)]
 mod qa_pg2b_scan_tests;
 #[cfg(test)]
