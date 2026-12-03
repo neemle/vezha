@@ -473,6 +473,19 @@ fn an_event_of_another_cluster_is_refused_before_anything_is_read() {
     );
 }
 
+/// Pinned as numbers: a test built from the constant cannot tell that the constant moved.
+#[test]
+fn the_constants_of_the_store_and_the_evaluator_are_pinned_as_numbers() {
+    assert_eq!(crate::policy_repo::FULL_TICK_PERIOD_SECS, 86_400);
+    assert_eq!(crate::policy_repo::LEGACY_RETENTION_SECS, 604_800);
+    assert_eq!(crate::policy_repo::DEFAULT_DUE_LIMIT, 500);
+    assert_eq!(MAX_ATTEMPTS, 5);
+    assert_eq!(crate::policy_eval::MAX_TICK_ROUNDS, 20);
+    assert_eq!(crate::policy_eval::DECISION_RETENTION_SECS, 2_592_000);
+    assert_eq!(crate::policy_eval::SENT_RETENTION_SECS, 604_800);
+    assert_eq!(crate::policy_eval::PRUNE_BATCH, 5_000);
+}
+
 #[test]
 fn a_store_failure_is_the_callers_error() {
     let w = world();

@@ -311,6 +311,21 @@ fn every_issue_is_listed_and_in_a_fixed_order() {
     );
 }
 
+/// The limits are part of what a product refuses: pinned as literals, because a test that builds its input from the
+/// constant cannot tell that the constant moved.
+#[test]
+fn the_limits_of_a_stored_policy_are_pinned_as_numbers() {
+    assert_eq!(MAX_ROUTES, 300);
+    assert_eq!(MAX_SILENCES, 1_000);
+    assert_eq!(MAX_STEPS, 20);
+    assert_eq!(MAX_REPEATS, 500);
+    assert_eq!(MAX_DELAY_SECS, 86_400);
+    assert_eq!(MAX_WINDOW_MINUTES, 10_080);
+    assert_eq!(MAX_UTC_OFFSET_SECS, 64_800);
+    assert_eq!(MAX_HISTORY, 256);
+    assert_eq!(MAX_GROUP_KEY_VALUES_BYTES, 512);
+}
+
 fn grouped_sim() -> Sim {
     let mut route = route(1, vec![ch(1)]);
     route.grouping = Some(Grouping {
