@@ -351,11 +351,24 @@ async fn a_stalled_directory_pool_refuses_the_sign_in_with_the_family_503_and_ho
             )
         }));
     }
-    // while the crowd waits for the pool the in-tree pool is idle (each request gave its connection back before it asked)
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let waiting = built.app.state.business_db.stats();
+    // while the crowd waits for the pool the in-tree pool is idle (each request gave its connection back before it asked). QA (VEZHA-35
+    // PG2c-3 review): the author sampled the pool once after a fixed 500 ms, which assumes that all 12 requests have passed their in-tree
+    // lookup (a pool of 4, so three waves) by then; on a starved CPU they have not (1 run in 6 at one CPU, and the one full db run of the
+    // review: `in_use: 2, waiters: 3`). The pool is polled until nobody WAITS for a connection of it any more (every request is then in
+    // the directory pool's queue, which the test holds) and must then hold none; a request that kept its in-tree connection while it
+    // waited for the directory pool would keep the pool busy (held or waited for) until the first refusal at the acquire bound (3 s), which is past the
+    // 2.8 s of the polling.
+    let polling_until = Instant::now() + Duration::from_millis(2800);
+    let waiting = loop {
+        let stats = built.app.state.business_db.stats();
+        if (stats.waiters == 0 && stats.in_use == 0) || Instant::now() >= polling_until {
+            break stats;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(
-        waiting.in_use, 0,
+        (waiting.waiters, waiting.in_use),
+        (0, 0),
         "no connection of the in-tree pool is held while a request waits for the directory pool: {waiting:?}"
     );
     // a route that reads no account is not affected by the stall
