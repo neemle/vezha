@@ -533,3 +533,7 @@ mod platform_tests;
 mod heartbeat_tests;
 #[cfg(test)]
 mod secret_tests;
+
+// VEZHA-26 R4a QA: the heartbeat beyond the slice's cases and the pins of the seam.
+#[cfg(test)]
+mod r4aqa_tests;

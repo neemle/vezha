@@ -2518,3 +2518,8 @@ mod qa_r1_tests;
 #[cfg(test)]
 #[path = "rdp_hygiene_tests.rs"]
 mod hygiene_tests;
+
+// VEZHA-26 R4a QA: the attacks on the credential scrub and the parsed login.
+#[cfg(test)]
+#[path = "rdp_r4aqa_tests.rs"]
+mod r4aqa_tests;

@@ -817,3 +817,8 @@ mod fix_r1_tests;
 #[cfg(test)]
 #[path = "rdp_host_marker_tests.rs"]
 mod marker_tests;
+
+// VEZHA-26 R4a QA: forged and stale markers, two processes, the guard under attack.
+#[cfg(test)]
+#[path = "rdp_host_r4aqa_tests.rs"]
+mod r4aqa_tests;
