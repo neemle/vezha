@@ -541,8 +541,8 @@
     "diagUnknown": "unknown",
     "diagNoFrame": "none yet",
     "diagSecondsAgo": "s ago",
-    "diagFrames": "pictures",
-    "diagDecodeErrors": "pictures could not be decoded",
+    "diagFrames": "in total",
+    "diagDecodeErrors": "Pictures that could not be decoded:",
     "pathRdp": "Remote Desktop (Windows)",
     "pathLegacy": "Screen stream",
     "pathUnknown": "Not known yet"

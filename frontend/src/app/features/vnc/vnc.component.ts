@@ -422,9 +422,10 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.rdpError.set('');
     this.rdpProblem.set('none');
     this.reloginNeeded.set(false);
-    // a login is under way: the login deadlines take over from the picture watchdog
-    this.clearFirstFrameTimer();
-    this.frameProblem.set('none');
+    // a login is under way: the login deadlines take over from the picture watchdog, and a new
+    // session starts with no picture (QA R4v-2: a second login on the same socket after a session
+    // that had drawn frames must get its own "no picture" deadline and black test)
+    this.resetFrameWatch();
     this.rdpState.set('connecting');
     this.ensureAudio();
     this.sendLogin(username, password);
@@ -565,6 +566,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
       }
       const ctx = this.probeCanvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return null;
+      // Keep the default smoothing quality ("low"): measured in a Chromium build, a 1920x1080 / 3840x2160
+      // canvas shrinks to 32x32 in about 2 ms, "medium" / "high" take 10 / 40 ms and block the main thread.
       ctx.drawImage(canvas, 0, 0, BLACK_SAMPLE_SIDE, BLACK_SAMPLE_SIDE);
       return ctx.getImageData(0, 0, BLACK_SAMPLE_SIDE, BLACK_SAMPLE_SIDE).data;
     } catch {
@@ -661,6 +664,9 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private initVnc(): void {
+    // QA R4v-2: the open is deferred by a 0 ms timer; a view destroyed before it fired must not open a
+    // reconnecting socket that nothing will ever close
+    if (this.destroyed) return;
     const canvas = this.vncCanvas()?.nativeElement;
     if (!canvas) return;
 
@@ -797,6 +803,9 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.rdpProblem.set('none');
     this.rdpError.set('');
     this.rdpState.set('idle');
+    // QA R4v-2: a login clears the picture deadline; the legacy stream that answered it still owes a
+    // picture (frames that never decode would otherwise leave "waiting" on screen for ever)
+    this.armFirstFrameWatchdog(LEGACY_FIRST_FRAME_TIMEOUT_MS);
   }
 
   /**
@@ -852,6 +861,9 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         this.clearLoginTimers();
         this.clearFirstFrameTimer();
         this.frameProblem.set('none');
+        // QA R4v-2: the session is over: its black hint must not stay beside the login form
+        this.blackRun = 0;
+        this.blackScreen.set(false);
         this.rdpProblem.set('none');
         this.rdpState.set('error');
         this.rdpError.set(this.agentErrorText(status));

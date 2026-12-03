@@ -172,7 +172,7 @@
             {{ lastFrameAgeS() }} {{ 'vnc.diagSecondsAgo' | translate }}, {{ framesShown() }} {{ 'vnc.diagFrames' | translate }}
           }
           @if (decodeErrors() > 0) {
-            <span class="rdp-error-inline" data-testid="vnc-diag-decode">{{ decodeErrors() }} {{ 'vnc.diagDecodeErrors' | translate }}</span>
+            <span class="rdp-error-inline" data-testid="vnc-diag-decode">{{ 'vnc.diagDecodeErrors' | translate }} {{ decodeErrors() }}</span>
           }
         </dd>
       </div>
