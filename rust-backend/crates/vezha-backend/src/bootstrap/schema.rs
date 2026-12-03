@@ -347,6 +347,37 @@ UPDATE notification_channels SET user_id = NULL WHERE cluster_id IS NOT NULL AND
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_cluster_origin_time
     ON notification_deliveries (cluster_id, origin, created_at) WHERE cluster_id IS NOT NULL;
 
+-- VEZHA-201: the verification mails sent per destination address, across channels and users.
+-- One row per address, keyed by the SHA-256 of the normalised address (the table holds no second
+-- copy of third-party addresses); `sent_at` keeps the send times of the last 24 h only (at most
+-- EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY entries), so a row cannot grow, and rows of addresses
+-- not mailed for a day are deleted by the next send (reserve_email_verify_send).
+CREATE TABLE IF NOT EXISTS email_verification_sends (
+    address_hash TEXT PRIMARY KEY,
+    sent_at TIMESTAMPTZ[] NOT NULL,
+    last_sent_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS email_verification_sends_last_sent_idx ON email_verification_sends (last_sent_at);
+
+-- VEZHA-201 (TL review): the verification mails sent on behalf of each user, in the last day: the
+-- same shape and the same rules as email_verification_sends, keyed by the user (a UUID, no address
+-- in it) instead of the address; at most EMAIL_VERIFY_SENDS_PER_USER_PER_DAY entries a row.
+CREATE TABLE IF NOT EXISTS email_verification_user_sends (
+    user_id UUID PRIMARY KEY,
+    sent_at TIMESTAMPTZ[] NOT NULL,
+    last_sent_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS email_verification_user_sends_last_sent_idx ON email_verification_user_sends (last_sent_at);
+
+-- VEZHA-235: the verification mails the platform sent in each UTC day, all users and addresses:
+-- the global daily ceiling (VERIFICATION_MAIL_DAILY_CEILING). One row per day, keyed by 00:00 UTC
+-- of the day (a timestamptz, so no database time zone is involved); the next send after a week
+-- deletes the older rows, so the table never holds more than about eight rows.
+CREATE TABLE IF NOT EXISTS email_verification_daily_total (
+    day_start TIMESTAMPTZ PRIMARY KEY,
+    sent BIGINT NOT NULL
+);
+
 -- VEZHA-208 S9b: the NOTIFICATION POLICY STORE: the memory of the policy engine (`vezha_domain::notification_policy`), additive (four
 -- new tables, no existing table is read, rewritten or locked) and written by nothing yet: the evaluator that fills it is wired by a
 -- later slice. Times are whole seconds since the epoch (BIGINT, the engine's `Secs`), every stored value is an ENVELOPE
@@ -415,37 +446,6 @@ CREATE INDEX IF NOT EXISTS idx_notification_policy_log_cluster
     ON notification_policy_log (cluster_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_notification_policy_log_age
     ON notification_policy_log (cluster_id, logged_at, id);
-
--- VEZHA-201: the verification mails sent per destination address, across channels and users.
--- One row per address, keyed by the SHA-256 of the normalised address (the table holds no second
--- copy of third-party addresses); `sent_at` keeps the send times of the last 24 h only (at most
--- EMAIL_VERIFY_SENDS_PER_ADDRESS_PER_DAY entries), so a row cannot grow, and rows of addresses
--- not mailed for a day are deleted by the next send (reserve_email_verify_send).
-CREATE TABLE IF NOT EXISTS email_verification_sends (
-    address_hash TEXT PRIMARY KEY,
-    sent_at TIMESTAMPTZ[] NOT NULL,
-    last_sent_at TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS email_verification_sends_last_sent_idx ON email_verification_sends (last_sent_at);
-
--- VEZHA-201 (TL review): the verification mails sent on behalf of each user, in the last day: the
--- same shape and the same rules as email_verification_sends, keyed by the user (a UUID, no address
--- in it) instead of the address; at most EMAIL_VERIFY_SENDS_PER_USER_PER_DAY entries a row.
-CREATE TABLE IF NOT EXISTS email_verification_user_sends (
-    user_id UUID PRIMARY KEY,
-    sent_at TIMESTAMPTZ[] NOT NULL,
-    last_sent_at TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX IF NOT EXISTS email_verification_user_sends_last_sent_idx ON email_verification_user_sends (last_sent_at);
-
--- VEZHA-235: the verification mails the platform sent in each UTC day, all users and addresses:
--- the global daily ceiling (VERIFICATION_MAIL_DAILY_CEILING). One row per day, keyed by 00:00 UTC
--- of the day (a timestamptz, so no database time zone is involved); the next send after a week
--- deletes the older rows, so the table never holds more than about eight rows.
-CREATE TABLE IF NOT EXISTS email_verification_daily_total (
-    day_start TIMESTAMPTZ PRIMARY KEY,
-    sent BIGINT NOT NULL
-);
 
 CREATE TABLE IF NOT EXISTS incident_events (
     id UUID PRIMARY KEY,
