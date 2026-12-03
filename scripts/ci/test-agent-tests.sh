@@ -297,6 +297,18 @@ else
   if [ -z "$danger" ]; then echo "ok   ci/windows-test-sets.txt: no entry in a module that touches services, the upgrade, terminals or processes"; else echo "FAIL ci/windows-test-sets.txt: dangerous entries: $danger"; failures=$((failures + 1)); fi
 fi
 
+# (run8-ci-r1-qa) the deny pattern above names services, grpc, upgrade, terminals and some adapters; it did not name the whole
+# `adapters::commands` test modules (they dispatch every command family, upgrade and Docker included, with the default
+# handlers), the real screen (`vnc::capture`, `vnc::win_desktop`), the input layer, the `mcp`/`metrics`/`integrity` code that
+# starts processes, the top-level upgrade tripwires, nor a whole `adapters::declarative::` subtree (about 1 000 tests). A MODULE
+# entry (ending in `::`) in any of them is a review point that the self-test turns red; a full test name is not matched here
+# (the one allowed name of `adapters::commands::tests` is read by hand, see the header of the sets file).
+if [ -f "$wsets" ]; then
+  danger2=$(tr -d '\r' <"$wsets" | awk '!/^[[:space:]]*(#.*)?$/ { print $2 }' \
+    | grep '::$' | grep -E '^(vnc::(capture|win_desktop|input)::|adapters::commands::(tests|qa_tests|dispatch_golden_tests)::|adapters::commands::$|adapters::declarative::$|adapters::$|mcp::|metrics::|integrity::|upgrade::|qa8_tests::|vezha61b[a-z]*_tests::|wake_lock::|sampling::|ports::|tls::|events::|config::|wire::)' || true)
+  if [ -z "$danger2" ]; then echo "ok   ci/windows-test-sets.txt: no module entry in the whole commands tests, the real screen, the input layer, mcp, metrics, integrity, the upgrade tripwires or a whole declarative subtree"; else echo "FAIL ci/windows-test-sets.txt: module entries a runner must not run: $danger2"; failures=$((failures + 1)); fi
+fi
+
 # the temp copies: two sets, one with a full test name, floors for both
 cat >"$tmp/w-sets.txt" <<'EOF'
 # the sets of the self-test
@@ -380,6 +392,28 @@ wrun "windows set: a module that only starts with the same letters is outside th
 winlog "$tmp/w.log" 3 3 0
 echo "test other::vnc::rdp::tests::x ... ok" >>"$tmp/w.log"
 wrun "windows set: a name that contains the module path but does not start with it is outside" 1 "other::vnc::rdp::tests::x" alpha "$tmp/w.log"
+# (run8-ci-r1-qa) an IGNORED test is no passing test: not for the floor, not for an entry. libtest prints `ignored, REASON` for a
+# test with `#[ignore = "..."]` (the real native logs have such lines), and a plain `ignored` for one without a reason
+winlog "$tmp/w.log" 3 2 0
+for i in 1 2 3; do echo "test vnc::rdp::wire_tests::skipped_$i ... ignored, a reason" >>"$tmp/w.log"; done
+echo "test vnc::rdp_host::tests::skipped_plain ... ignored" >>"$tmp/w.log"
+wrun "windows set: ignored tests (with and without a reason) do not make up the floor" 1 "below the committed floor of 6" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 0 6 0
+echo "test vnc::rdp::wire_tests::only_ignored ... ignored" >>"$tmp/w.log"
+wrun "windows set: an entry that has only an ignored test has no passing test" 1 "vnc::rdp::" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 3 3 0
+echo "test vnc::rdp::wire_tests::skipped ... ignored, a reason" >>"$tmp/w.log"
+wrun "windows set: an ignored test of the set with a reason is fine and not counted" 0 "(floor 6)" alpha "$tmp/w.log"
+# (run8-ci-r1-qa) a test line is a line that STARTS with `test `: an indented one or one with text before it is not a test line
+winlog "$tmp/w.log" 3 2 0
+echo "  test vnc::rdp_host::tests::indented ... ok" >>"$tmp/w.log"
+echo "junk test vnc::rdp_host::tests::prefixed ... ok" >>"$tmp/w.log"
+wrun "windows set: an indented line and a line with text before 'test ...' are not passing tests" 1 "below the committed floor of 6" alpha "$tmp/w.log"
+# (run8-ci-r1-qa) a set whose name is the beginning of another set's name reads its own entries only
+printf 'al vnc::rdp::\nalpha vnc::rdp_host::\n' >"$tmp/p-sets.txt"
+printf 'agent-windows-al 3\nagent-windows-alpha 3\n' >"$tmp/p-floor.txt"
+winlog "$tmp/w.log" 3 3 0
+wrun "windows set: a set named like the start of another set reads only its own entries (the tests of the other are outside)" 1 "outside the allow-list" al "$tmp/w.log" "$tmp/p-floor.txt" "$tmp/p-sets.txt"
 # the set with one full test name
 {
   for i in 1 2 3 4; do echo "test adapters::declarative::log_tests::t$i ... ok"; done
@@ -494,6 +528,13 @@ FAKE_RC=101 rrun "windows runner: a cargo failure in one set does not stop the o
 FAKE_HANG=1 VEZHA_CI_WINDOWS_BUILD_TIMEOUT=1 VEZHA_CI_WINDOWS_SET_TIMEOUT=1 rrun "windows runner: a hanging cargo is a timeout, not a hang" 1 "TIMED OUT after 1 s"
 VEZHA_CI_WINDOWS_SET_TIMEOUT=abc rrun "windows runner: a bound that is not a number is refused" 2 "must be a positive number"
 RUST_TEST_NOCAPTURE=1 rrun "windows runner: RUST_TEST_NOCAPTURE is refused" 1 "RUST_TEST_NOCAPTURE"
+# (run8-ci-r1-qa) only the FIRST set gets the build bound (it compiles); every other set gets the per-set bound
+FAKE_HANG=1 VEZHA_CI_WINDOWS_BUILD_TIMEOUT=3 VEZHA_CI_WINDOWS_SET_TIMEOUT=1 rrun "windows runner: the first set has the build bound (3 s here)" 1 "set alpha TIMED OUT after 3 s"
+if grep -qF "set beta TIMED OUT after 1 s" "$tmp/rout"; then echo "ok   windows runner: the second set has the per-set bound (1 s here), not the build bound"; else echo "FAIL windows runner: the second set did not time out after the per-set bound"; sed -e 's/^/     | /' "$tmp/rout"; failures=$((failures + 1)); fi
+# (run8-ci-r1-qa) `timeout 0` means NO limit: a bound of 0 must be refused like a word is
+VEZHA_CI_WINDOWS_SET_TIMEOUT=0 rrun "windows runner: a per-set bound of 0 is refused (timeout 0 is no timeout at all)" 2 "must be a positive number"
+VEZHA_CI_WINDOWS_BUILD_TIMEOUT=0 rrun "windows runner: a build bound of 0 is refused" 2 "must be a positive number"
+VEZHA_CI_WINDOWS_SET_TIMEOUT=-5 rrun "windows runner: a negative bound is refused" 2 "must be a positive number"
 printf 'agent-windows-alpha 7\nagent-windows-beta 4\n' >"$tmp/r-floor-high.txt"
 RFLOOR="$tmp/r-floor-high.txt" rrun "windows runner: a count below the floor fails that set (alpha 6 < 7)" 1 "below the committed floor of 7"
 printf 'agent-windows-beta 4\n' >"$tmp/r-floor-nolines.txt"
