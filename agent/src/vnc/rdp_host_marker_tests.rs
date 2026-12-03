@@ -254,7 +254,7 @@ fn a_marker_that_cannot_be_removed_does_not_fail_the_session_end() {
 #[test]
 fn no_marker_means_no_restore_and_no_registry_call() {
     let world = World::new(Some(0));
-    assert_eq!(restore_pending(&world, &world), Restored::NoMarker);
+    assert_eq!(restore_pending(&world, &world), RestoreOutcome::NoMarker);
     assert_eq!(
         world.log(),
         ["load"],
@@ -271,7 +271,7 @@ fn no_marker_means_no_restore_and_no_registry_call() {
 fn a_marker_after_a_crash_puts_the_setting_back_and_is_consumed() {
     let world = World::new(Some(0));
     *world.marker.lock().unwrap() = Some(DENIED);
-    assert_eq!(restore_pending(&world, &world), Restored::Restored);
+    assert_eq!(restore_pending(&world, &world), RestoreOutcome::PutBack);
     assert_eq!(world.deny(), Some(1));
     assert_eq!(world.marker(), None);
     assert_eq!(world.writes(), ["set 1", "clear"]);
@@ -281,7 +281,10 @@ fn a_marker_after_a_crash_puts_the_setting_back_and_is_consumed() {
 fn a_marker_over_a_setting_that_is_already_right_is_only_consumed() {
     let world = World::new(Some(1));
     *world.marker.lock().unwrap() = Some(DENIED);
-    assert_eq!(restore_pending(&world, &world), Restored::AlreadyRestored);
+    assert_eq!(
+        restore_pending(&world, &world),
+        RestoreOutcome::AlreadyRight
+    );
     assert_eq!(
         world.writes(),
         ["clear"],
@@ -295,7 +298,7 @@ fn a_restore_that_cannot_write_the_setting_keeps_the_marker() {
     w.fail_set = true;
     *w.marker.lock().unwrap() = Some(DENIED);
     let world = w;
-    assert_eq!(restore_pending(&world, &world), Restored::Failed);
+    assert_eq!(restore_pending(&world, &world), RestoreOutcome::Failed);
     assert_eq!(world.marker(), Some(DENIED), "the next start tries again");
     assert_eq!(world.deny(), Some(0));
 }
@@ -306,7 +309,7 @@ fn an_unreadable_marker_touches_nothing() {
     w.fail_load = true;
     *w.marker.lock().unwrap() = Some(DENIED);
     let world = w;
-    assert_eq!(restore_pending(&world, &world), Restored::Failed);
+    assert_eq!(restore_pending(&world, &world), RestoreOutcome::Failed);
     assert_eq!(
         world.writes(),
         Vec::<String>::new(),
@@ -320,7 +323,7 @@ fn a_marker_that_cannot_be_consumed_still_restores_the_setting() {
     w.fail_clear = true;
     *w.marker.lock().unwrap() = Some(DENIED);
     let world = w;
-    assert_eq!(restore_pending(&world, &world), Restored::Restored);
+    assert_eq!(restore_pending(&world, &world), RestoreOutcome::PutBack);
     assert_eq!(world.deny(), Some(1));
 }
 
@@ -342,11 +345,11 @@ fn an_agent_crash_in_the_middle_of_a_session_is_undone_by_the_next_start() {
         "nothing restored it: this is the exposure of G1"
     );
 
-    assert_eq!(restore_pending(&*world, &*world), Restored::Restored);
+    assert_eq!(restore_pending(&*world, &*world), RestoreOutcome::PutBack);
     assert_eq!(world.deny(), Some(1), "back to the original");
     assert_eq!(world.marker(), None);
     // and the start after that finds nothing to do
-    assert_eq!(restore_pending(&*world, &*world), Restored::NoMarker);
+    assert_eq!(restore_pending(&*world, &*world), RestoreOutcome::NoMarker);
 }
 
 // ----- the marker's text ----------------------------------------------------------------------
@@ -474,7 +477,7 @@ fn the_guard_over_a_file_store_survives_a_crash_on_disk() {
     std::mem::forget(crashed);
 
     // "the next process": a new state over the same file
-    assert_eq!(restore_pending(&*world, &*store), Restored::Restored);
+    assert_eq!(restore_pending(&*world, &*store), RestoreOutcome::PutBack);
     assert_eq!(world.deny(), Some(1));
     assert!(!path.exists(), "the marker is consumed");
 }

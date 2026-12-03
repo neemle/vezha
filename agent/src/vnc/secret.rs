@@ -12,6 +12,9 @@
 //! `black_box`, no `unsafe` and no new crate): the optimiser may not drop a store whose memory
 //! is then read by `black_box`.
 
+// Off Windows the RDP bridge (its only user) is compiled for the tests only.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::fmt;
 
 /// Overwrite `buf` with zeros so that the compiler cannot drop the stores as dead (the memory is

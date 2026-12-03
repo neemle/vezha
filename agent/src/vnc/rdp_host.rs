@@ -329,13 +329,13 @@ fn clear_marker(state: &HostState, why: &str) {
 
 /// What [`restore_pending`] found and did.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Restored {
+pub enum RestoreOutcome {
     /// No marker: the last run left nothing to undo.
     NoMarker,
     /// The marker was there and the setting was put back (the marker is gone).
-    Restored,
+    PutBack,
     /// The marker was there and the setting was already at its value (the marker is gone).
-    AlreadyRestored,
+    AlreadyRight,
     /// The marker could not be read, or the setting could not be written: nothing was changed
     /// and the marker, if any, stays for the next start.
     Failed,
@@ -344,13 +344,13 @@ pub enum Restored {
 /// The start-up half of G1: if a marker exists, a previous run enabled Remote Desktop and did
 /// not get to put it back (crash, kill, restart for an upgrade). Put the setting back to the
 /// value in the marker and consume the marker. Blocking; touches the host only through `ops`.
-pub fn restore_pending(ops: &dyn HostOps, store: &dyn MarkerStore) -> Restored {
+pub fn restore_pending(ops: &dyn HostOps, store: &dyn MarkerStore) -> RestoreOutcome {
     let marker = match store.load() {
-        Ok(None) => return Restored::NoMarker,
+        Ok(None) => return RestoreOutcome::NoMarker,
         Ok(Some(marker)) => marker,
         Err(e) => {
             tracing::warn!("RDP restore marker could not be read, host setting not touched: {e}");
-            return Restored::Failed;
+            return RestoreOutcome::Failed;
         }
     };
     let want = marker.deny_ts_connections;
@@ -360,7 +360,7 @@ pub fn restore_pending(ops: &dyn HostOps, store: &dyn MarkerStore) -> Restored {
             tracing::warn!(
                 "RDP restore after an unclean stop failed (will retry at the next start): {e}"
             );
-            return Restored::Failed;
+            return RestoreOutcome::Failed;
         }
         tracing::warn!(
             "RDP restore: the previous run left Remote Desktop enabled; set it back to {}",
@@ -371,9 +371,9 @@ pub fn restore_pending(ops: &dyn HostOps, store: &dyn MarkerStore) -> Restored {
         tracing::warn!("RDP restore marker could not be removed: {e}");
     }
     if already {
-        Restored::AlreadyRestored
+        RestoreOutcome::AlreadyRight
     } else {
-        Restored::Restored
+        RestoreOutcome::PutBack
     }
 }
 
