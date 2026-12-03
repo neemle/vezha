@@ -556,3 +556,85 @@ impl FrameGrabber {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Windows smoke test of the legacy grabber (VEZHA-26 verification)
+// ---------------------------------------------------------------------------
+
+/// `#[ignore]`d: it needs an interactive desktop (a logged-in user's session 1), which a CI runner
+/// or a service does not have. Run by hand on a Windows host:
+/// `cargo test --target x86_64-pc-windows-msvc vnc::capture::smoke_tests -- --ignored --nocapture`.
+/// It grabs ONE frame through the real `run_capture` (GDI BitBlt of the input desktop, JPEG
+/// encoded), decodes it IN MEMORY and prints only statistics: no image is written anywhere and none
+/// is shown, because the screen may hold private content. The same code in session 0 (a Windows
+/// service) yields black or nothing: that is why `VncManager::run_capture` skips it under AS_SERVICE.
+#[cfg(all(test, windows))]
+mod smoke_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs an interactive desktop (session 1); run by hand, see the doc comment"]
+    fn the_legacy_grabber_yields_a_non_black_frame_in_the_interactive_session() {
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let mut jpeg: Option<Vec<u8>> = None;
+        let started = Instant::now();
+        run_capture(80, 5, &cancel, |bytes| {
+            jpeg = Some(bytes);
+            stop.cancel();
+            true
+        })
+        .expect("run_capture failed to open the grabber (no interactive desktop?)");
+        let took = started.elapsed();
+        let jpeg = jpeg.expect("run_capture returned without producing a frame");
+        assert_eq!(&jpeg[..2], &[0xff, 0xd8], "not a JPEG (SOI missing)");
+
+        let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .expect("the frame does not decode as a JPEG")
+            .to_rgb8();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let n = (w * h) as f64;
+        let (mut sum, mut sum_sq, mut black, mut max_ch) = (0f64, 0f64, 0usize, 0u8);
+        let mut buckets = std::collections::HashSet::new();
+        for px in img.pixels() {
+            let [r, g, b] = px.0;
+            let y = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+            sum += y;
+            sum_sq += y * y;
+            // "black" = every channel at most 8 (JPEG noise on a black frame stays far below this)
+            if r <= 8 && g <= 8 && b <= 8 {
+                black += 1;
+            }
+            max_ch = max_ch.max(r).max(g).max(b);
+            buckets.insert((r >> 4, g >> 4, b >> 4));
+        }
+        let mean = sum / n;
+        let var = (sum_sq / n - mean * mean).max(0.0);
+        let black_fraction = black as f64 / n;
+        println!(
+            "CAPTURE_SMOKE session={} size={}x{} jpeg_bytes={} first_frame_ms={} mean_luma={:.2} \
+             std_luma={:.2} black_fraction={:.4} max_channel={} distinct_4bit_colours={}",
+            std::env::var("SESSIONNAME").unwrap_or_else(|_| "?".into()),
+            w,
+            h,
+            jpeg.len(),
+            took.as_millis(),
+            mean,
+            var.sqrt(),
+            black_fraction,
+            max_ch,
+            buckets.len()
+        );
+        assert!(w > 0 && h > 0);
+        assert!(
+            max_ch > 8,
+            "every pixel is black: the grabber produced a black frame"
+        );
+        assert!(
+            black_fraction < 0.99,
+            "the frame is {:.1}% black",
+            black_fraction * 100.0
+        );
+        assert!(var.sqrt() > 1.0, "the frame has no contrast (flat colour)");
+    }
+}

@@ -1011,21 +1011,45 @@ fn the_suggestions_file_is_written_once_rewritten_only_when_it_changes_and_never
     let first = std::fs::read_to_string(&file).unwrap();
     assert!(first.contains("definition = \"redis\""));
     first.parse::<toml::Table>().unwrap();
+    // The inode is what tells a rewrite from no write, and only Unix has it; the CONTENT checks run
+    // everywhere (VEZHA-26 QA: the whole block was `cfg(unix)`, so on Windows the changed host was
+    // never collected and the file never got `elasticsearch`).
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&file).unwrap().ino()
+    };
+    // without an inode the modification time says it (a rewrite renames a new file over the old one,
+    // which carries the time of the write; the pause is longer than the clock's tick)
+    #[cfg(not(unix))]
+    let stamp = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    #[cfg(not(unix))]
+    let written = stamp();
+    #[cfg(not(unix))]
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    c.collect(&CollectCtx::default());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let inode = std::fs::metadata(&file).unwrap().ino();
-        c.collect(&CollectCtx::default());
         assert_eq!(
             std::fs::metadata(&file).unwrap().ino(),
             inode,
             "an unchanged host rewrites nothing"
         );
-        // a changed host: a rewrite (a new file renamed over the old one)
-        fake.listeners.lock().unwrap().push(listener(9200, None));
-        c.collect(&CollectCtx::default());
+    }
+    #[cfg(not(unix))]
+    assert_eq!(stamp(), written, "an unchanged host rewrites nothing");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+    // a changed host: a rewrite (a new file renamed over the old one)
+    fake.listeners.lock().unwrap().push(listener(9200, None));
+    c.collect(&CollectCtx::default());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
         assert_ne!(std::fs::metadata(&file).unwrap().ino(), inode);
     }
+    #[cfg(not(unix))]
+    assert_ne!(stamp(), written, "a changed host is a rewrite");
     assert!(std::fs::read_to_string(&file)
         .unwrap()
         .contains("elasticsearch"));
@@ -1041,7 +1065,8 @@ fn the_suggestions_file_is_written_once_rewritten_only_when_it_changes_and_never
         .map(|e| e.file_name().to_string_lossy().to_string())
         .collect();
     assert_eq!(names, vec!["suggestions.toml"]);
-    assert_eq!(*runs.lock().unwrap(), if cfg!(unix) { 4 } else { 2 });
+    // four collects on every platform now (the first, the unchanged host, the changed host, the empty host)
+    assert_eq!(*runs.lock().unwrap(), 4);
 }
 
 #[test]
@@ -1098,9 +1123,16 @@ fn the_suggestions_file_is_not_configuration_the_loader_never_reads_it() {
     )
     .unwrap();
     // a suggestions file that looks as hostile as a file can: enabled tables with targets and a credential path
+    // (an ABSOLUTE path on every platform: `/etc/shadow` has no drive letter, so on Windows the loader
+    // would refuse it as relative and the copy in conf.d below would load nothing: VEZHA-26 QA)
+    let shadow = if cfg!(windows) {
+        "C:/etc/shadow"
+    } else {
+        "/etc/shadow"
+    };
     std::fs::write(
         dir.path().join("suggestions.toml"),
-        "[collectors.evil]\ndefinition = \"redis\"\nenabled = true\ntarget = \"http://127.0.0.1:1\"\nauth = { kind = \"bearer\", token_file = \"/etc/shadow\" }\n[discovery]\nenabled = true\n",
+        format!("[collectors.evil]\ndefinition = \"redis\"\nenabled = true\ntarget = \"http://127.0.0.1:1\"\nauth = {{ kind = \"bearer\", token_file = \"{shadow}\" }}\n[discovery]\nenabled = true\n"),
     )
     .unwrap();
     assert_eq!(

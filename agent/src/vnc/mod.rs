@@ -6,13 +6,19 @@ mod capture;
 mod win_desktop;
 // Loopback RDP bridge: a real RDP session (own virtual display, resize,
 // audio) instead of screen-scraping the console. See rdp.rs. Nothing in the
-// two modules is a Windows API except `rdp_host::WindowsHost` and `rdp::run`
-// (cfg(windows) inside), so the tests compile and run them on every platform
-// (VEZHA-26 R1); release builds off Windows do not contain them.
+// two modules is a Windows API except `rdp_host::RealSystem` (cfg(windows)
+// inside), so the tests compile and run them on every platform (VEZHA-26 R1);
+// release builds off Windows do not contain the bridge (`rdp`). `rdp_host`
+// (the setting's guard, its provider seam and the restore marker) is portable
+// and compiled everywhere; off Windows nothing uses it.
 #[cfg(any(windows, test))]
 mod rdp;
-#[cfg(any(windows, test))]
 mod rdp_host;
+// The seam to the machine (capture, host) the manager is built with, the
+// heartbeat of a session and the wiped password of a login (VEZHA-26 R4a).
+mod heartbeat;
+mod platform;
+mod secret;
 #[cfg(feature = "enigo")]
 mod input;
 
@@ -26,6 +32,17 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncData, VncAction};
+
+use heartbeat::VNC_HEARTBEAT_INTERVAL;
+pub(crate) use platform::VncPlatform;
+
+/// Windows: the start-up half of the RDP setting's restore (rdp_host.rs, "Providers and the
+/// restore marker"). Called first thing by `main` (the `run` and
+/// `service` arms).
+#[cfg(windows)]
+pub fn restore_rdp_on_start() {
+    rdp_host::restore_on_start();
+}
 
 /// Manages VNC remote-desktop sessions tunneled through the agent gRPC stream.
 ///
@@ -70,6 +87,9 @@ struct VncSessionEntry {
     /// The idle reaper ends sessions whose last activity is older than the
     /// idle bound (VEZHA-222).
     last_activity: Instant,
+    /// Whether the session already has its heartbeat task (heartbeat.rs): set when it is started,
+    /// so a session gets one at most.
+    heartbeating: bool,
     _wake: crate::wake_lock::Guard,
 }
 
@@ -114,20 +134,34 @@ pub struct VncManager {
     /// Cancelled when the manager is dropped, so the reaper task ends with the
     /// gRPC stream it belongs to instead of lingering until its next tick.
     shutdown: CancellationToken,
+    /// The machine this manager runs on: the legacy capture and the host guard of the RDP
+    /// bridge (see platform.rs). Fixed at construction.
+    platform: VncPlatform,
+    /// How often every session sends its empty heartbeat frame (heartbeat.rs); `None` = none.
+    heartbeat_every: Option<Duration>,
 }
 
 impl VncManager {
-    pub fn new(tx: mpsc::Sender<AgentToServer>) -> Self {
-        Self::with_idle_policy(tx, IdlePolicy::default())
+    /// The manager on `platform`, with the production idle policy and heartbeat. There is no
+    /// constructor without a platform: the agent passes `VncPlatform::production()` (one call,
+    /// `adapters::commands::build`), a test passes the doubles of `vnc::testing`.
+    pub(crate) fn on_platform(tx: mpsc::Sender<AgentToServer>, platform: VncPlatform) -> Self {
+        Self::with_platform(tx, IdlePolicy::default(), platform)
     }
 
-    /// `new` with an explicit idle policy (the test override). Must be called
-    /// inside a tokio runtime: it spawns the single reaper task of this registry.
-    pub(crate) fn with_idle_policy(tx: mpsc::Sender<AgentToServer>, policy: IdlePolicy) -> Self {
+    /// `new` on an explicit platform and idle policy. Must be called inside a tokio runtime: it
+    /// spawns the single reaper task of this registry.
+    pub(crate) fn with_platform(
+        tx: mpsc::Sender<AgentToServer>,
+        policy: IdlePolicy,
+        platform: VncPlatform,
+    ) -> Self {
         let mgr = Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             tx,
             shutdown: CancellationToken::new(),
+            platform,
+            heartbeat_every: Some(VNC_HEARTBEAT_INTERVAL),
         };
         mgr.spawn_idle_reaper(policy);
         mgr
@@ -160,7 +194,7 @@ impl VncManager {
     }
 
     pub async fn start_session(&self, session_id: &str, quality: u8, fps: u32) {
-        let capture_cancel = self.register_session(session_id, quality, fps).await;
+        let (_, capture_cancel) = self.register_session(session_id, quality, fps).await;
         let tx = self.tx.clone();
         let sid = session_id.to_string();
 
@@ -172,13 +206,56 @@ impl VncManager {
                 action: VncAction::Started.into(),
             })),
         }).await;
-        self.run_capture(sid, quality, fps, capture_cancel);
+        // Only a session that will be used through the RDP bridge is given the heartbeat
+        // (VEZHA-26 R4a-2, F4): one with no capture loop on this machine (a Windows service) from
+        // the start, any other when the bridge takes it over (`start_rdp`). A session with a
+        // running capture loop gets none, so a dead loop goes quiet and the viewer's 15 s stall
+        // watchdog reconnects it, as before R4a.
+        let captured = self.run_capture(sid.clone(), quality, fps, capture_cancel);
+        if !captured {
+            self.begin_heartbeat(&sid).await;
+        }
+    }
+
+    /// Start the heartbeat of session `sid` unless it already has one (a service-mode session that
+    /// then logs in over RDP must not get a second). Tied to the SESSION token (read from the
+    /// registry entry, so it is the token of the session that is registered NOW), not to the
+    /// capture's: the bridge cancels the capture token when it takes over, and the heartbeat goes
+    /// on while the viewer sits at the login form between two bridges. No heartbeat when the
+    /// manager has none (`heartbeat_every` is None: the tests that count the messages of a session).
+    async fn begin_heartbeat(&self, sid: &str) {
+        let Some(every) = self.heartbeat_every else {
+            return;
+        };
+        let session_cancel = {
+            let mut sessions = self.sessions.write().await;
+            let Some(entry) = sessions.get_mut(sid) else {
+                return;
+            };
+            if std::mem::replace(&mut entry.heartbeating, true) {
+                return;
+            }
+            entry.cancel.clone()
+        };
+        // fire and forget: it ends with the session's token or the channel
+        drop(heartbeat::spawn(
+            self.tx.clone(),
+            sid.to_owned(),
+            every,
+            session_cancel,
+        ));
     }
 
     /// Put a new session in the registry (replacing and tearing down a running
-    /// one with the same id) and return the token that stops its capture loop.
+    /// one with the same id) and return the token of the session and the token that
+    /// stops its capture loop (a child of the first).
     /// Starts nothing: the tests build sessions with it that have no capture.
-    async fn register_session(&self, session_id: &str, quality: u8, fps: u32) -> CancellationToken {
+    async fn register_session(
+        &self,
+        session_id: &str,
+        quality: u8,
+        fps: u32,
+    ) -> (CancellationToken, CancellationToken) {
         let cancel = CancellationToken::new();
         let capture_cancel = cancel.child_token();
         let replaced = self.sessions.write().await.insert(
@@ -190,6 +267,7 @@ impl VncManager {
                 quality,
                 fps,
                 last_activity: Instant::now(),
+                heartbeating: false,
                 _wake: crate::wake_lock::Guard::new(),
             },
         );
@@ -206,43 +284,28 @@ impl VncManager {
             );
             teardown(old);
         }
-        capture_cancel
+        (cancel, capture_cancel)
     }
 
-    /// Spawn the legacy screen-capture loop of a registered session.
-    fn run_capture(&self, sid: String, quality: u8, fps: u32, capture_cancel: CancellationToken) {
-        let tx = self.tx.clone();
-
-        // As a Windows service (session 0) there is no desktop to scrape;
-        // the viewer is expected to open an RDP bridge session with its
-        // login, so don't start a capture loop that can only fail.
-        #[cfg(windows)]
-        if crate::service::AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-
-        tokio::spawn(async move {
-            if let Err(e) = capture::capture_loop(&sid, tx.clone(), quality, fps, capture_cancel).await {
-                // A failed capture does NOT end the session (VEZHA-222 QA, decided):
-                // on Windows the viewer can still open an RDP bridge over the same
-                // session after the legacy capture failed, so ending it here would
-                // break that login. The entry and its wake-lock stay until the
-                // viewer's stop or the idle reaper (30 min), whichever is first.
-                tracing::error!("VNC capture loop error for {}: {}", sid, e);
-                let _ = tx.send(AgentToServer {
-                    payload: Some(agent_to_server::Payload::VncData(VncData {
-                        session_id: sid,
-                        data: format!("Capture error: {}", e).into_bytes(),
-                        action: VncAction::Error.into(),
-                    })),
-                }).await;
-            }
-        });
+    /// Start the legacy screen-capture loop of a registered session, on this
+    /// manager's platform (the live grabber in the agent; a recording double in
+    /// the tests, so a test never reads the screen or starts the GDI grabber).
+    /// True when a capture loop was started (see [`platform::Capture::start`]).
+    fn run_capture(
+        &self,
+        sid: String,
+        quality: u8,
+        fps: u32,
+        capture_cancel: CancellationToken,
+    ) -> bool {
+        self.platform
+            .capture
+            .start(sid, self.tx.clone(), quality, fps, capture_cancel)
     }
 
     /// Windows: start the loopback RDP bridge for this viewer after it sent
     /// an `rdp_login`. Replaces the legacy capture loop for the session.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     async fn start_rdp(&self, session_id: &str, login: rdp::Login) {
         let (rdp_tx, rdp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         // Identifies THIS bridge when it ends (see `clear_rdp_input`); weak, so it
@@ -255,10 +318,16 @@ impl VncManager {
             entry.rdp_input = Some(rdp_tx);
             (entry.cancel.child_token(), entry.quality, entry.fps)
         };
+        // From now on this session is an RDP-bridge session: a desktop that does not change sends
+        // no frame, so the heartbeat keeps the viewer's 120 s watchdog and the NATS tunnel alive
+        // (a no-op when the session already has one). It stays after the bridge ends: the session
+        // sits at the login form with no capture loop to come back.
+        self.begin_heartbeat(session_id).await;
 
         let tx = self.tx.clone();
         let sid = session_id.to_string();
         let sessions = self.sessions.clone();
+        let host = self.platform.host.clone();
         // ironrdp's futures are not `Send`, so the bridge cannot go through
         // `tokio::spawn`. Give each bridge its own thread with a
         // current-thread runtime; tokio's channels and locks work across
@@ -274,7 +343,7 @@ impl VncManager {
                     }
                 };
                 rt.block_on(async move {
-                    rdp::run(sid.clone(), tx, login, quality, fps, cancel, rdp_rx).await;
+                    rdp::run(sid.clone(), tx, login, quality, fps, cancel, rdp_rx, host).await;
                     // Bridge ended (error, wrong password, viewer left): allow
                     // the viewer to try another login on the same WebSocket.
                     let mut map = sessions.write().await;
@@ -317,7 +386,7 @@ impl VncManager {
         if data.is_empty() {
             return;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         {
             // Route to a running RDP bridge, or start one on `rdp_login`.
             let existing = {
@@ -500,3 +569,26 @@ impl Drop for VncManager {
 
 #[cfg(test)]
 mod idle_tests;
+
+// VEZHA-26 R4a: the doubles of the platform seam, and the tests of what the seam made reachable
+// (the `rdp_login` path against a fake host, the heartbeat, the wiring of the real provider).
+#[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
+mod platform_tests;
+#[cfg(test)]
+mod heartbeat_tests;
+#[cfg(test)]
+mod secret_tests;
+
+// VEZHA-26 R4a-2: which sessions get the heartbeat (F4).
+#[cfg(test)]
+mod heartbeat_r4a2_tests;
+
+// VEZHA-26 R4a QA: the heartbeat beyond the slice's cases and the pins of the seam.
+#[cfg(test)]
+mod r4aqa_tests;
+
+// VEZHA-26 R4a-2 QA: the heartbeat rules (a stop racing the takeover, a wedged bridge) and the live capture pin.
+#[cfg(test)]
+mod heartbeat_r4a2qa_tests;

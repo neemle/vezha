@@ -25,9 +25,12 @@ use crate::wire::ServiceInfo;
 /// change of a worker's loop has to change this on purpose).
 #[test]
 fn qa_each_background_worker_waits_and_stops_by_its_named_constant() {
-    let process = include_str!("process.rs");
-    let containers = include_str!("containers.rs");
-    let services = include_str!("services.rs");
+    // LF-normalised: a checkout on Windows with core.autocrlf has CRLF line ends, and the multi-line
+    // needles below (`...,\n`) would then match nothing (VEZHA-26 native Windows run, CRLF copy)
+    let process = include_str!("process.rs").replace("\r\n", "\n");
+    let containers = include_str!("containers.rs").replace("\r\n", "\n");
+    let services = include_str!("services.rs").replace("\r\n", "\n");
+    let (process, containers, services) = (&process[..], &containers[..], &services[..]);
     let once = |text: &str, needle: &str| {
         assert_eq!(text.matches(needle).count(), 1, "`{needle}`");
     };

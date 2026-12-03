@@ -734,9 +734,18 @@ fn system_times_become_instants_before_and_after_the_epoch() {
         to_rfc3339(from_system_time(UNIX_EPOCH)),
         "1970-01-01T00:00:00+00:00"
     );
+    // A Windows SystemTime counts 100 ns ticks, so a finer value is cut there (VEZHA-26 native
+    // Windows run: ..456 read back as ..400). Windows therefore gets a value on the tick; every
+    // other platform keeps the full nanosecond value, so a conversion that drops digits still fails
+    // the test off Windows (VEZHA-26 QA: the first fix lowered it for all platforms).
+    let (nanos, shown) = if cfg!(windows) {
+        (789_123_400, "2020-02-29T12:34:56.789123400+00:00")
+    } else {
+        (789_123_456, "2020-02-29T12:34:56.789123456+00:00")
+    };
     assert_eq!(
-        to_rfc3339(from_system_time(at(1_582_979_696, 789_123_456))),
-        "2020-02-29T12:34:56.789123456+00:00"
+        to_rfc3339(from_system_time(at(1_582_979_696, nanos))),
+        shown
     );
     let before = UNIX_EPOCH - Duration::new(1, 500_000_000);
     assert_eq!(

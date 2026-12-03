@@ -24,6 +24,7 @@ use crate::mcp::McpFsConfig;
 use crate::ports::command::{
     CommandExecutor, CommandHandler, LocalBoxFuture, Outcome, SessionFrame,
 };
+use crate::vnc::VncPlatform;
 use crate::wire::{AgentToServer, Command, CommandResult};
 
 pub mod dirwatch;
@@ -40,15 +41,33 @@ mod tests;
 
 /// The handlers of every family, behind the port. `tx` is the outbound channel of the stream: only
 /// the terminal and VNC session managers keep it, for the frames they stream on their own.
+///
+/// This is the ONE place the agent chooses the real machine for the VNC manager
+/// (`VncPlatform::production()`: the live screen capture and, on Windows, the real Remote Desktop
+/// setting). Everything that is not the running agent builds the registry with [`build_on`] and the
+/// doubles of `vnc::testing` (VEZHA-26 R4a).
 pub fn build(tx: mpsc::Sender<AgentToServer>, mcp_fs: McpFsConfig) -> Arc<dyn CommandExecutor> {
-    Arc::new(HandlerRegistry::new(handlers(tx, mcp_fs)))
+    build_on(tx, mcp_fs, VncPlatform::production())
+}
+
+/// [`build`] on an explicit VNC platform.
+pub(crate) fn build_on(
+    tx: mpsc::Sender<AgentToServer>,
+    mcp_fs: McpFsConfig,
+    vnc: VncPlatform,
+) -> Arc<dyn CommandExecutor> {
+    Arc::new(HandlerRegistry::new(handlers(tx, mcp_fs, vnc)))
 }
 
 /// One handler per family. Must be called inside a tokio runtime (the session managers spawn their
 /// idle reapers).
-fn handlers(tx: mpsc::Sender<AgentToServer>, mcp_fs: McpFsConfig) -> Vec<Box<dyn CommandHandler>> {
+fn handlers(
+    tx: mpsc::Sender<AgentToServer>,
+    mcp_fs: McpFsConfig,
+    vnc: VncPlatform,
+) -> Vec<Box<dyn CommandHandler>> {
     vec![
-        Box::new(session::SessionHandler::new(tx)),
+        Box::new(session::SessionHandler::with_platform(tx, vnc)),
         Box::new(docker::DockerHandler),
         Box::new(upgrade::UpgradeHandler),
         Box::new(forensics::ForensicsHandler),

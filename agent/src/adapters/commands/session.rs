@@ -5,7 +5,7 @@
 
 use crate::ports::command::{CommandHandler, LocalBoxFuture, Outcome, SessionFrame};
 use crate::terminal::TerminalManager;
-use crate::vnc::VncManager;
+use crate::vnc::{VncManager, VncPlatform};
 use crate::wire::{AgentToServer, Command, CommandType, TerminalAction, VncAction};
 use tokio::sync::mpsc;
 
@@ -17,11 +17,13 @@ pub struct SessionHandler {
 }
 
 impl SessionHandler {
-    /// Must be called inside a tokio runtime (the managers spawn their idle reapers).
-    pub fn new(tx: mpsc::Sender<AgentToServer>) -> Self {
+    /// The handler over the platform the VNC manager runs on: the real machine
+    /// (`VncPlatform::production()`, passed by `build`) or the doubles of `vnc::testing`. Must be
+    /// called inside a tokio runtime (the managers spawn their idle reapers).
+    pub(crate) fn with_platform(tx: mpsc::Sender<AgentToServer>, platform: VncPlatform) -> Self {
         Self {
             terminal: TerminalManager::new(tx.clone()),
-            vnc: VncManager::new(tx),
+            vnc: VncManager::on_platform(tx, platform),
         }
     }
 }

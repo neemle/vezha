@@ -193,7 +193,8 @@ fn a_target_that_echoes_the_request_headers_into_labels_cannot_get_them_out() {
     let binding = format!(
         "target = \"{}\"\nauth = {{ kind = \"bearer\", token_file = \"{}\" }}\n",
         stub.url("/"),
-        token_file.display()
+        // slashes: a TOML basic string reads a Windows `\U...` as an escape (VEZHA-26 QA)
+        token_file.to_string_lossy().replace('\\', "/")
     );
     let c = collector(definition, &binding);
     let rows = run_once(&c);

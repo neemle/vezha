@@ -101,7 +101,7 @@ fn default_bound_is_thirty_minutes_like_terminals() {
 #[tokio::test]
 async fn orphaned_session_is_reaped_and_wake_lock_released() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("orphan", 50, 10).await;
     let token = mgr.capture_token("orphan").await.unwrap();
     let t0 = Instant::now();
@@ -134,7 +134,7 @@ async fn orphaned_session_is_reaped_and_wake_lock_released() {
 #[tokio::test]
 async fn session_with_periodic_input_is_never_reaped() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("live", 50, 10).await;
     let t0 = Instant::now();
 
@@ -166,7 +166,7 @@ async fn session_with_periodic_input_is_never_reaped() {
 #[tokio::test]
 async fn refresh_never_moves_activity_backwards() {
     let (tx, _rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("s", 50, 10).await;
     let start = mgr.last_activity("s").await.unwrap();
     assert!(mgr.touch_at("s", start - 5 * MIN).await);
@@ -182,7 +182,7 @@ async fn refresh_never_moves_activity_backwards() {
 #[tokio::test(start_paused = true)]
 async fn inbound_input_refreshes_activity() {
     let (tx, _rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("s", 50, 10).await;
     let before = mgr.last_activity("s").await.unwrap();
     tokio::time::sleep(5 * MIN).await;
@@ -206,7 +206,7 @@ async fn inbound_input_refreshes_activity() {
 #[tokio::test(start_paused = true)]
 async fn reaper_task_ends_the_orphan_and_spares_the_active_session() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("orphan", 50, 10).await;
     mgr.start_session("active", 50, 10).await;
     assert_eq!(held(), 2);
@@ -260,7 +260,7 @@ async fn reaper_task_ends_the_orphan_and_spares_the_active_session() {
 #[tokio::test]
 async fn explicit_stop_is_unchanged_and_idempotent() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("s", 50, 10).await;
     let token = mgr.capture_token("s").await.unwrap();
 
@@ -288,7 +288,7 @@ async fn explicit_stop_is_unchanged_and_idempotent() {
 #[tokio::test]
 async fn stop_after_reap_is_a_noop() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("s", 50, 10).await;
     assert_eq!(
         mgr.reap_at(Instant::now() + 2 * BOUND, BOUND).await.len(),
@@ -310,7 +310,7 @@ async fn stop_after_reap_is_a_noop() {
 async fn stop_racing_the_reaper_tears_down_exactly_once() {
     for round in 0..50 {
         let (tx, mut rx) = channel();
-        let mgr = VncManager::new(tx);
+        let mgr = VncManager::for_test(tx);
         mgr.start_session("s", 50, 10).await;
         let late = Instant::now() + 2 * BOUND;
         let (_, reaped) = tokio::join!(mgr.stop_session("s"), mgr.reap_at(late, BOUND));
@@ -330,7 +330,7 @@ async fn stop_racing_the_reaper_tears_down_exactly_once() {
 #[tokio::test(start_paused = true)]
 async fn stream_teardown_is_unchanged_and_ends_the_reaper_task() {
     let (tx, _rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("a", 50, 10).await;
     mgr.start_session("b", 50, 10).await;
     let (ta, tb) = (
@@ -363,7 +363,7 @@ async fn stream_teardown_is_unchanged_and_ends_the_reaper_task() {
 #[tokio::test(start_paused = true)]
 async fn reaper_task_ends_when_the_stream_is_gone() {
     let (tx, rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     drop(rx);
     // The manager (and its registry) stays alive; only the task's clone may go.
     let strong_before = Arc::strong_count(&mgr.sessions);
@@ -381,7 +381,7 @@ async fn reaper_task_ends_when_the_stream_is_gone() {
 #[tokio::test(start_paused = true)]
 async fn every_inbound_message_shape_refreshes_activity() {
     let (tx, _rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("s", 50, 10).await;
     let shapes: Vec<(&str, &[u8])> = vec![
         ("mousemove", br#"{"type":"mousemove","x":1,"y":2}"#),
@@ -419,7 +419,7 @@ async fn every_inbound_message_shape_refreshes_activity() {
 #[tokio::test(start_paused = true)]
 async fn start_with_a_registered_id_replaces_and_cancels_the_old_session() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("s", 50, 10).await;
     let old_capture = mgr.capture_token("s").await.unwrap();
     let old_root = mgr.session_token("s").await.unwrap();
@@ -472,7 +472,7 @@ async fn start_with_a_registered_id_replaces_and_cancels_the_old_session() {
 #[tokio::test(start_paused = true)]
 async fn stop_after_a_replacing_start_ends_only_the_replacement() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("s", 50, 10).await;
     mgr.start_session("s", 50, 10).await;
     mgr.start_session("s", 50, 10).await;
@@ -492,12 +492,13 @@ async fn stop_after_a_replacing_start_ends_only_the_replacement() {
 async fn reap_tears_every_session_down_before_it_notifies() {
     let (tx, _rx) = mpsc::channel::<AgentToServer>(1);
     // No real sweep during the test: the pass below is driven by hand.
-    let mgr = VncManager::with_idle_policy(
+    let mgr = VncManager::for_test_with(
         tx,
         IdlePolicy {
             evict_after: BOUND,
             sweep_every: 1000 * BOUND,
         },
+        crate::vnc::testing::platform().0,
     );
     for id in ["a", "b", "c"] {
         mgr.register_session(id, 50, 10).await; // no capture task, no stray messages
@@ -530,7 +531,7 @@ async fn reap_tears_every_session_down_before_it_notifies() {
 #[tokio::test(start_paused = true)]
 async fn reap_and_stop_tear_down_even_when_the_stream_is_gone() {
     let (tx, rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.start_session("a", 50, 10).await;
     mgr.start_session("b", 50, 10).await;
     let (ta, tb) = (
@@ -555,7 +556,7 @@ async fn reap_and_stop_tear_down_even_when_the_stream_is_gone() {
 #[tokio::test(start_paused = true)]
 async fn reaper_task_survives_a_stalled_stream_and_keeps_reaping() {
     let (tx, mut rx) = mpsc::channel::<AgentToServer>(1);
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.register_session("a", 50, 10).await;
     mgr.tx.try_send(AgentToServer { payload: None }).unwrap(); // stall the stream
     tokio::time::sleep(BOUND + 2 * MIN).await;
@@ -582,7 +583,7 @@ async fn reaper_task_survives_a_stalled_stream_and_keeps_reaping() {
 async fn dropped_manager_never_announces_after_the_drop() {
     for round in 0..20 {
         let (tx, mut rx) = channel();
-        let mgr = VncManager::new(tx);
+        let mgr = VncManager::for_test(tx);
         mgr.start_session("s", 50, 10).await;
         let weak = Arc::downgrade(&mgr.sessions);
         let _ = started_stopped(&mut rx, "s");
@@ -632,7 +633,7 @@ impl VncManager {
 #[tokio::test(start_paused = true)]
 async fn ended_bridge_clears_its_own_rdp_input() {
     let (tx, _rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.register_session("s", 50, 10).await;
     let (bridge, _in) = mgr.attach_rdp("s").await;
     assert!(mgr.has_rdp("s").await);
@@ -653,7 +654,7 @@ async fn ended_bridge_clears_its_own_rdp_input() {
 #[tokio::test(start_paused = true)]
 async fn old_bridge_ending_after_a_replace_leaves_the_replacements_rdp_input() {
     let (tx, _rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.register_session("s", 50, 10).await;
     let (old_bridge, old_in) = mgr.attach_rdp("s").await;
 
@@ -692,7 +693,7 @@ async fn old_bridge_ending_after_a_replace_leaves_the_replacements_rdp_input() {
 #[tokio::test(start_paused = true)]
 async fn empty_keepalive_frames_keep_a_watch_only_session_alive() {
     let (tx, mut rx) = channel();
-    let mgr = VncManager::new(tx);
+    let mgr = VncManager::for_test(tx);
     mgr.register_session("watcher", 50, 10).await;
     mgr.register_session("orphan", 50, 10).await;
 

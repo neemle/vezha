@@ -7,4 +7,4 @@
 agent 1697
 # agent-windows-rdp: the passing vnc::rdp:: and vnc::rdp_host:: tests a Windows run of the agent tests must see.
 # Measured on a Linux run of the same modules; a Windows run that counts differently sets the Windows number.
-agent-windows-rdp 81
+agent-windows-rdp 183

@@ -54,6 +54,7 @@ pub(super) fn real_session(
     tx: mpsc::Sender<AgentToServer>,
     mcp_fs: McpFsConfig,
 ) -> (StreamSession, Arc<AtomicI32>) {
-    let commands = crate::adapters::commands::build(tx.clone(), mcp_fs);
+    let commands =
+        crate::adapters::commands::build_on(tx.clone(), mcp_fs, crate::vnc::testing::platform().0);
     session_with(tx, commands)
 }

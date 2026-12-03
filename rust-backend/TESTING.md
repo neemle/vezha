@@ -58829,3 +58829,799 @@ The tests that were written as observations of a weakness rather than as pass/fa
 * **Target directories** of the volume `vezha165-target`: `/target/qas4b` removed with `cargo clean --target-dir`.
 * **Branches**: `qas4b-trial` (scratch, the trial merge) stays: `git branch -D` is hook-blocked, to be deleted by the owner. The worktree stays.
 * **Scratch**: the scripts, logs and drafts of this review in the session scratchpad (`qas4b/`) are removed by explicit name.
+
+## VEZHA-26 native Windows verification (2026-12-03)
+
+Branch `r26-win-verify`, cut from origin/main 6be09e6d. The task: everything of VEZHA-26 that can be built and run on the dev machine itself (native Windows 11 Pro 10.0.26300, NOT elevated, session 1) without changing the machine, plus the owner's report "the Windows agent registered as a service gives a black screen (VNC and RDP)". No Rust, MSVC or Node exists on the host (and none was installed): the agent was cross-compiled in a throw-away Linux container and the Windows `.exe` test executables were run natively on the host.
+
+### 1. What was found (summary)
+
+| # | Finding | Evidence | Class |
+|---|---|---|---|
+| 1 | **The black screen has two independent causes, both confirmed.** (a) the production viewer has no Windows login form at all: of the 92 JavaScript chunks reachable from the deployed `index.html` (transitive closure of the lazy imports) none contains `rdp_login`, `ctrl_alt_del`, `rdp_connecting` or `mic_open`, while `chunk-7XT2MKCX.js` (the one that carries the `/vnc` WebSocket path, i.e. the VNC viewer) is there. The viewer of b3f53fa (login form, `rdp_login`) was never deployed (the ticket says so). (b) the agent installed on this host as the service `VezhaAgent` (`C:\Program Files\Vezha\vezha-agent.exe`, 54.5 MB, 2026-11-15 21:33, LocalSystem, pid 5464) is the bridge build of ba20452d: as a service it starts NO legacy capture (`AS_SERVICE`, `agent/src/vnc/mod.rs:220`) and expects an `rdp_login` from a viewer that cannot send one. The old viewer therefore shows an empty canvas for ever. Session 0 isolation is the reason for the skip (the GDI grabber of a service has no interactive desktop). | probe of the public SPA (read-only GETs, files only grepped); the exe's strings (`rdp_connecting`, `fDenyTSConnections`, `TermService`, `ironrdp`, `AS_SERVICE` text are in it); `sc qc VezhaAgent` | product / rollout (R6: frontend not deployed) |
+| 2 | **A locked or blanked console is black too, even in session 1.** The legacy grabber, run non-service in the interactive session, produced a 2560x1440 frame that is 99.97 % black while the console was locked (see section 4). | capture smoke, 3 runs, identical | product limit (the grabber runs as the user and cannot follow the lock screen's desktop; only a SYSTEM process can) |
+| 3 | The AS_SERVICE skip is **silent**: no log line, no status message to the viewer. An operator reading `agent.log` sees nothing. | `agent/src/vnc/mod.rs:217-222` | product, low: proposed fix: `tracing::info!("VNC {sid}: running as a service, legacy capture skipped: waiting for rdp_login")` |
+| 4 | **Unit tests on Windows could drive the real host**: `vnc::idle_tests::every_inbound_message_shape_refreshes_activity` sends an `rdp_login` to a real `VncManager`; on Windows that starts `rdp::run`, which called `HostGuard::acquire()` on the REAL registry/TermService (flips `fDenyTSConnections` and starts TermService when RDP is off, as it is on a stock machine and on a runner) and opens a real loopback RDP login with user `u`. It was excluded from the first native pass for exactly this reason and fixed (section 3). | code reading | test hazard, fixed on the branch |
+| 5 | The same three `idle_tests` of the CI note hang on Windows: the legacy capture is a live GDI loop on a blocking thread that is never cancelled, so the test runtime never shuts down; it also reads the real screen. | native run (3 of 21 hang at 45 s) | test bug, fixed on the branch |
+| 6 | **Log tail does not follow rotation by rename on Windows** (`log_tests::rotation_by_rename_...`: 2 of 4 expected lines). The inode check is `#[cfg(unix)]` only (`adapters/declarative/sources/log_parse.rs:217-285`), so after a rename-rotation the handle keeps following the renamed file and the new file is never read. | native run | PRODUCT bug, medium for Windows log collectors; proposed fix: compare the identity of the open handle with the path (file index + volume serial through `GetFileInformationByHandle`, or at least `creation_time` of the path's metadata vs the handle's, which is stable std API) |
+| 7 | **statsd: a datagram larger than the read buffer is lost on Windows** (`statsd_tests::a_datagram_over_the_read_size_...`). Windows `recv_from` returns the truncated data AND an error `WSAEMSGSIZE` (os error 10040); `listen_loop` (`sources/statsd.rs:629-650`) treats every error as "sleep 50 ms", so the datagram is not counted and not parsed (on Linux it is cut and parsed, which is the documented behaviour). | native run | PRODUCT bug, low; proposed fix: treat `raw_os_error() == Some(10040)` as a datagram of `buf.len()` bytes |
+| 8 | **G1 (RDP stays enabled after an agent crash)**: confirmed by code reading, NOT run (running it would flip the host's RDP setting). `HostState` is a process-local `Mutex<(usize, bool)>` (`agent/src/vnc/rdp_host.rs:50`); the restore is in `Drop`, so a killed process or a power loss leaves `fDenyTSConnections=0` for good. The SCM failure action restarts the service in 5 s but nothing remembers the flip. Proposed fix (R4a): persist a marker (`%ProgramData%\Vezha\rdp-enabled-by-agent`) before the flip and have the service start restore it (and delete the marker) when the marker exists and no bridge is open. | code | product (known, R4a) |
+| 9 | The `Agent tests (Windows)` job of ci.yml runs only `cargo test vnc::rdp` (floor 81). With the fixes of this branch the whole agent suite runs natively in 45 s with 912 passed and 2 failed (findings 6 and 7). The job can run everything except those two tests. | section 3 | CI, proposal |
+
+### 2. Build method and what it proves
+
+* Host: Windows 11 Pro 10.0.26300, not elevated, console session 1 (locked, see section 4). No toolchain on the host. Docker Desktop (Linux engine).
+* Container: `r26w-build` (and `r26w-lin`, `r26w-fe`, `r26w-crlf`), all `--rm --memory 12g`, one heavy container at a time, derived on the fly from `vezha165-live:1` (Rust 1.100.0, the pin of `ci/RUST_VERSION`), network on: `apt-get install mingw-w64` (GCC 14, posix threads), `rustup target add x86_64-pc-windows-gnu`, `CARGO_TARGET_DIR=/target/r26w` on the volume `vezha165-target`, `CARGO_HOME=/cargo-home` = the volume `vezha-shared-cargo`, `RUSTFLAGS="-C target-feature=+crt-static"` (the executables import only system DLLs, checked with `objdump -p`: no MinGW runtime DLL is needed on the host).
+* **GNU is a stand-in.** The repository CI and `release.yml` build `x86_64-pc-windows-msvc` (`cargo build --release --features enigo --target x86_64-pc-windows-msvc`). The GNU target compiles the same `cfg(windows)` code (the RDP bridge, `rdp_host::RealSystem`, the service, the GDI grabber, `win_desktop`, the wake lock) with the same `windows-service`, `winapi` and IronRDP crates, so it validates the code and, run natively, its behaviour on the Windows API; it does not exercise the MSVC toolchain, the MSVC CRT or the real release link (54.5 MB MSVC binary vs 51.4 MB here). `cargo-xwin` (MSVC target, Windows SDK/CRT download) was NOT used: it needs `--accept-license` for the Microsoft SDK licence, and accepting a licence is the owner's decision, not an agent's. That is an owner step if the MSVC build is wanted.
+* Release build (the CI flags, plus `--locked`): `cargo build --release --locked --features enigo --target x86_64-pc-windows-gnu`: **green, 9 min 42 s, 31 warnings, `vezha-agent.exe` 51,419,373 bytes**.
+* Test executables: `cargo test --no-run --locked --target x86_64-pc-windows-gnu` (default features, like the CI job: NOT `enigo`, so no test can move the real mouse): green. One unit-test executable (934 tests listed: 914 runnable, 20 ignored) and five integration-test executables.
+* **Path trick that matters**: the source is mounted in the container at `/Users/pavel/work/vezha/.claude/worktrees/agent-a1a836b63c1741307` (the host path without the drive letter), so `env!("CARGO_MANIFEST_DIR")` baked into the tests resolves on the native host (`\Users\...` is relative to the current drive, C:). A first build with the source at `/src` was discarded (cargo does not notice a moved checkout: `cargo clean -p vezha-agent` was needed). The only thing that cannot be made native is `CARGO_BIN_EXE_vezha-agent` (the tests that start the real binary): see the table below.
+* Isolation of every native run: `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` pointed at a throw-away directory, working directory there, timeout with `taskkill /T` of that process tree only. (`dirs::config_dir()` ignores `APPDATA`, so the real `%APPDATA%\Vezha` was watched instead, see below.)
+* Outputs: `r26w-out\` in the session scratchpad (the release exe 49 MB, test executables stripped of debug info, 6 files); nothing was written into the repository.
+
+### 3. Native test results (Windows 11 Pro, session 1, not elevated)
+
+| Run | Passed | Failed | Ignored | Notes |
+|---|---|---|---|---|
+| CI step, `vnc::rdp` filter (first and last run) | **81** | 0 | 0 | 48 `vnc::rdp::` + 33 `vnc::rdp_host::`: exactly the floor `agent-windows-rdp 81` |
+| Whole unit suite, first pass, `vnc::idle_tests` skipped (hazard + hangs) | 883 | **10** | 20 | 21 filtered |
+| `vnc::idle_tests` one by one with the unfixed executable, 45 s each | 17 | 0 | | 3 hang (`inbound_input_refreshes_activity`, `reaper_task_ends_the_orphan_and_spares_the_active_session`, `start_with_a_registered_id_replaces_and_cancels_the_old_session`), 1 not run (`every_inbound_message_shape_refreshes_activity`, the real `rdp_login`) |
+| Whole unit suite, final (the branch) | **912** | **2** | 20 | 44.5 s; the 2 are the product bugs 6 and 7 |
+| `tests/conformance.rs` | 11 | 0 | | |
+| `tests/qa_conformance.rs` | 9 | 0 | | |
+| `tests/clippy_threshold_canary.rs`, `tests/vezha61bt_sigterm.rs` | 0 | 0 | | `cfg(unix)`: no test on Windows |
+| `tests/vezha61bq_run_refusal.rs` | 0 | **5** | | NOT a Windows result: the tests start `env!("CARGO_BIN_EXE_vezha-agent")`, a `/target/...` path inside the container ("The system cannot find the path specified"). They run on the MSVC job of a real runner. |
+
+Failures of the first native pass and their classification:
+
+| Test | Cause on Windows | Class | Result |
+|---|---|---|---|
+| `clock::tests::system_times_become_instants_before_and_after_the_epoch` | a Windows `SystemTime` counts 100 ns ticks: `789_123_456` ns reads back as `789_123_400` | test bug | fixed (the test uses `789_123_400`; the Linux run passes too) |
+| 5 x `adapters::declarative::qa_tests::*` (`qa_a_canary_secret_...`, `qa_a_log_series_over_the_cap_...`, `qa_a_pattern_that_is_slow_on_a_file_...`, `..._on_a_line_...`, `qa_fuzz_the_log_tail_...`) | the tests format a temp-dir path into a TOML basic string with `path.display()`: `C:\Users\...` contains `\U`, a unicode escape ("invalid unicode 8-digit hex code") | test bug | fixed (backslashes become slashes, as `log_tests.rs` already does) |
+| `binding_tests::credentials_are_files_by_absolute_path_and_not_for_plain_http_to_another_host` | `/etc/vezha/t` has no drive letter: not absolute on Windows | test bug | fixed (`C:/etc/vezha/t` under `cfg!(windows)`) |
+| `scrape_tests::a_missing_or_bad_secret_file_fails_the_run_and_nothing_is_sent` | `/nonexistent/token`: same | test bug | fixed (an absolute path inside the temp dir) |
+| `adapters::collectors::qa_tests::qa_each_background_worker_waits_and_stops_by_its_named_constant` | passes on an LF checkout; fails on a CRLF checkout (found only by the CRLF copy, see below) | test bug | fixed |
+| `log_tests::rotation_by_rename_reads_the_end_of_the_old_file_then_the_new_one_from_its_start` | finding 6 | **product bug** | left red, reported |
+| `statsd_tests::a_datagram_over_the_read_size_is_cut_and_its_tail_is_not_a_crash` | finding 7 | **product bug** | left red, reported |
+| 3 hanging `idle_tests` | finding 5 | test bug | fixed: `VncManager::run_capture` returns early under `cfg!(all(test, windows))` (the three pass; Linux unchanged: the stub grabber fails at once) |
+| `idle_tests::every_inbound_message_shape_refreshes_activity` | finding 4 | test hazard | fixed: `HostGuard::acquire()` returns `Err` under `cfg!(test)`, so a unit test can never reach the real registry, TermService or the loopback RDP port (the tests of the guard use `acquire_on` / `acquire_with` with fakes and are unaffected: the 81 still pass) |
+
+The three tests named in the CI note (first run on windows-latest, 2026-11-25): `clock::...` fails natively and is fixed; the `idle_tests` hang is reproduced, explained and fixed; the third, the source-path tripwire of `upgrade::tests::qa8`, **passes** on this host (checkout with LF line ends). A real runner checks out with CRLF (`core.autocrlf=true`), which an LF checkout cannot show, so the same tree was also built from a copy whose `.rs` files were converted to CRLF (container `r26w-crlf`, `cargo test --no-run`, run natively): it found one more test bug, `adapters::collectors::qa_tests::qa_each_background_worker_waits_and_stops_by_its_named_constant` (its `include_str!` needles end in `\n`, which a CRLF source never matches; fixed by LF-normalising the three sources, the same remedy `upgrade/tests/ag6_docs.rs` already uses; with it the CRLF copy is 904 passed, 10 failed). Of those 10, 2 are the product bugs and **8 are an artefact of that experiment** (tests that read files by `env!("CARGO_MANIFEST_DIR")` = `/crlf/agent`, absent on the host: `security_tests` 3, `qa23_tests` public-IP scan 1, `mcp::wire_tests` 4), so those 8 stay unverified under CRLF. The qa8 tripwire of the CI note is therefore most likely this CRLF class of failure (the source `include_str!` pins); that cannot be told apart from the list of the CI log, which this session does not have.
+
+Linux check of the same edits (container, Rust 1.100.0): `adapters::declarative` 257 passed, `clock::` 16 passed, `vnc::` 103 passed, 0 failed.
+
+**No test changed the machine.** A read-only snapshot before and after all native runs (`reg query` and `reg export` hash of `HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server`, `fDenyTSConnections`, the RDP port, `TermService`/`VezhaAgent`/`SessionEnv`/`UmRdpService` status and start type, a hash of all 314 services, a hash of all 700 firewall rules, the 3389 listener, the count of scheduled tasks, the file list with sizes and times of `C:\Program Files\Vezha` and `%APPDATA%\Vezha`) is **identical**: `fDenyTSConnections` 0x0 before and after, `TermService` Running/Manual, `VezhaAgent` Running/Automatic with the same pid 5464. Limits of that check: `C:\ProgramData\Vezha` is not readable without elevation (listed as empty), the Security log (4625 failed logons) is not readable without elevation, and the real `%APPDATA%\Vezha` of the owner's agent was watched because `dirs::config_dir()` ignores the `APPDATA` override. During the per-test pass of the idle tests with the unfixed executable the real GDI grabber ran in memory (frames went to a channel nobody read; none was stored).
+
+### 4. Legacy capture smoke in the interactive session (session 1, non-service)
+
+A `#[cfg(windows)] #[ignore]d` test was added to `agent/src/vnc/capture.rs` (`smoke_tests::the_legacy_grabber_yields_a_non_black_frame_in_the_interactive_session`): it calls the real `run_capture` (GDI `GetDC`/`BitBlt`/`GetDIBits` of the input desktop, JPEG encode), takes ONE frame, decodes it in memory and prints statistics only. No image is written or displayed. Run it by hand: `vezha_agent-<hash>.exe vnc::capture::smoke_tests --ignored --nocapture --test-threads=1`.
+
+Result (3 runs, identical): `size=2560x1440 jpeg_bytes=103293 first_frame_ms=1320..1429 mean_luma=0.06 std_luma=3.60 black_fraction=0.9997 max_channel=255 distinct_4bit_colours=16`; the assertion "the frame is 99.97 % black" failed. **The pipeline works** (the grabber opened, `BitBlt` and `GetDIBits` succeeded, a 2560x1440 frame was encoded in 1.3 s), **but the frame is black, and the result does not prove a non-black capture**: at that moment the console session was locked (WTS session flags: locked; `LogonUI.exe` running in session 1; last user input 5167 s earlier; no foreground window). A locked or blanked console gives a black `BitBlt` to a process that is not SYSTEM (finding 2). The smoke has to be repeated with the owner at an unlocked desktop (one command, above); the expectation is `black_fraction` well below 0.99 and a PASS. What this run does establish: the black frame of the grabber is a property of the desktop it is attached to, which is also what session 0 is.
+
+### 5. Viewer side (frontend/src/app/features/vnc)
+
+`npm ci && ng test --no-watch --include 'src/app/features/vnc/**/*.spec.ts'` in `node:24` (Node 24.22.3; the worktree mounted read-only and copied): **4 spec files, 109 tests, all passed** (`vnc.component.spec.ts` 4, `vnc.reconnect.spec.ts` 8, `vnc.rdp.spec.ts` 23, `vnc.rdp.qa.spec.ts` 74), 14.8 s.
+
+The gaps G4 asked about are **already closed in the code on main** (R4v), only not deployed:
+
+* (i) raw legacy `0xFF` JPEG frames: `vnc.component.ts:464-490` `onSocketMessage`: on a Windows server a first byte `0xFF` goes to `onLegacyFrame` (`:497-500`), which calls `failLogin('legacy')`: the frame is not drawn and the panel `data-testid="rdp-agent-too-old"` (`vnc.component.html:48`) is shown. Spec: `vnc.rdp.spec.ts` "raw 0xFF JPEG frames show 'agent too old' instead of a blank page, and are not drawn".
+* (ii) no frames at all: before the login there is the login form, not a black canvas (`vnc.component.html:45-70`, `isWindows()` at `:187`). After the login: acknowledgement timer 15 s (`RDP_LOGIN_ACK_TIMEOUT_MS`, `:298-304`, problems `no_ack` / `no_ack_retry`) and connect timer 75 s (`RDP_CONNECT_TIMEOUT_MS`, `:305-308`, re-armed by a late `rdp_connecting` at `:524`).
+* Remaining weak points (a proposed R4v-2, not implemented: viewer changes were out of scope and nothing here is trivial enough without a Windows server to try it on): (1) **connected but no first frame**: after `rdp_connected` there is no watchdog for the first `0x01` frame; `awaitingFrame` is only set after a reconnect (`:429`), so an RDP session that connects and never paints is a black canvas with no message: add a 10 s timer from `rdp_connected` that shows "connected, waiting for the first frame" and, at 30 s, an error with a retry. (2) `isWindows()` is `server().os` containing `win`: a Windows server whose `os` is still empty (just joined, no Hello yet) is rendered as a legacy server: tagged frames (`0x01` + JPEG) fail `drawJpeg` and the canvas stays black; make the viewer wait for the OS, or decide from the first tagged byte. (3) the agent never tells the viewer "running as a service, legacy capture skipped" (finding 3): the viewer cannot distinguish "agent is a service and waits for a login" from "dead", but the login form already covers it for the new viewer.
+
+### 6. Owner runbook (run ELEVATED, on a VM or on this host; none of it was run by the verification)
+
+Never on the owner's daily screen without a plan: items (b), (e) and (g) change the interactive session or the RDP setting. Everything has a rollback line.
+
+**R0. Baseline and rollback material (read-only)**
+
+```powershell
+$ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+(Get-ItemProperty $ts).fDenyTSConnections                         # this host: 0 (RDP on)
+(Get-ItemProperty "$ts\WinStations\RDP-Tcp").PortNumber           # 3389
+Get-Service TermService, VezhaAgent, Audiosrv | ft Name, Status, StartType
+Get-NetFirewallRule -DisplayGroup 'Remote Desktop' | ft DisplayName, Enabled, Profile   # this host: all three False
+Get-NetTCPConnection -LocalPort 3389 -State Listen                # this host: listening (fDeny=0)
+sc.exe qc VezhaAgent                                              # LocalSystem, "C:\Program Files\Vezha\vezha-agent.exe" service
+(Get-Item 'C:\Program Files\Vezha\vezha-agent.exe') | ft Length, LastWriteTime    # this host: 54501065, 2026-11-15 21:33
+quser                                                             # who is signed on, session ids
+New-Item -ItemType Directory C:\r26w -Force | Out-Null
+Copy-Item 'C:\Program Files\Vezha\vezha-agent.exe' C:\r26w\vezha-agent.installed.exe   # the rollback binary
+Get-Content "$env:ProgramData\Vezha\agent.toml" | Select-String 'rdp_auto_enable|endpoint'   # NOT the keys/certs
+```
+
+The watcher used for section 3 is a read-only snapshot function: the same commands, hashed, run before and after (`reg export` of the Terminal Server key to a temp file and its SHA-256, `Get-Service | Sort Name`, `Get-NetFirewallRule | Sort Name`); compare the outputs.
+
+**(a) Black screen in session 0 (and AS_SERVICE skip)**
+
+* A1, the cleanest evidence, no install: run the smoke test as SYSTEM in session 0 with a one-shot task.
+  ```powershell
+  Copy-Item <scratchpad>\r26w-out\tests\vezha_agent-*.exe C:\r26w\t.exe
+  $a = New-ScheduledTaskAction -Execute cmd.exe -Argument '/c C:\r26w\t.exe vnc::capture::smoke_tests --ignored --nocapture --test-threads=1 > C:\r26w\session0.txt 2>&1'
+  Register-ScheduledTask -TaskName r26w-session0 -Action $a -User SYSTEM -RunLevel Highest | Out-Null
+  Start-ScheduledTask r26w-session0; Start-Sleep 20; Get-Content C:\r26w\session0.txt
+  Unregister-ScheduledTask r26w-session0 -Confirm:$false          # rollback
+  ```
+  Expected: either `run_capture failed to open the grabber ... Cannot determine screen dimensions` / `GetDC failed`, or a `CAPTURE_SMOKE ... black_fraction=1.0000` line and the assertion "every pixel is black". The task runs in session 0 as SYSTEM, like the service.
+* A2, the product path: `C:\r26w\vezha-agent.installed.exe` (or a new build) `install` from an elevated prompt (below), then open the old viewer: black canvas; `Get-Content "$env:ProgramData\Vezha\agent.log" -Tail 50`: no `VNC capture` line at all (the skip is silent, finding 3). The legacy lines `VNC capture error (retrying in 1s): BitBlt failed` and `VNC capture loop error` exist only in agents WITHOUT the skip (before ba20452d) or in an interactive, non-service run.
+* `vezha-agent install` (agent/src/service/windows.rs, elevated): copies `%APPDATA%\Vezha\*` to `%ProgramData%\Vezha` when `agent.toml` is there (else needs the config already in ProgramData; error text "No agent config found ... Run `vezha-agent join`"), locks the directory to SYSTEM and Administrators (`icacls /inheritance:r`), `sc stop` and `sc delete VezhaAgent`, waits 2 s, copies the running exe to `%ProgramFiles%\Vezha\vezha-agent.exe` (unless it already is that file), `sc create VezhaAgent binPath= "\"...\vezha-agent.exe\" service" start= auto DisplayName= "Vezha Agent"`, failure actions `restart/5000/restart/5000/restart/30000` (reset 86400, `failureflag 1`), `sc start`. Log: `%ProgramData%\Vezha\agent.log` (rotated to `agent.log.old` past 5 MiB). `vezha-agent uninstall`: `sc stop`, `sc delete`; the binary and the config stay.
+* **Rollback of A2** on this host (a service named `VezhaAgent` already exists here): `& C:\r26w\vezha-agent.installed.exe install` (reinstalls the saved build), or `sc.exe stop VezhaAgent; sc.exe delete VezhaAgent` to remove it.
+
+**(b) The RDP bridge through the viewer** (needs the viewer of b3f53fa+ deployed: finding 1a, and the agent of ba20452d+, which the installed one already is)
+
+1. Open the server's remote-desktop page: the login form (user name, password) must appear instead of a canvas.
+2. Sign in with a Windows account that has a password and may use Remote Desktop (Administrators or Remote Desktop Users; a blank password is refused by policy).
+3. Expected: "connecting", then the desktop; `agent.log`: `RDP bridge <id> connected (WxH)`. Resize the browser window: the desktop resizes (DisplayControl). The Ctrl+Alt+Del button works. A wrong password shows `[code] message` in red and the form stays; nothing is re-sent.
+4. Watch the setting while it runs: `(Get-ItemProperty $ts).fDenyTSConnections` (unchanged if it was 0; 0 during and 1 after if it was 1), `quser` (a new `rdp-tcp#N` session), and after leaving the viewer `Get-NetTCPConnection -LocalPort 3389 -State Listen`.
+5. Rollback: sign the RDP session off (`logoff <id>`); if the setting was changed and stayed: `Set-ItemProperty $ts fDenyTSConnections <original>`.
+
+**(c) Headless or no console user**: sign out of every session (or use a VM with nobody signed on), confirm `quser` is empty, run (b). Expected: a new RDP session is created without any console user (this is what acceptance criterion 4 asks). Afterwards `quser` shows the session as `Disc`: `logoff <id>` to remove it. Also repeat with the VM without a display adapter / headless.
+
+**(d) Audio and microphone**: preconditions `Get-Service Audiosrv, AudioEndpointBuilder` both Running (hypothesis G7 for "0 rdpsnd formats": the Windows Audio service not running or a policy disabling redirection: `gpresult /h C:\r26w\gp.html`, section "Device and Resource Redirection"). In the remote session play a sound: `(New-Object Media.SoundPlayer 'C:\Windows\Media\tada.wav').PlaySync()`; it must play in the browser. Click the viewer's microphone button, allow the browser prompt, record in the remote desktop (Sound Recorder): the hint "mic idle" is normal until a remote app opens a capture device. If either fails, file the BUG with the `agent.log` lines of `rdpsnd` / `mic_open` and the format list.
+
+**(e) Pro single-session takeover (G2)**: on a VM, not on the daily machine. Client Windows (Pro) allows ONE interactive session. (1) signed on at the console as user A, connect through the viewer as user A: the console session is taken over (the console shows the lock screen), (2) as user B: the console user is disconnected or asked to allow it, and the bridge may wait or fail. Record what the console shows, what the viewer shows, and whether user A's work is preserved. Rollback: sign in at the console again (user A's session is reconnected).
+
+**(f) Firewall exposure**: before and after (b): `Get-NetFirewallRule | Sort Name | % { "$($_.Name):$($_.Enabled):$($_.Action)" } | Out-File fw-<n>.txt` and compare (the agent adds no rule: the files must be identical); from another machine `Test-NetConnection <host> -Port 3389` must be False while the three `Remote Desktop` rules are disabled (this host) and the window while the agent flipped the setting must not open the port. If a rule group is enabled (the owner or a policy enabled it) the port is reachable on the LAN with NLA only: record it, the bridge does not change that.
+
+**(g) G1: the setting after an agent crash**: only on a machine with `fDenyTSConnections=1` (set it by hand first: `Set-ItemProperty $ts fDenyTSConnections 1`; `Stop-Service TermService -Force` if you want the full cold path). Open the viewer and sign in (the agent flips it to 0), then kill the agent: `Stop-Process -Name vezha-agent -Force` (the SCM restarts the service in 5 s). Expected by the code: `fDenyTSConnections` stays 0 after the restart (the state was in the dead process). If it does, finding 8 is confirmed. Rollback: `Set-ItemProperty $ts fDenyTSConnections 1; Stop-Service TermService` (only if it was stopped before).
+
+### 7. Limits: what could NOT be verified, and why
+
+* The MSVC build (the release one) was not built: the Windows SDK licence is the owner's to accept (`cargo-xwin --accept-license`). GNU validates the code, not the MSVC link.
+* Real NLA/CredSSP against a real `TermService`, the registry flip, headless and no-console sessions, real audio and microphone, the Pro takeover, firewall exposure and G1 need an elevated session or a VM and change the machine: the runbook above.
+* The session 0 black screen was not reproduced (needs elevation to create a SYSTEM task or a service); it is derived from the code and from the smoke result of a locked console, plus the deployed-viewer probe. Runbook A1 reproduces it with the real grabber code in one step.
+* The smoke in session 1 is **inconclusive** for "non-black" (locked console). The test is committed for the owner to repeat unlocked.
+* The Linux integration tests that start the real binary (`vezha61bq_run_refusal`, 5) could not run natively because of the cross-compile path; they run on the MSVC job of a real runner.
+* The deployed viewer was probed from the public SPA (read-only GETs); the backend's logging of the password (the open question of the ticket) was not audited here.
+* The CRLF effects of a real runner are covered only by the experiment of section 3 (8 tests unverified under CRLF).
+* Not run: clippy (the baseline counts of `ci/baselines`) and rustfmt on the new lines; the two `cfg!(test)` guards of production files (`HostGuard::acquire`, `VncManager::run_capture`) are the lines a reviewer should look at for the arch/hex rules.
+* Leftovers: none on the host (no image written, no file outside the scratchpad, `r26w-iso` holds only temp files of the tests, no process left); the containers were `--rm`; the volume `vezha165-target` holds `/target/r26w`, `/target/r26w-lin` and `/target/r26w-crlf` (several GB, `cargo clean` removes them; not done because a recursive delete is hook-blocked), the volume `vezha-shared-cargo` gained the Windows target's crates (a cache).
+
+## VEZHA-26 r26-win-verify QA and TL review
+
+**Verdict: PASS with findings.** The branch `r26-win-verify` (tip `d755558d`) is sound in what it set out to do (native Windows test fixes, the two `cfg!(test)` guards, the smoke test, the runbook), and every claim of its section that could be re-measured here reproduced. It was NOT mergeable as it stood: the rustfmt gate and the scrub checklist were red, it sat three batches behind `origin/main` (so the three leftover Windows failures of S4c QA did not exist on it), and one of its test edits lowered a Linux assertion. All of that is fixed on `r26-win-verify-qa`; two Windows failures remain that are PRODUCT bugs, not test assumptions (section 4). Nothing was pushed, the dev branch was not touched.
+
+Branch `r26-win-verify-qa`, cut from `r26-win-verify`, then: a merge of `origin/main` (`75db8afc`, batch 5: the only conflict was `rust-backend/TESTING.md`, both sides appended a section; main's text kept, the VEZHA-26 verification section appended after it, 145 lines, nothing dropped), then five commits of tests, floors and export lists (list in section 6). Host: Windows 11 Pro 10.0.26300, NOT elevated, session 1; Linux gates in containers `qar26-*` of `vezha165-live:1` (Rust 1.100.0), one at a time, `--memory 12g`, offline, `--locked`, on a `git archive` of the committed tree (a throw-away repository over it where a script needs one).
+
+### 1. Findings, ranked
+
+| # | Finding | Class | Disposition |
+|---|---|---|---|
+| F1 | **The branch is 3 batches behind main** (cut from `6be09e6d`; main is `75db8afc`). `discovery_tests` and `s3_tests` (S3/S3b) are not in it, so the "three more Windows failures" of S4c QA could not be fixed on it. | process | main merged into the QA branch (above) |
+| F2 | **`fmt-gate.sh agent` was RED on the received tip**: `src/vnc/capture.rs` 120 -> 131 diff lines (+11), the unformatted smoke test (two `assert!`s on one line). The author's own section says clippy and rustfmt "were not run". | gate | formatted; back to 120, total 1133 in 23 |
+| F3 | **The scrub checklist was stale** on the received tip (`gen-scrub-checklist.sh --check`: 16 differing lines; 22 after the new test file) and the golden export list needs the new test file. The new T01 lines are the `VEZHA-26` ticket references the branch added to comments of published files (`capture.rs:561`, `rdp_host.rs:77`, `collectors/qa_tests.rs:29`, `clock/tests.rs`, `discovery_tests.rs`, `s3_tests.rs`, `vnc/mod.rs`); the checklist is the owner's pre-publication audit list, so they are listed, not removed. | gate | regenerated (`gen-scrub-checklist.sh`), `--update-manifest` for the golden list (the one new file is a test file, no secret, no identity) |
+| F4 | **The clock fix weakened the test on every platform.** `789_123_456` was lowered to `789_123_400` everywhere because a Windows `SystemTime` counts 100 ns ticks; on Linux the test then no longer detects a conversion that drops the last two digits (mutant t1 of section 5: a `from_system_time` that cuts to 100 ns passes the lowered test and fails the original one). | test strength | `cfg!(windows)` picks the tick-aligned value, every other platform keeps the full nanosecond value |
+| F5 | The two `cfg!(test)` guards in production files: **acceptable**, with conditions (section 3). Their executable behaviour cannot be tested on Linux (the bodies are `cfg(windows)`) and a Windows test that dropped one would be the test that changes the machine, so nothing in CI would have noticed a deleted guard. | design / coverage | text pins added (`vnc/win_guard_tests.rs`), 10 mutants all killed; a Windows-only test of the refusal added |
+| F6 | **Two native Windows failures in `adapters::declarative` are PRODUCT bugs, left red on purpose** (instruction: do not alter product behaviour). The author's findings 6 and 7 are confirmed by reading the code and by native runs (4 of 4): (a) `log_tests::rotation_by_rename_...`: the inode check is `#[cfg(unix)]` (`sources/log_parse.rs` `path_inode`, the rotation test in `run`), so on Windows a rename-rotation is never seen (`2.0` against `4.0`); (b) `statsd_tests::a_datagram_over_the_read_size_...`: `listen_loop` (`sources/statsd.rs:629-651`) treats the Windows `WSAEMSGSIZE` error of a truncated datagram as "sleep 50 ms" (timed out waiting). | product, medium (a) / low (b) | reported; fix proposals in the author's section |
+| F7 | **No CI job protects any of this.** The `Agent tests (Windows)` job of `ci.yml` runs `cargo test --locked vnc::rdp` only (floor 81), its comment still says the `idle_tests` hang and the clock test are open, and the branch did not touch it. So the native fixes of this branch (and mine) are verified by hand only; the first honest widening needs F6 fixed or the two tests skipped by name, an owner decision. | CI | not changed (ci.yml is guarded by `check-ci-guards.sh`); proposal in section 7 |
+| F8 | **One intermittent native failure**: `examples_tests::the_three_examples_run_through_the_loader_against_stubs_and_emit_what_they_promise` read `None` for `app.nginx.connections_active` once in 7 whole-module runs (alone: 5 of 5 green; in the module: 6 of 7). A scrape of a loopback stub that timed out under the module's parallel load (the module runs about 25 timing tests at once). Not a product failure; a candidate for a wider stub timeout. | flake | reported |
+| F9 | `capture.rs` carries a `#[cfg(all(test, windows))] mod smoke_tests` that reads the real screen when run by hand. Safe as committed (`#[ignore]`, in-memory statistics only, no file); it was NOT run here (see section 8). Also: the Windows TEST build warns about Unix-only test helpers (`qa_s3_tests.rs` unused imports `Path` and `procfs`, `discovery_tests.rs:59` `process` never used); harmless while the Windows job does not use `-D warnings`. | note | none |
+
+### 2. The three leftover Windows failures and the seven known ones
+
+The seven "known" ones (five `qa_tests`, one `binding_tests`, one `scrape_tests`) were fixed by `41051b58` of the branch and reproduce green natively (the module run of section 4). The three of S4c QA, found natively on the merged tree before any fix (module run: 386 passed, 5 failed = these 3 + the 2 product bugs):
+
+| Test | Cause (a test assumption) | Fix |
+|---|---|---|
+| `discovery_tests::the_suggestions_file_is_written_once_rewritten_only_when_it_changes_and_never_read_back` | the whole "unchanged host / changed host" block was `#[cfg(unix)]` because it reads the inode; on Windows the changed host was never collected, so the file never got `elasticsearch`; also the final `runs` count was `if cfg!(unix) { 4 } else { 2 }` | the collects and the content asserts run everywhere, only the inode asserts stay `cfg(unix)`; on Windows the modification time (after a 60 ms pause) tells a rewrite from no write; `runs` is 4 everywhere |
+| `discovery_tests::the_suggestions_file_is_not_configuration_the_loader_never_reads_it` | the hostile text uses `token_file = "/etc/shadow"`: relative on Windows, so the copy in `conf.d/` is refused and loads 0 collectors instead of 1 | `C:/etc/shadow` under `cfg!(windows)` |
+| `s3_tests::a_target_that_echoes_the_request_headers_into_labels_cannot_get_them_out` | `token_file.display()` into a TOML basic string: `C:\Users\...` has `\U`, "invalid unicode 8-digit hex code" | backslashes become slashes, as in the other fixed tests |
+
+Class of every cause: path separators (2 of 3), the drive letter (1), a Unix-only block (1). No permission, symlink or line-ending cause among them. The two Unix-only mechanisms that remain (`cfg(unix)` FIFO, symlink and permission tests) are skipped by `cfg`, not failing.
+
+### 3. The two `cfg!(test)` guards in production files
+
+`HostGuard::acquire()` (`agent/src/vnc/rdp_host.rs`) returns `Err` under `cfg!(test)`; `VncManager::run_capture` (`agent/src/vnc/mod.rs`) returns under `cfg!(all(test, windows))`.
+
+1. **Could a release build behave differently? No.** `cfg!(test)` is a compile-time constant that is `true` only when rustc compiles the crate with `--test` (the unit-test harness of that crate), `false` in every other compile. The agent is a binary crate with no library target. Verified: `cargo check --release --locked --features enigo --target x86_64-pc-windows-gnu` is green (2 min 42 s; 38 warnings of unused code, the visible ones in files this branch did not touch: `mcp/deny.rs`, `metrics/webstats.rs`, `vnc/capture.rs:231`); the constant folds, the guarded branch is dead code in a release. The `cargo test` harness binary is the only artefact with the constant true, and it is never shipped.
+2. **Is it true for integration tests and dependents? No, and that is correct here.** `agent/tests/*.rs` are separate crates that start the real binary (`CARGO_BIN_EXE_vezha-agent`), which `cargo` builds WITHOUT `--test`: a guard keyed on `cfg!(test)` is OFF there, and an integration test that sent an `rdp_login` to that binary would reach the real host. Checked: none does (`conformance.rs` and `qa_conformance.rs` only build the `VncData` wire messages; `vezha61bq_run_refusal`, `vezha61bt_sigterm`, `pack_sign`, `clippy_threshold_canary` do no VNC), and a crate that depended on the agent cannot exist (no library). These are the two `cfg!(test)` uses in production code (grep of `agent/src`); a third would need the same review.
+3. **Does it hide behaviour tests should cover through fakes?** Partly. Covered: everything the guard decides, through `acquire_on` / `acquire_with` with a fake host (`rdp_host` tests, 33), the command lines and the wait loop through a fake `System`, and the whole bridge session through `run_with_host(fake guard)` (`rdp` tests, 48): 81 natively, equal to the floor. NOT covered by any test, with or without the guard: the wiring line `acquire_on(Arc::new(WindowsHost(RealSystem)), process_state())` itself. A mutant that builds a fresh `HostState` per call instead of the process-wide `process_state()` (so two bridges refcount separately and the first one to leave restores `fDenyTSConnections` under the second) survives everything: there is no test of `process_state()` being one state. That is the cost of the guard, small, and listed as a survivor (section 5). On Windows the capture guard also means the error path "capture failed -> `Capture error` to the viewer" is no longer driven in a Windows test; it is the same code as on Linux, where it runs (the grabber fails at once there).
+4. **`#[cfg(test)]` instead of `cfg!(test)`?** Not better. Two `#[cfg(...)]` variants of `acquire()` would leave `WindowsHost`, `RealSystem` and `process_state()` unused in test builds (dead-code warnings, or an `allow` to add), and the real body would not be type-checked in a test build. `cfg!` keeps one function whose real body is always compiled and checked; its price is a constant-folded branch in release and a reader who has to know that `cfg!(test)` is the harness. Not a blocker.
+5. **A trait seam would be the better design, later.** Give `VncManager` a host provider (default: the real `HostGuard::acquire`) and a switch for the legacy capture, injected by the tests. Then `idle_tests` would drive the whole `rdp_login` path against a fake host instead of a refusal, `acquire()`'s wiring becomes a constructor default that a test can compare, and no production file needs to know it is being tested. About 20 lines, no behaviour change; it is a follow-up, not something to hold this branch for, because the guards are now pinned (next point).
+6. **What was added so that the guards cannot rot silently** (`agent/src/vnc/win_guard_tests.rs`, 2 tests that run on Linux and Windows, plus 1 Windows-only): text pins (LF-normalised) that `acquire()` contains `if cfg!(test) {` with a `return Err(` inside, BEFORE the real host is built, and that `WindowsHost(RealSystem)` is built nowhere else in `rdp_host.rs`; that `run_capture` contains `if cfg!(all(test, windows)) {` with a `return;` before the first `tokio::spawn(`, and that `capture::capture_loop(` is called from one place only. The reason for text: the bodies are `cfg(windows)`, and a test that RAN a guardless `acquire()` would flip the machine's RDP setting, so it must be red on Linux before anyone runs it on Windows. The Windows-only test (`windows_login::an_rdp_login_in_a_unit_test_is_refused_at_the_guard_and_the_route_is_freed`) sends an `rdp_login` through a real `VncManager` twice and checks the viewer gets `rdp_error` "the real host is not available in unit tests" and that the input route is freed after each (a refusal must not leave the session unable to log in again); it passes natively. It is safe only while the guard exists, which the pin guarantees (documented in its doc comment).
+
+### 4. Measured
+
+Linux (container, Rust 1.100.0, offline, `--locked`):
+
+| Gate | Received tip `d755558d` (own base) | `r26-win-verify-qa` tip |
+|---|---|---|
+| `agent-tests.sh` | 1259 passed, 0 failed, 26 ignored, 6 binaries (floor 1259 on that base) | **1536 passed, 0 failed, 32 ignored, 8 binaries** (main's floor 1534 + 2 new tests; floor raised 1534 -> 1536, both copies) |
+| `clippy-gate.sh agent` | 23 in 17, nothing new | **23 in 17**, nothing new |
+| `fmt-gate.sh agent` | **RED**: 1144 in 23 (+11, `capture.rs`) | **1133 in 23**, nothing new |
+| `arch-gate.sh` | 1070 in 189, nothing new | **1070 in 189**, nothing new |
+| `check-agent-ports.sh` | OK | OK |
+| `check-ci-guards.sh` | rc 0 | rc 0 |
+| `export-standalone.sh --check-only` | OK (435 files) | OK, 478 files (477 + the new test file in the golden list) |
+| `gen-scrub-checklist.sh --check` | **RED** (16 lines) | OK after regeneration |
+
+Native Windows (cross-built `x86_64-pc-windows-gnu`, `+crt-static`, the source mounted at the host path without the drive letter so `CARGO_MANIFEST_DIR` resolves; not elevated; `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and the working directory in a throw-away directory; loopback and temp files only; exact module paths only, never the whole suite):
+
+| Run | Result |
+|---|---|
+| `adapters::declarative::` before the fixes (the merged tree) | 386 passed, **5 failed**, 8 ignored: the 3 leftovers + the 2 product bugs |
+| `adapters::declarative::` after the fixes, 3 runs of the final executable | **389 passed, 2 failed** (the 2 product bugs, F6), 8 ignored, each time; 53-71 s. Earlier executable, 3 runs: 389/2, 389/2 and once 388/3 (the F8 flake) |
+| skipped by name | `probe_tests::a_name_that_does_not_resolve_is_down_within_the_timeout` (it asks the system resolver for `no-such-host.invalid`: a packet to a non-loopback DNS server). 1 test, not run |
+| `vnc::rdp` (the CI step's filter) | 81 passed (= `agent-windows-rdp` floor) |
+| `vnc::idle_tests` | 21 passed in 0.18 s (the three that hung are fixed; run only after the guards were shown in force in the same executable) |
+| `vnc::win_guard_tests` + `clock::tests::system_times...` | 4 passed |
+| the discovery suggestions-file test alone, 3 runs | 3 of 3 passed |
+
+Why the whole `adapters::declarative` module was allowed natively: read before running. Nothing in it names `HostGuard`, `rdp_host`, the registry, `TermService`, `sc`/`reg`/`netsh`/PowerShell, `crate::service`, `crate::vnc` or `crate::upgrade` (grep of the module and its `sources`, `pack`, `discovery`); the only `Command::new` (`openssl` in `probe_tests`) is `#[cfg(unix)]`; the one `AgentConfig` use (`save_to`) writes only to the path it is given (a temp directory); the declarative code uses no `dirs::` call (so the real `%APPDATA%\Vezha` is not reachable); every address in a test is loopback or only validated, never connected to, except the one DNS test skipped above.
+
+Host safety: a read-only snapshot (`fDenyTSConnections`, the RDP port, `TermService`, `SessionEnv`, `UmRdpService`, `VezhaAgent` status, start type and pid, the 3389 listener, a hash of the Terminal Server key's values, a hash of all 700 firewall rules, a hash of all services' name:status:start-type) taken before the first native run and after each group of runs: **identical** after the first group and after the last (`fDenyTSConnections` 0 throughout, `VezhaAgent` pid 5464 unchanged, 700 rules, same hashes). The one deviation: the snapshot taken right after the `vnc::rdp` and `idle_tests` runs showed a different hash over the 314 services, while every RDP-related line and the firewall were identical; the next snapshot, after the remaining runs, was identical to the first again. So a service with a trigger (Windows Update, diagnostics, the Docker/Hyper-V helpers next to this session's builds) changed state and changed back on its own; nothing the tests ran can start or stop a service (no `sc`, no service API in any module run, and the RDP guard was in force). Recorded as seen, not attributed to a test.
+
+### 5. Mutants and plants
+
+Linux (`mut.sh`: each mutant applied to a copy in the container, the named tests run, the file restored; a mutant is killed when the tests FAIL):
+
+| # | Mutant | Result |
+|---|---|---|
+| g1 | `acquire()`: the guard removed | KILLED (`win_guard_tests::the_real_host_guard_...`) |
+| g2 | `if cfg!(test)` inverted to `if !cfg!(test)` | KILLED |
+| g3 | the guard kept, its `return Err(...)` removed (empty block) | KILLED |
+| g4 | the guard moved AFTER the real host is built (`let real = acquire_on(...).await; if cfg!(test) { return Err } real`) | KILLED (the first attempt, a bad splice, did not compile and was redone as g4b) |
+| g5 | `cfg!(test)` replaced by `cfg!(debug_assertions)` | KILLED |
+| g6 | a second `#[cfg(windows)] acquire_unguarded()` that builds the real host | KILLED |
+| g7 | `run_capture`: the guard removed | KILLED (`..._legacy_capture_is_not_started_...`) |
+| g8 | `cfg!(all(test, windows))` -> `cfg!(all(test, unix))` | KILLED |
+| g9 | the capture guard kept, its `return;` removed | KILLED |
+| g10 | a second function that starts `capture_loop` | KILLED |
+| t1 | `from_system_time` truncates to 100 ns | KILLED on Linux by the fixed clock test (the lowered test of the received branch SURVIVES this mutant: that is F4) |
+| t2 | `sources/mod.rs` absolute-path check of an auth file inverted | KILLED (`binding_tests::credentials_are_files_by_absolute_path...`) |
+
+Windows native (`winmut.sh`: the mutated copy cross-built, the one test run natively):
+
+| # | Mutant | Result |
+|---|---|---|
+| n1 | the suggestions writer rewrites on every collect (both early returns removed) | KILLED natively by the modification-time assert ("an unchanged host rewrites nothing"). Before the mtime check was added the Windows variant of the test had no assert that could tell: the content is equal after a rewrite, so this mutant survived on Windows by construction (Linux kills it by the inode) |
+| n2 | the suggestions writer never rewrites after the first write | KILLED natively ("a changed host is a rewrite"; the content assert would have killed it too) |
+
+**Survivors and gaps** (reported, not fixed): (S1) `acquire()` with a fresh `HostState` instead of `process_state()`: no test of the wiring, with or without the guard (section 3.3); a Windows-only test `Arc::ptr_eq(&process_state(), &process_state())` would kill it, left out because a new test in `vnc::rdp_host::` raises the Windows count of the `agent-windows-rdp` floor (81) and the floor is the owner's number to move. (S2) The refusal text of the guard is pinned only by the Windows-only test (native), not on Linux. (S3) The fixed Windows variants cannot be mutated on the Linux job: the native checks of this section are the only evidence for them, hence F7. (S4) Plants of the original bugs: the three failures of section 2 and the seven earlier ones are the plants, shown red natively before the fix and green after (386/5 -> 389/2).
+
+### 6. Commits of the branch (author Pavlo Ratushnyi, no attribution lines, staged by explicit path)
+
+1. the merge of `origin/main` `75db8afc` (TESTING.md resolved as above);
+2. `agent tests: the rest of the Windows test assumptions ... pins of the two cfg!(test) guards`: `discovery_tests.rs`, `s3_tests.rs`, `clock/tests.rs`, `vnc/capture.rs` (rustfmt of the smoke test), `vnc/mod.rs` (one `mod` line), `vnc/win_guard_tests.rs` (new);
+3. `baseline: the agent test floor 1534 -> 1536` (both copies);
+4. `public export: the golden file list ... scrub checklist regenerated`;
+5. `agent tests: the suggestions-file test tells a rewrite from no write by the modification time`;
+6. `public export: the scrub checklist` once more (one line of `discovery_tests.rs` moved by commit 5);
+7. this section (the only commit after the final gate run: a documentation-only change of this file).
+
+The final gate table above was measured on the tree of commit 5 (every gate green except the scrub check, red by exactly that one moved line); after commit 6 the manifest and the checklist were regenerated on the new tree and reproduce the committed files exactly (`export-standalone.sh --update-manifest` and `gen-scrub-checklist.sh`: 0 differing lines for both). Commit 7 only appends this section.
+
+No product file was changed; the only non-test edit is the `mod win_guard_tests;` line (a `#[cfg(test)]` declaration) in `vnc/mod.rs`.
+
+### 7. Proposals (owner decisions, none done)
+
+* Fix the two product bugs (F6) and then widen the `Agent tests (Windows)` job from `vnc::rdp` to the whole suite (it ran 912 of 914 natively on the author's host); until then, widen to `--skip rotation_by_rename --skip a_datagram_over_the_read_size`, and refresh the stale comment in the job. The `agent-windows-rdp` floor stays 81 either way.
+* The trait seam of section 3.5 (host provider and capture switch injected into `VncManager`), after which both `cfg!(test)` guards can be deleted.
+* `examples_tests` nginx stub: a wider timeout (F8).
+
+### 8. NOT verified, and leftovers
+
+* The MSVC build (the release one): not built; only the GNU target compiled the `cfg(windows)` code (tests and `release --features enigo`). The Windows SDK licence is the owner's.
+* The legacy-capture smoke test (`capture.rs`) was not run: it reads the real screen. Only its compilation was checked.
+* `probe_tests::a_name_that_does_not_resolve_...` (one real DNS lookup) was skipped natively; it is platform-neutral and runs green on Linux.
+* The whole agent suite was NOT run natively (instruction); modules outside `adapters::declarative`, `vnc::rdp`, `vnc::idle_tests`, `vnc::win_guard_tests` and the clock test were not run on Windows by me. The 5 integration-test executables were built, not run (their `CARGO_BIN_EXE_` path is the container's, as the author found).
+* CRLF checkouts (a real runner): not re-measured; the author's experiment stands.
+* Real NLA, the registry flip, headless sessions, audio, firewall, G1: the author's runbook, unchanged, not run (elevation or a VM).
+* The unattributed `services-hash` difference (section 4).
+* Leftovers: containers `qar26-*` were all `--rm`, none left running. The image `qar26-win:1` (4.5 GB; mingw-w64 and the Windows target on `vezha165-live:1`) was removed at the end. The volume `vezha165-target` holds `/target/qar26/{lin-t0,lin-t1,lin-mut,win}` (cleaned with `cargo clean --target-dir`; if anything remains it is listed in the hand-back) and the container-local trees `/work/*`, `/m-*` died with their containers. Scratchpad files (tarballs, logs, native outputs, `iso-*` directories with temp files of the tests) are under `.../scratchpad/qar26/`; a recursive delete of them is hook-blocked and they are outside the repository.
+
+## VEZHA-26 R4a
+
+Agent hardening for the Windows RDP bridge. Branch `run8-agent-r4a`, cut from `r26-win-verify-qa` (tip `5001fa1b`, already merged with main `75db8afc`; not yet in main, the batch integrator merges it). Agent only: no frontend, backend or `stack/` file changed. Not pushed, not merged. Host: Windows 11 Pro 10.0.26300, NOT elevated; Linux gates in containers `r4a-*` of `vezha165-live:1` (Rust 1.100.0), one heavy container at a time, `--memory 12g`, offline, `--locked`, on the working tree while developing and on an archive of the COMMITTED tree (made a throw-away repository, as the QA of r26-win-verify did) for the gates.
+
+### 1. What changed
+
+| # | Part | What | Where |
+|---|---|---|---|
+| 1 | Seam instead of the two `cfg!(test)` guards | `VncManager` is built on a `VncPlatform` (a `Capture` and a `HostProvider`). The agent passes `VncPlatform::production()` from ONE place, `adapters::commands::build`; a test passes the doubles of `vnc::testing` (`VncManager::for_test*`, `build_on`, `SessionHandler::with_platform`). There is no constructor without a platform. Both guards are deleted, so no production function contains a `cfg!(test)` (grep of `agent/src`: the two uses were the only ones). The `rdp_login` path (`handle_input`, `start_rdp`, `rdp::run`) is compiled for `any(windows, test)` like `rdp.rs` already was, so Linux drives the real manager, the bridge thread and the host guard against a fake host. | `vnc/platform.rs` (new), `vnc/testing.rs` (new, test only), `vnc/mod.rs`, `vnc/rdp_host.rs` (`HostProvider`, `LocalHostProvider`), `vnc/rdp.rs` (`run` takes the provider), `adapters/commands/{mod,session}.rs` |
+| 2 | Heartbeat | Every session sends an EMPTY `VncAction::Frame` every 15 s (the first one 15 s after the start), whatever it is doing, from a task tied to the SESSION token (not the capture token: the RDP takeover cancels that one). `try_send`: a full channel skips the beat, a closed one ends the task; `MissedTickBehavior::Delay`: a stalled clock gives one beat, not a burst. The viewer's 120 s `staleThresholdMs` stays. | `vnc/heartbeat.rs` (new), `vnc/mod.rs` |
+| 3 | G1 marker | Before the guard flips `fDenyTSConnections` it writes `rdp-restore.json` (`{"version":1,"deny_ts_connections":1}`) in the agent data directory through `tls::write_atomic` (the agent's one private-file writer: private temp file, fsync, rename, 0600 on Unix, inherited ACL on Windows); after the setting is put back it removes it. At start (`main`, the `run` and `service` arms, before the configuration is read) `restore_pending` reads a surviving marker, writes the original value back if it is not already there, and consumes the marker. All of it is behind `MarkerStore` / `HostOps`. | `vnc/rdp_host.rs`, `main.rs` |
+| 4 | Hygiene | The password lives in a `Secret` (wiped on drop with `fill(0)` + `black_box`, redacted `Debug`, no `Clone`); `parse_login` MOVES it out of the parsed JSON instead of copying; `Login`'s `Debug` shows none of the three credential fields; the connect failure text (IronRDP's and the server's words) goes through `scrub_credentials` before it reaches the log line or the viewer's `rdp_error` (password at any length, user name and domain from 3 characters). | `vnc/secret.rs` (new), `vnc/rdp.rs` |
+
+Decisions taken (flagged where the owner may want another):
+
+* **Fail closed on the marker.** If the marker cannot be written, Remote Desktop is NOT enabled (the viewer gets "Remote Desktop was not enabled: the restore marker could not be written (...)"). The alternative, enabling without a marker, would recreate the G1 exposure on exactly the hosts where the data directory is broken. A host whose data directory is read-only loses the bridge until that is fixed.
+* **Marker first, flip second.** A crash between the two leaves a marker over a setting nobody changed: the next start sees the value already right and only consumes the marker.
+* **Only the registry value is restored.** `TermService` is started by the guard and never stopped (as before): with `fDenyTSConnections` back at 1 it does not accept connections. A corrupt or foreign marker restores to 1 (refused), the safe value; a marker that cannot be READ touches nothing.
+* **A failed restore keeps the marker** (the next start retries); a failed `clear` after a good restore is only logged. In-process the guard still forgets the flip after a failed restore (unchanged behaviour); the marker is what covers it.
+* **The heartbeat is unconditional**, not "only when idle": simpler, one 20-48 byte message per 15 s even while frames flow. The legacy capture's own 5 s keep-frame (a whole JPEG) is left as it was.
+* **No new dependency.** `zeroize` 1.9.2 is in `Cargo.lock` (transitive) but not a direct dependency of the agent; adding it would have been a new direct dependency, so the wipe is hand-written in safe Rust. If the owner prefers the crate, `Secret` is the one place to switch.
+* `rdp_host.rs` is now compiled on every platform (it has no ironrdp and no Windows API; dead code is allowed off Windows as before), `rdp.rs` still only for `any(windows, test)`; a release build off Windows contains the host guard, the provider and the marker code but never calls them.
+
+### 2. Tests (numbers measured on this tree)
+
+| Module | Tests | What it drives |
+|---|---|---|
+| `vnc::platform_tests` | 6 Linux (7 Windows) | the capture of the platform starts with the session's parameters and stops with the session; an `rdp_login` asks the platform's host, the viewer gets `rdp_connecting` then `rdp_error` with the host's text, the input route is freed each time, twice; only an `rdp_login` reaches the host; every constructor a test can reach yields doubles; off Windows the production host refuses; Windows only: building the production platform touches nothing, and `LiveCapture` as a service starts nothing (the test has no tokio runtime on purpose: a missing service check would panic at `tokio::spawn` instead of starting the GDI grabber) |
+| `vnc::heartbeat_tests` | 15 | paused clock only (`start_paused`, `advance`, no sleep): none before 15 s, one per 15 s, 40 in 10 minutes; longest silence over 30 idle minutes <= 16 s (the viewer cuts at 120 s); an hour of idleness is 240 beats of at most 48 bytes (a UUID session): under 4 bytes per second; stops with `stop_session`, the reaper and a replacing start; survives the RDP takeover; a full channel skips and never blocks; a closed channel or a fired token ends the task; a stalled clock gives one beat |
+| `vnc::rdp_host::marker_tests` | 26 (Linux and Windows differ by one each way, see section 4) | the ORDER of marker and registry writes on one call log (save, set 0, set 1, clear), every failure branch (save, enable, listen, restore, clear, load), the crash scenario end to end with `forget` as the crash, on a fake and on a real `FileMarkerStore` over a temporary directory (exact content, 0600, atomic replace, no temporary file left, directory created, a directory in the way); the provider shares one state between its guards; every process-wide provider holds `process_state()`; `shared_state` creates once |
+| `vnc::rdp::hygiene_tests` | 9 | a failure text that echoes the planted password, user and domain reaches neither the log (every crate, every level) nor the frame, with the positive control that an unscrubbed log WOULD show them; bounds of the scrub (empty password, short names, no credential in the text); `Debug` of a login and of a parsed login, also through `tracing`; a real `run_with_host` whose failure text contains the account name reports through the scrub |
+| `vnc::secret_tests` | 6 | the wipe zeroes every byte, a dropped `Wiping` is zero, a `Vec` is wiped in place without reallocating, `Secret` takes the string's own buffer, never prints itself |
+| `adapters::commands::tests` | 1 | the registry built on a platform starts its VNC session's capture on THAT platform and asks THAT platform's host |
+| removed | -2 Linux, -1 Windows | `vnc/win_guard_tests.rs` (the two source-text pins and the Windows login-refusal test of the old guards) |
+
+### 3. Measured
+
+Linux (container, Rust 1.100.0, offline, `--locked`, archive of the committed tree `HEAD`):
+
+| Gate | Base `5001fa1b` | This branch |
+|---|---|---|
+| `agent-tests.sh` | 1536 passed, 0 failed, 32 ignored, 8 binaries | **1597 passed, 0 failed, 32 ignored, 8 binaries** (+63 added, -2 removed); floor raised 1536 -> 1597 in BOTH copies (`ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt`) |
+| `clippy-gate.sh agent` | 23 in 17 | **23 in 17**, nothing new. The first run on the committed tree was 26 in 19 and RED: `clippy::enum_variant_names` x2 (`Restored` with variants repeating it: renamed `RestoreOutcome`) and `dead_code` in `secret.rs` (allowed off Windows like the other bridge-only modules); fixed, then 23 in 17 |
+| `fmt-gate.sh agent` | 1133 in 23 | **1122 in 23**, nothing new (`vnc/mod.rs` 51 -> 40: the baseline is lowered in the same commit, the gate has no slack) |
+| `arch-gate.sh` | 1070 in 189 | **1070 in 189**, nothing new |
+| `check-agent-ports.sh` | OK | OK (13 port files, 114 adapter files; rule 4 still holds: `grpc/stream.rs` names only `commands::build`) |
+| `check-ci-guards.sh` | OK | OK (its `check-conformance-changes` sub-check SKIPS in a throw-away repository with no base: nothing of proto/conformance changed) |
+| `export-standalone.sh --check-only` | OK, 478 files | OK, 486 files after `--update-manifest` (9 files start to be published, `win_guard_tests.rs` stops; the first run was RED until the golden list was updated) |
+| `gen-scrub-checklist.sh --check` | 0 differing | OK after regeneration (the first run: 69 differing lines: ticket references `VEZHA-26` in comments of published files and moved line numbers; listed, not removed) |
+| `agent-windows-rdp` floor | 81 | **116** = the NATIVE count of `vnc::rdp::` (57) + `vnc::rdp_host::` (59); the Linux run lists 117 (it has the existing unix-only `the_closed_port_is_held_...` and the new unix-only mode test, and lacks the Windows-only `the_real_provider_is_the_process_wide_one`). Both floor copies set to 116 |
+
+Windows (cross-built `x86_64-pc-windows-gnu`, `+crt-static`, in a throw-away image `r4a-win:1` of `vezha165-live:1` with mingw-w64; the test executable 7 min 08 s cold, `cargo check --release --features enigo` 6 min 45 s cold, green; no Rust, MSVC or Node installed on the host). The native runs below were made twice: on the executable of the working tree before the gate fixes and AGAIN on the executable built from the final committed tree (`d13552cd`); the numbers are identical, and the second build's release check (28 s, green, 41 warnings of unused code, none in a file of this slice) is the shipped configuration. NOT elevated; `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and the working directory in a throw-away directory; exact module paths only, never the whole suite; the executable never started `reg`, `sc` or a service API (every host in these modules is a fake, and the Windows-only tests construct but never ask the real provider):
+
+| Run (native) | Result |
+|---|---|
+| `vnc::rdp_host::` | 59 passed, 0 failed (0.25 s) |
+| `vnc::rdp::` | 57 passed, 0 failed (2.5 s) |
+| `vnc::idle_tests::` | 21 passed (0.4 s); these now run on the fake host (`for_test`), the login in `every_inbound_message_shape_...` no longer reaches a guard |
+| `vnc::platform_tests::` | 7 passed (includes the two Windows-only tests) |
+| `vnc::heartbeat_tests::` | 15 passed (1.0 s) |
+| `vnc::secret_tests::` | 6 passed |
+| `adapters::commands::tests::the_registry_built_on_a_platform_runs_its_vnc_sessions_on_it --exact` | 1 passed |
+
+Host safety: a read-only snapshot (`fDenyTSConnections` = 0 on this host throughout, RDP port 3389, `TermService`, `SessionEnv`, `UmRdpService`, `VezhaAgent` status/start type/pid 5464, the 3389 listeners, a hash of the Terminal Server key's values, a hash of all 700 firewall rules, a hash of all services' name:status:start-type) before the first run and after the last of each group: **identical** after the first group (59 + 57 + 21 + 7 + 15 + 6 + 1 tests) and after the final-tree group; the only difference seen was the services hash between two snapshots taken around the two native mutant runs (`A6819342805D2AE1` -> `E26CC8C6C5650D6C`, then stable): the same unattributed drift the r26-win-verify QA recorded (a service with a trigger on a busy dev host: Docker/WSL helpers run beside these builds). Every RDP-related line and the firewall hash were identical throughout; nothing these modules run can start or stop a service. The fake `ProgramData` of the runs is empty: no marker file was written outside a temporary directory.
+
+### 4. Mutants and plants
+
+Linux (each mutant applied to a copy of the tree in the container, the tests of its module run, the file restored; KILLED = the tests failed; a compile error does not count):
+
+| Area | Mutants (all KILLED unless noted) |
+|---|---|
+| Seam (9) | `run_capture` ignores the platform; the bridge gets another host; `build_on` drops the platform; `SessionHandler` drops the platform; the provider hands a fresh `HostState` per `acquire` (THE survivor of r26-win-verify: now killed by `one_provider_shares_one_state_between_its_guards`); `process_wide` builds a fresh state; `shared_state` does not cache; `process_state` has no marker store; `with_store` drops the store |
+| Heartbeat (10) | period 150 s; first beat immediately; never spawned; tied to the capture token; a closed channel keeps looping; no cancel arm; `Burst` after a stall; the beat is a `Started` frame; the beat carries a byte; the production manager has no heartbeat |
+| Marker (16) | saved after the flip; never saved; a save failure ignored; the marker kept after a good restore; cleared after a FAILED restore; `restore_pending` never writes, always writes, keeps the marker; a garbage marker restores to ENABLED; the file store writes with `fs::write` (see below); `clear` of nothing is an error; the marker value is 0; a failed enable leaves its marker; `save` does not create the directory; "no file" is an error; an unreadable marker restores anyway |
+| Credentials (10) | failure not scrubbed; logged before the scrub; the password is not a needle; no length bound for names; the empty needle replaced; `Login`'s `Debug` prints the password; the wiping drop does nothing; the wipe writes ones; `Secret`'s `Debug` prints the text; `parse_login` copies the password |
+
+Result: **45 mutants, 44 KILLED, 1 SURVIVED: `parse_login` copying the password instead of moving it, an EQUIVALENT mutant for every observable behaviour (no test can see which heap block held the password; the move is a design choice reviewed by reading). The `fs::write` mutant first came back INVALID (rustfmt had reformatted the text after the definitions were written), was rerun with the corrected text on the final tree and is KILLED by the 0600 test.** The seam and process-state mutants are the ones the r26-win-verify QA listed as a survivor and a gap (a fresh `HostState` per call): they are dead now.
+
+Windows native (the mutated copy cross-built, the one test run natively): `LiveCapture` without the service check: KILLED by `the_live_capture_as_a_service_starts_nothing` ("there is no reactor running", before any capture could start); `LocalHostProvider::real()` with a fresh state instead of `process_state()`: KILLED by `the_real_provider_is_the_process_wide_one`. The snapshot around these two runs showed the services-hash drift noted above and nothing else.
+
+Plants of the original problems: the tests that the base lacked were red against the mutants above, which are the plants (a fresh `HostState` per call, a guard text that is gone, a heartbeat that dies with the capture, a password in a log line); the first run of the heartbeat tests was red for three reasons that are now documented in the file: the heartbeat task sets its timer when it is first POLLED, so a test that advances the clock before yielding starts the period late; `tokio::time::advance` jumping 60 s gives ONE beat (`Delay`), so a count needs steps; and the idle reaper ends a session with no inbound message after 30 minutes, so an hour of idleness needs the viewer's own empty keepalive.
+
+### 5. What a test can and cannot reach now
+
+No test constructs the real machine unless it calls `VncPlatform::production()`; that call is made in `adapters::commands::build` only (and `grpc/stream.rs`, the one caller of `build`, is not run by any unit test). `run_agent` (called by tests) no longer contains the start-up restore: it is in the `run` and `service` arms of `main`, which no test reaches. RESIDUAL: nothing STOPS a future test from writing `VncPlatform::production()` or `commands::build(...)`; the seam makes it a named, greppable call instead of an invisible default. A text rule in `check-agent-ports.sh` ("`VncPlatform::production` is named only in `vnc/platform.rs` and `adapters/commands/mod.rs`") would close it; not done here (the script and its self-test belong to another slice), proposed.
+
+### 6. NOT verified
+
+* A real crash and restart on a Windows host (the G1 end to end: enable, `taskkill /f`, start, setting back): the logic is proven against fakes and a real marker FILE only; the runbook item R8 stands and needs elevation. `restore_on_start`, `vnc::restore_rdp_on_start` and the two calls in `main` are `cfg(windows)` lines that were COMPILED (release check green) but not run.
+* The ACL of the marker on Windows: the file inherits the ACL of the data directory, which the service installer locks down (`icacls` in `service/windows.rs`); not checked on an installed host, and an agent run in the foreground from another directory is not covered.
+* Two agent processes on one host (service plus a foreground `run`): the second one's start would put the setting back under the first one's open session. Not a supported setup.
+* A live backend and viewer for the heartbeat: the relay of an empty non-final `VncData` frame as a zero-length message to the browser, and the viewer ignoring it, were READ (`relay_agent_tunnel_frame`, `onSocketMessage`), not run end to end; the `Started` frame already travels the same way. The viewer's `firstByteTimeoutMs` decision (set to 30 s once `Started` is confirmed live) is untouched.
+* A viewer other than the in-repo one, a screen reader, MSVC builds, the `#[ignore]`d capture smoke test, the whole agent suite natively (not allowed), the five integration-test executables, NLA / audio / firewall / headless sessions (R-runbook).
+* The `Agent tests (Windows)` job of `ci.yml` still runs only `cargo test --locked vnc::rdp` (it now sees 116 tests with the new floor, but not `vnc::platform_tests`, `vnc::heartbeat_tests` or `vnc::secret_tests`): `ci.yml` is guarded by `check-ci-guards.sh` and was not touched; widening the filter is a proposal for R1.
+* `ironrdp`'s own copy of the password (its `Config`), the bytes of the `VncData` message the login arrived in, and the JSON parser's scratch are NOT wiped (they are not ours); post-connect transport errors are logged unscrubbed (the login is dropped after the connect). `IronRDP` itself logs the user name at DEBUG (the R1 test `known_quirk_ironrdp_logs_the_user_name_at_debug_level` pins it); the agent's default level is INFO.
+* The Windows release `cargo check` has 41 warnings of unused code (the base's note said 38); none is in a file of this slice (the visible one in `vnc/` is the old `capture.rs:231`), the three extra were not attributed one by one.
+* Leftovers: see the hand-back (containers `r4a-*` were all `--rm`; the image `r4a-win:1` and the target `/target/r4a`, `/target/r4aw`, `/target/r4ag` on the volume `vezha165-target` are removed or cleaned at the end; scratchpad files under `.../scratchpad/r4a/`).
+
+### 7. Commits (author Pavlo Ratushnyi, no attribution lines, staged by explicit path, on `5001fa1b`)
+
+1. `ca7a572c` the code: seam, heartbeat, marker, hygiene, `win_guard_tests.rs` replaced by the new tests;
+2. `074f465f` the start-up step moved from `run_agent` to the `run` and `service` arms of `main` (found while checking what the tests can reach: `run_agent` is called by `vezha61b_tests`);
+3. `d96ca0dd` clippy and rustfmt baselines clean again (the two first-run findings, the `vnc/mod.rs` fmt baseline 51 -> 40);
+4. `91e63a33` floors `agent` 1536 -> 1597 and `agent-windows-rdp` 81 -> 116, both copies;
+5. `e74410a8` golden export list and scrub checklist;
+6. `d13552cd` two doc comments no longer repeat the text `cfg!(test)`;
+7. this section (documentation only).
+
+The full gate table of section 3 was measured on the tree of commit 5 (`agent-tests` 1597 = floor, clippy, fmt, arch, ports, ci-guards, export, scrub all green, `winrdp` 117 Linux); commit 6 is two comment lines of unchanged length: `fmt`, `ports`, `export --check-only` and `gen-scrub-checklist.sh --check` were re-run on it and are green, the suite was not re-run. The native Windows runs and the M10 mutant were run on the tree of commit 6.
+
+### 8. Handover to QA (what to attack)
+
+* The marker ordering and the fail-closed choice (`acquire_with`), and whether a failed in-process restore should keep `st.1` so the next last-drop retries (today only the next START retries).
+* `restore_on_start` at `main`: a start that races an old process still alive (upgrade restart), and the foreground-plus-service case.
+* The heartbeat against a live stack: does the backend relay an empty non-final `Frame` as a zero-length message (read, not run), and does the viewer stay quiet; whether the unconditional beat should skip while frames flow.
+* `scrub_credentials` bounds (3 characters for names, any length for the password) and whether post-connect transport errors need a scrub too.
+* A native, elevated G1 run on a disposable host: enable through the bridge, kill the service, start it, read `fDenyTSConnections` and `rdp-restore.json` before and after (R8 of the runbook).
+* The `ci.yml` Windows job filter and the comment that still lists the old open items (proposal, not done).
+* `VncPlatform::production()` is the single door to the real machine; a rule in `check-agent-ports.sh` would keep it single (proposal, section 5).
+
+## VEZHA-26 R4a QA and TL review
+
+**Verdict: APPROVE WITH NOTES.** `run8-agent-r4a` (tip `01423137`) does what it says and every number of its section reproduces exactly here (agent 1597 passed / 0 failed / 32 ignored in 8 binaries, clippy 23 in 17, fmt 1122 in 23, arch 1070 in 189, ports and ci-guards OK, export 486 files, scrub reproduced). The ordering of the marker (written before the flip, removed after the restore), the fail-closed choice, the seam and the hygiene hold up under attack. There is no blocker. Three small real defects in the restore and the guard (F1, F2, F3; each has an `#[ignore]`d reproduction that fails on the tip for the stated reason) and one design note on the heartbeat (F4) should be fixed in a follow-up before the bridge is rolled out to hosts that matter; none of them is made worse by this branch except F4, which it introduces.
+
+Branch `run8-agent-r4a-qa`, cut from `run8-agent-r4a` (`01423137`, on `5001fa1b`). Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing pushed, no amend, no tracker ticket; only `agent/src/vnc/*` test files, the three `mod` lines that load them, the two floors, the export golden list, the scrub checklist and this section changed; the dev branch is untouched. Host: Windows 11 Pro 10.0.26300, NOT elevated. Linux work in the containers `qar4a-w` (`--network none`) and `qar4a-win` (network for mingw only), image `vezha165-live:1` (Rust 1.100.0), `--memory 12g`, one heavy job at a time, the shared volumes written under `/target/qar4a` and `/target/qar4aw` only.
+
+### 1. Findings, ranked
+
+| # | Finding | Class | Disposition |
+|---|---|---|---|
+| F1 | **The start-up restore can ENABLE Remote Desktop.** `restore_pending` writes whatever 0 or 1 the marker file names (`Marker::parse`: `Some(0) => 0`), and the guard only ever writes 1 ("put it back to DENIED"). A marker `{"deny_ts_connections":0}`, a duplicate key whose last value is 0, or a marker from a future version that names 0, makes the next start of the agent flip `fDenyTSConnections` to 0 on a host that has it off. The dev's own text says a foreign marker "restores to 1 (refused), the safe value": true for garbage and for any other number, false for a well-formed 0. The data directory is locked to SYSTEM and Administrators by the installer, so the writer is already privileged; this is defence in depth, but the whole point of the marker is that it can only ever make the host SAFER. `Marker` also has a test that pins the round trip of 0 (`the_marker_text_round_trips_and_defaults_to_refused`), which is the only thing a fix has to change. QA mutant R2 (`let want = 1;`, the fix itself) SURVIVES the whole suite: nothing pins the unsafe direction. | defect, low-medium | `rdp_host_r4aqa_tests::qa_f1_repro_a_forged_marker_never_enables_remote_desktop` (`#[ignore]`, fails: "Remote Desktop was ENABLED by the start-up restore (sets [0])"). Fix: restore only to 1 (ignore the value of the marker, or refuse to write 0), one line. Reported, not fixed (a behaviour decision). |
+| F2 | **A failed in-process restore is never retried.** `Drop` clears the flip flag before it writes the registry; when the write fails the host stays ENABLED, the marker stays on disk, and a later guard reads "already enabled", flips nothing and restores nothing, so Remote Desktop stays open for as long as the process lives (the next START retries). This is the question the dev left open (section 8 of R4a): yes, the flip should be kept and retried by the next last drop (or the next acquire). `reg add` failing for SYSTEM is unlikely (process spawn failure under resource pressure is the realistic case), but when it happens the exposure is open-ended. | defect, low | `qa_f2_repro_a_failed_restore_is_retried_by_the_next_guard` (`#[ignore]`, fails: "Remote Desktop stayed enabled after a later session ended (writes save, set 0, set 1)") |
+| F3 | **`acquire_with` reads `fDenyTSConnections` BEFORE it takes the state lock** (pre-existing, R1; not changed by R4a). A viewer that reconnects opens its new login while the old bridge is ending: the new acquire reads 0 (the old guard's flip), the old guard drops and restores to 1, and the new acquire takes the lock, sees the stale "already enabled", flips nothing and returns an `Ok` guard over a DENIED host: the login then meets a refused port. Availability only (no exposure, no marker involved), a window of tens of milliseconds (one `reg query`). The reverse interleaving (stale "denied") only re-writes the same values. | defect, low (availability), pre-existing | `qa_f3_repro_an_acquire_that_succeeds_holds_an_enabled_host` (`#[ignore]`, deterministic: a hook inside the read drops the old guard; fails: "a guard was returned over a host whose Remote Desktop is DENIED"). Fix: read the setting under the lock. |
+| F4 | **The heartbeat is unconditional and defeats the viewer's stall watchdog on every non-Windows host (and hides a hung RDP bridge on Windows).** The viewer closes and re-opens a socket that was silent for `staleThresholdMs` (15 s for a non-Windows server, 120 s for Windows). Before R4a "silent" meant "the capture loop is not producing": `capture.rs` sends a keep-frame every 5 s precisely "so the client knows the pipeline is alive", and a grabber that keeps failing (`grab()` returning an error, `refresh()` failing: it only logs and `continue`s) went quiet, the viewer reconnected after 15 s and the agent opened a fresh capture. Now an empty frame every 15 s counts as a message for the watchdog, so a dead capture on Linux or macOS looks alive for ever (characterised by `characterisation_a_session_whose_capture_is_dead_still_delivers_a_message_every_period`), and on Windows the 120 s cut of a wedged RDP bridge never fires either (the 12 s "never painted" alert of the viewer is separate and still works). The beat is right for the case it was written for (an idle Windows bridge, a service-mode agent with nobody logged in, and, found while reading, the browser node's NATS `SILENCE_THRESHOLD` of 25 s with six re-subscribes: an idle RDP session with no frames would lose its tunnel after about 150 s, which the beat also prevents), so the fix is narrower, not removal: beat only while NO legacy capture loop is running for the session (service mode, after the RDP takeover) or only on Windows. | design, medium-low | reported; characterisation test pins today's behaviour. |
+| F5 | **A marker that is not valid UTF-8 is a permanent "cannot be read".** `FileMarkerStore::load` uses `read_to_string`, so a bit-rotted marker (invalid UTF-8) returns `Err`, `restore_pending` answers `Failed` at every start, never consumes it and never touches the host; any valid-UTF-8 garbage is consumed and restores to DENIED. The two cases should agree (read bytes, parse lossily). | defect, low | pinned by `a_huge_or_binary_marker_is_read_without_harm_and_consumed`. |
+| F6 | **Scrub limits** (all pinned by `known_limit_*` tests so that a fix flips them on purpose): matching is case-sensitive (an NLA failure that echoes `CORP\ALICE` for a login `corp` / `Alice` keeps both); an escaped echo of a password with a quote or backslash (a `{:?}` of the string) is not found; when the password overlaps a user name in the text the password goes first and splits the name, leaving a fragment of the NAME beside the marker (`abcd` with user `abc`, password `bcd` gives `a[redacted]`; the reverse order would leave a fragment of the password, QA mutant R12 shows the order matters and is right); the bound "3 characters" is `len() >= 3` in BYTES (one CJK character is redacted everywhere, a two-letter ASCII name is not). Regex specials, unicode, 1 MiB passwords, empty values and a password equal to the marker text are all handled (section 4). | low | pinned. |
+| F7 | **The marker's directory depends on `agent.toml`.** `marker_path()` is `AgentConfig::data_dir()`, which on Windows is `%ProgramData%\Vezha` only while `agent.toml` exists there and the per-user legacy directory otherwise; `process_state()` freezes the path at the first login of the process and `restore_on_start` computes it at start, before the configuration is read. A start in which `agent.toml` is momentarily absent (a `join` or migration in progress) looks in another directory and misses a marker. Read, not reproduced (no Windows host with a service to restart); the usual case (service, config present) is consistent. | low, unverified | reported. |
+| F8 | **The service arm runs the restore BEFORE the SCM dispatcher** and `reg.exe` has no timeout: with a marker present and a hung `reg`, the service would miss the 30 s start window (error 1053). Without a marker nothing runs. | low | reported. |
+| F9 | **Stale marker semantics.** The marker says "the agent enabled it", not which enable. After a crash between the marker write and the flip, or a failed restore that an administrator then fixed by enabling Remote Desktop on purpose, the next start puts the setting back to DENIED. It is a loss of access, never an exposure (accepted by the slice), and it is pinned (`characterisation_a_stale_marker_disables_a_setting_an_administrator_enabled`). A two-process start (an old process still holding the host, or a foreground `run` beside the service) takes the setting back under the first process's open session and consumes its marker; the first process's next login flips again and writes the marker again (`a_second_process_starting_while_the_first_holds_the_setting_leaves_a_consistent_host`); a second guard in a second process that rides on the first's flip loses it when the first leaves (`characterisation_a_second_process_rides_on_...`). Not a supported setup. | note | pinned. |
+| F10 | **The Windows CI job still runs only `vnc::rdp`** (the dev's own note): `vnc::platform_tests`, `vnc::heartbeat_tests`, `vnc::secret_tests` and `vnc::r4aqa_tests` run in no Windows job; the Linux job runs them all. Proposal for the R1 owner: widen the filter to `vnc::` once the three leftover Windows tests are fixed. | process | not changed (`ci.yml` is guarded). |
+| F11 | **The password's lifetime after the connect is not pinned by any test.** QA mutant R28 (remove the `drop(login)` of the success arm, so the wiped `Secret` lives for the whole session) SURVIVES: a wipe cannot be observed from a test without a product hook. It is correct by reading (the login is moved into the function and dropped in both arms, and on cancel by the return). | gap | reported. |
+
+What held: **the marker order and every crash window** (section 2), **fail closed** (a marker that cannot be written leaves Remote Desktop untouched; a failed enable removes the marker it wrote; a service that never listens restores and removes it), **the restore touches only `fDenyTSConnections`** (a host double that panics on any other call: `the_restore_touches_only_the_one_setting_and_never_the_service_or_the_firewall`), **a symlink at the marker path or at its temporary name is replaced, never written through** (unix), **eight threads times 200 guards end denied, no marker, counts at zero**, **no test can reach the real host** (section 3), **no production function asks `cfg!(test)`** (text pin), **the heartbeat ends with the session** (replace, stop, `stop_all`, the reaper, a dropped manager, a closed channel).
+
+### 2. Marker ordering and crash windows (review)
+
+| Crash window | State left | Next start | Verdict |
+|---|---|---|---|
+| before the marker write | nothing | nothing to do | fine |
+| after the marker write, before the flip | marker, setting 1 | `AlreadyRight`, marker consumed | fine (F9 if an administrator enabled it meanwhile) |
+| after the flip, session live | marker, setting 0 | `PutBack` to 1, consumed | **the G1 case, closed** |
+| after the restore, before the marker removal | marker, setting 1 | `AlreadyRight`, consumed | fine |
+| restore failed in-process | marker, setting 0 | `PutBack` | closed at the next START; open until then (F2) |
+| marker write fails | untouched, the viewer is told | n/a | fail closed, as decided |
+| two agent processes | see F9 | self-healing, no exposure | not supported, consistent |
+| a forged or foreign marker | restores 1 for garbage and every other number, **0 for a well-formed 0** | F1 | defect (privileged writer) |
+
+`write_atomic` removes and re-creates `<target>.tmp` exclusively, fsyncs the file, renames it over the target and (unix) syncs the directory; on Windows the rename replaces in place and the directory is not synced (a power loss after the flip but before the rename reaches the disk is not covered; the registry hive is lazily flushed too, so the window is not worse than the setting's own).
+
+### 3. The seam: can a test reach the real host?
+
+The call sites, by `grep` of `agent/src` and `agent/tests` and now pinned by `vnc::r4aqa_tests::the_door_to_the_real_machine_is_named_in_the_composition_point_and_nowhere_else` (it reads the sources and compares the file list of each token, comments removed):
+
+* `VncPlatform::production()` is called in `adapters/commands/mod.rs` (`build`, once) and in two `vnc/platform_tests.rs` tests that BUILD it and never ask the host (off Windows: `acquire` returns the "only available on Windows" refusal; on Windows: building it only assembles `LocalHostProvider::real()`).
+* `commands::build(` (which uses the door) is called in `grpc/stream.rs` only (`run_stream`, after the Welcome); the tests that call `run_stream` (`transport_tests`) fail before the Welcome, and no test of the integration directory can name the crate-private door.
+* `RealSystem` appears in `vnc/rdp_host.rs` only; `LocalHostProvider::real()` in `vnc/platform.rs` and one test that builds it and compares its state; `LiveCapture` in `vnc/platform.rs` and the Windows test that starts it as a service (no runtime on purpose).
+* `restore_rdp_on_start` is called twice in `main.rs`, each as the first statement of its arm (`run`, `service`), never in `run_agent` (which the tests call); the integration tests that start the real binary (`vezha61bq`, `vezha61bt`, on Linux) reach `restore_pending` only on Windows and only with a marker on disk.
+* Removing `win_guard_tests.rs` lost the TEXT pins of the old guards, which is right because the guards are gone; what it protected (a test cannot flip the host) is now protected structurally (a manager cannot be built without a platform; every test constructor builds doubles) and the one thing the structure cannot stop, a future test that WRITES `VncPlatform::production()` or `commands::build(`, is now caught by the scan test above (QA mutant R17, a test constructor that calls the door: KILLED) instead of by nothing. The proposal of the dev, a rule in `check-agent-ports.sh`, would also catch a call inside a new file the scan reads; both can stand.
+
+### 4. Secret handling and the scrub, attacked
+
+`Secret` has no `Clone`, no `Display`, no `Serialize`, a redacted `Debug`; `Login`'s `Debug` prints the size only (all formats, `{:#?}`, width flags and through `tracing::warn!(?login)`: tested). The only plain copy is `login.password.as_str().to_owned()` handed to IronRDP (known, documented). `parse_login` moves the password out of the JSON tree (`take`), refuses a non-string password, and keeps the text verbatim (empty, leading and trailing spaces, quote and backslash, unicode, NUL, newline, 100 000 characters: `parse_login_takes_the_password_verbatim_whatever_it_holds`). 4 000 random logins over a hostile alphabet (regex and format specials, unicode, emoji, quotes) embedded in random texts: no password and no name of three bytes or more survives (`fuzz_a_credential_is_never_left_in_a_text_built_around_it`); 6 000 mutated JSON documents never panic `parse_login`; a 1 MiB password in a 10 MiB text and 200 000 one-letter matches finish at once. The limits are F6.
+
+### 5. Tests added (37 passing, 3 `#[ignore]`d reproductions)
+
+| File | Tests | What |
+|---|---|---|
+| `vnc/rdp_host_r4aqa_tests.rs` (child of `rdp_host`) | 10 passing on Windows, 11 on Linux (one unix-only symlink test), 3 ignored | forged and stale markers (parse shapes, 20 000 fuzzed texts, BOM, duplicate key, huge and binary files), the restore touching only the one setting, two processes and the start race, the guard under 8 threads, the three reproductions F1, F2, F3 |
+| `vnc/rdp_r4aqa_tests.rs` (child of `rdp`) | 15 | the scrub (specials, unicode, empty, very long, marker-like values, clean text unchanged, 4 000-round fuzz), the four `known_limit_*` pins, the parsed login (fuzz, verbatim password, non-string refused), `Debug` in every format |
+| `vnc/r4aqa_tests.rs` | 11 (the three source scans pass at once where `agent/src` is not on the machine, as in the cross-built Windows executable) | heartbeat: silent without sessions for a day, `stop_all`, a dropped manager, a restarted session, 100 sessions, a late beat moves the schedule (kills `Skip`), a dead capture still delivers (F4); seam: the door is named in the composition point only, `main.rs` restores first in both arms, no `cfg!(test)` |
+
+### 6. Mutants (15 distinct, beyond the dev's 45; each applied to a copy of the tree in the container, the tests of `vnc::` run)
+
+| Mutant | Result |
+|---|---|
+| R1 `restore_pending`: `already` inverted | KILLED (3 tests) |
+| **R2 `restore_pending`: `want = 1` (the F1 fix)** | **SURVIVED**: nothing pins the unsafe direction (F1) |
+| R3 `Drop`: restore whenever the count is zero, not only after our own flip | KILLED (`marker_tests`, `fix_r1_tests`, `qa_r1_tests`) |
+| R4 `Drop`: the flip flag is never cleared | KILLED |
+| R5 `FileMarkerStore::load`: any read error means "no marker" | KILLED (`the_file_store_reports_what_it_cannot_read_or_remove`, my binary-file test) |
+| R8 heartbeat `Delay` -> `Skip` | SURVIVED the slice's tests; KILLED by `a_late_beat_moves_the_schedule_it_does_not_keep_the_old_grid` (added) |
+| **R9 heartbeat: remove `biased`** | **SURVIVED**: on the paused current-thread runtime the cancel is seen first whatever the select does; only a multi-thread race could differ; not observable, left |
+| R10 `stop_all` without the cancel | KILLED (`stop_all_ends_every_heartbeat`, `idle_tests`) |
+| R11 manager `Drop` without the cancel | KILLED (`dropping_the_manager_ends_every_heartbeat`) |
+| R12 scrub: values replaced in reverse order (password last) | KILLED (the overlap pin) |
+| R13 `parse_login`: a non-string password becomes the empty password | KILLED |
+| R15 scrub: the name bound counts characters | KILLED (the pin flips: documented behaviour) |
+| R16a / R16b `main`: the restore call removed / moved after `run_agent` | KILLED by the source scan (the call is a `cfg(windows)` line no Linux test compiles) |
+| R17 a test constructor that calls `VncPlatform::production()` | KILLED by the source scan |
+| **R28 remove `drop(login)` of the success arm** | **SURVIVED**: not observable from a test (F11) |
+
+Survivors: R2 (a real gap: the fix is not pinned), R9 (race only), R28 (not observable); the `black_box` of the wipe is the same class (an optimiser property, no test can see it). The first R16 was INVALID (an attribute on a moved statement did not compile) and was replaced by R16a and R16b.
+
+### 7. Measured
+
+Linux (container, Rust 1.100.0, offline, `--locked`, a `git archive` of the committed tree in a throw-away repository; the dev tip first, then the QA tree):
+
+| Gate | Dev tip `01423137` (reproduced) | QA tip |
+|---|---|---|
+| `agent-tests.sh` | **1597 passed, 0 failed, 32 ignored**, 8 binaries (688 s cold) = the dev's number | **1634 passed, 0 failed, 35 ignored**, 8 binaries (138 s warm); 37 new passing tests, 3 new `#[ignore]`d reproductions; floor 1597 -> **1634** in BOTH copies (`ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt`) |
+| `clippy-gate.sh agent` | 23 in 17 | 23 in 17, nothing new |
+| `fmt-gate.sh agent` | 1122 in 23 | 1122 in 23 (the three new files were run through rustfmt; the baseline did not move) |
+| `arch-gate.sh` | 1070 in 189 | 1070 in 189 |
+| `check-agent-ports.sh` | OK | OK (13 port files, 114 adapter files) |
+| `check-ci-guards.sh` | OK (its conformance sub-check SKIPS in a throw-away repository with no base) | OK, same note |
+| `export-standalone.sh --check-only` | OK, 486 files | red until `--update-manifest` (the 3 new test files are published), then OK, **489 files** |
+| `gen-scrub-checklist.sh --check` | reproduced, 853 entry lines | 6 differing lines (the ticket references of the new files) until regenerated, then reproduced, **859 entry lines** |
+| `windows-agent-tests-check.sh` on a Linux `cargo test vnc::rdp` | not run by the dev | 143 tests listed (the Linux run has the unix-only tests and lacks the Windows-only ones), floor **141** (native) |
+| `test-agent-tests.sh` (self-test of the floor scripts) | not run | all cases behave as expected |
+
+Windows native (this host, NOT elevated: the token is Medium integrity; no software installed; the test executable cross-built with `x86_64-pc-windows-gnu` in `qar4a-win` = `vezha165-live:1` plus `mingw-w64` (posix threads) from the network, `+crt-static`, 7 min 12 s cold, green, the final tree including the three QA files). Exact module paths only, never the whole suite; `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and the working directory in a throw-away folder; the executable never started `reg`, `sc` or a service API (every host in these modules is a fake; the Windows-only tests construct the real provider and never ask it):
+
+| Run (native) | Result |
+|---|---|
+| `vnc::rdp_host::` | 69 passed, 0 failed, 3 ignored (the dev's 59 + my 10) |
+| `vnc::rdp::` | 72 passed, 0 failed (the dev's 57 + my 15) |
+| `vnc::idle_tests::` | 21 passed |
+| `vnc::platform_tests::` | 7 passed (includes the two Windows-only tests) |
+| `vnc::heartbeat_tests::` | 15 passed |
+| `vnc::secret_tests::` | 6 passed |
+| `vnc::r4aqa_tests::` | 11 passed (the source scans return at once: no `agent/src` here) |
+| `adapters::commands::tests::the_registry_built_on_a_platform_runs_its_vnc_sessions_on_it --exact` | 1 passed |
+
+`vnc::rdp::` + `vnc::rdp_host::` = 141 passing natively: the `agent-windows-rdp` floor is set to **141** in both copies (116 + 25 of mine).
+
+Host safety: a read-only snapshot (`fDenyTSConnections`, RDP port, the 3389 listeners, `TermService`, `SessionEnv`, `UmRdpService`, `VezhaAgent`, a hash of the Terminal Server key's values, the count and a hash of the firewall rules, a hash of all services' name:status:start-type) before and after the run: **identical** (`fDenyTSConnections` = 0 and the listener on 3389 belong to this host's own configuration: Remote Desktop is already ENABLED here, so the guard would have been a no-op; `VezhaAgent`, the installed bridge build, was running throughout and was not touched). One difference exists between a snapshot taken at the start of the session and the one taken just before the run an hour and a half later: the firewall-rule hash and the services hash moved while only Docker builds ran (the rule count, the Terminal Server key hash and every RDP line were identical): the same unattributed drift the two earlier native verifications recorded (Docker/WSL helpers add and remove dynamic rules and services on a dev host); the pair that brackets the run is identical. No `rdp-restore.json` exists in the fake `ProgramData`, in the temp folder or in the real `C:\ProgramData\Vezha`.
+
+### 8. NOT verified
+
+* A real crash and restart on an elevated Windows host (R8 of the runbook): `restore_on_start` and the two calls in `main` are `cfg(windows)` lines that were compiled (the Windows test build is green) and pinned by text, never run; whether Windows really stops listening on 3389 when `fDenyTSConnections` goes back to 1 while `TermService` keeps running (the guard starts the service and never stops it: the registry value is restored, the service state is not).
+* The ACL of the marker on an installed host, F7, F8; a power loss between the rename and the disk; two agent processes on a real host.
+* A live backend and viewer for the heartbeat: I READ `relay_agent_tunnel_frame` (an empty non-final `Frame` is relayed to NATS and to the local tunnel as an empty message), the NATS silence logic (`agent_relay/tunnel.rs`) and the viewer (`onSocketMessage` returns on an empty message, already in the legacy viewer before the RDP login; the watchdog counts any message); none was run.
+* Native mutants of the Windows-only code (the dev's two stand); a screen reader or MSVC build; the whole agent suite natively (not allowed); NLA, audio, firewall and headless sessions (runbook).
+
+### 9. Leftovers
+
+* Containers `qar4a-w` and `qar4a-win`: stopped and removed by name (no `-f`); no container of another job was touched; no volume or builder prune. `docker ps -a` lists none of mine.
+* Build output: `cargo clean --target-dir` of `/target/qar4a` (4.5 GiB) and `/target/qar4aw` (4.8 GiB) on the volume `vezha165-target`; both gone. The shared cargo volume `vezha-shared-cargo` was not changed by anything but the cache (the Windows target's crates were already in it).
+* Host: nothing installed, nothing outside the scratchpad written, no process left. The scratchpad `.../scratchpad/qar4a/` holds the snapshots, the run script, the native logs and the empty throw-away directories `iso-final\{temp,appdata,localappdata,programdata,programfiles,cwd}` (a recursive delete is hook-blocked, so the empty directories and the small logs stay; the 600 MB test executable and the 58 MB source archive were removed by name).
+* The three `#[ignore]`d reproductions fail on purpose when run with `--ignored` (`cargo test vnc::rdp_host::r4aqa_tests::qa_f -- --ignored`); the ignore count of the agent run rises from 32 to 35; the floors count passed tests only.
+
+### 10. Commits (author Pavlo Ratushnyi, no attribution lines, staged by explicit path, on `01423137`)
+
+1. the QA tests: `vnc/r4aqa_tests.rs`, `vnc/rdp_host_r4aqa_tests.rs`, `vnc/rdp_r4aqa_tests.rs` and the three `mod` lines that load them (`vnc/mod.rs`, `vnc/rdp.rs`, `vnc/rdp_host.rs`);
+2. the floors `agent` 1597 -> 1634 and `agent-windows-rdp` 116 -> 141 (both copies), the golden export list (489 files) and the scrub checklist (859 entry lines);
+3. this section.
+
+No product file was changed: F1 to F4 are reported with reproductions, not fixed (each is a behaviour decision for the R4a owner).
+
+## VEZHA-26 R4a-2
+
+The fixes for the findings of the R4a QA and TL review (section `## VEZHA-26 R4a QA and TL review` above, F1 to F11), made on the decisions the orchestrator recorded on VEZHA-26. Branch `run8-agent-r4a2`, cut from `run8-agent-r4a-qa` (tip `8098691b`, itself on `run8-agent-r4a` `01423137`; none of the three is in main yet, the batch integrator merges them in this order). Agent only: no frontend, backend or `stack/` file changed. Not pushed, not merged. Host: Windows 11 Pro 10.0.26300, NOT elevated; Linux work in the container `r4a2-w` (image `vezha165-live:1`, Rust 1.100.0, `--memory 12g`, `--cpus 6`, offline, `--locked`, one heavy job at a time) and, for the Windows executable, in the throw-away image `r4a2-win:1` (the same image plus `mingw-w64` and the `x86_64-pc-windows-gnu` target, from the network).
+
+### 1. What changed
+
+| Finding | Decision (VEZHA-26) | What was done | Where |
+|---|---|---|---|
+| F1 (restore can ENABLE Remote Desktop) | restore to 1 only; ignore a marker naming anything else; consume it without touching the host; scrubbed warning; pinned | `restore_pending` writes the constant `RESTORE_TO` (1) and nothing else. A marker that names any other value (a well-formed 0, a duplicate key whose last value is 0, a future version naming 0) is consumed WITHOUT reading or writing the host (`RestoreOutcome::Ignored`), and the warning names what was decided, never a byte of the file. `Marker::parse` still reads a well-formed 0 as 0 on purpose, so that the restore can see it and refuse it (a silent "0 reads as 1" would have been a restore that TOUCHES the host). | `vnc/rdp_host.rs` |
+| F2 (a failed in-process restore is never retried) | bounded exponential backoff, stops when the restore works or the process ends, the marker stays until success, behind the fakes, clock-driven tests, no sleeps | A restore that fails KEEPS the flip (`Counts::flipped` was cleared before the write; now only after it succeeded), so the next last guard retries, and it starts ONE retry (`Counts::retrying`): a detached thread (`ThreadRetry`) that pauses 1 s, 2 s, 4 s ... up to 60 s and attempts again until the setting is back. The attempt takes the state lock; it leaves a live session alone (the end of that session restores and, if that fails too, the retry goes on) and stops when somebody else put the setting back. The time lives behind `RestoreRetry` (`start(attempt) -> bool`): the tests drive the attempts by hand (`ManualRetry`), the pauses are a pure function (`next_pause`) and a loop over an injected `sleep` (`retry_loop`); the one test that runs the real thread gives it pauses of zero. The agent's `process_state()` arms `ThreadRetry`; a plain `HostState` has none (the pure-logic tests). | `vnc/rdp_host.rs` |
+| F3 (`acquire_with` reads the setting before the state lock) | read under the lock | The read of `fDenyTSConnections` moved below `counts.lock()`. The port read stays outside (not part of the race). | `vnc/rdp_host.rs` |
+| F4 (the heartbeat is unconditional) | beat only for RDP-bridge sessions, not for legacy capture sessions; tests for both kinds; keep 120 s; confirm or document the hung bridge | `Capture::start` now returns whether a capture LOOP was started (the live capture answers false as a Windows service, session 0). The manager gives the heartbeat to a session whose capture started no loop (from its start) and to any session when an `rdp_login` takes it over (`start_rdp`), once per session (`VncSessionEntry::heartbeating`), tied to the session token as before. A session with a running capture loop gets none, so on every host the viewer's 15 s stall watchdog sees a dead loop again. The viewer's 120 s `staleThresholdMs` is untouched. A hung RDP bridge is NOT cut by the 120 s threshold: see the paragraph after the table. | `vnc/platform.rs`, `vnc/mod.rs`, `vnc/heartbeat.rs` (docs), `vnc/testing.rs` |
+| F5 (a marker that is not UTF-8) | treat as corrupt, consume or rename aside after a scrubbed warning, host untouched | `MarkerStore::load` answers `Stored::Marker(_)` or `Stored::Corrupt` (the file store reads BYTES: only a file that is not UTF-8 is corrupt; any text, torn or foreign, is still a marker and restores to 1 as before). A corrupt one is renamed to `rdp-restore.json.corrupt` (replacing an older one; `MarkerStore::set_aside`), the host is not asked anything (`RestoreOutcome::SetAside`), and the next start is clean. A marker that cannot be set aside stays and answers `Failed`. | `vnc/rdp_host.rs` |
+| F8 (`reg.exe` has no timeout in the service arm) | bounded timeout in a few lines, no new dependency | `RealSystem::run` goes through `run_within`: stdin closed, stdout read on a thread, the child polled every 20 ms and KILLED after 10 s (`COMMAND_TIMEOUT`). It covers every `reg` and `sc` call, not only the service arm. The start-up restore makes at most two calls, so a hung `reg` costs it at most 20 s of the 30 s start window of the service manager. | `vnc/rdp_host.rs` |
+| F11 (the password's drop is not pinned) | pin it; if only observable through a hook, the smallest test-support hook; or document why not | The end of the login moved into `finish_connect(connected, sid, login)`, which takes the login BY VALUE (generic over what a successful connect returns, so a test runs it without an RDP server) and is called from `run_with_host`: the password cannot outlive the connect by construction, and a test sees it. The hook: under `cfg(test)` every `wipe_bytes` records the SIZE it wiped in a thread-local list (`secret::wiped_count`); a test gives its password a size no other test uses and counts the wipes around the call. Compiled out of every other build. | `vnc/rdp.rs`, `vnc/secret.rs` |
+| F6, F7, F9, F10 | left as documented limits | unchanged; F10 (the Windows CI job runs only `vnc::rdp`) is `ci.yml`, guarded, a proposal. | |
+
+The three `#[ignore]`d reproductions of the QA (`qa_f1_repro_...`, `qa_f2_repro_...`, `qa_f3_repro_...`) are normal tests now. The F3 reproduction needed a change of mechanism, not of intent: it dropped the old guard INSIDE the read, which would now deadlock (the read holds the lock the drop takes); the hook drops it only when the lock is FREE, i.e. only in the window the fix closed (with the read under the lock the hook finds the lock held and does nothing). `characterisation_a_session_whose_capture_is_dead_still_delivers_a_message_every_period` pinned the F4 defect; it is replaced by `a_session_whose_capture_loop_is_dead_goes_quiet_so_the_viewers_watchdog_fires`. Existing tests that pinned the old behaviour on purpose were changed with the code: `a_restore_that_fails_does_not_panic_and_forgets_the_flip` now expects the flip KEPT; the heartbeat tests build their manager on a machine with no screen (`service_platform()`), where the heartbeat belongs; the binary-marker case of `a_huge_or_binary_marker_is_read_without_harm_and_consumed` now expects `SetAside`.
+
+**A hung RDP bridge and the 120 s threshold (F4, "confirm in code or document why not").** Not cut, and it cannot be with this design. The heartbeat is a task of the manager, independent of the bridge thread; a bridge that is wedged (a loop that stopped drawing) leaves the viewer hearing one empty message every 15 s, so the viewer's 120 s watchdog never fires. That is the price of keeping an idle but healthy bridge alive: a desktop that does not change sends nothing, and from the agent's side the two cannot be told apart unless the bridge reports its own liveness, which it does not. What still bounds it: the viewer's 12 s "never painted" alert (a bridge that never drew), the viewer's stop, and the 30 minute idle reaper (a viewer that is gone sends no keepalive). Making the bridge beat from inside its own loop (so a wedged bridge goes quiet and the 120 s cut works again) is a design change of `rdp.rs`; proposed, not done. A session with a legacy capture loop (the case the finding was about) is fixed.
+
+### 2. Tests (numbers measured on this tree)
+
+| File | Tests | What it drives |
+|---|---|---|
+| `vnc/rdp_host_r4a2_tests.rs` (child of `rdp_host`) | 29 (26 on Linux, 25 on Windows: 4 Unix-only and 3 Windows-only process tests) | F1: the value restored is 1 (`RESTORE_TO`), a marker naming 0 or any other number (0, 2, 3, 7, 255, `u32::MAX`) leaves a host at 0, 1 and absent untouched (writes: only the `clear`), 9 forged file shapes through the real file store never write anything but `set 1` and are always consumed, the log of the restore carries a canary planted in the marker's text zero times (with the positive control that the capture sees a logged canary). F5: bytes that are not UTF-8 (including a cut multi-byte character) load as `Stored::Corrupt`, are renamed to `.corrupt` (content kept, an older `.corrupt` replaced), the host double PANICS on any call, the next start answers `NoMarker`; text of any kind is still a marker; a store that cannot set it aside answers `Failed`. F3: the read of the setting sees the state lock held (and the port read does not). F2: one retry per failed restore, the flip and the marker kept, attempts by hand until the setting is back (the exact write sequence asserted), no second retry while one runs, a live session is left alone and its end restores, a refused start leaves the next failure free to start one, a state with no retry keeps the flip for the next last guard, the process state has the retry, the pauses (1, 2, 4, 8, 16, 32, 60, 60, 60), the loop pauses before every attempt and stops at the first success, the real thread runs on a thread of its own until done, and end to end over the real thread (pauses of zero) three failed writes are followed by the restore and the marker's removal. F8: the start-window arithmetic (2 x 10 s < 30 s), a text pin that `RealSystem` runs through `run_within(cmd, COMMAND_TIMEOUT, COMMAND_POLL)` and never `.output()`, and the bounded call itself: status and output, exit code, a hung child killed at the limit (`sleep 30` / a loopback `ping -n 30`, limit 300 ms, the call returns long before), 300 000 bytes of output without a deadlock, a missing program. |
+| `vnc/heartbeat_r4a2_tests.rs` | 7 | F4, paused clock only: 20 sessions with a capture loop hear nothing for a day, a session with no capture loop beats at 15 s, the capture's answer decides per session, the takeover of a capture session starts the heartbeat (none before, 3 to 5 beats a minute after, still there after the bridge ended, gone with the session), a service session that logs in (twice) keeps ONE heartbeat, a manager without a heartbeat gives none even to a bridge session, a replaced session gets exactly its own. |
+| `vnc/rdp_r4a2_tests.rs` (child of `rdp`) | 3 | F11: `finish_connect` has wiped the password when it returns, on a successful connect and on a failed one; the hook counts a dropped login once and nothing else; a real `run_with_host` against a closed port has wiped it when the session is done. |
+| changed | | the three `#[ignore]`d QA reproductions (now normal tests); the dead-capture test (see section 1); `a_restore_that_fails_...` (the flip is kept); the binary marker case; `the_live_capture_as_a_service_starts_nothing` (Windows) also asserts the capture answers "no loop"; the heartbeat and r4aqa tests build their manager on `service_platform()`; `rdp_host_marker_tests.rs` and the QA World double speak `Stored` and have `set_aside`. |
+
+### 3. Measured
+
+Linux (container `r4a2-w`, Rust 1.100.0, offline, `--locked`, the committed tree in a throw-away repository):
+
+| Gate | Base `8098691b` (QA tip) | This branch |
+|---|---|---|
+| `agent-tests.sh` | 1634 passed, 0 failed, 35 ignored, 8 binaries | **1673 passed, 0 failed, 32 ignored**, 8 binaries (+36 new, +3 the former reproductions); floor 1634 -> **1673** in BOTH copies |
+| `clippy-gate.sh agent` | 23 in 17 | **23 in 17**, nothing new, no slack |
+| `fmt-gate.sh agent` | 1122 in 23 | **1119 in 23** (`vnc/mod.rs` 40 -> 37: the baseline is lowered in the same commit, the gate has no slack); the new test files and the four touched QA/slice test files were run through rustfmt and are clean |
+| `arch-gate.sh` | 1070 in 189 | **1070 in 189**, nothing new |
+| `check-agent-ports.sh` | OK | OK (13 port files, 114 adapter files) |
+| `check-ci-guards.sh` | OK | OK |
+| `export-standalone.sh --check-only` | OK, 489 files | red until `--update-manifest` (3 new files), then OK, **492 files** |
+| `gen-scrub-checklist.sh --check` | 859 entry lines | red until regenerated, then reproduced, **877 entry lines** |
+| `test-agent-tests.sh` (floor scripts) | all cases as expected | all cases as expected |
+| `agent-windows-rdp` floor | 141 (native), Linux lists 143 | **172** (native count of `vnc::rdp::` 75 + `vnc::rdp_host::` 97), Linux lists 175; both copies |
+
+Windows (cross-built `x86_64-pc-windows-gnu`, `+crt-static`, in the throw-away image `r4a2-win:1` = `vezha165-live:1` + `mingw-w64` + the target, from the network; test executable 6 min 44 s cold, 32 s warm; `cargo check --release --features enigo` green, 41 warnings of unused code as before, none in a file of this slice). NOT elevated; `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and the working directory in a throw-away folder; exact module paths only, never the whole suite; the executable never started `reg`, `sc` or a service API (every host in these modules is a fake; the only programs started are `cmd /C echo`, `cmd /C exit 3` and a loopback `ping -n 30` that the test kills after 300 ms):
+
+| Run (native) | Result |
+|---|---|
+| `vnc::rdp_host::` | 97 passed, 0 failed, 0 ignored (QA: 69 passed, 3 ignored) |
+| `vnc::rdp::` | 75 passed (QA: 72) |
+| `vnc::idle_tests::` | 21 passed |
+| `vnc::platform_tests::` | 7 passed |
+| `vnc::heartbeat_tests::` | 15 passed |
+| `vnc::heartbeat_r4a2_tests::` | 7 passed |
+| `vnc::secret_tests::` | 6 passed |
+| `vnc::r4aqa_tests::` | 11 passed (the source scans return at once: no `agent/src` here) |
+| `adapters::commands::tests::the_registry_built_on_a_platform_runs_its_vnc_sessions_on_it --exact` | 1 passed |
+
+Host safety: the read-only snapshot of the QA (`fDenyTSConnections`, RDP port, the 3389 listeners, `TermService`, `SessionEnv`, `UmRdpService`, `VezhaAgent`, a hash of the Terminal Server key's values, the count and a hash of the 700 firewall rules, a hash of all services' name:status:start-type) before the first native run and after the last: **identical except the hash of all services** (`34CC7ABAB740C446` -> `4E96CBAFE714822D`), the same unattributed drift the three earlier native verifications recorded while Docker builds ran beside the runs; every RDP line, the Terminal Server key hash and the firewall hash were identical. `fDenyTSConnections` = 0 and the listener on 3389 are this host's own configuration (Remote Desktop is already enabled here, so the guard would have been a no-op); `VezhaAgent`, the installed bridge build, ran throughout and was not touched. No `rdp-restore.json` exists in the fake `ProgramData` or in `C:\ProgramData\Vezha`; no `ping` process was left.
+
+### 4. Plants and mutants
+
+Linux (each mutant applied to the exact text in the container tree, `cargo test vnc::` run, the file restored; KILLED = a test failed; a compile error does not count): **37 mutants, 37 KILLED**, plus the two QA survivors re-planted and two equivalent ones.
+
+| Area | Mutants (all KILLED) |
+|---|---|
+| F1 (6) | the guard off; `RESTORE_TO` = 0; the guard only above 1 (a 0 slips through); `parse` reads a 0 as 1 (a silent "restore"); the `Ignored` outcome answers `PutBack`; an `Ignored` marker is not consumed |
+| F5 (5) | a non-UTF-8 file reads as the refused marker; the aside name differs; `SetAside` answers `NoMarker`; a corrupt marker also writes the host (the double panics); a corrupt marker is deleted, not kept aside |
+| F2 (12) | a failed restore starts no retry; a failed restore forgets the flip; a second retry may start while one runs; a refused start leaves the flag set; the retry restores under a live session; a retry with nothing to do keeps going; a successful retry leaves the flag set; the pause does not stop at the cap; the first pause is 2 s; the loop attempts before it pauses; the process state has no retry; the thread retry says it did not start |
+| F3 (1) | the setting is read between two lockings (drop the lock, read, lock again: the very window of the finding) |
+| F4 (5) | every session gets the heartbeat; the takeover starts none; a session may get two; the heartbeat is tied to the capture token; the capture's answer is read the wrong way round |
+| F11 (3) | the login outlives a successful connect (`mem::forget`); the same on a failed one; the wipe does not write zeros |
+| F8 (5) | a hung child is not killed; the deadline never comes; the limit is 40 s; `RealSystem` ignores the bound constant; the output of the child is not read |
+
+The two survivors of the QA that concerned these findings: **R2** (the pre-fix restore, which writes the marker's own value, with the guard gone) is now KILLED by five tests (it survived the whole suite at the QA); **R28** was "remove the `drop(login)` of the success arm": the login now ends in `finish_connect`, and the mutant that keeps it for the session (`finish_connect` taking it by reference, the caller holding it: R28b) is KILLED by two tests. Two mutants SURVIVE and are EQUIVALENT: **R2b** (the restore writes `marker.deny_ts_connections` instead of the constant; the guard above it has already refused every value but 1, so the two writes are the same) and **R28a** (the explicit `drop(login)` of the success arm removed; the by-value parameter drops it at the end of the call all the same). R9 of the QA (`biased` in the heartbeat select) is untouched and still survives.
+
+Windows native (the mutated copy cross-built, the one test run natively): **3 mutants, 3 KILLED**: the live capture as a service says a loop started (`the_live_capture_as_a_service_starts_nothing`); `run_within` without the kill and without the deadline (`a_hung_command_is_killed_at_the_limit_and_reported`, 29 s each: the mutant waits for the `ping`).
+
+Plants of the original problems: each of the three reproductions of the QA is the plant of its finding and FAILED on the QA tip (the QA's record), passes now; the F4 plant is the characterisation test that pinned the defect (a dead capture delivered a message every period), which now asserts silence; F5's plant is `a_huge_or_binary_marker_is_read_without_harm_and_consumed` (it asserted `Failed` for ever); F8's plant is the unbounded `.output()` (M37 and the text pin); F11's plant is R28b.
+
+### 5. Decisions taken (flagged where the owner may want another)
+
+* **A marker that is not text restores NOTHING (F5), as decided.** The alternative the QA suggested (read the bytes, parse lossily, so a binary marker restores to 1 like any other garbage) is one line in `FileMarkerStore::load` and would put a host with a bit-rotted marker back to refused; the decision on VEZHA-26 was "consume or set aside without touching the host", so a host whose marker rotted AFTER a crash stays enabled until somebody looks at `rdp-restore.json.corrupt`. The log line says so. Text of any kind (a torn write, a foreign text) still restores to 1, as before.
+* **The start-up restore is NOT retried.** The retry thread covers the in-process restore only. A start-up restore that fails (`reg add` failing for SYSTEM) is tried again at the next start, as before: a retry there would have to share the process state with the guards (to leave a live session alone), and `process_state()` freezes the marker's directory at its first use (F7: `data_dir()` depends on `agent.toml`), which a call at the very start would move earlier than today. Proposed, not done.
+* **The heartbeat stays after the bridge ended.** A session that was once an RDP-bridge session keeps its heartbeat until it ends (the legacy capture does not come back), so a viewer sitting at the login form after an error is not cut at 120 s. A viewer that never logs in on a machine WITH a screen gets none, as before R4a.
+* **`reg` and `sc` are bounded in the guard too** (10 s), not only in the service arm: one wrapper, no second code path. A `reg` that is merely slow (more than 10 s) now counts as failed: the guard refuses the login (nothing was enabled), the restore keeps its marker and retries.
+* **The retry has no upper bound on the number of attempts**, only on the pause (60 s), as decided ("stops when the restore succeeds or the process ends"). A host on which the write can never succeed logs one warning a minute for as long as the agent lives.
+
+### 6. NOT verified
+
+* A real crash and restart on an elevated Windows host (R8 of the runbook), and `restore_on_start` itself: unchanged cfg(windows) lines, compiled, never run. The retry thread against a REAL failing `reg add`: every failure here is a fake host; `RealSystem::run` through `run_within` was compiled and pinned by text and its bounded call was run natively against `cmd` and `ping` only, never against `reg.exe` or `sc.exe` (the rule of this task: nothing that can touch the registry, a service or the firewall).
+* F4 end to end: the beat of a takeover session, the silence of a legacy one and the viewer's 15 s / 120 s watchdogs against a live backend and the in-repo viewer. The NATS silence rule that the heartbeat of an idle RDP session answers (`agent_relay/tunnel.rs`, about 150 s) was READ by the QA, not run, and not run again here. A wedged RDP bridge is not detected (see the paragraph of section 1).
+* The ACL of the `.corrupt` file on an installed host (it inherits the data directory's ACL like the marker); a marker directory that is read-only for the rename (the outcome is `Failed`, tested with a fake only).
+* Two agent processes on a host, F6, F7, F9, F10 (left as the documented limits of the QA; F10, the Windows CI job that still runs only `vnc::rdp`, is a proposal for the R1 owner: the new `vnc::heartbeat_r4a2_tests` and the `vnc::platform_tests` run in no Windows job).
+* A screen reader, MSVC builds, the `#[ignore]`d capture smoke test, the whole agent suite natively (not allowed), NLA, audio, firewall and headless sessions (the R-runbook).
+
+### 7. Leftovers
+
+See the hand-back of the task: the container `r4a2-w` (mine, stopped and removed by name), the image `r4a2-win:1` (removed), `cargo clean --target-dir` of `/target/r4a2` and `/target/r4a2w` on the volume `vezha165-target`, and the scratchpad `.../scratchpad/r4a2/` (the 600 MB of test executables and the three tarballs removed by name; the small logs, scripts and the empty throw-away directories `iso-*` stay: a recursive delete is hook-blocked).
+
+### 8. Commits (author Pavlo Ratushnyi, no attribution lines, staged by explicit path, on `8098691b`)
+
+1. the code and its tests: F1, F2, F3, F4, F5, F8, F11 (`rdp_host.rs`, `mod.rs`, `platform.rs`, `rdp.rs`, `secret.rs`, `testing.rs`, `heartbeat.rs` docs, the new and changed test files);
+2. the bounded call on Windows too (`cmd` and `ping` tests);
+3. the floors `agent` 1634 -> 1673 and `agent-windows-rdp` 141 -> 172 (both copies), the fmt baseline 1122 -> 1119, the golden export list (492 files) and the scrub checklist (877 entry lines);
+4. this section.
+
+### 9. Handover to QA (what to attack)
+
+* `restore_flip` / `start_retry` / `retry_attempt`: the lock order (the state lock is taken by the drop, the retry and the acquire; `start` is called under it and must not run the attempt inline), a poisoned lock (the retry ends), a `retrying` flag stuck true (a thread that panics inside `set_deny_ts_connections`), two managers on one process state, the retry waking up after the setting was restored by a later session.
+* F1: any path that writes the setting other than `restore_flip` and `restore_pending`; a marker with a BOM or a huge number; whether a future marker version should be refused outright (today only its value matters).
+* F4: a session whose capture loop FAILS and then logs in (the heartbeat starts at the takeover), `start_rdp` racing a `stop_session`, the 120 s watchdog with a session that has no heartbeat on a Windows interactive agent (a capture loop that is alive, no login, no heartbeat: the capture's own 5 s keep-frame covers it).
+* F5: the `.corrupt` file as a place to write (an attacker who can write the data directory can already write the marker); a directory at the aside name (the rename fails: `Failed`).
+* F8: a `reg` that exits with a huge output; `kill` on Windows leaves a grandchild holding the pipe (the reader thread is left behind, not joined).
+* F11: the hook in `wipe_bytes` records on the thread of the wipe: a test that drops a login on another thread sees nothing.
+
+## VEZHA-26 R4a-2 QA and TL review
+
+**Verdict: APPROVE WITH NOTES.** `run8-agent-r4a2` (tip `3d333aad`) fixes F1, F2, F3, F4, F5, F8 and F11 of the R4a review as its section says, and every number of that section reproduces exactly here (agent 1673 passed / 0 failed / 32 ignored in 8 binaries, clippy 23 in 17, fmt 1119 in 23, arch 1070 in 189, ports and ci-guards OK, export 492 files, scrub 877 lines, `vnc::` 12 of 12 runs stable, the Windows modules native green). There is no blocker. The restore can no longer enable Remote Desktop, a failed restore is retried (one lock only, no deadlock I could build), the setting is read under the lock, the heartbeat follows the rule decided, and the bounded `reg`/`sc` call kills a hung program. Two real but low defects remain in `run_within` (F8b, F8c: neither is reachable with `reg.exe` or `sc.exe`), the dev's own admission about a wedged RDP bridge stands (F4b) and I propose the smallest design for it below, and four mutants survived the slice's suite (all four are now killed by tests added here; a fifth, Q21, survives and is equivalent in practice). No product file was changed.
+
+Branch `run8-agent-r4a2-qa`, cut from `run8-agent-r4a2` (`3d333aad`, on `run8-agent-r4a-qa` `8098691b`). Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, nothing pushed, no amend, no tracker ticket; only test files, the two `mod` lines that load them, the floors, the golden export list, the scrub checklist and this section changed; the dev branch is untouched. Host: Windows 11 Pro 10.0.26300, NOT elevated (token checked). Linux work in the container `qar4a2-w` (`--network none`, `--memory 12g`, `--cpus 6`, image `vezha165-live:1`, Rust 1.100.0) and, for the Windows executable, the throw-away image `qar4a2-win:1` (the same image plus `mingw-w64` and the `x86_64-pc-windows-gnu` target); one heavy job at a time; the shared volumes were written under `/target/qar4a2` and `/target/qar4a2w` only.
+
+### 1. Findings, ranked
+
+| # | Finding | Class | Disposition |
+|---|---|---|---|
+| F8b | **The bounded call is not bound when the child EXITS and leaves a grandchild on the pipe.** `run_within` sees the exit (`try_wait` -> `Some`) and then `reader.join()` waits for the pipe's end of file, which the grandchild holds: a limit of 300 ms took 6.0 s on Linux (`sh -c 'sleep 6 & exit 0'`) and 6.1 s natively on Windows (`cmd /C start /B ping -n 7 127.0.0.1`), and the answer is `Ok`. The kill at the limit is fine (a killed child with a grandchild on the pipe returns at once, tested both ways). `reg.exe` and `sc.exe` start no children, so the real calls are not affected; the 10 s of `COMMAND_TIMEOUT` is a bound for a hung program, not for every shape of child. | defect, low, not reachable with the real programs | `#[ignore]`d reproductions `qa_f8b_repro_...` (Linux in `bounded`, Windows in `bounded_win`), both fail as stated. Fix (small): the reader sends its buffer over a channel and the caller waits with `recv_timeout(deadline - now)` after the exit too (or does not join and returns what was read). Reported, not fixed (a behaviour decision of the slice). |
+| F8c | **The output of the child is buffered without a bound.** `read_to_end` into one `Vec`: 256 MiB collected in a fraction of a second by `head -c`; a program that writes for the whole 10 s of the limit would hold gigabytes. `reg query` and `sc` write a few hundred bytes. | defect, low, not reachable with the real programs | `#[ignore]`d `qa_f8c_repro_...` (fails: "268435456 bytes were collected"). Fix: `pipe.take(1 << 20).read_to_end(..)`. |
+| F4b | **A wedged RDP bridge is not cut by the 120 s threshold** (the dev's own admission, confirmed and now pinned). The beat is a task of the manager; a bridge whose task is stuck still leaves the viewer one message every 15 s for as long as the session lives (`characterisation_a_wedged_bridge_still_beats_every_period_for_ever`: at least 38 beats in 10 minutes over a host that never answers). The places where the bridge task CAN get stuck outside its `select!` are real: `writer.write_all` to a server that stopped reading, `out.send(..).await` on a full outbound channel, and the `DeactivateAll` branch, whose `single_sequence_step_read` loop awaits the server with no look at `cancel` at all (so even `stop_session` cannot end such a bridge: its thread stays until the TCP connection dies). | design, medium-low | see section 8 for the smallest design (a progress stamp from the bridge's own 20 ms tick that the heartbeat consults; about 30 lines and 3 tests). Not implemented: it touches `rdp.rs`, the manager and `heartbeat.rs`. The characterisation test is the one to flip. |
+| F5b | **A directory (or, on Windows, a read-only file) at the name `rdp-restore.json.corrupt` leaves a corrupt marker in place for ever**: the rename fails, the outcome is `Failed`, the bytes stay, the host is never touched and every start does the same (tested three starts in a row; the read-only file is replaced on Unix and refused on Windows, never losing the bytes). The writer of the data directory can already write the marker itself, so this is not an attack surface; it shows that "set aside" is not a guarantee of a clean next start. **The R4a-3 change the orchestrator decided (restore to 1) removes the case** (nothing is set aside any more); see section 8 for the exact change and the six tests it moves. | note | pinned (`a_directory_at_the_aside_name_...`, `a_read_only_file_at_the_aside_name_...`). |
+| F3b | **The state lock is now held across `reg` calls.** With the read under the lock (F3, right) and `reg` bounded at 10 s, an acquire holds the lock for up to 10 s (query) + 10 s (write) + the marker write; the drop of another guard, the retry and any other acquire wait for that long. Nothing re-enters the lock (the one place a test drops a guard inside a read is conditional on the lock being free) and the waiting thread is a bridge thread or the retry thread, never a runtime worker. One new consequence: a `reg query` that takes more than 10 s now counts as unreadable, which `acquire_with` reads as "denied" (`unwrap_or(1)`): the guard writes its marker, flips (a no-op on a host that was already enabled) and at the end puts the setting back to 1, turning off a Remote Desktop an administrator had enabled on purpose. That is the F9 class (loss of access, never an exposure) with a new trigger (slowness), pre-existing for a failed read. | note | not changed. |
+| F2b | A panic inside a `HostOps` call made under the state lock (not possible with `RealSystem`) poisons the lock: the last guard's drop restores nothing, no retry is started (the retry thread would find the lock poisoned), every later acquire is refused with "state poisoned" (fail closed) and the setting stays enabled until the process restarts (the marker stays, so the next start puts it back). `characterisation_a_panic_in_the_registry_write_poisons_the_state_...` pins it. | note | not changed. |
+| F4c | `start_rdp` takes the session entry, releases the lock and only then asks for the heartbeat (`begin_heartbeat` takes the lock again). A `stop_session` in between is harmless (the entry is gone, no heartbeat; tested in eight interleavings). A RESTART of the same session id in between would hand the heartbeat to the replacement, which may have a capture loop of its own and should have none; it needs a second `start_session` for the same id to land inside two awaits of one task and has no visible effect except the missing 15 s watchdog on that one session. | note | read, not reproduced (not deterministic with a paused single-thread clock). |
+| M-gaps | Four mutants survived the slice's suite and are killed by tests added here: **Q2** (the retry that finds the setting already restored by a later session does not clear `retrying`: the failure after that never gets a retry and the exposure lasts for the life of the process; reachable); **Q12** (stdin of the child inherited instead of closed); **Q13** (stderr piped and never read: a program that writes 300 kB there hangs until the limit); **Q17** (`LiveCapture::start` answering `false` at the end gives EVERY session of every production agent a heartbeat, the F4 defect again, and no test of the slice notices because every test uses a double). Q21 (the retry thread's spawn error is reported as success) survives and is equivalent in practice: a spawn failure cannot be forced without fault injection. | gap, closed | see section 5. |
+
+What held, each attacked and none broken: **F1** (the guard `RESTORE_TO`: 40 000 texts built around the marker with a 0 put in every shape a parser might read: key variants, `-0`, `0.0`, `0e0`, the string `"0"`, `[0]`, a nested object, a BOM, NUL, a 20-digit number; whatever is stored, the host is never written anything but `1` and never ends at 0 unless it started there; a marker naming 0 over the real file store is consumed (deleted, not set aside) and the host is not touched; the log carries no text of the file); **F2** (one lock only, so no order to get wrong; `start` is called under it and the real `ThreadRetry` hands the attempt to a thread of its own: a retry with a 300 ms pause did not delay the drop that started it; a storm of 6 threads x 120 acquire/hold/drop over a host whose every third write fails, with the REAL retry thread: no deadlock, and at rest no guard, no flip, no retry, setting back at 1, marker gone, every retry started has finished and no attempt is made afterwards; a retry that waits through a live session is still the one that restores after the failure of that session's end, never two); **F3** (the only writers of the setting in `agent/src` are `acquire_with`, `restore_flip` and `restore_pending`, by grep; no production path drops a guard inside `acquire_with` while it holds the lock); **F8** (stdin closed, stderr dropped, 300 calls and 20 killed ones leave no zombie and no growing thread count, the call covers every `reg` and `sc` because `RealSystem::run` is the only place that starts a program in the module: a pin counts `Command::new(` in the file); **F11** (the hook records the SIZE of every wipe on the thread that did it: a login wiped on ANOTHER thread shows nothing, so the pin fails rather than passes falsely in that direction; libtest gives every test its own thread, and a unique size of 61 plus counts relative to a `before` make the pin independent of the others; the real `run_with_host` against a closed port is pinned too; the success arm of `run_with_host` has no end-to-end test (needs an RDP server) and rests on the by-value signature: the login has no `Clone`, so the caller cannot keep a copy).
+
+### 2. Audit of the changed QA tests (rulebook 701.1: no existing test is changed without approval)
+
+Every changed line of the five existing test files was diffed. The orchestrator delegated, on VEZHA-26, exactly the behaviours that these tests pinned (restore to 1 only, retry, read under the lock, heartbeat by session kind, set-aside of a non-UTF-8 marker); none was changed for a reason of its own. Line by line:
+
+| File | Change | Protection lost? |
+|---|---|---|
+| `r4aqa_tests.rs` | the helper `manager` builds on `service_platform()`; the characterisation test of the dead capture (it pinned the F4 defect) became `a_session_whose_capture_loop_is_dead_goes_quiet_so_the_viewers_watchdog_fires` over 240 x 5 s | none: the defect it pinned is the decided fix; the new test asserts silence for twenty minutes |
+| `rdp_host_r4aqa_tests.rs` | the three `#[ignore]`s removed (the reproductions pass); the World double speaks `Stored` and has `set_aside`; the symlink test wraps its value in `Stored::Marker`; `a_huge_or_binary_marker_...` expects `SetAside` and the `.corrupt` file instead of `Failed` (F5 decided; **it moves again in R4a-3**); the F1 reproduction gained one assertion (no write at all); the F3 reproduction's hook now drops the old guard only when the state lock is free | none: the F3 change is mechanical (the old hook would deadlock now) and the mutant "read between two lockings" is killed by it and by the slice's lock-held probe |
+| `heartbeat_tests.rs` | `platform()` -> `service_platform()` in the manager helper and two tests, two comments | none: the 15 tests still assert the same behaviour on the machine they were written for (a session with no capture loop) |
+| `platform_tests.rs` | the service-capture test also asserts the answer `false` | gained |
+| `rdp_host_marker_tests.rs` | the World double and four assertions follow `Stored` | none |
+
+### 3. Tests added (QA files)
+
+| File | Tests | What |
+|---|---|---|
+| `vnc/rdp_host_r4a2qa_tests.rs` (child of `rdp_host`) | 16 on Linux (14 pass, 2 `#[ignore]`d reproductions); on Windows 11 pass + 1 `#[ignore]`d | the retry flag after a restore by another session (kills Q2), the retry through a live session with a failure at its end, the storm over the real retry thread, a retry that cannot run inline, a poisoned state, 40 000 forged markers, a directory and a read-only file at the aside name, a zero marker over the file store, stdin (a copy of the test runs as a child of itself with a stdin pipe that stays open), stderr, 320 calls without a zombie or a thread leak, a killed child with a grandchild, the one `Command::new(` pin, F8b and F8c reproductions; on Windows the grandchild cases with `cmd` and a loopback `ping` only |
+| `vnc/heartbeat_r4a2qa_tests.rs` | 4 | a stop racing the takeover in eight interleavings (no beat for a stopped session in ten minutes), a stop after the bridge started, a wedged bridge characterised, the pin of the live capture's answer |
+
+### 4. Mutants (beyond the dev's 40)
+
+Each applied to the exact text in the container tree, `cargo test vnc::rdp_host::` (or `vnc::`) run, the file restored. KILLED = a test failed.
+
+| Mutant | Result |
+|---|---|
+| Q1 `retry_attempt`: a live session ends the retry (`return true`) | KILLED (slice) |
+| **Q2 `retry_attempt`: the `!flipped` branch does not clear `retrying`** | **SURVIVED the slice**; KILLED by `a_retry_that_finds_the_setting_already_back_...` (added) |
+| Q7 an ignored marker is set aside instead of removed | KILLED (3) |
+| Q8 `set_aside`: a missing marker is an error | KILLED |
+| Q10 an unreadable setting counts as enabled | KILLED |
+| **Q12 `run_within`: stdin inherited** | **SURVIVED the slice**; KILLED by `a_child_that_reads_its_stdin_meets_end_of_file_not_a_hang` (added) |
+| **Q13 `run_within`: stderr piped, never read** | **SURVIVED the slice**; KILLED by `a_child_that_writes_a_lot_to_stderr_...` (added, 20 s) |
+| **Q17 `LiveCapture::start` answers `false` at the end** | **SURVIVED the slice**; KILLED by the text pin `the_live_capture_answers_true_...` (added) |
+| Q21 `ThreadRetry::start`: a spawn error reported as success | SURVIVES, equivalent in practice (no way to make `thread::Builder::spawn` fail) |
+| Q22 a failed restore inside the retry reports "done" | KILLED |
+| Q27 the restore treats an unreadable setting as already right | KILLED |
+| Q31 the restore does not remove the marker | KILLED (2) |
+| Q32 the flag is cleared before the retry is started | KILLED |
+| Q33 the heartbeat is tied to the capture's token | KILLED (5) |
+| Q34 `set_aside` copies instead of renaming | KILLED |
+| Q40 (prototype of R4a-3) `FileMarkerStore::load` reads lossily | the six tests of section 8 fail, as predicted |
+| Q49 `run_within`: the killed child is not waited for (a zombie) | KILLED by `many_calls_leave_no_child_...` (added) |
+
+Native Windows (the mutated executable cross-built, the one test run natively): **N1** the live capture as a service answers `true`: KILLED (`vnc::platform_tests::the_live_capture_as_a_service_starts_nothing`); **N2** `run_within` without the kill: KILLED (`...bounded_commands_windows::a_hung_command_is_killed_at_the_limit_and_reported`, 29.3 s: it waited for the ping). Both are the dev's mutants, reproduced.
+
+### 5. Measured
+
+Linux (container, Rust 1.100.0, offline, `--locked`, a `git archive` of the committed tree in a throw-away repository):
+
+| Gate | Dev tip `3d333aad` (reproduced) | QA tip |
+|---|---|---|
+| `agent-tests.sh` | **1673 passed, 0 failed, 32 ignored**, 8 binaries (577 s cold) = the dev's number | **1691 passed, 0 failed, 34 ignored**, 8 binaries (152 s warm): +18 new passing tests, +2 `#[ignore]`d reproductions; floor 1673 -> **1691** in BOTH copies |
+| `clippy-gate.sh agent` | 23 in 17 | 23 in 17 (my first run said 24 in 18, `manual_is_multiple_of` in the QA double; fixed in a separate commit) |
+| `fmt-gate.sh agent` | 1119 in 23 | 1119 in 23 (my two new files were run through rustfmt) |
+| `arch-gate.sh` | 1070 in 189 | 1070 in 189 |
+| `check-agent-ports.sh` | OK (13 port files, 114 adapter files) | OK (13 port files, 114 adapter files) |
+| `check-ci-guards.sh` | OK (the conformance sub-check SKIPS in a throw-away repository with no base) | OK, same note |
+| `export-standalone.sh --check-only` | OK, 492 files | red until `--update-manifest` (the 2 new test files are published), then OK, **494 files** |
+| `gen-scrub-checklist.sh --check` | reproduced, 877 entry lines | 5 differing lines until regenerated, then reproduced, **882 entry lines** |
+| `test-agent-tests.sh` (floor self-test) | all cases as expected | all cases as expected |
+
+Stability: the `vnc::` tests (257 passed, 2 ignored on the QA tree of that moment; two tests were added afterwards: 259 in the last run) **12 of 12 runs green**: 4 x `--test-threads=1` (6.7 to 14.7 s), 4 x `--test-threads=64` (3.4 s), 4 x the default (3.5 s).
+
+Windows native (this host, NOT elevated; the test executable, cross-built from the QA tip before the one-line clippy fix of my double (`n % every == 0` -> `is_multiple_of`, a pure refactor, rebuilt and run on Linux only), in `qar4a2-win:1`, `+crt-static`, 242 s cold, green; `cargo check --release --features enigo` green, 41 warnings of unused code, none in a file of this slice). Exact module paths only, never the whole suite; `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and the working directory in a throw-away folder; the executable never started `reg`, `sc` or a service API (every host in these modules is a fake; the only programs started are `cmd /C echo`, `cmd /C exit`, a loopback `ping -n` that the slice's test kills after 300 ms and the loopback `ping -n 7` of my two grandchild tests, which end by themselves):
+
+| Run (native) | Result |
+|---|---|
+| `vnc::rdp_host::` | 108 passed, 0 failed, 1 ignored (the dev: 97; +11 of mine, +1 reproduction) |
+| `vnc::rdp::` | 75 passed |
+| `vnc::idle_tests::` | 21 passed |
+| `vnc::platform_tests::` | 7 passed |
+| `vnc::heartbeat_tests::` | 15 passed |
+| `vnc::heartbeat_r4a2_tests::` | 7 passed |
+| `vnc::heartbeat_r4a2qa_tests::` | 4 passed |
+| `vnc::rdp_host::r4a2qa_tests::bounded_win:: --include-ignored` | 1 passed, 1 FAILED on purpose (F8b: "the call took 6.13 s for a limit of 300 ms") |
+| `vnc::secret_tests::` | 6 passed |
+| `vnc::r4aqa_tests::` | 11 passed (the source scans return at once: no `agent/src` here) |
+| `adapters::commands::tests::the_registry_built_on_a_platform_runs_its_vnc_sessions_on_it --exact` | 1 passed |
+
+`vnc::rdp::` + `vnc::rdp_host::` = 75 + 108 = **183** passing natively: the `agent-windows-rdp` floor is raised from 172 to **183** in both copies.
+
+Host safety: the read-only snapshot of the earlier QAs (`fDenyTSConnections`, the RDP port, the 3389 listeners, `TermService`, `SessionEnv`, `UmRdpService`, `VezhaAgent`, a hash of the Terminal Server key's values, the count and a hash of the 702 firewall rules, a hash of all services) before the first run, immediately before the native run, right after the last run and once more after all builds had ended and the containers were removed: the hash of all services was `058F12E48BD12C51` at the first two, `862602F9AD5AF214` right after the run (the unattributed drift that every native verification of this feature recorded while Docker builds ran beside it) and **`058F12E48BD12C51` again at the end: the first and the last snapshot are identical in every line**; at every point every RDP line, the Terminal Server key hash and the firewall hash are identical. `fDenyTSConnections` = 0 and the listener on 3389 are this host's own configuration (Remote Desktop is already enabled, so the guard would have been a no-op); `VezhaAgent` ran throughout and was not touched. No `rdp-restore.json` exists in the fake `ProgramData` or in `C:\ProgramData\Vezha`; no `ping` process was left.
+
+### 6. NOT verified
+
+* A real crash and restart on an elevated Windows host (R8 of the runbook), `restore_on_start`, and the retry thread against a REAL failing `reg add`: every failure here is a fake host. `RealSystem::run` through `run_within` was compiled and its bounded call run natively against `cmd` and `ping` only, never against `reg.exe` or `sc.exe` (the rules of this task).
+* F4 end to end against a live backend and the in-repo viewer (the 15 s and 120 s watchdogs and the NATS silence rule are READ, not run); `viewer.isWindows()` selects the threshold by the server's OS (`vnc.component.ts`), read.
+* The ACL of the `.corrupt` file on an installed host; two agent processes on a host; F4c (the same-id restart between the two awaits of `start_rdp`); the success arm of `run_with_host` end to end (needs an RDP server).
+* A screen reader, MSVC builds, the `#[ignore]`d capture smoke test, the whole agent suite natively (not allowed), NLA, audio, firewall and headless sessions (the R-runbook).
+
+### 7. Leftovers
+
+Containers `qar4a2-w` (stopped and removed by name at the end) and the one-shot `--rm` build containers; the image `qar4a2-win:1` removed; `cargo clean --target-dir` of `/target/qar4a2` and `/target/qar4a2w` on the volume `vezha165-target`; the shared cargo volume only had its cache touched. The scratchpad `.../scratchpad/qar4a2/` keeps the scripts, the logs, the snapshots and the empty throw-away directories `iso-*` (a recursive delete is hook-blocked); the test executables, tarballs and `winout/` copies were removed by name. The raw worktree `worktree-agent-a5e6588ef16798536` of the dev stays (`branch -D` is hook-blocked).
+
+### 8. Proposals for R4a-3 (not done here)
+
+**F5, restore a non-UTF-8 marker to 1 (the orchestrator's decision).** The change is one expression in `FileMarkerStore::load`: replace
+
+    Ok(bytes) => Ok(Some(match String::from_utf8(bytes) { Ok(text) => Stored::Marker(Marker::parse(&text)), Err(_) => Stored::Corrupt })),
+
+by
+
+    Ok(bytes) => Ok(Some(Stored::Marker(Marker::parse(&String::from_utf8_lossy(&bytes))))),
+
+(prototype Q40, applied and run). Garbage then parses as "not a 0" and restores to 1 like any torn text; a lossy text that still parses to a well-formed 0 is `Ignored` as before. **Six tests fail and move to the new expectation** (`PutBack`, the marker consumed, nothing set aside): `a_marker_that_is_not_text_is_set_aside_and_the_next_start_is_clean`, `only_bytes_that_are_not_utf8_are_corrupt_text_of_any_kind_is_a_marker`, `what_is_said_about_a_marker_carries_none_of_its_text` (its binary case), `qa::a_huge_or_binary_marker_is_read_without_harm_and_consumed`, and two of mine (`a_directory_at_the_aside_name_...`, `a_read_only_file_at_the_aside_name_...`, which become obsolete: delete them). After the change `Stored::Corrupt`, `MarkerStore::set_aside`, `RestoreOutcome::SetAside` and `CORRUPT_SUFFIX` are unused in production (the Windows release build would warn "variant `Corrupt` is never constructed"; the Linux clippy gate does not compile the module outside the tests): remove them in the same commit together with their tests, or keep them and `#[allow(dead_code)]` with a reason.
+
+**F4b, the smallest design that makes a wedged bridge go silent.** The bridge's `tick` arm (20 ms) is the one place that proves the bridge TASK is making progress: it is inside the `select!`, so it stops ticking exactly when the task is stuck in an await outside it (`write_all`, `out.send`, the `DeactivateAll` reads). Let `start_rdp` create a progress stamp (an `Arc<AtomicU64>` of milliseconds on a monotonic base) that is stored in the session entry and handed to `rdp::run`; the tick arm stores the time into it; the heartbeat task asks the manager's closure "is the bridge alive" before every beat and SKIPS the beat when a bridge is running and its stamp is older than 45 s (three beats; the viewer cuts at 120 s); `clear_rdp_input` clears the stamp with the route. About 30 lines in four files and three tests (a bridge double that stops ticking goes quiet after 45 s, a live one keeps beating, the login form between two bridges keeps beating). It detects a stuck bridge task, which is what the dev's paragraph worries about; it does NOT detect a server that stays connected and sends nothing (an idle desktop looks the same): that needs an active probe (a refresh request that must be answered) and is a larger change. Make the `DeactivateAll` loop select on `cancel` while there. `characterisation_a_wedged_bridge_still_beats_every_period_for_ever` is the test to flip.
+
+**F8b, F8c** as in the table (a channel with `recv_timeout`; `take(1 << 20)`); the two reproductions become normal tests.
+
+### 9. Commits (author Pavlo Ratushnyi, no attribution lines, staged by explicit path, on `3d333aad`)
+
+1. the QA tests: `vnc/rdp_host_r4a2qa_tests.rs`, `vnc/heartbeat_r4a2qa_tests.rs` and the two `mod` lines that load them (`vnc/mod.rs`, `vnc/rdp_host.rs`); 1b. one clippy fix of my own double (`manual_is_multiple_of`);
+2. the floors `agent` 1673 -> 1691 and `agent-windows-rdp` 172 -> 183 (both copies), the golden export list (494 files) and the scrub checklist (882 entry lines);
+3. this section.
+
+No product file was changed.
