@@ -17,12 +17,14 @@ pub mod contract;
 pub mod contract_channel_repo;
 pub mod contract_cluster_access;
 pub mod contract_clusters;
+pub mod contract_directory;
 pub mod contract_favorites;
 pub mod contract_gateway;
 pub mod contract_kinds;
 pub mod contract_notification;
 pub mod contract_qa;
 pub mod contract_scenarios;
+pub mod directory;
 pub mod exec;
 pub mod favorites;
 pub mod gateway;
@@ -50,6 +52,9 @@ pub use contract_channel_repo::{
 };
 pub use contract_cluster_access::{AccessFixture, port_contract_cluster_access};
 pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};
+pub use contract_directory::{
+    DirectoryEnd, port_contract_agent_directory, port_contract_telemetry_viewers,
+};
 pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_gateway::{
     AbsentAgent, port_contract_agent_gateway_absent, port_contract_agent_gateway_absent_commands,
@@ -67,6 +72,7 @@ pub use contract_scenarios::{
     port_contract_mailer_delivery, port_contract_mailer_disabled,
     port_contract_mailer_hostile_input, port_contract_token_lifetime,
 };
+pub use directory::InMemoryAgentDirectory;
 pub use exec::{block_on, is_pending, join_all, join2, run_alongside, yield_now};
 pub use favorites::InMemoryFavorites;
 pub use gateway::{AgentEnd, InMemoryAgents};
@@ -89,6 +95,8 @@ pub struct Doubles {
     pub mailer: Arc<RecordingMailer>,
     /// The agents.
     pub agents: Arc<InMemoryAgents>,
+    /// The agent directory and the viewers of the on-demand collectors (VEZHA-36 O6); not tied to `agents` (two ports).
+    pub agent_directory: Arc<InMemoryAgentDirectory>,
     /// The process favourites (Persistence).
     pub favorites: Arc<InMemoryFavorites>,
     /// The clusters (Persistence): the registry the favourites double reads its clusters from.
@@ -106,6 +114,7 @@ impl Doubles {
             identity: Arc::new(InMemoryIdentity::with_clock(clock.clone())),
             mailer: Arc::new(RecordingMailer::new()),
             agents: Arc::new(InMemoryAgents::new()),
+            agent_directory: Arc::new(InMemoryAgentDirectory::new()),
             favorites: Arc::new(InMemoryFavorites::over(clock.clone(), clusters.clone())),
             clusters,
             clock,
@@ -122,6 +131,8 @@ impl Doubles {
             token_verifier: self.identity.clone(),
             mailer: self.mailer.clone(),
             agents: self.agents.clone(),
+            agent_directory: self.agent_directory.clone(),
+            telemetry_viewers: self.agent_directory.clone(),
             favorites: self.favorites.clone(),
             clusters: self.clusters.clone(),
             cluster_access: self.clusters.clone(),

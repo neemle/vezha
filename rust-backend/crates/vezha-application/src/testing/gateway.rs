@@ -574,6 +574,15 @@ impl AgentGateway for InMemoryAgents {
         self.route != Route::Relay && lock(&self.shared).online.contains(&server)
     }
 
+    /// A local link has a way to the agents it holds; a relay has a way to every server (a publish on the bus goes, whether or not a
+    /// node listens): the two terms of the handlers' `is_online || a bus is configured`, one per shape.
+    async fn reachable(&self, server: Uuid) -> bool {
+        match self.route {
+            Route::Relay => true,
+            _ => lock(&self.shared).online.contains(&server),
+        }
+    }
+
     async fn live_session_counts(&self, server: Option<Uuid>) -> LiveSessionCounts {
         let state = lock(&self.shared);
         let mut counts = LiveSessionCounts::default();

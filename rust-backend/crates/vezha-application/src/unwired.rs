@@ -3,9 +3,10 @@
 //! (O1..O5) replace its fields one by one; nothing in the backend calls a port yet, and a call that DID reach it would fail
 //! loudly with the port and the operation named, never succeed or degrade silently.
 //!
-//! Two answers cannot be an error because the trait is infallible by contract, and both are the fail-closed ones:
-//! [`TokenVerifier::verify_admin_role`] answers [`AdminVerdict::Unknown`] (no elevation, nothing written) and the two
-//! reads of [`AgentGateway`] (`is_online`, `live_session_counts`) answer "nobody, zero".
+//! Some answers cannot be an error because the trait is infallible by contract, and all are the fail-closed ones:
+//! [`TokenVerifier::verify_admin_role`] answers [`AdminVerdict::Unknown`] (no elevation, nothing written), the reads of
+//! [`AgentGateway`] (`is_online`, `reachable`, `live_session_counts`) answer "nobody, nothing, zero", and so do the agent
+//! directory ports (VEZHA-36 O6: no agent connected, no sample, no viewer kept).
 
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use uuid::Uuid;
 
+use crate::agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
 use crate::cache::{CacheError, CacheStore, NonceClaim};
 use crate::cluster_access::{ClusterAccess, ClusterOwner};
 use crate::clusters::ClusterDirectory;
@@ -212,6 +214,10 @@ impl AgentGateway for Unwired {
         false
     }
 
+    async fn reachable(&self, _server: Uuid) -> bool {
+        false
+    }
+
     async fn live_session_counts(&self, _server: Option<Uuid>) -> LiveSessionCounts {
         LiveSessionCounts::default()
     }
@@ -269,4 +275,31 @@ impl ProcessFavorites for Unwired {
     ) -> Result<bool, RepoError> {
         Err(RepoError::NotWired(nw("process_favorites", "delete")))
     }
+}
+
+// The agent directory (VEZHA-36 O6): a process that wires no hub (every test of a placeholder) answers what a node with no agent answers:
+// nobody is connected, no sample, nothing ignored, and a viewer's count is not kept. The reads cannot fail (the trait is infallible by
+// contract, like the two reads of the gateway), so "not wired" is the fail-closed answer, not an error.
+#[async_trait]
+impl AgentDirectory for Unwired {
+    async fn connected_count(&self) -> usize {
+        0
+    }
+
+    async fn latest_telemetry(&self, _server: Uuid) -> Option<Bytes> {
+        None
+    }
+
+    fn ip_mismatch_ignored(&self, _server: Uuid) -> bool {
+        false
+    }
+}
+
+#[async_trait]
+impl TelemetryViewers for Unwired {
+    async fn viewer_joined(&self, _server: Uuid, _feature: OnDemandFeature) -> u32 {
+        0
+    }
+
+    async fn viewer_left(&self, _server: Uuid, _feature: OnDemandFeature) {}
 }
