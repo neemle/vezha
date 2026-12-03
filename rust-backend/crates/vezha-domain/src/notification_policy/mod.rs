@@ -35,6 +35,8 @@ mod qa_legacy_tests;
 #[cfg(test)]
 mod qa_props_tests;
 #[cfg(test)]
+mod qa_s9b_tests;
+#[cfg(test)]
 mod qa_scenario_tests;
 #[cfg(test)]
 mod robust_tests;
@@ -42,8 +44,6 @@ mod robust_tests;
 mod routing_tests;
 #[cfg(test)]
 mod silence_tests;
-#[cfg(test)]
-mod qa_s9b_tests;
 #[cfg(test)]
 mod store_tests;
 
