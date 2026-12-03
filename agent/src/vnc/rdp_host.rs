@@ -24,7 +24,7 @@
 //! Nothing in the bridge names the real machine any more. The bridge asks a [`HostProvider`] for
 //! a guard; the provider the agent uses on Windows is [`LocalHostProvider::real`], and a test
 //! hands the manager a fake one (`vnc::platform`), so no production function needs to know it is
-//! being tested and no `cfg!(test)` sits in this file.
+//! being tested and no test-only branch sits in this file.
 //!
 //! The guard's flip of `fDenyTSConnections` lived in memory only (G1): an agent that crashed, was
 //! killed or restarted for an upgrade in the middle of a session left Remote Desktop ENABLED. The

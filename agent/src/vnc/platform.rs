@@ -8,7 +8,7 @@
 //!   `adapters::commands::build`, the one composition point of the stream);
 //! * a test builds it with the doubles of `vnc::testing` (`VncManager::for_test` and friends), so
 //!   it drives the real manager (registry, reaper, heartbeat, the whole `rdp_login` path) against
-//!   a recording capture and a fake host, and no production function carries a `cfg!(test)`.
+//!   a recording capture and a fake host, and no production function carries a test-only branch.
 //!
 //! Before this seam two guards in production files kept a unit test on Windows away from the real
 //! registry and the real GDI grabber (VEZHA-26 native verification); the seam replaces them.
