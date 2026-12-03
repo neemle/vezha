@@ -5,6 +5,13 @@
 # removes tests on purpose.
 #   agent: `cargo test --locked` in agent/ (default features, Unix-only tests included: run it on Linux or macOS)
 agent 2020
-# agent-windows-rdp: the passing vnc::rdp:: and vnc::rdp_host:: tests a Windows run of the agent tests must see.
-# Measured on a Linux run of the same modules; a Windows run that counts differently sets the Windows number.
+# agent-windows-<set>: the passing tests of each set of a Windows run of the agent tests (ci/windows-test-sets.txt in the
+# private repository), measured natively on Windows. They equal the private lines (scripts/ci/export-standalone.sh checks it).
 agent-windows-rdp 183
+agent-windows-vnc 71
+agent-windows-commands 1
+agent-windows-log 82
+agent-windows-statsd 45
+agent-windows-files 140
+agent-windows-engine 62
+agent-windows-clock 16

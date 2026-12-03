@@ -254,18 +254,65 @@ kill -TERM "$script_pid" 2>/dev/null || true
 wait "$script_pid" 2>/dev/null || true
 if [ -z "$(ls -A "$tmp/td")" ] && [ "$waited" -lt 50 ]; then echo "ok   no temp directory left after SIGTERM to the script"; else echo "FAIL temp directory after SIGTERM: waited $waited, left: $(ls -A "$tmp/td")"; failures=$((failures + 1)); fi
 
-# --- the checks of the `Agent tests (Windows)` job (windows-agent-tests-check.sh, VEZHA-26 R1 QA-fix):
-# fake `cargo test` logs, no Windows needed. The floor is the real 'agent-windows-rdp' line.
-wfloor=$(awk '$1 == "agent-windows-rdp" && $2 ~ /^[0-9]+$/ { print $2 }' "$root/ci/baselines/test-floor.txt")
-if [ -z "$wfloor" ]; then
-  echo "FAIL test-floor.txt: no 'agent-windows-rdp <number>' line (the floor of the Windows job)"
-  failures=$((failures + 1))
-  wfloor=1
-fi
+# --- the `Agent tests (Windows)` job (VEZHA-26 R1, slice run8-ci-r1): the real set and floor files, the checks of one set
+# (windows-agent-tests-check.sh) on fake `cargo test` logs and the runner (windows-agent-tests.sh) against a fake cargo.
+# No Windows needed. The sets and the floors it reads are temp copies, except the first block, which reads the real ones.
+wsets="$root/ci/windows-test-sets.txt"
+wfloors="$root/ci/baselines/test-floor.txt"
 wcheck="$root/scripts/ci/windows-agent-tests-check.sh"
+wrunner="$root/scripts/ci/windows-agent-tests.sh"
 
-# winlog FILE WIRE HOST OTHER: a fake log with that many passing tests of vnc::rdp::wire_tests::,
-# vnc::rdp_host::tests:: and of other modules, then one `test result:` line
+# The real files agree: every set has exactly one floor line `agent-windows-<set> <n>` (n > 0), every
+# `agent-windows-*` floor line names a set, the entries are well formed (two segments or more), no entry twice,
+# and the set `rdp` (the first one) is there.
+if [ ! -f "$wsets" ]; then
+  echo "FAIL ci/windows-test-sets.txt is missing"
+  failures=$((failures + 1))
+else
+  real_sets=$(tr -d '\r' <"$wsets" | awk '!/^[[:space:]]*(#.*)?$/ && !seen[$1]++ { print $1 }')
+  [ -n "$real_sets" ] || { echo "FAIL ci/windows-test-sets.txt defines no set"; failures=$((failures + 1)); }
+  for s in $real_sets; do
+    n=$(awk -v t="agent-windows-$s" '$1 == t' "$wfloors" | wc -l)
+    v=$(awk -v t="agent-windows-$s" '$1 == t { print $2 }' "$wfloors")
+    if [ "$n" -eq 1 ] && [[ $v =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ]; then
+      echo "ok   test-floor.txt: exactly one 'agent-windows-$s <n>' line ($v) for the set $s"
+    else
+      echo "FAIL test-floor.txt: the set '$s' has $n floor line(s) 'agent-windows-$s', parsed value '$v'"
+      failures=$((failures + 1))
+    fi
+  done
+  for t in $(awk '$1 ~ /^agent-windows-/ { print $1 }' "$wfloors"); do
+    if ! printf '%s\n' "$real_sets" | grep -qx -- "${t#agent-windows-}"; then
+      echo "FAIL test-floor.txt: '$t' is a floor of no set in ci/windows-test-sets.txt"
+      failures=$((failures + 1))
+    fi
+  done
+  if printf '%s\n' "$real_sets" | grep -qx rdp; then echo "ok   ci/windows-test-sets.txt: the set rdp is there"; else echo "FAIL the set rdp is missing"; failures=$((failures + 1)); fi
+  dup=$(tr -d '\r' <"$wsets" | awk '!/^[[:space:]]*(#.*)?$/ { print $2 }' | sort | uniq -d)
+  if [ -z "$dup" ]; then echo "ok   ci/windows-test-sets.txt: no entry twice"; else echo "FAIL ci/windows-test-sets.txt: entries twice: $dup"; failures=$((failures + 1)); fi
+  badw=$(tr -d '\r' <"$wsets" | awk '!/^[[:space:]]*(#.*)?$/ { if (NF != 2) print "(not SET ENTRY) " $0; else print $2 }' | grep -Ev '^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)+(::)?$' || true)
+  if [ -z "$badw" ]; then echo "ok   ci/windows-test-sets.txt: every line is 'SET ENTRY', every entry a path of two segments or more"; else echo "FAIL ci/windows-test-sets.txt: $badw"; failures=$((failures + 1)); fi
+  # no entry may name a module that can touch the machine: the services, the registry, the firewall, the RDP bridge's real host
+  danger=$(tr -d '\r' <"$wsets" | awk '!/^[[:space:]]*(#.*)?$/ { print $2 }' | grep -E '^(service|grpc|upgrade|enrol|terminal|process|adapters::platform|adapters::collectors)::|^adapters::commands::(upgrade|session|docker|dirwatch|forensics)' || true)
+  if [ -z "$danger" ]; then echo "ok   ci/windows-test-sets.txt: no entry in a module that touches services, the upgrade, terminals or processes"; else echo "FAIL ci/windows-test-sets.txt: dangerous entries: $danger"; failures=$((failures + 1)); fi
+fi
+
+# the temp copies: two sets, one with a full test name, floors for both
+cat >"$tmp/w-sets.txt" <<'EOF'
+# the sets of the self-test
+alpha  vnc::rdp::
+alpha  vnc::rdp_host::
+beta   adapters::declarative::log_tests::
+beta   adapters::commands::tests::one_exact_test_name
+EOF
+cat >"$tmp/w-floor.txt" <<'EOF'
+agent 10
+agent-windows-alpha 6
+agent-windows-beta 5
+EOF
+
+# winlog FILE ALPHA_RDP ALPHA_HOST OTHER: a fake log with that many passing tests of vnc::rdp::wire_tests::,
+# vnc::rdp_host::tests:: and of a module outside every set, then one `test result:` line
 winlog() {
   local f=$1 wire=$2 host=$3 other=$4 i
   : >"$f"
@@ -274,10 +321,10 @@ winlog() {
   for ((i = 1; i <= other; i++)); do echo "test grpc::client::tests::case_$i ... ok" >>"$f"; done
   echo "test result: ok. $((wire + host + other)) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s" >>"$f"
 }
-# wrun NAME WANT TEXT LOG [FLOOR_FILE]
+# wrun NAME WANT TEXT SET LOG [FLOOR_FILE [SETS_FILE]]
 wrun() {
-  local name=$1 want=$2 text=$3 lg=$4 ff=${5:-$root/ci/baselines/test-floor.txt} rc=0
-  bash "$wcheck" "$lg" "$ff" >"$tmp/wout" 2>&1 || rc=$?
+  local name=$1 want=$2 text=$3 set=$4 lg=$5 ff=${6:-$tmp/w-floor.txt} sf=${7:-$tmp/w-sets.txt} rc=0
+  bash "$wcheck" "$set" "$lg" "$ff" "$sf" >"$tmp/wout" 2>&1 || rc=$?
   if [ "$rc" -ne "$want" ]; then
     echo "FAIL $name: windows check exit $rc, expected $want"
     sed -e 's/^/     | /' "$tmp/wout"
@@ -291,53 +338,182 @@ wrun() {
   fi
 }
 
-winlog "$tmp/w.log" $((wfloor - 3)) 3 10
-wrun "windows job: exactly the floor of RDP tests passes" 0 "floor ${wfloor})" "$tmp/w.log"
-winlog "$tmp/w.log" $((wfloor - 4)) 3 10
-wrun "windows job: one RDP test fewer than the floor fails" 1 "below the committed floor of ${wfloor}" "$tmp/w.log"
-winlog "$tmp/w.log" $((wfloor + 2)) 3 10
-wrun "windows job: more RDP tests than the floor passes and prints the line to raise it" 0 "raise it: set 'agent-windows-rdp $((wfloor + 5))'" "$tmp/w.log"
-winlog "$tmp/w.log" $((wfloor - 3)) 3 500
-wrun "windows job: tests of other modules do not make up for missing RDP tests" 0 "floor ${wfloor})" "$tmp/w.log"
-winlog "$tmp/w.log" $((wfloor - 4)) 3 500
-wrun "windows job: 500 other tests do not hide one missing RDP test" 1 "below the committed floor" "$tmp/w.log"
-winlog "$tmp/w.log" 0 3 0
-wrun "windows job: no passing test of vnc::rdp::wire_tests fails" 1 "no passing test of vnc::rdp::wire_tests::" "$tmp/w.log"
-winlog "$tmp/w.log" "$wfloor" 0 0
-wrun "windows job: no passing test of vnc::rdp_host::tests fails" 1 "no passing test of vnc::rdp_host::tests::" "$tmp/w.log"
-winlog "$tmp/w.log" $((wfloor - 3)) 3 0
+# --- the checks of one set
+winlog "$tmp/w.log" 3 3 0
+wrun "windows set: exactly the floor of tests passes" 0 "set alpha: 6 tests passed (floor 6)" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 3 2 0
+wrun "windows set: one test fewer than the floor fails" 1 "below the committed floor of 6" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 5 3 0
+wrun "windows set: more tests than the floor passes and prints the line to raise it" 0 "raise it: set 'agent-windows-alpha 8'" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 3 3 1
+wrun "windows set: a passing test of a module outside the allow-list FAILS the set (a filter matched too much)" 1 "1 test(s) outside the allow-list" alpha "$tmp/w.log"
+grep -q 'grpc::client::tests::case_1' "$tmp/wout" && echo "ok   windows set: the outside test is named in the output" || { echo "FAIL windows set: the outside test is not named"; failures=$((failures + 1)); }
+winlog "$tmp/w.log" 3 3 500
+wrun "windows set: 500 outside tests fail it, they never make up for missing ones" 1 "500 test(s) outside the allow-list" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 3 3 0
+echo "test grpc::client::tests::skipped ... ignored" >>"$tmp/w.log"
+wrun "windows set: an ignored test outside the allow-list fails too" 1 "outside the allow-list" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 0 6 0
+wrun "windows set: an entry with no passing test fails (vnc::rdp::)" 1 "no passing test for these entries" alpha "$tmp/w.log"
+grep -qF 'vnc::rdp::' "$tmp/wout" && echo "ok   windows set: the empty entry is named" || { echo "FAIL windows set: the empty entry is not named"; failures=$((failures + 1)); }
+winlog "$tmp/w.log" 6 0 0
+wrun "windows set: no passing test of the second entry fails (vnc::rdp_host::)" 1 "vnc::rdp_host::" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 3 3 0
 echo "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s" >>"$tmp/w.log"
-wrun "windows job: a failed test fails even with the RDP floor met" 1 "a test failed" "$tmp/w.log"
-printf 'running 0 tests\n' >"$tmp/w.log"
-wrun "windows job: no test result line fails" 1 "no test ran" "$tmp/w.log"
-: >"$tmp/w.log"
-wrun "windows job: an empty log fails" 1 "no test ran" "$tmp/w.log"
-wrun "windows job: a missing log fails" 1 "does not exist" "$tmp/no-such.log"
-winlog "$tmp/w.log" $((wfloor - 3)) 3 0
-sed -e 's/$/\r/' "$tmp/w.log" >"$tmp/w-crlf.log"
-wrun "windows job: a log with CRLF line ends is read the same (equal to the floor)" 0 "floor ${wfloor})" "$tmp/w-crlf.log"
-# a 'test ... FAILED' line is not a passing test
-winlog "$tmp/w.log" $((wfloor - 4)) 3 0
+wrun "windows set: a failed test fails even with the floor met" 1 "a test failed" alpha "$tmp/w.log"
+winlog "$tmp/w.log" 3 3 0
 echo "test vnc::rdp::wire_tests::broken ... FAILED" >>"$tmp/w.log"
-wrun "windows job: a FAILED line is not counted as a passing RDP test" 1 "below the committed floor" "$tmp/w.log"
-# a prefix collision: vnc::rdp_hostile:: is neither module
-winlog "$tmp/w.log" $((wfloor - 4)) 3 0
+wrun "windows set: a FAILED line fails" 1 "a test failed" alpha "$tmp/w.log"
+printf 'running 0 tests\n' >"$tmp/w.log"
+wrun "windows set: no test result line fails" 1 "no test ran" alpha "$tmp/w.log"
+: >"$tmp/w.log"
+wrun "windows set: an empty log fails" 1 "no test ran" alpha "$tmp/w.log"
+wrun "windows set: a missing log fails" 1 "does not exist" alpha "$tmp/no-such.log"
+winlog "$tmp/w.log" 3 3 0
+sed -e 's/$/\r/' "$tmp/w.log" >"$tmp/w-crlf.log"
+wrun "windows set: a log with CRLF line ends is read the same (equal to the floor)" 0 "(floor 6)" alpha "$tmp/w-crlf.log"
+# a prefix collision: vnc::rdp_hostile:: is neither module, so it is OUTSIDE
+winlog "$tmp/w.log" 3 3 0
 echo "test vnc::rdp_hostile::tests::x ... ok" >>"$tmp/w.log"
-wrun "windows job: a module that only starts with the same letters is not counted" 1 "below the committed floor" "$tmp/w.log"
-# the floor file: missing line, two lines, not a number
-winlog "$tmp/w.log" $((wfloor - 3)) 3 0
-grep -v '^agent-windows-rdp' "$root/ci/baselines/test-floor.txt" >"$tmp/ff-none.txt"
-wrun "windows job: a floor file without the line fails" 1 "no 'agent-windows-rdp <number>' line" "$tmp/w.log" "$tmp/ff-none.txt"
-{ cat "$root/ci/baselines/test-floor.txt"; echo "agent-windows-rdp 1"; } >"$tmp/ff-two.txt"
-wrun "windows job: a floor file with two lines fails (the floor of 1 would let anything through)" 1 "exactly one" "$tmp/w.log" "$tmp/ff-two.txt"
-sed -e 's/^agent-windows-rdp .*/agent-windows-rdp many/' "$root/ci/baselines/test-floor.txt" >"$tmp/ff-nan.txt"
-wrun "windows job: a floor that is not a number fails" 1 "exactly one" "$tmp/w.log" "$tmp/ff-nan.txt"
-wrun "windows job: a missing floor file fails" 1 "is missing" "$tmp/w.log" "$tmp/no-such-floor.txt"
-# the agent tier reads its own line only: the Windows line does not disturb it
+wrun "windows set: a module that only starts with the same letters is outside the allow-list" 1 "vnc::rdp_hostile::tests::x" alpha "$tmp/w.log"
+# a name that merely CONTAINS a module path (a substring match of the cargo filter) is outside too
+winlog "$tmp/w.log" 3 3 0
+echo "test other::vnc::rdp::tests::x ... ok" >>"$tmp/w.log"
+wrun "windows set: a name that contains the module path but does not start with it is outside" 1 "other::vnc::rdp::tests::x" alpha "$tmp/w.log"
+# the set with one full test name
+{
+  for i in 1 2 3 4; do echo "test adapters::declarative::log_tests::t$i ... ok"; done
+  echo "test adapters::commands::tests::one_exact_test_name ... ok"
+  echo "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s"
+} >"$tmp/w.log"
+wrun "windows set: a full test name is an entry (set beta at its floor)" 0 "set beta: 5 tests passed (floor 5)" beta "$tmp/w.log"
+sed -e 's/one_exact_test_name/one_exact_test_name_2/' "$tmp/w.log" >"$tmp/w2.log"
+wrun "windows set: a longer name that begins with the full-name entry is outside, not matched" 1 "one_exact_test_name_2" beta "$tmp/w2.log"
+# the set's own tests do not count for another set
+winlog "$tmp/w.log" 3 3 0
+wrun "windows set: the log of one set does not pass as the log of another (outside, then missing)" 1 "outside the allow-list" beta "$tmp/w.log"
+# the floor file: missing line, two lines, not a number, missing file
+winlog "$tmp/w.log" 3 3 0
+grep -v '^agent-windows-alpha' "$tmp/w-floor.txt" >"$tmp/ff-none.txt"
+wrun "windows set: a floor file without the line fails" 1 "no 'agent-windows-alpha <number>' line" alpha "$tmp/w.log" "$tmp/ff-none.txt"
+{ cat "$tmp/w-floor.txt"; echo "agent-windows-alpha 1"; } >"$tmp/ff-two.txt"
+wrun "windows set: a floor file with two lines fails (the floor of 1 would let anything through)" 1 "exactly one" alpha "$tmp/w.log" "$tmp/ff-two.txt"
+sed -e 's/^agent-windows-alpha .*/agent-windows-alpha many/' "$tmp/w-floor.txt" >"$tmp/ff-nan.txt"
+wrun "windows set: a floor that is not a number fails" 1 "exactly one" alpha "$tmp/w.log" "$tmp/ff-nan.txt"
+wrun "windows set: a missing floor file fails" 1 "does not exist" alpha "$tmp/w.log" "$tmp/no-such-floor.txt"
+# the sets file: unknown set, missing file, a bad entry, a one-segment entry (a whole subtree)
+{ cat "$tmp/w-floor.txt"; echo "agent-windows-gamma 1"; } >"$tmp/ff-gamma.txt"
+wrun "windows set: a set that the sets file does not define fails (no allow-list: it would run everything)" 1 "has no entry" gamma "$tmp/w.log" "$tmp/ff-gamma.txt"
+wrun "windows set: a missing sets file fails" 1 "does not exist" alpha "$tmp/w.log" "$tmp/w-floor.txt" "$tmp/no-such-sets.txt"
+printf 'alpha vnc::\n' >"$tmp/bad-sets.txt"
+wrun "windows set: a one-segment entry (a whole module tree) fails" 1 "at least two segments" alpha "$tmp/w.log" "$tmp/w-floor.txt" "$tmp/bad-sets.txt"
+printf 'alpha vnc::rdp::*\n' >"$tmp/bad-sets.txt"
+wrun "windows set: an entry with a wildcard fails" 1 "at least two segments" alpha "$tmp/w.log" "$tmp/w-floor.txt" "$tmp/bad-sets.txt"
+wrun "windows set: an upper-case set name fails" 2 "lower case" ALPHA "$tmp/w.log"
+# the agent tier reads its own line only: the Windows lines do not disturb it
 if [ "$(awk '$1 == "agent"' "$root/ci/baselines/test-floor.txt" | wc -l)" -eq 1 ]; then
-  echo "ok   test-floor.txt: the agent-windows-rdp line is not an 'agent' line"
+  echo "ok   test-floor.txt: the agent-windows-* lines are not 'agent' lines"
 else
   echo "FAIL test-floor.txt: more than one 'agent' line"
+  failures=$((failures + 1))
+fi
+
+# --- the runner (windows-agent-tests.sh) against a fake cargo: one call per set, the filters of the set and no
+# other, never an unfiltered call. The fake prints one passing test for each module filter x 3 (floors are 3 per
+# module entry) and one for a full-name entry; FAKE_EXTRA adds a test outside every list, FAKE_RC is its exit status.
+cat >"$tmp/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$FAKE_ARGS"
+if [ -n "${FAKE_HANG:-}" ]; then exec sleep 30; fi
+after=0
+for a in "$@"; do
+  if [ "$after" = 1 ]; then
+    case "$a" in
+      *::) for i in 1 2 3; do echo "test ${a}tests::case_$i ... ok"; done ;;
+      *) echo "test $a ... ok" ;;
+    esac
+  fi
+  [ "$a" = "--" ] && after=1
+done
+[ -n "${FAKE_EXTRA:-}" ] && echo "test $FAKE_EXTRA ... ok"
+echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s"
+exit "${FAKE_RC:-0}"
+EOF
+chmod +x "$tmp/bin/cargo"
+cat >"$tmp/r-sets.txt" <<'EOF'
+alpha  vnc::rdp::
+alpha  vnc::rdp_host::
+beta   adapters::declarative::log_tests::
+beta   adapters::commands::tests::one_exact_test_name
+EOF
+cat >"$tmp/r-floor.txt" <<'EOF'
+agent-windows-alpha 6
+agent-windows-beta 4
+EOF
+# rrun NAME WANT TEXT [ARG...]: the real runner with the fake cargo and the temp set/floor files; FAKE_* from the environment
+rrun() {
+  local name=$1 want=$2 text=$3 rc=0
+  shift 3
+  : >"$tmp/rargs"
+  env PATH="$tmp/bin:$PATH" FAKE_ARGS="$tmp/rargs" VEZHA_CI_WINDOWS_SETS_FILE="${RSETS:-$tmp/r-sets.txt}" VEZHA_CI_WINDOWS_FLOOR_FILE="${RFLOOR:-$tmp/r-floor.txt}" \
+    bash "$wrunner" "$@" >"$tmp/rout" 2>&1 || rc=$?
+  if [ "$rc" -ne "$want" ]; then
+    echo "FAIL $name: runner exit $rc, expected $want"
+    sed -e 's/^/     | /' "$tmp/rout"
+    failures=$((failures + 1))
+  elif [ "$text" != "-" ] && ! grep -qF -- "$text" "$tmp/rout"; then
+    echo "FAIL $name: exit $rc as expected, but the output lacks: $text"
+    sed -e 's/^/     | /' "$tmp/rout"
+    failures=$((failures + 1))
+  else
+    echo "ok   $name"
+  fi
+}
+rrun "windows runner: every set passes with its own cargo call" 0 "OK: every set passed (alpha beta)"
+if [ "$(wc -l <"$tmp/rargs")" -eq 2 ] && sed -n 1p "$tmp/rargs" | grep -qx 'test --locked --bin vezha-agent -- vnc::rdp:: vnc::rdp_host::' \
+  && sed -n 2p "$tmp/rargs" | grep -qx 'test --locked --bin vezha-agent -- adapters::declarative::log_tests:: adapters::commands::tests::one_exact_test_name'; then
+  echo "ok   windows runner: two calls, the first with the filters of alpha and the second with those of beta, the unit tests of the agent bin only"
+else
+  echo "FAIL windows runner: the cargo calls were:"
+  sed -e 's/^/     | /' "$tmp/rargs"
+  failures=$((failures + 1))
+fi
+if grep -qvE -- ' -- [A-Za-z_]' "$tmp/rargs"; then
+  echo "FAIL windows runner: a cargo call without a filter after '--'"
+  failures=$((failures + 1))
+else
+  echo "ok   windows runner: no cargo call without a filter"
+fi
+rrun "windows runner: one named set runs only that set" 0 "OK: every set passed (beta)" beta
+[ "$(wc -l <"$tmp/rargs")" -eq 1 ] && echo "ok   windows runner: one call for one set" || { echo "FAIL windows runner: $(wc -l <"$tmp/rargs") calls for one set"; failures=$((failures + 1)); }
+rrun "windows runner: an unknown set is refused before any cargo call" 2 "no set 'gamma'" gamma
+[ ! -s "$tmp/rargs" ] && echo "ok   windows runner: no cargo call for an unknown set" || { echo "FAIL windows runner: cargo was called for an unknown set"; failures=$((failures + 1)); }
+FAKE_EXTRA=grpc::client::tests::leak rrun "windows runner: a test outside the allow-list fails the set, and the other set still runs" 1 "FAILED sets: alpha beta"
+FAKE_RC=101 rrun "windows runner: a cargo failure (a failing test or a compile error) fails the run" 1 "cargo test exited 101"
+FAKE_RC=101 rrun "windows runner: a cargo failure in one set does not stop the other sets (both are reported)" 1 "FAILED sets: alpha beta"
+FAKE_HANG=1 VEZHA_CI_WINDOWS_BUILD_TIMEOUT=1 VEZHA_CI_WINDOWS_SET_TIMEOUT=1 rrun "windows runner: a hanging cargo is a timeout, not a hang" 1 "TIMED OUT after 1 s"
+VEZHA_CI_WINDOWS_SET_TIMEOUT=abc rrun "windows runner: a bound that is not a number is refused" 2 "must be a positive number"
+RUST_TEST_NOCAPTURE=1 rrun "windows runner: RUST_TEST_NOCAPTURE is refused" 1 "RUST_TEST_NOCAPTURE"
+printf 'agent-windows-alpha 7\nagent-windows-beta 4\n' >"$tmp/r-floor-high.txt"
+RFLOOR="$tmp/r-floor-high.txt" rrun "windows runner: a count below the floor fails that set (alpha 6 < 7)" 1 "below the committed floor of 7"
+printf 'agent-windows-beta 4\n' >"$tmp/r-floor-nolines.txt"
+RFLOOR="$tmp/r-floor-nolines.txt" rrun "windows runner: a set with no floor line fails" 1 "no 'agent-windows-alpha <number>' line"
+printf 'alpha vnc::\n' >"$tmp/r-sets-wide.txt"
+RSETS="$tmp/r-sets-wide.txt" rrun "windows runner: a one-segment entry (a whole module tree) is refused before any cargo call" 1 "at least two segments"
+[ ! -s "$tmp/rargs" ] && echo "ok   windows runner: no cargo call for a wide entry" || { echo "FAIL windows runner: cargo was called for a wide entry"; failures=$((failures + 1)); }
+printf 'alpha vnc::rdp:: extra\n' >"$tmp/r-sets-three.txt"
+RSETS="$tmp/r-sets-three.txt" rrun "windows runner: a line that is not 'SET ENTRY' is refused" 1 "is not 'SET ENTRY'"
+printf '# only a comment\n\n' >"$tmp/r-sets-empty.txt"
+RSETS="$tmp/r-sets-empty.txt" rrun "windows runner: a sets file without a set is refused (it would run nothing, or everything)" 1 "defines no set"
+printf 'Alpha vnc::rdp::\n' >"$tmp/r-sets-upper.txt"
+RSETS="$tmp/r-sets-upper.txt" rrun "windows runner: an upper-case set name is refused" 1 "lower case letters"
+RSETS="$tmp/no-such-sets.txt" rrun "windows runner: a missing sets file is refused" 1 "is missing"
+# the real runner never calls cargo without a filter: read the source for the one cargo call
+calls=$(grep -c 'cargo test' "$wrunner" || true)
+if grep -q 'cargo test --locked --bin vezha-agent -- "${filters\[@\]}"' "$wrunner"; then
+  echo "ok   windows runner: the one cargo call has the form 'cargo test --locked --bin vezha-agent -- \"\${filters[@]}\"'"
+else
+  echo "FAIL windows runner: the cargo call is not of the pinned form (calls naming 'cargo test': $calls)"
   failures=$((failures + 1))
 fi
 
