@@ -8,13 +8,15 @@
 //! * [`scrape`]: `openmetrics`, a Prometheus / OpenMetrics text scrape;
 //! * [`http_json`]: `http_json`, a JSON document read with restricted path expressions;
 //! * [`statsd`]: `statsd`, a UDP listener on 127.0.0.1;
-//! * [`log_parse`]: `log_parse`, regular expressions over the tail of a file;
+//! * [`log_parse`]: `log_parse`, regular expressions over the tail of a file ([`file_identity`] says which
+//!   file the tail holds, for the rotation);
 //! * [`file_parse`]: `file_parse`, regular expressions over a `/proc` or `/sys` file;
 //! * [`probe`]: `probe`, TCP connect, HTTP GET, DNS and TLS expiry checks of configured targets.
 //!
 //! There is no source that runs a program or a shell: that is engine v2's allow-listed `exec`, not
 //! here, and the definition format has no such kind (a definition that names one is refused).
 
+pub mod file_identity;
 pub mod file_parse;
 pub mod http_json;
 pub mod log_parse;

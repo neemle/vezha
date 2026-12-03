@@ -5,7 +5,10 @@
 //! several lines in a datagram, several values after one name (`name:1:2|ms`) for any type. Types:
 //! `c` counter (scaled by `1/sample_rate`), `g` gauge (a leading `+` or `-` is a change, not a
 //! value), `ms` / `h` / `d` timer, histogram, distribution (all read as timers), `s` set. A line that
-//! does not parse is skipped; a datagram is read up to 8 KiB.
+//! does not parse is skipped; a datagram is read up to 8 KiB (the socket reads it whole, up to the largest
+//! UDP payload, and the rest is cut off before the parse: the same on every system; a datagram that
+//! Windows reports as too large to hand over, WSAEMSGSIZE, is dropped and counted with the other drops, and a
+//! WSAECONNRESET, the ICMP answer of an earlier send, is ignored: the listener goes on).
 //!
 //! BOUNDED MEMORY, DROP ON OVERFLOW. The listener keeps at most `max_series` distinct series (a name,
 //! a type and a tag set; default 1000); a new series over the cap is dropped and counted (the `dropped_series`
@@ -579,6 +582,7 @@ impl Source for StatsdSource {
             return;
         };
         let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = quiet_connreset(&socket);
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&self.shared);
         let datagrams = Arc::clone(&self.datagrams);
@@ -624,30 +628,147 @@ fn listen_loop(
     datagrams: Arc<AtomicU64>,
     wanted: Arc<Vec<StatExpr>>,
 ) {
-    let mut buf = vec![0u8; MAX_DATAGRAM];
+    serve(
+        |buf| socket.recv_from(buf).map(|(n, _)| n),
+        &stop,
+        &shared,
+        &datagrams,
+        &wanted,
+    );
+}
+
+/// The receive loop over any source of datagrams (the socket's `recv_from`; a scripted one in the
+/// tests, which can make the errors of Windows on any system).
+pub fn serve(
+    mut recv: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    stop: &AtomicBool,
+    shared: &Mutex<Aggregator>,
+    datagrams: &AtomicU64,
+    wanted: &[StatExpr],
+) {
+    // the buffer holds the largest datagram there is: Windows reports a datagram that does not fit as
+    // an error (WSAEMSGSIZE) and gives the data up, where Unix cuts it silently. The size policy is
+    // the one of the format: a datagram is parsed up to `MAX_DATAGRAM` bytes
+    let mut buf = vec![0u8; RECV_BUFFER];
+    let mut resets = 0u32;
     while !stop.load(Ordering::Acquire) {
-        match socket.recv_from(&mut buf) {
-            Ok((n, _)) => {
+        let outcome = classify(recv(&mut buf));
+        if outcome != Recv::Reset {
+            resets = 0;
+        }
+        match outcome {
+            Recv::Datagram(n) => {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 datagrams.fetch_add(1, Ordering::Relaxed);
-                let mut bad = 0;
-                let events = parse_packet(&buf[..n], &mut bad);
-                let mut agg = shared.lock().unwrap_or_else(|e| e.into_inner());
-                agg.bad_lines += bad as u64;
-                for event in events {
-                    if wanted.iter().any(|w| w.matches(&event.name).is_some()) {
-                        agg.ingest(event);
-                    }
+                ingest_datagram(&buf[..n.min(MAX_DATAGRAM)], shared, wanted);
+            }
+            Recv::Oversize => {
+                // a datagram the system could not hand over: dropped and counted with the other
+                // drops (the `dropped_series` point shows it), the loop goes on
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .dropped_events += 1;
+            }
+            Recv::Reset => {
+                // a Windows quirk: an ICMP "port unreachable" answer to a datagram this socket sent is
+                // reported by a later receive; it says nothing about the datagrams that are coming. A
+                // run of them with nothing between is slowed down, not allowed to spin
+                resets = resets.saturating_add(1);
+                if resets > MAX_RESETS_IN_A_ROW {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            Recv::Idle => {}
+            Recv::Failed => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// Parse one datagram (already cut to the size policy) and fold the events the collector asks for.
+fn ingest_datagram(bytes: &[u8], shared: &Mutex<Aggregator>, wanted: &[StatExpr]) {
+    let mut bad = 0;
+    let events = parse_packet(bytes, &mut bad);
+    let mut agg = shared.lock().unwrap_or_else(|e| e.into_inner());
+    agg.bad_lines += bad as u64;
+    for event in events {
+        if wanted.iter().any(|w| w.matches(&event.name).is_some()) {
+            agg.ingest(event);
+        }
+    }
+}
+
+/// What one receive was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recv {
+    /// A datagram of this many bytes is in the buffer.
+    Datagram(usize),
+    /// The system reports a datagram larger than the buffer (Windows: WSAEMSGSIZE).
+    Oversize,
+    /// The system reports an earlier send of this socket as refused (Windows: WSAECONNRESET).
+    Reset,
+    /// The read timed out: nothing came.
+    Idle,
+    /// Any other error.
+    Failed,
+}
+
+/// The buffer of a receive: more than the largest UDP payload (65,507 bytes over IPv4).
+pub const RECV_BUFFER: usize = 65_536;
+/// WSAEMSGSIZE: the datagram was larger than the buffer.
+pub const WSAEMSGSIZE: i32 = 10040;
+/// WSAECONNRESET: a UDP socket was told by ICMP that a port is unreachable.
+pub const WSAECONNRESET: i32 = 10054;
+/// Resets in a row after which the loop sleeps between them.
+pub const MAX_RESETS_IN_A_ROW: u32 = 100;
+
+/// Sort the result of a receive (the numbers are above every Unix `errno`, so no other system gives them).
+pub fn classify(r: std::io::Result<usize>) -> Recv {
+    match r {
+        Ok(n) => Recv::Datagram(n),
+        Err(e) => match e.raw_os_error() {
+            Some(WSAEMSGSIZE) => Recv::Oversize,
+            Some(WSAECONNRESET) => Recv::Reset,
+            _ => match e.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => Recv::Idle,
+                _ => Recv::Failed,
+            },
+        },
+    }
+}
+
+/// Windows: stop the socket from reporting ICMP "port unreachable" as a receive error
+/// (`SIO_UDP_CONNRESET` off), so that the listener is not interrupted. Best effort: the loop also
+/// ignores the error. Returns whether the system accepted it.
+#[cfg(windows)]
+pub fn quiet_connreset(socket: &UdpSocket) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use winapi::um::winsock2::{WSAIoctl, SOCKET};
+    // _WSAIOW(IOC_VENDOR, 12)
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    let mut off: u32 = 0;
+    let mut returned: u32 = 0;
+    // SAFETY: the socket is open for the call; the input is a 4 byte BOOL that lives across it; there is
+    // no output buffer, no overlapped structure and no completion routine
+    let rc = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_UDP_CONNRESET,
+            (&mut off as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(not(windows))]
+pub fn quiet_connreset(_socket: &UdpSocket) -> bool {
+    true
 }

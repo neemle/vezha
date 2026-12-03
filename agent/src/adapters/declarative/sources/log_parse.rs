@@ -14,9 +14,12 @@
 //!   `from_start = true`;
 //! * a run reads at most 8 MiB; what is left is read by the next run;
 //! * a line is read up to 16 KiB; a longer line is skipped whole and counted;
-//! * rotation by rename (the path now names another file, a different inode on Unix): the old file is
-//!   read to its end first, then the new one from its start; truncation in place (`copytruncate`, a
-//!   file that got shorter than the position): reading starts again from the beginning;
+//! * rotation by rename (the path now names another file: a different inode on Unix, a different volume
+//!   serial number and file index on Windows, see `file_identity.rs`): the old file is read to its end
+//!   first, then the new one from its start; a file deleted under the tail on Windows is let go the same
+//!   way; truncation in place (`copytruncate`, a file that got shorter than the position): reading
+//!   starts again from the beginning; a file that is gone for a while (renamed away, not yet created
+//!   again) is read on through the handle until the path names a file again;
 //! * a file that is not a regular file (a FIFO, a device, a directory) is refused (a FIFO would block
 //!   the worker); a missing file is the class `file` for the run, not an error for the agent;
 //! * text that is not UTF-8 is read with replacement characters.
@@ -30,6 +33,7 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use super::file_identity::{self, Identity, Native, Verdict};
 use super::regex_metric::{RegexMetric, LOG_SLOW_AFTER, LOG_STRIKES};
 use super::{Source, SourceError};
 use crate::adapters::declarative::binding::Plan;
@@ -53,8 +57,8 @@ struct Totals {
 #[derive(Default)]
 struct Tail {
     file: Option<File>,
-    #[cfg(unix)]
-    inode: u64,
+    /// Who the file held open is (the inode on Unix; see `file_identity.rs`).
+    held: Identity,
     /// A first run has been made (the file was tried, whatever came of it).
     attempted: bool,
     carry: Vec<u8>,
@@ -214,37 +218,9 @@ impl LogSource {
     }
 }
 
-#[cfg(unix)]
-fn open_regular(path: &str) -> Result<(File, u64), SourceError> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    // O_NONBLOCK: opening a FIFO that has no writer would block the worker; the type is checked
-    // on the open file, so that a swap between a check and the open changes nothing
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| SourceError("file"))?;
-    let meta = file.metadata().map_err(|_| SourceError("file"))?;
-    if !meta.is_file() {
-        return Err(SourceError("file"));
-    }
-    Ok((file, meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn open_regular(path: &str) -> Result<(File, u64), SourceError> {
-    let file = File::open(path).map_err(|_| SourceError("file"))?;
-    let meta = file.metadata().map_err(|_| SourceError("file"))?;
-    if !meta.is_file() {
-        return Err(SourceError("file"));
-    }
-    Ok((file, 0))
-}
-
-#[cfg(unix)]
-fn path_inode(path: &str) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| m.ino())
+/// Open the log for the tail: a regular file only; any failure is the class `file`.
+fn open_regular(path: &str) -> Result<(File, Identity), SourceError> {
+    file_identity::open_regular(path).map_err(|_| SourceError("file"))
 }
 
 impl Source for LogSource {
@@ -256,11 +232,8 @@ impl Source for LogSource {
         // (it was missing at the start) is new, and is read from its beginning
         let first_attempt = !std::mem::replace(&mut tail.attempted, true);
         if tail.file.is_none() {
-            let (mut file, _inode) = open_regular(&self.path)?;
-            #[cfg(unix)]
-            {
-                tail.inode = _inode;
-            }
+            let (mut file, held) = open_regular(&self.path)?;
+            tail.held = held;
             if first_attempt && !self.from_start {
                 use std::io::Seek;
                 file.seek(std::io::SeekFrom::End(0))
@@ -269,20 +242,23 @@ impl Source for LogSource {
             tail.file = Some(file);
             tail.last_run = Some(started);
         } else {
-            #[cfg(unix)]
-            {
-                if path_inode(&self.path).is_some_and(|now| now != tail.inode) {
-                    // rotated by rename: finish the old file, then start the new one from its beginning
-                    if let Some(old) = tail.file.take() {
-                        let (_old, read) = self.drain_file(tail, old, budget);
-                        budget = budget.saturating_sub(read);
-                    }
-                    tail.carry.clear();
-                    tail.skipping = false;
-                    let (file, inode) = open_regular(&self.path)?;
-                    tail.inode = inode;
-                    tail.file = Some(file);
+            let verdict = match tail.file.as_ref() {
+                Some(file) => file_identity::check(&Native, file, &mut tail.held, &self.path),
+                None => Verdict::Keep,
+            };
+            if verdict == Verdict::Replaced {
+                // rotated by rename (or deleted under the handle): finish the old file, let it go (a
+                // deleted file on Windows is only gone when its last handle closes), then start the new
+                // one from its beginning
+                if let Some(old) = tail.file.take() {
+                    let (_old, read) = self.drain_file(tail, old, budget);
+                    budget = budget.saturating_sub(read);
                 }
+                tail.carry.clear();
+                tail.skipping = false;
+                let (file, held) = open_regular(&self.path)?;
+                tail.held = held;
+                tail.file = Some(file);
             }
             // truncated in place: start again from the beginning
             if let Some(file) = tail.file.as_mut() {
