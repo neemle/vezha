@@ -31,7 +31,8 @@
 use std::fs::File;
 use std::io;
 
-/// How many bytes of the head of a file the fingerprint holds.
+/// How many bytes of the head of a file the fingerprint holds (only Windows reads one; the tests name it).
+#[cfg(any(windows, test))]
 pub const HEAD_BYTES: usize = 64;
 
 /// What is known of a file.

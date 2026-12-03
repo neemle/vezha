@@ -60,13 +60,12 @@ fn a_receive_is_sorted_into_a_datagram_an_oversize_a_reset_an_idle_or_a_failure(
 fn the_windows_codes_are_the_winsock_numbers() {
     assert_eq!(WSAEMSGSIZE, 10040);
     assert_eq!(WSAECONNRESET, 10054);
-    assert!(
-        RECV_BUFFER > 65_507,
-        "the largest UDP payload over IPv4 fits"
-    );
-    assert!(RECV_BUFFER >= MAX_DATAGRAM);
     assert_eq!(MAX_DATAGRAM, 8192, "the size policy of the format");
 }
+
+// the largest UDP payload over IPv4 (65,507 bytes) fits the buffer, and the buffer holds the policy size
+const _: () = assert!(RECV_BUFFER > 65_507);
+const _: () = assert!(RECV_BUFFER >= MAX_DATAGRAM);
 
 /// What `serve` did with a script of receive results; the script ends by raising the stop flag.
 struct Served {
