@@ -44,6 +44,14 @@ impl ClusterDirectory for FailingClusters {
     async fn owner(&self, _cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
         Err(self.error.clone())
     }
+
+    // (PG2c-2: the directory's second method fails the same way)
+    async fn server_owner(
+        &self,
+        _server: Uuid,
+    ) -> Result<Option<vezha_application::ServerOwner>, RepoError> {
+        Err(self.error.clone())
+    }
 }
 
 /// The real repository with ONE method failing with `error`.

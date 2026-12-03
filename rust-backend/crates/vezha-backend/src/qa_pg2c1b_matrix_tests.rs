@@ -142,6 +142,24 @@ impl ClusterAccess for Port {
         }
         Ok(self.facts().server)
     }
+    // (PG2c-2: the facts of the licence gates are not in this matrix's scenarios: they are answered, and failed by name, in
+    // `pg2c2_read_failure_tests`)
+    async fn server_paused(&self, _server: Uuid) -> Result<Option<bool>, RepoError> {
+        Ok(Some(false))
+    }
+    async fn server_licences(
+        &self,
+        _server: Uuid,
+    ) -> Result<Option<vezha_domain::policy::LicenceFacts>, RepoError> {
+        Ok(None)
+    }
+    async fn licence_of_server_owner(
+        &self,
+        _server: Uuid,
+        _licence: Uuid,
+    ) -> Result<Option<bool>, RepoError> {
+        Ok(None)
+    }
 }
 
 #[tonic::async_trait]
@@ -151,6 +169,12 @@ impl ClusterDirectory for Port {
             return Err(err);
         }
         Ok(self.facts().owner.as_ref().map(|o| o.id))
+    }
+    async fn server_owner(
+        &self,
+        _server: Uuid,
+    ) -> Result<Option<vezha_application::ServerOwner>, RepoError> {
+        Ok(None)
     }
 }
 
@@ -445,7 +469,7 @@ fn failures() -> Vec<(&'static str, RepoError, bool)> {
         ("LockNotAvailable", RepoError::LockNotAvailable, true),
         ("Retryable", RepoError::Retryable, true),
         ("Timeout", RepoError::Timeout, false),
-        ("ConnectionLost", RepoError::ConnectionLost, false),
+        ("ConnectionLost", RepoError::ConnectionLost, true),
         ("Internal", RepoError::Internal(SECRET.into()), false),
         (
             "NotNull",
@@ -662,11 +686,36 @@ async fn qa_a_panic_in_a_gate_read_is_never_a_decision() {
             tick(self);
             Ok(Some(CLUSTER))
         }
+        async fn server_paused(&self, _s: Uuid) -> Result<Option<bool>, RepoError> {
+            tick(self);
+            Ok(Some(false))
+        }
+        async fn server_licences(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<vezha_domain::policy::LicenceFacts>, RepoError> {
+            tick(self);
+            Ok(None)
+        }
+        async fn licence_of_server_owner(
+            &self,
+            _s: Uuid,
+            _l: Uuid,
+        ) -> Result<Option<bool>, RepoError> {
+            tick(self);
+            Ok(None)
+        }
     }
     #[tonic::async_trait]
     impl ClusterDirectory for Panicking {
         async fn owner(&self, _c: Uuid) -> Result<Option<Uuid>, RepoError> {
             Ok(Some(OWNER))
+        }
+        async fn server_owner(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<vezha_application::ServerOwner>, RepoError> {
+            Ok(None)
         }
     }
     let auth = AuthContext {

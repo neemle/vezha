@@ -10,6 +10,9 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 use vezha_domain::access::OwnerState;
+use vezha_domain::datetime::{self, Day};
+use vezha_domain::licence_resolver::Assignment;
+use vezha_domain::policy::LicenceFacts;
 
 use super::contract_clusters::ClusterFixture;
 use super::exec::join_all;
@@ -44,6 +47,64 @@ pub trait AccessFixture: ClusterFixture {
 
     /// Deletes `server`.
     async fn remove_server(&self, server: Uuid);
+
+    /// Sets the platform pause of `server` (`servers.platform_paused`).
+    async fn pause_server(&self, server: Uuid, paused: bool);
+
+    /// The date the licence statement judges by: the database's own today (`CURRENT_DATE`), read now.
+    async fn today(&self) -> Day;
+
+    /// Makes a licence of `customer` (a user) with the facts of `spec`; returns its id.
+    async fn licence(&self, customer: Uuid, spec: &LicenceSpec) -> Uuid;
+
+    /// Rewrites the facts of `licence` (its customer stays).
+    async fn change_licence(&self, licence: Uuid, spec: &LicenceSpec);
+
+    /// Assigns `licence` to `server`, active from `activates_at`; returns the assignment's id. Two assignments made one after the
+    /// other are made in that order (the second has the later creation instant).
+    async fn assign(&self, server: Uuid, licence: Uuid, activates_at: Day) -> Uuid;
+
+    /// Marks the assignment deactivated (as of today).
+    async fn deactivate(&self, assignment: Uuid);
+
+    /// Deletes the licence row (the assignments of it go with it).
+    async fn remove_licence(&self, licence: Uuid);
+}
+
+/// The facts of a licence a fixture writes (`licenses`: the level text as it is stored, the first and last valid day, the active flag,
+/// and whether the paused and deleted marks are set).
+#[derive(Clone, Debug)]
+pub struct LicenceSpec {
+    /// `licenses.level`, free text.
+    pub level: String,
+    /// `licenses.start_date`.
+    pub start: Day,
+    /// `licenses.end_date`, the last valid day.
+    pub end: Day,
+    /// `licenses.is_active`.
+    pub is_active: bool,
+    /// `licenses.paused_at IS NOT NULL`.
+    pub paused: bool,
+    /// `licenses.deleted_at IS NOT NULL`.
+    pub deleted: bool,
+}
+
+impl LicenceSpec {
+    /// An active, unpaused, undeleted licence of `level` valid from `start` to `end`.
+    pub fn new(level: &str, start: Day, end: Day) -> Self {
+        Self {
+            level: level.to_string(),
+            start,
+            end,
+            is_active: true,
+            paused: false,
+            deleted: false,
+        }
+    }
+}
+
+fn day(text: &str) -> Day {
+    datetime::parse_day(text).unwrap_or_else(|| panic!("{text} is a day"))
 }
 
 async fn server_of(port: &dyn ClusterAccess, server: Uuid) -> Option<Uuid> {
@@ -77,7 +138,8 @@ async fn standing_of(port: &dyn ClusterAccess, cluster: Uuid) -> OwnerState {
         .state
 }
 
-/// The cluster access port: the owner and its standing, the member rows, the legacy grants (absent and present), and a crowd.
+/// The cluster access port: the owner and its standing, the member rows, the legacy grants (absent and present), the servers (their
+/// cluster, their pause, their licences, the licence of their owner) and a crowd.
 pub async fn port_contract_cluster_access(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
     owners(port, fx).await;
     standings(port, fx).await;
@@ -85,7 +147,330 @@ pub async fn port_contract_cluster_access(port: &dyn ClusterAccess, fx: &dyn Acc
     removal(port, fx).await;
     grants(port, fx).await;
     servers(port, fx).await;
+    pauses(port, fx).await;
+    licences(port, fx).await;
+    licence_owners(port, fx).await;
     crowd(port, fx).await;
+}
+
+async fn paused_of(port: &dyn ClusterAccess, server: Uuid) -> Option<bool> {
+    port.server_paused(server)
+        .await
+        .unwrap_or_else(|e| panic!("cluster access: server_paused failed: {e}"))
+}
+
+async fn licences_of(port: &dyn ClusterAccess, server: Uuid) -> Option<LicenceFacts> {
+    port.server_licences(server)
+        .await
+        .unwrap_or_else(|e| panic!("cluster access: server_licences failed: {e}"))
+}
+
+async fn licence_owned(port: &dyn ClusterAccess, server: Uuid, licence: Uuid) -> Option<bool> {
+    port.licence_of_server_owner(server, licence)
+        .await
+        .unwrap_or_else(|e| panic!("cluster access: licence_of_server_owner failed: {e}"))
+}
+
+/// The platform pause of a server (PG2c-2): the flag as it is now, per server, a change seen at once, nothing for an id that is no
+/// server.
+async fn pauses(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
+    let owner = fx.user().await;
+    let cluster = fx.cluster(owner).await;
+    let (a, b) = (fx.server(cluster).await, fx.server(cluster).await);
+    for server in [a, b] {
+        assert_eq!(
+            paused_of(port, server).await,
+            Some(false),
+            "cluster access: a new server is not paused"
+        );
+    }
+    fx.pause_server(a, true).await;
+    assert_eq!(
+        paused_of(port, a).await,
+        Some(true),
+        "cluster access: a paused server is read as paused at once"
+    );
+    assert_eq!(
+        paused_of(port, b).await,
+        Some(false),
+        "cluster access: the pause is the server's own"
+    );
+    fx.pause_server(a, false).await;
+    assert_eq!(
+        paused_of(port, a).await,
+        Some(false),
+        "cluster access: and unpaused again: nothing is remembered"
+    );
+    for not_a_server in [fx.id().await, Uuid::nil(), cluster, owner] {
+        assert_eq!(
+            paused_of(port, not_a_server).await,
+            None,
+            "cluster access: an id that is no server has no pause (the gate answers it as an unknown server, not as 'not paused')"
+        );
+    }
+    fx.pause_server(b, true).await;
+    fx.remove_server(b).await;
+    assert_eq!(
+        paused_of(port, b).await,
+        None,
+        "cluster access: a deleted server has no pause"
+    );
+}
+
+/// The licence assignments of a server (PG2c-2): what the statement of `load_licence_facts` returns, fact for fact, in the order it
+/// returns them, judging nothing.
+async fn licences(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
+    let owner = fx.user().await;
+    let cluster = fx.cluster(owner).await;
+    let (a, b) = (fx.server(cluster).await, fx.server(cluster).await);
+    assert_eq!(
+        licences_of(port, a).await,
+        None,
+        "cluster access: a server with no assignment holds no licence facts"
+    );
+    for not_a_server in [fx.id().await, Uuid::nil(), cluster] {
+        assert_eq!(
+            licences_of(port, not_a_server).await,
+            None,
+            "cluster access: an id that is no server holds none either"
+        );
+    }
+    let (start, end) = (day("2020-01-01"), day("2099-12-31"));
+    let total = fx
+        .licence(owner, &LicenceSpec::new("Total", start, end))
+        .await;
+    let first = fx.assign(a, total, day("2020-02-01")).await;
+    let facts = licences_of(port, a)
+        .await
+        .expect("cluster access: an assigned server has facts");
+    assert_eq!(
+        facts.judged_on,
+        fx.today().await,
+        "cluster access: the licence is judged by the DATABASE's today, which travels in the facts"
+    );
+    assert_eq!(
+        facts.assignments,
+        vec![Assignment {
+            level: "Total".into(),
+            start_date: start,
+            end_date: end,
+            is_active: true,
+            paused: false,
+            deleted: false,
+            activates_at: day("2020-02-01"),
+            deactivated: false,
+        }],
+        "cluster access: the facts of the one assignment, as stored"
+    );
+    assert_eq!(
+        licences_of(port, b).await,
+        None,
+        "cluster access: the assignments are the server's own"
+    );
+    // each mark of the licence and of the assignment is its own fact (nothing is judged: a paused licence is still read)
+    let marks = [
+        (
+            LicenceSpec {
+                paused: true,
+                ..LicenceSpec::new("Total", start, end)
+            },
+            "paused",
+        ),
+        (
+            LicenceSpec {
+                deleted: true,
+                ..LicenceSpec::new("Total", start, end)
+            },
+            "deleted",
+        ),
+        (
+            LicenceSpec {
+                is_active: false,
+                ..LicenceSpec::new("Total", start, end)
+            },
+            "cancelled",
+        ),
+        (
+            LicenceSpec::new("Level720", day("2021-03-04"), day("2022-05-06")),
+            "level and dates",
+        ),
+        // the level is TEXT as stored: an unknown level and odd spellings come back unfolded (the domain decides what they mean)
+        (LicenceSpec::new("level720 ", start, end), "odd level"),
+        (LicenceSpec::new("", start, end), "empty level"),
+    ];
+    for (spec, what) in marks {
+        fx.change_licence(total, &spec).await;
+        let read = licences_of(port, a).await.expect("facts");
+        assert_eq!(
+            read.assignments,
+            vec![Assignment {
+                level: spec.level.clone(),
+                start_date: spec.start,
+                end_date: spec.end,
+                is_active: spec.is_active,
+                paused: spec.paused,
+                deleted: spec.deleted,
+                activates_at: day("2020-02-01"),
+                deactivated: false,
+            }],
+            "cluster access: a licence that is {what} is read with that fact, at once"
+        );
+    }
+    fx.change_licence(total, &LicenceSpec::new("Total", start, end))
+        .await;
+    fx.deactivate(first).await;
+    let read = licences_of(port, a).await.expect("facts");
+    assert!(
+        read.assignments.len() == 1 && read.assignments[0].deactivated,
+        "cluster access: a deactivated assignment is read as deactivated (and still read)"
+    );
+    // (QA of PG2c-2: the last licence of a server that is removed leaves the server with NO assignment, that is no facts at all, never
+    // empty facts: a double that kept the assignments of a removed licence and left them out of the facts survived every other line)
+    let c = fx.server(cluster).await;
+    let only = fx
+        .licence(owner, &LicenceSpec::new("Level360", start, end))
+        .await;
+    fx.assign(c, only, day("2020-01-01")).await;
+    assert!(
+        licences_of(port, c).await.is_some(),
+        "cluster access: a server with an assignment holds facts"
+    );
+    fx.remove_licence(only).await;
+    assert_eq!(
+        licences_of(port, c).await,
+        None,
+        "cluster access: when every licence of a server is removed it holds no facts, not empty facts"
+    );
+    // the order: newest activation first, then the later creation first (the statement's ORDER BY)
+    let (l360, l720) = (
+        fx.licence(owner, &LicenceSpec::new("Level360", start, end))
+            .await,
+        fx.licence(owner, &LicenceSpec::new("Level720", start, end))
+            .await,
+    );
+    fx.assign(b, total, day("2020-01-01")).await;
+    fx.assign(b, l360, day("2020-03-01")).await;
+    fx.assign(b, l720, day("2020-02-01")).await;
+    fx.assign(b, l360, day("2020-02-01")).await;
+    let levels: Vec<(String, Day)> = licences_of(port, b)
+        .await
+        .expect("facts")
+        .assignments
+        .into_iter()
+        .map(|a| (a.level, a.activates_at))
+        .collect();
+    assert_eq!(
+        levels,
+        vec![
+            ("Level360".to_string(), day("2020-03-01")),
+            ("Level360".to_string(), day("2020-02-01")),
+            ("Level720".to_string(), day("2020-02-01")),
+            ("Total".to_string(), day("2020-01-01")),
+        ],
+        "cluster access: newest activation first; for the same activation the assignment made LATER first"
+    );
+    // a licence that is removed takes its assignments, and nothing else of the server
+    fx.remove_licence(l720).await;
+    let levels: Vec<String> = licences_of(port, b)
+        .await
+        .expect("facts")
+        .assignments
+        .into_iter()
+        .map(|a| a.level)
+        .collect();
+    assert_eq!(
+        levels,
+        vec!["Level360", "Level360", "Total"],
+        "cluster access: the assignments go with their licence"
+    );
+    fx.remove_server(a).await;
+    assert_eq!(
+        licences_of(port, a).await,
+        None,
+        "cluster access: the assignments go with their server"
+    );
+}
+
+/// The licence of the owner of a server (PG2c-2): the licence's customer against the CURRENT maker of the server's cluster.
+async fn licence_owners(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
+    let (owner, other) = (fx.user().await, fx.user().await);
+    let (cluster, elsewhere) = (fx.cluster(owner).await, fx.cluster(other).await);
+    let (server, far) = (fx.server(cluster).await, fx.server(elsewhere).await);
+    let (start, end) = (day("2020-01-01"), day("2099-12-31"));
+    let mine = fx
+        .licence(owner, &LicenceSpec::new("Total", start, end))
+        .await;
+    let theirs = fx
+        .licence(other, &LicenceSpec::new("Total", start, end))
+        .await;
+    assert_eq!(
+        licence_owned(port, server, mine).await,
+        Some(true),
+        "cluster access: the licence of the maker of the server's cluster is the owner's"
+    );
+    assert_eq!(
+        licence_owned(port, server, theirs).await,
+        Some(false),
+        "cluster access: another customer's licence is not (a licence is read, and it is someone else's)"
+    );
+    assert_eq!(
+        licence_owned(port, far, theirs).await,
+        Some(true),
+        "cluster access: the comparison is with the cluster of THAT server"
+    );
+    assert_eq!(
+        licence_owned(port, far, mine).await,
+        Some(false),
+        "cluster access: and the licence of the first maker is not the second's"
+    );
+    for (server_id, licence_id, what) in [
+        (server, fx.id().await, "a licence that is not there"),
+        (fx.id().await, mine, "a server that is not there"),
+        (server, Uuid::nil(), "the nil licence"),
+        (Uuid::nil(), mine, "the nil server"),
+        (mine, server, "the ids swapped"),
+        (cluster, mine, "the id of a cluster for a server"),
+    ] {
+        assert_eq!(
+            licence_owned(port, server_id, licence_id).await,
+            None,
+            "cluster access: {what}: nothing to compare, which is not 'not the owner's'"
+        );
+    }
+    // a deleted licence still has its customer (the statement never read the mark: the assignment's own statement refuses it)
+    fx.change_licence(
+        mine,
+        &LicenceSpec {
+            deleted: true,
+            ..LicenceSpec::new("Total", start, end)
+        },
+    )
+    .await;
+    assert_eq!(
+        licence_owned(port, server, mine).await,
+        Some(true),
+        "cluster access: the ownership is the customer's, whatever the marks of the licence say"
+    );
+    // a cluster that changes hands is seen at once, in both directions
+    fx.change_owner(cluster, other).await;
+    assert_eq!(
+        licence_owned(port, server, mine).await,
+        Some(false),
+        "cluster access: the cluster changed hands: the old maker's licence is no longer the owner's"
+    );
+    assert_eq!(
+        licence_owned(port, server, theirs).await,
+        Some(true),
+        "cluster access: and the new maker's is"
+    );
+    fx.change_owner(cluster, owner).await;
+    assert_eq!(licence_owned(port, server, mine).await, Some(true));
+    fx.remove_licence(mine).await;
+    assert_eq!(
+        licence_owned(port, server, mine).await,
+        None,
+        "cluster access: a licence that is deleted is not there"
+    );
 }
 
 /// The cluster of a server (PG2c-1): the row as it is now, per server, a move seen at once, a deleted server and a server of a deleted

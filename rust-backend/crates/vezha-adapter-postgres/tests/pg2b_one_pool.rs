@@ -200,11 +200,12 @@ fn a_port_method_takes_one_connection_and_the_helpers_on_a_connection_never_ask_
             }
         }
     }
-    // the four of the access port, the one of the directory and the four of the favourites (create, delete, list and the one that
-    // reads the row): a method that is added is a method whose shape is checked, so the count is pinned too
+    // the seven of the access port (PG2c-2 added the pause, the licence facts and the licence of the server's owner), the two of the
+    // directory (PG2c-2 added the server's owner) and the four of the favourites (create, delete, list and the one that reads the
+    // row): a method that is added is a method whose shape is checked, so the count is pinned too
     assert!(
-        port_methods >= 9,
-        "{port_methods} port methods scanned (the repositories have at least 9)"
+        port_methods >= 13,
+        "{port_methods} port methods scanned (the repositories have at least 13)"
     );
-    assert!(helpers >= 8, "{helpers} helpers scanned");
+    assert!(helpers >= 12, "{helpers} helpers scanned");
 }

@@ -55,7 +55,7 @@ pub use channels::{
 };
 pub use clock::Clock;
 pub use cluster_access::{ClusterAccess, ClusterOwner};
-pub use clusters::ClusterDirectory;
+pub use clusters::{ClusterDirectory, ServerOwner};
 pub use delivery_log::{DeliveryLog, DeliveryOrigin, DeliveryRecord, LogCursor, NewDelivery};
 pub use error::NotWired;
 pub use event_bus::{BusError, BusMessage, EventBus, Subscription};
@@ -120,6 +120,8 @@ mod identity_tests;
 mod mailer_tests;
 #[cfg(test)]
 mod notification_tests;
+#[cfg(test)]
+mod pg2c2_mutants_tests;
 #[cfg(test)]
 mod ports_tests;
 #[cfg(test)]

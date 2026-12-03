@@ -453,4 +453,92 @@ impl vezha_application::testing::AccessFixture for RealAccessFixture {
         self.run(format!("DELETE FROM servers WHERE id = '{server}'"))
             .await;
     }
+
+    async fn pause_server(&self, server: Uuid, paused: bool) {
+        self.run(format!(
+            "UPDATE servers SET platform_paused = {paused} WHERE id = '{server}'"
+        ))
+        .await;
+    }
+
+    async fn today(&self) -> vezha_domain::datetime::Day {
+        let mut conn = self.inner.inner.conn.lock().await;
+        let date: time::Date = diesel::select(diesel::dsl::today)
+            .get_result(&mut *conn)
+            .await
+            .expect("the database's date");
+        vezha_domain::datetime::Day::from_date(date).expect("a supported date")
+    }
+
+    async fn licence(
+        &self,
+        customer: Uuid,
+        spec: &vezha_application::testing::LicenceSpec,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        let (level, start, end) = (
+            spec.level.replace('\'', "''"),
+            vezha_domain::datetime::day_to_string(spec.start),
+            vezha_domain::datetime::day_to_string(spec.end),
+        );
+        let (active, paused, deleted) = (
+            spec.is_active,
+            if spec.paused { "NOW()" } else { "NULL" },
+            if spec.deleted { "NOW()" } else { "NULL" },
+        );
+        self.run(format!(
+            "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, end_date, created_by_user_id, is_active, \
+             paused_at, deleted_at) VALUES ('{id}', '{customer}', '{level}', '{start}', 1, '{end}', '{customer}', {active}, {paused}, {deleted})"
+        ))
+        .await;
+        id
+    }
+
+    async fn change_licence(&self, licence: Uuid, spec: &vezha_application::testing::LicenceSpec) {
+        let (level, start, end) = (
+            spec.level.replace('\'', "''"),
+            vezha_domain::datetime::day_to_string(spec.start),
+            vezha_domain::datetime::day_to_string(spec.end),
+        );
+        let (active, paused, deleted) = (
+            spec.is_active,
+            if spec.paused { "NOW()" } else { "NULL" },
+            if spec.deleted { "NOW()" } else { "NULL" },
+        );
+        self.run(format!(
+            "UPDATE licenses SET level = '{level}', start_date = '{start}', end_date = '{end}', is_active = {active}, \
+             paused_at = {paused}, deleted_at = {deleted} WHERE id = '{licence}'"
+        ))
+        .await;
+    }
+
+    async fn assign(
+        &self,
+        server: Uuid,
+        licence: Uuid,
+        activates_at: vezha_domain::datetime::Day,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        let at = vezha_domain::datetime::day_to_string(activates_at);
+        // the creation instant (the tie-break of the statement's order) is the database's `now()`: a later statement has a later one
+        // after any pause
+        tokio::time::sleep(Duration::from_millis(3)).await;
+        self.run(format!(
+            "INSERT INTO server_license_assignments (id, server_id, license_id, activates_at) VALUES ('{id}', '{server}', '{licence}', '{at}')"
+        ))
+        .await;
+        id
+    }
+
+    async fn deactivate(&self, assignment: Uuid) {
+        self.run(format!(
+            "UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE WHERE id = '{assignment}'"
+        ))
+        .await;
+    }
+
+    async fn remove_licence(&self, licence: Uuid) {
+        self.run(format!("DELETE FROM licenses WHERE id = '{licence}'"))
+            .await;
+    }
 }

@@ -132,7 +132,67 @@ async fn a_statement_that_fails_is_a_fixed_error_and_its_cause_goes_to_the_log_o
             (StatusCode::INTERNAL_SERVER_ERROR, 0x00FF_0002, what)
         );
     }
-    let gate = require_remote_session_allowed(&state, id)
+    // VEZHA-35 PG2c-2: the gate reads the pause and the licence through the access port (the directory pool), no longer on the in-tree
+    // pool whose every statement fails above; the failing statement is the port's (the same `Internal` class, whose text is the
+    // fault endpoint's own secret), and what the gate does with it is what it did: the fixed 503, the cause in the log only.
+    struct FailingPause;
+    #[tonic::async_trait]
+    impl vezha_application::ClusterAccess for FailingPause {
+        async fn owner(
+            &self,
+            _c: Uuid,
+        ) -> Result<Option<vezha_application::ClusterOwner>, vezha_application::RepoError> {
+            unreachable!("the remote-session gate does not read the owner")
+        }
+        async fn member_role(
+            &self,
+            _c: Uuid,
+            _u: Uuid,
+        ) -> Result<Option<String>, vezha_application::RepoError> {
+            unreachable!("the remote-session gate does not read a member row")
+        }
+        async fn holds_grant(
+            &self,
+            _c: Uuid,
+            _u: Uuid,
+        ) -> Result<bool, vezha_application::RepoError> {
+            unreachable!("the remote-session gate does not read a grant")
+        }
+        async fn server_cluster(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<Uuid>, vezha_application::RepoError> {
+            unreachable!("the remote-session gate does not read the cluster")
+        }
+        async fn server_paused(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<bool>, vezha_application::RepoError> {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000 fault-endpoint-secret".into(),
+            ))
+        }
+        async fn server_licences(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<vezha_domain::policy::LicenceFacts>, vezha_application::RepoError>
+        {
+            unreachable!("a failed pause read stops the gate")
+        }
+        async fn licence_of_server_owner(
+            &self,
+            _s: Uuid,
+            _l: Uuid,
+        ) -> Result<Option<bool>, vezha_application::RepoError> {
+            unreachable!("the remote-session gate does not read licence ownership")
+        }
+    }
+    let mut gate_state = (*state).clone();
+    gate_state.ports = std::sync::Arc::new(vezha_application::Ports {
+        cluster_access: std::sync::Arc::new(FailingPause),
+        ..(*gate_state.ports).clone()
+    });
+    let gate = require_remote_session_allowed(&gate_state, id)
         .await
         .unwrap_err();
     assert_eq!(

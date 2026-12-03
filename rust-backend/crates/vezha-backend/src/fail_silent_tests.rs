@@ -264,12 +264,51 @@ fn state_with(pool: PgPool, base: &AppState) -> AppState {
 /// missing. The body says nothing of the database.
 #[tokio::test]
 async fn a_license_level_that_cannot_be_read_answers_503_not_free() {
+    use vezha_application::{ClusterAccess, ClusterOwner, Ports, RepoError};
+    // VEZHA-35 PG2c-2: the gate reads the licence through the access port (the directory pool), not the in-tree pool this test used to
+    // put a faulty server behind; the failing lookup is now the port's failing statement (the same `Internal` class a statement that
+    // the server refuses is), and the pool that cannot connect is the unconnected app's own repositories. What it pins is unchanged.
+    struct FailingLicences;
+    #[tonic::async_trait]
+    impl ClusterAccess for FailingLicences {
+        async fn owner(&self, _c: Uuid) -> Result<Option<ClusterOwner>, RepoError> {
+            Err(RepoError::Internal("not read by this gate".into()))
+        }
+        async fn member_role(&self, _c: Uuid, _u: Uuid) -> Result<Option<String>, RepoError> {
+            Err(RepoError::Internal("not read by this gate".into()))
+        }
+        async fn holds_grant(&self, _c: Uuid, _u: Uuid) -> Result<bool, RepoError> {
+            Err(RepoError::Internal("not read by this gate".into()))
+        }
+        async fn server_cluster(&self, _s: Uuid) -> Result<Option<Uuid>, RepoError> {
+            Err(RepoError::Internal("not read by this gate".into()))
+        }
+        async fn server_paused(&self, _s: Uuid) -> Result<Option<bool>, RepoError> {
+            Err(RepoError::Internal("not read by this gate".into()))
+        }
+        async fn server_licences(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<vezha_domain::policy::LicenceFacts>, RepoError> {
+            Err(RepoError::Internal("sqlstate XX000".into()))
+        }
+        async fn licence_of_server_owner(
+            &self,
+            _s: Uuid,
+            _l: Uuid,
+        ) -> Result<Option<bool>, RepoError> {
+            Err(RepoError::Internal("not read by this gate".into()))
+        }
+    }
     let app = TestApp::unconnected().await;
     let server = Uuid::new_v4();
 
-    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
-    let pool = PgPool::new(fake.url(), "license-test").await.unwrap();
-    let state = state_with(pool, &app.state);
+    let mut failing = (*app.state).clone();
+    failing.ports = Arc::new(Ports {
+        cluster_access: Arc::new(FailingLicences),
+        ..(*failing.ports).clone()
+    });
+    let state = failing;
     let err = require_total_license(&state, server)
         .await
         .expect_err("a failing lookup must not pass, nor be Free");
@@ -286,10 +325,8 @@ async fn a_license_level_that_cannot_be_read_answers_503_not_free() {
         Some(&b"5"[..])
     );
 
-    let cut = FaultyPostgres::answering_every_query_with_an_error().await;
-    let pool = cut_pool(&cut).await;
-    let state = state_with(pool, &app.state);
-    let err = require_total_license(&state, server)
+    // no connection: the repositories of the unconnected app could not be dialled, which is the pool's own refusal
+    let err = require_total_license(&app.state, server)
         .await
         .expect_err("no connection");
     assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);

@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::cache::{CacheError, CacheStore, NonceClaim};
 use crate::cluster_access::{ClusterAccess, ClusterOwner};
-use crate::clusters::ClusterDirectory;
+use crate::clusters::{ClusterDirectory, ServerOwner};
 use crate::error::NotWired;
 use crate::event_bus::{BusError, EventBus, Subscription};
 use crate::favorites::{
@@ -33,6 +33,7 @@ use crate::identity::{
 use crate::mailer::{Mail, MailError, MailLimits, Mailer};
 use crate::repo::RepoError;
 use crate::subjects::{Subject, SubjectPattern};
+use vezha_domain::policy::LicenceFacts;
 
 /// Implements every port by failing it as "not wired".
 #[derive(Clone, Copy, Debug, Default)]
@@ -222,6 +223,10 @@ impl ClusterDirectory for Unwired {
     async fn owner(&self, _cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
         Err(RepoError::NotWired(nw("cluster_directory", "owner")))
     }
+
+    async fn server_owner(&self, _server: Uuid) -> Result<Option<ServerOwner>, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_directory", "server_owner")))
+    }
 }
 
 #[async_trait]
@@ -240,6 +245,25 @@ impl ClusterAccess for Unwired {
 
     async fn server_cluster(&self, _server: Uuid) -> Result<Option<Uuid>, RepoError> {
         Err(RepoError::NotWired(nw("cluster_access", "server_cluster")))
+    }
+
+    async fn server_paused(&self, _server: Uuid) -> Result<Option<bool>, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_access", "server_paused")))
+    }
+
+    async fn server_licences(&self, _server: Uuid) -> Result<Option<LicenceFacts>, RepoError> {
+        Err(RepoError::NotWired(nw("cluster_access", "server_licences")))
+    }
+
+    async fn licence_of_server_owner(
+        &self,
+        _server: Uuid,
+        _licence: Uuid,
+    ) -> Result<Option<bool>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "cluster_access",
+            "licence_of_server_owner",
+        )))
     }
 }
 

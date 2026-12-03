@@ -24,10 +24,13 @@ use diesel::pg::sql_state;
 use diesel::prelude::*;
 use diesel::result::Error as DieselError;
 use diesel_async::RunQueryDsl;
-use time::OffsetDateTime;
+use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 use vezha_application::{ClusterAccess, ClusterOwner, RepoError as PortError};
 use vezha_domain::access::OwnerState;
+use vezha_domain::datetime::Day;
+use vezha_domain::licence_resolver::Assignment;
+use vezha_domain::policy::LicenceFacts;
 
 use crate::call::{checkout, finish};
 use crate::error::RepoError;
@@ -46,17 +49,67 @@ mod legacy {
     }
 }
 
-mod servers_read {
+pub(crate) mod servers_read {
     diesel::table! {
-        /// The servers table, with the two columns the access repository reads: the server and the cluster it belongs to (PG2c-1).
-        /// The table IS in the baseline, with more columns than these (`schema.rs` declares only the tables whose every column a
-        /// repository uses, and compares them all with the baseline): the db test `access_contract` of this crate reads
-        /// `information_schema` and pins that these two exist with these types.
+        /// The servers table, with the three columns the access repository reads: the server, the cluster it belongs to (PG2c-1) and the
+        /// platform's pause (PG2c-2). The table IS in the baseline, with more columns than these (`schema.rs` declares only the
+        /// tables whose every column a repository uses, and compares them all with the baseline): the db test `access_contract` of
+        /// this crate reads `information_schema` and pins that these three exist with these types.
         servers (id) {
             id -> Uuid,
             cluster_id -> Uuid,
+            platform_paused -> Bool,
         }
     }
+}
+
+/// The licence tables, with the columns the licence reads of the access repository need (PG2c-2). Both are in the baseline with more
+/// columns (`BUSINESS_SCHEMA_SQL`: `licenses` has the customer, the duration, the cancel and pause texts and the creator; the
+/// assignments have nothing else): declared PRIVATELY like `servers_read`, pinned by `access_contract` against `information_schema`.
+mod licences_read {
+    diesel::table! {
+        /// A licence: the customer it was issued to, its level (free text), the first and last valid day, the active flag (a cancel
+        /// clears it) and the two marks.
+        licenses (id) {
+            id -> Uuid,
+            customer_id -> Uuid,
+            level -> Text,
+            start_date -> Date,
+            end_date -> Date,
+            paused_at -> Nullable<Timestamptz>,
+            is_active -> Bool,
+            deleted_at -> Nullable<Timestamptz>,
+        }
+    }
+
+    diesel::table! {
+        /// The assignment of a licence to a server: from the day it activates, until it is deactivated.
+        server_license_assignments (id) {
+            id -> Uuid,
+            server_id -> Uuid,
+            license_id -> Uuid,
+            activates_at -> Date,
+            deactivated_at -> Nullable<Date>,
+            created_at -> Timestamptz,
+        }
+    }
+}
+
+/// The joins of the private tables above and of `schema::clusters` (the `joinable!` and `allow_tables_to_appear_in_same_query!` macros
+/// name tables by identifier, so the tables are brought into scope here).
+mod joins {
+    use super::licences_read::{licenses, server_license_assignments};
+    use super::servers_read::servers;
+    use crate::schema::clusters;
+
+    diesel::joinable!(server_license_assignments -> licenses (license_id));
+    diesel::joinable!(servers -> clusters (cluster_id));
+    diesel::allow_tables_to_appear_in_same_query!(
+        licenses,
+        server_license_assignments,
+        servers,
+        clusters
+    );
 }
 
 /// The cluster access facts on Postgres.
@@ -98,6 +151,125 @@ impl ClusterAccess for PgClusterAccess {
         let result = cluster_of_server(&mut conn, server).await;
         finish(conn, result)
     }
+
+    async fn server_paused(&self, server: Uuid) -> Result<Option<bool>, PortError> {
+        let mut conn = checkout(&self.pool).await?;
+        let result = pause_of_server(&mut conn, server).await;
+        finish(conn, result)
+    }
+
+    async fn server_licences(&self, server: Uuid) -> Result<Option<LicenceFacts>, PortError> {
+        let mut conn = checkout(&self.pool).await?;
+        let result = licences_of_server(&mut conn, server).await;
+        finish(conn, result)
+    }
+
+    async fn licence_of_server_owner(
+        &self,
+        server: Uuid,
+        licence: Uuid,
+    ) -> Result<Option<bool>, PortError> {
+        let mut conn = checkout(&self.pool).await?;
+        let result = licence_owner_of_server(&mut conn, server, licence).await;
+        finish(conn, result)
+    }
+}
+
+/// `SELECT platform_paused FROM servers WHERE id = $1`: the flag of the row, `None` for no row. A NULL cannot occur (the column is NOT
+/// NULL); a driver failure is an error, never "not paused".
+async fn pause_of_server(conn: &mut Conn, server: Uuid) -> Result<Option<bool>, RepoError> {
+    use servers_read::servers;
+    Ok(servers::table
+        .find(server)
+        .select(servers::platform_paused)
+        .first::<bool>(conn)
+        .await
+        .optional()?)
+}
+
+/// What one row of the licence statement is: the database's today, the licence's level, first and last valid day, active flag,
+/// paused and deleted marks, and the assignment's activation day and deactivated mark.
+type LicenceRow = (Date, String, Date, Date, bool, bool, bool, Date, bool);
+
+/// The statement of `load_licence_facts` (`grpc_modes/policy.rs`), in the DSL: ALL the assignments of the server, newest activation first,
+/// then the assignment made later first, then by id, each with its licence, and the database's own `CURRENT_DATE` in every row (the
+/// date the licence is judged by is the database's: VEZHA-180). No row is no facts. A date the domain cannot hold (a year beyond its
+/// range) is an `Internal` failure, never a clamped date: a licence judged by a wrong day is a wrong gate.
+async fn licences_of_server(
+    conn: &mut Conn,
+    server: Uuid,
+) -> Result<Option<LicenceFacts>, RepoError> {
+    use licences_read::{licenses, server_license_assignments as assignments};
+    let rows: Vec<LicenceRow> = assignments::table
+        .inner_join(licenses::table)
+        .filter(assignments::server_id.eq(server))
+        .order((
+            assignments::activates_at.desc(),
+            assignments::created_at.desc(),
+            assignments::id.asc(),
+        ))
+        .select((
+            diesel::dsl::today,
+            licenses::level,
+            licenses::start_date,
+            licenses::end_date,
+            licenses::is_active,
+            licenses::paused_at.is_not_null(),
+            licenses::deleted_at.is_not_null(),
+            assignments::activates_at,
+            assignments::deactivated_at.is_not_null(),
+        ))
+        .load(conn)
+        .await?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let judged_on = day(first.0)?;
+    let assignments = rows
+        .into_iter()
+        .map(
+            |(_, level, start, end, is_active, paused, deleted, activates_at, deactivated)| {
+                Ok(Assignment {
+                    level,
+                    start_date: day(start)?,
+                    end_date: day(end)?,
+                    is_active,
+                    paused,
+                    deleted,
+                    activates_at: day(activates_at)?,
+                    deactivated,
+                })
+            },
+        )
+        .collect::<Result<Vec<_>, RepoError>>()?;
+    Ok(Some(LicenceFacts {
+        judged_on,
+        assignments,
+    }))
+}
+
+fn day(date: Date) -> Result<Day, RepoError> {
+    Day::from_date(date)
+        .ok_or_else(|| RepoError::Internal("a date outside the supported range".into()))
+}
+
+/// `SELECT l.customer_id = c.owner_id FROM licenses l JOIN servers s ON s.id = $2 JOIN clusters c ON c.id = s.cluster_id WHERE l.id = $1`.
+/// No row (the licence or the server is not there) is `None`.
+async fn licence_owner_of_server(
+    conn: &mut Conn,
+    server: Uuid,
+    licence: Uuid,
+) -> Result<Option<bool>, RepoError> {
+    use licences_read::licenses;
+    use servers_read::servers;
+    Ok(licenses::table
+        .inner_join(servers::table.on(servers::id.eq(server)))
+        .inner_join(clusters::table.on(clusters::id.eq(servers::cluster_id)))
+        .filter(licenses::id.eq(licence))
+        .select(licenses::customer_id.eq(clusters::owner_id))
+        .first::<bool>(conn)
+        .await
+        .optional()?)
 }
 
 async fn cluster_of_server(conn: &mut Conn, server: Uuid) -> Result<Option<Uuid>, RepoError> {

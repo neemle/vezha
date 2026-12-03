@@ -1,0 +1,322 @@
+//! VEZHA-35 PG2c-2 (PG2c-1b QA F-1), database tier: a STALLED DIRECTORY POOL HOLDS NO CONNECTION OF THE IN-TREE POOL.
+//!
+//! The directory pool (gates, owner reads) is made to stall the way the QA stalled it: it has ONE connection and the test holds it, so
+//! every gate read of a request waits (the repositories' acquire bound is 15 s here, longer than the test). For each family of routes,
+//! a crowd of `3 x` the in-tree pool's size requests of that family is started against the stall; then the in-tree pool is looked at
+//! (`PoolStats`: what a caller holds, who waits), and `/api/auth/me` (the sign-in read, which needs the in-tree pool) is timed.
+//!
+//! * **Before PG2c-2** (`6be09e6d`): the handler took its in-tree connection FIRST and then asked the gate, so the crowd held the whole
+//!   in-tree pool for as long as the gate waited: `in_use` = the pool's size, `/api/auth/me` queued behind them (0.21 s healthy ->
+//!   4.03 s stalled in the QA's run of the one family it measured).
+//! * **Now**: the gate is asked before the connection is taken (or in a block whose connection went back), so the in-tree pool is idle
+//!   while the directory pool is stalled and `/api/auth/me` is as fast as ever.
+//!
+//! The assertion is on the pool's own state (`in_use == 0` after the crowd has had time to reach its gate), which does not depend on the
+//! load of the host; the latency is printed beside it. The same file ran on the tree before the move: `PG2C2_STALL_REPORT_ONLY=1`
+//! prints the numbers without asserting (the numbers of TESTING.md `## VEZHA-35 PG2c-2`).
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
+
+use super::pg2c1b_gate_failures::rewire_production_with_acquire;
+use super::qa_pg2c1_bulk::SERIAL;
+use super::{Built, Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call};
+
+/// `(label, method, path, body, caller)`: one route per family of handlers that used to hold an in-tree connection across a gate.
+const FAMILIES: &[(&str, &str, &str, Option<&str>, Who)] = &[
+    (
+        "get server",
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "list servers",
+        "GET",
+        "/api/clusters/{cluster_id}/servers",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "update server",
+        "PUT",
+        "/api/clusters/{cluster_id}/servers/{server_id}",
+        Some(r#"{"name":"stall"}"#),
+        Who::ClusterAdmin,
+    ),
+    (
+        "pause server",
+        "PUT",
+        "/api/clusters/{cluster_id}/servers/{server_id}/pause",
+        Some(r#"{"platformPaused":false}"#),
+        Who::ClusterAdmin,
+    ),
+    (
+        "upgrade agent",
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/upgrade",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "licence assignments",
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "licence attach",
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/license-assignments",
+        Some(r#"{"licenseId":"{spare_license_id}"}"#),
+        Who::ClusterAdmin,
+    ),
+    (
+        "licence log",
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/license-log",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "metrics range",
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/metrics-range",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "historical metrics",
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/historical-metrics",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "cluster members",
+        "GET",
+        "/api/clusters/{cluster_id}/members",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "cluster stats",
+        "GET",
+        "/api/clusters/{cluster_id}/stats",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "cluster audit",
+        "GET",
+        "/api/clusters/{cluster_id}/audit",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "cluster update",
+        "PUT",
+        "/api/clusters/{cluster_id}",
+        Some(r#"{"name":"fixture-cluster"}"#),
+        Who::Owner,
+    ),
+    (
+        "invitations",
+        "GET",
+        "/api/clusters/{cluster_id}/invitations",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "join otp",
+        "POST",
+        "/api/clusters/{cluster_id}/servers/generate-otp",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "reconnect otp",
+        "POST",
+        "/api/clusters/{cluster_id}/servers/{server_id}/reconnect-otp",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "alert rules",
+        "GET",
+        "/api/clusters/{cluster_id}/alert-rules",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "alert rule create",
+        "POST",
+        "/api/clusters/{cluster_id}/alert-rules",
+        Some(
+            r#"{"clusterId":"{cluster_id}","metricKey":"load.1m","comparator":"Above","warnEnabled":true,"warnThreshold":0,"critEnabled":false}"#,
+        ),
+        Who::Manager,
+    ),
+    (
+        "alert groups",
+        "GET",
+        "/api/clusters/{cluster_id}/alert-rule-groups",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "alert group create",
+        "POST",
+        "/api/clusters/{cluster_id}/alert-rule-groups",
+        Some(r#"{"clusterId":"{cluster_id}","name":"stall","cooldownSeconds":120}"#),
+        Who::Manager,
+    ),
+    (
+        "incidents",
+        "GET",
+        "/api/clusters/{cluster_id}/incidents",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "incident",
+        "GET",
+        "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "incident events",
+        "GET",
+        "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/events",
+        None,
+        Who::Viewer,
+    ),
+    (
+        "incident metrics",
+        "GET",
+        "/api/clusters/{cluster_id}/incidents/{incident_id}/metrics",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "incident acknowledge",
+        "POST",
+        "/api/clusters/{cluster_id}/incidents/{cluster_incident_id}/acknowledge",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "forensic report (licence gate)",
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/web-stats/forensic-report/rep1",
+        None,
+        Who::ClusterAdmin,
+    ),
+    (
+        "integrity watches (licence gate)",
+        "GET",
+        "/api/clusters/{cluster_id}/servers/{server_id}/integrity/watches",
+        None,
+        Who::ClusterAdmin,
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_stalled_directory_pool_holds_no_connection_of_the_in_tree_pool_for_any_family_of_routes()
+{
+    assert_clean_environment();
+    let _serial = SERIAL.lock().await;
+    let report_only = std::env::var("PG2C2_STALL_REPORT_ONLY").is_ok_and(|v| v == "1");
+    let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    // QA: the directory pool's ACQUIRE bound is 30 s here, longer than the whole measurement. With the production bound of 2 s (what
+    // `rewire_production` gives) the handlers of the code BEFORE the move gave up their in-tree connections as their gate calls were
+    // refused, the pool drained inside the 8 s of the polling below and this test PASSED on `6be09e6d` (0 of 4 held in all 28 families):
+    // it could not see the regression it exists for.
+    let repositories = rewire_production_with_acquire(
+        &mut built,
+        1,
+        Duration::from_secs(15),
+        Some(Duration::from_secs(30)),
+    );
+    let built = Arc::new(built);
+    let in_tree_size = built.app.state.business_db.stats().max_size;
+    // warm the sign-in of every caller before the stall (the first request provisions the user through the in-tree pool)
+    for who in [Who::Viewer, Who::Manager, Who::ClusterAdmin, Who::Owner] {
+        call(&built, Some(who), "GET", "/api/auth/me", None).await;
+    }
+    let me = |built: Arc<Built>| async move {
+        let asked = Instant::now();
+        let r = call(&built, Some(Who::Viewer), "GET", "/api/auth/me", None).await;
+        (r.status, asked.elapsed())
+    };
+    let (status, healthy) = me(built.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut holding: Vec<String> = Vec::new();
+    let mut rows = Vec::new();
+    for &(label, method, path, body, who) in FAMILIES {
+        let held = repositories
+            .pool()
+            .get()
+            .await
+            .expect("the only connection of the directory pool");
+        let mut waiting = Vec::new();
+        for _ in 0..(in_tree_size * 3) {
+            let built = built.clone();
+            waiting.push(tokio::spawn(async move {
+                let asked = Instant::now();
+                let r = call(&built, Some(who), method, path, body).await;
+                (r.status, asked.elapsed())
+            }));
+        }
+        // the crowd reaches its gate (or, before the move, its connection and then its gate). The in-tree pool is read until it is
+        // idle, for at most 8 s: the sign-in reads of the crowd take an in-tree connection for a moment each (on a slow host the
+        // last of them may still be running at 700 ms), and what the test pins is that the pool is idle WHILE the stall lasts; the
+        // code before the move never gets there (its handlers hold their connections until the stall ends), so the loop is
+        // bounded and the last reading is the verdict. (The numbers of TESTING.md for the code before the move were taken with a
+        // fixed wait of 700 ms and the same reading.)
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let mut stats = built.app.state.business_db.stats();
+        let polled = Instant::now();
+        while stats.in_use != 0 && polled.elapsed() < Duration::from_secs(8) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stats = built.app.state.business_db.stats();
+        }
+        let (status, stalled) = me(built.clone()).await;
+        let mut statuses = std::collections::BTreeMap::<u16, usize>::new();
+        drop(held);
+        for task in waiting {
+            let (s, _took) = task.await.expect("a request");
+            *statuses.entry(s.as_u16()).or_default() += 1;
+        }
+        eprintln!(
+            "pg2c2 stall | {label:<32} | in-tree pool {} of {} held, {} waiting | /api/auth/me healthy {healthy:?}, stalled {stalled:?} ({status}) | the crowd: {statuses:?}",
+            stats.in_use, stats.max_size, stats.waiters
+        );
+        rows.push((label, stats.in_use, stalled));
+        if stats.in_use != 0 {
+            holding.push(format!(
+                "{label}: {} of {} held",
+                stats.in_use, stats.max_size
+            ));
+        }
+        // let the repositories' pool settle between families
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "pg2c2 stall | {} families, in-tree pool {in_tree_size}; families that still hold an in-tree connection while the directory pool is stalled: {}",
+        rows.len(),
+        holding.len()
+    );
+    if !report_only {
+        assert!(
+            holding.is_empty(),
+            "handlers that hold a connection of the in-tree pool while they wait for the directory pool (PG2c-1b QA F-1): {holding:#?}"
+        );
+    }
+}

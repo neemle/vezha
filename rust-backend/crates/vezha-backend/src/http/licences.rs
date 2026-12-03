@@ -385,6 +385,24 @@ pub(crate) async fn lock_license(
     Ok(())
 }
 
+/// The customer of a licence issued to `server_id`: the maker of the server's cluster (VEZHA-35 PG2c-2), through the cluster directory (the
+/// directory pool, one checkout) BEFORE the handler takes a connection of the in-tree pool. It was the one statement of the handler's own
+/// connection that named `servers JOIN clusters`. A server that is not there is the 404 it always was; a read that FAILS is the failure of
+/// the request (the pool's 503, the fixed 500 `0x00FF0002` "failed to load server"), never "no such server" and never a customer.
+pub(crate) async fn customer_of_server(
+    state: &AppState,
+    server_id: Uuid,
+) -> Result<Uuid, ApiError> {
+    Ok(state
+        .ports
+        .clusters
+        .server_owner(server_id)
+        .await
+        .map_err(|e| repo_read_api_error("failed to load server", e))?
+        .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?
+        .owner)
+}
+
 pub(crate) async fn issue_license_to_server(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -394,21 +412,7 @@ pub(crate) async fn issue_license_to_server(
     let auth = require_admin(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let server_meta = client
-        .query_opt(
-            "SELECT s.cluster_id, c.owner_id FROM servers s \
-             JOIN clusters c ON c.id = s.cluster_id WHERE s.id = $1",
-            &[&server_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to load server", e))?
-        .ok_or_else(|| ApiError::not_found(0x00080034, "server not found"))?;
-    let customer_id: Uuid = server_meta.get("owner_id");
+    let customer_id = customer_of_server(&state, server_id).await?;
 
     // every refusal comes before the first write (VEZHA-85); the level is one of the set the
     // create route accepts
@@ -433,6 +437,9 @@ pub(crate) async fn issue_license_to_server(
 
     let license_id = Uuid::new_v4();
     let assignment_id = Uuid::new_v4();
+    // VEZHA-33 D3: the pool's 503 without a business database (it was the 500 "DB required")
+    let pool = &state.business_db;
+    let mut _pool_guard = pool.get().await?;
     // VEZHA-33 S1 (D3, the owner-delegated decision): the statement runs in a transaction that
     // first takes the server's advisory lock, so two issues for one server on two pooled
     // connections serialise and the second one's statement (whose snapshot is taken AFTER the lock)
@@ -482,12 +489,15 @@ pub(crate) async fn list_server_license_assignments(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
+    // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1): it asks the directory pool, and no connection of the in-tree pool is held
+    // while it waits
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
+
     // VEZHA-33 D3: the pool's 503 without a business database (it was a 200 with an empty list)
     let pool = &state.business_db;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
 
     let rows = client
         .query(
@@ -596,15 +606,17 @@ pub(crate) async fn assign_license_to_server(
     let server_id = parse_uuid(&server_id)?;
     let license_id = parse_uuid(&payload.license_id)?;
 
+    // the two gates first (VEZHA-35 PG2c-2, PG2c-1b QA F-1): both ask the directory pool, and no connection of the in-tree pool is held
+    // while they wait
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
+    // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
+    require_license_of_cluster_owner_db(&state, server_id, license_id, &auth).await?;
+
     // VEZHA-33 D3: the pool's 503 without a business database (it was the 400 "license
     // assignments require database")
     let pool = &state.business_db;
 
     let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
-    // VEZHA-73: the denial happens BEFORE the current assignment is deactivated below.
-    require_license_of_cluster_owner_db(client, server_id, license_id, &auth).await?;
 
     // ONE statement (VEZHA-67): the licence's existence, the new assignment and the closing of
     // the current ones stand or fall together. No row at all means the licence does not exist
@@ -671,12 +683,14 @@ pub(crate) async fn get_server_license_log(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
+    // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
+
     // VEZHA-33 D3: the pool's 503 without a business database (it was a 200 with an empty list)
     let pool = &state.business_db;
 
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth).await?;
 
     // Check if daily_license_logs table exists
     if !table_exists(client, "daily_license_logs").await? {

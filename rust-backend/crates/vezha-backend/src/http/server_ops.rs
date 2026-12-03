@@ -906,16 +906,17 @@ pub(crate) async fn require_total_license_or_refuse(
     server_id: Uuid,
     refusal: &'static str,
 ) -> Result<(), ApiError> {
-    // A pool with no connection: no licence to read, so no enforcement is skipped either; the pool's
-    // 503.
-    let pool = &state.business_db;
-    let client_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*client_guard;
+    // VEZHA-35 PG2c-2: the licence facts are read through the access port (the directory pool: one checkout, no connection of the
+    // in-tree pool held while the gate waits). A pool with no connection: no licence to read, so no enforcement is skipped either;
+    // the pool's 503 (as it was when the in-tree pool refused the checkout).
     // VEZHA-34 D4: LOAD the facts here, DECIDE in `vezha_domain::licensing::decide_total_gate`.
     // "no active license" is Free; a lookup that FAILED is not (VEZHA-214): it answers the 503 of
     // the outage contract, not a 403 that tells a licensed user the license is missing
-    let lookup = match try_effective_license_level(client, server_id).await {
+    let lookup = match licence_level_through_port(state, server_id).await {
         Ok(level) => LicenceLookup::Level(level),
+        Err(vezha_application::RepoError::Unavailable(_)) => {
+            return Err(ApiError::pool_unavailable());
+        }
         Err(err) => {
             warn!(%server_id, error = %err, "license level lookup failed; answering 503");
             LicenceLookup::Unavailable
@@ -984,13 +985,13 @@ pub(crate) async fn upgrade_agent(
     let auth = require_user(&headers, &state).await?;
     let server_id = server_id;
 
+    // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1): no connection of the in-tree pool is held while it waits for the directory pool
+    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
     // Load server (need os + arch to pick the right binary).
     let server = {
         let pool = &state.business_db;
         let client_guard = pool.get().await?;
         let client: &tokio_postgres::Client = &*client_guard;
-        require_server_cluster_admin_db(&state, client, Some(&cluster_id), server_id, &auth)
-            .await?;
         let row_opt = client
             .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
             .await

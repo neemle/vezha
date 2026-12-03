@@ -471,6 +471,26 @@ impl ClusterAccess for Flawed {
             (_, found) => Ok(found),
         }
     }
+
+    // (PG2c-2: the three new facts are broken by `pg2c2_mutants_tests`, not here: this wrapper delegates them)
+    async fn server_paused(&self, server: Uuid) -> Result<Option<bool>, RepoError> {
+        self.inner.server_paused(server).await
+    }
+
+    async fn server_licences(
+        &self,
+        server: Uuid,
+    ) -> Result<Option<vezha_domain::policy::LicenceFacts>, RepoError> {
+        self.inner.server_licences(server).await
+    }
+
+    async fn licence_of_server_owner(
+        &self,
+        server: Uuid,
+        licence: Uuid,
+    ) -> Result<Option<bool>, RepoError> {
+        self.inner.licence_of_server_owner(server, licence).await
+    }
 }
 
 #[async_trait]
@@ -552,6 +572,39 @@ impl AccessFixture for Flawed {
     async fn remove_server(&self, server: Uuid) {
         self.servers_deleted.lock().unwrap().push(server);
         self.inner.remove_server(server);
+    }
+
+    async fn pause_server(&self, server: Uuid, paused: bool) {
+        self.inner.set_server_paused(server, paused);
+    }
+
+    async fn today(&self) -> vezha_domain::datetime::Day {
+        self.inner.today()
+    }
+
+    async fn licence(&self, customer: Uuid, spec: &crate::testing::LicenceSpec) -> Uuid {
+        self.inner.new_licence(customer, spec.clone())
+    }
+
+    async fn change_licence(&self, licence: Uuid, spec: &crate::testing::LicenceSpec) {
+        self.inner.set_licence(licence, spec.clone());
+    }
+
+    async fn assign(
+        &self,
+        server: Uuid,
+        licence: Uuid,
+        activates_at: vezha_domain::datetime::Day,
+    ) -> Uuid {
+        self.inner.assign_licence(server, licence, activates_at)
+    }
+
+    async fn deactivate(&self, assignment: Uuid) {
+        self.inner.deactivate_assignment(assignment);
+    }
+
+    async fn remove_licence(&self, licence: Uuid) {
+        self.inner.remove_licence(licence);
     }
 }
 

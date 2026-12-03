@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use diesel::prelude::*;
 use diesel_async::RunQueryDsl;
 use uuid::Uuid;
-use vezha_application::{ClusterDirectory, RepoError as PortError};
+use vezha_application::{ClusterDirectory, RepoError as PortError, ServerOwner};
 
 use crate::call::{checkout, finish};
 use crate::error::RepoError;
@@ -41,6 +41,27 @@ impl ClusterDirectory for PgClusterDirectory {
         let result = owner_of(&mut conn, cluster).await;
         finish(conn, result)
     }
+
+    async fn server_owner(&self, server: Uuid) -> Result<Option<ServerOwner>, PortError> {
+        let mut conn = checkout(&self.pool).await?;
+        let result = owner_of_server(&mut conn, server).await;
+        finish(conn, result)
+    }
+}
+
+/// `SELECT s.cluster_id, c.owner_id FROM servers s JOIN clusters c ON c.id = s.cluster_id WHERE s.id = $1` (PG2c-2): the one statement
+/// of the issue of a licence to a server, which took the customer from it. The foreign key gives every server its cluster row, so
+/// the join loses no server.
+async fn owner_of_server(conn: &mut Conn, server: Uuid) -> Result<Option<ServerOwner>, RepoError> {
+    use crate::access::servers_read::servers;
+    let found: Option<(Uuid, Uuid)> = servers::table
+        .inner_join(clusters::table)
+        .filter(servers::id.eq(server))
+        .select((servers::cluster_id, clusters::owner_id))
+        .first(conn)
+        .await
+        .optional()?;
+    Ok(found.map(|(cluster, owner)| ServerOwner { cluster, owner }))
 }
 
 async fn owner_of(conn: &mut Conn, cluster: Uuid) -> Result<Option<Uuid>, RepoError> {

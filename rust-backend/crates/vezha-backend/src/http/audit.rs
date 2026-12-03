@@ -19,27 +19,17 @@ pub(crate) async fn get_audit_by_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for audit", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00070001, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    // the cluster's maker and the gates first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the in-tree
+    // pool is held while they wait)
+    let owner_id = cluster_owner_for_route(&state, cluster_id, "failed to load cluster for audit")
+        .await?
+        .ok_or_else(|| ApiError::not_found(0x00070001, "cluster not found"))?;
 
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00070002, "cluster access denied"));
     }
-    let caller_rank = get_caller_cluster_role_db(&state, cluster.id, &auth)
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .unwrap_or(u8::MAX);
     if caller_rank > cluster_role_rank("Admin") {
@@ -63,6 +53,9 @@ pub(crate) async fn get_audit_by_cluster(
     let from = parse_optional_datetime(query.from.as_deref())?;
     let to = parse_optional_datetime(query.to.as_deref())?;
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     if !table_exists(client, "audit_log").await? {
         let response = AuditResponse {
             total: 0,

@@ -426,11 +426,29 @@ pub(crate) async fn lookup_server_cluster(
     Ok(cluster_id)
 }
 
+/// The maker of the cluster a route loads before its access check (VEZHA-35 PG2c-2): the one read the routes used to make as `SELECT id,
+/// owner_id, name, ... FROM clusters WHERE id = $1` on their own connection of the in-tree pool, through the cluster directory (the
+/// directory pool, one checkout) before they take a connection. `None` is a cluster that is not there (the route's own 404); a
+/// read that FAILS is the failure of the request ([`repo_read_api_error`]: the pool's 503 for its classes, the 500 `0x00FF0002` with
+/// the route's own `message` for any other), never "no such cluster".
+pub(crate) async fn cluster_owner_for_route(
+    state: &AppState,
+    cluster_id: Uuid,
+    message: &'static str,
+) -> Result<Option<Uuid>, ApiError> {
+    state
+        .ports
+        .clusters
+        .owner(cluster_id)
+        .await
+        .map_err(|err| repo_read_api_error(message, err))
+}
+
 /// A failed read of a server's cluster: the pool's 503 (with its `Retry-After`) for the classes the wire table of PG2a names (no
 /// connection, a lock, the server out of resources), and for any other failure the fixed 500 this lookup always answered
 /// (`0x00030023`, "database error"; the failure itself goes to the log through [`repo_api_error`]).
 fn server_lookup_failed(err: vezha_application::RepoError) -> ApiError {
-    let api = repo_api_error("failed to look up a server's cluster", err);
+    let api = repo_read_api_error("failed to look up a server's cluster", err);
     if api.status == StatusCode::INTERNAL_SERVER_ERROR {
         ApiError::internal(0x00030023, "database error")
     } else {
@@ -456,11 +474,16 @@ fn membership_read_failed(err: vezha_application::RepoError) -> ApiError {
             err,
             vezha_application::RepoError::LockNotAvailable
                 | vezha_application::RepoError::Retryable
+                // a connection cut under a READ is the retryable 503, not the fixed 500 (PG2c-2, PG2c-1b QA F-2)
+                | vezha_application::RepoError::ConnectionLost
         )
     {
-        return repo_api_error("cluster membership lookup failed", err);
+        return repo_read_api_error("cluster membership lookup failed", err);
     }
-    warn!(error = %err, "cluster membership lookup failed");
+    // one line per window with the count held back (PG2c-2, PG2c-1b QA F-5: it was one per failed request)
+    if let Some(held_back) = BUSY_LOG_GATE.due(Instant::now()) {
+        warn!(error = %err, held_back, "cluster membership lookup failed");
+    }
     ApiError::internal(ERR_MEMBERSHIP_LOOKUP_FAILED, "database error")
 }
 
@@ -521,7 +544,7 @@ pub(crate) async fn has_cluster_membership(
 fn access_read_failed(
     message: &'static str,
 ) -> impl FnOnce(vezha_application::RepoError) -> ApiError {
-    move |error| repo_api_error(message, error)
+    move |error| repo_read_api_error(message, error)
 }
 
 pub(crate) async fn has_cluster_access_db(
@@ -596,14 +619,14 @@ pub(crate) async fn get_member_role_db(
 /// answers like an unknown server (VEZHA-145), before the caller's role is looked at.
 pub(crate) async fn require_server_cluster_admin_db(
     state: &AppState,
-    _client: &tokio_postgres::Client,
     path_cluster: Option<&str>,
     server_id: Uuid,
     auth: &AuthContext,
 ) -> Result<Uuid, ApiError> {
     // VEZHA-35 PG2c-1: the server's cluster through the access port (it was `servers JOIN clusters` on the caller's connection, which
-    // read `owner_id` and never used it; the foreign key gives every server its cluster row). The connection the callers still pass
-    // is theirs for their own statements: this gate reads nothing on it any more (the 13 call sites are the next slices').
+    // read `owner_id` and never used it; the foreign key gives every server its cluster row). PG2c-2: the connection the callers used
+    // to pass (and that this gate never read on) is gone from the signature: a caller takes its own connection AFTER this gate, so no
+    // connection of the in-tree pool is held while the gate waits for the directory pool (PG2c-1b QA F-1).
     let cluster_id = state
         .ports
         .cluster_access
@@ -651,7 +674,7 @@ pub(crate) async fn require_server_cluster_admin_db(
 /// insert reads the licence's row, no row means the same 404 0x00080039 with
 /// nothing written, VEZHA-67).
 pub(crate) async fn require_license_of_cluster_owner_db(
-    client: &tokio_postgres::Client,
+    state: &AppState,
     server_id: Uuid,
     license_id: Uuid,
     auth: &AuthContext,
@@ -659,18 +682,17 @@ pub(crate) async fn require_license_of_cluster_owner_db(
     if auth.is_admin {
         return Ok(());
     }
-    let owned = client
-        .query_opt(
-            "SELECT l.customer_id = c.owner_id AS owned \
-             FROM licenses l \
-             JOIN servers s ON s.id = $2 \
-             JOIN clusters c ON c.id = s.cluster_id \
-             WHERE l.id = $1",
-            &[&license_id, &server_id],
-        )
+    // VEZHA-35 PG2c-2: the one comparison (the licence's customer against the maker of the server's cluster) is the access port's
+    // `licence_of_server_owner` (the directory pool, one checkout, no connection of the in-tree pool held): `None` is a licence or a
+    // server that is not there, which is not "the owner's" and answers the same 404 as someone else's licence; a read that FAILS is
+    // the failure of the request (the 503 of the pool's classes, the fixed 500 `0x00FF0002` for any other), never the 404 of a verdict
+    // and never an admission.
+    let owned = state
+        .ports
+        .cluster_access
+        .licence_of_server_owner(server_id, license_id)
         .await
-        .map_err(|e| db_error("failed to check license ownership", e))?
-        .map(|row| row.get::<_, bool>("owned"));
+        .map_err(access_read_failed("failed to check license ownership"))?;
     if owned != Some(true) {
         // A log line, not an audit_log row (VEZHA-226: a row per refusal would let a
         // probing user fill the audit table), through the helper of every role refusal. The
