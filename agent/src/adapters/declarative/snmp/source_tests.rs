@@ -435,6 +435,51 @@ fn a_run_sends_all_its_requests_from_one_socket() {
 }
 
 #[test]
+fn an_agent_that_answers_a_bulk_with_2500_bindings_is_not_believed() {
+    use super::message::VarBind;
+    let responder = Responder::new(demo_mib(), "demo-community");
+    let agent = FakeAgent::start(move |datagram, socket, src| {
+        let Some(req) = parse_request(datagram) else {
+            return;
+        };
+        let vbs: Vec<VarBind> = if req.tag == 0xA5 {
+            // 2,500 bindings under the first column, strictly increasing, for a question of 16
+            (1..=2500u32)
+                .map(|i| VarBind {
+                    name: oid(&format!("1.3.6.1.2.1.31.1.1.1.6.{i}")),
+                    value: Value::Counter64(u64::from(i)),
+                })
+                .collect()
+        } else {
+            responder.varbinds(&req)
+        };
+        let _ = socket.send_to(
+            &encode_response(b"demo-community", req.request_id, 0, 0, &vbs),
+            src,
+        );
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = community_file(dir.path(), "demo-community");
+    let binding =
+        binding_toml(agent.addr, &file, "timeout_secs = 1").replace("timeout_secs = 2\n", "");
+    let plan = try_plan("inst", DEMO, &binding).unwrap();
+    let source = SnmpSource::new(&plan).unwrap();
+    let mut em = Emitter::new("snmp_demo", "inst", 5000);
+    let t = Instant::now();
+    assert_eq!(source.run(&mut em, t), Err(SourceError("timeout")));
+    assert!(t.elapsed() < Duration::from_secs(5));
+    let rows: Vec<_> = em.into_points().iter().map(row).collect();
+    assert!(
+        rows.iter().any(|(k, _, _)| k.ends_with("uptime_s")),
+        "the scalars were read"
+    );
+    assert!(
+        rows.iter().all(|(k, _, _)| !k.contains("in_octets")),
+        "none of the 2,500 bindings was used"
+    );
+}
+
+#[test]
 fn a_run_over_its_varbind_cap_fails_with_limit_and_keeps_the_scalars() {
     let def = DEMO.replace("max_varbinds = 500", "max_varbinds = 6");
     let rig = Rig::new(&def, demo_mib());

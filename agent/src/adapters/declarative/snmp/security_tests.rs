@@ -330,7 +330,11 @@ fn the_run_deadline_cuts_a_wait_and_ends_the_sends() {
     let mut session = open(&agent, 400, &[1, 2, 3]).with_attempt(Duration::from_millis(3000));
     let t = Instant::now();
     assert_eq!(ask(&mut session), Err(SnmpError("timeout")));
-    assert!(t.elapsed() < Duration::from_millis(2000), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_millis(2000),
+        "{:?}",
+        t.elapsed()
+    );
     assert_eq!(session.stats.sent, 1);
     // two tries of 400 ms fit in 600 ms (the second is cut at 600): the third is never sent
     let mut session = open(&agent, 600, &[1, 2, 3]).with_attempt(Duration::from_millis(400));

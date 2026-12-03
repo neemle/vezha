@@ -354,6 +354,8 @@ fn every_profile_cites_the_public_standard_it_was_written_from() {
     }
     // the section of the RFC is named where the module is
     assert!(text("snmp_if_mib").contains("section 6"));
+    assert!(text("snmp_host_resources").contains("section 4"));
+    assert!(text("snmp_system").contains("section 2"));
     assert!(text("snmp_system").contains("system group"));
 }
 
