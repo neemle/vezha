@@ -125,11 +125,13 @@ agent/src/adapters/declarative/pattern.rs
 agent/src/adapters/declarative/probe_tests.rs
 agent/src/adapters/declarative/qa_s3_tests.rs
 agent/src/adapters/declarative/qa_tests.rs
+agent/src/adapters/declarative/rotation_tests.rs
 agent/src/adapters/declarative/s3_tests.rs
 agent/src/adapters/declarative/s3b_tests.rs
 agent/src/adapters/declarative/s3bqa_tests.rs
 agent/src/adapters/declarative/scrape_tests.rs
 agent/src/adapters/declarative/security_tests.rs
+agent/src/adapters/declarative/sources/file_identity.rs
 agent/src/adapters/declarative/sources/file_parse.rs
 agent/src/adapters/declarative/sources/http_json.rs
 agent/src/adapters/declarative/sources/log_parse.rs
@@ -138,6 +140,7 @@ agent/src/adapters/declarative/sources/probe.rs
 agent/src/adapters/declarative/sources/regex_metric.rs
 agent/src/adapters/declarative/sources/scrape.rs
 agent/src/adapters/declarative/sources/statsd.rs
+agent/src/adapters/declarative/statsd_recv_tests.rs
 agent/src/adapters/declarative/statsd_tests.rs
 agent/src/adapters/declarative/testkit.rs
 agent/src/adapters/mod.rs

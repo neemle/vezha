@@ -389,11 +389,13 @@ T01 agent/src/adapters/declarative/pattern.rs:1
 T01 agent/src/adapters/declarative/probe_tests.rs:1
 T01 agent/src/adapters/declarative/qa_s3_tests.rs:1
 T01 agent/src/adapters/declarative/qa_tests.rs:1
+T01 agent/src/adapters/declarative/rotation_tests.rs:1
 T01 agent/src/adapters/declarative/s3_tests.rs:1
 T01 agent/src/adapters/declarative/s3b_tests.rs:1
 T01 agent/src/adapters/declarative/s3bqa_tests.rs:1
 T01 agent/src/adapters/declarative/scrape_tests.rs:1
 T01 agent/src/adapters/declarative/security_tests.rs:1
+T01 agent/src/adapters/declarative/sources/file_identity.rs:1
 T01 agent/src/adapters/declarative/sources/file_parse.rs:1
 T01 agent/src/adapters/declarative/sources/http_json.rs:1
 T01 agent/src/adapters/declarative/sources/log_parse.rs:1
@@ -403,6 +405,7 @@ T01 agent/src/adapters/declarative/sources/probe.rs:398
 T01 agent/src/adapters/declarative/sources/regex_metric.rs:1
 T01 agent/src/adapters/declarative/sources/scrape.rs:1
 T01 agent/src/adapters/declarative/sources/statsd.rs:1
+T01 agent/src/adapters/declarative/statsd_recv_tests.rs:1
 T01 agent/src/adapters/declarative/statsd_tests.rs:1
 T01 agent/src/adapters/declarative/testkit.rs:1
 T01 agent/src/adapters/declarative/testkit.rs:222
