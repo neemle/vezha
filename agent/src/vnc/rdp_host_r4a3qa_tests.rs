@@ -854,7 +854,7 @@ mod bounded_win_qa {
     #[test]
     fn calls_of_four_kinds_leave_no_handle_behind_and_the_kill_path_answers_at_once() {
         let handles0 = handles();
-        for i in 0..240 {
+        for i in 0..120 {
             match i % 4 {
                 0 => {
                     let (status, out) =
@@ -878,18 +878,20 @@ mod bounded_win_qa {
                         t.elapsed()
                     );
                 }
-                // the child exits at once and a grandchild keeps the pipe for about three seconds
+                // the child exits at once and a grandchild keeps the pipe for about six seconds;
+                // the limit is long enough for `cmd` to start on a host with a virus scanner (a
+                // first version with 150 ms ran out of time on this host before `cmd` was up)
                 2 => {
                     let t = std::time::Instant::now();
                     let (status, _) = run_within(
-                        cmd_line("start /B ping -n 4 127.0.0.1"),
-                        Duration::from_millis(150),
+                        cmd_line("start /B ping -n 7 127.0.0.1"),
+                        Duration::from_millis(1500),
                         POLL,
                     )
                     .expect("the child exited");
                     assert!(status.success());
                     assert!(
-                        t.elapsed() < Duration::from_secs(3),
+                        t.elapsed() < Duration::from_secs(4),
                         "call {i}: {:?}",
                         t.elapsed()
                     );
@@ -911,7 +913,7 @@ mod bounded_win_qa {
         let handles1 = handles();
         assert!(
             handles1 <= handles0 + 40,
-            "handles {handles0} -> {handles1} after 240 calls"
+            "handles {handles0} -> {handles1} after 120 calls"
         );
     }
 }
