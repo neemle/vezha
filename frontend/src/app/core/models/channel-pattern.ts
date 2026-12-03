@@ -20,10 +20,27 @@
  *                                                       alternatives, none empty
  *     quantifier  = "*" | "+" | "?" | "{n}" | "{n,}" | "{n,m}"   n, m up to 1000 and n <= m; never lazy, never stacked
  *
- * and at most TWO quantifiers that can vary (`*`, `+`, `?`, `{n,}`, `{n,m}` with n < m). No nested quantifier, no
- * lookaround, no backreference, no flag: the work of V8's backtracking is then at most n to the power of the number
- * of variable quantifiers (two), and `checkField` runs the expression only on a value of at most
- * `MAX_PATTERN_VALUE_LENGTH` characters, so a keystroke costs about a million steps at the very worst.
+ * and at most TWO quantifiers that can vary (`*`, `+`, `?`, `{n,}`, `{n,m}` with n < m; a fixed `{n}` or `{n,n}` does not
+ * count), and a COST under `MAX_PATTERN_COST` (S7c-4, QA3-1). No nested quantifier, no lookaround, no backreference, no
+ * flag.
+ *
+ * The argument of S7c-3 ("two variable quantifiers, so n to the power of two steps") was one exponent short: after the
+ * last variable quantifier every retry of the REST of the pattern costs the width of what follows (`a{1000}` is a loop),
+ * so `^a*a*a{1000}$` took 0.5 to 1.4 s on 1024 characters and sixteen alternatives of `a{300}` in the group 7 s. The
+ * cost model reads the pattern the way a backtracking matcher walks it, in the order written (the alternatives of the
+ * group are walked as one sequence, which over-counts: only one of them matches at a time):
+ *
+ *     cost    = sum, over every point where the matcher chooses (each variable quantifier, and the end), of
+ *               paths(point) * (1 + the fixed width it runs there before the next choice)
+ *     paths   = the product, over the variable quantifiers already passed, of the counts each can take on a value of at most
+ *               `MAX_PATTERN_VALUE_LENGTH` characters (`*`, `{n,}`: up to that length; `?`: 2; `{n,m}`: m - n + 1)
+ *     width   = a plain atom 1, a counted repeat its count (`a{300}` 300), the minimum of a variable one
+ *
+ * `^a*a*a{1000}$` is 1025 * 1025 * 1001, about 1.05e9 steps; the golden Matrix `room_id` (two stars with a literal
+ * between) is about 1.05e6. A pattern is accepted only when its cost is at most `MAX_PATTERN_COST` (1.2e6). V8 spends 1
+ * to 6 ns a step (Node 24, measured: a bounded repeat in the loop is the dearer), so an accepted pattern costs under about
+ * 7 ms on the longest value (the measured worst near the budget is 5 ms), and
+ * `checkField` runs the expression only on a value of at most `MAX_PATTERN_VALUE_LENGTH` characters.
  * `patternMatches` adds a time breaker on top: a pattern that took longer than `SLOW_PATTERN_MS` once is skipped from
  * then on.
  *
@@ -43,6 +60,14 @@ const MAX_ATOMS = 128;
 const MAX_ALTERNATIVES = 16;
 const MAX_REPEAT = 1000;
 const MAX_VARIABLE_QUANTIFIERS = 2;
+/**
+ * The most steps the cost model (see the header) lets a pattern cost. The golden Matrix `room_id`, the costliest real
+ * pattern, is about 1.05e6; a step is 1 to 6 ns in V8, so this is under about 7 ms on the longest value. The model is
+ * deliberately coarse and over-counts (two variable quantifiers split a value in half as many ways as it counts; the
+ * alternatives of the group are walked all at once): it refuses `^a*a*b$`, which takes 0.7 ms, and that is the price of a
+ * bound that does not need an engine to be proved.
+ */
+export const MAX_PATTERN_COST = 1_200_000;
 
 const SPECIAL = '^$*+?{}()[]|\\';
 const CLASS_ESCAPES = 'sSdDwW';
@@ -55,6 +80,25 @@ interface Cursor {
   atoms: number;
   variable: number;
   groups: number;
+  /** Cost model: the steps counted at the choices passed so far. */
+  cost: number;
+  /** Cost model: how many ways the variable quantifiers passed so far can split a value. */
+  paths: number;
+  /** Cost model: the fixed width walked since the last choice. */
+  width: number;
+}
+
+/**
+ * A quantifier that can vary is a CHOICE: the matcher may take any count from `min` to `max` and, when the rest of the
+ * pattern fails, tries the next. The steps walked since the previous choice are paid once for every way of reaching this one.
+ */
+function choose(cur: Cursor, min: number, max: number): void {
+  const most = Math.min(max, MAX_PATTERN_VALUE_LENGTH);
+  cur.width += min;
+  cur.cost += cur.paths * (1 + cur.width);
+  cur.paths *= Math.max(1, most - min + 1);
+  cur.width = 0;
+  cur.variable += 1;
 }
 
 /** One escape at the cursor (the `\` included); false when it is not in the grammar. */
@@ -106,16 +150,18 @@ function quantifier(cur: Cursor): boolean {
   const c = cur.s[cur.i];
   if (c === '*' || c === '+' || c === '?') {
     cur.i += 1;
-    cur.variable += 1;
+    choose(cur, c === '+' ? 1 : 0, c === '?' ? 1 : Infinity);
   } else if (c === '{') {
     const m = /^\{(\d{1,4})(,(\d{0,4}))?\}/.exec(cur.s.slice(cur.i, cur.i + 12));
     if (m === null) return false;
     const min = Number(m[1]);
     const max = m[2] === undefined ? min : m[3] === '' ? Infinity : Number(m[3]);
     if (min > MAX_REPEAT || (max !== Infinity && max > MAX_REPEAT) || max < min) return false;
-    if (max > min) cur.variable += 1;
+    if (max > min) choose(cur, min, max);
+    else cur.width += min;
     cur.i += m[0].length;
   } else {
+    cur.width += 1; // a plain atom: one step of fixed width
     return true;
   }
   // a lazy `?` or a stacked quantifier (`a+*`, `a{2}{3}`) is not looked for here: the next round of `sequence` reads that
@@ -168,12 +214,23 @@ function sequence(cur: Cursor, inGroup: boolean): boolean {
   return count > 0;
 }
 
-/** Whether `source` is in the grammar above. */
+/**
+ * The cost of `source` by the model of the header (steps on a value of `MAX_PATTERN_VALUE_LENGTH` characters), or null
+ * when the pattern is outside the structural grammar (shape, anchors, atoms, alternatives, repeats, two variable
+ * quantifiers). `isSafePattern` is this being non-null and at most `MAX_PATTERN_COST`.
+ */
+export function patternCost(source: unknown): number | null {
+  if (typeof source !== 'string' || source.length < 3 || source.length > MAX_PATTERN_SOURCE) return null;
+  if (source[0] !== '^' || source[source.length - 1] !== '$') return null;
+  const cur: Cursor = { s: source.slice(1, -1), i: 0, atoms: 0, variable: 0, groups: 0, cost: 0, paths: 1, width: 0 };
+  if (!sequence(cur, false) || cur.i !== cur.s.length || cur.variable > MAX_VARIABLE_QUANTIFIERS) return null;
+  return cur.cost + cur.paths * (1 + cur.width); // the end of the pattern is the last choice
+}
+
+/** Whether `source` is in the grammar above, cost included. */
 export function isSafePattern(source: unknown): source is string {
-  if (typeof source !== 'string' || source.length < 3 || source.length > MAX_PATTERN_SOURCE) return false;
-  if (source[0] !== '^' || source[source.length - 1] !== '$') return false;
-  const cur: Cursor = { s: source.slice(1, -1), i: 0, atoms: 0, variable: 0, groups: 0 };
-  return sequence(cur, false) && cur.i === cur.s.length && cur.variable <= MAX_VARIABLE_QUANTIFIERS;
+  const cost = patternCost(source);
+  return cost !== null && cost <= MAX_PATTERN_COST;
 }
 
 /**
