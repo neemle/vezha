@@ -229,6 +229,23 @@ describe('ChannelDeliveryLogComponent (VEZHA-208 S7c-2)', () => {
       expect((q('log-channel') as HTMLSelectElement).value).toBe(slack.id);
     });
 
+    it('another cluster with the SAME channels and no filter still starts over from the top (the cluster alone restarts the log)', async () => {
+      await openFull();
+      button('log-older').click();
+      await settle();
+      pending().req.flush(page(50, 50));
+      await settle();
+      fixture.componentRef.setInput('clusterId', 'cluster-2');
+      await settle();
+      const req = http.expectOne((r) => r.url === '/api/clusters/cluster-2/notification-deliveries');
+      expect(req.request.params.has('before')).toBe(false);
+      expect(req.request.params.has('after')).toBe(false);
+      req.flush(page(900, 3));
+      await settle();
+      expect(rows().length).toBe(3);
+      expect(button('log-newer').disabled).toBe(true);
+    });
+
     it('another cluster through the same instance starts over at every channel, from the top', async () => {
       await open([slack, ntfy], slack.id);
       pending().req.flush(page(100, 50));

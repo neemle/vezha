@@ -848,8 +848,11 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
         });
       });
       await pick('signal');
-      expect(field('gateway_url')?.querySelector('label')?.textContent).toContain('gateway_url');
-      expect(field('bot_token')?.querySelector('label')?.textContent).toContain('bot_token');
+      for (const name of ['gateway_url', 'bot_token']) {
+        const label = field(name)!.querySelector('label')!.textContent!;
+        expect(label).toContain(name);
+        expect(label).not.toContain('channels.field'); // the i18n key is never shown to a person
+      }
       expect(input('bot_token')?.getAttribute('type')).toBe('password'); // a secret is masked whatever the answer said
       expect(el().querySelector('.field-hint')).toBeNull();
       expect(q('channel-form-help')?.textContent?.trim()).toBe('');
