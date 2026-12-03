@@ -379,3 +379,67 @@ fn control_without_the_switch_windows_raises_the_reset_on_the_next_receive() {
     let first = classify(listener.recv_from(&mut buf).map(|(n, _)| n));
     assert_eq!(first, Recv::Reset, "this is what the switch removes");
 }
+
+// ── batch 6 integration: the S4a packet budget inside the S4c receive loop (the merge of the two) ──
+
+#[test]
+fn the_receive_loop_applies_the_packet_budget_to_a_scripted_source() {
+    // S4a's budget (`serve_budgeted`) runs in S4c's loop (`classify` and the Windows errors): with two
+    // datagrams a second the first two are parsed, the next two are read and dropped unparsed and counted
+    let stop = AtomicBool::new(false);
+    let shared = Mutex::new(Aggregator::new(100));
+    let datagrams = AtomicU64::new(0);
+    let budget_dropped = AtomicU64::new(0);
+    let wanted = vec![parse_expr("app.queue").unwrap()];
+    let mut script: VecDeque<io::Result<Vec<u8>>> = VecDeque::from(vec![
+        Ok(b"app.queue:1|g\n".to_vec()),
+        Err(io::Error::from_raw_os_error(WSAECONNRESET)),
+        Ok(b"app.queue:2|g\n".to_vec()),
+        Ok(b"app.queue:3|g\n".to_vec()),
+        Err(io::Error::from_raw_os_error(WSAEMSGSIZE)),
+        Ok(b"app.queue:4|g\n".to_vec()),
+    ]);
+    let started = Instant::now();
+    serve_budgeted(
+        |buf| match script.pop_front() {
+            Some(Ok(bytes)) => {
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            Some(Err(e)) => Err(e),
+            None => {
+                stop.store(true, Ordering::Release);
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        },
+        &stop,
+        &shared,
+        &datagrams,
+        &budget_dropped,
+        &wanted,
+        2,
+    );
+    let quick = started.elapsed() < Duration::from_millis(900);
+    let mut agg = shared.lock().unwrap();
+    let oversize = agg.dropped_events;
+    let views = agg.drain();
+    let last = views
+        .iter()
+        .find(|v| v.name == "app.queue")
+        .map(|v| v.gauge);
+    let budget_dropped = budget_dropped.load(Ordering::SeqCst);
+    let datagrams = datagrams.load(Ordering::SeqCst);
+    // always: the four datagrams that arrived are counted, and the oversize one is counted with the other
+    // drops, not against the budget (a reset is not a datagram)
+    assert_eq!(datagrams, 4, "the four datagrams that arrived");
+    assert_eq!(oversize, 1, "the oversize datagram is counted, not budgeted");
+    // on a host that did not stall for a whole window (the budget's window is a second): the exact split
+    if quick {
+        assert_eq!(budget_dropped, 2, "two over the allowance of two a second");
+        assert_eq!(
+            last,
+            Some(2.0),
+            "the first two were parsed, the rest dropped unparsed"
+        );
+    }
+}
