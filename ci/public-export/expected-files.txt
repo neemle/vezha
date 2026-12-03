@@ -144,7 +144,6 @@ agent/src/adapters/declarative/s3bqa_tests.rs
 agent/src/adapters/declarative/s4a_tests.rs
 agent/src/adapters/declarative/scrape_tests.rs
 agent/src/adapters/declarative/security_tests.rs
-agent/src/adapters/declarative/sources/file_identity.rs
 agent/src/adapters/declarative/snmp/ber.rs
 agent/src/adapters/declarative/snmp/codec_tests.rs
 agent/src/adapters/declarative/snmp/config.rs
@@ -163,6 +162,7 @@ agent/src/adapters/declarative/snmp/testkit.rs
 agent/src/adapters/declarative/snmp/transport.rs
 agent/src/adapters/declarative/snmp/walk.rs
 agent/src/adapters/declarative/snmp/walk_tests.rs
+agent/src/adapters/declarative/sources/file_identity.rs
 agent/src/adapters/declarative/sources/file_parse.rs
 agent/src/adapters/declarative/sources/http_json.rs
 agent/src/adapters/declarative/sources/http_text.rs

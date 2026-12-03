@@ -35,7 +35,7 @@ C09 agent/src/qa8_tests.rs:117
 C09 agent/src/qa8_tests.rs:118
 C09 agent/src/vezha61bq_tests.rs:241
 C10 agent/src/adapters/declarative/binding_tests.rs:141
-C10 agent/src/adapters/declarative/qa_s4a_tests.rs:2004
+C10 agent/src/adapters/declarative/qa_s4a_tests.rs:2005
 C10 agent/src/enrol.rs:632
 C10 agent/src/upgrade/tests/bundle.rs:852
 C10 agent/src/upgrade/tests/keyed.rs:493
@@ -363,8 +363,7 @@ T01 agent/src/adapters/declarative/catalog/mod.rs:1
 T01 agent/src/adapters/declarative/catalog_tests.rs:1
 T01 agent/src/adapters/declarative/collector.rs:1
 T01 agent/src/adapters/declarative/definition.rs:1
-T01 agent/src/adapters/declarative/definition.rs:102
-T01 agent/src/adapters/declarative/definition.rs:101
+T01 agent/src/adapters/declarative/definition.rs:103
 T01 agent/src/adapters/declarative/definition_tests.rs:1
 T01 agent/src/adapters/declarative/discovery/docker.rs:1
 T01 agent/src/adapters/declarative/discovery/docker.rs:88
@@ -420,7 +419,6 @@ T01 agent/src/adapters/declarative/s3bqa_tests.rs:1
 T01 agent/src/adapters/declarative/s4a_tests.rs:1
 T01 agent/src/adapters/declarative/scrape_tests.rs:1
 T01 agent/src/adapters/declarative/security_tests.rs:1
-T01 agent/src/adapters/declarative/sources/file_identity.rs:1
 T01 agent/src/adapters/declarative/snmp/ber.rs:1
 T01 agent/src/adapters/declarative/snmp/codec_tests.rs:1
 T01 agent/src/adapters/declarative/snmp/config.rs:1
@@ -439,6 +437,7 @@ T01 agent/src/adapters/declarative/snmp/testkit.rs:1
 T01 agent/src/adapters/declarative/snmp/transport.rs:1
 T01 agent/src/adapters/declarative/snmp/walk.rs:1
 T01 agent/src/adapters/declarative/snmp/walk_tests.rs:1
+T01 agent/src/adapters/declarative/sources/file_identity.rs:1
 T01 agent/src/adapters/declarative/sources/file_parse.rs:1
 T01 agent/src/adapters/declarative/sources/http_json.rs:1
 T01 agent/src/adapters/declarative/sources/http_text.rs:1
