@@ -385,7 +385,9 @@ describe('no raw bidi or zero-width character in the channel sources (S7c-3)', (
       for (const line of rawLines(fs.readFileSync(`${root}/${file}`, 'utf8'))) found.push(`${file}:${line}`);
     }
     expect(found, 'a raw bidi or zero-width character: write it as an escape').toEqual([]);
-  });
+    // S7c-4: 0.5 to 1 s on a quiet host, but it reads about 40 files from a bind mount and timed out at the default 5 s in a
+    // one-worker run on a host whose load average was 29: the wait is longer, the assertions are the same
+  }, 30_000);
 
   it('no text of the channels subtree of en.json holds one (raw or written as an escape: an English text needs none)', () => {
     const texts = new Map<string, string>();
