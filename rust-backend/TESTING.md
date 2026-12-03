@@ -56570,3 +56570,136 @@ The watcher used for section 3 is a read-only snapshot function: the same comman
 * The CRLF effects of a real runner are covered only by the experiment of section 3 (8 tests unverified under CRLF).
 * Not run: clippy (the baseline counts of `ci/baselines`) and rustfmt on the new lines; the two `cfg!(test)` guards of production files (`HostGuard::acquire`, `VncManager::run_capture`) are the lines a reviewer should look at for the arch/hex rules.
 * Leftovers: none on the host (no image written, no file outside the scratchpad, `r26w-iso` holds only temp files of the tests, no process left); the containers were `--rm`; the volume `vezha165-target` holds `/target/r26w`, `/target/r26w-lin` and `/target/r26w-crlf` (several GB, `cargo clean` removes them; not done because a recursive delete is hook-blocked), the volume `vezha-shared-cargo` gained the Windows target's crates (a cache).
+
+## VEZHA-26 r26-win-verify QA and TL review
+
+**Verdict: PASS with findings.** The branch `r26-win-verify` (tip `d755558d`) is sound in what it set out to do (native Windows test fixes, the two `cfg!(test)` guards, the smoke test, the runbook), and every claim of its section that could be re-measured here reproduced. It was NOT mergeable as it stood: the rustfmt gate and the scrub checklist were red, it sat three batches behind `origin/main` (so the three leftover Windows failures of S4c QA did not exist on it), and one of its test edits lowered a Linux assertion. All of that is fixed on `r26-win-verify-qa`; two Windows failures remain that are PRODUCT bugs, not test assumptions (section 4). Nothing was pushed, the dev branch was not touched.
+
+Branch `r26-win-verify-qa`, cut from `r26-win-verify`, then: a merge of `origin/main` (`75db8afc`, batch 5: the only conflict was `rust-backend/TESTING.md`, both sides appended a section; main's text kept, the VEZHA-26 verification section appended after it, 145 lines, nothing dropped), then five commits of tests, floors and export lists (list in section 6). Host: Windows 11 Pro 10.0.26300, NOT elevated, session 1; Linux gates in containers `qar26-*` of `vezha165-live:1` (Rust 1.100.0), one at a time, `--memory 12g`, offline, `--locked`, on a `git archive` of the committed tree (a throw-away repository over it where a script needs one).
+
+### 1. Findings, ranked
+
+| # | Finding | Class | Disposition |
+|---|---|---|---|
+| F1 | **The branch is 3 batches behind main** (cut from `6be09e6d`; main is `75db8afc`). `discovery_tests` and `s3_tests` (S3/S3b) are not in it, so the "three more Windows failures" of S4c QA could not be fixed on it. | process | main merged into the QA branch (above) |
+| F2 | **`fmt-gate.sh agent` was RED on the received tip**: `src/vnc/capture.rs` 120 -> 131 diff lines (+11), the unformatted smoke test (two `assert!`s on one line). The author's own section says clippy and rustfmt "were not run". | gate | formatted; back to 120, total 1133 in 23 |
+| F3 | **The scrub checklist was stale** on the received tip (`gen-scrub-checklist.sh --check`: 16 differing lines; 22 after the new test file) and the golden export list needs the new test file. The new T01 lines are the `VEZHA-26` ticket references the branch added to comments of published files (`capture.rs:561`, `rdp_host.rs:77`, `collectors/qa_tests.rs:29`, `clock/tests.rs`, `discovery_tests.rs`, `s3_tests.rs`, `vnc/mod.rs`); the checklist is the owner's pre-publication audit list, so they are listed, not removed. | gate | regenerated (`gen-scrub-checklist.sh`), `--update-manifest` for the golden list (the one new file is a test file, no secret, no identity) |
+| F4 | **The clock fix weakened the test on every platform.** `789_123_456` was lowered to `789_123_400` everywhere because a Windows `SystemTime` counts 100 ns ticks; on Linux the test then no longer detects a conversion that drops the last two digits (mutant t1 of section 5: a `from_system_time` that cuts to 100 ns passes the lowered test and fails the original one). | test strength | `cfg!(windows)` picks the tick-aligned value, every other platform keeps the full nanosecond value |
+| F5 | The two `cfg!(test)` guards in production files: **acceptable**, with conditions (section 3). Their executable behaviour cannot be tested on Linux (the bodies are `cfg(windows)`) and a Windows test that dropped one would be the test that changes the machine, so nothing in CI would have noticed a deleted guard. | design / coverage | text pins added (`vnc/win_guard_tests.rs`), 10 mutants all killed; a Windows-only test of the refusal added |
+| F6 | **Two native Windows failures in `adapters::declarative` are PRODUCT bugs, left red on purpose** (instruction: do not alter product behaviour). The author's findings 6 and 7 are confirmed by reading the code and by native runs (4 of 4): (a) `log_tests::rotation_by_rename_...`: the inode check is `#[cfg(unix)]` (`sources/log_parse.rs` `path_inode`, the rotation test in `run`), so on Windows a rename-rotation is never seen (`2.0` against `4.0`); (b) `statsd_tests::a_datagram_over_the_read_size_...`: `listen_loop` (`sources/statsd.rs:629-651`) treats the Windows `WSAEMSGSIZE` error of a truncated datagram as "sleep 50 ms" (timed out waiting). | product, medium (a) / low (b) | reported; fix proposals in the author's section |
+| F7 | **No CI job protects any of this.** The `Agent tests (Windows)` job of `ci.yml` runs `cargo test --locked vnc::rdp` only (floor 81), its comment still says the `idle_tests` hang and the clock test are open, and the branch did not touch it. So the native fixes of this branch (and mine) are verified by hand only; the first honest widening needs F6 fixed or the two tests skipped by name, an owner decision. | CI | not changed (ci.yml is guarded by `check-ci-guards.sh`); proposal in section 7 |
+| F8 | **One intermittent native failure**: `examples_tests::the_three_examples_run_through_the_loader_against_stubs_and_emit_what_they_promise` read `None` for `app.nginx.connections_active` once in 7 whole-module runs (alone: 5 of 5 green; in the module: 6 of 7). A scrape of a loopback stub that timed out under the module's parallel load (the module runs about 25 timing tests at once). Not a product failure; a candidate for a wider stub timeout. | flake | reported |
+| F9 | `capture.rs` carries a `#[cfg(all(test, windows))] mod smoke_tests` that reads the real screen when run by hand. Safe as committed (`#[ignore]`, in-memory statistics only, no file); it was NOT run here (see section 8). Also: the Windows TEST build warns about Unix-only test helpers (`qa_s3_tests.rs` unused imports `Path` and `procfs`, `discovery_tests.rs:59` `process` never used); harmless while the Windows job does not use `-D warnings`. | note | none |
+
+### 2. The three leftover Windows failures and the seven known ones
+
+The seven "known" ones (five `qa_tests`, one `binding_tests`, one `scrape_tests`) were fixed by `41051b58` of the branch and reproduce green natively (the module run of section 4). The three of S4c QA, found natively on the merged tree before any fix (module run: 386 passed, 5 failed = these 3 + the 2 product bugs):
+
+| Test | Cause (a test assumption) | Fix |
+|---|---|---|
+| `discovery_tests::the_suggestions_file_is_written_once_rewritten_only_when_it_changes_and_never_read_back` | the whole "unchanged host / changed host" block was `#[cfg(unix)]` because it reads the inode; on Windows the changed host was never collected, so the file never got `elasticsearch`; also the final `runs` count was `if cfg!(unix) { 4 } else { 2 }` | the collects and the content asserts run everywhere, only the inode asserts stay `cfg(unix)`; on Windows the modification time (after a 60 ms pause) tells a rewrite from no write; `runs` is 4 everywhere |
+| `discovery_tests::the_suggestions_file_is_not_configuration_the_loader_never_reads_it` | the hostile text uses `token_file = "/etc/shadow"`: relative on Windows, so the copy in `conf.d/` is refused and loads 0 collectors instead of 1 | `C:/etc/shadow` under `cfg!(windows)` |
+| `s3_tests::a_target_that_echoes_the_request_headers_into_labels_cannot_get_them_out` | `token_file.display()` into a TOML basic string: `C:\Users\...` has `\U`, "invalid unicode 8-digit hex code" | backslashes become slashes, as in the other fixed tests |
+
+Class of every cause: path separators (2 of 3), the drive letter (1), a Unix-only block (1). No permission, symlink or line-ending cause among them. The two Unix-only mechanisms that remain (`cfg(unix)` FIFO, symlink and permission tests) are skipped by `cfg`, not failing.
+
+### 3. The two `cfg!(test)` guards in production files
+
+`HostGuard::acquire()` (`agent/src/vnc/rdp_host.rs`) returns `Err` under `cfg!(test)`; `VncManager::run_capture` (`agent/src/vnc/mod.rs`) returns under `cfg!(all(test, windows))`.
+
+1. **Could a release build behave differently? No.** `cfg!(test)` is a compile-time constant that is `true` only when rustc compiles the crate with `--test` (the unit-test harness of that crate), `false` in every other compile. The agent is a binary crate with no library target. Verified: `cargo check --release --locked --features enigo --target x86_64-pc-windows-gnu` is green (2 min 42 s; 38 warnings of unused code, the visible ones in files this branch did not touch: `mcp/deny.rs`, `metrics/webstats.rs`, `vnc/capture.rs:231`); the constant folds, the guarded branch is dead code in a release. The `cargo test` harness binary is the only artefact with the constant true, and it is never shipped.
+2. **Is it true for integration tests and dependents? No, and that is correct here.** `agent/tests/*.rs` are separate crates that start the real binary (`CARGO_BIN_EXE_vezha-agent`), which `cargo` builds WITHOUT `--test`: a guard keyed on `cfg!(test)` is OFF there, and an integration test that sent an `rdp_login` to that binary would reach the real host. Checked: none does (`conformance.rs` and `qa_conformance.rs` only build the `VncData` wire messages; `vezha61bq_run_refusal`, `vezha61bt_sigterm`, `pack_sign`, `clippy_threshold_canary` do no VNC), and a crate that depended on the agent cannot exist (no library). These are the two `cfg!(test)` uses in production code (grep of `agent/src`); a third would need the same review.
+3. **Does it hide behaviour tests should cover through fakes?** Partly. Covered: everything the guard decides, through `acquire_on` / `acquire_with` with a fake host (`rdp_host` tests, 33), the command lines and the wait loop through a fake `System`, and the whole bridge session through `run_with_host(fake guard)` (`rdp` tests, 48): 81 natively, equal to the floor. NOT covered by any test, with or without the guard: the wiring line `acquire_on(Arc::new(WindowsHost(RealSystem)), process_state())` itself. A mutant that builds a fresh `HostState` per call instead of the process-wide `process_state()` (so two bridges refcount separately and the first one to leave restores `fDenyTSConnections` under the second) survives everything: there is no test of `process_state()` being one state. That is the cost of the guard, small, and listed as a survivor (section 5). On Windows the capture guard also means the error path "capture failed -> `Capture error` to the viewer" is no longer driven in a Windows test; it is the same code as on Linux, where it runs (the grabber fails at once there).
+4. **`#[cfg(test)]` instead of `cfg!(test)`?** Not better. Two `#[cfg(...)]` variants of `acquire()` would leave `WindowsHost`, `RealSystem` and `process_state()` unused in test builds (dead-code warnings, or an `allow` to add), and the real body would not be type-checked in a test build. `cfg!` keeps one function whose real body is always compiled and checked; its price is a constant-folded branch in release and a reader who has to know that `cfg!(test)` is the harness. Not a blocker.
+5. **A trait seam would be the better design, later.** Give `VncManager` a host provider (default: the real `HostGuard::acquire`) and a switch for the legacy capture, injected by the tests. Then `idle_tests` would drive the whole `rdp_login` path against a fake host instead of a refusal, `acquire()`'s wiring becomes a constructor default that a test can compare, and no production file needs to know it is being tested. About 20 lines, no behaviour change; it is a follow-up, not something to hold this branch for, because the guards are now pinned (next point).
+6. **What was added so that the guards cannot rot silently** (`agent/src/vnc/win_guard_tests.rs`, 2 tests that run on Linux and Windows, plus 1 Windows-only): text pins (LF-normalised) that `acquire()` contains `if cfg!(test) {` with a `return Err(` inside, BEFORE the real host is built, and that `WindowsHost(RealSystem)` is built nowhere else in `rdp_host.rs`; that `run_capture` contains `if cfg!(all(test, windows)) {` with a `return;` before the first `tokio::spawn(`, and that `capture::capture_loop(` is called from one place only. The reason for text: the bodies are `cfg(windows)`, and a test that RAN a guardless `acquire()` would flip the machine's RDP setting, so it must be red on Linux before anyone runs it on Windows. The Windows-only test (`windows_login::an_rdp_login_in_a_unit_test_is_refused_at_the_guard_and_the_route_is_freed`) sends an `rdp_login` through a real `VncManager` twice and checks the viewer gets `rdp_error` "the real host is not available in unit tests" and that the input route is freed after each (a refusal must not leave the session unable to log in again); it passes natively. It is safe only while the guard exists, which the pin guarantees (documented in its doc comment).
+
+### 4. Measured
+
+Linux (container, Rust 1.100.0, offline, `--locked`):
+
+| Gate | Received tip `d755558d` (own base) | `r26-win-verify-qa` tip |
+|---|---|---|
+| `agent-tests.sh` | 1259 passed, 0 failed, 26 ignored, 6 binaries (floor 1259 on that base) | **1536 passed, 0 failed, 32 ignored, 8 binaries** (main's floor 1534 + 2 new tests; floor raised 1534 -> 1536, both copies) |
+| `clippy-gate.sh agent` | 23 in 17, nothing new | **23 in 17**, nothing new |
+| `fmt-gate.sh agent` | **RED**: 1144 in 23 (+11, `capture.rs`) | **1133 in 23**, nothing new |
+| `arch-gate.sh` | 1070 in 189, nothing new | **1070 in 189**, nothing new |
+| `check-agent-ports.sh` | OK | OK |
+| `check-ci-guards.sh` | rc 0 | rc 0 |
+| `export-standalone.sh --check-only` | OK (435 files) | OK, 478 files (477 + the new test file in the golden list) |
+| `gen-scrub-checklist.sh --check` | **RED** (16 lines) | OK after regeneration |
+
+Native Windows (cross-built `x86_64-pc-windows-gnu`, `+crt-static`, the source mounted at the host path without the drive letter so `CARGO_MANIFEST_DIR` resolves; not elevated; `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` and the working directory in a throw-away directory; loopback and temp files only; exact module paths only, never the whole suite):
+
+| Run | Result |
+|---|---|
+| `adapters::declarative::` before the fixes (the merged tree) | 386 passed, **5 failed**, 8 ignored: the 3 leftovers + the 2 product bugs |
+| `adapters::declarative::` after the fixes, 3 runs of the final executable | **389 passed, 2 failed** (the 2 product bugs, F6), 8 ignored, each time; 53-71 s. Earlier executable, 3 runs: 389/2, 389/2 and once 388/3 (the F8 flake) |
+| skipped by name | `probe_tests::a_name_that_does_not_resolve_is_down_within_the_timeout` (it asks the system resolver for `no-such-host.invalid`: a packet to a non-loopback DNS server). 1 test, not run |
+| `vnc::rdp` (the CI step's filter) | 81 passed (= `agent-windows-rdp` floor) |
+| `vnc::idle_tests` | 21 passed in 0.18 s (the three that hung are fixed; run only after the guards were shown in force in the same executable) |
+| `vnc::win_guard_tests` + `clock::tests::system_times...` | 4 passed |
+| the discovery suggestions-file test alone, 3 runs | 3 of 3 passed |
+
+Why the whole `adapters::declarative` module was allowed natively: read before running. Nothing in it names `HostGuard`, `rdp_host`, the registry, `TermService`, `sc`/`reg`/`netsh`/PowerShell, `crate::service`, `crate::vnc` or `crate::upgrade` (grep of the module and its `sources`, `pack`, `discovery`); the only `Command::new` (`openssl` in `probe_tests`) is `#[cfg(unix)]`; the one `AgentConfig` use (`save_to`) writes only to the path it is given (a temp directory); the declarative code uses no `dirs::` call (so the real `%APPDATA%\Vezha` is not reachable); every address in a test is loopback or only validated, never connected to, except the one DNS test skipped above.
+
+Host safety: a read-only snapshot (`fDenyTSConnections`, the RDP port, `TermService`, `SessionEnv`, `UmRdpService`, `VezhaAgent` status, start type and pid, the 3389 listener, a hash of the Terminal Server key's values, a hash of all 700 firewall rules, a hash of all services' name:status:start-type) taken before the first native run and after each group of runs: **identical** after the first group and after the last (`fDenyTSConnections` 0 throughout, `VezhaAgent` pid 5464 unchanged, 700 rules, same hashes). The one deviation: the snapshot taken right after the `vnc::rdp` and `idle_tests` runs showed a different hash over the 314 services, while every RDP-related line and the firewall were identical; the next snapshot, after the remaining runs, was identical to the first again. So a service with a trigger (Windows Update, diagnostics, the Docker/Hyper-V helpers next to this session's builds) changed state and changed back on its own; nothing the tests ran can start or stop a service (no `sc`, no service API in any module run, and the RDP guard was in force). Recorded as seen, not attributed to a test.
+
+### 5. Mutants and plants
+
+Linux (`mut.sh`: each mutant applied to a copy in the container, the named tests run, the file restored; a mutant is killed when the tests FAIL):
+
+| # | Mutant | Result |
+|---|---|---|
+| g1 | `acquire()`: the guard removed | KILLED (`win_guard_tests::the_real_host_guard_...`) |
+| g2 | `if cfg!(test)` inverted to `if !cfg!(test)` | KILLED |
+| g3 | the guard kept, its `return Err(...)` removed (empty block) | KILLED |
+| g4 | the guard moved AFTER the real host is built (`let real = acquire_on(...).await; if cfg!(test) { return Err } real`) | KILLED (the first attempt, a bad splice, did not compile and was redone as g4b) |
+| g5 | `cfg!(test)` replaced by `cfg!(debug_assertions)` | KILLED |
+| g6 | a second `#[cfg(windows)] acquire_unguarded()` that builds the real host | KILLED |
+| g7 | `run_capture`: the guard removed | KILLED (`..._legacy_capture_is_not_started_...`) |
+| g8 | `cfg!(all(test, windows))` -> `cfg!(all(test, unix))` | KILLED |
+| g9 | the capture guard kept, its `return;` removed | KILLED |
+| g10 | a second function that starts `capture_loop` | KILLED |
+| t1 | `from_system_time` truncates to 100 ns | KILLED on Linux by the fixed clock test (the lowered test of the received branch SURVIVES this mutant: that is F4) |
+| t2 | `sources/mod.rs` absolute-path check of an auth file inverted | KILLED (`binding_tests::credentials_are_files_by_absolute_path...`) |
+
+Windows native (`winmut.sh`: the mutated copy cross-built, the one test run natively):
+
+| # | Mutant | Result |
+|---|---|---|
+| n1 | the suggestions writer rewrites on every collect (both early returns removed) | KILLED natively by the modification-time assert ("an unchanged host rewrites nothing"). Before the mtime check was added the Windows variant of the test had no assert that could tell: the content is equal after a rewrite, so this mutant survived on Windows by construction (Linux kills it by the inode) |
+| n2 | the suggestions writer never rewrites after the first write | KILLED natively ("a changed host is a rewrite"; the content assert would have killed it too) |
+
+**Survivors and gaps** (reported, not fixed): (S1) `acquire()` with a fresh `HostState` instead of `process_state()`: no test of the wiring, with or without the guard (section 3.3); a Windows-only test `Arc::ptr_eq(&process_state(), &process_state())` would kill it, left out because a new test in `vnc::rdp_host::` raises the Windows count of the `agent-windows-rdp` floor (81) and the floor is the owner's number to move. (S2) The refusal text of the guard is pinned only by the Windows-only test (native), not on Linux. (S3) The fixed Windows variants cannot be mutated on the Linux job: the native checks of this section are the only evidence for them, hence F7. (S4) Plants of the original bugs: the three failures of section 2 and the seven earlier ones are the plants, shown red natively before the fix and green after (386/5 -> 389/2).
+
+### 6. Commits of the branch (author Pavlo Ratushnyi, no attribution lines, staged by explicit path)
+
+1. the merge of `origin/main` `75db8afc` (TESTING.md resolved as above);
+2. `agent tests: the rest of the Windows test assumptions ... pins of the two cfg!(test) guards`: `discovery_tests.rs`, `s3_tests.rs`, `clock/tests.rs`, `vnc/capture.rs` (rustfmt of the smoke test), `vnc/mod.rs` (one `mod` line), `vnc/win_guard_tests.rs` (new);
+3. `baseline: the agent test floor 1534 -> 1536` (both copies);
+4. `public export: the golden file list ... scrub checklist regenerated`;
+5. `agent tests: the suggestions-file test tells a rewrite from no write by the modification time`;
+6. `public export: the scrub checklist` once more (one line of `discovery_tests.rs` moved by commit 5);
+7. this section (the only commit after the final gate run: a documentation-only change of this file).
+
+The final gate table above was measured on the tree of commit 5 (every gate green except the scrub check, red by exactly that one moved line); after commit 6 the manifest and the checklist were regenerated on the new tree and reproduce the committed files exactly (`export-standalone.sh --update-manifest` and `gen-scrub-checklist.sh`: 0 differing lines for both). Commit 7 only appends this section.
+
+No product file was changed; the only non-test edit is the `mod win_guard_tests;` line (a `#[cfg(test)]` declaration) in `vnc/mod.rs`.
+
+### 7. Proposals (owner decisions, none done)
+
+* Fix the two product bugs (F6) and then widen the `Agent tests (Windows)` job from `vnc::rdp` to the whole suite (it ran 912 of 914 natively on the author's host); until then, widen to `--skip rotation_by_rename --skip a_datagram_over_the_read_size`, and refresh the stale comment in the job. The `agent-windows-rdp` floor stays 81 either way.
+* The trait seam of section 3.5 (host provider and capture switch injected into `VncManager`), after which both `cfg!(test)` guards can be deleted.
+* `examples_tests` nginx stub: a wider timeout (F8).
+
+### 8. NOT verified, and leftovers
+
+* The MSVC build (the release one): not built; only the GNU target compiled the `cfg(windows)` code (tests and `release --features enigo`). The Windows SDK licence is the owner's.
+* The legacy-capture smoke test (`capture.rs`) was not run: it reads the real screen. Only its compilation was checked.
+* `probe_tests::a_name_that_does_not_resolve_...` (one real DNS lookup) was skipped natively; it is platform-neutral and runs green on Linux.
+* The whole agent suite was NOT run natively (instruction); modules outside `adapters::declarative`, `vnc::rdp`, `vnc::idle_tests`, `vnc::win_guard_tests` and the clock test were not run on Windows by me. The 5 integration-test executables were built, not run (their `CARGO_BIN_EXE_` path is the container's, as the author found).
+* CRLF checkouts (a real runner): not re-measured; the author's experiment stands.
+* Real NLA, the registry flip, headless sessions, audio, firewall, G1: the author's runbook, unchanged, not run (elevation or a VM).
+* The unattributed `services-hash` difference (section 4).
+* Leftovers: containers `qar26-*` were all `--rm`, none left running. The image `qar26-win:1` (4.5 GB; mingw-w64 and the Windows target on `vezha165-live:1`) was removed at the end. The volume `vezha165-target` holds `/target/qar26/{lin-t0,lin-t1,lin-mut,win}` (cleaned with `cargo clean --target-dir`; if anything remains it is listed in the hand-back) and the container-local trees `/work/*`, `/m-*` died with their containers. Scratchpad files (tarballs, logs, native outputs, `iso-*` directories with temp files of the tests) are under `.../scratchpad/qar26/`; a recursive delete of them is hook-blocked and they are outside the repository.
