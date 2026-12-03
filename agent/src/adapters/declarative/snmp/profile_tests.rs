@@ -546,7 +546,7 @@ fn near(a: Option<f64>, b: f64) {
     assert!((a - b).abs() < 1e-6 * b.abs().max(1.0), "{a} != {b}");
 }
 
-fn system_mib() -> Mib {
+pub fn system_mib() -> Mib {
     Mib::new()
         .with(
             "1.3.6.1.2.1.1.1.0",

@@ -226,6 +226,44 @@ fn the_second_run_has_a_per_second_rate_over_the_time_between() {
 }
 
 #[test]
+fn a_rate_is_scaled_and_a_counter64_read_as_a_gauge_is_its_value() {
+    let def = format!(
+        "{DEMO}\n[metrics.in_bits_per_s]\nkind = \"rate\"\nexpr = \"col ifs 1.3.6.1.2.1.31.1.1.1.6 scale 8\"\n\n[metrics.in_octets_now]\nexpr = \"col ifs 1.3.6.1.2.1.31.1.1.1.6\"\n"
+    );
+    let rig = Rig::new(&def, demo_mib());
+    let (_, rows) = rig.run_at(0);
+    // a Counter64 read as a gauge is the number it holds
+    assert_eq!(
+        value_of(
+            &rows,
+            "app.snmp_demo.in_octets_now",
+            "ifindex=2,ifname=eth1"
+        ),
+        Some(2_000_000.0)
+    );
+    rig.set(
+        "1.3.6.1.2.1.31.1.1.1.6.2",
+        Value::Counter64(2_000_000 + 5_000),
+    );
+    let (_, rows) = rig.run_at(10);
+    // 500 octets a second, as bits
+    let bits = value_of(
+        &rows,
+        "app.snmp_demo.in_bits_per_s",
+        "ifindex=2,ifname=eth1",
+    )
+    .unwrap();
+    assert!((bits - 4_000.0).abs() < 1e-9, "{bits}");
+    let bytes = value_of(
+        &rows,
+        "app.snmp_demo.in_bytes_per_s",
+        "ifindex=2,ifname=eth1",
+    )
+    .unwrap();
+    assert!((bytes - 500.0).abs() < 1e-9, "{bytes}");
+}
+
+#[test]
 fn a_counter32_that_wrapped_is_a_rate_and_a_counter64_that_went_back_is_a_reset() {
     let rig = Rig::new(DEMO, demo_mib());
     rig.set("1.3.6.1.2.1.2.2.1.14.1", Value::Counter32(u32::MAX - 100));
@@ -403,6 +441,81 @@ fn a_loop_in_one_table_fails_the_run_but_the_scalars_are_still_there() {
         rows.iter().all(|(k, _, _)| !k.ends_with("oper_up")),
         "nothing of the looping table"
     );
+}
+
+struct Dir(tempfile::TempDir);
+
+impl crate::ports::config::ConfigStore for Dir {
+    fn data_dir(&self) -> std::path::PathBuf {
+        self.0.path().join("data")
+    }
+    fn config_path(&self) -> std::path::PathBuf {
+        self.0.path().join("agent.toml")
+    }
+}
+
+#[test]
+fn an_operators_table_runs_an_snmp_profile_through_the_loader() {
+    use crate::ports::collector::{CollectCtx, Platform};
+    use crate::ports::registry::CollectorRegistry;
+    let agent = FakeAgent::serving(Responder::new(
+        super::profile_tests::system_mib(),
+        "lab-community",
+    ));
+    let store = Dir(tempfile::tempdir().unwrap());
+    let file = community_file(store.0.path(), "lab-community");
+    std::fs::write(
+        store.0.path().join("agent.toml"),
+        format!(
+            "[collectors.sw1]\ndefinition = \"snmp_system\"\nenabled = true\ntarget = \"{}\"\ninterval_secs = 60\ntimeout_secs = 2\nsnmp = {{ community_file = \"{file}\" }}\n",
+            agent.addr
+        ),
+    )
+    .unwrap();
+    let registry = CollectorRegistry::new(Platform::Linux);
+    let loaded = crate::adapters::declarative::loader::register(&registry, &store);
+    assert!(loaded.rejected.is_empty(), "{:?}", loaded.rejected);
+    let enabled = registry.enabled();
+    assert_eq!(enabled.len(), 1);
+    let samples = enabled[0].1.collect(&CollectCtx::default());
+    let rows: Vec<_> = samples.metrics.iter().map(row).collect();
+    assert_eq!(value_of(&rows, "app.snmp_system.up", ""), Some(1.0));
+    assert_eq!(
+        value_of(&rows, "app.snmp_system.uptime_s", ""),
+        Some(86_400.0)
+    );
+    assert!(
+        rows.iter().all(|r| r.1.contains("instance=sw1")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_bad_snmp_table_is_rejected_by_the_loader_with_no_value_in_the_reason_and_the_rest_goes_on() {
+    use crate::ports::collector::Platform;
+    use crate::ports::registry::CollectorRegistry;
+    let store = Dir(tempfile::tempdir().unwrap());
+    let file = community_file(store.0.path(), "lab-community");
+    std::fs::write(
+        store.0.path().join("agent.toml"),
+        format!(
+            "[collectors.a]\ndefinition = \"snmp_system\"\nenabled = true\ntarget = \"secret-router.lan\"\nsnmp = {{ community_file = \"{file}\" }}\n\
+             [collectors.b]\ndefinition = \"snmp_system\"\nenabled = true\ntarget = \"10.0.0.1\"\nsnmp = {{ community_file = \"relative-secret-name\" }}\n\
+             [collectors.c]\ndefinition = \"snmp_system\"\nenabled = true\ntarget = \"10.0.0.1\"\n\
+             [collectors.d]\ndefinition = \"snmp_system\"\nenabled = true\ntarget = \"224.0.0.1\"\nsnmp = {{ community_file = \"{file}\" }}\n\
+             [collectors.e]\ndefinition = \"snmp_system\"\nenabled = true\ntarget = \"10.0.0.1\"\ninterval_secs = 60\nsnmp = {{ community_file = \"{file}\" }}\n"
+        ),
+    )
+    .unwrap();
+    let registry = CollectorRegistry::new(Platform::Linux);
+    let loaded = crate::adapters::declarative::loader::register(&registry, &store);
+    let said = format!("{:?}", loaded.rejected);
+    assert_eq!(loaded.rejected.len(), 4, "{said}");
+    for secret in ["secret-router", "relative-secret-name", "224.0.0.1"] {
+        assert!(!said.contains(secret), "the reason repeats a value: {said}");
+    }
+    assert_eq!(loaded.collectors.len(), 1, "the good table is registered");
+    assert_eq!(registry.enabled().len(), 1);
 }
 
 #[test]

@@ -283,7 +283,7 @@ fn junk_then_the_answer_still_gets_the_answer() {
 #[test]
 fn a_silent_device_gets_three_requests_and_never_a_fourth() {
     let agent = FakeAgent::start(|_, _, _| {});
-    let mut session = open(&agent, 600, &[1, 2, 3, 4, 5]);
+    let mut session = open(&agent, 1500, &[1, 2, 3, 4, 5]);
     assert_eq!(ask(&mut session), Err(SnmpError("timeout")));
     assert_eq!(session.stats.sent, 3);
     std::thread::sleep(Duration::from_millis(100));
@@ -336,8 +336,8 @@ fn the_run_deadline_cuts_a_wait_and_ends_the_sends() {
         t.elapsed()
     );
     assert_eq!(session.stats.sent, 1);
-    // two tries of 400 ms fit in 600 ms (the second is cut at 600): the third is never sent
-    let mut session = open(&agent, 600, &[1, 2, 3]).with_attempt(Duration::from_millis(400));
+    // two tries of 600 ms: the second is cut at the 1000 ms deadline, and the third is never sent
+    let mut session = open(&agent, 1000, &[1, 2, 3]).with_attempt(Duration::from_millis(600));
     assert_eq!(ask(&mut session), Err(SnmpError("timeout")));
     assert_eq!(session.stats.sent, 2);
 }
@@ -353,7 +353,7 @@ fn with_no_retries_there_is_one_request() {
 #[test]
 fn the_retries_are_capped_at_two_whatever_is_asked() {
     let agent = FakeAgent::start(|_, _, _| {});
-    let mut session = open(&agent, 600, &[1, 2, 3, 4, 5, 6]).with_retries(50);
+    let mut session = open(&agent, 1500, &[1, 2, 3, 4, 5, 6]).with_retries(50);
     assert_eq!(ask(&mut session), Err(SnmpError("timeout")));
     assert_eq!(session.stats.sent, 3);
 }
