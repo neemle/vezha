@@ -38,6 +38,12 @@ jobs:
       # URL and the cleanup below all read these.
       PG_PORT: "54330"
       PG_CONTAINER: vezha-ci-pg-${{ github.run_id }}-${{ github.run_attempt }}
+      # Batch 6 (run 47086302180): the database tier died in rustc with "No space left on device" while linking
+      # the vezha-backend test binary: the two tiers share one target directory and full debuginfo (the dev
+      # default) made it outgrow the runner disk once the suite passed ~6600 tests. Line tables keep file:line in
+      # backtraces and panics, which is all a test log needs, and cut the artefacts by more than half. The
+      # rust-cache key includes CARGO_* variables, so the first run after this change builds cold.
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       # VEZHA-193: how many tests a tier may pass ABOVE its floor in ci/baselines/test-floor.txt
       # (scripts/ci/backend-tests.sh; below the floor always fails). Strict (0) on main and on the
       # integration / gate branches, where the floor must equal the count; 25 on every other branch and

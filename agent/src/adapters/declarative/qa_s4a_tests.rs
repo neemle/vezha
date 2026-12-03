@@ -1233,10 +1233,11 @@ fn qa_credential_file_every_mode_from_0_to_7777() {
     for mode in 0u32..=0o7777 {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         let got = net::read_secret(&path);
-        let want = if mode & 0o077 != 0 {
-            Err(NetError("auth_mode"))
-        } else if !root && mode & 0o400 == 0 {
+        // a non-root owner without the read bit fails at open, before the mode is looked at
+        let want = if !root && mode & 0o400 == 0 {
             Err(NetError("auth"))
+        } else if mode & 0o077 != 0 {
+            Err(NetError("auth_mode"))
         } else {
             Ok("pw-qa-1".to_string())
         };
