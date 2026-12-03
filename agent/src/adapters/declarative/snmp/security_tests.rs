@@ -324,6 +324,21 @@ fn a_lost_request_is_sent_again_and_any_answer_of_the_exchange_is_taken() {
 }
 
 #[test]
+fn the_run_deadline_cuts_a_wait_and_ends_the_sends() {
+    // a try that would wait longer than what is left is cut at the deadline: one request, no more
+    let agent = FakeAgent::start(|_, _, _| {});
+    let mut session = open(&agent, 400, &[1, 2, 3]).with_attempt(Duration::from_millis(3000));
+    let t = Instant::now();
+    assert_eq!(ask(&mut session), Err(SnmpError("timeout")));
+    assert!(t.elapsed() < Duration::from_millis(2000), "{:?}", t.elapsed());
+    assert_eq!(session.stats.sent, 1);
+    // two tries of 400 ms fit in 600 ms (the second is cut at 600): the third is never sent
+    let mut session = open(&agent, 600, &[1, 2, 3]).with_attempt(Duration::from_millis(400));
+    assert_eq!(ask(&mut session), Err(SnmpError("timeout")));
+    assert_eq!(session.stats.sent, 2);
+}
+
+#[test]
 fn with_no_retries_there_is_one_request() {
     let agent = FakeAgent::start(|_, _, _| {});
     let mut session = open(&agent, 300, &[1, 2, 3]).with_retries(0);

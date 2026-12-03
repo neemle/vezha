@@ -406,6 +406,47 @@ fn a_loop_in_one_table_fails_the_run_but_the_scalars_are_still_there() {
 }
 
 #[test]
+fn a_run_sends_all_its_requests_from_one_socket() {
+    let ports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+    let p2 = std::sync::Arc::clone(&ports);
+    let responder = Responder::new(demo_mib(), "demo-community");
+    let agent = FakeAgent::start(move |datagram, socket, src| {
+        p2.lock().unwrap().push(src.port());
+        if let Some(req) = parse_request(datagram) {
+            if let Some(answer) = responder.answer(&req) {
+                let _ = socket.send_to(&answer, src);
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = community_file(dir.path(), "demo-community");
+    let plan = try_plan("inst", DEMO, &binding_toml(agent.addr, &file, "")).unwrap();
+    let source = SnmpSource::new(&plan).unwrap();
+    let t0 = Instant::now();
+    for secs in [0u64, 10] {
+        let mut em = Emitter::new("snmp_demo", "inst", 100);
+        assert_eq!(source.run(&mut em, t0 + Duration::from_secs(secs)), Ok(()));
+    }
+    let ports = ports.lock().unwrap().clone();
+    assert_eq!(ports.len(), 4, "a GET and a GETBULK a run");
+    assert_eq!(ports[0], ports[1], "one socket for the whole run");
+    assert_eq!(ports[2], ports[3]);
+    // (the next run opens its own socket: that it is another port is the system's choice, not asserted)
+}
+
+#[test]
+fn a_run_over_its_varbind_cap_fails_with_limit_and_keeps_the_scalars() {
+    let def = DEMO.replace("max_varbinds = 500", "max_varbinds = 6");
+    let rig = Rig::new(&def, demo_mib());
+    let (result, rows) = rig.run_at(0);
+    assert_eq!(result, Err(SourceError("limit")));
+    assert!(rows.iter().any(|(k, _, _)| k.ends_with("uptime_s")));
+    assert!(rows.iter().all(|(k, _, _)| !k.ends_with("oper_up")));
+    // the device was asked for the scalars once and for the table once, and then no more
+    assert_eq!(rig.agent.received.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn a_silent_device_is_a_timeout_that_takes_the_collectors_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let file = community_file(dir.path(), "x");
