@@ -36,6 +36,8 @@ mod qa_legacy_tests;
 #[cfg(test)]
 mod qa_props_tests;
 #[cfg(test)]
+mod qa_s9b2_tests;
+#[cfg(test)]
 mod qa_s9b_tests;
 #[cfg(test)]
 mod qa_scenario_tests;

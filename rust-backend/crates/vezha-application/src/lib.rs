@@ -139,6 +139,8 @@ mod policy_plan_tests;
 #[cfg(test)]
 mod policy_repo_tests;
 #[cfg(test)]
+mod policy_qa_s9b2_tests;
+#[cfg(test)]
 mod policy_s7_tests;
 #[cfg(test)]
 mod policy_s9b2_tests;

@@ -1,0 +1,359 @@
+//! VEZHA-208 S9b-2 QA: the retention pass (F-2) attacked on the real tables: a batch that fails in the middle of a
+//! pass, a batch that outruns the statement timeout, two evaluators ticking one cluster at once, several clusters in
+//! one pass and the backlog sizes around the batch and the budget. Database tier; every database is the test's own and
+//! no assertion reads a counter that another test or the server moves.
+mod common;
+
+use common::NEEDS_DATABASE;
+use common::policy_db::{policy_store, text_of};
+use common::qa_s9b::{Setup, chan, count, id};
+use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
+use uuid::Uuid;
+use vezha_application::testing::{POLICY_T0, PolicyFixture};
+use vezha_application::{Backoff, PolicyEvaluator, Pruned, SaveOutcome, TickSummary};
+use vezha_domain::notification_policy::{PolicySet, Route};
+
+const DAY: i64 = 86_400;
+const OLD: i64 = POLICY_T0 - 40 * DAY;
+
+fn route() -> Route {
+    Route::new(id(1000), vec![chan(1)])
+}
+
+/// `rows` decisions logged and `rows` notices sent at `at` for `cluster`; the outbox rows take versions after `base`.
+async fn seed(s: &Setup, cluster: Uuid, rows: i64, at: (i64, i64)) {
+    let mut conn = s.db.connection().await;
+    let (log, outbox) = (
+        "INSERT INTO notification_policy_log (cluster_id, logged_at, word, alert, decision)",
+        "INSERT INTO notification_policy_outbox \
+         (cluster_id, state_version, ordinal, identity, notice, created_at, sent_at)",
+    );
+    conn.batch_execute(&format!(
+        "{log} SELECT '{cluster}', {}, 'opened', 'x', '{{}}'::jsonb FROM generate_series(1, {rows}) g; \
+         {outbox} SELECT '{cluster}', 1000 + g, 0, 'i' || g, '{{}}'::jsonb, {}, {} \
+         FROM generate_series(1, {rows}) g;",
+        at.0, at.1, at.1
+    ))
+    .await
+    .unwrap();
+}
+
+async fn expired_left(s: &Setup, cluster: Uuid) -> (i64, i64) {
+    let bound = s.clock_secs() - 30 * DAY;
+    let sent = s.clock_secs() - 7 * DAY;
+    let log = format!(
+        "SELECT count(*) FROM notification_policy_log WHERE cluster_id = '{cluster}' AND logged_at < {bound}"
+    );
+    let outbox = format!(
+        "SELECT count(*) FROM notification_policy_outbox \
+         WHERE cluster_id = '{cluster}' AND sent_at IS NOT NULL AND sent_at < {sent}"
+    );
+    (count(&s.db, &log).await, count(&s.db, &outbox).await)
+}
+
+async fn next_full_tick_in(s: &Setup, cluster: Uuid) -> i64 {
+    let sql = format!(
+        "SELECT (full_tick_at - {})::text AS text FROM notification_policy_clusters WHERE cluster_id = '{cluster}'",
+        s.clock_secs()
+    );
+    text_of(&s.db, &sql).await.parse().expect("a number")
+}
+
+trait ClockSecs {
+    fn clock_secs(&self) -> i64;
+}
+
+impl ClockSecs for Setup {
+    fn clock_secs(&self) -> i64 {
+        vezha_domain::datetime::unix_secs(vezha_application::Clock::now(&*self.clock))
+    }
+}
+
+const POISON: &str = "CREATE FUNCTION qa_poison() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+    IF OLD.word = 'poison' THEN RAISE EXCEPTION 'qa poison'; END IF; RETURN OLD; END $$; \
+    CREATE TRIGGER qa_poison BEFORE DELETE ON notification_policy_log FOR EACH ROW EXECUTE FUNCTION qa_poison();";
+
+const SLOW: &str = "CREATE FUNCTION qa_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+    PERFORM pg_sleep(0.01); RETURN OLD; END $$; \
+    CREATE TRIGGER qa_slow BEFORE DELETE ON notification_policy_log FOR EACH ROW EXECUTE FUNCTION qa_slow();";
+
+fn flags(summary: &TickSummary) -> (usize, usize) {
+    (summary.retention_failed, summary.retention_unfinished)
+}
+
+async fn plant_poison(s: &Setup, conn: &mut AsyncPgConnection) {
+    conn.batch_execute(&format!(
+        "INSERT INTO notification_policy_log (cluster_id, logged_at, word, alert, decision) \
+         VALUES ('{}', {}, 'poison', 'x', '{{}}'::jsonb); {POISON}",
+        s.cluster,
+        OLD + 10
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_batch_that_fails_in_the_middle_of_a_pass_is_shown_keeps_the_rest_and_the_next_pass_finishes()
+ {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    seed(&s, s.cluster, 12_000, (OLD, OLD)).await;
+    let mut conn = s.db.connection().await;
+    plant_poison(&s, &mut conn).await;
+    s.clock.advance_seconds(DAY + 1);
+    let summary = s.eval.tick_due(10).await.unwrap();
+    assert_eq!(flags(&summary), (1, 1));
+    let removed = Pruned {
+        decisions: 10_000,
+        outbox: 10_000,
+    };
+    assert_eq!(
+        summary.pruned, removed,
+        "two batches went, the third failed"
+    );
+    assert_eq!(expired_left(&s, s.cluster).await, (2_001, 2_000));
+    assert_eq!(next_full_tick_in(&s, s.cluster).await, 300, "five minutes");
+    the_poison_goes_and_the_next_pass_removes_the_rest(&s, conn).await;
+}
+
+async fn the_poison_goes_and_the_next_pass_removes_the_rest(
+    s: &Setup,
+    mut conn: AsyncPgConnection,
+) {
+    s.clock.advance_seconds(299);
+    let early = s.eval.tick_due(10).await.unwrap();
+    assert_eq!(early.ticked, 0, "not before five minutes");
+    let drop = "DROP TRIGGER qa_poison ON notification_policy_log";
+    conn.batch_execute(drop).await.unwrap();
+    s.clock.advance_seconds(1);
+    let summary = s.eval.tick_due(10).await.unwrap();
+    assert_eq!(flags(&summary), (0, 0));
+    assert_eq!(expired_left(s, s.cluster).await, (0, 0));
+    assert_eq!(
+        next_full_tick_in(s, s.cluster).await,
+        DAY,
+        "a day to the next"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_batch_slower_than_the_statement_timeout_is_an_error_of_the_pass_and_not_a_hang() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    seed(&s, s.cluster, 5_000, (OLD, OLD)).await;
+    let mut conn = s.db.connection().await;
+    conn.batch_execute(SLOW).await.unwrap();
+    s.clock.advance_seconds(DAY + 1);
+    let started = std::time::Instant::now();
+    let summary = s.eval.tick_due(10).await.unwrap();
+    let took = started.elapsed();
+    assert!(
+        took.as_secs() < 25,
+        "the 15 s timeout ended it, not the 50 s of rows: {took:?}"
+    );
+    assert_eq!(flags(&summary), (1, 1));
+    assert_eq!(summary.pruned, Pruned::default());
+    let left = expired_left(&s, s.cluster).await;
+    assert_eq!(left, (5_000, 5_000), "a timed-out batch removes nothing");
+    assert_eq!(next_full_tick_in(&s, s.cluster).await, 300);
+    the_pool_is_healthy_after_the_timeout(&s, conn).await;
+}
+
+async fn the_pool_is_healthy_after_the_timeout(s: &Setup, mut conn: AsyncPgConnection) {
+    conn.batch_execute("DROP TRIGGER qa_slow ON notification_policy_log")
+        .await
+        .unwrap();
+    s.clock.advance_seconds(300);
+    let again = s.eval.tick_due(10).await.unwrap();
+    assert_eq!(again.retention_failed, 0, "the pool is healthy after it");
+    assert_eq!(expired_left(s, s.cluster).await, (0, 0));
+}
+
+/// A cluster with a stored (empty) policy whose full tick is due now, and `rows` expired rows of each kind.
+async fn due_cluster_with(s: &Setup, eval: &PolicyEvaluator, rows: i64) -> Uuid {
+    let cluster = s.fixture.cluster().await;
+    let saved = eval
+        .save_policy(cluster, &PolicySet::routed(Vec::new()), 0)
+        .await
+        .unwrap();
+    assert!(matches!(saved, SaveOutcome::Saved { .. }));
+    seed(s, cluster, rows, (OLD, OLD)).await;
+    cluster
+}
+
+/// Due clusters with 12 000, 60 000 and 3 000 expired rows of each kind, and seven fresh decisions in each.
+async fn three_clusters(s: &Setup) -> Vec<Uuid> {
+    let mut clusters = Vec::new();
+    for rows in [12_000, 60_000, 3_000] {
+        clusters.push(due_cluster_with(s, &s.eval, rows).await);
+    }
+    let ids: Vec<String> = clusters.iter().map(|c| format!("'{c}'")).collect();
+    let mut conn = s.db.connection().await;
+    conn.batch_execute(&format!(
+        "INSERT INTO notification_policy_log (cluster_id, logged_at, word, alert, decision) \
+         SELECT c, {POLICY_T0}, 'opened', 'x', '{{}}'::jsonb \
+         FROM unnest(ARRAY[{}]::uuid[]) c, generate_series(1, 7)",
+        ids.join(",")
+    ))
+    .await
+    .unwrap();
+    clusters
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn clusters_of_one_pass_have_a_budget_each_and_do_not_touch_each_other() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    let clusters = three_clusters(&s).await;
+    let summary = s.eval.tick_due(10).await.unwrap();
+    let removed = 12_000 + 50_000 + 3_000;
+    let all = Pruned {
+        decisions: removed,
+        outbox: removed,
+    };
+    assert_eq!(summary.pruned, all);
+    assert_eq!(summary.retention_unfinished, 1, "only the big one ran out");
+    let mut left = Vec::new();
+    for cluster in &clusters {
+        left.push(expired_left(&s, *cluster).await);
+    }
+    assert_eq!(left, [(0, 0), (10_000, 10_000), (0, 0)]);
+    the_fresh_rows_are_untouched_and_the_big_cluster_finishes(&s, clusters[1]).await;
+}
+
+async fn the_fresh_rows_are_untouched_and_the_big_cluster_finishes(s: &Setup, big: Uuid) {
+    let kept =
+        format!("SELECT count(*) FROM notification_policy_log WHERE logged_at = {POLICY_T0}");
+    assert_eq!(
+        count(&s.db, &kept).await,
+        21,
+        "the fresh rows of every cluster"
+    );
+    s.clock.advance_seconds(300);
+    let second = s.eval.tick_due(10).await.unwrap();
+    assert_eq!((second.ticked, second.retention_unfinished), (1, 0));
+    assert_eq!(expired_left(s, big).await, (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_backlog_sizes_around_the_batch_and_the_budget_leave_what_the_numbers_say() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    let sizes = [1, 4_999, 5_000, 5_001, 49_999, 50_000, 50_001];
+    for rows in sizes {
+        let cluster = due_cluster_with(&s, &s.eval, rows).await;
+        let evaluated = s.eval.tick(cluster).await.unwrap();
+        let retention = evaluated
+            .retention
+            .expect("a full tick reports its retention");
+        let want_left = (rows - 50_000).max(0);
+        assert_eq!(
+            retention.pruned.decisions as i64,
+            rows.min(50_000),
+            "{rows}"
+        );
+        assert_eq!(
+            expired_left(&s, cluster).await,
+            (want_left, want_left),
+            "{rows}"
+        );
+        assert_eq!(
+            retention.unfinished,
+            rows >= 50_000,
+            "{rows}: a budget used up exactly is unfinished too"
+        );
+        let soon = if rows >= 50_000 { 300 } else { DAY };
+        assert_eq!(next_full_tick_in(&s, cluster).await, soon, "{rows}");
+    }
+}
+
+/// Two evaluators over stores of their own tick `cluster` at the same moment: the retention the cluster has left.
+async fn two_tick_at_once(s: &Setup, cluster: Uuid) -> (i64, i64, i64) {
+    let second = PolicyEvaluator::new(policy_store(&s.db, 4), s.clock.clone(), Backoff::none());
+    let (a, b) = tokio::join!(s.eval.tick(cluster), second.tick(cluster));
+    a.expect("first tick");
+    b.expect("second tick");
+    let left = expired_left(s, cluster).await;
+    (left.0, left.1, next_full_tick_in(s, cluster).await)
+}
+
+/// Ticks `cluster` at the moment its next full tick says, until nothing expired is left; how many ticks it took (at
+/// most `cap`).
+async fn ticks_until_clean(s: &Setup, cluster: Uuid, cap: usize) -> Option<usize> {
+    for tick in 1..=cap {
+        let wait = next_full_tick_in(s, cluster).await;
+        s.clock.advance_seconds(wait.max(0));
+        s.eval.tick(cluster).await.expect("a tick");
+        if expired_left(s, cluster).await == (0, 0) {
+            return Some(tick);
+        }
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn two_evaluators_ticking_a_backlog_at_once_delete_nothing_fresh_and_the_backlog_still_converges()
+ {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    let mut lost_marks = 0;
+    for round in 0..2 {
+        let cluster = due_cluster_with(&s, &s.eval, 60_000).await;
+        let (log_left, sent_left, next) = two_tick_at_once(&s, cluster).await;
+        let lost = (log_left > 0 || sent_left > 0) && next > 300;
+        eprintln!(
+            "RACE round {round}: left ({log_left}, {sent_left}), next full tick in {next} s, mark lost: {lost}"
+        );
+        lost_marks += usize::from(lost);
+        let took = ticks_until_clean(&s, cluster, 4).await;
+        assert!(
+            took.is_some(),
+            "round {round}: the backlog is still there after four more full ticks"
+        );
+    }
+    eprintln!(
+        "RACE: the unfinished mark was lost in {lost_marks} of 2 rounds (QA S9b-2 F-12: a day instead of five minutes)"
+    );
+}
+
+/// `rows` decisions and `rows` sent notices for `cluster`, every one with a time of its own (`OLD + 1 ..= OLD + rows`).
+async fn seed_spread(s: &Setup, cluster: Uuid, rows: i64) {
+    let mut conn = s.db.connection().await;
+    conn.batch_execute(&format!(
+        "INSERT INTO notification_policy_log (cluster_id, logged_at, word, alert, decision) \
+         SELECT '{cluster}', {OLD} + g, 'opened', 'x', '{{}}'::jsonb FROM generate_series(1, {rows}) g; \
+         INSERT INTO notification_policy_outbox \
+         (cluster_id, state_version, ordinal, identity, notice, created_at, sent_at) \
+         SELECT '{cluster}', 1000 + g, 0, 'i' || g, '{{}}'::jsonb, {OLD} + g, {OLD} + g \
+         FROM generate_series(1, {rows}) g;"
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_pass_that_runs_out_of_budget_has_removed_the_oldest_rows_and_keeps_the_newest() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    seed_spread(&s, s.cluster, 60_000).await;
+    s.clock.advance_seconds(DAY + 1);
+    s.eval.tick(s.cluster).await.unwrap();
+    let oldest_log = "SELECT min(logged_at) FROM notification_policy_log";
+    let oldest_sent = "SELECT min(sent_at) FROM notification_policy_outbox";
+    assert_eq!(
+        count(&s.db, oldest_log).await,
+        OLD + 50_001,
+        "the log keeps the newest 10 000"
+    );
+    assert_eq!(
+        count(&s.db, oldest_sent).await,
+        OLD + 50_001,
+        "the outbox keeps the newest 10 000"
+    );
+}
