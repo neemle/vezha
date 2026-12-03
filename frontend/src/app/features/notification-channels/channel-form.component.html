@@ -18,6 +18,10 @@
     <div class="form-error" role="alert" tabindex="-1" data-testid="channel-form-error"
          [attr.data-kind]="err.kind">
       <span>{{ err.messageKey | translate }}</span>
+      @if (err.serverText; as detail) {
+        <!-- the server's reason of a 400 that names no field of the form: plain text (an interpolation), already bounded and screened -->
+        <span data-testid="channel-form-error-detail">{{ 'channels.error.serverDetail' | translate: { text: detail } }}</span>
+      }
       @if (err.retryAfterSeconds) {
         <span data-testid="channel-form-retry">
           {{ 'channels.error.retryAfter' | translate: { seconds: err.retryAfterSeconds } }}
@@ -185,6 +189,16 @@
         @if (hintKey(f); as hk) {
           <div class="field-hint" [id]="fid(f.name + '-hint')">{{ hk | translate }}</div>
         }
+        @if (showFormat(f) && f.pattern; as p) {
+          <!-- the server's pattern as TEXT (S7c-5): never run, never a `pattern` attribute -->
+          <div class="field-hint" [id]="fid(f.name + '-format')" [attr.data-testid]="'channel-format-' + f.name">
+            @if (p.hintKey; as pk) {
+              {{ pk | translate }}
+            } @else {
+              {{ 'channels.form.patternFormat' | translate: { pattern: p.text } }}
+            }
+          </div>
+        }
         @if (fieldIssue(f); as issue) {
           <div class="field-error" [id]="fid(f.name + '-err')"
                [attr.data-testid]="'channel-error-' + f.name">{{ issueText(issue) }}</div>
@@ -245,9 +259,9 @@
   <!-- the live region is always there, so that the text is announced when it appears (QA3-7) -->
   <div class="form-status" role="status" aria-live="polite" data-testid="channel-form-status">
     @if (stalled()) {
-      <span class="stalled" data-testid="channel-form-stalled">{{ 'channels.form.stalled' | translate }}</span>
+      <span class="stalled" data-testid="channel-form-stalled">{{ (busyKind() === 'reload' ? 'channels.form.stalledReload' : 'channels.form.stalled') | translate }}</span>
     } @else if (saving()) {
-      <span data-testid="channel-form-saving">{{ 'channels.form.saving' | translate }}</span>
+      <span data-testid="channel-form-saving">{{ (busyKind() === 'reload' ? 'channels.form.reloading' : 'channels.form.saving') | translate }}</span>
     }
   </div>
 

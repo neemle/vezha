@@ -35,7 +35,8 @@ describe('ChannelFormComponent: ids and the saving state (VEZHA-208 S7c-3 QA)', 
           secret: i % 5 === 0,
           required: i % 2 === 0,
           input: 'text',
-          // a pattern no value of the spec matches, so every field shows its error (and the describedby ids)
+          // S7c-5: a pattern is text the field shows as help (its own `-format` id, described-by); the error ids come from the
+          // server's refusal, set below
           pattern: '^[0-9]{1,3}$',
         })),
       },
@@ -87,13 +88,16 @@ describe('ChannelFormComponent: ids and the saving state (VEZHA-208 S7c-3 QA)', 
     await open();
     component.onKind('zz');
     await settle();
-    // touch every field with a value the pattern refuses, so each shows its error and is described by it
+    // touch every field, and let the server refuse every one of them (a 400 that names them), so each shows its error and is described by it
     for (const input of Array.from(el().querySelectorAll<HTMLInputElement>('input.text-input[type="text"], input.text-input[type="password"]'))) {
       input.value = 'zzzz';
       input.dispatchEvent(new Event('input', { bubbles: true }));
       input.dispatchEvent(new Event('blur', { bubbles: true }));
     }
+    component.serverFields.set(new Map(collidingCatalog()!.kinds[0].fields.map((f): [string, string | null] => [f.name, 'is not right'])));
     await settle();
+    expect(el().querySelectorAll('[id$="-err"]').length, 'the server errors are drawn, each with an id').toBeGreaterThan(10);
+    expect(el().querySelectorAll('[id$="-format"]').length, 'and the pattern help, each with an id').toBe(16);
     const ids = Array.from(el().querySelectorAll('[id]')).map((e) => e.id);
     expect(ids.length).toBeGreaterThan(30);
     const duplicates = ids.filter((id, i) => ids.indexOf(id) !== i);

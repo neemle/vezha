@@ -80,8 +80,10 @@ let nextFormId = 0;
  * in one signal and is wiped when the dialog is saved, cancelled or destroyed. Nothing is logged,
  * stored in browser storage, put in a URL or in a toast.
  *
- * The server is the authority: a 400 is mapped onto the field whose NAME the detail starts with,
- * and the page says its own words (never the server's text, never a value).
+ * The server is the authority (S7c-5): the page runs no rule of the catalog's `pattern` (it is shown as text only), so a
+ * 400 is what tells the user a value is wrong. It is mapped onto the field whose NAME the detail starts with and shown
+ * next to that field, with the server's reason when that passes `safeServerText` (a string, bounded, plain, holding no
+ * value the user typed); a 400 that names no field of the form is shown as the dialog's own text. Never a value, never HTML.
  */
 @Component({
   selector: 'app-channel-form',
@@ -125,14 +127,16 @@ export class ChannelFormComponent implements OnDestroy {
   /** The dialog may be closed: nothing is in flight, or what is in flight has waited too long. */
   readonly mayClose = computed(() => !this.saving() || this.stalled());
   private busy: 'save' | 'reload' | null = null;
+  /** What the dialog waits for (the status line says "Saving..." only for a save: a reload is not one). */
+  readonly busyKind = signal<'save' | 'reload' | null>(null);
   /** The page was told that the result of the save is unknown (once). */
   private reported = false;
   private stallTimer: ReturnType<typeof setTimeout> | null = null;
   readonly attempted = signal(false);
   private readonly touched = signal<ReadonlySet<string>>(new Set());
   readonly error = signal<ChannelErrorInfo | null>(null);
-  /** Fields the server's 400 named. */
-  readonly serverFields = signal<ReadonlySet<string>>(new Set());
+  /** Fields the server's 400 named, each with the server's reason (null: none, or it did not pass `safeServerText`). */
+  readonly serverFields = signal<ReadonlyMap<string, string | null>>(new Map());
   readonly retryWaitSeconds = signal<number | null>(null);
 
   readonly issues = computed(() => {
@@ -171,6 +175,7 @@ export class ChannelFormComponent implements OnDestroy {
   /** A save or a reload goes out: the dialog is busy, and after `SAVE_STALL_MS` without an answer it may be closed. */
   private startWaiting(kind: 'save' | 'reload'): void {
     this.busy = kind;
+    this.busyKind.set(kind);
     this.saving.set(true);
     this.stalled.set(false);
     if (this.stallTimer !== null) clearTimeout(this.stallTimer);
@@ -180,6 +185,7 @@ export class ChannelFormComponent implements OnDestroy {
   /** The answer came (or the request failed). */
   private stopWaiting(): void {
     this.busy = null;
+    this.busyKind.set(null);
     this.saving.set(false);
     this.stalled.set(false);
     if (this.stallTimer !== null) clearTimeout(this.stallTimer);
@@ -223,6 +229,15 @@ export class ChannelFormComponent implements OnDestroy {
     return kindHelpKey(kind);
   }
 
+  /**
+   * Whether the field shows the server's `pattern` as help text (S7c-5): a field that has a hint text of its own already
+   * says what is expected, the others show the page's words for the pattern or, failing that, the pattern text itself.
+   * Only ever text: the pattern is not run and is no `pattern` attribute.
+   */
+  showFormat(field: ChannelFieldSpec): boolean {
+    return field.pattern !== undefined && this.hintKey(field) === null;
+  }
+
   maxLength(field: ChannelFieldSpec): number | null {
     return fieldMaxLength(field);
   }
@@ -230,6 +245,7 @@ export class ChannelFormComponent implements OnDestroy {
   describedBy(field: ChannelFieldSpec): string | null {
     const ids: string[] = [];
     if (this.hintKey(field)) ids.push(this.fid(`${field.name}-hint`));
+    if (this.showFormat(field)) ids.push(this.fid(`${field.name}-format`));
     if (this.fieldIssue(field)) ids.push(this.fid(`${field.name}-err`));
     return ids.length > 0 ? ids.join(' ') : null;
   }
@@ -266,8 +282,17 @@ export class ChannelFormComponent implements OnDestroy {
     const shown = this.attempted() || this.touched().has(field.name);
     const found = this.issues()?.fields[field.name] ?? null;
     if (found && (shown || (field.secret && this.retypeNeeded(field)))) return found;
-    if (this.serverFields().has(field.name)) return { key: 'channels.error.fieldRejected' };
-    return null;
+    return this.serverIssue(field.name);
+  }
+
+  /** What the server said about this field (a 400 of the last save), in the page's words plus the server's reason. */
+  private serverIssue(name: string): FieldIssue | null {
+    const fields = this.serverFields();
+    if (!fields.has(name)) return null;
+    const reason = fields.get(name) ?? null;
+    return reason === null
+      ? { key: 'channels.error.fieldRejected' }
+      : { key: 'channels.error.fieldRejectedWith', params: { reason } };
   }
 
   issueText(issue: FieldIssue | null): string {
@@ -277,7 +302,7 @@ export class ChannelFormComponent implements OnDestroy {
   get nameIssue(): FieldIssue | null {
     const found = this.issues()?.displayName ?? null;
     if (found) return found;
-    return this.serverFields().has('displayName') ? { key: 'channels.error.fieldRejected' } : null;
+    return this.serverIssue('displayName');
   }
 
   get atMostOneIssue(): FieldIssue | null {
@@ -292,7 +317,7 @@ export class ChannelFormComponent implements OnDestroy {
   retryIssue(which: 'maxAttempts' | 'backoffSeconds'): FieldIssue | null {
     const found = this.issues()?.[which] ?? null;
     if (found && (this.attempted() || this.touched().has(which))) return found;
-    return this.serverFields().has('retry') ? { key: 'channels.error.fieldRejected' } : null;
+    return this.serverIssue('retry');
   }
 
   // ---- edits ----
@@ -305,7 +330,7 @@ export class ChannelFormComponent implements OnDestroy {
     this.touched.set(new Set());
     this.attempted.set(false);
     this.error.set(null);
-    this.serverFields.set(new Set());
+    this.serverFields.set(new Map());
   }
 
   private patch(change: Partial<ChannelFormValues>): void {
@@ -326,12 +351,7 @@ export class ChannelFormComponent implements OnDestroy {
       }
       return next;
     });
-    this.serverFields.update((s) => {
-      if (!s.has(field.name)) return s;
-      const next = new Set(s);
-      next.delete(field.name);
-      return next;
-    });
+    this.removeServerField(field.name);
   }
 
   onInput(field: ChannelFieldSpec, event: Event): void {
@@ -372,7 +392,7 @@ export class ChannelFormComponent implements OnDestroy {
   private removeServerField(name: string): void {
     this.serverFields.update((s) => {
       if (!s.has(name)) return s;
-      const next = new Set(s);
+      const next = new Map(s);
       next.delete(name);
       return next;
     });
@@ -448,11 +468,13 @@ export class ChannelFormComponent implements OnDestroy {
   private onSaveError(err: unknown, kind: ChannelKindSpec): void {
     this.stopWaiting();
     const names = kind.fields.map((f) => f.name);
-    const info = classifyChannelError(err, names);
+    const info = classifyChannelError(err, names, this.typedValues());
     this.error.set(info);
     if (info.kind === 'cipherNotConfigured') this.data.onCipherMissing?.();
     this.retryWaitSeconds.set(info.retryAfterSeconds);
-    this.serverFields.set(new Set(info.fields.filter((f) => f !== 'config')));
+    this.serverFields.set(
+      new Map(info.fields.filter((f) => f !== 'config').map((f): [string, string | null] => [f, info.fieldReasons.get(f) ?? null])),
+    );
     if (info.retypeFields.length > 0) {
       // the server found a destination change the page did not: make those secrets typed again
       this.form.update((f) => {
@@ -487,13 +509,23 @@ export class ChannelFormComponent implements OnDestroy {
         this.touched.set(new Set());
         this.attempted.set(false);
         this.error.set(null);
-        this.serverFields.set(new Set());
+        this.serverFields.set(new Map());
       },
       error: (err: unknown) => {
         this.stopWaiting();
-        this.error.set(classifyChannelError(err, this.kind()?.fields.map((f) => f.name) ?? []));
+        this.error.set(classifyChannelError(err, this.kind()?.fields.map((f) => f.name) ?? [], this.typedValues()));
       },
     });
+  }
+
+  /**
+   * Everything the user typed (plain fields, secrets and the name): a server reason that holds one of these is never shown
+   * (`safeServerText`), so a refusal that echoed a value cannot put it on the screen.
+   */
+  private typedValues(): string[] {
+    const form = this.form();
+    if (!form) return [];
+    return [form.displayName, ...Object.values(form.values)].map((v) => v.trim()).filter((v) => v !== '');
   }
 
   /** Forgets every typed secret. */

@@ -1,6 +1,5 @@
 import { KINDS_WITH_HELP, hasHint, kindIcon, patternHintKey } from './channel-kind-presentation';
 import { ChannelMinSeverity, KNOWN_MIN_SEVERITIES } from './notification-channel.model';
-import { parseSafePattern, patternMatches } from './channel-pattern';
 
 /**
  * VEZHA-208 S7c-2: the typed catalog of the notification channel kinds, READ FROM THE SERVER
@@ -14,9 +13,11 @@ import { parseSafePattern, patternMatches } from './channel-pattern';
  * The decoder reads an untrusted document: anything it does not recognise is dropped or
  * normalised toward the safe side (a secret field is ALWAYS a masked input, whatever `input` the
  * answer says; a documentation link must be an https URL; a default is never taken for a secret
- * field; a `pattern` is run only when it is in the small safe grammar of `channel-pattern.ts`, else
- * it is ignored and the server decides; display texts lose bidi controls), and a document whose frame is wrong is refused whole (`null`), so the page says the
- * catalog could not be read instead of drawing a half form.
+ * field; a `pattern` is kept as PLAIN TEXT to display and is NEVER executed (S7c-5: no `new RegExp`, no `pattern`
+ * attribute: three review rounds kept finding catastrophic-backtracking shapes in any client-side screen, so the server
+ * alone judges the value and the page shows its answer at the field; display texts lose bidi controls), and a document
+ * whose frame is wrong is refused whole (`null`), so the page says the catalog could not be read instead of drawing a
+ * half form.
  *
  * What stays in the frontend is presentation (`channel-kind-presentation.ts`): an icon, which fields
  * have a hint text, which i18n key explains a pattern. The label and the hint of a FIELD are i18n
@@ -40,9 +41,17 @@ export type FieldRule =
    * the Gotify documentation's own form is `https://host/message?token=...`). The server answers
    * `<name> must not hold a query or a fragment (a token goes in its own secret field)`.
    */
-  | { readonly type: 'noQueryFragment' }
-  /** Must match; `hintKey` is the i18n key of what is expected. */
-  | { readonly type: 'pattern'; readonly pattern: RegExp; readonly hintKey: string };
+  | { readonly type: 'noQueryFragment' };
+
+/**
+ * The `pattern` of a field as the server states it: TEXT for the person filling the form, never an expression the page
+ * runs (S7c-5). `text` is bounded and free of control and bidi characters; `hintKey` is the page's own words for the
+ * known fields (null: the text itself is shown).
+ */
+export interface FieldPatternHint {
+  readonly text: string;
+  readonly hintKey: string | null;
+}
 
 export type FieldInput = 'text' | 'url' | 'password' | 'textarea' | 'select';
 
@@ -60,6 +69,8 @@ export interface ChannelFieldSpec {
    */
   readonly address?: boolean;
   readonly rules?: readonly FieldRule[];
+  /** What the server says the value looks like: shown as help text only, never executed (S7c-5). */
+  readonly pattern?: FieldPatternHint;
   /** For `select`. */
   readonly options?: readonly string[];
   /**
@@ -140,6 +151,8 @@ const INPUTS: readonly FieldInput[] = ['text', 'url', 'password', 'textarea', 's
 /** The server has 14 kinds of at most 8 fields; a document past these is not this server's catalog (QA-3). */
 const MAX_KINDS = 256;
 const MAX_FIELDS_PER_KIND = 64;
+/** The longest `pattern` text shown (the longest the server sends is 41 characters). */
+const MAX_PATTERN_TEXT = 256;
 
 /** A short display string without control characters, or null. */
 function text(v: unknown, max: number): string | null {
@@ -252,10 +265,8 @@ function decodeField(v: unknown, kind: string): ChannelFieldSpec | null {
     rules.push({ type: 'length', ...(minLength !== undefined ? { min: minLength } : {}), ...(maxLength !== undefined ? { max: maxLength } : {}) });
   }
   if (v['visibleAscii'] === true) rules.push({ type: 'visibleAscii' });
-  const pattern = parseSafePattern(v['pattern']);
-  if (pattern) {
-    rules.push({ type: 'pattern', pattern, hintKey: patternHintKey(kind, name) });
-  }
+  // the server's pattern is TEXT here (S7c-5): bounded, control and bidi characters refused, never compiled or run
+  const patternText = v['pattern'] === undefined ? null : text(v['pattern'], MAX_PATTERN_TEXT);
 
   const placeholder = v['placeholder'] === undefined ? null : displayText(v['placeholder'], 200);
   // a default exists for a plain field only: a secret that carried one is read without it
@@ -268,6 +279,7 @@ function decodeField(v: unknown, kind: string): ChannelFieldSpec | null {
     input,
     ...(v['address'] === true ? { address: true } : {}),
     ...(rules.length > 0 ? { rules } : {}),
+    ...(patternText !== null ? { pattern: { text: patternText, hintKey: patternHintKey(kind, name) } } : {}),
     ...(options ? { options } : {}),
     ...(defaultValue !== null ? { defaultValue } : {}),
     ...(placeholder !== null ? { placeholder } : {}),
@@ -412,9 +424,6 @@ function checkRule(rule: FieldRule, value: string): FieldIssue | null {
     case 'noQueryFragment':
       // the server's test is `Url::query().is_some() || fragment().is_some()`: an empty `?` or `#` counts, so the raw text is read
       return /[?#]/.test(value) ? { key: 'channels.rule.noQueryFragment' } : null;
-    case 'pattern':
-      // a screened expression (channel-pattern.ts), run on a bounded value, with a time breaker (QA-2)
-      return patternMatches(rule.pattern, value) ? null : { key: rule.hintKey };
   }
 }
 
