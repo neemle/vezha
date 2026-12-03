@@ -8,7 +8,8 @@
 //! * [`scrape`]: `openmetrics`, a Prometheus / OpenMetrics text scrape;
 //! * [`http_json`]: `http_json`, a JSON document read with restricted path expressions;
 //! * [`statsd`]: `statsd`, a UDP listener on 127.0.0.1;
-//! * [`log_parse`]: `log_parse`, regular expressions over the tail of a file;
+//! * [`log_parse`]: `log_parse`, regular expressions over the tail of a file ([`file_identity`] says which
+//!   file the tail holds, for the rotation);
 //! * [`file_parse`]: `file_parse`, regular expressions over a `/proc` or `/sys` file;
 //! * [`probe`]: `probe`, TCP connect, HTTP GET, DNS and TLS expiry checks of configured targets.
 //!
@@ -22,6 +23,7 @@
 //! by the strict schema), no file of this directory names a process API (`scripts/ci/check-agent-ports.sh`,
 //! rule 3i) and `tcp_text` sends only a verb of a closed read-only list over a socket (see `tcp_text.rs`).
 
+pub mod file_identity;
 pub mod file_parse;
 pub mod http_json;
 pub mod http_text;

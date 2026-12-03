@@ -77,8 +77,11 @@ mod probe_tests;
 mod qa_s3_tests;
 #[cfg(test)]
 mod qa_s4a_tests;
+mod qa_s4c_tests;
 #[cfg(test)]
 mod qa_tests;
+#[cfg(test)]
+mod rotation_tests;
 #[cfg(test)]
 mod s3_tests;
 #[cfg(test)]
@@ -90,6 +93,8 @@ mod s4a_tests;
 mod scrape_tests;
 #[cfg(test)]
 mod security_tests;
+#[cfg(test)]
+mod statsd_recv_tests;
 #[cfg(test)]
 mod statsd_tests;
 #[cfg(test)]
