@@ -361,7 +361,7 @@ T01 agent/src/adapters/declarative/discovery/suggest.rs:159
 T01 agent/src/adapters/declarative/discovery/suggest.rs:186
 T01 agent/src/adapters/declarative/discovery_tests.rs:1
 T01 agent/src/adapters/declarative/discovery_tests.rs:1015
-T01 agent/src/adapters/declarative/discovery_tests.rs:1115
+T01 agent/src/adapters/declarative/discovery_tests.rs:1127
 T01 agent/src/adapters/declarative/emit.rs:1
 T01 agent/src/adapters/declarative/examples_tests.rs:1
 T01 agent/src/adapters/declarative/golden_tests.rs:1
