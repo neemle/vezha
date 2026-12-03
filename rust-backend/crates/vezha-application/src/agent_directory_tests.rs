@@ -515,26 +515,46 @@ fn a_feature_has_one_name_and_every_name_one_feature() {
 // the placeholder and the doubles in `Ports`
 // ---------------------------------------------------------------------------------------------------------------------------------
 
+/// The placeholder is LOUD (VEZHA-36 O6b, F-2 of the O6 QA; O6 had it answer "nobody, no sample, no viewer"): a directory that nobody
+/// wired must not give the true answers of a node with no agent, it names itself, as every fallible port names itself in its
+/// `NotWired` error. The gateway's own reads stay what the O5 slices made them (fail closed, infallible).
 #[test]
-fn the_unwired_directory_answers_what_a_node_with_no_agent_answers() {
+fn the_unwired_directory_is_loud_about_every_operation() {
     let ports = Ports::unwired(Arc::new(crate::testing::ManualClock::at_unix(0)));
-    block_on(async {
-        assert_eq!(ports.agent_directory.connected_count().await, 0);
-        assert!(ports.agent_directory.latest_telemetry(A).await.is_none());
-        assert!(!ports.agent_directory.ip_mismatch_ignored(A));
+    let named = |port: &str, operation: &str, run: &dyn Fn()| {
+        let text = panic_text(run).unwrap_or_else(|| {
+            panic!("{port}.{operation}: the placeholder answered instead of failing")
+        });
         assert_eq!(
+            text,
+            format!("port `{port}` is not wired to an adapter (operation `{operation}`)"),
+            "{port}.{operation}"
+        );
+    };
+    named("agent_directory", "connected_count", &|| {
+        block_on(ports.agent_directory.connected_count());
+    });
+    named("agent_directory", "latest_telemetry", &|| {
+        block_on(ports.agent_directory.latest_telemetry(A));
+    });
+    named("agent_directory", "ip_mismatch_ignored", &|| {
+        ports.agent_directory.ip_mismatch_ignored(A);
+    });
+    named("telemetry_viewers", "viewer_joined", &|| {
+        block_on(
             ports
                 .telemetry_viewers
-                .viewer_joined(A, OnDemandFeature::Processes)
-                .await,
-            0,
-            "no viewer is kept by a placeholder"
+                .viewer_joined(A, OnDemandFeature::Processes),
         );
-        ports
-            .telemetry_viewers
-            .viewer_left(A, OnDemandFeature::Processes)
-            .await;
-        // ... and the gateway's own reads say the same: nobody, nothing
+    });
+    named("telemetry_viewers", "viewer_left", &|| {
+        block_on(
+            ports
+                .telemetry_viewers
+                .viewer_left(A, OnDemandFeature::Processes),
+        );
+    });
+    block_on(async {
         assert!(!ports.agents.reachable(A).await);
         assert!(!ports.agents.is_online(A).await);
     });

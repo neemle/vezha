@@ -5,8 +5,9 @@
 //!
 //! Some answers cannot be an error because the trait is infallible by contract, and all are the fail-closed ones:
 //! [`TokenVerifier::verify_admin_role`] answers [`AdminVerdict::Unknown`] (no elevation, nothing written), the reads of
-//! [`AgentGateway`] (`is_online`, `reachable`, `live_session_counts`) answer "nobody, nothing, zero", and so do the agent
-//! directory ports (VEZHA-36 O6: no agent connected, no sample, no viewer kept).
+//! [`AgentGateway`] (`is_online`, `reachable`, `live_session_counts`) answer "nobody, nothing, zero". The agent directory ports
+//! (VEZHA-36 O6) are infallible too, and they are LOUD instead (O6b): every call panics with the port and the operation named, because
+//! "no agent connected" is a true answer of a node that has none and must not be what a forgotten port says.
 
 use std::time::Duration;
 
@@ -301,29 +302,40 @@ impl ProcessFavorites for Unwired {
     }
 }
 
-// The agent directory (VEZHA-36 O6): a process that wires no hub (every test of a placeholder) answers what a node with no agent answers:
-// nobody is connected, no sample, nothing ignored, and a viewer's count is not kept. The reads cannot fail (the trait is infallible by
-// contract, like the two reads of the gateway), so "not wired" is the fail-closed answer, not an error.
+/// The loud answer of a port whose trait has no error to return (VEZHA-36 O6b, F-2 of the O6 QA): the call panics with the text of
+/// [`NotWired`] (the port and the operation named), as every fallible port returns it as an error.
+#[track_caller]
+fn loud(port: &'static str, operation: &'static str) -> ! {
+    panic!("{}", nw(port, operation))
+}
+
+// The agent directory (VEZHA-36 O6, made loud by O6b): the reads and the viewer control cannot fail (the traits are infallible by
+// contract), so the placeholder cannot answer "not wired" as an error, and it must NOT answer "no agent, no sample, nobody": that is a
+// true answer of a node with no agent, and a composition that forgot the port would report it for ever without a word (F-2). Every call
+// panics with the port and the operation named; a production composition names every port (`business_ports` has no `..` tail), so the
+// panic is reachable only from a test that built `Ports` on the placeholder and read the directory.
 #[async_trait]
 impl AgentDirectory for Unwired {
     async fn connected_count(&self) -> usize {
-        0
+        loud("agent_directory", "connected_count")
     }
 
     async fn latest_telemetry(&self, _server: Uuid) -> Option<Bytes> {
-        None
+        loud("agent_directory", "latest_telemetry")
     }
 
     fn ip_mismatch_ignored(&self, _server: Uuid) -> bool {
-        false
+        loud("agent_directory", "ip_mismatch_ignored")
     }
 }
 
 #[async_trait]
 impl TelemetryViewers for Unwired {
     async fn viewer_joined(&self, _server: Uuid, _feature: OnDemandFeature) -> u32 {
-        0
+        loud("telemetry_viewers", "viewer_joined")
     }
 
-    async fn viewer_left(&self, _server: Uuid, _feature: OnDemandFeature) {}
+    async fn viewer_left(&self, _server: Uuid, _feature: OnDemandFeature) {
+        loud("telemetry_viewers", "viewer_left")
+    }
 }

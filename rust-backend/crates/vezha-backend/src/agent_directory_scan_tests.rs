@@ -156,7 +156,8 @@ fn the_four_call_sites_read_the_agents_through_the_ports() {
     for needle in [
         "state.ports.agent_directory.clone()",
         "state.ports.telemetry_viewers.clone()",
-        "viewers.viewer_joined(server_id, f)",
+        "self.viewers.viewer_joined(self.server_id, feature)",
+        "open_telemetry_stream(",
         "viewers.viewer_left(server_id, f)",
         "directory.latest_telemetry(server_id)",
     ] {
@@ -223,7 +224,7 @@ fn the_composition_builds_one_directory_for_both_ports_over_the_hub_of_the_gatew
     // (the directory is built BEFORE the gateway takes the hub by value)
     let directory_at = state.find("LocalAgentDirectory::new").unwrap();
     let gateway_at = state
-        .find("agents: agent_gateway(agent_hub, &bus)")
+        .find("let agents = agent_gateway(agent_hub, &bus);")
         .unwrap();
     assert!(directory_at < gateway_at);
 }

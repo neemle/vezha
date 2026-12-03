@@ -29,25 +29,27 @@ const SECTIONS: TelemetrySections = TelemetrySections {
     stream_web: true,
 };
 
-/// What `stream_live_telemetry` does after its checks: join every feature, then build the stream (which owns the guard).
+/// What `stream_live_telemetry` does after its checks: join every feature, then build the stream (which owns the guard). Since O6b the
+/// handler calls `open_telemetry_stream`, and so does this helper (before it the helper repeated the handler's loop, which is how the
+/// guard came to be built after the joins: VEZHA-36 O6b, F-1).
 async fn open_stream(
     directory: Arc<dyn AgentDirectory>,
     viewers: Arc<dyn TelemetryViewers>,
     server: Uuid,
     features: Vec<OnDemandFeature>,
 ) -> Events {
-    for &f in &features {
-        viewers.viewer_joined(server, f).await;
-    }
-    Box::pin(telemetry_event_stream(
-        directory,
-        viewers,
-        disabled_cache(),
-        server,
-        SECTIONS,
-        Arc::new(AtomicBool::new(true)),
-        features,
-    ))
+    Box::pin(
+        open_telemetry_stream(
+            directory,
+            viewers,
+            disabled_cache(),
+            server,
+            SECTIONS,
+            Arc::new(AtomicBool::new(true)),
+            features,
+        )
+        .await,
+    )
 }
 
 async fn settle() {
