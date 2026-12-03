@@ -4,6 +4,7 @@
 //! the repeats. A stage is sent at most once per evaluation of a chain except for zero delays, which go out in order in
 //! the same evaluation; a stage is never skipped and each later one is due its delay after the previous one was SENT.
 use super::routing::Route;
+use super::silence::coverage;
 use super::state::{AlertState, Chain, GroupState, Notified, PolicySet, PolicyState};
 use super::types::{
     AlertKey, Decision, MIN_REPEAT_SECS, NEVER, Notice, NoticeKind, Scheduled, ScheduledKind, Secs,
@@ -48,6 +49,7 @@ fn next_due(route: &Route, sent: u32, repeats: u32, now: Secs) -> Option<(Secs, 
 /// Walks every chain of every alert and sends what is due and not held back.
 pub(super) fn advance_all(ctx: &mut Ctx<'_>) {
     flush_groups(ctx);
+    flush_held_clears(ctx);
     let now = ctx.now;
     let keys: Vec<String> = ctx
         .state
@@ -64,6 +66,51 @@ pub(super) fn advance_all(ctx: &mut Ctx<'_>) {
         ctx.state.alerts.insert(key, alert);
     }
     prune_flaps(ctx);
+}
+
+/// One `Clear` notice per target, in the order given, for the alert `key` that opened at `opened_at`.
+pub(super) fn send_clear_notices(
+    ctx: &mut Ctx<'_>,
+    key: &AlertKey,
+    severity: Severity,
+    opened_at: Secs,
+    targets: &[(Uuid, Target)],
+) {
+    for (route, target) in targets {
+        ctx.out.push(Decision::Send(Notice {
+            kind: NoticeKind::Clear,
+            keys: vec![key.clone()],
+            severity,
+            target: target.clone(),
+            route: Some(*route),
+            step: 0,
+            opened_at,
+        }));
+    }
+}
+
+/// Sends the clears a silence held back, once no silence covers their alert any more.
+fn flush_held_clears(ctx: &mut Ctx<'_>) {
+    let ready: Vec<String> = ctx
+        .state
+        .held_clears
+        .iter()
+        .filter(|(_, held)| {
+            coverage(&ctx.policy.silences, &held.key, &held.labels, ctx.now).is_none()
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in ready {
+        let Some(held) = ctx.state.held_clears.remove(&name) else {
+            continue;
+        };
+        let targets: Vec<(Uuid, Target)> = held
+            .targets
+            .iter()
+            .map(|entry| (entry.route, entry.target.clone()))
+            .collect();
+        send_clear_notices(ctx, &held.key, held.severity, held.opened_at, &targets);
+    }
 }
 
 fn prune_flaps(ctx: &mut Ctx<'_>) {

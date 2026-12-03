@@ -1,0 +1,304 @@
+//! The parts of the policy engine the store (VEZHA-208 S9b) leans on: the identity of a notice, which is persisted, and
+//! the validation of a stored policy. The golden hashes were computed OUTSIDE the code, with
+//! `printf '<text>' | sha256sum` (coreutils), from the text the module documents.
+use super::fixtures_tests::*;
+use super::*;
+
+fn notice(kind: NoticeKind, keys: Vec<AlertKey>, target: Target, route: Option<u128>) -> Notice {
+    Notice {
+        kind,
+        keys,
+        severity: Severity::Warning,
+        target,
+        route: route.map(id),
+        step: 0,
+        opened_at: 100,
+    }
+}
+
+#[test]
+fn the_identity_of_a_notice_is_pinned() {
+    let one = notice(NoticeKind::Alert, vec![key(10, "d")], ch(2), Some(1));
+    assert_eq!(
+        notice_identity(&one),
+        "37f286baa7550772b6cb4f9aab0662e3aeff6b43080640e191cb312b805c744a"
+    );
+    let mut digest = notice(
+        NoticeKind::Digest,
+        vec![key(10, "d"), key(11, "e")],
+        Target::Role(Role::Admin),
+        None,
+    );
+    digest.opened_at = 5;
+    assert_eq!(
+        notice_identity(&digest),
+        "cf3837360f55ae2f1e3a017cc277f10d397b0da8a26b7830a1fb4b5085dcc276"
+    );
+}
+
+#[test]
+fn every_field_of_a_notice_changes_its_identity() {
+    let base = notice(NoticeKind::Alert, vec![key(10, "d")], ch(2), Some(1));
+    let mut variants: Vec<Notice> = Vec::new();
+    for change in 0..7 {
+        let mut other = base.clone();
+        match change {
+            0 => other.kind = NoticeKind::Repeat,
+            1 => other.opened_at += 1,
+            2 => other.route = Some(id(2)),
+            3 => other.target = ch(3),
+            4 => other.step = 1,
+            5 => other.keys = vec![key(10, "e")],
+            _ => other.keys = vec![key(10, "d"), key(11, "d")],
+        }
+        variants.push(other);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(notice_identity(&base));
+    for other in &variants {
+        assert!(seen.insert(notice_identity(other)), "{other:?}");
+    }
+}
+
+#[test]
+fn the_severity_is_not_part_of_the_identity_but_the_target_kind_is() {
+    let warning = notice(NoticeKind::Alert, vec![key(10, "d")], ch(2), Some(1));
+    let mut critical = warning.clone();
+    critical.severity = Severity::Critical;
+    assert_eq!(notice_identity(&warning), notice_identity(&critical));
+    let role = notice(
+        NoticeKind::Alert,
+        vec![key(10, "d")],
+        Target::Selection(id(2)),
+        Some(1),
+    );
+    assert_ne!(notice_identity(&warning), notice_identity(&role));
+}
+
+#[test]
+fn the_words_of_kinds_roles_and_targets_are_fixed() {
+    let kinds = [
+        NoticeKind::Alert,
+        NoticeKind::Escalation,
+        NoticeKind::Repeat,
+        NoticeKind::Clear,
+        NoticeKind::Digest,
+    ];
+    let words: Vec<&str> = kinds.iter().map(|kind| kind_word(*kind)).collect();
+    assert_eq!(words, ["alert", "escalation", "repeat", "clear", "digest"]);
+    let roles = [Role::Owner, Role::Admin, Role::Manager, Role::Viewer];
+    let words: Vec<&str> = roles.iter().map(|role| role_word(*role)).collect();
+    assert_eq!(words, ["owner", "admin", "manager", "viewer"]);
+    assert_eq!(
+        target_text(&ch(2)),
+        "channel:00000000-0000-0000-0000-000000000002"
+    );
+    assert_eq!(target_text(&Target::Role(Role::Manager)), "role:manager");
+    assert_eq!(
+        target_text(&Target::Selection(id(9))),
+        "selection:00000000-0000-0000-0000-000000000009"
+    );
+}
+
+fn good_policy() -> PolicySet {
+    let mut r = route(1, vec![ch(1)]);
+    r.steps = vec![step(60, vec![ch(2)])];
+    r.repeat = Some(Repeat {
+        every_secs: 60,
+        max_repeats: 5,
+    });
+    r.grouping = Some(Grouping {
+        group_by: vec!["team".to_string()],
+        wait_secs: 30,
+    });
+    let mut policy = PolicySet::routed(vec![r]);
+    let mut s = silence(7, 10, 20);
+    s.recurrence = Some(Recurrence {
+        utc_offset_secs: 3_600,
+        windows: vec![weekly(6, 1_439, 10_080)],
+    });
+    policy.silences.push(s);
+    policy.flap = Some(FlapConfig {
+        window_secs: 600,
+        max_transitions: 256,
+    });
+    policy
+}
+
+fn issues_after(change: impl FnOnce(&mut PolicySet)) -> Vec<PolicyIssue> {
+    let mut policy = good_policy();
+    change(&mut policy);
+    validate_policy(&policy)
+}
+
+#[test]
+fn a_sound_policy_has_no_issue_at_every_limit() {
+    assert_eq!(validate_policy(&good_policy()), Vec::<PolicyIssue>::new());
+    assert_eq!(
+        validate_policy(&PolicySet::routed(Vec::new())),
+        Vec::<PolicyIssue>::new()
+    );
+}
+
+#[test]
+fn a_stored_policy_is_a_routed_one() {
+    let legacy = PolicySet::legacy_cooldown(60, ch(1));
+    assert_eq!(validate_policy(&legacy), vec![PolicyIssue::NotRouted]);
+}
+
+#[test]
+fn the_size_of_a_policy_is_bounded() {
+    let many_routes = issues_after(|p| {
+        p.routes = (0..=MAX_ROUTES as u128)
+            .map(|n| route(n + 1, vec![ch(1)]))
+            .collect();
+    });
+    assert_eq!(many_routes, vec![PolicyIssue::TooManyRoutes]);
+    let many_silences = issues_after(|p| {
+        p.silences = (0..=MAX_SILENCES as u128)
+            .map(|n| silence(n + 1, 0, 10))
+            .collect();
+    });
+    assert_eq!(many_silences, vec![PolicyIssue::TooManySilences]);
+    let at_the_limit = issues_after(|p| {
+        p.routes = (0..MAX_ROUTES as u128)
+            .map(|n| route(n + 1, vec![ch(1)]))
+            .collect();
+    });
+    assert!(at_the_limit.is_empty());
+}
+
+#[test]
+fn duplicate_ids_are_named_once_per_extra_copy() {
+    let routes = issues_after(|p| p.routes.push(route(1, vec![ch(5)])));
+    assert_eq!(routes, vec![PolicyIssue::DuplicateRouteId(id(1))]);
+    let silences = issues_after(|p| p.silences.push(silence(7, 0, 10)));
+    assert_eq!(silences, vec![PolicyIssue::DuplicateSilenceId(id(7))]);
+}
+
+#[test]
+fn a_route_that_notifies_nobody_is_refused_but_steps_alone_are_enough() {
+    let nobody = issues_after(|p| {
+        p.routes[0].recipients.clear();
+        p.routes[0].steps.clear();
+    });
+    assert_eq!(nobody, vec![PolicyIssue::RouteNotifiesNobody(id(1))]);
+    let steps_only = issues_after(|p| p.routes[0].recipients.clear());
+    assert!(steps_only.is_empty());
+}
+
+#[test]
+fn delays_waits_repeats_and_steps_are_bounded() {
+    let day = MAX_DELAY_SECS;
+    assert!(issues_after(|p| p.routes[0].steps[0].delay_secs = day).is_empty());
+    assert_eq!(
+        issues_after(|p| p.routes[0].steps[0].delay_secs = day + 1),
+        vec![PolicyIssue::DelayTooLong(id(1))]
+    );
+    assert!(issues_after(|p| p.routes[0].grouping.as_mut().unwrap().wait_secs = day).is_empty());
+    assert_eq!(
+        issues_after(|p| p.routes[0].grouping.as_mut().unwrap().wait_secs = day + 1),
+        vec![PolicyIssue::WaitTooLong(id(1))]
+    );
+    assert_eq!(
+        issues_after(|p| p.routes[0].repeat.as_mut().unwrap().every_secs = 59),
+        vec![PolicyIssue::RepeatTooFast(id(1))]
+    );
+    assert!(
+        issues_after(|p| p.routes[0].repeat.as_mut().unwrap().max_repeats = MAX_REPEATS).is_empty()
+    );
+    assert_eq!(
+        issues_after(|p| p.routes[0].repeat.as_mut().unwrap().max_repeats = MAX_REPEATS + 1),
+        vec![PolicyIssue::RepeatCapTooHigh(id(1))]
+    );
+    let steps = issues_after(|p| {
+        p.routes[0].steps = (0..=MAX_STEPS).map(|_| step(1, vec![ch(2)])).collect();
+    });
+    assert_eq!(steps, vec![PolicyIssue::TooManySteps(id(1))]);
+}
+
+#[test]
+fn an_empty_label_name_is_refused_in_a_route_a_group_and_a_silence() {
+    let matcher = LabelMatcher {
+        name: String::new(),
+        op: LabelOp::Present,
+    };
+    let scope = issues_after(|p| p.routes[0].scope.labels.push(matcher.clone()));
+    assert_eq!(scope, vec![PolicyIssue::EmptyLabelName(id(1))]);
+    let group = issues_after(|p| {
+        p.routes[0]
+            .grouping
+            .as_mut()
+            .unwrap()
+            .group_by
+            .push(String::new())
+    });
+    assert_eq!(group, vec![PolicyIssue::EmptyLabelName(id(1))]);
+    let silence = issues_after(|p| p.silences[0].scope.labels.push(matcher.clone()));
+    assert_eq!(silence, vec![PolicyIssue::EmptyLabelName(id(7))]);
+}
+
+#[test]
+fn a_silence_must_end_after_it_starts() {
+    assert_eq!(
+        issues_after(|p| p.silences[0].end = p.silences[0].start),
+        vec![PolicyIssue::SilenceEndsBeforeItStarts(id(7))]
+    );
+    assert_eq!(
+        issues_after(|p| p.silences[0].end = p.silences[0].start - 1),
+        vec![PolicyIssue::SilenceEndsBeforeItStarts(id(7))]
+    );
+}
+
+#[test]
+fn the_offset_and_the_windows_of_a_recurrence_are_bounded() {
+    let offset = |secs: i32| {
+        issues_after(|p| p.silences[0].recurrence.as_mut().unwrap().utc_offset_secs = secs)
+    };
+    assert!(offset(MAX_UTC_OFFSET_SECS).is_empty());
+    assert!(offset(-MAX_UTC_OFFSET_SECS).is_empty());
+    let too_large = vec![PolicyIssue::OffsetTooLarge(id(7))];
+    assert_eq!(offset(MAX_UTC_OFFSET_SECS + 1), too_large);
+    assert_eq!(offset(-MAX_UTC_OFFSET_SECS - 1), too_large);
+    assert_eq!(offset(i32::MIN), too_large);
+    let window = |w: WeeklyWindow| {
+        issues_after(|p| p.silences[0].recurrence.as_mut().unwrap().windows = vec![w])
+    };
+    let bad = vec![PolicyIssue::BadWindow(id(7))];
+    assert_eq!(window(weekly(7, 0, 10)), bad);
+    assert_eq!(window(weekly(0, 1_440, 10)), bad);
+    assert_eq!(window(weekly(0, 0, 0)), bad);
+    assert_eq!(window(weekly(0, 0, MAX_WINDOW_MINUTES + 1)), bad);
+    assert!(window(weekly(6, 1_439, MAX_WINDOW_MINUTES)).is_empty());
+}
+
+#[test]
+fn the_flap_detector_cannot_ask_for_more_transitions_than_it_keeps() {
+    let max = |n: u32| issues_after(|p| p.flap.as_mut().unwrap().max_transitions = n);
+    assert!(max(MAX_HISTORY as u32).is_empty());
+    assert_eq!(
+        max(MAX_HISTORY as u32 + 1),
+        vec![PolicyIssue::FlapMaxTooHigh]
+    );
+    assert!(max(0).is_empty(), "zero switches the detector off");
+}
+
+#[test]
+fn every_issue_is_listed_and_in_a_fixed_order() {
+    let all = issues_after(|p| {
+        p.routes[0].recipients.clear();
+        p.routes[0].steps.clear();
+        p.routes.push(route(1, vec![ch(1)]));
+        p.silences[0].end = 0;
+        p.flap.as_mut().unwrap().max_transitions = 1_000;
+    });
+    assert_eq!(
+        all,
+        vec![
+            PolicyIssue::RouteNotifiesNobody(id(1)),
+            PolicyIssue::DuplicateRouteId(id(1)),
+            PolicyIssue::SilenceEndsBeforeItStarts(id(7)),
+            PolicyIssue::FlapMaxTooHigh,
+        ]
+    );
+}

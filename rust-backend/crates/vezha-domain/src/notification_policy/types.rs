@@ -134,6 +134,8 @@ pub enum SuppressReason {
     NotActive,
     RouteRemoved,
     Unsupported,
+    /// A clear that a silence held was dropped because the alert opened again before the silence ended.
+    Superseded,
 }
 
 /// A notice that was due and was not sent.

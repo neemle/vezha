@@ -120,6 +120,7 @@ pub(super) fn random_event(rng: &mut Lcg) -> Event {
 struct Checker {
     open: BTreeSet<String>,
     acked: BTreeSet<String>,
+    held_clears: BTreeSet<String>,
     last_stage: BTreeMap<(String, Uuid), (NoticeKind, u32)>,
 }
 
@@ -128,7 +129,26 @@ impl Checker {
         Checker {
             open: BTreeSet::new(),
             acked: BTreeSet::new(),
+            held_clears: BTreeSet::new(),
             last_stage: BTreeMap::new(),
+        }
+    }
+
+    fn suppressed(&mut self, held: &Suppressed) {
+        let is_clear = held.kind == NoticeKind::Clear;
+        for key in &held.keys {
+            match held.reason {
+                SuppressReason::Silenced(_) if is_clear => {
+                    self.held_clears.insert(key.dedupe_key());
+                }
+                SuppressReason::Superseded => {
+                    assert!(
+                        self.held_clears.remove(&key.dedupe_key()),
+                        "a superseded clear that was never held"
+                    );
+                }
+                _ => {}
+            }
         }
     }
 
@@ -139,7 +159,10 @@ impl Checker {
     fn record(&mut self, key: &AlertKey, what: &Recorded) {
         let name = key.dedupe_key();
         match what {
-            Recorded::Opened(_) => assert!(self.open.insert(name), "opened twice"),
+            Recorded::Opened(_) => {
+                self.held_clears.remove(&name);
+                assert!(self.open.insert(name), "opened twice");
+            }
             Recorded::Escalated(_) => {
                 assert!(self.open.contains(&name), "escalated while not open");
                 self.acked.remove(&name);
@@ -162,7 +185,8 @@ impl Checker {
             match decision {
                 Decision::Record { key, what } => self.record(key, what),
                 Decision::Send(notice) => self.send(policy, now, notice),
-                Decision::Schedule(_) | Decision::Suppress(_) => {}
+                Decision::Suppress(held) => self.suppressed(held),
+                Decision::Schedule(_) => {}
             }
         }
         let mut clears = BTreeSet::new();
@@ -206,8 +230,9 @@ impl Checker {
                 "a silenced alert leaked: {notice:?} at {now}"
             );
             let name = key.dedupe_key();
+            let held_clear = notice.kind == NoticeKind::Clear && self.held_clears.contains(&name);
             assert!(
-                self.open.contains(&name),
+                self.open.contains(&name) || held_clear,
                 "a notice for an alert that is not open: {notice:?}"
             );
             if notice.kind != NoticeKind::Clear {
@@ -294,6 +319,14 @@ pub(super) fn consistent(state: &PolicyState, open: &BTreeSet<String>) {
         }
     }
     check_groups(state);
+    for (name, held) in &state.held_clears {
+        assert_eq!(&held.key.dedupe_key(), name);
+        assert!(
+            !state.alerts.contains_key(name),
+            "a held clear of an open alert"
+        );
+        assert!(!held.targets.is_empty(), "a held clear with nobody to tell");
+    }
     for history in state.flaps.values() {
         assert!(history.len() <= MAX_HISTORY);
     }
