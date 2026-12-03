@@ -15,7 +15,9 @@ use diesel_async::SimpleAsyncConnection;
 use uuid::Uuid;
 use vezha_application::testing::POLICY_T0;
 use vezha_application::{Backoff, PolicyError, PolicyEvaluator, RulePolicy, SaveOutcome};
-use vezha_domain::notification_policy::{AckSource, Event, PolicySet, Route, Scope, Secs, Silence};
+use vezha_domain::notification_policy::{
+    AckSource, Event, PolicyIssue, PolicySet, Route, Scope, Secs, Silence,
+};
 
 fn route() -> Route {
     Route::new(id(1000), vec![chan(1)])
@@ -252,14 +254,22 @@ async fn a_nul_in_the_text_of_a_saved_policy_is_an_error_that_stores_nothing() {
     silence.comment = "a\0b".to_string();
     policy.silences.push(silence);
     let saved = s.eval.save_policy(s.cluster, &policy, 1).await;
-    eprintln!("A NUL IN A SILENCE COMMENT: {saved:?}");
-    assert!(saved.is_err(), "{saved:?}");
+    let issues = vec![PolicyIssue::NulInText(id(5000))];
+    assert_eq!(
+        saved,
+        Err(PolicyError::Invalid(issues)),
+        "S9b-3 (S9b-2 QA F-13): a validation error that names the silence, not an opaque database error"
+    );
     let stored = text_of(
         &s.db,
         "SELECT (policy_version)::text AS text FROM notification_policy_clusters LIMIT 1",
     )
     .await;
     assert_eq!(stored, "1", "nothing was stored");
+    let mut clean = open();
+    clean.silences.push(silence_all(POLICY_T0));
+    let again = s.eval.save_policy(s.cluster, &clean, 1).await;
+    assert!(matches!(again, Ok(SaveOutcome::Saved { .. })), "{again:?}");
 }
 
 /// What the writers of one run saw.
