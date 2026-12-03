@@ -217,7 +217,8 @@ describe('decodeChannelCatalog: a kind or a field the page cannot draw safely is
       docsUrl: null,
       raisesIncident: false,
       fields: [
-        { name: 'constructor', secret: true, required: true, input: 'password', pattern: '^[a-z]+$' },
+        // (a FIELD named `constructor` is refused since the S7c-2 QA: channel-kind-decode.qa.spec.ts, QA-1)
+        { name: 'constr', secret: true, required: true, input: 'password', pattern: '^[a-z]+$' },
         { name: 'tostring', secret: false, required: false, input: 'text' },
       ],
     });

@@ -128,6 +128,9 @@ const NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const HOST = /^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const INPUTS: readonly FieldInput[] = ['text', 'url', 'password', 'textarea', 'select'];
+/** The server has 14 kinds of at most 8 fields; a document past these is not this server's catalog (QA-3). */
+const MAX_KINDS = 256;
+const MAX_FIELDS_PER_KIND = 64;
 
 /** A short display string without control characters, or null. */
 function text(v: unknown, max: number): string | null {
@@ -194,7 +197,9 @@ function strings(v: unknown, count: number, each: number): string[] | null {
 function decodeField(v: unknown, kind: string): ChannelFieldSpec | null {
   if (!isObject(v)) return null;
   const name = v['name'];
-  if (typeof name !== 'string' || !NAME.test(name)) return null;
+  // `constructor` passes the name rule and is a member of every object: the form's value, mode and issue tables are
+  // plain objects indexed by the field name, so such a name would read an inherited function (QA-1)
+  if (typeof name !== 'string' || !NAME.test(name) || name in Object.prototype) return null;
   if (typeof v['secret'] !== 'boolean' || typeof v['required'] !== 'boolean') return null;
   const secret = v['secret'];
 
@@ -266,11 +271,15 @@ function decodeKind(v: unknown): ChannelKindSpec | null {
   const kind = v['kind'];
   const label = text(v['label'], 64);
   if (typeof kind !== 'string' || !NAME.test(kind) || label === null || !Array.isArray(v['fields'])) return null;
+  // a kind with more fields than a form can show is not a kind of this server; bounded before the loop (QA-3)
+  if (v['fields'].length > MAX_FIELDS_PER_KIND) return null;
   const fields: ChannelFieldSpec[] = [];
+  const seen = new Set<string>();
   for (const raw of v['fields']) {
     const field = decodeField(raw, kind);
     // one field the page cannot draw safely, or a repeated name: the kind is not offered (the server still knows it)
-    if (field === null || fields.some((f) => f.name === field.name)) return null;
+    if (field === null || seen.has(field.name)) return null;
+    seen.add(field.name);
     fields.push(field);
   }
   if (fields.length === 0) return null;
@@ -299,11 +308,15 @@ export function decodeChannelCatalog(raw: unknown): ChannelCatalog | null {
   const storage = raw['secretStorage'];
   if (!isCount(version) || version < 1 || !isObject(storage) || typeof storage['available'] !== 'boolean') return null;
   const limits = decodeLimits(raw['limits']);
-  if (!limits || !Array.isArray(raw['kinds'])) return null;
+  if (!limits || !Array.isArray(raw['kinds']) || raw['kinds'].length > MAX_KINDS) return null;
   const kinds: ChannelKindSpec[] = [];
+  const seen = new Set<string>();
   for (const k of raw['kinds']) {
     const kind = decodeKind(k);
-    if (kind && !kinds.some((x) => x.kind === kind.kind)) kinds.push(kind);
+    if (kind && !seen.has(kind.kind)) {
+      seen.add(kind.kind);
+      kinds.push(kind);
+    }
   }
   if (kinds.length === 0) return null;
   return { version, secretStorageAvailable: storage['available'], limits, kinds };
