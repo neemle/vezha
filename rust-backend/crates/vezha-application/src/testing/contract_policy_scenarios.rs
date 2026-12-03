@@ -193,6 +193,8 @@ async fn rows_that_are_due(repo: Repo<'_>, cluster: Uuid, due_at: Secs) {
     assert!(before.held_clears.is_empty());
 }
 
+/// `count` alerts whose wake-ups run AGAINST the order of their keys (the first key wakes last), so a store that
+/// returns the due rows in key order and not earliest first is caught.
 async fn alerts_at_known_wake_ups(repo: Repo<'_>, cluster: Uuid, count: u128) {
     let policy = rich_policy();
     let mut state = PolicyState::default();
@@ -206,8 +208,9 @@ async fn alerts_at_known_wake_ups(repo: Repo<'_>, cluster: Uuid, count: u128) {
         state = evaluate_owned(&policy, state, &event, T0 + n as Secs).1;
     }
     let mut change = change_of(&policy, &state, 0, T0);
+    let last = change.alerts.upsert.len() as Secs - 1;
     for (n, row) in change.alerts.upsert.iter_mut().enumerate() {
-        row.wake_at = Some(T0 + 100 + n as Secs);
+        row.wake_at = Some(T0 + 100 + last - n as Secs);
     }
     committed(repo, cluster, change).await;
 }

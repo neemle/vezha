@@ -12,7 +12,7 @@ use vezha_domain::notification_policy::{
 };
 
 use crate::policy_plan::{plan_event, plan_full_tick};
-use crate::policy_repo::{LEGACY_RETENTION_SECS, Row, StateSlice};
+use crate::policy_repo::{Row, StateSlice};
 
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
@@ -347,7 +347,7 @@ fn incident(started_at: Secs, ended: bool) -> LegacyIncident {
 /// Three legacy incident lists (one ended over a week before `now`, one a little less, one open) and two flap
 /// histories.
 fn old_state(now: Secs) -> PolicyState {
-    let week = i64::from(LEGACY_RETENTION_SECS);
+    let week = 7 * 86_400;
     let mut state = PolicyState::default();
     let old = vec![incident(now - week - 1, true)];
     state.legacy.insert("old".into(), old);

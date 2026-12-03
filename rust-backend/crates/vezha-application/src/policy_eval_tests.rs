@@ -72,6 +72,14 @@ impl World {
         assert!(matches!(saved, Ok(SaveOutcome::Saved { .. })), "{saved:?}");
     }
 
+    /// Saves the policy and lets the full tick that a saved policy asks for run, so that what a test does next is
+    /// decided by the wake-ups of the rows and not by a full tick that is still pending (which loads everything).
+    fn save_and_settle(&self, policy: &PolicySet) {
+        self.save(policy);
+        let ticked = block_on(self.eval.tick_due(10)).unwrap();
+        assert_eq!(ticked.ticked, 1, "the full tick of a saved policy");
+    }
+
     fn policy_version(&self) -> i64 {
         block_on(self.store.load_policy(self.cluster))
             .unwrap()
@@ -209,7 +217,7 @@ fn a_clear_inside_a_silence_is_held_and_the_scheduler_sends_it_when_the_silence_
     policy
         .silences
         .push(silence(POLICY_T0 + 50, POLICY_T0 + 1_000));
-    w.save(&policy);
+    w.save_and_settle(&policy);
     let k = w.key(10, "d");
     w.event(&RulePolicy::Routed, w.breach(&k));
     w.clock.advance_seconds(100);
@@ -272,13 +280,18 @@ fn a_legacy_group_closes_without_a_notice() {
 #[test]
 fn a_legacy_event_never_pages_for_the_routed_alerts_that_are_due() {
     let w = world();
-    w.save(&escalating());
+    w.save_and_settle(&escalating());
     let routed = w.key(10, "d");
     w.event(&RulePolicy::Routed, w.breach(&routed));
     w.clock.advance_seconds(500);
     let rule = legacy(60);
     let done = w.event(&rule, w.breach(&w.key(30, "x")));
     assert_eq!(done.notices, 1);
+    assert_eq!(
+        w.wake_of(&routed),
+        Some(POLICY_T0 + 120),
+        "its wake-up is not touched"
+    );
     assert_eq!(
         w.kinds(),
         vec![NoticeKind::Alert, NoticeKind::Alert],
@@ -510,7 +523,7 @@ fn a_pass_over_the_due_clusters_goes_on_past_one_that_fails() {
 #[test]
 fn more_due_rows_than_a_slice_holds_are_ticked_in_rounds() {
     let w = world();
-    w.save(&escalating());
+    w.save_and_settle(&escalating());
     for n in 0..620u128 {
         let k = w.key(1_000 + n, "d");
         w.event(&RulePolicy::Routed, w.breach(&k));
