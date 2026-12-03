@@ -432,7 +432,10 @@ fn the_receive_loop_applies_the_packet_budget_to_a_scripted_source() {
     // always: the four datagrams that arrived are counted, and the oversize one is counted with the other
     // drops, not against the budget (a reset is not a datagram)
     assert_eq!(datagrams, 4, "the four datagrams that arrived");
-    assert_eq!(oversize, 1, "the oversize datagram is counted, not budgeted");
+    assert_eq!(
+        oversize, 1,
+        "the oversize datagram is counted, not budgeted"
+    );
     // on a host that did not stall for a whole window (the budget's window is a second): the exact split
     if quick {
         assert_eq!(budget_dropped, 2, "two over the allowance of two a second");

@@ -820,7 +820,9 @@ fn listen_loop(
 }
 
 /// The receive loop over any source of datagrams (the socket's `recv_from`; a scripted one in the
-/// tests, which can make the errors of Windows on any system), with the default packet budget.
+/// tests, which can make the errors of Windows on any system), with the default packet budget. Only
+/// the tests call it (the listener calls `serve_budgeted` with the collector's own budget).
+#[cfg(test)]
 pub fn serve(
     recv: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
     stop: &AtomicBool,
