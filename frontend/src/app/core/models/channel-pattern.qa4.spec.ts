@@ -80,7 +80,7 @@ describe('channel-pattern cost model: QA attacks (VEZHA-208 S7c-4 QA)', () => {
 
   describe('QA4-2: the first run of an expression V8 has not compiled yet is interpreted (short value), 7 to 15 times slower', () => {
     /** A fresh source of the same shape and cost every time: V8 keeps a compiled expression per source. */
-    const fresh = (): string => `^.{2,50}a{${20 + Math.floor(Math.random() * 9)}}[^!]{0,100}[a-c]{${190 + Math.floor(Math.random() * 20)}}a{${30 + Math.floor(Math.random() * 9)}}$`;
+    const fresh = (): string => `^.{2,50}a{${20 + Math.floor(Math.random() * 9)}}[^!]{0,100}[a-c]{${190 + Math.floor(Math.random() * 10)}}a{${30 + Math.floor(Math.random() * 8)}}$`;
     const value = 'a'.repeat(799) + '!';
 
     /** The first run and the best of the next three, in milliseconds (the ratio does not depend on the speed of the host). */
@@ -97,8 +97,15 @@ describe('channel-pattern cost model: QA attacks (VEZHA-208 S7c-4 QA)', () => {
       return { first, warm };
     };
 
-    it('control: the pattern is accepted (so the cost model lets a slow first run through)', () => {
-      expect(isSafePattern(fresh())).toBe(true);
+    it('control: the pattern is accepted for EVERY count the generator can draw (so the cost model lets a slow first run through)', () => {
+      for (let a = 20; a <= 28; a++) {
+        for (let m = 190; m <= 199; m++) {
+          for (let j = 30; j <= 37; j++) {
+            const src = `^.{2,50}a{${a}}[^!]{0,100}[a-c]{${m}}a{${j}}$`;
+            expect(isSafePattern(src), `${src} costs ${patternCost(src)}`).toBe(true);
+          }
+        }
+      }
     });
 
     it.fails('KNOWN DEFECT QA4-2: the FIRST run of a fresh accepted expression on an 800-character value costs no more than 3 warm runs and 8 ms', () => {
