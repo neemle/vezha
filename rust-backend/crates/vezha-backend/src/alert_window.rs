@@ -17,7 +17,9 @@
 //!   same bit for bit (see "Known differences" for the one place it is more exact);
 //! * a sample continues the window only when it is the direct successor of the stored one in the
 //!   same agent session ([`window_continues`], VEZHA-115); otherwise the window starts over with
-//!   that sample alone;
+//!   that sample alone. That is the rule of every key except one the alert catalog lists as `slow` or
+//!   `opt-in` (VEZHA-208 S11a): for those "the successor" is `seq + cadence`, the cadence being learned
+//!   from the seq steps of the key (`vezha_domain::alerting_cadence`, `alerting_catalog::cadence_policy_for`);
 //! * the average is reported once the window holds `min(window_size, 3)` samples (the warm-up of
 //!   the cold start, VEZHA-133: an indeterminate evaluation fires and resolves nothing);
 //! * a series that has not been written for [`RETENTION_MS`] is gone, as the Redis key was (its
@@ -176,8 +178,9 @@ use uuid::Uuid;
 // the pure part of the window (the constants, the ring of a series, the shard with its cap, quota and sweeps and the two
 // rate limits of its log lines, the presence tracker) lives in the domain crate (VEZHA-34 D3a2 step A, D3b-W step B); the
 // cluster map with its locks, the clock, the sweeper, the log lines and the NATS watch stay here
+use vezha_domain::alerting_catalog::{ALERT_CATALOG, cadence_policy_for};
 use vezha_domain::alerting_window::{
-    MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, RefusalLog, Sample, SeriesRef, Shard,
+    MAX_SERIES_PER_CLUSTER, MAX_WINDOW_SAMPLES, RefusalLog, Sample, SeriesRef, Shard, WindowSpec,
     idle_sweep_due, server_quota,
 };
 
@@ -314,15 +317,19 @@ impl ClusterWindows {
         sample: &Sample<'_>,
         window_size: usize,
     ) -> Option<f64> {
-        let window_size = window_size.clamp(1, MAX_WINDOW_SAMPLES);
+        // a key the catalog lists as slow or opt-in learns the cadence of its samples (VEZHA-208 S11a, F-1 of the S1c QA: a
+        // ten-second key never continued its window), and so does an `app.` key of a declarative collector (QA of S11a,
+        // F-2); every other key keeps the successor rule of before the slice
+        let spec = WindowSpec {
+            size: window_size.clamp(1, MAX_WINDOW_SAMPLES),
+            cadence: cadence_policy_for(key.metric_key, ALERT_CATALOG),
+        };
         let now = (self.clock)();
         let shard = self.shard(cluster_id);
-        let pushed = shard.lock().unwrap_or_else(PoisonError::into_inner).push(
-            now,
-            key,
-            sample,
-            window_size,
-        );
+        let pushed = shard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_with(now, key, sample, spec);
         // the shard decides when a refusal is to be logged (its rate limit is its state) and hands the line back; the line is
         // logged here, after the lock of the shard is released, with the id of the cluster (the shard is one cluster's windows
         // and does not carry it: removed from `Shard::push` and `admit` in the commit after the move)
