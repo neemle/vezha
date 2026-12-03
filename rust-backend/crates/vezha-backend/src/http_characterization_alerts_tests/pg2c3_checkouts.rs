@@ -112,7 +112,15 @@ fn count_the_ports(built: &mut Built) -> Log {
 
 /// `(label, method, path, body, caller, the calls in order)`. The numbers are what the code does today; the sequence is part of the
 /// pin (the account first, then the cluster, then the gate's own reads).
-const REQUESTS: &[(&str, &str, &str, Option<&str>, Who, &[&str])] = &[
+type Request = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Who,
+    &'static [&'static str],
+);
+const REQUESTS: &[Request] = &[
     (
         "sign-in read",
         "GET",

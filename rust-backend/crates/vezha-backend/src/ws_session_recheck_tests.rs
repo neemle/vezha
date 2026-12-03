@@ -1023,7 +1023,7 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
         // adapter's own `pg2c3_tick_stall`; under this test's jumps of the clock the adapter's timers run ahead of its I/O)
         wait_until(|| fake.swallowed() >= 2, "the next tick's statement").await;
         assert!(
-            fake.accepted() >= base + 1,
+            fake.accepted() > base,
             "{kind:?}: the ticks are on the access adapter's connections"
         );
         advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
