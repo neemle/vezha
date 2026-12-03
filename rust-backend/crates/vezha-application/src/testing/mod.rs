@@ -22,6 +22,8 @@ pub mod contract_favorites;
 pub mod contract_gateway;
 pub mod contract_kinds;
 pub mod contract_notification;
+pub mod contract_policy_repo;
+mod contract_policy_scenarios;
 pub mod contract_qa;
 pub mod contract_scenarios;
 pub mod directory;
@@ -31,6 +33,7 @@ pub mod gateway;
 pub mod identity;
 pub mod mailer;
 pub mod notification;
+pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
 
@@ -68,6 +71,10 @@ pub use contract_notification::{
     port_contract_notification_channel_delivery, port_contract_notification_channel_failure,
     sample_message,
 };
+pub use contract_policy_repo::{
+    PolicyFixture, T0 as POLICY_T0, change_of, port_contract_notification_policy_repo, rich_policy,
+    rich_state,
+};
 pub use contract_qa::{Wait, port_contract_cache_expiry, port_contract_event_bus_edges};
 pub use contract_scenarios::{
     port_contract_agent_gateway_tunnel, port_contract_event_bus_timeout,
@@ -81,6 +88,7 @@ pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
 pub use mailer::RecordingMailer;
 pub use notification::{RecordingChannel, unavailable_error};
+pub use policy_repo::InMemoryPolicyStore;
 pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
 
 /// The concrete doubles behind a [`Ports`], for the test to script and inspect.

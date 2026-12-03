@@ -97,6 +97,10 @@ fn the_reader_of_the_declarations_finds_every_table_and_column() {
             "clusters",
             "notification_channels",
             "notification_deliveries",
+            "notification_policy_clusters",
+            "notification_policy_rows",
+            "notification_policy_outbox",
+            "notification_policy_log",
             "process_favorites"
         ]
     );
@@ -109,9 +113,13 @@ fn the_reader_of_the_declarations_finds_every_table_and_column() {
             table("clusters").len(),
             table("notification_channels").len(),
             table("notification_deliveries").len(),
+            table("notification_policy_clusters").len(),
+            table("notification_policy_rows").len(),
+            table("notification_policy_outbox").len(),
+            table("notification_policy_log").len(),
             table("process_favorites").len()
         ),
-        (12, 10, 3, 8, 20, 16, 6)
+        (12, 10, 3, 8, 20, 16, 6, 5, 8, 6, 6)
     );
     // VEZHA-208 S7b-1: the keyword column is read under its SQL name, and the two new integer widths are read
     let channels = table("notification_channels");
