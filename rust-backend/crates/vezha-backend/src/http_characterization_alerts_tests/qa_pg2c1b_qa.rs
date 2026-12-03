@@ -178,9 +178,12 @@ async fn qa_a_starved_directory_pool_answers_a_crowd_with_503_within_the_acquire
         let (status, retry_after, text, took) = task.await.expect("a request");
         slowest = slowest.max(took);
         fastest = fastest.min(took);
+        // VEZHA-35 PG2c-3: the account standing of the caller is the first read of every request and it is on the directory pool now,
+        // so a starved pool refuses the request there, with the family's answer for a failed standing read (503 `0x00010028`,
+        // Retry-After 5), before any gate is reached; the gates' own refusal (`0x00090001`) is what the gate-alone crowd below pins
         if status != StatusCode::SERVICE_UNAVAILABLE
             || retry_after.as_deref() != Some("5")
-            || !text.contains("0x00090001")
+            || !text.contains("0x00010028")
         {
             bad.push(format!("{status} {retry_after:?} {text} after {took:?}"));
         }

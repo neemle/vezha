@@ -79,6 +79,23 @@ fn assert_busy(response: &HttpResponse, seconds: &str, context: &str) {
     assert_eq!(retry_after(response), Some(seconds), "{context}");
 }
 
+/// The 503 of the ACCOUNT read (VEZHA-35 PG2c-3): the first read of every authenticated request is on the directory pool now, so a role
+/// with no connection left answers the family's own 503 `0x00010028` (`Retry-After: 5`, the fixed text) where the route's first read
+/// used to be the pool's `0x00090001`: still a 503 to retry, never a 500, and nothing of the role in the answer.
+fn assert_account_busy(response: &HttpResponse, seconds: &str, context: &str) {
+    assert_eq!(
+        status_code_text(response),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "0x00010028".to_string(),
+            "account status temporarily unavailable".to_string()
+        ),
+        "{context}: {}",
+        response.text()
+    );
+    assert_eq!(retry_after(response), Some(seconds), "{context}");
+}
+
 /// A lock that is held for the whole five seconds of the `lock_timeout`: the create and the delete wait and answer the 503 at 5.0 s
 /// with `Retry-After: 5`, nothing is written, and the same two requests succeed when the lock is released. (Takes the real five
 /// seconds once: both writes wait at the same time.)
@@ -406,7 +423,8 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
         .expect("the second connection of the role");
     for (method, body) in [("GET", None), ("POST", Some(create_body("pg2a limit")))] {
         let response = call(&built, Some(Who::Owner), method, FAVORITES, body.as_deref()).await;
-        assert_busy(&response, "5", method);
+        // (PG2c-3: the account read is the first read of the request and is on the role's directory pool too: the family's 503)
+        assert_account_busy(&response, "5", method);
         assert!(
             !response.text().contains(&role.name),
             "the role is not in the answer: {}",
@@ -424,7 +442,7 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
             served = Some(response);
             break;
         }
-        assert_busy(&response, "5", "while the pool is held off");
+        assert_account_busy(&response, "5", "while the pool is held off");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert!(

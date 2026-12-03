@@ -499,9 +499,7 @@ async fn qa_pg2c3_the_account_standing_reads_answer_the_same_before_and_after_th
                     // for both trees, and the marks of the situation are set again below)
                     let _ = probe.batch_execute(RESTORE).await;
                     if !situation.set.is_empty() {
-                        let _ = probe
-                            .batch_execute(&expand(situation.set, &sql_subs))
-                            .await;
+                        let _ = probe.batch_execute(&expand(situation.set, &sql_subs)).await;
                     }
                 }
             }

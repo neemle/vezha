@@ -232,13 +232,9 @@ async fn the_checkouts_of_the_directory_pool_a_request_and_a_tick_make_are_count
                 auth,
                 full_command_lines: None,
             },
-            &[
-                "account_standing",
-                "server_cluster",
-                "directory.owner",
-                "owner",
-                "member_role",
-            ],
+            // (four: the tick reads the cluster of the server and then the membership gate's owner and member row; the Viewer is a
+            // member, so no grant is read, and the cluster directory's own `owner` is not asked)
+            &["account_standing", "server_cluster", "owner", "member_role"],
         ),
     ];
     let state = built.app.state.clone();
