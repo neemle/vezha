@@ -211,10 +211,18 @@ fn delays_waits_repeats_and_steps_are_bounded() {
         issues_after(|p| p.routes[0].repeat.as_mut().unwrap().max_repeats = MAX_REPEATS + 1),
         vec![PolicyIssue::RepeatCapTooHigh(id(1))]
     );
-    let steps = issues_after(|p| {
-        p.routes[0].steps = (0..=MAX_STEPS).map(|_| step(1, vec![ch(2)])).collect();
-    });
-    assert_eq!(steps, vec![PolicyIssue::TooManySteps(id(1))]);
+}
+
+#[test]
+fn the_number_of_steps_of_a_route_is_bounded_exactly() {
+    let steps = |count: usize| {
+        issues_after(|p| {
+            p.routes[0].steps = (0..count).map(|_| step(1, vec![ch(2)])).collect();
+        })
+    };
+    assert!(steps(MAX_STEPS).is_empty(), "the limit itself is allowed");
+    assert_eq!(steps(MAX_STEPS + 1), vec![PolicyIssue::TooManySteps(id(1))]);
+    assert!(steps(0).is_empty(), "recipients alone are enough");
 }
 
 #[test]

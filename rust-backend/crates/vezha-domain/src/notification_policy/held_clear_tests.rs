@@ -30,7 +30,7 @@ fn clear_targets(outcome: &Outcome) -> Vec<Target> {
 fn a_clear_inside_a_silence_is_held_and_says_why_once() {
     let mut sim = Sim::new(policy_with_silence(50, 1_000));
     let k = key(10, "d");
-    sim.breach(0, &k, Severity::Warning);
+    sim.breach(7, &k, Severity::Warning);
     let cleared = sim.clear(100, &k);
     assert!(cleared.sends().is_empty());
     assert_eq!(
@@ -40,7 +40,7 @@ fn a_clear_inside_a_silence_is_held_and_says_why_once() {
     assert_eq!(cleared.next_wakeup, Some(1_000));
     let held = sim.state.held_clears.get(&k.dedupe_key()).expect("held");
     assert_eq!(held.held_at, 100);
-    assert_eq!(held.opened_at, 0);
+    assert_eq!(held.opened_at, 7);
     assert_eq!(held.severity, Severity::Warning);
     assert_eq!(held.targets.len(), 2);
 }
@@ -49,7 +49,7 @@ fn a_clear_inside_a_silence_is_held_and_says_why_once() {
 fn the_held_clear_goes_out_when_the_silence_ends_to_the_targets_that_were_told() {
     let mut sim = Sim::new(policy_with_silence(50, 1_000));
     let k = key(10, "d");
-    sim.breach(0, &k, Severity::Critical);
+    sim.breach(7, &k, Severity::Critical);
     sim.clear(100, &k);
     assert!(sim.tick(999).sends().is_empty());
     let at_end = sim.tick(1_000);
@@ -57,7 +57,7 @@ fn the_held_clear_goes_out_when_the_silence_ends_to_the_targets_that_were_told()
     let notice = at_end.sends()[0].clone();
     assert_eq!(notice.keys, vec![k.clone()]);
     assert_eq!(notice.severity, Severity::Critical);
-    assert_eq!(notice.opened_at, 0);
+    assert_eq!(notice.opened_at, 7);
     assert_eq!(notice.route, Some(id(1)));
     assert!(sim.state.held_clears.is_empty());
     assert_eq!(at_end.next_wakeup, None);
@@ -108,6 +108,29 @@ fn an_alert_that_opens_again_before_the_silence_ends_supersedes_the_held_clear()
         2,
         "only the alert that was held goes out"
     );
+}
+
+#[test]
+fn a_clear_held_by_a_label_scoped_silence_stays_held_while_the_labels_match() {
+    let mut policy = PolicySet::routed(vec![route(1, vec![ch(1)])]);
+    let mut scoped = silence(7, 50, 1_000);
+    scoped.scope.labels = vec![LabelMatcher {
+        name: "team".to_string(),
+        op: LabelOp::Eq("db".to_string()),
+    }];
+    policy.silences.push(scoped);
+    let mut sim = Sim::new(policy);
+    let k = key(10, "d");
+    sim.at(
+        0,
+        Event::Breach(alert_with(&k, Severity::Warning, &[("team", "db")])),
+    );
+    sim.clear(100, &k);
+    assert!(
+        sim.tick(200).sends().is_empty(),
+        "the held clear still carries the labels the silence tests"
+    );
+    assert_eq!(clear_targets(&sim.tick(1_000)), vec![ch(1)]);
 }
 
 #[test]
