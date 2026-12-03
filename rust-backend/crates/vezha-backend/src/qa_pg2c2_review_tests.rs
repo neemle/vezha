@@ -429,8 +429,8 @@ enum Gate {
     IntegrityAdminExempt,
     LicenceOwnership,
     CustomerOfServer,
-    AdminGate,
-    AdminGateForeignPath,
+    ServerAdmin,
+    ServerAdminForeignPath,
 }
 
 const GATES: &[Gate] = &[
@@ -440,8 +440,8 @@ const GATES: &[Gate] = &[
     Gate::IntegrityAdminExempt,
     Gate::LicenceOwnership,
     Gate::CustomerOfServer,
-    Gate::AdminGate,
-    Gate::AdminGateForeignPath,
+    Gate::ServerAdmin,
+    Gate::ServerAdminForeignPath,
 ];
 
 /// Gates that decide by a fixed text of their own for every failure that is not a refused checkout.
@@ -471,7 +471,7 @@ fn run_gate(
                 Ok(c) => Out::Allowed(format!("customer {c}")),
                 Err(e) => out_err(e),
             },
-            Gate::AdminGate => {
+            Gate::ServerAdmin => {
                 match require_server_cluster_admin_db(
                     &state,
                     Some(&CLUSTER.to_string()),
@@ -484,7 +484,7 @@ fn run_gate(
                     Err(e) => out_err(e),
                 }
             }
-            Gate::AdminGateForeignPath => {
+            Gate::ServerAdminForeignPath => {
                 match require_server_cluster_admin_db(
                     &state,
                     Some(&FOREIGN.to_string()),
@@ -660,7 +660,7 @@ fn expected(gate: Gate, scenario: &str) -> Option<Expect> {
             "admin-server-unknown" => Some(Refused(404)),
             _ => Some(Allowed),
         },
-        Gate::AdminGate => match scenario {
+        Gate::ServerAdmin => match scenario {
             "owner"
             | "member-Admin"
             | "admin-of-a-paused-server"
@@ -674,7 +674,7 @@ fn expected(gate: Gate, scenario: &str) -> Option<Expect> {
             _ => None,
         },
         // the server is in CLUSTER, the path names FOREIGN: an unknown server for every caller
-        Gate::AdminGateForeignPath => Some(Refused(404)),
+        Gate::ServerAdminForeignPath => Some(Refused(404)),
     }
 }
 
