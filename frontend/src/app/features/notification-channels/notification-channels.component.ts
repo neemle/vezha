@@ -465,7 +465,8 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     if (kind?.raisesIncident) {
       this.modal.confirm({
         nzTitle: this.translate.instant('channels.test.incidentTitle', { service: kind.label }),
-        nzContent: this.translate.instant('channels.test.incidentBody', { service: kind.label }),
+        // a string content is rendered as HTML and the label is the server's text (QA-4): escaped like the delete body
+        nzContent: this.translate.instant('channels.test.incidentBody', { service: escapeHtml(kind.label) }),
         nzOkText: this.translate.instant('channels.test.send'),
         nzCancelText: this.translate.instant('common.cancel'),
         nzOnOk: () => this.runTest(channel),
