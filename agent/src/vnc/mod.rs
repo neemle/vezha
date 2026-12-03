@@ -588,3 +588,7 @@ mod heartbeat_r4a2_tests;
 // VEZHA-26 R4a QA: the heartbeat beyond the slice's cases and the pins of the seam.
 #[cfg(test)]
 mod r4aqa_tests;
+
+// VEZHA-26 R4a-2 QA: the heartbeat rules (a stop racing the takeover, a wedged bridge) and the live capture pin.
+#[cfg(test)]
+mod heartbeat_r4a2qa_tests;

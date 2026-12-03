@@ -1091,3 +1091,8 @@ mod r4aqa_tests;
 #[cfg(test)]
 #[path = "rdp_host_r4a2_tests.rs"]
 mod r4a2_tests;
+
+// VEZHA-26 R4a-2 QA: the restore, its retry and the bounded call attacked beyond the slice.
+#[cfg(test)]
+#[path = "rdp_host_r4a2qa_tests.rs"]
+mod r4a2qa_tests;
