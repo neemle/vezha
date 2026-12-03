@@ -57,7 +57,7 @@ impl HostOps for Host {
         }
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         let every = self.fail_every.load(Ordering::SeqCst);
-        if every != 0 && n % every == 0 {
+        if every != 0 && n.is_multiple_of(every) {
             return Err("access denied".to_owned());
         }
         self.sets.lock().unwrap().push(value);
