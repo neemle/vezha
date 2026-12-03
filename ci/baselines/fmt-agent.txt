@@ -20,6 +20,6 @@
 5 rustfmt src/upgrade.rs
 120 rustfmt src/vnc/capture.rs
 2 rustfmt src/vnc/input.rs
-40 rustfmt src/vnc/mod.rs
+37 rustfmt src/vnc/mod.rs
 5 rustfmt src/vnc/win_desktop.rs
 9 rustfmt src/wake_lock.rs
