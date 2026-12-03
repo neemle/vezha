@@ -5,7 +5,7 @@
 //! [collectors.sw1]
 //! definition = "snmp_if_mib"
 //! enabled = true
-//! target = "192.168.1.2"                  # an IP address, optionally :port (default 161); IPv6 as [::1]:161
+//! target = "192.0.2.10"                  # an IP address, optionally :port (default 161); IPv6 as [::1]:161
 //! interval_secs = 30
 //! snmp = { community_file = "/etc/vezha/secrets/sw1.community", min_interval_secs = 10 }
 //! ```
