@@ -730,6 +730,7 @@ pub(crate) async fn assemble_app_state_with(
         oidc,
         business_db,
         metrics_db,
+        #[cfg(test)]
         agent_hub,
         geoip_reader,
         metrics: vezha_metrics,

@@ -72,7 +72,7 @@ async fn the_hub_tells_which_servers_stream_is_ignored_for_its_address() {
     rows.push(crate::live_session_count_tests::admin_row(other));
     crate::mark_live_sessions(
         &crate::grpc_modes::LocalAgentLink::new(hub.clone()),
-        &hub,
+        &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
         &mut rows,
     )
     .await;
@@ -85,7 +85,7 @@ async fn the_hub_tells_which_servers_stream_is_ignored_for_its_address() {
     assert!(hub.ip_mismatch_ignored_of(server), "not the first reason");
     crate::mark_live_sessions(
         &crate::grpc_modes::LocalAgentLink::new(hub.clone()),
-        &hub,
+        &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
         &mut rows,
     )
     .await;
@@ -96,7 +96,7 @@ async fn the_hub_tells_which_servers_stream_is_ignored_for_its_address() {
     assert!(!hub.ip_mismatch_ignored_of(server));
     crate::mark_live_sessions(
         &crate::grpc_modes::LocalAgentLink::new(hub.clone()),
-        &hub,
+        &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
         &mut rows,
     )
     .await;

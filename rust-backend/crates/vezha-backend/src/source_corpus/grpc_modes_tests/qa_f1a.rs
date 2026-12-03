@@ -168,6 +168,9 @@ const AUDITED_SURFACE: &[&str] = &[
     // VEZHA-36 O5b: the local link of the agent gateway port (composed by `app_state::agent_gateway`) and, for the tests of the
     // facades, the hub-text-to-gateway-error function the facade `hub_command_error` delegates to
     "pub(crate) local_link::LocalAgentLink",
+    // VEZHA-36 O6: the local implementation of the agent directory ports (composed by `app_state::business_ports`, read by the handlers
+    // through `Ports::agent_directory` and `Ports::telemetry_viewers`: they name no hub)
+    "pub(crate) local_directory::LocalAgentDirectory",
     "#[cfg(test)] pub(crate) local_link::hub_error",
     "#[cfg(test)] pub(crate) nats_dispatch::command_reply_json",
     "#[cfg(test)] pub(crate) nats_dispatch::handle_nats_command",

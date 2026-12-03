@@ -10,6 +10,11 @@ pub(crate) struct AppState {
     pub(crate) oidc: Arc<OidcConfig>,
     pub(crate) business_db: PgPool,
     pub(crate) metrics_db: Option<PgPool>,
+    /// TEST ONLY (VEZHA-36 O6): the hub of the process, for the tests that play an agent against it. A production build has no such
+    /// field: the handlers reach the agents through `ports` (the gateway for commands and tunnels, the directory and the viewers for
+    /// what they read), the hub is the composition root's and the gRPC ingress's, so a handler that names it does not compile (the
+    /// source scan `no_handler_names_the_agent_hub` pins the same rule in the test build).
+    #[cfg(test)]
     pub(crate) agent_hub: Arc<grpc_modes::AgentHub>,
     pub(crate) geoip_reader: Option<Arc<maxminddb::Reader<Vec<u8>>>>,
     pub(crate) metrics: Arc<metrics::VezhaMetrics>,
@@ -65,8 +70,10 @@ pub(crate) struct AppState {
     /// field to `Ports` and replaces its placeholder in [`business_ports`]; it never touches this struct. The favourites port
     /// is the first one a call site reads (`http/favorites.rs`); since VEZHA-36 O5b the agent commands (`execute_agent_command`, the
     /// agent upgrade) go through `ports.agents`, the routing gateway over the hub and, with a bus, the relay; since O5c so do the agent
-    /// TUNNELS (the `http/ws*.rs` sessions: `open_tunnel`) and the dashboard's live session counts. What stays on the hub: the inbound
-    /// side of the agents (streams, ingest, policy) and its reads (`connected_count`, `latest_telemetry`: a read port is O6's).
+    /// TUNNELS (the `http/ws*.rs` sessions: `open_tunnel`) and the dashboard's live session counts; since O6 what the handlers READ of
+    /// the agents (`connected_count`, `latest_telemetry`, the address policy of a stream, the viewers of the on-demand collectors) goes
+    /// through `ports.agent_directory` / `ports.telemetry_viewers`, and "is there a way to the agent" through `ports.agents.reachable`.
+    /// What stays on the hub is its inbound side (streams, ingest, policy), which no handler of the HTTP side touches.
     pub(crate) ports: Arc<vezha_application::Ports>,
     /// The notification channel use cases of the clusters (VEZHA-208 S7b-2): create, update, delete, list, test send, the delivery log,
     /// over the notification repositories (a pool of their own), the registry of the HTTP channels and the secret cipher. Built ONCE by
@@ -175,6 +182,9 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         bus,
         agent_hub,
     } = adapters;
+    // the reads and the viewer control of the hub (VEZHA-36 O6): ONE local implementation behind both ports, over the hub of the process
+    // (the same one the gateway's local link and the gRPC ingress use)
+    let directory = Arc::new(grpc_modes::LocalAgentDirectory::new(agent_hub.clone()));
     Arc::new(vezha_application::Ports {
         favorites,
         clusters,
@@ -184,6 +194,8 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         cache,
         mailer,
         agents: agent_gateway(agent_hub, &bus),
+        agent_directory: directory.clone(),
+        telemetry_viewers: directory,
         bus,
         ..vezha_application::Ports::unwired(Arc::new(BackendClock))
     })

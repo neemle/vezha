@@ -249,7 +249,12 @@ pub(crate) async fn list_admin_servers(
     };
 
     // The live sessions come from the agent gateway of THIS node (VEZHA-93), after the connection is given back.
-    mark_live_sessions(&*state.ports.agents, &state.agent_hub, &mut rows).await;
+    mark_live_sessions(
+        &*state.ports.agents,
+        &*state.ports.agent_directory,
+        &mut rows,
+    )
+    .await;
     Ok(Json(rows))
 }
 
@@ -263,11 +268,11 @@ pub(crate) async fn list_admin_servers(
 ///
 /// The same live merge sets `ipMismatchIgnored` (VEZHA-1 TL review, F1): true while an ingress
 /// stream of the server on this node is decided Ignore with the reason IP_MISMATCH
-/// ([`grpc_modes::AgentHub::ip_mismatch_ignored_of`], a read of the hub's ingest state, not the
-/// gateway's); a server with no stream here is false.
+/// ([`vezha_application::AgentDirectory::ip_mismatch_ignored`], a read of the hub's ingest state through the agent directory, VEZHA-36 O6,
+/// not the gateway's); a server with no stream here is false.
 pub(crate) async fn mark_live_sessions(
     gateway: &dyn vezha_application::AgentGateway,
-    hub: &grpc_modes::AgentHub,
+    directory: &dyn vezha_application::AgentDirectory,
     rows: &mut [AdminServerRow],
 ) {
     for row in rows {
@@ -277,7 +282,7 @@ pub(crate) async fn mark_live_sessions(
         let live = gateway.live_session_counts(Some(server_id)).await;
         row.active_ssh_session = live.terminals > 0;
         row.active_vnc_session = live.vnc > 0;
-        row.ip_mismatch_ignored = hub.ip_mismatch_ignored_of(server_id);
+        row.ip_mismatch_ignored = directory.ip_mismatch_ignored(server_id);
     }
 }
 

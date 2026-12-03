@@ -215,7 +215,17 @@ async fn plain_transcript() -> Vec<String> {
         web_stats: true,
         stream_web: true,
     };
-    let miss = frame(crate::build_sse_event(&hub, &cache, server, sections, true).await).await;
+    let miss = frame(
+        crate::build_sse_event(
+            &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+            &cache,
+            server,
+            sections,
+            true,
+        )
+        .await,
+    )
+    .await;
     out.push(format!("RS.miss | frame={miss:?}"));
     put(&mut r, server, sample(10).encode_to_vec()).await;
     let sections = crate::http::telemetry_live::TelemetrySections {
@@ -225,7 +235,17 @@ async fn plain_transcript() -> Vec<String> {
         web_stats: true,
         stream_web: true,
     };
-    let hit = frame(crate::build_sse_event(&hub, &cache, server, sections, true).await).await;
+    let hit = frame(
+        crate::build_sse_event(
+            &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+            &cache,
+            server,
+            sections,
+            true,
+        )
+        .await,
+    )
+    .await;
     out.push(format!("RS.hit | frame={hit:?}"));
     // ---- the hello claims, two replicas over one real server
     let long = "n".repeat(65_536);

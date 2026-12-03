@@ -47,14 +47,13 @@ pub(crate) fn validate_log_tail(raw: Option<&str>) -> Result<u32, ApiError> {
 
 // ───── Services REST ─────
 
+/// The latest telemetry sample of a server: the one the agent connected to THIS node sent last (the agent directory), else the one an
+/// agent on another node left in the cache ([`read_telemetry_sample`], the one rule of the stream and of these routes).
 pub(crate) async fn get_telemetry_sample(
     state: &AppState,
     server_id: Uuid,
 ) -> Option<proto::v1::TelemetrySample> {
-    if let Some(s) = state.agent_hub.latest_telemetry(server_id).await {
-        return Some(s);
-    }
-    read_telemetry_from_redis(&state.ports.cache, server_id).await
+    read_telemetry_sample(&*state.ports.agent_directory, &state.ports.cache, server_id).await
 }
 
 pub(crate) async fn list_services(

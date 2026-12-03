@@ -42,7 +42,14 @@ const GOLDEN: &str = include_str!("agent_directory_golden.txt");
 mod shim {
     use super::*;
 
-    /// `build_sse_event` as the stream calls it, over the hub of `state` and the cache of `state`.
+    use vezha_application::OnDemandFeature;
+
+    /// The feature the hub knows by `name`, as the closed set of the port spells it.
+    fn feature(name: &'static str) -> OnDemandFeature {
+        OnDemandFeature::parse(name).expect("a feature of the closed set")
+    }
+
+    /// `build_sse_event` as the stream calls it, over the agent directory of `state` and the cache of `state`.
     pub(super) async fn sse_event(
         state: &AppState,
         server: Uuid,
@@ -50,7 +57,7 @@ mod shim {
         full: bool,
     ) -> axum::response::sse::Event {
         build_sse_event(
-            &state.agent_hub,
+            &*state.ports.agent_directory,
             &state.ports.cache,
             server,
             sections,
@@ -61,36 +68,54 @@ mod shim {
 
     /// What `/metrics` sets the gauge to.
     pub(super) async fn connected_count(state: &AppState) -> usize {
-        state.agent_hub.connected_count().await
+        state.ports.agent_directory.connected_count().await
     }
 
     /// The decision of the VNC and docker-exec routes: is there an agent to reach (audit rows are written only then).
     pub(super) async fn reachable(state: &AppState, server: Uuid) -> bool {
-        remote_session_has_agent(&*state.ports.agents, state.nats().is_some(), server).await
+        state.ports.agents.reachable(server).await
     }
 
-    /// `increment_viewers`, as the SSE handler registers a viewer of `feature`.
-    pub(super) async fn join(state: &AppState, server: Uuid, feature: &'static str) -> u32 {
-        state.agent_hub.increment_viewers(server, feature).await
+    /// `viewer_joined`, as the SSE handler registers a viewer of `feature`.
+    pub(super) async fn join(state: &AppState, server: Uuid, name: &'static str) -> u32 {
+        state
+            .ports
+            .telemetry_viewers
+            .viewer_joined(server, feature(name))
+            .await
     }
 
-    /// `decrement_viewers`.
-    pub(super) async fn leave(state: &AppState, server: Uuid, feature: &'static str) {
-        state.agent_hub.decrement_viewers(server, feature).await
+    /// `viewer_left`.
+    pub(super) async fn leave(state: &AppState, server: Uuid, name: &'static str) {
+        state
+            .ports
+            .telemetry_viewers
+            .viewer_left(server, feature(name))
+            .await
     }
 
     /// The guard the stream holds: dropping it leaves every feature.
     pub(super) fn guard(
         state: &AppState,
         server: Uuid,
-        features: Vec<&'static str>,
+        names: Vec<&'static str>,
     ) -> Box<dyn std::any::Any + Send> {
         Box::new(ViewerGuard {
-            hub: state.agent_hub.clone(),
+            viewers: state.ports.telemetry_viewers.clone(),
             server_id: server,
-            features,
+            features: names.into_iter().map(feature).collect(),
         })
     }
+}
+
+/// DIFF-OLD, the ONE row of the golden that differs after the move: the negative zero comes back as the positive one (see
+/// [`negative_zero_rows`]). The expected text is the recorded one with exactly that substitution, and nothing else may differ.
+fn negative_zero_expected(recorded: &str) -> String {
+    assert!(
+        recorded.contains("\"value\":-0.0"),
+        "the recorded row has no negative zero: {recorded}"
+    );
+    recorded.replace("\"value\":-0.0", "\"value\":0.0")
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -216,7 +241,8 @@ async fn frame_row(event: axum::response::sse::Event) -> String {
     let mut out = Vec::new();
     for line in text.lines() {
         if let Some(data) = line.strip_prefix("data:") {
-            let mut json: serde_json::Value = serde_json::from_str(data.trim()).expect("a JSON event");
+            let mut json: serde_json::Value =
+                serde_json::from_str(data.trim()).expect("a JSON event");
             let unknown_time = json
                 .get("timestamp")
                 .and_then(|t| t.as_str())
@@ -359,7 +385,10 @@ async fn arrange_hub(
                 hub.store_telemetry(server, registration.generation, variant(1, server))
                     .await
             );
-            assert!(hub.deregister_if_current(server, registration.generation).await);
+            assert!(
+                hub.deregister_if_current(server, registration.generation)
+                    .await
+            );
         }
     }
     keep
@@ -469,7 +498,10 @@ async fn sample_rows() -> Vec<String> {
             // a stalled cache is read for the length of the call site's bound: only the states that reach the cache, and few sections
             let reaches_stall = matches!(cache_state, CacheState::Stall) && !hub_answers;
             let sample = get_telemetry_sample(&state, server).await;
-            rows.push(format!("sample / {label} => {}", sample_row(sample.as_ref())));
+            rows.push(format!(
+                "sample / {label} => {}",
+                sample_row(sample.as_ref())
+            ));
             let cases: &[(&str, TelemetrySections, bool)] = if reaches_stall {
                 &SSE_CASES[1..2]
             } else {
@@ -477,7 +509,10 @@ async fn sample_rows() -> Vec<String> {
             };
             for (name, sections, full) in cases {
                 let event = shim::sse_event(&state, server, *sections, *full).await;
-                rows.push(format!("sse / {label} / {name} => {}", frame_row(event).await));
+                rows.push(format!(
+                    "sse / {label} / {name} => {}",
+                    frame_row(event).await
+                ));
             }
         }
     }
@@ -517,7 +552,11 @@ async fn count_rows() -> Vec<String> {
                     if removed {
                         generations[i] = None;
                     }
-                    if removed { "end (current)" } else { "end (stale)" }
+                    if removed {
+                        "end (current)"
+                    } else {
+                        "end (stale)"
+                    }
                 }
                 None => "end (nothing)",
             },
@@ -529,7 +568,11 @@ async fn count_rows() -> Vec<String> {
                         .agent_hub
                         .deregister_if_current(servers[i], generation.wrapping_sub(1))
                         .await;
-                    if removed { "end (older, removed!)" } else { "end (older, ignored)" }
+                    if removed {
+                        "end (older, removed!)"
+                    } else {
+                        "end (older, ignored)"
+                    }
                 }
                 None => "end (older of nothing)",
             },
@@ -814,13 +857,23 @@ async fn what_the_handlers_read_of_the_agent_hub_is_what_it_always_was() {
         return;
     }
     let golden: Vec<&str> = GOLDEN.lines().collect();
+    let mut differing = 0;
     for (i, row) in rows.iter().enumerate() {
+        let recorded = golden.get(i).copied();
+        let expected = match recorded {
+            Some(recorded) if recorded.starts_with("negzero / ") => {
+                differing += 1;
+                Some(negative_zero_expected(recorded))
+            }
+            other => other.map(str::to_string),
+        };
         assert_eq!(
             Some(row.as_str()),
-            golden.get(i).copied(),
+            expected.as_deref(),
             "row {i} differs from the golden"
         );
     }
+    assert_eq!(differing, 1, "exactly one row differs by design");
     assert_eq!(
         golden.len(),
         rows.len(),

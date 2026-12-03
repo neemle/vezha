@@ -6,7 +6,8 @@
 //!   subscribe, flush, publish and the wait; a server with nobody listening answers at once ("no responders").
 //! * `fire_command`: ONE publish of the SAME request on the same subject (no reply subject: the ingress node runs it as a command
 //!   with a waiter and drops the answer; O-1 of the O5a QA: a new "fire" message would be ignored by an older ingress node).
-//! * `open_tunnel`: the relayed browser sessions ([`super::tunnel`], O5c); `is_online` is `false` (a relay never knows);
+//! * `open_tunnel`: the relayed browser sessions ([`super::tunnel`], O5c); `is_online` is `false` (a relay never knows) and `reachable` is
+//!   `true` (it can publish, whoever holds the agent: VEZHA-36 O6);
 //!   `live_session_counts` is the sessions this relay opened and that are not over (the hub no longer counts them: the routing gateway's
 //!   sum counts each once).
 //!
@@ -142,6 +143,14 @@ impl AgentGateway for RelayAgentLink {
 
     async fn is_online(&self, _server: Uuid) -> bool {
         false
+    }
+
+    /// A relay has a way to every server: it publishes on the bus and the node that holds the agent, if any, answers (VEZHA-36 O6: the
+    /// second term of `remote_session_has_agent` of before, "a bus is configured"; the relay is composed only when there is one). It
+    /// does NOT ask the bus whether anybody listens: the code of before did not either (a publish on a subject nobody listens on
+    /// succeeds, so the VNC or docker-exec session of such an agent opens and stays silent until the relay's watchdog ends it).
+    async fn reachable(&self, _server: Uuid) -> bool {
+        true
     }
 
     async fn live_session_counts(&self, server: Option<Uuid>) -> LiveSessionCounts {

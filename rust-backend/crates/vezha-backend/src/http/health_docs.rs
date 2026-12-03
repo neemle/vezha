@@ -179,8 +179,8 @@ pub(crate) async fn serve_metrics(
         ));
     }
 
-    // Update connected agents gauge from AgentHub
-    let agent_count = state.agent_hub.connected_count().await;
+    // Update the connected agents gauge from the agent directory (VEZHA-36 O6: the registrations of the hub of this node)
+    let agent_count = state.ports.agent_directory.connected_count().await;
     state.metrics.connected_agents.set(agent_count as i64);
 
     refresh_db_gauges(&state).await;
