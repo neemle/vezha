@@ -1019,6 +1019,14 @@ fn the_suggestions_file_is_written_once_rewritten_only_when_it_changes_and_never
         use std::os::unix::fs::MetadataExt;
         std::fs::metadata(&file).unwrap().ino()
     };
+    // without an inode the modification time says it (a rewrite renames a new file over the old one,
+    // which carries the time of the write; the pause is longer than the clock's tick)
+    #[cfg(not(unix))]
+    let stamp = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    #[cfg(not(unix))]
+    let written = stamp();
+    #[cfg(not(unix))]
+    std::thread::sleep(std::time::Duration::from_millis(60));
     c.collect(&CollectCtx::default());
     #[cfg(unix)]
     {
@@ -1029,6 +1037,8 @@ fn the_suggestions_file_is_written_once_rewritten_only_when_it_changes_and_never
             "an unchanged host rewrites nothing"
         );
     }
+    #[cfg(not(unix))]
+    assert_eq!(stamp(), written, "an unchanged host rewrites nothing");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
     // a changed host: a rewrite (a new file renamed over the old one)
     fake.listeners.lock().unwrap().push(listener(9200, None));
@@ -1038,6 +1048,8 @@ fn the_suggestions_file_is_written_once_rewritten_only_when_it_changes_and_never
         use std::os::unix::fs::MetadataExt;
         assert_ne!(std::fs::metadata(&file).unwrap().ino(), inode);
     }
+    #[cfg(not(unix))]
+    assert_ne!(stamp(), written, "a changed host is a rewrite");
     assert!(std::fs::read_to_string(&file)
         .unwrap()
         .contains("elasticsearch"));
