@@ -124,6 +124,7 @@ agent/src/adapters/declarative/pack_tests.rs
 agent/src/adapters/declarative/pattern.rs
 agent/src/adapters/declarative/probe_tests.rs
 agent/src/adapters/declarative/qa_s3_tests.rs
+agent/src/adapters/declarative/qa_s4c_tests.rs
 agent/src/adapters/declarative/qa_tests.rs
 agent/src/adapters/declarative/rotation_tests.rs
 agent/src/adapters/declarative/s3_tests.rs
