@@ -508,3 +508,7 @@ impl Drop for VncManager {
 
 #[cfg(test)]
 mod idle_tests;
+
+// VEZHA-26 QA: the text pins of the two `cfg!(test)` guards (HostGuard::acquire, run_capture).
+#[cfg(test)]
+mod win_guard_tests;

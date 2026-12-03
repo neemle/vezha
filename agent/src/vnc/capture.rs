@@ -626,8 +626,15 @@ mod smoke_tests {
             buckets.len()
         );
         assert!(w > 0 && h > 0);
-        assert!(max_ch > 8, "every pixel is black: the grabber produced a black frame");
-        assert!(black_fraction < 0.99, "the frame is {:.1}% black", black_fraction * 100.0);
+        assert!(
+            max_ch > 8,
+            "every pixel is black: the grabber produced a black frame"
+        );
+        assert!(
+            black_fraction < 0.99,
+            "the frame is {:.1}% black",
+            black_fraction * 100.0
+        );
         assert!(var.sqrt() > 1.0, "the frame has no contrast (flat colour)");
     }
 }
