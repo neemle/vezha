@@ -524,6 +524,10 @@ pub async fn port_contract_agent_gateway_online(
         "gateway: a connected agent is online"
     );
     assert!(
+        gateway.reachable(online).await,
+        "gateway: a connected agent is reachable (VEZHA-36 O6)"
+    );
+    assert!(
         !gateway.is_online(offline).await,
         "gateway: an agent that is not connected is not online"
     );

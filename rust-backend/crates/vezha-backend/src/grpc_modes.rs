@@ -83,6 +83,8 @@ mod hub_registration;
 mod hub_tunnels;
 mod hub_types;
 pub(crate) mod identity_rotation;
+mod local_directory;
+pub(crate) use local_directory::LocalAgentDirectory;
 mod local_link;
 pub(crate) use local_link::LocalAgentLink;
 mod local_tunnel;

@@ -212,12 +212,12 @@ pub(crate) async fn ws_vnc(
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let gateway = state.ports.agents.clone();
-    let has_bus = state.nats().is_some();
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _stream_permit = stream_permit;
-        let audited = remote_session_has_agent(&*gateway, has_bus, server_id).await;
+        // (VEZHA-36 O6: will `open_tunnel` start a session, or is the socket closed at once: the agent is here, or a relay can hand it on)
+        let audited = gateway.reachable(server_id).await;
         audit.open(audited, "VncOpen", serde_json::json!({})).await;
         let ended = run_ws_with_session_watchdog(
             watchdog_state,
@@ -298,17 +298,6 @@ impl RemoteSessionAudit {
     }
 }
 
-/// Whether `run_tunnel_session` / `run_docker_exec_session` will really start a session: the
-/// agent is on this node, or another node can relay to it. Otherwise the socket is closed at
-/// once and the upgrade, which already succeeded, did not open anything.
-pub(crate) async fn remote_session_has_agent(
-    gateway: &dyn AgentGateway,
-    has_nats: bool,
-    server_id: Uuid,
-) -> bool {
-    gateway.is_online(server_id).await || has_nats
-}
-
 // ───── WebSocket: Docker Exec ─────
 
 pub(crate) async fn ws_docker_exec(
@@ -337,13 +326,12 @@ pub(crate) async fn ws_docker_exec(
     let user_id = auth.user_id;
     let watchdog_state = state.clone();
     let gateway = state.ports.agents.clone();
-    let has_bus = state.nats().is_some();
     let audit = RemoteSessionAudit::new(&state, &headers, cluster_id, &auth, server_id);
     let audited_id = audit_container_id(&container_id);
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _stream_permit = stream_permit;
-        let audited = remote_session_has_agent(&*gateway, has_bus, server_id).await;
+        let audited = gateway.reachable(server_id).await;
         let metadata = serde_json::json!({ "container_id": audited_id });
         audit
             .open(audited, "DockerExecOpen", metadata.clone())

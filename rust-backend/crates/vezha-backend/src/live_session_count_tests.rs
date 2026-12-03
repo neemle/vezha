@@ -535,13 +535,23 @@ async fn the_server_list_flags_follow_the_live_sessions_of_each_server() {
         .into_iter()
         .map(admin_row)
         .collect();
-    crate::mark_live_sessions(&*gateway, &hub, &mut rows).await;
+    crate::mark_live_sessions(
+        &*gateway,
+        &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+        &mut rows,
+    )
+    .await;
     assert_eq!(flags(&rows), vec![(false, false); 4], "nothing is open");
 
     let terminal = open(&hub, terminal_server, TERMINAL).await;
     let vnc = open(&hub, vnc_server, VNC).await;
     let _exec = open(&hub, exec_server, EXEC).await;
-    crate::mark_live_sessions(&*gateway, &hub, &mut rows).await;
+    crate::mark_live_sessions(
+        &*gateway,
+        &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+        &mut rows,
+    )
+    .await;
     assert_eq!(
         flags(&rows),
         vec![(true, false), (false, true), (false, false), (false, false)]
@@ -554,11 +564,21 @@ async fn the_server_list_flags_follow_the_live_sessions_of_each_server() {
         vezha_application::TunnelKind::Terminal,
     )
     .await;
-    crate::mark_live_sessions(&*gateway, &hub, &mut rows).await;
+    crate::mark_live_sessions(
+        &*gateway,
+        &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+        &mut rows,
+    )
+    .await;
     assert!(rows[3].active_ssh_session, "a relayed session counts");
 
     drop((terminal, vnc, relayed));
-    crate::mark_live_sessions(&*gateway, &hub, &mut rows).await;
+    crate::mark_live_sessions(
+        &*gateway,
+        &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+        &mut rows,
+    )
+    .await;
     assert_eq!(
         flags(&rows),
         vec![(false, false); 4],

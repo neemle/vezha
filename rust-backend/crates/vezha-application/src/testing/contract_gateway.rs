@@ -92,6 +92,13 @@ pub async fn port_contract_agent_gateway_absent_commands(
             );
         }
     }
+    // (VEZHA-36 O6) whether a request for it has a way to go is the same two shapes as the fire and the tunnel: a gateway that only
+    // holds connections has none, a relay hands it to the bus and cannot know that nobody listens
+    assert_eq!(
+        gateway.reachable(absent).await,
+        policy == AbsentAgent::RelaysIntoTheVoid,
+        "gateway: an agent nobody holds is reachable exactly when a relay stands behind the gateway"
+    );
 }
 
 /// An agent nobody holds. `absent` is a server the harness has NOT connected.

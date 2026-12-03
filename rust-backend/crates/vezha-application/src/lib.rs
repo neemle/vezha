@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_directory;
 pub mod cache;
 pub mod channel_catalog;
 pub mod channel_repo;
@@ -39,6 +40,7 @@ pub mod secret_cipher;
 pub mod subjects;
 mod unwired;
 
+pub use agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
 pub use cache::{CacheError, CacheStore, NonceClaim};
 pub use channel_catalog::{
     Bounds, CHANNEL_CATALOG_VERSION, CatalogLimits, ChannelCatalog, FieldInput, FieldSpec, KindSpec,
@@ -90,6 +92,8 @@ pub use subjects::{
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
+#[cfg(test)]
+mod agent_directory_tests;
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]

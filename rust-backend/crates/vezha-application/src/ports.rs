@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::agent_directory::{AgentDirectory, TelemetryViewers};
 use crate::cache::CacheStore;
 use crate::clock::Clock;
 use crate::cluster_access::ClusterAccess;
@@ -35,6 +36,11 @@ pub struct Ports {
     pub mailer: Arc<dyn Mailer>,
     /// The way to the agents (the hub, the relay).
     pub agents: Arc<dyn AgentGateway>,
+    /// What the handlers read of the agents connected to this node: their count, the latest telemetry sample, the address policy of
+    /// their streams (the hub; VEZHA-36 O6).
+    pub agent_directory: Arc<dyn AgentDirectory>,
+    /// The viewers of the on-demand collectors of the live-telemetry stream (the hub; VEZHA-36 O6).
+    pub telemetry_viewers: Arc<dyn TelemetryViewers>,
     /// The process favourites (Postgres): the first persistence port (VEZHA-35 PG1).
     pub favorites: Arc<dyn ProcessFavorites>,
     /// The clusters, as far as the moved routes read them (Postgres, VEZHA-35 PG2a): the owner of a cluster.
@@ -60,6 +66,8 @@ impl Ports {
             token_verifier: unwired.clone(),
             mailer: unwired.clone(),
             agents: unwired.clone(),
+            agent_directory: unwired.clone(),
+            telemetry_viewers: unwired.clone(),
             favorites: unwired.clone(),
             clusters: unwired.clone(),
             cluster_access: unwired,

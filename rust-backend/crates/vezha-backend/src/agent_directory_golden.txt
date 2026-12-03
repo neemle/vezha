@@ -1,0 +1,583 @@
+reach / no bus / nobody here => false
+reach / no bus / the agent is here => true; another server => false
+reach / no bus / the agent left => false
+reach / a bus / nobody here => true
+reach / a bus / the agent is here => true; another server => true
+reach / a bus / the agent left => true
+negzero / the hub holds a sample with a negative zero => {"metrics":[{"key":"negative-zero","labels":{},"value":-0.0}],"seq":1,"timestamp":"2026-01-01T00:00:00+00:00"}
+count / start => 0
+count / step 0 server 0 end (older of nothing) => 0
+count / step 1 server 4 connect => 1
+count / step 2 server 5 end (nothing) => 1
+count / step 3 server 3 connect => 2
+count / step 4 server 4 connect => 2
+count / step 5 server 4 connect => 2
+count / step 6 server 2 connect => 3
+count / step 7 server 1 connect => 4
+count / step 8 server 2 end (older, ignored) => 4
+count / step 9 server 3 end (current) => 3
+count / step 10 server 0 end (nothing) => 3
+count / step 11 server 3 connect => 4
+count / step 12 server 5 connect => 5
+count / step 13 server 3 connect => 5
+count / step 14 server 2 connect => 5
+count / step 15 server 5 connect => 5
+count / step 16 server 5 end (current) => 4
+count / step 17 server 3 end (older, ignored) => 4
+count / step 18 server 5 end (nothing) => 4
+count / step 19 server 1 end (older, ignored) => 4
+count / step 20 server 4 connect => 4
+count / step 21 server 0 end (nothing) => 4
+count / step 22 server 5 end (nothing) => 4
+count / step 23 server 1 connect => 4
+count / step 24 server 2 end (current) => 3
+count / step 25 server 1 connect => 3
+count / step 26 server 1 connect => 3
+count / step 27 server 2 connect => 4
+count / step 28 server 3 connect => 4
+count / step 29 server 2 connect => 4
+count / step 30 server 4 end (current) => 3
+count / step 31 server 2 connect => 3
+count / step 32 server 1 connect => 3
+count / step 33 server 0 end (nothing) => 3
+count / step 34 server 2 end (current) => 2
+count / step 35 server 4 end (older of nothing) => 2
+count / step 36 server 2 connect => 3
+count / step 37 server 5 end (nothing) => 3
+count / step 38 server 4 connect => 4
+count / step 39 server 2 end (older, ignored) => 4
+count / step 40 server 3 connect => 4
+count / step 41 server 0 end (nothing) => 4
+count / step 42 server 3 end (current) => 3
+count / step 43 server 0 end (older of nothing) => 3
+count / step 44 server 4 connect => 3
+count / step 45 server 0 end (older of nothing) => 3
+count / step 46 server 5 connect => 4
+count / step 47 server 5 connect => 4
+count / step 48 server 3 connect => 5
+count / step 49 server 1 end (current) => 4
+count / step 50 server 2 connect => 4
+count / step 51 server 3 end (older, ignored) => 4
+count / step 52 server 4 end (current) => 3
+count / step 53 server 2 end (current) => 2
+count / step 54 server 3 connect => 2
+count / step 55 server 4 connect => 3
+count / step 56 server 0 connect => 4
+count / step 57 server 3 end (current) => 3
+count / step 58 server 1 connect => 4
+count / step 59 server 1 end (current) => 3
+count / step 60 server 0 end (current) => 2
+count / step 61 server 3 connect => 3
+count / step 62 server 5 connect => 3
+count / step 63 server 5 connect => 3
+count / step 64 server 1 end (nothing) => 3
+count / step 65 server 2 connect => 4
+count / step 66 server 4 connect => 4
+count / step 67 server 0 end (nothing) => 4
+count / step 68 server 4 end (older, ignored) => 4
+count / step 69 server 5 end (current) => 3
+count / step 70 server 2 end (older, ignored) => 3
+count / step 71 server 1 connect => 4
+count / step 72 server 0 end (older of nothing) => 4
+count / step 73 server 0 connect => 5
+count / step 74 server 3 connect => 5
+count / step 75 server 2 end (older, ignored) => 5
+count / step 76 server 2 connect => 5
+count / step 77 server 5 end (older of nothing) => 5
+count / step 78 server 0 end (current) => 4
+count / step 79 server 4 end (current) => 3
+count / step 80 server 5 connect => 4
+count / step 81 server 3 end (older, ignored) => 4
+count / step 82 server 2 connect => 4
+count / step 83 server 1 connect => 4
+count / step 84 server 5 connect => 4
+count / step 85 server 4 connect => 5
+count / step 86 server 5 connect => 5
+count / step 87 server 2 connect => 5
+count / step 88 server 3 connect => 5
+count / step 89 server 1 end (current) => 4
+sample / hub: no agent / cache: disabled => none
+sse / hub: no agent / cache: disabled / all/full => : no data
+sse / hub: no agent / cache: disabled / all/redacted => : no data
+sse / hub: no agent / cache: disabled / processes/full => : no data
+sse / hub: no agent / cache: disabled / none/redacted => : no data
+sse / hub: no agent / cache: disabled / services+web/full => : no data
+sample / hub: no agent / cache: sample 1 => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: no agent / cache: sample 1 / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: no agent / cache: sample 1 / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: no agent / cache: sample 1 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: no agent / cache: sample 1 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: no agent / cache: sample 1 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: no agent / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: no agent / cache: sample 3 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: no agent / cache: sample 3 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: no agent / cache: sample 3 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: no agent / cache: sample 3 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: no agent / cache: sample 3 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: no agent / cache: miss => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=0B#cbf29ce484222325
+sse / hub: no agent / cache: miss / all/full => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: no agent / cache: miss / all/redacted => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: no agent / cache: miss / processes/full => data len=81 #8c4cb1930bc50787 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: no agent / cache: miss / none/redacted => data len=42 #f2778638f40b0ef5 head={"metrics":[],"seq":0,"timestamp":"<now>"}
+sse / hub: no agent / cache: miss / services+web/full => data len=56 #0f680afd3c1596f7 head={"metrics":[],"seq":0,"services":[],"timestamp":"<now>"}
+sample / hub: no agent / cache: garbage => none
+sse / hub: no agent / cache: garbage / all/full => : no data
+sse / hub: no agent / cache: garbage / all/redacted => : no data
+sse / hub: no agent / cache: garbage / processes/full => : no data
+sse / hub: no agent / cache: garbage / none/redacted => : no data
+sse / hub: no agent / cache: garbage / services+web/full => : no data
+sample / hub: no agent / cache: error => none
+sse / hub: no agent / cache: error / all/full => : no data
+sse / hub: no agent / cache: error / all/redacted => : no data
+sse / hub: no agent / cache: error / processes/full => : no data
+sse / hub: no agent / cache: error / none/redacted => : no data
+sse / hub: no agent / cache: error / services+web/full => : no data
+sample / hub: no agent / cache: stall => none
+sse / hub: no agent / cache: stall / all/redacted => : no data
+sample / hub: agent, no sample / cache: disabled => none
+sse / hub: agent, no sample / cache: disabled / all/full => : no data
+sse / hub: agent, no sample / cache: disabled / all/redacted => : no data
+sse / hub: agent, no sample / cache: disabled / processes/full => : no data
+sse / hub: agent, no sample / cache: disabled / none/redacted => : no data
+sse / hub: agent, no sample / cache: disabled / services+web/full => : no data
+sample / hub: agent, no sample / cache: sample 1 => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: agent, no sample / cache: sample 1 / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: agent, no sample / cache: sample 1 / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: agent, no sample / cache: sample 1 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: agent, no sample / cache: sample 1 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: agent, no sample / cache: sample 1 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: agent, no sample / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: agent, no sample / cache: sample 3 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: agent, no sample / cache: sample 3 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: agent, no sample / cache: sample 3 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: agent, no sample / cache: sample 3 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: agent, no sample / cache: sample 3 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: agent, no sample / cache: miss => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=0B#cbf29ce484222325
+sse / hub: agent, no sample / cache: miss / all/full => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: agent, no sample / cache: miss / all/redacted => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: agent, no sample / cache: miss / processes/full => data len=81 #8c4cb1930bc50787 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: agent, no sample / cache: miss / none/redacted => data len=42 #f2778638f40b0ef5 head={"metrics":[],"seq":0,"timestamp":"<now>"}
+sse / hub: agent, no sample / cache: miss / services+web/full => data len=56 #0f680afd3c1596f7 head={"metrics":[],"seq":0,"services":[],"timestamp":"<now>"}
+sample / hub: agent, no sample / cache: garbage => none
+sse / hub: agent, no sample / cache: garbage / all/full => : no data
+sse / hub: agent, no sample / cache: garbage / all/redacted => : no data
+sse / hub: agent, no sample / cache: garbage / processes/full => : no data
+sse / hub: agent, no sample / cache: garbage / none/redacted => : no data
+sse / hub: agent, no sample / cache: garbage / services+web/full => : no data
+sample / hub: agent, no sample / cache: error => none
+sse / hub: agent, no sample / cache: error / all/full => : no data
+sse / hub: agent, no sample / cache: error / all/redacted => : no data
+sse / hub: agent, no sample / cache: error / processes/full => : no data
+sse / hub: agent, no sample / cache: error / none/redacted => : no data
+sse / hub: agent, no sample / cache: error / services+web/full => : no data
+sample / hub: agent, no sample / cache: stall => none
+sse / hub: agent, no sample / cache: stall / all/redacted => : no data
+sample / hub: sample 0 / cache: disabled => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=8B#6e3be47c8f1c2c33
+sse / hub: sample 0 / cache: disabled / all/full => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: disabled / all/redacted => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: disabled / processes/full => data len=101 #dac49245bfa11c92 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: sample 0 / cache: disabled / none/redacted => data len=62 #aaddc51a35511bec head={"metrics":[],"seq":0,"timestamp":"2026-01-01T00:00:00+00:00"}
+sse / hub: sample 0 / cache: disabled / services+web/full => data len=76 #59698f13e39c0ee2 head={"metrics":[],"seq":0,"services":[],"timestamp":"2026-01-01T00:00:00+0
+sample / hub: sample 0 / cache: sample 1 => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=8B#6e3be47c8f1c2c33
+sse / hub: sample 0 / cache: sample 1 / all/full => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: sample 1 / all/redacted => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: sample 1 / processes/full => data len=101 #dac49245bfa11c92 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: sample 0 / cache: sample 1 / none/redacted => data len=62 #aaddc51a35511bec head={"metrics":[],"seq":0,"timestamp":"2026-01-01T00:00:00+00:00"}
+sse / hub: sample 0 / cache: sample 1 / services+web/full => data len=76 #59698f13e39c0ee2 head={"metrics":[],"seq":0,"services":[],"timestamp":"2026-01-01T00:00:00+0
+sample / hub: sample 0 / cache: sample 3 => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=8B#6e3be47c8f1c2c33
+sse / hub: sample 0 / cache: sample 3 / all/full => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: sample 3 / all/redacted => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: sample 3 / processes/full => data len=101 #dac49245bfa11c92 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: sample 0 / cache: sample 3 / none/redacted => data len=62 #aaddc51a35511bec head={"metrics":[],"seq":0,"timestamp":"2026-01-01T00:00:00+00:00"}
+sse / hub: sample 0 / cache: sample 3 / services+web/full => data len=76 #59698f13e39c0ee2 head={"metrics":[],"seq":0,"services":[],"timestamp":"2026-01-01T00:00:00+0
+sample / hub: sample 0 / cache: miss => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=8B#6e3be47c8f1c2c33
+sse / hub: sample 0 / cache: miss / all/full => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: miss / all/redacted => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: miss / processes/full => data len=101 #dac49245bfa11c92 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: sample 0 / cache: miss / none/redacted => data len=62 #aaddc51a35511bec head={"metrics":[],"seq":0,"timestamp":"2026-01-01T00:00:00+00:00"}
+sse / hub: sample 0 / cache: miss / services+web/full => data len=76 #59698f13e39c0ee2 head={"metrics":[],"seq":0,"services":[],"timestamp":"2026-01-01T00:00:00+0
+sample / hub: sample 0 / cache: garbage => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=8B#6e3be47c8f1c2c33
+sse / hub: sample 0 / cache: garbage / all/full => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: garbage / all/redacted => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: garbage / processes/full => data len=101 #dac49245bfa11c92 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: sample 0 / cache: garbage / none/redacted => data len=62 #aaddc51a35511bec head={"metrics":[],"seq":0,"timestamp":"2026-01-01T00:00:00+00:00"}
+sse / hub: sample 0 / cache: garbage / services+web/full => data len=76 #59698f13e39c0ee2 head={"metrics":[],"seq":0,"services":[],"timestamp":"2026-01-01T00:00:00+0
+sample / hub: sample 0 / cache: error => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=8B#6e3be47c8f1c2c33
+sse / hub: sample 0 / cache: error / all/full => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: error / all/redacted => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: error / processes/full => data len=101 #dac49245bfa11c92 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: sample 0 / cache: error / none/redacted => data len=62 #aaddc51a35511bec head={"metrics":[],"seq":0,"timestamp":"2026-01-01T00:00:00+00:00"}
+sse / hub: sample 0 / cache: error / services+web/full => data len=76 #59698f13e39c0ee2 head={"metrics":[],"seq":0,"services":[],"timestamp":"2026-01-01T00:00:00+0
+sample / hub: sample 0 / cache: stall => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=8B#6e3be47c8f1c2c33
+sse / hub: sample 0 / cache: stall / all/full => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: stall / all/redacted => data len=131 #a0730006837eaac2 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: sample 0 / cache: stall / processes/full => data len=101 #dac49245bfa11c92 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: sample 0 / cache: stall / none/redacted => data len=62 #aaddc51a35511bec head={"metrics":[],"seq":0,"timestamp":"2026-01-01T00:00:00+00:00"}
+sse / hub: sample 0 / cache: stall / services+web/full => data len=76 #59698f13e39c0ee2 head={"metrics":[],"seq":0,"services":[],"timestamp":"2026-01-01T00:00:00+0
+sample / hub: sample 1 / cache: disabled => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: sample 1 / cache: disabled / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: disabled / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: disabled / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: disabled / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: disabled / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 1 / cache: sample 1 => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: sample 1 / cache: sample 1 / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: sample 1 / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: sample 1 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: sample 1 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: sample 1 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 1 / cache: sample 3 => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: sample 1 / cache: sample 3 / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: sample 3 / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: sample 3 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: sample 3 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: sample 3 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 1 / cache: miss => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: sample 1 / cache: miss / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: miss / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: miss / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: miss / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: miss / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 1 / cache: garbage => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: sample 1 / cache: garbage / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: garbage / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: garbage / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: garbage / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: garbage / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 1 / cache: error => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: sample 1 / cache: error / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: error / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: error / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: error / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: error / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 1 / cache: stall => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: sample 1 / cache: stall / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: stall / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 1 / cache: stall / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: stall / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 1 / cache: stall / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 2 / cache: disabled => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: sample 2 / cache: disabled / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: disabled / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: disabled / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: disabled / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: disabled / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 2 / cache: sample 1 => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: sample 2 / cache: sample 1 / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: sample 1 / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: sample 1 / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: sample 1 / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: sample 1 / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 2 / cache: sample 3 => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: sample 2 / cache: sample 3 / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: sample 3 / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: sample 3 / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: sample 3 / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: sample 3 / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 2 / cache: miss => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: sample 2 / cache: miss / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: miss / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: miss / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: miss / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: miss / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 2 / cache: garbage => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: sample 2 / cache: garbage / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: garbage / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: garbage / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: garbage / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: garbage / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 2 / cache: error => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: sample 2 / cache: error / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: error / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: error / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: error / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: error / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 2 / cache: stall => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: sample 2 / cache: stall / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: stall / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 2 / cache: stall / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: stall / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 2 / cache: stall / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 3 / cache: disabled => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: disabled / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: disabled / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: disabled / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: disabled / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: disabled / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: sample 1 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: sample 1 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: sample 1 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: sample 1 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: sample 1 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: sample 1 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: sample 3 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: sample 3 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: sample 3 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: sample 3 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: sample 3 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: miss => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: miss / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: miss / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: miss / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: miss / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: miss / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: garbage => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: garbage / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: garbage / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: garbage / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: garbage / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: garbage / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: error => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: error / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: error / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: error / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: error / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: error / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: stall => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: stall / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: stall / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: stall / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: stall / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: stall / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 4 / cache: disabled => seq=5 metrics=2 services=0 containers=0 processes=3 encoded=451B#bef2df38b9a0bb1c
+sse / hub: sample 4 / cache: disabled / all/full => data len=1024 #8f6488828f8bcfb4 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: disabled / all/redacted => data len=942 #1f5793017ebd7d31 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: disabled / processes/full => data len=994 #59f9a8b9cceeec84 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: disabled / none/redacted => data len=154 #e15a39cd3f6dc8c3 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: disabled / services+web/full => data len=168 #c7e4dbe00cc4c125 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 4 / cache: sample 1 => seq=5 metrics=2 services=0 containers=0 processes=3 encoded=451B#bef2df38b9a0bb1c
+sse / hub: sample 4 / cache: sample 1 / all/full => data len=1024 #8f6488828f8bcfb4 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: sample 1 / all/redacted => data len=942 #1f5793017ebd7d31 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: sample 1 / processes/full => data len=994 #59f9a8b9cceeec84 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: sample 1 / none/redacted => data len=154 #e15a39cd3f6dc8c3 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: sample 1 / services+web/full => data len=168 #c7e4dbe00cc4c125 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 4 / cache: sample 3 => seq=5 metrics=2 services=0 containers=0 processes=3 encoded=451B#bef2df38b9a0bb1c
+sse / hub: sample 4 / cache: sample 3 / all/full => data len=1024 #8f6488828f8bcfb4 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: sample 3 / all/redacted => data len=942 #1f5793017ebd7d31 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: sample 3 / processes/full => data len=994 #59f9a8b9cceeec84 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: sample 3 / none/redacted => data len=154 #e15a39cd3f6dc8c3 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: sample 3 / services+web/full => data len=168 #c7e4dbe00cc4c125 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 4 / cache: miss => seq=5 metrics=2 services=0 containers=0 processes=3 encoded=451B#bef2df38b9a0bb1c
+sse / hub: sample 4 / cache: miss / all/full => data len=1024 #8f6488828f8bcfb4 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: miss / all/redacted => data len=942 #1f5793017ebd7d31 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: miss / processes/full => data len=994 #59f9a8b9cceeec84 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: miss / none/redacted => data len=154 #e15a39cd3f6dc8c3 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: miss / services+web/full => data len=168 #c7e4dbe00cc4c125 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 4 / cache: garbage => seq=5 metrics=2 services=0 containers=0 processes=3 encoded=451B#bef2df38b9a0bb1c
+sse / hub: sample 4 / cache: garbage / all/full => data len=1024 #8f6488828f8bcfb4 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: garbage / all/redacted => data len=942 #1f5793017ebd7d31 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: garbage / processes/full => data len=994 #59f9a8b9cceeec84 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: garbage / none/redacted => data len=154 #e15a39cd3f6dc8c3 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: garbage / services+web/full => data len=168 #c7e4dbe00cc4c125 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 4 / cache: error => seq=5 metrics=2 services=0 containers=0 processes=3 encoded=451B#bef2df38b9a0bb1c
+sse / hub: sample 4 / cache: error / all/full => data len=1024 #8f6488828f8bcfb4 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: error / all/redacted => data len=942 #1f5793017ebd7d31 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: error / processes/full => data len=994 #59f9a8b9cceeec84 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: error / none/redacted => data len=154 #e15a39cd3f6dc8c3 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: error / services+web/full => data len=168 #c7e4dbe00cc4c125 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: sample 4 / cache: stall => seq=5 metrics=2 services=0 containers=0 processes=3 encoded=451B#bef2df38b9a0bb1c
+sse / hub: sample 4 / cache: stall / all/full => data len=1024 #8f6488828f8bcfb4 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: stall / all/redacted => data len=942 #1f5793017ebd7d31 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
+sse / hub: sample 4 / cache: stall / processes/full => data len=994 #59f9a8b9cceeec84 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: stall / none/redacted => data len=154 #e15a39cd3f6dc8c3 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: sample 4 / cache: stall / services+web/full => data len=168 #c7e4dbe00cc4c125 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced stream / cache: disabled => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: replaced stream / cache: disabled / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: disabled / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: disabled / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: disabled / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: disabled / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced stream / cache: sample 1 => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: replaced stream / cache: sample 1 / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: sample 1 / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: sample 1 / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: sample 1 / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: sample 1 / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced stream / cache: sample 3 => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: replaced stream / cache: sample 3 / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: sample 3 / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: sample 3 / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: sample 3 / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: sample 3 / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced stream / cache: miss => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: replaced stream / cache: miss / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: miss / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: miss / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: miss / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: miss / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced stream / cache: garbage => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: replaced stream / cache: garbage / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: garbage / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: garbage / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: garbage / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: garbage / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced stream / cache: error => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: replaced stream / cache: error / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: error / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: error / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: error / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: error / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced stream / cache: stall => seq=77 metrics=2 services=2 containers=1 processes=300 encoded=21580B#7858ff01e1f6bd1e
+sse / hub: replaced stream / cache: stall / all/full => data len=74824 #93d2604b4539b42f head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: stall / all/redacted => data len=67734 #3e3415b8aef0efe7 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced stream / cache: stall / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: stall / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced stream / cache: stall / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced, no new sample / cache: disabled => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: replaced, no new sample / cache: disabled / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: disabled / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: disabled / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: disabled / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: disabled / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced, no new sample / cache: sample 1 => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: replaced, no new sample / cache: sample 1 / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: sample 1 / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: sample 1 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: sample 1 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: sample 1 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced, no new sample / cache: sample 3 => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: replaced, no new sample / cache: sample 3 / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: sample 3 / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: sample 3 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: sample 3 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: sample 3 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced, no new sample / cache: miss => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: replaced, no new sample / cache: miss / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: miss / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: miss / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: miss / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: miss / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced, no new sample / cache: garbage => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: replaced, no new sample / cache: garbage / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: garbage / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: garbage / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: garbage / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: garbage / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced, no new sample / cache: error => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: replaced, no new sample / cache: error / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: error / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: error / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: error / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: error / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: replaced, no new sample / cache: stall => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: replaced, no new sample / cache: stall / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: stall / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: replaced, no new sample / cache: stall / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: stall / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: replaced, no new sample / cache: stall / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: ended stream / cache: disabled => none
+sse / hub: ended stream / cache: disabled / all/full => : no data
+sse / hub: ended stream / cache: disabled / all/redacted => : no data
+sse / hub: ended stream / cache: disabled / processes/full => : no data
+sse / hub: ended stream / cache: disabled / none/redacted => : no data
+sse / hub: ended stream / cache: disabled / services+web/full => : no data
+sample / hub: ended stream / cache: sample 1 => seq=7 metrics=2 services=2 containers=1 processes=3 encoded=930B#e4469ebf10823969
+sse / hub: ended stream / cache: sample 1 / all/full => data len=2405 #a075b5012efe3e15 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: ended stream / cache: sample 1 / all/redacted => data len=2323 #4b5ffe67ed697f5e head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: ended stream / cache: sample 1 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: ended stream / cache: sample 1 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sse / hub: ended stream / cache: sample 1 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
+sample / hub: ended stream / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: ended stream / cache: sample 3 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: ended stream / cache: sample 3 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: ended stream / cache: sample 3 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: ended stream / cache: sample 3 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: ended stream / cache: sample 3 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: ended stream / cache: miss => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=0B#cbf29ce484222325
+sse / hub: ended stream / cache: miss / all/full => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: ended stream / cache: miss / all/redacted => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
+sse / hub: ended stream / cache: miss / processes/full => data len=81 #8c4cb1930bc50787 head={"metrics":[],"processEntries":[],"processGroups":[],"seq":0,"timestam
+sse / hub: ended stream / cache: miss / none/redacted => data len=42 #f2778638f40b0ef5 head={"metrics":[],"seq":0,"timestamp":"<now>"}
+sse / hub: ended stream / cache: miss / services+web/full => data len=56 #0f680afd3c1596f7 head={"metrics":[],"seq":0,"services":[],"timestamp":"<now>"}
+sample / hub: ended stream / cache: garbage => none
+sse / hub: ended stream / cache: garbage / all/full => : no data
+sse / hub: ended stream / cache: garbage / all/redacted => : no data
+sse / hub: ended stream / cache: garbage / processes/full => : no data
+sse / hub: ended stream / cache: garbage / none/redacted => : no data
+sse / hub: ended stream / cache: garbage / services+web/full => : no data
+sample / hub: ended stream / cache: error => none
+sse / hub: ended stream / cache: error / all/full => : no data
+sse / hub: ended stream / cache: error / all/redacted => : no data
+sse / hub: ended stream / cache: error / processes/full => : no data
+sse / hub: ended stream / cache: error / none/redacted => : no data
+sse / hub: ended stream / cache: error / services+web/full => : no data
+sample / hub: ended stream / cache: stall => none
+sse / hub: ended stream / cache: stall / all/redacted => : no data
+relayed viewers / three joins => counts 1 1 2; vezha.config.<server> {"active_collectors":[10,11,12,13,14,15,16,1],"process_entry_limit":200,"web_stats_viewers":false} ; vezha.config.<server> {"active_collectors":[10,11,12,13,14,15,16,1],"process_entry_limit":200,"web_stats_viewers":true}
+relayed viewers / a leave that keeps a viewer => vezha.config.<server> {"active_collectors":[10,11,12,13,14,15,16,1],"process_entry_limit":200,"web_stats_viewers":false} ; vezha.config.<server> {"active_collectors":[10,11,12,13,14,15,16,1],"process_entry_limit":200,"web_stats_viewers":true}
+relayed viewers / the last leaves => pushed within the debounce: true; vezha.config.<server> {"active_collectors":[10,11,12,13,14,15,16,1],"process_entry_limit":200,"web_stats_viewers":false} ; vezha.config.<server> {"active_collectors":[10,11,12,13,14,15,16,1],"process_entry_limit":200,"web_stats_viewers":true} ; vezha.config.<server> {"active_collectors":[10,11,12,13,14,15,16],"process_entry_limit":0,"web_stats_viewers":false} ; vezha.config.<server> {"active_collectors":[10,11,12,13,14,15,16],"process_entry_limit":0,"web_stats_viewers":false}
+viewers / step 0 leave processes => config[10, 11, 12, 13, 14, 15, 16] limit=0
+viewers / step 1 join services => count 1; config[10, 11, 12, 13, 14, 15, 16, 3] limit=0
+viewers / step 2 leave services => config[10, 11, 12, 13, 14, 15, 16] limit=0
+viewers / step 3 leave processes => config[10, 11, 12, 13, 14, 15, 16] limit=0
+viewers / step 4 join containers => count 1; config[10, 11, 12, 13, 14, 15, 16, 2] limit=0
+viewers / step 5 join containers => count 2; no push
+viewers / step 6 leave containers => no push
+viewers / step 7 join containers => count 2; no push
+viewers / step 8 leave services => config[10, 11, 12, 13, 14, 15, 16, 2] limit=0
+viewers / step 9 leave processes => config[10, 11, 12, 13, 14, 15, 16, 2] limit=0
+viewers / step 10 join web_stats => count 1; config[10, 11, 12, 13, 14, 15, 16, 2] limit=0
+viewers / step 11 join web_stats => count 2; no push
+viewers / step 12 leave services => config[10, 11, 12, 13, 14, 15, 16, 2] limit=0
+viewers / step 13 join processes => count 1; config[10, 11, 12, 13, 14, 15, 16, 1, 2] limit=200
+viewers / step 14 join web_stats => count 3; no push
+viewers / step 15 leave containers => no push
+viewers / step 16 join processes => count 2; no push
+viewers / step 17 join containers => count 2; no push
+viewers / step 18 join services => count 1; config[10, 11, 12, 13, 14, 15, 16, 1, 2, 3] limit=200
+viewers / step 19 leave processes => no push
+viewers / step 20 join web_stats => count 4; no push
+viewers / step 21 leave services => config[10, 11, 12, 13, 14, 15, 16, 1, 2] limit=200
+viewers / step 22 join web_stats => count 5; no push
+viewers / step 23 join containers => count 3; no push
+viewers / step 24 leave web_stats => no push
+viewers / step 25 leave containers => no push
+viewers / step 26 join services => count 1; config[10, 11, 12, 13, 14, 15, 16, 1, 2, 3] limit=200
+viewers / step 27 leave web_stats => no push
+viewers / step 28 join web_stats => count 4; no push
+viewers / step 29 join containers => count 3; no push
+viewers / step 30 join web_stats => count 5; no push
+viewers / step 31 leave containers => no push
+viewers / step 32 join processes => count 2; no push
+viewers / step 33 join web_stats => count 6; no push
+viewers / step 34 leave processes => no push
+viewers / step 35 join services => count 2; no push
+viewers / step 36 join processes => count 2; no push
+viewers / step 37 join processes => count 3; no push
+viewers / step 38 leave services => no push
+viewers / step 39 join processes => count 4; no push
+viewers / step 40 join processes => count 5; no push
+viewers / step 41 leave processes => no push
+viewers / step 42 leave services => config[10, 11, 12, 13, 14, 15, 16, 1, 2] limit=200
+viewers / step 43 join processes => count 5; no push
+viewers / step 44 join services => count 1; config[10, 11, 12, 13, 14, 15, 16, 1, 2, 3] limit=200
+viewers / step 45 leave web_stats => no push
+viewers / step 46 join processes => count 6; no push
+viewers / step 47 join containers => count 3; no push
+viewers / step 48 leave services => config[10, 11, 12, 13, 14, 15, 16, 1, 2] limit=200
+viewers / step 49 join containers => count 4; no push
+viewers / step 50 leave processes => no push
+viewers / step 51 leave services => config[10, 11, 12, 13, 14, 15, 16, 1, 2] limit=200
+viewers / step 52 leave web_stats => no push
+viewers / step 53 join services => count 1; config[10, 11, 12, 13, 14, 15, 16, 1, 2, 3] limit=200
+viewers / step 54 join services => count 2; no push
+viewers / step 55 leave web_stats => no push
+viewers / step 56 join containers => count 5; no push
+viewers / step 57 join services => count 3; no push
+viewers / step 58 leave web_stats => no push
+viewers / step 59 join containers => count 6; no push
+viewers / step 60 join services => count 4; no push
+viewers / step 61 leave services => no push
+viewers / step 62 join services => count 4; no push
+viewers / step 63 leave web_stats => no push
+viewers / step 64 join containers => count 7; no push
+viewers / step 65 leave processes => no push
+viewers / step 66 leave containers => no push
+viewers / step 67 join processes => count 5; no push
+viewers / step 68 join services => count 5; no push
+viewers / step 69 leave services => no push
+viewers / guard round 0 ["processes"] => joins [1]; config[10, 11, 12, 13, 14, 15, 16, 1] limit=200; after the drop: config[10, 11, 12, 13, 14, 15, 16] limit=0
+viewers / guard round 1 ["processes", "services", "containers", "web_stats"] => joins [1, 1, 1, 1]; config[10, 11, 12, 13, 14, 15, 16, 1] limit=200 ; config[10, 11, 12, 13, 14, 15, 16, 1, 3] limit=200 ; config[10, 11, 12, 13, 14, 15, 16, 1, 2, 3] limit=200 ; config[10, 11, 12, 13, 14, 15, 16, 1, 2, 3] limit=200; after the drop: config[10, 11, 12, 13, 14, 15, 16] limit=0 ; config[10, 11, 12, 13, 14, 15, 16] limit=0 ; config[10, 11, 12, 13, 14, 15, 16] limit=0 ; config[10, 11, 12, 13, 14, 15, 16] limit=0
+viewers / guard round 2 ["web_stats", "web_stats"] => joins [1, 2]; config[10, 11, 12, 13, 14, 15, 16] limit=0; after the drop: config[10, 11, 12, 13, 14, 15, 16] limit=0
+viewers / no agent => count 1

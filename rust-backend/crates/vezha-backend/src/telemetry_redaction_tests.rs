@@ -435,7 +435,17 @@ async fn a_sample_another_nodes_agent_left_in_redis_is_redacted_for_each_caller(
     let hub = grpc_modes::AgentHub::new();
     assert!(hub.latest_telemetry(server).await.is_none());
     for full in [false, true, false, false, true] {
-        let text = frame(build_sse_event(&hub, &redis, server, ALL_SECTIONS, full).await).await;
+        let text = frame(
+            build_sse_event(
+                &grpc_modes::LocalAgentDirectory::new(hub.clone()),
+                &redis,
+                server,
+                ALL_SECTIONS,
+                full,
+            )
+            .await,
+        )
+        .await;
         assert!(
             text.contains("/usr/local/bin/backup") && text.contains("\"seq\":7"),
             "the event of the Redis sample is empty: {text}"
@@ -450,7 +460,17 @@ async fn a_sample_another_nodes_agent_left_in_redis_is_redacted_for_each_caller(
     // no sample anywhere (a missing key reads as an EMPTY sample, an old quirk of
     // `read_telemetry_from_redis`): no entry, so nothing to redact
     let other = Uuid::new_v4();
-    let text = frame(build_sse_event(&hub, &redis, other, ALL_SECTIONS, true).await).await;
+    let text = frame(
+        build_sse_event(
+            &grpc_modes::LocalAgentDirectory::new(hub.clone()),
+            &redis,
+            other,
+            ALL_SECTIONS,
+            true,
+        )
+        .await,
+    )
+    .await;
     assert!(
         !text.contains("--password") && !text.contains("/usr/"),
         "{text}"

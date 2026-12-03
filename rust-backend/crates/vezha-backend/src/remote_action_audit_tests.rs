@@ -144,7 +144,7 @@ const INFRASTRUCTURE: &[&str] = &[
     "run_tunnel_session",
     "run_docker_exec_session",
     "audit_server_write",
-    "remote_session_has_agent",
+    // (VEZHA-36 O6: `remote_session_has_agent` is gone, its question is `AgentGateway::reachable`, asked inline by the two upgrade routes)
     // VEZHA-25 A5: the sender of the MCP file tools. Not a handler: it is reached only through
     // `mcp::tools::performed`, which writes the ONE `McpCall` row (fail closed) BEFORE it sends and finishes it
     // after, under `mcp::authz::authorize` (the token's grant, the minting user's role, the mode, the licence)
