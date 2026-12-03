@@ -43,6 +43,8 @@ mod agent_directory_handlers_tests;
 #[cfg(test)]
 mod agent_directory_scan_tests;
 #[cfg(test)]
+mod qa_o6_tests;
+#[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
 mod agent_gateway_differential_tests;
