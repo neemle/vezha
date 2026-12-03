@@ -532,8 +532,9 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   /**
    * The row a keyboard user acted on is gone, and so is the button that had focus: left alone, focus falls to the page
    * and the next Tab starts from the top (QA-9). It goes to the first control that is still there: Add (the place the
-   * dialog's own Esc and Save return to), else Refresh, else the page title. After the next render, when the old row
-   * has left the DOM.
+   * dialog's own Esc and Save return to), else Refresh, else the page title (`tabindex="-1"`). AFTER the next render: the
+   * removal can change which of them is usable (a list that was at its limit had Add disabled, and a disabled button
+   * takes no focus), and the DOM says so only after the render.
    */
   private focusAfterRemoval(): void {
     afterNextRender(

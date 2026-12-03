@@ -285,6 +285,32 @@ describe('NotificationChannelsComponent: the real dialog (VEZHA-208 S7c-3)', () 
       expect(document.activeElement).toBe(q('channels-refresh'));
     });
 
+    it('a list AT ITS LIMIT had Add disabled: the delete frees it and the focus goes to it after the render (a disabled button takes none)', async () => {
+      await boot([slack, hook]);
+      component.catalog.update((c) => (c ? { ...c, limits: { ...c.limits, maxChannels: 2 } } : c));
+      await settle();
+      expect((q('channels-add') as HTMLButtonElement).disabled).toBe(true);
+      await pressDelete('c-slack');
+      http.expectOne(`${BASE}/c-slack`).flush(null, { status: 204, statusText: 'No Content' });
+      await settle();
+      await finishDialogAnimations();
+      expect((q('channels-add') as HTMLButtonElement).disabled).toBe(false);
+      expect(document.activeElement).toBe(q('channels-add'));
+    });
+
+    it('with neither Add nor Refresh usable the focus goes to the page title (it is focusable: tabindex -1)', async () => {
+      await boot([slack]);
+      component.catalog.set(null); // Add needs the catalog
+      await settle();
+      await pressDelete('c-slack');
+      component.loading.set(true); // Refresh is off while a read is in flight
+      http.expectOne(`${BASE}/c-slack`).flush(null, { status: 204, statusText: 'No Content' });
+      await settle();
+      await finishDialogAnimations();
+      expect((q('channels-refresh') as HTMLButtonElement).disabled).toBe(true);
+      expect(document.activeElement).toBe(body().querySelector('h1'));
+    });
+
     it('a delete that FAILS does not move the focus to Add (the row is still there)', async () => {
       await boot([slack, hook]);
       await pressDelete('c-slack');
