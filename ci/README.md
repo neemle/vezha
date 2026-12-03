@@ -10,7 +10,7 @@ every step can be run (and was verified) outside GitHub, in a clean Linux contai
 | `test-backend` | pinned toolchain (`setup-rust.sh` first runs the pin guard and the guard meta-check, so this job fails on drift too, VEZHA-243); **plain tier** (`cargo test --workspace`, no database); starts the disposable Postgres, waits for it; **DB tier** (`cargo test -p vezha-backend -- --ignored --test-threads 8 --skip real_keycloak --skip real_redis --skip real_nats --skip mail_e2e`, the `#[ignore]`d integration tests; the backend tests that need a real Keycloak are the Keycloak runner's, the real-Redis ones the Redis runner's, the end-to-end mail tests the SMTP runner's) with `VEZHA_TEST_DATABASE_URL`; after each tier, the snapshot drift check | `setup-rust.sh`, `backend-tests.sh`, `start-postgres.sh`, `wait-for-tcp.sh` |
 | `lint-rust` | first, the toolchain-pin guard (no workflow, Dockerfile or README says another Rust version than `ci/RUST_VERSION`), the meta-check that the guards themselves are still wired in (VEZHA-243) and the self-test of both; the self-test of the agent test gate (a fake `cargo`, no compile); then `cargo fmt` (backend strict, agent against a baseline) and `cargo clippy --all-targets` (backend and agent, against baselines) | `check-toolchain-pin.sh`, `check-ci-guards.sh`, `test-toolchain-pin.sh`, `test-agent-tests.sh`, `test-backend-tests.sh` (VEZHA-193, the floor check of `backend-tests.sh` against a fake `cargo`), `test-unused-deps.sh` (VEZHA-244, a fake `cargo-machete`), `test-audit-gate.sh` and `test-audit-gate-qa.sh` (VEZHA-224, the audit gate, its waiver expiry, Approval, horizon and Record checks against a fake `cargo`), `test-waiver-scope.sh` (the waiver scope check against a fake `cargo tree`), `test-baseline-guard.sh`, `test-check-rust-version.sh`, `test-start-postgres.sh`, `test-ci-paths.sh`, `test-agent-ports.sh` (VEZHA-208 S0: the planted violations of the host agent's ports-and-adapters guard `check-agent-ports.sh`, see "Agent ports and adapters" below), `test-ci-guard-calls.sh` (VEZHA-184, one step: the planted-failure self-tests of the baseline guard and the no-slack check, the Dockerfile Rust-tag check, the start-postgres retry / random port with a fake `docker`, the agent-build path filter with the audit cache key, and the check that `ci.yml` still calls `audit-gate.sh`, `check-waiver-scope.sh` and `test-waiver-scope.sh` without `continue-on-error`), `fmt-gate.sh`, `clippy-gate.sh` |
 | `test-agent` | pinned toolchain, `protoc`; the host agent's unit tests (`cargo test --locked` in `agent/`, the Unix-only ones included: no Docker daemon, no database) with a time bound and a floor on the passed count (VEZHA-223) | `setup-rust.sh`, `agent-tests.sh` |
-| `Agent tests (Windows)` (`test-agent-windows`, VEZHA-26 R1) | `cargo test --locked` for the agent on `windows-latest` (default features, not `enigo`), then the checks of the log: a `test result:` line, no failure, a passing test of `vnc::rdp::wire_tests::` and of `vnc::rdp_host::tests::`, and a floor on the number of passing `vnc::rdp::` plus `vnc::rdp_host::` tests (the `agent-windows-rdp` line of `test-floor.txt`). **Guarded by `if: github.event_name != 'pull_request'`**: it has never run on a Windows runner (it could not be run where it was written), so it is skipped on pull requests and cannot block one; it runs on pushes to branches and on main. **Not a required check until it has been green once on `windows-latest`**; then delete the `if:` line and add it to the required checks (see "Owner decisions" below). Windows runners count 2x against the quota | `windows-agent-tests-check.sh` (self-test: `test-agent-tests.sh`, in `lint-rust`) |
+| `Agent tests (Windows)` (`test-agent-windows`, VEZHA-26 R1) | the Windows-relevant SETS of the agent unit tests on `windows-latest` (default features, not `enigo`; the unit tests of the agent binary only): **never the whole agent suite**. The sets are an explicit allow-list of module paths in `ci/windows-test-sets.txt` (`rdp`, `vnc`, `commands`, `log`, `statsd`, `files`, `engine`, `clock`: the RDP bridge and host guard, the rest of the VNC/RDP session layer, the registry-on-doubles test, the log tail and rotation, the statsd listener, the file and path tests of the declarative engine, the tests that failed on the first native runs, the clock); `windows-agent-tests.sh` runs one `cargo test --locked --bin vezha-agent -- <entries>` per set and `windows-agent-tests-check.sh` checks each log: a `test result:` line, no failure, a passing test for every entry, **no test outside the set's entries**, and a floor on the passing count (the `agent-windows-<set>` lines of `test-floor.txt`, measured natively on Windows). See "The Windows agent test job" below. **Guarded by `if: github.event_name != 'pull_request'`**: it has never run on a Windows runner in this form (the sets were measured on a Windows 11 machine with a GNU cross-build, never on GitHub), so it is skipped on pull requests and cannot block one; it runs on pushes to branches and on main. **Not a required check until it has been green once on `windows-latest`**; then delete the `if:` line and add it to the required checks (see "Owner decisions" below). Windows runners count 2x against the quota | `windows-agent-tests.sh`, `windows-agent-tests-check.sh` (self-test: `test-agent-tests.sh`, in `lint-rust`; it also checks the sets file and the floor lines against each other) |
 | `audit-rust` | the banned-crates check of both lockfiles, then `cargo audit` of both against committed, owner-accepted baselines; the `cargo-audit` binary is cached by its pinned version (VEZHA-184, see "cargo-audit cache and when the audit runs") | `audit-gate.sh` |
 | `arch-gate` (VEZHA-39 A2) | pinned toolchain (`setup-rust.sh`); the self-test of the architecture gate (`test-arch-gate.sh`: unit tests and build of `tools/arch-check`, a planted dependency violation, a planted SQL literal and a planted raw-query call each shown red, the modes, no slack, the waiver and allowlist rules); then the gate on the repository: the dependency-direction check and the raw-SQL-outside-the-adapter check against `ci/arch/baseline.txt`, a NEW violation fails (see "Architecture gate" below) | `arch-gate.sh`, `test-arch-gate.sh` (and, by hand, `test-arch-gate-qa.sh`, `test-arch-gate-mutants.sh`) |
 | `export-standalone` (VEZHA-59 M3) | pinned toolchain (`setup-rust.sh`); `scripts/ci/export-standalone.sh`: the allow-list export of the committed tree (export, overlay, secret and identity scan, workflow validator) into a temp directory outside the checkout, its structure and floors (the exported `ci/baselines/test-floor.txt` has the agent lines only, equal to the private ones), the self-tests of the exported tooling, then `cargo build --locked` and `agent-tests.sh` in the export alone, with `PROTOC` unset and a failing `protoc` first on `PATH` | `setup-rust.sh`, `export-standalone.sh` |
@@ -184,10 +184,12 @@ then the only red step.
   check that is skipped or red on every PR would block the repository. The rule: not a required check
   until it has been green once on `windows-latest`. After that: delete the `if:` line of the job in
   `ci.yml`, run it on a pull request, and only then add `Agent tests (Windows)` to the required checks.
-  If its first run fails for a reason outside the RDP code, fix or exclude that test; do not weaken the
-  checks of `windows-agent-tests-check.sh`. The floor (`agent-windows-rdp` in `test-floor.txt`) was read
-  from a Linux run of the same modules; if the first Windows run counts differently, set the Windows
-  count (a lower number is only right if tests are compiled out on Windows on purpose).
+  If its first run fails, fix the test or take its module out of `ci/windows-test-sets.txt` (with the reason
+  in the comment of that file); do not weaken the checks of `windows-agent-tests-check.sh`. The floors
+  (the `agent-windows-<set>` lines of `test-floor.txt`) were measured natively on a Windows 11 machine with
+  a GNU cross-build of the tests; if the first hosted run counts differently (the MSVC build, an elevated
+  runner, another checkout), set the hosted count in both copies of the file (a lower number is only right
+  if tests are compiled out on Windows on purpose).
 - Agent clippy threshold: keep `large-error-threshold = 177` in `agent/clippy.toml` (the backend's value,
   one number in both crates; the agent's `Status` is 8 bytes, so 177 is looser than the default 128 for
   the agent), or delete `agent/clippy.toml` and `agent/tests/clippy_threshold_canary.rs` and fall back to
@@ -267,6 +269,68 @@ Locally (Linux, or a Linux container with `protoc`; see "Running the scripts loc
 bash scripts/ci/test-agent-tests.sh   # the self-test, about 25 seconds
 bash scripts/ci/agent-tests.sh        # the real run
 ```
+
+### The Windows agent test job (VEZHA-26 R1, run8-ci-r1)
+
+`test-agent-windows` (`Agent tests (Windows)`) runs the parts of the agent unit tests that have a Windows branch or touch
+paths, files, sockets and processes the Windows way. It is **not** `cargo test` for the agent: the suite has about 1 700
+tests written for Linux, and a Windows runner is a real Windows host whose Remote Desktop settings, `TermService`,
+registry and firewall must not be touched by a test. The contract, in the order it is enforced:
+
+1. **The allow-list.** `ci/windows-test-sets.txt` has one `SET ENTRY` line per entry. An entry is a module path ending
+   in `::` or one full test name, with at least two path segments (`vnc::` or `adapters::` is refused). The sets are
+   `rdp` (`vnc::rdp::`, `vnc::rdp_host::`: the bridge and the host guard), `vnc` (the idle reaper, the platform seam, the
+   heartbeat, the secret scrub, the source scans of the seam), `commands` (one test: the registry built on the platform
+   doubles), `log` (the log tail: rotation, delete-pending, the Windows file identity, handles), `statsd` (the listener's
+   datagram size and Windows socket errors), `files` (packs and their store, the suggestions file, the loader, the
+   token-file paths, TOML paths, the source scans of the engine), `engine` (the seeded parser tests and the HTTP scrape
+   tests, which failed on the first native runs and were fixed in the test code) and `clock` (a Windows `SystemTime` counts
+   100 ns ticks). The file's header lists what was left out and why.
+2. **One run per set.** `scripts/ci/windows-agent-tests.sh` runs, for each set,
+   `cargo test --locked --bin vezha-agent -- <the entries of the set>` (the unit tests of the agent binary only; the
+   five integration-test executables are not built; default features, never `enigo`). It refuses an empty filter list,
+   an entry that names a whole subtree, a malformed line and a bound that is not a number, runs every set even when an
+   earlier one failed, and bounds the set with `timeout` (`VEZHA_CI_WINDOWS_SET_TIMEOUT`, 480 s; the first set also compiles:
+   `VEZHA_CI_WINDOWS_BUILD_TIMEOUT`, 1800 s). `ci.yml` has no `cargo test` line for the job on purpose; its one step is
+   `bash scripts/ci/windows-agent-tests.sh`.
+3. **The log of each set** is checked by `windows-agent-tests-check.sh`: a `test result:` line; no failure; every test line
+   (ok, FAILED or ignored) inside the set's entries (cargo's filter is a substring match, so a name that merely contains a
+   module path is caught here; this is what keeps the whole suite off the runner even if a filter is widened by mistake);
+   at least one passing test for every entry (a mistyped or deleted module does not vanish silently); and at least the
+   floor `agent-windows-<set>` of `ci/baselines/test-floor.txt` passing. Above the floor it prints the line to raise.
+4. **The floors** are measured natively on Windows (a Linux run counts differently), kept in `ci/baselines/test-floor.txt`
+   and in the public-export copy `ci/public-export/repo-files/test-floor.txt` (`export-standalone.sh` compares every
+   `agent-windows-*` line of the two). The self-test (`test-agent-tests.sh`, in `lint-rust`, no Windows needed) checks that
+   every set has exactly one floor line and every floor line a set, that no entry is a whole subtree or a module that
+   starts services, replaces the binary, opens terminals or Docker, and the checker and the runner against fake logs and a
+   fake `cargo`.
+5. **The shape of the job** is guarded by `check-ci-guards.sh` item 16 (planted cases in `test-ci-guard-calls.sh`): the
+   job `test-agent-windows` exists once, has exactly one `run: bash scripts/ci/windows-agent-tests.sh` step, no
+   `cargo test` or `cargo nextest` in it, no `continue-on-error`, and the workflow sets neither
+   `VEZHA_CI_WINDOWS_SETS_FILE` nor `VEZHA_CI_WINDOWS_FLOOR_FILE` (the self-test's overrides). A widening of the sets file
+   itself is a review point, not a guard.
+
+To add a module: read its tests first (no `reg`/`sc`/`netsh`, no service or registry call, no real `VncPlatform`, no
+`current_exe` upgrade, no Docker pipe, no screen capture, loopback and temp files only), run it natively on Windows several
+times (also under CPU load: a timing assertion that fails 1 time in 4 is not a test for a runner), add the entry with a
+comment, add or raise the floor line in BOTH copies, and run the self-test. To take one out: delete the entry and say why in
+the header of the sets file. Floors rise in the commit that adds tests and fall only in the commit that removes them.
+
+**Cost (estimates, not measurements on GitHub; `windows-latest` is a 2-vCPU runner for a private repository, 4 for a
+public one, and counts 2x against the quota).** The eight sets together ran in about 230 to 280 s on a Windows 11 machine pinned to 2 logical CPUs
+with 2 test threads (`engine` about 100 s, `files` 75 to 100 s, `log` 25 to 35 s, `rdp` 8 s, the others under 5 s each), so the
+tests add an estimated 4 to 8 minutes to the job. The compile of the test executable dominates and is the same as before
+this change (it compiled the whole agent test target already; it now compiles the binary's unit tests only): about 8 to 12
+minutes with the `windows-tests` cache restored from `main` (only `main` saves it), 25 to 35 cold. So the job is about 15 to
+20 minutes warm, 35 to 45 cold, billed twice. Limits: step 45 minutes, job 55 (the earlier values were 35 and 45); a hung set
+is cut by its own `timeout` after 8 minutes and reported by name. None of these were measured on a hosted runner.
+
+**Not proven without a hosted run:** that the sets pass on `windows-latest` at all (the MSVC build, an ELEVATED runner
+account where the measurements were made as a normal user, Windows Defender and the real disk speed of the runner; a CRLF
+copy of the sources and an 8.3 short `TEMP` path, which the runner has, were run natively and gave the same counts); that
+GNU `timeout` in Git Bash on the runner
+ends a native `cargo.exe` and its children (the step's `timeout-minutes` is the backstop); that the counts equal the
+native ones, and the cache and timing figures above. The first hosted run decides the floors.
 
 ### The database tier
 
@@ -503,7 +567,7 @@ A gate fails on anything **new**; it tolerates (and prints) anything that got be
 
 **Waiver scope (`# Scope-targets:`, `check-waiver-scope.sh`).** A waiver's prose says where its crate is compiled; the audit gate keys on `(id, crate)` and cannot see that. Each waiver therefore declares, in one machine-readable line, the target triples where the crate is expected (`x86_64-pc-windows-msvc, x86_64-pc-windows-gnu; features=enigo`) or `none` (a crate in no shipped target). Job `audit-rust` runs `check-waiver-scope.sh` after the gate: for every waiver crate (version from `agent/Cargo.lock`, which must hold exactly one) and each of the eight targets of `SHIPPED_TARGETS` it runs `cargo tree --locked --features <f> --target <t> -i <crate>@<version> --manifest-path agent/Cargo.toml` and fails when the crate is in a target the waiver does not declare (its reachability argument does not cover it), is missing from a declared one (stale waiver), or when a workflow names a target that is not in the list. It needs the network. The backend baseline holds one waiver (RUSTSEC-2026-0620, curve25519-dalek 4.1.3, expires 2027-02-23) and has no scope check. `WAIVER_TODAY=YYYY-MM-DD` overrides today's date for the self-tests only and is ignored when `CI=true` unless the test script also sets `WAIVER_TODAY_TEST_OK=1`.
 | `banned-crates.txt` | one crate name per line, the reason in the comment lines above it (required) | `Cargo.lock` of the backend or the agent lists the crate (checked by `audit-gate.sh` before `cargo audit`, no network needed) |
-| `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers), `agent <n>` (the host agent) and `agent-windows-rdp <n>` (VEZHA-26 R1 QA-fix: the passing `vnc::rdp::` and `vnc::rdp_host::` tests that the `Agent tests (Windows)` job must see, read by `windows-agent-tests-check.sh` only): the passed tests of the tier, raised in the commit that adds tests | a backend tier ran fewer tests than the floor, or more than the floor plus `FLOOR_SLACK` (0 on main, 25 on a branch, VEZHA-193), none, or printed no `test result:` line; the agent tier fails only below its floor |
+| `test-floor.txt` | `plain <n>` / `db <n>` (backend tiers), `agent <n>` (the host agent) and one `agent-windows-<set> <n>` line per set of `ci/windows-test-sets.txt` (VEZHA-26 R1: the passing tests of that set of the `Agent tests (Windows)` job, measured natively on Windows, read by `windows-agent-tests-check.sh` only; `rdp`, `vnc`, `commands`, `log`, `statsd`, `files`, `engine`, `clock`): the passed tests of the tier, raised in the commit that adds tests | a backend tier ran fewer tests than the floor, or more than the floor plus `FLOOR_SLACK` (0 on main, 25 on a branch, VEZHA-193), none, or printed no `test result:` line; the agent tier fails only below its floor |
 
 ### Policy for `banned-crates.txt` (VEZHA-193)
 
@@ -1291,7 +1355,7 @@ Job `export-standalone` proves that the public client tree (`scripts/public-expo
 export cannot rot before the owner publishes it. The one-line step `bash scripts/ci/export-standalone.sh` exports
 the COMMITTED tree (HEAD of the checkout) into a temp directory outside the checkout, checks its structure (no `.git`,
 every `.proto` that `agent/build.rs` names is there, the exported `ci/baselines/test-floor.txt` carries only the
-`agent` and `agent-windows-rdp` lines and they equal the private ones: raise both in one commit), runs the exported
+`agent` and `agent-windows-<set>` lines and they equal the private ones, a set that only one copy has included: raise both in one commit), runs the exported
 self-tests, then `cargo build --locked` and `scripts/ci/agent-tests.sh` inside the export only. `PROTOC` is unset and
 a `protoc` that fails is put first on `PATH`: the agent build has to bring its own (`protoc-bin-vendored`).
 `check-ci-guards.sh` binds the job like `arch-gate`: the plain call, no `if:` / `continue-on-error` / `env:`, a
