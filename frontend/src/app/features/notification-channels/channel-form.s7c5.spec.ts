@@ -338,6 +338,8 @@ describe('ChannelFormComponent: the server judges the value (VEZHA-208 S7c-5)', 
       expect(detail.textContent).toContain('Server message: the service endpoint is not a URL');
       expect(el().querySelectorAll('.field-error').length).toBe(0);
       expect(q('channel-form-error')?.getAttribute('role')).toBe('alert');
+      // no field to go to: the focus goes to the error itself, so the text is read (found in the browser pass: it stayed on the last field)
+      expect(document.activeElement).toBe(q('channel-form-error'));
       expect(ref.close).not.toHaveBeenCalled();
     });
 

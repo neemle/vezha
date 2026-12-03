@@ -409,7 +409,9 @@ export class ChannelFormComponent implements OnDestroy {
       const root = this.host.nativeElement;
       const target =
         root.querySelector<HTMLElement>('[aria-invalid="true"]') ??
-        root.querySelector<HTMLElement>('[data-testid="channel-form-summary"]');
+        root.querySelector<HTMLElement>('[data-testid="channel-form-summary"]') ??
+        // a 400 that names no field (S7c-5): the dialog's own error, which carries the server's text
+        root.querySelector<HTMLElement>('[data-testid="channel-form-error"]');
       target?.focus();
     }, 0);
   }
