@@ -241,6 +241,8 @@ mod policy_probes;
 mod policy_wire_tests;
 
 #[cfg(test)]
+mod viewer_join_qa_tests;
+#[cfg(test)]
 mod viewer_join_tests;
 
 /// Test seam (VEZHA-37 G1k, step d8): no production event stays in the root, so the log target of the root itself
