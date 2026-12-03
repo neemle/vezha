@@ -324,6 +324,23 @@ async fn licences(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
         read.assignments.len() == 1 && read.assignments[0].deactivated,
         "cluster access: a deactivated assignment is read as deactivated (and still read)"
     );
+    // (QA of PG2c-2: the last licence of a server that is removed leaves the server with NO assignment, that is no facts at all, never
+    // empty facts: a double that kept the assignments of a removed licence and left them out of the facts survived every other line)
+    let c = fx.server(cluster).await;
+    let only = fx
+        .licence(owner, &LicenceSpec::new("Level360", start, end))
+        .await;
+    fx.assign(c, only, day("2020-01-01")).await;
+    assert!(
+        licences_of(port, c).await.is_some(),
+        "cluster access: a server with an assignment holds facts"
+    );
+    fx.remove_licence(only).await;
+    assert_eq!(
+        licences_of(port, c).await,
+        None,
+        "cluster access: when every licence of a server is removed it holds no facts, not empty facts"
+    );
     // the order: newest activation first, then the later creation first (the statement's ORDER BY)
     let (l360, l720) = (
         fx.licence(owner, &LicenceSpec::new("Level360", start, end))

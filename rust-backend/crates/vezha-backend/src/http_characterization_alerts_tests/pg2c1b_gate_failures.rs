@@ -44,14 +44,29 @@ pub(super) fn rewire_production(
     business_pool_size: usize,
     statement: Duration,
 ) -> vezha_adapter_postgres::PgRepositories {
+    rewire_production_with_acquire(built, business_pool_size, statement, None)
+}
+
+/// [`rewire_production`] with the DIRECTORY pool's acquire bound set to `acquire` when it is given (VEZHA-35 PG2c-2 QA: the stall test
+/// holds the directory pool's only connection for longer than the production bound of 2 s, and a request that gives up at the bound
+/// lets go of its in-tree connection, which is what a stall measurement must not wait for).
+pub(super) fn rewire_production_with_acquire(
+    built: &mut Built,
+    business_pool_size: usize,
+    statement: Duration,
+    acquire: Option<Duration>,
+) -> vezha_adapter_postgres::PgRepositories {
     let url = built.app.db.as_ref().expect("a database").url().to_string();
     let separator = if url.contains('?') { '&' } else { '?' };
-    let directory = crate::bootstrap::config::repository_pool_config_with(
+    let mut directory = crate::bootstrap::config::repository_pool_config_with(
         &format!("{url}{separator}application_name=pg2c1b-dir"),
         business_pool_size,
         statement,
     )
     .expect("the directory pool's configuration");
+    if let Some(acquire) = acquire {
+        directory.acquire_timeout = acquire;
+    }
     let favorites = crate::bootstrap::config::favorites_pool_config_with(
         &format!("{url}{separator}application_name=pg2c1b-fav"),
         business_pool_size,

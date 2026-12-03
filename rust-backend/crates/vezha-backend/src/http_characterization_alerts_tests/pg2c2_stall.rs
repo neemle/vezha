@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 
-use super::pg2c1b_gate_failures::rewire_production;
+use super::pg2c1b_gate_failures::rewire_production_with_acquire;
 use super::qa_pg2c1_bulk::SERIAL;
 use super::{Built, Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call};
 
@@ -234,7 +234,16 @@ async fn a_stalled_directory_pool_holds_no_connection_of_the_in_tree_pool_for_an
     let _serial = SERIAL.lock().await;
     let report_only = std::env::var("PG2C2_STALL_REPORT_ONLY").is_ok_and(|v| v == "1");
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let repositories = rewire_production(&mut built, 1, Duration::from_secs(15));
+    // QA: the directory pool's ACQUIRE bound is 30 s here, longer than the whole measurement. With the production bound of 2 s (what
+    // `rewire_production` gives) the handlers of the code BEFORE the move gave up their in-tree connections as their gate calls were
+    // refused, the pool drained inside the 8 s of the polling below and this test PASSED on `6be09e6d` (0 of 4 held in all 28 families):
+    // it could not see the regression it exists for.
+    let repositories = rewire_production_with_acquire(
+        &mut built,
+        1,
+        Duration::from_secs(15),
+        Some(Duration::from_secs(30)),
+    );
     let built = Arc::new(built);
     let in_tree_size = built.app.state.business_db.stats().max_size;
     // warm the sign-in of every caller before the stall (the first request provisions the user through the in-tree pool)
