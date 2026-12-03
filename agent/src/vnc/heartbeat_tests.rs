@@ -6,7 +6,7 @@
 use prost::Message;
 
 use super::heartbeat::{self, empty_frame, VNC_HEARTBEAT_INTERVAL};
-use super::testing::platform;
+use super::testing::service_platform;
 use super::*;
 
 /// The viewer's watchdog (`staleThresholdMs` of a Windows viewer): a socket that delivered
@@ -16,10 +16,13 @@ const VIEWER_STALE: Duration = Duration::from_secs(120);
 /// A session id of the shape the backend issues (a UUID): the size of a beat depends on it.
 const UUID_SID: &str = "3f2b8c1e-5d47-4a90-9b1c-0e6d7a8f4c21";
 
-/// A manager with the PRODUCTION heartbeat on doubles.
+/// A manager with the PRODUCTION heartbeat on doubles of a machine with NO screen (the agent as a
+/// Windows service): its sessions have no capture loop, so they are RDP-bridge sessions from the
+/// start and are given the heartbeat (VEZHA-26 R4a-2, F4). A session with a capture loop has none:
+/// see `heartbeat_r4a2_tests`.
 fn manager(capacity: usize) -> (VncManager, mpsc::Receiver<AgentToServer>) {
     let (tx, rx) = mpsc::channel(capacity);
-    let (platform, _doubles) = platform();
+    let (platform, _doubles) = service_platform();
     (VncManager::on_platform(tx, platform), rx)
 }
 
@@ -202,7 +205,7 @@ async fn the_heartbeat_ends_with_the_session_and_sends_nothing_after_the_stop() 
 #[tokio::test(start_paused = true)]
 async fn the_reaper_ending_an_orphan_ends_its_heartbeat_too() {
     let (tx, mut rx) = mpsc::channel(256);
-    let (platform, _d) = platform();
+    let (platform, _d) = service_platform();
     let mgr = VncManager::with_platform(
         tx,
         IdlePolicy {
@@ -261,8 +264,10 @@ async fn a_replaced_session_has_one_heartbeat_not_two() {
 async fn the_rdp_takeover_does_not_stop_the_heartbeat() {
     // The bridge cancels the LEGACY capture when it takes a session over; the session (and its
     // heartbeat) goes on. A heartbeat tied to the capture token would die with the first login.
+    // (A service-mode session: it has the heartbeat from its start; the takeover of a session with
+    // a capture loop STARTS it: `heartbeat_r4a2_tests`.)
     let (tx, mut rx) = mpsc::channel(64);
-    let (platform, doubles) = platform();
+    let (platform, doubles) = service_platform();
     let mgr = VncManager::on_platform(tx, platform);
     start(&mgr, "s").await;
     let capture = doubles.capture.token(0);

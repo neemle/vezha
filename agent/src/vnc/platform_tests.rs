@@ -211,7 +211,11 @@ fn the_live_capture_as_a_service_starts_nothing() {
     }
     let _restore = Restore(crate::service::AS_SERVICE.swap(true, Ordering::Relaxed));
     let (tx, mut rx) = channel();
-    LiveCapture.start("s".to_owned(), tx, 50, 10, CancellationToken::new());
+    let started = LiveCapture.start("s".to_owned(), tx, 50, 10, CancellationToken::new());
+    assert!(
+        !started,
+        "the service says no loop was started: the session is an RDP-bridge session (heartbeat)"
+    );
     assert!(
         rx.try_recv().is_err(),
         "the service starts no capture and sends nothing"

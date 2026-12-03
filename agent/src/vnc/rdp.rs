@@ -475,6 +475,26 @@ fn report_connect_failure(sid: &str, message: &str, login: &Login) -> Vec<u8> {
     build_error(&message)
 }
 
+/// What the outcome of the connect means for the login, and the end of the login. It is taken BY
+/// VALUE: whichever way the connect went, the login (and with it the password, wiped by its drop)
+/// ends in this call, not at the end of a session that runs for hours (VEZHA-26 R4a-2, F11). The
+/// password is not needed past the handshake. `Err` is the frame for the viewer: the failure
+/// text with the login's values taken out, after it was logged the same way. Generic over what a
+/// successful connect hands back, so a test can run it without an RDP server.
+fn finish_connect<C>(connected: Result<C, String>, sid: &str, login: Login) -> Result<C, Vec<u8>> {
+    match connected {
+        Ok(connected) => {
+            drop(login);
+            Ok(connected)
+        }
+        Err(message) => {
+            let frame = report_connect_failure(sid, &message, &login);
+            drop(login);
+            Err(frame)
+        }
+    }
+}
+
 async fn connect(
     login: &Login,
     port: u16,
@@ -831,15 +851,10 @@ async fn run_with_host<H>(
         },
         _ = cancel.cancelled() => return,
     };
-    let Connected { result, framed } = match connected {
-        // The password is not needed past this point (and is wiped by its drop).
-        Ok(c) => {
-            drop(login);
-            c
-        }
-        Err(message) => {
-            let frame = report_connect_failure(&sid, &message, &login);
-            drop(login);
+    // The login is MOVED into `finish_connect`: whichever way the connect went, it ends there.
+    let Connected { result, framed } = match finish_connect(connected, &sid, login) {
+        Ok(c) => c,
+        Err(frame) => {
             out.status(frame).await;
             return;
         }
@@ -2523,3 +2538,8 @@ mod hygiene_tests;
 #[cfg(test)]
 #[path = "rdp_r4aqa_tests.rs"]
 mod r4aqa_tests;
+
+// VEZHA-26 R4a-2: the password ends with the connect (F11).
+#[cfg(test)]
+#[path = "rdp_r4a2_tests.rs"]
+mod r4a2_tests;

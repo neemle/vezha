@@ -76,11 +76,16 @@ impl MarkerStore for World {
         *self.marker.lock().unwrap() = Some(marker);
         Ok(())
     }
-    fn load(&self) -> Result<Option<Marker>, String> {
-        Ok(*self.marker.lock().unwrap())
+    fn load(&self) -> Result<Option<Stored>, String> {
+        Ok((*self.marker.lock().unwrap()).map(Stored::Marker))
     }
     fn clear(&self) -> Result<(), String> {
         self.log.lock().unwrap().push("clear".to_owned());
+        *self.marker.lock().unwrap() = None;
+        Ok(())
+    }
+    fn set_aside(&self) -> Result<(), String> {
+        self.log.lock().unwrap().push("set_aside".to_owned());
         *self.marker.lock().unwrap() = None;
         Ok(())
     }
@@ -139,9 +144,9 @@ fn file_marker(dir: &tempfile::TempDir, text: &str) -> FileMarkerStore {
 /// Remote Desktop on a host that has it off. The data directory is locked to SYSTEM and
 /// administrators by the service installer, so the writer is already privileged; the restore
 /// should still refuse to enable (it restores the recorded ORIGINAL, and the original is always
-/// "denied"). Fix: ignore any value but 1 (`want = 1`), keep `Marker` as the record of 1.
+/// "denied"). FIXED in R4a-2: the restore writes 1 only and a marker that names anything else is
+/// consumed without touching the host (this was the `#[ignore]`d reproduction; it passes now).
 #[test]
-#[ignore = "QA F1: a forged marker naming 0 makes the start-up restore ENABLE Remote Desktop"]
 fn qa_f1_repro_a_forged_marker_never_enables_remote_desktop() {
     for text in [
         r#"{"version":1,"deny_ts_connections":0}"#,
@@ -161,6 +166,10 @@ fn qa_f1_repro_a_forged_marker_never_enables_remote_desktop() {
             Some(1),
             "marker {text}: Remote Desktop was ENABLED by the start-up restore (sets {:?})",
             host.sets.lock().unwrap()
+        );
+        assert!(
+            host.sets.lock().unwrap().is_empty(),
+            "marker {text}: the host was written to at all"
         );
     }
 }
@@ -283,7 +292,10 @@ fn a_marker_path_that_is_a_symlink_is_replaced_not_written_through() {
         .unwrap()
         .file_type()
         .is_symlink());
-    assert_eq!(store.load().unwrap(), Some(Marker::ORIGINALLY_DENIED));
+    assert_eq!(
+        store.load().unwrap(),
+        Some(Stored::Marker(Marker::ORIGINALLY_DENIED))
+    );
     // a planted symlink at the temporary name is unlinked, not followed
     let tmp = dir.path().join(format!("{MARKER_FILE}.tmp"));
     symlink(&victim, &tmp).expect("tmp symlink");
@@ -305,11 +317,19 @@ fn a_huge_or_binary_marker_is_read_without_harm_and_consumed() {
         deny: Mutex::new(Some(0)),
         sets: Mutex::new(Vec::new()),
     };
-    // read_to_string refuses invalid UTF-8: the load fails, nothing is touched, the file stays
+    // invalid UTF-8 is a CORRUPT marker (F5, fixed in R4a-2: it used to be a read error that every
+    // start answered with `Failed` for ever): nothing is touched, the file is moved aside
     let outcome = restore_pending(&host, &store);
-    assert_eq!(outcome, RestoreOutcome::Failed);
+    assert_eq!(outcome, RestoreOutcome::SetAside);
     assert!(host.sets.lock().unwrap().is_empty());
-    assert!(path.exists(), "an unreadable marker stays for a human");
+    assert!(
+        !path.exists(),
+        "the corrupt marker no longer blocks the next start"
+    );
+    assert!(
+        dir.path().join(format!("{MARKER_FILE}.corrupt")).exists(),
+        "it is kept for a human"
+    );
     // an 8 MiB text that is valid UTF-8 but not JSON restores to DENIED and is consumed
     std::fs::write(&path, "x".repeat(8 * 1024 * 1024)).expect("text");
     assert_eq!(restore_pending(&host, &store), RestoreOutcome::PutBack);
@@ -380,20 +400,27 @@ fn characterisation_a_second_process_rides_on_the_first_ones_flip_and_loses_it()
 /// login while the old bridge is ending: the new acquire reads 0 (the old guard's flip), the old
 /// guard then drops and restores the setting to 1, and the new acquire takes the lock, sees the
 /// stale "already enabled", flips nothing and returns a guard over a DENIED host: the login then
-/// meets a refused port. Fix: read the setting under the state lock.
+/// meets a refused port. FIXED in R4a-2 (the setting is read under the state lock; this was the
+/// `#[ignore]`d reproduction). The old bridge ends "in the window between the read and the lock":
+/// the hook drops the old guard there when the state lock is FREE (the window exists); with the
+/// read under the lock there is no window, the hook finds the lock held and does nothing (the old
+/// guard cannot be dropped inside the read: its drop takes the same lock), and the new guard is
+/// over an enabled host.
 #[test]
-#[ignore = "QA F3: the setting is read before the state lock, a guard that returns Ok can sit on a denied host"]
 fn qa_f3_repro_an_acquire_that_succeeds_holds_an_enabled_host() {
     let world = World::new(Some(1));
     let state = state_of(&world);
     let old = acquire(&world, &state).expect("old guard");
     assert_eq!(world.deny(), Some(0));
-    // the old bridge ends in the window between the new acquire's read and its lock
     let old_slot = Arc::new(Mutex::new(Some(old)));
     {
         let slot = old_slot.clone();
-        *world.after_read.lock().unwrap() =
-            Some(Box::new(move || drop(slot.lock().unwrap().take())));
+        let state = state.clone();
+        *world.after_read.lock().unwrap() = Some(Box::new(move || {
+            if state.counts.try_lock().is_ok() {
+                drop(slot.lock().unwrap().take());
+            }
+        }));
     }
     let new = acquire(&world, &state).expect("the new guard");
     assert_eq!(
@@ -409,9 +436,9 @@ fn qa_f3_repro_an_acquire_that_succeeds_holds_an_enabled_host() {
 /// (`st.1 = false`) and only the marker remembers it; Remote Desktop stays enabled for as long as
 /// the process lives (the next start retries). A later guard sees "already enabled", flips
 /// nothing and never retries. The slice's own hand-over asks whether it should; it should: keep
-/// the flip and let the next acquire/drop retry.
+/// the flip and let the next acquire/drop retry. FIXED in R4a-2 (this was the `#[ignore]`d
+/// reproduction; the retry thread is tested in `rdp_host_r4a2_tests.rs`).
 #[test]
-#[ignore = "QA F2: a failed in-process restore is never retried until the next start"]
 fn qa_f2_repro_a_failed_restore_is_retried_by_the_next_guard() {
     let world = World::new(Some(1));
     let state = state_of(&world);

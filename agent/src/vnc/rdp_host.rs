@@ -34,6 +34,18 @@
 //! cannot be written the setting is NOT flipped (fail closed: an exposure nobody could undo is
 //! worse than a refused login). TermService is not stopped on restore, as before: with
 //! `fDenyTSConnections` back at 1 the service does not accept connections.
+//!
+//! # Hardening of the restore (VEZHA-26 R4a-2)
+//!
+//! * The start-up restore only ever writes 1 ([`RESTORE_TO`]); a marker naming anything else, or a
+//!   file that is not text, is consumed or set aside without touching the host (F1, F5).
+//! * A restore that fails inside the process keeps the flip and is retried: by the next last guard
+//!   and by a retry thread with doubling pauses (1 s up to 60 s) until it works ([`RestoreRetry`],
+//!   F2). The restore at START is still tried once per start (no retry: a retry thread there would
+//!   have to share the process state before the data directory is settled).
+//! * The setting is read under the state lock, so a guard is never returned over a host that an
+//!   ending guard has just refused again (F3).
+//! * `reg` and `sc` are killed after [`COMMAND_TIMEOUT`] (F8).
 
 // Off Windows this module is compiled for the tests only; the Windows
 // implementation and its entry point are cfg(windows).
@@ -44,7 +56,6 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(windows)]
 use std::time::Duration;
 
 const TS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server";
@@ -66,19 +77,26 @@ pub trait HostOps: Send + Sync {
     fn rdp_auto_enable(&self) -> bool;
 }
 
-/// What the agent keeps on disk about a Remote Desktop setting it changed: the value to put
-/// back. Written before the flip, removed after the restore, read once at the next start.
+/// The one value the agent ever puts `fDenyTSConnections` back to: 1, Remote Desktop refused. The
+/// guard only flips a host that has it refused (and writes that as the marker), and the start-up
+/// restore writes this constant and nothing else, whatever a marker file says (VEZHA-26 R4a-2, F1):
+/// the marker can only ever make the host SAFER, never enable it.
+const RESTORE_TO: u32 = 1;
+
+/// What the agent keeps on disk about a Remote Desktop setting it changed: the value the setting
+/// was. Written before the flip, removed after the restore, read once at the next start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Marker {
     /// `fDenyTSConnections` as it was (1 = Remote Desktop refused, the only value the guard
-    /// ever flips from).
+    /// ever flips from and the only one the agent writes). The restore acts on this value only
+    /// when it is [`RESTORE_TO`]; a marker naming anything else is not the agent's.
     pub deny_ts_connections: u32,
 }
 
 impl Marker {
     /// The marker the guard writes: the host had Remote Desktop refused.
     const ORIGINALLY_DENIED: Marker = Marker {
-        deny_ts_connections: 1,
+        deny_ts_connections: RESTORE_TO,
     };
 
     fn to_json(self) -> String {
@@ -88,9 +106,10 @@ impl Marker {
         )
     }
 
-    /// The marker in `text`. A file that does not parse, or names a value other than 0 or 1, is
-    /// still a marker of the guard (nothing else writes the file): it restores to the safe
-    /// value, refused.
+    /// The marker in `text`. A file that does not parse, or names a number other than 0, is a torn
+    /// or foreign write of a file only the guard writes: it reads as the refused marker, the safe
+    /// value. A well-formed 0 is kept as 0 so that the restore can SEE it and refuse it
+    /// ([`restore_pending`]): it is a value the agent never writes.
     fn parse(text: &str) -> Marker {
         let value = serde_json::from_str::<serde_json::Value>(text)
             .ok()
@@ -98,24 +117,39 @@ impl Marker {
         Marker {
             deny_ts_connections: match value {
                 Some(0) => 0,
-                _ => 1,
+                _ => RESTORE_TO,
             },
         }
     }
+}
+
+/// What a marker store found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stored {
+    /// Text: the marker (a torn or foreign text reads as the refused marker, see [`Marker`]).
+    Marker(Marker),
+    /// Bytes that are not text (a damaged or foreign file): not a marker of the agent, which only
+    /// ever writes ASCII JSON.
+    Corrupt,
 }
 
 /// Where the marker lives. All calls are blocking.
 pub trait MarkerStore: Send + Sync {
     /// Record `marker`, replacing any earlier one. Atomic: a crash leaves the old file or the new.
     fn save(&self, marker: Marker) -> Result<(), String>;
-    /// The recorded marker; `Ok(None)` when there is none, `Err` when it cannot be read.
-    fn load(&self) -> Result<Option<Marker>, String>;
+    /// What is recorded; `Ok(None)` when there is nothing, `Err` when it cannot be read at all.
+    fn load(&self) -> Result<Option<Stored>, String>;
     /// Remove the marker (no marker is not an error).
     fn clear(&self) -> Result<(), String>;
+    /// Move a [`Stored::Corrupt`] marker out of the way, for a human to look at, so that the next
+    /// start does not meet it again (no marker is not an error).
+    fn set_aside(&self) -> Result<(), String>;
 }
 
 /// The name of the marker file in the agent's data directory.
 const MARKER_FILE: &str = "rdp-restore.json";
+/// Appended to the marker's name when a corrupt marker is set aside (replacing an older one).
+const CORRUPT_SUFFIX: &str = ".corrupt";
 
 /// The marker as a file, written through the agent's one private-file writer
 /// (`tls::write_atomic`: a private temporary file, flushed, renamed over the target; mode 0600
@@ -139,9 +173,14 @@ impl MarkerStore for FileMarkerStore {
         crate::tls::write_atomic(&self.path, marker.to_json().as_bytes()).map_err(|e| e.to_string())
     }
 
-    fn load(&self) -> Result<Option<Marker>, String> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(text) => Ok(Some(Marker::parse(&text))),
+    fn load(&self) -> Result<Option<Stored>, String> {
+        // Bytes, not `read_to_string`: a file that is not UTF-8 is a corrupt marker the restore can
+        // deal with, not a read error that every start would answer with `Failed` for ever.
+        match std::fs::read(&self.path) {
+            Ok(bytes) => Ok(Some(match String::from_utf8(bytes) {
+                Ok(text) => Stored::Marker(Marker::parse(&text)),
+                Err(_) => Stored::Corrupt,
+            })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -154,28 +193,123 @@ impl MarkerStore for FileMarkerStore {
             Err(e) => Err(e.to_string()),
         }
     }
+
+    fn set_aside(&self) -> Result<(), String> {
+        let mut aside = self.path.clone().into_os_string();
+        aside.push(CORRUPT_SUFFIX);
+        match std::fs::rename(&self.path, PathBuf::from(aside)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
-/// (active guards, whether *we* flipped fDenyTSConnections and must undo it), and the marker
-/// store that survives the process (none: nothing is persisted, the in-memory behaviour of
-/// before R4a, which the tests of the guard's logic use).
+/// What the state counts, under one lock.
+#[derive(Default)]
+struct Counts {
+    /// guards alive
+    active: usize,
+    /// whether *we* flipped `fDenyTSConnections` and have not put it back yet (it stays set after
+    /// a restore that FAILED, so that the next last guard and the retry try again: F2)
+    flipped: bool,
+    /// whether a retry of the restore is already running (never two)
+    retrying: bool,
+}
+
+/// How a failed restore is tried again (VEZHA-26 R4a-2, F2): `start` takes an `attempt` that
+/// reports whether it is done and runs it again and again, after longer and longer pauses, until
+/// it says so (or the process ends). The attempt does the real work under the state's lock; this
+/// seam owns only the TIME, so a test fires the attempts by hand with no clock and no sleep.
+/// Returns false when nothing could be started (the state then lets the next failure try again).
+pub trait RestoreRetry: Send + Sync {
+    fn start(&self, attempt: Box<dyn FnMut() -> bool + Send>) -> bool;
+}
+
+/// The pause before the first retry, and the cap the doubling pauses stop at: an exposure that
+/// stays open is retried at least once a minute for as long as the process lives.
+const RETRY_FIRST_PAUSE: Duration = Duration::from_secs(1);
+const RETRY_MAX_PAUSE: Duration = Duration::from_secs(60);
+
+/// The pause after `pause`: doubled, never more than [`RETRY_MAX_PAUSE`].
+fn next_pause(pause: Duration) -> Duration {
+    (pause * 2).min(RETRY_MAX_PAUSE)
+}
+
+/// Pause (`sleep`), attempt, and again with a longer pause until the attempt says it is done.
+fn retry_loop(mut sleep: impl FnMut(Duration), mut attempt: impl FnMut() -> bool) {
+    let mut pause = RETRY_FIRST_PAUSE;
+    loop {
+        sleep(pause);
+        if attempt() {
+            return;
+        }
+        pause = next_pause(pause);
+    }
+}
+
+/// The agent's retry: one detached thread per failed restore that sleeps between the attempts. It
+/// ends with the restore or with the process.
+pub struct ThreadRetry {
+    sleep: fn(Duration),
+}
+
+impl ThreadRetry {
+    pub fn real() -> Self {
+        Self {
+            sleep: std::thread::sleep,
+        }
+    }
+
+    /// Instant pauses, for a test that runs the real thread.
+    #[cfg(test)]
+    fn without_pauses() -> Self {
+        Self { sleep: |_| {} }
+    }
+}
+
+impl RestoreRetry for ThreadRetry {
+    fn start(&self, attempt: Box<dyn FnMut() -> bool + Send>) -> bool {
+        let sleep = self.sleep;
+        let spawned = std::thread::Builder::new()
+            .name("vezha-rdp-restore".to_owned())
+            .spawn(move || retry_loop(sleep, attempt));
+        if let Err(e) = &spawned {
+            tracing::warn!("RDP bridge: could not start the restore retry: {e}");
+        }
+        spawned.is_ok()
+    }
+}
+
+/// The guards' counts, the marker store that survives the process (none: nothing is persisted,
+/// the in-memory behaviour of before R4a, which the tests of the guard's logic use) and the retry
+/// of a failed restore (none: a failed restore is retried only by the next last guard and the
+/// next start; the agent's state arms [`ThreadRetry`]).
 #[derive(Default)]
 pub struct HostState {
-    counts: Mutex<(usize, bool)>,
+    counts: Mutex<Counts>,
     store: Option<Arc<dyn MarkerStore>>,
+    retry: Option<Arc<dyn RestoreRetry>>,
 }
 
 impl HostState {
     pub fn with_store(store: Arc<dyn MarkerStore>) -> Self {
         Self {
-            counts: Mutex::new((0, false)),
             store: Some(store),
+            ..Self::default()
         }
+    }
+
+    /// This state, retrying a failed restore through `retry`.
+    pub fn with_retry(mut self, retry: Arc<dyn RestoreRetry>) -> Self {
+        self.retry = Some(retry);
+        self
     }
 
     #[cfg(test)]
     fn snapshot(&self) -> (usize, bool) {
-        *self.counts.lock().expect("state")
+        let st = self.counts.lock().expect("state");
+        (st.active, st.flipped)
     }
 }
 
@@ -248,12 +382,15 @@ impl HostGuard {
     /// The guard's logic against any host. Blocking.
     pub fn acquire_with(ops: Arc<dyn HostOps>, state: Arc<HostState>) -> Result<HostGuard, String> {
         let port = ops.read_dword(TCP_KEY, "PortNumber").unwrap_or(3389) as u16;
-        let denied = ops.read_dword(TS_KEY, "fDenyTSConnections").unwrap_or(1) != 0;
 
         let mut st = state
             .counts
             .lock()
             .map_err(|_| "state poisoned".to_owned())?;
+        // Read UNDER the lock (VEZHA-26 R4a-2, F3): read before it, a viewer that reconnects while
+        // the old bridge ends could see the setting still enabled, then wait for the lock while the
+        // old guard restored it, and return an `Ok` guard over a refused host.
+        let denied = ops.read_dword(TS_KEY, DENY_VALUE).unwrap_or(1) != 0;
         if denied {
             if !ops.rdp_auto_enable() {
                 return Err(
@@ -274,12 +411,12 @@ impl HostGuard {
                 clear_marker(&state, "the enable failed");
                 return Err(format!("Could not enable Remote Desktop: {e}"));
             }
-            st.1 = true;
+            st.flipped = true;
             tracing::info!(
                 "RDP bridge: enabled Remote Desktop on the host (will restore afterwards)"
             );
         }
-        st.0 += 1;
+        st.active += 1;
         drop(st);
 
         // The service is start-on-demand by default; make sure it runs and
@@ -300,21 +437,67 @@ impl Drop for HostGuard {
         let Ok(mut st) = self.state.counts.lock() else {
             return;
         };
-        st.0 = st.0.saturating_sub(1);
-        if st.0 == 0 && st.1 {
-            st.1 = false;
-            match self.ops.set_deny_ts_connections(1) {
-                Ok(()) => {
-                    tracing::info!("RDP bridge: restored Remote Desktop to disabled");
-                    clear_marker(&self.state, "the setting is restored");
-                }
-                // The marker stays: the next start of the agent retries the restore.
-                Err(e) => {
-                    tracing::warn!("RDP bridge: could not restore Remote Desktop setting: {e}")
-                }
-            }
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 && st.flipped {
+            restore_flip(&self.ops, &self.state, &mut st);
         }
     }
+}
+
+/// Put the setting back after our flip (the caller holds the lock and knows nobody is using the
+/// setting). Done: the flip is forgotten and the marker removed. Failed: the flip is KEPT (the
+/// next last guard tries again), the marker stays (the next start tries again) and a retry runs
+/// in the meantime (F2): Remote Desktop must not stay open for as long as the process lives.
+fn restore_flip(ops: &Arc<dyn HostOps>, state: &Arc<HostState>, st: &mut Counts) -> bool {
+    match ops.set_deny_ts_connections(RESTORE_TO) {
+        Ok(()) => {
+            st.flipped = false;
+            tracing::info!("RDP bridge: restored Remote Desktop to disabled");
+            clear_marker(state, "the setting is restored");
+            true
+        }
+        Err(e) => {
+            tracing::warn!("RDP bridge: could not restore Remote Desktop setting: {e}");
+            start_retry(ops, state, st);
+            false
+        }
+    }
+}
+
+/// Make sure ONE retry of the restore is running, if the state has a retry.
+fn start_retry(ops: &Arc<dyn HostOps>, state: &Arc<HostState>, st: &mut Counts) {
+    let Some(retry) = &state.retry else {
+        return;
+    };
+    if st.retrying {
+        return;
+    }
+    st.retrying = true;
+    let (ops, owner) = (ops.clone(), state.clone());
+    if !retry.start(Box::new(move || retry_attempt(&ops, &owner))) {
+        st.retrying = false;
+    }
+}
+
+/// One attempt of the retry; true when it is over: the setting is back, somebody else put it back
+/// (the last guard's own drop), or the state is gone. A live guard means a session is using the
+/// setting: leave it, the end of that session restores it (and starts a retry if that fails too).
+fn retry_attempt(ops: &Arc<dyn HostOps>, state: &Arc<HostState>) -> bool {
+    let Ok(mut st) = state.counts.lock() else {
+        return true;
+    };
+    if !st.flipped {
+        st.retrying = false;
+        return true;
+    }
+    if st.active > 0 {
+        return false;
+    }
+    if restore_flip(ops, state, &mut st) {
+        st.retrying = false;
+        return true;
+    }
+    false
 }
 
 /// Remove the marker of `state` (best effort: a marker that stays only makes the next start
@@ -336,35 +519,64 @@ pub enum RestoreOutcome {
     PutBack,
     /// The marker was there and the setting was already at its value (the marker is gone).
     AlreadyRight,
+    /// The marker named a value the agent never writes (0, "enabled"): it was not the agent's, so
+    /// it was consumed and the host was NOT touched (F1).
+    Ignored,
+    /// The marker was not text (a damaged or foreign file): it was moved aside and the host was
+    /// NOT touched (F5).
+    SetAside,
     /// The marker could not be read, or the setting could not be written: nothing was changed
     /// and the marker, if any, stays for the next start.
     Failed,
 }
 
 /// The start-up half of G1: if a marker exists, a previous run enabled Remote Desktop and did
-/// not get to put it back (crash, kill, restart for an upgrade). Put the setting back to the
-/// value in the marker and consume the marker. Blocking; touches the host only through `ops`.
+/// not get to put it back (crash, kill, restart for an upgrade). Put the setting back to
+/// [`RESTORE_TO`] (refused) and consume the marker. It restores to refused ONLY: a marker that
+/// names anything else is not one the agent wrote and is consumed without touching the host, so
+/// no file in the data directory can make this call enable Remote Desktop. Blocking; touches the
+/// host only through `ops`. The log lines carry no text of the file, only what was decided.
 pub fn restore_pending(ops: &dyn HostOps, store: &dyn MarkerStore) -> RestoreOutcome {
     let marker = match store.load() {
         Ok(None) => return RestoreOutcome::NoMarker,
-        Ok(Some(marker)) => marker,
+        Ok(Some(Stored::Marker(marker))) => marker,
+        Ok(Some(Stored::Corrupt)) => {
+            tracing::warn!(
+                "RDP restore marker is not text (a damaged or foreign file): set aside, host setting not touched"
+            );
+            return match store.set_aside() {
+                Ok(()) => RestoreOutcome::SetAside,
+                Err(e) => {
+                    tracing::warn!("RDP restore marker could not be set aside: {e}");
+                    RestoreOutcome::Failed
+                }
+            };
+        }
         Err(e) => {
             tracing::warn!("RDP restore marker could not be read, host setting not touched: {e}");
             return RestoreOutcome::Failed;
         }
     };
-    let want = marker.deny_ts_connections;
-    let already = ops.read_dword(TS_KEY, DENY_VALUE) == Some(want);
+    if marker.deny_ts_connections != RESTORE_TO {
+        tracing::warn!(
+            "RDP restore marker names a value the agent never writes ({}): ignored, host setting not touched, marker removed",
+            marker.deny_ts_connections
+        );
+        if let Err(e) = store.clear() {
+            tracing::warn!("RDP restore marker could not be removed: {e}");
+        }
+        return RestoreOutcome::Ignored;
+    }
+    let already = ops.read_dword(TS_KEY, DENY_VALUE) == Some(RESTORE_TO);
     if !already {
-        if let Err(e) = ops.set_deny_ts_connections(want) {
+        if let Err(e) = ops.set_deny_ts_connections(RESTORE_TO) {
             tracing::warn!(
                 "RDP restore after an unclean stop failed (will retry at the next start): {e}"
             );
             return RestoreOutcome::Failed;
         }
         tracing::warn!(
-            "RDP restore: the previous run left Remote Desktop enabled; set it back to {}",
-            if want == 0 { "enabled" } else { "disabled" }
+            "RDP restore: the previous run left Remote Desktop enabled; set it back to disabled"
         );
     }
     if let Err(e) = store.clear() {
@@ -417,6 +629,55 @@ const WAIT_ATTEMPTS: usize = 40;
 const PROBE_TIMEOUT_MS: u64 = 250;
 #[cfg(windows)]
 const RETRY_PAUSE_MS: u64 = 250;
+
+/// How long a `reg` or `sc` call may take before it is killed and counts as failed (VEZHA-26
+/// R4a-2, F8). They answer in milliseconds; the bound exists for a hung one. The start-up restore
+/// runs before the service control manager is answered (30 s): it makes at most two such calls
+/// (the query and the write), so a hung `reg` costs it at most twice this, not the start.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a running child is looked at while it is waited for.
+const COMMAND_POLL: Duration = Duration::from_millis(20);
+
+/// Run `cmd` (stdin closed, stderr dropped, stdout captured) and wait for it at most `limit`,
+/// looking at it every `poll`. A child that is still running then is killed and the call fails;
+/// the pipe is read on a thread of its own so that a chatty child never blocks on a full pipe.
+fn run_within(
+    mut cmd: std::process::Command,
+    limit: Duration,
+    poll: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut pipe = child.stdout.take().ok_or("no output pipe")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok((status, reader.join().unwrap_or_default())),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(poll),
+            Ok(None) => {
+                // the reader is left to end by itself when the pipe closes
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("did not finish within {} s", limit.as_secs_f32()));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(e.to_string());
+            }
+        }
+    }
+}
 
 fn owned(args: &[&str]) -> Vec<String> {
     args.iter().map(|a| (*a).to_owned()).collect()
@@ -503,14 +764,17 @@ impl<S: System> HostOps for WindowsHost<S> {
     }
 }
 
-/// The process-wide guard state of the agent: ONE state, with the marker file of this host.
-/// Building it touches nothing (the file is only written when a guard flips the setting).
+/// The process-wide guard state of the agent: ONE state, with the marker file of this host and the
+/// retry of a failed restore (a thread per failure, [`ThreadRetry`]). Building it touches nothing
+/// (the file is only written when a guard flips the setting, a thread only starts after a failed
+/// restore).
 pub(crate) fn process_state() -> Arc<HostState> {
     static STATE: OnceLock<Arc<HostState>> = OnceLock::new();
     shared_state(&STATE, || {
-        Arc::new(HostState::with_store(Arc::new(FileMarkerStore::new(
-            marker_path(),
-        ))))
+        Arc::new(
+            HostState::with_store(Arc::new(FileMarkerStore::new(marker_path())))
+                .with_retry(Arc::new(ThreadRetry::real())),
+        )
     })
 }
 
@@ -530,19 +794,18 @@ pub struct RealSystem;
 impl System for RealSystem {
     fn run(&self, program: &str, args: &[String]) -> Result<String, String> {
         use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new(program)
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+        let (status, stdout) = run_within(cmd, COMMAND_TIMEOUT, COMMAND_POLL)
+            .map_err(|e| format!("{program}: {e}"))?;
+        if status.success() {
+            Ok(String::from_utf8_lossy(&stdout).into_owned())
         } else {
             Err(format!(
                 "{} {}: {}",
                 program,
-                out.status,
-                String::from_utf8_lossy(&out.stdout).trim()
+                status,
+                String::from_utf8_lossy(&stdout).trim()
             ))
         }
     }
@@ -787,9 +1050,9 @@ mod tests {
     }
 
     #[test]
-    fn a_restore_that_fails_does_not_panic_and_forgets_the_flip() {
-        // The registry write at the end fails: the guard still ends and the next
-        // acquire starts from a clean state (the failure is logged, not raised).
+    fn a_restore_that_fails_does_not_panic_and_keeps_the_flip_to_be_retried() {
+        // The registry write at the end fails: the guard still ends (the failure is logged, not
+        // raised) and the flip is KEPT, so the next last guard (or a retry) tries again (F2).
         let fake = Arc::new(Fake::new(Some(1)));
         let state = Arc::new(HostState::default());
         let mut guard = acquire(&fake, &state).expect("guard");
@@ -798,7 +1061,7 @@ mod tests {
         let failing = Arc::new(failing);
         guard.ops = failing.clone();
         drop(guard);
-        assert_eq!(state.snapshot(), (0, false));
+        assert_eq!(state.snapshot(), (0, true));
         assert!(failing.log().contains(&"set 1".to_owned()));
     }
 }
@@ -822,3 +1085,9 @@ mod marker_tests;
 #[cfg(test)]
 #[path = "rdp_host_r4aqa_tests.rs"]
 mod r4aqa_tests;
+
+// VEZHA-26 R4a-2: the restore only to refused, the retry of a failed restore, the corrupt marker,
+// the setting read under the lock, the bounded `reg`.
+#[cfg(test)]
+#[path = "rdp_host_r4a2_tests.rs"]
+mod r4a2_tests;

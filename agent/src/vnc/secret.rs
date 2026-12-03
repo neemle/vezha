@@ -22,6 +22,23 @@ use std::fmt;
 pub(crate) fn wipe_bytes(buf: &mut [u8]) {
     buf.fill(0);
     std::hint::black_box(&*buf);
+    #[cfg(test)]
+    let _ = WIPED.try_with(|w| w.borrow_mut().push(buf.len()));
+}
+
+// The test hook of the wipe (VEZHA-26 R4a-2, F11): a wipe cannot be seen from outside once the
+// buffer is freed, so under test every wipe records the SIZE of what it wiped on the thread that
+// did it. A test gives a password a size no other test uses and counts the wipes of that size
+// around the call that must end the login (`wiped_count`). Compiled out of every other build.
+#[cfg(test)]
+thread_local! {
+    static WIPED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How many buffers of `len` bytes were wiped on this thread so far.
+#[cfg(test)]
+pub(crate) fn wiped_count(len: usize) -> usize {
+    WIPED.with(|w| w.borrow().iter().filter(|l| **l == len).count())
 }
 
 /// A buffer that wipes itself when dropped. Generic over the buffer so the drop is testable with

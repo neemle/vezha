@@ -88,12 +88,17 @@ impl MarkerStore for World {
         *self.marker.lock().unwrap() = Some(marker);
         Ok(())
     }
-    fn load(&self) -> Result<Option<Marker>, String> {
+    fn load(&self) -> Result<Option<Stored>, String> {
         self.push("load");
         if self.fail_load {
             return Err("unreadable".to_owned());
         }
-        Ok(self.marker())
+        Ok(self.marker().map(Stored::Marker))
+    }
+    fn set_aside(&self) -> Result<(), String> {
+        self.push("set_aside");
+        *self.marker.lock().unwrap() = None;
+        Ok(())
     }
     fn clear(&self) -> Result<(), String> {
         self.push("clear");
@@ -393,7 +398,7 @@ fn the_file_store_creates_its_directory_and_writes_the_exact_marker() {
         std::fs::read_to_string(&path).unwrap(),
         r#"{"version":1,"deny_ts_connections":1}"#
     );
-    assert_eq!(store.load(), Ok(Some(DENIED)));
+    assert_eq!(store.load(), Ok(Some(Stored::Marker(DENIED))));
     // no temporary file is left beside it
     let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
@@ -427,9 +432,9 @@ fn the_file_store_writes_an_owner_only_file() {
     assert_eq!(mode & 0o777, 0o600);
     assert_eq!(
         store.load(),
-        Ok(Some(Marker {
+        Ok(Some(Stored::Marker(Marker {
             deny_ts_connections: 0
-        }))
+        })))
     );
 }
 
@@ -443,7 +448,7 @@ fn the_file_store_clear_is_idempotent_and_a_torn_file_reads_as_refused() {
     assert_eq!(store.load(), Ok(None));
     // a half-written file from a foreign writer still reads as the safe marker
     std::fs::write(dir.path().join("data").join(MARKER_FILE), b"{\"deny_").unwrap();
-    assert_eq!(store.load(), Ok(Some(DENIED)));
+    assert_eq!(store.load(), Ok(Some(Stored::Marker(DENIED))));
 }
 
 #[test]

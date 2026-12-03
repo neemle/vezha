@@ -26,7 +26,12 @@ use crate::grpc::proto::{agent_to_server, AgentToServer, VncAction, VncData};
 
 /// Starts the legacy screen-capture loop of a session.
 pub(crate) trait Capture: Send + Sync {
-    /// Start capturing for `sid`; the loop ends when `cancel` fires. Must not block.
+    /// Start capturing for `sid`; the loop ends when `cancel` fires. Must not block. Returns true
+    /// when a capture loop was started, false when this machine has no screen to capture (a
+    /// Windows service in session 0): such a session can only be used through the RDP bridge, and
+    /// the manager keeps it alive with the heartbeat (heartbeat.rs, VEZHA-26 R4a-2 F4); a session
+    /// with a capture loop is NOT given one, so the viewer's stall watchdog can see a dead loop.
+    #[must_use]
     fn start(
         &self,
         sid: String,
@@ -34,7 +39,7 @@ pub(crate) trait Capture: Send + Sync {
         quality: u8,
         fps: u32,
         cancel: CancellationToken,
-    );
+    ) -> bool;
 }
 
 /// The agent's capture: the screen of the machine, through `capture.rs`.
@@ -48,13 +53,13 @@ impl Capture for LiveCapture {
         quality: u8,
         fps: u32,
         cancel: CancellationToken,
-    ) {
+    ) -> bool {
         // As a Windows service (session 0) there is no desktop to scrape;
         // the viewer is expected to open an RDP bridge session with its
         // login, so don't start a capture loop that can only fail.
         #[cfg(windows)]
         if crate::service::AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
+            return false;
         }
 
         tokio::spawn(async move {
@@ -76,6 +81,7 @@ impl Capture for LiveCapture {
                     .await;
             }
         });
+        true
     }
 }
 

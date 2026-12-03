@@ -25,13 +25,32 @@ pub(crate) struct CaptureStart {
     pub cancel: CancellationToken,
 }
 
-/// A capture that starts nothing and records every start.
-#[derive(Default)]
+/// A capture that starts nothing and records every start. It answers like the live capture does
+/// on a machine WITH a screen (a loop was started) unless it is built as a service-like one.
 pub(crate) struct RecordingCapture {
     starts: Mutex<Vec<CaptureStart>>,
+    /// what `start` answers: true = "a capture loop was started"
+    answers: bool,
 }
 
 impl RecordingCapture {
+    /// A machine with a screen: every start answers that a loop was started.
+    pub(crate) fn with_screen() -> Self {
+        Self {
+            starts: Mutex::new(Vec::new()),
+            answers: true,
+        }
+    }
+
+    /// A machine with NO screen (the agent as a Windows service): every start answers that no
+    /// loop was started, so the session is an RDP-bridge session from the beginning.
+    pub(crate) fn without_screen() -> Self {
+        Self {
+            answers: false,
+            ..Self::with_screen()
+        }
+    }
+
     pub(crate) fn starts(&self) -> usize {
         self.starts.lock().unwrap().len()
     }
@@ -60,13 +79,14 @@ impl Capture for RecordingCapture {
         quality: u8,
         fps: u32,
         cancel: CancellationToken,
-    ) {
+    ) -> bool {
         self.starts.lock().unwrap().push(CaptureStart {
             sid,
             quality,
             fps,
             cancel,
         });
+        self.answers
     }
 }
 
@@ -99,9 +119,19 @@ pub(crate) struct Doubles {
 /// The text the refusing host answers with.
 pub(crate) const FAKE_HOST_REFUSAL: &str = "the host of this test is a fake";
 
-/// A platform of doubles: a recording capture and a host that refuses.
+/// A platform of doubles: a recording capture (of a machine with a screen) and a host that
+/// refuses.
 pub(crate) fn platform() -> (VncPlatform, Doubles) {
-    let capture = Arc::new(RecordingCapture::default());
+    platform_of(RecordingCapture::with_screen())
+}
+
+/// [`platform`] of a machine with no screen: the agent as a Windows service.
+pub(crate) fn service_platform() -> (VncPlatform, Doubles) {
+    platform_of(RecordingCapture::without_screen())
+}
+
+fn platform_of(capture: RecordingCapture) -> (VncPlatform, Doubles) {
+    let capture = Arc::new(capture);
     let host = Arc::new(RefusingHost {
         message: FAKE_HOST_REFUSAL.to_owned(),
         asked: AtomicUsize::new(0),

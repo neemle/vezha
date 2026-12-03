@@ -87,6 +87,9 @@ struct VncSessionEntry {
     /// The idle reaper ends sessions whose last activity is older than the
     /// idle bound (VEZHA-222).
     last_activity: Instant,
+    /// Whether the session already has its heartbeat task (heartbeat.rs): set when it is started,
+    /// so a session gets one at most.
+    heartbeating: bool,
     _wake: crate::wake_lock::Guard,
 }
 
@@ -191,7 +194,7 @@ impl VncManager {
     }
 
     pub async fn start_session(&self, session_id: &str, quality: u8, fps: u32) {
-        let (session_cancel, capture_cancel) = self.register_session(session_id, quality, fps).await;
+        let (_, capture_cancel) = self.register_session(session_id, quality, fps).await;
         let tx = self.tx.clone();
         let sid = session_id.to_string();
 
@@ -203,13 +206,44 @@ impl VncManager {
                 action: VncAction::Started.into(),
             })),
         }).await;
-        // The heartbeat lives as long as the session, not as long as the legacy capture:
-        // the RDP bridge cancels the capture token when it takes over.
-        if let Some(every) = self.heartbeat_every {
-            // fire and forget: it ends with the session's token or the channel
-            drop(heartbeat::spawn(tx, sid.clone(), every, session_cancel));
+        // Only a session that will be used through the RDP bridge is given the heartbeat
+        // (VEZHA-26 R4a-2, F4): one with no capture loop on this machine (a Windows service) from
+        // the start, any other when the bridge takes it over (`start_rdp`). A session with a
+        // running capture loop gets none, so a dead loop goes quiet and the viewer's 15 s stall
+        // watchdog reconnects it, as before R4a.
+        let captured = self.run_capture(sid.clone(), quality, fps, capture_cancel);
+        if !captured {
+            self.begin_heartbeat(&sid).await;
         }
-        self.run_capture(sid, quality, fps, capture_cancel);
+    }
+
+    /// Start the heartbeat of session `sid` unless it already has one (a service-mode session that
+    /// then logs in over RDP must not get a second). Tied to the SESSION token (read from the
+    /// registry entry, so it is the token of the session that is registered NOW), not to the
+    /// capture's: the bridge cancels the capture token when it takes over, and the heartbeat goes
+    /// on while the viewer sits at the login form between two bridges. No heartbeat when the
+    /// manager has none (`heartbeat_every` is None: the tests that count the messages of a session).
+    async fn begin_heartbeat(&self, sid: &str) {
+        let Some(every) = self.heartbeat_every else {
+            return;
+        };
+        let session_cancel = {
+            let mut sessions = self.sessions.write().await;
+            let Some(entry) = sessions.get_mut(sid) else {
+                return;
+            };
+            if std::mem::replace(&mut entry.heartbeating, true) {
+                return;
+            }
+            entry.cancel.clone()
+        };
+        // fire and forget: it ends with the session's token or the channel
+        drop(heartbeat::spawn(
+            self.tx.clone(),
+            sid.to_owned(),
+            every,
+            session_cancel,
+        ));
     }
 
     /// Put a new session in the registry (replacing and tearing down a running
@@ -233,6 +267,7 @@ impl VncManager {
                 quality,
                 fps,
                 last_activity: Instant::now(),
+                heartbeating: false,
                 _wake: crate::wake_lock::Guard::new(),
             },
         );
@@ -255,10 +290,17 @@ impl VncManager {
     /// Start the legacy screen-capture loop of a registered session, on this
     /// manager's platform (the live grabber in the agent; a recording double in
     /// the tests, so a test never reads the screen or starts the GDI grabber).
-    fn run_capture(&self, sid: String, quality: u8, fps: u32, capture_cancel: CancellationToken) {
+    /// True when a capture loop was started (see [`platform::Capture::start`]).
+    fn run_capture(
+        &self,
+        sid: String,
+        quality: u8,
+        fps: u32,
+        capture_cancel: CancellationToken,
+    ) -> bool {
         self.platform
             .capture
-            .start(sid, self.tx.clone(), quality, fps, capture_cancel);
+            .start(sid, self.tx.clone(), quality, fps, capture_cancel)
     }
 
     /// Windows: start the loopback RDP bridge for this viewer after it sent
@@ -276,6 +318,11 @@ impl VncManager {
             entry.rdp_input = Some(rdp_tx);
             (entry.cancel.child_token(), entry.quality, entry.fps)
         };
+        // From now on this session is an RDP-bridge session: a desktop that does not change sends
+        // no frame, so the heartbeat keeps the viewer's 120 s watchdog and the NATS tunnel alive
+        // (a no-op when the session already has one). It stays after the bridge ends: the session
+        // sits at the login form with no capture loop to come back.
+        self.begin_heartbeat(session_id).await;
 
         let tx = self.tx.clone();
         let sid = session_id.to_string();
@@ -533,6 +580,10 @@ mod platform_tests;
 mod heartbeat_tests;
 #[cfg(test)]
 mod secret_tests;
+
+// VEZHA-26 R4a-2: which sessions get the heartbeat (F4).
+#[cfg(test)]
+mod heartbeat_r4a2_tests;
 
 // VEZHA-26 R4a QA: the heartbeat beyond the slice's cases and the pins of the seam.
 #[cfg(test)]

@@ -6,7 +6,7 @@
 //! the slice replaced two text pins (`win_guard_tests.rs`) with a seam, and a seam only keeps a
 //! test off the machine as long as nothing calls the door, so the door is pinned here.
 
-use super::testing::platform;
+use super::testing::{platform, service_platform};
 use super::*;
 
 async fn settle() {
@@ -20,9 +20,11 @@ async fn pass(d: Duration) {
     settle().await;
 }
 
+/// A manager on a machine with no screen (a Windows service): its sessions are RDP-bridge sessions
+/// and carry the heartbeat (VEZHA-26 R4a-2, F4).
 fn manager(capacity: usize) -> (VncManager, mpsc::Receiver<AgentToServer>) {
     let (tx, rx) = mpsc::channel(capacity);
-    (VncManager::on_platform(tx, platform().0), rx)
+    (VncManager::on_platform(tx, service_platform().0), rx)
 }
 
 /// (session id, action, payload length) of every VNC message waiting.
@@ -172,31 +174,25 @@ async fn a_late_beat_moves_the_schedule_it_does_not_keep_the_old_grid() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn characterisation_a_session_whose_capture_is_dead_still_delivers_a_message_every_period() {
-    // The doubles' capture never sends a frame (a hung grabber). The viewer's watchdog counts ANY
-    // message, so for the legacy (non-Windows) viewer, whose threshold is 15 s, this session now
-    // looks alive for ever: before R4a a dead capture went quiet and the viewer reconnected.
-    let (mgr, mut rx) = manager(64);
+async fn a_session_whose_capture_loop_is_dead_goes_quiet_so_the_viewers_watchdog_fires() {
+    // QA F4, fixed in R4a-2 (this was `characterisation_a_session_whose_capture_is_dead_still_
+    // delivers_a_message_every_period`, which pinned the defect). The doubles' capture never sends
+    // a frame (a hung grabber) and, on a machine with a screen, reports that a loop is running: the
+    // session has NO heartbeat, so the viewer hears nothing and its 15 s stall watchdog (the one of
+    // a non-Windows server) closes and reopens the socket, as it did before R4a.
+    let (tx, mut rx) = mpsc::channel(64);
+    let mgr = VncManager::on_platform(tx, platform().0);
     mgr.start_session("s", 50, 10).await;
     settle().await;
     let _ = drain(&mut rx); // the Started frame
-    let mut longest_silence = Duration::ZERO;
-    let mut since_last = Duration::ZERO;
     for _ in 0..240 {
         pass(Duration::from_secs(5)).await;
-        since_last += Duration::from_secs(5);
         let got = drain(&mut rx);
-        assert!(got.iter().all(is_beat), "only beats arrive: {got:?}");
-        if got.is_empty() {
-            longest_silence = longest_silence.max(since_last);
-        } else {
-            since_last = Duration::ZERO;
-        }
+        assert!(
+            got.is_empty(),
+            "a message from a dead capture loop: {got:?}"
+        );
     }
-    assert!(
-        longest_silence <= Duration::from_secs(10),
-        "a dead capture is covered by the heartbeat (longest silence {longest_silence:?})"
-    );
 }
 
 // ----- the seam: where the real machine may be named -----------------------------------------
