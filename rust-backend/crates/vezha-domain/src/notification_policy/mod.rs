@@ -10,6 +10,7 @@ mod flap;
 mod identity;
 mod legacy;
 mod routing;
+mod sanitize;
 mod silence;
 mod state;
 mod types;
@@ -43,6 +44,8 @@ mod robust_tests;
 #[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
+mod sanitize_tests;
+#[cfg(test)]
 mod silence_tests;
 #[cfg(test)]
 mod store_tests;
@@ -50,11 +53,14 @@ mod store_tests;
 pub use dispatch::MAX_GROUP_KEY_VALUES_BYTES;
 pub use engine::{evaluate, evaluate_owned};
 pub use flap::{FlapConfig, MAX_HISTORY, flapping_ends_at, is_flapping};
-pub use identity::{kind_word, notice_identity, role_word, target_text};
+pub use identity::{kind_word, notice_identity, role_word, severity_word, target_text};
 pub use legacy::{LegacyCooldown, LegacyIncident};
 pub use routing::{
     ClearMode, EscalationStep, Grouping, LabelMatcher, LabelOp, LevelSet, Repeat, Route, Scope,
     select_routes,
+};
+pub use sanitize::{
+    HASHED_DIM_PREFIX, MAX_DIM_BYTES, clean_alert, clean_dim, clean_event, clean_key, clean_text,
 };
 pub use silence::{
     Coverage, DAY_SECS, MAX_UTC_OFFSET_SECS, Recurrence, Silence, WEEK_SECS, WeeklyWindow, coverage,

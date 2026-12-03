@@ -21,7 +21,13 @@ fn the_identity_of_a_notice_is_pinned() {
     let one = notice(NoticeKind::Alert, vec![key(10, "d")], ch(2), Some(1));
     assert_eq!(
         notice_identity(&one),
-        "37f286baa7550772b6cb4f9aab0662e3aeff6b43080640e191cb312b805c744a"
+        "6156fb425a617a79a7f20ad825616653eec87478b7d0319b9bb453208a7d664e"
+    );
+    let mut critical = one.clone();
+    critical.severity = Severity::Critical;
+    assert_eq!(
+        notice_identity(&critical),
+        "4e6fe64fcd41d37c513c6b9f3a9f152cede9cbefd1fc15deb241ea87b487e0c1"
     );
     let mut digest = notice(
         NoticeKind::Digest,
@@ -32,7 +38,7 @@ fn the_identity_of_a_notice_is_pinned() {
     digest.opened_at = 5;
     assert_eq!(
         notice_identity(&digest),
-        "cf3837360f55ae2f1e3a017cc277f10d397b0da8a26b7830a1fb4b5085dcc276"
+        "a140fee2c59075f1a911a6fc1fad0a62cd268cabdb580f82f09a60c8f208ead6"
     );
 }
 
@@ -40,7 +46,7 @@ fn the_identity_of_a_notice_is_pinned() {
 fn every_field_of_a_notice_changes_its_identity() {
     let base = notice(NoticeKind::Alert, vec![key(10, "d")], ch(2), Some(1));
     let mut variants: Vec<Notice> = Vec::new();
-    for change in 0..7 {
+    for change in 0..8 {
         let mut other = base.clone();
         match change {
             0 => other.kind = NoticeKind::Repeat,
@@ -49,6 +55,7 @@ fn every_field_of_a_notice_changes_its_identity() {
             3 => other.target = ch(3),
             4 => other.step = 1,
             5 => other.keys = vec![key(10, "e")],
+            6 => other.severity = Severity::Critical,
             _ => other.keys = vec![key(10, "d"), key(11, "d")],
         }
         variants.push(other);
@@ -61,11 +68,11 @@ fn every_field_of_a_notice_changes_its_identity() {
 }
 
 #[test]
-fn the_severity_is_not_part_of_the_identity_but_the_target_kind_is() {
+fn the_severity_and_the_target_kind_are_part_of_the_identity() {
     let warning = notice(NoticeKind::Alert, vec![key(10, "d")], ch(2), Some(1));
     let mut critical = warning.clone();
     critical.severity = Severity::Critical;
-    assert_eq!(notice_identity(&warning), notice_identity(&critical));
+    assert_ne!(notice_identity(&warning), notice_identity(&critical));
     let role = notice(
         NoticeKind::Alert,
         vec![key(10, "d")],
@@ -89,6 +96,8 @@ fn the_words_of_kinds_roles_and_targets_are_fixed() {
     let roles = [Role::Owner, Role::Admin, Role::Manager, Role::Viewer];
     let words: Vec<&str> = roles.iter().map(|role| role_word(*role)).collect();
     assert_eq!(words, ["owner", "admin", "manager", "viewer"]);
+    assert_eq!(severity_word(Severity::Warning), "warning");
+    assert_eq!(severity_word(Severity::Critical), "critical");
     assert_eq!(
         target_text(&ch(2)),
         "channel:00000000-0000-0000-0000-000000000002"

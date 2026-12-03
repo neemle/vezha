@@ -1,13 +1,8 @@
 //! QA of S9b: the held clear at its edges, the identity of a notice, the bounded group key. Hand-written scenarios and
-//! two properties; the defect the identity test reproduces is asserted only with `QA_S9B_DEFECTS=1` (it prints what it
-//! finds either way).
+//! two properties; the identity test (F-1) is a plain assertion since S9b-2.
 use super::fixtures_tests::*;
 use super::*;
 use std::collections::BTreeSet;
-
-fn defects_wanted() -> bool {
-    std::env::var("QA_S9B_DEFECTS").as_deref() == Ok("1")
-}
 
 fn silenced(start: Secs, end: Secs, n: u128) -> Silence {
     silence(n, start, end)
@@ -60,17 +55,11 @@ fn the_identity_of_a_notice_tells_the_first_alert_notice_from_the_one_after_an_u
     sim.tick(231);
     let rows = identity_rows(&sim);
     let shared = sharing_an_identity(&rows);
-    eprintln!(
-        "IDENTITY: {} notices of one alert episode, {} share an identity with an earlier one: {shared:?}",
-        rows.len(),
-        shared.len()
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(
+        shared.is_empty(),
+        "two different notices of one alert share an identity: {shared:?}"
     );
-    if defects_wanted() {
-        assert!(
-            shared.is_empty(),
-            "two different notices of one alert share an identity: {shared:?}"
-        );
-    }
 }
 
 fn two_silences_policy() -> PolicySet {
