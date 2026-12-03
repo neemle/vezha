@@ -90,10 +90,16 @@ fn the_double_keeps_the_last_sample_across_a_replacement_as_the_hub_does() {
             "the sample of the stream that was replaced stays until the newer one sends its own"
         );
     });
-    assert!(double.ip_mismatch_ignored(A), "the policy stays too: the newer stream has not told its own yet");
+    assert!(
+        double.ip_mismatch_ignored(A),
+        "the policy stays too: the newer stream has not told its own yet"
+    );
     assert!(double.report(A, Bytes::from_static(b"second")));
     block_on(async {
-        assert_eq!(double.latest_telemetry(A).await, Some(Bytes::from_static(b"second")));
+        assert_eq!(
+            double.latest_telemetry(A).await,
+            Some(Bytes::from_static(b"second"))
+        );
     });
     // ... and an ending is what removes it
     double.disconnect(A);
