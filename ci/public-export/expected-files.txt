@@ -276,6 +276,7 @@ agent/src/vnc/rdp_host_fix_tests.rs
 agent/src/vnc/rdp_host_qa_tests.rs
 agent/src/vnc/rdp_qa_tests.rs
 agent/src/vnc/win_desktop.rs
+agent/src/vnc/win_guard_tests.rs
 agent/src/wake_lock.rs
 agent/src/wire.rs
 agent/tests/clippy_threshold_canary.rs
