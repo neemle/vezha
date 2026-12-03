@@ -158,6 +158,15 @@ export class BreadcrumbComponent implements OnInit, OnDestroy {
       return crumbs;
     }
 
+    // /clusters/:clusterId/notification-channels (VEZHA-208 S7c)
+    if (section === 'notification-channels') {
+      crumbs.push({
+        label: this.t('breadcrumb.notificationChannels', 'Notification Channels'),
+        path: null,
+      });
+      return crumbs;
+    }
+
     // Unknown sub-section — let the last segment speak for itself.
     crumbs.push({ label: humanise(section), path: null });
     return crumbs;

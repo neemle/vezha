@@ -1,0 +1,110 @@
+.delivery-log {
+  margin-top: 24px;
+
+  h2 {
+    margin: 0 0 12px;
+    font-size: 18px;
+    font-weight: 500;
+    color: var(--vzh-text);
+  }
+}
+
+.log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 8px;
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+
+    label {
+      color: var(--vzh-text);
+    }
+  }
+}
+
+.log-select {
+  min-height: 32px;
+  min-width: 200px;
+  max-width: 100%;
+  padding: 4px 8px;
+  color: var(--vzh-text);
+  background: var(--vzh-bg-component);
+  border: 1px solid var(--vzh-divider);
+  border-radius: 6px;
+  font: inherit;
+
+  &.short {
+    min-width: 80px;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--vzh-accent);
+    outline-offset: 1px;
+  }
+}
+
+.log-live,
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.log-empty,
+.muted {
+  color: var(--vzh-text);
+  color: color-mix(in srgb, var(--vzh-text) 72%, transparent);
+}
+
+.log-error {
+  padding: 6px 10px;
+  border-left: 3px solid var(--vzh-error);
+  color: #cf1322;
+  color: color-mix(in srgb, var(--vzh-error) 70%, var(--vzh-text));
+}
+
+// The table scrolls inside its own region on a phone: the page never scrolls sideways.
+.log-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+
+  &:focus-visible {
+    outline: 2px solid var(--vzh-accent);
+  }
+}
+
+.log-table {
+  width: 100%;
+  min-width: 640px;
+  border-collapse: collapse;
+  color: var(--vzh-text);
+
+  th,
+  td {
+    padding: 8px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--vzh-divider);
+    vertical-align: top;
+  }
+
+  .nowrap {
+    white-space: nowrap;
+  }
+}
+
+.log-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}

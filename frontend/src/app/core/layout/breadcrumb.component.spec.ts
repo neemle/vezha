@@ -84,6 +84,10 @@ describe('BreadcrumbComponent', () => {
             component: BreadcrumbTestDummyComponent,
           },
           {
+            path: 'clusters/:clusterId/notification-channels',
+            component: BreadcrumbTestDummyComponent,
+          },
+          {
             path: 'legacy',
             component: BreadcrumbTestDummyComponent,
             data: {
@@ -177,6 +181,15 @@ describe('BreadcrumbComponent', () => {
     const items = component.items();
     expect(items.length).toBe(3);
     expect(items[2]).toEqual({ label: 'Audit Log', path: null });
+  });
+
+  it('should show the notification channels crumb under a cluster (VEZHA-208 S7c)', async () => {
+    component.ngOnInit();
+    await router.navigate(['/clusters', 'c9', 'notification-channels']);
+    await flush();
+    const items = component.items();
+    expect(items.length).toBe(3);
+    expect(items[2]).toEqual({ label: 'Notification Channels', path: null });
   });
 
   it('should still honour route-data for non-/clusters routes', async () => {

@@ -1,0 +1,92 @@
+# Built-in catalog definition (VEZHA-208 S3): the Apache HTTP Server, through the Apache exporter.
+#
+# Source (public documentation): the mod_status page of the Apache HTTP Server
+#   https://httpd.apache.org/docs/2.4/mod/mod_status.html
+# and the metric names of the Apache exporter by Lusitaniae
+#   https://github.com/Lusitaniae/apache_exporter
+# The README's metric table spells the CPU load `apache_cpu_load` (its FAQ, `apache_cpuload`); the exporter's
+# source registers `apache_cpuload` (a gauge whose help text says "percentage CPU")
+#   https://github.com/Lusitaniae/apache_exporter/blob/master/collector/collector.go
+# and that is the name read here (read at the time of writing; the README table is the stale one). The
+# uptime, accesses, sent-kilobytes and CPU metrics exist only with `ExtendedStatus On`; `apache_workers`
+# (label `state`) does not need it. `sent_kilobytes_total` counts kibibytes (the exporter's name says kilo).
+# mod_status's machine-readable page (`?auto`) is plain text, which engine v1 has no source for; the exporter
+# turns it into the Prometheus text format, which this definition reads. (A direct reader is an `http_text`
+# source of engine v2.)
+#
+# DATA ONLY. The exporter's address comes from the operator's [collectors.<id>] table; nothing runs until
+# a table with `enabled = true` names this definition (`definition = "apache"`).
+
+schema = 1
+id = "apache"
+name = "Apache HTTP Server (through the Apache exporter)"
+category = "web server"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 30
+
+[source]
+kind = "openmetrics"
+default_path = "/metrics"
+
+[metrics.exporter_up]
+unit = "boolean"
+expr = "apache_up"
+description = "1 when the exporter could read the server's status page."
+
+[metrics.workers_busy]
+unit = "workers"
+expr = 'apache_workers{state="busy"}'
+description = "Workers serving a request."
+
+[metrics.workers_idle]
+unit = "workers"
+expr = 'apache_workers{state="idle"}'
+description = "Workers waiting for a request."
+
+[metrics.accesses_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "apache_accesses_total"
+
+[metrics.sent_kb_per_s]
+unit = "kB/s"
+kind = "rate"
+expr = "apache_sent_kilobytes_total"
+description = "Data sent to clients."
+
+[metrics.cpu_load]
+unit = "%"
+expr = "apache_cpuload"
+description = "The server's own CPU load, in percent, as mod_status reports it (needs ExtendedStatus On, like the request and uptime counters)."
+
+[metrics.uptime_seconds]
+unit = "s"
+expr = "apache_uptime_seconds_total"
+
+[[hints.charts]]
+id = "workers"
+title = "Apache workers"
+metrics = ["workers_busy", "workers_idle"]
+unit = "workers"
+style = "stacked"
+
+[[hints.charts]]
+id = "traffic"
+title = "Apache requests and traffic"
+metrics = ["accesses_per_s", "sent_kb_per_s"]
+style = "line"
+
+[[hints.alerts]]
+id = "apache_down"
+metric = "exporter_up"
+op = "lt"
+threshold = 1
+for_secs = 60
+severity = "critical"
+summary = "The exporter cannot read Apache's status page."
+
+[discovery]
+exporter_ports = [9117]
+processes = ["apache2", "httpd"]
+images = ["httpd", "apache"]

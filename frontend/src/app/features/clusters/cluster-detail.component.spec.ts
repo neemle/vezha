@@ -327,6 +327,54 @@ describe('ClusterDetailComponent', { timeout: CASE_TIMEOUT_MS }, () => {
     });
   });
 
+  // VEZHA-208 S7c: the entry to the cluster notification channels. The backend lets Owner, Admin
+  // and Manager (and a platform admin or a legacy grant holder, ranked as Owner) list the
+  // channels; a Viewer gets 403 0x00110002, so the button is not offered to one.
+  describe('Notification channels button (VEZHA-208 S7c)', () => {
+    const button = (): HTMLElement | null =>
+      fixture.nativeElement.querySelector('[data-testid="cluster-channels-button"]');
+
+    function render(role: { role: string | null; isPlatformAdmin: boolean } | HttpErrorResponse): void {
+      clusterServiceSpy.getMyRole.mockReturnValue(
+        role instanceof HttpErrorResponse ? throwError(() => role) : of(role),
+      );
+      component.ngOnInit();
+      fixture.detectChanges();
+    }
+
+    for (const [label, role] of [
+      ['an Owner', { role: 'Owner', isPlatformAdmin: false }],
+      ['an Admin', { role: 'Admin', isPlatformAdmin: false }],
+      ['a Manager', { role: 'Manager', isPlatformAdmin: false }],
+      ['a platform admin who is not a member', { role: null, isPlatformAdmin: true }],
+    ] as const) {
+      it(`shows the button to ${label}`, () => {
+        render(role);
+        expect(button()).not.toBeNull();
+      });
+    }
+
+    it('shows the button to a legacy grant holder (my-role 403 after the cluster loaded)', () => {
+      render(new HttpErrorResponse({ status: 403 }));
+      expect(button()).not.toBeNull();
+    });
+
+    it('hides the button from a Viewer and while the role cannot be read (fail closed)', () => {
+      render({ role: 'Viewer', isPlatformAdmin: false });
+      expect(component.canUseChannels()).toBe(false);
+      expect(button()).toBeNull();
+      render(new HttpErrorResponse({ status: 500 }));
+      expect(button()).toBeNull();
+    });
+
+    it('goes to the cluster notification channels route', () => {
+      vi.spyOn(router, 'navigate').mockReturnValue(Promise.resolve(true));
+      component.cluster.set(mockCluster);
+      component.navigateToChannels();
+      expect(router.navigate).toHaveBeenCalledWith(['/clusters', 'cluster-1', 'notification-channels']);
+    });
+  });
+
   // VEZHA-25 A6: the MCP token card on the cluster page. It shows itself to the roles the backend
   // lets list tokens (Owner, Admin, platform admin, grant holder) and asks the backend nothing
   // for anybody else; the member card says a changed role revokes the member's tokens.

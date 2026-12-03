@@ -9,6 +9,12 @@
 //!   (the TCP tables, one `statvfs` per mount, the sysfs tree) or does not change in a second (sockets,
 //!   inodes, sensors, pressure, uptime).
 //!
+//! (S1c) These are the periods of the families as the families describe themselves, and the periods
+//! of the two classes of keys: `descriptors.rs` says which class each KEY is in, and `cadence.rs` runs a
+//! family at the period of its fastest key and the rest at theirs, so a family that describes itself as
+//! fast is registered every ten seconds when none of its keys needs the second (`network_detail`,
+//! `disk_detail`).
+//!
 //! Both have a series budget: the scheduler cuts a run to it, and the collectors cap their entity
 //! families below it (`MAX_*` in each file), so that the budget is a guard and not the rule. The budgets
 //! are the documented bounds of the series the breadth can add to a sample; the natives of S1 keep

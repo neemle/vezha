@@ -15,6 +15,12 @@
           <span nz-icon nzType="warning"></span>
           {{ 'dashboard.incidents' | translate }}
         </button>
+        @if (canUseChannels()) {
+          <button nz-button data-testid="cluster-channels-button" (click)="navigateToChannels()">
+            <span nz-icon nzType="notification"></span>
+            {{ 'channels.title' | translate }}
+          </button>
+        }
         @if (canReadAudit()) {
           <button nz-button data-testid="cluster-audit-button" (click)="navigateToAudit()">
             <span nz-icon nzType="clock-circle"></span>

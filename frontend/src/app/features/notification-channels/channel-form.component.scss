@@ -1,0 +1,189 @@
+// Colours come from the theme tokens (--vzh-*) so the dialog reads in light and dark. The error
+// colour is mixed into the text colour for contrast on both (the same recipe as the MCP card).
+.channel-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+
+  label {
+    color: var(--vzh-text);
+    font-weight: 500;
+  }
+
+  &.inline {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+
+    label {
+      font-weight: 400;
+    }
+  }
+}
+
+.full {
+  width: 100%;
+}
+
+.text-input {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 11px;
+  color: var(--vzh-text);
+  background: var(--vzh-bg-component);
+  border: 1px solid var(--vzh-divider);
+  border-radius: 6px;
+  font: inherit;
+  box-sizing: border-box;
+
+  &.short {
+    max-width: 160px;
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--vzh-accent);
+    outline-offset: 1px;
+  }
+
+  &[aria-invalid='true'] {
+    border-color: var(--vzh-error);
+  }
+}
+
+textarea.text-input {
+  resize: vertical;
+  font-family: monospace;
+}
+
+.req {
+  color: var(--vzh-error);
+  margin-left: 2px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+// A "secret" is marked with text, not colour alone.
+.tag-secret {
+  margin-left: 8px;
+  padding: 0 6px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--vzh-text);
+  border: 1px solid var(--vzh-divider);
+  border-radius: 4px;
+}
+
+.secret-kept {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 11px;
+  min-height: 32px;
+  border: 1px dashed var(--vzh-divider);
+  border-radius: 6px;
+  background: var(--vzh-bg-subtle);
+
+  &:focus-visible {
+    outline: 2px solid var(--vzh-accent);
+  }
+
+  .mask {
+    letter-spacing: 2px;
+    color: var(--vzh-text);
+  }
+
+  .kept-text {
+    color: var(--vzh-text);
+    color: color-mix(in srgb, var(--vzh-text) 72%, transparent);
+    margin-right: auto;
+  }
+}
+
+.field-hint {
+  font-size: 13px;
+  color: var(--vzh-text);
+  color: color-mix(in srgb, var(--vzh-text) 72%, transparent);
+}
+
+.field-error,
+.form-error,
+.form-summary {
+  color: #cf1322;
+  color: color-mix(in srgb, var(--vzh-error) 70%, var(--vzh-text));
+  font-size: 13px;
+}
+
+.form-error,
+.form-summary {
+  padding: 6px 10px;
+  border-left: 3px solid var(--vzh-error);
+  background: var(--vzh-bg-subtle);
+  font-size: 14px;
+
+  &:focus-visible {
+    outline: 2px solid var(--vzh-accent);
+  }
+}
+
+.form-note {
+  padding: 6px 10px;
+  border-left: 3px solid #faad14;
+  background: rgba(250, 173, 20, 0.1);
+  color: var(--vzh-text);
+  font-size: 14px;
+}
+
+.kind-help {
+  margin: 0;
+  color: var(--vzh-text);
+
+  a {
+    margin-left: 4px;
+  }
+}
+
+.inline-action {
+  align-self: flex-start;
+  margin-left: 8px;
+}
+
+.options {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--vzh-divider);
+  border-radius: 6px;
+
+  legend {
+    padding: 0 6px;
+    width: auto;
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--vzh-text);
+  }
+}
+
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}

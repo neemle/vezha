@@ -1,0 +1,36 @@
+# The public keys this agent build trusts for signed definition packs (VEZHA-208 S3).
+#
+# EMPTY ON PURPOSE. With no `key` line below, NO PACK IS EVER LOADED: the agent runs the built-in
+# catalog and the operator's own definitions only. This file holds PUBLIC keys only. It is compiled into
+# the agent (agent/src/adapters/declarative/pack/format.rs); a change to it is a code change and goes
+# through review like any other.
+#
+# The owner provisions a key like this (recommendation; the full steps are in rust-backend/TESTING.md,
+# section "VEZHA-208 S3", "Key custody"):
+#
+#   1. Generate the key pair OFFLINE, on a machine that is not a build or CI host (a hardware token is
+#      better still):  vezha-pack-sign keygen --out <private key file>
+#      The private key never enters this repository, CI or a container image. It prints the public key.
+#   2. Put the public key here as ONE line:
+#        key k2026a 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+#      (a key id of [A-Za-z0-9._-]{1,32} and 64 lowercase hex characters).
+#   3. Sign packs offline:  vezha-pack-sign build --key <private key file> --kid k2026a ...
+#
+# Rotation is by list: add the next key as a second line, ship that build, sign with the new key from
+# then on, and remove the old line in a later build (at most 4 keys). To stop trusting a key at once,
+# add `revoke <kid>` (a revoked kid is refused even when its key line is still there).
+#
+# THE VERSION FLOOR. `floor <n>` (at most one line, a plain decimal number 0..9223372036854775807) is the
+# lowest `pack_version` this BUILD accepts: a validly signed pack below it is refused even on a fresh
+# install or after the agent's state file is deleted, so a superseded pack (say, one with a vulnerable
+# definition) cannot be put back. The agent's own counter (state.toml) still refuses a rollback above the
+# floor. No `floor` line is a floor of 0. OWNER STEP: raise the floor in the SAME reviewed commit that ships
+# a security fix, to the version of the first pack that carries it (and sign the fixed pack with
+# `vezha-pack-sign build ... --min-version <n>` so that the tool refuses a lower number); update the
+# floor test in agent/src/adapters/declarative/s3b_tests.rs in that commit. A pack already installed
+# below a new floor is refused at the next load, not kept. A malformed or repeated floor line makes the
+# whole list invalid (below).
+#
+# Format: `key <kid> <64 lowercase hex>`, `revoke <kid>` or `floor <n>`, one per line, `#` starts a
+# comment. A line of any other shape makes the whole list invalid and NOTHING loads (it never means
+# "no key").

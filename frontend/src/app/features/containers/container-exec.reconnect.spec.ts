@@ -7,57 +7,24 @@ import { ContainerExecComponent } from './container-exec.component';
 import { ServerService } from '../../core/api/server.service';
 import { WebSocketService, ReconnectingOptions } from '../../core/services/websocket.service';
 import { TERMINAL_SCROLLBACK_LINES, RESTART_BANNER_MS } from '../../core/services/terminal-session';
+import { made } from '../../core/testing/fake-xterm.testing';
 
 /**
  * VEZHA-242: like the terminal, the exec view keeps its xterm buffer across a
  * reconnect, writes one separator and shows a role=status notice; never on the
  * first connect or after a revocation.
  */
-interface FakeTerm {
-  options: Record<string, unknown>;
-  written: string[];
-  resetCount: number;
-}
 
-const fake = vi.hoisted(() => {
-  const instances: unknown[] = [];
-  class FakeTerminal {
-    options: Record<string, unknown>;
-    rows = 24;
-    cols = 80;
-    written: string[] = [];
-    resetCount = 0;
-    constructor(options: Record<string, unknown>) {
-      this.options = options;
-      instances.push(this);
-    }
-    loadAddon(): void {}
-    open(): void {}
-    onData(): void {}
-    write(data: string | Uint8Array): void {
-      this.written.push(typeof data === 'string' ? data : `<${data.byteLength} bytes>`);
-    }
-    reset(): void {
-      this.resetCount += 1;
-    }
-    dispose(): void {}
-  }
-  return { instances, FakeTerminal };
-});
-
-vi.mock('@xterm/xterm', () => ({ Terminal: fake.FakeTerminal }));
-vi.mock('@xterm/addon-fit', () => ({
-  FitAddon: class {
-    fit(): void {}
-  },
-}));
+// One shared fake for every spec that mounts an xterm view (see the helper: isolate:false).
+vi.mock('@xterm/xterm', async () => (await import('../../core/testing/fake-xterm.testing')).fakeXtermModule);
+vi.mock('@xterm/addon-fit', async () => (await import('../../core/testing/fake-xterm.testing')).fakeFitAddonModule);
 
 describe('ContainerExecComponent reconnect keeps context (VEZHA-242)', () => {
   let fixture: ComponentFixture<ContainerExecComponent>;
   let opts: ReconnectingOptions;
   let connect: ReturnType<typeof vi.fn>;
 
-  const term = () => fake.instances[fake.instances.length - 1] as FakeTerm;
+  const term = () => made.terminals[made.terminals.length - 1];
   const text = () => term().written.join('');
   const separators = () => text().split('sessionRestart.banner').length - 1;
   const banners = () =>
@@ -65,7 +32,7 @@ describe('ContainerExecComponent reconnect keeps context (VEZHA-242)', () => {
   const frame = () => ({ data: new ArrayBuffer(4) }) as MessageEvent;
 
   beforeEach(async () => {
-    fake.instances.length = 0;
+    made.terminals.length = 0;
     vi.stubGlobal(
       'ResizeObserver',
       class {

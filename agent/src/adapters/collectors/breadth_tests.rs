@@ -2044,3 +2044,15 @@ fn the_largest_run_of_each_collector_is_inside_its_budget() {
         r.tick(2.0);
     }
 }
+
+#[cfg(test)]
+mod s1c_golden_tests;
+
+#[cfg(test)]
+mod s1c_tests;
+
+#[cfg(test)]
+mod s1c_qa_probe;
+
+#[cfg(test)]
+mod s1c_qa_tests;

@@ -1,15 +1,20 @@
-# Example collector definition (VEZHA-208 S2, engine v1): the process and runtime metrics that a
-# Prometheus client library exposes at /metrics. Any application that links the Go or the standard
-# process collector of a Prometheus client (the metric names are in the client's public documentation)
-# can be watched with this definition; add [metrics.*] tables for the application's own families.
+# Built-in catalog definition (VEZHA-208 S3; first written as an example in S2): the generic Prometheus
+# exporter: the process and runtime metrics that a Prometheus client library exposes at /metrics. Any
+# application that links the Go or the standard process collector of a Prometheus client can be watched
+# with this definition; copy it to <config dir>/collectors/ under another id and add [metrics.*] tables
+# for the application's own families.
+#
+# Source (public documentation): the Prometheus exposition format and the client libraries' standard
+# process and Go runtime metrics
+#   https://prometheus.io/docs/instrumenting/exposition_formats/
+#   https://prometheus.io/docs/instrumenting/writing_clientlibs/#standard-and-runtime-collectors
+# The `process_*` names are the ones of that page; the `go_*` names (go_goroutines, go_memstats_alloc_bytes,
+# go_gc_duration_seconds, a summary) are the Go client library's own collector, read from its source
+#   https://github.com/prometheus/client_golang/blob/main/prometheus/go_collector.go
 #
 # This file is DATA. It says what to read and how to map it. It does not say where: the address of the
 # endpoint, a token and every other target come from the operator's [collectors.<id>] table (see
-# bindings.example.toml). Copy this file to <config dir>/collectors/prometheus.toml to make it known to
-# the agent; nothing runs until a table with `enabled = true` names it.
-#
-# Written from the public Prometheus exposition format and client documentation (clean room: no
-# definition, text or code of any other monitoring product).
+# bindings.example.toml); nothing runs until a table with `enabled = true` names it.
 
 schema = 1
 id = "prometheus"                       # the keys are app.prometheus.<metric>
