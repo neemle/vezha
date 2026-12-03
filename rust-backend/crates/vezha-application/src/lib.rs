@@ -31,6 +31,10 @@ pub mod gateway;
 pub mod identity;
 pub mod mailer;
 pub mod notification;
+pub mod policy_eval;
+pub mod policy_message;
+pub mod policy_plan;
+pub mod policy_repo;
 pub mod ports;
 pub mod repo;
 pub mod sealer;
@@ -71,6 +75,17 @@ pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Maile
 pub use notification::{
     ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, Delivery, DuplicateKind,
     MessageLink, NotificationChannel, NotificationMessage, SendLimits, Severity,
+};
+pub use policy_eval::{
+    DECISION_RETENTION_SECS, Evaluated, PolicyError, PolicyEvaluator, RulePolicy,
+    SENT_RETENTION_SECS, TickSummary,
+};
+pub use policy_message::{MessageText, message_for};
+pub use policy_plan::{Plan, plan_event, plan_full_tick};
+pub use policy_repo::{
+    CommitOutcome, LoggedDecision, NewLogEntry, NewOutbox, NotificationPolicyRepo, OutboxEntry,
+    Pruned, Row, RowWrite, SaveOutcome, SliceRequest, StateChange, StateSlice, StoredPolicy,
+    Writes,
 };
 pub use ports::Ports;
 pub use repo::RepoError;
@@ -113,6 +128,14 @@ mod identity_tests;
 mod mailer_tests;
 #[cfg(test)]
 mod notification_tests;
+#[cfg(test)]
+mod policy_eval_tests;
+#[cfg(test)]
+mod policy_message_tests;
+#[cfg(test)]
+mod policy_plan_tests;
+#[cfg(test)]
+mod policy_repo_tests;
 #[cfg(test)]
 mod ports_tests;
 #[cfg(test)]
