@@ -309,8 +309,6 @@ mod pg2b_small_fixes_tests;
 mod pg2c2_connection_order_tests;
 #[cfg(test)]
 mod pg2c2_read_failure_tests;
-#[cfg(test)]
-mod qa_pg2c2_review_tests;
 mod pg_pool;
 #[cfg(test)]
 mod qa_o1b_mut_tests;
@@ -326,6 +324,8 @@ mod qa_o3b_wiring_tests;
 mod qa_pg2b_scan_tests;
 #[cfg(test)]
 mod qa_pg2c1b_matrix_tests;
+#[cfg(test)]
+mod qa_pg2c2_review_tests;
 #[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]
