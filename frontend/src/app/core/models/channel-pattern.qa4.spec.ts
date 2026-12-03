@@ -66,7 +66,7 @@ describe('channel-pattern cost model: QA attacks (VEZHA-208 S7c-4 QA)', () => {
         for (const v of values) {
           const t = performance.now();
           re.test(v);
-          expect(performance.now() - t, src).toBeLessThan(25);
+          expect(performance.now() - t, src).toBeLessThan(100); // 0.1 to 0.6 ms measured; the bound only has to stay far from a hang and from a scheduler hiccup
         }
       }
     });

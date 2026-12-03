@@ -365,6 +365,8 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-4 fixes (VEZHA-20
       // the channel exists on the server; the toast "Channel created" is shown on whatever page is open now (a stray toast is the
       // lesser evil: the user otherwise never learns it was saved)
       expect(toast.error).not.toHaveBeenCalled();
+      // INFORMATIONAL (QA4-6): the answer is applied by a page that no longer exists and says "Channel created" on the page the user is on
+      expect(toast.success).toHaveBeenCalledTimes(1);
     });
 
     it('GHOST: a late create answer after the channel was LISTED by a Refresh and DELETED by the user brings it back (the answer is stale)', async () => {
