@@ -84,11 +84,6 @@ impl MarkerStore for World {
         *self.marker.lock().unwrap() = None;
         Ok(())
     }
-    fn set_aside(&self) -> Result<(), String> {
-        self.log.lock().unwrap().push("set_aside".to_owned());
-        *self.marker.lock().unwrap() = None;
-        Ok(())
-    }
 }
 
 /// A host on which ONLY `fDenyTSConnections` may be read or written: everything else panics.
@@ -317,23 +312,26 @@ fn a_huge_or_binary_marker_is_read_without_harm_and_consumed() {
         deny: Mutex::new(Some(0)),
         sets: Mutex::new(Vec::new()),
     };
-    // invalid UTF-8 is a CORRUPT marker (F5, fixed in R4a-2: it used to be a read error that every
-    // start answered with `Failed` for ever): nothing is touched, the file is moved aside
+    // 8 MiB of bytes that are not UTF-8 (F5: it used to be a read error that every start answered
+    // with `Failed` for ever; R4a-2 set it aside; since R4a-3 it is read lossily): it reads as
+    // "not a 0", so it restores the setting to 1 like any other garbage, and it is consumed.
+    // Nothing is set aside.
     let outcome = restore_pending(&host, &store);
-    assert_eq!(outcome, RestoreOutcome::SetAside);
-    assert!(host.sets.lock().unwrap().is_empty());
+    assert_eq!(outcome, RestoreOutcome::PutBack);
+    assert_eq!(*host.sets.lock().unwrap(), vec![1]);
     assert!(
         !path.exists(),
-        "the corrupt marker no longer blocks the next start"
+        "the marker is consumed, the next start is clean"
     );
     assert!(
-        dir.path().join(format!("{MARKER_FILE}.corrupt")).exists(),
-        "it is kept for a human"
+        !dir.path().join(format!("{MARKER_FILE}.corrupt")).exists(),
+        "nothing is set aside any more"
     );
     // an 8 MiB text that is valid UTF-8 but not JSON restores to DENIED and is consumed
+    *host.deny.lock().unwrap() = Some(0);
     std::fs::write(&path, "x".repeat(8 * 1024 * 1024)).expect("text");
     assert_eq!(restore_pending(&host, &store), RestoreOutcome::PutBack);
-    assert_eq!(*host.sets.lock().unwrap(), vec![1]);
+    assert_eq!(*host.sets.lock().unwrap(), vec![1, 1]);
     assert!(!path.exists());
 }
 

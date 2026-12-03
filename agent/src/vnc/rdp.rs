@@ -78,6 +78,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncAction, VncData};
 
+use super::heartbeat::BridgeStamp;
 use super::rdp_host::HostProvider;
 use super::secret::Secret;
 
@@ -791,10 +792,12 @@ pub async fn run(
     cancel: CancellationToken,
     input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     host: Arc<dyn HostProvider>,
+    progress: Arc<BridgeStamp>,
 ) {
     // Make sure the host's RDP service is on (and put it back afterwards). `host` is the one
     // seam to the machine: the agent passes the real provider, a test a fake (vnc/platform.rs).
-    run_with_host(
+    // `progress` is the stamp the heartbeat of the session reads (VEZHA-26 R4a-3, F4b).
+    run_bridge(
         host.acquire(),
         sid,
         tx,
@@ -803,13 +806,13 @@ pub async fn run(
         fps,
         cancel,
         input_rx,
+        progress,
     )
     .await
 }
 
-/// [`run`] with the host guard supplied as a future, so the session logic runs
-/// against any host (the tests use a fake one). The guard is awaited after the
-/// `rdp_connecting` status, as it always was, and dropped when the session ends.
+/// [`run_bridge`] with a stamp nobody reads (the tests of the session that do not look at it).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_with_host<H>(
     acquire_host: H,
@@ -819,7 +822,56 @@ async fn run_with_host<H>(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
+    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+) where
+    H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
+{
+    run_bridge(
+        acquire_host,
+        sid,
+        tx,
+        login,
+        quality,
+        fps,
+        cancel,
+        input_rx,
+        BridgeStamp::new(),
+    )
+    .await
+}
+
+/// Resolve `work`, or `None` the moment `cancel` fires (checked first). The awaits of the session
+/// that wait for the SERVER outside its main `select!` go through this, so that a stop is never
+/// held up by a server that stopped answering (VEZHA-26 R4a-3, F4b).
+async fn until_cancelled<T>(
+    cancel: &CancellationToken,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        out = work => Some(out),
+    }
+}
+
+/// [`run`] with the host guard supplied as a future, so the session logic runs
+/// against any host (the tests use a fake one). The guard is awaited after the
+/// `rdp_connecting` status, as it always was, and dropped when the session ends.
+///
+/// `progress` is stamped when the bridge gets past each phase of its start, on every 20 ms tick of
+/// its main loop and after each step of a reactivation: the heartbeat of the session goes quiet
+/// when the stamp of a running bridge is old (F4b).
+#[allow(clippy::too_many_arguments)]
+async fn run_bridge<H>(
+    acquire_host: H,
+    sid: String,
+    tx: mpsc::Sender<AgentToServer>,
+    login: Login,
+    quality: u8,
+    fps: u32,
+    cancel: CancellationToken,
     mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    progress: Arc<BridgeStamp>,
 ) where
     H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
 {
@@ -828,8 +880,10 @@ async fn run_with_host<H>(
         sid: sid.clone(),
     };
     out.status(build_connecting()).await;
+    progress.stamp();
 
     let host = acquire_host.await;
+    progress.stamp();
     let port = match &host {
         Ok(g) => g.port(),
         Err(e) => {
@@ -851,6 +905,7 @@ async fn run_with_host<H>(
         },
         _ = cancel.cancelled() => return,
     };
+    progress.stamp();
     // The login is MOVED into `finish_connect`: whichever way the connect went, it ends there.
     let Connected { result, framed } = match finish_connect(connected, &sid, login) {
         Ok(c) => c,
@@ -957,6 +1012,8 @@ async fn run_with_host<H>(
                 }
             }
             _ = tick.tick() => {
+                // the proof that this task is not stuck outside the `select!` (F4b)
+                progress.stamp();
                 if dirty && last_sent.elapsed() >= frame_interval {
                     dirty = false;
                     last_sent = Instant::now();
@@ -983,17 +1040,24 @@ async fn run_with_host<H>(
                     let mut act = activation_factory.create();
                     let mut buf = WriteBuf::new();
                     loop {
-                        let written = match single_sequence_step_read(
-                            &mut reader,
-                            &mut act,
-                            &mut buf,
+                        // Every wait for the server here ends when the session is cancelled
+                        // (F4b): a server that never finishes the reactivation must not keep
+                        // `stop_session` from ending the bridge.
+                        let written = match until_cancelled(
+                            &cancel,
+                            single_sequence_step_read(&mut reader, &mut act, &mut buf),
                         )
                         .await
                         {
-                            Ok(w) => w,
-                            Err(_) => break 'session,
+                            Some(Ok(w)) => w,
+                            Some(Err(_)) | None => break 'session,
                         };
-                        if written.size().is_some() && writer.write_all(buf.filled()).await.is_err()
+                        progress.stamp();
+                        if written.size().is_some()
+                            && !matches!(
+                                until_cancelled(&cancel, writer.write_all(buf.filled())).await,
+                                Some(Ok(()))
+                            )
                         {
                             break 'session;
                         }
@@ -2543,3 +2607,8 @@ mod r4aqa_tests;
 #[cfg(test)]
 #[path = "rdp_r4a2_tests.rs"]
 mod r4a2_tests;
+
+// VEZHA-26 R4a-3: every wait for the server outside the main select ends with the session (F4b), and the pins of the bridge's progress stamp.
+#[cfg(test)]
+#[path = "rdp_r4a3_tests.rs"]
+mod r4a3_tests;

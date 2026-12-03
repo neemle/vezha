@@ -95,11 +95,6 @@ impl MarkerStore for World {
         }
         Ok(self.marker().map(Stored::Marker))
     }
-    fn set_aside(&self) -> Result<(), String> {
-        self.push("set_aside");
-        *self.marker.lock().unwrap() = None;
-        Ok(())
-    }
     fn clear(&self) -> Result<(), String> {
         self.push("clear");
         if self.fail_clear {
