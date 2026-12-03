@@ -226,6 +226,184 @@ const FAMILIES: &[(&str, &str, &str, Option<&str>, Who)] = &[
     ),
 ];
 
+/// The access port of `built` with the ACCOUNT read served by a pool of its own (four connections, the production bounds) and every other
+/// read by what the port is now: the gates' pool, which a test stalls.
+struct AccountApart {
+    account: vezha_adapter_postgres::PgClusterAccess,
+    rest: Arc<dyn vezha_application::ClusterAccess>,
+}
+
+#[tonic::async_trait]
+impl vezha_application::ClusterAccess for AccountApart {
+    async fn owner(
+        &self,
+        cluster: uuid::Uuid,
+    ) -> Result<Option<vezha_application::ClusterOwner>, vezha_application::RepoError> {
+        self.rest.owner(cluster).await
+    }
+    async fn member_role(
+        &self,
+        cluster: uuid::Uuid,
+        user: uuid::Uuid,
+    ) -> Result<Option<String>, vezha_application::RepoError> {
+        self.rest.member_role(cluster, user).await
+    }
+    async fn holds_grant(
+        &self,
+        cluster: uuid::Uuid,
+        user: uuid::Uuid,
+    ) -> Result<bool, vezha_application::RepoError> {
+        self.rest.holds_grant(cluster, user).await
+    }
+    async fn server_cluster(
+        &self,
+        server: uuid::Uuid,
+    ) -> Result<Option<uuid::Uuid>, vezha_application::RepoError> {
+        self.rest.server_cluster(server).await
+    }
+    async fn server_paused(
+        &self,
+        server: uuid::Uuid,
+    ) -> Result<Option<bool>, vezha_application::RepoError> {
+        self.rest.server_paused(server).await
+    }
+    async fn server_licences(
+        &self,
+        server: uuid::Uuid,
+    ) -> Result<Option<vezha_domain::policy::LicenceFacts>, vezha_application::RepoError> {
+        self.rest.server_licences(server).await
+    }
+    async fn licence_of_server_owner(
+        &self,
+        server: uuid::Uuid,
+        licence: uuid::Uuid,
+    ) -> Result<Option<bool>, vezha_application::RepoError> {
+        self.rest.licence_of_server_owner(server, licence).await
+    }
+    async fn account_standing(
+        &self,
+        user: uuid::Uuid,
+    ) -> Result<Option<vezha_domain::access::OwnerStanding>, vezha_application::RepoError> {
+        self.account.account_standing(user).await
+    }
+}
+
+/// Rewires the router of `built` so that the account standing is read on a pool of its own.
+fn account_apart(built: &mut Built) {
+    let url = built.app.db.as_ref().expect("a database").url().to_string();
+    let config =
+        crate::bootstrap::config::repository_pool_config_with(&url, 4, Duration::from_secs(15))
+            .expect("the account pool's configuration");
+    let pool = vezha_adapter_postgres::PgPool::build(&config).expect("the account pool");
+    let mut state = (*built.app.state).clone();
+    state.ports = Arc::new(vezha_application::Ports {
+        cluster_access: Arc::new(AccountApart {
+            account: vezha_adapter_postgres::PgClusterAccess::new(pool),
+            rest: state.ports.cluster_access.clone(),
+        }),
+        ..(*state.ports).clone()
+    });
+    let state = Arc::new(state);
+    built.app.router = crate::build_router(state.clone(), false);
+    built.app.state = state;
+}
+
+/// VEZHA-35 PG2c-3, database tier: the ACCOUNT read of every authenticated request is on the directory pool, so a stalled pool refuses
+/// the sign-in of a crowd with the family's 503 `0x00010028` (`Retry-After: 5`) within about the pool's acquire bound, holds NO
+/// connection of the in-tree pool while it waits (the account is read after the in-tree lookup has given its connection back), leaves the
+/// routes that need no account alone (`/api/health` answers), and everything is served again once the pool is free. The directory pool
+/// has ONE connection and the test holds it; the acquire bound is the production one (`DIRECTORY_ACQUIRE_TIMEOUT`, 3 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_stalled_directory_pool_refuses_the_sign_in_with_the_family_503_and_holds_no_in_tree_connection()
+ {
+    assert_clean_environment();
+    let _serial = SERIAL.lock().await;
+    let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let repositories = rewire_production_with_acquire(&mut built, 1, Duration::from_secs(15), None);
+    let built = Arc::new(built);
+    let in_tree_size = built.app.state.business_db.stats().max_size;
+    // healthy: warm the sign-in of the caller (the first request provisions the user through the in-tree pool)
+    let r = call(&built, Some(Who::Viewer), "GET", "/api/auth/me", None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let held = repositories
+        .pool()
+        .get()
+        .await
+        .expect("the only connection of the directory pool");
+    let started = Instant::now();
+    let mut crowd = Vec::new();
+    for i in 0..(in_tree_size * 3) {
+        let built = built.clone();
+        let (who, path) = [
+            (Who::Viewer, "/api/auth/me"),
+            (Who::Viewer, "/api/clusters"),
+            (Who::Owner, "/api/clusters/{cluster_id}/servers"),
+        ][i % 3];
+        crowd.push(tokio::spawn(async move {
+            let asked = Instant::now();
+            let r = call(&built, Some(who), "GET", path, None).await;
+            (
+                r.status,
+                r.text(),
+                r.header("retry-after").map(str::to_string),
+                asked.elapsed(),
+            )
+        }));
+    }
+    // while the crowd waits for the pool the in-tree pool is idle (each request gave its connection back before it asked)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let waiting = built.app.state.business_db.stats();
+    assert_eq!(
+        waiting.in_use, 0,
+        "no connection of the in-tree pool is held while a request waits for the directory pool: {waiting:?}"
+    );
+    // a route that reads no account is not affected by the stall
+    let health = call(&built, None, "GET", "/api/health", None).await;
+    assert!(
+        health.status.is_success() || health.status == StatusCode::SERVICE_UNAVAILABLE,
+        "the unauthenticated health route answers while the pool is held: {}",
+        health.status
+    );
+    let mut slowest = Duration::ZERO;
+    for task in crowd {
+        let (status, body, retry_after, took) = task.await.expect("a request");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("0x00010028"), "the family's code: {body}");
+        assert_eq!(retry_after.as_deref(), Some("5"));
+        let acquire = crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT;
+        assert!(
+            took >= acquire - Duration::from_millis(500),
+            "refused at the acquire bound ({acquire:?}), not before: {took:?}"
+        );
+        slowest = slowest.max(took);
+    }
+    eprintln!(
+        "pg2c3 stall | the sign-in of a crowd of {} at a held directory pool: all 503 0x00010028 Retry-After 5, the slowest {slowest:?} after {:?}",
+        in_tree_size * 3,
+        started.elapsed()
+    );
+    assert!(
+        slowest < crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT + Duration::from_secs(6),
+        "every refusal comes within the acquire bound plus the request's own work: {slowest:?}"
+    );
+    drop(held);
+    // free again: served
+    for (who, path) in [
+        (Who::Viewer, "/api/auth/me"),
+        (Who::Viewer, "/api/clusters"),
+        (Who::Owner, "/api/clusters/{cluster_id}/servers"),
+    ] {
+        let r = call(&built, Some(who), "GET", path, None).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{path} after the pool is free: {}",
+            r.text()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_stalled_directory_pool_holds_no_connection_of_the_in_tree_pool_for_any_family_of_routes()
@@ -244,6 +422,10 @@ async fn a_stalled_directory_pool_holds_no_connection_of_the_in_tree_pool_for_an
         Duration::from_secs(15),
         Some(Duration::from_secs(30)),
     );
+    // PG2c-3: the account standing, the first read of every authenticated request, is on the directory pool too now, so a crowd at a
+    // stalled pool would wait at THAT read and never reach the gate this test is about. The account is therefore read through a pool of
+    // its own here (`account_apart`): the gates stall, the sign-in does not. The stall of the account read itself is the next test.
+    account_apart(&mut built);
     let built = Arc::new(built);
     let in_tree_size = built.app.state.business_db.stats().max_size;
     // warm the sign-in of every caller before the stall (the first request provisions the user through the in-tree pool)

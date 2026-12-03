@@ -66,9 +66,21 @@ fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acqu
     assert_eq!(REPOSITORY_POOL_MAX_SIZE, 8);
     assert_eq!(FAVORITES_POOL_MAX_SIZE, 2);
     assert_eq!(DIRECTORY_LOCK_TIMEOUT, Duration::from_secs(2));
-    assert_eq!(DIRECTORY_ACQUIRE_TIMEOUT, Duration::from_secs(2));
-    // the accounting of one business-api replica: the in-tree pool's default (10) and the two repository pools
+    // VEZHA-35 PG2c-3 (the F-5 of the PG2c-2 QA, decided with the burst measurements of TESTING.md `## VEZHA-35 PG2c-3`, section 7): 3 s,
+    // above the lock bound (a caller queued behind a wave of reads that wait for a lock is not refused at the instant the wave ends) and
+    // below the in-tree pool's 5 s
+    assert_eq!(DIRECTORY_ACQUIRE_TIMEOUT, Duration::from_secs(3));
+    assert!(DIRECTORY_ACQUIRE_TIMEOUT > DIRECTORY_LOCK_TIMEOUT);
+    assert!(DIRECTORY_ACQUIRE_TIMEOUT < Duration::from_secs(5));
+    // the accounting of one business-api replica: the in-tree pool's default (10) and the two repository pools; with the notification
+    // pool of 2 (VEZHA-208 S7b-2) the replica holds **22** (the owner's DEPLOY.md line, TESTING.md `## VEZHA-35 PG2c-3`, section 11)
     assert_eq!(10 + REPOSITORY_POOL_MAX_SIZE + FAVORITES_POOL_MAX_SIZE, 20);
+    assert_eq!(
+        10 + REPOSITORY_POOL_MAX_SIZE
+            + FAVORITES_POOL_MAX_SIZE
+            + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE,
+        22
+    );
 
     let directory = repository_pool_config("postgres://u@h/d", 10).unwrap();
     assert_eq!(directory.max_size, 8);

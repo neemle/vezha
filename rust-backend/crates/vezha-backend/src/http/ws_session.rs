@@ -13,7 +13,11 @@ use vezha_domain::access::cluster_role_rank;
 ///
 /// 1. the account status of the captured user id (`read_account_standing`, the statement of
 ///    `reject_if_blocked_or_deleted`, which also returns the STORED platform-admin flag of the
-///    row): a 403 (blocked, deleted) ends the session;
+///    row; VEZHA-35 PG2c-3: through the access port, ONE checkout of the directory pool, like
+///    every read of the gate below it, so a tick of a remote-control session makes eight checkouts
+///    one after the other: the account, the cluster of the server, the owner and the member row
+///    twice (the Admin gate asks the membership and the role), the pause and the licence): a 403
+///    (blocked, deleted) ends the session;
 /// 2. only when that passed, the SAME gate the route used at its upgrade
 ///    (`SessionRecheck`): the Admin gate `verify_server_admin_access` for the three remote
 ///    control tunnels (terminal, VNC, docker exec), the membership gate
@@ -287,7 +291,18 @@ pub(crate) async fn session_tick_outcome_within(
         Err(_elapsed) => {
             // (the tick future is gone, the connection it held with it: closed)
             let asked = scope.asked();
-            let first_report = state.business_db.mark_stalled(asked);
+            // VEZHA-35 PG2c-3: every read of a tick is a call of the access port (the account's included): its connection is one
+            // of the DIRECTORY pool, which closes the connection of a call that was dropped under it (`checkout` hands it out
+            // condemned until the call ends), so there is nothing to condemn here. The in-tree pool is told only about a
+            // statement the tick really put on one of ITS connections (`asked` is its id; 0 is "none", and the default of
+            // `mark_stalled(0)`, "the newest connection", would condemn a connection of a request that has nothing to do with
+            // this tick). Every timed-out tick is its own stall: one warning each, as before (each tick had a connection of its
+            // own, each its own "first report").
+            let first_report = if asked == 0 {
+                true
+            } else {
+                state.business_db.mark_stalled(asked)
+            };
             if first_report {
                 tracing::warn!(
                     user_id = %user_id,

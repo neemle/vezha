@@ -53,7 +53,8 @@ async fn qa_the_lock_timeout_is_the_directory_pools_and_nobodys_else() {
     let favorites = crate::bootstrap::config::favorites_pool_config(&url, 10).expect("config");
     assert_eq!(directory.max_size, 8, "the directory pool's size");
     assert_eq!(favorites.max_size, 2, "the favourites pool's size");
-    assert_eq!(directory.acquire_timeout, Duration::from_secs(2));
+    // (3 s since VEZHA-35 PG2c-3, the F-5 of the PG2c-2 QA: `bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT`)
+    assert_eq!(directory.acquire_timeout, Duration::from_secs(3));
     assert_eq!(
         favorites.acquire_timeout,
         Duration::from_secs(5),

@@ -283,12 +283,9 @@ async fn require_channel_access(
     auth: &AuthContext,
     cluster_id: Uuid,
 ) -> Result<Option<u8>, ApiError> {
-    if state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|e| repo_api_error("failed to load cluster", e))?
+    // (a READ before every side effect: the retryable 503 for a cut connection, PG2c-3, PG2c-2 QA F-2)
+    if cluster_owner_for_route(state, cluster_id, "failed to load cluster")
+        .await?
         .is_none()
     {
         return Err(ApiError::not_found(

@@ -433,6 +433,7 @@ impl TestAppBuilder {
             (None, None) => Some(PgPool::unconnected()),
             (None, Some(_)) => None,
         };
+        let repository_url = config.business_db_url.clone();
         let clock = MovableClock::new();
         let state = match business_pool {
             Some(pool) => {
@@ -456,9 +457,15 @@ impl TestAppBuilder {
             }
         }
         .expect("build the real AppState");
-        if self.cold_pool {
+        let state = if self.cold_pool {
             state.business_db.cool_to(1);
-        }
+            // the fault-injection tests cut a database and bring it back and ask for the decision of the very next request: the repositories'
+            // pools (the account read and the gate reads of every request, VEZHA-35 PG2c-3) have no hold-off after a failed connect here, as
+            // the in-tree pool's is ZERO in a test build (`pg_pool::RECONNECT_BACKOFF`; 3 s in the product, on every pool)
+            repositories_without_hold_off(state, repository_url.as_deref())
+        } else {
+            state
+        };
         let router = build_router(state.clone(), self.expose_swagger);
         TestApp {
             router,
@@ -470,6 +477,34 @@ impl TestAppBuilder {
             metrics_db: self.metrics_db,
         }
     }
+}
+
+/// The state of a fault-injection app (`database_through`) with the repositories' pools (the directory and the favourites) built over the
+/// same endpoint WITHOUT the hold-off after a failed connect (VEZHA-35 PG2c-3). The product's hold-off is 3 s on every pool; the in-tree
+/// pool's is ZERO in a test build (`pg_pool::RECONNECT_BACKOFF`), and the tests that cut a database and bring it back ask for the
+/// decision of the very next request, which now reads the account through the directory pool. The wiring tests (`unconnected()`) keep
+/// the product's: they pin the hold-off itself.
+fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc<AppState> {
+    let Some(url) = url else {
+        return state;
+    };
+    let size = state.business_db.stats().max_size;
+    let mut directory = crate::bootstrap::config::repository_pool_config(url, size)
+        .expect("the directory pool's configuration");
+    directory.reconnect_backoff = std::time::Duration::ZERO;
+    let mut favorites = crate::bootstrap::config::favorites_pool_config(url, size)
+        .expect("the favourites pool's configuration");
+    favorites.reconnect_backoff = std::time::Duration::ZERO;
+    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
+        .expect("the repositories");
+    let mut owned = (*state).clone();
+    owned.ports = Arc::new(vezha_application::Ports {
+        favorites: Arc::new(repositories.favorites),
+        clusters: Arc::new(repositories.clusters),
+        cluster_access: Arc::new(repositories.access),
+        ..(*owned.ports).clone()
+    });
+    Arc::new(owned)
 }
 
 impl TestApp {

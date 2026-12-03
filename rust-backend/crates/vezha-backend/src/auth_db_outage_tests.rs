@@ -144,7 +144,11 @@ async fn a_pool_that_cannot_connect_refuses_the_account() {
         "the cause is logged at warn, with the user: {log}"
     );
     assert!(log.contains("no database connection"), "{log}");
-    assert!(log.contains("0x00090001"), "the pool's own code: {log}");
+    // (VEZHA-35 PG2c-3: the account is read through the access port, whose refusal is the port's `Unavailable`: its text is the cause)
+    assert!(
+        log.contains("database unavailable"),
+        "the port's own refusal: {log}"
+    );
 }
 
 /// Situation (b), the statement: the pool has a live connection and the
@@ -162,9 +166,20 @@ async fn a_failing_query_refuses_the_account() {
         );
     }
     let app = app_with_pool(TestApp::unconnected().await, pool);
+    // VEZHA-35 PG2c-3: the account is read through the access port (the directory pool), not on the in-tree pool whose every statement
+    // fails above: the failing statement is the port's, an `Internal` whose text is the fault endpoint's own secret
+    let mut state = (*app.state).clone();
+    state.ports = Arc::new(vezha_application::Ports {
+        cluster_access: Arc::new(crate::pg2c3_standing_tests::AllFail {
+            error: vezha_application::RepoError::Internal(
+                "sqlstate XX000 fault-endpoint-secret".into(),
+            ),
+        }),
+        ..(*state.ports).clone()
+    });
     let user = Uuid::new_v4();
     let (log, _guard) = capture_warnings();
-    let err = reject_if_blocked_or_deleted(&app.state, &user)
+    let err = reject_if_blocked_or_deleted(&state, &user)
         .await
         .expect_err("fail closed");
     assert_status_unavailable(&err);

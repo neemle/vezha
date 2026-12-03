@@ -2020,11 +2020,9 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
     // (VEZHA-35 PG2c-1: the sites "db error looking up server" and "cluster membership lookup failed" were reads of a driver error on
     // the request's connection; both statements moved behind the access port, whose failures are the port's `RepoError` (the SQLSTATE
     // and the driver's kind, never a bound value or a detail): the two assertions below pin how they are logged now)
-    let sites: [(&str, &str); 6] = [
-        (
-            main,
-            "\"account status lookup failed; refusing the request\"",
-        ),
+    // (VEZHA-35 PG2c-3: the site "account status lookup failed; refusing the request" is the same kind of site now: the account is read
+    // through the access port, so what it logs is the port's `RepoError`; it is pinned below like the membership lookup's)
+    let sites: [(&str, &str); 5] = [
         (pool, "\"postgres connection task ended with error\""),
         (grpc, "\"persist identity secret\""),
         (grpc, "\"grpc database operation failed\""),
@@ -2051,6 +2049,21 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
         assert!(
             !call.contains("?err") && !call.contains("?e,"),
             "{message} logs the Debug form of a database error: {call}"
+        );
+    }
+    // (VEZHA-35 PG2c-3: both lines of the account standing log the port's error with its Display form)
+    for line in [
+        "\"account status lookup failed; refusing the request\"",
+        "\"account status lookup: no database connection; refusing the request\"",
+    ] {
+        let at = main
+            .find(line)
+            .unwrap_or_else(|| panic!("the log site {line} is gone"));
+        let call = &main[main[..at].rfind("!(").expect("a macro call")..at];
+        assert!(
+            (call.contains("error = %err") || call.contains("cause = %err"))
+                && !call.contains("?err"),
+            "{line} must log the port's error with its Display form: {call}"
         );
     }
     // (VEZHA-35 PG2c-2, PG2c-1b QA F-5: the line is one per window now and carries the count it held back; the Display form of the
