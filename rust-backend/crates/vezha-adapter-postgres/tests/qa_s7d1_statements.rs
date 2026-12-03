@@ -146,7 +146,9 @@ fn the_owner_run_concurrent_script_defines_the_two_indexes_exactly_as_the_start_
         2
     );
     assert!(
-        statements.all(|l| !l.contains("BEGIN") && !l.contains("COMMIT")),
+        statements
+            .clone()
+            .all(|l| !l.contains("BEGIN") && !l.contains("COMMIT")),
         "CREATE INDEX CONCURRENTLY cannot run inside a transaction"
     );
 }
