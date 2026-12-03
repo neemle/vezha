@@ -371,6 +371,33 @@ describe('VncComponent QA: transitions, timers, invariants (VEZHA-26 R4v-2)', ()
       expect(q('[data-testid="vnc-waiting"]')).toBeNull();
     });
 
+    it('the Connect button is disabled while the socket is down and while a login is under way', async () => {
+      await mount({ os: 'windows' });
+      const button = () => q('form.rdp-login button[type="submit"]') as HTMLButtonElement;
+      const user = q('form.rdp-login input[name="username"]') as HTMLInputElement;
+      user.value = 'alice';
+      user.dispatchEvent(new Event('input'));
+      h.fixture.detectChanges();
+      expect(button().disabled).toBe(false);
+      h.opts().onReconnecting?.({ reason: 'close', idleMs: 0, delayMs: 500, attempt: 1 });
+      h.fixture.detectChanges();
+      expect(button().disabled).toBe(true); // a login sent into a closed socket would be lost silently
+      h.opts().onOpen?.({ reconnect: true, attempt: 1 });
+      h.fixture.detectChanges();
+      expect(button().disabled).toBe(false);
+      login();
+      expect(button().disabled).toBe(true);
+    });
+
+    it('no "waiting" text while a login offered on the unknown path is under way', async () => {
+      await mount({ os: '' });
+      advance(LEGACY_FIRST_FRAME_TIMEOUT_MS);
+      login(); // clears the notice; the login deadlines own the phase
+      expect(h.comp.rdpState()).toBe('connecting');
+      expect(q('[data-testid="vnc-waiting"]')).toBeNull();
+      expect(h.comp.liveState()).toBeNull();
+    });
+
     it('a second login after a session that drew frames and then ended: a session that paints nothing is reported again', async () => {
       await mount({ os: 'windows' });
       login();
@@ -412,6 +439,61 @@ describe('VncComponent QA: transitions, timers, invariants (VEZHA-26 R4v-2)', ()
       expect(h.comp.rdpState()).toBe('idle');
       advance(120_000);
       expect(q('[data-testid="vnc-no-frame"]')).toBeNull(); // a bridge session arms nothing before its login
+    });
+  });
+
+  // ───────────── the black test and the frame age: edges the plants found open ─────────────
+
+  describe('black test and frame age edges', () => {
+    const blackPx = () => block(0);
+    /** A fresh frame, then one sample interval: the sample runs on it. */
+    const frameThenSample = () => {
+      deliver(legacyJpeg());
+      decodeAll();
+      advance(2000);
+    };
+
+    it('the black run does not carry over a new socket connection', async () => {
+      await mount({ os: 'linux' });
+      vi.spyOn(h.comp, 'sampleFramePixels').mockImplementation(blackPx);
+      deliver(legacyJpeg());
+      decodeAll();
+      frameThenSample();
+      frameThenSample(); // two black samples: no hint yet
+      expect(h.comp.blackScreen()).toBe(false);
+      reopen(); // a new tunnel session: the count starts again
+      deliver(legacyJpeg());
+      decodeAll();
+      frameThenSample(); // ONE black sample on the new connection
+      expect(h.comp.blackScreen()).toBe(false);
+      frameThenSample();
+      frameThenSample(); // three in a row now
+      expect(h.comp.blackScreen()).toBe(true);
+    });
+
+    it('an unreadable canvas (no sample) never counts toward the hint', async () => {
+      await mount({ os: 'linux' });
+      const sample = vi.spyOn(h.comp, 'sampleFramePixels').mockReturnValue(null);
+      deliver(legacyJpeg());
+      decodeAll();
+      for (let i = 0; i < 5; i++) frameThenSample();
+      expect(h.comp.blackScreen()).toBe(false);
+      expect(q('[data-testid="vnc-black-hint"]')).toBeNull();
+      // and unreadable samples are not black samples: ONE black one afterwards is a run of one
+      sample.mockImplementation(blackPx);
+      frameThenSample();
+      expect(h.comp.blackScreen()).toBe(false);
+    });
+
+    it('the age of the last picture rounds DOWN to whole seconds (0.5 s is 0, not 1)', async () => {
+      await mount({ os: 'linux' });
+      deliver(legacyJpeg());
+      decodeAll(); // first picture at t = 0: the monitor ticks at 1 s, 2 s, ...
+      advance(1500);
+      deliver(legacyJpeg());
+      decodeAll(); // a picture at t = 1.5 s
+      advance(500); // the tick at 2 s sees an age of 0.5 s
+      expect(h.comp.lastFrameAgeS()).toBe(0);
     });
   });
 
