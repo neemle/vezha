@@ -664,11 +664,16 @@ mod bounded_qa {
             fds1 <= fds0 + 120,
             "open files {fds0} -> {fds1} after 1000 calls"
         );
-        assert!(
-            zombie_children() <= 4,
-            "{} zombie children after 1000 calls",
-            zombie_children()
-        );
+        // a child of ANOTHER test that has just exited may be a zombie for a moment: look for ~5 s
+        let mut zombies = zombie_children();
+        for _ in 0..100 {
+            if zombies == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            zombies = zombie_children();
+        }
+        assert_eq!(zombies, 0, "zombie children after 1000 calls");
     }
 
     #[test]
