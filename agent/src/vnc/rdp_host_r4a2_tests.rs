@@ -5,7 +5,8 @@
 //! file, a `FileMarkerStore` works in a temporary directory, the retry of a failed restore is driven
 //! by hand (`ManualRetry`: no clock, no sleep, no thread) and the one test that runs the real retry
 //! thread gives it pauses of zero. The only processes started are the `sh`/`sleep`/`head` of the
-//! Unix tests of `run_within`.
+//! Unix tests of `run_within` and, on Windows, `cmd /C echo`, `cmd /C exit` and a loopback `ping`
+//! (never `reg` or `sc`).
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -865,6 +866,53 @@ mod bounded_commands {
     #[test]
     fn a_program_that_does_not_exist_is_an_error_not_a_hang() {
         let cmd = Command::new("/definitely/not/a/program");
+        assert!(run_within(cmd, LONG, POLL).is_err());
+    }
+}
+
+/// The same bounded call on Windows, with two BENIGN programs only: `cmd`'s `echo` and a loopback
+/// `ping`. Nothing here touches the registry, a service, the firewall or any host setting (the
+/// programs the agent really runs, `reg` and `sc`, are never started by a test).
+#[cfg(windows)]
+mod bounded_commands_windows {
+    use super::*;
+    use std::process::Command;
+
+    const LONG: Duration = Duration::from_secs(60);
+    const POLL: Duration = Duration::from_millis(5);
+
+    fn cmd(args: &[&str]) -> Command {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").args(args);
+        cmd
+    }
+
+    #[test]
+    fn a_quick_command_returns_its_status_and_its_output() {
+        let (status, out) = run_within(cmd(&["echo", "hello"]), LONG, POLL).expect("ran");
+        assert!(status.success());
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "hello");
+        let (status, _) = run_within(cmd(&["exit", "3"]), LONG, POLL).expect("ran");
+        assert_eq!(status.code(), Some(3));
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_at_the_limit_and_reported() {
+        let mut ping = Command::new("ping");
+        ping.args(["-n", "30", "127.0.0.1"]); // about 29 s if nobody stops it
+        let started = std::time::Instant::now();
+        let err = run_within(ping, Duration::from_millis(300), POLL).expect_err("never finishes");
+        assert!(err.contains("did not finish"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the call waited for the child ({:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_program_that_does_not_exist_is_an_error_not_a_hang() {
+        let cmd = Command::new("definitely-not-a-vezha-program");
         assert!(run_within(cmd, LONG, POLL).is_err());
     }
 }
