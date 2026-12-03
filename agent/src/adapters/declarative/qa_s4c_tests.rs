@@ -228,7 +228,11 @@ fn qa_the_budget_of_a_run_is_shared_by_the_old_file_and_the_new_one() {
     append(&t.path(), &(filler(5) + "ERROR end of old\n"));
     std::fs::rename(t.path(), t.rel("app.log.1")).unwrap();
     std::fs::write(t.path(), filler(5) + "ERROR end of new\n").unwrap();
-    assert_eq!(t.run(1), Some(1.0), "the old file, and only part of the new");
+    assert_eq!(
+        t.run(1),
+        Some(1.0),
+        "the old file, and only part of the new"
+    );
     assert_eq!(t.run(2), Some(2.0));
 }
 
@@ -243,7 +247,11 @@ fn qa_f1_the_end_of_an_old_file_over_the_budget_is_not_lost_at_a_rotation() {
     for secs in 1..=4 {
         t.try_run(secs).unwrap();
     }
-    assert_eq!(t.run(5), Some(2.0), "the end of the old file and the new one");
+    assert_eq!(
+        t.run(5),
+        Some(2.0),
+        "the end of the old file and the new one"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -374,7 +382,10 @@ mod windows {
     #[test]
     fn qa_the_structures_of_the_calls_have_the_sizes_the_system_defines() {
         // FILE_STANDARD_INFO is 24 bytes and BY_HANDLE_FILE_INFORMATION 52 in the Windows headers
-        assert_eq!(std::mem::size_of::<winapi::um::fileapi::FILE_STANDARD_INFO>(), 24);
+        assert_eq!(
+            std::mem::size_of::<winapi::um::fileapi::FILE_STANDARD_INFO>(),
+            24
+        );
         assert_eq!(
             std::mem::size_of::<winapi::um::fileapi::BY_HANDLE_FILE_INFORMATION>(),
             52
@@ -406,7 +417,8 @@ mod windows {
     }
 
     #[test]
-    fn qa_a_new_file_that_the_writer_holds_exclusively_is_no_evidence_and_is_read_when_it_is_released() {
+    fn qa_a_new_file_that_the_writer_holds_exclusively_is_no_evidence_and_is_read_when_it_is_released(
+    ) {
         let t = Tail::new();
         t.try_run(0).unwrap();
         append(&t.path(), "ERROR old\n");
@@ -439,7 +451,10 @@ mod windows {
         eprintln!(
             "after std::fs::remove_file: delete_pending = {}, the path now = {:?}",
             Native.delete_pending(&file),
-            Native.of_path(&path).map(|i| i.id).map_err(|e| e.raw_os_error())
+            Native
+                .of_path(&path)
+                .map(|i| i.id)
+                .map_err(|e| e.raw_os_error())
         );
     }
 
@@ -589,7 +604,7 @@ fn qa_a_random_script_of_receive_results_is_counted_exactly() {
     let (mut ok, mut over) = (0u64, 0u64);
     for _ in 0..600 {
         match rng.below(8) {
-            0 | 1 | 2 => {
+            0..=2 => {
                 let size = match rng.below(4) {
                     0 => rng.below(64),
                     1 => 8190 + rng.below(6),
@@ -630,7 +645,10 @@ fn qa_a_datagram_of_exactly_the_policy_size_and_one_byte_over_it() {
     assert_eq!(exact.len(), MAX_DATAGRAM);
     let s = serve_script(vec![Ok(exact.clone())]);
     let hits = s.views.iter().find(|v| v.name == "app.hits").unwrap();
-    assert_eq!(hits.counter_total, 7.0, "the line that ends at the limit is read");
+    assert_eq!(
+        hits.counter_total, 7.0,
+        "the line that ends at the limit is read"
+    );
     exact.push(b'0'); // `app.hits:4|c0`: the byte over the limit is not read, the line is still 4
     let s = serve_script(vec![Ok(exact)]);
     let hits = s.views.iter().find(|v| v.name == "app.hits").unwrap();
