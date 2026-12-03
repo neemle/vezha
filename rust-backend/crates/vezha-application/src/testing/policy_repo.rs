@@ -13,8 +13,8 @@ use super::clusters::InMemoryClusters;
 use super::contract_policy_repo::PolicyFixture;
 use crate::policy_repo::{
     CommitOutcome, FULL_TICK_PERIOD_SECS, LoggedDecision, NewLogEntry, NewOutbox,
-    NotificationPolicyRepo, OutboxEntry, Pruned, RETENTION_RETRY_SECS, Row, RowWrite, SaveOutcome,
-    SliceRequest, StateChange, StateSlice, StoredPolicy, Writes,
+    NotificationPolicyRepo, OutboxEntry, PruneBatch, Pruned, Row, RowWrite, SaveOutcome,
+    SliceRequest, StateChange, StateSlice, StoredPolicy, Writes, retention_retry_secs,
 };
 use crate::repo::RepoError;
 
@@ -24,6 +24,7 @@ struct ClusterRows {
     policy_version: i64,
     state_version: i64,
     full_tick_at: Option<Secs>,
+    retention_failures: u32,
     state: StateSlice,
     outbox: Vec<OutboxEntry>,
     log: Vec<LoggedDecision>,
@@ -142,7 +143,7 @@ fn stored_policy(rows: &ClusterRows) -> StoredPolicy {
 /// When the next full tick is, after a commit that says it ran one at `now`.
 fn next_full_tick(change: &StateChange) -> Secs {
     let after = if change.retention_unfinished {
-        RETENTION_RETRY_SECS
+        retention_retry_secs(change.retention_failures)
     } else {
         FULL_TICK_PERIOD_SECS
     };
@@ -158,6 +159,7 @@ fn read(rows: &ClusterRows, request: &SliceRequest) -> StateSlice {
         } else {
             StoredPolicy::default()
         },
+        retention_failures: rows.retention_failures,
         wakeup: earliest(rows),
         full,
         ..StateSlice::default()
@@ -357,6 +359,9 @@ impl NotificationPolicyRepo for InMemoryPolicyStore {
             (true, _) | (false, None) => Some(next_full_tick(&change)),
             (false, kept) => kept,
         };
+        if change.full_tick_done {
+            rows.retention_failures = change.retention_failures;
+        }
         apply(&mut rows.state.alerts, change.alerts);
         apply(&mut rows.state.groups, change.groups);
         apply(&mut rows.state.flaps, change.flaps);
@@ -453,14 +458,14 @@ impl NotificationPolicyRepo for InMemoryPolicyStore {
         decisions_before: Secs,
         sent_before: Secs,
         limit: usize,
-    ) -> Result<Pruned, RepoError> {
+    ) -> Result<PruneBatch, RepoError> {
         let mut state = self.up()?;
         let Some(rows) = state
             .clusters
             .get_mut(&cluster)
             .filter(|_| self.registry.contains(cluster))
         else {
-            return Ok(Pruned::default());
+            return Ok(PruneBatch::default());
         };
         let log_ids: BTreeSet<i64> = oldest_ids(logged_before(rows, decisions_before), limit)
             .into_iter()
@@ -470,10 +475,20 @@ impl NotificationPolicyRepo for InMemoryPolicyStore {
             .collect();
         rows.log.retain(|entry| !log_ids.contains(&entry.id));
         rows.outbox.retain(|entry| !outbox_ids.contains(&entry.id));
-        Ok(Pruned {
-            decisions: log_ids.len() as u64,
-            outbox: outbox_ids.len() as u64,
-        })
+        Ok(batch_of(log_ids.len(), outbox_ids.len(), limit))
+    }
+}
+
+/// What a prune that took `decisions` log rows and `notices` sent notices under `limit` answers: a full batch of
+/// either kind says there may be more.
+fn batch_of(decisions: usize, notices: usize, limit: usize) -> PruneBatch {
+    let full = |taken: usize| limit > 0 && taken >= limit;
+    PruneBatch {
+        removed: Pruned {
+            decisions: decisions as u64,
+            outbox: notices as u64,
+        },
+        more: full(decisions) || full(notices),
     }
 }
 

@@ -2,7 +2,7 @@
 //! (F-7), the policy read with the rows (F-3), the retention of the full tick (F-2) and the cleaned keys (F-5).
 //! The identity (F-1) is pinned in the domain, the index (F-8) in the adapter.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -20,7 +20,8 @@ use crate::policy_eval::{
 };
 use crate::policy_repo::{
     CommitOutcome, LoggedDecision, NewLogEntry, NewOutbox, NotificationPolicyRepo, OutboxEntry,
-    Pruned, RETENTION_RETRY_SECS, SaveOutcome, SliceRequest, StateChange, StateSlice, StoredPolicy,
+    PruneBatch, Pruned, RETENTION_RETRY_SECS, SaveOutcome, SliceRequest, StateChange, StateSlice,
+    StoredPolicy,
 };
 use crate::repo::RepoError;
 use crate::testing::{
@@ -28,21 +29,22 @@ use crate::testing::{
     block_on,
 };
 
-fn id(n: u128) -> Uuid {
+pub(crate) fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
 /// The in-memory store with the hands a test needs: losing commits to a rival, saving a policy between two calls,
 /// failing the prune, and counters of what the evaluator asked.
-struct Spy {
-    inner: Arc<InMemoryPolicyStore>,
-    rivals: AtomicUsize,
-    slices: AtomicUsize,
-    policy_loads: AtomicUsize,
-    prunes: AtomicUsize,
-    fail_prune: AtomicBool,
-    save_before_slice: Mutex<Option<(PolicySet, i64)>>,
-    save_after_slice: Mutex<Option<(PolicySet, i64)>>,
+pub(crate) struct Spy {
+    pub(crate) inner: Arc<InMemoryPolicyStore>,
+    pub(crate) rivals: AtomicUsize,
+    pub(crate) slices: AtomicUsize,
+    pub(crate) policy_loads: AtomicUsize,
+    pub(crate) prunes: AtomicUsize,
+    pub(crate) fail_prune: AtomicBool,
+    pub(crate) prune_script: Mutex<VecDeque<Result<PruneBatch, RepoError>>>,
+    pub(crate) save_before_slice: Mutex<Option<(PolicySet, i64)>>,
+    pub(crate) save_after_slice: Mutex<Option<(PolicySet, i64)>>,
 }
 
 impl Spy {
@@ -54,6 +56,7 @@ impl Spy {
             policy_loads: AtomicUsize::new(0),
             prunes: AtomicUsize::new(0),
             fail_prune: AtomicBool::new(false),
+            prune_script: Mutex::new(VecDeque::new()),
             save_before_slice: Mutex::new(None),
             save_after_slice: Mutex::new(None),
         }
@@ -162,8 +165,16 @@ impl NotificationPolicyRepo for Spy {
         decisions_before: Secs,
         sent_before: Secs,
         limit: usize,
-    ) -> Result<Pruned, RepoError> {
+    ) -> Result<PruneBatch, RepoError> {
         self.prunes.fetch_add(1, Ordering::SeqCst);
+        let scripted = self
+            .prune_script
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        if let Some(answer) = scripted {
+            return answer;
+        }
         if self.fail_prune.load(Ordering::SeqCst) {
             return Err(RepoError::Timeout);
         }
@@ -173,17 +184,17 @@ impl NotificationPolicyRepo for Spy {
     }
 }
 
-struct World {
-    clock: Arc<ManualClock>,
-    store: Arc<InMemoryPolicyStore>,
-    spy: Arc<Spy>,
-    pause: Arc<RecordingPause>,
-    eval: PolicyEvaluator,
-    cluster: Uuid,
+pub(crate) struct World {
+    pub(crate) clock: Arc<ManualClock>,
+    pub(crate) store: Arc<InMemoryPolicyStore>,
+    pub(crate) spy: Arc<Spy>,
+    pub(crate) pause: Arc<RecordingPause>,
+    pub(crate) eval: PolicyEvaluator,
+    pub(crate) cluster: Uuid,
 }
 
 /// A world whose jitter always draws `draw` (above every bound: the evaluator waits the CEILING of each retry).
-fn world(draw: u64) -> World {
+pub(crate) fn world(draw: u64) -> World {
     let clock = Arc::new(ManualClock::at_unix(POLICY_T0));
     let store = Arc::new(InMemoryPolicyStore::new());
     let cluster = block_on(store.cluster());
@@ -202,7 +213,7 @@ fn world(draw: u64) -> World {
     }
 }
 
-fn key(cluster: Uuid, rule: u128, dim: &str) -> AlertKey {
+pub(crate) fn key(cluster: Uuid, rule: u128, dim: &str) -> AlertKey {
     AlertKey {
         cluster,
         server: id(2),
@@ -221,7 +232,7 @@ fn breach_of(key: &AlertKey, labels: &[(&str, &str)]) -> Event {
     })
 }
 
-fn to_channel() -> PolicySet {
+pub(crate) fn to_channel() -> PolicySet {
     PolicySet::routed(vec![Route::new(id(1), vec![Target::Channel(id(11))])])
 }
 
@@ -249,7 +260,7 @@ fn silenced(mut policy: PolicySet, start: Secs, end: Secs) -> PolicySet {
 }
 
 impl World {
-    fn save(&self, policy: &PolicySet, expected: i64) {
+    pub(crate) fn save(&self, policy: &PolicySet, expected: i64) {
         let saved = block_on(self.eval.save_policy(self.cluster, policy, expected));
         assert!(matches!(saved, Ok(SaveOutcome::Saved { .. })), "{saved:?}");
     }
@@ -488,12 +499,12 @@ fn version_of(w: &World, cluster: Uuid) -> i64 {
 }
 
 /// `rows` decisions and `rows` sent notices, all logged and sent at `at`, in one commit.
-fn expire(w: &World, rows: usize, at: Secs) {
+pub(crate) fn expire(w: &World, rows: usize, at: Secs) {
     expire_rows(w, w.cluster, (rows, rows), at);
 }
 
 /// `(decisions, sent notices)` rows of `cluster`, all logged and sent at `at`, in one commit.
-fn expire_rows(w: &World, cluster: Uuid, rows: (usize, usize), at: Secs) {
+pub(crate) fn expire_rows(w: &World, cluster: Uuid, rows: (usize, usize), at: Secs) {
     let mut change = StateChange::empty(version_of(w, cluster), at);
     let what = Decision::Record {
         key: key(cluster, 10, "d"),
@@ -521,14 +532,14 @@ fn expire_rows(w: &World, cluster: Uuid, rows: (usize, usize), at: Secs) {
     block_on(w.store.mark_outbox_sent(cluster, &ids, at)).unwrap();
 }
 
-fn rows_left(w: &World) -> (usize, usize) {
+pub(crate) fn rows_left(w: &World) -> (usize, usize) {
     let log = block_on(w.store.decision_log(w.cluster, usize::MAX)).unwrap();
     let pending = block_on(w.store.pending_outbox(w.cluster, usize::MAX)).unwrap();
     assert!(pending.is_empty(), "every seeded notice is marked sent");
     (log.len(), w.store.outbox_len(w.cluster))
 }
 
-const LONG_AGO: Secs = POLICY_T0 - 40 * 86_400;
+pub(crate) const LONG_AGO: Secs = POLICY_T0 - 40 * 86_400;
 
 #[test]
 fn a_pass_over_two_clusters_adds_up_what_the_retention_removed_in_each() {
@@ -657,7 +668,7 @@ fn a_cluster_that_logs_more_than_a_batch_a_day_does_not_grow_without_bound() {
 }
 
 impl World {
-    fn clock_now(&self) -> Secs {
+    pub(crate) fn clock_now(&self) -> Secs {
         vezha_domain::datetime::unix_secs(crate::clock::Clock::now(self.clock.as_ref()))
     }
 }

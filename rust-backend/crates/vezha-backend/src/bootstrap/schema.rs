@@ -382,7 +382,14 @@ CREATE TABLE IF NOT EXISTS email_verification_daily_total (
 -- additive (four new tables, no existing table is read or rewritten) and written by nothing yet: the evaluator that
 -- fills it is wired by a later slice. LOCKS (QA S9b F-4): the four foreign keys to `clusters(id)` make the FIRST run
 -- take a SHARE ROW EXCLUSIVE lock on `clusters` that is held to the end of the start-up transaction (writes to
--- `clusters` wait; reads do not); a re-run, with the tables in place, takes no lock on it. Times are whole seconds
+-- `clusters` wait; reads do not); a re-run, with the tables in place, takes no lock on it. THE FOUR TABLES OF THIS
+-- BLOCK THEMSELVES (S9b-2 QA F-15): every `CREATE INDEX IF NOT EXISTS` takes a SHARE lock on its table BEFORE it looks
+-- whether the index exists and holds it to the end of the start-up transaction, so a re-run (every start of every
+-- replica) queues behind an open write to the table (it ended in a lock timeout in the QA's test) and stops the writes
+-- to the table until the transaction ends. Nothing writes these tables before the evaluator is wired; when it is, a
+-- restart of one replica costs the others a pause of its start-up, and the cure is to guard the index statements
+-- the way the S9b-3 column below is guarded (a DO block that reads the catalog first, no lock on a re-run).
+-- Times are whole seconds
 -- since the epoch (BIGINT, the engine's `Secs`), every stored value is an ENVELOPE `{"v": 1, "body": ..}`
 -- (`policy_json.rs` of the adapter reads it and refuses a version it does not know).
 --   notification_policy_clusters: one row per cluster with state: the stored policy (routes, silences, flap settings),
@@ -415,6 +422,24 @@ CREATE INDEX IF NOT EXISTS idx_notification_policy_clusters_wakeup
     ON notification_policy_clusters (next_wakeup) WHERE next_wakeup IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_policy_clusters_full_tick
     ON notification_policy_clusters (full_tick_at);
+-- VEZHA-208 S9b-3 (S9b-2 QA F-17): how many retention passes of the cluster failed in a row. The full tick backs its
+-- next run off with it (5 minutes, doubled with every failure, up to a day) so a retention that keeps failing is not
+-- a full tick every five minutes; a pass that did not fail resets it. Additive: an INTEGER with a constant default is a
+-- metadata change, no row is rewritten. The DO block looks at the catalog first, so a re-run (every start) does not
+-- take the ACCESS EXCLUSIVE lock that ALTER TABLE takes even when the column is there. Removed with the table by the
+-- down script.
+DO $vezha208s9b3$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+         WHERE attrelid = to_regclass('notification_policy_clusters')
+           AND attname = 'retention_failures' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE notification_policy_clusters
+            ADD COLUMN retention_failures INTEGER NOT NULL DEFAULT 0 CHECK (retention_failures >= 0);
+    END IF;
+END
+$vezha208s9b3$;
 CREATE TABLE IF NOT EXISTS notification_policy_rows (
     cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
     family TEXT NOT NULL CHECK (family IN ('alert', 'group', 'flap', 'legacy', 'held_clear')),

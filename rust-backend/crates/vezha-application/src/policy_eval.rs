@@ -98,8 +98,16 @@ impl From<RepoError> for PolicyError {
     }
 }
 
+/// How many failed retention passes one [`TickSummary`] lists at most (the count of all of them is
+/// [`TickSummary::retention_failed`]).
+pub const MAX_REPORTED_FAILURES: usize = 16;
+
+/// The longest text of a reported failure, in characters.
+pub const MAX_ERROR_TEXT_CHARS: usize = 200;
+
 /// What the retention pass of a full tick did (S9b QA F-2): the decision log and the sent notices older than their
-/// retention are removed in batches of [`PRUNE_BATCH`] until a batch is not full, at most [`PRUNE_MAX_ROUNDS`] batches.
+/// retention are removed in batches of [`PRUNE_BATCH`] until a batch selects fewer rows than that (a batch is judged by
+/// the rows it SELECTED, never by how many it removed: S9b-2 QA F-12), at most [`PRUNE_MAX_ROUNDS`] batches.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Retention {
     /// What was removed.
@@ -108,6 +116,38 @@ pub struct Retention {
     pub unfinished: bool,
     /// The failure that stopped the pass; the caller shows it. The full tick itself was committed all the same.
     pub error: Option<RepoError>,
+    /// How many passes of the cluster failed in a row counting this one (`0`: this pass did not fail; `1`: a streak
+    /// starts). The delay to the next full tick doubles with it up to a day (S9b-2 QA F-17).
+    pub failures: u32,
+}
+
+/// One retention pass that failed, as a caller logs it (S9b-3, S9b-2 QA F-16 and F-17).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetentionFailure {
+    /// The cluster.
+    pub cluster: Uuid,
+    /// How many passes of the cluster failed in a row counting this one.
+    pub streak: u32,
+    /// The failure as text: the display of the port's error (which never holds a bound value or a connection string),
+    /// with every control character replaced by a space and at most [`MAX_ERROR_TEXT_CHARS`] characters.
+    pub error: String,
+}
+
+impl RetentionFailure {
+    /// The first failure of a streak: the one a caller logs (the later ones of the same streak are counted, and the
+    /// full tick backs off, but they are not a new line in the log).
+    pub fn starts_a_streak(&self) -> bool {
+        self.streak == 1
+    }
+}
+
+fn error_text(error: &RepoError) -> String {
+    error
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_ERROR_TEXT_CHARS)
+        .collect()
 }
 
 /// What an evaluation decided.
@@ -126,7 +166,7 @@ pub struct Evaluated {
 }
 
 /// What a pass over the due clusters did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickSummary {
     /// Clusters ticked without error.
     pub ticked: usize,
@@ -140,6 +180,9 @@ pub struct TickSummary {
     pub retention_failed: usize,
     /// Full ticks whose retention pass left rows behind (a failure or the budget of the tick).
     pub retention_unfinished: usize,
+    /// The first [`MAX_REPORTED_FAILURES`] of those failures, with the text of each (S9b-2 QA F-16): what the caller
+    /// logs, the ones that [`RetentionFailure::starts_a_streak`] as a new line.
+    pub retention_errors: Vec<RetentionFailure>,
 }
 
 /// What ticking one cluster until it has no more due rows did.
@@ -150,15 +193,25 @@ struct Ticked {
 }
 
 impl TickSummary {
-    fn record(&mut self, ticked: Ticked) {
+    fn record(&mut self, cluster: Uuid, ticked: Ticked) {
         self.ticked += 1;
         self.notices += ticked.notices;
         let Some(retention) = ticked.retention else {
             return;
         };
         self.pruned = self.pruned.plus(retention.pruned);
-        self.retention_failed += usize::from(retention.error.is_some());
         self.retention_unfinished += usize::from(retention.unfinished);
+        let Some(error) = &retention.error else {
+            return;
+        };
+        self.retention_failed += 1;
+        if self.retention_errors.len() < MAX_REPORTED_FAILURES {
+            self.retention_errors.push(RetentionFailure {
+                cluster,
+                streak: retention.failures,
+                error: error_text(error),
+            });
+        }
     }
 }
 
@@ -285,8 +338,11 @@ impl PolicyEvaluator {
             return self.apply(cluster, &slice, plan).await;
         }
         let mut plan = plan_full_tick(policy, &slice, now);
-        let retention = self.retention_pass(cluster, now).await;
+        let retention = self
+            .retention_pass(cluster, now, slice.retention_failures)
+            .await;
         plan.change.retention_unfinished = retention.unfinished;
+        plan.change.retention_failures = retention.failures;
         let done = self.apply(cluster, &slice, plan).await?;
         Ok(done.map(|done| Evaluated {
             retention: Some(retention),
@@ -301,7 +357,7 @@ impl PolicyEvaluator {
         let mut summary = TickSummary::default();
         for cluster in due {
             match self.tick_until_done(cluster).await {
-                Ok(ticked) => summary.record(ticked),
+                Ok(ticked) => summary.record(cluster, ticked),
                 Err(_) => summary.failed += 1,
             }
         }
@@ -347,12 +403,14 @@ impl PolicyEvaluator {
     }
 
     /// Removes the decision log and the sent notices of `cluster` that are older than their retention (30 and 7 days):
-    /// batches of [`PRUNE_BATCH`] until one is not full, at most [`PRUNE_MAX_ROUNDS`] of them.
+    /// batches of [`PRUNE_BATCH`] until one selects fewer rows than that, at most [`PRUNE_MAX_ROUNDS`] of them. A
+    /// pass called on its own knows no failure streak: a failure is the first of one.
     pub async fn prune(&self, cluster: Uuid) -> Retention {
-        self.retention_pass(cluster, self.now()).await
+        self.retention_pass(cluster, self.now(), 0).await
     }
 
-    async fn retention_pass(&self, cluster: Uuid, now: Secs) -> Retention {
+    /// The retention pass of `cluster` at `now`, which follows `failed_before` failed passes in a row.
+    async fn retention_pass(&self, cluster: Uuid, now: Secs, failed_before: u32) -> Retention {
         let decisions_before = now.saturating_sub(DECISION_RETENTION_SECS);
         let sent_before = now.saturating_sub(SENT_RETENTION_SECS);
         let mut retention = Retention::default();
@@ -363,13 +421,14 @@ impl PolicyEvaluator {
                 .await;
             match round {
                 Ok(batch) => {
-                    retention.pruned = retention.pruned.plus(batch);
-                    if !is_full(batch) {
+                    retention.pruned = retention.pruned.plus(batch.removed);
+                    if !batch.more {
                         return retention;
                     }
                 }
                 Err(error) => {
                     retention.error = Some(error);
+                    retention.failures = failed_before.saturating_add(1);
                     break;
                 }
             }
@@ -377,12 +436,6 @@ impl PolicyEvaluator {
         retention.unfinished = true;
         retention
     }
-}
-
-/// Whether a prune batch removed a full batch of either kind (more may be left).
-fn is_full(batch: Pruned) -> bool {
-    let full = PRUNE_BATCH as u64;
-    batch.decisions >= full || batch.outbox >= full
 }
 
 /// The policy a rule's alerts are judged under: the stored one (from the slice) or the legacy cooldown of the rule.
