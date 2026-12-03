@@ -328,25 +328,34 @@ describe('cluster notification channel sources (rule 903, no sinks, links, icons
  * of a file is allowed (one file has it).
  */
 describe('no raw bidi or zero-width character in the channel sources (S7c-3)', () => {
-  /** ALM; the zero-width characters and the LRM / RLM marks; the embeddings and overrides; word joiner and invisible operators; the isolates; the BOM. */
-  const RANGES: [number, number][] = [[0x61c, 0x61c], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x2064], [0x2066, 0x2069], [0xfeff, 0xfeff]];
-  const isInvisible = (code: number): boolean => RANGES.some(([a, b]) => code >= a && code <= b);
+  /**
+   * QA widening (S7c-3 QA): every FORMAT character (Unicode category Cf: the bidi controls and marks, the zero-width ones,
+   * the soft hyphen, the deprecated U+206A to U+206F, the interlinear marks, the tag characters), the line and paragraph
+   * separators, and the blank fillers. The first version listed six ranges and let the rest through (a raw soft hyphen, a
+   * raw U+206A, a tag character and a raw U+2028 in a source all passed it).
+   */
+  const CATEGORY_CF = /\p{Cf}/u;
+  /** The line and paragraph separators, the combining grapheme joiner and the blank fillers (not in category Cf). */
+  const BLANKS = new Set([0x2028, 0x2029, 0x34f, 0x115f, 0x1160, 0x3164, 0xffa0]);
+  const BOM = String.fromCodePoint(0xfeff);
+  const isInvisible = (ch: string): boolean => CATEGORY_CF.test(ch) || BLANKS.has(ch.codePointAt(0) as number);
 
   /** The 1-based lines of `text` that hold one (a BOM as the very first character does not count). */
   function rawLines(text: string): number[] {
     const lines: number[] = [];
     let line = 1;
-    for (let i = 0; i < text.length; i++) {
-      const code = text.charCodeAt(i);
-      if (code === 10) line += 1;
-      else if (isInvisible(code) && !(i === 0 && code === 0xfeff) && lines[lines.length - 1] !== line) lines.push(line);
+    let first = true;
+    for (const ch of text) {
+      if (ch === '\n') line += 1;
+      else if (isInvisible(ch) && !(first && ch === BOM) && lines[lines.length - 1] !== line) lines.push(line);
+      first = false;
     }
     return lines;
   }
 
   it('the scan finds each kind of character where it is, and ignores a leading byte order mark and plain text', () => {
-    const at = (code: number): string => `a\nb${String.fromCharCode(code)}c\nd`;
-    for (const code of [0x61c, 0x200b, 0x200e, 0x202a, 0x202e, 0x2060, 0x2066, 0x2069, 0xfeff]) {
+    const at = (code: number): string => `a\nb${String.fromCodePoint(code)}c\nd`;
+    for (const code of [0x61c, 0x200b, 0x200e, 0x202a, 0x202e, 0x2060, 0x2066, 0x2069, 0xfeff, 0xad, 0x180e, 0x206a, 0x206f, 0xfff9, 0x2028, 0x2029, 0x3164, 0xe0041]) {
       expect(rawLines(at(code)), code.toString(16)).toEqual([2]);
     }
     expect(rawLines(`${String.fromCharCode(0xfeff)}/** x */\nconst a = 1;`)).toEqual([]);
@@ -362,9 +371,13 @@ describe('no raw bidi or zero-width character in the channel sources (S7c-3)', (
       fs.readdirSync(`${root}/${dir}`, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(`${dir}/${e.name}`) : [`${dir}/${e.name}`]));
     const files = [
       ...walk(FEATURE_DIR),
-      ...fs.readdirSync(`${root}/${APP}/core/models`, { withFileTypes: true }).map((e) => `${APP}/core/models/${e.name}`).filter((f) => /\/channel-[^/]*\.ts$/.test(f)),
+      // QA widening: `notification-channel.model.ts` is a channel source (EXTRA_SOURCES lists it) and did not match `channel-*`
+      ...fs.readdirSync(`${root}/${APP}/core/models`, { withFileTypes: true }).map((e) => `${APP}/core/models/${e.name}`).filter((f) => /\/(channel-|notification-channel)[^/]*\.ts$/.test(f)),
       ...fs.readdirSync(`${root}/${APP}/core/utils`, { withFileTypes: true }).map((e) => `${APP}/core/utils/${e.name}`).filter((f) => /\/channel-[^/]*\.ts$/.test(f)),
       ...fs.readdirSync(`${root}/${APP}/core/api`, { withFileTypes: true }).map((e) => `${APP}/core/api/${e.name}`).filter((f) => /\/cluster-channel\.[^/]*\.ts$/.test(f)),
+      // the two places outside the feature that name the page
+      `${APP}/features/clusters/cluster-detail.component.html`,
+      `${APP}/core/layout/breadcrumb.component.ts`,
     ];
     expect(files.length).toBeGreaterThan(30); // the scan did walk the feature (37 at the time of writing)
     const found: string[] = [];
@@ -372,5 +385,13 @@ describe('no raw bidi or zero-width character in the channel sources (S7c-3)', (
       for (const line of rawLines(fs.readFileSync(`${root}/${file}`, 'utf8'))) found.push(`${file}:${line}`);
     }
     expect(found, 'a raw bidi or zero-width character: write it as an escape').toEqual([]);
+  });
+
+  it('no text of the channels subtree of en.json holds one (raw or written as an escape: an English text needs none)', () => {
+    const texts = new Map<string, string>();
+    leaves((en as { channels: unknown }).channels, 'channels', texts);
+    expect(texts.size).toBeGreaterThan(200);
+    const found = [...texts].filter(([, text]) => rawLines(text).length > 0).map(([key]) => key);
+    expect(found).toEqual([]);
   });
 });
