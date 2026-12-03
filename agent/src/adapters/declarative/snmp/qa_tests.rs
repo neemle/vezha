@@ -666,6 +666,7 @@ fn qa_the_flood_bound_is_exactly_256_datagrams_an_exchange() {
             let Some(req) = parse_request(d) else { return };
             for _ in 0..junk {
                 let _ = sock.send_to(b"x", src);
+                std::thread::sleep(Duration::from_micros(200)); // paced: a burst of 256 would fill the receive buffer
             }
             if let Some(a) = responder.answer(&req) {
                 let _ = sock.send_to(&a, src);
@@ -707,6 +708,7 @@ fn qa_a_flood_ends_the_run_after_one_request() {
         if parse_request(d).is_some() {
             for _ in 0..300 {
                 let _ = sock.send_to(b"x", src);
+                std::thread::sleep(Duration::from_micros(200)); // paced: a burst of 256 would fill the receive buffer
             }
         }
     });
