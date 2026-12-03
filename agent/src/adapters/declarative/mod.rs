@@ -75,6 +75,8 @@ mod probe_tests;
 #[cfg(test)]
 mod qa_s3_tests;
 #[cfg(test)]
+mod qa_s4c_tests;
+#[cfg(test)]
 mod qa_tests;
 #[cfg(test)]
 mod rotation_tests;
