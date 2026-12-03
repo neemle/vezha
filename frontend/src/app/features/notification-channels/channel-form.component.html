@@ -1,5 +1,5 @@
 <form class="channel-form" novalidate autocomplete="off" (submit)="submit($event)"
-      data-testid="channel-form">
+      [attr.aria-busy]="saving() ? 'true' : null" data-testid="channel-form">
   @if (!secretStorageAvailable) {
     <!-- the server says it holds no secret key: every kind has a secret field, so say it BEFORE anything is typed -->
     <div class="form-note warn" role="alert" data-testid="channel-form-cipher">
@@ -242,11 +242,20 @@
     </fieldset>
   }
 
+  <!-- the live region is always there, so that the text is announced when it appears (QA3-7) -->
+  <div class="form-status" role="status" aria-live="polite" data-testid="channel-form-status">
+    @if (stalled()) {
+      <span class="stalled" data-testid="channel-form-stalled">{{ 'channels.form.stalled' | translate }}</span>
+    } @else if (saving()) {
+      <span data-testid="channel-form-saving">{{ 'channels.form.saving' | translate }}</span>
+    }
+  </div>
+
   <div class="form-actions">
-    <button type="button" nz-button (click)="cancel()" [disabled]="saving()" data-testid="channel-form-cancel">
-      {{ 'common.cancel' | translate }}
+    <button type="button" nz-button (click)="cancel()" [disabled]="!mayClose()" data-testid="channel-form-cancel">
+      {{ (stalled() ? 'channels.form.closeAnyway' : 'common.cancel') | translate }}
     </button>
-    <button type="submit" nz-button nzType="primary" [disabled]="saving() || !kind()"
+    <button type="submit" nz-button nzType="primary" [disabled]="saving() || !kind()" [nzLoading]="saving()"
             data-testid="channel-form-save">
       {{ (creating ? 'channels.form.create' : 'channels.form.save') | translate }}
     </button>

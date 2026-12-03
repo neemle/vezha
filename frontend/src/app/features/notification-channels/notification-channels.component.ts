@@ -31,7 +31,7 @@ import { kindIcon } from '../../core/models/channel-kind-presentation';
 import { ChannelLastDelivery, ChannelTestResult, ClusterChannel } from '../../core/models/notification-channel.model';
 import { mayModifyChannel, mayUseChannels } from '../../core/utils/channel-roles';
 import { ChannelErrorInfo, classifyChannelError } from '../../core/utils/channel-errors';
-import { labelDialog } from '../../core/utils/dialog-a11y';
+import { labelConfirmDialog, labelDialog } from '../../core/utils/dialog-a11y';
 import { escapeHtml } from '../../core/utils/escape-html';
 import { MyRole, isGrantHolderAnswer } from '../../core/utils/server-roles';
 import { EmptyStateComponent, LoadingSpinnerComponent } from '../../shared/components';
@@ -123,6 +123,11 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   readonly error = signal<ChannelErrorInfo | null>(null);
   /** The server answered 503 `0x00110017`: it holds no secret key. */
   readonly cipherMissing = signal(false);
+  /**
+   * The create / edit dialog was closed while the server had not answered its save (S7c-4, QA3-7): the channel may or may
+   * not exist now. The notice asks for a Refresh, which clears it.
+   */
+  readonly saveUnknown = signal(false);
   readonly members = signal<ReadonlyMap<string, string>>(new Map());
 
   // ---- the catalog (kinds, fields, limits, whether secrets can be stored) ----
@@ -171,7 +176,28 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   private readonly listReads = new Subject<{ quiet: boolean }>();
   private listInFlight: { quiet: boolean } | null = null;
 
+  /**
+   * Every read of the CATALOG goes through here too, through one switchMap (S7c-4, QA3-3): Refresh re-reads it while the
+   * administrator notice is up, and with one request per click the LAST ANSWER won, so an older "no key" answer that came
+   * in after a newer "key present" one brought the notice back. Now the newest question is the only one answered.
+   */
+  private readonly catalogReads = new Subject<{ quiet: boolean }>();
+  private catalogInFlight: { quiet: boolean } | null = null;
+
   constructor() {
+    this.catalogReads
+      .pipe(
+        switchMap((read) =>
+          this.api.catalog(this.clusterId()).pipe(
+            takeUntil(this.clusterChanged),
+            map((catalog) => ({ read, catalog, error: null as unknown })),
+            catchError((error: unknown) => of({ read, catalog: null, error })),
+          ),
+        ),
+        takeUntilDestroyed(this.destroyRef),
+      )
+      .subscribe(({ read, catalog, error }) => this.applyCatalogRead(read.quiet, catalog, error));
+
     this.listReads
       .pipe(
         switchMap((read) =>
@@ -213,6 +239,8 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.grantHolder.set(false);
     this.channels.set([]);
     this.listInFlight = null;
+    this.catalogInFlight = null;
+    this.saveUnknown.set(false);
     this.loading.set(false);
     this.loaded.set(false);
     this.error.set(null);
@@ -270,39 +298,38 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   loadCatalog(): void {
     this.catalogState.set('loading');
     this.catalogError.set(null);
-    this.api
-      .catalog(this.clusterId())
-      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
-      .subscribe({
-        next: (catalog) => {
-          this.catalog.set(catalog);
-          this.catalogState.set('ready');
-          if (catalog.secretStorageAvailable) this.cipherMissing.set(false);
-        },
-        error: (err: unknown) => {
-          this.catalog.set(null);
-          this.catalogState.set('failed');
-          this.catalogError.set(classifyChannelError(err));
-        },
-      });
+    this.requestCatalog(false);
   }
 
   /**
    * Reads the catalog again without touching what is shown when it fails (QA-6): the administrator notice comes from the
    * catalog (`secretStorage.available = false`) or from a 503, and a later read that says the key is there must clear it.
+   * A read of the loud kind that is out (the state says loading) stays loud: asking quietly would cancel it and leave the
+   * state at loading when the quiet one fails.
    */
   private refreshCatalogQuietly(): void {
-    this.api
-      .catalog(this.clusterId())
-      .pipe(takeUntil(this.clusterChanged), takeUntilDestroyed(this.destroyRef))
-      .subscribe({
-        next: (catalog) => {
-          this.catalog.set(catalog);
-          this.catalogState.set('ready');
-          if (catalog.secretStorageAvailable) this.cipherMissing.set(false);
-        },
-        error: () => undefined,
-      });
+    this.requestCatalog(this.catalogInFlight?.quiet ?? true);
+  }
+
+  private requestCatalog(quiet: boolean): void {
+    this.catalogInFlight = { quiet };
+    this.catalogReads.next({ quiet });
+  }
+
+  /** What an answer (or a failure) of the catalog read does; a read cancelled by a newer one never gets here. */
+  private applyCatalogRead(quiet: boolean, catalog: ChannelCatalog | null, error: unknown): void {
+    this.catalogInFlight = null;
+    if (catalog !== null) {
+      this.catalog.set(catalog);
+      this.catalogState.set('ready');
+      if (catalog.secretStorageAvailable) this.cipherMissing.set(false);
+      return;
+    }
+    // a failed quiet re-read changes nothing
+    if (quiet) return;
+    this.catalog.set(null);
+    this.catalogState.set('failed');
+    this.catalogError.set(classifyChannelError(error));
   }
 
   private loadMembers(): void {
@@ -322,6 +349,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   loadChannels(): void {
     this.loading.set(true);
     this.error.set(null);
+    this.saveUnknown.set(false); // the list is read now: what the server holds is about to be shown
     this.requestList(false);
     // the notice about the secret key is read again with the list: a key provisioned since then clears it (QA-6)
     if (this.cipherNotice()) this.refreshCatalogQuietly();
@@ -444,24 +472,38 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     const catalog = this.catalog();
     if (catalog === null) return; // the form is generated from the server's catalog: no catalog, no form
     const title = this.translate.instant(channel ? 'channels.form.editTitle' : 'channels.form.createTitle');
-    const ref = this.modal.create<ChannelFormComponent, ChannelFormData, ClusterChannel | null>({
+    const cluster = this.clusterId();
+    const ref =this.modal.create<ChannelFormComponent, ChannelFormData, ClusterChannel | null>({
       nzTitle: title,
       nzContent: ChannelFormComponent,
-      nzData: { clusterId: this.clusterId(), channel, catalog, onCipherMissing: () => this.cipherMissing.set(true) },
+      nzData: {
+        clusterId: this.clusterId(),
+        channel,
+        catalog,
+        onCipherMissing: () => this.cipherMissing.set(true),
+        onSaveUnknown: () => this.markSaveUnknown(cluster),
+      },
       nzFooter: null,
       nzMaskClosable: false,
       // QA-8: Esc, the close button and the dialog's own Cancel go through nzOnCancel; while a save is in flight the
-      // dialog stays (closing it would hide a channel that is still being created). `undefined` closes as before;
-      // `true` would close with a truthy result that the page reads as a saved channel.
-      nzOnCancel: (form: ChannelFormComponent) => (form.saving() ? false : undefined),
+      // dialog stays (closing it would hide a channel that is still being created) ... until it has waited too long
+      // (QA3-7: a request that hangs must not trap the user), when closing is allowed and the page says the result is
+      // unknown. `undefined` closes as before; `true` would close with a truthy result that the page reads as a saved channel.
+      nzOnCancel: (form: ChannelFormComponent) => (form.mayClose() ? undefined : false),
       nzWidth: 640,
     });
     labelDialog(ref, title);
-    const cluster = this.clusterId();
     ref.afterClose.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((saved) => {
       // a channel saved for another cluster than the one the page shows now is not this list's
       if (saved && cluster === this.clusterId()) this.onSaved(saved, channel === null);
     });
+  }
+
+  /** The dialog of `cluster` was left while its save had no answer (QA3-7): ask for a Refresh, unless the page moved on. */
+  private markSaveUnknown(cluster: string): void {
+    if (cluster !== this.clusterId()) return;
+    this.saveUnknown.set(true);
+    this.statusText.set(this.translate.instant('channels.saveUnknown.title'));
   }
 
   private onSaved(saved: ClusterChannel, created: boolean): void {
@@ -491,7 +533,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
 
   confirmDelete(channel: ClusterChannel): void {
     if (!this.canModify(channel)) return;
-    this.modal.confirm({
+    const ref = this.modal.confirm({
       nzTitle: this.translate.instant('channels.delete.title'),
       // a string content is rendered as HTML: the name is user text
       // <bdi>: a right-to-left override in the name must not reorder the rest of the question
@@ -501,8 +543,11 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
       nzOkText: this.translate.instant('common.delete'),
       nzOkDanger: true,
       nzCancelText: this.translate.instant('common.cancel'),
+      // QA3-6: the focus starts on the safe answer (Cancel), not on the close button, and the dialog has a name and a description
+      nzAutofocus: 'cancel',
       nzOnOk: () => this.doDelete(channel),
     });
+    labelConfirmDialog(ref);
   }
 
   private doDelete(channel: ClusterChannel): void {
@@ -571,7 +616,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
       // a string title AND a string content are rendered as HTML (seen in the browser) and both the label and the kind
       // id are the server's text (QA-4, QA-5): shown as plain text first, then escaped like the name in the delete body
       const service = escapeHtml(plainServerText(kind?.label ?? channel.kind, 64));
-      this.modal.confirm({
+      const ref = this.modal.confirm({
         nzTitle:
           kind === null
             ? this.translate.instant('channels.test.unknownTitle')
@@ -582,8 +627,11 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
             : this.translate.instant('channels.test.incidentBody', { service }),
         nzOkText: this.translate.instant('channels.test.send'),
         nzCancelText: this.translate.instant('common.cancel'),
+        // QA3-6: this is the one safety question of the page: the focus starts on Cancel, the dialog has a name and a description
+        nzAutofocus: 'cancel',
         nzOnOk: () => this.runTest(channel),
       });
+      labelConfirmDialog(ref);
       return;
     }
     this.runTest(channel);

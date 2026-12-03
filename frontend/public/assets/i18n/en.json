@@ -1029,6 +1029,10 @@
     "saved": "Channel saved",
     "deleted": "Channel deleted",
     "refresh": "Refresh",
+    "saveUnknown": {
+      "title": "The result of the save is unknown",
+      "body": "The dialog was closed while the server had not answered, so this page cannot tell whether the channel was saved. Refresh the list to see what the server holds."
+    },
     "catalog": {
       "failed": "The kinds of channel this server supports could not be loaded, so channels cannot be added or edited. The list below is still shown."
     },
@@ -1104,7 +1108,10 @@
       "maxAttempts": "Attempts per message",
       "backoff": "Seconds between attempts",
       "create": "Create channel",
-      "save": "Save changes"
+      "save": "Save changes",
+      "saving": "Saving...",
+      "stalled": "The server has not answered yet. You can wait, or close this dialog: whether the channel is saved is then unknown, and you should refresh the list afterwards.",
+      "closeAnyway": "Close without waiting"
     },
     "field": {
       "url": "Webhook URL",

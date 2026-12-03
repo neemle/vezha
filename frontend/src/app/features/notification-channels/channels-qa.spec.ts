@@ -479,9 +479,10 @@ describe('NotificationChannelsComponent: QA attacks (VEZHA-208 S7c-2)', () => {
       await boot([slack]);
       component.openCreate();
       const cancel = createConfig().nzOnCancel;
-      expect(cancel({ saving: () => true })).toBe(false);
+      // (S7c-4: the question is `mayClose()`, which is false while saving and true again after the stall, QA3-7)
+      expect(cancel({ saving: () => true, stalled: () => false, mayClose: () => false })).toBe(false);
       // `undefined` closes with no result; `true` would close with a truthy result that onSaved reads as a channel
-      expect(cancel({ saving: () => false })).toBeUndefined();
+      expect(cancel({ saving: () => false, stalled: () => false, mayClose: () => true })).toBeUndefined();
     });
   });
 
