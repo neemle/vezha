@@ -414,6 +414,13 @@ printf 'al vnc::rdp::\nalpha vnc::rdp_host::\n' >"$tmp/p-sets.txt"
 printf 'agent-windows-al 3\nagent-windows-alpha 3\n' >"$tmp/p-floor.txt"
 winlog "$tmp/w.log" 3 3 0
 wrun "windows set: a set named like the start of another set reads only its own entries (the tests of the other are outside)" 1 "outside the allow-list" al "$tmp/w.log" "$tmp/p-floor.txt" "$tmp/p-sets.txt"
+# (run8-ci-r1-qa) a full-name entry whose one test is ignored has no passing test either
+{
+  for i in 1 2 3 4 5; do echo "test adapters::declarative::log_tests::t$i ... ok"; done
+  echo "test adapters::commands::tests::one_exact_test_name ... ignored"
+  echo "test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.42s"
+} >"$tmp/w.log"
+wrun "windows set: a full-name entry whose test is ignored has no passing test" 1 "one_exact_test_name" beta "$tmp/w.log"
 # the set with one full test name
 {
   for i in 1 2 3 4; do echo "test adapters::declarative::log_tests::t$i ... ok"; done
