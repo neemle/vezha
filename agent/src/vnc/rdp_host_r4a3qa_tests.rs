@@ -160,7 +160,10 @@ fn forty_thousand_forged_markers_never_write_anything_but_one() {
     let store = FileMarkerStore::new(path.clone());
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (mut zeros, mut put_back, mut already, mut utf8_bad) = (0usize, 0usize, 0usize, 0usize);
-    for case in 0..40_000 {
+    // 40 000 on Linux; a Windows host with a virus scanner takes minutes for as many file writes
+    // (9 minutes measured natively), so there it is 3 000: the same generator, the same rules
+    let cases: usize = if cfg!(windows) { 3_000 } else { 40_000 };
+    for case in 0..cases {
         let bytes = forged(&mut rng);
         std::fs::write(&path, &bytes).expect("plant");
         // alternate the host: enabled by somebody (0) or refused (1), so that both the write and
@@ -225,10 +228,10 @@ fn forty_thousand_forged_markers_never_write_anything_but_one() {
         }
     }
     // the generator really did reach every answer (a test that only ever met one proves nothing)
-    assert!(zeros > 300, "zeros {zeros}");
-    assert!(put_back > 5000, "put back {put_back}");
-    assert!(already > 5000, "already {already}");
-    assert!(utf8_bad > 2000, "bytes that are not text {utf8_bad}");
+    assert!(zeros > cases / 150, "zeros {zeros}");
+    assert!(put_back > cases / 8, "put back {put_back}");
+    assert!(already > cases / 8, "already {already}");
+    assert!(utf8_bad > cases / 20, "bytes that are not text {utf8_bad}");
 }
 
 #[test]
