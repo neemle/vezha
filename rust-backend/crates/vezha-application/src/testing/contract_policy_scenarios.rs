@@ -3,7 +3,7 @@
 
 use uuid::Uuid;
 use vezha_domain::notification_policy::{
-    AlertState, Decision, Event, GroupState, NEVER, PolicySet, PolicyState, Recorded, Secs,
+    AlertState, Decision, Event, GroupState, NEVER, Notice, PolicySet, PolicyState, Recorded, Secs,
     Severity, alert_wakeup, evaluate_owned, notice_identity,
 };
 
@@ -352,8 +352,13 @@ pub(super) async fn a_saved_policy_invalidates_a_slice_and_asks_for_a_full_tick(
         .await
         .unwrap();
     assert_eq!(saved, SaveOutcome::Saved { version: 1 });
+    a_decision_made_before_the_save_cannot_commit(repo, cluster, read.version).await;
+    the_full_tick_moves_a_day_away(repo, cluster).await;
+}
+
+async fn a_decision_made_before_the_save_cannot_commit(repo: Repo<'_>, cluster: Uuid, read: i64) {
     let stale = repo
-        .commit(cluster, StateChange::empty(read.version, T0 + 11))
+        .commit(cluster, StateChange::empty(read, T0 + 11))
         .await
         .unwrap();
     assert_eq!(
@@ -361,14 +366,8 @@ pub(super) async fn a_saved_policy_invalidates_a_slice_and_asks_for_a_full_tick(
         CommitOutcome::Conflict,
         "a decision made under the old policy cannot be committed"
     );
-    assert!(
-        repo.due_clusters(T0 + 10, 100)
-            .await
-            .unwrap()
-            .contains(&cluster),
-        "the full tick is due at once"
-    );
-    the_full_tick_moves_a_day_away(repo, cluster).await;
+    let due = repo.due_clusters(T0 + 10, 100).await.unwrap();
+    assert!(due.contains(&cluster), "the full tick is due at once");
 }
 
 async fn the_full_tick_moves_a_day_away(repo: Repo<'_>, cluster: Uuid) {
@@ -388,11 +387,7 @@ async fn the_full_tick_moves_a_day_away(repo: Repo<'_>, cluster: Uuid) {
     assert!(!early.full, "and not a second before");
 }
 
-pub(super) async fn the_outbox_is_written_with_the_state_and_marked_sent(
-    repo: Repo<'_>,
-    fixture: Fixture<'_>,
-) {
-    let cluster = fixture.cluster().await;
+fn a_change_of_three_notices(cluster: Uuid) -> (StateChange, Vec<Notice>) {
     let mut change = StateChange::empty(0, T0);
     let mut notices = Vec::new();
     for step in 0..3 {
@@ -405,6 +400,15 @@ pub(super) async fn the_outbox_is_written_with_the_state_and_marked_sent(
         });
         notices.push(notice);
     }
+    (change, notices)
+}
+
+pub(super) async fn the_outbox_is_written_with_the_state_and_marked_sent(
+    repo: Repo<'_>,
+    fixture: Fixture<'_>,
+) {
+    let cluster = fixture.cluster().await;
+    let (change, notices) = a_change_of_three_notices(cluster);
     committed(repo, cluster, change).await;
     let pending = repo.pending_outbox(cluster, 10).await.unwrap();
     assert_eq!(
@@ -627,6 +631,10 @@ pub(super) async fn retention_removes_old_log_and_sent_notices_only(
         (0, 0),
         "another cluster's rows are not ours"
     );
+    retention_stops_at_the_limit_and_at_a_notice_that_waits(repo, cluster).await;
+}
+
+async fn retention_stops_at_the_limit_and_at_a_notice_that_waits(repo: Repo<'_>, cluster: Uuid) {
     let first = repo.prune(cluster, T0 + 20, T0 + 15, 1).await.unwrap();
     let held = "the limit holds, oldest first; the notices were sent AT the bound, not before it";
     assert_eq!((first.decisions, first.outbox), (1, 0), "{held}");
