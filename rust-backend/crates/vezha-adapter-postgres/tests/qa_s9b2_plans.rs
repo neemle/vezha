@@ -203,6 +203,11 @@ async fn no_statement_of_the_store_scans_the_rows_the_outbox_or_the_log_sequenti
     let _ = NEEDS_DATABASE;
     let (db, _fixture, cluster) = world().await;
     seed_big(&db, cluster).await;
+    let size = "SELECT pg_size_pretty(pg_database_size(current_database())) AS text";
+    eprintln!(
+        "DATABASE SIZE with 450 000 rows and 50 000 clusters: {}",
+        text_of(&db, size).await
+    );
     let mut scanned = audit(&db, cluster).await;
     let control_row = ("control", "notification_policy_rows");
     let shown = "the instrument sees a scan it is shown";
