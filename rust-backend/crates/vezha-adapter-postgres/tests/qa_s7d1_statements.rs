@@ -93,7 +93,9 @@ fn the_page_of_the_whole_cluster_has_the_cluster_as_a_range_and_the_order_of_the
             "{cursor:?}: {sql}"
         );
         assert!(!sql.contains("cluster_id = $"), "{cursor:?}: {sql}");
-        assert!(!sql.contains("channel_id"), "{cursor:?}: {sql}");
+        // (the select list names the column; the condition and the order do not)
+        let condition = &sql[sql.find(" WHERE ").expect("a WHERE")..];
+        assert!(!condition.contains("channel_id"), "{cursor:?}: {sql}");
     }
 }
 
