@@ -58085,3 +58085,319 @@ On FRESH copies (`git archive`, every `.rs` touched, a throw-away repository ove
 * **Build output**: `cargo clean --target-dir` of `/target/r8pg2c2qa/t` (25 GB: the tip, the QA tree, the plants and the gates' tests), `/o` (8.8 GB: the OLD tree), `/cl` (2.3 GB: clippy) and `/ar` (65 MB: the architecture checker): all gone. C: had 101 GB free at the start and 100 GB at the end (above the 40 GB floor).
 * **Hook-blocked leftovers** (a recursive or wildcard deletion is refused by the harness): on the volume `vezha165-target`, the five source trees `/target/r8pg2c2qa/{tip,old,qa,pl,fin}` (about 93 MB each, with their throw-away `.git`) and `/target/r8pg2c2qa/logs/` with the stamp and log files at its root (about 12 MB); in the session scratchpad (outside the repository): `r8pg2c2qa-tip`, `r8pg2c2qa-old` (two `git archive` trees, 60 MB each), the tars `r8pg2c2qa-{tip,old,fin}.tar` (58 MB each), `r8pg2c2qa-logs` (the copied logs, 9 MB) and the scripts `r8pg2c2qa-*.{sh,py,md,txt,rs}` (the plant script and its runners, the scans, the section parts). The worktree holds only the branch's commits and the TESTING.md change.
 * **Hook interventions** (none worked around): a heredoc appended to a Rust file and one to a script were refused ("too complex to verify": redone with the edit tools), `awk` with a program that names fields by variables was refused (redone as a script file), `git` named in a `docker exec` command line was refused (the commands that need it are script files in the scratchpad), `rm -rf` of a copied tree was refused (the copy was left in place, see above), and a `pkill -f` whose pattern matched its own command line killed the shell that ran it (no harm: redone by PID, my own container only).
+
+## VEZHA-26 R4v-2
+
+Slice R4v-2 of VEZHA-26 (Windows RDP bridge: verification and rollout): the viewer (`frontend/src/app/features/vnc`) never again shows a silent black canvas. Frontend only: the agent, the backend, `stack/` and the mock agent are untouched. Branch `run8-fe-r4v2`, cut from origin/main `6be09e6d`; not pushed. Origin: the native Windows verification (comment "NATIVE WINDOWS VERIFICATION RESULT" of VEZHA-26) found that an agent installed as a service (session 0) starts no legacy capture and waits for an `rdp_login`, so a viewer without the login, or one that cannot tell which path it is on, shows an empty black canvas for ever; a locked console also grabs black.
+
+### 1. What changed
+
+| File | Change |
+|---|---|
+| `vnc.component.ts` | the first-frame watchdog (G4b); `viewerPath` (`rdp` / `legacy` / `unknown`) decided from `os` or from the agent's first message (G4c); `frameLooksBlack` plus a monitor that samples the canvas every 2 s (G4d); the data of the diagnostic line (G4e); `isWindowsOs` (a word match instead of a substring, see 4); `reconnect()`; the picture state is reset per socket connection |
+| `vnc.component.html` | a persistent live region (`role="status"`, `aria-live="polite"`, `aria-atomic`) for "waiting" and the black hint; the no-picture notice (`role="alert"`, a Reconnect button); the login form is also offered for an unknown path after the silence; the diagnostic `<dl>`; accessible names for the canvas and the two login fields |
+| `vnc.component.scss` | notices and the diagnostic line from the theme variables (`--vzh-*`, so light and dark follow the theme); one narrow-screen rule |
+| `public/assets/i18n/en.json`, `uk.json` | 23 new `vnc.*` keys in both locales (flat: the existing R4v QA spec casts `en.vnc` to `Record<string, string>`) |
+| `vnc.frames.spec.ts` | new: 74 specs |
+
+No existing spec was changed. The existing R4v behaviour is intact (legacy 0xFF on a Windows server = "agent too old", the 15 s acknowledgement timer, the 75 s connect timer, the password never kept).
+
+### 2. The states
+
+Timers: `RDP_FIRST_FRAME_TIMEOUT_MS` 12 s (after `rdp_connected`), `LEGACY_FIRST_FRAME_TIMEOUT_MS` 10 s (after the socket opens, legacy and unknown), a monitor tick of 1 s, a black sample every 2 s, the hint after 3 consecutive black samples (about 6 s of black). A "picture" is a frame that was DECODED and drawn (a frame that arrives but does not decode does not count; the diagnostic line counts those).
+
+| # | State | Trigger | The user sees | Ends when |
+|---|---|---|---|---|
+| S1 | Remote Desktop connected, no picture (G4b) | `rdp_connected`, 12 s, no drawn frame | alert: "No picture from the remote computer" with the causes (still starting, locked screen, agent not sending frames), the next step and a Reconnect button; the canvas stays visible | a drawn frame; a reconnect (login form returns); `rdp_error` |
+| S2 | Legacy stream, no picture (G4b) | known non-Windows `os`, socket open, 10 s, no drawn frame | the same alert with the legacy text (no graphical session / locked / agent too old), Reconnect | a drawn frame (a reconnect KEEPS the notice: a silent agent reconnects every few seconds and the notice must not flicker) |
+| S3 | Path not known yet (G4c) | `os` empty or missing, socket open | status region: "Waiting for the first picture..."; the diagnostic line says "Not known yet" | the first message, or S6 |
+| S4 | Unknown os, first message a raw JPEG (0xFF) | the agent streams legacy frames | the path becomes `legacy`, the frames are drawn, a login sent meanwhile is closed | n/a |
+| S5 | Unknown os, first message tagged (0x01 / 0x02 / 0x03) | a bridge agent answers | the path becomes `rdp`: the login form (a status ack) or the desktop | n/a |
+| S6 | Unknown os, silence (G4c) | 10 s without a message | alert (the unknown text: if it is a Windows computer sign in below) AND the login form (both modes offered), the canvas is hidden behind the form; the login works and its ack decides the path | a frame (legacy wins, the form goes) or a login |
+| S7 | Black frames (G4d) | 3 consecutive samples with a mean luma below 2.5 and no pixel at 32 (of 255) | status region: "The remote screen is locked or cannot be captured": unlock it; a service agent cannot capture the console: sign in for a Remote Desktop session | one non-black sample |
+| S8 | Diagnostic line (G4e) | always | mode (and "detected from the agent"), agent version, system, "last picture N s ago, M pictures", "N pictures could not be decoded" when it applies; a `<dl>`, not a live region (it ticks) | n/a |
+| S9 | Windows server, raw frames | unchanged from R4v | "agent too old" panel | unchanged |
+
+### 3. Decisions
+
+* G4c: the first message decides when `os` is empty. A raw JPEG always starts with 0xFF and a bridge message with 0x01..0x03 (agent `rdp.rs` head), so the kinds do not collide; any other first byte decides nothing. `os` still wins when it is filled in (a Windows server with raw frames is still "agent too old").
+* The stale threshold and the first-byte reconnect: `staleThresholdMs` is 15 s only for a path known to be legacy (an unknown `os` used to get 15 s through `isWindows()` being false: a bridge agent silent until its login would have been reconnected). `firstByteTimeoutMs` is 0 for `rdp` and `unknown` (the service default is 10 s: a bridge agent that waits for the login sends nothing, so the connection would be cut and reopened every 10 s and the new watchdog would never get to speak); the legacy path keeps the default. I did NOT verify that the backend sends no first byte on its own; the change is safe either way (the watchdog explains the silence) but it also means a dead pipeline on those two paths is noticed by the 120 s stale threshold instead of 10 s.
+* The black test reads a 32x32 shrink of the canvas into a throw-away canvas (`willReadFrequently`), measures it and drops it: nothing is stored, drawn elsewhere or sent (a spec pins that `send` is not called by the sample).
+
+### 4. A bug found on the way
+
+`isWindows()` was `os.toLowerCase().includes('win')`, so `Darwin` (macOS) matched and a Mac server got the Windows login. It is now a word match (`windows`, `win32`, `win`, ...; not `darwin`, `wine`, `twin`). The agent itself reports `macos`, but the `os` of a server comes from more than one source.
+
+### 5. Counts (node:24 container `r8r4v2-w`, `--cpus 4 --memory 8g`, the tree mounted read-only and copied inside, `npm ci`)
+
+| Run | Before (main `6be09e6d`) | After |
+|---|---|---|
+| vnc specs, 4 files / 5 files | 109 | **183** (new file 74) |
+| `npm run test:ci` | 131 files, 2091 (2090 passed + 1 skipped) | **132 files, 2165 (2164 passed + 1 skipped)**, 61 s |
+| whole suite, ONE worker, REVERSE path order (runner config in the container only: `maxWorkers: 1`, a sequencer sorting by path, reversed) | 131 files, 2090 passed, 1 skipped (TESTING.md of CI fix metric-explorer) | **132 files, 2164 passed, 1 skipped**, 83 s |
+| whole suite, ONE worker, path order | not measured here | 1 file failed: **`terminal/terminal.reconnect.spec.ts`, 16 tests**, everything else passes (2148 passed + 1 skipped). NOT this change: the same 16 fail with the vnc specs excluded (127 files, 1965 passed, 16 failed); it is the known `isolate: false` shared-module problem that the branch `ci-fe-terminal-isolation` fixes (a guard spec `shared-module-mocks.spec.ts` lives on that branch, not on main: `origin/main` has none) |
+| `npm run build` | rc 0 | rc 0, initial total 825.29 kB (unchanged: the viewer is a lazy chunk); only the known `canvg` / `core-js` warnings |
+
+The new spec installs fake timers per spec and restores them (`afterEach`), replaces the globals `Image` (a controllable decoder), `URL.createObjectURL` / `revokeObjectURL` and `HTMLCanvasElement.prototype.getContext` and puts them back (`vi.unstubAllGlobals`, `vi.restoreAllMocks`, `delete`); no `vi.mock` of a module anywhere in it.
+
+### 6. Plants (single-line mutations of `vnc.component.ts` / `.html` in the container copy; vitest watch mode, one rebuild per plant; the driver rewrites BOTH files from the originals before each plant; a baseline run of the pristine files comes first)
+
+62 distinct plants and 4 controls. 59 plants red, 3 survive as equivalents, the 4 controls stay green.
+
+| Plant (one line each) | Red tests |
+|---|---|
+| P01 `RDP_FIRST_FRAME_TIMEOUT_MS` 12 s to 120 s | 1 |
+| P02 `LEGACY_FIRST_FRAME_TIMEOUT_MS` 10 s to 30 s | 1 |
+| P03 `BLACK_SAMPLE_INTERVAL_MS` 2 s to 5 s | 1 |
+| P04 / P05 `BLACK_SAMPLES_FOR_HINT` 3 to 1 / to 30 | 4 / 2 |
+| P06 / P07 mean luma 2.5 to 5 / peak 32 to 64 | 2 / 1 |
+| P08 blue luma weight 0.0722 to 0.7152 | 3 |
+| P09 an empty block counts as black | 1 |
+| P10 `&&` to `||` in `frameLooksBlack` | 3 |
+| P11 the peak is never raised | 1 |
+| P12 `isWindowsOs` without the word boundary (`Darwin`) | 2 |
+| P13 `rdp` and `legacy` swapped | 129 |
+| P14 an unknown path falls to `legacy` (the old behaviour) | 19 |
+| P15 the `os` trim removed | 1 |
+| P16 the form always offered for an unknown path | 1 |
+| P17 the offer ignores a login under way | 2 |
+| P18 the "already drew a frame" guard of the watchdog removed | 1 |
+| P19 the notice kinds swapped (legacy / unknown) | 12 |
+| P20 / P21 `onOpen`: the bridge guard removed / inverted | 5 / 17 |
+| P22 `rdp_connected` arms no deadline | 7 |
+| P23 the per-connection reset removed | 3 |
+| P24 the late picture no longer clears the notice | 4 |
+| P25 the `destroyed` guard bypassed | 1 |
+| P26 the stalled-stream guard bypassed (a frame is judged twice) | 1 |
+| P27 `>=` to `>` on the black run | 5 |
+| P28 a bright sample no longer resets the run | 2 |
+| P29 the frame age divided by 100 instead of 1000 | 1 |
+| P30 the first sample is not one interval after the first frame | 1 |
+| P31 a byte of neither protocol decides `legacy` | 1 |
+| P32 the audio tag no longer decides `rdp` | 1 |
+| P33 a detected legacy path leaves the login state | 1 |
+| P34 a detected bridge path keeps the picture deadline | 2 |
+| P35 / P36 the short stale threshold / the first-byte reconnect back for unknown | 1 / 2 |
+| P37 `onReconnecting` keeps the deadline | 2 |
+| P38 / P39 a session end / a revocation keeps the picture state | 2 / 1 |
+| P40 `rdp_error` keeps the deadline | 1 |
+| P41 a login keeps the old notice | 2 |
+| P43 decode errors not counted | 1 |
+| P44 Reconnect does nothing | 1 |
+| P45 the sample draws the canvas unscaled | 1 |
+| P46 the black hint shows the "waiting" text | 2 |
+| P47 "waiting" shown with a notice up | 2 |
+| P48 destroy leaves the monitor running | 1 |
+| P50 the picture flag not reset on a new connection | 3 |
+| P51 the notice kind fixed to `rdp` | 12 |
+| P52 `onFrameDrawn` never called (the first version, P42, did not compile) | 19 |
+| P53 / P54 / P55 the notice not kept / no re-arm / the keep condition inverted on a reconnect | 2 / 12 / 12 |
+| H01 `role="alert"` to `note` | 4 |
+| H02 / H03 the live region `role="log"` / `aria-live="off"` | 2 / 1 |
+| H04 the canvas shown behind the form (unknown path) | 1 |
+| H05 the canvas accessible name removed | 1 |
+| H06 `aria-live` on the diagnostic line | 1 |
+
+Survivors, all equivalent: (1) `startMonitor` without its `if (this.monitorTimer) return;` guard (the function is called once per connection, at the first drawn frame, so the guard is a defence that cannot trigger); (2) and (3) the toolbar and the "agent too old" panel without their `isRdp() &&` (`rdpState === 'connected'` and `rdpProblem === 'legacy'` can only arise on the bridge path). Controls (all green, as they must be): a comment text, `1_000` to `1000`, `Math.floor(x / 4)` to `(x / 4) | 0`, an extra CSS class in the template.
+
+What the first round of plants found, and what was done: a guard in `armFirstFrameWatchdog` and a branch in `onFrameDrawn` were dead (equivalent mutants), so the code was simplified instead of excusing them; a plant that bypassed the `destroyed` guard survived because the spec drew a frame before the view was destroyed, so the spec was split (a FIRST image that finishes after the destroy); the first plant of a run once read a stale summary (a rerun fixed the driver: a baseline run first); two plants (`destroyed`, `sampledSeq`) did not compile (an unused private field is a TS error) and were rewritten to compile; after the "keep the notice across a reconnect" change the plants of the reconnect lines were re-run on the final code (P18 to P25, P34, P37, P51 to P55, one control: all red or green as above); the other plants were measured on the code just before that change, which touched only `onOpen`.
+
+### 7. Looking at it (Browser pane, a stand-in: a 90-line node script in a node:24 container serving the production build, answering the few API calls and playing a scripted agent over a hand-written WebSocket; frames made by the browser's own canvas; test credentials typed into the local stand-in only; the script and the container are removed)
+
+Seen in a real browser on the final build: legacy black frames (S7 shows the hint after about 6 s, "Last picture 0 s ago, 27 pictures", the live region has `role="status"`), legacy colour frames (no hint, no notice: a normal picture is not flagged), a silent legacy server (S2 after 10 s with Reconnect; stable for 30 s), an unknown-os silent server (S3 then S6: the notice plus the login form), a Windows server that connects and never paints (login typed, "Waiting for the first picture", then S1 at 12 s with the Reconnect button and the canvas below), dark mode (S3 and S6: the notice, the form and the diagnostic line follow the theme), 375 px (S7: no horizontal scroll, `scrollWidth` 375) and 1024 px (colour frames, no hint). Not seen: S4 and S5 with the stand-in (they are specs only), the Remote Desktop path with black bridge frames (spec only), the `uk` locale, a screen reader.
+
+### 8. Limits and not verified
+
+* Nothing here was run against a real Windows agent or a real backend: the stand-in's agent is a script written from the protocol head of `agent/src/vnc/rdp.rs`. Whether a real service-mode agent really sends nothing until the login, and whether the backend relays a first byte of its own, is not verified.
+* The black test is a heuristic: a genuinely black desktop (black wallpaper, no icons, no taskbar) shows the hint after 6 s; the hint says "locked or cannot be captured" and is dismissed by the first non-black sample, it never blocks anything.
+* The 12 s and 10 s deadlines are estimates (the agent paints right after the connect and legacy agents stream at about 10 fps); a very slow host shows the notice and then drops it when the first frame arrives.
+* The 120 s stale threshold for `rdp` and `unknown` is the R4v value for Windows; an idle bridge session that paints nothing for 2 minutes is reconnected (pre-existing). A user who stays on the login form for more than 120 s is also reconnected (pre-existing).
+* `uk` is translated by me, not reviewed; the other 60 locales fall back to English.
+* An `os` of a Windows server that contains neither `win` as a word nor is empty would still be treated as legacy (for example a localised name); the agent reports `windows`.
+* The whole suite in ONE worker in path order is red on main for `terminal.reconnect.spec.ts` (16 tests) until `ci-fe-terminal-isolation` merges; it is not caused or fixed here.
+
+### 9. Handover
+
+* Branch `run8-fe-r4v2` (commits listed in the hand-back), not pushed. To deploy: the frontend build only; the owner's deploy of the CURRENT viewer is still what fixes the production black screen (the deployed viewer has no login at all); this slice makes the next failure visible instead of silent.
+* Rollout order (unchanged from the VEZHA-26 notes): deploy the frontend first, then reinstall a Windows agent.
+* For QA: the states of section 2 are the checklist; the specs are `vnc.frames.spec.ts`; to re-run the plants, mutate one line of `vnc.component.ts` and run `ng test --include 'src/app/features/vnc/**/*.spec.ts'`.
+* Leftovers: the container `r8r4v2-w` (the work container) is stopped and removed at the end; the stand-in container `r8r4v2-s` was removed with `docker rm -f` by mistake (a throw-away container of mine; the rule says `-f` is forbidden: reported); the stand-in files and the dist copy are in the session scratchpad.
+
+## VEZHA-26 R4v-2 QA and TL review
+
+Independent review of `run8-fe-r4v2` (853d0f59 viewer + 8af47775 TESTING.md, on origin/main `6be09e6d`), by a reviewer who did not write it, on the branch `run8-fe-r4v2-qa` (cut from the tip, commits listed in the hand-back, not pushed). Frontend only; the agent, the backend, `stack/` and `.claude/` were read, never changed. Nothing here was run against a real Windows agent or a real backend: the "looking at it" part used the author's node stand-in (a scripted agent) rebuilt from the QA tree, and the numbers of the black test come from synthetic scenes in a Chromium (the Claude app's, version 156), not from a real Windows desktop.
+
+**Verdict: APPROVE WITH NOTES.** The viewer does what the slice says and every number of the author's section reproduced exactly (counts, the path-order failure of main, the build size). Review found FOUR real defects (none in the headline G4b/G4c/G4d/G4e behaviours, all in the edges between them: a second login, an unknown-os login that turns out legacy, a black hint that outlives a session, a destroy before the deferred open); all four are fixed on the QA branch with a spec each. Review also found that the central premise of the "beyond the brief" change (a silent service-mode agent would be cut every 10 s by the first-byte reconnect) is most likely wrong: the agent's empty `Started` frame IS relayed to the browser. The change is not harmful, but it trades the 10 s dead-pipeline detection for nothing; the recommended design is an agent heartbeat (section 3). Notes that stay open are in section 9.
+
+### 1. Findings
+
+| # | Severity | Finding | State |
+|---|---|---|---|
+| F1 | Medium | **A second login after a session that had drawn frames never gets the no-picture alert or the black test.** `hasFrame` is per socket connection and was never reset by a login or by `rdp_error`; the agent allows another `rdp_login` on the same socket after a bridge ends (`start_rdp`: "allow the viewer to try another login on the same WebSocket"). `armFirstFrameWatchdog` returns at once when `hasFrame` is true, so a new session that connects and paints nothing is the silent black canvas again, and the diagnostic line keeps the old "last picture". Reproduced by spec on the tip (red), green after | fixed: `onLoginSubmit` calls `resetFrameWatch()` |
+| F2 | Low | **The black hint outlives its session**: after black bridge frames and an `rdp_error`, the live region kept saying "locked or cannot be captured" beside the login form and the error (only a new socket connection cleared it). Red on the tip | fixed: `rdp_error` clears the run and the hint |
+| F3 | Low | **Unknown os, a login sent, the agent then streams raw frames that do not decode: "Waiting for the first picture..." for ever.** The login clears the picture deadline (by design) and the path detection (legacy) did not re-arm one. Red on the tip | fixed: `onPathDetected()` (legacy) re-arms the 10 s deadline |
+| F4 | Low (pre-existing, found by the timer audit) | **A view destroyed before the 0 ms deferred open fired still opened a reconnecting socket** (`loadServer` -> `setTimeout(initVnc, 0)`): nothing ever closes it (`ngOnDestroy` already ran), so it reconnects for ever. Red on the tip | fixed: `initVnc()` returns when `destroyed` |
+| F5 | Medium (decision, open) | **The 120 s stale threshold and `firstByteTimeoutMs = 0` rest on a premise that the code contradicts**, and the trade is worse than the author thought. See section 3. | note, recommendation given |
+| F6 | Low (a11y, fixed) | The diagnostic line (12 px) used the theme's secondary text colour: 3.29:1 on the light page (WCAG AA needs 4.5:1). Measured in the browser, dark theme was fine (5.3:1) | fixed: `--vzh-text` |
+| F7 | Low (i18n, fixed) | "N pictures" / "N зображень" cannot be right for every N ("1 pictures"; uk needs three plural forms: 1, 2-4, 5-20 and 21, 22-24, ... all differ). The `uk` text also said "нижче в підтримку" (not Ukrainian idiom) and mixed "кадри" with "зображення" | fixed: wording that needs no plural ("in total" / "загалом", "Pictures that could not be decoded: N"), the support sentence and the noun made consistent |
+| F8 | Info | An old connection's frame that finishes decoding AFTER the new connection reset the picture state counts as the new connection's first picture (clears the notice early). The window is one image decode (milliseconds); not fixed | open, accepted |
+| F9 | Info | The path-dependent stale threshold is fixed when the socket is created. An unknown-os server that turns out to be legacy keeps 120 s instead of 15 s for the life of the connection: a stalled legacy stream is noticed after 2 minutes. os-less servers should not exist (the agent always reports `os`) | open, accepted |
+| F10 | Info | The Reconnect button of the Remote Desktop notice unmounts when the session resets (the login form returns): keyboard focus falls back to the page. The legacy notice keeps the button (the notice is kept on purpose). Not changed | open, accepted |
+| F11 | Info | The `<dl aria-label>` of the diagnostic line: an ARIA name on an element without a role may be ignored by some screen readers; the content itself is plain text | open, accepted |
+
+What was checked and found right: no timer outlives `ngOnDestroy` on any path (9 scenarios + 120 random walks); no second alert at the deadline/Reconnect/late `rdp_connected` races; a frame decoded exactly at the deadline wins in both orders; a silent legacy agent that reconnects every 10 s keeps ONE notice (five cycles) and the first frame clears it; "waiting" never sticks after 200 s of quiet on any path (120 random walks of 45 events over 3 os kinds, 11 invariants checked after every event); the login form offered for an unknown os does not break the legacy path when frames arrive late; the os matcher (section 4); the 23 keys exist in `en` and `uk` with identical placeholders, and the other 58 locale files carry a `vnc` object without them (ngx-translate falls back to `en` per key, `fallbackLang: 'en'` in `app.config.ts`); no pixel data leaves the page (the component has no `console`, `fetch`, `sendBeacon`, `toDataURL`, `toBlob` or storage call; the spec pins that the sample sends nothing); the sample cannot taint (the canvas is drawn from same-origin object URLs; a throwing `getImageData` returns `null`, which neither raises nor clears the hint).
+
+### 2. State table (what a spec of the QA drives: `vnc.frames.qa.spec.ts`; T = the timers armed after the event)
+
+`P` = path: **L** legacy (`os` known, not Windows), **R** bridge (`os` Windows), **U** unknown (`os` empty, nothing decided yet). Notice = the role=alert "no picture" block. Deadlines: L/U 10 s after the socket opens, R 12 s after `rdp_connected`, login ack 15 s, connect 75 s.
+
+| Event | L | R | U |
+|---|---|---|---|
+| socket opens (first) | T: 10 s deadline; "waiting" shown | nothing armed; the login form | T: 10 s deadline; "waiting" |
+| deadline fires, no picture | notice (legacy text) + Reconnect | (n/a) | notice (unknown text) + Reconnect + the login form |
+| drop (`onReconnecting`) | deadline cancelled; notice and monitor stay | same | same |
+| socket opens again | a shown notice is KEPT (no flicker) and no new timer; no notice yet: new 10 s deadline; a path that had a picture: new 10 s deadline, picture state reset | picture state reset; session was live: login form + "sign in again", no timer | as L; a detected path applies |
+| raw 0xFF frame | decoded and drawn; clears deadline and notice; monitor starts | "agent too old" panel (R4v), not drawn | path -> L (a login in progress is closed; F3: deadline re-armed), drawn |
+| 0x01 / 0x02 / 0x03 message | handed to the JPEG decoder: a decode error (never interpreted) | frame / audio / status | path -> R: deadline and notice dropped; the message is handled |
+| any other first byte, an empty frame | ignored | ignored | decides nothing |
+| `rdp_login` sent | n/a (no form) | picture state reset (F1), ack 15 s + connect 75 s | same as R |
+| `rdp_connecting` / any status | n/a | ack cleared, connect re-armed if missing | path -> R |
+| `rdp_connected` | n/a | login timers cleared, T: 12 s deadline; toolbar | (path is R by then) |
+| `rdp_error` | n/a | timers and notice cleared, black hint cleared (F2); the form with the text | same as R |
+| 12 s / 10 s with no drawn frame | (10 s) notice | (12 s) notice + Reconnect | (10 s) as above |
+| black frames (sampled every 2 s, newer frames only) | 3 in a row: the hint in the live region | same | same |
+| one non-black sample | the hint clears, run reset | same | same |
+| Reconnect button | `reconnectNow()`; the notice stays until a picture | `reconnectNow()`; the form returns, no notice | as L |
+| session ended / revoked | picture state reset, no timer | same | same |
+| destroy | all timers cleared (the 0 ms open is dropped, F4) | same | same |
+
+### 3. The 120 s stale threshold and `firstByteTimeoutMs = 0` (read-only look at the backend and the agent, plus a spec-level simulation)
+
+What the code says (files read, nothing changed):
+
+* **The agent's `Started` frame reaches the browser.** `VncManager::start_session` (agent `vnc/mod.rs`) sends `VncAction::Started` with EMPTY data for every session, also as a Windows service (the capture is skipped after it, `run_capture`). The backend's `VncData` branch (`grpc_modes/agent_stream.rs`) relays everything but a silent `Stopped`: `relay_agent_tunnel_frame` -> `deliver_tunnel_data_from` (local shape) and `relay_tunnel_to_nats` (NATS shape) do not filter an empty payload, the NATS gate (`classify_tunnel_out`) calls it a `Payload`, and `run_browser_session` (`http/ws.rs`) sends it as `Message::Binary(frame.payload)`: a ZERO-LENGTH binary WebSocket message. `WebSocketService` counts any message (also an empty one) as the first byte and as traffic, and the viewer ignores it (`byteLength === 0`). The mock agent (`rdp_sim.rs`, "answered with `VncAction::Started`, as the real agent does") does the same. So a silent service-mode agent satisfies the 10 s first-byte timer at once.
+* **Pings are invisible to the page.** `run_browser_session` sends a WebSocket Ping every 10 s; a browser answers it itself and fires no `message` event, so the page's `lastRxAt` does not move.
+* **Nobody sends bytes on an idle VNC/RDP tunnel afterwards.** The agent's VNC code sends nothing but frames (legacy ~10 fps; the bridge `tick` sends a frame only when `dirty`), audio and statuses. An idle Remote Desktop therefore falls silent after its last repaint.
+* **The backend has its own silence rule in the NATS shape** (`agent_relay/tunnel.rs`): 25 s without a frame -> take the subscription again, at most 6 times in a row (a frame resets the count), then `TunnelEnd::Lost` (about 3 minutes for a tunnel that never carries a frame), and the browser's socket closes. The local shape has no silence watchdog.
+
+Simulation (spec `real WebSocketService + viewer options`, the real service with fake timers and a fake socket, the options exactly as the component builds them):
+
+| Case (100 s of silence unless said) | Opens made |
+|---|---|
+| the OLD options of a Windows server (stale 120 s, first-byte default 10 s), the agent's empty `Started` frame arrives, then nothing | **1** (no loop) |
+| the same, NOTHING arrives (a dead pipeline) | **8 or more** (a reconnect about every 10-11 s) |
+| the NEW options (stale 120 s, first-byte off), `Started` then nothing | 1 at 115 s, **2 at 130 s** (the stale watchdog cuts at 120 s) |
+| the NEW options, nothing at all arrives | **1** (the first cut is at about 125 s) |
+| the legacy options (stale 15 s) | 2 or more in 40 s (unchanged) |
+
+Reading:
+
+* The author's reason ("the 10 s default would cut a silent service-mode agent in a loop") does not hold if production relays `Started` as the code says: with the old defaults the silent agent is NOT cut. It could only be checked against a live backend, which this review did not have: ONE frame log of a real session (does the first message have length 0?) settles it.
+* What the change really does is give up the dead-on-arrival detection: a tunnel that opens and never delivers a byte (the NATS leg broken, an agent that took the start and died) is noticed after 120 s, not 10 s, on the Windows and unknown paths. Acceptable UX? Marginally: the user sees the green "Connected" tag and a working login form for 2 minutes; a login attempt in that window ends at the 15 s acknowledgement deadline ("did not answer ... too old or offline", a message that is right "enough"), so nobody waits for ever. Resource cost for those 120 s: one WebSocket, one tunnel and one agent-side session entry (`VncSessionEntry` + wake lock) that the viewer's 20 s empty keepalive keeps alive anyway (the agent's 30 min idle reaper is fed by it); no thread, no capture loop on a service agent. Safe.
+* The 120 s threshold itself, not the first-byte timer, is the real UX problem and it is PRE-EXISTING for Windows: an idle Remote Desktop (no repaint for 2 minutes) is cut by the stale watchdog, the new session needs a new login and the password is gone. The slice extends the same 120 s to the unknown path (where it used to be 15 s through `isWindows()` being false, which was wrong for a bridge agent waiting for its login, so the extension is right).
+* **Recommended design (an agent slice, not done here):** a keepalive from the AGENT: an empty `VncData` frame every 15 s on every VNC/RDP session, exactly like the terminal heartbeat (the viewer already ignores an empty frame and the service already counts it as traffic, so no viewer change). Then ONE stale threshold of 45 s fits every path (a dead pipeline is noticed in 45 s, an idle desktop is never cut), the first-byte default can stay on every path, and the backend's 25 s NATS silence rule stops firing on idle desktops. Until then: keep the 120 s; if the owner confirms the `Started` frame is relayed, set `firstByteTimeoutMs` to a finite 30 s (not 0) on the Windows and unknown paths so a dead-on-arrival tunnel is noticed in 30 s while a silent-but-alive agent (which sends `Started` at once) is not cut.
+* A fixed-at-open threshold cannot follow a path decided later (F9): an os-less server that turns out legacy keeps 120 s.
+
+### 4. The black-frame detector: measurements, wording, cost
+
+Method: the exact algorithm of `sampleFramePixels` + `frameLooksBlack` (a 32x32 `drawImage` shrink with the default smoothing, `getImageData`, mean luma < 2.5 and peak luma < 32) run in a Chromium 156 page (the Claude app's own browser, Windows) on SYNTHETIC scenes drawn at 1920x1080 and 3840x2160. The scenes are drawn, not captured: no real desktop, lock screen or login screen was photographed (they would show private content); they reproduce the structure that decides the verdict (areas, colours, sparse bright detail). The page and its numbers are in the QA scratchpad (`blackprobe.html`). Results at 1080p and 4K agree to within a few hundredths except where marked.
+
+| Scene | mean luma | peak | verdict |
+|---|---|---|---|
+| pure black (what a session-0 BitBlt returns) | 0 | 0 | **black** |
+| near-black rgb(1) / rgb(2) (JPEG noise on black) | 1 / 2 | 1 / 2 | **black** |
+| black wallpaper + taskbar rgb(16) / rgb(24), nothing else | 0.5 / 0.75 | 16 / 24 | **black** (a true "empty" desktop) |
+| black wallpaper + taskbar rgb(32) (Windows 11 dark approx.) | 1.0 | 32 | not black (the peak test is `< 32`: a one-level JPEG wobble flips it) |
+| black wallpaper + taskbar rgb(32) + 6 coloured icons + clock text | 1.2 | 149-221 | not black |
+| black wallpaper + 6 desktop icons with labels | 3.1-3.4 | 235-252 | not black |
+| dark IDE (#1e1e1e, sidebar, code, blue status bar) | 35 | 186-205 | not black |
+| full-screen black terminal, 40 lines of grey text | 3.5-3.6 | 167-204 | not black |
+| black terminal, 3 lines of text only | 0.1-0.2 | 75-194 | not black (aliased peak, see below) |
+| Windows login screen (dark blue gradient, avatar, name) | 42 | 230-255 | not black |
+| Windows lock screen (bright landscape, clock) | 110 | 255 | not black |
+| dark lock screen (dark photo mean luma ~12, clock) | 13.7 | 255 | not black |
+| black + one 1x1 white pixel | 0 | 0 | black (the pixel is skipped by the shrink) |
+
+* **False positives**: only a screen that really is (almost) uniformly black for 6 s: a black wallpaper with an empty or dark-only taskbar and no icons, a blank screensaver, a paused full-screen black video. A lock screen, a login screen, a dark IDE, a dark terminal with any text, and a desktop with icons are all judged not black. The wording "The remote screen is locked or cannot be captured" is wrong for a legitimately black desktop, but it is a hint (polite live region), clears on the first non-black sample and blocks nothing. Left as is. A cheap guard that would remove the empty-desktop class: ignore a sample whose peak is within the taskbar band, which needs real screenshots to tune; not attempted.
+* **Pure black vs near-black**: the thresholds are sound for the case the slice targets (the grabber returns exact zeros; JPEG noise on zero is 0-2). The 2.5 mean limit passes rgb(2) noise and rejects rgb(3).
+* **Sampling mode matters (a trap for the next editor)**: the default smoothing ("low") reads few source pixels, which is why it costs about 2 ms and why sparse bright detail (3 text lines at 4K: peak 194 under "low", 24 under "medium"/"high") is picked up or missed by chance. That aliasing can only make the detector say "not black" for a sparse screen, never the reverse for a coloured one, so it is the safe side. Nearest-neighbour sampling behaves the same. I added a comment at the `drawImage` line.
+* **CPU cost** (50 samples each, the whole call: `drawImage` + `getImageData` + the luma loop, on a machine with nothing else running): default ("low") 1.6 ms median / 5.9 ms p95 at 1920x1080 and 1.8 / 5.9 ms at 3840x2160 (the cost does not grow with the canvas); nearest 1.7-1.8 ms; "medium" 10.5 ms at 1080p and 43.6 ms at 4K; "high" 10.5 / 37.4 ms. One sample per 2 s of the newest frame only: about 0.1 % of a core. (An earlier run measured 20-58 ms: the probe context had been left at "high" by another part of the page; the component's probe is created fresh and stays at the default.)
+* **Memory**: one `ImageData` of 4 KiB per sample (a 2000-sample loop grew the JS heap by 8.4 MB before a collection, which is the 2000 x 4 KiB the samples returned and dropped: garbage waiting for a collection, nothing retains it); the 32x32 probe canvas lives with the component. No per-sample canvas is created.
+* **Tainted or missing canvas**: the canvas is drawn from `blob:` URLs of the page's own origin, so it cannot be tainted; a `getImageData` that throws, a context that is `null`, and a canvas of zero size all return `null` and leave the hint as it was (pinned by the author's spec). Both paths (Remote Desktop and legacy) draw on the SAME canvas element, so there is no second render surface to miss.
+* **Privacy**: the pixels are measured and dropped; a grep of `vnc.component.ts` finds no `console`, `fetch`, `sendBeacon`, `toDataURL`, `toBlob`, `localStorage` or `sessionStorage`, and the spec asserts `send` is not called by the sample.
+
+### 5. The os matcher (`isWindowsOs`) against a table (all asserted in `vnc.frames.qa.spec.ts`)
+
+The word-match is `/(^|[^a-z])win(dows|32|64)?([^a-z]|$)/i`. The agent itself reports `std::env::consts::OS` (`windows`, `linux`, `macos`) and the long OS version in a separate field, so the `os` of a server is normally one of those three words.
+
+| `os` | Windows? | | `os` | Windows? |
+|---|---|---|---|---|
+| `windows`, `Windows`, `WINDOWS` | yes | | `Darwin`, `darwin`, `Darwin 24.1.0` | no |
+| `win32`, `WIN32`, `win64`, `win` | yes | | `macOS`, `macos`, `Mac OS X` | no |
+| `Windows_NT`, `Windows-11`, `windows11` | yes | | `Linux`, `Ubuntu 24.04 LTS`, `Debian GNU/Linux 12` | no |
+| `Windows 10 Pro`, `Windows 11 Professional` | yes | | `FreeBSD`, `freebsd` | no |
+| `Microsoft Windows 11 Pro` | yes | | `Cygwin`, `MSYS_NT-10.0` | no (an agent never reports these) |
+| `Microsoft Windows Server 2019 Standard` | yes | | `Winnipeg`, `Twin Peaks`, `Wine` | no |
+| `Windows Server 2022 Datacenter` | yes | | `""`, `"   "`, `null`, `undefined` | no (the viewer then takes the unknown path) |
+| `Microsoft® Windows®`, `  windows  ` | yes | | | |
+
+Known limit (not a defect today): a glued name such as `MicrosoftWindowsServer2022` or `WindowsServer2022` (no separator after `windows`) is not matched. No source of `os` produces one; the unknown path still lets such a server sign in after the 10 s silence.
+
+### 6. a11y, layout, i18n
+
+* Live region: `role="status" aria-live="polite" aria-atomic="true"`, always in the DOM (so the first text is announced), holds at most the "waiting" sentence or the black hint; it changes at most twice per session (the diagnostic line, which ticks every second, is a plain `<dl>`, not a live region: no announcement spam). The no-picture notice is `role="alert"` (one announcement at the deadline, then static). Both reviewed in the DOM; a screen reader was NOT run.
+* Focus: nothing steals focus (the notice does not move it). Keyboard: Reconnect is a real `<button type="button">`. F10 above (focus after the Remote Desktop notice unmounts).
+* Contrast measured in the browser with real theme switching (`vezha_theme` in storage, which loads the dark ng-zorro stylesheet; flipping `data-theme` alone leaves the white card and is NOT the dark theme): notice text 16.6:1 light / 13.4:1 dark, login hint 15:1 / 13.4:1, diagnostic line 3.29:1 light (F6, fixed to `--vzh-text`) / 5.3:1 dark.
+* Layouts at 375 / 768 / 1024 / 1440 px, light and dark, on the stand-in (an unknown-os silent server: the notice, the Reconnect button, the login form, the diagnostic line): `scrollWidth == innerWidth` at all four, the notice 205 / 338 / 594 / 1010 px wide, the login form 229-360 px; no horizontal scroll, no clipping seen.
+* i18n: 23 new keys, present and non-empty in `en` and `uk` with identical placeholders; 58 other locale files have a `vnc` object without them and fall back to `en` per key. The `uk` strings were read in full: meaning correct, tone consistent with the existing `vnc` strings; four edits (F7).
+
+### 7. Plants (single-line mutations of `vnc.component.ts` / `.html`, applied to a container copy by a driver that restores both files from the originals before each plant, a baseline run first; each run is the six vnc spec files, `ng test --no-watch --include 'src/app/features/vnc/**/*.spec.ts'`)
+
+58 plants (46 of the TS, 12 of the template, plus 4 behaviour-neutral controls); mostly other lines than the author's 62 (a few mutate the same line another way). Round 1 ran against the author's 183 specs + the first 65 QA specs (248): **47 red, 10 survived, 1 did not compile**. The five survivors that were real gaps got a spec each (round 2, 253 specs; Q14 needed its spec tightened once and was re-run): all five are red now. The compile error (a plant that left a constant unused) was rewritten as Q19b, which is red. Final: **53 plants red, 5 survive and are equivalent, 4 controls green.**
+
+| Group | Plants (red unless said) |
+|---|---|
+| Timers and cleanup | Q01 legacy deadline 10 s to 1 s (1 red), Q02 monitor tick 1 s to 10 s (9), Q03 the picture deadline never cancelled (25), Q04 the monitor never stopped (8), Q05 destroy leaves the picture deadline (6), Q06 destroy leaves the monitor (6), Q07 destroy leaves the login deadlines (3), Q08 a new connection leaves the monitor (2), Q40 the bridge deadline 10 s instead of 12 s (1), Q43 the `destroyed` guard of the frame (5) |
+| Per-connection reset | Q09 the black run carried over (killed by the QA spec), Q10 the black hint carried over (1), Q11 the frame age carried over (1), Q39 a login resets nothing (3) |
+| Black test | Q12 the age rounds up (killed by the QA spec), Q13 a stalled stream judged again (1), Q14 an unreadable canvas counted as black (killed by the QA spec), Q15 a zero-height canvas sampled (1), Q16 green luma weight (3), Q17 mean threshold 2.5 to 0.5 (2), Q18 peak threshold 32 to 8 (1), Q19b the peak test never binds (1), Q27 the black hint shows the waiting text (4) |
+| The matcher | Q21 the word end dropped, `Winnipeg` (3), Q22 the word start dropped, `Darwin` (7), Q23 the `i` flag dropped (56) |
+| Path and form | Q24 path source inverted (6), Q25 the form stays on a live desktop (4), Q29 "waiting" on the bridge form (4), Q31 stale thresholds swapped (4), Q32 legacy loses its first-byte reconnect (1), Q33 a raw frame decides `rdp` (6), Q34 a detected bridge keeps the deadline (1), Q46 audio no longer decides `rdp` (1), Q28 "waiting" during a login (killed by the QA spec) |
+| The QA fixes reverted | Q35 (F3: path detection re-arm) 1, Q36 (F4: destroyed before the open) 1, Q37 (F1: a login resets the picture state) 1, Q38 (F2: the hint cleared on `rdp_error`) 1: each red on exactly its own spec |
+| Reconnect, decode, notice | Q42 Reconnect closes for good (2), Q44 decode errors not counted (1), Q45 a legacy frame never un-dims (1) |
+| Template | H01 the notice `role` (4), H02 live region assertive (1), H03 not atomic (1), H04 Reconnect wired to Ctrl+Alt+Del (2), H05 notice condition inverted (20), H06 the canvas never hidden (1), H07 the "detected" badge on `os` (2), H08 a blank os in the diagnostic line (1), H11 the live region loses `role=status` (2), H12 the decode count not shown (1), H09 Connect enabled without a socket (killed by the QA spec) |
+| Controls (green, as they must be) | C1 `1_000` to `1000`, C2 `Math.floor(x / 4)` to `(x / 4) \| 0`, C3 an extra CSS class on the diagnostic line, C4 a comment and a numeric separator |
+
+The five equivalent survivors, with the reason: **Q20** `(dows|32|64)?` to `(dows)?` (`win32` still matches: the next character, a digit, ends the word, so `32|64` are dead alternatives; harmless, the regex can be written `win(dows)?`), **Q26** the form offered for ANY notice on the unknown path (on that path the only notice that can exist is `no_frame_unknown`), **Q30** a notice survives a reconnect after frames (a drawn frame always clears the notice, so `!hasFrame()` is redundant there), **Q41** `failLogin` without `clearFirstFrameTimer` (no picture deadline can be armed when a login deadline fires: a login clears it and `rdp_connected` clears the login deadlines), **H10** the toolbar without `isRdp() &&` (`rdpState === 'connected'` only arises on the bridge path; the author listed the same pair).
+
+### 8. Floors (node:24 container `r8r4v2qa-w`, `--cpus 4 --memory 12g`, the tree mounted read-only and copied inside, `npm ci`; run by name `npm run test:ci`, `npm run build`, and `ng test --no-watch --runner-config=<file>` with a container-only vitest config: `maxWorkers: 1`, `fileParallelism: false` and a sequencer that sorts the spec files by path, or by path reversed)
+
+The "merge" rows are the tip plus the three frontend commits of `ci-fe-terminal-isolation` (`e8a7680c`, `7b7c7477`, `2167b8d4`, the whole branch diff against the merge base `e3d179fb` for `frontend/`, applied with `patch` to a copy: a `git worktree add` of the full repository failed on Windows paths over 260 characters in `rust-backend/`, and a merge of the whole branch would also touch the backend, which a frontend review has no use for; the frontend part is what matters here and it applied cleanly).
+
+| Run | main `6be09e6d` | author's tip `8af47775` (re-measured) | QA tip (this branch) |
+|---|---|---|---|
+| `npm run test:ci` | 131 files, 2091 (2090 passed + 1 skipped), 37 s | 132 files, 2165 (2164 + 1), 43 s | **133 files, 2235 (2234 + 1)**, 65 s |
+| vnc specs only | 109 in 4 files | 183 in 5 files | **253 in 6 files** (183 + 70 QA) |
+| ONE worker, REVERSE path order | green (author's record) | 132 files, 2164 passed, green, 91 s | **133 files, 2234 passed, green**, 90 s |
+| ONE worker, PATH order | 16 specs of `terminal/terminal.reconnect.spec.ts` red (130 files passed; measured here) | the same 16 red, 2148 passed | the same 16 red, 2218 passed (not caused by this change) |
+| tip + `ci-fe-terminal-isolation`, `test:ci` | n/a | 133 files, 2173 (2172 + 1) | **134 files, 2243 (2242 + 1)** |
+| tip + isolation, REVERSE order | n/a | green, 2172 passed | **green, 2242 passed** |
+| tip + isolation, PATH order | n/a | green, 2172 passed | **green, 2242 passed** (the 16 are fixed by the isolation branch and the new spec does not disturb it) |
+| `npm run build` | rc 0, initial total 825.29 kB | rc 0, 825.29 kB | **rc 0, initial total 825.29 kB** (unchanged; only the known `canvg` / `core-js` warnings) |
+
+Every claim of the author's counts reproduced: 131 / 2091, 132 / 2165, the reverse-order run, the 16 path-order failures on pristine main, the build size. The path-order failure is independent of the viewer (it is red on main and green with the isolation fix), so it does not block this slice; batch 5 carries the fix.
+
+### 9. Open notes and recommendations
+
+1. (F5) Decide the keepalive: an agent heartbeat of an empty frame every 15 s on VNC/RDP sessions (section 3) makes the 120 s threshold, the first-byte switch-off and the idle-desktop cut unnecessary. Until then: ask for ONE frame log of a real session to confirm the empty `Started` frame arrives; if it does, `firstByteTimeoutMs` can be a finite 30 s on the Windows and unknown paths.
+2. The idle Remote Desktop cut at 120 s (pre-existing, Windows) deserves its own ticket: the user loses the session and must type the password again.
+3. The black hint wording is wrong for a legitimately black desktop; acceptable as a hint, tunable only with real screenshots of the target hosts.
+4. F8, F9, F10, F11 above stay open and accepted.
+5. Not verified here: a real service-mode agent, a real backend relaying `Started`, a screen reader, a real Windows lock screen or login screen (the measurements are synthetic scenes), the `uk` text by a native reviewer beyond the edits made, and iOS/Android browsers.
+6. Rollout order is unchanged: deploy the frontend first (that is what ends the production black screen: the deployed viewer has no login at all), then reinstall the Windows agent.
+
+### 10. What was done on the branch `run8-fe-r4v2-qa`
+
+* `vnc.component.ts`: F1 (a login resets the picture state), F2 (`rdp_error` clears the black hint), F3 (path detection re-arms the 10 s deadline), F4 (`initVnc` returns after destroy), a comment at the sampling line. `vnc.component.html`: the decode count is printed after its label (F7). `vnc.component.scss`: F6. `en.json`, `uk.json`: F7 (4 strings and 1 phrase).
+* `vnc.frames.qa.spec.ts` (new, 70 specs): the os table (38), the timer audit (11), the transitions and edges (13), three seeded random walks of 40 x 45 events with 11 invariants (3), the real `WebSocketService` simulation (5). Fake timers per spec, the replaced globals restored, no `vi.mock`.
+* The author's spec file is untouched and still green (183).
+* Cleaned at the end: the three containers (`r8r4v2qa-w`, `r8r4v2qa-http`, `r8r4v2qa-si`, stopped and removed with plain `docker stop` / `docker rm`, never `-f`); the temporary files by name; leftovers that the CRR-3 hook does not let a recursive delete remove are listed in the hand-back.
