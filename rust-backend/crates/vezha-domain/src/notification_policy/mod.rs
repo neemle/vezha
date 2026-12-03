@@ -45,6 +45,7 @@ mod silence_tests;
 #[cfg(test)]
 mod store_tests;
 
+pub use dispatch::MAX_GROUP_KEY_VALUES_BYTES;
 pub use engine::{evaluate, evaluate_owned};
 pub use flap::{FlapConfig, MAX_HISTORY, flapping_ends_at, is_flapping};
 pub use identity::{kind_word, notice_identity, role_word, target_text};

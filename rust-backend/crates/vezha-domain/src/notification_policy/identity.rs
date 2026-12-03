@@ -58,6 +58,11 @@ pub fn notice_identity(notice: &Notice) -> String {
         text.push_str(&key.dedupe_key());
         text.push('\n');
     }
+    sha256_hex(&text)
+}
+
+/// The SHA-256 of `text` as 64 lower-case hex digits.
+pub(super) fn sha256_hex(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest
         .iter()

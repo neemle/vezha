@@ -3,6 +3,7 @@
 //! A chain is one route's progress for one alert. Stage 0 is the route's recipients, stage k the targets of step k,
 //! the repeats. A stage is sent at most once per evaluation of a chain except for zero delays, which go out in order in
 //! the same evaluation; a stage is never skipped and each later one is due its delay after the previous one was SENT.
+use super::identity::sha256_hex;
 use super::routing::Route;
 use super::silence::coverage;
 use super::state::{AlertState, Chain, GroupState, Notified, PolicySet, PolicyState};
@@ -266,7 +267,12 @@ fn send_stage(ctx: &mut Ctx<'_>, alert: &mut AlertState, index: usize, route: &R
     alert.chains[index] = chain;
 }
 
-/// The key of the group an alert falls into on a route: the route and the values of the `group_by` labels.
+/// The most bytes of label values a group key spells out; more (a label value may be 4 096 bytes and a route may name
+/// several labels) are replaced by their hash, so a key stays short enough for a storage index.
+pub const MAX_GROUP_KEY_VALUES_BYTES: usize = 512;
+
+/// The key of the group an alert falls into on a route: the route and the values of the `group_by` labels (spelled out
+/// while they are short, `sha256:<hex>` of that spelling beyond [`MAX_GROUP_KEY_VALUES_BYTES`]).
 fn group_key(route: &Route, alert: &AlertState) -> String {
     let names = route
         .grouping
@@ -274,7 +280,11 @@ fn group_key(route: &Route, alert: &AlertState) -> String {
         .map(|grouping| grouping.group_by.as_slice())
         .unwrap_or(&[]);
     let values: Vec<Option<&String>> = names.iter().map(|name| alert.labels.get(name)).collect();
-    format!("{}|{:?}", route.id, values)
+    let spelled = format!("{values:?}");
+    if spelled.len() <= MAX_GROUP_KEY_VALUES_BYTES {
+        return format!("{}|{}", route.id, spelled);
+    }
+    format!("{}|sha256:{}", route.id, sha256_hex(&spelled))
 }
 
 fn join_group(ctx: &mut Ctx<'_>, alert: &mut AlertState, index: usize, route: &Route) {

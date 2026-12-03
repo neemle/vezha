@@ -302,3 +302,63 @@ fn every_issue_is_listed_and_in_a_fixed_order() {
         ]
     );
 }
+
+fn grouped_sim() -> Sim {
+    let mut route = route(1, vec![ch(1)]);
+    route.grouping = Some(Grouping {
+        group_by: vec!["team".to_string(), "host".to_string()],
+        wait_secs: 60,
+    });
+    Sim::new(PolicySet::routed(vec![route]))
+}
+
+fn breach_with(sim: &mut Sim, now: Secs, rule: u128, labels: &[(&str, &str)]) {
+    let event = Event::Breach(alert_with(&key(rule, "d"), Severity::Warning, labels));
+    sim.at(now, event);
+}
+
+#[test]
+fn a_group_key_stays_short_whatever_the_label_values_are() {
+    let mut sim = grouped_sim();
+    let long = "v".repeat(4_096);
+    breach_with(&mut sim, 0, 10, &[("team", &long), ("host", "h")]);
+    breach_with(&mut sim, 1, 11, &[("team", &long), ("host", "h")]);
+    assert_eq!(
+        sim.state.groups.len(),
+        1,
+        "the same long values are the same group"
+    );
+    let name = sim.state.groups.keys().next().unwrap().clone();
+    assert!(
+        name.contains("|sha256:") && name.len() <= 36 + 8 + 64,
+        "{name}"
+    );
+    let other = "w".repeat(4_096);
+    breach_with(&mut sim, 2, 12, &[("team", &other), ("host", "h")]);
+    assert_eq!(
+        sim.state.groups.len(),
+        2,
+        "another long value is another group"
+    );
+}
+
+fn is_hashed_at(value_len: usize) -> bool {
+    let value = "x".repeat(value_len);
+    let mut sim = grouped_sim();
+    breach_with(&mut sim, 0, 10, &[("team", &value), ("host", "h")]);
+    sim.state.groups.keys().next().unwrap().contains("sha256:")
+}
+
+#[test]
+fn a_short_group_key_is_spelled_out_as_before_and_the_limit_is_exact() {
+    let mut sim = grouped_sim();
+    breach_with(&mut sim, 0, 10, &[("team", "db"), ("host", "h1")]);
+    let name = sim.state.groups.keys().next().unwrap().clone();
+    assert_eq!(name, format!("{}|[Some(\"db\"), Some(\"h1\")]", id(1)));
+    let fits = MAX_GROUP_KEY_VALUES_BYTES - "[Some(\"\"), Some(\"h\")]".len();
+    assert!(
+        !is_hashed_at(fits),
+        "exactly at the limit it is still spelled out"
+    );
+    assert!(is_hashed_at(fits + 1), "one byte more and it is hashed");
+}
