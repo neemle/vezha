@@ -350,6 +350,32 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-4 fixes (VEZHA-20
       expect(component.saveUnknown()).toBe(true);
     });
 
+    it('a late answer of an EDIT (a PUT) clears the notice and updates the row, as a late create does (found by the plant that cleared it for creates only)', async () => {
+      await boot([hook]);
+      (component as unknown as { openEdit(c: ClusterChannel): void }).openEdit(hook);
+      await settle();
+      await settle();
+      const name = q('channel-form-name') as HTMLInputElement;
+      name.value = 'Renamed late';
+      name.dispatchEvent(new Event('input', { bubbles: true }));
+      await settle();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      formEl().dispatchEvent(new Event('submit', { cancelable: true }));
+      await flushFake();
+      const put = http.expectOne((r) => r.method === 'PUT' && r.url === `${BASE}/c-hook`);
+      await flushFake(SAVE_STALL_MS);
+      escape();
+      await flushFake();
+      vi.useRealTimers();
+      await finishDialogAnimations();
+      expect(component.saveUnknown()).toBe(true);
+      put.flush({ ...hook, displayName: 'Renamed late', version: 2 }, { status: 200, statusText: 'OK' });
+      await settle();
+      expect(component.saveUnknown()).toBe(false);
+      expect(component.channels().map((c) => c.displayName)).toEqual(['Renamed late']);
+      expect(component.statusText()).toBe(en.channels.saved);
+    });
+
     it('the PAGE is destroyed (the user went to another route) before the late answer: no throw, and no toast on the page the user is now on', async () => {
       await boot([]);
       await openCreateWebhook();
