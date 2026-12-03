@@ -9392,9 +9392,33 @@ async fn agent_config_is(built: &Built, mark: usize, expected: &[i32]) -> Durati
     started.elapsed()
 }
 
+/// The hub owes nothing: every viewer of the fixture's server has left (the server noticed each closed stream: up to one event tick,
+/// 1 s, more on a loaded runner, and a leave is a task of its own) and no stop debounce is pending (a debounce leaves the map after its
+/// push has been sent). The viewers are read BEFORE the map: a leave takes the count down and registers its debounce under one hold
+/// of the debounce lock, so a count of 0 followed by an empty map is not a leave that has not registered yet (VEZHA-36 O6c, hosted run
+/// 47159804092). Sent is not read: the agent's own log is synchronised by a barrier viewer, see the test that uses it. Bounded.
+async fn wait_for_quiet_hub(built: &Built) {
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = &built.app.state.agent_hub;
+    let quiet_by = Instant::now() + Duration::from_secs(60);
+    loop {
+        if hub.viewers_held(server).await == 0 && hub.pending_stop_debounces().await == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < quiet_by,
+            "the hub is not quiet 60 s after the last stream closed: {} viewers held, {} stop debounces pending",
+            hub.viewers_held(server).await,
+            hub.pending_stop_debounces().await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 const FEATURE_CPU: i32 = 10;
 const FEATURE_CONTAINERS: i32 = 2;
 const FEATURE_PROCESSES: i32 = 1;
+const FEATURE_SERVICES: i32 = 3;
 
 /// A web viewer that goes and comes back WITHIN the 5 s debounce is never switched off, whichever of
 /// the two orders the server sees the close and the new connection in; the collectors stop once,
@@ -9596,19 +9620,25 @@ async fn sse_every_member_role_may_start_the_web_collectors_like_the_containers_
         drop(web);
         drop(containers);
         agent_config_is(&built, mark, &[FEATURE_CPU]).await;
+        // (the config above is the first of the two stop pushes of the round, or even a late one of
+        // the round before: the round is over when the hub is quiet)
+        wait_for_quiet_hub(&built).await;
     }
-    // The hub owes no push any more: the two stops of the last round (web, containers) are two
-    // debounce tasks of 5 s each, and the second one can push AFTER the first one's config was seen
-    // above; a mark taken before it would count that push as the refused callers' (a flake under
-    // load). A debounce leaves the map after its push, so an empty map is a quiet hub (bounded).
-    let quiet_by = Instant::now() + Duration::from_secs(30);
-    while built.app.state.agent_hub.pending_stop_debounces().await != 0 {
-        assert!(
-            Instant::now() < quiet_by,
-            "the hub still owes a stop push 30 s after the last stream closed"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // The hub is quiet (every viewer left, every stop debounce pushed and gone) ... but a debounce
+    // leaves the map after its push has been SENT, not read: an empty map says the hub has sent its
+    // last stop push, not that the agent has read it (VEZHA-36 O6c, hosted run 47159804092:
+    // `[[10], [10, 1]]` instead of `[[10, 1]]`; reproduced at 1 cpu under load as `[[10], [10, 1]]`
+    // and `[[10], [10], [10, 1]]`, and, with the wait on the map alone, as two stops that came after
+    // the barrier because the server had not noticed the closed streams yet when the map was read).
+    // The agent's stream is one ordered stream and the hub has sent every owed stop push before it
+    // sends the config of a viewer that joins now, so a viewer of a feature none of the refused
+    // requests asks for (services), whose config the agent has read, is a barrier behind which every
+    // earlier push is already in the agent's log: the mark of the refused callers' window is taken
+    // after it, and the barrier's own viewer stays until the end so that no stop of its own can
+    // fall in the window.
+    let before_barrier = agent.mark();
+    let barrier = open_sse(&built, Who::Owner, &live_with("includeServices=true")).await;
+    agent_config_is(&built, before_barrier, &[FEATURE_CPU, FEATURE_SERVICES]).await;
     // the refused: no config at all
     let mark = agent.mark();
     let addr = built.socket().await.addr();
@@ -9631,13 +9661,19 @@ async fn sse_every_member_role_may_start_the_web_collectors_like_the_containers_
     // legitimate processes viewer (a feature none of the refused requests asks for) makes the hub
     // push; so when that config is in the log, everything owed to the refused callers is too.
     let sentinel = open_sse(&built, Who::Owner, &live_with("includeProcesses=true")).await;
-    agent_config_is(&built, mark, &[FEATURE_CPU, FEATURE_PROCESSES]).await;
+    agent_config_is(
+        &built,
+        mark,
+        &[FEATURE_CPU, FEATURE_PROCESSES, FEATURE_SERVICES],
+    )
+    .await;
     assert_eq!(
         config_lists(agent.received_since(mark)),
-        vec![vec![FEATURE_CPU, FEATURE_PROCESSES]],
+        vec![vec![FEATURE_CPU, FEATURE_PROCESSES, FEATURE_SERVICES]],
         "a refused caller made the hub push a config"
     );
     drop(sentinel);
+    drop(barrier);
 }
 
 /// `(command, count)` of the TerminalCommand rows, oldest first.

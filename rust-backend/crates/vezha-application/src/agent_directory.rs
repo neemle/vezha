@@ -116,9 +116,9 @@ pub trait TelemetryViewers: Send + Sync {
     async fn viewer_joined(&self, server: Uuid, feature: OnDemandFeature) -> u32;
 
     /// A viewer of `feature` of `server` left. The count never goes below zero (a leave with no join is a no-op on the count); when
-    /// it reaches zero the agent is told to stop collecting after a debounce, unless a viewer joins in the meantime. Unlike a join
-    /// a leave is not cancel safe in the hub's implementation (the count falls before the debounce is armed): the caller drives it
-    /// to the end from a task of its own (the `ViewerGuard` of the live-telemetry stream spawns it), never from a future that can
-    /// be dropped.
+    /// it reaches zero the agent is told to stop collecting after a debounce, unless a viewer joins in the meantime. The port does not
+    /// ask a leave to be cancel safe (unlike a join): the caller drives it to the end from a task of its own (the `ViewerGuard` of the
+    /// live-telemetry stream spawns it), never from a future that can be dropped. (The hub's own leave is cancel safe since VEZHA-36
+    /// O6c: its only wait is for the debounce lock, before the count moves, and the count and the debounce are one step under it.)
     async fn viewer_left(&self, server: Uuid, feature: OnDemandFeature);
 }

@@ -103,10 +103,14 @@ impl AgentHub {
         let Some(counter) = counter_of(&counts, feature) else {
             return;
         };
-        // One atomic saturating step (O6c, F-2 of the O6b QA): no instant at which a join that lands now has its count erased.
+        // The count goes down in one atomic saturating step (O6c, F-2 of the O6b QA: no instant at which a join that lands now has its
+        // count erased) and, if it reached 0, the debounce is registered under the SAME hold of the debounce lock (O6c, hosted run
+        // 47159804092: a reader that sees the count at 0 and then reads the map finds the debounce). The only await is the lock,
+        // before the count moves: a leave that is dropped there has done nothing, one that got the lock runs to its end.
+        let mut debounce = self.stop_debounce.write().await;
         if release_viewer(counter) {
             // Went to 0 — debounce before stopping
-            self.arm_stop_debounce(server_id, feature).await;
+            self.register_stop_debounce(&mut debounce, server_id, feature);
         }
     }
 

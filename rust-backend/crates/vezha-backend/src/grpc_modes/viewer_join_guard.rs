@@ -11,9 +11,11 @@
 //! the join panicked) it gives the count back INSIDE `Drop`, in one atomic step ([`release_viewer`]): a join that is dropped is a join
 //! that did not happen at the instant it is dropped, so a viewer that joins right after never sees the phantom count. (O6b gave the
 //! count back from a spawned task, and a viewer that joined before that task ran was not a first viewer: nothing was pushed for it and
-//! the collector stayed off for up to 30 s, until the next tick of the policy loop: F-1 of the O6b QA.) Only the 5 s stop debounce,
-//! which has to wait for a lock, is spawned ([`AgentHub::arm_stop_debounce`]); a `Drop` outside a runtime spawns nothing and does not
-//! panic (the process is going down and the debounce dies with it).
+//! the collector stayed off for up to 30 s, until the next tick of the policy loop: F-1 of the O6b QA.) The 5 s stop debounce is
+//! registered at the drop too, under the same hold of its lock as the count, when the lock is free (`try_write`:
+//! [`AgentHub::register_stop_debounce`]); only when somebody holds the lock (a join dropped while it waits for it is the common case)
+//! is it left to a task ([`AgentHub::arm_stop_debounce`]). A `Drop` outside a runtime gives the count back and registers nothing and
+//! does not panic (the process is going down and the debounce dies with it).
 
 use super::*;
 
@@ -40,21 +42,24 @@ pub(super) fn release_viewer(counter: &AtomicU32) -> bool {
     previous <= 1
 }
 
+type StopDebounces = HashMap<(Uuid, &'static str), tokio_util::sync::CancellationToken>;
+
 impl AgentHub {
-    /// Arms the 5 s debounce that switches a collector off after its last viewer left: no viewer in 5 s pushes a configuration without
-    /// it, a join before that cancels the debounce. The count is already down when this runs.
-    pub(super) async fn arm_stop_debounce(
+    /// Registers in `debounce` (the hub's map, locked by the caller) the 5 s debounce that switches a collector off after its last
+    /// viewer left, and starts its timer: no viewer in 5 s pushes a configuration without it, a join before that cancels it. Synchronous
+    /// and to be called from inside a runtime (it spawns the timer). The caller takes the count down and calls this under ONE hold of
+    /// the lock (O6c, hosted run 47159804092): whoever sees the count at zero and then reads the map finds the debounce, so "no viewer
+    /// and no debounce in the map" is a quiet hub, not a leave that has not got round to registering.
+    pub(super) fn register_stop_debounce(
         self: &Arc<Self>,
+        debounce: &mut StopDebounces,
         server_id: Uuid,
         feature: &'static str,
     ) {
         let hub = self.clone();
         let cancel = tokio_util::sync::CancellationToken::new();
-        {
-            let mut debounce = self.stop_debounce.write().await;
-            if let Some(old) = debounce.insert((server_id, feature), cancel.clone()) {
-                old.cancel();
-            }
+        if let Some(old) = debounce.insert((server_id, feature), cancel.clone()) {
+            old.cancel();
         }
         let cancel_clone = cancel.clone();
         tokio::spawn(async move {
@@ -69,6 +74,17 @@ impl AgentHub {
                 }
             }
         });
+    }
+
+    /// The same, for a caller that gave the count back without the lock (a join dropped while the lock was held by somebody else): it
+    /// waits for the lock.
+    pub(super) async fn arm_stop_debounce(
+        self: &Arc<Self>,
+        server_id: Uuid,
+        feature: &'static str,
+    ) {
+        let mut debounce = self.stop_debounce.write().await;
+        self.register_stop_debounce(&mut debounce, server_id, feature);
     }
 }
 
@@ -108,13 +124,21 @@ impl Drop for ViewerJoinGuard {
         let Some(counter) = counter_of(&self.counts, self.feature) else {
             return;
         };
-        // the count goes back NOW, before anything else can run
+        let (server_id, feature) = (self.server_id, self.feature);
+        // (no runtime, no debounce: the process is going down and it would die with it)
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        // the lock is free: the count goes back and the debounce is registered under one hold of it, at the drop
+        if let Ok(mut debounce) = hub.stop_debounce.try_write() {
+            if release_viewer(counter) && runtime.is_some() {
+                hub.register_stop_debounce(&mut debounce, server_id, feature);
+            }
+            return;
+        }
+        // somebody holds the lock: the count goes back NOW, before anything else can run, the debounce from a task
         if !release_viewer(counter) {
             return;
         }
-        let (server_id, feature) = (self.server_id, self.feature);
-        // (no runtime, no task: the process is going down and the debounce dies with it)
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if let Some(runtime) = runtime {
             runtime.spawn(async move {
                 hub.arm_stop_debounce(server_id, feature).await;
             });

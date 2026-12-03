@@ -196,10 +196,10 @@ async fn a_join_dropped_on_a_thread_without_a_runtime_gives_its_count_back_all_t
     );
 }
 
-/// What the spawned part still does: the count is back at the drop, and the stop debounce is armed from a task (it has to wait for a
-/// lock). A viewer held processes, a second join was dropped (the count went 2 -> 1: no debounce), the first leaves (1 -> 0: debounce).
+/// The stop debounce of a cancelled last join: when the debounce lock is free it is registered AT the drop, under the same hold of the
+/// lock as the count (a reader that sees the count at 0 and then the map finds it: VEZHA-36 O6c, hosted run 47159804092).
 #[tokio::test(start_paused = true)]
-async fn the_debounce_of_a_cancelled_last_join_is_armed_from_a_task() {
+async fn the_debounce_of_a_cancelled_last_join_is_registered_at_the_drop_when_the_lock_is_free() {
     let hub = AgentHub::new();
     let directory = Arc::new(LocalAgentDirectory::new(hub.clone()));
     let server = Uuid::new_v4();
@@ -211,20 +211,84 @@ async fn the_debounce_of_a_cancelled_last_join_is_armed_from_a_task() {
 
     let mut a = Box::pin(directory.viewer_joined(server, OnDemandFeature::Processes));
     assert!(poll_once(&mut a).await.is_pending());
+    assert_eq!(hub.viewers_held(server).await, 2);
     drop(a);
     assert_eq!(
-        hub.pending_stop_debounces().await,
-        0,
-        "not armed at the drop"
+        hub.viewers_held(server).await,
+        1,
+        "the count of the dropped join is back"
     );
+    assert_eq!(
+        hub.pending_stop_debounces().await,
+        1,
+        "and its stop debounce is registered at the drop, no task has run"
+    );
+}
+
+/// The lock is held by somebody else (the join was dropped while it waited for it, the usual case): the count goes back at the drop
+/// all the same, and the debounce is registered by the task the drop spawned, once the lock is free.
+#[tokio::test(start_paused = true)]
+async fn the_debounce_of_a_join_dropped_at_a_held_lock_is_registered_by_a_task_once_the_lock_is_free()
+ {
+    let hub = AgentHub::new();
+    let directory = Arc::new(LocalAgentDirectory::new(hub.clone()));
+    let server = Uuid::new_v4();
+    let held = hub.stop_debounce.write().await;
+    let mut a = Box::pin(directory.viewer_joined(server, OnDemandFeature::Processes));
+    assert!(poll_once(&mut a).await.is_pending(), "waits at the lock");
+    assert_eq!(hub.viewers_held(server).await, 1);
+    drop(a);
+    assert_eq!(
+        hub.viewers_held(server).await,
+        0,
+        "the count is back at the drop although the lock is not free"
+    );
+    drop(held);
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert_eq!(
         hub.pending_stop_debounces().await,
         1,
-        "the spawned task armed the debounce for the zero count"
+        "the task registered the debounce once it got the lock"
     );
+}
+
+/// The leave takes the count down only while it holds the debounce lock: while somebody else holds it the count has not moved, a leave
+/// dropped at that wait has done nothing (it is cancel safe, F-3 of the O6b QA), and a leave that got the lock has registered its
+/// debounce when the count shows 0 (the reader of the O6c quiet-hub wait: count first, map second).
+#[tokio::test(start_paused = true)]
+async fn a_leave_moves_the_count_only_under_the_debounce_lock() {
+    let hub = AgentHub::new();
+    let server = Uuid::new_v4();
+    hub.increment_viewers(server, "processes").await;
+    assert_eq!(hub.viewers_held(server).await, 1);
+
+    let held = hub.stop_debounce.write().await;
+    let mut leave = Box::pin(hub.decrement_viewers(server, "processes"));
+    assert!(
+        poll_once(&mut leave).await.is_pending(),
+        "the leave waits for the lock"
+    );
+    assert_eq!(
+        hub.viewers_held(server).await,
+        1,
+        "the count has not moved while the lock is held by somebody else"
+    );
+    // dropped at the wait: nothing happened
+    drop(leave);
+    assert_eq!(hub.viewers_held(server).await, 1);
+    drop(held);
+    assert_eq!(
+        hub.pending_stop_debounces().await,
+        0,
+        "no debounce from a leave that was dropped"
+    );
+
+    // a leave that gets the lock: 0 viewers and the debounce, together
+    hub.decrement_viewers(server, "processes").await;
+    assert_eq!(hub.viewers_held(server).await, 0);
+    assert_eq!(hub.pending_stop_debounces().await, 1);
 }
 
 /// A cancelled join that leaves another viewer behind (the count goes 2 -> 1) arms NO debounce: the collector stays on for the viewer
@@ -258,6 +322,105 @@ async fn a_cancelled_later_join_arms_no_debounce() {
         hub.pending_stop_debounces().await,
         0,
         "a viewer is still there: nothing is to be stopped"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// what a "quiet hub" is (the flake of hosted run 47159804092 in the SSE tier, found after O6c)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// `pending_stop_debounces() == 0` (the idiom of `sse_every_member_role_may_start_the_web_collectors_...`) says that the hub has SENT
+/// every stop push it owed (a debounce leaves the map after its push), NOT that the agent has READ them: the push sits in the agent's
+/// channel (and then in its socket) until the agent reads, and a mark taken at that instant counts it as a later push. The agent's
+/// stream is ordered, so the barrier is a viewer that joins afterwards: its config is behind every earlier push.
+#[tokio::test(start_paused = true)]
+async fn an_empty_debounce_map_means_the_hub_has_sent_not_that_the_agent_has_read() {
+    let hub = AgentHub::new();
+    let directory = Arc::new(LocalAgentDirectory::new(hub.clone()));
+    let server = Uuid::new_v4();
+    let (tx, mut inbox) = mpsc::channel(8);
+    let _registration = hub.register(server, tx).await;
+
+    directory
+        .viewer_joined(server, OnDemandFeature::Processes)
+        .await;
+    directory
+        .viewer_left(server, OnDemandFeature::Processes)
+        .await;
+    // the debounce task starts its 5 s, runs out: the hub pushes the stop and leaves the map
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    for _ in 0..100 {
+        if hub.pending_stop_debounces().await == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        hub.pending_stop_debounces().await,
+        0,
+        "the hub owes no push any more"
+    );
+    // ... and the agent has read nothing: both pushes are still in its channel
+    assert_eq!(
+        inbox.len(),
+        2,
+        "the start push and the stop push are unread: an empty map is no proof that the agent has the stop"
+    );
+    // the barrier: a viewer of another feature joins; its config is behind the stop in the agent's ordered stream
+    directory
+        .viewer_joined(server, OnDemandFeature::Services)
+        .await;
+    let messages = drain(&mut inbox);
+    assert_eq!(messages.len(), 3);
+    assert!(
+        lists_processes(&messages[0]),
+        "first: the start of processes"
+    );
+    assert!(
+        !lists_processes(&messages[1]),
+        "second: the stop (no processes)"
+    );
+    assert!(
+        !lists_processes(&messages[2])
+            && collectors(&messages[2])
+                .is_some_and(|c| c.contains(&(grpc::CollectionFeature::Services as i32))),
+        "third: the barrier's own config, behind the stop"
+    );
+}
+
+/// The other half of the same idiom: the stop debounce of a `ViewerGuard` is registered by the task its drop spawns (the leave goes
+/// through the port, which is async), not at the drop: right after the drop the map is empty and the hub already owes a stop. A
+/// reader that wants the owed pushes must therefore wait for something that happens AFTER the leaves ran (the push itself), never take
+/// an empty map right after a drop for quiet.
+#[tokio::test(start_paused = true)]
+async fn the_stop_debounce_of_a_dropped_viewer_guard_is_registered_by_the_task_its_drop_spawns() {
+    let hub = AgentHub::new();
+    let directory = Arc::new(LocalAgentDirectory::new(hub.clone()));
+    let server = Uuid::new_v4();
+    let mut guard = crate::http::telemetry_live::ViewerGuard::new(directory.clone(), server);
+    guard.join(OnDemandFeature::Processes).await;
+    drop(guard);
+    assert_eq!(
+        (
+            hub.viewers_held(server).await,
+            hub.pending_stop_debounces().await
+        ),
+        (1, 0),
+        "right after the drop the leave has not run: the viewer is still held and nothing is registered yet"
+    );
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        (
+            hub.viewers_held(server).await,
+            hub.pending_stop_debounces().await
+        ),
+        (0, 1),
+        "the leave ran: no viewer and the debounce, together"
     );
 }
 
@@ -439,6 +602,12 @@ fn the_guard_gives_the_count_back_inside_its_drop_and_spawns_only_the_debounce()
     assert!(
         !drop_fn[..released].contains("spawn("),
         "nothing is spawned before the count is back"
+    );
+    // when the debounce lock is free the debounce is registered at the drop, under the hold of the lock that took the count down
+    let free = body(drop_fn, "try_write()", ".spawn(");
+    assert!(
+        free.contains("release_viewer(") && free.contains("register_stop_debounce("),
+        "the count and the debounce go under one hold of the lock: {free}"
     );
     let task = &drop_fn[spawned..];
     assert!(task.contains("arm_stop_debounce("), "{task}");
