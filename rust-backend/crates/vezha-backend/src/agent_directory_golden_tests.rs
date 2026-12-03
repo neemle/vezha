@@ -162,9 +162,9 @@ fn variant(k: usize, server: Uuid) -> grpc::TelemetrySample {
                     value: f64::INFINITY,
                 },
                 grpc::MetricPoint {
-                    metric_key: "neg-zero".to_string(),
+                    metric_key: "zero".to_string(),
                     labels: Default::default(),
-                    value: -0.0,
+                    value: 0.0,
                 },
             ];
             sample
@@ -712,6 +712,58 @@ async fn relayed_viewer_rows() -> Vec<String> {
     rows
 }
 
+/// The data of an event as canonical JSON (sorted keys), in full.
+async fn frame_json(event: axum::response::sse::Event) -> String {
+    use axum::response::IntoResponse;
+    let response = Sse::new(stream::iter([Ok::<_, Infallible>(event)])).into_response();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the frame");
+    let text = String::from_utf8(bytes.to_vec()).expect("a text frame");
+    let data = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .expect("a data line");
+    serde_json::from_str::<serde_json::Value>(data.trim())
+        .expect("a JSON event")
+        .to_string()
+}
+
+/// A sample the hub holds with a NEGATIVE ZERO in it. A protobuf encoder leaves a field that equals its default out of the message (prost
+/// compares `-0.0 == 0.0`, which is true), so a message an agent sent through prost never carries one and the hub never holds one, whatever
+/// the agent computed; only a hand-written encoder can put the eight bytes of `-0.0` on the wire. O6 hands the sample out as the bytes of its
+/// wire form, so the value that comes back is `0.0`: the one row of this file that differs after the move (see `negative_zero_expected`).
+async fn negative_zero_rows() -> Vec<String> {
+    let app = TestApp::unconnected().await;
+    let server = Uuid::new_v4();
+    let (tx, _rx) = mpsc::channel(4);
+    let registration = app.state.agent_hub.register(server, tx).await;
+    let sample = grpc::TelemetrySample {
+        seq: 1,
+        timestamp: Some(prost_types::Timestamp {
+            seconds: 1_767_225_600,
+            nanos: 0,
+        }),
+        metrics: vec![grpc::MetricPoint {
+            metric_key: "negative-zero".to_string(),
+            labels: Default::default(),
+            value: -0.0,
+        }],
+        ..Default::default()
+    };
+    assert!(
+        app.state
+            .agent_hub
+            .store_telemetry(server, registration.generation, sample)
+            .await
+    );
+    let event = shim::sse_event(&app.state, server, NONE, false).await;
+    vec![format!(
+        "negzero / the hub holds a sample with a negative zero => {}",
+        frame_json(event).await
+    )]
+}
+
 /// The decision of the VNC and docker-exec routes for every combination of "the hub holds the agent" and "there is a bus".
 async fn reach_rows() -> Vec<String> {
     let mut rows = Vec::new();
@@ -751,6 +803,7 @@ async fn reach_rows() -> Vec<String> {
 async fn what_the_handlers_read_of_the_agent_hub_is_what_it_always_was() {
     let mut rows = Vec::new();
     rows.extend(reach_rows().await);
+    rows.extend(negative_zero_rows().await);
     rows.extend(count_rows().await);
     rows.extend(sample_rows().await);
     rows.extend(relayed_viewer_rows().await);

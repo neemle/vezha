@@ -4,6 +4,7 @@ reach / no bus / the agent left => false
 reach / a bus / nobody here => true
 reach / a bus / the agent is here => true; another server => true
 reach / a bus / the agent left => true
+negzero / the hub holds a sample with a negative zero => {"metrics":[{"key":"negative-zero","labels":{},"value":-0.0}],"seq":1,"timestamp":"2026-01-01T00:00:00+00:00"}
 count / start => 0
 count / step 0 server 0 end (older of nothing) => 0
 count / step 1 server 4 connect => 1
@@ -107,12 +108,12 @@ sse / hub: no agent / cache: sample 1 / all/redacted => data len=2323 #4b5ffe67e
 sse / hub: no agent / cache: sample 1 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
 sse / hub: no agent / cache: sample 1 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
 sse / hub: no agent / cache: sample 1 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
-sample / hub: no agent / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: no agent / cache: sample 3 / all/full => data len=2439 #0a88b3bf80416507 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: no agent / cache: sample 3 / all/redacted => data len=2357 #9f8a2bfd0f7ce8d6 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: no agent / cache: sample 3 / processes/full => data len=1028 #43a6cc1ac7c9fb2c head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: no agent / cache: sample 3 / none/redacted => data len=188 #6dbf679e7f2855a5 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: no agent / cache: sample 3 / services+web/full => data len=844 #f7df8c2532f999a1 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: no agent / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: no agent / cache: sample 3 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: no agent / cache: sample 3 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: no agent / cache: sample 3 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: no agent / cache: sample 3 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: no agent / cache: sample 3 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
 sample / hub: no agent / cache: miss => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=0B#cbf29ce484222325
 sse / hub: no agent / cache: miss / all/full => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
 sse / hub: no agent / cache: miss / all/redacted => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
@@ -145,12 +146,12 @@ sse / hub: agent, no sample / cache: sample 1 / all/redacted => data len=2323 #4
 sse / hub: agent, no sample / cache: sample 1 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
 sse / hub: agent, no sample / cache: sample 1 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
 sse / hub: agent, no sample / cache: sample 1 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
-sample / hub: agent, no sample / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: agent, no sample / cache: sample 3 / all/full => data len=2439 #0a88b3bf80416507 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: agent, no sample / cache: sample 3 / all/redacted => data len=2357 #9f8a2bfd0f7ce8d6 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: agent, no sample / cache: sample 3 / processes/full => data len=1028 #43a6cc1ac7c9fb2c head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: agent, no sample / cache: sample 3 / none/redacted => data len=188 #6dbf679e7f2855a5 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: agent, no sample / cache: sample 3 / services+web/full => data len=844 #f7df8c2532f999a1 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: agent, no sample / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: agent, no sample / cache: sample 3 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: agent, no sample / cache: sample 3 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: agent, no sample / cache: sample 3 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: agent, no sample / cache: sample 3 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: agent, no sample / cache: sample 3 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
 sample / hub: agent, no sample / cache: miss => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=0B#cbf29ce484222325
 sse / hub: agent, no sample / cache: miss / all/full => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
 sse / hub: agent, no sample / cache: miss / all/redacted => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
@@ -297,48 +298,48 @@ sse / hub: sample 2 / cache: stall / all/redacted => data len=67734 #3e3415b8aef
 sse / hub: sample 2 / cache: stall / processes/full => data len=73413 #51de8d172f48ba32 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
 sse / hub: sample 2 / cache: stall / none/redacted => data len=155 #a2e8a5d10b2011c4 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
 sse / hub: sample 2 / cache: stall / services+web/full => data len=811 #4f8ea9c68d02b49a head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
-sample / hub: sample 3 / cache: disabled => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: sample 3 / cache: disabled / all/full => data len=2440 #7fa9683514da4d16 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: disabled / all/redacted => data len=2358 #21d374a96d5a2027 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: disabled / processes/full => data len=1029 #8d02511da5d22651 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: disabled / none/redacted => data len=189 #c764092d05e42964 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: disabled / services+web/full => data len=845 #5e4534027bc2e704 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sample / hub: sample 3 / cache: sample 1 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: sample 3 / cache: sample 1 / all/full => data len=2440 #7fa9683514da4d16 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: sample 1 / all/redacted => data len=2358 #21d374a96d5a2027 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: sample 1 / processes/full => data len=1029 #8d02511da5d22651 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: sample 1 / none/redacted => data len=189 #c764092d05e42964 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: sample 1 / services+web/full => data len=845 #5e4534027bc2e704 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sample / hub: sample 3 / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: sample 3 / cache: sample 3 / all/full => data len=2440 #7fa9683514da4d16 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: sample 3 / all/redacted => data len=2358 #21d374a96d5a2027 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: sample 3 / processes/full => data len=1029 #8d02511da5d22651 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: sample 3 / none/redacted => data len=189 #c764092d05e42964 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: sample 3 / services+web/full => data len=845 #5e4534027bc2e704 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sample / hub: sample 3 / cache: miss => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: sample 3 / cache: miss / all/full => data len=2440 #7fa9683514da4d16 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: miss / all/redacted => data len=2358 #21d374a96d5a2027 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: miss / processes/full => data len=1029 #8d02511da5d22651 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: miss / none/redacted => data len=189 #c764092d05e42964 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: miss / services+web/full => data len=845 #5e4534027bc2e704 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sample / hub: sample 3 / cache: garbage => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: sample 3 / cache: garbage / all/full => data len=2440 #7fa9683514da4d16 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: garbage / all/redacted => data len=2358 #21d374a96d5a2027 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: garbage / processes/full => data len=1029 #8d02511da5d22651 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: garbage / none/redacted => data len=189 #c764092d05e42964 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: garbage / services+web/full => data len=845 #5e4534027bc2e704 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sample / hub: sample 3 / cache: error => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: sample 3 / cache: error / all/full => data len=2440 #7fa9683514da4d16 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: error / all/redacted => data len=2358 #21d374a96d5a2027 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: error / processes/full => data len=1029 #8d02511da5d22651 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: error / none/redacted => data len=189 #c764092d05e42964 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: error / services+web/full => data len=845 #5e4534027bc2e704 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sample / hub: sample 3 / cache: stall => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: sample 3 / cache: stall / all/full => data len=2440 #7fa9683514da4d16 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: stall / all/redacted => data len=2358 #21d374a96d5a2027 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: sample 3 / cache: stall / processes/full => data len=1029 #8d02511da5d22651 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: stall / none/redacted => data len=189 #c764092d05e42964 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: sample 3 / cache: stall / services+web/full => data len=845 #5e4534027bc2e704 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: disabled => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: disabled / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: disabled / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: disabled / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: disabled / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: disabled / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: sample 1 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: sample 1 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: sample 1 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: sample 1 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: sample 1 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: sample 1 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: sample 3 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: sample 3 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: sample 3 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: sample 3 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: sample 3 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: miss => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: miss / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: miss / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: miss / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: miss / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: miss / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: garbage => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: garbage / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: garbage / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: garbage / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: garbage / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: garbage / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: error => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: error / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: error / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: error / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: error / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: error / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: sample 3 / cache: stall => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: sample 3 / cache: stall / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: stall / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: sample 3 / cache: stall / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: stall / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: sample 3 / cache: stall / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
 sample / hub: sample 4 / cache: disabled => seq=5 metrics=2 services=0 containers=0 processes=3 encoded=451B#bef2df38b9a0bb1c
 sse / hub: sample 4 / cache: disabled / all/full => data len=1024 #8f6488828f8bcfb4 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
 sse / hub: sample 4 / cache: disabled / all/redacted => data len=942 #1f5793017ebd7d31 head={"containers":[],"metrics":[{"key":"cpu.total","labels":{},"value":12.
@@ -477,12 +478,12 @@ sse / hub: ended stream / cache: sample 1 / all/redacted => data len=2323 #4b5ff
 sse / hub: ended stream / cache: sample 1 / processes/full => data len=994 #2fb4008dbf384fbe head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
 sse / hub: ended stream / cache: sample 1 / none/redacted => data len=154 #17db83117e350149 head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
 sse / hub: ended stream / cache: sample 1 / services+web/full => data len=810 #bbedceb11afef30b head={"metrics":[{"key":"cpu.total","labels":{},"value":12.5},{"key":"mem.u
-sample / hub: ended stream / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=936B#0f8ca9a702a9d30f
-sse / hub: ended stream / cache: sample 3 / all/full => data len=2439 #0a88b3bf80416507 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: ended stream / cache: sample 3 / all/redacted => data len=2357 #9f8a2bfd0f7ce8d6 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
-sse / hub: ended stream / cache: sample 3 / processes/full => data len=1028 #43a6cc1ac7c9fb2c head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: ended stream / cache: sample 3 / none/redacted => data len=188 #6dbf679e7f2855a5 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
-sse / hub: ended stream / cache: sample 3 / services+web/full => data len=844 #f7df8c2532f999a1 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sample / hub: ended stream / cache: sample 3 => seq=18446744073709551615 metrics=3 services=2 containers=1 processes=3 encoded=932B#a91ca69fec582320
+sse / hub: ended stream / cache: sample 3 / all/full => data len=2435 #c850af78c2be9992 head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: ended stream / cache: sample 3 / all/redacted => data len=2353 #6a22344dcd0d932b head={"containers":[{"containerId":"c0ffee0123","cpuPct":1.5,"created":1767
+sse / hub: ended stream / cache: sample 3 / processes/full => data len=1024 #47669c69ccd0a1fb head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: ended stream / cache: sample 3 / none/redacted => data len=184 #0b0b3d37a841fc92 head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
+sse / hub: ended stream / cache: sample 3 / services+web/full => data len=840 #de26adb75fe8402e head={"metrics":[{"key":"nan","labels":{},"value":null},{"key":"inf","label
 sample / hub: ended stream / cache: miss => seq=0 metrics=0 services=0 containers=0 processes=0 encoded=0B#cbf29ce484222325
 sse / hub: ended stream / cache: miss / all/full => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
 sse / hub: ended stream / cache: miss / all/redacted => data len=111 #19c7a24b67a1d717 head={"containers":[],"metrics":[],"processEntries":[],"processGroups":[],"
