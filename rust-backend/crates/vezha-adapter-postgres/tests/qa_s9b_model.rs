@@ -125,10 +125,6 @@ fn env_prod() -> Scope {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// random policies and streams
-// ---------------------------------------------------------------------------------------------------------------
-
 fn random_target(rng: &mut Rng) -> Target {
     match rng.below(6) {
         0 => Target::Role(Role::Admin),
@@ -273,10 +269,6 @@ fn scenarios_wanted(default: u64) -> u64 {
         .and_then(|text| text.parse().ok())
         .unwrap_or(default)
 }
-
-// ---------------------------------------------------------------------------------------------------------------
-// 1. the independent model
-// ---------------------------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 struct ModelPolicy {
@@ -606,10 +598,6 @@ fn an_independent_model_agrees_with_the_engine() {
         panic!("seed {seed}: ops {ops:?}\nmodel only {missing:?}\nengine only {extra:?}");
     }
 }
-
-// ---------------------------------------------------------------------------------------------------------------
-// 2. the evaluator over slices against the engine over the whole state
-// ---------------------------------------------------------------------------------------------------------------
 
 struct World {
     clock: Arc<ManualClock>,
