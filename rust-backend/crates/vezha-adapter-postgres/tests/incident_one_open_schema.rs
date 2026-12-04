@@ -1,0 +1,643 @@
+//! VEZHA-208 E-INC: the MIGRATION of "one open incident per alert", on a real database. Additive for every writer that
+//! exists before it (the new columns are nullable or defaulted, the unique partial index covers only rows that carry a
+//! key, and only this release writes one), idempotent (it runs at every start of every service, inside
+//! `BUSINESS_SCHEMA_SQL`) and REVERSIBLE (`sql/incident-one-open-down.sql`, rulebook 202.7). The data change is the
+//! collapse of the duplicate open incidents the old evaluator left (no row is deleted: the later ones are closed with a
+//! `Superseded` event). The test builds the database the way a deployment has it BEFORE this release (the baseline text
+//! with the E-INC block cut out), fills it with a table of hostile and ordinary incidents, then:
+//!
+//! * applies the start-up script and checks every row against an ORACLE written here in Rust (the key
+//!   `legacy_alert_key` reads from the metadata, the survivor of a key, the closed duplicates and their events, the
+//!   survivor's counters), the unique index, the second start that changes nothing, and that no other table changed;
+//! * runs the OWNER-RUN script statement by statement outside a transaction (`CREATE UNIQUE INDEX CONCURRENTLY`) on a
+//!   second copy of the same data and compares both ends row by row and index by index;
+//! * takes the migration down and checks the old shape and the old data came back, twice, and up again.
+//!
+//! Database tier (`#[ignore]`d).
+mod common;
+
+use common::NEEDS_DATABASE;
+use common::favorites_db::{baseline_schema_sql, url_for_database};
+use diesel::QueryableByName;
+use diesel::sql_types::Text;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
+use uuid::Uuid;
+use vezha_domain::alerting_incident::legacy_alert_key;
+
+const DOWN_SQL: &str = include_str!("../sql/incident-one-open-down.sql");
+const UP_SCRIPT: &str = include_str!("../sql/incident-one-open-up-concurrently.sql");
+
+const BLOCK_START: &str = "-- VEZHA-208 E-INC: ONE open incident per alert condition";
+const BLOCK_END: &str = "$einc$;\n";
+
+/// The baseline of the release BEFORE E-INC: the baseline text with the E-INC block cut out.
+fn baseline_before() -> String {
+    let sql = baseline_schema_sql();
+    let start = sql.find(BLOCK_START).expect("the E-INC block starts");
+    let end = sql[start..].find(BLOCK_END).expect("the E-INC block ends") + start + BLOCK_END.len();
+    format!("{}{}", &sql[..start], &sql[end..])
+}
+
+fn the_block() -> String {
+    let sql = baseline_schema_sql();
+    let start = sql.find(BLOCK_START).unwrap();
+    let end = sql[start..].find(BLOCK_END).unwrap() + start + BLOCK_END.len();
+    sql[start..end].to_string()
+}
+
+/// The statements of a script: the comment lines gone, split at `;`, each on one line with its whitespace collapsed.
+fn statements(script: &str) -> Vec<String> {
+    let code: Vec<&str> = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect();
+    code.join("\n")
+        .split(';')
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[test]
+fn every_statement_of_the_owner_run_script_is_in_the_start_up_block_word_for_word() {
+    let block = the_block().split_whitespace().collect::<Vec<_>>().join(" ");
+    let script = statements(UP_SCRIPT);
+    assert_eq!(script.len(), 6, "{script:#?}");
+    for statement in &script {
+        // the one word the owner-run form adds
+        let in_block = statement.replace(" CONCURRENTLY", "");
+        assert!(
+            block.contains(&in_block),
+            "not in the start-up block: {in_block}"
+        );
+    }
+    assert!(script[5].starts_with("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_incidents_one_open_per_alert"));
+    assert_eq!(
+        script[5].replace(" CONCURRENTLY", ""),
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_alert ON incidents (cluster_id, server_id, alert_key) \
+         WHERE ended_at IS NULL AND alert_key IS NOT NULL"
+    );
+}
+
+#[test]
+fn the_owner_run_script_runs_outside_a_transaction_and_says_how_to_find_a_broken_build() {
+    let code = UP_SCRIPT
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in ["BEGIN", "COMMIT", "DROP", "DELETE"] {
+        assert!(!code.contains(forbidden), "{forbidden}: CONCURRENTLY cannot run in a transaction, and nothing is deleted");
+    }
+    assert!(UP_SCRIPT.contains("indisvalid"), "the INVALID index recipe");
+    assert!(UP_SCRIPT.contains("DROP INDEX CONCURRENTLY idx_incidents_one_open_per_alert"));
+}
+
+#[test]
+fn the_down_script_is_one_transaction_that_deletes_only_the_events_the_migration_wrote() {
+    assert!(DOWN_SQL.contains("BEGIN;") && DOWN_SQL.contains("COMMIT;"));
+    let deletes: Vec<String> = statements(DOWN_SQL)
+        .into_iter()
+        .filter(|s| s.contains("DELETE"))
+        .collect();
+    assert_eq!(deletes, ["DELETE FROM incident_events WHERE event_type = 'Superseded'"]);
+    assert!(!DOWN_SQL.contains("CASCADE") && !DOWN_SQL.contains("DROP TABLE"));
+}
+
+#[derive(QueryableByName)]
+struct One {
+    #[diesel(sql_type = Text)]
+    text: String,
+}
+
+async fn text(conn: &mut AsyncPgConnection, sql: &str) -> String {
+    let rows: Vec<One> = diesel::sql_query(sql).load(conn).await.expect(sql);
+    rows.into_iter().next().map(|r| r.text).unwrap_or_default()
+}
+
+async fn exec(conn: &mut AsyncPgConnection, sql: &str) {
+    conn.batch_execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("`{}`: {e}", &sql[..sql.len().min(100)]));
+}
+
+async fn empty_database() -> (String, String, String) {
+    let admin_url = common::database_url();
+    let name = format!("vezha_einc_{}", Uuid::new_v4().simple());
+    let mut admin = AsyncPgConnection::establish(&admin_url).await.unwrap();
+    exec(&mut admin, &format!("CREATE DATABASE {name}")).await;
+    (url_for_database(&admin_url, &name), name, admin_url)
+}
+
+async fn drop_database(name: &str, admin_url: &str) {
+    let mut admin = AsyncPgConnection::establish(admin_url).await.unwrap();
+    exec(&mut admin, &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await;
+}
+
+const CLUSTER: &str = "00000000-0000-0000-0000-0000000000c1";
+const OWNER: &str = "00000000-0000-0000-0000-0000000000a1";
+const R1: &str = "11111111-1111-4111-8111-111111111111";
+const R2: &str = "22222222-2222-4222-8222-222222222222";
+const R3_UPPER: &str = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
+const G1: &str = "33333333-3333-4333-8333-333333333333";
+
+fn id(n: u32) -> String {
+    format!("00000000-0000-0000-0000-{n:012}")
+}
+
+fn server(n: u32) -> String {
+    format!("00000000-0000-0000-0000-5e00{n:08}")
+}
+
+fn rule_meta(rule: &str, dim: Option<&str>) -> String {
+    match dim {
+        Some(dim) => format!(
+            r#"{{"rule_id":"{rule}","metric_key":"cpu.total","avg_value":91.5,"threshold":80,"dim_hash":"{dim}"}}"#
+        ),
+        None => format!(r#"{{"rule_id":"{rule}","metric_key":"cpu.total","avg_value":91.5,"threshold":80}}"#),
+    }
+}
+
+fn group_meta(group: &str) -> String {
+    format!(r#"{{"group_id":"{group}","rule_ids":["{R1}"],"metric_keys":["cpu.total"]}}"#)
+}
+
+/// One incident of the dataset.
+struct Row {
+    n: u32,
+    server: Option<u32>,
+    kind: &'static str,
+    metadata: Option<String>,
+    /// seconds ago the incident started (`None`: a legacy row with no `started_at`)
+    started_ago: Option<i64>,
+    created_ago: i64,
+    closed: bool,
+}
+
+fn row(n: u32, server: Option<u32>, kind: &'static str, metadata: Option<String>, started_ago: i64) -> Row {
+    Row { n, server, kind, metadata, started_ago: Some(started_ago), created_ago: started_ago + 5, closed: false }
+}
+
+/// The table of incidents a deployment can hold: the duplicates the old evaluator made (one per cooldown for as long as
+/// a breach lasted), rows it could not make a key of, other types, closed rows, rows with no server, legacy rows with no
+/// `started_at`, ties.
+fn dataset() -> Vec<Row> {
+    let m = Some;
+    let mut rows = vec![
+        row(1, Some(1), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 300),
+        row(2, Some(1), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 200),
+        row(3, Some(1), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 100),
+        row(4, Some(1), "MetricAlert", m(rule_meta(R1, Some("bbbb"))), 90),
+        row(5, Some(1), "MetricAlert", m(rule_meta(R2, None)), 250),
+        row(6, Some(1), "MetricAlert", m(rule_meta(R2, Some("default"))), 150),
+        row(7, Some(2), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 120),
+        row(8, Some(2), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 60),
+        row(9, Some(1), "MetricAlert", m(group_meta(G1)), 80),
+        row(10, Some(1), "MetricAlert", m(group_meta(G1)), 70),
+        row(11, Some(3), "MetricAlert", m(rule_meta(R3_UPPER, Some("eeee"))), 50),
+        row(12, Some(1), "MetricAlert", m("not json".into()), 40),
+        row(13, Some(1), "MetricAlert", m("[]".into()), 40),
+        row(14, Some(1), "MetricAlert", m("{}".into()), 40),
+        row(15, Some(1), "MetricAlert", m(r#"{"rule_id":"zzz"}"#.into()), 40),
+        row(16, Some(1), "MetricAlert", m(r#"{"rule_id":5}"#.into()), 40),
+        row(17, Some(1), "Maintenance", m(rule_meta(R1, Some("aaaa"))), 30),
+        row(18, Some(1), "Maintenance", m(rule_meta(R1, Some("aaaa"))), 31),
+        row(19, Some(1), "Connectivity", None, 20),
+        row(20, Some(1), "Connectivity", None, 21),
+        row(23, None, "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 45),
+        row(24, None, "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 46),
+        row(28, Some(5), "MetricAlert", m(rule_meta(R1, Some("dddd"))), 100),
+        row(29, Some(5), "MetricAlert", m(rule_meta(R1, Some("dddd"))), 100),
+    ];
+    for (n, ago) in [(21, 500), (22, 400)] {
+        let mut closed = row(n, Some(1), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), ago);
+        closed.closed = true;
+        rows.push(closed);
+    }
+    // legacy rows with no started_at: the order falls to created_at, then to the id
+    let legacy = |n, created_ago| Row {
+        n,
+        server: Some(4),
+        kind: "MetricAlert",
+        metadata: Some(rule_meta(R1, Some("cccc"))),
+        started_ago: None,
+        created_ago,
+        closed: false,
+    };
+    rows.push(legacy(25, 300));
+    rows.push(legacy(26, 200));
+    rows.push(row(27, Some(4), "MetricAlert", m(rule_meta(R1, Some("cccc"))), 250));
+    // an unknown dim and a long one
+    rows.push(row(30, Some(6), "MetricAlert", m(rule_meta(R1, Some(&"x".repeat(300)))), 10));
+    rows
+}
+
+fn insert_sql(rows: &[Row]) -> String {
+    let mut sql = format!(
+        "INSERT INTO app_users (id, email, password, name) VALUES ('{OWNER}', 'a@einc.test', 'x', 'a'); \
+         INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{CLUSTER}', '{OWNER}', 'c', 120);"
+    );
+    for r in rows {
+        let server = r.server.map_or("NULL".to_string(), |s| format!("'{}'", server(s)));
+        let meta = r.metadata.as_ref().map_or("NULL".to_string(), |m| format!("'{}'", m.replace('\'', "''")));
+        let started = r.started_ago.map_or("NULL".to_string(), |s| format!("NOW() - interval '{s} seconds'"));
+        let ended = if r.closed { "NOW() - interval '1 second'" } else { "NULL" };
+        sql.push_str(&format!(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, ended_at, \
+             metadata_json, created_at) VALUES ('{}', '{CLUSTER}', {server}, 't{}', '{}', 'Warning', false, {started}, {ended}, \
+             {meta}, NOW() - interval '{} seconds'); ",
+            id(r.n),
+            r.n,
+            r.kind,
+            r.created_ago
+        ));
+        sql.push_str(&format!(
+            "INSERT INTO incident_events (id, incident_id, event_type, message) VALUES (gen_random_uuid(), '{}', 'AlertTriggered', 'opened'); ",
+            id(r.n)
+        ));
+    }
+    sql
+}
+
+/// A fingerprint of every table that is not `incidents`: columns, indexes, constraints.
+async fn shape_of_the_rest(conn: &mut AsyncPgConnection) -> String {
+    let columns = "SELECT 'col ' || table_name || '.' || column_name || ' ' || data_type || ' ' || is_nullable \
+         || ' ' || coalesce(column_default, '-') AS x FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name <> 'incidents'";
+    let indexes = "SELECT 'idx ' || indexdef FROM pg_indexes WHERE schemaname = 'public' AND tablename <> 'incidents'";
+    let constraints = "SELECT 'con ' || conrelid::regclass::text || ' ' || conname || ' ' || pg_get_constraintdef(oid) \
+         FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND conrelid::regclass::text <> 'incidents'";
+    text(
+        conn,
+        &format!(
+            "SELECT coalesce(string_agg(x, E'\\n' ORDER BY x), '') AS text FROM ({columns} UNION ALL {indexes} UNION ALL {constraints}) s"
+        ),
+    )
+    .await
+}
+
+async fn columns_of_incidents(conn: &mut AsyncPgConnection) -> String {
+    text(
+        conn,
+        "SELECT string_agg(column_name || ' ' || data_type || ' ' || is_nullable || ' ' || coalesce(column_default, '-'), \
+         ', ' ORDER BY column_name) AS text FROM information_schema.columns WHERE table_name = 'incidents'",
+    )
+    .await
+}
+
+/// The part of the data of the OLD shape: per incident its open flag, its type, its metadata, its times.
+async fn old_data(conn: &mut AsyncPgConnection) -> String {
+    text(
+        conn,
+        "SELECT coalesce(string_agg(id || ' ' || (ended_at IS NULL)::text || ' ' || type || ' ' || coalesce(metadata_json, '-') \
+         || ' ' || coalesce(started_at::text, '-') || ' ' || created_at::text || ' ' || severity, E'\\n' ORDER BY id), '') AS text \
+         FROM (SELECT id::text AS id, ended_at, type, metadata_json, started_at, created_at, severity FROM incidents) i",
+    )
+    .await
+}
+
+async fn events_count(conn: &mut AsyncPgConnection) -> String {
+    text(conn, "SELECT count(*)::text AS text FROM incident_events").await
+}
+
+/// What the migration decided, per incident of the dataset, in a form that two databases with the same data compare equal
+/// (the times are read as seconds relative to the row's own start).
+async fn outcome(conn: &mut AsyncPgConnection) -> String {
+    text(
+        conn,
+        "SELECT string_agg(i.id::text || ' key=' || coalesce(i.alert_key, '-') || ' open=' || (i.ended_at IS NULL)::text \
+             || ' repeats=' || i.repeat_count || ' notified=' \
+             || coalesce(round(EXTRACT(EPOCH FROM (i.last_notified_at - COALESCE(i.started_at, i.created_at))))::text, '-') \
+             || ' events=' || (SELECT count(*) FROM incident_events e WHERE e.incident_id = i.id AND e.event_type = 'Superseded')::text, \
+             E'\\n' ORDER BY i.id) AS text FROM incidents i",
+    )
+    .await
+}
+
+fn old_rows(sql_rows: &[Row]) -> Vec<&Row> {
+    sql_rows.iter().filter(|r| !r.closed).collect()
+}
+
+/// The oracle: what the migration must do to the dataset. Returns, per row number, the expected key, whether it stays open
+/// and, for a survivor, the numbers of the rows it superseded.
+struct Expected {
+    key: Option<String>,
+    open: bool,
+    superseded: Vec<u32>,
+    survivor_of: Option<u32>,
+}
+
+fn oracle(rows: &[Row]) -> std::collections::BTreeMap<u32, Expected> {
+    use std::collections::BTreeMap;
+    let mut out: BTreeMap<u32, Expected> = BTreeMap::new();
+    for r in rows {
+        let key = if r.closed {
+            None
+        } else {
+            legacy_alert_key(r.kind, r.metadata.as_deref())
+        };
+        out.insert(r.n, Expected { key, open: !r.closed, superseded: vec![], survivor_of: None });
+    }
+    // group the open keyed rows that have a server
+    let mut groups: BTreeMap<(u32, String), Vec<&Row>> = BTreeMap::new();
+    for r in old_rows(rows) {
+        if let (Some(s), Some(k)) = (r.server, out[&r.n].key.clone()) {
+            groups.entry((s, k)).or_default().push(r);
+        }
+    }
+    for (_, mut members) in groups {
+        if members.len() < 2 {
+            continue;
+        }
+        // oldest first: the time the incident started (or was created), then the id
+        members.sort_by_key(|r| (-r.started_ago.unwrap_or(r.created_ago), id(r.n)));
+        let survivor = members[0].n;
+        for dup in &members[1..] {
+            out.get_mut(&dup.n).unwrap().open = false;
+            out.get_mut(&dup.n).unwrap().survivor_of = Some(survivor);
+            out.get_mut(&survivor).unwrap().superseded.push(dup.n);
+        }
+    }
+    out
+}
+
+async fn check_against_the_oracle(conn: &mut AsyncPgConnection, rows: &[Row]) {
+    let expected = oracle(rows);
+    // the keys, the open flags, the counters
+    for (n, want) in &expected {
+        let got = text(
+            conn,
+            &format!(
+                "SELECT coalesce(alert_key, '-') || ' ' || (ended_at IS NULL)::text || ' ' || repeat_count AS text \
+                 FROM incidents WHERE id = '{}'",
+                id(*n)
+            ),
+        )
+        .await;
+        let want_text = format!(
+            "{} {} {}",
+            want.key.clone().unwrap_or_else(|| "-".into()),
+            want.open,
+            want.superseded.len()
+        );
+        assert_eq!(got, want_text, "incident {n}");
+    }
+    // each superseded row has exactly one event naming its survivor; nothing else has one
+    for (n, want) in &expected {
+        let events = text(
+            conn,
+            &format!(
+                "SELECT coalesce(string_agg(message, '|'), '') AS text FROM incident_events \
+                 WHERE incident_id = '{}' AND event_type = 'Superseded'",
+                id(*n)
+            ),
+        )
+        .await;
+        match want.survivor_of {
+            Some(survivor) => assert_eq!(
+                events,
+                format!(
+                    "Closed as a duplicate of the open incident {} (one open incident per alert, VEZHA-208 E-INC)",
+                    id(survivor)
+                ),
+                "incident {n}"
+            ),
+            None => assert_eq!(events, "", "incident {n} was not superseded"),
+        }
+    }
+    // the survivor notified last when the latest of its duplicates did
+    for (n, want) in &expected {
+        if want.superseded.is_empty() {
+            continue;
+        }
+        let mut members = vec![*n];
+        members.extend(&want.superseded);
+        let ids: Vec<String> = members.iter().map(|m| format!("'{}'", id(*m))).collect();
+        let same = text(
+            conn,
+            &format!(
+                "SELECT (s.last_notified_at = (SELECT max(COALESCE(started_at, created_at)) FROM incidents \
+                 WHERE id IN ({})))::text AS text FROM incidents s WHERE s.id = '{}'",
+                ids.join(","),
+                id(*n)
+            ),
+        )
+        .await;
+        assert_eq!(same, "true", "survivor {n}: last_notified_at is the latest start of its group");
+    }
+    // a row nobody superseded notified never
+    let untouched = text(
+        conn,
+        "SELECT count(*)::text AS text FROM incidents WHERE repeat_count = 0 AND last_notified_at IS NOT NULL",
+    )
+    .await;
+    assert_eq!(untouched, "0");
+    // the index: valid, unique, partial, on exactly these columns
+    let index = text(
+        conn,
+        "SELECT pg_get_indexdef(c.oid) || ' valid=' || x.indisvalid::text || ' unique=' || x.indisunique::text AS text \
+         FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid WHERE c.relname = 'idx_incidents_one_open_per_alert'",
+    )
+    .await;
+    assert_eq!(
+        index,
+        "CREATE UNIQUE INDEX idx_incidents_one_open_per_alert ON public.incidents USING btree (cluster_id, server_id, alert_key) \
+         WHERE ((ended_at IS NULL) AND (alert_key IS NOT NULL)) valid=true unique=true"
+    );
+    // and what is left open really holds one incident per key
+    let dup = text(
+        conn,
+        "SELECT count(*)::text AS text FROM (SELECT 1 FROM incidents WHERE ended_at IS NULL AND alert_key IS NOT NULL \
+         AND server_id IS NOT NULL GROUP BY cluster_id, server_id, alert_key HAVING count(*) > 1) d",
+    )
+    .await;
+    assert_eq!(dup, "0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_start_up_migration_collapses_the_duplicates_by_the_oracle_and_is_idempotent() {
+    let _ = NEEDS_DATABASE;
+    let rows = dataset();
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, &baseline_before()).await;
+    exec(&mut conn, &insert_sql(&rows)).await;
+    let rest_before = shape_of_the_rest(&mut conn).await;
+    assert!(rest_before.contains("col clusters.id"));
+
+    exec(&mut conn, baseline_schema_sql()).await;
+    check_against_the_oracle(&mut conn, &rows).await;
+    assert_eq!(shape_of_the_rest(&mut conn).await, rest_before, "no other table changed");
+    let once = (outcome(&mut conn).await, events_count(&mut conn).await);
+    assert!(once.0.contains("repeats=2"), "the oracle's survivors are in the outcome: {}", once.0);
+
+    // a second start (and a third, whole) changes nothing at all
+    exec(&mut conn, baseline_schema_sql()).await;
+    exec(&mut conn, baseline_schema_sql()).await;
+    assert_eq!(
+        (outcome(&mut conn).await, events_count(&mut conn).await),
+        once,
+        "a second start changes nothing"
+    );
+    drop_database(&name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_owner_run_script_ends_where_the_start_up_script_does() {
+    let _ = NEEDS_DATABASE;
+    let rows = dataset();
+    let (url_a, name_a, admin_url) = empty_database().await;
+    let (url_b, name_b, _) = empty_database().await;
+    let mut a = AsyncPgConnection::establish(&url_a).await.unwrap();
+    let mut b = AsyncPgConnection::establish(&url_b).await.unwrap();
+    for conn in [&mut a, &mut b] {
+        exec(conn, &baseline_before()).await;
+        exec(conn, &insert_sql(&rows)).await;
+    }
+    // A: the start-up script
+    exec(&mut a, baseline_schema_sql()).await;
+    // B: the owner-run script, a statement at a time (each is its own transaction: CONCURRENTLY needs that), and then the
+    // start-up script of the release, which must find the index and build nothing
+    for statement in statements(UP_SCRIPT) {
+        exec(&mut b, &statement).await;
+    }
+    check_against_the_oracle(&mut b, &rows).await;
+    let owner_run = (outcome(&mut b).await, events_count(&mut b).await);
+    exec(&mut b, baseline_schema_sql()).await;
+    assert_eq!((outcome(&mut b).await, events_count(&mut b).await), owner_run, "the release after the script changes nothing");
+    assert_eq!(
+        (outcome(&mut a).await, events_count(&mut a).await),
+        owner_run,
+        "the two forms end with the same rows and events"
+    );
+    assert_eq!(columns_of_incidents(&mut a).await, columns_of_incidents(&mut b).await);
+    let index = "SELECT pg_get_indexdef(c.oid) AS text FROM pg_class c WHERE c.relname = 'idx_incidents_one_open_per_alert'";
+    assert_eq!(text(&mut a, index).await, text(&mut b, index).await, "the same index, however it was built");
+    // the script is idempotent too
+    for statement in statements(UP_SCRIPT) {
+        exec(&mut b, &statement).await;
+    }
+    assert_eq!((outcome(&mut b).await, events_count(&mut b).await), owner_run);
+    drop_database(&name_a, &admin_url).await;
+    drop_database(&name_b, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_down_script_gives_back_the_old_shape_and_the_old_open_incidents_and_up_works_again() {
+    let _ = NEEDS_DATABASE;
+    let rows = dataset();
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, &baseline_before()).await;
+    exec(&mut conn, &insert_sql(&rows)).await;
+    let rest_before = shape_of_the_rest(&mut conn).await;
+    let columns_before = columns_of_incidents(&mut conn).await;
+    let data_before = old_data(&mut conn).await;
+    let events_before = events_count(&mut conn).await;
+
+    exec(&mut conn, baseline_schema_sql()).await;
+    assert_ne!(columns_of_incidents(&mut conn).await, columns_before, "the migration added columns");
+    // this release wrote an offline incident, and an open one that must not survive a rollback
+    exec(
+        &mut conn,
+        &format!(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, alert_key) \
+             VALUES ('{}', '{CLUSTER}', '{}', 'Agent offline', 'Connectivity', 'Critical', true, NOW(), 'agent-offline')",
+            id(900),
+            server(77)
+        ),
+    )
+    .await;
+
+    exec(&mut conn, DOWN_SQL).await;
+    assert_eq!(columns_of_incidents(&mut conn).await, columns_before, "the old columns, exactly");
+    assert_eq!(shape_of_the_rest(&mut conn).await, rest_before, "no other table changed");
+    let index_left = text(&mut conn, "SELECT count(*)::text AS text FROM pg_indexes WHERE indexname = 'idx_incidents_one_open_per_alert'").await;
+    assert_eq!(index_left, "0");
+    // the data of the old shape: every row as it was, open as it was (the duplicates are open again), plus the one this
+    // release added, now closed
+    let after = old_data(&mut conn).await;
+    let without_the_new_one: Vec<&str> = after.lines().filter(|l| !l.starts_with(&id(900))).collect();
+    assert_eq!(without_the_new_one.join("\n"), data_before, "the old rows are as they were, the duplicates open again");
+    let offline = text(
+        &mut conn,
+        &format!("SELECT (ended_at IS NOT NULL)::text || ' ' || (SELECT message FROM incident_events WHERE incident_id = '{}' AND event_type = 'AutoResolved') AS text FROM incidents WHERE id = '{}'", id(900), id(900)),
+    )
+    .await;
+    assert_eq!(offline, "true Closed by the rollback of VEZHA-208 E-INC (offline-agent incidents)");
+    assert_eq!(
+        text(&mut conn, "SELECT count(*)::text AS text FROM incident_events WHERE event_type = 'Superseded'").await,
+        "0"
+    );
+    assert_eq!(
+        events_count(&mut conn).await.parse::<i64>().unwrap(),
+        events_before.parse::<i64>().unwrap() + 1,
+        "only the offline closing event was added to the events of the old shape"
+    );
+
+    // a second down changes nothing; up again does the whole migration again, to the same outcome
+    exec(&mut conn, DOWN_SQL).await;
+    assert_eq!(columns_of_incidents(&mut conn).await, columns_before);
+    exec(&mut conn, baseline_schema_sql()).await;
+    check_against_the_oracle(&mut conn, &rows).await;
+    drop_database(&name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_interrupted_concurrent_build_leaves_an_invalid_index_that_the_start_up_script_replaces() {
+    let _ = NEEDS_DATABASE;
+    let rows = dataset();
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, &baseline_before()).await;
+    exec(&mut conn, &insert_sql(&rows)).await;
+    exec(&mut conn, baseline_schema_sql()).await;
+    // what an interrupted CONCURRENTLY build leaves: the same name, marked INVALID, enforcing nothing
+    exec(
+        &mut conn,
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_incidents_one_open_per_alert'::regclass",
+    )
+    .await;
+    exec(&mut conn, baseline_schema_sql()).await;
+    let valid = text(
+        &mut conn,
+        "SELECT x.indisvalid::text AS text FROM pg_index x WHERE x.indexrelid = 'idx_incidents_one_open_per_alert'::regclass",
+    )
+    .await;
+    assert_eq!(valid, "true", "the start-up script drops the invalid index and builds it again");
+    check_against_the_oracle(&mut conn, &rows).await;
+    drop_database(&name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_previous_release_keeps_writing_the_table_after_the_migration() {
+    // the previous release inserts incidents with no key and no knowledge of the new columns: the index does not cover
+    // them, so it never refuses them (the expand step of 202.7: the new constraint only binds the new writer)
+    let _ = NEEDS_DATABASE;
+    let rows = dataset();
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, &baseline_before()).await;
+    exec(&mut conn, &insert_sql(&rows)).await;
+    exec(&mut conn, baseline_schema_sql()).await;
+    for n in 0..3 {
+        exec(
+            &mut conn,
+            &format!(
+                "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, metadata_json) \
+                 VALUES (gen_random_uuid(), '{CLUSTER}', '{}', 'old release {n}', 'MetricAlert', 'Warning', false, NOW(), '{}')",
+                server(1),
+                rule_meta(R1, Some("aaaa")).replace('\'', "''")
+            ),
+        )
+        .await;
+    }
+    let open_keyless = text(&mut conn, "SELECT count(*)::text AS text FROM incidents WHERE alert_key IS NULL AND title LIKE 'old release %'").await;
+    assert_eq!(open_keyless, "3");
+    drop_database(&name, &admin_url).await;
+}
