@@ -324,6 +324,102 @@ async fn the_first_answer_is_zero_cpu_and_the_second_is_the_real_value() {
     assert!((info(&second, "c00").cpu_pct - 100.0).abs() < 1e-6);
 }
 
+/// A container that was busy and goes idle reads 0 %, not the old busy value: a delta of zero used time is a
+/// real answer (plant S05: `used > 0.0` read it as "no delta" and carried the busy value for good).
+#[tokio::test(start_paused = true)]
+async fn a_container_that_goes_idle_reads_zero_and_not_its_last_busy_value() {
+    let engine = Engine6::with(running(1));
+    let mut sweep = standard();
+    let answers = [
+        (1_000_000_000, 10_000_000_000),
+        (3_000_000_000, 18_000_000_000),
+        (3_000_000_000, 26_000_000_000),
+    ];
+    let mut cpu = Vec::new();
+    for (total, system) in answers {
+        engine.reply_all(Reply::After(10, one_shot(total, system, 64)));
+        cpu.push(info(&cycle(&mut sweep, &engine).await, "c00").cpu_pct);
+        sleep(Duration::from_secs(2)).await;
+    }
+    assert_eq!(cpu[0], 0.0);
+    assert!((cpu[1] - 100.0).abs() < 1e-6, "{cpu:?}");
+    assert_eq!(cpu[2], 0.0, "idle for a whole cycle: {cpu:?}");
+}
+
+/// Two answers with the same system counter (the engine read it within one tick of `/proc/stat`) have no delta
+/// to divide by: the value of the earlier answer stands, and nothing is NaN or infinite (plant S06).
+#[tokio::test(start_paused = true)]
+async fn two_answers_in_one_system_tick_keep_the_earlier_cpu_and_are_never_nan() {
+    let engine = Engine6::with(running(1));
+    let mut sweep = standard();
+    let mut cpu = Vec::new();
+    for (total, system) in [
+        (1_000_000_000, 10_000_000_000),
+        (3_000_000_000, 18_000_000_000),
+        (3_000_000_000, 18_000_000_000),
+        (4_000_000_000, 18_000_000_000),
+    ] {
+        engine.reply_all(Reply::After(10, one_shot(total, system, 64)));
+        cpu.push(info(&cycle(&mut sweep, &engine).await, "c00").cpu_pct);
+        sleep(Duration::from_secs(2)).await;
+    }
+    assert!(cpu.iter().all(|c| c.is_finite() && *c >= 0.0), "{cpu:?}");
+    assert_eq!(cpu[2], cpu[1], "{cpu:?}");
+    assert_eq!(cpu[3], cpu[1], "{cpu:?}");
+}
+
+/// An engine that does not know `one-shot` answers with two samples and a `precpu_stats` of its own (it is
+/// read as it always was, and its calls get twice the limit). Pins the factor: a call of 3.5 s is answered, one
+/// of 4.5 s is given up (plant S10: a factor of 3).
+#[tokio::test(start_paused = true)]
+async fn a_two_sample_engine_gets_exactly_twice_the_limit_of_a_call() {
+    let two = |system: u64| {
+        let mut stats = one_shot(2_000_000_000, system, 64);
+        stats["precpu_stats"] = json!({
+            "cpu_usage": {"total_usage": 1_000_000_000},
+            "system_cpu_usage": system - 8_000_000_000
+        });
+        stats
+    };
+    let engine = Engine6::with(running(1));
+    let mut sweep = Sweep::new(config(30_000, 6, 2000));
+    engine.reply_all(Reply::After(10, two(100_000_000_000)));
+    cycle(&mut sweep, &engine).await;
+    engine.reply_all(Reply::After(3_500, two(110_000_000_000)));
+    let slow = cycle(&mut sweep, &engine).await;
+    assert_eq!(slow.report.fresh, 1, "3.5 s is within twice 2 s");
+    engine.reply_all(Reply::After(4_500, two(120_000_000_000)));
+    let slower = cycle(&mut sweep, &engine).await;
+    assert_eq!(slower.report.timed_out, 1, "4.5 s is past twice 2 s");
+}
+
+/// An engine whose one-shot answer carries a `precpu_stats` with `system_cpu_usage: 0` (an empty sample that
+/// is not absent: what some engines send) is still a one-shot answer: the CPU is the delta against the
+/// previous answer, not `total_usage` over nothing (plant S07: `>= 0.0` took the empty sample for a delta).
+#[tokio::test(start_paused = true)]
+async fn a_precpu_with_a_zero_system_counter_is_not_an_engine_delta() {
+    let with_zero_precpu = |total: u64, system: u64| {
+        let mut stats = one_shot(total, system, 64);
+        stats["precpu_stats"] = json!({"cpu_usage": {"total_usage": 0}, "system_cpu_usage": 0});
+        stats
+    };
+    let engine = Engine6::with(running(1));
+    let mut sweep = standard();
+    engine.reply_all(Reply::After(
+        10,
+        with_zero_precpu(5_000_000_000, 100_000_000_000),
+    ));
+    cycle(&mut sweep, &engine).await;
+    sleep(Duration::from_secs(2)).await;
+    engine.reply_all(Reply::After(
+        10,
+        with_zero_precpu(7_000_000_000, 108_000_000_000),
+    ));
+    let second = cycle(&mut sweep, &engine).await;
+    // 2e9 of 8e9 over 4 cpus = 100 %, not 7e9 of 108e9
+    assert!((info(&second, "c00").cpu_pct - 100.0).abs() < 1e-6);
+}
+
 /// A container that restarts between two cycles (its counters start from zero) and burns more than it had in
 /// its past life: the delta is positive and wrong (it is read as busy time over the cycle) but bounded; one
 /// that burns less is the negative delta the dev clamps. Both must stay finite and not negative.
