@@ -401,7 +401,6 @@ async fn scan_offline(db: &DbPool, now: Timestamp) -> Option<Vec<OfflineRow>> {
             &[&now, &MIN_OFFLINE_SECS, &OFFLINE_REPEAT_SECS],
         )
         .await;
-    drop(conn);
     match rows {
         Ok(rows) => Some(
             rows.iter()
