@@ -61385,3 +61385,9 @@ Plants: 18 one-line mutants of `container_sweep.rs` (`/v/econt/plants.sh`, each 
 * Left in the volume `r8int11-v` (hook-blocked: no recursive delete; only `docker volume rm` would take it): `/econt` (177 MB: the trees `t`, `base` (the old tree with the throw-away probe test, NOT in the repository), `g` (the throw-away repository of the light gates), `logs/*`, the scripts). The shared cargo volume `r8int10-cargo` was used offline and not changed in content.
 * The throw-away probe test (`econt_probe.rs`: runs the real collector against the engine and prints what `collect()` returns each second) is in the scratchpad of the session and in `/econt/base` only; it is not committed. To repeat the measurement: start N containers, build the unit-test binary with the probe added to `adapters/collectors/mod.rs`, run it in a Linux container with `/var/run/docker.sock` mounted: `<binary> econt_live_probe --ignored --nocapture`.
 * Branch `run8-agent-econt` stays in the worktree repository; nothing was pushed; no branch was deleted. Commands that name `git` in a compound form were refused by the worktree guard and redone as separate plain commands or as scripts; the session was cut once by the weekly API limit right after the first sync and resumed from its own state (branch, volume, containers intact).
+
+## VEZHA-208 E-CONT QA and TL review
+
+Branch `run8-agent-econt-qa`, cut from `run8-agent-econt` (tip `5eb85c62`, on `e13957f1`). Nothing is pushed, nothing is triggered on the remote, the dev branch is untouched. Working notes while the session runs (the API connection is flaky: this list is the state to resume from; the final text replaces it):
+
+* 2026-12-04: worker container `qecont-w` (image `vezha165-live:1`, volumes `r8int11-v` for the trees and `r8int10-cargo` as the cargo home, offline, `--network none`); trees `/v/qecont/t` (dev tip), `/v/qecont/w` (dev tip + the QA tests), `/v/qecont/base` (`e13957f1`); target dirs under `/v/qecont/tgt*`.
