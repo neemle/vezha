@@ -258,6 +258,20 @@ fn qa_nothing_is_written_to_the_server_after_the_loop_and_the_host_is_the_last_t
 }
 
 #[test]
+fn qa_a_frame_that_cannot_be_sent_ends_the_session() {
+    // `Out::send` is false when the stream is gone (and, since R4a-4, when the cancel ended a wait
+    // for room). A bridge that kept going after a closed stream would run until the reaper: the
+    // tick arm must break on it. No double reaches the loop, so the text is the pin (the mutant
+    // that ignores the answer survived every behavioural test of the slice).
+    let Some(body) = run_bridge_text() else { return };
+    let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        flat.contains("if!out.send(jpeg).await{break'session;}"),
+        "the tick arm does not end the session when a frame cannot be sent"
+    );
+}
+
+#[test]
 fn qa_every_exit_of_the_loop_but_the_cancel_arm_writes_nothing_before_it_breaks() {
     // a `break 'session` is never preceded, in its own block, by a direct write: the goodbye is
     // written by the cancel arm only, and by `write_goodbye`

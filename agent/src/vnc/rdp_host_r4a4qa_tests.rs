@@ -883,6 +883,29 @@ mod bounded_calls {
     }
 
     #[test]
+    fn qa_f8d_a_grandchild_that_writes_short_lines_gets_a_broken_pipe_too() {
+        // `yes` writes full 8 KiB buffers; a grandchild that writes a line at a time reads short:
+        // the flag must stop the reader whatever the size of the read (a reader that looked at the
+        // flag only after a full chunk would drain this one for as long as it lived)
+        let r = run_within(
+            sh("(while :; do echo xx; done) & echo $!; exit 0"),
+            Duration::from_secs(2),
+            POLL,
+        );
+        let Ok((status, out)) = r else { return };
+        assert!(status.success());
+        let pid: u32 = String::from_utf8_lossy(&out)
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse().ok())
+            .expect("the subshell's pid");
+        assert!(
+            wait_gone(pid, 10),
+            "the grandchild {pid} was still writing 10 s after the call had returned"
+        );
+    }
+
+    #[test]
     fn qa_f8d_output_written_after_the_child_exited_but_within_the_limit_is_kept() {
         // a grandchild that writes a last line 300 ms after the child is gone: the pipe is read to
         // its end within the limit, and the flag is set only when the call returns
