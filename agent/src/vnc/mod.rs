@@ -17,6 +17,8 @@ mod rdp_host;
 // The seam to the machine (capture, host) the manager is built with, the
 // heartbeat of a session and the wiped password of a login (VEZHA-26 R4a).
 mod heartbeat;
+// The capability hello a viewer asks for (VEZHA-26 E-VIEW): what the session shows, said by the agent.
+mod hello;
 mod platform;
 mod secret;
 #[cfg(feature = "enigo")]
@@ -408,6 +410,13 @@ impl VncManager {
         if data.is_empty() {
             return;
         }
+        // The viewer's capability probe (VEZHA-26 E-VIEW, hello.rs): answered from here, before the
+        // bridge and the injector, so it is answered whatever the session is doing and never
+        // reaches either of them.
+        if hello::is_probe(data) {
+            self.send_hello(session_id).await;
+            return;
+        }
         #[cfg(any(windows, test))]
         {
             // Route to a running RDP bridge, or start one on `rdp_login`.
@@ -443,6 +452,27 @@ impl VncManager {
             let _ = (session_id, data);
             tracing::debug!("VNC input injection not available (enigo feature disabled)");
         }
+    }
+
+    /// Answer the viewer's probe: one `[0x03] + {"type":"vnc_hello", ...}` frame for `session_id`,
+    /// saying what a session of THIS machine shows (its capture, whether the bridge is built in).
+    /// Nothing for an id that is not registered (the probe can overtake the start of its session;
+    /// the viewer asks again). A full or closed stream loses the hello and the viewer asks again.
+    async fn send_hello(&self, session_id: &str) {
+        if !self.sessions.read().await.contains_key(session_id) {
+            return;
+        }
+        let frame = hello::hello_frame(self.platform.capabilities());
+        let _ = self
+            .tx
+            .send(AgentToServer {
+                payload: Some(agent_to_server::Payload::VncData(VncData {
+                    session_id: session_id.to_owned(),
+                    data: frame,
+                    action: VncAction::Frame.into(),
+                })),
+            })
+            .await;
     }
 
     /// Explicit stop (the backend's `VncStop` command). Idempotent: only the
@@ -620,3 +650,7 @@ mod heartbeat_r4a2qa_tests;
 // VEZHA-26 R4a-3: a wedged RDP bridge goes quiet (F4b).
 #[cfg(test)]
 mod heartbeat_r4a3_tests;
+
+// VEZHA-26 E-VIEW: the capability hello, for both capture modes.
+#[cfg(test)]
+mod hello_tests;

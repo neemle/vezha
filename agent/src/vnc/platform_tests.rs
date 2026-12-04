@@ -221,3 +221,33 @@ fn the_live_capture_as_a_service_starts_nothing() {
         "the service starts no capture and sends nothing"
     );
 }
+
+/// VEZHA-26 E-VIEW: what the capability hello says about the capture is `available()`, the same
+/// question `start` asks. As a Windows service it is no; in a process of a user session it is yes.
+#[cfg(windows)]
+#[test]
+fn the_live_capture_as_a_service_is_not_available() {
+    use super::platform::{Capture, LiveCapture};
+    use std::sync::atomic::Ordering;
+
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::service::AS_SERVICE.store(self.0, Ordering::Relaxed);
+        }
+    }
+    let _restore = Restore(crate::service::AS_SERVICE.swap(true, Ordering::Relaxed));
+    assert!(
+        !LiveCapture.available(),
+        "a service has no desktop to capture"
+    );
+    crate::service::AS_SERVICE.store(false, Ordering::Relaxed);
+    assert!(LiveCapture.available(), "a process of a user session has");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn the_live_capture_off_windows_is_available() {
+    use super::platform::{Capture, LiveCapture};
+    assert!(LiveCapture.available());
+}

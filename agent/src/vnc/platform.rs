@@ -26,6 +26,13 @@ use crate::grpc::proto::{agent_to_server, AgentToServer, VncAction, VncData};
 
 /// Starts the legacy screen-capture loop of a session.
 pub(crate) trait Capture: Send + Sync {
+    /// Whether this machine has a screen the agent can capture: what [`Capture::start`] answers,
+    /// asked without starting anything, so that the session's capability hello (hello.rs, VEZHA-26
+    /// E-VIEW) and the capture agree by construction. A double that does not care says yes.
+    fn available(&self) -> bool {
+        true
+    }
+
     /// Start capturing for `sid`; the loop ends when `cancel` fires. Must not block. Returns true
     /// when a capture loop was started, false when this machine has no screen to capture (a
     /// Windows service in session 0): such a session can only be used through the RDP bridge, and
@@ -46,6 +53,20 @@ pub(crate) trait Capture: Send + Sync {
 pub(crate) struct LiveCapture;
 
 impl Capture for LiveCapture {
+    /// As a Windows service (session 0) there is no desktop to scrape; the viewer is expected to
+    /// open an RDP bridge session with its login. Everywhere else the agent runs in a session
+    /// that has a screen (or fails to grab it, which the session reports itself).
+    fn available(&self) -> bool {
+        #[cfg(windows)]
+        {
+            !crate::service::AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
     fn start(
         &self,
         sid: String,
@@ -54,11 +75,8 @@ impl Capture for LiveCapture {
         fps: u32,
         cancel: CancellationToken,
     ) -> bool {
-        // As a Windows service (session 0) there is no desktop to scrape;
-        // the viewer is expected to open an RDP bridge session with its
-        // login, so don't start a capture loop that can only fail.
-        #[cfg(windows)]
-        if crate::service::AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed) {
+        // no desktop (a service): don't start a capture loop that can only fail
+        if !self.available() {
             return false;
         }
 
@@ -104,11 +122,35 @@ pub(crate) struct VncPlatform {
     pub(super) capture: Arc<dyn Capture>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) host: Arc<dyn HostProvider>,
+    /// Whether a `rdp_login` is understood by this build (the bridge is compiled in): what the
+    /// capability hello says (hello.rs). The bridge is part of a Windows build and of nothing
+    /// else, so [`VncPlatform::new`] takes it from the target; a test platform that drives the
+    /// login path on any OS says so with [`VncPlatform::with_rdp_bridge`].
+    rdp_bridge: bool,
 }
 
 impl VncPlatform {
     pub(crate) fn new(capture: Arc<dyn Capture>, host: Arc<dyn HostProvider>) -> Self {
-        Self { capture, host }
+        Self {
+            capture,
+            host,
+            rdp_bridge: cfg!(windows),
+        }
+    }
+
+    /// The same platform, saying whether it has the bridge (see the field).
+    #[cfg(test)]
+    pub(crate) fn with_rdp_bridge(mut self, rdp_bridge: bool) -> Self {
+        self.rdp_bridge = rdp_bridge;
+        self
+    }
+
+    /// What a session on this platform can show, as the viewer's probe is answered.
+    pub(super) fn capabilities(&self) -> super::hello::Capabilities {
+        super::hello::Capabilities {
+            capture: self.capture.available(),
+            rdp_bridge: self.rdp_bridge,
+        }
     }
 
     /// The platform of the running agent: the live screen capture and, on Windows, the real

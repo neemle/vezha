@@ -72,6 +72,10 @@ impl RecordingCapture {
 }
 
 impl Capture for RecordingCapture {
+    fn available(&self) -> bool {
+        self.answers
+    }
+
     fn start(
         &self,
         sid: String,
