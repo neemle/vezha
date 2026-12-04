@@ -77,11 +77,9 @@ D02 agent/src/metrics/streamweb.rs:415
 D02 agent/src/metrics/webstats.rs:793
 D02 agent/src/metrics/webstats.rs:800
 D02 agent/src/metrics/webstats.rs:1144
-D02 agent/src/process/docker.rs:76
-D02 agent/src/process/docker.rs:87
-D02 agent/src/process/docker.rs:89
-D02 agent/src/process/docker.rs:481
-D02 agent/src/process/docker.rs:493
+D02 agent/src/process/container_sweep.rs:567
+D02 agent/src/process/container_sweep.rs:568
+D02 agent/src/process/container_sweep.rs:579
 D02 agent/src/terminal/mod.rs:18
 D02 agent/src/terminal/pty_session.rs:21
 D02 proto/vezha/v1/events.proto:193
@@ -305,6 +303,7 @@ T01 agent/src/adapters/collectors/breadth_tests/s1c_qa_tests.rs:1
 T01 agent/src/adapters/collectors/breadth_tests/s1c_tests.rs:1
 T01 agent/src/adapters/collectors/cadence.rs:1
 T01 agent/src/adapters/collectors/containers.rs:1
+T01 agent/src/adapters/collectors/containers.rs:9
 T01 agent/src/adapters/collectors/cpu.rs:2
 T01 agent/src/adapters/collectors/cpu_detail.rs:1
 T01 agent/src/adapters/collectors/descriptors.rs:1
@@ -327,6 +326,7 @@ T01 agent/src/adapters/collectors/network_detail.rs:1
 T01 agent/src/adapters/collectors/network_state.rs:1
 T01 agent/src/adapters/collectors/pin_tests.rs:1
 T01 agent/src/adapters/collectors/process.rs:1
+T01 agent/src/adapters/collectors/process.rs:27
 T01 agent/src/adapters/collectors/qa_tests.rs:1
 T01 agent/src/adapters/collectors/qa_tests.rs:3
 T01 agent/src/adapters/collectors/qa_tests.rs:29
@@ -656,8 +656,12 @@ T01 agent/src/ports/registry_tests.rs:183
 T01 agent/src/ports/scheduler.rs:1
 T01 agent/src/ports/scheduler_tests.rs:1
 T01 agent/src/ports/scheduler_tests.rs:260
-T01 agent/src/process/docker.rs:198
-T01 agent/src/process/docker.rs:240
+T01 agent/src/process/container_sweep.rs:1
+T01 agent/src/process/container_sweep.rs:8
+T01 agent/src/process/container_sweep_socket_tests.rs:1
+T01 agent/src/process/container_sweep_tests.rs:1
+T01 agent/src/process/docker.rs:61
+T01 agent/src/process/docker.rs:103
 T01 agent/src/process/docker_input.rs:1
 T01 agent/src/process/docker_logs_cap_tests.rs:1
 T01 agent/src/process/docker_tests.rs:1

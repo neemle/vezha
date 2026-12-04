@@ -265,6 +265,9 @@ agent/src/ports/registry.rs
 agent/src/ports/registry_tests.rs
 agent/src/ports/scheduler.rs
 agent/src/ports/scheduler_tests.rs
+agent/src/process/container_sweep.rs
+agent/src/process/container_sweep_socket_tests.rs
+agent/src/process/container_sweep_tests.rs
 agent/src/process/docker.rs
 agent/src/process/docker_input.rs
 agent/src/process/docker_logs_cap_tests.rs
