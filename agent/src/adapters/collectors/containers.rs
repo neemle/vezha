@@ -18,7 +18,7 @@ use super::process::{
 };
 use super::run::{clear, finish, store, RunControl, RunToken};
 use crate::ports::collector::{CollectCtx, Collector, CollectorSpec, Samples};
-use crate::process::container_sweep::{CycleReport, LiveEngine, Sweep, SweepConfig};
+use crate::process::container_sweep::{CycleReport, LiveEngine, Published, Sweep, SweepConfig};
 use crate::wire::{CollectionFeature, ContainerInfo};
 
 pub struct ContainerCollector {
@@ -105,28 +105,39 @@ fn spawn_container_info_collector(
             LIST_TIMEOUT,
         ));
         while token.alive() {
-            match tokio::time::timeout(
+            let cycle = tokio::time::timeout(
                 DOCKER_BUDGET,
                 // the watchdog: the sweep bounds itself by `STATS_BUDGET`; a cycle that still runs past
                 // `DOCKER_BUDGET` leaves what the caches hold as it is
                 sweep.cycle(&engine),
             )
-            .await
-            {
-                Ok(Some(published)) => {
-                    store(&cache, &token, published.infos);
-                    store(&report, &token, vec![published.report]);
-                }
-                Ok(None) => {
-                    store(&cache, &token, Vec::new());
-                    store(&report, &token, Vec::new());
-                }
-                Err(_) => tracing::debug!("Container info timed out"),
-            }
+            .await;
+            hand_over(cycle, &cache, &report, &token);
             tokio::time::sleep(DOCKER_REFRESH).await;
         }
         finish(&cache, &token);
         finish(&report, &token);
         tracing::info!("Container info collector stopped");
     });
+}
+
+/// What a cycle hands to the two caches: its containers and its report; nothing (no engine on this host) empties
+/// them, and a cycle the watchdog cut leaves them as they are.
+fn hand_over(
+    cycle: Result<Option<Published>, tokio::time::error::Elapsed>,
+    cache: &Mutex<Vec<ContainerInfo>>,
+    report: &Mutex<Vec<CycleReport>>,
+    token: &RunToken,
+) {
+    match cycle {
+        Ok(Some(published)) => {
+            store(cache, token, published.infos);
+            store(report, token, vec![published.report]);
+        }
+        Ok(None) => {
+            store(cache, token, Vec::new());
+            store(report, token, Vec::new());
+        }
+        Err(_) => tracing::debug!("Container info timed out"),
+    }
 }

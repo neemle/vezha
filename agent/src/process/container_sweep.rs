@@ -576,16 +576,10 @@ fn stats_from(stats: &Value, cpu_pct: f64) -> ContainerStats {
     }
 }
 
-/// The wire message of a listed container, with its stats (zeros when `None`).
-pub(crate) fn container_info_from(
-    id: &str,
-    info: &Value,
-    stats: Option<&ContainerStats>,
-) -> ContainerInfo {
-    let stats = stats.copied().unwrap_or_default();
-    let labels = &info["Labels"];
-    // Docker Compose: com.docker.compose.{project,service}; Swarm: com.docker.stack.namespace and
-    // com.docker.swarm.service.name ("stack_service": the stack prefix is stripped)
+/// The stack and the service of a container from its labels. Docker Compose: com.docker.compose.{project,service};
+/// Swarm: com.docker.stack.namespace and com.docker.swarm.service.name ("stack_service": the stack prefix is
+/// stripped).
+fn stack_and_service(labels: &Value) -> (String, String) {
     let stack_name = labels["com.docker.compose.project"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -602,6 +596,17 @@ pub(crate) fn container_info_from(
         })
         .unwrap_or_default()
         .to_string();
+    (stack_name, service_name)
+}
+
+/// The wire message of a listed container, with its stats (zeros when `None`).
+pub(crate) fn container_info_from(
+    id: &str,
+    info: &Value,
+    stats: Option<&ContainerStats>,
+) -> ContainerInfo {
+    let stats = stats.copied().unwrap_or_default();
+    let (stack_name, service_name) = stack_and_service(&info["Labels"]);
     ContainerInfo {
         container_id: id.to_string(),
         name: container_name(info),
