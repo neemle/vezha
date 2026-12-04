@@ -57072,3 +57072,11 @@ In all: the original quiet wait failed 4 of 27 runs at 1 cpu under load, always 
 **Not verified (in addition to section 6).** A hosted CI run of the changed test (the stability numbers are from `--cpus`-limited containers, not from the hosted runner; the 1 cpu + 6 busy loops condition reproduces the hosted failure on the original test at about 15 percent per run and is harsher than the hosted runner); that the original test failed on the hosted runner by exactly the mechanism measured here (the shape is the same, the cause is not observable there); the `tunnel_watchdog` flake above; the other tests of the file under `--cpus 1`.
 
 **Cleanup.** Same as section 8: containers `o6c-*` only, removed by name (the Postgres stopped by name, the network removed), target directories cleaned with `cargo clean --target-dir` and checked empty, the trees `dev`, `final`, `final2`, `plant` and the logs left in `/target/o6c/` (the `plant` tree never to be merged).
+
+## VEZHA-36 O6c QA and TL review
+
+Independent QA and TL review of `run8-o6c` (tip `b9d6f353`; the dev section is `## VEZHA-36 O6c` above, sections 7 and 9 are the handover). QA branch `run8-o6c-qa`, cut from that tip. Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no amend, nothing pushed, no tracker ticket; the dev branch, `stack/`, `agent/`, `frontend/`, `proto/` and `.claude/` untouched. Everything runs in containers of `vezha165-live:1` named `qao6c-*` on `git archive` copies under `/target/qao6c/` of the volume `vezha165-target`, the db tests on a Postgres of `scripts/ci/start-postgres.sh` (`max_connections=200`) on the private network `qao6c-net`. The host is shared (load average of the VM stated with the timings).
+
+### Progress notes (the API connection is flaky; this list is the resume point)
+
+* 1. Branch cut, handover read (tracker comments, O6b QA report, O6c dev report, sections 7 and 9). Trees `dev` (b9d6f353) and `before` (438c7824, the O6b QA tree) extracted; build of both test binaries started.
