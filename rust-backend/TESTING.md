@@ -61899,8 +61899,127 @@ Plain http only (no TLS gRPC, no mTLS, no Traefik, no `PRODUCTION=true` cookie a
 
 ## VEZHA-26 E-VIEW
 
-Progress note (the API connection of this run is flaky: this section is rewritten as the final record at the end).
+Slice E-VIEW of VEZHA-26, the owner's main concern: the Windows client's remote desktop showed a black screen. Branch `run8-fe-eview` = `run8-agent-r4a4-qa` (278ad3bc) + `origin/main` (e13957f1) + `run8-e2e-stack` (ff89f234), both merged `--no-ff` (conflicts: the `agent` line of both copies of `test-floor.txt`, and the TESTING.md appends). Not pushed, not merged. The local stack, the real Windows agent and the simulators of this section are mine and are stopped at the end (section 9).
 
-* 2026-12-04: branch `run8-fe-eview` = `run8-agent-r4a4-qa` (278ad3bc) + `origin/main` (e13957f1) + `run8-e2e-stack`, both merged `--no-ff` (conflicts: the `agent` floor line of both copies of `test-floor.txt` and the TESTING.md appends).
-* Decision (design): the viewer asks, the agent answers. The viewer sends `{"type":"vnc_probe","v":1}` when its socket opens (re-sent twice until answered); the agent answers `[0x03] + {"type":"vnc_hello","v":1,"capture":"legacy|none","rdp_bridge":"available|unavailable","agent_version","os"}`. In-band, no proto change, no backend change (the relay is opaque). A viewer deployed earlier never asks, so it never sees a hello (it would draw it as a JPEG); an agent deployed earlier ignores the probe (an unknown input type).
-* Baseline artifacts for the repro were built from the unmodified tree before the changes (Windows agent, SPA from a `git archive` copy).
+### 1. The finding, reproduced live, and the exact decision
+
+Setup: the harness `ci/e2e-local` (Postgres 18, TimescaleDB, Redis, NATS, the real Keycloak 26.1, the seven backend modes, the SPA from `business-api`) on the images of main `542cb7c5` (that SPA is the R4v-2 viewer), plus the Windows agent built from the tree BEFORE this slice (`windows-agent.ps1`: a normal user-session process, not elevated, no service, no registry, no firewall, throw-away `ProgramData`), enrolled as server `para-1l`, agent version 0.8.36. The viewer was the built-in browser pane (no screenshot of the desktop was taken or kept; the picture was measured as numbers inside the page).
+
+Baseline result (finding 1 of the VEZHA-208 E2E, reproduced): the page `/clusters/<c>/servers/<id>/vnc` says "The agent on this computer is too old ... run vezha-agent install as administrator", `Mode: Remote Desktop (Windows)`, `Last picture: none yet`. What the relay carried to a second socket opened from the same page: the open at 855 ms, an EMPTY first message (the `Started` frame), then ONE raw JPEG of 167 705 bytes starting with 0xFF at 1 449 ms (the agent sends only changed frames: 2 messages in 6 s on an idle desktop). The frame decodes to 2560x1440 with a mean luma of 50.4 (peak 246): a real, non-black desktop. A probe message `vnc_probe` (the new message of this slice) sent to this old agent got no answer, as designed.
+
+The decision, in the viewer: `vnc.component.ts` `viewerPath` took `os` containing Windows for "the RDP bridge path" (`rdp`); `onSocketMessage` then read the first byte of a message; 0xFF (a raw JPEG of the legacy capture loop) went to `onLegacyFrame`, which called `failLogin('legacy')`: `rdpProblem = 'legacy'`, the template showed `rdp-agent-too-old` and the canvas was hidden. R4v/R4v-2 had decided "a raw frame on a Windows server = an agent from before the bridge" by INFERENCE from the first frame. What the agent and the relay sent: `Hello` (gRPC) carries `os`, `agent_version`, `has_gui` and `capabilities` (only `mcp_fs_v1`), nothing about the capture or the bridge; in-band the agent sends nothing before the first frame; `VncManager::start_session` sends `Started` and then, unless `AS_SERVICE`, starts the legacy capture loop (`LiveCapture::start`), so an agent in a USER session streams raw frames before any `rdp_login`; the backend relays the bytes opaquely. Why R3/R4v QA did not see it: `mock-agent --rdp-sim` is the SERVICE (silent until the login) and `--rdp-legacy` ignores logins: no simulator played the agent of a user session, which has BOTH a capture loop and the bridge.
+
+### 2. What changed
+
+The fix is an explicit capability signal from the agent, in-band (no proto change, no backend change: the relay is opaque and its tests are untouched):
+
+* viewer to agent, an `Input` message sent when the socket opens and re-sent after 1.5 s and 4 s until answered: `{"type":"vnc_probe","v":1}`. Why a probe and not a message at the start of every session: a viewer deployed before this change draws every non-empty message of a legacy session as a JPEG, so an unsolicited hello would be a decode error on every deployed viewer; only a viewer that knows the hello asks for it. The first probe can overtake the start of its session (the agent drops it, the retry answers).
+* agent to viewer: `[0x03] + {"type":"vnc_hello","v":1,"capture":"legacy"|"none","rdp_bridge":"available"|"unavailable","agent_version":"...","os":"..."}` (`agent/src/vnc/hello.rs`; documented there and at the head of `rdp.rs`; fixtures `status_vnc_hello_{interactive,service,no_bridge}.json`, `input_vnc_probe.json`). `capture` comes from `Capture::available()`, the SAME question `LiveCapture::start` asks (a Windows service: none), so the hello and the capture cannot disagree; `rdp_bridge` is `cfg!(windows)` in `VncPlatform::new`. Answered whatever the session is doing (also while a bridge runs, never forwarded to it or to the injector), only for a registered session, counts as liveness.
+* viewer decision (`viewerPath`, `bridgeOffered`, `showLogin`, `canvasHidden`): the hello decides when it is there. `capture: legacy` draws the raw frames and offers "Sign in with a Windows account" next to them (one click opens the form over the picture, "Back to the screen" returns; a sign-in takes the session over: the stale desktop is hidden until the first bridge frame, frame counters and the black test restart, an in-flight raw frame is dropped). `capture: none` + bridge = the login form at once (the service). `capture: none` + no bridge = "nothing to show". A hello with a value the viewer does not know decides nothing. The black-frame hint now carries the sign-in button.
+* without a hello (every agent deployed before this slice): a raw frame on a Windows server is the desktop of a user-session agent: DRAWN (path `legacy`, source `detected`), the sign-in is offered, and a login that gets raw frames back instead of an answer says "the agent did not answer the sign-in". "Too old" is said ONLY for an agent that is genuinely before the bridge BY VERSION: no hello, a Windows server whose agent streams a desktop, and a parsable version below `BRIDGE_MIN_AGENT_VERSION` 0.8.36: the picture is still drawn, a note says to update, the sign-in is not offered. An unknown version claims nothing. Version 0.8.35 is shared by agents from before the bridge and by its first builds (the version was not bumped for the bridge): that is why the version never judges an agent that sends no frames (the owner's service agent, 0.8.35, is silent until the login and gets the login form).
+* the probe is not sent to a server whose `os` is known and not Windows (nothing to decide, no extra traffic to old Linux agents).
+* F14 (R4a-4 QA): `st.flipped = false` in the `Ok` arm of `settle_failed_enable` (the one-line fix QA probed) and, by the same rule, in the arm that reads the setting as refused or absent (both arms own nothing, so no older flip may stay on record); the `#[ignore]`d repro `qa_f14_*` is a normal test, a second test covers the other arm, and the 960-host matrix now asserts `!flipped` whenever nothing is owned.
+* simulator (`mock-agent`): `--rdp-sim` stays the service (hello `capture: none`), new `--rdp-interactive` (raw frames until a login, hello `capture: legacy`), `--rdp-no-hello` (a bridge agent from before the hello), `--rdp-black` (a locked console); `--rdp-legacy` stays the agent from before the bridge. The Playwright spec follows (not run, section 8).
+* tests that pinned the old inference were changed on purpose: `vnc.frames.spec` (a Windows server with a raw frame), `vnc.rdp.spec` (two), `vnc.rdp.qa.spec` (four; the `agentTooOld` text is gone from en and uk, `agentPredatesBridge` replaces it), the random-walk invariant of `vnc.frames.qa.spec` (no form on the legacy path unless the sign-in is offered), three `getTimerCount() == 0` assertions (the probe's re-sends), the F14 matrix, and the source pin of `LiveCapture` in `heartbeat_r4a2qa_tests` (the service test moved into `available()`).
+
+### 3. Live evidence after the change
+
+The Windows agent was rebuilt from this tree (windows-gnu, same flags) and restarted from the same throw-away directory (the baseline exe is kept: hash differs); the SPA was rebuilt and the `business-api` container recreated on a new image (backend binary of the old image, new SPA).
+
+* real agent through the real relay, probe from the page: the hello arrives at 172 ms, BEFORE the first frame (626 ms), and every re-sent probe is answered: `{"capture":"legacy","rdp_bridge":"available","agent_version":"0.8.36","os":"windows"}`.
+* the page on the real interactive agent: `Mode: Screen stream (Windows sign-in available)`, source `agent`, "The agent reports: it streams the screen of the computer, Windows sign-in available", canvas 2560x1440 visible (mean luma 247.6 in the page: not black), `Last picture: 0 s ago`, no `rdp-agent-too-old`, no form, the sign-in button present. This is the fix of finding 1 and of the black-screen concern for the user-session agent: the desktop is shown. (The console was unlocked and idle; a LOCKED console is black by Windows design: the viewer says so after about 6 s and now offers the sign-in beside the message, section 4.)
+* simulators on the same stack (`mock-agent` containers `eview-mock-*`, rebuilt from this tree; each enrolled, licensed, opened in the pane):
+
+| agent played | what the page showed |
+|---|---|
+| service, hello `capture: none` (`--rdp-sim`) | login form at once, source `agent`, "it has no screen to stream, Windows sign-in available"; sign-in `alice` -> `rdp_connected`, bridge frame drawn, toolbar |
+| user session, hello (`--rdp-interactive`) | desktop frames drawn (1024x768, 15 frames in 4 s), the sign-in button; click -> form over the picture with "Back to the screen"; sign-in -> bridge session (640x812 frame, counters restarted, toolbar), no too-old |
+| user session, no hello (`--rdp-interactive --rdp-no-hello`, 0.8.36) | drawn, source `detected`, "nothing (an agent from before this report)", sign-in offered, no too-old |
+| genuinely before the bridge (`--rdp-legacy`, version 0.8.35) | the picture drawn, "The agent on this computer is too old to sign in ... (version 0.8.35) ...", no sign-in |
+| service from before the hello (`--rdp-sim --rdp-no-hello`, 0.8.35) | login form (the version does not judge a silent agent), source `os` |
+| user session, black capture (`--rdp-interactive --rdp-black`) | the black hint ("locked or cannot be captured") with the sign-in button |
+
+* backwards compatibility, by construction and in the specs: a deployed viewer never sends the probe, so it never sees a hello (the real agent answers only to the probe: seen); an agent from before the hello ignores the probe (an unknown input type; the baseline agent did not answer it: seen).
+
+### 4. Black screen: the four cases, and what is decided where
+
+1. user-session agent, unlocked console: the legacy frames are real: drawn (live above).
+2. user-session agent, LOCKED console (or no graphical session): Windows gives the grabber a black picture (99.97 % black in the earlier smoke); the viewer shows the black hint after three samples and now the sign-in button: the RDP bridge opens a real session. Decided in the viewer (the agent does not detect it).
+3. service (session 0): no capture loop, the agent says `capture: none`: the login form at once, the bridge is the only way.
+4. agent from before the bridge: the picture it sends is drawn, the note says to update.
+
+### 5. Numbers
+
+* Agent, Linux (`scripts/ci/agent-tests.sh` as CI runs it, `rust:1.100.0-bookworm`, `--init`, 4 cpus): the first run of the tree gave 2126 passed / 2 failed (`hello_tests::a_service_with_no_screen_says_capture_none`: the recording double did not answer `available()`, fixed in `testing.rs`; `r4aqa_tests::the_door_to_the_real_machine...`: my test file named the live capture, which only `platform_tests.rs` may, the two tests moved there). Final: **2171 passed / 0 failed / 42 ignored, 8 binaries** (one ignored fewer: the F14 repro), 1060 s. Floor `agent` 2020 -> **2171** in both copies.
+* Agent, native Windows (this host, NOT elevated, throw-away `TEMP` and `ProgramData`, the test executable cross-built for x86_64-pc-windows-gnu from this tree): `vnc::rdp_host::` **166** + `vnc::rdp::` **115** = **281** passed, 0 failed, 0 ignored: floor `agent-windows-rdp` 279 -> **281** (both copies; the Linux count of the same modules is the same). Also native and green: `hello_tests` 14, `platform_tests` 8 (with the `AS_SERVICE` test of `LiveCapture::available`), `heartbeat_tests` 15, `heartbeat_r4a2_tests` 7, `idle_tests` 21, `secret_tests` 6, `r4aqa_tests` 11. Read-only host snapshots before and after are identical: `fDenyTSConnections` 0, TermService Running, hash of the Terminal Server values `E2B7D11C438C6776`, 702 firewall rules, the six files of `%APPDATA%\Vezha` (hash prefixes) and the owner's agent service pid 5464 (also checked at the end of the run).
+* Gates (a Linux container, `rust:1.100.0-bookworm` + rustfmt, clippy, gawk): clippy agent **23 in 17** (536 s); fmt agent: first 1226 in 26 (three new groups: my three test files), after rustfmt **1119 in 23** (baseline); fmt backend: first red (two diffs in the mock-agent tests), after `cargo fmt -p mock-agent` OK; clippy backend: first 106 in 32 (`dead_code`: `SimSession::is_legacy` unused after the driver asks `captures()`), after removing it **105 in 31** (baseline); arch gate OK (ratchet, no slack); `check-agent-ports.sh` OK; `check-ci-guards.sh` OK (21 self-test steps); `test-agent-tests.sh` (the floor checker self-test) OK; `test-ci-paths.sh` OK; `export-standalone.sh --check-only` OK, 548 files; the golden list (+6: `hello.rs`, `hello_tests.rs`, four wire fixtures) regenerated with `--update-manifest`, the scrub checklist regenerated with `gen-scrub-checklist.sh` and reproduced exactly (977 entry lines). Environment trap found: the image's `mawk` has no regex intervals (`{64}`), so every hash-bound scan exception is ignored and even pristine `origin/main` shows 41 FAIL findings; the CI runner has `gawk`, the gate container needs it.
+* Frontend (`node:24`, `--cpus 4 --memory 8g`, `npm ci`): `tsc` app and spec rc 0; `npm run test:ci` parallel **164 files / 3427 passed + 7 expected fail + 1 skipped** (batch 8: 3377; +50 = the new spec) in 241 s; one worker in path order: 163 files passed and 1 failed, `core/models/channel-pattern.cost.spec.ts` (a wall-clock hill-climb spec of main, run under a high load average; alone it passes, 21 of 21, slowest accepted pattern 5.05 ms: not this slice, listed); one worker in reverse path order **164 files / 3427 passed**; the `vnc` directory after the last two added tests **7 files / 305 passed**; production build ok, initial total **830.99 kB**; `npm audit --omit=dev --audit-level=high`: 0. The full suite was not repeated after the last two tests (they live in the `vnc` directory, which was).
+* mock-agent: `cargo test -p mock-agent` **30 passed** (+6), after the formatting and the dead-code fix.
+* NOT run: the backend plain and db tiers. No product backend crate changed (`rust-backend/` differs from the base only in `crates/mock-agent`, which nothing depends on and which touches no database); the relay is opaque and untouched; floors plain 4686 / db 2220 unchanged (the six new mock tests only add to a lower bound).
+
+### 6. Plants (single-line mutations, a copy of the tree in a container, the specs that should catch them run, the file restored after each)
+
+Agent (the `vnc::` tests, cargo, a copy of the tree in the container; 15 plants, 14 killed, 1 equivalent):
+
+| plant | what | result |
+|---|---|---|
+| A1 | the size bound of `is_probe` removed | killed (1) |
+| A2 | any JSON is a probe | killed (9) |
+| A3 | `capture` field swapped | killed (5) |
+| A4 | `rdp_bridge` field swapped | killed (5) |
+| A5 | `HELLO_VERSION` 1 -> 2 | killed (2) |
+| A6 | the registered-session check of `send_hello` removed | **survived, equivalent**: `handle_input` already returns for an unregistered session (the liveness `touch`) before the probe is looked at; the check is defence in depth |
+| A7 | the probe also goes on to the bridge route | killed (1) |
+| A8 | the liveness touch removed before the probe | killed (6) |
+| A9 | `capabilities().capture` always true | killed (1) |
+| A10 | `rdp_bridge` always true | killed (1) |
+| A11 | `LiveCapture::available` off Windows false | killed (1) |
+| A12 | `start` ignores `available()` | killed (1, the source pin) |
+| A13 | the recording double ignores its answer | killed (1) |
+| A14 | F14: `st.flipped = false` removed from the `Ok` arm | killed (2) |
+| A15 | F14: removed from the refused/absent arm | killed (2) |
+
+mock-agent (`cargo test -p mock-agent`, 6 plants, all killed): a legacy agent answers the probe (1), a no-hello agent answers (1), `captures()` ignores the takeover (1), `capture` swapped (3), the black capture ignored (1), the probe not answered while the bridge is live (1).
+
+Viewer (the `vnc` specs, 23 single-line plants; 21 killed in the first round, two SURVIVED and got tests, then killed: F18 the raw-frame detection without the `agentCaps` guard (a stray raw frame under a login of a `capture: none` agent failed the login), F21 the late-hello guard `rdpState() !== 'idle'` removed (a late answer re-armed the picture watchdog under a login)):
+
+| plant | what | result |
+|---|---|---|
+| F1, F2 | the hello ignored / its capture mapping swapped | killed |
+| F3 | a raw frame on a Windows server not detected as the desktop | killed (8) |
+| F4 | the sign-in offered for a pre-bridge version | killed (1) |
+| F5, F6 | the version comparison reversed / equal counts as before | killed (3, 3) |
+| F7, F8 | the probe sent to every server / without its re-sends | killed |
+| F9 | the probe keeps being re-sent after the hello | killed (1) |
+| F10 | the hello not intercepted before the path detection | killed |
+| F11 | unknown hello values accepted | killed |
+| F12 | a hello clears the login acknowledgement deadline | killed (1) |
+| F13 | the hello's bridge flag inverted | killed (15) |
+| F14 | the canvas shows the stale desktop after the takeover | killed (1) |
+| F15 | an in-flight raw frame drawn after the takeover | killed (1) |
+| F16 | the first-picture alert of a takeover judged as the stream's | killed (1) |
+| F17 | the login form always open beside the picture | killed (9) |
+| F18, F21 | see above | killed after the added tests |
+| F19 | the raw-frame detection also while a bridge session is up | killed (1) |
+| F20, F22, F23 | "nothing to show", the sign-in button, the pre-bridge note never rendered | killed |
+
+### 7. BLOCKED and NOT verified
+
+* BLOCKED: a REAL RDP login. It needs a Windows account with a password on this host (not available, and entering the owner's credentials is not done). Remote Desktop is ENABLED on this host (`fDenyTSConnections` 0, TermService running, read-only), so a sign-in attempt with an invented user would be a real failed logon on the owner's machine: not attempted. The sign-in path was exercised against the simulators only (the real bridge: R4a-4 and earlier native work).
+* BLOCKED: the service mode of the real agent (session 0): installing a service needs elevation. The service case was played by the simulator and is derived from `AS_SERVICE` (`Capture::available()`, tested on Windows natively with the flag set and cleared).
+* NOT verified: the Playwright spec (`tests/e2e/tests/windows-viewer.spec.ts`: the old-agent test, three new describe blocks and the new simulator flags) was changed but not run (no Playwright run in this slice); the hosted Windows (MSVC) job; a locked console on the real host (the console was unlocked; case 2 is by the black detector's specs and the black simulator); real audio/microphone; the `uk` translations of the new strings (mine, unreviewed); a screen reader.
+* Known limit: for a Windows server the viewer opens its socket with the long stall threshold (120 s, no first-byte reconnect) because the path is not known before the hello; a dead capture pipeline of a user-session agent is noticed after 120 s, not 15 s (options are per connection).
+* Known limit: the black-capture detection stays in the viewer (a heuristic on a 32x32 sample); the agent does not report a locked console.
+* The version hint: agents between the first bridge build and 0.8.36 share 0.8.35: a user-session agent of such a build is shown the desktop with the "too old" note and no sign-in (it never loses its picture); update it. Documented, not a regression: before this slice it saw nothing.
+
+### 8. Handover to QA
+
+* Read first: `agent/src/vnc/hello.rs` (the contract), the `viewerPath` / `bridgeOffered` / `showLogin` / `canvasHidden` / `onHello` / `onConsoleFrames` blocks of `vnc.component.ts`, `vnc.hello.spec.ts`, the simulator flags.
+* To redo the live check: `ci/e2e-local/up.sh --no-agents`, `build.sh spa`, the Windows agent from `build.sh agent-windows`, `windows-agent.ps1 -Action start`, then open `/clusters/<c>/servers/<id>/vnc`; the simulators: `mock-agent --rdp-sim | --rdp-interactive [--rdp-no-hello] [--rdp-black] | --rdp-legacy --agent-version 0.8.35`.
+* Probe ideas: a probe overtaking its session start; a hello during a login; two hellos with different capture; a very long `agent_version`; the version string forms (`v0.8.35`, `0.8.35-rc1`, `0.8.100`); a reconnect to an agent that changed from service to user session.
+
+### 9. Leftovers and cleanup
+
+* Stopped and removed (all mine): the stack `e2e-*` (`down.sh`, no force), the six simulator containers `eview-mock-*`, the build and test containers (`--rm`), the native Windows agent (pid of the throw-away process; the owner's service pid 5464 and the six files of `%APPDATA%\Vezha` were never touched: hash prefixes identical at the start, after the native run and at the end). The throw-away Windows directories `%TEMP%\e2e-win-agent` and `%TEMP%\eview-native` were emptied by file name and removed. `cargo clean --target-dir` on every target dir I created in the volume (`eview-agent`, `eview-mock`, `eview-mut-agent`, `eview-mut-mock`, `eview-win-tests`, `eview-gates`, `agent-windows`): 0 entries left in each. Big scratchpad files deleted by name (test exe, agents, backend binary, tarballs). C: free after: 97 GB (94 GB at the start of the session).
+* Left (the hook blocks recursive delete, `docker volume rm` and `branch -D`; nothing was worked around): the named volume `e2e-cargo` (cargo registry cache; the target dirs of the other harness steps `backend` and `agent-linux` are the earlier run's); the image `e2e-backend:local` was RETAGGED with the new SPA (the image it replaced is now untagged); the base images pulled earlier are untouched; in the scratchpad `...\scratchpad\eview\`: `gates-repo` (6801 files of a failed first attempt), `basefe` (an archive of the old frontend), `state` (the generated stack env with test credentials of a destroyed stack: the test user's password was reset to a fixed local value for the browser sign-in; the SPA build and the image context), logs and scripts, `native` (the native test logs). A stray empty file `/tmp/x` of mine was removed.
+* Rule slips, honest: a stale chain script survived `TaskStop` (a task stop does not end its child processes) and for about a minute two of my heavy containers ran at once (`eview-mut-agent` was stopped by name); an `docker stop` of a container of mine that a script was waiting for; commands the guards refused were reissued in simpler form, never around the guard. No push, no amend, no force; no tracker ticket; nothing of `stack/` read for writing; `.claude/` not committed.
