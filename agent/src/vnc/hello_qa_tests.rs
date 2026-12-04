@@ -205,3 +205,57 @@ fn the_hello_carries_exactly_the_documented_keys_and_no_secret() {
     // a short frame: an unsolicited-size amplification of the probe is at most a few hundred bytes
     assert!(frame.len() < 200, "{}", frame.len());
 }
+
+const LOGIN: &[u8] = br#"{"type":"rdp_login","username":"u","password":"p"}"#;
+
+/// QA F3 (repro, ignored). The hello says `capture: legacy` for the agent of a user session and the
+/// viewer then offers "Sign in" beside the desktop and "Back to the screen" from the form. But
+/// `start_rdp` cancels the capture loop of the session BEFORE the host is asked (and so before the
+/// login can fail), and nothing starts it again when the bridge ends: after a refused or failed
+/// sign-in the session has no picture to go back to, only the heartbeat that keeps the viewer's
+/// 120 s stall watchdog fed, so the viewer shows the last frame frozen until the page is reloaded.
+/// (`mod.rs`, `start_rdp`: "the session sits at the login form with no capture loop to come back".)
+#[tokio::test]
+#[ignore = "QA F3: a failed sign-in of a user-session agent ends its desktop stream for good"]
+async fn after_a_failed_sign_in_the_desktop_stream_of_a_user_session_comes_back() {
+    let (tx, mut rx) = mpsc::channel(64);
+    let (platform, doubles) = platform();
+    let mgr = VncManager::for_test_with(tx, IdlePolicy::default(), platform.with_rdp_bridge(true));
+    mgr.start_session("s", 50, 10).await;
+    assert_eq!(doubles.capture.starts(), 1);
+    mgr.handle_input("s", LOGIN).await;
+    // the refusing host ends the bridge at once; wait until its input route is cleared
+    for _ in 0..200 {
+        if mgr
+            .sessions
+            .read()
+            .await
+            .get("s")
+            .unwrap()
+            .rdp_input
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        mgr.sessions
+            .read()
+            .await
+            .get("s")
+            .unwrap()
+            .rdp_input
+            .is_none(),
+        "the bridge ended"
+    );
+    let told: Vec<String> = frames(&mut rx)
+        .into_iter()
+        .filter(|(_, _, d)| d.first() == Some(&0x03))
+        .map(|(_, _, d)| String::from_utf8_lossy(&d[1..]).into_owned())
+        .collect();
+    assert!(told.iter().any(|t| t.contains("rdp_error")), "{told:?}");
+    // the desktop stream: the viewer is told it can go back to the screen, so there must be one
+    let resumed = doubles.capture.starts() == 2 || !doubles.capture.token(0).is_cancelled();
+    assert!(resumed, "no capture loop runs for the session any more");
+}

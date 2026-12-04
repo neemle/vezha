@@ -335,6 +335,45 @@ describe('VncComponent: the hello under attack (VEZHA-26 E-VIEW QA)', () => {
     });
   });
 
+  // ───────────────────────────── a failed sign-in beside the desktop ─────────────────────────────
+
+  describe('after a failed sign-in of a user-session agent', () => {
+    /**
+     * QA F3 (see `hello_qa_tests.rs` in the agent): the agent cancels the desktop stream when a
+     * sign-in STARTS and never restarts it, and its heartbeat (an empty frame every 15 s) keeps the
+     * stall watchdog quiet. "Back to the screen" then shows the last frame as if it were live. The
+     * viewer cannot know, so the expected behaviour (some sign that the picture is not updating) is
+     * an expected-fail case until the agent resumes its stream.
+     */
+    it.fails('KNOWN DEFECT QA F3: "Back to the screen" after a failed sign-in is not presented as a live picture', async () => {
+      await mountWindows();
+      deliver(hello('legacy', 'available'));
+      paintLegacy();
+      comp.openLogin();
+      fixture.detectChanges();
+      const form = q('form.rdp-login') as HTMLFormElement;
+      const u = form.querySelector('input[name="username"]') as HTMLInputElement;
+      const p = form.querySelector('input[name="password"]') as HTMLInputElement;
+      u.value = 'alice';
+      u.dispatchEvent(new Event('input'));
+      p.value = 'wrong';
+      p.dispatchEvent(new Event('input'));
+      fixture.detectChanges();
+      form.dispatchEvent(new Event('submit', { cancelable: true }));
+      deliver(status({ type: 'rdp_connecting' }));
+      deliver(status({ type: 'rdp_error', code: 'auth', message: 'logon failure' }));
+      comp.closeLogin();
+      fixture.detectChanges();
+      // what the agent does from here: nothing but its heartbeat
+      for (let i = 0; i < 12; i++) {
+        advance(15_000);
+        deliver(new ArrayBuffer(0));
+      }
+      const stillLooksLive = !comp.awaitingFrame() && comp.frameProblem() === 'none' && !comp.blackScreen();
+      expect(stillLooksLive, 'three minutes without a picture and nothing says so').toBe(false);
+    });
+  });
+
   // ───────────────────────────── the probe schedule ─────────────────────────────
 
   describe('the probe schedule under reconnect storms', () => {
