@@ -1830,9 +1830,9 @@ async fn sse_is_still_open(stream: &mut SseStream) -> bool {
 async fn tunnel_watchdog_drops_a_blocked_user_and_a_removed_member_at_the_same_tick() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     // A: a cluster Admin whose membership is removed; C: a platform admin who is blocked
-    let (mut removed_member, _removed_session) =
+    let (removed_member, _removed_session) =
         open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
-    let (mut blocked_user, _) = open_tunnel(&built, Who::Admin, TERMINAL_PATH, 8).await;
+    let (blocked_user, _) = open_tunnel(&built, Who::Admin, TERMINAL_PATH, 8).await;
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "watchdog")
         .await
         .expect("connect");
@@ -1852,21 +1852,15 @@ async fn tunnel_watchdog_drops_a_blocked_user_and_a_removed_member_at_the_same_t
         .await
         .expect("block the platform admin");
 
-    let_the_watchdog_run().await;
-
-    // the blocked user's socket is dropped: no close frame and no reason, the
-    // browser cannot tell a revocation from a network error
-    let end = blocked_user
-        .expect_end("the watchdog to end the blocked user's session", STEP)
-        .await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
-    // the other session, whose owner lost the membership, is dropped at the SAME tick
-    // (VEZHA-139: it used to go on for the rest of the session, a removed Admin kept a
-    // root shell), the same way: no close frame and no reason
-    let end = removed_member
-        .expect_end("the watchdog to end the removed member's session", STEP)
-        .await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    // the blocked user's socket is dropped: no close frame and no reason, the browser cannot tell a
+    // revocation from a network error; the other session, whose owner lost the membership, is
+    // dropped at the SAME tick (VEZHA-139: it used to go on for the rest of the session, a removed
+    // Admin kept a root shell), the same way
+    let mut sessions = vec![
+        ("the blocked user's session", blocked_user),
+        ("the removed member's session", removed_member),
+    ];
+    the_watchdog_ends_every_socket(&mut sessions, "a blocked user and a removed member").await;
 }
 
 // ---- session watchdog: membership and role (VEZHA-139) ------------------------
@@ -2023,20 +2017,6 @@ async fn assert_all_open(sockets: &mut [(&'static str, WsClient)], when: &str) {
     }
 }
 
-/// Every socket is over, with no close frame (the convention of the watchdog since
-/// VEZHA-96: the browser cannot tell a revocation from a network error).
-async fn assert_all_ended(sockets: &mut [(&'static str, WsClient)], what: &str) {
-    for (name, ws) in sockets {
-        let end = ws
-            .expect_end(&format!("the {name} tunnel to end ({what})"), STEP)
-            .await;
-        assert!(
-            matches!(end, WsEvent::Ended | WsEvent::Error(_)),
-            "{name}: {end:?}"
-        );
-    }
-}
-
 /// The end of `ws` (`Close`, `Ended` or `Error`; data, pings and pongs are skipped) within `limit`; `None` when it is
 /// still open.
 async fn end_of(ws: &mut WsClient, limit: Duration) -> Option<WsEvent> {
@@ -2078,7 +2058,9 @@ async fn collect_ends(
     }
 }
 
-/// Jumps the clock past the watchdog's interval and waits for every socket of `sockets` to end. A tick that overran
+/// Jumps the clock past the watchdog's interval and waits for every socket of `sockets` to end, with no close frame
+/// (the convention of the watchdog since VEZHA-96: the browser cannot tell a revocation from a network error; it
+/// replaced `assert_all_ended`, which waited `STEP` after one jump, at every site). A tick that overran
 /// its bound keeps the sessions, so after `SESSION_TICK_TIMEOUT + STEP` of REAL time without an end the clock is
 /// jumped again, up to `WATCHDOG_TICKS_ASKED` ticks in all; a session that a tick that answered does not end stays
 /// open through every one of them and fails the test. A green run is not slower than before: each wait returns at the
@@ -2209,8 +2191,7 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut marker, "the marker session of the removed member").await;
+    the_watchdog_ends_every_socket(&mut marker, "the marker session of the removed member").await;
     for tick in 1..=4 {
         if tick == 4 {
             run_sql(
@@ -2285,8 +2266,7 @@ async fn tunnel_watchdog_ends_the_session_of_a_grant_holder_when_the_grant_is_de
         &format!("DELETE FROM cluster_access_grants WHERE user_id = '{outsider}'"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "the grant was deleted").await;
+    the_watchdog_ends_every_socket(&mut sockets, "the grant was deleted").await;
 }
 
 /// A change that leaves the session authorised does not end it: the member loses a DIFFERENT
@@ -2396,8 +2376,7 @@ async fn tunnel_watchdog_ends_a_nats_tunnel_of_a_member_removed_from_the_cluster
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(
+    the_watchdog_ends_every_socket(
         &mut sockets,
         "removed from the cluster, agent on another node",
     )
@@ -2445,8 +2424,7 @@ async fn tunnel_watchdog_stops_the_agent_side_session_and_closes_the_audit_trail
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "removed from the cluster").await;
+    the_watchdog_ends_every_socket(&mut sockets, "removed from the cluster").await;
     for (name, stop, session) in sessions {
         let wanted = session.clone();
         agent_got(
@@ -2714,12 +2692,8 @@ async fn a_platform_admin_demoted_through_the_route_loses_the_dashboard_and_the_
 
     demote_through_the_route(&built, &second_token, victim).await;
     assert_eq!(stored_platform_flag(&built, victim).await, "false");
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut victim_tunnels, "the platform admin was demoted").await;
-    let end = victim_dashboard
-        .expect_end("the dashboard of the demoted platform admin to end", STEP)
-        .await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    victim_tunnels.push(("dashboard", victim_dashboard));
+    the_watchdog_ends_every_socket(&mut victim_tunnels, "the platform admin was demoted").await;
     tick_and_settle().await;
     assert_all_open(
         &mut bystander_tunnels,
@@ -2766,14 +2740,12 @@ async fn a_platform_admin_whose_next_request_carries_no_admin_role_loses_the_das
     let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(stored_platform_flag(&built, victim).await, "false");
-    let_the_watchdog_run().await;
-    assert_all_ended(
+    sockets.push(("dashboard", dashboard));
+    the_watchdog_ends_every_socket(
         &mut sockets,
         "the verified token no longer carries the role",
     )
     .await;
-    let end = dashboard.expect_end("the dashboard to end", STEP).await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
 }
 
 /// A cluster Owner who is also a platform admin: the terminal on their own cluster is held by
@@ -2801,11 +2773,8 @@ async fn a_cluster_owner_who_is_also_a_platform_admin_keeps_the_terminal_when_de
 
     demote_through_the_route(&built, &second_token, owner).await;
     assert_eq!(stored_platform_flag(&built, owner).await, "false");
-    let_the_watchdog_run().await;
-    let end = dashboard
-        .expect_end("the dashboard of the demoted platform admin to end", STEP)
-        .await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    let mut dashboards = vec![("dashboard", dashboard)];
+    the_watchdog_ends_every_socket(&mut dashboards, "the platform admin was demoted").await;
     for tick in 1..=3 {
         tick_and_settle().await;
         assert!(
@@ -2949,10 +2918,8 @@ async fn a_token_without_the_realm_role_claim_does_not_end_the_sockets_of_a_plat
     let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(stored_platform_flag(&built, victim).await, "false");
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "a verified role list without the role").await;
-    let end = dashboard.expect_end("the dashboard to end", STEP).await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    sockets.push(("dashboard", dashboard));
+    the_watchdog_ends_every_socket(&mut sockets, "a verified role list without the role").await;
 }
 
 /// QA (VEZHA-219): the stored flag is written by the request of THAT user (VEZHA-213) and by
@@ -3029,10 +2996,8 @@ async fn a_failed_write_of_the_stored_flag_ends_nothing_and_elevates_nobody() {
     let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(stored_platform_flag(&built, victim).await, "false");
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "the flag was written at last").await;
-    let end = dashboard.expect_end("the dashboard to end", STEP).await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    sockets.push(("dashboard", dashboard));
+    the_watchdog_ends_every_socket(&mut sockets, "the flag was written at last").await;
 }
 
 /// QA (VEZHA-219): the route has no lasting effect while the user's token still carries the
@@ -3075,10 +3040,8 @@ async fn a_demotion_undone_by_the_next_request_of_the_admin_before_the_tick_ends
 
     // and a demotion nobody undoes ends them at the first tick after it
     demote_through_the_route(&built, &second_token, victim).await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "the demotion stayed").await;
-    let end = dashboard.expect_end("the dashboard to end", STEP).await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    sockets.push(("dashboard", dashboard));
+    the_watchdog_ends_every_socket(&mut sockets, "the demotion stayed").await;
 }
 
 // ---- VEZHA-215: full process command lines are for Admin and above --------------------
@@ -9403,14 +9366,13 @@ async fn sse_web_flags_of_a_caller_the_route_refuses_register_no_viewer() {
 // ---- VEZHA-155 QA: the web collectors through the real backend and the fake agent ----
 
 /// The `active_collectors` of every config update in `received` that a viewer or a refused caller CAUSED, oldest
-/// first.
-/// The policy loop pushes the STANDING config of every connected agent again every 30 s, whether or not anything changed
-/// (`policy.rs`: `push_collection_config` after each refresh, then the `PolicyUpdate`; VEZHA-36 O6d, F-1 of the O6c QA:
-/// `[10]` at 30.1 s and 60.1 s after the connection of an agent nobody watches), and a test whose window holds a tick
-/// would read that push as one more list (`[[10, 3], [10, 1, 3]]` for `[[10, 1, 3]]`). The tick's config push is the
-/// config update that a `PolicyUpdate` directly follows, and it is left out BY THAT, not by what it says: a list that
-/// is pushed twice by two callers stays twice (the tests that say "each change is sent once" still say it), and a
-/// refused caller that started a collector still adds its list.
+/// first. The policy loop pushes the STANDING config of every connected agent again every 30 s, whether or not
+/// anything changed (`policy.rs`: `push_collection_config` after each refresh, then the `PolicyUpdate`; VEZHA-36 O6d,
+/// F-1 of the O6c QA: `[10]` at 30.1 s and 60.1 s after the connection of an agent nobody watches), and a test whose
+/// window holds a tick would read that push as one more list (`[[10, 3], [10, 1, 3]]` for `[[10, 1, 3]]`). The tick's
+/// config push is the config update that a `PolicyUpdate` directly follows, and it is left out BY THAT, not by what
+/// it says: a list that is pushed twice by two callers stays twice (the tests that say "each change is sent once"
+/// still say it), and a refused caller that started a collector still adds its list.
 fn config_lists(received: Vec<Received>) -> Vec<Vec<i32>> {
     let mut lists = Vec::new();
     let mut config_before = false;
