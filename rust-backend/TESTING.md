@@ -52487,7 +52487,9 @@ The final tree (commit `40953363`, a throwaway repository of it): **clippy 114 i
 
 ### 6. Not verified
 
-(1) The hosted CI itself. (2) A live evaluator, scheduler or NATS (none exists): every concurrent scenario is two to eight evaluators or pruners in one process against one PostgreSQL 18.6, not replicas of a binary. (3) Other PostgreSQL major versions. (4) An S9b-2 binary against the new table was reasoned (every query names its columns) and emulated as SQL, not run. (5) The six test modules that embed this document were not re-run after this section was added (it only appends; they assert that existing sections and phrases are still there; see the last line of this section for whether the rerun happened). (6) The merged tree was not built and tested, only linted (clippy, arch): the merged floors are a prediction. (7) `cargo audit` and the frontend. (8) The `DO` block on a table of millions of rows under concurrent writers (300 001 rows were timed, with no writers). (9) `cargo fmt` for the whole workspace was run in the container copy; the hosted formatter is the same toolchain.
+(1) The hosted CI itself. (2) A live evaluator, scheduler or NATS (none exists): every concurrent scenario is two to eight evaluators or pruners in one process against one PostgreSQL 18.6, not replicas of a binary. (3) Other PostgreSQL major versions. (4) An S9b-2 binary against the new table was reasoned (every query names its columns) and emulated as SQL, not run. (5) The merged tree was not built and tested, only linted (clippy, arch): the merged floors are a prediction. (6) `cargo audit` and the frontend. (7) The `DO` block on a table of millions of rows under concurrent writers (300 001 rows were timed, with no writers). (8) The F-21 residual is characterised, not fixed, and no fix was tried.
+
+Verified, for the record: the modules that embed this document (`disk_usage enrolment_lockout http_characterization_alerts platform_admin_constraint remote_action_audit http_characterization_admin`) were re-run on the document as committed in `67c14d6c`: 120 passed, 0 failed, 469 ignored, after a recompile of the backend binary.
 
 ### 7. Cleanup and leftovers
 
