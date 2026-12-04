@@ -2764,7 +2764,7 @@ async fn a_cluster_owner_who_is_also_a_platform_admin_keeps_the_terminal_when_de
         .stub
         .mint(&fixture.auth.owner.token_spec().admin());
     let (_second, second_token) = seed_platform_admin(&built, "root-three@vezha.test").await;
-    let mut dashboard = open_dashboard(&built, &owner_token).await;
+    let dashboard = open_dashboard(&built, &owner_token).await;
     let (mut terminal, session) = open_terminal_with(&built, &owner_token).await;
     // the request that opened the sockets made the stored flag what the token says
     assert_eq!(stored_platform_flag(&built, owner).await, "true");
