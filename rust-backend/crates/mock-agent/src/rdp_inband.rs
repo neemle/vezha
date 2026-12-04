@@ -1923,7 +1923,9 @@ mod tests {
 
     #[test]
     fn the_black_capture_is_black_and_the_default_is_not() {
-        let mut black = SimSession::new(false).with_interactive(true).with_black(true);
+        let mut black = SimSession::new(false)
+            .with_interactive(true)
+            .with_black(true);
         let mut normal = SimSession::new(false).with_interactive(true);
         let (b, n) = (black.legacy_frame(), normal.legacy_frame());
         assert_eq!(b[0], 0xFF);
@@ -1942,7 +1944,10 @@ mod tests {
     fn the_probe_wire_is_pinned_as_literals() {
         assert_eq!(PROBE_TYPE, "vnc_probe");
         assert_eq!(HELLO_TYPE, "vnc_hello");
-        let hello = SimSession::new(false).with_interactive(true).hello_msg().unwrap();
+        let hello = SimSession::new(false)
+            .with_interactive(true)
+            .hello_msg()
+            .unwrap();
         assert_eq!(hello[0], 0x03);
         // (parsed: the key order is not part of the contract)
         let wire: Value = serde_json::from_slice(&hello[1..]).unwrap();
