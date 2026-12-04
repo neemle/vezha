@@ -87,7 +87,12 @@
               <p>{{ 'vnc.noFrameRdp' | translate }}</p>
             }
             @case ('no_frame_legacy') {
-              <p>{{ 'vnc.noFrameLegacy' | translate }}</p>
+              @if (agentCaps()) {
+                <!-- E-VIEW-2 (QA F5): an agent that sent its hello is not "too old": say what it reported -->
+                <p data-testid="vnc-no-frame-reported">{{ 'vnc.noFrameLegacyReported' | translate }}</p>
+              } @else {
+                <p>{{ 'vnc.noFrameLegacy' | translate }}</p>
+              }
             }
             @default {
               <p>{{ 'vnc.noFrameUnknown' | translate }}</p>
