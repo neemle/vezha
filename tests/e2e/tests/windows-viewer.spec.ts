@@ -86,6 +86,8 @@ test.describe('Windows viewer against the mock RDP agent', () => {
   let interactiveId: string;
   let interactiveNoHello: MockAgentHandle;
   let interactiveNoHelloId: string;
+  let interactiveNoResume: MockAgentHandle;
+  let interactiveNoResumeId: string;
   const logs: string[] = [];
 
   test.beforeAll(async ({}, testInfo) => {
@@ -96,7 +98,10 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     api = new ApiClient(await signInOnce());
     clusterId = await createCluster(api, `r3-${user.username}`);
 
-    const start = async (name: string, mode: 'service' | 'legacy' | 'interactive' | 'interactive-no-hello') => {
+    const start = async (
+      name: string,
+      mode: 'service' | 'legacy' | 'interactive' | 'interactive-no-hello' | 'interactive-no-resume',
+    ) => {
       const rdpLog = join(tmpdir(), `r3-${user.username}-${name}.jsonl`);
       logs.push(rdpLog);
       const agent = await startMockAgent({
@@ -105,8 +110,9 @@ test.describe('Windows viewer against the mock RDP agent', () => {
         hostname: `${name}-${user.username}`,
         rdpSim: mode === 'service',
         rdpLegacy: mode === 'legacy',
-        rdpInteractive: mode === 'interactive' || mode === 'interactive-no-hello',
+        rdpInteractive: mode === 'interactive' || mode === 'interactive-no-hello' || mode === 'interactive-no-resume',
         rdpNoHello: mode === 'interactive-no-hello',
+        rdpNoResume: mode === 'interactive-no-resume',
         rdpLog,
       });
       expect(agent.serverId, 'the join returned a server id').toMatch(/^[0-9a-f-]{36}$/);
@@ -123,6 +129,8 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     interactiveId = interactive.serverId;
     interactiveNoHello = await start('interactive-nohello', 'interactive-no-hello');
     interactiveNoHelloId = interactiveNoHello.serverId;
+    interactiveNoResume = await start('interactive-noresume', 'interactive-no-resume');
+    interactiveNoResumeId = interactiveNoResume.serverId;
   });
 
   test.afterAll(async () => {
@@ -130,6 +138,7 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     await legacy?.stop();
     await interactive?.stop();
     await interactiveNoHello?.stop();
+    await interactiveNoResume?.stop();
     for (const f of logs) rmSync(f, { force: true });
   });
 
@@ -918,6 +927,57 @@ test.describe('Windows viewer against the mock RDP agent', () => {
       const drawsAtConnect = await drawsOf(page);
       expect(drawsAtConnect).toBeGreaterThan(0);
       await expect(page.locator('[data-testid="rdp-agent-too-old"]')).toHaveCount(0);
+    });
+  });
+
+  // VEZHA-26 E-VIEW-2 (QA F3): a failed sign-in beside the desktop. The current agent restarts its
+  // capture loop when the bridge ends (the simulator mirrors it, and the lifecycle table both read
+  // pins that); an agent from before that fix does not, and the viewer then asks for a new session
+  // on "Back to the screen" instead of showing the last frame frozen.
+  test.describe('a failed sign-in of a user-session agent, then "Back to the screen"', () => {
+    const failSignIn = async (page: Page) => {
+      await page.locator('[data-testid="vnc-open-login"]').click();
+      await fillLogin(page, 'alice', 'wrong-password');
+      await submitLogin(page);
+      await expect(page.locator('form.rdp-login .rdp-error')).toContainText('Login failed');
+    };
+
+    test('the agent resumes its stream: the desktop is live again, the session is the same', async ({ page }) => {
+      const starts = () => interactive.readLog().filter((e) => e.kind === 'vnc_start').length;
+      await instrument(page);
+      await page.goto(viewerUrl(interactiveId));
+      await expect.poll(() => drawsOf(page), { message: 'the desktop stream was painted', timeout: 20_000 }).toBeGreaterThan(0);
+      const startsBefore = starts();
+      await failSignIn(page);
+      const drawsAtFailure = await drawsOf(page);
+      await expect
+        .poll(() => drawsOf(page), { message: 'the capture loop is back while the error is read', timeout: 20_000 })
+        .toBeGreaterThan(drawsAtFailure);
+      await page.locator('[data-testid="vnc-close-login"]').click();
+      await expect(page.locator('canvas.vnc-canvas')).not.toHaveClass(/vnc-hidden/);
+      const drawsAtBack = await drawsOf(page);
+      await expect
+        .poll(() => drawsOf(page), { message: 'the picture keeps updating', timeout: 20_000 })
+        .toBeGreaterThan(drawsAtBack);
+      expect(starts(), 'no new session was needed').toBe(startsBefore);
+    });
+
+    test('an agent from before the fix does not: Back asks for a new session and the desktop returns', async ({ page }) => {
+      const starts = () => interactiveNoResume.readLog().filter((e) => e.kind === 'vnc_start').length;
+      await instrument(page);
+      await page.goto(viewerUrl(interactiveNoResumeId));
+      await expect.poll(() => drawsOf(page), { message: 'the desktop stream was painted', timeout: 20_000 }).toBeGreaterThan(0);
+      const startsBefore = starts();
+      await failSignIn(page);
+      await page.locator('[data-testid="vnc-close-login"]').click();
+      await expect
+        .poll(starts, { message: 'the viewer asked for a new session', timeout: 30_000 })
+        .toBe(startsBefore + 1);
+      const drawsAtBack = await drawsOf(page);
+      await expect
+        .poll(() => drawsOf(page), { message: 'the new session streams the desktop', timeout: 30_000 })
+        .toBeGreaterThan(drawsAtBack);
+      await expect(page.locator('canvas.vnc-canvas')).not.toHaveClass(/vnc-hidden/);
     });
   });
 
