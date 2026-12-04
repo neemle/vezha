@@ -1185,9 +1185,12 @@ fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
 /// cleanup touch nothing outside the hub but the audited effects below. The table is the whole truth: a word that is not in
 /// a file's row is a hit, and a word of a row at another count is a hit. `hub_tunnels.rs` (32 methods since G1j) holds six
 /// `std::time::Instant::now` (the monotonic clock the log throttles `permit` is given: `route_agent_tunnel_frame` once,
-/// `admit_tunnel_out` four times, `classify_tunnel_out` once), no other word; `hub_config.rs` holds two `tokio::spawn` (the
-/// cancel watcher of `set_nats_for_config`, the relay listener of `ensure_nats_relay`) and two deliberate `let _ =` (the
-/// bounded send of a config update, whose error is the caller's to ignore, and the NATS config publish); `hub_registration.rs`
+/// `admit_tunnel_out` four times, `classify_tunnel_out` once), no other word;
+/// `hub_config.rs` holds ONE `tokio::spawn` (the relay listener of `ensure_nats_relay`; the stop debounce that was its
+/// second moved to `viewer_join_guard.rs` in VEZHA-36 O6c, where the audit row has the debounce timer's `tokio::spawn`
+/// and the `.spawn(` of the guard's drop, one of each; the "cancel watcher of `set_nats_for_config`" this comment used
+/// to name does not exist) and two deliberate `let _ =` (the bounded send of a config update, whose error is the
+/// caller's to ignore, and the NATS config publish); `hub_registration.rs`
 /// two `tokio::spawn` (the notice to a replaced stream whose channel is full, the closed-batch publisher of `publish_closed`)
 /// and one `tokio::time::Instant::now` (the flap window of `flap_verdict`, a paused clock in the tests); `cleanup.rs` one
 /// `.spawn(` (the cleanup run on the stream's runtime handle). Since G1k (step d8) the two files of the last cut are read the
