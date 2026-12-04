@@ -5,17 +5,27 @@
 //! answer in this collector's cache; `collect` hands the cache over every second. Each run of the task
 //! has a flag of its own (`run.rs`, S1b): a restart inside the task's sleep ends the old task and starts
 //! a new one.
+//!
+//! The ask is a sweep (`process/container_sweep.rs`, VEZHA-208 E-CONT): the list of containers is always
+//! published, their stats are fetched a few at a time within the cycle's budget and the containers
+//! the budget did not reach are first in line in the next cycle. The cycle's own numbers (containers
+//! listed, with fresh stats, timed out, how long it took) go out as `agent.docker.*` metrics.
 
 use std::sync::{Arc, Mutex};
 
-use super::process::{DOCKER_BUDGET, DOCKER_REFRESH};
+use super::process::{
+    DOCKER_BUDGET, DOCKER_REFRESH, LIST_TIMEOUT, STATS_BUDGET, STATS_CONCURRENCY, STATS_TIMEOUT,
+};
 use super::run::{clear, finish, store, RunControl, RunToken};
 use crate::ports::collector::{CollectCtx, Collector, CollectorSpec, Samples};
+use crate::process::container_sweep::{CycleReport, LiveEngine, Sweep, SweepConfig};
 use crate::wire::{CollectionFeature, ContainerInfo};
 
 pub struct ContainerCollector {
     control: RunControl,
     cache: Arc<Mutex<Vec<ContainerInfo>>>,
+    /// The report of the last cycle (none, or one): the source of the self-metrics.
+    report: Arc<Mutex<Vec<CycleReport>>>,
 }
 
 impl ContainerCollector {
@@ -23,6 +33,7 @@ impl ContainerCollector {
         Self {
             control: RunControl::new(),
             cache: Arc::new(Mutex::new(Vec::new())),
+            report: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -53,42 +64,69 @@ impl Collector for ContainerCollector {
             return;
         };
         tracing::info!("Starting container collector");
-        spawn_container_info_collector(token, self.cache.clone());
+        spawn_container_info_collector(token, self.cache.clone(), self.report.clone());
     }
 
     fn on_disable(&self) {
-        if self.control.stop(|| clear(&self.cache)) {
+        let stopped = self.control.stop(|| {
+            clear(&self.cache);
+            clear(&self.report);
+        });
+        if stopped {
             tracing::info!("Stopping container collector");
         }
     }
 
     fn collect(&self, _ctx: &CollectCtx) -> Samples {
+        let report = self
+            .report
+            .lock()
+            .map(|r| r.first().copied())
+            .unwrap_or_default();
         Samples {
+            metrics: report.map(|r| r.metrics()).unwrap_or_default(),
             containers: self.cache.lock().map(|c| c.clone()).unwrap_or_default(),
             ..Samples::default()
         }
     }
 }
 
-fn spawn_container_info_collector(token: RunToken, cache: Arc<Mutex<Vec<ContainerInfo>>>) {
+fn spawn_container_info_collector(
+    token: RunToken,
+    cache: Arc<Mutex<Vec<ContainerInfo>>>,
+    report: Arc<Mutex<Vec<CycleReport>>>,
+) {
     tokio::spawn(async move {
+        let engine = LiveEngine::detect();
+        let mut sweep = Sweep::new(SweepConfig::bounded(
+            STATS_BUDGET,
+            STATS_CONCURRENCY,
+            STATS_TIMEOUT,
+            LIST_TIMEOUT,
+        ));
         while token.alive() {
-            let infos = match tokio::time::timeout(
+            match tokio::time::timeout(
                 DOCKER_BUDGET,
-                crate::process::docker::collect_container_infos(),
+                // the watchdog: the sweep bounds itself by `STATS_BUDGET`; a cycle that still runs past
+                // `DOCKER_BUDGET` leaves what the caches hold as it is
+                sweep.cycle(&engine),
             )
             .await
             {
-                Ok(i) => i,
-                Err(_) => {
-                    tracing::debug!("Container info timed out");
-                    Vec::new()
+                Ok(Some(published)) => {
+                    store(&cache, &token, published.infos);
+                    store(&report, &token, vec![published.report]);
                 }
-            };
-            store(&cache, &token, infos);
+                Ok(None) => {
+                    store(&cache, &token, Vec::new());
+                    store(&report, &token, Vec::new());
+                }
+                Err(_) => tracing::debug!("Container info timed out"),
+            }
             tokio::time::sleep(DOCKER_REFRESH).await;
         }
         finish(&cache, &token);
+        finish(&report, &token);
         tracing::info!("Container info collector stopped");
     });
 }

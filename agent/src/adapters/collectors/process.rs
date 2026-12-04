@@ -15,6 +15,7 @@ use sysinfo::{ProcessRefreshKind, System, UpdateKind};
 
 use super::run::{clear, finish, store, RunControl, RunToken};
 use crate::ports::collector::{CollectCtx, Collector, CollectorSpec, Samples};
+use crate::process::container_sweep::{LiveEngine, Sweep, SweepConfig};
 use crate::wire::{CollectionFeature, ProcessEntry, ProcessGroupSample};
 
 /// The host process table is refreshed this often.
@@ -23,6 +24,16 @@ pub(super) const HOST_REFRESH: Duration = Duration::from_secs(2);
 pub(super) const DOCKER_REFRESH: Duration = Duration::from_secs(2);
 /// A collection of the docker groups that takes longer is dropped.
 pub(super) const DOCKER_BUDGET: Duration = Duration::from_millis(5000);
+/// The container sweep (the docker groups here and the containers of `containers.rs`, VEZHA-208 E-CONT) starts
+/// no stats call after this long from the start of a cycle (less than `DOCKER_BUDGET`, the watchdog over the
+/// whole cycle).
+pub(super) const STATS_BUDGET: Duration = Duration::from_millis(4000);
+/// Stats calls of a sweep in flight at once.
+pub(super) const STATS_CONCURRENCY: usize = 6;
+/// The limit of one stats call (twice as long for an engine that answers with two samples).
+pub(super) const STATS_TIMEOUT: Duration = Duration::from_millis(2000);
+/// The limit of the list call of a sweep.
+pub(super) const LIST_TIMEOUT: Duration = Duration::from_millis(2000);
 /// The host entries kept (the sample is cut to the backend's entry limit afterwards).
 pub(super) const MAX_ENTRIES: usize = 500;
 /// A fresh `System` replaces the refreshed one every this many rounds.
@@ -227,20 +238,27 @@ fn spawn_host_process_collector(
 
 fn spawn_docker_group_collector(token: RunToken, cache: Cache<ProcessGroupSample>) {
     tokio::spawn(async move {
+        let engine = LiveEngine::detect();
+        let mut sweep = Sweep::new(SweepConfig::bounded(
+            STATS_BUDGET,
+            STATS_CONCURRENCY,
+            STATS_TIMEOUT,
+            LIST_TIMEOUT,
+        ));
         while token.alive() {
-            let groups = match tokio::time::timeout(
+            match tokio::time::timeout(
                 DOCKER_BUDGET,
-                crate::process::docker::collect_docker_groups(),
+                // the watchdog: the sweep bounds itself by `STATS_BUDGET` and always hands over the
+                // containers it has stats for; a cycle that still runs past `DOCKER_BUDGET` leaves the
+                // cache as it is
+                sweep.cycle(&engine),
             )
             .await
             {
-                Ok(g) => g,
-                Err(_) => {
-                    tracing::debug!("Docker collection timed out");
-                    Vec::new()
-                }
-            };
-            store(&cache, &token, groups);
+                Ok(Some(published)) => store(&cache, &token, published.docker_groups()),
+                Ok(None) => store(&cache, &token, Vec::new()),
+                Err(_) => tracing::debug!("Docker collection timed out"),
+            }
             tokio::time::sleep(DOCKER_REFRESH).await;
         }
         finish(&cache, &token);
