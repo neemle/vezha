@@ -116,6 +116,7 @@ mod qa_pg2c2_xdiff;
 mod qa_pg2c3_xdiff;
 mod qa_pg2c3qa_burst;
 mod qa_pg2c3qa_cut;
+mod qa_pg2c3qa_geo;
 mod qa_pg2c3qa_xdiff;
 mod qa_vezha125;
 mod qa_vezha33;
