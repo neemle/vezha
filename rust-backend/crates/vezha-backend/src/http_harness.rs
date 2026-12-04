@@ -325,6 +325,10 @@ pub(crate) struct TestAppBuilder {
     /// (integration 9) The pool the start warmed is cooled back to ONE connection once the app is
     /// built: the fault-injection tests (`database_through`) were written for a one-connection pool.
     cold_pool: bool,
+    /// (VEZHA-35 PG2c-4) The repositories' pools of a fault-injection app (`database_through`) get the 60 s bounds of the in-tree pool of a test
+    /// process instead of the product's (acquire 3 s, connect 10 s): for the test whose SUBJECT is a bound longer than those (the session
+    /// tick's 10 s). Off by default: a fault-injection test runs the configuration the product runs.
+    long_repository_bounds: bool,
 }
 
 impl TestAppBuilder {
@@ -357,6 +361,14 @@ impl TestAppBuilder {
         self.db = Some(db);
         self.business_db_url = Some(url.to_string());
         self.cold_pool = true;
+        self
+    }
+
+    /// (VEZHA-35 PG2c-4) The repositories' pools of this fault-injection app wait and connect for 60 s (as the in-tree pool of a test
+    /// process does) instead of the product's 3 s and 10 s: for a test whose SUBJECT is the session tick's own 10 s bound, which a
+    /// 3 s refusal of the directory pool would end first. A test that calls this says why.
+    pub(crate) fn long_repository_bounds(mut self) -> Self {
+        self.long_repository_bounds = true;
         self
     }
 
@@ -462,7 +474,11 @@ impl TestAppBuilder {
             // the fault-injection tests cut a database and bring it back and ask for the decision of the very next request: the repositories'
             // pools (the account read and the gate reads of every request, VEZHA-35 PG2c-3) have no hold-off after a failed connect here, as
             // the in-tree pool's is ZERO in a test build (`pg_pool::RECONNECT_BACKOFF`; 3 s in the product, on every pool)
-            repositories_without_hold_off(state, repository_url.as_deref())
+            repositories_without_hold_off(
+                state,
+                repository_url.as_deref(),
+                self.long_repository_bounds,
+            )
         } else {
             state
         };
@@ -484,7 +500,11 @@ impl TestAppBuilder {
 /// pool's is ZERO in a test build (`pg_pool::RECONNECT_BACKOFF`), and the tests that cut a database and bring it back ask for the
 /// decision of the very next request, which now reads the account through the directory pool. The wiring tests (`unconnected()`) keep
 /// the product's: they pin the hold-off itself.
-fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc<AppState> {
+fn repositories_without_hold_off(
+    state: Arc<AppState>,
+    url: Option<&str>,
+    long_bounds: bool,
+) -> Arc<AppState> {
     let Some(url) = url else {
         return state;
     };
@@ -495,16 +515,25 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
     let mut favorites = crate::bootstrap::config::favorites_pool_config(url, size)
         .expect("the favourites pool's configuration");
     favorites.reconnect_backoff = std::time::Duration::ZERO;
-    // the in-tree pool of a test process waits and connects for 60 s (`DB_POOL_ACQUIRE_TIMEOUT`, `POSTGRES_CONNECT_TIMEOUT` of the
-    // test environment), so that in the tests that cut and black-hole a database the bound that ends a hung step is the one under
-    // test (the session tick's 10 s), not the pool's own: the repositories get the same, or a tick that waits for a connect through
-    // a black hole is ended by the directory pool's 3 s, as an unanswered read, before its own bound runs out
-    for config in [&mut directory, &mut favorites] {
-        config.acquire_timeout = std::time::Duration::from_secs(60);
-        config.connect_timeout = std::time::Duration::from_secs(60);
+    // (PG2c-4: the account standing's pool of its own, as the composition root builds it)
+    let mut account = crate::bootstrap::config::account_pool_config(url, size)
+        .expect("the account pool's configuration");
+    account.reconnect_backoff = std::time::Duration::ZERO;
+    // VEZHA-35 PG2c-4 (the F-1 of the PG2c-3 QA): the repositories' pools keep the PRODUCT'S acquire (3 s) and connect (10 s) bounds, as
+    // `repository_pool_config` builds them. PG2c-3 gave them the in-tree pool's 60 s here, so that "the bound under test is the tick's";
+    // that made every fault-injection test run a configuration the product does not (a tick in a black hole is refused by the directory
+    // pool after 3 s as an unanswered read, which is what regressed the first ordinary request after the heal, F-1, and no test saw it).
+    // A test whose SUBJECT is the tick's own 10 s bound asks for the long bounds itself (`TestAppBuilder::long_repository_bounds`)
+    // and says so; the hold-off alone is removed here, for the reason above.
+    if long_bounds {
+        for config in [&mut directory, &mut favorites, &mut account] {
+            config.acquire_timeout = std::time::Duration::from_secs(60);
+            config.connect_timeout = std::time::Duration::from_secs(60);
+        }
     }
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
-        .expect("the repositories");
+    let repositories =
+        vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
+            .expect("the repositories");
     let mut owned = (*state).clone();
     owned.ports = Arc::new(vezha_application::Ports {
         favorites: Arc::new(repositories.favorites),
@@ -527,6 +556,7 @@ impl TestApp {
             business_db_url: None,
             business_pool: None,
             cold_pool: false,
+            long_repository_bounds: false,
         }
     }
 

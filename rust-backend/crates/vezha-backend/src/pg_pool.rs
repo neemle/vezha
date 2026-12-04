@@ -57,6 +57,19 @@ pub(crate) const DB_POOL_ACQUIRE_TIMEOUT: StdDuration = StdDuration::from_secs(6
 /// node, a changed address of the service) for ever.
 pub(crate) const DB_POOL_MAX_LIFETIME: StdDuration = StdDuration::from_secs(30 * 60);
 
+/// A connection that has been IDLE for longer than this is verified when it is handed out (VEZHA-35 PG2c-4, the F-1 of the PG2c-3 QA):
+/// a network that drops packets (a black hole) leaves the pool connections whose socket looks open and whose statements are never
+/// answered, and this pool has no bound on a statement, so the first caller to take one waited for ever. A connection used a moment ago
+/// is not asked anything (the hot path of a busy pool costs nothing: it is the most recently used idle connection that is handed out,
+/// LIFO), one that sat idle longer than this answers a `SELECT 1` first. The owner may change it here (one place); a source check pins it.
+pub(crate) const VERIFY_IDLE_AFTER: StdDuration = StdDuration::from_secs(5);
+
+/// How long the verification of an idle connection may take (or what is left of the caller's deadline, whichever is shorter): a
+/// connection that does not answer a `SELECT 1` in this time is closed, never handed out, and the caller goes on to the next one (or opens
+/// a new connection within its own deadline). One second is generous for a `SELECT 1` on an open socket; it is the bound of the
+/// access adapter's recycle (`DEFAULT_RECYCLE_TIMEOUT`).
+pub(crate) const VERIFY_TIMEOUT: StdDuration = StdDuration::from_secs(1);
+
 /// The environment variable that overrides the size of every pool of the process.
 pub(crate) const DB_POOL_MAX_SIZE_ENV: &str = "DB_POOL_MAX_SIZE";
 
@@ -154,12 +167,25 @@ pub(crate) struct PoolStats {
     pub(crate) waiters: usize,
 }
 
+/// What `PgPool::pop_idle` found.
+enum Idle {
+    /// No idle connection that may be used.
+    None,
+    /// One that is recorded as checked out already.
+    Fresh(Slot),
+    /// One that has been idle for longer than the verification threshold and is NOT recorded as checked out: the caller verifies it.
+    Stale(Slot),
+}
+
 /// One open connection and what the pool knows about it.
 struct Slot {
     /// Never reused: the generation the pool had when the connection was made (`PgPool::generation`).
     id: u64,
     client: tokio_postgres::Client,
     opened_at: Instant,
+    /// When the connection was last put into the idle list (made, or given back by its caller): a connection that has been idle for
+    /// longer than `VERIFY_IDLE_AFTER` is verified when it is handed out (VEZHA-35 PG2c-4).
+    idle_since: Instant,
 }
 
 #[derive(Default)]
@@ -324,7 +350,23 @@ pub(crate) struct PoolHealth {
     /// The same for the line of a caller that found the pool used up (every place taken for as long
     /// as its bound).
     pub(crate) exhausted_log: LogGate,
+    /// How long a connection must have been idle to be verified when it is handed out, in milliseconds ([`VERIFY_IDLE_AFTER`]; a test sets
+    /// its own through `PgPool::with_verification`).
+    pub(crate) verify_idle_after_ms: AtomicU64,
+    /// The bound of that verification, in milliseconds ([`VERIFY_TIMEOUT`]).
+    pub(crate) verify_timeout_ms: AtomicU64,
+    /// One `WARN` line of the pool per hold-off window about idle connections that did not answer their verification (an outage is one
+    /// line, not one per connection and caller).
+    pub(crate) verify_log: LogGate,
+    /// The same for the line of a session tick that got no answer within its bound (`PgPool::admit_stalled_tick_log`): one line per
+    /// [`STALLED_TICK_LOG_WINDOW`], not one per open session and tick (VEZHA-218; PG2c-4: the tick asks this pool nothing, so the
+    /// stalled connection that used to decide "the first report" is gone and the window decides).
+    pub(crate) stalled_tick_log: LogGate,
 }
+
+/// The window of the warning of a session tick that was not answered: one line per this long per pool, with the count of those held
+/// back (the pool's clock decides, so a test moves it by hand).
+pub(crate) const STALLED_TICK_LOG_WINDOW: StdDuration = StdDuration::from_secs(30);
 
 impl PoolHealth {
     pub(crate) fn new() -> Arc<PoolHealth> {
@@ -377,6 +419,10 @@ impl PoolHealth {
             reconnect_log: LogGate::new(),
             unavailable_log: LogGate::new(),
             exhausted_log: LogGate::new(),
+            verify_idle_after_ms: AtomicU64::new(VERIFY_IDLE_AFTER.as_millis() as u64),
+            verify_timeout_ms: AtomicU64::new(VERIFY_TIMEOUT.as_millis() as u64),
+            verify_log: LogGate::new(),
+            stalled_tick_log: LogGate::new(),
             backoff,
         })
     }
@@ -565,6 +611,15 @@ impl PgConn {
         self.dirty = true;
     }
 
+    /// TEST-ONLY: the connection was last idle `by` earlier than it was (what it carries from its life in the idle list): a connection
+    /// that has been in use for long and is given back must be FRESH again, whatever it carried (`idle_since` is renewed on release).
+    #[cfg(test)]
+    pub(crate) fn pretend_it_was_idle_since_long_ago(&mut self, by: StdDuration) {
+        if let Some(slot) = self.slot.as_mut() {
+            slot.idle_since = slot.idle_since.checked_sub(by).unwrap_or(slot.idle_since);
+        }
+    }
+
     /// Starts a transaction with the server-side timeouts of [`TxOptions::default`].
     pub(crate) async fn begin(&mut self) -> Result<Tx<'_>, tokio_postgres::Error> {
         self.begin_with(TxOptions::default()).await
@@ -600,7 +655,7 @@ impl PgConn {
 
 impl Drop for PgConn {
     fn drop(&mut self) {
-        let Some(slot) = self.slot.take() else {
+        let Some(mut slot) = self.slot.take() else {
             return;
         };
         // dropped by a step that ran out of its bound (the future is dropped inside the scope of the
@@ -620,6 +675,7 @@ impl Drop for PgConn {
             return;
         }
         if !self.dirty && !out_of_time && self.shared.reusable(&slot) {
+            slot.idle_since = Instant::now();
             state.idle.push(slot);
             return;
         }
@@ -821,6 +877,7 @@ impl PgPool {
             id: health.generation.load(Ordering::SeqCst),
             client,
             opened_at: Instant::now(),
+            idle_since: Instant::now(),
         });
         Ok(Self {
             conn_str: conn_str.to_string(),
@@ -868,6 +925,7 @@ impl PgPool {
                         id: self.next_id(),
                         client,
                         opened_at: Instant::now(),
+                        idle_since: Instant::now(),
                     });
                 }
                 Err(e) => {
@@ -965,6 +1023,45 @@ impl PgPool {
     /// that an outage is one line per window and not one per call.
     pub(crate) fn admit_unavailable_log(&self) -> Option<u64> {
         self.health.backoff.admit_log(&self.health.unavailable_log)
+    }
+
+    /// Whether the session tick that got no answer within its bound should write its warning NOW (VEZHA-35 PG2c-4): `Some(held_back)`
+    /// once per [`STALLED_TICK_LOG_WINDOW`] (by the pool's own clock), with the number of such ticks swallowed since the last line,
+    /// `None` for the rest. An outage that outlasts a tick is one line per window, not one per open session and tick.
+    pub(crate) fn admit_stalled_tick_log(&self) -> Option<u64> {
+        self.health
+            .stalled_tick_log
+            .admit((self.health.backoff.clock)(), STALLED_TICK_LOG_WINDOW)
+    }
+
+    /// TEST-ONLY: the idle connections at the positions `which` of the idle list (0 is the oldest, the last is the one handed out next)
+    /// were last used `by` earlier than they were: a test does not wait for 5 s of idleness, and a connection that is meant to be fresh
+    /// stays fresh whatever the host's scheduler does between two calls.
+    #[cfg(test)]
+    pub(crate) fn backdate_idle(&self, by: StdDuration, which: std::ops::Range<usize>) {
+        let mut state = self.shared.lock();
+        let len = state.idle.len();
+        for slot in state
+            .idle
+            .iter_mut()
+            .skip(which.start)
+            .take(which.end.min(len).saturating_sub(which.start))
+        {
+            slot.idle_since = slot.idle_since.checked_sub(by).unwrap_or(slot.idle_since);
+        }
+    }
+
+    /// TEST-ONLY: the same pool with the verification of its idle connections set to `after` and `bound` (a test cannot wait for 5 s of
+    /// idleness per case; 0 asks every connection that has been idle at all). The values are the pool's health, shared by its clones.
+    #[cfg(test)]
+    pub(crate) fn with_verification(self, after: StdDuration, bound: StdDuration) -> Self {
+        self.health
+            .verify_idle_after_ms
+            .store(after.as_millis() as u64, Ordering::SeqCst);
+        self.health
+            .verify_timeout_ms
+            .store(bound.as_millis() as u64, Ordering::SeqCst);
+        self
     }
 
     /// The identity of the newest connection the pool has opened (it changes with every
@@ -1069,45 +1166,6 @@ impl PgPool {
         first
     }
 
-    /// Every connection with an id up to `up_to` is suspect: the connections that existed when something that reaches the
-    /// same database (a session tick, VEZHA-35 PG2c-3) ran out of its bound are the ones a database or a network that
-    /// drops packets can have left behind a statement that never answers, and nothing in this pool verifies an idle
-    /// connection before it is handed out. The idle ones are closed now; a connection a caller holds is closed when it lets
-    /// go of it and its place is given back at once (as [`mark_stalled`](Self::mark_stalled) does for the one it names);
-    /// no connection with a bigger id (one made after `up_to` was read) is touched: ids are never reused. Returns whether
-    /// this is the FIRST report about `up_to`, so that an outage is logged once.
-    pub(crate) fn mark_generation_stalled(&self, up_to: u64) -> bool {
-        self.health.stalled.fetch_max(up_to, Ordering::SeqCst);
-        self.shared
-            .min_live_id
-            .fetch_max(up_to + 1, Ordering::SeqCst);
-        let mut state = self.shared.lock();
-        let first = state.record_report(up_to);
-        let (stale, fresh): (Vec<Slot>, Vec<Slot>) =
-            state.idle.drain(..).partition(|slot| slot.id <= up_to);
-        state.idle = fresh;
-        let held: Vec<u64> = state
-            .checked_out
-            .iter()
-            .copied()
-            .filter(|id| *id <= up_to)
-            .collect();
-        let mut newly_condemned = 0;
-        for id in held {
-            if state.condemned.insert(id) {
-                newly_condemned += 1;
-            }
-        }
-        drop(state);
-        drop(stale);
-        if newly_condemned > 0 {
-            // the holders may never let go (statements that never end): their places are given back now, and their
-            // permits are forgotten when they do
-            self.shared.permits.add_permits(newly_condemned);
-        }
-        first
-    }
-
     /// A connection made by this pool is about to be used: the next id.
     fn next_id(&self) -> u64 {
         self.health.generation.fetch_add(1, Ordering::SeqCst) + 1
@@ -1130,34 +1188,143 @@ impl PgPool {
     /// The most recently used idle connection that may still be used, handed out under `permit`; the
     /// permit comes back when there is none. Connections that are closed, too old or from before a forced
     /// reconnect are closed here, not handed out.
+    /// Nothing is asked of the connection (see [`take_idle_verified`](Self::take_idle_verified) for the callers that wait for an
+    /// answer).
     fn take_idle(&self, permit: OwnedSemaphorePermit) -> Result<PgConn, OwnedSemaphorePermit> {
+        match self.pop_idle(None) {
+            Idle::Fresh(slot) => Ok(self.conn_of(slot, permit)),
+            Idle::None | Idle::Stale(_) => Err(permit),
+        }
+    }
+
+    /// The most recently used idle connection that may still be used. Connections that are closed, too old or from before a forced
+    /// reconnect are closed here. With `verify_after` set, a connection that has been idle for longer than it is NOT counted as
+    /// checked out: it comes back as [`Idle::Stale`] for its caller to verify; any other is recorded as checked out in the same step
+    /// that took it from the list.
+    fn pop_idle(&self, verify_after: Option<StdDuration>) -> Idle {
         let mut unusable = Vec::new();
         let found = {
             let mut state = self.shared.lock();
-            let mut found = None;
+            let mut found = Idle::None;
             while let Some(slot) = state.idle.pop() {
-                if self.shared.reusable(&slot) {
-                    state.checked_out.insert(slot.id);
-                    found = Some(slot);
+                if !self.shared.reusable(&slot) {
+                    unusable.push(slot);
+                    continue;
+                }
+                if verify_after.is_some_and(|after| slot.idle_since.elapsed() > after) {
+                    found = Idle::Stale(slot);
                     break;
                 }
-                unusable.push(slot);
+                state.checked_out.insert(slot.id);
+                found = Idle::Fresh(slot);
+                break;
             }
             found
         };
         drop(unusable);
-        match found {
-            Some(slot) => {
-                let id = slot.id;
-                let _ = TICK_CONNECTION.try_with(|scope| scope.record(id));
-                Ok(PgConn {
-                    slot: Some(slot),
-                    shared: self.shared.clone(),
-                    permit: Some(permit),
-                    dirty: false,
-                })
+        found
+    }
+
+    /// The connection a caller gets for a `slot` that is recorded as checked out already.
+    fn conn_of(&self, slot: Slot, permit: OwnedSemaphorePermit) -> PgConn {
+        let id = slot.id;
+        let _ = TICK_CONNECTION.try_with(|scope| scope.record(id));
+        PgConn {
+            slot: Some(slot),
+            shared: self.shared.clone(),
+            permit: Some(permit),
+            dirty: false,
+        }
+    }
+
+    /// [`take_idle`](Self::take_idle) for a caller that waits for an answer (`get_as`), VEZHA-35 PG2c-4 (the F-1 of the PG2c-3 QA).
+    /// A connection that has been idle for longer than [`VERIFY_IDLE_AFTER`] answers a `SELECT 1` (at most [`VERIFY_TIMEOUT`], and never
+    /// beyond `deadline`, the caller's own) before it is handed out; one used a moment ago is handed out as it is (no round trip on the
+    /// hot path). A connection that does not answer, or answers with an error, is closed and the next idle one is tried; when none is
+    /// left the permit comes back and the caller opens a new connection within what is left of its deadline.
+    ///
+    /// A connection that did not answer AT ALL within the bound is a black hole's: the socket looks open and nothing comes back, and
+    /// every connection that sat idle as long is in the same place (the network does not drop the packets of one socket). The other
+    /// connections that have been idle for longer than the threshold are closed with it instead of being asked one second each
+    /// (a pool of ten would otherwise spend the caller's whole deadline on ten checks); a closed connection is opened again on
+    /// demand, so a healthy connection lost to this costs one connect, never a wrong answer. An error that comes back at once
+    /// (a backend that was terminated) closes that connection only.
+    async fn take_idle_verified(
+        &self,
+        permit: OwnedSemaphorePermit,
+        deadline: TokioInstant,
+    ) -> Result<PgConn, OwnedSemaphorePermit> {
+        let after =
+            StdDuration::from_millis(self.health.verify_idle_after_ms.load(Ordering::SeqCst));
+        let bound = StdDuration::from_millis(self.health.verify_timeout_ms.load(Ordering::SeqCst));
+        loop {
+            let slot = match self.pop_idle(Some(after)) {
+                Idle::None => return Err(permit),
+                Idle::Fresh(slot) => return Ok(self.conn_of(slot, permit)),
+                Idle::Stale(slot) => slot,
+            };
+            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            if remaining.is_zero() {
+                // no time left to ask: the connection is not judged, it goes back to where it was, and the caller's deadline is over
+                self.shared.lock().idle.push(slot);
+                return Err(permit);
             }
-            None => Err(permit),
+            let answered =
+                tokio::time::timeout(bound.min(remaining), slot.client.execute("SELECT 1", &[]))
+                    .await;
+            match answered {
+                Ok(Ok(_)) if self.shared.reusable(&slot) => {
+                    return Ok(self.hand_out(slot, permit));
+                }
+                Ok(Ok(_)) => {
+                    // answered, but a forced reconnect or the lifetime has made it unusable meanwhile
+                    drop(slot);
+                }
+                Ok(Err(e)) => {
+                    self.log_unverified(slot.id, &e.to_string(), 0);
+                    drop(slot);
+                }
+                Err(_no_answer) => {
+                    let id = slot.id;
+                    drop(slot);
+                    // no answer at all: the others that have sat idle as long are in the same place
+                    let swept = self.sweep_stale_idle(after);
+                    self.log_unverified(id, "no answer", swept);
+                }
+            }
+        }
+    }
+
+    /// Closes every idle connection that has been idle for longer than `after`; returns how many.
+    fn sweep_stale_idle(&self, after: StdDuration) -> usize {
+        let stale: Vec<Slot> = {
+            let mut state = self.shared.lock();
+            let (stale, fresh): (Vec<Slot>, Vec<Slot>) = state
+                .idle
+                .drain(..)
+                .partition(|slot| slot.idle_since.elapsed() > after);
+            state.idle = fresh;
+            stale
+        };
+        stale.len()
+    }
+
+    /// One line per hold-off window about an idle connection that was not handed out because it did not answer its verification.
+    fn log_unverified(&self, id: u64, cause: &str, swept: usize) {
+        match self.health.backoff.admit_log(&self.health.verify_log) {
+            Some(held_back) => warn!(
+                connection = id,
+                cause,
+                also_closed = swept,
+                held_back,
+                "an idle database connection did not answer its check and was closed; the caller goes on to another or opens a new one"
+            ),
+            None => tracing::debug!(
+                connection = id,
+                cause,
+                also_closed = swept,
+                "an idle database connection did not answer its check (line held back)"
+            ),
         }
     }
 
@@ -1230,8 +1397,8 @@ impl PgPool {
         let Some(permit) = self.acquire_permit(deadline).await else {
             return Err(self.exhausted(class));
         };
-        // Fast path: a connection that is open and unused
-        let permit = match self.take_idle(permit) {
+        // Fast path: a connection that is open and unused (one that has been idle for long is asked a `SELECT 1` first: PG2c-4)
+        let permit = match self.take_idle_verified(permit, deadline).await {
             Ok(conn) => return Ok(conn),
             Err(permit) => permit,
         };
@@ -1254,7 +1421,7 @@ impl PgPool {
             return Err(ApiError::pool_unavailable());
         };
         // somebody else may have opened one, or given one back, while this caller waited its turn
-        let permit = match self.take_idle(permit) {
+        let permit = match self.take_idle_verified(permit, deadline).await {
             Ok(conn) => return Ok(conn),
             Err(permit) => permit,
         };
@@ -1290,6 +1457,7 @@ impl PgPool {
                     id: self.next_id(),
                     client: new_client,
                     opened_at: Instant::now(),
+                    idle_since: Instant::now(),
                 };
                 info!("database reconnected");
                 Ok(self.hand_out(slot, permit))
@@ -1449,6 +1617,7 @@ impl PgPool {
                         id,
                         client: new_client,
                         opened_at: Instant::now(),
+                        idle_since: Instant::now(),
                     });
                     stale
                 };
