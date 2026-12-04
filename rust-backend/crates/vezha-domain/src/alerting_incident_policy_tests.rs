@@ -1,6 +1,6 @@
-//! `alerting_incident` against the notification policy engine (VEZHA-208 E-INC, the S9a / S9b contract): the stored key of
-//! an incident, the alert key the engine would keep for the same condition, and the identity of the notices of one
-//! incident. The evaluator does not feed the engine yet (the cut-over is VEZHA-37); these tests pin what makes the two
+//! `alerting_incident` against the notification policy engine (VEZHA-208 E-INC, the S9a / S9b contract): the stored
+//! key of an incident, the alert key the engine would keep for the same condition, and the identity of the notices
+//! of one incident. The evaluator does not feed the engine yet (the cut-over is VEZHA-37); these tests pin what makes the two
 //! describe one thing the day it does.
 use super::alerting_incident::*;
 use crate::notification_policy::{
@@ -19,8 +19,8 @@ fn uuid(text: &str) -> Uuid {
 fn the_stored_key_of_an_incident_is_what_the_legacy_reader_finds_in_its_metadata() {
     // the metadata texts are the ones the evaluator writes (`IncidentMetadata`, `GroupIncidentMetadata`)
     let rule = format!(
-        r#"{{"rule_id":"{RULE}","metric_key":"cpu.total_pct","avg_value":97.25,"threshold":95,"dim_hash":"0123456789abcdef"}}"#
-    );
+        r#"{{"rule_id":"{RULE}","metric_key":"cpu.total_pct","avg_value":97.25,"threshold":95,"#
+    ) + r#""dim_hash":"0123456789abcdef"}"#;
     let group = format!(
         r#"{{"group_id":"{GROUP}","rule_ids":["{RULE}"],"metric_keys":["cpu.total_pct"]}}"#
     );

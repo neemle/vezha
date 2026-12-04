@@ -35,7 +35,8 @@ BEGIN
             RETURNING id
         )
         INSERT INTO incident_events (id, incident_id, event_type, message)
-        SELECT gen_random_uuid(), id, 'AutoResolved', 'Closed by the rollback of VEZHA-208 E-INC (offline-agent incidents)'
+        SELECT gen_random_uuid(), id, 'AutoResolved',
+               'Closed by the rollback of VEZHA-208 E-INC (offline-agent incidents)'
         FROM gone;
     END IF;
 END

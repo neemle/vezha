@@ -490,12 +490,13 @@ CREATE TABLE IF NOT EXISTS incident_events (
 );
 -- VEZHA-208 E-INC (placed after `incident_events` on purpose: the collapse writes its events, and on a new database the
 -- table must exist when the DO block runs): ONE open incident per alert condition (cluster, server, `alert_key`: a rule
--- and its dimension, an AND-group, or the agent being offline). A persisting breach used to open a new incident every cooldown and leave
--- the old ones open (506 incidents, 301 of them open, in 56 minutes from 6 rules); now it re-notifies the one open
--- incident (`last_notified_at`, `repeat_count`) and the incident closes on recovery. REVERSIBLE: the down script is
--- rust-backend/crates/vezha-adapter-postgres/sql/incident-one-open-down.sql (a test runs it). The three columns are
--- additive and nullable or defaulted (no rewrite). The index covers ONLY rows that carry a key, and only this release
--- writes a key, so the release before it keeps running on the table (its incidents have no key and are not constrained).
+-- and its dimension, an AND-group, or the agent being offline). A persisting breach used to open a new incident every
+-- cooldown and leave the old ones open (506 incidents, 301 of them open, in 56 minutes from 6 rules); now it
+-- re-notifies the one open incident (`last_notified_at`, `repeat_count`) and the incident closes on recovery.
+-- REVERSIBLE: the down script is rust-backend/crates/vezha-adapter-postgres/sql/incident-one-open-down.sql (a test
+-- runs it). The three columns are additive and nullable or defaulted (no rewrite). The index covers ONLY rows that
+-- carry a key, and only this release writes a key, so the release before it keeps running on the table (its incidents
+-- have no key and are not constrained).
 -- The DO block runs only while the index does not exist (an interrupted CONCURRENTLY build leaves an INVALID one:
 -- dropped and built again), so in steady state a start-up touches no row: it (1) reads the key of the OPEN incidents
 -- stored before the keys (`legacy_alert_key` in vezha-domain is the same reading in Rust, a test compares them),
@@ -554,7 +555,7 @@ BEGIN
             WHERE ended_at IS NULL AND alert_key IS NOT NULL;
     END IF;
 EXCEPTION WHEN OTHERS THEN
-    RAISE WARNING 'VEZHA-208 E-INC: idx_incidents_one_open_per_alert was NOT created and no incident was changed (SQLSTATE %); the evaluator still opens one incident per alert under its lock, and the next start-up tries again', SQLSTATE;
+    RAISE WARNING 'E-INC index NOT created, nothing changed (SQLSTATE %); retried at the next start', SQLSTATE;
 END
 $einc$;
 

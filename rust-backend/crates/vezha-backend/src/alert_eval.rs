@@ -59,10 +59,9 @@ use vezha_domain::alerting::{
 };
 // the message judgement, the verdicts and the readers of an incident's metadata (VEZHA-34 D3a2)
 use vezha_domain::alerting_incident::{
-    AGENT_OFFLINE_KEY, AGENT_OFFLINE_RULE_ID, CONNECTIVITY_TYPE, METRIC_ALERT_TYPE,
-    MIN_OFFLINE_SECS, OFFLINE_REPEAT_SECS, OFFLINE_START_DELAY_SECS, describe_db_failure,
-    effective_offline_secs, group_alert_key, is_agent_offline, is_renotify_due,
-    offline_event_message, raises_severity, rule_alert_key,
+    METRIC_ALERT_TYPE, MIN_OFFLINE_SECS, OFFLINE_REPEAT_SECS, OFFLINE_START_DELAY_SECS,
+    describe_db_failure, group_alert_key, is_agent_offline, is_renotify_due, offline_event_message,
+    raises_severity, rule_alert_key, touch_event,
 };
 use vezha_domain::alerting_judge::{
     GroupIncidentRef, MetricPoint, TelemetryAccepted, Verdicts, judge_message,
@@ -73,7 +72,7 @@ use vezha_domain::alerting_judge::{
 use crate::alert_window::presence_watch::spawn_presence_watch;
 use crate::alert_window::{AbortOnDrop, ClusterWindows, IdleSweeper};
 use crate::{PgConn, PgPool};
-/// The pool the incident steps (opening, closing, the offline pass) take, named once: the evaluator reaches the database
+/// The pool the incident steps (opening, closing, the offline pass) take, named once: the evaluator reaches the data
 /// through the pool, and the cut of this worker onto a port (VEZHA-37) replaces this one name.
 type DbPool = PgPool;
 use vezha_domain::alerting_window::{DEFAULT_WINDOW_SAMPLES, Sample, SeriesRef};
@@ -133,8 +132,8 @@ enum Existing {
     Needs { id: Uuid, notice: bool, raise: bool },
 }
 
-/// The open incident of a key (`$1` cluster, `$2` server, `$3` key) and how long ago it last notified, by the database's
-/// clock (the age is read, so the rule that decides on it, `is_renotify_due`, has no clock).
+/// The open incident of a key (`$1` cluster, `$2` server, `$3` key) and how long ago it last notified, by the
+/// database's clock (the age is read, so the rule that decides on it, `is_renotify_due`, has no clock).
 const OPEN_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NULL AS acked, \
      EXTRACT(EPOCH FROM (NOW() - COALESCE(last_notified_at, started_at, created_at)))::DOUBLE PRECISION \
      AS since_notice FROM incidents \
@@ -146,8 +145,8 @@ const INSERT_INCIDENT_SQL: &str = "INSERT INTO incidents \
      (id, cluster_id, server_id, title, type, severity, is_global, started_at, metadata_json, alert_key, \
       last_notified_at) VALUES ($1, $2, $3, $4, $5, $6, $9, NOW(), $7, $8, NOW()) ON CONFLICT DO NOTHING";
 
-/// A re-notification (`$5`) and/or a raise of the severity (`$4`, with `$2` the severity and `$3` the title) of an incident
-/// that is still open.
+/// A re-notification (`$5`) and/or a raise of the severity (`$4`, with `$2` the severity and `$3` the title) of an
+/// incident that is still open.
 const TOUCH_INCIDENT_SQL: &str = "UPDATE incidents SET \
      severity = CASE WHEN $4 THEN $2 ELSE severity END, title = CASE WHEN $4 THEN $3 ELSE title END, \
      last_notified_at = CASE WHEN $5 THEN NOW() ELSE last_notified_at END, \
@@ -252,24 +251,22 @@ async fn touch_incident(
             return None;
         }
     };
-    let (kind, message) = if notice {
-        let note = format!(
-            "Still breaching: {}; notified again (repeat {repeat}, severity {severity})",
-            c.detail
-        );
-        ("AlertRepeated", note)
-    } else {
-        (
-            "SeverityRaised",
-            format!("Severity raised to {severity}: {}", c.detail),
-        )
-    };
+    let (kind, message) = touch_event(notice, c.detail, repeat, &severity);
     let announce = if notice {
         Opened::Repeat(id, repeat)
     } else {
         Opened::Held
     };
     add_event(tx, id, kind, &message).await.then_some(announce)
+}
+
+/// What the open incident of the condition needs, done inside the transaction of the caller (`None`: nothing to commit).
+async fn decide(tx: &impl GenericClient, c: &Condition<'_>) -> Option<Opened> {
+    match existing(tx, c).await {
+        Existing::Quiet => None,
+        Existing::Missing => insert_incident(tx, c).await.map(Opened::New),
+        Existing::Needs { id, notice, raise } => touch_incident(tx, c, id, (notice, raise)).await,
+    }
 }
 
 /// Opens the incident of a condition, or notifies about the open one again, or does nothing (`Opened`). The check, the
@@ -293,12 +290,7 @@ async fn open_or_renotify(db: &DbPool, c: &Condition<'_>) -> Opened {
         }
     };
     let _locked = lock_cooldown(&*tx, c.lock_name).await;
-    let done = match existing(&*tx, c).await {
-        Existing::Quiet => None,
-        Existing::Missing => insert_incident(&*tx, c).await.map(Opened::New),
-        Existing::Needs { id, notice, raise } => touch_incident(&*tx, c, id, (notice, raise)).await,
-    };
-    let Some(done) = done else {
+    let Some(done) = decide(&*tx, c).await else {
         let _ = tx.rollback().await;
         return Opened::Held;
     };
@@ -324,26 +316,31 @@ async fn close_incident(db: &DbPool, incident_id: Uuid, message: &str) -> bool {
             return false;
         }
     };
+    if !close_in(&*tx, incident_id, message).await {
+        let _ = tx.rollback().await;
+        return false;
+    }
+    match tx.commit().await {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(failure = %sql_failure!(e), %incident_id, "failed to close an incident");
+            false
+        }
+    }
+}
+
+/// The closing and its event inside the transaction of the caller; `false` (nothing to commit) when the incident was
+/// not open any more or a statement failed.
+async fn close_in(tx: &impl GenericClient, incident_id: Uuid, message: &str) -> bool {
     let closed = tx
         .execute(
             "UPDATE incidents SET ended_at = NOW() WHERE id = $1 AND ended_at IS NULL",
             &[&incident_id],
         )
         .await;
-    let done = match closed {
-        Ok(1) => add_event(&*tx, incident_id, "AutoResolved", message).await,
+    match closed {
+        Ok(1) => add_event(tx, incident_id, "AutoResolved", message).await,
         Ok(_) => false,
-        Err(e) => {
-            warn!(failure = %sql_failure!(e), %incident_id, "failed to close an incident");
-            false
-        }
-    };
-    if !done {
-        let _ = tx.rollback().await;
-        return false;
-    }
-    match tx.commit().await {
-        Ok(()) => true,
         Err(e) => {
             warn!(failure = %sql_failure!(e), %incident_id, "failed to close an incident");
             false
@@ -375,9 +372,29 @@ const OFFLINE_SCAN_SQL: &str = "SELECT s.id AS server_id, s.cluster_id, c.owner_
 /// judged on `servers.last_seen_at`, the column the agent hello and the presence refresh of a live stream write and
 /// the online count of the cluster reads: there is no second clock.
 async fn offline_pass(db: &DbPool, nats: &crate::nats_calls::SharedBus, now: Timestamp) {
-    let Some(conn) = step_conn(db, "the offline scan").await else {
+    let Some(rows) = scan_offline(db, now).await else {
         return;
     };
+    let now_secs = datetime::unix_secs(now);
+    for OfflineRow {
+        server,
+        incident,
+        paused,
+    } in &rows
+    {
+        let seen = Some(server.seen_secs);
+        let offline = is_agent_offline(seen, now_secs, server.threshold_secs, *paused);
+        match (incident, offline) {
+            (Some(incident_id), false) => agent_is_back(db, nats, server, *incident_id).await,
+            (_, true) => agent_is_offline(db, nats, server, now_secs).await,
+            (None, false) => {}
+        }
+    }
+}
+
+/// The rows [`OFFLINE_SCAN_SQL`] answers at `now`; `None` (logged) when the scan failed.
+async fn scan_offline(db: &DbPool, now: Timestamp) -> Option<Vec<OfflineRow>> {
+    let conn = step_conn(db, "the offline scan").await?;
     let rows = conn
         .query(
             OFFLINE_SCAN_SQL,
@@ -385,32 +402,25 @@ async fn offline_pass(db: &DbPool, nats: &crate::nats_calls::SharedBus, now: Tim
         )
         .await;
     drop(conn);
-    let rows = match rows {
-        Ok(rows) => rows,
+    match rows {
+        Ok(rows) => Some(
+            rows.iter()
+                .map(|row| OfflineRow {
+                    server: OfflineServer {
+                        server_id: row.get("server_id"),
+                        cluster_id: row.get("cluster_id"),
+                        owner_id: row.get("owner_id"),
+                        threshold_secs: row.get("threshold"),
+                        seen_secs: row.get("seen_secs"),
+                    },
+                    incident: row.get("incident_id"),
+                    paused: row.get("paused"),
+                })
+                .collect(),
+        ),
         Err(e) => {
             warn!(failure = %sql_failure!(e), "alert_eval: the offline scan failed");
-            return;
-        }
-    };
-    let now_secs = datetime::unix_secs(now);
-    for row in &rows {
-        let server = OfflineServer {
-            server_id: row.get("server_id"),
-            cluster_id: row.get("cluster_id"),
-            owner_id: row.get("owner_id"),
-            threshold_secs: row.get("threshold"),
-            seen_secs: row.get("seen_secs"),
-        };
-        let offline = is_agent_offline(
-            Some(server.seen_secs),
-            now_secs,
-            server.threshold_secs,
-            row.get("paused"),
-        );
-        match (row.get::<_, Option<Uuid>>("incident_id"), offline) {
-            (Some(incident_id), false) => agent_is_back(db, nats, &server, incident_id).await,
-            (_, true) => agent_is_offline(db, nats, &server, now_secs).await,
-            (None, false) => {}
+            None
         }
     }
 }
@@ -423,63 +433,21 @@ async fn agent_is_offline(
     now_secs: i64,
 ) {
     let message = offline_event_message(now_secs - server.seen_secs, server.threshold_secs);
-    // the lock of the offline condition of this server: the group-shaped name of the fixed offline id, which no rule
-    // group can carry (no new literal: the name's text lives in `cooldown_lock_name`)
-    let lock_name = cooldown_lock_name(
-        server.cluster_id,
-        server.server_id,
-        &CooldownKey::Group {
-            group_id: AGENT_OFFLINE_RULE_ID,
-        },
-    );
-    let metadata = serde_json::json!({
-        "kind": "agent_offline",
-        "threshold_secs": effective_offline_secs(server.threshold_secs),
-        "last_seen_secs": server.seen_secs,
-    })
-    .to_string();
-    let condition = Condition {
-        cluster_id: server.cluster_id,
-        server_id: server.server_id,
-        key: AGENT_OFFLINE_KEY,
-        kind: CONNECTIVITY_TYPE,
-        is_global: true,
-        lock_name: &lock_name,
-        title: "Agent offline",
-        severity: Severity::Crit,
-        metadata: &metadata,
-        opened: ("AgentOffline", &message),
-        detail: &message,
-        cooldown_secs: OFFLINE_REPEAT_SECS,
-    };
-    let (incident_id, subject, is_new) = match open_or_renotify(db, &condition).await {
+    let (lock_name, metadata) = (server.lock_name(), server.metadata());
+    let condition = server.condition(&lock_name, &metadata, &message);
+    let (incident_id, subject) = match open_or_renotify(db, &condition).await {
         Opened::Held => return,
-        Opened::New(id) => (id, "Alert: agent offline".to_string(), true),
-        Opened::Repeat(id, repeat) => {
-            (id, format!("Alert: agent offline (repeat {repeat})"), false)
+        Opened::New(id) => {
+            publish_incident_started(nats, &server.started(id, now_secs)).await;
+            (id, "Alert: agent offline".to_string())
         }
+        Opened::Repeat(id, repeat) => (id, format!("Alert: agent offline (repeat {repeat})")),
     };
     info!(%incident_id, server = %server.server_id, "agent offline incident");
-    if is_new {
-        let started = IncidentStarted {
-            incident_id,
-            cluster_id: server.cluster_id,
-            server_id: server.server_id,
-            user_id: server.owner_id,
-            metric_key: "agent.offline",
-            severity: "Critical",
-            avg_value: (now_secs - server.seen_secs) as f64,
-            threshold: effective_offline_secs(server.threshold_secs),
-        };
-        publish_incident_started(nats, &started).await;
-    }
     let name = server_display_name(db, server.server_id).await;
-    let body = notice_body(
-        &format!("Server {name}: {message}"),
-        server.cluster_id,
-        incident_id,
-    );
-    send_notification_requests(db, nats, &notify_owner(server), &subject, &body).await;
+    let text = format!("Server {name}: {message}");
+    let body = notice_body(&text, server.cluster_id, incident_id);
+    send_notification_requests(db, nats, &server.recipient(), &subject, &body).await;
 }
 
 /// An agent that is back (or paused): its open incident closes, and the owner is told.
@@ -493,25 +461,29 @@ async fn agent_is_back(
         return;
     }
     info!(%incident_id, server = %server.server_id, "agent offline incident resolved");
+    publish_resolved(nats, server.cluster_id, server.server_id, incident_id).await;
+    let name = server_display_name(db, server.server_id).await;
+    let text = format!("Server {name}: the agent is back online");
+    let body = notice_body(&text, server.cluster_id, incident_id);
+    let subject = "Resolved: agent offline";
+    send_notification_requests(db, nats, &server.recipient(), subject, &body).await;
+}
+
+/// Publish `vezha.incident.resolved` for an incident that was closed (a failed publish is not retried, as before).
+async fn publish_resolved(
+    nats: &crate::nats_calls::SharedBus,
+    cluster_id: Uuid,
+    server_id: Uuid,
+    incident_id: Uuid,
+) {
     let event = serde_json::json!({
         "incident_id": incident_id,
-        "cluster_id": server.cluster_id,
-        "server_id": server.server_id,
+        "cluster_id": cluster_id,
+        "server_id": server_id,
     });
     let _ = crate::nats_calls::publish_incident_resolved(
         &**nats,
         serde_json::to_vec(&event).unwrap_or_default(),
-    )
-    .await;
-    let name = server_display_name(db, server.server_id).await;
-    let text = format!("Server {name}: the agent is back online");
-    let body = notice_body(&text, server.cluster_id, incident_id);
-    send_notification_requests(
-        db,
-        nats,
-        &notify_owner(server),
-        "Resolved: agent offline",
-        &body,
     )
     .await;
 }
@@ -1743,16 +1715,7 @@ async fn resolve_stale_incidents(
             }
         }
 
-        let event = serde_json::json!({
-            "incident_id": incident_id,
-            "cluster_id": cluster_id,
-            "server_id": telemetry.server_id,
-        });
-        let _ = crate::nats_calls::publish_incident_resolved(
-            &**nats,
-            serde_json::to_vec(&event).unwrap_or_default(),
-        )
-        .await;
+        publish_resolved(nats, cluster_id, telemetry.server_id, incident_id).await;
 
         if let Some(rule_id) = rule_id {
             let rule_notice = match step_conn(db, "the rule of a closed incident").await {

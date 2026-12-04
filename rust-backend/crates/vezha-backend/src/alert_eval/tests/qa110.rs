@@ -176,15 +176,15 @@ fn only_the_two_fire_functions_insert_incidents_and_both_ask_the_cooldown_first(
     let body = &eval[open..];
     let body = &body[..body.find("\n}\n").expect("the end of open_or_renotify")];
     let lock = body.find("lock_cooldown(").expect("the lock");
-    let check = body[lock..]
-        .find("existing(")
-        .expect("the check under the lock")
-        + lock;
-    let insert = body.find("insert_incident(").expect("the insert");
-    assert!(
-        lock < check && check < insert,
-        "lock, check, insert, in that order"
-    );
+    let decide = body.find("decide(").expect("the decision under the lock");
+    assert!(lock < decide, "lock, then the decision");
+    // `decide` reads the open incident of the key (`existing`) before anything writes (`insert_incident`)
+    let decide_at = eval.find("async fn decide(").expect("decide");
+    let decision = &eval[decide_at..];
+    let decision = &decision[..decision.find("\n}\n").expect("the end of decide")];
+    let check = decision.find("existing(").expect("the check");
+    let insert = decision.find("insert_incident(").expect("the insert");
+    assert!(check < insert, "check, then insert");
     for caller in [
         "async fn fire_incident(",
         "async fn fire_group_incident(",

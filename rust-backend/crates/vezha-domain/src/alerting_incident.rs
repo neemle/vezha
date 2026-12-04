@@ -64,8 +64,8 @@ pub fn group_alert_key(group_id: Uuid) -> String {
 /// id that no generated rule id can be (`Uuid::new_v4` sets the version and variant bits, this one is not a v4).
 pub const AGENT_OFFLINE_RULE_ID: Uuid = Uuid::from_u128(0xa6e7_0ff1_14e0_0000_8000_0000_0000_0001);
 
-/// What an incident is a condition OF: the unit the evaluator keeps ONE open incident for, and the unit the notification
-/// policy engine keeps ONE alert for.
+/// What an incident is a condition OF: the unit the evaluator keeps ONE open incident for, and the unit the
+/// notification policy engine keeps ONE alert for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertCondition<'a> {
     /// A rule and the dimension (`compute_dim_hash`) that breached.
@@ -118,8 +118,8 @@ fn canonical_uuid(text: &str) -> Option<Uuid> {
 /// the migration does the same in SQL (a test compares the two over a table of cases). A `MetricAlert` with a valid
 /// `group_id` is that group's; else one with a valid `rule_id` is that rule's, in the dimension of its `dim_hash`
 /// (`default` when the incident has none, as every incident of a rule written before VEZHA-110 held every dimension).
-/// Every other incident, and a `MetricAlert` whose metadata is missing or unreadable, has no key (it is not constrained:
-/// auto-resolve closes it as an orphan, as before).
+/// Every other incident, and a `MetricAlert` whose metadata is missing or unreadable, has no key (it is not
+/// constrained: auto-resolve closes it as an orphan, as before).
 pub fn legacy_alert_key(incident_type: &str, metadata_json: Option<&str>) -> Option<String> {
     if incident_type != METRIC_ALERT_TYPE {
         return None;
@@ -196,35 +196,64 @@ pub fn describe_db_failure(
     message: Option<&str>,
     constraint: Option<&str>,
 ) -> String {
-    let state = sqlstate
-        .filter(|s| {
-            s.len() == 5
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
-        })
-        .unwrap_or("?");
-    let mut out = format!("sqlstate={state}");
+    let mut out = format!("sqlstate={}", clean_sqlstate(sqlstate));
     if let Some(name) = constraint.filter(|n| !n.is_empty()) {
-        let name: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' {
-                    c
-                } else {
-                    '?'
-                }
-            })
-            .take(63)
-            .collect();
-        out.push_str(&format!(" constraint={name}"));
+        out.push_str(&format!(" constraint={}", clean_constraint(name)));
     }
     if let Some(message) = message {
-        let text: String = message
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(DB_FAILURE_MESSAGE_CHARS)
-            .collect();
-        out.push_str(&format!(" message={text}"));
+        out.push_str(&format!(" message={}", clean_message(message)));
     }
     out
+}
+
+/// The SQLSTATE if it is five characters of `0-9A-Z`, else `?`.
+fn clean_sqlstate(sqlstate: Option<&str>) -> &str {
+    let well_formed = |s: &&str| {
+        s.len() == 5
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+    };
+    sqlstate.filter(well_formed).unwrap_or("?")
+}
+
+/// A constraint name as an identifier: letters, digits and `_` (every other character a `?`), at most 63 characters.
+fn clean_constraint(name: &str) -> String {
+    let keep = |c: char| {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            c
+        } else {
+            '?'
+        }
+    };
+    name.chars().map(keep).take(63).collect()
+}
+
+/// A message with every control character turned into a space, cut to [`DB_FAILURE_MESSAGE_CHARS`] characters.
+fn clean_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(DB_FAILURE_MESSAGE_CHARS)
+        .collect()
+}
+
+/// The event a touched incident stores, as (type, message): a re-notification (`AlertRepeated`, the notice went out
+/// again, `repeat` times now) or a quiet raise of the severity (`SeverityRaised`, nobody was told).
+pub fn touch_event(
+    notice: bool,
+    detail: &str,
+    repeat: i32,
+    severity: &str,
+) -> (&'static str, String) {
+    if notice {
+        let note = format!(
+            "Still breaching: {detail}; notified again (repeat {repeat}, severity {severity})"
+        );
+        ("AlertRepeated", note)
+    } else {
+        (
+            "SeverityRaised",
+            format!("Severity raised to {severity}: {detail}"),
+        )
+    }
 }

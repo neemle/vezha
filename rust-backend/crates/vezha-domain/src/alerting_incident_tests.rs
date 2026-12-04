@@ -251,3 +251,21 @@ fn a_failure_text_never_carries_a_multibyte_cut() {
     let odd = describe_db_failure(Some("23505"), None, Some("bad name;DROP"));
     assert_eq!(odd, "sqlstate=23505 constraint=bad?name?DROP");
 }
+
+#[test]
+fn a_re_notification_and_a_quiet_raise_are_two_different_events() {
+    assert_eq!(
+        touch_event(true, "avg=99.50, threshold=95", 3, "Critical"),
+        (
+            "AlertRepeated",
+            "Still breaching: avg=99.50, threshold=95; notified again (repeat 3, severity Critical)".to_string()
+        )
+    );
+    assert_eq!(
+        touch_event(false, "avg=97.00, threshold=95", 0, "Critical"),
+        (
+            "SeverityRaised",
+            "Severity raised to Critical: avg=97.00, threshold=95".to_string()
+        )
+    );
+}

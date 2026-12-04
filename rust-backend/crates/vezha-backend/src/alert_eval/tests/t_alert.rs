@@ -705,7 +705,7 @@ fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
     // publish; the offline pass closes through the same function)
     let resolve = function_text(source, "async fn resolve_stale_incidents(");
     let closed = resolve.find("close_incident(").expect("close_incident");
-    let publish = resolve.find("publish_incident_resolved(").expect("publish");
+    let publish = resolve.find("publish_resolved(").expect("publish");
     assert!(closed < publish);
     let close = function_text(source, "async fn close_incident(");
     let commit = close.find("tx.commit()").expect("commit");
