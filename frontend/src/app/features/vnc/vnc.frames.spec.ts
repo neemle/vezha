@@ -6,6 +6,7 @@ import { of } from 'rxjs';
 import {
   VncComponent,
   RDP_FIRST_FRAME_TIMEOUT_MS,
+  VNC_PROBE_RETRY_MS,
   LEGACY_FIRST_FRAME_TIMEOUT_MS,
   RDP_LOGIN_ACK_TIMEOUT_MS,
   RDP_CONNECT_TIMEOUT_MS,
@@ -684,13 +685,14 @@ describe('VncComponent first frame, black screen, unknown os, diagnostics (VEZHA
       expect(comp.frameProblem()).toBe('none');
     });
 
-    it('a known os overrides what an agent might send: Windows with a raw frame is still "agent too old"', async () => {
+    it('a Windows server whose agent sends a raw frame is the desktop of an agent in a user session, not "agent too old" (VEZHA-26 E-VIEW; R4v-2 pinned the opposite)', async () => {
       await mountWindows();
       deliver(legacyJpeg());
-      expect(comp.viewerPath()).toBe('rdp');
-      expect(comp.rdpProblem()).toBe('legacy');
-      expect(q('[data-testid="rdp-agent-too-old"]')).not.toBeNull();
-      expect(comp.detectedPath()).toBeNull();
+      expect(comp.viewerPath()).toBe('legacy');
+      expect(comp.rdpProblem()).toBe('none');
+      expect(q('[data-testid="rdp-agent-too-old"]')).toBeNull();
+      expect(comp.detectedPath()).toBe('legacy');
+      expect(comp.pathSource()).toBe('detected');
     });
 
     it('Darwin (macOS) is the legacy stream, not Windows', async () => {
@@ -907,7 +909,7 @@ describe('VncComponent first frame, black screen, unknown os, diagnostics (VEZHA
 
     it('the monitor starts with the first picture only (no timer for an idle form) and one interval is enough', async () => {
       await mountWindows();
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(VNC_PROBE_RETRY_MS.length); // the pending re-sends of the capability probe (VEZHA-26 E-VIEW)
       connectRdp();
       const withDeadline = vi.getTimerCount();
       paintBridgeFrame();

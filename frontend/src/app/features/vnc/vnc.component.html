@@ -34,7 +34,29 @@
       }
     </div>
 
-    @if (isRdp() && rdpState() === 'connected') {
+    @if (nothingToShow()) {
+      <div class="vnc-notice vnc-notice-warn" role="status" data-testid="vnc-nothing-to-show">
+        <strong>{{ 'vnc.nothingToShowTitle' | translate }}</strong>
+        {{ 'vnc.nothingToShow' | translate }}
+      </div>
+    }
+
+    @if (preBridgeAgent()) {
+      <div class="vnc-notice vnc-notice-warn" role="status" data-testid="agent-predates-bridge">
+        <strong>{{ 'vnc.agentTooOldTitle' | translate }}</strong>
+        {{ 'vnc.agentPredatesBridge' | translate: { version: server()!.agentVersion } }}
+      </div>
+    }
+
+    @if (canOpenLogin()) {
+      <div class="rdp-toolbar">
+        <button nz-button nzSize="small" type="button" data-testid="vnc-open-login" (click)="openLogin()">
+          {{ 'vnc.signInInstead' | translate }}
+        </button>
+      </div>
+    }
+
+    @if (rdpState() === 'connected') {
       <div class="rdp-toolbar">
         <button nz-button nzSize="small" type="button" (click)="sendCtrlAltDel()">
           {{ 'vnc.ctrlAltDel' | translate }}
@@ -76,12 +98,7 @@
           </button>
         </div>
       }
-      @if (isRdp() && rdpProblem() === 'legacy') {
-        <div class="rdp-login rdp-agent-problem" role="alert" data-testid="rdp-agent-too-old">
-          <h3>{{ 'vnc.agentTooOldTitle' | translate }}</h3>
-          <p>{{ 'vnc.agentTooOld' | translate }}</p>
-        </div>
-      } @else if (showLogin()) {
+      @if (showLogin()) {
         <form class="rdp-login" (submit)="onLoginSubmit($event)" autocomplete="on">
           <h3>{{ 'vnc.loginTitle' | translate }}</h3>
           <p class="rdp-hint">{{ 'vnc.loginHint' | translate }}</p>
@@ -123,12 +140,22 @@
             [disabled]="!username().trim() || !connected() || rdpState() === 'connecting'">
             {{ 'vnc.connect' | translate }}
           </button>
+          @if (viewerPath() === 'legacy') {
+            <button
+              nz-button
+              type="button"
+              data-testid="vnc-close-login"
+              [disabled]="rdpState() === 'connecting'"
+              (click)="closeLogin()">
+              {{ 'vnc.backToPicture' | translate }}
+            </button>
+          }
         </form>
       }
       <canvas
         #vncCanvas
         class="vnc-canvas"
-        [class.vnc-hidden]="isRdp() ? rdpState() !== 'connected' : showLogin()"
+        [class.vnc-hidden]="canvasHidden()"
         [class.vnc-stale]="awaitingFrame()"
         tabindex="0"
         [attr.aria-label]="'vnc.canvasLabel' | translate"
@@ -152,6 +179,17 @@
           {{ pathLabelKey() | translate }}
           @if (pathSource() === 'detected') {
             <span class="rdp-hint">({{ 'vnc.diagDetected' | translate }})</span>
+          }
+        </dd>
+      </div>
+      <div>
+        <dt>{{ 'vnc.diagCaps' | translate }}</dt>
+        <dd data-testid="vnc-diag-caps">
+          @if (agentCaps(); as caps) {
+            {{ (caps.capture === 'legacy' ? 'vnc.capsCaptureLegacy' : 'vnc.capsCaptureNone') | translate }},
+            {{ (caps.rdpBridge ? 'vnc.capsBridgeAvailable' : 'vnc.capsBridgeUnavailable') | translate }}
+          } @else {
+            {{ 'vnc.capsNotReported' | translate }}
           }
         </dd>
       </div>
