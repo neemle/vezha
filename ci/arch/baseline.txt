@@ -163,8 +163,8 @@
 3 raw-sql-call rust-backend/crates/vezha-backend/src/owner_standing.rs
 3 raw-sql-literal rust-backend/crates/vezha-backend/src/owner_standing.rs
 3 sql-interpolated rust-backend/crates/vezha-backend/src/owner_standing.rs
-22 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/pg_pool.rs
-2 raw-sql-call rust-backend/crates/vezha-backend/src/pg_pool.rs
+23 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/pg_pool.rs
+3 raw-sql-call rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/pg_pool.rs
