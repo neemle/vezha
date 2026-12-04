@@ -147,6 +147,24 @@ async fn child_runs_both_collectors() {
         "stack": seen.0.first().map(|c| c.stack_name.clone()),
     });
     println!("WIRING {result}");
+    // the engine goes away (its socket is gone): both collectors must empty their caches and stop their numbers
+    let socket = std::env::var("DOCKER_HOST").unwrap_or_default();
+    let socket = socket
+        .strip_prefix("unix://")
+        .unwrap_or_default()
+        .to_string();
+    std::fs::remove_file(&socket).expect("remove the fake socket");
+    let mut gone = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let out = containers.collect(&ctx);
+        gone = (out.containers, out.metrics, docker_groups(&processes));
+        if gone.0.is_empty() && gone.1.is_empty() && gone.2.is_empty() {
+            break;
+        }
+    }
+    let after = json!({"listed": gone.0.len(), "metrics": gone.1.len(), "groups": gone.2});
+    println!("GONE {after}");
     containers.on_disable();
     processes.on_disable();
 }
@@ -189,6 +207,16 @@ fn the_real_collectors_publish_the_list_the_stats_the_self_metrics_and_the_docke
             )
         });
     let got: Value = serde_json::from_str(line).expect("the child's JSON");
+    let gone = text
+        .lines()
+        .find_map(|l| l.split_once("GONE ").map(|(_, json)| json))
+        .unwrap_or_else(|| panic!("the child did not report the engine going away: {text}"));
+    let gone: Value = serde_json::from_str(gone).expect("the child's second JSON");
+    assert_eq!(
+        gone,
+        json!({"listed": 0, "metrics": 0, "groups": []}),
+        "an engine that goes away empties the containers, their self-metrics and the docker groups"
+    );
 
     assert_eq!(got["listed"], 5, "the whole list is published: {got}");
     let mut with_stats: Vec<&str> = got["with_stats"]
