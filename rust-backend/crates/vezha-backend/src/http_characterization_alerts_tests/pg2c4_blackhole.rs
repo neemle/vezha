@@ -22,7 +22,8 @@ use crate::http::ws_session::{SessionRecheck, SessionVerdict, session_tick_outco
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_black_hole_with_the_production_bounds_of_the_repositories_leaves_no_swallowed_connection_for_the_first_request() {
+async fn a_black_hole_with_the_production_bounds_of_the_repositories_leaves_no_swallowed_connection_for_the_first_request()
+ {
     assert_clean_environment();
     let (mut built, endpoint) = crate::characterization::build_database_app_behind_faults(
         &SUITE,
@@ -73,7 +74,8 @@ async fn a_black_hole_with_the_production_bounds_of_the_repositories_leaves_no_s
             assert!(r.status.is_success(), "{}", r.text());
         }
     }
-    let healthy = session_tick_outcome_within(&state, admin, &recheck, Duration::from_secs(10)).await;
+    let healthy =
+        session_tick_outcome_within(&state, admin, &recheck, Duration::from_secs(10)).await;
     eprintln!("qa blackhole | healthy tick of the Admin: {healthy:?}");
     assert_eq!(healthy.verdict, SessionVerdict::Keep);
     let generation_before = state.business_db.generation();
@@ -97,18 +99,29 @@ async fn a_black_hole_with_the_production_bounds_of_the_repositories_leaves_no_s
     eprintln!(
         "qa blackhole | tick 1 in the hole: {tick1:?} after {:?}; in-tree pool: stalled mark {}, generation {} (before {generation_before}), idle {}",
         started.elapsed(),
-        state.business_db.health.stalled.load(std::sync::atomic::Ordering::SeqCst),
+        state
+            .business_db
+            .health
+            .stalled
+            .load(std::sync::atomic::Ordering::SeqCst),
         state.business_db.generation(),
         state.business_db.stats().idle,
     );
-    assert_eq!(tick1.verdict, SessionVerdict::Keep, "a tick nobody answers keeps the session");
+    assert_eq!(
+        tick1.verdict,
+        SessionVerdict::Keep,
+        "a tick nobody answers keeps the session"
+    );
 
     // the network is back; the hold-off of the failed attempts passes; the next tick
     endpoint.restore();
     tokio::time::sleep(Duration::from_secs(4)).await;
     let started = Instant::now();
     let tick2 = session_tick_outcome_within(&state, admin, &recheck, Duration::from_secs(10)).await;
-    eprintln!("qa blackhole | tick 2 after the heal: {tick2:?} after {:?}", started.elapsed());
+    eprintln!(
+        "qa blackhole | tick 2 after the heal: {tick2:?} after {:?}",
+        started.elapsed()
+    );
     assert_eq!(
         (tick2.verdict, tick2.answered),
         (SessionVerdict::End, true),
@@ -120,7 +133,13 @@ async fn a_black_hole_with_the_production_bounds_of_the_repositories_leaves_no_s
         let started = Instant::now();
         let answer = tokio::time::timeout(
             Duration::from_secs(15),
-            call(&built, Some(Who::Owner), "GET", "/api/notifications/channels", None),
+            call(
+                &built,
+                Some(Who::Owner),
+                "GET",
+                "/api/notifications/channels",
+                None,
+            ),
         )
         .await;
         match &answer {

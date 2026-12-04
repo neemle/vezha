@@ -571,8 +571,9 @@ fn open_pg_adapters_on(
     account: vezha_adapter_postgres::PgConfig,
     notification: vezha_adapter_postgres::PgConfig,
 ) -> Result<PgPorts> {
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
-        .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))?;
+    let repositories =
+        vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
+            .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))?;
     // VEZHA-208 S7b-2: the notification use cases, on a pool of their own, from the key and the allow-list the deployment configured.
     // A configuration that cannot be used (a key text the ring refuses, a key file that cannot be read, an entry of the allow-list that is
     // no CIDR) ends the start here, naming the problem and never a key.

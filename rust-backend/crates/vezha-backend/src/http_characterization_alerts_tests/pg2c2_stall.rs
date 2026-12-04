@@ -410,7 +410,10 @@ async fn a_stalled_directory_pool_refuses_the_gate_routes_serves_the_sign_in_and
         in_tree_size * 3,
         started.elapsed()
     );
-    assert!(answered >= 1 && refused >= 1, "both kinds were in the crowd");
+    assert!(
+        answered >= 1 && refused >= 1,
+        "both kinds were in the crowd"
+    );
     assert!(
         slowest < crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT + Duration::from_secs(6),
         "every refusal comes within the acquire bound plus the request's own work: {slowest:?}"

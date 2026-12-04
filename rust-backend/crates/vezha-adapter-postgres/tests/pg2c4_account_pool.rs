@@ -98,7 +98,10 @@ async fn the_account_standing_is_read_on_the_account_pool_and_nothing_else_is() 
     );
     // the gate reads are the directory pool's and open none of the account pool's
     let cluster = ClusterFixture::cluster(&fixture, user).await;
-    assert_eq!(repositories.clusters.owner(cluster).await.unwrap(), Some(user));
+    assert_eq!(
+        repositories.clusters.owner(cluster).await.unwrap(),
+        Some(user)
+    );
     assert!(repositories.access.owner(cluster).await.unwrap().is_some());
     assert_eq!(
         (
@@ -118,8 +121,7 @@ async fn a_directory_pool_whose_connections_are_all_held_does_not_delay_the_acco
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let fixture = db.access_fixture().await;
-    let repositories =
-        PgRepositories::lazy(&db.config(2), &db.config(2), &db.config(2)).unwrap();
+    let repositories = PgRepositories::lazy(&db.config(2), &db.config(2), &db.config(2)).unwrap();
     let user = ClusterFixture::user(&fixture).await;
     // warm the account pool, then hold every connection of the directory pool
     repositories.access.account_standing(user).await.unwrap();
@@ -133,7 +135,10 @@ async fn a_directory_pool_whose_connections_are_all_held_does_not_delay_the_acco
         async move { access.owner(Uuid::nil()).await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!gate.is_finished(), "the gate read waits behind the held pool");
+    assert!(
+        !gate.is_finished(),
+        "the gate read waits behind the held pool"
+    );
     // ... and the account read is answered all the same, many times over
     for _ in 0..20 {
         let standing = tokio::time::timeout(

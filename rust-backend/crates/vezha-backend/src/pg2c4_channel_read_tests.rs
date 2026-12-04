@@ -35,7 +35,8 @@ fn shape(error: &crate::http::api_error::ApiError) -> (StatusCode, u64, Option<u
 }
 
 #[test]
-fn a_cut_connection_under_a_read_of_the_channel_store_is_the_retryable_503_and_under_a_write_the_fixed_500() {
+fn a_cut_connection_under_a_read_of_the_channel_store_is_the_retryable_503_and_under_a_write_the_fixed_500()
+ {
     let cut = || ChannelServiceError::Store(ChannelStoreError::Repo(RepoError::ConnectionLost));
     let read = channel_read_error(cut());
     assert_eq!(
@@ -111,7 +112,10 @@ fn misrouted(source: &str) -> Vec<String> {
         if let Some((_, call)) = nearest
             && wrong.contains(&call)
         {
-            found.push(format!("line {}: `{call}` is mapped with {mapping}", at + 1));
+            found.push(format!(
+                "line {}: `{call}` is mapped with {mapping}",
+                at + 1
+            ));
         }
     }
     found
@@ -128,7 +132,10 @@ fn no_read_of_the_channel_store_is_mapped_like_a_write_and_no_write_like_a_read(
     let found = misrouted(production);
     assert!(found.is_empty(), "{found:#?}");
     // the scan sees the sites at all: four reads and four writes
-    assert_eq!(production.matches(".map_err(channel_read_error)").count(), 4);
+    assert_eq!(
+        production.matches(".map_err(channel_read_error)").count(),
+        4
+    );
     assert_eq!(production.matches(".map_err(channel_error)").count(), 4);
 }
 
@@ -137,7 +144,17 @@ fn the_scan_of_the_channel_mappings_is_red_on_the_shapes_it_exists_for() {
     let read_as_write = "let rows = state\n    .channels\n    .list(cluster_id)\n    .await\n    .map_err(channel_error)?;";
     let write_as_read = "let view = state\n    .channels\n    .create(CreateChannel {\n        a: 1,\n    })\n    .await\n    .map_err(channel_read_error)?;";
     let right = "let rows = state\n    .channels\n    .list(cluster_id)\n    .await\n    .map_err(channel_read_error)?;\nlet view = state\n    .channels\n    .delete(id)\n    .await\n    .map_err(channel_error)?;";
-    assert_eq!(misrouted(read_as_write).len(), 1, "{:?}", misrouted(read_as_write));
-    assert_eq!(misrouted(write_as_read).len(), 1, "{:?}", misrouted(write_as_read));
+    assert_eq!(
+        misrouted(read_as_write).len(),
+        1,
+        "{:?}",
+        misrouted(read_as_write)
+    );
+    assert_eq!(
+        misrouted(write_as_read).len(),
+        1,
+        "{:?}",
+        misrouted(write_as_read)
+    );
     assert!(misrouted(right).is_empty(), "{:?}", misrouted(right));
 }

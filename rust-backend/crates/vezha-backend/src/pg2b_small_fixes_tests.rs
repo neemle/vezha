@@ -60,8 +60,8 @@ fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
 fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acquire_bound_and_the_favourites_do_not()
  {
     use crate::bootstrap::config::{
-        DIRECTORY_ACQUIRE_TIMEOUT, DIRECTORY_LOCK_TIMEOUT, FAVORITES_POOL_MAX_SIZE,
-        ACCOUNT_POOL_MAX_SIZE, ACCOUNT_RECONNECT_BACKOFF, REPOSITORY_POOL_MAX_SIZE,
+        ACCOUNT_POOL_MAX_SIZE, ACCOUNT_RECONNECT_BACKOFF, DIRECTORY_ACQUIRE_TIMEOUT,
+        DIRECTORY_LOCK_TIMEOUT, FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
         account_pool_config, favorites_pool_config,
     };
     // VEZHA-35 PG2c-4 (the F-4 of the PG2c-3 QA): the directory pool has SIX connections and the account standing a pool of TWO of its own,

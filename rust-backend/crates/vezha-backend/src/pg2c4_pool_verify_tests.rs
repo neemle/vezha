@@ -48,7 +48,8 @@ fn the_production_threshold_and_bound_are_5_seconds_and_1_second() {
     assert_eq!(VERIFY_TIMEOUT, StdDuration::from_secs(1));
     // the pool of a test process starts with the product's values: the knobs of these tests are set by `with_verification` only
     let health = crate::pg_pool::PoolHealth::new();
-    let load = |value: &std::sync::atomic::AtomicU64| value.load(std::sync::atomic::Ordering::SeqCst);
+    let load =
+        |value: &std::sync::atomic::AtomicU64| value.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(load(&health.verify_idle_after_ms), 5_000);
     assert_eq!(load(&health.verify_timeout_ms), 1_000);
 }
@@ -94,10 +95,18 @@ async fn an_idle_connection_that_fails_its_check_is_closed_and_the_caller_gets_a
     let conn = pool.get().await.expect("a connection");
     assert_eq!(conn.id(), first + 1, "the idle connection was replaced");
     assert_eq!(fake.accepted(), 2, "one new connection was opened");
-    assert_eq!(pool.open_connections(), 1, "the old one was closed, not kept");
+    assert_eq!(
+        pool.open_connections(),
+        1,
+        "the old one was closed, not kept"
+    );
     drop(conn);
     let again = pool.get().await.expect("a connection");
-    assert_eq!(again.id(), first + 1, "the new one is fresh: not asked again");
+    assert_eq!(
+        again.id(),
+        first + 1,
+        "the new one is fresh: not asked again"
+    );
     assert_eq!(fake.accepted(), 2);
 }
 
@@ -112,7 +121,10 @@ async fn a_swallowed_check_closes_the_connection_and_every_other_that_sat_idle_a
     let accepted = fake.accepted();
     let generation = pool.generation();
     pool.backdate_idle(LONG_IDLE, 0..usize::MAX);
-    let conn = pool.get().await.expect("a new connection within the deadline");
+    let conn = pool
+        .get()
+        .await
+        .expect("a new connection within the deadline");
     assert_eq!(
         fake.swallowed(),
         1,
@@ -120,7 +132,11 @@ async fn a_swallowed_check_closes_the_connection_and_every_other_that_sat_idle_a
     );
     assert_eq!(fake.accepted(), accepted + 1, "one new connection");
     assert!(conn.id() > generation, "the caller got a NEW connection");
-    assert_eq!(pool.open_connections(), 1, "the three idle connections are closed");
+    assert_eq!(
+        pool.open_connections(),
+        1,
+        "the three idle connections are closed"
+    );
 }
 
 /// The sweep closes the connections that sat idle as long and no other: a connection given back a moment ago survives the check that
@@ -135,8 +151,16 @@ async fn a_swallowed_check_leaves_a_connection_used_a_moment_ago_alone() {
     pool.backdate_idle(LONG_IDLE, 1..3);
     let conn = pool.get().await.expect("a connection");
     assert_eq!(fake.swallowed(), 1, "one check reached the dead end");
-    assert_eq!(fake.accepted(), accepted, "nothing was opened: a fresh one was there");
-    assert_eq!(conn.id(), fresh_id, "the connection used a moment ago is the one handed out");
+    assert_eq!(
+        fake.accepted(),
+        accepted,
+        "nothing was opened: a fresh one was there"
+    );
+    assert_eq!(
+        conn.id(),
+        fresh_id,
+        "the connection used a moment ago is the one handed out"
+    );
     assert_eq!(pool.open_connections(), 1);
 }
 
@@ -153,7 +177,11 @@ async fn the_connection_made_after_a_swallowed_check_is_not_asked() {
     for _ in 0..20 {
         assert!(pool.get().await.is_ok());
     }
-    assert_eq!(fake.swallowed(), swallowed, "a connection used just now is not asked");
+    assert_eq!(
+        fake.swallowed(),
+        swallowed,
+        "a connection used just now is not asked"
+    );
 }
 
 /// The check never outlasts the caller's own deadline: with a deadline of 300 ms and a check bound of 5 s the caller is turned away
@@ -170,7 +198,9 @@ async fn the_check_is_bounded_by_the_callers_deadline() {
     let outcome = tokio::time::timeout(StdDuration::from_secs(60), pool.get())
         .await
         .expect("the call ends by its own deadline, not by the 5 s of the check");
-    let error = outcome.err().expect("no answer, no connection: the pool's 503");
+    let error = outcome
+        .err()
+        .expect("no answer, no connection: the pool's 503");
     assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(error.code, 0x0009_0001);
     assert_eq!(fake.swallowed(), 1, "one check reached the dead end");
@@ -191,7 +221,9 @@ fn get_as_verifies_at_both_places_and_the_generation_report_is_gone() {
         .next()
         .expect("the end of get_as");
     assert_eq!(
-        get_as.matches("take_idle_verified(permit, deadline)").count(),
+        get_as
+            .matches("take_idle_verified(permit, deadline)")
+            .count(),
         2,
         "get_as verifies at its fast path and again after the connect lock"
     );

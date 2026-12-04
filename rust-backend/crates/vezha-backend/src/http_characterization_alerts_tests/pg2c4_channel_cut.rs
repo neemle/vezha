@@ -36,7 +36,8 @@ async fn a_session_killed_under_a_read_of_the_channel_store_is_the_retryable_503
         .await
         .expect("a probe");
     let channels = "/api/clusters/{cluster_id}/notification-channels";
-    let channel_body = r#"{"displayName":"qa","expectedVersion":1,"config":{"url":"http://127.0.0.1:9/x"}}"#;
+    let channel_body =
+        r#"{"displayName":"qa","expectedVersion":1,"config":{"url":"http://127.0.0.1:9/x"}}"#;
     let cases: Vec<(&str, &str, String, Option<&str>)> = vec![
         ("channels list", "GET", channels.to_string(), None),
         (

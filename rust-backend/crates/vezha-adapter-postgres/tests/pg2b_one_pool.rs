@@ -136,7 +136,8 @@ fn the_favourites_have_a_pool_of_their_own_and_the_reads_of_the_routes_are_not_o
     }
     // the constructors name the two pools apart: the first configuration is the directory's
     assert!(
-        squeezed.contains("pubfnnew(directory_pool:PgPool,favorites_pool:PgPool,account_pool:PgPool)"),
+        squeezed
+            .contains("pubfnnew(directory_pool:PgPool,favorites_pool:PgPool,account_pool:PgPool)"),
         "PgRepositories::new takes the directory pool and then the favourites pool"
     );
     assert!(

@@ -1269,28 +1269,31 @@ impl PgPool {
                 self.shared.lock().idle.push(slot);
                 return Err(permit);
             }
-            let answered =
-                tokio::time::timeout(bound.min(remaining), slot.client.execute("SELECT 1", &[]))
-                    .await;
-            match answered {
-                Ok(Ok(_)) if self.shared.reusable(&slot) => {
-                    return Ok(self.hand_out(slot, permit));
-                }
-                Ok(Ok(_)) => {
-                    // answered, but a forced reconnect or the lifetime has made it unusable meanwhile
-                    drop(slot);
-                }
-                Ok(Err(e)) => {
-                    self.log_unverified(slot.id, &e.to_string(), 0);
-                    drop(slot);
-                }
-                Err(_no_answer) => {
-                    let id = slot.id;
-                    drop(slot);
-                    // no answer at all: the others that have sat idle as long are in the same place
-                    let swept = self.sweep_stale_idle(after);
-                    self.log_unverified(id, "no answer", swept);
-                }
+            if let Some(alive) = self.check_idle(slot, bound.min(remaining), after).await {
+                return Ok(self.hand_out(alive, permit));
+            }
+        }
+    }
+
+    /// Asks `slot` a `SELECT 1` for at most `bound`: the connection back when it answered (and may still be used: a forced reconnect or
+    /// the lifetime can have made it unusable meanwhile), `None` when it did not, in which case it is closed here. A check that got no
+    /// answer at all sweeps the other connections that have been idle for longer than `after` (see [`take_idle_verified`]).
+    ///
+    /// [`take_idle_verified`]: Self::take_idle_verified
+    async fn check_idle(&self, slot: Slot, bound: StdDuration, after: StdDuration) -> Option<Slot> {
+        match tokio::time::timeout(bound, slot.client.execute("SELECT 1", &[])).await {
+            Ok(Ok(_)) if self.shared.reusable(&slot) => Some(slot),
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => {
+                self.log_unverified(slot.id, &e.to_string(), 0);
+                None
+            }
+            Err(_no_answer) => {
+                let id = slot.id;
+                drop(slot);
+                let swept = self.sweep_stale_idle(after);
+                self.log_unverified(id, "no answer", swept);
+                None
             }
         }
     }

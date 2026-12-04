@@ -58,7 +58,10 @@ const PRODUCTION: &str = "bootstrap/config.rs";
 #[test]
 fn no_test_raises_the_acquire_bound_of_a_pool_without_the_connect_bound() {
     let mut all = Vec::new();
-    sources(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(), &mut all);
+    sources(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src").as_path(),
+        &mut all,
+    );
     assert!(all.len() > 100, "the scan sees the sources: {}", all.len());
     let mut found = Vec::new();
     for (path, text) in &all {
