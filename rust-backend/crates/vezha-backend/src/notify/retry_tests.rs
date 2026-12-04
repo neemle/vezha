@@ -722,9 +722,16 @@ fn the_evaluator_builds_no_link_of_its_own() {
         !code.contains("vezha.io"),
         "a host is written in the evaluator again"
     );
+    // (VEZHA-208 E-INC: the link is built by ONE function of the evaluator, `notice_body`, which every message of the
+    // evaluator takes its tail from: the alert, the group alert, the resolved notice, their repeats and the offline agent's)
+    assert_eq!(
+        code.matches("incident_link::incident_url(").count(),
+        1,
+        "one call of the link builder"
+    );
     assert!(
-        code.matches("incident_link::incident_url(").count() >= 3,
-        "the three messages (alert, group alert, resolved notice) take the link from the one place"
+        code.matches("notice_body(").count() >= 7,
+        "the messages (alert, group alert, resolved notice, two repeats, the two of the offline agent) take the link from the one place"
     );
 }
 

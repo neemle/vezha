@@ -59,9 +59,10 @@ use vezha_domain::alerting::{
 };
 // the message judgement, the verdicts and the readers of an incident's metadata (VEZHA-34 D3a2)
 use vezha_domain::alerting_incident::{
-    AGENT_OFFLINE_KEY, CONNECTIVITY_TYPE, METRIC_ALERT_TYPE, MIN_OFFLINE_SECS, OFFLINE_REPEAT_SECS,
-    OFFLINE_START_DELAY_SECS, describe_db_failure, effective_offline_secs, group_alert_key,
-    is_agent_offline, is_renotify_due, offline_event_message, raises_severity, rule_alert_key,
+    AGENT_OFFLINE_KEY, AGENT_OFFLINE_RULE_ID, CONNECTIVITY_TYPE, METRIC_ALERT_TYPE,
+    MIN_OFFLINE_SECS, OFFLINE_REPEAT_SECS, OFFLINE_START_DELAY_SECS, describe_db_failure,
+    effective_offline_secs, group_alert_key, is_agent_offline, is_renotify_due,
+    offline_event_message, raises_severity, rule_alert_key,
 };
 use vezha_domain::alerting_judge::{
     GroupIncidentRef, MetricPoint, TelemetryAccepted, Verdicts, judge_message,
@@ -422,9 +423,14 @@ async fn agent_is_offline(
     now_secs: i64,
 ) {
     let message = offline_event_message(now_secs - server.seen_secs, server.threshold_secs);
-    let lock_name = format!(
-        "vezha:alert-cooldown:{}:{}:{AGENT_OFFLINE_KEY}",
-        server.cluster_id, server.server_id
+    // the lock of the offline condition of this server: the group-shaped name of the fixed offline id, which no rule
+    // group can carry (no new literal: the name's text lives in `cooldown_lock_name`)
+    let lock_name = cooldown_lock_name(
+        server.cluster_id,
+        server.server_id,
+        &CooldownKey::Group {
+            group_id: AGENT_OFFLINE_RULE_ID,
+        },
     );
     let metadata = serde_json::json!({
         "kind": "agent_offline",
@@ -467,10 +473,12 @@ async fn agent_is_offline(
         };
         publish_incident_started(nats, &started).await;
     }
-    let url = crate::notify::incident_link::incident_url(server.cluster_id, incident_id);
     let name = server_display_name(db, server.server_id).await;
-    let body =
-        format!("Server {name}: {message}\nIncident ID: {incident_id}\n\nView incident: {url}");
+    let body = notice_body(
+        &format!("Server {name}: {message}"),
+        server.cluster_id,
+        incident_id,
+    );
     send_notification_requests(db, nats, &notify_owner(server), &subject, &body).await;
 }
 
@@ -495,11 +503,9 @@ async fn agent_is_back(
         serde_json::to_vec(&event).unwrap_or_default(),
     )
     .await;
-    let url = crate::notify::incident_link::incident_url(server.cluster_id, incident_id);
     let name = server_display_name(db, server.server_id).await;
-    let body = format!(
-        "Server {name}: the agent is back online\nIncident ID: {incident_id}\n\nView incident: {url}"
-    );
+    let text = format!("Server {name}: the agent is back online");
+    let body = notice_body(&text, server.cluster_id, incident_id);
     send_notification_requests(
         db,
         nats,
@@ -1117,6 +1123,14 @@ async fn publish_incident_started(
     .await;
 }
 
+/// The body of a notice: its `text`, then the incident id and the link to it, in the form the dead-letter reader
+/// (`notify::retry::incident_id_of`) takes the id from. The ONE place that builds the link (the host is written in one
+/// place, `notify::incident_link`).
+fn notice_body(text: &str, cluster_id: Uuid, incident_id: Uuid) -> String {
+    let url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
+    format!("{text}\nIncident ID: {incident_id}\n\nView incident: {url}")
+}
+
 /// How the evaluator names a server in what it sends: the alias, else the name, else (the server
 /// row is gone) the id. The same canonical name as the incident DTO's `serverName`
 /// (`INCIDENT_WITH_SERVER_NAME_SQL`, VEZHA-120). One function for the alert, the group alert and
@@ -1193,16 +1207,19 @@ async fn fire_incident(
         Opened::Held => return,
         Opened::Repeat(incident_id, repeat) => {
             let server_display = server_display_name(db, server_id).await;
-            let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
+            let text = format!(
+                "Server {server_display}: {} still breaching, {detail} (repeat {repeat})",
+                rule.metric_key
+            );
             send_notification_requests(
                 db,
                 nats,
                 &NotifyTo::rule(rule),
-                &format!("Alert: {} {severity_str} threshold (repeat {repeat})", rule.metric_key),
                 &format!(
-                    "Server {}: {} still breaching, {detail} (repeat {repeat})\nIncident ID: {}\n\nView incident: {}",
-                    server_display, rule.metric_key, incident_id, incident_url
+                    "Alert: {} {severity_str} threshold (repeat {repeat})",
+                    rule.metric_key
                 ),
+                &notice_body(&text, cluster_id, incident_id),
             )
             .await;
             return;
@@ -1234,16 +1251,16 @@ async fn fire_incident(
     let server_display = server_display_name(db, server_id).await;
 
     // Request notifications for the rule's recipient and channel selection (VEZHA-132)
-    let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
+    let text = format!(
+        "Server {}: {} avg={:.2}, threshold={}",
+        server_display, rule.metric_key, avg_value, threshold
+    );
     send_notification_requests(
         db,
         nats,
         &NotifyTo::rule(rule),
         &format!("Alert: {} {} threshold", rule.metric_key, severity_str),
-        &format!(
-            "Server {}: {} avg={:.2}, threshold={}\nIncident ID: {}\n\nView incident: {}",
-            server_display, rule.metric_key, avg_value, threshold, incident_id, incident_url
-        ),
+        &notice_body(&text, cluster_id, incident_id),
     )
     .await;
 
@@ -1500,16 +1517,16 @@ async fn fire_group_incident(
         Opened::Held => return,
         Opened::Repeat(incident_id, repeat) => {
             let server_display = server_display_name(db, server_id).await;
-            let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
+            let text = format!(
+                "Server {server_display}: all conditions in '{}' still met ({severity_str}), repeat {repeat}",
+                group.name
+            );
             send_notification_requests(
                 db,
                 nats,
                 &NotifyTo::group(group, cluster_id),
                 &format!("Alert Group: {} (repeat {repeat})", group.name),
-                &format!(
-                    "Server {}: all conditions in '{}' still met ({}), repeat {repeat}\nIncident ID: {}\n\nView incident: {}",
-                    server_display, group.name, severity_str, incident_id, incident_url
-                ),
+                &notice_body(&text, cluster_id, incident_id),
             )
             .await;
             return;
@@ -1536,16 +1553,16 @@ async fn fire_group_incident(
 
     let server_display = server_display_name(db, server_id).await;
 
-    let incident_url = crate::notify::incident_link::incident_url(cluster_id, incident_id);
+    let text = format!(
+        "Server {}: all conditions in '{}' met ({})",
+        server_display, group.name, severity_str
+    );
     send_notification_requests(
         db,
         nats,
         &NotifyTo::group(group, cluster_id),
         &format!("Alert Group: {}", group.name),
-        &format!(
-            "Server {}: all conditions in '{}' met ({})\nIncident ID: {}\n\nView incident: {}",
-            server_display, group.name, severity_str, incident_id, incident_url
-        ),
+        &notice_body(&text, cluster_id, incident_id),
     )
     .await;
 
@@ -1759,8 +1776,8 @@ async fn resolve_stale_incidents(
                     rule_row.try_get("target_user_id").ok().flatten();
                 let server_display = server_display_name(db, telemetry.server_id).await;
 
-                let incident_url =
-                    crate::notify::incident_link::incident_url(cluster_id, incident_id);
+                let text =
+                    format!("Server {server_display}: {metric_key} returned to normal range");
                 send_notification_requests(
                     db,
                     nats,
@@ -1773,10 +1790,7 @@ async fn resolve_stale_incidents(
                         channels_json: channels_json.as_deref(),
                     },
                     &format!("Resolved: {}", metric_key),
-                    &format!(
-                        "Server {}: {} returned to normal range\nIncident ID: {}\n\nView incident: {}",
-                        server_display, metric_key, incident_id, incident_url
-                    ),
+                    &notice_body(&text, cluster_id, incident_id),
                 )
                 .await;
             }
