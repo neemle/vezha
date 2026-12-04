@@ -1,5 +1,5 @@
 -- VEZHA-208 E-INC: the OWNER-RUN, non-blocking form of the "one open incident per alert" migration, which the start-up
--- schema (rust-backend/crates/vezha-backend/src/bootstrap/schema.rs, the block after `idx_incidents_cooldown_window`)
+-- schema (rust-backend/crates/vezha-backend/src/bootstrap/schema.rs, the block after the `incident_events` table)
 -- applies inside the one transaction every start runs behind the advisory lock. That form builds the unique index with
 -- a plain `CREATE UNIQUE INDEX`, which takes a SHARE lock on `incidents` that no write passes while it scans the whole
 -- table (and the ALTER TABLE statements before it hold the table until the script commits). For a table that already

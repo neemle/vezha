@@ -27,7 +27,7 @@ use vezha_domain::alerting_incident::legacy_alert_key;
 const DOWN_SQL: &str = include_str!("../sql/incident-one-open-down.sql");
 const UP_SCRIPT: &str = include_str!("../sql/incident-one-open-up-concurrently.sql");
 
-const BLOCK_START: &str = "-- VEZHA-208 E-INC: ONE open incident per alert condition";
+const BLOCK_START: &str = "-- VEZHA-208 E-INC (placed after";
 const BLOCK_END: &str = "$einc$;\n";
 
 /// The baseline of the release BEFORE E-INC: the baseline text with the E-INC block cut out.
@@ -71,7 +71,9 @@ fn every_statement_of_the_owner_run_script_is_in_the_start_up_block_word_for_wor
             "not in the start-up block: {in_block}"
         );
     }
-    assert!(script[5].starts_with("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_incidents_one_open_per_alert"));
+    assert!(script[5].starts_with(
+        "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_incidents_one_open_per_alert"
+    ));
     assert_eq!(
         script[5].replace(" CONCURRENTLY", ""),
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_alert ON incidents (cluster_id, server_id, alert_key) \
@@ -87,7 +89,10 @@ fn the_owner_run_script_runs_outside_a_transaction_and_says_how_to_find_a_broken
         .collect::<Vec<_>>()
         .join("\n");
     for forbidden in ["BEGIN", "COMMIT", "DROP", "DELETE"] {
-        assert!(!code.contains(forbidden), "{forbidden}: CONCURRENTLY cannot run in a transaction, and nothing is deleted");
+        assert!(
+            !code.contains(forbidden),
+            "{forbidden}: CONCURRENTLY cannot run in a transaction, and nothing is deleted"
+        );
     }
     assert!(UP_SCRIPT.contains("indisvalid"), "the INVALID index recipe");
     assert!(UP_SCRIPT.contains("DROP INDEX CONCURRENTLY idx_incidents_one_open_per_alert"));
@@ -100,7 +105,10 @@ fn the_down_script_is_one_transaction_that_deletes_only_the_events_the_migration
         .into_iter()
         .filter(|s| s.contains("DELETE"))
         .collect();
-    assert_eq!(deletes, ["DELETE FROM incident_events WHERE event_type = 'Superseded'"]);
+    assert_eq!(
+        deletes,
+        ["DELETE FROM incident_events WHERE event_type = 'Superseded'"]
+    );
     assert!(!DOWN_SQL.contains("CASCADE") && !DOWN_SQL.contains("DROP TABLE"));
 }
 
@@ -131,7 +139,11 @@ async fn empty_database() -> (String, String, String) {
 
 async fn drop_database(name: &str, admin_url: &str) {
     let mut admin = AsyncPgConnection::establish(admin_url).await.unwrap();
-    exec(&mut admin, &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await;
+    exec(
+        &mut admin,
+        &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+    )
+    .await;
 }
 
 const CLUSTER: &str = "00000000-0000-0000-0000-0000000000c1";
@@ -154,7 +166,9 @@ fn rule_meta(rule: &str, dim: Option<&str>) -> String {
         Some(dim) => format!(
             r#"{{"rule_id":"{rule}","metric_key":"cpu.total","avg_value":91.5,"threshold":80,"dim_hash":"{dim}"}}"#
         ),
-        None => format!(r#"{{"rule_id":"{rule}","metric_key":"cpu.total","avg_value":91.5,"threshold":80}}"#),
+        None => format!(
+            r#"{{"rule_id":"{rule}","metric_key":"cpu.total","avg_value":91.5,"threshold":80}}"#
+        ),
     }
 }
 
@@ -174,8 +188,22 @@ struct Row {
     closed: bool,
 }
 
-fn row(n: u32, server: Option<u32>, kind: &'static str, metadata: Option<String>, started_ago: i64) -> Row {
-    Row { n, server, kind, metadata, started_ago: Some(started_ago), created_ago: started_ago + 5, closed: false }
+fn row(
+    n: u32,
+    server: Option<u32>,
+    kind: &'static str,
+    metadata: Option<String>,
+    started_ago: i64,
+) -> Row {
+    Row {
+        n,
+        server,
+        kind,
+        metadata,
+        started_ago: Some(started_ago),
+        created_ago: started_ago + 5,
+        closed: false,
+    }
 }
 
 /// The table of incidents a deployment can hold: the duplicates the old evaluator made (one per cooldown for as long as
@@ -184,33 +212,117 @@ fn row(n: u32, server: Option<u32>, kind: &'static str, metadata: Option<String>
 fn dataset() -> Vec<Row> {
     let m = Some;
     let mut rows = vec![
-        row(1, Some(1), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 300),
-        row(2, Some(1), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 200),
-        row(3, Some(1), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 100),
-        row(4, Some(1), "MetricAlert", m(rule_meta(R1, Some("bbbb"))), 90),
+        row(
+            1,
+            Some(1),
+            "MetricAlert",
+            m(rule_meta(R1, Some("aaaa"))),
+            300,
+        ),
+        row(
+            2,
+            Some(1),
+            "MetricAlert",
+            m(rule_meta(R1, Some("aaaa"))),
+            200,
+        ),
+        row(
+            3,
+            Some(1),
+            "MetricAlert",
+            m(rule_meta(R1, Some("aaaa"))),
+            100,
+        ),
+        row(
+            4,
+            Some(1),
+            "MetricAlert",
+            m(rule_meta(R1, Some("bbbb"))),
+            90,
+        ),
         row(5, Some(1), "MetricAlert", m(rule_meta(R2, None)), 250),
-        row(6, Some(1), "MetricAlert", m(rule_meta(R2, Some("default"))), 150),
-        row(7, Some(2), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 120),
-        row(8, Some(2), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 60),
+        row(
+            6,
+            Some(1),
+            "MetricAlert",
+            m(rule_meta(R2, Some("default"))),
+            150,
+        ),
+        row(
+            7,
+            Some(2),
+            "MetricAlert",
+            m(rule_meta(R1, Some("aaaa"))),
+            120,
+        ),
+        row(
+            8,
+            Some(2),
+            "MetricAlert",
+            m(rule_meta(R1, Some("aaaa"))),
+            60,
+        ),
         row(9, Some(1), "MetricAlert", m(group_meta(G1)), 80),
         row(10, Some(1), "MetricAlert", m(group_meta(G1)), 70),
-        row(11, Some(3), "MetricAlert", m(rule_meta(R3_UPPER, Some("eeee"))), 50),
+        row(
+            11,
+            Some(3),
+            "MetricAlert",
+            m(rule_meta(R3_UPPER, Some("eeee"))),
+            50,
+        ),
         row(12, Some(1), "MetricAlert", m("not json".into()), 40),
         row(13, Some(1), "MetricAlert", m("[]".into()), 40),
         row(14, Some(1), "MetricAlert", m("{}".into()), 40),
-        row(15, Some(1), "MetricAlert", m(r#"{"rule_id":"zzz"}"#.into()), 40),
+        row(
+            15,
+            Some(1),
+            "MetricAlert",
+            m(r#"{"rule_id":"zzz"}"#.into()),
+            40,
+        ),
         row(16, Some(1), "MetricAlert", m(r#"{"rule_id":5}"#.into()), 40),
-        row(17, Some(1), "Maintenance", m(rule_meta(R1, Some("aaaa"))), 30),
-        row(18, Some(1), "Maintenance", m(rule_meta(R1, Some("aaaa"))), 31),
+        row(
+            17,
+            Some(1),
+            "Maintenance",
+            m(rule_meta(R1, Some("aaaa"))),
+            30,
+        ),
+        row(
+            18,
+            Some(1),
+            "Maintenance",
+            m(rule_meta(R1, Some("aaaa"))),
+            31,
+        ),
         row(19, Some(1), "Connectivity", None, 20),
         row(20, Some(1), "Connectivity", None, 21),
         row(23, None, "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 45),
         row(24, None, "MetricAlert", m(rule_meta(R1, Some("aaaa"))), 46),
-        row(28, Some(5), "MetricAlert", m(rule_meta(R1, Some("dddd"))), 100),
-        row(29, Some(5), "MetricAlert", m(rule_meta(R1, Some("dddd"))), 100),
+        row(
+            28,
+            Some(5),
+            "MetricAlert",
+            m(rule_meta(R1, Some("dddd"))),
+            100,
+        ),
+        row(
+            29,
+            Some(5),
+            "MetricAlert",
+            m(rule_meta(R1, Some("dddd"))),
+            100,
+        ),
     ];
     for (n, ago) in [(21, 500), (22, 400)] {
-        let mut closed = row(n, Some(1), "MetricAlert", m(rule_meta(R1, Some("aaaa"))), ago);
+        let mut closed = row(
+            n,
+            Some(1),
+            "MetricAlert",
+            m(rule_meta(R1, Some("aaaa"))),
+            ago,
+        );
         closed.closed = true;
         rows.push(closed);
     }
@@ -226,9 +338,21 @@ fn dataset() -> Vec<Row> {
     };
     rows.push(legacy(25, 300));
     rows.push(legacy(26, 200));
-    rows.push(row(27, Some(4), "MetricAlert", m(rule_meta(R1, Some("cccc"))), 250));
+    rows.push(row(
+        27,
+        Some(4),
+        "MetricAlert",
+        m(rule_meta(R1, Some("cccc"))),
+        250,
+    ));
     // an unknown dim and a long one
-    rows.push(row(30, Some(6), "MetricAlert", m(rule_meta(R1, Some(&"x".repeat(300)))), 10));
+    rows.push(row(
+        30,
+        Some(6),
+        "MetricAlert",
+        m(rule_meta(R1, Some(&"x".repeat(300)))),
+        10,
+    ));
     rows
 }
 
@@ -238,10 +362,20 @@ fn insert_sql(rows: &[Row]) -> String {
          INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{CLUSTER}', '{OWNER}', 'c', 120);"
     );
     for r in rows {
-        let server = r.server.map_or("NULL".to_string(), |s| format!("'{}'", server(s)));
-        let meta = r.metadata.as_ref().map_or("NULL".to_string(), |m| format!("'{}'", m.replace('\'', "''")));
-        let started = r.started_ago.map_or("NULL".to_string(), |s| format!("NOW() - interval '{s} seconds'"));
-        let ended = if r.closed { "NOW() - interval '1 second'" } else { "NULL" };
+        let server = r
+            .server
+            .map_or("NULL".to_string(), |s| format!("'{}'", server(s)));
+        let meta = r.metadata.as_ref().map_or("NULL".to_string(), |m| {
+            format!("'{}'", m.replace('\'', "''"))
+        });
+        let started = r.started_ago.map_or("NULL".to_string(), |s| {
+            format!("NOW() - interval '{s} seconds'")
+        });
+        let ended = if r.closed {
+            "NOW() - interval '1 second'"
+        } else {
+            "NULL"
+        };
         sql.push_str(&format!(
             "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, ended_at, \
              metadata_json, created_at) VALUES ('{}', '{CLUSTER}', {server}, 't{}', '{}', 'Warning', false, {started}, {ended}, \
@@ -336,7 +470,15 @@ fn oracle(rows: &[Row]) -> std::collections::BTreeMap<u32, Expected> {
         } else {
             legacy_alert_key(r.kind, r.metadata.as_deref())
         };
-        out.insert(r.n, Expected { key, open: !r.closed, superseded: vec![], survivor_of: None });
+        out.insert(
+            r.n,
+            Expected {
+                key,
+                open: !r.closed,
+                superseded: vec![],
+                survivor_of: None,
+            },
+        );
     }
     // group the open keyed rows that have a server
     let mut groups: BTreeMap<(u32, String), Vec<&Row>> = BTreeMap::new();
@@ -423,7 +565,10 @@ async fn check_against_the_oracle(conn: &mut AsyncPgConnection, rows: &[Row]) {
             ),
         )
         .await;
-        assert_eq!(same, "true", "survivor {n}: last_notified_at is the latest start of its group");
+        assert_eq!(
+            same, "true",
+            "survivor {n}: last_notified_at is the latest start of its group"
+        );
     }
     // a row nobody superseded notified never
     let untouched = text(
@@ -468,9 +613,17 @@ async fn the_start_up_migration_collapses_the_duplicates_by_the_oracle_and_is_id
 
     exec(&mut conn, baseline_schema_sql()).await;
     check_against_the_oracle(&mut conn, &rows).await;
-    assert_eq!(shape_of_the_rest(&mut conn).await, rest_before, "no other table changed");
+    assert_eq!(
+        shape_of_the_rest(&mut conn).await,
+        rest_before,
+        "no other table changed"
+    );
     let once = (outcome(&mut conn).await, events_count(&mut conn).await);
-    assert!(once.0.contains("repeats=2"), "the oracle's survivors are in the outcome: {}", once.0);
+    assert!(
+        once.0.contains("repeats=2"),
+        "the oracle's survivors are in the outcome: {}",
+        once.0
+    );
 
     // a second start (and a third, whole) changes nothing at all
     exec(&mut conn, baseline_schema_sql()).await;
@@ -506,20 +659,34 @@ async fn the_owner_run_script_ends_where_the_start_up_script_does() {
     check_against_the_oracle(&mut b, &rows).await;
     let owner_run = (outcome(&mut b).await, events_count(&mut b).await);
     exec(&mut b, baseline_schema_sql()).await;
-    assert_eq!((outcome(&mut b).await, events_count(&mut b).await), owner_run, "the release after the script changes nothing");
+    assert_eq!(
+        (outcome(&mut b).await, events_count(&mut b).await),
+        owner_run,
+        "the release after the script changes nothing"
+    );
     assert_eq!(
         (outcome(&mut a).await, events_count(&mut a).await),
         owner_run,
         "the two forms end with the same rows and events"
     );
-    assert_eq!(columns_of_incidents(&mut a).await, columns_of_incidents(&mut b).await);
+    assert_eq!(
+        columns_of_incidents(&mut a).await,
+        columns_of_incidents(&mut b).await
+    );
     let index = "SELECT pg_get_indexdef(c.oid) AS text FROM pg_class c WHERE c.relname = 'idx_incidents_one_open_per_alert'";
-    assert_eq!(text(&mut a, index).await, text(&mut b, index).await, "the same index, however it was built");
+    assert_eq!(
+        text(&mut a, index).await,
+        text(&mut b, index).await,
+        "the same index, however it was built"
+    );
     // the script is idempotent too
     for statement in statements(UP_SCRIPT) {
         exec(&mut b, &statement).await;
     }
-    assert_eq!((outcome(&mut b).await, events_count(&mut b).await), owner_run);
+    assert_eq!(
+        (outcome(&mut b).await, events_count(&mut b).await),
+        owner_run
+    );
     drop_database(&name_a, &admin_url).await;
     drop_database(&name_b, &admin_url).await;
 }
@@ -539,7 +706,11 @@ async fn the_down_script_gives_back_the_old_shape_and_the_old_open_incidents_and
     let events_before = events_count(&mut conn).await;
 
     exec(&mut conn, baseline_schema_sql()).await;
-    assert_ne!(columns_of_incidents(&mut conn).await, columns_before, "the migration added columns");
+    assert_ne!(
+        columns_of_incidents(&mut conn).await,
+        columns_before,
+        "the migration added columns"
+    );
     // this release wrote an offline incident, and an open one that must not survive a rollback
     exec(
         &mut conn,
@@ -553,23 +724,43 @@ async fn the_down_script_gives_back_the_old_shape_and_the_old_open_incidents_and
     .await;
 
     exec(&mut conn, DOWN_SQL).await;
-    assert_eq!(columns_of_incidents(&mut conn).await, columns_before, "the old columns, exactly");
-    assert_eq!(shape_of_the_rest(&mut conn).await, rest_before, "no other table changed");
+    assert_eq!(
+        columns_of_incidents(&mut conn).await,
+        columns_before,
+        "the old columns, exactly"
+    );
+    assert_eq!(
+        shape_of_the_rest(&mut conn).await,
+        rest_before,
+        "no other table changed"
+    );
     let index_left = text(&mut conn, "SELECT count(*)::text AS text FROM pg_indexes WHERE indexname = 'idx_incidents_one_open_per_alert'").await;
     assert_eq!(index_left, "0");
     // the data of the old shape: every row as it was, open as it was (the duplicates are open again), plus the one this
     // release added, now closed
     let after = old_data(&mut conn).await;
-    let without_the_new_one: Vec<&str> = after.lines().filter(|l| !l.starts_with(&id(900))).collect();
-    assert_eq!(without_the_new_one.join("\n"), data_before, "the old rows are as they were, the duplicates open again");
+    let without_the_new_one: Vec<&str> =
+        after.lines().filter(|l| !l.starts_with(&id(900))).collect();
+    assert_eq!(
+        without_the_new_one.join("\n"),
+        data_before,
+        "the old rows are as they were, the duplicates open again"
+    );
     let offline = text(
         &mut conn,
         &format!("SELECT (ended_at IS NOT NULL)::text || ' ' || (SELECT message FROM incident_events WHERE incident_id = '{}' AND event_type = 'AutoResolved') AS text FROM incidents WHERE id = '{}'", id(900), id(900)),
     )
     .await;
-    assert_eq!(offline, "true Closed by the rollback of VEZHA-208 E-INC (offline-agent incidents)");
     assert_eq!(
-        text(&mut conn, "SELECT count(*)::text AS text FROM incident_events WHERE event_type = 'Superseded'").await,
+        offline,
+        "true Closed by the rollback of VEZHA-208 E-INC (offline-agent incidents)"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT count(*)::text AS text FROM incident_events WHERE event_type = 'Superseded'"
+        )
+        .await,
         "0"
     );
     assert_eq!(
@@ -588,7 +779,8 @@ async fn the_down_script_gives_back_the_old_shape_and_the_old_open_incidents_and
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_interrupted_concurrent_build_leaves_an_invalid_index_that_the_start_up_script_replaces() {
+async fn an_interrupted_concurrent_build_leaves_an_invalid_index_that_the_start_up_script_replaces()
+{
     let _ = NEEDS_DATABASE;
     let rows = dataset();
     let (url, name, admin_url) = empty_database().await;
@@ -608,7 +800,10 @@ async fn an_interrupted_concurrent_build_leaves_an_invalid_index_that_the_start_
         "SELECT x.indisvalid::text AS text FROM pg_index x WHERE x.indexrelid = 'idx_incidents_one_open_per_alert'::regclass",
     )
     .await;
-    assert_eq!(valid, "true", "the start-up script drops the invalid index and builds it again");
+    assert_eq!(
+        valid, "true",
+        "the start-up script drops the invalid index and builds it again"
+    );
     check_against_the_oracle(&mut conn, &rows).await;
     drop_database(&name, &admin_url).await;
 }

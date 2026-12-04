@@ -22,14 +22,24 @@ DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;
 UPDATE incidents SET ended_at = NULL
 WHERE id IN (SELECT incident_id FROM incident_events WHERE event_type = 'Superseded');
 DELETE FROM incident_events WHERE event_type = 'Superseded';
-WITH gone AS (
-    UPDATE incidents SET ended_at = NOW()
-    WHERE type = 'Connectivity' AND alert_key = 'agent-offline' AND ended_at IS NULL
-    RETURNING id
-)
-INSERT INTO incident_events (id, incident_id, event_type, message)
-SELECT gen_random_uuid(), id, 'AutoResolved', 'Closed by the rollback of VEZHA-208 E-INC (offline-agent incidents)'
-FROM gone;
+DO $einc_down$
+BEGIN
+    -- only while the column is there: a second run (the column already dropped) must change nothing and fail nowhere
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'incidents' AND column_name = 'alert_key'
+    ) THEN
+        WITH gone AS (
+            UPDATE incidents SET ended_at = NOW()
+            WHERE type = 'Connectivity' AND alert_key = 'agent-offline' AND ended_at IS NULL
+            RETURNING id
+        )
+        INSERT INTO incident_events (id, incident_id, event_type, message)
+        SELECT gen_random_uuid(), id, 'AutoResolved', 'Closed by the rollback of VEZHA-208 E-INC (offline-agent incidents)'
+        FROM gone;
+    END IF;
+END
+$einc_down$;
 ALTER TABLE incidents DROP COLUMN IF EXISTS alert_key;
 ALTER TABLE incidents DROP COLUMN IF EXISTS last_notified_at;
 ALTER TABLE incidents DROP COLUMN IF EXISTS repeat_count;

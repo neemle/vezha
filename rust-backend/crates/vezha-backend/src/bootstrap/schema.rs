@@ -224,74 +224,6 @@ ALTER TABLE incidents ADD COLUMN IF NOT EXISTS acknowledged_by UUID NULL;
 -- and idempotent; no data change.
 CREATE INDEX IF NOT EXISTS idx_incidents_cooldown_window
     ON incidents (cluster_id, server_id, type, started_at);
--- VEZHA-208 E-INC: ONE open incident per alert condition (cluster, server, `alert_key`: a rule and its dimension, an
--- AND-group, or the agent being offline). A persisting breach used to open a new incident every cooldown and leave
--- the old ones open (506 incidents, 301 of them open, in 56 minutes from 6 rules); now it re-notifies the one open
--- incident (`last_notified_at`, `repeat_count`) and the incident closes on recovery. REVERSIBLE: the down script is
--- rust-backend/crates/vezha-adapter-postgres/sql/incident-one-open-down.sql (a test runs it). The three columns are
--- additive and nullable or defaulted (no rewrite). The index covers ONLY rows that carry a key, and only this release
--- writes a key, so the release before it keeps running on the table (its incidents have no key and are not constrained).
--- The DO block runs only while the index does not exist (an interrupted CONCURRENTLY build leaves an INVALID one:
--- dropped and built again), so in steady state a start-up touches no row: it (1) reads the key of the OPEN incidents
--- stored before the keys (`legacy_alert_key` in vezha-domain is the same reading in Rust, a test compares them),
--- (2) closes every duplicate open incident of one key but the OLDEST, writing a `Superseded` event on each (no row is
--- deleted; the survivor counts the closed ones as its repeats), (3) builds the unique partial index. A failure never
--- stops the start-up (a WARNING; the lock-and-check of the evaluator still holds one open incident per key). On a large
--- table run the owner-run script BEFORE this release: sql/incident-one-open-up-concurrently.sql does the same three
--- steps without a table lock (CREATE UNIQUE INDEX CONCURRENTLY); a test compares its statements with these.
-ALTER TABLE incidents ADD COLUMN IF NOT EXISTS alert_key TEXT NULL;
-ALTER TABLE incidents ADD COLUMN IF NOT EXISTS last_notified_at TIMESTAMPTZ NULL;
-ALTER TABLE incidents ADD COLUMN IF NOT EXISTS repeat_count INTEGER NOT NULL DEFAULT 0;
-DO $einc$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
-        WHERE c.relname = 'idx_incidents_one_open_per_alert'
-          AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid
-    ) THEN
-        DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;
-        UPDATE incidents i SET alert_key = CASE
-            WHEN m.meta ->> 'group_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-                THEN 'group:' || lower(m.meta ->> 'group_id')
-            WHEN m.meta ->> 'rule_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-                THEN 'rule:' || lower(m.meta ->> 'rule_id') || ':'
-                     || CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string'
-                             THEN m.meta ->> 'dim_hash' ELSE 'default' END
-            END
-        FROM (SELECT id, CASE WHEN pg_input_is_valid(metadata_json, 'jsonb')
-                              THEN metadata_json::jsonb END AS meta
-              FROM incidents
-              WHERE ended_at IS NULL AND alert_key IS NULL AND type = 'MetricAlert') m
-        WHERE i.id = m.id AND m.meta IS NOT NULL;
-        WITH ranked AS (
-            SELECT id, COALESCE(started_at, created_at) AS t,
-                   row_number() OVER w AS rn, first_value(id) OVER w AS survivor
-            FROM incidents
-            WHERE ended_at IS NULL AND alert_key IS NOT NULL AND server_id IS NOT NULL
-            WINDOW w AS (PARTITION BY cluster_id, server_id, alert_key
-                         ORDER BY COALESCE(started_at, created_at), id)
-        ), closed AS (
-            UPDATE incidents i SET ended_at = NOW() FROM ranked r WHERE i.id = r.id AND r.rn > 1
-            RETURNING i.id
-        ), noted AS (
-            INSERT INTO incident_events (id, incident_id, event_type, message)
-            SELECT gen_random_uuid(), r.id, 'Superseded',
-                   'Closed as a duplicate of the open incident ' || r.survivor
-                   || ' (one open incident per alert, VEZHA-208 E-INC)'
-            FROM ranked r WHERE r.rn > 1
-        )
-        UPDATE incidents s SET repeat_count = g.repeats, last_notified_at = g.last_t
-        FROM (SELECT survivor, count(*) - 1 AS repeats, max(t) AS last_t
-              FROM ranked GROUP BY survivor HAVING count(*) > 1) g
-        WHERE s.id = g.survivor;
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_alert
-            ON incidents (cluster_id, server_id, alert_key)
-            WHERE ended_at IS NULL AND alert_key IS NOT NULL;
-    END IF;
-EXCEPTION WHEN OTHERS THEN
-    RAISE WARNING 'VEZHA-208 E-INC: idx_incidents_one_open_per_alert was NOT created and no incident was changed (SQLSTATE %); the evaluator still opens one incident per alert under its lock, and the next start-up tries again', SQLSTATE;
-END
-$einc$;
 ALTER TABLE app_users ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ NULL;
 ALTER TABLE app_users ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ NULL;
 
@@ -556,6 +488,75 @@ CREATE TABLE IF NOT EXISTS incident_events (
     message TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- VEZHA-208 E-INC (placed after `incident_events` on purpose: the collapse writes its events, and on a new database the
+-- table must exist when the DO block runs): ONE open incident per alert condition (cluster, server, `alert_key`: a rule
+-- and its dimension, an AND-group, or the agent being offline). A persisting breach used to open a new incident every cooldown and leave
+-- the old ones open (506 incidents, 301 of them open, in 56 minutes from 6 rules); now it re-notifies the one open
+-- incident (`last_notified_at`, `repeat_count`) and the incident closes on recovery. REVERSIBLE: the down script is
+-- rust-backend/crates/vezha-adapter-postgres/sql/incident-one-open-down.sql (a test runs it). The three columns are
+-- additive and nullable or defaulted (no rewrite). The index covers ONLY rows that carry a key, and only this release
+-- writes a key, so the release before it keeps running on the table (its incidents have no key and are not constrained).
+-- The DO block runs only while the index does not exist (an interrupted CONCURRENTLY build leaves an INVALID one:
+-- dropped and built again), so in steady state a start-up touches no row: it (1) reads the key of the OPEN incidents
+-- stored before the keys (`legacy_alert_key` in vezha-domain is the same reading in Rust, a test compares them),
+-- (2) closes every duplicate open incident of one key but the OLDEST, writing a `Superseded` event on each (no row is
+-- deleted; the survivor counts the closed ones as its repeats), (3) builds the unique partial index. A failure never
+-- stops the start-up (a WARNING; the lock-and-check of the evaluator still holds one open incident per key). On a large
+-- table run the owner-run script BEFORE this release: sql/incident-one-open-up-concurrently.sql does the same three
+-- steps without a table lock (CREATE UNIQUE INDEX CONCURRENTLY); a test compares its statements with these.
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS alert_key TEXT NULL;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS last_notified_at TIMESTAMPTZ NULL;
+ALTER TABLE incidents ADD COLUMN IF NOT EXISTS repeat_count INTEGER NOT NULL DEFAULT 0;
+DO $einc$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
+        WHERE c.relname = 'idx_incidents_one_open_per_alert'
+          AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid
+    ) THEN
+        DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;
+        UPDATE incidents i SET alert_key = CASE
+            WHEN m.meta ->> 'group_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                THEN 'group:' || lower(m.meta ->> 'group_id')
+            WHEN m.meta ->> 'rule_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                THEN 'rule:' || lower(m.meta ->> 'rule_id') || ':'
+                     || CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string'
+                             THEN m.meta ->> 'dim_hash' ELSE 'default' END
+            END
+        FROM (SELECT id, CASE WHEN pg_input_is_valid(metadata_json, 'jsonb')
+                              THEN metadata_json::jsonb END AS meta
+              FROM incidents
+              WHERE ended_at IS NULL AND alert_key IS NULL AND type = 'MetricAlert') m
+        WHERE i.id = m.id AND m.meta IS NOT NULL;
+        WITH ranked AS (
+            SELECT id, COALESCE(started_at, created_at) AS t,
+                   row_number() OVER w AS rn, first_value(id) OVER w AS survivor
+            FROM incidents
+            WHERE ended_at IS NULL AND alert_key IS NOT NULL AND server_id IS NOT NULL
+            WINDOW w AS (PARTITION BY cluster_id, server_id, alert_key
+                         ORDER BY COALESCE(started_at, created_at), id)
+        ), closed AS (
+            UPDATE incidents i SET ended_at = NOW() FROM ranked r WHERE i.id = r.id AND r.rn > 1
+            RETURNING i.id
+        ), noted AS (
+            INSERT INTO incident_events (id, incident_id, event_type, message)
+            SELECT gen_random_uuid(), r.id, 'Superseded',
+                   'Closed as a duplicate of the open incident ' || r.survivor
+                   || ' (one open incident per alert, VEZHA-208 E-INC)'
+            FROM ranked r WHERE r.rn > 1
+        )
+        UPDATE incidents s SET repeat_count = g.repeats, last_notified_at = g.last_t
+        FROM (SELECT survivor, count(*) - 1 AS repeats, max(t) AS last_t
+              FROM ranked GROUP BY survivor HAVING count(*) > 1) g
+        WHERE s.id = g.survivor;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_alert
+            ON incidents (cluster_id, server_id, alert_key)
+            WHERE ended_at IS NULL AND alert_key IS NOT NULL;
+    END IF;
+EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'VEZHA-208 E-INC: idx_incidents_one_open_per_alert was NOT created and no incident was changed (SQLSTATE %); the evaluator still opens one incident per alert under its lock, and the next start-up tries again', SQLSTATE;
+END
+$einc$;
 
 CREATE TABLE IF NOT EXISTS cluster_invitations (
     id UUID PRIMARY KEY,
