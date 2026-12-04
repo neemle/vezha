@@ -195,15 +195,23 @@ async fn the_check_is_bounded_by_the_callers_deadline() {
         .with_acquire_limit(BOUND)
         .with_verification(VERIFY_IDLE_AFTER, StdDuration::from_secs(5));
     pool.backdate_idle(LONG_IDLE, 0..usize::MAX);
-    let outcome = tokio::time::timeout(StdDuration::from_secs(60), pool.get())
-        .await
-        .expect("the call ends by its own deadline, not by the 5 s of the check");
+    // The clock is PAUSED from here (after the pool's own connect, which is real I/O): the runtime jumps to the next timer whenever it
+    // is idle, so the time the call takes is VIRTUAL and exact, not the host's: a check that ran for its own 5 s would take 5 s of it.
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let outcome = pool.get().await;
+    let took = started.elapsed();
     let error = outcome
         .err()
         .expect("no answer, no connection: the pool's 503");
     assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(error.code, 0x0009_0001);
-    assert_eq!(fake.swallowed(), 1, "one check reached the dead end");
+    // (what reached the fake is NOT asserted here: under a paused clock the runtime may jump to the timer before the socket's event is
+    // dispatched; the swallowed statement is counted by the tests above, in real time)
+    assert!(
+        took <= BOUND + StdDuration::from_millis(50),
+        "the check was cut at the caller's deadline ({BOUND:?}), not at its own 5 s: {took:?} of virtual time"
+    );
 }
 
 /// The two places in `get_as` that take an idle connection (the fast path and the one after the connect lock) both verify; no other
