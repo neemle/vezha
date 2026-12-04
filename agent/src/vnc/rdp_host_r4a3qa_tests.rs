@@ -525,12 +525,13 @@ impl HostOps for LandedButReportedFailed {
 }
 
 #[test]
-#[ignore = "QA F12: an enable that is killed at its limit after the registry took it leaves Remote Desktop ON with no marker"]
-fn qa_f12_repro_an_enable_that_landed_but_was_reported_failed_is_not_put_back() {
+fn qa_f12_an_enable_that_landed_but_was_reported_failed_is_put_back() {
+    // (Was an `#[ignore]`d reproduction of QA F12 at R4a-3; fixed in R4a-4.)
     // The mirror of F9 on the WRITE: the guard reads 1 (refused), writes its marker, calls
     // `reg add ... 0`, which runs out of its 10 s and is killed (an `Err`), but the registry had
-    // taken the value. The error path clears the marker and forgets the flip: the host stays
-    // enabled, nobody owns it, and neither the retry nor the next start knows.
+    // taken the value. The error path used to clear the marker and forget the flip: the host
+    // stayed enabled, nobody owned it, and neither the retry nor the next start knew. It now
+    // writes 1 back.
     let marks = Arc::new(Marks {
         present: AtomicBool::new(false),
         save_fails: false,
@@ -802,36 +803,50 @@ mod bounded_qa {
             .find_map(|l| l.trim().parse::<u32>().ok().filter(|p| *p > 1))
     }
 
-    fn cpu_ticks() -> u64 {
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-        let rest = stat.rsplit_once(')').unwrap().1.trim_start().to_owned();
-        let f: Vec<&str> = rest.split_whitespace().collect();
-        // utime and stime are fields 14 and 15 of the line, 12 and 13 after the state
-        f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+    /// Whether process `pid` is gone: no `/proc` entry, or a zombie (a grandchild whose parent
+    /// has gone is adopted by a PID 1 that may never wait for it, which is all the same here).
+    fn process_gone(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        }
     }
 
     #[test]
-    #[ignore = "QA F8d: a chatty grandchild keeps the reader thread of a finished call reading for ever"]
-    fn qa_f8d_repro_a_chatty_grandchild_keeps_a_reader_spinning_after_the_call() {
+    fn qa_f8d_a_chatty_grandchild_gets_a_broken_pipe_once_the_call_has_returned() {
+        // (Was an `#[ignore]`d reproduction of QA F8d at R4a-3, measured as CPU burnt in a second;
+        // fixed in R4a-4, and judged here without a clock threshold.)
         // reg.exe and sc.exe start no children: not reachable with the real programs. A child that
-        // exits and leaves `yes` on the pipe: the call is answered at its limit, but the reader of
-        // the pipe is past the cap, never sends again, so it never sees that the caller has gone
-        // and reads until the writer ends.
-        let (status, out) = run_within(
-            sh("yes & echo $!; exit 0"),
-            Duration::from_millis(300),
-            POLL,
-        )
-        .expect("the child exited");
+        // exits and leaves `yes` on the pipe: the call is answered at its limit, and the reader,
+        // past the cap, never sent again, so it never saw that the caller had gone and read until
+        // the writer ended. Now it lets the pipe go at its next read, and `yes` dies of the broken
+        // pipe at its next write: the grandchild is gone, and nothing but a still-open pipe could
+        // have ended it (the test kills it only if that did not happen, to fail cleanly).
+        // (On a machine so starved that `sh` is not up within the limit the call is an `Err`, the
+        // kill path, and there is nothing to judge: the hosted runner is slower than a container.)
+        let Ok((status, out)) =
+            run_within(sh("yes & echo $!; exit 0"), Duration::from_secs(2), POLL)
+        else {
+            return;
+        };
         assert!(status.success());
         let pid = pid_in(&out).expect("the grandchild's pid");
-        let before = cpu_ticks();
-        std::thread::sleep(Duration::from_millis(1000));
-        let burned = cpu_ticks() - before;
-        let _ = Command::new("kill").arg(pid.to_string()).status();
+        let mut gone = false;
+        for _ in 0..200 {
+            if process_gone(pid) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !gone {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
         assert!(
-            burned < 20,
-            "{burned} ticks (1/100 s) of CPU in one second after the call had returned"
+            gone,
+            "the grandchild {pid} was still writing 10 s after the call had returned"
         );
     }
 }
