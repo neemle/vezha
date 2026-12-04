@@ -188,4 +188,26 @@ impl AgentHub {
     pub(crate) async fn pending_stop_debounces(&self) -> usize {
         self.stop_debounce.read().await.len()
     }
+
+    /// TEST ONLY (VEZHA-36 O6c): how many viewers of all four on-demand features of `server_id` the hub holds right now. Read it
+    /// BEFORE `pending_stop_debounces`: a leave takes the count down and registers its debounce under one hold of the debounce lock,
+    /// so a reader that sees 0 here and then reads the map (which waits for that lock) finds the debounce of that leave. A viewer
+    /// whose stream the server has not noticed to be closed yet is still counted: 0 here means every leave has reached the hub.
+    pub(crate) async fn viewers_held(&self, server_id: Uuid) -> u32 {
+        self.viewer_counts
+            .read()
+            .await
+            .get(&server_id)
+            .map_or(0, |counts| {
+                [
+                    &counts.processes,
+                    &counts.containers,
+                    &counts.services,
+                    &counts.web_stats,
+                ]
+                .into_iter()
+                .map(|counter| counter.load(Ordering::Relaxed))
+                .sum()
+            })
+    }
 }

@@ -109,14 +109,16 @@ pub trait TelemetryViewers: Send + Sync {
     /// client that left, a timeout, a panic that unwinds through it), and the future of a join that waits for a slow agent is
     /// exactly such a point. A join that is dropped before it returned is a join that did NOT happen: the count is what it was before
     /// the call, so no viewer is kept that nobody holds a guard for (it would keep the on-demand collector switched on for as long
-    /// as the process lives). An implementation that takes the count before it awaits gives it back from the drop of the future
-    /// (from a task of the runtime, when giving it back needs to wait). A caller records a join only once the future has returned.
+    /// as the process lives). An implementation that takes the count before it awaits gives it back from the drop of the future,
+    /// AT the drop (VEZHA-36 O6c, F-1 of the O6b QA): a viewer that joins right after must not see the count of the join that was
+    /// dropped, so only what has to wait (the debounce that switches the collector off again) may be left to a task of the runtime.
+    /// The contract suite asserts it (`port_contract_telemetry_viewers`). A caller records a join only once the future has returned.
     async fn viewer_joined(&self, server: Uuid, feature: OnDemandFeature) -> u32;
 
     /// A viewer of `feature` of `server` left. The count never goes below zero (a leave with no join is a no-op on the count); when
-    /// it reaches zero the agent is told to stop collecting after a debounce, unless a viewer joins in the meantime. Unlike a join
-    /// a leave is not cancel safe in the hub's implementation (the count falls before the debounce is armed): the caller drives it
-    /// to the end from a task of its own (the `ViewerGuard` of the live-telemetry stream spawns it), never from a future that can
-    /// be dropped.
+    /// it reaches zero the agent is told to stop collecting after a debounce, unless a viewer joins in the meantime. The port does not
+    /// ask a leave to be cancel safe (unlike a join): the caller drives it to the end from a task of its own (the `ViewerGuard` of the
+    /// live-telemetry stream spawns it), never from a future that can be dropped. (The hub's own leave is cancel safe since VEZHA-36
+    /// O6c: its only wait is for the debounce lock, before the count moves, and the count and the debounce are one step under it.)
     async fn viewer_left(&self, server: Uuid, feature: OnDemandFeature);
 }

@@ -70,18 +70,15 @@ impl AgentHub {
         feature: &'static str,
     ) -> u32 {
         let counts = self.get_viewer_counts(server_id).await;
-        let counter = match feature {
-            "processes" => &counts.processes,
-            "containers" => &counts.containers,
-            "services" => &counts.services,
-            "web_stats" => &counts.web_stats,
-            _ => return 0,
+        let Some(counter) = counter_of(&counts, feature) else {
+            return 0;
         };
         let new_val = counter.fetch_add(1, Ordering::Relaxed) + 1;
         // The count is taken and the waits below can be dropped (a caller that left, a timeout, a panic): from here until the count
         // is handed to the caller the guard gives it back (VEZHA-36 O6b, F-1: a join dropped in the push of a stuck agent kept its
-        // count, no leave ever reached zero and the collector ran until the restart).
-        let undo = ViewerJoinGuard::arm(self, server_id, feature);
+        // count, no leave ever reached zero and the collector ran until the restart), inside its `Drop` (O6c, F-1 of the O6b QA: a
+        // give-back from a spawned task left a window in which the next viewer saw the phantom count).
+        let undo = ViewerJoinGuard::arm(self, &counts, server_id, feature);
 
         // Cancel any pending stop debounce for this feature
         {
@@ -103,38 +100,17 @@ impl AgentHub {
     /// debounce for 5 seconds before sending ConfigUpdate to stop collector.
     pub async fn decrement_viewers(self: &Arc<Self>, server_id: Uuid, feature: &'static str) {
         let counts = self.get_viewer_counts(server_id).await;
-        let counter = match feature {
-            "processes" => &counts.processes,
-            "containers" => &counts.containers,
-            "services" => &counts.services,
-            "web_stats" => &counts.web_stats,
-            _ => return,
+        let Some(counter) = counter_of(&counts, feature) else {
+            return;
         };
-        let prev = counter.fetch_sub(1, Ordering::Relaxed);
-        if prev <= 1 {
+        // The count goes down in one atomic saturating step (O6c, F-2 of the O6b QA: no instant at which a join that lands now has its
+        // count erased) and, if it reached 0, the debounce is registered under the SAME hold of the debounce lock (O6c, hosted run
+        // 47159804092: a reader that sees the count at 0 and then reads the map finds the debounce). The only await is the lock,
+        // before the count moves: a leave that is dropped there has done nothing, one that got the lock runs to its end.
+        let mut debounce = self.stop_debounce.write().await;
+        if release_viewer(counter) {
             // Went to 0 — debounce before stopping
-            counter.store(0, Ordering::Relaxed); // clamp to 0
-            let hub = self.clone();
-            let cancel = tokio_util::sync::CancellationToken::new();
-            {
-                let mut debounce = self.stop_debounce.write().await;
-                if let Some(old) = debounce.insert((server_id, feature), cancel.clone()) {
-                    old.cancel();
-                }
-            }
-            let cancel_clone = cancel.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(StdDuration::from_secs(5)) => {
-                        // No new viewer in 5s — send config update to stop collector
-                        hub.push_collection_config(server_id).await;
-                        hub.stop_debounce.write().await.remove(&(server_id, feature));
-                    }
-                    _ = cancel_clone.cancelled() => {
-                        // Cancelled — a new viewer connected, don't stop
-                    }
-                }
-            });
+            self.register_stop_debounce(&mut debounce, server_id, feature);
         }
     }
 
