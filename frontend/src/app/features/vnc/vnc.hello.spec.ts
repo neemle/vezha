@@ -292,6 +292,19 @@ describe('VncComponent: the agent hello decides what to show (VEZHA-26 E-VIEW)',
       expect(comp.rdpProblem()).toBe('no_ack_retry');
     });
 
+    it('a late answer to a re-sent probe, in the middle of a login, leaves the login to its own deadlines (no picture notice)', () => {
+      deliver(hello('legacy', 'available'));
+      comp.openLogin();
+      fixture.detectChanges();
+      login();
+      deliver(status({ type: 'rdp_connecting' }));
+      deliver(hello('legacy', 'available'));
+      advance(LEGACY_FIRST_FRAME_TIMEOUT_MS + 1_000);
+      expect(comp.rdpState()).toBe('connecting');
+      expect(comp.frameProblem()).toBe('none');
+      expect(q('[data-testid="vnc-no-frame"]')).toBeNull();
+    });
+
     it('the sign-in button opens the form over the picture and the back button returns to it', () => {
       deliver(hello('legacy', 'available'));
       paintLegacy();
@@ -424,6 +437,18 @@ describe('VncComponent: the agent hello decides what to show (VEZHA-26 E-VIEW)',
       expect(comp.viewerPath()).toBe('rdp');
       expect(comp.rdpProblem()).toBe('none');
       expect(q('form.rdp-login')).not.toBeNull();
+    });
+
+    it('a stray raw frame while a login is under way does not fail the login (the hello said this agent streams none)', () => {
+      deliver(hello('none', 'available'));
+      login();
+      expect(comp.rdpState()).toBe('connecting');
+      deliver(legacyJpeg());
+      decodeAll();
+      expect(comp.rdpState()).toBe('connecting');
+      expect(comp.rdpProblem()).toBe('none');
+      expect(comp.detectedPath()).toBeNull();
+      expect(drawImage).not.toHaveBeenCalled();
     });
 
     it('a login works as on every bridge path', () => {
