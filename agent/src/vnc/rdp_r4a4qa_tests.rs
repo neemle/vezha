@@ -104,7 +104,11 @@ async fn qa_a_goodbye_cut_short_by_its_clock_leaves_a_prefix_of_the_frames_in_or
     let got = sink.lock().unwrap().clone();
     let all: Vec<u8> = a.iter().chain(b.iter()).copied().collect();
     assert_eq!(got.len(), 450);
-    assert_eq!(&got[..], &all[..450], "the first frame whole, then the start of the second");
+    assert_eq!(
+        &got[..],
+        &all[..450],
+        "the first frame whole, then the start of the second"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -140,7 +144,8 @@ async fn qa_a_send_to_a_full_stream_whose_receiver_goes_away_is_false_not_true()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn qa_the_answer_of_a_send_raced_with_the_cancel_and_the_reader_is_always_true_to_the_queue() {
+async fn qa_the_answer_of_a_send_raced_with_the_cancel_and_the_reader_is_always_true_to_the_queue()
+{
     // 400 interleavings: the message waits for room, and the receiver reads and the cancel fires in
     // an order that varies. `true` if and only if the message is in the stream.
     for i in 0..400u32 {
@@ -246,12 +251,17 @@ fn run_bridge_text() -> Option<String> {
 
 #[test]
 fn qa_nothing_is_written_to_the_server_after_the_loop_and_the_host_is_the_last_thing_dropped() {
-    let Some(body) = run_bridge_text() else { return };
+    let Some(body) = run_bridge_text() else {
+        return;
+    };
     let tail = body
         .rsplit_once("tracing::info!(\"RDP bridge {} ended\", sid);")
         .expect("the end of the session")
         .1;
-    assert!(!tail.contains("writer"), "something touches the writer after the loop: {tail}");
+    assert!(
+        !tail.contains("writer"),
+        "something touches the writer after the loop: {tail}"
+    );
     assert!(!tail.contains("write_all"), "{tail}");
     let flat: String = tail.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(flat.starts_with("drop(host);}"), "{flat}");
@@ -263,7 +273,9 @@ fn qa_a_frame_that_cannot_be_sent_ends_the_session() {
     // for room). A bridge that kept going after a closed stream would run until the reaper: the
     // tick arm must break on it. No double reaches the loop, so the text is the pin (the mutant
     // that ignores the answer survived every behavioural test of the slice).
-    let Some(body) = run_bridge_text() else { return };
+    let Some(body) = run_bridge_text() else {
+        return;
+    };
     let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         flat.contains("if!out.send(jpeg).await{break'session;}"),
@@ -275,7 +287,9 @@ fn qa_a_frame_that_cannot_be_sent_ends_the_session() {
 fn qa_every_exit_of_the_loop_but_the_cancel_arm_writes_nothing_before_it_breaks() {
     // a `break 'session` is never preceded, in its own block, by a direct write: the goodbye is
     // written by the cancel arm only, and by `write_goodbye`
-    let Some(body) = run_bridge_text() else { return };
+    let Some(body) = run_bridge_text() else {
+        return;
+    };
     let writes: Vec<&str> = body.matches("write_goodbye(").collect();
     assert_eq!(writes.len(), 1, "one goodbye, in the cancel arm");
     assert_eq!(body.matches("graceful_shutdown()").count(), 1);

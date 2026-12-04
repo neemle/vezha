@@ -340,7 +340,11 @@ fn qa_f12_a_host_that_refuses_every_write_never_gets_a_retry_that_loops_for_ever
             self.inner.start(attempt)
         }
     }
-    for read in [ReadAfter::Truthful, ReadAfter::Absent, ReadAfter::LiesRefused] {
+    for read in [
+        ReadAfter::Truthful,
+        ReadAfter::Absent,
+        ReadAfter::LiesRefused,
+    ] {
         let marks = Marks::new(false);
         let mut w = World::new(Some(1), marks.clone());
         w.write1_fails = AtomicBool::new(true);
@@ -439,7 +443,11 @@ fn qa_f12_the_retry_leaves_a_live_session_alone_and_its_end_restores() {
     world.write1_fails.store(false, Ordering::SeqCst);
     let before = world.writes().len();
     assert!(!manual.fire(), "a session is using the setting");
-    assert_eq!(world.writes().len(), before, "the retry wrote under a live session");
+    assert_eq!(
+        world.writes().len(),
+        before,
+        "the retry wrote under a live session"
+    );
     assert_eq!(world.deny(), Some(0));
     // the end of A restores
     drop(a);
@@ -576,8 +584,12 @@ fn qa_f12_concurrent_logins_on_a_failing_host_serialise_and_end_owning_nothing()
         let barrier = Arc::new(std::sync::Barrier::new(7));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         for _ in 0..6 {
-            let (world, state, barrier, done_tx) =
-                (world.clone(), state.clone(), barrier.clone(), done_tx.clone());
+            let (world, state, barrier, done_tx) = (
+                world.clone(),
+                state.clone(),
+                barrier.clone(),
+                done_tx.clone(),
+            );
             std::thread::spawn(move || {
                 barrier.wait();
                 let g = HostGuard::acquire_with(world, state);
@@ -663,7 +675,10 @@ fn qa_f12_other_callers_wait_for_the_settlement_and_then_go() {
         "the first call took {first_took:?}"
     );
     // the second login saw the setting on (owned), so it is served
-    assert!(second.is_ok(), "the owned, enabled setting serves the next login");
+    assert!(
+        second.is_ok(),
+        "the owned, enabled setting serves the next login"
+    );
     assert!(
         waited >= Duration::from_millis(60),
         "it ran inside the settlement: {waited:?}"
