@@ -138,7 +138,11 @@ pub fn legacy_alert_key(incident_type: &str, metadata_json: Option<&str>) -> Opt
 /// cooldown (at least 60 s, [`effective_cooldown_secs`]). An acknowledged incident stays quiet: somebody has it (the
 /// policy engine suppresses a repeat of an acknowledged alert the same way). Exactly at the window it is due: the
 /// cooldown of the old evaluator held for `age < window`.
-pub fn is_renotify_due(since_last_notice_secs: f64, cooldown_secs: i32, acknowledged: bool) -> bool {
+pub fn is_renotify_due(
+    since_last_notice_secs: f64,
+    cooldown_secs: i32,
+    acknowledged: bool,
+) -> bool {
     !acknowledged && since_last_notice_secs >= f64::from(effective_cooldown_secs(cooldown_secs))
 }
 
@@ -193,13 +197,23 @@ pub fn describe_db_failure(
     constraint: Option<&str>,
 ) -> String {
     let state = sqlstate
-        .filter(|s| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()))
+        .filter(|s| {
+            s.len() == 5
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+        })
         .unwrap_or("?");
     let mut out = format!("sqlstate={state}");
     if let Some(name) = constraint.filter(|n| !n.is_empty()) {
         let name: String = name
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '?' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '?'
+                }
+            })
             .take(63)
             .collect();
         out.push_str(&format!(" constraint={name}"));

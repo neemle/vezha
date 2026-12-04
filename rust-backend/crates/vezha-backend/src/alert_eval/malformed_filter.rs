@@ -53,10 +53,12 @@ pub(super) fn note_malformed_filter(rule_id: Uuid) {
     };
     match verdict {
         MalformedFilterReport::First => warn!(
+            target: "vezha_backend::alert_eval",
             rule_id = %rule_id,
             "alert rule has a malformed dimension filter: it matches no label set and cannot fire until the filter is fixed"
         ),
         MalformedFilterReport::Overflow => warn!(
+            target: "vezha_backend::alert_eval",
             limit = MAX_REPORTED_MALFORMED_FILTERS,
             "more alert rules with malformed dimension filters than are tracked: further ones are not logged"
         ),

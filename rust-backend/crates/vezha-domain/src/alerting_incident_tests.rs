@@ -29,7 +29,9 @@ fn the_keys_name_the_condition_and_only_the_condition() {
 
 #[test]
 fn a_legacy_rule_incident_reads_its_rule_and_dimension() {
-    let meta = format!(r#"{{"rule_id":"{RULE}","metric_key":"cpu","avg_value":1.5,"threshold":80,"dim_hash":"0123456789abcdef"}}"#);
+    let meta = format!(
+        r#"{{"rule_id":"{RULE}","metric_key":"cpu","avg_value":1.5,"threshold":80,"dim_hash":"0123456789abcdef"}}"#
+    );
     assert_eq!(
         legacy_alert_key("MetricAlert", Some(&meta)),
         Some(format!("rule:{RULE}:0123456789abcdef"))
@@ -90,7 +92,10 @@ fn an_incident_that_cannot_be_read_has_no_key() {
         ("MetricAlert", Some(&hyphenless)),
         ("MetricAlert", Some(&braced)),
         ("MetricAlert", Some(&urn)),
-        ("Connectivity", Some(r#"{"rule_id":"6f1c1e6a-0000-4000-8000-0000000000a1"}"#)),
+        (
+            "Connectivity",
+            Some(r#"{"rule_id":"6f1c1e6a-0000-4000-8000-0000000000a1"}"#),
+        ),
         ("LicenseExpiry", None),
     ];
     for (kind, meta) in cases {
@@ -115,7 +120,10 @@ fn an_incident_notifies_again_exactly_at_its_window_and_not_before() {
     assert!(is_renotify_due(10_000.0, 300, false));
     assert!(!is_renotify_due(59.0, 10, false), "10 s is raised to 60 s");
     assert!(is_renotify_due(60.0, 10, false));
-    assert!(!is_renotify_due(59.9, -5, false), "a negative cooldown is the minimum");
+    assert!(
+        !is_renotify_due(59.9, -5, false),
+        "a negative cooldown is the minimum"
+    );
     assert!(is_renotify_due(60.0, i32::MIN, false));
     assert!(!is_renotify_due(0.0, 300, false));
 }
@@ -211,7 +219,13 @@ fn a_failure_text_has_the_state_the_constraint_and_a_bounded_message() {
 fn a_failure_text_is_bounded_and_has_no_control_character() {
     let long = "x".repeat(10_000);
     let text = describe_db_failure(Some("XX000"), Some(&long), Some(&long));
-    assert!(text.chars().count() <= "sqlstate=XX000 constraint=".len() + 63 + " message=".len() + DB_FAILURE_MESSAGE_CHARS);
+    assert!(
+        text.chars().count()
+            <= "sqlstate=XX000 constraint=".len()
+                + 63
+                + " message=".len()
+                + DB_FAILURE_MESSAGE_CHARS
+    );
     let nasty = describe_db_failure(Some("22P02"), Some("a\nb\r\tc\u{0}d\u{1b}[31m"), None);
     assert!(!nasty.chars().any(char::is_control), "{nasty:?}");
     assert!(nasty.starts_with("sqlstate=22P02 message=a b"));
@@ -220,7 +234,11 @@ fn a_failure_text_is_bounded_and_has_no_control_character() {
 #[test]
 fn a_state_that_is_not_five_characters_of_the_alphabet_is_a_question_mark() {
     for state in ["", "2350", "235050", "2350a", "23 05", "ÄÄÄÄÄ"] {
-        assert_eq!(describe_db_failure(Some(state), None, None), "sqlstate=?", "{state:?}");
+        assert_eq!(
+            describe_db_failure(Some(state), None, None),
+            "sqlstate=?",
+            "{state:?}"
+        );
     }
     assert_eq!(describe_db_failure(None, None, None), "sqlstate=?");
 }
