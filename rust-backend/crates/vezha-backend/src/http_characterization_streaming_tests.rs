@@ -2037,6 +2037,73 @@ async fn assert_all_ended(sockets: &mut [(&'static str, WsClient)], what: &str) 
     }
 }
 
+/// The end of `ws` (`Close`, `Ended` or `Error`; data, pings and pongs are skipped) within `limit`; `None` when it is
+/// still open.
+async fn end_of(ws: &mut WsClient, limit: Duration) -> Option<WsEvent> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match ws.next_event(left).await? {
+            end @ (WsEvent::Close(_) | WsEvent::Ended | WsEvent::Error(_)) => return Some(end),
+            _ => continue,
+        }
+    }
+}
+
+/// How many times the clock is jumped (a tick of the watchdog asked for) before sockets that a revocation should have
+/// ended are declared open. VEZHA-36 O6d, F-3 of the O6c QA: a tick that gets no answer within `SESSION_TICK_TIMEOUT`
+/// (10 s: the connection and the queries, which a starved runner can delay past that) keeps the session BY DESIGN and
+/// the next tick ends it, 60 s of real time later (measured: the sockets of a test that waited 90 s ended 53 to 57 s
+/// after the jump in 5 of 12 runs at 1 cpu under six busy loops, 1.3 to 4.4 s in the other 7). A jump of the clock
+/// makes the interval tick at once, so another jump is another tick.
+const WATCHDOG_TICKS_ASKED: usize = 3;
+
+/// One round of `the_watchdog_ends_every_socket`: until `deadline` (REAL time), the sockets not yet `ended` are read
+/// to their end, which must carry no close frame (the convention of the watchdog since VEZHA-96).
+async fn collect_ends(
+    sockets: &mut [(&'static str, WsClient)],
+    ended: &mut [bool],
+    deadline: tokio::time::Instant,
+) {
+    for (index, (name, ws)) in sockets.iter_mut().enumerate() {
+        if ended[index] {
+            continue;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(end) = end_of(ws, left).await {
+            let silent = matches!(end, WsEvent::Ended | WsEvent::Error(_));
+            assert!(silent, "{name}: {end:?}");
+            ended[index] = true;
+        }
+    }
+}
+
+/// Jumps the clock past the watchdog's interval and waits for every socket of `sockets` to end. A tick that overran
+/// its bound keeps the sessions, so after `SESSION_TICK_TIMEOUT + STEP` of REAL time without an end the clock is
+/// jumped again, up to `WATCHDOG_TICKS_ASKED` ticks in all; a session that a tick that answered does not end stays
+/// open through every one of them and fails the test. A green run is not slower than before: each wait returns at the
+/// end.
+async fn the_watchdog_ends_every_socket(sockets: &mut [(&'static str, WsClient)], what: &str) {
+    let mut ended = vec![false; sockets.len()];
+    let round = crate::http::ws_session::SESSION_TICK_TIMEOUT + STEP;
+    for _ in 0..WATCHDOG_TICKS_ASKED {
+        let_the_watchdog_run().await;
+        collect_ends(sockets, &mut ended, tokio::time::Instant::now() + round).await;
+        if ended.iter().all(|done| *done) {
+            return;
+        }
+    }
+    let open: Vec<&str> = sockets
+        .iter()
+        .zip(&ended)
+        .filter(|(_, done)| !**done)
+        .map(|((name, _), _)| *name)
+        .collect();
+    panic!(
+        "the {open:?} tunnel(s) did not end ({what}) after {WATCHDOG_TICKS_ASKED} ticks of the watchdog"
+    );
+}
+
 /// A cluster Admin has a terminal, a VNC and a docker exec session open; `revoke` happens;
 /// at the next tick all three end. One tick BEFORE the revocation closes nothing.
 async fn the_watchdog_ends_all_three_tunnels_when(revoke: Revoke) {
@@ -2055,8 +2122,7 @@ async fn the_watchdog_ends_all_three_tunnels_when(revoke: Revoke) {
         &revoke.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, &format!("{revoke:?}")).await;
+    the_watchdog_ends_every_socket(&mut sockets, &format!("{revoke:?}")).await;
 }
 
 macro_rules! tunnel_revocation_tests {
@@ -9336,15 +9402,51 @@ async fn sse_web_flags_of_a_caller_the_route_refuses_register_no_viewer() {
 
 // ---- VEZHA-155 QA: the web collectors through the real backend and the fake agent ----
 
-/// The `active_collectors` of every config update in `received`, oldest first.
+/// The `active_collectors` of every config update in `received` that a viewer or a refused caller CAUSED, oldest
+/// first.
+/// The policy loop pushes the STANDING config of every connected agent again every 30 s, whether or not anything changed
+/// (`policy.rs`: `push_collection_config` after each refresh, then the `PolicyUpdate`; VEZHA-36 O6d, F-1 of the O6c QA:
+/// `[10]` at 30.1 s and 60.1 s after the connection of an agent nobody watches), and a test whose window holds a tick
+/// would read that push as one more list (`[[10, 3], [10, 1, 3]]` for `[[10, 1, 3]]`). The tick's config push is the
+/// config update that a `PolicyUpdate` directly follows, and it is left out BY THAT, not by what it says: a list that
+/// is pushed twice by two callers stays twice (the tests that say "each change is sent once" still say it), and a
+/// refused caller that started a collector still adds its list.
 fn config_lists(received: Vec<Received>) -> Vec<Vec<i32>> {
-    received
-        .into_iter()
-        .filter_map(|r| match r {
-            Received::ConfigUpdate { active_collectors } => Some(active_collectors),
-            _ => None,
+    let mut lists = Vec::new();
+    let mut config_before = false;
+    for message in received {
+        match message {
+            Received::ConfigUpdate { active_collectors } => {
+                lists.push(active_collectors);
+                config_before = true;
+            }
+            Received::PolicyUpdate => {
+                if config_before {
+                    lists.pop();
+                }
+                config_before = false;
+            }
+            _ => config_before = false,
+        }
+    }
+    lists
+}
+
+/// A tick of the policy loop falls in the window that starts at `mark`, with certainty: the clock is moved past the
+/// interval and the `PolicyUpdate` of the tick is waited for, so that what a test asserts about the window holds
+/// because the tick's push is no news (`config_lists`), not because no tick happened to come. The wait is the bound of
+/// a tick that overran (`SESSION_TICK_TIMEOUT`-sized database steps on a starved runner give up and send nothing) plus
+/// the 30 s of the next, natural tick.
+async fn a_policy_tick_falls_in_the_window(built: &Built, mark: usize) {
+    let_the_watchdog_run().await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let what = "the policy update of a tick of the policy loop";
+    let tick = Duration::from_secs(45);
+    agent
+        .wait_for(what, mark, tick, |r| {
+            matches!(r, Received::PolicyUpdate).then_some(())
         })
-        .collect()
+        .await;
 }
 
 /// The cluster's policy lists exactly `names` (the saved collectors): in the hub now, and in the
@@ -9660,6 +9762,9 @@ async fn sse_every_member_role_may_start_the_web_collectors_like_the_containers_
     // push (the hub sends it before the handler answers) is logged before the config this
     // legitimate processes viewer (a feature none of the refused requests asks for) makes the hub
     // push; so when that config is in the log, everything owed to the refused callers is too.
+    // A tick of the policy loop pushes the standing config in this window, as one fell in it at 35 to 47 s on the
+    // hosted runner (`[[10, 3], [10, 1, 3]]`): here one does, certainly, and `config_lists` leaves its push out.
+    a_policy_tick_falls_in_the_window(&built, mark).await;
     let sentinel = open_sse(&built, Who::Owner, &live_with("includeProcesses=true")).await;
     agent_config_is(
         &built,
