@@ -154,25 +154,26 @@ fn only_the_two_fire_functions_insert_incidents_and_both_ask_the_cooldown_first(
     inserting.sort();
     assert_eq!(
         inserting,
-        vec![("alert_eval.rs".to_string(), 2)],
-        "an incident insert outside the two fire functions of alert_eval"
+        vec![("alert_eval.rs".to_string(), 1)],
+        "an incident insert outside `INSERT_INCIDENT_SQL` of alert_eval (VEZHA-208 E-INC: one statement for every kind)"
     );
     let eval = &files.iter().find(|(n, _)| n == "alert_eval.rs").unwrap().1;
-    for function in ["async fn fire_incident(", "async fn fire_group_incident("] {
-        let body_start = eval.find(function).expect(function);
-        let rest = &eval[body_start..];
-        let end = rest[function.len()..]
-            .find("\nasync fn ")
-            .or_else(|| rest[function.len()..].find("\nfn "))
-            .map(|i| i + function.len())
-            .unwrap_or(rest.len());
-        let body = &rest[..end];
-        let guard = body.find("in_cooldown(").expect(function);
-        let insert = body.find("INTO incidents").expect(function);
-        assert!(
-            guard < insert,
-            "{function} inserts before it asks the cooldown"
-        );
+    // the statement is used by ONE function, which only `open_or_renotify` calls, after it has read the open incident
+    // of the key under the lock; the two fire functions and the offline pass reach the table only through it
+    assert_eq!(eval.matches("INSERT_INCIDENT_SQL").count(), 2, "the constant and its one use");
+    assert_eq!(eval.matches("insert_incident(").count(), 2, "the function and its one call");
+    let open = eval.find("async fn open_or_renotify(").expect("open_or_renotify");
+    let body = &eval[open..];
+    let body = &body[..body.find("\n}\n").expect("the end of open_or_renotify")];
+    let lock = body.find("lock_cooldown(").expect("the lock");
+    let check = body[lock..].find("existing(").expect("the check under the lock") + lock;
+    let insert = body.find("insert_incident(").expect("the insert");
+    assert!(lock < check && check < insert, "lock, check, insert, in that order");
+    for caller in ["async fn fire_incident(", "async fn fire_group_incident(", "async fn agent_is_offline("] {
+        let start = eval.find(caller).expect(caller);
+        let rest = &eval[start + caller.len()..];
+        let end = rest.find("\nasync fn ").or_else(|| rest.find("\nfn ")).unwrap_or(rest.len());
+        assert!(rest[..end].contains("open_or_renotify("), "{caller} must go through open_or_renotify");
     }
 }
 
@@ -274,7 +275,7 @@ async fn rows_with_unreadable_metadata_in_the_window_do_not_block_a_rule_and_do_
     w.biz.execute("DELETE FROM incidents", &[]).await.unwrap();
     stored(&w, 10, Some(r#"{"group_id":"#)).await;
     let key = CooldownKey::Group { group_id: group };
-    assert!(!in_cooldown(&w.biz, w.id("cluster_id"), web, 300, &key).await);
+    assert!(!incident_holds_cooldown(Some(r#"{"group_id":"#), &key));
 }
 
 /// Found by QA of VEZHA-110 (a defect of its own), FIXED by the TL of VEZHA-111: the resolve

@@ -44,6 +44,7 @@ use vezha_domain::alerting::{
 // the rules of D3a2 (judgement of a message, hash and filter): the evaluator passes `note_malformed_filter` to them, so
 // the tests keep the old call shapes through the two functions below (the domain's `judge_message` and
 // `matches_dimension_filter` take the logger as a parameter)
+use vezha_domain::alerting_judge::incident_holds_cooldown;
 use vezha_domain::alerting_filter::{
     FilterPairs, MAX_FILTER_JSON_BYTES, MAX_FILTER_KEY_BYTES, MAX_FILTER_KEYS,
     MAX_FILTER_VALUE_BYTES, compute_dim_hash, validate_dimension_filter,
@@ -3943,3 +3944,6 @@ mod d3a2;
 // VEZHA-34 D3a2 independent QA: the logger under concurrent calls and the call site of the seam, the exact JSON text of the
 // incident metadata that stayed in the evaluator
 mod qa_d3a2;
+
+// VEZHA-208 E-INC: one open incident per alert condition, re-notification, the offline agent
+mod einc;
