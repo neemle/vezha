@@ -298,6 +298,68 @@ async fn a_hung_container_is_called_in_every_cycle() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// the self-metrics
+// ---------------------------------------------------------------------------------------------------------
+
+fn metric(published: &Published, key: &str) -> f64 {
+    let wanted = format!("agent.docker.{key}");
+    let found = published.report.metrics();
+    found
+        .iter()
+        .find(|m| m.metric_key == wanted)
+        .unwrap_or_else(|| panic!("no metric {wanted}"))
+        .value
+}
+
+/// `stats_unavailable` is the running containers WITHOUT fresh stats: the ones that carry an old answer count
+/// too (plant S12: only the ones with nothing counted). `stats_timed_out` counts the calls, so the same
+/// container is a timeout AND unavailable.
+#[tokio::test(start_paused = true)]
+async fn a_carried_container_counts_as_unavailable_in_the_self_metrics() {
+    let engine = Engine6::with(running(3));
+    let mut sweep = standard();
+    cycle(&mut sweep, &engine).await;
+    engine.reply("c01", Reply::Hang);
+    let second = cycle(&mut sweep, &engine).await;
+    assert_eq!(metric(&second, "containers_listed"), 3.0);
+    assert_eq!(metric(&second, "stats_fresh"), 2.0);
+    assert_eq!(metric(&second, "stats_timed_out"), 1.0);
+    assert_eq!(metric(&second, "stats_unavailable"), 1.0, "c01 is carried");
+    assert_eq!(second.report.carried, 1);
+}
+
+/// The self-metrics go on while the list fails (the engine was seen before): `engine_seen` is kept in the held
+/// report, so that "the list is failing" shows as numbers and not as the series stopping (plant S15).
+#[tokio::test(start_paused = true)]
+async fn the_self_metrics_go_on_while_the_list_fails_after_an_engine_was_seen() {
+    let engine = Engine6::with(running(2));
+    let mut sweep = standard();
+    cycle(&mut sweep, &engine).await;
+    // an engine whose list call fails
+    struct Dead;
+    impl Engine for Dead {
+        async fn list(&self) -> Result<Listing, String> {
+            Err("the engine went away".to_string())
+        }
+        async fn stats(&self, _id: &str) -> Result<Value, String> {
+            Err("no".to_string())
+        }
+    }
+    let held = sweep
+        .cycle(&Dead)
+        .await
+        .expect("a failed list is a held list");
+    assert!(held.report.list_failed);
+    assert_eq!(held.infos.len(), 2, "the last list is kept");
+    assert_eq!(
+        held.report.metrics().len(),
+        5,
+        "the self-metrics are still sent"
+    );
+    assert_eq!(metric(&held, "containers_listed"), 2.0);
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // restarts, the first answer
 // ---------------------------------------------------------------------------------------------------------
 

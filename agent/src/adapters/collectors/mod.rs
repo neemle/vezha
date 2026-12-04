@@ -237,6 +237,8 @@ pub fn native_registry_with(
 
 #[cfg(test)]
 mod breadth_tests;
+#[cfg(all(test, unix))]
+mod econt_wiring_qa_tests;
 #[cfg(test)]
 mod golden_tests;
 #[cfg(test)]
