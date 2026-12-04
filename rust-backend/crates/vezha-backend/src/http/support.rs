@@ -69,8 +69,57 @@ pub(crate) const RETRYABLE_RETRY_AFTER_SECS: u64 = 1;
 /// holds the SQLSTATE, a constraint or column NAME and the driver's error kind, never a bound value or the server's detail (the
 /// adapter builds it from the SQLSTATE and tests that no secret reaches it), so it may be logged as it is.
 pub(crate) fn repo_api_error(message: &str, err: vezha_application::RepoError) -> ApiError {
-    repo_api_error_gated(message, err, &OVERLOADED_LOG_GATE, Instant::now())
+    repo_api_error_gated_with(
+        message,
+        err,
+        &OVERLOADED_LOG_GATE,
+        &BUSY_LOG_GATE,
+        Instant::now(),
+    )
 }
+
+/// [`repo_api_error`] for a READ that comes before every side effect of its request (the reads of the gates: the cluster, the owner,
+/// the member row, the grant, the licence, the pause), VEZHA-35 PG2c-2, PG2c-1b QA F-2. The one difference is the class a WRITE keeps
+/// as it is: a connection that was CUT under the statement (`ConnectionLost`: a failover, a restart, a backend that was killed) is the
+/// fixed 500 for a write, because its outcome is unknown and a retry might do it twice; for a read nothing was written by it and
+/// nothing before it, so the request is told to come back: the retryable 503 (`Retry-After: 1`, the class of a serialization failure:
+/// the next connection of the pool is a fresh one within a second or two). Every other class is [`repo_api_error`]'s. A statement that
+/// ended by the bound (`Timeout`) stays the 500: the same read would wait the same bound again.
+pub(crate) fn repo_read_api_error(message: &str, err: vezha_application::RepoError) -> ApiError {
+    repo_read_api_error_gated(message, err, &BUSY_LOG_GATE, Instant::now())
+}
+
+/// [`repo_read_api_error`] with the gate and the clock of its warning given (the seam of the tests).
+pub(crate) fn repo_read_api_error_gated(
+    message: &str,
+    err: vezha_application::RepoError,
+    busy_gate: &crate::log_gate::IntervalGate,
+    now: Instant,
+) -> ApiError {
+    if matches!(err, vezha_application::RepoError::ConnectionLost) {
+        if let Some(held_back) = busy_gate.due(now) {
+            warn!(error = %err, held_back, "{message}: the connection was lost under a read, the answer is a 503 to retry");
+        }
+        return ApiError::pool_unavailable().with_retry_after(RETRYABLE_RETRY_AFTER_SECS);
+    }
+    repo_api_error_gated_with(message, err, &OVERLOADED_LOG_GATE, busy_gate, now)
+}
+
+/// At most one warning in this long PER PROCESS about reads that failed in a way the caller can retry (a lock that could not be taken,
+/// a unit the server asked to run again, a connection cut under a read): VEZHA-35 PG2c-2, PG2c-1b QA F-5: before, every failed
+/// request wrote its own line, and a lock held on the member rows for a minute wrote one per refused request. The gate says how many
+/// lines it held back, so the volume is still known. In this crate's tests the interval is zero (the tests that read the log
+/// capture assert their line, and the gate of a process is shared by all of them): the limit itself is tested through the seam, with
+/// a gate and a clock of the test's own.
+pub(crate) const BUSY_LOG_INTERVAL: StdDuration = StdDuration::from_secs(10);
+
+/// The gate of that warning.
+pub(crate) static BUSY_LOG_GATE: crate::log_gate::IntervalGate =
+    crate::log_gate::IntervalGate::new(if cfg!(test) {
+        StdDuration::ZERO
+    } else {
+        BUSY_LOG_INTERVAL
+    });
 
 /// At most one "the database is out of resources" warning per this long per process (PG2a QA F-3; the other warnings of the
 /// platform's gates are 10 s to 10 min, the telemetry one is 30 s).
@@ -87,10 +136,24 @@ static OVERLOADED_LOG_GATE: crate::log_gate::IntervalGate =
 /// "unavailable" an operator must SEE, so it is a `warn` (before PG2b it was the `debug` of every other no-connection cause, and a full
 /// disk said nothing at the default level); the pool's own refusals (full, held off, connect failed) are expected noise and stay at
 /// `debug`. The answer is the same 503 with `Retry-After: 5` either way.
+#[cfg(test)]
 pub(crate) fn repo_api_error_gated(
     message: &str,
     err: vezha_application::RepoError,
     overloaded_gate: &crate::log_gate::IntervalGate,
+    now: Instant,
+) -> ApiError {
+    // (a gate that never limits: the seam of the tests that predate PG2c-2 asks for every line, as before)
+    let unlimited = crate::log_gate::IntervalGate::new(StdDuration::ZERO);
+    repo_api_error_gated_with(message, err, overloaded_gate, &unlimited, now)
+}
+
+/// [`repo_api_error_gated`] with the gate of the warnings about a lock and a unit to run again given too (PG2c-2, PG2c-1b QA F-5).
+pub(crate) fn repo_api_error_gated_with(
+    message: &str,
+    err: vezha_application::RepoError,
+    overloaded_gate: &crate::log_gate::IntervalGate,
+    busy_gate: &crate::log_gate::IntervalGate,
     now: Instant,
 ) -> ApiError {
     use vezha_application::RepoError as Failure;
@@ -106,12 +169,16 @@ pub(crate) fn repo_api_error_gated(
             ApiError::pool_unavailable()
         }
         Failure::LockNotAvailable => {
-            warn!(error = %err, "{message}: the database is busy (a lock could not be taken), the answer is a 503");
+            if let Some(held_back) = busy_gate.due(now) {
+                warn!(error = %err, held_back, "{message}: the database is busy (a lock could not be taken), the answer is a 503");
+            }
             ApiError::pool_unavailable()
                 .with_retry_after(super::api_error::SERVICE_UNAVAILABLE_RETRY_AFTER_SECS)
         }
         Failure::Retryable => {
-            warn!(error = %err, "{message}: the database asked for the unit of work to be run again, the answer is a 503");
+            if let Some(held_back) = busy_gate.due(now) {
+                warn!(error = %err, held_back, "{message}: the database asked for the unit of work to be run again, the answer is a 503");
+            }
             ApiError::pool_unavailable().with_retry_after(RETRYABLE_RETRY_AFTER_SECS)
         }
         other => {

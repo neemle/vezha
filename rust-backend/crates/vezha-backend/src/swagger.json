@@ -76,6 +76,81 @@
           "version": {"type": "integer", "format": "int64", "description": "Send it back as expectedVersion in an update"}
         }
       },
+      "ClusterNotificationChannelListItem": {
+        "description": "A channel of the list (VEZHA-208 S7d-1): the channel exactly as the other routes show it, and its last delivery (null while nothing was ever sent through it).",
+        "allOf": [
+          {"$ref": "#/components/schemas/ClusterNotificationChannel"},
+          {
+            "type": "object",
+            "required": ["lastDelivery"],
+            "properties": {
+              "lastDelivery": {
+                "type": "object",
+                "nullable": true,
+                "description": "The newest attempt through the channel (an alert's or a test send). Fixed words and numbers: no error text, no dedupe key, no actor.",
+                "required": ["at", "outcome", "severity", "origin", "latencyMs"],
+                "properties": {
+                  "at": {"type": "string", "format": "date-time"},
+                  "outcome": {"type": "string", "description": "delivered, the class of the failure (rate_limited, unauthorized, timeout, ...) or skipped_disabled, skipped_severity, skipped_missing"},
+                  "severity": {"type": "string", "enum": ["warning", "critical", "clear"]},
+                  "origin": {"type": "string", "enum": ["alert", "test"]},
+                  "latencyMs": {"type": "integer"},
+                  "httpClass": {"type": "integer", "nullable": true, "description": "The first digit of the destination's HTTP status of a failure"}
+                }
+              }
+            }
+          }
+        ]
+      },
+      "ClusterNotificationChannelCatalog": {
+        "type": "object",
+        "description": "The catalog of the notification channel kinds (VEZHA-208 S7d-1), generated from the registry. It holds no secret value and no default of a secret field.",
+        "required": ["catalogVersion", "secretStorage", "limits", "kinds"],
+        "properties": {
+          "catalogVersion": {"type": "integer", "description": "Raised by whoever changes the catalog"},
+          "secretStorage": {"type": "object", "required": ["available"], "properties": {"available": {"type": "boolean", "description": "False when the server has no secret keys: a create or update that carries a secret field answers 503 0x00110017 (show the administrator notice before the first save)"}}},
+          "limits": {"type": "object", "description": "maxChannelsPerCluster, displayNameMaxLength, retry {maxAttempts, backoffSeconds: {min, max, default}}, minSeverity {values, default}, secretPlaceholder, testSend {perChannel, perCluster, windowSeconds}"},
+          "kinds": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["kind", "label", "docsUrl", "raisesIncident", "fields"],
+              "properties": {
+                "kind": {"type": "string"},
+                "label": {"type": "string"},
+                "docsUrl": {"type": "string", "nullable": true},
+                "raisesIncident": {"type": "boolean", "description": "A test send raises a real incident at the destination"},
+                "atMostOneOf": {"type": "array", "items": {"type": "string"}, "description": "At most one of these plain fields may be set"},
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["name", "secret", "required", "input"],
+                    "properties": {
+                      "name": {"type": "string"},
+                      "secret": {"type": "boolean"},
+                      "required": {"type": "boolean"},
+                      "input": {"type": "string", "enum": ["text", "url", "password", "textarea", "select"]},
+                      "address": {"type": "boolean", "description": "The value is the destination URL: changing it while a stored secret is kept is refused"},
+                      "minLength": {"type": "integer"},
+                      "maxLength": {"type": "integer"},
+                      "visibleAscii": {"type": "boolean"},
+                      "https": {"type": "boolean"},
+                      "hosts": {"type": "array", "items": {"type": "string"}},
+                      "pathPrefix": {"type": "string"},
+                      "noQueryFragment": {"type": "boolean"},
+                      "pattern": {"type": "string", "description": "An anchored, ECMAScript-compatible regular expression: a hint, the server validates"},
+                      "options": {"type": "array", "items": {"type": "string"}},
+                      "defaultValue": {"type": "string", "description": "Plain fields only; what the server uses when the field is absent (never submit it)"},
+                      "placeholder": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
       "CreateClusterNotificationChannelRequest": {
         "type": "object",
         "required": ["kind", "config"],
@@ -1109,7 +1184,7 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateAlertRuleRequest"}}}},
         "responses": {
           "201": {"description": "Alert rule created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}},
-          "400": {"description": "Invalid rule: dimensionFilterJson is not a JSON object of string keys to string values, or has an empty or repeated key, an empty value, a control character, or is over the size limits (code 0x0005001F); comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); warnEnabled or critEnabled is true without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold); both levels are on and warnThreshold is not below critThreshold for an Above rule, or not above it for a Below rule, equal values included because the warning level could then never be reported (code 0x00050025); groupId is not a group of this cluster, whether it does not exist or belongs to another cluster (the same answer for both, code 0x00050023); targetUserId is not a member of this cluster (owner, member, access-grant holder or platform admin; code 0x00050024)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "400": {"description": "Invalid rule: dimensionFilterJson is not a JSON object of string keys to string values, or has an empty or repeated key, an empty value, a control character, or is over the size limits (code 0x0005001F); comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); warnEnabled or critEnabled is true without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold); both levels are on and warnThreshold is not below critThreshold for an Above rule, or not above it for a Below rule, equal values included because the warning level could then never be reported (code 0x00050025); groupId is not a group of this cluster, whether it does not exist or belongs to another cluster (the same answer for both, code 0x00050023); targetUserId is not a member of this cluster (owner, member, access-grant holder or platform admin; code 0x00050024); metricKey is a metric the agent collects less often than every second and the catalog does not mark alertable (code 0x00050026; a key the catalog does not know is accepted: the alert window learns its rhythm, and code 0x00050027 is for a catalog that refuses them)", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1121,7 +1196,7 @@
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateAlertRuleRequest"}}}},
         "responses": {
           "200": {"description": "Updated alert rule", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleResponse"}}}},
-          "400": {"description": "Invalid rule: dimensionFilterJson is not a JSON object of string keys to string values, or has an empty or repeated key, an empty value, a control character, or is over the size limits (code 0x0005001F); comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); a level that is switched on (warnEnabled or critEnabled true while it was off) comes without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold); the rule as it will be stored has both levels on and warnThreshold not below critThreshold for an Above rule, or not above it for a Below rule, equal values included, and the request changes the comparator, a threshold or a switch (a rule stored misordered before this check can still be edited in its other fields; code 0x00050025); groupId is not a group of the rule's cluster, whether it does not exist or belongs to another cluster (the same answer for both, code 0x00050023); targetUserId is not a member of the rule's cluster (code 0x00050024; a member is stored as the target). Nothing of a refused request is applied", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+          "400": {"description": "Invalid rule: dimensionFilterJson is not a JSON object of string keys to string values, or has an empty or repeated key, an empty value, a control character, or is over the size limits (code 0x0005001F); comparator is not Above, above, Below or below (code 0x00050020); cooldownSeconds is outside 1 to 86400 (code 0x00050021); a level that is switched on (warnEnabled or critEnabled true while it was off) comes without its warnThreshold or critThreshold (code 0x00050022; an explicit 0 is a threshold); the rule as it will be stored has both levels on and warnThreshold not below critThreshold for an Above rule, or not above it for a Below rule, equal values included, and the request changes the comparator, a threshold or a switch (a rule stored misordered before this check can still be edited in its other fields; code 0x00050025); groupId is not a group of the rule's cluster, whether it does not exist or belongs to another cluster (the same answer for both, code 0x00050023); targetUserId is not a member of the rule's cluster (code 0x00050024; a member is stored as the target); the request changes metricKey to a metric the agent collects less often than every second and the catalog does not mark alertable (code 0x00050026; a rule stored on such a key before this check can still be edited in its other fields, and a key the catalog does not know is accepted, code 0x00050027 is for a catalog that refuses them). Nothing of a refused request is applied", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       },
       "delete": {
@@ -1327,11 +1402,11 @@
     "/api/clusters/{cluster_id}/notification-channels": {
       "get": {
         "summary": "List the notification channels of a cluster (VEZHA-208 S7b-2)",
-        "description": "Owner, Admin and Manager only (a Viewer and a non-member get the one 403 0x00110002; an unknown cluster is 404 0x00110001). A secret that is set shows as ********, one that is not set is absent.",
+        "description": "Owner, Admin and Manager only (a Viewer and a non-member get the one 403 0x00110002; an unknown cluster is 404 0x00110001). A secret that is set shows as ********, one that is not set is absent. Each channel carries its lastDelivery (VEZHA-208 S7d-1: one read of the log for the whole list).",
         "tags": ["Cluster Notification Channels"],
         "parameters": [{"$ref": "#/components/parameters/clusterId"}],
         "responses": {
-          "200": {"description": "Channels, oldest first", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ClusterNotificationChannel"}}}}},
+          "200": {"description": "Channels, oldest first, each with its last delivery", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ClusterNotificationChannelListItem"}}}}},
           "403": {"description": "Below Manager: 0x00110002", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "No such cluster: 0x00110001", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "503": {"$ref": "#/components/responses/ServiceUnavailable"}
@@ -1424,6 +1499,45 @@
           "400": {"description": "A parameter that is not a number in range: 0x00110003", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "403": {"description": "Below Manager: 0x00110002", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "404": {"description": "0x00110012", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/notification-deliveries": {
+      "get": {
+        "summary": "The delivery history of ALL the notification channels of a cluster, newest first (VEZHA-208 S7d-1)",
+        "description": "The same gate, row shape and redaction as the history of one channel. A deleted channel's rows are in it (the log outlives its channel); only rows written for this cluster are ever returned. Keyset paging by the row's id in both directions: Older with before, Newer with after (never both). A before past the newest row is the newest page; an after past it is an empty page.",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"name": "channel", "in": "query", "required": false, "schema": {"type": "string", "format": "uuid"}, "description": "Only this channel's rows; a channel that is not this cluster's is 404 0x00110012"},
+          {"name": "before", "in": "query", "required": false, "schema": {"type": "integer", "format": "int64", "minimum": 1}, "description": "The id of the last row of the page before"},
+          {"name": "after", "in": "query", "required": false, "schema": {"type": "integer", "format": "int64", "minimum": 0}, "description": "The id of the first row of the page after; 0 is the oldest page"},
+          {"name": "limit", "in": "query", "required": false, "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}
+        ],
+        "responses": {
+          "200": {"description": "Attempts, newest first", "content": {"application/json": {"schema": {"type": "array", "items": {"$ref": "#/components/schemas/ClusterNotificationDelivery"}}}}},
+          "400": {"description": "A parameter that is unknown, given twice, not a number in range or not an id, or before together with after: 0x00110003", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "Below Manager: 0x00110002", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "No such cluster 0x00110001, or a channel that is not this cluster's 0x00110012", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "503": {"$ref": "#/components/responses/ServiceUnavailable"}
+        }
+      }
+    },
+    "/api/clusters/{cluster_id}/notification-channel-kinds": {
+      "get": {
+        "summary": "The catalog of the notification channel kinds (VEZHA-208 S7d-1)",
+        "description": "Generated from the registry: per kind the label, the documentation link and every field (secret or plain, required, the input and the rules of the value that are data), the limits the use cases enforce, and whether the server can store a secret now (secretStorage.available). Owner, Admin and Manager only, like the list. Answers an ETag; send it back as If-None-Match for a 304.",
+        "tags": ["Cluster Notification Channels"],
+        "parameters": [
+          {"$ref": "#/components/parameters/clusterId"},
+          {"name": "If-None-Match", "in": "header", "required": false, "schema": {"type": "string"}}
+        ],
+        "responses": {
+          "200": {"description": "The catalog", "headers": {"ETag": {"description": "A strong validator of the body", "schema": {"type": "string"}}, "Cache-Control": {"description": "private, no-cache", "schema": {"type": "string"}}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ClusterNotificationChannelCatalog"}}}},
+          "304": {"description": "The client holds this version (ETag matched)"},
+          "403": {"description": "Below Manager: 0x00110002", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"description": "No such cluster: 0x00110001", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
           "503": {"$ref": "#/components/responses/ServiceUnavailable"}
         }
       }

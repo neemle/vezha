@@ -632,7 +632,14 @@ async fn sse_case(id: &str, stored: Option<Vec<u8>>, act: Act) -> String {
     let cache = seam::connect(&srv.url()).await;
     let hub = AgentHub::new();
     let text = bound(async {
-        let event = crate::build_sse_event(&hub, &cache, server, SECTIONS, true).await;
+        let event = crate::build_sse_event(
+            &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+            &cache,
+            server,
+            SECTIONS,
+            true,
+        )
+        .await;
         frame_of(event).await
     })
     .await
@@ -945,9 +952,17 @@ async fn transcript() -> Vec<String> {
             hub.tunnel_relay_stats().redis_publish_dropped,
             read_text(got)
         ));
-        let frame =
-            frame_of(crate::build_sse_event(&hub, &seam::none(), server, SECTIONS, true).await)
-                .await;
+        let frame = frame_of(
+            crate::build_sse_event(
+                &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+                &seam::none(),
+                server,
+                SECTIONS,
+                true,
+            )
+            .await,
+        )
+        .await;
         out.push(format!("S.no-cache | frame={frame:?}"));
     }
     out

@@ -27,14 +27,19 @@ macro_rules! builtin {
 /// `(id, text)` of every built-in definition, by id.
 pub const BUILTIN: &[(&str, &str)] = builtin![
     "apache",
+    "apache_status",
     "docker",
     "elasticsearch",
     "etcd",
     "haproxy",
+    "haproxy_stats",
     "memcached",
+    "memcached_stats",
     "mysql",
     "nginx",
+    "nginx_status",
     "php_fpm",
+    "php_fpm_status",
     "postgres",
     "probe_dns",
     "probe_http",
@@ -43,6 +48,11 @@ pub const BUILTIN: &[(&str, &str)] = builtin![
     "prometheus",
     "rabbitmq",
     "redis",
+    "redis_info",
+    "snmp_host_resources",
+    "snmp_if_mib",
+    "snmp_system",
+    "snmp_ucd_snmp",
     "traefik",
 ];
 

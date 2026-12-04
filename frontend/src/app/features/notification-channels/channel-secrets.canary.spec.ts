@@ -9,9 +9,9 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { NotificationChannelsComponent } from './notification-channels.component';
 import { AuthService } from '../../core/auth/auth.service';
-import { CHANNEL_KINDS, ChannelKindSpec } from '../../core/models/channel-kind-catalog';
-import { ClusterChannel, REDACTED_SECRET } from '../../core/models/notification-channel.model';
-import { apiChannel, validValue } from './testing/channel-fixtures.testing';
+import { ChannelKindSpec } from '../../core/models/channel-kind-catalog';
+import { ClusterChannel } from '../../core/models/notification-channel.model';
+import { REDACTED_SECRET, TEST_CATALOG, apiChannel, catalogWire, validValue } from './testing/channel-fixtures.testing';
 import en from '../../../../public/assets/i18n/en.json';
 
 /**
@@ -68,9 +68,16 @@ describe('no secret reaches the DOM, the console, storage, the URL or a toast (V
     http.expectOne(`/api/clusters/${CLUSTER}/my-role`).flush({ role: 'Owner', isPlatformAdmin: false });
     await settle();
     http.expectOne(BASE).flush(channels);
+    http.expectOne(`/api/clusters/${CLUSTER}/notification-channel-kinds`).flush(catalogWire());
     http.match(`/api/clusters/${CLUSTER}/members`).forEach((r) => r.flush([]));
     await settle();
-    await answerLast();
+    await answerHistory();
+  }
+
+  /** The log asks for its first page when it appears (a list with at least one channel): answer it. */
+  async function answerHistory(): Promise<void> {
+    http.match((r) => r.url === `/api/clusters/${CLUSTER}/notification-deliveries`).filter((r) => !r.cancelled).forEach((r) => r.flush([]));
+    await settle();
   }
 
   async function settle(): Promise<void> {
@@ -80,15 +87,6 @@ describe('no secret reaches the DOM, the console, storage, the URL or a toast (V
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     fixture.detectChanges();
-  }
-
-  async function answerLast(): Promise<void> {
-    for (let wave = 0; wave < 20; wave++) {
-      const reqs = http.match((r) => r.url.endsWith('/deliveries'));
-      if (reqs.length === 0) break;
-      reqs.forEach((r) => r.flush([]));
-      await settle();
-    }
   }
 
   /** jsdom plays no CSS animation: end the leave animation so the dialog is destroyed and restores focus. */
@@ -164,6 +162,8 @@ describe('no secret reaches the DOM, the console, storage, the URL or a toast (V
   }
 
   afterEach(async () => {
+    // the log of a list that gained its first channel (a successful create) asks for its first page: not this spec's subject
+    http.match((r) => r.url === `/api/clusters/${CLUSTER}/notification-deliveries`).filter((r) => !r.cancelled).forEach((r) => r.flush([]));
     http.verify();
     consoleSpies.forEach((s) => s.mockRestore());
     // close anything left open so the next spec starts on a clean overlay
@@ -187,7 +187,7 @@ describe('no secret reaches the DOM, the console, storage, the URL or a toast (V
   });
 
   describe('create, for each of the fourteen kinds', () => {
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       it(`${kind.kind}: typed secrets stay out of every place, through a refusal that echoes them and through success`, async () => {
         await boot([]);
         await dialogOf();
@@ -232,7 +232,6 @@ describe('no secret reaches the DOM, the console, storage, the URL or a toast (V
         // the page keeps the channel with its placeholders only
         const list = (fixture.componentInstance as unknown as { channels(): ClusterChannel[] }).channels();
         expect(JSON.stringify(list)).not.toContain(all[0]);
-        await answerLast();
       });
     }
   });

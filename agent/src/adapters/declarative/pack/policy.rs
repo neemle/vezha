@@ -23,7 +23,7 @@
 use super::format::{PackError, VerifiedPack};
 use crate::adapters::declarative::definition::{Definition, SourceDef};
 use crate::adapters::declarative::pattern;
-use crate::adapters::declarative::sources::file_parse;
+use crate::adapters::declarative::sources::{file_parse, text};
 
 /// The fastest a definition of a pack runs by default.
 pub const MIN_PACK_INTERVAL_SECS: u64 = 5;
@@ -48,8 +48,30 @@ pub fn definitions_of(pack: &VerifiedPack) -> Result<Vec<Definition>, PackError>
     Ok(out)
 }
 
+/// The source kinds a pack may carry, decided by an EXHAUSTIVE match (VEZHA-208 S4a, the S3 handover "refuse
+/// any exec source in a pack's policy before adding one"): a new `SourceDef` variant does not compile until
+/// someone has decided here whether a pack may carry it. None of the kinds below starts a program: the schema
+/// has no `exec`, `command` (the `tcp_text` command is a few read-only verbs written to a socket, see
+/// `sources/tcp_text.rs`), `shell` or `script` source, and a document that names one does not parse.
+fn source_allowed_in_pack(source: &SourceDef) -> bool {
+    match source {
+        SourceDef::Openmetrics { .. }
+        | SourceDef::HttpJson { .. }
+        | SourceDef::Statsd {}
+        | SourceDef::LogParse {}
+        | SourceDef::FileParse { .. }
+        | SourceDef::Probe { .. }
+        | SourceDef::HttpText { .. }
+        | SourceDef::TcpText { .. }
+        | SourceDef::Snmp { .. } => true,
+    }
+}
+
 /// The rules of the module documentation for one definition.
 pub fn check_definition(entry_name: &str, def: &Definition, schema: u32) -> Result<(), PackError> {
+    if !source_allowed_in_pack(&def.source) {
+        return refuse(entry_name, "this source kind may not be carried by a pack");
+    }
     if format!("{}.toml", def.id) != entry_name {
         return refuse(
             entry_name,
@@ -82,6 +104,27 @@ pub fn check_definition(entry_name: &str, def: &Definition, schema: u32) -> Resu
     ) {
         for (name, metric) in &def.metrics {
             let re = match pattern::compile(&metric.expr) {
+                Ok(re) => re,
+                Err(why) => return refuse(entry_name, &why),
+            };
+            if !pattern::cost_is_acceptable(&re) {
+                return refuse(
+                    entry_name,
+                    &format!("the pattern of metric `{name}` is too slow on a 4 KiB line"),
+                );
+            }
+        }
+    }
+    // (S4a) the `re <pattern>` metrics of a text source are held to the same cost as those of file_parse
+    if matches!(
+        def.source,
+        SourceDef::HttpText { .. } | SourceDef::TcpText { .. }
+    ) {
+        for (name, metric) in &def.metrics {
+            let Ok(text::Expr::Re { pattern: source }) = text::parse_expr(&metric.expr) else {
+                continue;
+            };
+            let re = match pattern::compile(&source) {
                 Ok(re) => re,
                 Err(why) => return refuse(entry_name, &why),
             };

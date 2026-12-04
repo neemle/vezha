@@ -98,6 +98,7 @@ mod pg2b_small_fixes;
 mod pg2c1_bulkhead;
 mod pg2c1_ws_differential;
 mod pg2c1b_gate_failures;
+mod pg2c2_stall;
 mod qa_pg1q;
 mod qa_pg2a;
 mod qa_pg2a_diff;
@@ -107,6 +108,8 @@ mod qa_pg2b_pool;
 mod qa_pg2c1_bulk;
 mod qa_pg2c1_xdiff;
 mod qa_pg2c1b_qa;
+mod qa_pg2c2_hammer;
+mod qa_pg2c2_xdiff;
 mod qa_vezha125;
 mod qa_vezha33;
 mod s7b2_channels;
@@ -7827,7 +7830,7 @@ fn the_routes_that_take_a_channel_id_are_exactly_the_four_the_ownership_tests_wa
                 && !path.starts_with("/api/notifications/channels")
                 // VEZHA-208 S7b-2: the notification channels of a CLUSTER are a family of their own (their own gate, their own
                 // suite `s7b2_channels`, their own ownership rule: its tests walk every route), not the legacy per-user ones
-                && !path.starts_with("/api/clusters/{cluster_id}/notification-channels")
+                && !path.starts_with("/api/clusters/{cluster_id}/notification-channel")
         })
         .map(|(method, path)| format!("{method} {path}"))
         .collect();

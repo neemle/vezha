@@ -83,6 +83,13 @@ pub trait SecretCipher: Send + Sync {
 
     /// The plaintext of `sealed`, if and only if it was produced by [`SecretCipher::seal`] for exactly this `context`.
     fn open(&self, context: &str, sealed: &str) -> Result<String, SecretError>;
+
+    /// Whether this cipher can seal at all: `false` only for [`DisabledSecretCipher`] (no key is configured). A fact for the channel
+    /// catalog (VEZHA-208 S7d-1), so a page can show the administrator notice before the first save; it says nothing of the key (no id,
+    /// no path, no count). A real cipher keeps the default.
+    fn is_configured(&self) -> bool {
+        true
+    }
 }
 
 /// The cipher of a process that has no key: refuses everything ([`SecretError::NotConfigured`]), so a secret is never stored in clear
@@ -97,5 +104,9 @@ impl SecretCipher for DisabledSecretCipher {
 
     fn open(&self, _context: &str, _sealed: &str) -> Result<String, SecretError> {
         Err(SecretError::NotConfigured)
+    }
+
+    fn is_configured(&self) -> bool {
+        false
     }
 }

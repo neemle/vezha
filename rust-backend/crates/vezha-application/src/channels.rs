@@ -47,6 +47,7 @@ use std::time::Duration;
 use uuid::Uuid;
 use vezha_domain::datetime::{self, Timestamp};
 
+use crate::channel_catalog::{CHANNEL_CATALOG_VERSION, CatalogLimits, ChannelCatalog};
 use crate::channel_repo::{
     ChannelCreateOutcome, ChannelRepo, ChannelScope, ChannelStoreError, ChannelUpdate,
     ChannelUpdateOutcome, MAX_CONFIG_BYTES, MAX_CONFIG_FIELDS, MAX_DISPLAY_NAME_CHARACTERS,
@@ -55,9 +56,9 @@ use crate::channel_repo::{
 };
 use crate::clock::Clock;
 use crate::delivery_log::{
-    DELIVERY_LOG_RETENTION_DAYS, DeliveryLog, DeliveryOrigin, DeliveryRecord, NewDelivery,
-    OUTCOME_DELIVERED, OUTCOME_SKIPPED_DISABLED, OUTCOME_SKIPPED_MISSING, OUTCOME_SKIPPED_SEVERITY,
-    PRUNE_BATCH, clip_dedupe_key, safe_error_text, status_class_of,
+    DELIVERY_LOG_RETENTION_DAYS, DeliveryLog, DeliveryOrigin, DeliveryRecord, LogCursor,
+    NewDelivery, OUTCOME_DELIVERED, OUTCOME_SKIPPED_DISABLED, OUTCOME_SKIPPED_MISSING,
+    OUTCOME_SKIPPED_SEVERITY, PRUNE_BATCH, clip_dedupe_key, safe_error_text, status_class_of,
 };
 use crate::notification::{
     ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, NotificationChannel,
@@ -143,6 +144,47 @@ impl ChannelView {
             version: stored.version,
         }
     }
+}
+
+/// What a channel list shows of a channel's newest attempt (VEZHA-208 S7d-1). Fixed words and numbers only: no error text, no dedupe key,
+/// no actor, no notification id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastDelivery {
+    /// When the attempt was made.
+    pub at: Timestamp,
+    /// The outcome word ([`OUTCOME_DELIVERED`], a [`ChannelErrorKind::as_str`] word or a `skipped_*` word).
+    pub outcome: String,
+    /// How serious the message was.
+    pub severity: Severity,
+    /// Whether it was an alert or a test send.
+    pub origin: DeliveryOrigin,
+    /// How long the attempt took, in milliseconds.
+    pub latency_ms: u32,
+    /// The first digit of the HTTP status of a failure, when there was one.
+    pub http_status_class: Option<u8>,
+}
+
+impl LastDelivery {
+    /// The summary of a stored row.
+    pub fn of(record: &DeliveryRecord) -> Self {
+        LastDelivery {
+            at: record.entry.at,
+            outcome: record.entry.outcome.clone(),
+            severity: record.entry.severity,
+            origin: record.entry.origin,
+            latency_ms: record.entry.latency_ms,
+            http_status_class: record.entry.http_status_class,
+        }
+    }
+}
+
+/// A channel as a list shows it: the view and its last delivery (`None`: nothing was ever sent through it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelWithLastDelivery {
+    /// The channel, every secret redacted.
+    pub channel: ChannelView,
+    /// Its newest attempt.
+    pub last_delivery: Option<LastDelivery>,
 }
 
 /// Why a use case refused or failed.
@@ -723,6 +765,60 @@ impl ChannelService {
                 Ok(ChannelView::of(&stored))
             }
             _ => Err(ChannelServiceError::NotFound),
+        }
+    }
+
+    /// The channels of the cluster, oldest first, every secret redacted, each with a summary of its LAST delivery (VEZHA-208 S7d-1): two
+    /// reads in all, the channels and ONE `last_per_channel` of the log, so a page of fifty channels costs what a page of one does. The
+    /// summary holds no error text, no dedupe key and no actor: what the redaction rules of the delivery log keep out of a list stays out.
+    pub async fn list_with_last_delivery(
+        &self,
+        cluster: Uuid,
+    ) -> Result<Vec<ChannelWithLastDelivery>, ChannelServiceError> {
+        let channels = self.repo.list_for_cluster(cluster).await?;
+        let last = self.log.last_per_channel(cluster).await?;
+        Ok(channels
+            .iter()
+            .map(|stored| ChannelWithLastDelivery {
+                channel: ChannelView::of(stored),
+                last_delivery: last
+                    .iter()
+                    // the cluster is checked again on the row: a log that answered a row of another cluster must not show it here
+                    .find(|row| {
+                        row.entry.channel_id == stored.id && row.entry.cluster_id == Some(cluster)
+                    })
+                    .map(LastDelivery::of),
+            })
+            .collect())
+    }
+
+    /// The delivery history of the WHOLE cluster, or of one of its channels, newest first, a page from `cursor` (VEZHA-208 S7d-1). A
+    /// `channel` that is not this cluster's channel (another cluster's, a legacy one, an unknown id, a deleted one) is `NotFound`, the
+    /// answer of the per-channel history: no oracle across clusters. Only rows written for this cluster are ever in it.
+    pub async fn deliveries_of_cluster(
+        &self,
+        cluster: Uuid,
+        channel: Option<Uuid>,
+        cursor: LogCursor,
+        limit: u32,
+    ) -> Result<Vec<DeliveryRecord>, ChannelServiceError> {
+        if let Some(channel) = channel {
+            self.get(cluster, channel).await?;
+        }
+        Ok(self
+            .log
+            .list_cluster(cluster, channel, cursor, limit)
+            .await?)
+    }
+
+    /// The catalog of the kinds this process offers (VEZHA-208 S7d-1): generated from the registry, with whether a secret can be stored
+    /// now and the limits the use cases enforce. Reads nothing: a fact about the process.
+    pub fn catalog(&self) -> ChannelCatalog {
+        ChannelCatalog {
+            version: CHANNEL_CATALOG_VERSION,
+            kinds: self.registry.specs(),
+            secret_storage: self.repo.secrets_storable(),
+            limits: CatalogLimits::current(),
         }
     }
 

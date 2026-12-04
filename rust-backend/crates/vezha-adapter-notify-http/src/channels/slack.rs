@@ -7,9 +7,9 @@
 //! form, so a Slack channel cannot be pointed at an arbitrary host). The text is escaped as Slack asks (`&`, `<`, `>`), so `<!channel>`
 //! in an alert's text is text, not a mention. At most 3000 characters (the page states no limit; Slack truncates long messages).
 
-use vezha_application::{ChannelConfig, ChannelError, NotificationMessage};
+use vezha_application::{ChannelConfig, ChannelError, FieldSpec, KindSpec, NotificationMessage};
 
-use super::{Ctx, Spec, host_and_path_ok, post_json};
+use super::{Ctx, Spec, URL_MAX, host_and_path_ok, kind_spec, post_json};
 use crate::client::HttpRequest;
 use crate::config::url;
 use crate::ssrf::HttpPolicy;
@@ -48,6 +48,21 @@ impl Spec for Slack {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "slack",
+            "Slack",
+            Some("https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks"),
+            vec![
+                FieldSpec::secret("url")
+                    .required()
+                    .https_address(URL_MAX)
+                    .on_hosts(HOSTS, "/services/")
+                    .placeholder("https://hooks.slack.com/services/"),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

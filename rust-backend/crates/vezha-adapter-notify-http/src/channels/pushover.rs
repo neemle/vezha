@@ -9,9 +9,11 @@
 //! Config: `app_token` and `user_key` (required secrets, 20 to 40 letters and digits), `device` (optional device name, at most 100
 //! characters of letters, digits, `_` and `-`), `sound` (optional, lowercase letters and `_`).
 
-use vezha_application::{ChannelConfig, ChannelError, Delivery, NotificationMessage, Severity};
+use vezha_application::{
+    ChannelConfig, ChannelError, Delivery, FieldSpec, KindSpec, NotificationMessage, Severity,
+};
 
-use super::{Ctx, Spec, endpoint, json_str};
+use super::{Ctx, Spec, endpoint, json_str, kind_spec};
 use crate::client::{Body, HttpRequest, HttpResponse, Method};
 use crate::config::{opt_text, token};
 use crate::ssrf::HttpPolicy;
@@ -65,6 +67,30 @@ impl Spec for Pushover {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["device", "sound"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "pushover",
+            "Pushover",
+            Some("https://pushover.net/api"),
+            vec![
+                FieldSpec::secret("app_token")
+                    .required()
+                    .length(20, 40)
+                    .pattern("^[A-Za-z0-9]{20,40}$"),
+                FieldSpec::secret("user_key")
+                    .required()
+                    .length(20, 40)
+                    .pattern("^[A-Za-z0-9]{20,40}$"),
+                FieldSpec::plain("device")
+                    .max_length(100)
+                    .pattern("^[A-Za-z0-9_-]{1,100}$"),
+                FieldSpec::plain("sound")
+                    .max_length(100)
+                    .pattern("^[a-z_]{1,100}$"),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {

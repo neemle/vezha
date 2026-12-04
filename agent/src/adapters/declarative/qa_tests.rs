@@ -2049,8 +2049,8 @@ fn qa_a_canary_secret_reaches_no_log_error_label_or_debug_on_any_failure_path() 
     let dir = tempfile::tempdir().unwrap();
     let tok = dir.path().join("tok");
     let pw = dir.path().join("pw");
-    std::fs::write(&tok, format!("{CANARY}-token\n")).unwrap();
-    std::fs::write(&pw, format!("{CANARY}-password\n")).unwrap();
+    write_secret(&tok, format!("{CANARY}-token\n").as_bytes());
+    write_secret(&pw, format!("{CANARY}-password\n").as_bytes());
     // slashes: the paths go into TOML basic strings, where a Windows `\U...` is an escape
     let (tok, pw) = (
         tok.to_string_lossy().replace('\\', "/"),

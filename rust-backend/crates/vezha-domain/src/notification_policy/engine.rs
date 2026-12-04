@@ -4,15 +4,15 @@
 //! chain that is due and not held back is sent, every group that is due is flushed) and answers the decisions and the
 //! new state. It reads nothing but its arguments: the same four values always give the same answer, and an event that
 //! changes nothing (a breach already known, a second tick at the same time) answers no decision and the state it got.
-use super::dispatch::{Ctx, advance_all};
+use super::dispatch::{Ctx, advance_all, send_clear_notices};
 use super::flap::record_transition;
 use super::legacy;
 use super::routing::{ClearMode, select_routes};
 use super::silence::coverage;
-use super::state::{Ack, AlertState, Chain, Mode, PolicySet, PolicyState};
+use super::state::{Ack, AlertState, Chain, HeldClear, Mode, Notified, PolicySet, PolicyState};
 use super::types::{
-    AckSource, Alert, AlertKey, Decision, Event, Notice, NoticeKind, Outcome, Recorded, Secs,
-    Severity, SuppressReason, Suppressed, Target,
+    AckSource, Alert, AlertKey, Decision, Event, NoticeKind, Outcome, Recorded, Secs, Severity,
+    SuppressReason, Suppressed, Target,
 };
 use super::wake::next_wakeup;
 use std::collections::BTreeSet;
@@ -128,6 +128,19 @@ fn on_breach(ctx: &mut Ctx<'_>, alert: &Alert) {
 }
 
 fn open_alert(ctx: &mut Ctx<'_>, alert: &Alert) {
+    if ctx
+        .state
+        .held_clears
+        .remove(&alert.key.dedupe_key())
+        .is_some()
+    {
+        suppress(
+            ctx,
+            &alert.key,
+            NoticeKind::Clear,
+            SuppressReason::Superseded,
+        );
+    }
     note_transition(ctx, &alert.key);
     let mut opened = AlertState::new(alert, ctx.now);
     opened.chains = build_chains(ctx.policy, &opened, ctx.now);
@@ -242,28 +255,46 @@ fn on_clear(ctx: &mut Ctx<'_>, key: &AlertKey) {
         };
         suppress(ctx, key, NoticeKind::Clear, reason);
     } else if let Some(held) = coverage(&ctx.policy.silences, key, &cleared.labels, ctx.now) {
-        suppress(
-            ctx,
-            key,
-            NoticeKind::Clear,
-            SuppressReason::Silenced(held.silence),
-        );
+        hold_clear(ctx, &cleared, targets, held.silence);
     } else {
-        send_clear(ctx, &cleared, targets);
+        send_clear_notices(
+            ctx,
+            &cleared.key,
+            cleared.severity,
+            cleared.opened_at,
+            &targets,
+        );
     }
     record(ctx, key, Recorded::Resolved);
 }
 
-fn send_clear(ctx: &mut Ctx<'_>, cleared: &AlertState, targets: Vec<(Uuid, Target)>) {
-    for (route, target) in targets {
-        ctx.out.push(Decision::Send(Notice {
-            kind: NoticeKind::Clear,
-            keys: vec![cleared.key.clone()],
+/// A clear inside a silence is held, not dropped: one suppression says why now, the notices go out when the silence
+/// lets go (`dispatch::flush_held_clears`).
+fn hold_clear(
+    ctx: &mut Ctx<'_>,
+    cleared: &AlertState,
+    targets: Vec<(Uuid, Target)>,
+    silence: Uuid,
+) {
+    suppress(
+        ctx,
+        &cleared.key,
+        NoticeKind::Clear,
+        SuppressReason::Silenced(silence),
+    );
+    let targets = targets
+        .into_iter()
+        .map(|(route, target)| Notified { route, target })
+        .collect();
+    ctx.state.held_clears.insert(
+        cleared.key.dedupe_key(),
+        HeldClear {
+            key: cleared.key.clone(),
+            labels: cleared.labels.clone(),
             severity: cleared.severity,
-            target,
-            route: Some(route),
-            step: 0,
             opened_at: cleared.opened_at,
-        }));
-    }
+            held_at: ctx.now,
+            targets,
+        },
+    );
 }

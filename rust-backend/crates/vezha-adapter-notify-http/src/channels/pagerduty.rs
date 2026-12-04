@@ -13,9 +13,11 @@
 //! The EU service region is not offered: its endpoint is not in the page this was written from (see TESTING.md).
 
 use serde_json::{Map, Value, json};
-use vezha_application::{ChannelConfig, ChannelError, Delivery, NotificationMessage, Severity};
+use vezha_application::{
+    ChannelConfig, ChannelError, Delivery, FieldSpec, KindSpec, NotificationMessage, Severity,
+};
 
-use super::{Ctx, Spec, endpoint, json_str, post_json};
+use super::{Ctx, Spec, endpoint, json_str, kind_spec, post_json};
 use crate::client::{HttpRequest, HttpResponse};
 use crate::config::{is_alnum, opt_text, token};
 use crate::ssrf::HttpPolicy;
@@ -57,6 +59,26 @@ impl Spec for PagerDuty {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["source"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        KindSpec {
+            raises_incident: true,
+            ..kind_spec(
+                "pagerduty",
+                "PagerDuty",
+                Some("https://docs.pagerduty.com/developer/send-alert-event"),
+                vec![
+                    FieldSpec::secret("routing_key")
+                        .required()
+                        .length(32, 32)
+                        .pattern("^[A-Za-z0-9]{32}$"),
+                    FieldSpec::plain("source")
+                        .max_length(255)
+                        .default_value("vezha"),
+                ],
+            )
+        }
     }
 
     fn validate(&self, config: &ChannelConfig, _policy: &HttpPolicy) -> Result<(), ChannelError> {

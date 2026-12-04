@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::agent_directory::{AgentDirectory, TelemetryViewers};
 use crate::cache::CacheStore;
 use crate::clock::Clock;
 use crate::cluster_access::ClusterAccess;
@@ -35,6 +36,11 @@ pub struct Ports {
     pub mailer: Arc<dyn Mailer>,
     /// The way to the agents (the hub, the relay).
     pub agents: Arc<dyn AgentGateway>,
+    /// What the handlers read of the agents connected to this node: their count, the latest telemetry sample, the address policy of
+    /// their streams (the hub; VEZHA-36 O6).
+    pub agent_directory: Arc<dyn AgentDirectory>,
+    /// The viewers of the on-demand collectors of the live-telemetry stream (the hub; VEZHA-36 O6).
+    pub telemetry_viewers: Arc<dyn TelemetryViewers>,
     /// The process favourites (Postgres): the first persistence port (VEZHA-35 PG1).
     pub favorites: Arc<dyn ProcessFavorites>,
     /// The clusters, as far as the moved routes read them (Postgres, VEZHA-35 PG2a): the owner of a cluster.
@@ -46,10 +52,12 @@ pub struct Ports {
 
 impl Ports {
     /// Ports with the real clock (the composition root's) and every other port NOT WIRED: each call fails with
-    /// [`crate::NotWired`] naming the port and the operation (see `unwired.rs` for the two infallible answers). This is the
-    /// value `AppState` carries while no slice has replaced a port; a slice replaces ITS field after construction
-    /// (`Ports { bus: adapter, ..Ports::unwired(clock) }`). There is deliberately no constructor that fills the ports with
-    /// the in-memory doubles in a build without the `test-support` feature.
+    /// [`crate::NotWired`] naming the port and the operation (see `unwired.rs` for the infallible ones: the fail-closed answers of
+    /// the token verifier and the gateway reads, and the LOUD panic of the agent directory ports). This is the placeholder of a
+    /// test or of a slice that has not wired its port yet (`Ports { bus: adapter, ..Ports::unwired(clock) }`); the production
+    /// composition (`business_ports`) does NOT build on it: it names every field, so a port added later and forgotten there does
+    /// not compile (VEZHA-36 O6b, F-2). There is deliberately no constructor that fills the ports with the in-memory doubles in a
+    /// build without the `test-support` feature.
     pub fn unwired(clock: Arc<dyn Clock>) -> Ports {
         let unwired = Arc::new(Unwired);
         Ports {
@@ -60,6 +68,8 @@ impl Ports {
             token_verifier: unwired.clone(),
             mailer: unwired.clone(),
             agents: unwired.clone(),
+            agent_directory: unwired.clone(),
+            telemetry_viewers: unwired.clone(),
             favorites: unwired.clone(),
             clusters: unwired.clone(),
             cluster_access: unwired,

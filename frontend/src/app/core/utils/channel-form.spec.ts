@@ -1,5 +1,6 @@
-import { CHANNEL_KINDS, ChannelKindSpec, channelKind } from '../models/channel-kind-catalog';
-import { ClusterChannel, REDACTED_SECRET } from '../models/notification-channel.model';
+import { ChannelKindSpec } from '../models/channel-kind-catalog';
+import { ClusterChannel } from '../models/notification-channel.model';
+import { REDACTED_SECRET, TEST_CATALOG, apiChannel as fixtureChannel, catalogKind } from '../../features/notification-channels/testing/channel-fixtures.testing';
 import {
   ChannelFormValues,
   buildConfig,
@@ -11,6 +12,9 @@ import {
   mustRetype,
   validateForm,
 } from './channel-form';
+
+/** The limits the form reads from the catalog (the recorded answer of the server). */
+const LIMITS = TEST_CATALOG.limits;
 
 /**
  * VEZHA-208 S7c: the pure rules of the channel form.
@@ -152,12 +156,12 @@ function serverUpdate(
 // ---------------------------------------------------------------------------------------------
 
 function formFor(kind: ChannelKindSpec, existing: ClusterChannel | null): ChannelFormValues {
-  return initialFormValues(kind, existing);
+  return initialFormValues(kind, existing, LIMITS);
 }
 
 describe('initialFormValues', () => {
-  const slack = channelKind('slack')!;
-  const ntfy = channelKind('ntfy')!;
+  const slack = catalogKind('slack')!;
+  const ntfy = catalogKind('ntfy')!;
 
   it('starts a new channel with the server defaults and no secret', () => {
     const form = formFor(ntfy, null);
@@ -175,7 +179,7 @@ describe('initialFormValues', () => {
   it('does not fill a default into a field (an absent field is what keeps the server\'s default)', () => {
     const form = formFor(ntfy, null);
     expect(form.values['server']).toBe('');
-    expect(channelKind('opsgenie') && formFor(channelKind('opsgenie')!, null).values['region']).toBe('');
+    expect(catalogKind('opsgenie') && formFor(catalogKind('opsgenie')!, null).values['region']).toBe('');
   });
 
   it('shows the stored plain fields, and marks a secret that is set as "kept" with NO text', () => {
@@ -206,7 +210,7 @@ describe('initialFormValues', () => {
 });
 
 describe('buildConfig', () => {
-  const webhook = channelKind('webhook')!;
+  const webhook = catalogKind('webhook')!;
 
   it('create: sends the plain fields with a value and the secrets that were typed, nothing else', () => {
     const form = formFor(webhook, null);
@@ -255,7 +259,7 @@ describe('buildConfig', () => {
 });
 
 describe('buildCreateDto and buildUpdateDto', () => {
-  const slack = channelKind('slack')!;
+  const slack = catalogKind('slack')!;
 
   it('create: kind, config, enabled, minSeverity, retry; the name only when it is not blank', () => {
     const form = formFor(slack, null);
@@ -264,7 +268,7 @@ describe('buildCreateDto and buildUpdateDto', () => {
     form.enabled = false;
     form.maxAttempts = 3;
     form.backoffSeconds = 90;
-    expect(buildCreateDto(slack, form)).toEqual({
+    expect(buildCreateDto(slack, form, LIMITS)).toEqual({
       kind: 'slack',
       config: { url: sample(slack, 'url') },
       enabled: false,
@@ -272,28 +276,28 @@ describe('buildCreateDto and buildUpdateDto', () => {
       retry: { maxAttempts: 3, backoffSeconds: 90 },
     });
     form.displayName = '  ops  ';
-    expect(buildCreateDto(slack, form).displayName).toBe('ops');
+    expect(buildCreateDto(slack, form, LIMITS).displayName).toBe('ops');
   });
 
   it('update: expectedVersion is the version that was read; a blank name clears it (null)', () => {
     const channel = apiChannel(slack, storedConfig(slack));
     const form = formFor(slack, channel);
     form.displayName = '   ';
-    const dto = buildUpdateDto(slack, channel, form);
+    const dto = buildUpdateDto(slack, channel, form, LIMITS);
     expect(dto.expectedVersion).toBe(4);
     expect(dto.displayName).toBeNull();
     expect(dto.config).toEqual({});
     form.displayName = 'new';
-    expect(buildUpdateDto(slack, channel, form).displayName).toBe('new');
+    expect(buildUpdateDto(slack, channel, form, LIMITS).displayName).toBe('new');
   });
 });
 
 describe('validateForm', () => {
-  const webhook = channelKind('webhook')!;
-  const pushbullet = channelKind('pushbullet')!;
+  const webhook = catalogKind('webhook')!;
+  const pushbullet = catalogKind('pushbullet')!;
 
   it('requires the required fields on create, and only those', () => {
-    const issues = validateForm(webhook, null, formFor(webhook, null));
+    const issues = validateForm(webhook, null, formFor(webhook, null), LIMITS);
     expect(Object.keys(issues.fields)).toEqual(['url']);
     expect(issues.blocking).toBe(true);
   });
@@ -301,37 +305,37 @@ describe('validateForm', () => {
   it('accepts a complete form', () => {
     const form = formFor(webhook, null);
     form.values['url'] = sample(webhook, 'url');
-    expect(validateForm(webhook, null, form).blocking).toBe(false);
+    expect(validateForm(webhook, null, form, LIMITS).blocking).toBe(false);
   });
 
   it('a kept secret needs nothing; a replaced one is checked; replacing with nothing is refused', () => {
     const channel = apiChannel(webhook, storedConfig(webhook));
     const form = formFor(webhook, channel);
-    expect(validateForm(webhook, channel, form).blocking).toBe(false);
+    expect(validateForm(webhook, channel, form, LIMITS).blocking).toBe(false);
     form.secretModes['secret'] = 'replace';
     form.values['secret'] = 'short';
-    expect(validateForm(webhook, channel, form).fields['secret']?.key).toBe('channels.rule.tooShort');
+    expect(validateForm(webhook, channel, form, LIMITS).fields['secret']?.key).toBe('channels.rule.tooShort');
     form.values['secret'] = '';
-    expect(validateForm(webhook, channel, form).fields['secret']?.key).toBe('channels.error.enterOrCancel');
+    expect(validateForm(webhook, channel, form, LIMITS).fields['secret']?.key).toBe('channels.error.enterOrCancel');
   });
 
   it('a required secret cannot be cleared', () => {
-    const slack = channelKind('slack')!;
+    const slack = catalogKind('slack')!;
     const channel = apiChannel(slack, storedConfig(slack));
     const form = formFor(slack, channel);
     form.secretModes['url'] = 'cleared';
-    expect(validateForm(slack, channel, form).fields['url']?.key).toBe('channels.error.required');
+    expect(validateForm(slack, channel, form, LIMITS).fields['url']?.key).toBe('channels.error.required');
   });
 
   it('checks the display name length (100) and control characters', () => {
     const form = formFor(webhook, null);
     form.values['url'] = sample(webhook, 'url');
     form.displayName = 'n'.repeat(101);
-    expect(validateForm(webhook, null, form).displayName?.key).toBe('channels.rule.tooLong');
+    expect(validateForm(webhook, null, form, LIMITS).displayName?.key).toBe('channels.rule.tooLong');
     form.displayName = 'n'.repeat(100);
-    expect(validateForm(webhook, null, form).displayName).toBeNull();
+    expect(validateForm(webhook, null, form, LIMITS).displayName).toBeNull();
     form.displayName = 'a\nb';
-    expect(validateForm(webhook, null, form).displayName?.key).toBe('channels.error.controlChars');
+    expect(validateForm(webhook, null, form, LIMITS).displayName?.key).toBe('channels.error.controlChars');
   });
 
   it('checks the retry bounds 1..10 and 1..3600 and refuses an empty or fractional box', () => {
@@ -339,12 +343,12 @@ describe('validateForm', () => {
     form.values['url'] = sample(webhook, 'url');
     for (const [attempts, ok] of [[0, false], [1, true], [10, true], [11, false], [2.5, false], [null, false]] as const) {
       form.maxAttempts = attempts;
-      expect(validateForm(webhook, null, form).maxAttempts === null, `attempts ${attempts}`).toBe(ok);
+      expect(validateForm(webhook, null, form, LIMITS).maxAttempts === null, `attempts ${attempts}`).toBe(ok);
     }
     form.maxAttempts = 5;
     for (const [seconds, ok] of [[0, false], [1, true], [3600, true], [3601, false], [null, false]] as const) {
       form.backoffSeconds = seconds;
-      expect(validateForm(webhook, null, form).backoffSeconds === null, `backoff ${seconds}`).toBe(ok);
+      expect(validateForm(webhook, null, form, LIMITS).backoffSeconds === null, `backoff ${seconds}`).toBe(ok);
     }
   });
 
@@ -352,12 +356,12 @@ describe('validateForm', () => {
     const form = formFor(pushbullet, null);
     form.values['access_token'] = 'tok-12345678';
     form.values['device_iden'] = 'abc';
-    expect(validateForm(pushbullet, null, form).atMostOne).toBeNull();
+    expect(validateForm(pushbullet, null, form, LIMITS).atMostOne).toBeNull();
     form.values['email'] = 'a@example.org';
-    expect(validateForm(pushbullet, null, form).atMostOne).not.toBeNull();
-    expect(validateForm(pushbullet, null, form).blocking).toBe(true);
+    expect(validateForm(pushbullet, null, form, LIMITS).atMostOne).not.toBeNull();
+    expect(validateForm(pushbullet, null, form, LIMITS).blocking).toBe(true);
     form.values['email'] = '   ';
-    expect(validateForm(pushbullet, null, form).atMostOne).toBeNull();
+    expect(validateForm(pushbullet, null, form, LIMITS).atMostOne).toBeNull();
   });
 });
 
@@ -424,7 +428,7 @@ describe('the destination rule (the form against the server\'s update rule)', ()
     },
   ];
 
-  for (const kind of CHANNEL_KINDS) {
+  for (const kind of TEST_CATALOG.kinds) {
     describe(kind.kind, () => {
       for (const edit of edits) {
         it(`${edit.label}: the form blocks exactly when the server refuses`, () => {
@@ -433,7 +437,7 @@ describe('the destination rule (the form against the server\'s update rule)', ()
           const form = formFor(kind, channel);
           edit.apply(kind, form);
           // keep the sample valid for the client's own rules: a plain "2" suffix may break a pattern
-          const issues = validateForm(kind, channel, form);
+          const issues = validateForm(kind, channel, form, LIMITS);
           const ownRuleIssues = Object.keys(issues.fields).filter(
             (n) => issues.fields[n].key !== 'channels.error.retype',
           );
@@ -462,7 +466,7 @@ describe('the destination rule (the form against the server\'s update rule)', ()
           form.secretModes[field.name] = 'replace';
           form.values[field.name] = sample(kind, field.name);
         }
-        const issues = validateForm(kind, channel, form);
+        const issues = validateForm(kind, channel, form, LIMITS);
         expect(issues.retype).toEqual([]);
         const server = serverUpdate(stored, buildConfig(kind, form, false), kind.fields.filter((f) => f.secret).map((f) => f.name));
         expect(server.ok).toBe(true);
@@ -472,7 +476,7 @@ describe('the destination rule (the form against the server\'s update rule)', ()
   }
 
   it('mirrors the server\'s sharp edge: a default written out explicitly IS a destination change (ntfy)', () => {
-    const ntfy = channelKind('ntfy')!;
+    const ntfy = catalogKind('ntfy')!;
     const stored = { topic: 'alerts', token: 'tok-12345678' }; // the server stored no `server` (default)
     const channel = apiChannel(ntfy, stored);
     const form = formFor(ntfy, channel);
@@ -486,7 +490,7 @@ describe('the destination rule (the form against the server\'s update rule)', ()
   });
 
   it('creating a channel is never a destination change', () => {
-    for (const kind of CHANNEL_KINDS) {
+    for (const kind of TEST_CATALOG.kinds) {
       const form = formFor(kind, null);
       for (const f of kind.fields) form.values[f.name] = sample(kind, f.name);
       expect(destinationChanged(kind, null, form)).toBe(false);
@@ -495,7 +499,7 @@ describe('the destination rule (the form against the server\'s update rule)', ()
   });
 
   it('the server port refuses what the rule says (the port itself is checked, not trusted)', () => {
-    const matrix = channelKind('matrix')!;
+    const matrix = catalogKind('matrix')!;
     const stored = storedConfig(matrix);
     // changing the homeserver while access_token is kept
     expect(serverUpdate(stored, { homeserver: 'https://x.example.org', room_id: stored['room_id'] }, ['access_token']).ok).toBe(false);
@@ -505,5 +509,51 @@ describe('the destination rule (the form against the server\'s update rule)', ()
     ).toBe(true);
     // the room changing is not an address
     expect(serverUpdate(stored, { homeserver: stored['homeserver'], room_id: '!new:example.org' }, ['access_token']).ok).toBe(true);
+  });
+});
+
+describe('the limits come from the catalog (S7c-2), not from the page', () => {
+  const other = { ...LIMITS, nameMaxLength: 5, maxAttempts: { min: 2, max: 4, default: 3 }, backoffSeconds: { min: 10, max: 20, default: 15 }, defaultMinSeverity: 'critical' as const };
+  const slack = catalogKind('slack')!;
+
+  it('starts a new channel with the severity and the retry defaults the server says', () => {
+    const form = initialFormValues(slack, null, other);
+    expect(form.minSeverity).toBe('critical');
+    expect(form.maxAttempts).toBe(3);
+    expect(form.backoffSeconds).toBe(15);
+  });
+
+  it('keeps the values of an existing channel over the defaults', () => {
+    const form = initialFormValues(slack, fixtureChannel('slack', { minSeverity: 'warning', retry: { maxAttempts: 4, backoffSeconds: 20 } }), other);
+    expect(form.minSeverity).toBe('warning');
+    expect([form.maxAttempts, form.backoffSeconds]).toEqual([4, 20]);
+  });
+
+  it('checks the name length and the retry bounds against them', () => {
+    const form = initialFormValues(slack, null, other);
+    form.values['url'] = 'https://hooks.slack.com/services/T/B/x';
+    expect(validateForm(slack, null, form, other).blocking).toBe(false);
+    form.displayName = 'abcdef';
+    expect(validateForm(slack, null, form, other).displayName).toEqual({ key: 'channels.rule.tooLong', params: { max: 5 } });
+    expect(validateForm(slack, null, form, LIMITS).displayName).toBeNull(); // the recorded catalog allows 100
+    form.displayName = '';
+    form.maxAttempts = 5;
+    expect(validateForm(slack, null, form, other).maxAttempts).toEqual({ key: 'channels.rule.range', params: { min: 2, max: 4 } });
+    form.maxAttempts = 1;
+    expect(validateForm(slack, null, form, other).maxAttempts).not.toBeNull();
+    form.maxAttempts = 4;
+    form.backoffSeconds = 9;
+    expect(validateForm(slack, null, form, other).backoffSeconds).toEqual({ key: 'channels.rule.range', params: { min: 10, max: 20 } });
+    form.backoffSeconds = 20;
+    expect(validateForm(slack, null, form, other).blocking).toBe(false);
+  });
+
+  it('fills an empty retry field of a request with the server default, not a number of the page', () => {
+    const form = initialFormValues(slack, null, other);
+    form.values['url'] = 'https://hooks.slack.com/services/T/B/x';
+    form.maxAttempts = null;
+    form.backoffSeconds = null;
+    expect(buildCreateDto(slack, form, other).retry).toEqual({ maxAttempts: 3, backoffSeconds: 15 });
+    expect(buildUpdateDto(slack, fixtureChannel('slack'), form, other).retry).toEqual({ maxAttempts: 3, backoffSeconds: 15 });
   });
 });

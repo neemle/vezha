@@ -8,9 +8,11 @@
 //! (markdown clients fetch images, which leaks information).
 
 use serde_json::json;
-use vezha_application::{ChannelConfig, ChannelError, NotificationMessage, Severity};
+use vezha_application::{
+    ChannelConfig, ChannelError, FieldInput, FieldSpec, KindSpec, NotificationMessage, Severity,
+};
 
-use super::{Ctx, Spec, join_path, post_json};
+use super::{Ctx, Spec, URL_MAX, join_path, kind_spec, post_json};
 use crate::client::HttpRequest;
 use crate::config::{plain_url, token};
 use crate::ssrf::HttpPolicy;
@@ -29,6 +31,26 @@ impl Spec for Gotify {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["server"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "gotify",
+            "Gotify",
+            Some("https://gotify.net/docs/pushmsg"),
+            vec![
+                FieldSpec::plain("server")
+                    .required()
+                    .input(FieldInput::Url)
+                    .https_address(URL_MAX)
+                    .no_query_fragment()
+                    .placeholder("https://gotify.example.org"),
+                FieldSpec::secret("app_token")
+                    .required()
+                    .length(8, 128)
+                    .visible_ascii(),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

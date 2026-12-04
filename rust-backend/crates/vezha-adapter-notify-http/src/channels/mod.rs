@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use reqwest::Url;
 use serde_json::Value;
 use vezha_application::{
-    ChannelConfig, ChannelError, Clock, Delivery, NotificationChannel, NotificationMessage,
-    SendLimits,
+    ChannelConfig, ChannelError, Clock, Delivery, FieldSpec, KindSpec, NotificationChannel,
+    NotificationMessage, SendLimits,
 };
 use vezha_domain::datetime::unix_secs;
 
@@ -49,6 +49,10 @@ pub(crate) trait Spec: Send + Sync + 'static {
     /// The names of the config fields that are NOT secret (see `NotificationChannel::plain_fields`): with the secret ones, the only names a
     /// config of this kind may carry.
     fn plain_fields(&self) -> &'static [&'static str];
+    /// How the kind describes itself to a form (the channel catalog, VEZHA-208 S7d-1): the label, the documentation page its file cites,
+    /// and every field of [`Spec::secret_fields`] and [`Spec::plain_fields`] with the rules of its value that are data. The tests prove
+    /// the names equal the two lists and every rule against `validate`.
+    fn describe(&self) -> KindSpec;
     /// Pure. `Blocked` for an address the policy refuses at once, `InvalidConfig` for anything else.
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError>;
     /// Pure: the ONE request that delivers `message` (the config is validated before this is called).
@@ -93,6 +97,10 @@ impl<S: Spec> NotificationChannel for HttpChannel<S> {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         self.spec.plain_fields()
+    }
+
+    fn spec(&self) -> KindSpec {
+        self.spec.describe()
     }
 
     fn validate_config(&self, config: &ChannelConfig) -> Result<(), ChannelError> {
@@ -230,6 +238,26 @@ pub fn all_channels_at(
 }
 
 // ---- shared helpers of the channel files ----
+
+/// The longest URL a config field takes (`MAX_URL_CHARS` of `config`).
+pub(crate) const URL_MAX: u32 = 2048;
+
+/// A kind's description: no incident, no group rule (a file that has either sets it with struct update).
+pub(crate) fn kind_spec(
+    kind: &'static str,
+    label: &'static str,
+    docs_url: Option<&'static str>,
+    fields: Vec<FieldSpec>,
+) -> KindSpec {
+    KindSpec {
+        kind,
+        label,
+        docs_url,
+        raises_incident: false,
+        fields,
+        at_most_one_of: Vec::new(),
+    }
+}
 
 /// A POST of `body` as JSON.
 pub(crate) fn post_json(

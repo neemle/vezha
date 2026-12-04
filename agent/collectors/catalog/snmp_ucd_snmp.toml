@@ -1,0 +1,171 @@
+# Built-in catalog definition (VEZHA-208 S4b): load, memory, disks and CPU of a host that runs net-snmp,
+# from the UCD-SNMP-MIB.
+#
+# Source (public documentation): the UCD-SNMP-MIB module of the net-snmp project and its documentation
+# of the agent's extensions:
+#   https://github.com/net-snmp/net-snmp/blob/master/mibs/UCD-SNMP-MIB.txt
+#   https://net-snmp.sourceforge.io/docs/mibs/ucdavis.html
+#   ucdavis 1.3.6.1.4.1.2021
+#   laTable 1.3.6.1.4.1.2021.10 (laEntry .10.1: laNames 2, laLoad 3 (a DisplayString such as "0.15"), laLoadInt 5)
+#   memory 1.3.6.1.4.1.2021.4 (kilobytes, scalars with instance .0): memTotalSwap 3, memAvailSwap 4,
+#     memTotalReal 5, memAvailReal 6, memBuffer 14, memCached 15
+#   dskTable 1.3.6.1.4.1.2021.9 (dskEntry .9.1: dskPath 2, dskTotal 6, dskAvail 7, dskUsed 8, dskPercent 9,
+#     dskPercentNode 10); the rows exist for the `disk` lines of snmpd.conf
+#   systemStats 1.3.6.1.4.1.2021.11: ssCpuRawUser 50, ssCpuRawNice 51, ssCpuRawSystem 52, ssCpuRawIdle 53,
+#     ssCpuRawWait 54 (Counter32, in clock ticks), ssRawInterrupts 59, ssRawContexts 60
+# The raw CPU counters are read as rates (ticks per second, about 100 per CPU per second on Linux); a
+# percentage needs the sum of the five, which the engine does not compute: a dashboard divides.
+#
+# DATA ONLY: the device's address and the community string are the operator's [collectors.<id>] table
+# (`definition = "snmp_ucd_snmp"`, `target = ".."`, `snmp = { community_file = ".." }`), never this file.
+
+schema = 1
+id = "snmp_ucd_snmp"
+name = "Host load, memory, disks and CPU (SNMP, UCD-SNMP-MIB)"
+category = "system"
+interval_secs = 30
+timeout_secs = 10
+series_budget = 200
+
+[source]
+kind = "snmp"
+max_repetitions = 10
+max_varbinds = 600
+max_rows = 32
+
+[source.tables.load]
+index_label = "la"
+name_oid = "1.3.6.1.4.1.2021.10.1.2"
+name_label = "window"
+
+[source.tables.disks]
+index_label = "disk"
+name_oid = "1.3.6.1.4.1.2021.9.1.2"
+name_label = "path"
+
+[metrics.load]
+unit = "load"
+expr = "col load 1.3.6.1.4.1.2021.10.1.3 text"
+description = "laLoad: the load average, one series per window (Load-1, Load-5, Load-15)."
+
+[metrics.mem_total_bytes]
+unit = "bytes"
+expr = "get 1.3.6.1.4.1.2021.4.5.0 scale 1024"
+description = "memTotalReal: the physical memory."
+
+[metrics.mem_available_bytes]
+unit = "bytes"
+expr = "get 1.3.6.1.4.1.2021.4.6.0 scale 1024"
+description = "memAvailReal: the physical memory that is free."
+
+[metrics.mem_buffer_bytes]
+unit = "bytes"
+expr = "get 1.3.6.1.4.1.2021.4.14.0 scale 1024"
+description = "memBuffer: memory in buffers."
+
+[metrics.mem_cached_bytes]
+unit = "bytes"
+expr = "get 1.3.6.1.4.1.2021.4.15.0 scale 1024"
+description = "memCached: memory in the page cache."
+
+[metrics.swap_total_bytes]
+unit = "bytes"
+expr = "get 1.3.6.1.4.1.2021.4.3.0 scale 1024"
+description = "memTotalSwap: the swap space."
+
+[metrics.swap_available_bytes]
+unit = "bytes"
+expr = "get 1.3.6.1.4.1.2021.4.4.0 scale 1024"
+description = "memAvailSwap: the swap space that is free."
+
+[metrics.disk_total_bytes]
+unit = "bytes"
+expr = "col disks 1.3.6.1.4.1.2021.9.1.6 scale 1024"
+description = "dskTotal: the size of the disk, one series per `disk` line of snmpd.conf."
+
+[metrics.disk_used_bytes]
+unit = "bytes"
+expr = "col disks 1.3.6.1.4.1.2021.9.1.8 scale 1024"
+description = "dskUsed: the space used."
+
+[metrics.disk_used_percent]
+unit = "%"
+expr = "col disks 1.3.6.1.4.1.2021.9.1.9"
+description = "dskPercent: the percentage of the space in use."
+
+[metrics.disk_inodes_used_percent]
+unit = "%"
+expr = "col disks 1.3.6.1.4.1.2021.9.1.10"
+description = "dskPercentNode: the percentage of inodes in use."
+
+[metrics.cpu_user_ticks_per_s]
+unit = "ticks/s"
+kind = "rate"
+expr = "get 1.3.6.1.4.1.2021.11.50.0"
+description = "ssCpuRawUser: clock ticks spent in user mode, per second (all CPUs)."
+
+[metrics.cpu_nice_ticks_per_s]
+unit = "ticks/s"
+kind = "rate"
+expr = "get 1.3.6.1.4.1.2021.11.51.0"
+description = "ssCpuRawNice: clock ticks spent in nice user mode, per second."
+
+[metrics.cpu_system_ticks_per_s]
+unit = "ticks/s"
+kind = "rate"
+expr = "get 1.3.6.1.4.1.2021.11.52.0"
+description = "ssCpuRawSystem: clock ticks spent in the kernel, per second."
+
+[metrics.cpu_idle_ticks_per_s]
+unit = "ticks/s"
+kind = "rate"
+expr = "get 1.3.6.1.4.1.2021.11.53.0"
+description = "ssCpuRawIdle: clock ticks spent idle, per second."
+
+[metrics.cpu_wait_ticks_per_s]
+unit = "ticks/s"
+kind = "rate"
+expr = "get 1.3.6.1.4.1.2021.11.54.0"
+description = "ssCpuRawWait: clock ticks spent waiting for I/O, per second."
+
+[metrics.interrupts_per_s]
+unit = "interrupts/s"
+kind = "rate"
+expr = "get 1.3.6.1.4.1.2021.11.59.0"
+description = "ssRawInterrupts: interrupts, per second."
+
+[metrics.context_switches_per_s]
+unit = "switches/s"
+kind = "rate"
+expr = "get 1.3.6.1.4.1.2021.11.60.0"
+description = "ssRawContexts: context switches, per second."
+
+[[hints.charts]]
+id = "load"
+title = "Load average"
+metrics = ["load"]
+unit = "load"
+
+[[hints.charts]]
+id = "disk_use"
+title = "Disk use"
+metrics = ["disk_used_percent", "disk_inodes_used_percent"]
+unit = "%"
+
+[[hints.alerts]]
+id = "disk_nearly_full"
+metric = "disk_used_percent"
+op = "gt"
+threshold = 90.0
+for_secs = 600
+severity = "warning"
+summary = "A disk that snmpd watches is over 90% full."
+
+[[hints.alerts]]
+id = "inodes_nearly_used"
+metric = "disk_inodes_used_percent"
+op = "gt"
+threshold = 90.0
+for_secs = 600
+severity = "warning"
+summary = "A disk that snmpd watches has used 90% of its inodes."

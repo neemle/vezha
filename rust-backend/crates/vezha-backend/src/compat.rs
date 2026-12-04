@@ -96,6 +96,7 @@ pub(crate) use crate::http::metrics_routes::*;
 pub(crate) use crate::http::middleware::*;
 
 #[allow(unused_imports)]
+pub(crate) use crate::http::notification_channel_kinds::*;
 pub(crate) use crate::http::notification_channels::*;
 
 #[allow(unused_imports)]

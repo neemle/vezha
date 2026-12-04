@@ -104,9 +104,10 @@ pub(crate) async fn admin_gate(
     cluster_id: Uuid,
     need: Need,
 ) -> Result<(), ApiError> {
-    let db = state.business_db.get().await?;
     let resource = GateResource::Cluster(cluster_id);
     let admin_rank = cluster_role_rank("Admin");
+    // the central resolver first, on the directory pool: no connection of the in-tree pool is held while it waits (VEZHA-35 PG2c-2,
+    // PG2c-1b QA F-1); the connection of the explicit-role reads is taken after it
     let rank = get_caller_cluster_role_db(state, cluster_id, auth).await?;
     if rank.unwrap_or(u8::MAX) > admin_rank {
         return Err(refuse_role(
@@ -121,6 +122,7 @@ pub(crate) async fn admin_gate(
     if need == Need::Manage {
         return Ok(());
     }
+    let db = state.business_db.get().await?;
     // creating access: the EXPLICIT role (decision Q3), not the rank the ladder derives
     let explicit = repo::explicit_role(&*db, cluster_id, auth.user_id)
         .await

@@ -1,6 +1,7 @@
 // VEZHA-37: live telemetry, services and containers (slice H9).
 
 use crate::*;
+use vezha_application::{AgentDirectory, OnDemandFeature, TelemetryViewers};
 use vezha_domain::access::cluster_role_rank;
 
 // ───── Live telemetry, services, containers, terminal, VNC, docker-exec ─────
@@ -217,7 +218,9 @@ pub(crate) async fn stream_live_telemetry(
     // registered; it rides in the response stream and is released when the stream is dropped.
     let stream_permit = state.abuse.acquire_stream(auth.user_id)?;
     let full_command_lines = Arc::new(AtomicBool::new(sees_full_command_lines));
-    let hub = state.agent_hub.clone();
+    // what the stream reads of the agents and the viewer presence it registers: the ports of the agent directory (VEZHA-36 O6)
+    let directory = state.ports.agent_directory.clone();
+    let viewers = state.ports.telemetry_viewers.clone();
     let cache = state.ports.cache.clone();
     let incl_proc = query.include_processes.unwrap_or(false);
     let incl_svc = query.include_services.unwrap_or(false);
@@ -237,25 +240,24 @@ pub(crate) async fn stream_live_telemetry(
     // The flags only decide whether the collector runs and which section is copied
     // into the event: who may read the stream is the membership check above, and
     // that is unchanged.
-    let mut features: Vec<&'static str> = Vec::new();
+    let mut features: Vec<OnDemandFeature> = Vec::new();
     if incl_proc {
-        features.push("processes");
+        features.push(OnDemandFeature::Processes);
     }
     if incl_svc {
-        features.push("services");
+        features.push(OnDemandFeature::Services);
     }
     if incl_ctr {
-        features.push("containers");
+        features.push(OnDemandFeature::Containers);
     }
     if incl_ws || incl_sw {
-        features.push("web_stats");
+        features.push(OnDemandFeature::WebStats);
     }
-    for &f in &features {
-        hub.increment_viewers(server_id, f).await;
-    }
-
-    let s = telemetry_event_stream(
-        hub.clone(),
+    // (the joins wait for the agents and the client can leave in the middle: `open_telemetry_stream` holds the guard BEFORE its first
+    // await, so whatever ends this future, the viewers it joined are given back; VEZHA-36 O6b, F-1)
+    let s = open_telemetry_stream(
+        directory,
+        viewers,
         cache,
         server_id,
         TelemetrySections {
@@ -267,8 +269,8 @@ pub(crate) async fn stream_live_telemetry(
         },
         full_command_lines.clone(),
         features,
-        server_id,
-    );
+    )
+    .await;
     // VEZHA-139: the stream is authorised once, here; the watchdog asks the membership
     // gate again every `WS_REAUTH_INTERVAL` (and the account status, as for the sockets).
     // When it decides the access is gone the stream simply ENDS (a plain close of the body,
@@ -309,20 +311,43 @@ where
 }
 
 /// Guard that decrements viewer counts when dropped (SSE client disconnects).
+///
+/// It exists BEFORE the first join (VEZHA-36 O6b, F-1 of the O6 QA): [`ViewerGuard::new`] holds no feature, [`ViewerGuard::join`] joins
+/// one and records it only when the join has returned (a join dropped in the middle is given back by the port itself, see
+/// [`TelemetryViewers::viewer_joined`]), and there is no await between the return of a join and its record. So at every instant the
+/// features of the guard are exactly the joins this caller holds, and whatever ends the caller (the stream dropped, the client gone
+/// while a join waits, a timeout, a panic) gives them back.
 pub(crate) struct ViewerGuard {
-    pub(crate) hub: Arc<grpc_modes::AgentHub>,
+    pub(crate) viewers: Arc<dyn TelemetryViewers>,
     pub(crate) server_id: Uuid,
-    pub(crate) features: Vec<&'static str>,
+    pub(crate) features: Vec<OnDemandFeature>,
+}
+
+impl ViewerGuard {
+    /// A guard that holds nothing yet.
+    pub(crate) fn new(viewers: Arc<dyn TelemetryViewers>, server_id: Uuid) -> Self {
+        ViewerGuard {
+            viewers,
+            server_id,
+            features: Vec::new(),
+        }
+    }
+
+    /// Joins `feature` as a viewer of the server; the guard holds it from the moment the join returns.
+    pub(crate) async fn join(&mut self, feature: OnDemandFeature) {
+        self.viewers.viewer_joined(self.server_id, feature).await;
+        self.features.push(feature);
+    }
 }
 
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
-        let hub = self.hub.clone();
+        let viewers = self.viewers.clone();
         let server_id = self.server_id;
         let features = self.features.clone();
         tokio::spawn(async move {
             for f in features {
-                hub.decrement_viewers(server_id, f).await;
+                viewers.viewer_left(server_id, f).await;
             }
         });
     }
@@ -371,49 +396,90 @@ pub(crate) async fn caller_sees_full_command_lines(
     Ok(allowed)
 }
 
-pub(crate) fn telemetry_event_stream(
-    hub: Arc<grpc_modes::AgentHub>,
+/// Joins the viewers of `features` and builds the live-telemetry stream that owns them. The ONE place that does both, so that the guard
+/// is in the future's own state before the first await: the joins wait for the agents (a push to a stuck agent waits for room), the
+/// client can leave while they do, and the future is then dropped half way: the viewers joined so far are given back by the guard, the
+/// one in flight by the port (VEZHA-36 O6b, F-1 of the O6 QA: before it the loop ran in the handler, the guard was built after it and a
+/// drop in the middle kept every count it had taken, so the on-demand collector ran on the agent until the backend restarted).
+pub(crate) async fn open_telemetry_stream(
+    directory: Arc<dyn AgentDirectory>,
+    viewers: Arc<dyn TelemetryViewers>,
     cache: crate::SharedCache,
     server_id: Uuid,
     sections: TelemetrySections,
     full_command_lines: Arc<AtomicBool>,
-    features: Vec<&'static str>,
-    _viewer_server_id: Uuid,
+    features: Vec<OnDemandFeature>,
 ) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
-    let guard = Arc::new(ViewerGuard {
-        hub: hub.clone(),
+    let mut guard = ViewerGuard::new(viewers, server_id);
+    for feature in features {
+        guard.join(feature).await;
+    }
+    telemetry_event_stream(
+        directory,
+        guard,
+        cache,
         server_id,
-        features,
-    });
+        sections,
+        full_command_lines,
+    )
+}
+
+/// The stream of events of one viewer; it owns the `guard` (the viewers it joined), which is dropped with it whatever ends it.
+pub(crate) fn telemetry_event_stream(
+    directory: Arc<dyn AgentDirectory>,
+    guard: ViewerGuard,
+    cache: crate::SharedCache,
+    server_id: Uuid,
+    sections: TelemetrySections,
+    full_command_lines: Arc<AtomicBool>,
+) -> impl futures_util::Stream<Item = Result<SseEvent, Infallible>> {
+    let guard = Arc::new(guard);
     stream::unfold(
-        (hub, cache, guard, full_command_lines),
-        move |(hub, cache, guard, full_command_lines)| async move {
+        (directory, cache, guard, full_command_lines),
+        move |(directory, cache, guard, full_command_lines)| async move {
             tokio::time::sleep(StdDuration::from_secs(1)).await;
             // read at every event: the watchdog tick may have lowered it (VEZHA-215)
             let full = full_command_lines.load(AtomicOrdering::SeqCst);
-            let event = build_sse_event(&hub, &cache, server_id, sections, full).await;
-            Some((Ok(event), (hub, cache, guard, full_command_lines)))
+            let event = build_sse_event(&*directory, &cache, server_id, sections, full).await;
+            Some((Ok(event), (directory, cache, guard, full_command_lines)))
         },
     )
 }
 
 pub(crate) async fn build_sse_event(
-    hub: &grpc_modes::AgentHub,
+    directory: &dyn AgentDirectory,
     cache: &crate::SharedCache,
     server_id: Uuid,
     sections: TelemetrySections,
     full_command_lines: bool,
 ) -> SseEvent {
-    let sample = if let Some(s) = hub.latest_telemetry(server_id).await {
-        s
-    } else if let Some(s) = read_telemetry_from_redis(cache, server_id).await {
-        s
-    } else {
+    let Some(sample) = read_telemetry_sample(directory, cache, server_id).await else {
         return SseEvent::default().comment("no data");
     };
     let dto = build_telemetry_dto(&sample, sections, full_command_lines);
     let json = serde_json::to_string(&dto).unwrap_or_default();
     SseEvent::default().data(json)
+}
+
+/// The latest telemetry sample of a server, the ONE rule of the live stream and of the routes that read a sample (`get_telemetry_sample`):
+/// the sample of the agent connected to THIS node first (the agent directory hands out its wire bytes, decoded here by the same decoder
+/// as the cache's bytes), and only when this node holds none, the one an agent on another node left in the cache
+/// ([`read_telemetry_from_redis`]: a miss reads as the empty sample, F-J of O2b). The hub's bytes are always a sample (it holds a decoded
+/// one and the directory encodes it), so the `ok()` of the decode is never what turns a held sample into the cache's.
+pub(crate) async fn read_telemetry_sample(
+    directory: &dyn AgentDirectory,
+    cache: &crate::SharedCache,
+    server_id: Uuid,
+) -> Option<proto::v1::TelemetrySample> {
+    use prost::Message;
+    let held = directory
+        .latest_telemetry(server_id)
+        .await
+        .and_then(|bytes| proto::v1::TelemetrySample::decode(&bytes[..]).ok());
+    match held {
+        Some(sample) => Some(sample),
+        None => read_telemetry_from_redis(cache, server_id).await,
+    }
 }
 
 /// The longest the telemetry read of [`read_telemetry_from_redis`] may take (VEZHA-33 D2

@@ -26,6 +26,31 @@ async fn the_postgres_adapter_passes_the_cluster_directory_contract() {
     port_contract_cluster_directory(directory.as_ref(), &fixture).await;
 }
 
+/// PG2c-2: the directory's `server_owner`, the contract of the servers' side (`port_contract_cluster_directory_servers`), run over the
+/// real tables with the access fixture (it makes the servers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_postgres_adapter_passes_the_server_owner_contract() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = db.access_fixture().await;
+    // room for the crowd (thirty-two callers at once)
+    let directory = db.directory(16);
+    vezha_application::testing::port_contract_cluster_directory_servers(
+        directory.as_ref(),
+        &fixture,
+    )
+    .await;
+    // and on the directory of the shared pool, on a pool smaller than the crowd
+    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2)).unwrap();
+    vezha_application::testing::port_contract_cluster_directory_servers(
+        &repositories.clusters,
+        &fixture,
+    )
+    .await;
+    assert!(repositories.pool().stats().size <= 4);
+}
+
 /// The same contract on the directory a process really has: the one that shares the directory pool with the access port, on a
 /// pool SMALLER than the crowd (the callers queue for a connection instead of each taking one).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

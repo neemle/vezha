@@ -23,8 +23,8 @@ use crate::channel_repo::{
 };
 use crate::clock::Clock;
 use crate::delivery_log::{
-    DeliveryLog, DeliveryOrigin, DeliveryRecord, MAX_LIST_LIMIT, NewDelivery, clip_dedupe_key,
-    safe_error_text,
+    DeliveryLog, DeliveryOrigin, DeliveryRecord, LogCursor, MAX_LIST_LIMIT, NewDelivery,
+    clip_dedupe_key, safe_error_text,
 };
 use crate::notification::{ChannelConfig, ChannelRegistry};
 use crate::repo::RepoError;
@@ -207,6 +207,10 @@ fn by_age(rows: &mut [StoredChannel]) {
 
 #[async_trait]
 impl ChannelRepo for InMemoryChannels {
+    fn secrets_storable(&self) -> bool {
+        self.cipher.is_configured()
+    }
+
     async fn list_for_cluster(
         &self,
         cluster: Uuid,
@@ -503,6 +507,64 @@ impl DeliveryLog for InMemoryChannels {
         let doomed: BTreeSet<i64> = candidates.into_iter().map(|(_, id)| id).collect();
         state.deliveries.retain(|r| !doomed.contains(&r.id));
         Ok(doomed.len() as u64)
+    }
+
+    async fn last_per_channel(&self, cluster: Uuid) -> Result<Vec<DeliveryRecord>, RepoError> {
+        let state = self.up()?;
+        let mut newest: Vec<DeliveryRecord> = Vec::new();
+        for channel in state
+            .rows
+            .iter()
+            .filter(|r| r.cluster == Some(cluster) && !r.legacy())
+        {
+            if let Some(row) = state
+                .deliveries
+                .iter()
+                .filter(|d| d.entry.cluster_id == Some(cluster) && d.entry.channel_id == channel.id)
+                .max_by_key(|d| d.id)
+            {
+                newest.push(row.clone());
+            }
+        }
+        Ok(newest)
+    }
+
+    async fn list_cluster(
+        &self,
+        cluster: Uuid,
+        channel: Option<Uuid>,
+        cursor: LogCursor,
+        limit: u32,
+    ) -> Result<Vec<DeliveryRecord>, RepoError> {
+        let state = self.up()?;
+        let mut rows: Vec<DeliveryRecord> = state
+            .deliveries
+            .iter()
+            .filter(|r| {
+                r.entry.cluster_id == Some(cluster)
+                    && channel.is_none_or(|c| r.entry.channel_id == c)
+                    && match cursor {
+                        LogCursor::Newest => true,
+                        LogCursor::Before(id) => r.id < id,
+                        LogCursor::After(id) => r.id > id,
+                    }
+            })
+            .cloned()
+            .collect();
+        let take = limit.clamp(1, MAX_LIST_LIMIT) as usize;
+        match cursor {
+            // the rows right after the cursor: the OLDEST of the newer ones, answered newest first
+            LogCursor::After(_) => {
+                rows.sort_by_key(|r| r.id);
+                rows.truncate(take);
+                rows.reverse();
+            }
+            _ => {
+                rows.sort_by_key(|r| std::cmp::Reverse(r.id));
+                rows.truncate(take);
+            }
+        }
+        Ok(rows)
     }
 }
 

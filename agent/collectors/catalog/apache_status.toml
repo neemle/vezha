@@ -1,0 +1,97 @@
+# Built-in catalog definition (VEZHA-208 S4a): the Apache HTTP Server, read DIRECTLY from its machine-readable
+# status page: no exporter.
+#
+# Source (public documentation): the mod_status module of the Apache HTTP Server, the `?auto` form of its page
+#   https://httpd.apache.org/docs/2.4/mod/mod_status.html
+# The page is plain text, one `Name: value` per line (`Total Accesses`, `Total kBytes`, `CPULoad`, `Uptime`,
+# `BusyWorkers`, `IdleWorkers`, `ConnsTotal`, ...; the page above documents `?auto` and `ExtendedStatus` but does
+# not list these names: they are the ones modules/generators/mod_status.c prints). The request, byte, CPU and
+# uptime counters need `ExtendedStatus On` (the default since Apache 2.3.6); the `Conns*` lines are printed by an
+# MPM that reports async connections (the event MPM), so a server without them simply has no such point. The definition `apache` of this catalog reads the same numbers
+# through the Apache exporter instead.
+#
+# DATA ONLY: the page's address is the operator's [collectors.<id>] table (`definition = "apache_status"`,
+# `target = ...`, the location that has `SetHandler server-status`); nothing runs until a table with
+# `enabled = true` names it.
+
+schema = 1
+id = "apache_status"                    # the keys are app.apache_status.<metric>
+name = "Apache HTTP Server (mod_status ?auto)"
+category = "web server"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 20
+
+[source]
+kind = "http_text"
+default_path = "/server-status?auto"
+
+[metrics.workers_busy]
+unit = "workers"
+expr = "kv BusyWorkers"
+description = "Workers serving a request."
+
+[metrics.workers_idle]
+unit = "workers"
+expr = "kv IdleWorkers"
+description = "Workers waiting for a request."
+
+[metrics.accesses_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "kv Total Accesses"
+
+[metrics.sent_kb_per_s]
+unit = "KiB/s"
+kind = "rate"
+expr = "kv Total kBytes"
+description = "Data sent to clients, in kibibytes (Apache's `Total kBytes` is the byte count shifted right by 10 bits, so 1024-byte units, whole numbers)."
+
+[metrics.cpu_load]
+unit = "%"
+expr = "kv CPULoad"
+description = "The server's own CPU use in percent, averaged over its whole uptime (mod_status divides the CPU time since start by the uptime), so it moves slowly: do not alert on it as a live figure. Absent while the CPU total is zero."
+
+[metrics.uptime_seconds]
+unit = "s"
+expr = "kv Uptime"
+
+[metrics.connections_total]
+unit = "connections"
+expr = "kv ConnsTotal"
+description = "Connections the event MPM holds open."
+
+[metrics.connections_writing]
+unit = "connections"
+expr = "kv ConnsAsyncWriting"
+
+[metrics.connections_keepalive]
+unit = "connections"
+expr = "kv ConnsAsyncKeepAlive"
+
+[metrics.connections_closing]
+unit = "connections"
+expr = "kv ConnsAsyncClosing"
+
+[[hints.charts]]
+id = "workers"
+title = "Apache workers"
+metrics = ["workers_busy", "workers_idle"]
+unit = "workers"
+style = "stacked"
+
+[[hints.charts]]
+id = "traffic"
+title = "Apache requests and data sent"
+metrics = ["accesses_per_s", "sent_kb_per_s"]
+unit = "per second"
+style = "line"
+
+[[hints.alerts]]
+id = "no_idle_workers"
+metric = "workers_idle"
+op = "lt"
+threshold = 1
+for_secs = 120
+severity = "warning"
+summary = "Apache has no idle worker: every worker is serving a request and new ones will queue."

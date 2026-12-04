@@ -374,7 +374,8 @@ fn a_hostile_stat_name_cannot_make_a_key_only_a_label_and_it_is_sanitised() {
 // ── the listener ────────────────────────────────────────────────────────────────────────────────
 
 fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(5);
+    // a bound on a test that has gone wrong, not a measure (S4a: it was 5 s, and a loaded host lost it)
+    let end = Instant::now() + Duration::from_secs(120);
     while Instant::now() < end {
         if cond() {
             return;
@@ -420,18 +421,25 @@ fn the_listener_takes_datagrams_on_loopback_and_a_run_reports_them() {
     src.stop();
 }
 
+/// LOAD-PROOF (VEZHA-208 S4a; it failed at a load average of 100): the claim is that `stop` WAKES the
+/// listener out of its read, and the old test measured it as "returns in under 400 ms" against a read
+/// timeout of 500 ms, a margin a loaded host loses. The listener's read timeout is now an hour, so only the
+/// wake-up datagram of `stop` can end the read: a `stop` that did not wake the thread would not return at
+/// all, and the test would fail on its bound of minutes. The same claim with no wall-clock margin in it.
 #[test]
 fn stopping_closes_the_socket_at_once_and_the_port_can_be_taken_again() {
-    let src = source();
+    let src = std::sync::Arc::new(source().with_read_timeout(Duration::from_secs(3600)));
     src.start();
     let addr = src.local_addr().unwrap();
-    let started = Instant::now();
-    src.stop();
-    assert!(
-        started.elapsed() < Duration::from_millis(400),
-        "stop wakes the thread: {:?}",
-        started.elapsed()
-    );
+    let (done, stopped) = std::sync::mpsc::channel();
+    let stopper = std::sync::Arc::clone(&src);
+    std::thread::spawn(move || {
+        stopper.stop();
+        let _ = done.send(());
+    });
+    stopped
+        .recv_timeout(Duration::from_secs(180))
+        .expect("stop did not wake the listener: it was left waiting for its read timeout");
     assert!(src.local_addr().is_none());
     // the same port, bound again by another source
     let again = StatsdSource::new(&plan(STATSD_DEF, &format!("listen = \"{addr}\""))).unwrap();

@@ -11,11 +11,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use uuid::Uuid;
 use vezha_domain::access::OwnerState;
+use vezha_domain::datetime::{self, Day};
+use vezha_domain::licence_resolver::Assignment;
+use vezha_domain::policy::LicenceFacts;
 
+use super::contract_cluster_access::LicenceSpec;
 use super::contract_clusters::ClusterFixture;
 use super::favorites::counter_id;
 use crate::cluster_access::{ClusterAccess, ClusterOwner};
-use crate::clusters::ClusterDirectory;
+use crate::clusters::{ClusterDirectory, ServerOwner};
 use crate::repo::RepoError;
 
 #[derive(Default)]
@@ -36,6 +40,23 @@ struct State {
     /// the rows of the legacy grants table (kept while the table is not there: dropping a table and creating it again is an
     /// empty table, see `set_grants_table`)
     grants: HashSet<(Uuid, Uuid)>,
+    /// the servers the platform has paused (PG2c-2)
+    paused_servers: HashSet<Uuid>,
+    /// licence -> (its customer, its facts) (PG2c-2)
+    licences: HashMap<Uuid, (Uuid, LicenceSpec)>,
+    /// the assignments, in the order they were made: the position is the creation instant of the real table (PG2c-2)
+    assignments: Vec<AssignmentRow>,
+    /// the database's today (`CURRENT_DATE`), as the test sets it
+    today: Option<Day>,
+}
+
+/// One row of `server_license_assignments`.
+struct AssignmentRow {
+    id: Uuid,
+    server: Uuid,
+    licence: Uuid,
+    activates_at: Day,
+    deactivated: bool,
 }
 
 /// The in-memory clusters.
@@ -76,7 +97,17 @@ impl InMemoryClusters {
         let mut state = self.lock();
         state.members.retain(|(of, _), _| *of != cluster);
         state.grants.retain(|(of, _)| *of != cluster);
+        let gone: Vec<Uuid> = state
+            .servers
+            .iter()
+            .filter(|(_, of)| **of == cluster)
+            .map(|(server, _)| *server)
+            .collect();
         state.servers.retain(|_, of| *of != cluster);
+        for server in gone {
+            state.paused_servers.remove(&server);
+            state.assignments.retain(|row| row.server != server);
+        }
         state.owners.remove(&cluster).is_some()
     }
 
@@ -102,9 +133,85 @@ impl InMemoryClusters {
         }
     }
 
-    /// Deletes `server`.
+    /// Deletes `server` (its pause and its assignments go with it).
     pub fn remove_server(&self, server: Uuid) {
-        self.lock().servers.remove(&server);
+        let mut state = self.lock();
+        state.servers.remove(&server);
+        state.paused_servers.remove(&server);
+        state.assignments.retain(|row| row.server != server);
+    }
+
+    /// Sets the platform pause of `server` (a server that is not there stays absent).
+    pub fn set_server_paused(&self, server: Uuid, paused: bool) {
+        let mut state = self.lock();
+        if !state.servers.contains_key(&server) {
+            return;
+        }
+        if paused {
+            state.paused_servers.insert(server);
+        } else {
+            state.paused_servers.remove(&server);
+        }
+    }
+
+    /// Sets the database's today (the date the licence facts are judged by); the default is 2027-01-01.
+    pub fn set_today(&self, today: Day) {
+        self.lock().today = Some(today);
+    }
+
+    /// The database's today.
+    pub fn today(&self) -> Day {
+        self.lock().today.unwrap_or_else(default_today)
+    }
+
+    /// Makes a licence of `customer` under a fresh id.
+    pub fn new_licence(&self, customer: Uuid, spec: LicenceSpec) -> Uuid {
+        let mut state = self.lock();
+        state.issued += 1;
+        let licence = counter_id(5, state.issued);
+        state.licences.insert(licence, (customer, spec));
+        licence
+    }
+
+    /// Rewrites the facts of `licence` (its customer stays); a licence that is not there changes nothing.
+    pub fn set_licence(&self, licence: Uuid, spec: LicenceSpec) {
+        if let Some((_, current)) = self.lock().licences.get_mut(&licence) {
+            *current = spec;
+        }
+    }
+
+    /// Assigns `licence` to `server` from `activates_at`; the id of the assignment. A server or a licence that is not there takes no
+    /// assignment (the foreign keys refuse it): the returned id then belongs to none.
+    pub fn assign_licence(&self, server: Uuid, licence: Uuid, activates_at: Day) -> Uuid {
+        let mut state = self.lock();
+        state.issued += 1;
+        let id = counter_id(6, state.issued);
+        if state.servers.contains_key(&server) && state.licences.contains_key(&licence) {
+            state.assignments.push(AssignmentRow {
+                id,
+                server,
+                licence,
+                activates_at,
+                deactivated: false,
+            });
+        }
+        id
+    }
+
+    /// Marks an assignment deactivated.
+    pub fn deactivate_assignment(&self, assignment: Uuid) {
+        for row in &mut self.lock().assignments {
+            if row.id == assignment {
+                row.deactivated = true;
+            }
+        }
+    }
+
+    /// Deletes a licence and, with it, its assignments.
+    pub fn remove_licence(&self, licence: Uuid) {
+        let mut state = self.lock();
+        state.licences.remove(&licence);
+        state.assignments.retain(|row| row.licence != licence);
     }
 
     /// Sets the member row of `user` in `cluster` (a role text, stored as it is: the column is free text); a second call replaces it.
@@ -159,6 +266,11 @@ impl InMemoryClusters {
     }
 }
 
+/// The default date of the double's database: the day of `Doubles`' clock.
+fn default_today() -> Day {
+    datetime::parse_day("2027-01-01").expect("a day")
+}
+
 #[async_trait]
 impl ClusterDirectory for InMemoryClusters {
     async fn owner(&self, cluster: Uuid) -> Result<Option<Uuid>, RepoError> {
@@ -166,6 +278,19 @@ impl ClusterDirectory for InMemoryClusters {
         match &state.failing {
             Some(error) => Err(error.clone()),
             None => Ok(state.owners.get(&cluster).copied()),
+        }
+    }
+
+    async fn server_owner(&self, server: Uuid) -> Result<Option<ServerOwner>, RepoError> {
+        let state = self.lock();
+        match &state.failing {
+            Some(error) => Err(error.clone()),
+            None => Ok(state.servers.get(&server).and_then(|cluster| {
+                state.owners.get(cluster).map(|owner| ServerOwner {
+                    cluster: *cluster,
+                    owner: *owner,
+                })
+            })),
         }
     }
 }
@@ -210,6 +335,82 @@ impl ClusterAccess for InMemoryClusters {
             None => Ok(state.servers.get(&server).copied()),
         }
     }
+
+    async fn server_paused(&self, server: Uuid) -> Result<Option<bool>, RepoError> {
+        let state = self.lock();
+        match &state.failing {
+            Some(error) => Err(error.clone()),
+            None => Ok(state
+                .servers
+                .contains_key(&server)
+                .then(|| state.paused_servers.contains(&server))),
+        }
+    }
+
+    async fn server_licences(&self, server: Uuid) -> Result<Option<LicenceFacts>, RepoError> {
+        let state = self.lock();
+        if let Some(error) = &state.failing {
+            return Err(error.clone());
+        }
+        // the statement's order: newest activation first, then the assignment made later first (the creation instant), then the id
+        let mut rows: Vec<(usize, &AssignmentRow)> = state
+            .assignments
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.server == server)
+            .collect();
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        rows.sort_by(|(made_a, a), (made_b, b)| {
+            b.activates_at
+                .cmp(&a.activates_at)
+                .then(made_b.cmp(made_a))
+                .then(a.id.cmp(&b.id))
+        });
+        let assignments = rows
+            .into_iter()
+            .filter_map(|(_, row)| {
+                let (_, licence) = state.licences.get(&row.licence)?;
+                Some(Assignment {
+                    level: licence.level.clone(),
+                    start_date: licence.start,
+                    end_date: licence.end,
+                    is_active: licence.is_active,
+                    paused: licence.paused,
+                    deleted: licence.deleted,
+                    activates_at: row.activates_at,
+                    deactivated: row.deactivated,
+                })
+            })
+            .collect();
+        Ok(Some(LicenceFacts {
+            judged_on: state.today.unwrap_or_else(default_today),
+            assignments,
+        }))
+    }
+
+    async fn licence_of_server_owner(
+        &self,
+        server: Uuid,
+        licence: Uuid,
+    ) -> Result<Option<bool>, RepoError> {
+        let state = self.lock();
+        if let Some(error) = &state.failing {
+            return Err(error.clone());
+        }
+        let Some(maker) = state
+            .servers
+            .get(&server)
+            .and_then(|cluster| state.owners.get(cluster))
+        else {
+            return Ok(None);
+        };
+        Ok(state
+            .licences
+            .get(&licence)
+            .map(|(customer, _)| customer == maker))
+    }
 }
 
 #[async_trait]
@@ -244,6 +445,34 @@ impl super::contract_cluster_access::AccessFixture for InMemoryClusters {
 
     async fn remove_server(&self, server: Uuid) {
         InMemoryClusters::remove_server(self, server);
+    }
+
+    async fn pause_server(&self, server: Uuid, paused: bool) {
+        self.set_server_paused(server, paused);
+    }
+
+    async fn today(&self) -> Day {
+        InMemoryClusters::today(self)
+    }
+
+    async fn licence(&self, customer: Uuid, spec: &LicenceSpec) -> Uuid {
+        self.new_licence(customer, spec.clone())
+    }
+
+    async fn change_licence(&self, licence: Uuid, spec: &LicenceSpec) {
+        self.set_licence(licence, spec.clone());
+    }
+
+    async fn assign(&self, server: Uuid, licence: Uuid, activates_at: Day) -> Uuid {
+        self.assign_licence(server, licence, activates_at)
+    }
+
+    async fn deactivate(&self, assignment: Uuid) {
+        self.deactivate_assignment(assignment);
+    }
+
+    async fn remove_licence(&self, licence: Uuid) {
+        InMemoryClusters::remove_licence(self, licence);
     }
 }
 

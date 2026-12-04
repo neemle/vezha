@@ -18,7 +18,9 @@
 //! series_budget = 200             # 1..=5000, default 200: the most points one run emits
 //!
 //! [source]
-//! kind = "openmetrics"            # openmetrics | http_json | statsd | log_parse | file_parse | probe
+//! kind = "openmetrics"            # openmetrics | http_json | statsd | log_parse | file_parse | probe |
+//!                                 # http_text | tcp_text (S4a); no other kind exists: `exec`, `command`,
+//!                                 # `shell`, `script` and the rest are refused by the strict schema
 //! default_path = "/metrics"
 //!
 //! [metrics.requests_per_s]        # the name: [a-z][a-z0-9_]{0,63}; the key is app.prometheus.requests_per_s
@@ -47,7 +49,8 @@ use super::naming::{
 };
 use super::openmetrics::parse_selector;
 use super::pattern;
-use super::sources::{file_parse, probe, statsd};
+use super::snmp;
+use super::sources::{file_parse, probe, statsd, tcp_text, text};
 use crate::ports::collector::Platforms;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -145,6 +148,65 @@ pub enum SourceDef {
     },
     /// A check of targets named in the local configuration: TCP connect, HTTP GET, DNS, TLS expiry.
     Probe { check: ProbeCheck },
+    /// (S4a) An HTTP GET of a plain-text page read with the line, column, CSV and regular-expression
+    /// extractors of `sources/text.rs` (nginx `stub_status`, Apache `?auto`, HAProxy `;csv`, PHP-FPM).
+    HttpText {
+        #[serde(default)]
+        default_path: Option<String>,
+        /// The separator of `kv` lines: `":"` (default), `"="`, `" "` or a tab.
+        #[serde(default)]
+        separator: Option<String>,
+        /// A prefix that a `kv` line must have and that is cut off (`"STAT "`).
+        #[serde(default)]
+        line_prefix: Option<String>,
+        /// The delimiter of a CSV answer: `","` (default), `";"`, a tab or `"|"`.
+        #[serde(default)]
+        delimiter: Option<String>,
+    },
+    /// (S4a) A FIXED read-only command sent to a TCP port of the operator's configuration and the text
+    /// answer read with the same extractors (Redis `INFO`, memcached `stats`). NOT a shell and not an
+    /// exec: the command is a few verbs of a closed list (`sources/tcp_text.rs`), written to a socket,
+    /// and never reaches a program.
+    TcpText {
+        /// The command line(s): letters, digits, blanks and line ends only, at most 64 bytes, each line one
+        /// verb of the closed list (`INFO`, `INFO <section>`, `stats`, `stats <what>`, `version`, `PING`,
+        /// `QUIT`); `"INFO\r\nQUIT\r\n"` asks, then ends the session so that the server closes the
+        /// connection.
+        command: String,
+        /// Stop reading at the first line that is exactly this word (`"END"` of memcached); without it
+        /// the answer ends when the server closes the connection.
+        #[serde(default)]
+        until: Option<String>,
+        /// The protocol's own login, used when the operator's table has `auth`.
+        #[serde(default)]
+        login: Option<Login>,
+        #[serde(default)]
+        separator: Option<String>,
+        #[serde(default)]
+        line_prefix: Option<String>,
+        #[serde(default)]
+        delimiter: Option<String>,
+    },
+    /// (S4b) SNMP v2c, read only (GET, GETNEXT, GETBULK): the shape of what to read (OIDs, tables, units, label
+    /// mappings) and the caps; the target and the community are the operator's (`snmp/config.rs`).
+    Snmp {
+        #[serde(default)]
+        max_repetitions: Option<u32>,
+        #[serde(default)]
+        max_varbinds: Option<u32>,
+        #[serde(default)]
+        max_rows: Option<u32>,
+        #[serde(default)]
+        tables: BTreeMap<String, snmp::SnmpTable>,
+    },
+}
+
+/// How a `tcp_text` protocol logs in (a closed list: the secret itself comes from the operator's table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Login {
+    /// `AUTH <password>` or `AUTH <user> <password>` before the commands, answered `+OK`.
+    RedisAuth,
 }
 
 impl SourceDef {
@@ -156,6 +218,9 @@ impl SourceDef {
             SourceDef::LogParse {} => "log_parse",
             SourceDef::FileParse { .. } => "file_parse",
             SourceDef::Probe { .. } => "probe",
+            SourceDef::HttpText { .. } => "http_text",
+            SourceDef::TcpText { .. } => "tcp_text",
+            SourceDef::Snmp { .. } => "snmp",
         }
     }
 }
@@ -413,9 +478,16 @@ impl Definition {
             if matches!(
                 self.source,
                 SourceDef::LogParse {} | SourceDef::FileParse { .. }
-            ) {
+            ) || (matches!(
+                self.source,
+                SourceDef::HttpText { .. } | SourceDef::TcpText { .. }
+            ) && metric.expr.starts_with("re "))
+            {
                 patterns += 1;
             }
+        }
+        if let SourceDef::TcpText { command, until, .. } = &self.source {
+            tcp_text::check_definition(command, until.as_deref()).map_err(DefinitionError)?;
         }
         if patterns > pattern::MAX_PATTERNS {
             return err("more than 64 patterns");
@@ -426,6 +498,7 @@ impl Definition {
         if let SourceDef::FileParse { path: Some(path) } = &self.source {
             file_parse::check_definition_path(path).map_err(DefinitionError)?;
         }
+        snmp::expr::validate_source(self).map_err(DefinitionError)?;
         self.validate_discovery()?;
         self.validate_hints()
     }
@@ -519,6 +592,18 @@ impl Definition {
                 }
                 Ok(())
             }
+            SourceDef::HttpText { .. } | SourceDef::TcpText { .. } => {
+                let format = match text::TextFormat::of(&self.source) {
+                    Some(Ok(f)) => f,
+                    Some(Err(e)) => return err(e),
+                    None => return err("not a text source"),
+                };
+                // the list shape and the names first (the shared label rules), then the verb's own
+                if matches!(m.labels, LabelSpec::List(_)) {
+                    check_label_list(&m.labels)?;
+                }
+                text::check_metric(m, &format).map_err(DefinitionError)
+            }
             SourceDef::Probe { check } => {
                 if !probe::results(*check).contains(&m.expr.as_str()) {
                     return err(format!(
@@ -534,15 +619,18 @@ impl Definition {
                 }
                 Ok(())
             }
+            SourceDef::Snmp { tables, .. } => {
+                snmp::expr::validate_metric(m, tables).map_err(DefinitionError)
+            }
         }
     }
 
     /// The path a target without one gets (the scrape and JSON sources).
     pub fn default_path(&self) -> Option<&str> {
         match &self.source {
-            SourceDef::Openmetrics { default_path } | SourceDef::HttpJson { default_path } => {
-                default_path.as_deref()
-            }
+            SourceDef::Openmetrics { default_path }
+            | SourceDef::HttpJson { default_path }
+            | SourceDef::HttpText { default_path, .. } => default_path.as_deref(),
             _ => None,
         }
     }

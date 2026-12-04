@@ -319,7 +319,17 @@ async fn golden_the_live_stream_reads_redis_only_when_the_hub_has_no_sample() {
     let server = Uuid::new_v4();
     stub.put_blob(&telemetry_key(server), sample(server).encode_to_vec());
     // the hub has none: the event is built from the Redis sample
-    let text = frame(crate::build_sse_event(&hub, &cache, server, SECTIONS, true).await).await;
+    let text = frame(
+        crate::build_sse_event(
+            &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+            &cache,
+            server,
+            SECTIONS,
+            true,
+        )
+        .await,
+    )
+    .await;
     assert!(text.starts_with("data: {"), "{text}");
     assert!(
         text.contains("\"seq\":41") && text.contains("cpu.usage_percent"),
@@ -335,7 +345,17 @@ async fn golden_the_live_stream_for_a_server_with_no_sample_anywhere_is_the_empt
     let cache = cache_on(&stub).await;
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
-    let text = frame(crate::build_sse_event(&hub, &cache, server, SECTIONS, true).await).await;
+    let text = frame(
+        crate::build_sse_event(
+            &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+            &cache,
+            server,
+            SECTIONS,
+            true,
+        )
+        .await,
+    )
+    .await;
     // F-J (the integration batch; it restores what O2b had changed, F5 of the O2 QA): a Redis that is configured but has no sample for the
     // server sends the EMPTY event, exactly as the code before O2b did: a `data:` event with `seq` 0, no metrics and the timestamp of now.
     // The six live pages of the frontend set their lists from it (`processEntries: []`, `services: []`, `containers: []`), so a list is cleared
@@ -360,13 +380,33 @@ async fn golden_the_live_stream_for_a_server_with_no_sample_anywhere_is_the_empt
     // one GET, as before
     assert_eq!(stub.recorded().len(), 1);
     // with no Redis configured it is the comment, before and after (a cache that is not configured is an ERROR of the port, not a miss)
-    let text = frame(crate::build_sse_event(&hub, &no_cache(), server, SECTIONS, true).await).await;
+    let text = frame(
+        crate::build_sse_event(
+            &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+            &no_cache(),
+            server,
+            SECTIONS,
+            true,
+        )
+        .await,
+    )
+    .await;
     assert_eq!(text, ": no data\n\n");
     // and a Redis that fails is the comment too (an error is not a miss)
     let stub = RedisStub::start().await;
     let cache = cache_on(&stub).await;
     stub.error_gets();
-    let text = frame(crate::build_sse_event(&hub, &cache, server, SECTIONS, true).await).await;
+    let text = frame(
+        crate::build_sse_event(
+            &crate::grpc_modes::LocalAgentDirectory::new(hub.clone()),
+            &cache,
+            server,
+            SECTIONS,
+            true,
+        )
+        .await,
+    )
+    .await;
     assert_eq!(text, ": no data\n\n");
 }
 

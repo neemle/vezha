@@ -8,9 +8,11 @@
 //! a second (a 429: `RateLimited`).
 
 use serde_json::{Value, json};
-use vezha_application::{ChannelConfig, ChannelError, NotificationMessage, Severity};
+use vezha_application::{
+    ChannelConfig, ChannelError, FieldSpec, KindSpec, NotificationMessage, Severity,
+};
 
-use super::{Ctx, Spec, post_json};
+use super::{Ctx, Spec, URL_MAX, kind_spec, post_json};
 use crate::client::HttpRequest;
 use crate::config::url;
 use crate::ssrf::HttpPolicy;
@@ -92,6 +94,22 @@ impl Spec for Teams {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "teams",
+            "Microsoft Teams",
+            Some(
+                "https://learn.microsoft.com/en-us/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook",
+            ),
+            vec![
+                FieldSpec::secret("url")
+                    .required()
+                    .https_address(URL_MAX)
+                    .placeholder("https://"),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

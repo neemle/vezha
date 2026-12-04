@@ -105,6 +105,12 @@ impl Day {
     fn checked(d: Date) -> Option<Day> {
         year_in_range(d.year()).then_some(Day(d))
     }
+
+    /// The day a `time::Date` names (the date an adapter's driver decoded); `None` when it is outside the supported range, which is
+    /// a value the domain cannot hold, reported by the caller and never clamped (VEZHA-35 PG2c-2).
+    pub fn from_date(d: Date) -> Option<Day> {
+        Day::checked(d)
+    }
 }
 
 #[cfg(feature = "postgres")]

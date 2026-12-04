@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::ports::Ports;
 
+pub mod backoff;
 pub mod bus;
 pub mod cache;
 pub mod channel_repo;
@@ -17,21 +18,27 @@ pub mod contract;
 pub mod contract_channel_repo;
 pub mod contract_cluster_access;
 pub mod contract_clusters;
+pub mod contract_directory;
 pub mod contract_favorites;
 pub mod contract_gateway;
 pub mod contract_kinds;
 pub mod contract_notification;
+pub mod contract_policy_repo;
+mod contract_policy_scenarios;
 pub mod contract_qa;
 pub mod contract_scenarios;
+pub mod directory;
 pub mod exec;
 pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod mailer;
 pub mod notification;
+pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
 
+pub use backoff::{RecordingPause, ScriptedJitter};
 pub use bus::InMemoryBus;
 pub use cache::InMemoryCache;
 pub use channel_repo::InMemoryChannels;
@@ -46,10 +53,15 @@ pub use contract::{
 pub use contract_channel_repo::{
     CANARY_TOKEN, CANARY_TOKEN_2, CANARY_URL, ChannelAuditEntry, ChannelFixture, KIND_OPEN,
     KIND_VAULT, RawChannel, contract_registry, port_contract_channel_repo,
-    port_contract_delivery_log,
+    port_contract_delivery_log, port_contract_delivery_log_cluster, port_contract_last_delivery,
 };
-pub use contract_cluster_access::{AccessFixture, port_contract_cluster_access};
-pub use contract_clusters::{ClusterFixture, port_contract_cluster_directory};
+pub use contract_cluster_access::{AccessFixture, LicenceSpec, port_contract_cluster_access};
+pub use contract_clusters::{
+    ClusterFixture, port_contract_cluster_directory, port_contract_cluster_directory_servers,
+};
+pub use contract_directory::{
+    DirectoryEnd, port_contract_agent_directory, port_contract_telemetry_viewers,
+};
 pub use contract_favorites::{AuditEntry, FavoritesFixture, port_contract_process_favorites};
 pub use contract_gateway::{
     AbsentAgent, port_contract_agent_gateway_absent, port_contract_agent_gateway_absent_commands,
@@ -61,18 +73,24 @@ pub use contract_notification::{
     port_contract_notification_channel_delivery, port_contract_notification_channel_failure,
     sample_message,
 };
+pub use contract_policy_repo::{
+    PolicyFixture, T0 as POLICY_T0, change_of, port_contract_notification_policy_repo, rich_policy,
+    rich_state,
+};
 pub use contract_qa::{Wait, port_contract_cache_expiry, port_contract_event_bus_edges};
 pub use contract_scenarios::{
     port_contract_agent_gateway_tunnel, port_contract_event_bus_timeout,
     port_contract_mailer_delivery, port_contract_mailer_disabled,
     port_contract_mailer_hostile_input, port_contract_token_lifetime,
 };
+pub use directory::InMemoryAgentDirectory;
 pub use exec::{block_on, is_pending, join_all, join2, run_alongside, yield_now};
 pub use favorites::InMemoryFavorites;
 pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
 pub use mailer::RecordingMailer;
 pub use notification::{RecordingChannel, unavailable_error};
+pub use policy_repo::InMemoryPolicyStore;
 pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
 
 /// The concrete doubles behind a [`Ports`], for the test to script and inspect.
@@ -89,6 +107,8 @@ pub struct Doubles {
     pub mailer: Arc<RecordingMailer>,
     /// The agents.
     pub agents: Arc<InMemoryAgents>,
+    /// The agent directory and the viewers of the on-demand collectors (VEZHA-36 O6); not tied to `agents` (two ports).
+    pub agent_directory: Arc<InMemoryAgentDirectory>,
     /// The process favourites (Persistence).
     pub favorites: Arc<InMemoryFavorites>,
     /// The clusters (Persistence): the registry the favourites double reads its clusters from.
@@ -106,6 +126,7 @@ impl Doubles {
             identity: Arc::new(InMemoryIdentity::with_clock(clock.clone())),
             mailer: Arc::new(RecordingMailer::new()),
             agents: Arc::new(InMemoryAgents::new()),
+            agent_directory: Arc::new(InMemoryAgentDirectory::new()),
             favorites: Arc::new(InMemoryFavorites::over(clock.clone(), clusters.clone())),
             clusters,
             clock,
@@ -122,6 +143,8 @@ impl Doubles {
             token_verifier: self.identity.clone(),
             mailer: self.mailer.clone(),
             agents: self.agents.clone(),
+            agent_directory: self.agent_directory.clone(),
+            telemetry_viewers: self.agent_directory.clone(),
             favorites: self.favorites.clone(),
             clusters: self.clusters.clone(),
             cluster_access: self.clusters.clone(),

@@ -6,6 +6,11 @@
  * the rest of the section is unchanged there; the S7c QA compared every line below with that tip's file).
  * `channel-kind-catalog.spec.ts` fails when the catalog, the error table or the role rules diverge from them.
  *
+ * S7c-2: the page no longer carries a table of kinds (it reads the server's catalog route), so these copies are now compared
+ * with the DECODED recorded answer of that route (`CONTRACT_KINDS_PARAGRAPH` is the S7b-2 text that said "the server has no
+ * catalog route yet": it is kept as the contract text it was and is no description of the page). The copies of the S7d-1
+ * routes are at the end of this file.
+ *
  * One line per array element, byte for byte (markdown escapes included). When the backend contract changes,
  * paste the new text here FIRST: the specs then name what the frontend has to follow. This file uses no vitest
  * global, so the application type-check accepts it.
@@ -97,3 +102,21 @@ export const CONTRACT_ROUTES: readonly string[] = [
 export const CONTRACT_ROLE_INTRO: string =
   'Role table (the existing rule of the cluster objects, `http/access.rs`; the owner\'s veto applies as there). A platform admin, the cluster owner and a grant holder rank as Owner.';
 
+
+/**
+ * VEZHA-208 S7c-2: LITERAL COPIES of the routes the S7d-1 slice added (rust-backend/TESTING.md `## VEZHA-208 S7d-1` section 2 "The
+ * routes (the contract for S7c-2)", branch `run8-notify-s7d1-qa`): the list with `lastDelivery`, the cluster-wide delivery history
+ * and the kinds catalog. One element per table row, byte for byte (markdown escapes included). When that contract changes, paste
+ * the new text here FIRST. `cluster-channel.service.spec.ts` and `channel-kind-catalog.spec.ts` read these rows.
+ */
+export const CONTRACT_S7D1_ROUTES: readonly string[] = [
+  "| `GET /api/clusters/{cluster}/notification-channels` | 200 array as before; each item is the channel exactly as the other routes show it (same fields, same values, same order, secrets `********`) and ONE field more: `lastDelivery`, `null` when nothing was ever sent through the channel, else `{at, outcome, severity, origin (\"alert\"\\|\"test\"), latencyMs, httpClass}` (`httpClass`: the first digit of the HTTP status of a failure, else `null`). Never an error text, a dedupe key, an actor or a notification id |",
+  "| `GET /api/clusters/{cluster}/notification-deliveries?channel=&before=&after=&limit=` | 200 array of the same rows as `.../{channel}/deliveries` (shape, redaction, newest first) for ALL the channels of the cluster, a deleted channel's rows included. `limit` 1..200 (50); `before` = the id of the last row of the page before (Older), `after` = the id of the first row of the page after (Newer; `0` is the oldest page), never both; `channel` a channel of THIS cluster (another cluster's channel, a legacy one and an unknown id are the 404 `0x00110012` of every channel route). Every parameter at most once, digits only, anything else 400 `0x00110003` that names a parameter and never quotes a value. A `before` past the newest row is the newest page, an `after` past it is `[]` |",
+  "| `GET /api/clusters/{cluster}/notification-channel-kinds` | 200 `{catalogVersion, secretStorage: {available}, limits {maxChannelsPerCluster, displayNameMaxLength, retry {maxAttempts, backoffSeconds: {min, max, default}}, minSeverity {values, default}, secretPlaceholder, testSend {perChannel, perCluster, windowSeconds}}, kinds: [{kind, label, docsUrl, raisesIncident, atMostOneOf?, fields: [{name, secret, required, input (\"text\"\\|\"url\"\\|\"password\"\\|\"textarea\"\\|\"select\"), address?, minLength?, maxLength?, visibleAscii?, https?, hosts?, pathPrefix?, noQueryFragment?, pattern?, options?, defaultValue?, placeholder?}]}]}` in registration order, with `ETag` (strong: the first 16 bytes of the SHA-256 of the body, quoted) and `Cache-Control: private, no-cache`; `If-None-Match` (a list, `W/`, `*`) that names it is a 304 with the validator and no body. The gate runs BEFORE the validator is compared (a caller that may not read the catalog learns nothing from a matching validator) |",
+];
+
+export const CONTRACT_S7D1_SECRET_STORAGE: string =
+  "`secretStorage.available` is the answer to \"cipher configured?\": `false` means a create or update that carries a secret field answers 503 `0x00110017` (every one of the fourteen kinds has a secret field), so the page shows the administrator notice BEFORE the first save. It is a boolean about the process: no key id, no path, no count. A rolling restart can make two replicas disagree; the validator is a hash of the body, so a client that holds the other answer is not told \"not modified\".";
+
+export const CONTRACT_S7D1_NEVER_HOLDS: string =
+  "What the catalog never holds: a secret value, the default of a secret field (the route does not trust the data: a secret that carried one is rendered without it, a test), a key id, a path. `placeholder` of a secret field is a bare URL prefix (`https://`, `https://hooks.slack.com/services/`), a test pins it.";

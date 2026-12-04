@@ -21,6 +21,7 @@ use uuid::Uuid;
 use vezha_application::testing::{
     CANARY_TOKEN, CANARY_TOKEN_2, CANARY_URL, ChannelFixture, KIND_OPEN, KIND_VAULT, TestCipher,
     contract_registry, port_contract_channel_repo, port_contract_delivery_log,
+    port_contract_delivery_log_cluster, port_contract_last_delivery,
 };
 use vezha_application::{
     ChannelConfig, ChannelCreateOutcome, ChannelRegistry, ChannelRepo, ChannelStoreError,
@@ -46,6 +47,19 @@ async fn the_postgres_adapter_passes_the_delivery_log_contract() {
     let db = FavoritesDb::create().await;
     let log = channels(&db, 4, 11);
     port_contract_delivery_log(log.as_ref()).await;
+}
+
+/// VEZHA-208 S7d-1: the cluster-wide history (`list_cluster`) and the last delivery of each channel (`last_per_channel`), the same suites
+/// that run against the double, against the real adapter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_postgres_adapter_passes_the_cluster_log_and_last_delivery_contracts() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let fixture = RealChannelFixture::new(&db).await;
+    let store = channels(&db, 4, 11);
+    port_contract_delivery_log_cluster(store.as_ref()).await;
+    port_contract_last_delivery(store.as_ref(), store.as_ref(), &fixture).await;
 }
 
 fn vault(id: Uuid, cluster: Uuid, actor: Uuid) -> NewChannel {
@@ -397,6 +411,15 @@ async fn with_no_cipher_a_channel_with_a_secret_is_refused_and_one_without_is_st
     let db = FavoritesDb::create().await;
     let (fixture, user, cluster) = world(&db).await;
     let none = channels_with(&db, 2, contract_registry(), Arc::new(DisabledSecretCipher));
+    // S7d-1: the repository says so BEFORE a save, and a repository with a cipher says the opposite
+    assert!(
+        !none.secrets_storable(),
+        "no cipher: a secret cannot be stored"
+    );
+    assert!(
+        channels(&db, 2, 11).secrets_storable(),
+        "a configured cipher can seal"
+    );
     let id = Uuid::new_v4();
     assert_eq!(
         none.create(vault(id, cluster, user), None).await,

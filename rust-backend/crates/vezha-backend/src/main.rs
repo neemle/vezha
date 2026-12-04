@@ -37,6 +37,12 @@ mod abuse_limits_tests;
 mod admin_server_licence_tests;
 mod admin_server_sort;
 #[cfg(test)]
+mod agent_directory_golden_tests;
+#[cfg(test)]
+mod agent_directory_handlers_tests;
+#[cfg(test)]
+mod agent_directory_scan_tests;
+#[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
 mod agent_gateway_differential_tests;
@@ -49,6 +55,8 @@ mod agent_relay;
 mod agent_send_qa_tests;
 #[cfg(test)]
 mod agent_send_tests;
+#[cfg(test)]
+mod alert_catalog_scan_tests;
 mod alert_eval;
 #[cfg(test)]
 mod alert_pipeline;
@@ -58,6 +66,8 @@ mod alert_rule_clear_tests;
 mod alert_rule_reference_tests;
 #[cfg(test)]
 mod alert_rule_validation_tests;
+#[cfg(test)]
+mod alert_s11a_qa_runner_tests;
 mod alert_window;
 #[cfg(test)]
 mod app_config_tests;
@@ -289,6 +299,8 @@ mod nonce_cache_qa_o2_tests;
 #[cfg(test)]
 mod nonce_cache_tests;
 #[cfg(test)]
+mod notification_channel_kinds_tests;
+#[cfg(test)]
 mod notification_channels_tests;
 mod notify;
 #[cfg(test)]
@@ -305,6 +317,10 @@ mod pg1_wiring_tests;
 mod pg2b_access_port_tests;
 #[cfg(test)]
 mod pg2b_small_fixes_tests;
+#[cfg(test)]
+mod pg2c2_connection_order_tests;
+#[cfg(test)]
+mod pg2c2_read_failure_tests;
 mod pg_pool;
 #[cfg(test)]
 mod qa_o1b_mut_tests;
@@ -317,9 +333,13 @@ mod qa_o3b_real_diff_tests;
 #[cfg(test)]
 mod qa_o3b_wiring_tests;
 #[cfg(test)]
+mod qa_o6_tests;
+#[cfg(test)]
 mod qa_pg2b_scan_tests;
 #[cfg(test)]
 mod qa_pg2c1b_matrix_tests;
+#[cfg(test)]
+mod qa_pg2c2_review_tests;
 #[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]
@@ -423,6 +443,8 @@ mod vacuum_route_tests;
 mod verification_mail_guard;
 #[cfg(test)]
 mod verification_mail_guard_tests;
+#[cfg(test)]
+mod viewer_join_stream_tests;
 #[cfg(test)]
 mod wire_compat_edge_tests;
 #[cfg(test)]

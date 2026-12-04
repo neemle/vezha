@@ -453,7 +453,7 @@ fn a_redirect_to_the_same_host_on_another_port_is_not_followed() {
 
 fn secret_file(dir: &tempfile::TempDir, name: &str, content: &str) -> String {
     let p = dir.path().join(name);
-    std::fs::write(&p, content).unwrap();
+    write_secret(&p, content.as_bytes());
     p.to_string_lossy().to_string()
 }
 
@@ -479,7 +479,7 @@ fn a_bearer_token_from_a_file_is_sent_as_a_header_and_re_read_every_run() {
         stub.last_request()
     );
     // the file is rotated: the next run sends the new token
-    std::fs::write(&file, "tok-TWO").unwrap();
+    write_secret(std::path::Path::new(&file), b"tok-TWO");
     run_once(&c);
     assert!(
         sent(&stub).contains("authorization: bearer tok-two"),

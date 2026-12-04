@@ -56,7 +56,7 @@ scrap = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.6"
-winapi = { version = "0.3", features = ["winsvc", "minwindef", "handleapi", "wingdi", "winuser", "windef"] }
+winapi = { version = "0.3", features = ["winsvc", "minwindef", "handleapi", "wingdi", "winuser", "windef", "fileapi", "minwinbase", "winbase", "winsock2"] }
 # RDP bridge (Windows only): the agent acts as a loopback RDP client to the
 # host's own Remote Desktop service, so a viewer gets a real RDP session
 # (own virtual display, dynamic resize, audio both ways) even with nobody

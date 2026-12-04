@@ -435,6 +435,32 @@ async fn a_failed_membership_lookup_is_an_error_for_a_request_and_for_the_watchd
                 "sqlstate XX000".into(),
             ))
         }
+        async fn server_paused(
+            &self,
+            _server: Uuid,
+        ) -> Result<Option<bool>, vezha_application::RepoError> {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000".into(),
+            ))
+        }
+        async fn server_licences(
+            &self,
+            _server: Uuid,
+        ) -> Result<Option<vezha_domain::policy::LicenceFacts>, vezha_application::RepoError>
+        {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000".into(),
+            ))
+        }
+        async fn licence_of_server_owner(
+            &self,
+            _server: Uuid,
+            _licence: Uuid,
+        ) -> Result<Option<bool>, vezha_application::RepoError> {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000".into(),
+            ))
+        }
     }
     let base = TestApp::unconnected().await.state;
     let state_with = |access: Arc<dyn vezha_application::ClusterAccess>| {
@@ -1527,15 +1553,9 @@ async fn db_the_historical_gate_and_the_recheck_that_cuts_its_stream_agree() {
                 let admitted = reject_if_blocked_or_deleted(world.state(), &user)
                     .await
                     .is_ok()
-                    && require_server_cluster_admin_db(
-                        world.state(),
-                        &world.client,
-                        None,
-                        world.server(),
-                        &auth,
-                    )
-                    .await
-                    .is_ok();
+                    && require_server_cluster_admin_db(world.state(), None, world.server(), &auth)
+                        .await
+                        .is_ok();
                 // (BERSERK fix batch 2: the history stream has its own recheck, which is the
                 // Admin gate alone; `RemoteControl` also asks the paused / licence gate)
                 let recheck = SessionRecheck::AdminHistory {

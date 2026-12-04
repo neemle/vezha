@@ -4,7 +4,7 @@
 //! wire messages, the ports).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::command::{BoxFuture, CommandExecutor, LocalBoxFuture, Outcome, SessionFrame};
 use super::metric::{MetricFrame, MetricSink, SinkClosed};
@@ -149,6 +149,61 @@ impl Clock for FakeClock {
     }
 }
 
+/// A door a test holds shut and opens by hand (VEZHA-208 S4a: the load-proof form of "a run that takes
+/// 900 ms"). A run that comes to the gate waits until it is opened, and tells the test that it has come;
+/// the test waits for THAT (an event, not a sleep), so that what it asserts next does not depend on how
+/// quickly a loaded machine starts a worker thread, and it holds the run for exactly as long as it needs
+/// (for ever, if the point is that nobody waits for it).
+pub struct Gate {
+    state: Mutex<(bool, usize)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    /// A gate that is shut.
+    pub fn shut() -> Arc<Gate> {
+        Arc::new(Gate {
+            state: Mutex::new((false, 0)),
+            changed: Condvar::new(),
+        })
+    }
+
+    pub fn open(&self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
+        self.changed.notify_all();
+    }
+
+    /// A run came to the gate; wait here until it is open (a scripted resolver of the engine's tests
+    /// comes here too, so that one gate holds a hung lookup).
+    pub fn pass(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 += 1;
+        self.changed.notify_all();
+        while !state.0 {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Wait until `runs` runs have come to the gate. `limit` is a bound on a test that has gone wrong
+    /// (a run that never started), not a measure of anything: it is minutes.
+    pub fn wait_for_runs(&self, runs: usize, limit: Duration) -> bool {
+        let end = std::time::Instant::now() + limit;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.1 < runs {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
 type Produce = Box<dyn Fn(&CollectCtx) -> Samples + Send + Sync>;
 
 /// A collector a test scripts: what it emits, how long a run takes, whether it panics; it counts its
@@ -158,6 +213,8 @@ pub struct ScriptedCollector {
     produce: Produce,
     /// A run sleeps this long (a real sleep: the run is on a worker thread).
     pub delay: Duration,
+    /// A run waits at this gate until the test opens it (see [`Gate`]); no sleep.
+    pub gate: Option<Arc<Gate>>,
     pub panics: bool,
     pub runs: AtomicUsize,
     pub enables: AtomicUsize,
@@ -190,6 +247,7 @@ impl ScriptedCollector {
             spec,
             produce: Box::new(produce),
             delay: Duration::ZERO,
+            gate: None,
             panics: false,
             runs: AtomicUsize::new(0),
             enables: AtomicUsize::new(0),
@@ -216,6 +274,9 @@ impl Collector for ScriptedCollector {
             .push(ctx.clone());
         if !self.delay.is_zero() {
             std::thread::sleep(self.delay);
+        }
+        if let Some(gate) = &self.gate {
+            gate.pass();
         }
         if self.panics {
             panic!("a scripted collector that panics");

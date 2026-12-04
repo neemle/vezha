@@ -434,3 +434,98 @@ expr = "latency_ms"
 [metrics.code]
 expr = "status_code"
 "#;
+
+// ── a TCP stub and a credential file (VEZHA-208 S4a) ─────────────────────────────────────────────
+
+/// A credential file as the agent wants it (S2 QA F-9: mode 0600): written, then made private.
+pub fn write_secret(path: &std::path::Path, content: &[u8]) {
+    std::fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Read from `conn` until the bytes end with `needle`, the peer closes, or the read times out (5 s).
+pub fn read_until(conn: &mut TcpStream, needle: &[u8]) -> Vec<u8> {
+    let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut got = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !got.ends_with(needle) {
+        match conn.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+    got
+}
+
+/// A TCP server on the loopback for the `tcp_text` tests: `serve` runs on a thread per connection, with the
+/// stream, and returns the bytes it received (they are recorded, one entry per connection).
+pub struct TcpStub {
+    pub addr: SocketAddr,
+    pub received: Arc<Mutex<Vec<Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TcpStub {
+    pub fn start(serve: impl Fn(TcpStream) -> Vec<u8> + Send + Sync + 'static) -> TcpStub {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let serve = Arc::new(serve);
+        let (r, s) = (Arc::clone(&received), Arc::clone(&stop));
+        let handle = std::thread::spawn(move || {
+            while !s.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok(_) if s.load(Ordering::Acquire) => break,
+                    Ok((conn, _)) => {
+                        let (serve, r) = (Arc::clone(&serve), Arc::clone(&r));
+                        std::thread::spawn(move || {
+                            let got = serve(conn);
+                            r.lock().unwrap().push(got);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        TcpStub {
+            addr,
+            received,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    /// `host:port`, as a `target` of a `tcp_text` table.
+    pub fn target(&self) -> String {
+        self.addr.to_string()
+    }
+
+    /// The bytes the connections sent, in the order they ended, once at least `n` have.
+    pub fn wait_for_connections(&self, n: usize) -> Vec<Vec<u8>> {
+        let end = std::time::Instant::now() + Duration::from_secs(120);
+        while std::time::Instant::now() < end {
+            let got = self.received.lock().unwrap().clone();
+            if got.len() >= n {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the stub saw fewer than {n} connections");
+    }
+}
+
+impl Drop for TcpStub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}

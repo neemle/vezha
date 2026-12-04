@@ -863,6 +863,29 @@ async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outa
             let _call = InFlight::enter(&self.in_flight);
             self.inner.server_cluster(server).await
         }
+        async fn server_paused(
+            &self,
+            server: Uuid,
+        ) -> Result<Option<bool>, vezha_application::RepoError> {
+            let _call = InFlight::enter(&self.in_flight);
+            self.inner.server_paused(server).await
+        }
+        async fn server_licences(
+            &self,
+            server: Uuid,
+        ) -> Result<Option<vezha_domain::policy::LicenceFacts>, vezha_application::RepoError>
+        {
+            let _call = InFlight::enter(&self.in_flight);
+            self.inner.server_licences(server).await
+        }
+        async fn licence_of_server_owner(
+            &self,
+            server: Uuid,
+            licence: Uuid,
+        ) -> Result<Option<bool>, vezha_application::RepoError> {
+            let _call = InFlight::enter(&self.in_flight);
+            self.inner.licence_of_server_owner(server, licence).await
+        }
     }
     state.ports = Arc::new(vezha_application::Ports {
         cluster_access: Arc::new(CountingAccess {

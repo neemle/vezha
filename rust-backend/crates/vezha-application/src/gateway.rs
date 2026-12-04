@@ -18,6 +18,7 @@
 //! | [`AgentGateway::fire_command`] | the agent upgrade, the stop of a session | send on the agent's channel, no wait | one publish on the command subject: it says nothing about who holds the agent |
 //! | [`AgentGateway::open_tunnel`] | `run_*_local` / `run_tunnel_via_nats` | register the session, send the start on the stream it was recorded on | subscribe to the session's subjects, publish the start: it cannot know that nobody holds the agent |
 //! | [`AgentGateway::is_online`] | `AgentHub::is_online` | a stream is registered | never known: `false` |
+//! | [`AgentGateway::reachable`] | `remote_session_has_agent` (`is_online \|\| a bus is configured`) | a stream is registered | `true` for every server: it cannot know, it can publish |
 //! | [`AgentGateway::live_session_counts`] | `AgentHub::count_live_sessions` | the registry's tunnels | the sessions this node's browsers hold through the bus |
 
 use std::collections::HashMap;
@@ -435,6 +436,16 @@ pub trait AgentGateway: Send + Sync {
     /// `false`); [`RoutingGateway`] asks the local one.
     async fn is_online(&self, server: Uuid) -> bool;
 
+    /// Whether a command or a tunnel for `server` has a WAY to go: this gateway holds the agent's connection ([`Self::is_online`]) or
+    /// can hand the request to a node that may (a relay over the bus). It is NOT "the agent is connected somewhere": a relay cannot
+    /// know that, so it answers `true` for every server (VEZHA-36 O6; the question the audit of a VNC or docker-exec session asks:
+    /// "will `open_tunnel` start a session, or is the socket closed at once?", which was `is_online || a bus is configured` in the
+    /// handlers, O5a decision Q5). The default is the answer of a gateway that holds connections and relays nothing (a local link);
+    /// a relay and the routing gateway over one say their own.
+    async fn reachable(&self, server: Uuid) -> bool {
+        self.is_online(server).await
+    }
+
     /// The live browser sessions THIS gateway holds, of one server or of every server for `None`: a local link counts the
     /// tunnels of its registry (the agent's stream is on this node), a relay counts the tunnels it opened for browsers of
     /// this node towards agents on other nodes (VEZHA-36 O5c: its own counter, from the open until the tunnel ends on either
@@ -512,6 +523,18 @@ impl AgentGateway for RoutingGateway {
 
     async fn is_online(&self, server: Uuid) -> bool {
         self.local.is_online(server).await
+    }
+
+    /// The two terms of `remote_session_has_agent` of before O6, as the policy of this gateway: the agent is here, OR there is a relay
+    /// that can hand the request to the node that holds it. Not "the relay says online": a relay never does.
+    async fn reachable(&self, server: Uuid) -> bool {
+        if self.local.reachable(server).await {
+            return true;
+        }
+        match &self.relay {
+            Some(relay) => relay.reachable(server).await,
+            None => false,
+        }
     }
 
     /// The tunnels of the local registry PLUS the sessions the relay opened for this node's browsers (the rule of the

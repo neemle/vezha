@@ -347,6 +347,24 @@ UPDATE notification_channels SET user_id = NULL WHERE cluster_id IS NOT NULL AND
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_cluster_origin_time
     ON notification_deliveries (cluster_id, origin, created_at) WHERE cluster_id IS NOT NULL;
 
+-- VEZHA-208 S7d-1: the cluster-wide delivery history (`GET /api/clusters/{cluster_id}/notification-deliveries`) reads
+-- `WHERE cluster_id = $1 [AND channel_id = $2] [AND id < $3 | id > $3] ORDER BY id DESC LIMIT n`. The table is shared by every cluster,
+-- so without an index that starts with the cluster the planner has only the primary key (walked backwards through the rows of EVERY
+-- cluster until it has n of this one's) or the index of the per-cluster count (no order by id: a sort of the cluster's whole 30 days). This
+-- index is the cluster's rows, newest first: the page is an index range scan of n entries however large the table is.
+-- The channel list shows the LAST delivery of each channel (`last_per_channel`: for each of the cluster's channels, the newest row with
+-- `channel_id = $c AND cluster_id = $1`): `idx_notification_deliveries_channel (channel_id, id DESC)` answers it only by walking the
+-- channel's rows and filtering the cluster, and a row written for ANOTHER cluster that names this channel (what a notification of another
+-- cluster that points at this channel id leaves behind: S7b-1 QA F-9) sits in that walk, however many there are. The second index has
+-- both equalities, so the probe is one entry. Two more indexes on an append-only table (two more entries per attempt, a table kept 30
+-- days). Additive and idempotent; the per-channel history keeps `idx_notification_deliveries_channel`.
+-- REVERSIBLE: rust-backend/crates/vezha-adapter-postgres/sql/notification-deliveries-s7d1-down.sql (exercised by
+-- rust-backend/crates/vezha-adapter-postgres/tests/notification_channels_schema.rs).
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_cluster_id
+    ON notification_deliveries (cluster_id, id DESC) WHERE cluster_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel_cluster
+    ON notification_deliveries (channel_id, cluster_id, id DESC) WHERE cluster_id IS NOT NULL;
+
 -- VEZHA-201: the verification mails sent per destination address, across channels and users.
 -- One row per address, keyed by the SHA-256 of the normalised address (the table holds no second
 -- copy of third-party addresses); `sent_at` keeps the send times of the last 24 h only (at most
@@ -377,6 +395,91 @@ CREATE TABLE IF NOT EXISTS email_verification_daily_total (
     day_start TIMESTAMPTZ PRIMARY KEY,
     sent BIGINT NOT NULL
 );
+
+-- VEZHA-208 S9b: the NOTIFICATION POLICY STORE: the memory of the policy engine (`vezha_domain::notification_policy`),
+-- additive (four new tables, no existing table is read or rewritten) and written by nothing yet: the evaluator that
+-- fills it is wired by a later slice. LOCKS (QA S9b F-4): the four foreign keys to `clusters(id)` make the FIRST run
+-- take a SHARE ROW EXCLUSIVE lock on `clusters` that is held to the end of the start-up transaction (writes to
+-- `clusters` wait; reads do not); a re-run, with the tables in place, takes no lock on it. Times are whole seconds
+-- since the epoch (BIGINT, the engine's `Secs`), every stored value is an ENVELOPE `{"v": 1, "body": ..}`
+-- (`policy_json.rs` of the adapter reads it and refuses a version it does not know).
+--   notification_policy_clusters: one row per cluster with state: the stored policy (routes, silences, flap settings),
+--     the policy version, the STATE VERSION every commit compares and bumps (compare-and-set: one writer wins, the
+--     other re-reads; no lock), the next FULL TICK (`full_tick_at`: the daily maintenance pass, or at once after a
+--     policy is saved) and `next_wakeup`, the earliest `wake_at` of the cluster's rows (what the scheduler reads
+--     instead of polling every cluster).
+--   notification_policy_rows: the state, ONE ROW PER ALERT (family `alert`), per group, per flap history, per legacy
+--     incident list and per clear a silence holds (`held_clear`): a telemetry message reads the rows of its alert and
+--     the rows that are due, not a document of every open alert (the S9a QA measured one document at 17 MB for 10 000
+--     alerts). `wake_at` is when the engine wants the row again (partial index: only rows that wait).
+--   notification_policy_outbox: the notices to send, committed WITH the state that produced them (one transaction),
+--     so a crash between "saved" and "sent" loses no page; `identity` is what a receiver deduplicates on,
+--     `(cluster_id, state_version, ordinal)` is unique (one commit writes its notices once), `sent_at` is NULL while a
+--     notice waits.
+--   notification_policy_log: the decisions worth keeping (what happened to an alert, why a notice was held), 30 days.
+-- Every table is removed with its cluster (ON DELETE CASCADE). REVERSIBLE: the down script is
+-- rust-backend/crates/vezha-adapter-postgres/sql/notification-policy-s9b-down.sql (exercised by
+-- rust-backend/crates/vezha-adapter-postgres/tests/notification_policy_schema.rs); it drops the four tables and
+-- nothing else.
+CREATE TABLE IF NOT EXISTS notification_policy_clusters (
+    cluster_id UUID PRIMARY KEY REFERENCES clusters(id) ON DELETE CASCADE,
+    policy_json JSONB NULL,
+    policy_version BIGINT NOT NULL DEFAULT 0 CHECK (policy_version >= 0),
+    state_version BIGINT NOT NULL DEFAULT 0 CHECK (state_version >= 0),
+    full_tick_at BIGINT NOT NULL,
+    next_wakeup BIGINT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notification_policy_clusters_wakeup
+    ON notification_policy_clusters (next_wakeup) WHERE next_wakeup IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_notification_policy_clusters_full_tick
+    ON notification_policy_clusters (full_tick_at);
+CREATE TABLE IF NOT EXISTS notification_policy_rows (
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    family TEXT NOT NULL CHECK (family IN ('alert', 'group', 'flap', 'legacy', 'held_clear')),
+    row_key TEXT NOT NULL CHECK (octet_length(row_key) <= 2000),
+    body JSONB NOT NULL,
+    wake_at BIGINT NULL,
+    PRIMARY KEY (cluster_id, family, row_key)
+);
+CREATE INDEX IF NOT EXISTS idx_notification_policy_rows_wake
+    ON notification_policy_rows (cluster_id, family, wake_at) WHERE wake_at IS NOT NULL;
+-- VEZHA-208 S9b-2 (QA F-8): the cluster's `next_wakeup` is refreshed by every commit that changes an alert, a group
+-- or a held clear as `min(wake_at)` over ALL the rows of the cluster, which the index above (its second column is
+-- the family) cannot answer: a sequential scan of the cluster, 97 ms and 2 002 buffers at 150 000 rows. This one
+-- makes it one index probe (0.2 ms, 4 buffers).
+-- A plain build on the empty table of a deployment that never wired the evaluator costs nothing; on a table that
+-- already holds many rows run the owner-run script
+-- rust-backend/crates/vezha-adapter-postgres/sql/notification-policy-s9b2-up-concurrently.sql BEFORE the release that
+-- carries this line (the `IF NOT EXISTS` here then builds nothing; a test compares the two definitions).
+CREATE INDEX IF NOT EXISTS idx_notification_policy_rows_cluster_wake
+    ON notification_policy_rows (cluster_id, wake_at) WHERE wake_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS notification_policy_outbox (
+    id BIGSERIAL PRIMARY KEY,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    state_version BIGINT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    identity TEXT NOT NULL CHECK (octet_length(identity) <= 128),
+    notice JSONB NOT NULL,
+    created_at BIGINT NOT NULL,
+    sent_at BIGINT NULL,
+    UNIQUE (cluster_id, state_version, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_notification_policy_outbox_pending
+    ON notification_policy_outbox (cluster_id, state_version, ordinal) WHERE sent_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_notification_policy_outbox_sent
+    ON notification_policy_outbox (cluster_id, sent_at, id) WHERE sent_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS notification_policy_log (
+    id BIGSERIAL PRIMARY KEY,
+    cluster_id UUID NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+    logged_at BIGINT NOT NULL,
+    word TEXT NOT NULL CHECK (word ~ '^[a-z_]{1,32}$'),
+    alert TEXT NOT NULL CHECK (octet_length(alert) <= 2000),
+    decision JSONB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notification_policy_log_cluster
+    ON notification_policy_log (cluster_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_notification_policy_log_age
+    ON notification_policy_log (cluster_id, logged_at, id);
 
 CREATE TABLE IF NOT EXISTS incident_events (
     id UUID PRIMARY KEY,

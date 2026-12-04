@@ -128,8 +128,22 @@ pub struct GroupState {
     pub members: Vec<String>,
 }
 
+/// The end of an alert that a silence held back (VEZHA-208 S9b, the S9a QA finding F-6): the targets that were told
+/// about the alert hear that it ended when the silence lets go, late and once, and not never. A new breach of the
+/// same key before that drops it (the people were never told the alert ended, and a new one is open).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldClear {
+    pub key: AlertKey,
+    pub labels: BTreeMap<String, String>,
+    pub severity: Severity,
+    pub opened_at: Secs,
+    pub held_at: Secs,
+    pub targets: Vec<Notified>,
+}
+
 /// What the engine remembers. Maps are keyed by text (`AlertKey::dedupe_key`, the group key) so the state is a JSON
-/// object as it stands.
+/// object as it stands. `held_clears` is left out of the stored form while it is empty, so the form of a state
+/// without one is what it was before the field existed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyState {
@@ -137,4 +151,6 @@ pub struct PolicyState {
     pub groups: BTreeMap<String, GroupState>,
     pub flaps: BTreeMap<String, Vec<Secs>>,
     pub legacy: BTreeMap<String, Vec<LegacyIncident>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub held_clears: BTreeMap<String, HeldClear>,
 }

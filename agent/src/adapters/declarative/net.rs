@@ -11,23 +11,37 @@
 //!   redirect is not followed and its response (a 3xx) is what the caller sees, so the request never
 //!   reaches another host, and the credentials never leave the origin they were configured for;
 //! * the environment's proxy is not used (a target is reached directly, as configured);
-//! * the whole request, connect and body included, takes at most the timeout; the body is read in
-//!   chunks and refused as soon as it is over the cap (a `Content-Length` over it is refused before a
-//!   byte is read), so memory is bounded by the cap and not by what the target sends;
+//! * the whole request, name lookup, connect and body included, takes at most the timeout; the body is
+//!   read in chunks and refused as soon as it is over the cap (a `Content-Length` over it is refused
+//!   before a byte is read), so memory is bounded by the cap and not by what the target sends;
+//! * THE NAME LOOKUP IS BOUNDED TOO (VEZHA-208 S4a, S2 QA F-8). `getaddrinfo` cannot be cancelled and a
+//!   hung resolver (glibc: 5 s x 2 attempts) held the worker for 10 s against a 1 s timeout, because
+//!   dropping the runtime waits for the lookup thread. The host name of a URL is now resolved by
+//!   [`Lookups`] (a thread of its own that is abandoned at the deadline, at most four outstanding) and the
+//!   client is given the addresses, so the library never looks a name up and the call returns at the
+//!   timeout whatever the resolver does; the runtime is also shut down without waiting;
 //! * an error is a class ([`NetError`]), never the text of the library's error, which quotes the URL;
-//!   nothing of a header, a secret or a body is put in an error or a log.
+//!   nothing of a header, a secret or a body is put in an error or a log;
+//! * (S4a, S2 QA F-9) a file that holds a credential must be the agent's own business: on Unix it is
+//!   refused when it is readable or writable by the group or by others, or owned by neither root nor the
+//!   agent's user ([`read_secret`]).
 
 use std::io::Read;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use reqwest::{redirect, Client, Url};
 
 pub const MAX_REDIRECTS: usize = 3;
+/// The name lookups of one collector that may be outstanding (abandoned ones count until they return).
+pub const MAX_LOOKUPS_IN_FLIGHT: usize = 4;
 pub const MAX_URL_BYTES: usize = 2048;
 pub const MAX_SECRET_BYTES: usize = 4096;
 
-/// A failure, as a class: `target`, `auth`, `client`, `connect`, `timeout`, `tls`, `redirect`,
-/// `too_large`, `io`, `request`.
+/// A failure, as a class: `target`, `auth`, `auth_mode`, `auth_owner`, `client`, `connect`, `timeout`,
+/// `tls`, `redirect`, `too_large`, `io`, `request`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetError(pub &'static str);
 
@@ -122,9 +136,13 @@ pub fn open_regular_file(path: &str) -> Option<std::fs::File> {
 }
 
 /// The secret in a file of the local configuration: at most 4 KiB, text, one line (the trailing line
-/// end is dropped), not empty, no control characters. The class `auth` on any failure.
+/// end is dropped), not empty, no control characters. The class `auth` on any failure; on Unix a file
+/// that the group or others can read or write is `auth_mode` and one owned by neither root nor the
+/// agent's user is `auth_owner` (S2 QA F-9: a credential file is judged on the OPEN file, so a path
+/// that is swapped between a check and the read is not a way round).
 pub fn read_secret(path: &str) -> Result<String, NetError> {
     let file = open_regular_file(path).ok_or(NetError("auth"))?;
+    check_secret_file(&file)?;
     let mut bytes = Vec::new();
     file.take(MAX_SECRET_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -138,6 +156,29 @@ pub fn read_secret(path: &str) -> Result<String, NetError> {
         return Err(NetError("auth"));
     }
     Ok(text.to_string())
+}
+
+/// The mode and the owner of an open credential file (Unix).
+#[cfg(unix)]
+fn check_secret_file(file: &std::fs::File) -> Result<(), NetError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().map_err(|_| NetError("auth"))?;
+    if meta.mode() & 0o077 != 0 {
+        return Err(NetError("auth_mode"));
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if meta.uid() != 0 && meta.uid() != me {
+        return Err(NetError("auth_owner"));
+    }
+    Ok(())
+}
+
+/// Windows keeps access in ACLs, which this check does not read: the file is used as it is (a follow-up
+/// of VEZHA-208, noted in TESTING.md; the Windows agent runs as a service account).
+#[cfg(not(unix))]
+fn check_secret_file(_file: &std::fs::File) -> Result<(), NetError> {
+    Ok(())
 }
 
 pub struct Request<'a> {
@@ -164,7 +205,123 @@ pub struct Response {
     pub elapsed: Duration,
 }
 
+/// How a host name becomes addresses: the system resolver in production, a script in a test.
+pub type LookupFn = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync;
+
+fn system_lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
+/// The name lookups of a collector: each on a thread of its own, abandoned at its deadline, at most
+/// [`MAX_LOOKUPS_IN_FLIGHT`] outstanding at once (an abandoned lookup counts until it returns, so a stuck
+/// resolver costs a collector at most four threads and not one per run).
+#[derive(Clone)]
+pub struct Lookups {
+    in_flight: Arc<AtomicUsize>,
+    lookup: Arc<LookupFn>,
+}
+
+impl Lookups {
+    pub fn system() -> Self {
+        Self::sharing(Arc::new(AtomicUsize::new(0)))
+    }
+
+    /// The system resolver, counted on `in_flight` (a probe shares one counter between its checks).
+    pub fn sharing(in_flight: Arc<AtomicUsize>) -> Self {
+        Self {
+            in_flight,
+            lookup: Arc::new(system_lookup),
+        }
+    }
+
+    /// A resolver a test scripts (a hung one, a counting one).
+    #[cfg(test)]
+    pub fn scripted(
+        lookup: impl Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            lookup: Arc::new(lookup),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// The addresses of `host`, with `timeout` for everything (waiting for a free slot included).
+    /// `timeout` when the time is up or too many lookups are still outstanding, `connect` when the
+    /// resolver answered that there is no such name.
+    pub fn resolve(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<Vec<SocketAddr>, NetError> {
+        resolve_counted(host, port, timeout, &self.in_flight, &self.lookup)
+    }
+}
+
+/// [`Lookups::resolve`] on an explicit counter and resolver.
+pub fn resolve_counted(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    in_flight: &Arc<AtomicUsize>,
+    lookup: &Arc<LookupFn>,
+) -> Result<Vec<SocketAddr>, NetError> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    // A slot is WAITED for, up to the lookup's own timeout (VEZHA-208 S3 QA F-9): a round of probes starts up
+    // to 16 names at once, and a refusal at the first full counter made names "not resolve" for as long as
+    // the first four took. A stuck resolver still holds its slots (the lookups are abandoned, not
+    // cancelled), so a waiter gives up at its deadline.
+    let deadline = Instant::now() + timeout;
+    loop {
+        if in_flight.fetch_add(1, Ordering::AcqRel) < MAX_LOOKUPS_IN_FLIGHT {
+            break;
+        }
+        in_flight.fetch_sub(1, Ordering::AcqRel);
+        if Instant::now() >= deadline {
+            return Err(NetError("timeout"));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    let (tx, rx) = mpsc::channel();
+    let name = host.to_string();
+    let counter = Arc::clone(in_flight);
+    let lookup = Arc::clone(lookup);
+    let spawned = std::thread::Builder::new()
+        .name("vezha-lookup".into())
+        .spawn(move || {
+            let found = lookup(&name, port);
+            counter.fetch_sub(1, Ordering::AcqRel);
+            let _ = tx.send(found.ok());
+        });
+    if spawned.is_err() {
+        in_flight.fetch_sub(1, Ordering::AcqRel);
+        return Err(NetError("client"));
+    }
+    match rx.recv_timeout(left) {
+        Ok(Some(addrs)) if !addrs.is_empty() => Ok(addrs),
+        Ok(_) => Err(NetError("connect")),
+        Err(_) => Err(NetError("timeout")),
+    }
+}
+
+/// [`get_with`] with lookups of its own (no cap across calls): what the tests that do not care use.
+#[cfg(test)]
 pub fn get(req: &Request) -> Result<Response, NetError> {
+    get_with(req, &Lookups::system())
+}
+
+/// [`get`] with the lookups of the caller (a collector keeps its own, so that the cap on outstanding
+/// lookups holds across its runs).
+pub fn get_with(req: &Request, lookups: &Lookups) -> Result<Response, NetError> {
     let started = Instant::now();
     let url = req.url.clone();
     let origin = (
@@ -183,10 +340,23 @@ pub fn get(req: &Request) -> Result<Response, NetError> {
             attempt.stop()
         }
     });
-    let timeout = req.timeout;
+    let mut builder = Client::builder().no_proxy();
+    // the name is looked up HERE, bounded, and the client is given the answer (see the module text)
+    if let Some(host) = url.host_str() {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if bare.parse::<IpAddr>().is_err() {
+            let port = url.port_or_known_default().unwrap_or(80);
+            let addrs = lookups.resolve(host, port, req.timeout)?;
+            builder = builder.resolve_to_addrs(host, &addrs);
+        }
+    }
+    // everything after the lookup shares what is left of the timeout
+    let timeout = req.timeout.saturating_sub(started.elapsed());
+    if timeout.is_zero() {
+        return Err(NetError("timeout"));
+    }
     let max = req.max_bytes;
-    let mut builder = Client::builder()
-        .no_proxy()
+    let mut builder = builder
         .redirect(policy)
         .timeout(timeout)
         .connect_timeout(timeout)
@@ -281,7 +451,10 @@ pub fn run<T>(
         .enable_all()
         .build()
         .map_err(|_| NetError("client"))?;
-    runtime.block_on(future)
+    let result = runtime.block_on(future);
+    // do not wait for a blocking thread of the runtime (S2 QA F-8): the call is over when the future is
+    runtime.shutdown_background();
+    result
 }
 
 #[cfg(test)]
@@ -345,7 +518,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = |name: &str, bytes: &[u8]| {
             let p = dir.path().join(name);
-            std::fs::write(&p, bytes).unwrap();
+            crate::adapters::declarative::testkit::write_secret(&p, bytes);
             p.to_string_lossy().to_string()
         };
         assert_eq!(read_secret(&f("a", b"tok-123\n")).unwrap(), "tok-123");

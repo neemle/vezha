@@ -147,6 +147,12 @@ textarea.text-input {
   background: rgba(250, 173, 20, 0.1);
   color: var(--vzh-text);
   font-size: 14px;
+
+  // a note with a title (the administrator notice): the title on its own line, the words under it
+  strong {
+    display: block;
+    margin-bottom: 2px;
+  }
 }
 
 .kind-help {
@@ -186,4 +192,17 @@ textarea.text-input {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.form-status {
+  min-height: 0;
+  color: var(--vzh-text);
+
+  .stalled {
+    display: block;
+    padding: 8px 12px;
+    border: 1px solid var(--vzh-divider);
+    border-radius: 6px;
+    background: var(--vzh-bg-component);
+  }
 }

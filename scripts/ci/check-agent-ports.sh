@@ -31,6 +31,13 @@
 #      outside it names `declarative` but adapters/mod.rs (the module list) and grpc/stream.rs (the one composition call, rule 4), so no command
 #      handler, no other adapter and no message of the backend can start a collector or give it a target: a target comes from the operator's
 #      local configuration, which only the engine reads.
+#      (S4a, 3i) the declarative engine STARTS NO PROGRAM: no production file of adapters/declarative (any depth; the test files, tests.rs,
+#      *_tests.rs and testkit.rs, are exempt) names `std::process`, `tokio::process` or `async_std::process` (also inside a brace import),
+#      `process::Command`, `Command::new`, `CommandExt`, the C library's `system`, `fork`, `vfork`, `exec*`, `posix_spawn*` and `popen`
+#      (`libc::` or `nix::`), or declares an `extern "C"` block (which could declare them itself). A definition has no `exec` kind (the schema
+#      refuses it) and no source of the engine writes anything but bytes to a socket; this rule keeps the code from growing one. Of libc only
+#      O_NONBLOCK, O_NOFOLLOW, ELOOP and geteuid are named, plus (batch 6 integration, S3b) the unix socket names of the discovery's engine client in
+#      discovery/docker.rs alone, and of nix only `unistd::geteuid` in pack/store.rs alone.
 #   4. grpc/stream.rs (production text: everything outside `#[cfg(test)] mod NAME;` declarations; an inline `#[cfg(test)]` item is
 #      refused, the tests live in stream/*.rs) does not call the command families, the collectors or the subsystems behind them: no
 #      `crate::process`, `crate::integrity`, `crate::terminal`, `crate::vnc`, `crate::upgrade`, no `crate::metrics` at all (S1: the
@@ -333,6 +340,47 @@ while IFS= read -r f; do
     "$src/adapters/declarative/pack/"* | "$src/adapters/declarative/catalog/"* | "$src/adapters/declarative/discovery/"*)
       has '(^|[^A-Za-z_0-9])CollectorRegistry([^A-Za-z_0-9]|$)|crate::ports::registry|ports::registry' "$text" && report "$rel names the collector registry (rule 3h: a pack, the catalog and the discovery cannot reach the registry that enables collectors)" ;;
   esac
+done < <(find -L "$src/adapters/declarative" \( -type f -o -type l \) -name '*.rs' | sort)
+
+# 3i. (VEZHA-208 S4a) the declarative engine starts no program. The S3 handover said "refuse any exec source before adding one": the schema
+# has no such kind (a definition that names `exec`, `command`, `shell` or `script` as a kind is refused by deny_unknown_fields and the closed
+# kind list, tested in s4a_tests.rs and in the pack policy), and this rule is the second line: no production file of adapters/declarative may
+# name a process API at all, so no later source can run a command without this check going red first. The text is the comment-and-string-free
+# flat text of the file (code_of, flat), so a path in a message or a comment explaining the rule is not a use; the test files are exempt (they
+# start `openssl` for a TLS fixture and the like). Only adapters/declarative is covered: the command handlers of adapters/commands are the
+# agent's remote operations (docker, services) and call programs on purpose.
+while IFS= read -r f; do
+  case "${f##*/}" in tests.rs | *_tests.rs | testkit.rs) continue ;; esac
+  rel=${f#"$root"/}
+  text=$(code_of "$f" | flat)
+  has '(^|[^A-Za-z_0-9])(std|tokio|async_std)::process([^A-Za-z_0-9]|$)|(std|tokio|async_std)::\{([^}]*[^A-Za-z_0-9])?process([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])process::Command|(^|[^A-Za-z_0-9:])Command::new|(^|[^A-Za-z_0-9])CommandExt([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])(libc|nix)::(unistd::)?(system|fork|vfork|exec[a-z]*|posix_spawn[a-z]*|popen)([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])nix::unistd::\{([^}]*[^A-Za-z_0-9])?(fork|exec[a-z]*)([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])extern[[:space:]]+""' "$text" \
+    && report "$rel names a process API or declares an extern block (rule 3i: the declarative engine starts no program: no std::process, tokio::process, Command::new, exec*, fork, system, popen, posix_spawn, extern \"C\")"
+  # (S4a QA, the ways round a list of names) a raw identifier (`std::r#process::r#Command::r#new` names none of the words above), any `extern`
+  # item (`extern { fn system(..); }` has no ABI string) and an alias of libc or nix (`use libc as l; l::system(..)`) are refused, and so is every
+  # path of libc or nix but the four the engine uses (`use libc::{fork, execv};`, `libc::syscall(libc::SYS_execve, ..)`, `use nix::unistd::*;`,
+  # `libc::dlsym` are not on a deny list of names, they are simply not on the allow list: O_NONBLOCK, O_NOFOLLOW, ELOOP, geteuid)
+  has '(^|[^A-Za-z_0-9])r#[A-Za-z_]|(^|[^A-Za-z_0-9])extern([^A-Za-z_0-9]|$)|(^|[^A-Za-z_0-9])(libc|nix)[[:space:]]+as[[:space:]]' "$text" \
+    && report "$rel uses a raw identifier, an extern item or an alias of libc or nix (rule 3i: the engine's text must say what it calls, so no r#name, no extern, no use libc as ..)"
+  if has '(^|[^A-Za-z_0-9])(libc|nix)::' "$text"; then
+    while IFS= read -r used; do
+      # (batch 6 integration) S3b, merged after S4a's QA, put two more users of libc and nix in the engine tree, and the list above did not
+      # know them: the discovery's engine client (discovery/docker.rs: a UNIX SOCKET client, bounded in connect, read and total: the socket
+      # constants and calls below, none starts a program) and the pack store's owner check (pack/store.rs: `nix::unistd::geteuid`). They are
+      # allowed IN THOSE FILES ONLY, so a second file that names them is still refused, and `nix::unistd::` in the store only for geteuid
+      case "${used#*::}:$used" in
+        O_NONBLOCK:* | O_NOFOLLOW:* | ELOOP:* | geteuid:*) ;;
+        AF_UNIX:libc::* | EAGAIN:libc::* | EINTR:libc::* | FD_CLOEXEC:libc::* | F_GETFL:libc::* | F_SETFD:libc::* | F_SETFL:libc::* | SOCK_CLOEXEC:libc::* | SOCK_NONBLOCK:libc::* | SOCK_STREAM:libc::* | c_char:libc::* | connect:libc::* | fcntl:libc::* | sa_family_t:libc::* | sockaddr:libc::* | sockaddr_un:libc::* | socket:libc::* | socklen_t:libc::*)
+          [ "$rel" = agent/src/adapters/declarative/discovery/docker.rs ] \
+            || report "$rel names $used (rule 3i: the unix socket names of libc are the discovery's engine client's alone, in discovery/docker.rs; the engine otherwise uses of libc only O_NONBLOCK, O_NOFOLLOW, ELOOP and geteuid)" ;;
+        unistd:nix::unistd)
+          if [ "$rel" = agent/src/adapters/declarative/pack/store.rs ] \
+            && ! grep -oE '(^|[^A-Za-z_0-9])nix::unistd::[{*A-Za-z_][A-Za-z_0-9]*' <<<"$text" | sed -E 's/^[^A-Za-z]+//' | grep -qvx 'nix::unistd::geteuid'; then :; else
+            report "$rel names $used (rule 3i: of nix only nix::unistd::geteuid in the pack store, pack/store.rs; a brace import, a glob and every other name are refused)"
+          fi ;;
+        *) report "$rel names $used (rule 3i: the engine uses of libc only O_NONBLOCK, O_NOFOLLOW, ELOOP and geteuid (and the discovery's unix socket names in discovery/docker.rs), and of nix only unistd::geteuid in pack/store.rs: a brace import, a glob, syscall, SYS_*, dlsym and the rest are refused)" ;;
+      esac
+    done < <(grep -oE '(^|[^A-Za-z_0-9])(libc|nix)::[{*A-Za-z_][A-Za-z_0-9]*' <<<"$text" | sed -E 's/^[^A-Za-z]+//' | sort -u || true)
+  fi
 done < <(find -L "$src/adapters/declarative" \( -type f -o -type l \) -name '*.rs' | sort)
 
 # 4. grpc/stream.rs

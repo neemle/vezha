@@ -11,6 +11,7 @@
 //! [`RefusalLog`] (which line, and the counters as they were at that moment); the runner in the backend
 //! (`vezha-backend/src/alert_window.rs`: the cluster map and its locks, the clock, the idle sweeper) turns it into the same
 //! `warn!` line. The NATS presence watch stays in the backend (`alert_window/presence_watch.rs`: tokio and NATS).
+use crate::alerting_cadence::{Cadence, CadencePolicy, forward_step};
 use std::collections::{HashMap, VecDeque};
 use uuid::Uuid;
 
@@ -70,6 +71,11 @@ pub fn is_expired(last_ms: i64, now_ms: i64) -> bool {
 /// the warm-up then makes the metric indeterminate for that message (VEZHA-133: an indeterminate
 /// evaluation fires and resolves nothing).
 ///
+/// This is the rule of a key the agent sends on EVERY tick (cadence 1), and it is the rule of [`Series::push`] and
+/// [`Shard::push`]. A caller that knows a key is sent less often asks for [`CadencePolicy::Learn`]
+/// ([`Series::push_with`], [`Shard::push_with`], VEZHA-208 S11a, `alerting_cadence`): the successor is then the step of
+/// the series' learned cadence in place of 1, so a key sent every ten ticks continues at a step of 10.
+///
 /// The protocol (`TelemetrySample.seq`): a counter per session that goes up by one for every
 /// tick of the agent, so the successor of `n` is `n + 1` and nothing else. Anything else is a
 /// hole or a restart of the counter, and an average over the samples before it would mix two
@@ -118,6 +124,9 @@ pub struct Series {
     pub(crate) last_was_finite: bool,
     /// When the series was last written, in ms on the window clock (the idle clock).
     pub(crate) last_ms: i64,
+    /// How many ticks lie between two samples of the key, learned from the seq steps (VEZHA-208 S11a). Only a series
+    /// pushed under [`CadencePolicy::Learn`] reads or writes it; under `Fixed` it stays at 1.
+    pub(crate) cadence: Cadence,
 }
 
 impl Series {
@@ -133,15 +142,75 @@ impl Series {
             last_seq: 0,
             last_was_finite: true,
             last_ms: 0,
+            cadence: Cadence::new(),
+        }
+    }
+
+    /// Whether the sample continues the window under `policy` (VEZHA-208 S11a). `Fixed` is the rule that was always
+    /// here, [`window_continues`]: the successor of a sample is `seq + 1`. `Learn` takes the step of the series'
+    /// cadence in place of 1 (`alerting_cadence`).
+    fn continues_with(&mut self, sample: &Sample<'_>, policy: CadencePolicy) -> bool {
+        match policy {
+            CadencePolicy::Fixed => {
+                !self.ring.is_empty()
+                    && self.last_was_finite
+                    && window_continues(
+                        &self.last_session,
+                        Some(self.last_seq),
+                        sample.session_id,
+                        sample.seq,
+                    )
+            }
+            CadencePolicy::Learn { start } => self.continues_learning(sample, start),
+        }
+    }
+
+    /// The learning rule: a fresh series starts at `start` and has nothing to continue; a forward step of the same
+    /// session is shown to the cadence (which may learn from it) whether or not the window can go on; another
+    /// session drops what the cadence learned from the old one.
+    fn continues_learning(&mut self, sample: &Sample<'_>, start: u16) -> bool {
+        if self.ring.is_empty() {
+            self.cadence = Cadence::starting_at(start);
+            return false;
+        }
+        match forward_step(
+            &self.last_session,
+            self.last_seq,
+            sample.session_id,
+            sample.seq,
+        ) {
+            Some(step) => self.cadence.observe(step) && self.last_was_finite,
+            None => {
+                if self.last_session != sample.session_id {
+                    self.cadence.new_session();
+                }
+                false
+            }
         }
     }
 
     /// Stores a sample and answers the windowed average, or `None` while the window is warming
-    /// up. `self` is a series that is alive (an expired one is replaced by a fresh one first).
+    /// up. `self` is a series that is alive (an expired one is replaced by a fresh one first). The successor of a
+    /// sample is `seq + 1` ([`CadencePolicy::Fixed`]): what every caller of this method always got.
     pub fn push(&mut self, now_ms: i64, value: f64, session_id: &str, seq: u64) -> Option<f64> {
-        let continues = !self.ring.is_empty()
-            && self.last_was_finite
-            && window_continues(&self.last_session, Some(self.last_seq), session_id, seq);
+        let sample = Sample {
+            value,
+            session_id,
+            seq,
+        };
+        self.push_with(now_ms, &sample, CadencePolicy::Fixed)
+    }
+
+    /// [`Series::push`] under a cadence policy (VEZHA-208 S11a): with [`CadencePolicy::Learn`] the series follows the
+    /// rhythm of its key.
+    pub fn push_with(
+        &mut self,
+        now_ms: i64,
+        sample: &Sample<'_>,
+        policy: CadencePolicy,
+    ) -> Option<f64> {
+        let (value, session_id, seq) = (sample.value, sample.session_id, sample.seq);
+        let continues = self.continues_with(sample, policy);
         if !continues {
             self.ring.clear();
             self.sum = 0.0;
@@ -169,6 +238,23 @@ impl Series {
         }
         Some(self.sum / count as f64)
     }
+
+    /// The average of the newest `window` samples a rule of its own window asks for (VEZHA-208 S11a), or `None` while
+    /// that window warms up (fewer than `min(window, 3)` samples, as for [`Series::push`]). The ring holds the
+    /// samples of the largest window any rule asked for; a smaller window averages its newest part. When the window
+    /// covers every sample the ring holds, the answer is the running sum of [`Series::push`], so a rule with the
+    /// default window gets the very number it always got.
+    pub fn tail_average(&self, window: usize) -> Option<f64> {
+        let count = self.ring.len();
+        if count < window.min(3) {
+            return None;
+        }
+        if window == 0 || count <= window {
+            return (count > 0).then(|| self.sum / count as f64);
+        }
+        let tail: f64 = self.ring.iter().skip(count - window).sum();
+        Some(tail / window as f64)
+    }
 }
 
 /// Why a new series was refused.
@@ -195,6 +281,13 @@ pub struct Sample<'a> {
     pub value: f64,
     pub session_id: &'a str,
     pub seq: u64,
+}
+
+/// How a series is kept: the size of its window and whether it learns the cadence of its key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowSpec {
+    pub size: usize,
+    pub cadence: CadencePolicy,
 }
 
 /// Which series a sample belongs to.
@@ -341,7 +434,23 @@ impl Shard {
         sample: &Sample<'_>,
         window_size: usize,
     ) -> Pushed {
-        let window_size = window_size.min(MAX_WINDOW_SAMPLES);
+        let spec = WindowSpec {
+            size: window_size,
+            cadence: CadencePolicy::Fixed,
+        };
+        self.push_with(now_ms, key, sample, spec)
+    }
+
+    /// [`Shard::push`] with a [`WindowSpec`]: the size of the window (bounded as there) and the cadence policy of the
+    /// series (VEZHA-208 S11a). A NEW series under [`CadencePolicy::Learn`] starts at the cadence the policy names.
+    pub fn push_with(
+        &mut self,
+        now_ms: i64,
+        key: &SeriesRef<'_>,
+        sample: &Sample<'_>,
+        spec: WindowSpec,
+    ) -> Pushed {
+        let window_size = spec.size.min(MAX_WINDOW_SAMPLES);
         if now_ms.saturating_sub(self.last_sweep_ms) >= SWEEP_INTERVAL_MS {
             self.sweep(now_ms);
         }
@@ -377,7 +486,7 @@ impl Shard {
             *series = Series::fresh(window_size);
         }
         Pushed {
-            average: series.push(now_ms, sample.value, sample.session_id, sample.seq),
+            average: series.push_with(now_ms, sample, spec.cadence),
             log: None,
         }
     }
@@ -489,6 +598,15 @@ impl Shard {
             .and_then(|d| d.get(key.dim_hash))
             .map(|s| s.ring.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// The cadence a series has learned, in ticks (1 for a key sent every tick); `None` when the series is not held.
+    pub fn cadence_of(&self, key: &SeriesRef<'_>) -> Option<u64> {
+        self.series
+            .get(&key.server_id)
+            .and_then(|m| m.get(key.metric_key))
+            .and_then(|d| d.get(key.dim_hash))
+            .map(|s| s.cadence.current())
     }
 
     /// What disagrees in the shard, or `None` when it is consistent: the series count, and the quota counter of each server

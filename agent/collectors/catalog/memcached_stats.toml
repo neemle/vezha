@@ -1,0 +1,117 @@
+# Built-in catalog definition (VEZHA-208 S4a): memcached, read DIRECTLY with the `stats` command: no exporter.
+#
+# Source (public documentation): the text protocol of memcached, section "Statistics", "General-purpose
+# statistics" (doc/protocol.txt of the memcached sources)
+#   https://github.com/memcached/memcached/blob/master/doc/protocol.txt
+# The command `stats` answers with one `STAT <name> <value>` line per counter and ends with the line `END`.
+# The definition reads it as lines with the prefix `STAT ` and a blank as the separator, and stops reading at
+# `END` (engine v2, source `tcp_text`: a fixed, read-only command written to a socket; NOT a shell and not an
+# exec). The definition `memcached` of this catalog reads the same numbers through the memcached exporter.
+#
+# DATA ONLY: the server's address is the operator's [collectors.<id>] table (`definition = "memcached_stats"`,
+# `target = "host:port"`; memcached's text protocol has no login to configure); nothing runs until a table with
+# `enabled = true` names it.
+
+schema = 1
+id = "memcached_stats"                  # the keys are app.memcached_stats.<metric>
+name = "memcached (stats)"
+category = "cache"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 30
+
+[source]
+kind = "tcp_text"
+command = "stats\r\n"
+until = "END"
+separator = " "
+line_prefix = "STAT "
+
+[metrics.uptime_seconds]
+unit = "s"
+expr = "kv uptime"
+
+[metrics.connections_current]
+unit = "connections"
+expr = "kv curr_connections"
+
+[metrics.connections_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "kv total_connections"
+
+[metrics.gets_per_s]
+unit = "commands/s"
+kind = "rate"
+expr = "kv cmd_get"
+
+[metrics.sets_per_s]
+unit = "commands/s"
+kind = "rate"
+expr = "kv cmd_set"
+
+[metrics.get_hits_per_s]
+unit = "lookups/s"
+kind = "rate"
+expr = "kv get_hits"
+
+[metrics.get_misses_per_s]
+unit = "lookups/s"
+kind = "rate"
+expr = "kv get_misses"
+
+[metrics.evictions_per_s]
+unit = "items/s"
+kind = "rate"
+expr = "kv evictions"
+description = "Items removed to make room before they expired."
+
+[metrics.bytes_read_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "kv bytes_read"
+
+[metrics.bytes_written_per_s]
+unit = "bytes/s"
+kind = "rate"
+expr = "kv bytes_written"
+
+[metrics.memory_used_bytes]
+unit = "bytes"
+expr = "kv bytes"
+description = "Bytes the stored items use."
+
+[metrics.memory_max_bytes]
+unit = "bytes"
+expr = "kv limit_maxbytes"
+
+[metrics.items_current]
+unit = "items"
+expr = "kv curr_items"
+
+[metrics.threads]
+unit = "threads"
+expr = "kv threads"
+
+[[hints.charts]]
+id = "memory"
+title = "memcached memory"
+metrics = ["memory_used_bytes", "memory_max_bytes"]
+unit = "bytes"
+style = "line"
+
+[[hints.charts]]
+id = "lookups"
+title = "memcached lookups"
+metrics = ["get_hits_per_s", "get_misses_per_s"]
+unit = "lookups/s"
+style = "stacked"
+
+[[hints.alerts]]
+id = "evictions"
+metric = "evictions_per_s"
+op = "gt"
+threshold = 0
+for_secs = 300
+severity = "warning"
+summary = "memcached is evicting items before they expire: it is out of memory for its limit."

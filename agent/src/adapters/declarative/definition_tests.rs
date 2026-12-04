@@ -160,7 +160,7 @@ fn there_is_no_exec_or_shell_source_kind() {
         "command",
         "script",
         "sql",
-        "snmp",
+        // ("snmp" was in this list until S4b made it a source kind: see snmp/profile_tests.rs)
         "jmx",
         "ipmi",
         "wmi",

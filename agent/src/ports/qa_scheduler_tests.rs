@@ -8,11 +8,14 @@ use std::time::Duration;
 
 use super::clock::Clock;
 use super::collector::{CollectCtx, CollectorSpec, Platform};
-use super::doubles::{FakeClock, ScriptedCollector};
+use super::doubles::{FakeClock, Gate, ScriptedCollector};
 use super::registry::CollectorRegistry;
 use super::scheduler::Scheduler;
 
 const SEC: Duration = Duration::from_secs(1);
+/// The bound on waiting for an EVENT of a test that has gone wrong (a thread that never started): minutes,
+/// never a measure of how long something should take.
+const EVENT_LIMIT: Duration = Duration::from_secs(180);
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -224,6 +227,13 @@ async fn qa_a_run_one_point_over_the_budget_is_cut_and_reported() {
 /// whose run hung is switched off by a `ConfigUpdate` and on again by the next one while the old run
 /// is still on its worker thread: it must not be started a second time beside it (the scheduler
 /// forgets a switched-off collector's schedule, and with it the flag that says the run is on).
+///
+/// LOAD-PROOF (VEZHA-208 S4a; it failed at a load average of 100 with "left 0 right 1"): the hung run
+/// used to be `delay = 900 ms` against a timeout of 40 ms, so a loaded host that took over 40 ms to start
+/// the worker thread timed the collector out BEFORE its first run had begun, and `runs()` read 0. The run
+/// is now held at a [`Gate`] that stays shut for the whole test, and the test waits for the EVENT "the run
+/// has come to the gate" before it counts runs. Nothing is assumed about how long anything takes: the run
+/// is hung for exactly as long as the test needs, and the assertions are the same four as before.
 #[tokio::test]
 async fn qa_a_hung_collector_that_is_switched_off_and_on_again_is_not_run_beside_itself() {
     let registry = Arc::new(CollectorRegistry::new(Platform::Linux));
@@ -232,14 +242,20 @@ async fn qa_a_hung_collector_that_is_switched_off_and_on_again_is_not_run_beside
     let mut spec = every("hung", SEC);
     spec.feature = Some(1);
     spec.timeout = ms(40);
+    let gate = Gate::shut();
     let mut hung = ScriptedCollector::with_points(spec, 1);
-    hung.delay = ms(900);
+    hung.gate = Some(gate.clone());
     let hung = Arc::new(hung);
     registry.register(hung.clone());
     registry.apply_features(&[1]);
 
     let (_, report) = scheduler.collect(CollectCtx::default()).await;
     assert_eq!(report.timed_out, vec!["hung"]);
+    // the run is on its worker thread, held at the gate: wait for that, not for a time
+    assert!(
+        gate.wait_for_runs(1, EVENT_LIMIT),
+        "the run never started on its worker thread"
+    );
 
     // a ConfigUpdate takes the feature away: the next tick forgets the collector's schedule
     registry.apply_features(&[2]);
@@ -257,6 +273,8 @@ async fn qa_a_hung_collector_that_is_switched_off_and_on_again_is_not_run_beside
         "the run that is still on its thread was started again"
     );
     assert_eq!(hung.runs(), 1, "two runs of one collector at the same time");
+    // let the thread end (the test does not leave a worker blocked behind it)
+    gate.open();
 }
 
 // ── probe: the order of the hooks under two callers ─────────────────────────────────────────────

@@ -1,0 +1,100 @@
+# Built-in catalog definition (VEZHA-208 S4a): PHP-FPM, read DIRECTLY from its status page: no exporter.
+#
+# Source (public documentation): the FastCGI Process Manager status page of PHP
+#   https://www.php.net/manual/en/fpm.status.php
+# With `pm.status_path` set in the pool's configuration and the location passed to FPM by the web server, the
+# plain-text page is `name: value` lines (`pool`, `process manager`, `start since`, `accepted conn`,
+# `listen queue`, `max listen queue`, `listen queue len`, `idle processes`, `active processes`,
+# `total processes`, `max active processes`, `max children reached`, `slow requests`). The definition `php_fpm`
+# of this catalog reads the same numbers through the PHP-FPM exporter instead.
+#
+# DATA ONLY: the page's address is the operator's [collectors.<id>] table (`definition = "php_fpm_status"`,
+# `target = ...` the URL of the web server's location for `pm.status_path`); nothing runs until a table with
+# `enabled = true` names it.
+
+schema = 1
+id = "php_fpm_status"                   # the keys are app.php_fpm_status.<metric>
+name = "PHP-FPM (status page)"
+category = "application server"
+interval_secs = 10
+timeout_secs = 5
+series_budget = 20
+
+[source]
+kind = "http_text"
+default_path = "/status"
+
+[metrics.uptime_seconds]
+unit = "s"
+expr = "kv start since"
+
+[metrics.accepted_per_s]
+unit = "connections/s"
+kind = "rate"
+expr = "kv accepted conn"
+
+[metrics.listen_queue]
+unit = "connections"
+expr = "kv listen queue"
+description = "Requests waiting for a free process."
+
+[metrics.listen_queue_max]
+unit = "connections"
+expr = "kv max listen queue"
+
+[metrics.listen_queue_len]
+unit = "connections"
+expr = "kv listen queue len"
+description = "The size of the listen queue (the backlog)."
+
+[metrics.processes_idle]
+unit = "processes"
+expr = "kv idle processes"
+
+[metrics.processes_active]
+unit = "processes"
+expr = "kv active processes"
+
+[metrics.processes_total]
+unit = "processes"
+expr = "kv total processes"
+
+[metrics.processes_active_max]
+unit = "processes"
+expr = "kv max active processes"
+
+[metrics.max_children_reached_per_s]
+unit = "events/s"
+kind = "rate"
+expr = "kv max children reached"
+description = "How often the pool reached pm.max_children (FPM counts one occurrence each time it is reached, not each request that had to wait)."
+
+[metrics.slow_requests_per_s]
+unit = "requests/s"
+kind = "rate"
+expr = "kv slow requests"
+
+[[hints.charts]]
+id = "processes"
+title = "PHP-FPM processes"
+metrics = ["processes_active", "processes_idle", "processes_total"]
+unit = "processes"
+style = "line"
+
+[[hints.alerts]]
+id = "children_limit"
+metric = "max_children_reached_per_s"
+op = "gt"
+threshold = 0
+for_secs = 0
+severity = "warning"
+summary = "PHP-FPM has reached pm.max_children: requests are waiting for a free process."
+
+[[hints.alerts]]
+id = "listen_queue"
+metric = "listen_queue"
+op = "gt"
+threshold = 0
+for_secs = 60
+severity = "warning"
+summary = "Requests are waiting in the PHP-FPM listen queue."

@@ -1,5 +1,6 @@
 import en from '../../../../public/assets/i18n/en.json';
-import { CHANNEL_KINDS } from '../../core/models/channel-kind-catalog';
+import { TEST_CATALOG } from './testing/channel-fixtures.testing';
+import { DEFAULT_KIND_ICON, KIND_ICONS } from '../../core/models/channel-kind-presentation';
 
 /**
  * VEZHA-208 S7c: checks over the SOURCES of the cluster notification channel feature (what the
@@ -38,6 +39,8 @@ const FEATURE_DIR = `${APP}/features/notification-channels`;
 /** Other source files that carry channel texts or channel logic (relative to the project root). */
 const EXTRA_SOURCES = [
   `${APP}/core/models/channel-kind-catalog.ts`,
+  `${APP}/core/models/channel-kind-presentation.ts`,
+  `${APP}/core/models/channel-pattern.ts`,
   `${APP}/core/models/notification-channel.model.ts`,
   `${APP}/core/utils/channel-errors.ts`,
   `${APP}/core/utils/channel-form.ts`,
@@ -65,6 +68,7 @@ const PARAMS: Record<string, string[]> = {
   'channels.delete.body': ['name'],
   'channels.test.incidentTitle': ['service'],
   'channels.test.incidentBody': ['service'],
+  'channels.test.unknownBody': ['kind'],
   'channels.test.resultTitle': ['name'],
   'channels.form.docsLink': ['service'],
   'channels.form.incidentWarning': ['service'],
@@ -77,7 +81,7 @@ const PARAMS: Record<string, string[]> = {
   'channels.rule.range': ['min', 'max'],
   'channels.error.retryAfter': ['seconds'],
   'channels.log.retryAfter': ['seconds'],
-  'channels.log.page': ['page'],
+  'channels.log.shown': ['count'],
 };
 
 function leaves(value: unknown, path: string, out: Map<string, string>): void {
@@ -174,7 +178,7 @@ describe('cluster notification channel sources (rule 903, no sinks, links, icons
 
     it('has a field label for every field of the catalog and a help text for every kind', () => {
       const texts = leafMap();
-      for (const kind of CHANNEL_KINDS) {
+      for (const kind of TEST_CATALOG.kinds) {
         expect(texts.has(`channels.kind.${kind.kind}.help`), kind.kind).toBe(true);
         for (const f of kind.fields) expect(texts.has(`channels.field.${f.name}`), f.name).toBe(true);
       }
@@ -305,10 +309,94 @@ describe('cluster notification channel sources (rule 903, no sinks, links, icons
     });
 
     it('registers every icon the catalog gives a kind', () => {
-      const unregistered = [...new Set(CHANNEL_KINDS.map((k) => k.icon))].filter((t) => !registered(t));
+      const unregistered = [...new Set([...TEST_CATALOG.kinds.map((k) => k.icon), DEFAULT_KIND_ICON, ...Object.values(KIND_ICONS)])].filter((t) => !registered(t));
       expect(unregistered).toEqual([]);
       // the page's fallback icon for a kind it does not know
       expect(registered('notification')).toBe(true);
     });
+  });
+});
+
+/**
+ * VEZHA-208 S7c-3: no RAW bidirectional or zero-width character in the sources of the feature. A raw right-to-left
+ * override in a string, a regular expression or a comment is invisible in an editor and in a review and reorders what is
+ * drawn around it ("Trojan source"); the specs that need one write it as an escape (a backslash, `u`, four hex digits).
+ * The first version of this slice had them raw: the tool that wrote the files had decoded the escapes.
+ *
+ * Planted failures: put one raw U+202E, U+200B or U+2066 into any file of the feature, of `core/models/channel-*`, of
+ * `core/utils/channel-*` or of the channel client (the scan names the file and the line); a byte order mark at the start
+ * of a file is allowed (one file has it).
+ */
+describe('no raw bidi or zero-width character in the channel sources (S7c-3)', () => {
+  /**
+   * QA widening (S7c-3 QA): every FORMAT character (Unicode category Cf: the bidi controls and marks, the zero-width ones,
+   * the soft hyphen, the deprecated U+206A to U+206F, the interlinear marks, the tag characters), the line and paragraph
+   * separators, and the blank fillers. The first version listed six ranges and let the rest through (a raw soft hyphen, a
+   * raw U+206A, a tag character and a raw U+2028 in a source all passed it).
+   */
+  const CATEGORY_CF = /\p{Cf}/u;
+  /** The line and paragraph separators, the combining grapheme joiner and the blank fillers (not in category Cf). */
+  const BLANKS = new Set([0x2028, 0x2029, 0x34f, 0x115f, 0x1160, 0x3164, 0xffa0]);
+  const BOM = String.fromCodePoint(0xfeff);
+  const isInvisible = (ch: string): boolean => CATEGORY_CF.test(ch) || BLANKS.has(ch.codePointAt(0) as number);
+
+  /** The 1-based lines of `text` that hold one (a BOM as the very first character does not count). */
+  function rawLines(text: string): number[] {
+    const lines: number[] = [];
+    let line = 1;
+    let first = true;
+    for (const ch of text) {
+      if (ch === '\n') line += 1;
+      else if (isInvisible(ch) && !(first && ch === BOM) && lines[lines.length - 1] !== line) lines.push(line);
+      first = false;
+    }
+    return lines;
+  }
+
+  it('the scan finds each kind of character where it is, and ignores a leading byte order mark and plain text', () => {
+    const at = (code: number): string => `a\nb${String.fromCodePoint(code)}c\nd`;
+    for (const code of [0x61c, 0x200b, 0x200e, 0x202a, 0x202e, 0x2060, 0x2066, 0x2069, 0xfeff, 0xad, 0x180e, 0x206a, 0x206f, 0xfff9, 0x2028, 0x2029, 0x3164, 0xe0041]) {
+      expect(rawLines(at(code)), code.toString(16)).toEqual([2]);
+    }
+    expect(rawLines(`${String.fromCharCode(0xfeff)}/** x */\nconst a = 1;`)).toEqual([]);
+    expect(rawLines(`x${String.fromCharCode(0xfeff)}`)).toEqual([1]);
+    expect(rawLines('plain text, an em dash — and an ellipsis … are fine')).toEqual([]);
+    expect(rawLines('a\n\nb')).toEqual([]);
+  });
+
+  it('no file of the feature, of the channel models, utils and client holds one', async () => {
+    const fs = await loadFs();
+    const root = cwd();
+    const walk = (dir: string): string[] =>
+      fs.readdirSync(`${root}/${dir}`, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(`${dir}/${e.name}`) : [`${dir}/${e.name}`]));
+    const files = [
+      ...walk(FEATURE_DIR),
+      // QA widening: `notification-channel.model.ts` is a channel source (EXTRA_SOURCES lists it) and did not match `channel-*`
+      ...fs.readdirSync(`${root}/${APP}/core/models`, { withFileTypes: true }).map((e) => `${APP}/core/models/${e.name}`).filter((f) => /\/(channel-|notification-channel)[^/]*\.ts$/.test(f)),
+      ...fs.readdirSync(`${root}/${APP}/core/utils`, { withFileTypes: true }).map((e) => `${APP}/core/utils/${e.name}`).filter((f) => /\/channel-[^/]*\.ts$/.test(f)),
+      ...fs.readdirSync(`${root}/${APP}/core/api`, { withFileTypes: true }).map((e) => `${APP}/core/api/${e.name}`).filter((f) => /\/cluster-channel\.[^/]*\.ts$/.test(f)),
+      // the two places outside the feature that name the page
+      `${APP}/features/clusters/cluster-detail.component.html`,
+      `${APP}/core/layout/breadcrumb.component.ts`,
+      // S7c-4 QA (QA4-5): the shared dialog helper holds the confirm wiring of this page (QA3-6) and is not named channel-*
+      `${APP}/core/utils/dialog-a11y.ts`,
+      `${APP}/core/utils/dialog-a11y.spec.ts`,
+    ];
+    expect(files.length).toBeGreaterThan(30); // the scan did walk the feature (37 at the time of writing)
+    const found: string[] = [];
+    for (const file of files) {
+      for (const line of rawLines(fs.readFileSync(`${root}/${file}`, 'utf8'))) found.push(`${file}:${line}`);
+    }
+    expect(found, 'a raw bidi or zero-width character: write it as an escape').toEqual([]);
+    // S7c-4: 0.5 to 1 s on a quiet host, but it reads about 40 files from a bind mount and timed out at the default 5 s in a
+    // one-worker run on a host whose load average was 29: the wait is longer, the assertions are the same
+  }, 30_000);
+
+  it('no text of the channels subtree of en.json holds one (raw or written as an escape: an English text needs none)', () => {
+    const texts = new Map<string, string>();
+    leaves((en as { channels: unknown }).channels, 'channels', texts);
+    expect(texts.size).toBeGreaterThan(200);
+    const found = [...texts].filter(([, text]) => rawLines(text).length > 0).map(([key]) => key);
+    expect(found).toEqual([]);
   });
 });

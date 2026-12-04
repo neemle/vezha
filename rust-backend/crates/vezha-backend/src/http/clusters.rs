@@ -207,15 +207,10 @@ pub(crate) async fn update_cluster(
             )
         })?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_id = state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|err| repo_api_error("failed to load cluster owner", err))?
+    // the cluster's owner and the access gate first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while they wait)
+    let owner_id = cluster_owner_for_route(&state, cluster_id, "failed to load cluster owner")
+        .await?
         .ok_or_else(|| ApiError::not_found(0x00020007, "cluster not found"))?;
 
     if owner_id != auth.user_id && !auth.is_admin {
@@ -228,7 +223,7 @@ pub(crate) async fn update_cluster(
                 .cluster_access
                 .member_role(cluster_id, auth.user_id)
                 .await
-                .map_err(|e| repo_api_error("failed to check cluster membership", e))?
+                .map_err(|e| repo_read_api_error("failed to check cluster membership", e))?
                 .is_some_and(|role| role == "Admin");
         if !is_cluster_admin {
             return Err(refuse_role(
@@ -242,6 +237,9 @@ pub(crate) async fn update_cluster(
         }
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_one(
             "UPDATE clusters \
@@ -289,16 +287,15 @@ pub(crate) async fn delete_cluster(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_id = state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|err| repo_api_error("failed to load cluster owner for delete", err))?
-        .ok_or_else(|| ApiError::not_found(0x0002000B, "cluster not found"))?;
+    // the owner check first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the in-tree pool is held while
+    // it waits)
+    let owner_id = cluster_owner_for_route(
+        &state,
+        cluster_id,
+        "failed to load cluster owner for delete",
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found(0x0002000B, "cluster not found"))?;
     if owner_id != auth.user_id {
         return Err(refuse_role(
             &auth,
@@ -310,6 +307,9 @@ pub(crate) async fn delete_cluster(
         ));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let has_server = client
         .query_opt(
             "SELECT 1 FROM servers WHERE cluster_id = $1 LIMIT 1",
@@ -353,8 +353,8 @@ pub(crate) async fn add_cluster_member(
 
     let requested_rank = cluster_role_rank(&payload.role);
 
-    let pool = &state.business_db;
-    let mut conn = pool.get().await?;
+    // the role gate first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the in-tree pool is held while
+    // it waits)
     let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020012, "cluster not found"))?;
@@ -379,6 +379,8 @@ pub(crate) async fn add_cluster_member(
         ));
     }
 
+    let pool = &state.business_db;
+    let mut conn = pool.get().await?;
     let email = payload.email.trim().to_lowercase();
     // VEZHA-33 D2 (handoff item 12): the lookup of the person and the insert of the member or the
     // invitation are one transaction. Two requests that add the same address to the same
@@ -460,7 +462,7 @@ pub(crate) async fn cluster_owner_for_membership_change(
         .clusters
         .owner(cluster_id)
         .await
-        .map_err(|e| repo_api_error("failed to load cluster owner", e))?
+        .map_err(|e| repo_read_api_error("failed to load cluster owner", e))?
         .ok_or_else(|| {
             error!("failed to load cluster owner: the cluster was deleted while the request was running");
             ApiError::internal(0x00FF0002, "failed to load cluster owner")
@@ -476,9 +478,8 @@ pub(crate) async fn remove_cluster_member(
     let cluster_id = parse_uuid(&cluster_id)?;
     let user_id = parse_uuid(&user_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    // the gates first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the in-tree pool is held while they
+    // wait)
     let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x0002001C, "cluster not found"))?;
@@ -506,6 +507,9 @@ pub(crate) async fn remove_cluster_member(
         ));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     // Check target role — cannot remove equal or higher role
     let target_row = client
         .query_opt(
@@ -559,9 +563,7 @@ pub(crate) async fn update_member_role(
     }
     let new_rank = cluster_role_rank(&payload.role);
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    // the gates first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
     let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020028, "cluster not found"))?;
@@ -601,6 +603,9 @@ pub(crate) async fn update_member_role(
         ));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_opt(
             "UPDATE cluster_members SET role = $3 \
@@ -657,39 +662,33 @@ pub(crate) async fn generate_join_otp(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for join OTP", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x0003000B, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    // the cluster's maker and the gates first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the in-tree
+    // pool is held while they wait)
+    let owner_id =
+        cluster_owner_for_route(&state, cluster_id, "failed to load cluster for join OTP")
+            .await?
+            .ok_or_else(|| ApiError::not_found(0x0003000B, "cluster not found"))?;
 
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0003000C, "cluster access denied"));
     }
     // VEZHA-197: membership is not enough to enrol a server (see `OTP_MINT_MIN_ROLE`);
     // checked before any code is generated or stored.
-    let caller_rank = get_caller_cluster_role_db(&state, cluster.id, &auth).await?;
+    let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth).await?;
     if !caller_may_mint_otp(caller_rank) {
         return Err(otp_role_denied(
             &auth,
-            GateResource::Cluster(cluster.id),
+            GateResource::Cluster(cluster_id),
             caller_rank,
             0x0003002A,
             "generate a server join OTP",
         ));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let otp = enrolment_code::generate();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
     // Write to legacy table for backwards compat with grpc_modes.rs. A new code starts
@@ -723,11 +722,11 @@ pub(crate) async fn generate_join_otp(
     // row with the ids and never the code. A refusal is only logged (`refuse_role`).
     write_audit_log(
         client,
-        cluster.id,
+        cluster_id,
         auth.user_id,
         "JoinOtpGenerate",
         "Cluster",
-        Some(cluster.id),
+        Some(cluster_id),
         None,
         extract_client_ip(&headers).as_deref(),
     )
@@ -747,44 +746,38 @@ pub(crate) async fn generate_reconnect_otp(
     let auth = require_user(&headers, &state).await?;
     let server_id = parse_uuid(&server_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let server_row = client
-        .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
+    // the server's cluster, the path check, the cluster's maker and the gates first, all on the directory pool (VEZHA-35 PG2c-2,
+    // PG2c-1b QA F-1: no connection of the in-tree pool is held while they wait). The server row was read whole for its cluster
+    // alone; the port reads that column.
+    let server_cluster = state
+        .ports
+        .cluster_access
+        .server_cluster(server_id)
         .await
-        .map_err(|err| db_error("failed to load server for reconnect OTP", err))?;
-    let Some(server_row) = server_row else {
-        return Err(ApiError::not_found(0x0003000F, "server not found"));
-    };
-    let server = server_from_row(&server_row);
+        .map_err(|e| repo_read_api_error("failed to load server for reconnect OTP", e))?
+        .ok_or_else(|| ApiError::not_found(0x0003000F, "server not found"))?;
     // VEZHA-145: a path whose cluster is not the server's answers as an unknown server.
-    if !path_cluster_owns_server(&cluster_id, server.cluster_id) {
+    if !path_cluster_owns_server(&cluster_id, server_cluster) {
         return Err(ApiError::not_found(0x0003000F, "server not found"));
     }
 
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&server.cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for reconnect OTP", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x00030010, "cluster not found"));
-    };
-    let cluster = cluster_from_row(&cluster_row);
+    let owner_id = cluster_owner_for_route(
+        &state,
+        server_cluster,
+        "failed to load cluster for reconnect OTP",
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found(0x00030010, "cluster not found"))?;
 
-    let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
+    let has_access = has_cluster_access_db(&state, server_cluster, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x00030011, "server access denied"));
     }
     // VEZHA-197: a reconnect code lets an agent take the server record over and rotate
     // its identity secret (see `OTP_MINT_MIN_ROLE`). The role is the caller's role in the
-    // cluster of the SERVER (`cluster`, loaded from the server row), never the path's
+    // cluster of the SERVER (`server_cluster`, read from the server row), never the path's
     // {cluster_id}, which must be the server's own (VEZHA-145). Checked before any code is generated.
-    let caller_rank = get_caller_cluster_role_db(&state, cluster.id, &auth).await?;
+    let caller_rank = get_caller_cluster_role_db(&state, server_cluster, &auth).await?;
     if !caller_may_mint_otp(caller_rank) {
         return Err(otp_role_denied(
             &auth,
@@ -795,6 +788,9 @@ pub(crate) async fn generate_reconnect_otp(
         ));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let otp = enrolment_code::generate();
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
     // Write to legacy table for backwards compat with grpc_modes.rs; a new code starts
@@ -821,7 +817,7 @@ pub(crate) async fn generate_reconnect_otp(
     // VEZHA-226: see `generate_join_otp`; the row is under the cluster of the SERVER.
     write_audit_log(
         client,
-        cluster.id,
+        server_cluster,
         auth.user_id,
         "ReconnectOtpGenerate",
         "Server",
@@ -849,12 +845,8 @@ pub(crate) async fn get_cluster_my_role(
 
     // (PG2b: the owner, the owner's standing and the member row are read through the clusters and the access ports; the route holds no
     // connection of the in-tree pool)
-    let owner_id = state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|e| repo_api_error("failed to load cluster", e))?
+    let owner_id = cluster_owner_for_route(&state, cluster_id, "failed to load cluster")
+        .await?
         .ok_or_else(|| ApiError::not_found(0x00020035, "cluster not found"))?;
 
     // VEZHA-81: a deleted owner's cluster answers as to a non-member
@@ -875,7 +867,7 @@ pub(crate) async fn get_cluster_my_role(
         .cluster_access
         .member_role(cluster_id, auth.user_id)
         .await
-        .map_err(|e| repo_api_error("failed to load member role", e))?;
+        .map_err(|e| repo_read_api_error("failed to load member role", e))?;
     if role.is_none() && !auth.is_admin {
         return Err(ApiError::forbidden(
             codes::ERR_CLUSTER_ACCESS_DENIED,
@@ -896,21 +888,19 @@ pub(crate) async fn list_cluster_members(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let owner_id = state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|e| repo_api_error("failed to load cluster", e))?
+    // the cluster's maker and the access gate first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the
+    // in-tree pool is held while they wait)
+    let owner_id = cluster_owner_for_route(&state, cluster_id, "failed to load cluster")
+        .await?
         .ok_or_else(|| ApiError::not_found(0x00020039, "cluster not found"))?;
     let has_access = has_cluster_access_db(&state, cluster_id, owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0002003A, "cluster access denied"));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let mut members = Vec::new();
     let owner = load_user_by_id(client, owner_id).await?;
     if let Some(owner) = owner {
@@ -953,10 +943,7 @@ pub(crate) async fn list_cluster_invitations(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    // the role gate first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
     let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x0002003D, "cluster not found"))?;
@@ -971,6 +958,10 @@ pub(crate) async fn list_cluster_invitations(
         ));
     }
 
+    let pool = &state.business_db;
+
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let rows = client
         .query(
             "SELECT id, cluster_id, email, role, invited_by_user_id, created_at \
@@ -1009,10 +1000,8 @@ pub(crate) async fn update_cluster_invitation(
         return Err(ApiError::bad_request(0x0002003F, "invalid cluster role"));
     }
 
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    // the gates first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1: no connection of the in-tree pool is held while they
+    // wait)
     let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020041, "cluster not found"))?;
@@ -1038,6 +1027,10 @@ pub(crate) async fn update_cluster_invitation(
         ));
     }
 
+    let pool = &state.business_db;
+
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let row = client
         .query_opt(
             "UPDATE cluster_invitations SET role = $3 \
@@ -1068,10 +1061,7 @@ pub(crate) async fn cancel_cluster_invitation(
     let cluster_id = parse_uuid(&cluster_id)?;
     let invitation_id = parse_uuid(&invitation_id)?;
 
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
+    // the role gate first, on the directory pool (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
     let caller_rank = get_caller_cluster_role_db(&state, cluster_id, &auth)
         .await?
         .ok_or_else(|| ApiError::not_found(0x00020046, "cluster not found"))?;
@@ -1086,6 +1076,10 @@ pub(crate) async fn cancel_cluster_invitation(
         ));
     }
 
+    let pool = &state.business_db;
+
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let removed = client
         .execute(
             "DELETE FROM cluster_invitations WHERE id = $1 AND cluster_id = $2",
@@ -1115,28 +1109,35 @@ pub(crate) async fn get_cluster_stats(
     let auth = require_user(&headers, &state).await?;
     let cluster_id = parse_uuid(&cluster_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-
-    let cluster_row = client
-        .query_opt(
-            "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
-             FROM clusters WHERE id = $1",
-            &[&cluster_id],
-        )
-        .await
-        .map_err(|err| db_error("failed to load cluster for stats", err))?;
-    let Some(cluster_row) = cluster_row else {
-        return Err(ApiError::not_found(0x0004001C, "cluster not found"));
+    // The cluster row (its offline threshold is needed below) is read on a connection that goes back BEFORE the access gate (VEZHA-35
+    // PG2c-2, PG2c-1b QA F-1: no connection of the in-tree pool is held while the gate waits for the directory pool); the counts take
+    // one after it.
+    let cluster = {
+        let pool = &state.business_db;
+        let read_guard = pool.get().await?;
+        let read_client = &*read_guard;
+        let cluster_row = read_client
+            .query_opt(
+                "SELECT id, owner_id, name, offline_threshold_seconds, created_at \
+                 FROM clusters WHERE id = $1",
+                &[&cluster_id],
+            )
+            .await
+            .map_err(|err| db_error("failed to load cluster for stats", err))?;
+        let Some(cluster_row) = cluster_row else {
+            return Err(ApiError::not_found(0x0004001C, "cluster not found"));
+        };
+        cluster_from_row(&cluster_row)
     };
-    let cluster = cluster_from_row(&cluster_row);
 
     let has_access = has_cluster_access_db(&state, cluster.id, cluster.owner_id, &auth).await?;
     if !has_access {
         return Err(ApiError::forbidden(0x0004001D, "cluster access denied"));
     }
 
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
     let stats_row = client
         .query_one(
             "SELECT \

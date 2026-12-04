@@ -188,6 +188,15 @@ pub(crate) fn build_router(state: Arc<AppState>, expose_swagger: bool) -> Router
             "/api/clusters/{cluster_id}/notification-channels/{channel_id}/deliveries",
             get(list_cluster_notification_channel_deliveries),
         )
+        // VEZHA-208 S7d-1: the cluster-wide delivery history and the catalog of the kinds (the same gate as the family)
+        .route(
+            "/api/clusters/{cluster_id}/notification-deliveries",
+            get(list_cluster_notification_deliveries),
+        )
+        .route(
+            "/api/clusters/{cluster_id}/notification-channel-kinds",
+            get(get_cluster_notification_channel_kinds),
+        )
         .route("/api/clusters/{cluster_id}/audit", get(get_audit_by_cluster))
         .route("/api/platform-admin/users", get(list_admin_users))
         .route("/api/platform-admin/clusters", get(list_admin_clusters))

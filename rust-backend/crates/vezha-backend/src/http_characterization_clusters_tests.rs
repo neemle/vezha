@@ -2053,14 +2053,17 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
             "{message} logs the Debug form of a database error: {call}"
         );
     }
+    // (VEZHA-35 PG2c-2, PG2c-1b QA F-5: the line is one per window now and carries the count it held back; the Display form of the
+    // port's error is unchanged)
     assert!(
-        main.contains("warn!(error = %err, \"cluster membership lookup failed\")"),
+        main.contains("warn!(error = %err, held_back, \"cluster membership lookup failed\")"),
         "the membership lookup logs the port's error with its Display form"
     );
     assert!(
-        !main.contains("?err, \"cluster membership lookup failed\"")
-            && main.contains("repo_api_error(\"failed to look up a server's cluster\", err)"),
-        "the server lookup logs through repo_api_error (the port's error, Display), not a Debug form"
+        !main.contains("?err, held_back, \"cluster membership lookup failed\"")
+            && !main.contains("?err, \"cluster membership lookup failed\"")
+            && main.contains("repo_read_api_error(\"failed to look up a server's cluster\", err)"),
+        "the server lookup logs through repo_read_api_error (the port's error, Display), not a Debug form"
     );
     let chain_start = main.find("fn error_chain(").expect("error_chain exists");
     let chain_end = chain_start

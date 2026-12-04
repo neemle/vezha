@@ -6,7 +6,7 @@
       <label [for]="uid + '-channel'">{{ 'channels.log.channel' | translate }}</label>
       <select [id]="uid + '-channel'" class="log-select" [value]="selected()"
               (change)="onSelect($event)" data-testid="log-channel">
-        <option value="">{{ 'channels.log.pickChannel' | translate }}</option>
+        <option value="" [selected]="selected() === ''">{{ 'channels.log.allChannels' | translate }}</option>
         @for (c of channels(); track c.id) {
           <option [value]="c.id" [selected]="c.id === selected()">{{ channelLabel(c) }}</option>
         }
@@ -21,30 +21,40 @@
         }
       </select>
     </div>
-    <button type="button" nz-button [disabled]="selected() === '' || loading()" (click)="refresh()"
+    <button type="button" nz-button [disabled]="loading()" (click)="refresh()"
             data-testid="log-refresh">
       <span nz-icon nzType="reload" nzTheme="outline" aria-hidden="true"></span>
       {{ 'channels.log.refresh' | translate }}
     </button>
   </div>
 
-  <div class="log-live" role="status" aria-live="polite">
-    @if (loading()) { {{ 'channels.log.loading' | translate }} }
+  <div class="log-live" role="status" aria-live="polite" data-testid="log-live">
+    @if (loading()) {
+      {{ 'channels.log.loading' | translate }}
+    } @else if (edgeNotice() === 'older') {
+      {{ 'channels.log.endOfLog' | translate }}
+    } @else if (edgeNotice() === 'newer') {
+      {{ 'channels.log.newestReached' | translate }}
+    } @else if (loaded() && rows().length > 0) {
+      {{ 'channels.log.shown' | translate: { count: rows().length } }}
+    }
   </div>
 
-  @if (selected() === '') {
-    <p class="log-empty" data-testid="log-none">{{ 'channels.log.noneSelected' | translate }}</p>
-  } @else if (error(); as err) {
-    <div class="log-error" role="alert" data-testid="log-error">
+  @if (error(); as err) {
+    <div class="log-error" role="alert" data-testid="log-error" [attr.data-kind]="err.kind">
       {{ err.messageKey | translate }}
       @if (err.retryAfterSeconds) {
         {{ 'channels.error.retryAfter' | translate: { seconds: err.retryAfterSeconds } }}
       }
     </div>
-  } @else if (!loading() && rows().length === 0) {
-    <p class="log-empty" data-testid="log-empty">
-      {{ (hasNewer() ? 'channels.log.endOfLog' : 'channels.log.empty') | translate }}
-    </p>
+  }
+
+  @if (rows().length === 0) {
+    @if (loaded() && !loading() && !error()) {
+      <p class="log-empty" data-testid="log-empty">
+        {{ (selected() === '' ? 'channels.log.empty' : 'channels.log.emptyChannel') | translate }}
+      </p>
+    }
   } @else {
     <div class="log-scroll" role="region" tabindex="0" [attr.aria-label]="'channels.log.title' | translate"
          data-testid="log-scroll">
@@ -53,6 +63,7 @@
         <thead>
           <tr>
             <th scope="col">{{ 'channels.log.time' | translate }}</th>
+            <th scope="col">{{ 'channels.log.channelColumn' | translate }}</th>
             <th scope="col">{{ 'channels.log.outcome' | translate }}</th>
             <th scope="col">{{ 'channels.log.severity' | translate }}</th>
             <th scope="col">{{ 'channels.log.origin' | translate }}</th>
@@ -66,6 +77,13 @@
           @for (row of rows(); track row.id) {
             <tr data-testid="log-row">
               <td class="nowrap">{{ row.createdAt | localDatetime }}</td>
+              <td data-testid="log-row-channel">
+                @if (rowChannel(row); as name) {
+                  <bdi>{{ name }}</bdi>
+                } @else {
+                  <span class="muted">{{ 'channels.log.channelDeleted' | translate }}</span>
+                }
+              </td>
               <td>
                 <nz-tag [nzColor]="outcomeColor(row.outcome)" data-testid="log-outcome">
                   {{ outcomeKey(row.outcome) | translate }}
@@ -90,18 +108,13 @@
         </tbody>
       </table>
     </div>
-  }
 
-  <!-- the pager is drawn beside rows AND on a page after the first even when it is empty or failed: a full final page makes
-       "Older" lead to an empty page, and without "Newer" there the user would be stuck there (S7c QA F-5) -->
-  @if (selected() !== '' && (rows().length > 0 || hasNewer())) {
     <nav class="log-pager" [attr.aria-label]="'channels.log.paging' | translate">
       <button type="button" nz-button [disabled]="!hasNewer() || loading()" (click)="newer()"
               data-testid="log-newer">
         <span nz-icon nzType="left" nzTheme="outline" aria-hidden="true"></span>
         {{ 'channels.log.newer' | translate }}
       </button>
-      <span class="muted" data-testid="log-page">{{ 'channels.log.page' | translate: { page: pageNumber() } }}</span>
       <button type="button" nz-button [disabled]="!hasOlder() || loading()" (click)="older()"
               data-testid="log-older">
         {{ 'channels.log.older' | translate }}

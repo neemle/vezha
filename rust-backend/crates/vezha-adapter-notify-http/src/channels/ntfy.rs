@@ -11,9 +11,11 @@
 //! the click action.
 
 use serde_json::json;
-use vezha_application::{ChannelConfig, ChannelError, NotificationMessage, Severity};
+use vezha_application::{
+    ChannelConfig, ChannelError, FieldInput, FieldSpec, KindSpec, NotificationMessage, Severity,
+};
 
-use super::{Ctx, Spec, post_json};
+use super::{Ctx, Spec, URL_MAX, kind_spec, post_json};
 use crate::client::HttpRequest;
 use crate::config::{opt_plain_url, opt_token, text};
 use crate::ssrf::HttpPolicy;
@@ -60,6 +62,27 @@ impl Spec for Ntfy {
 
     fn plain_fields(&self) -> &'static [&'static str] {
         &["server"]
+    }
+
+    fn describe(&self) -> KindSpec {
+        kind_spec(
+            "ntfy",
+            "ntfy",
+            Some("https://docs.ntfy.sh/publish/"),
+            vec![
+                FieldSpec::plain("server")
+                    .input(FieldInput::Url)
+                    .https_address(URL_MAX)
+                    .no_query_fragment()
+                    .default_value(DEFAULT_SERVER)
+                    .placeholder(DEFAULT_SERVER),
+                FieldSpec::secret("topic")
+                    .required()
+                    .max_length(64)
+                    .pattern("^[A-Za-z0-9_-]{1,64}$"),
+                FieldSpec::secret("token").length(8, 512).visible_ascii(),
+            ],
+        )
     }
 
     fn validate(&self, config: &ChannelConfig, policy: &HttpPolicy) -> Result<(), ChannelError> {

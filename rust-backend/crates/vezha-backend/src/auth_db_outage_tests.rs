@@ -809,12 +809,22 @@ async fn db_a_license_that_cannot_be_read_is_503_and_no_license_is_still_free() 
         (StatusCode::SERVICE_UNAVAILABLE, 0x0009_0001)
     );
     world.endpoint.restore();
+    // VEZHA-35 PG2c-2: the gate reads through the directory pool, whose single-flight reconnect holds off for a few seconds after a failed
+    // connect (the adapter's own back-off, which the in-tree pool this test used to cut had as well but connected at once on the next
+    // call): the first call that is not the pool's refusal is the gate's decision, and it is the same one as before the outage.
+    let mut again = None;
+    for _ in 0..80 {
+        let refusal = require_total_license(state, server)
+            .await
+            .expect_err("Free again");
+        if refusal.code != 0x0009_0001 {
+            again = Some(refusal);
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(250)).await;
+    }
     assert_eq!(
-        shape(
-            require_total_license(state, server)
-                .await
-                .expect_err("Free again")
-        ),
+        shape(again.expect("the directory pool reconnects within its hold-off")),
         decided
     );
 }

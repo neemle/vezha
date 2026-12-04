@@ -17,7 +17,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_directory;
 pub mod cache;
+pub mod channel_catalog;
 pub mod channel_repo;
 pub mod channels;
 pub mod clock;
@@ -31,6 +33,11 @@ pub mod gateway;
 pub mod identity;
 pub mod mailer;
 pub mod notification;
+pub mod policy_backoff;
+pub mod policy_eval;
+pub mod policy_message;
+pub mod policy_plan;
+pub mod policy_repo;
 pub mod ports;
 pub mod repo;
 pub mod sealer;
@@ -38,20 +45,25 @@ pub mod secret_cipher;
 pub mod subjects;
 mod unwired;
 
+pub use agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
 pub use cache::{CacheError, CacheStore, NonceClaim};
+pub use channel_catalog::{
+    Bounds, CHANNEL_CATALOG_VERSION, CatalogLimits, ChannelCatalog, FieldInput, FieldSpec, KindSpec,
+};
 pub use channel_repo::{
     ChannelCreateOutcome, ChannelRepo, ChannelScope, ChannelStoreError, ChannelUpdate,
     ChannelUpdateOutcome, MinSeverity, NewChannel, OpenChannel, REDACTED_SECRET, RetryPolicy,
     StoredChannel,
 };
 pub use channels::{
-    ChannelService, ChannelServiceError, ChannelView, CreateChannel, GiveUp, RetryDecision,
-    SendOutcome, SendReport, SendThrough, SkipReason, TestSend, TestSendReport, UpdateChannel,
+    ChannelService, ChannelServiceError, ChannelView, ChannelWithLastDelivery, CreateChannel,
+    GiveUp, LastDelivery, RetryDecision, SendOutcome, SendReport, SendThrough, SkipReason,
+    TestSend, TestSendReport, UpdateChannel,
 };
 pub use clock::Clock;
 pub use cluster_access::{ClusterAccess, ClusterOwner};
-pub use clusters::ClusterDirectory;
-pub use delivery_log::{DeliveryLog, DeliveryOrigin, DeliveryRecord, NewDelivery};
+pub use clusters::{ClusterDirectory, ServerOwner};
+pub use delivery_log::{DeliveryLog, DeliveryOrigin, DeliveryRecord, LogCursor, NewDelivery};
 pub use error::NotWired;
 pub use event_bus::{BusError, BusMessage, EventBus, Subscription};
 pub use favorites::{
@@ -72,6 +84,18 @@ pub use notification::{
     ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, Delivery, DuplicateKind,
     MessageLink, NotificationChannel, NotificationMessage, SendLimits, Severity,
 };
+pub use policy_backoff::{Backoff, Jitter, Pause};
+pub use policy_eval::{
+    DECISION_RETENTION_SECS, Evaluated, PolicyError, PolicyEvaluator, Retention, RulePolicy,
+    SENT_RETENTION_SECS, TickSummary,
+};
+pub use policy_message::{MessageText, message_for};
+pub use policy_plan::{Plan, plan_event, plan_full_tick};
+pub use policy_repo::{
+    CommitOutcome, LoggedDecision, NewLogEntry, NewOutbox, NotificationPolicyRepo, OutboxEntry,
+    Pruned, Row, RowWrite, SaveOutcome, SliceRequest, StateChange, StateSlice, StoredPolicy,
+    Writes,
+};
 pub use ports::Ports;
 pub use repo::RepoError;
 pub use sealer::Sealer;
@@ -86,6 +110,8 @@ pub use subjects::{
 pub mod testing;
 
 #[cfg(test)]
+mod agent_directory_tests;
+#[cfg(test)]
 mod cache_tests;
 #[cfg(test)]
 mod channel_repo_tests;
@@ -93,6 +119,8 @@ mod channel_repo_tests;
 mod channels_qa_tests;
 #[cfg(test)]
 mod channels_s7b2_tests;
+#[cfg(test)]
+mod channels_s7d1_tests;
 #[cfg(test)]
 mod channels_tests;
 #[cfg(test)]
@@ -113,6 +141,22 @@ mod identity_tests;
 mod mailer_tests;
 #[cfg(test)]
 mod notification_tests;
+#[cfg(test)]
+mod pg2c2_mutants_tests;
+#[cfg(test)]
+mod policy_eval_tests;
+#[cfg(test)]
+mod policy_message_tests;
+#[cfg(test)]
+mod policy_plan_tests;
+#[cfg(test)]
+mod policy_qa_s9b2_tests;
+#[cfg(test)]
+mod policy_repo_tests;
+#[cfg(test)]
+mod policy_s7_tests;
+#[cfg(test)]
+mod policy_s9b2_tests;
 #[cfg(test)]
 mod ports_tests;
 #[cfg(test)]
