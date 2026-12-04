@@ -2679,3 +2679,8 @@ mod r4a3qa_tests;
 #[cfg(test)]
 #[path = "rdp_r4a4_tests.rs"]
 mod r4a4_tests;
+
+// VEZHA-26 R4a-4 QA: a cut-short write, the send raced with the cancel, the text after the loop.
+#[cfg(test)]
+#[path = "rdp_r4a4qa_tests.rs"]
+mod r4a4qa_tests;

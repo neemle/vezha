@@ -57620,3 +57620,7 @@ No native Windows mutant was run: the production code and the tests of F12, the 
 6. The marker cap: a FIFO or a device at the marker path (`File::open` blocks on a FIFO with no writer: before this slice `fs::read` did the same), a file that grows while it is read, a marker file of exactly 64 KiB with the key at the end of a long run of blanks.
 7. `sc start TermService` for a setting read as 0 (decision 1).
 8. The new text pins: `rdp_r4a4_tests::every_write_of_the_session_loop_is_ended_by_the_cancel_or_bounded` counts `writer.write_all(` in the production text of `run_bridge`; a rename of `writer` makes it fail loudly (the `.expect` of the splits) or pass vacuously if the loop is restructured: read it with the loop.
+
+## VEZHA-26 R4a-4 QA and TL review
+
+PROGRESS NOTE (replaced by the full section at the end of the review; the API connection has been flaky). Branch `run8-agent-r4a4-qa`, cut from the dev tip `377d666a` (`run8-agent-r4a4`); the dev branch is not touched. Container `qar4a4-w` (image `vezha165-live:1`, `--init`, `--memory 12g`, `--cpus 6`, offline). Done so far: read of the diff of `rdp_host.rs` / `rdp.rs`, the three changed test hunks, the R4a-3 QA and R4a-4 dev reports; host snapshot before; dev-tip gates started; two QA test files written (`vnc/rdp_host_r4a4qa_tests.rs`, `vnc/rdp_r4a4qa_tests.rs`, not yet run). To do: gates, QA tests, mutants, stability runs, Windows cross-build and native run, host snapshots, floors, export golden list and scrub checklist, the section.

@@ -1287,3 +1287,8 @@ mod r4a3qa_tests;
 #[cfg(test)]
 #[path = "rdp_host_r4a4_tests.rs"]
 mod r4a4_tests;
+
+// VEZHA-26 R4a-4 QA: attacks on the failed-enable settlement, the marker cap and the reader of a finished call.
+#[cfg(test)]
+#[path = "rdp_host_r4a4qa_tests.rs"]
+mod r4a4qa_tests;
