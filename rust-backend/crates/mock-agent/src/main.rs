@@ -103,6 +103,18 @@ struct Cli {
     /// 0xFF), `rdp_login` ignored, no status messages.
     #[arg(long)]
     rdp_legacy: bool,
+    /// Play the bridge agent of a USER session (VEZHA-26 E-VIEW): raw capture frames until the
+    /// login, and a hello that says `capture: legacy`. Without it `--rdp-sim` is the service
+    /// (session 0): silent until the login, hello says `capture: none`.
+    #[arg(long)]
+    rdp_interactive: bool,
+    /// With `--rdp-sim` / `--rdp-interactive`: a bridge agent from before the hello, which never
+    /// answers the viewer's capability probe (every deployed build up to this slice).
+    #[arg(long)]
+    rdp_no_hello: bool,
+    /// With `--rdp-interactive`: the capture frames are black (a locked console).
+    #[arg(long)]
+    rdp_black: bool,
     /// With `--rdp-sim`: append what the viewer sent to this file, one JSON object per line.
     #[arg(long)]
     rdp_log: Option<std::path::PathBuf>,
@@ -110,7 +122,16 @@ struct Cli {
 
 impl Cli {
     fn sim_on(&self) -> bool {
-        self.rdp_sim || self.rdp_legacy
+        self.rdp_sim || self.rdp_legacy || self.rdp_interactive
+    }
+
+    fn sim_options(&self) -> rdp_sim::SimOptions {
+        rdp_sim::SimOptions {
+            legacy: self.rdp_legacy,
+            interactive: self.rdp_interactive,
+            no_hello: self.rdp_no_hello,
+            black: self.rdp_black,
+        }
     }
 
     fn os_name(&self) -> String {
@@ -273,7 +294,7 @@ async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
     // served by the Windows RDP bridge simulator (`rdp_sim.rs`) and the standard input is the
     // test's remote control of the live session.
     if cli.sim_on() {
-        let sim = rdp_sim::Sim::new(cli.rdp_legacy, tx.clone(), cli.rdp_log.as_deref())
+        let sim = rdp_sim::Sim::new(cli.sim_options(), tx.clone(), cli.rdp_log.as_deref())
             .context("open --rdp-log")?;
         let on_stdin = sim.clone();
         tokio::spawn(async move {

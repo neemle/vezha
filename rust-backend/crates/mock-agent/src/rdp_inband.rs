@@ -68,6 +68,12 @@ pub const TAG_FRAME: u8 = 0x01;
 pub const TAG_AUDIO: u8 = 0x02;
 pub const TAG_STATUS: u8 = 0x03;
 
+/// VEZHA-26 E-VIEW: the viewer's capability probe (`{"type":"vnc_probe"}`, sent on every socket
+/// open) and the `type` of the agent's answer, a `[0x03]` status. The real agent's constants are in
+/// `agent/src/vnc/hello.rs`.
+pub const PROBE_TYPE: &str = "vnc_probe";
+pub const HELLO_TYPE: &str = "vnc_hello";
+
 /// The reserved password that always fails the login.
 pub const WRONG_PASSWORD: &str = "wrong-password";
 
@@ -401,6 +407,15 @@ struct Mic {
 /// One simulated bridge session.
 pub struct SimSession {
     legacy: bool,
+    /// A bridge agent that runs in a user session: its legacy capture loop sends raw frames until a
+    /// login moves the session to the bridge (VEZHA-26 E-VIEW). Without it a bridge agent is the
+    /// service (session 0): silent until the login.
+    interactive: bool,
+    /// Whether the agent answers the capability probe. A bridge agent from before the hello
+    /// (every build up to this slice) does not.
+    hello: bool,
+    /// The legacy capture is black (a locked console).
+    black: bool,
     /// `Some((w, h))` while a login succeeded and the "desktop" is up.
     connected: Option<(u16, u16)>,
     /// A bridge task is running (the agent's `rdp_input` is set): from an accepted login until
@@ -424,6 +439,9 @@ impl SimSession {
     pub fn new(legacy: bool) -> Self {
         Self {
             legacy,
+            interactive: false,
+            hello: true,
+            black: false,
             connected: None,
             bridge_live: false,
             seq: 0,
@@ -447,6 +465,46 @@ impl SimSession {
         self.legacy
     }
 
+    /// A bridge agent in a user session: raw capture frames until a login (see the field).
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    /// Whether the agent answers the viewer's capability probe (default: it does).
+    pub fn with_hello(mut self, hello: bool) -> Self {
+        self.hello = hello;
+        self
+    }
+
+    /// The legacy capture shows nothing but black (a locked console).
+    pub fn with_black(mut self, black: bool) -> Self {
+        self.black = black;
+        self
+    }
+
+    /// The capture loop of this session is running: an old agent's always, an interactive bridge
+    /// agent's until its bridge takes over. The driver ticks `legacy_frame` while it is true.
+    pub fn captures(&self) -> bool {
+        self.legacy || (self.interactive && !self.bridge_live)
+    }
+
+    /// The agent's answer to the viewer's probe: `[0x03] + JSON`, what `agent/src/vnc/hello.rs`
+    /// sends. `None` for an agent that predates the hello.
+    pub fn hello_msg(&self) -> Option<Vec<u8>> {
+        if self.legacy || !self.hello {
+            return None;
+        }
+        Some(status_msg(&json!({
+            "type": HELLO_TYPE,
+            "v": 1,
+            "capture": if self.interactive { "legacy" } else { "none" },
+            "rdp_bridge": "available",
+            "agent_version": "mock-sim",
+            "os": "windows",
+        })))
+    }
+
     #[cfg(test)]
     pub fn is_connected(&self) -> bool {
         self.connected.is_some()
@@ -460,6 +518,9 @@ impl SimSession {
     /// The next frame of an old agent: a raw JPEG, no tag (first byte 0xFF).
     pub fn legacy_frame(&mut self) -> Vec<u8> {
         let seq = self.bump_seq();
+        if self.black {
+            return jpeg_rgb(LEGACY_SIZE.0, LEGACY_SIZE.1, |_, _| [0, 0, 0]);
+        }
         desktop_jpeg(LEGACY_SIZE.0, LEGACY_SIZE.1, self.scene, seq)
     }
 
@@ -524,6 +585,17 @@ impl SimSession {
             return (vec![], json!({"kind": "ignored", "len": data.len()}));
         };
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == PROBE_TYPE {
+            // the real agent answers it whatever the session is doing; one that predates the hello
+            // treats it as input for nobody
+            return match self.hello_msg() {
+                Some(msg) => (
+                    vec![Action::Send(msg)],
+                    json!({"kind": "probe", "answered": true}),
+                ),
+                None => (vec![], json!({"kind": "probe", "answered": false})),
+            };
+        }
         if ty == "rdp_login" && self.bridge_live {
             // the agent hands every message to a running bridge, whose input handler knows no
             // `rdp_login`: nothing happens (no second connection, no answer)
@@ -1777,6 +1849,108 @@ mod tests {
         s.on_input(&login_json("alice", "x", 1920, 1080));
         let (a, _) = s.on_input(br#"{"type":"resize","width":1600,"height":900}"#);
         assert_eq!(frame_dims_of(&a), vec![(1600, 900)]);
+    }
+
+    // ----- VEZHA-26 E-VIEW: the capability hello and the agent of a user session ---------------
+
+    const PROBE: &[u8] = br#"{"type":"vnc_probe","v":1}"#;
+
+    #[test]
+    fn the_service_answers_the_probe_with_capture_none() {
+        let mut s = SimSession::new(false);
+        let (a, r) = s.on_input(PROBE);
+        assert_eq!(r["kind"], "probe");
+        assert_eq!(r["answered"], true);
+        let hellos = status_of(&a);
+        assert_eq!(
+            hellos,
+            vec![json!({
+                "type": "vnc_hello", "v": 1, "capture": "none", "rdp_bridge": "available",
+                "agent_version": "mock-sim", "os": "windows",
+            })]
+        );
+        // a status frame: tag 0x03, never a raw JPEG
+        assert_eq!(sent(&a)[0][0], TAG_STATUS);
+        assert!(!s.captures(), "a service has no capture loop");
+    }
+
+    #[test]
+    fn the_agent_of_a_user_session_answers_with_capture_legacy_and_streams_until_a_login() {
+        let mut s = SimSession::new(false).with_interactive(true);
+        let (a, _) = s.on_input(PROBE);
+        assert_eq!(status_of(&a)[0]["capture"], "legacy");
+        assert_eq!(status_of(&a)[0]["rdp_bridge"], "available");
+        assert!(s.captures());
+        let frame = s.legacy_frame();
+        assert_eq!(frame[0], 0xFF, "raw frames, as the capture loop sends");
+        assert_eq!(jpeg_dims(&frame), LEGACY_SIZE);
+        // a login moves the session to the bridge: the capture loop stops, as `start_rdp` cancels it
+        let (a, _) = s.on_input(&login_json("alice", "x", 1280, 720));
+        assert_eq!(status_of(&a)[0]["type"], "rdp_connecting");
+        assert!(s.is_connected());
+        assert!(!s.captures(), "the bridge took over: no more raw frames");
+        // the probe is still answered while the bridge runs
+        let (a, _) = s.on_input(PROBE);
+        assert_eq!(status_of(&a).len(), 1);
+    }
+
+    #[test]
+    fn a_bridge_agent_from_before_the_hello_never_answers_the_probe() {
+        for interactive in [false, true] {
+            let mut s = SimSession::new(false)
+                .with_interactive(interactive)
+                .with_hello(false);
+            let (a, r) = s.on_input(PROBE);
+            assert!(a.is_empty(), "interactive={interactive}");
+            assert_eq!(r["answered"], false);
+            assert!(s.hello_msg().is_none());
+        }
+        // but it still has the bridge: the login works
+        let mut s = SimSession::new(false).with_hello(false);
+        let (a, _) = s.on_input(&login_json("alice", "x", 1280, 720));
+        assert_eq!(status_of(&a)[0]["type"], "rdp_connecting");
+    }
+
+    #[test]
+    fn an_agent_from_before_the_bridge_ignores_the_probe_like_every_input() {
+        let mut s = SimSession::new(true);
+        let (a, r) = s.on_input(PROBE);
+        assert!(a.is_empty());
+        assert_eq!(r["kind"], "ignored_by_legacy");
+        assert!(s.hello_msg().is_none());
+        assert!(s.captures());
+    }
+
+    #[test]
+    fn the_black_capture_is_black_and_the_default_is_not() {
+        let mut black = SimSession::new(false).with_interactive(true).with_black(true);
+        let mut normal = SimSession::new(false).with_interactive(true);
+        let (b, n) = (black.legacy_frame(), normal.legacy_frame());
+        assert_eq!(b[0], 0xFF);
+        assert_eq!(jpeg_dims(&b), LEGACY_SIZE);
+        let all_black = |jpeg: &[u8]| {
+            decode_rgb(jpeg)
+                .iter()
+                .flatten()
+                .all(|px| px.iter().all(|c| *c <= 3))
+        };
+        assert!(all_black(&b));
+        assert!(!all_black(&n));
+    }
+
+    #[test]
+    fn the_probe_wire_is_pinned_as_literals() {
+        assert_eq!(PROBE_TYPE, "vnc_probe");
+        assert_eq!(HELLO_TYPE, "vnc_hello");
+        let hello = SimSession::new(false).with_interactive(true).hello_msg().unwrap();
+        assert_eq!(hello[0], 0x03);
+        // (parsed: the key order is not part of the contract)
+        let wire: Value = serde_json::from_slice(&hello[1..]).unwrap();
+        let literal: Value = serde_json::from_str(
+            r#"{"type":"vnc_hello","v":1,"capture":"legacy","rdp_bridge":"available","agent_version":"mock-sim","os":"windows"}"#,
+        )
+        .unwrap();
+        assert_eq!(wire, literal);
     }
 
     #[test]
