@@ -32,8 +32,9 @@ pub(super) const STATS_BUDGET: Duration = Duration::from_millis(4000);
 pub(super) const STATS_CONCURRENCY: usize = 6;
 /// The limit of one stats call (twice as long for an engine that answers with two samples).
 pub(super) const STATS_TIMEOUT: Duration = Duration::from_millis(2000);
-/// The limit of the list call of a sweep.
-pub(super) const LIST_TIMEOUT: Duration = Duration::from_millis(2000);
+/// The limit of the list call of a sweep: as long as the budget (the list is what the page needs most; on a
+/// busy engine `/containers/json?all=true` took more than 2 s on a third of the cycles of the E-CONT run).
+pub(super) const LIST_TIMEOUT: Duration = Duration::from_millis(4000);
 /// The host entries kept (the sample is cut to the backend's entry limit afterwards).
 pub(super) const MAX_ENTRIES: usize = 500;
 /// A fresh `System` replaces the refreshed one every this many rounds.
