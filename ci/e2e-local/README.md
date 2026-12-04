@@ -11,8 +11,17 @@ build.sh   -> binaries + images from the CURRENT tree      (needs network; Docke
 up.sh      -> infrastructure, backend MODEs, bootstrap, agents
 api.sh     -> call the API as the generated test user (Bearer token)
 down.sh    -> stop and remove only the e2e-* containers and the e2e-net network
-windows-agent.ps1 -> the native Windows agent as a normal user process (optional)
+windows-agent.ps1 -> the native Windows agent as a normal user process (optional): start | run | status | stop
+mint-otp.sh -> one join code (a cluster holds ONE outstanding code: minting replaces the previous one)
+stack.sh   -> docker compose of the project with the generated env files (never `up` an enrolled agent)
+sample.sh / soak-report.sh -> CPU/RSS of every e2e-* container, Postgres connections, NATS slow consumers
 ```
+
+Known harness facts: MinIO is behind the compose profile `s3` because `minio/minio` and `minio/mc` could not be
+pulled on 2026-12-04; a container recreated by compose loses its enrolment (up.sh starts enrolled agents with
+`docker start` and reconnects a recreated one); only the first server of a cluster gets the trial licence, so the
+others need `POST /api/platform-admin/servers/<id>/issue-license` (`{"level":"Level360","startDate":"2025-01-01","endDate":"2031-12-31"}`)
+before their agents send telemetry.
 
 ## What runs
 
