@@ -1,0 +1,5 @@
+# Throw-away helper containers: the webhook receiver (HTTPS with a self-signed certificate, which
+# the backend's webpki-roots client is expected to refuse), the statsd and log helpers, and the
+# app containers the Docker discovery finds.
+FROM alpine:3.22
+RUN apk add --no-cache openssl curl jq busybox-extras socat
