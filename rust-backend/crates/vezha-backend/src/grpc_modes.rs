@@ -245,6 +245,8 @@ mod viewer_join_o6c_qa_tests;
 #[cfg(test)]
 mod viewer_join_o6c_tests;
 #[cfg(test)]
+mod viewer_join_o6d_tests;
+#[cfg(test)]
 mod viewer_join_qa_tests;
 #[cfg(test)]
 mod viewer_join_tests;
