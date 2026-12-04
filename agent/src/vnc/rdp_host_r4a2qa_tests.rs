@@ -85,10 +85,6 @@ impl MarkerStore for Host {
         *self.stored.lock().unwrap() = None;
         Ok(())
     }
-    fn set_aside(&self) -> Result<(), String> {
-        *self.stored.lock().unwrap() = None;
-        Ok(())
-    }
 }
 
 fn counts(state: &HostState) -> (usize, bool, bool) {
@@ -456,74 +452,11 @@ impl HostOps for Untouchable {
     }
 }
 
-const BAD_BYTES: &[u8] = &[0xff, 0xfe, 0x00, b'{', 0x80, 0x81];
-
-#[test]
-fn a_directory_at_the_aside_name_leaves_the_marker_in_place_and_the_host_untouched_every_start() {
-    // QA F5: the rename of a corrupt marker onto a DIRECTORY named `rdp-restore.json.corrupt`
-    // fails (EISDIR / access denied): the outcome is `Failed`, the bytes stay where they were and
-    // the host is not touched, at every start (nothing consumes it). A writer of the data
-    // directory can already write the marker itself; this documents that the set-aside is not a
-    // guarantee of a clean next start.
-    let dir = tempfile::tempdir().unwrap();
-    let (store, path) = file_store(&dir);
-    std::fs::write(&path, BAD_BYTES).unwrap();
-    let aside = dir
-        .path()
-        .join("data")
-        .join(format!("{MARKER_FILE}.corrupt"));
-    std::fs::create_dir(&aside).unwrap();
-    std::fs::write(aside.join("inner"), b"x").unwrap();
-    for start in 0..3 {
-        assert_eq!(
-            restore_pending(&Untouchable, &store),
-            RestoreOutcome::Failed,
-            "start {start}"
-        );
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            BAD_BYTES,
-            "start {start}: kept"
-        );
-        assert!(aside.join("inner").exists(), "the directory is untouched");
-    }
-}
-
-#[test]
-fn a_read_only_file_at_the_aside_name_never_loses_the_marker_bytes() {
-    // Unix replaces it (rename), Windows refuses to replace a read-only file: either the marker is
-    // set aside (its bytes under the aside name) or it stays (`Failed`), and the host is never
-    // touched. The bytes are never lost.
-    let dir = tempfile::tempdir().unwrap();
-    let (store, path) = file_store(&dir);
-    std::fs::write(&path, BAD_BYTES).unwrap();
-    let aside = dir
-        .path()
-        .join("data")
-        .join(format!("{MARKER_FILE}.corrupt"));
-    std::fs::write(&aside, b"older").unwrap();
-    let mut perms = std::fs::metadata(&aside).unwrap().permissions();
-    perms.set_readonly(true);
-    std::fs::set_permissions(&aside, perms).unwrap();
-    let outcome = restore_pending(&Untouchable, &store);
-    match outcome {
-        RestoreOutcome::SetAside => {
-            assert!(!path.exists());
-            assert_eq!(std::fs::read(&aside).unwrap(), BAD_BYTES);
-        }
-        RestoreOutcome::Failed => {
-            assert_eq!(std::fs::read(&path).unwrap(), BAD_BYTES);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    // leave the folder removable
-    if let Ok(meta) = std::fs::metadata(&aside) {
-        let mut perms = meta.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        let _ = std::fs::set_permissions(&aside, perms);
-    }
-}
+// R4a-3 (F5, F5b): the two tests that stood here, `a_directory_at_the_aside_name_leaves_the_marker_
+// in_place_and_the_host_untouched_every_start` and `a_read_only_file_at_the_aside_name_never_loses_
+// the_marker_bytes`, are DELETED: they pinned the rename of a corrupt marker to `.corrupt`, which
+// no longer exists (a marker that is not text restores to 1 and is consumed). Their replacement is
+// `a_directory_or_a_read_only_file_at_the_old_aside_name_changes_nothing` in `rdp_host_r4a3_tests`.
 
 #[test]
 fn a_marker_that_names_zero_is_set_neither_aside_nor_written_through_the_file_store() {
@@ -577,24 +510,29 @@ mod bounded {
     }
 
     #[test]
-    #[ignore = "QA F8b: a child that EXITS and leaves a grandchild on the pipe holds the call past its limit"]
-    fn qa_f8b_repro_a_grandchild_holding_the_pipe_after_the_child_exits_outlives_the_limit() {
-        // `try_wait` sees the exit and `reader.join()` then waits for the pipe's EOF, which the
-        // grandchild holds: the 10 s bound of `COMMAND_TIMEOUT` is not a bound for such a call
-        // (reg.exe and sc.exe start no children: not reachable with the real programs).
+    fn a_grandchild_holding_the_pipe_after_the_child_exits_does_not_outlive_the_limit() {
+        // QA F8b, fixed in R4a-3 (it was an `#[ignore]`d reproduction: `try_wait` saw the exit and
+        // `reader.join()` then waited for the pipe's EOF, which the grandchild held, so the 10 s
+        // bound was no bound for such a call). The grandchild holds the pipe for 25 s; the call
+        // with a limit of 300 ms must be over long before that. The margin is 40 times the limit
+        // (a slow runner does not turn 0.3 s into 12 s), and a broken call takes 25 s.
         let t = std::time::Instant::now();
-        let r = run_within(sh("sleep 6 & exit 0"), Duration::from_millis(300), POLL);
+        let r = run_within(sh("sleep 25 & exit 0"), Duration::from_millis(300), POLL);
         let took = t.elapsed();
         assert!(
-            took < Duration::from_secs(3),
+            took < Duration::from_secs(12),
             "the call took {took:?} for a limit of 300 ms (result ok={})",
             r.is_ok()
         );
+        // the child did exit, normally: the answer is its status (and what it wrote: nothing)
+        let (status, out) = r.expect("the child exited: an answer, not a failure");
+        assert!(status.success());
+        assert!(out.is_empty());
     }
 
     #[test]
-    #[ignore = "QA F8c: the output of the child is buffered without a bound"]
-    fn qa_f8c_repro_the_output_of_a_chatty_child_is_held_in_memory_without_a_bound() {
+    fn the_output_of_a_chatty_child_is_held_in_memory_only_up_to_a_bound() {
+        // QA F8c, fixed in R4a-3 (it was an `#[ignore]`d reproduction).
         // 256 MiB in a fraction of a second ends in one Vec: a child that writes for the whole
         // limit (10 s of `yes`) would hold gigabytes. reg.exe and sc.exe write a few hundred bytes.
         let (status, out) = run_within(
@@ -770,20 +708,22 @@ mod bounded_win {
     }
 
     #[test]
-    #[ignore = "QA F8b: a child that EXITS and leaves a grandchild on the pipe holds the call past its limit"]
-    fn qa_f8b_repro_a_grandchild_holding_the_pipe_after_the_child_exits_outlives_the_limit() {
+    fn a_grandchild_holding_the_pipe_after_the_child_exits_does_not_outlive_the_limit() {
+        // QA F8b, fixed in R4a-3 (it was an `#[ignore]`d reproduction). The background `ping`
+        // holds the pipe for about 25 s; the limit is 300 ms.
         let t = std::time::Instant::now();
         let r = run_within(
-            cmd_line("start /B ping -n 7 127.0.0.1"),
+            cmd_line("start /B ping -n 26 127.0.0.1"),
             Duration::from_millis(300),
             POLL,
         );
         let took = t.elapsed();
         assert!(
-            took < Duration::from_secs(3),
+            took < Duration::from_secs(12),
             "the call took {took:?} for a limit of 300 ms (result ok={})",
             r.is_ok()
         );
+        assert!(r.is_ok(), "the child exited: an answer, not a failure");
     }
 }
 

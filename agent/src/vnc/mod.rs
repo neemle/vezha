@@ -90,6 +90,10 @@ struct VncSessionEntry {
     /// Whether the session already has its heartbeat task (heartbeat.rs): set when it is started,
     /// so a session gets one at most.
     heartbeating: bool,
+    /// The progress stamp of the RDP bridge that is running for this session, if one is (set by
+    /// `start_rdp`, cleared with `rdp_input` when that bridge ends). Shared with the session's
+    /// heartbeat, which goes quiet when the stamp of a running bridge is old (F4b).
+    bridge: Arc<heartbeat::BridgeSlot>,
     _wake: crate::wake_lock::Guard,
 }
 
@@ -227,7 +231,7 @@ impl VncManager {
         let Some(every) = self.heartbeat_every else {
             return;
         };
-        let session_cancel = {
+        let (session_cancel, bridge) = {
             let mut sessions = self.sessions.write().await;
             let Some(entry) = sessions.get_mut(sid) else {
                 return;
@@ -235,14 +239,15 @@ impl VncManager {
             if std::mem::replace(&mut entry.heartbeating, true) {
                 return;
             }
-            entry.cancel.clone()
+            (entry.cancel.clone(), entry.bridge.clone())
         };
         // fire and forget: it ends with the session's token or the channel
-        drop(heartbeat::spawn(
+        drop(heartbeat::spawn_watching(
             self.tx.clone(),
             sid.to_owned(),
             every,
             session_cancel,
+            bridge,
         ));
     }
 
@@ -268,6 +273,7 @@ impl VncManager {
                 fps,
                 last_activity: Instant::now(),
                 heartbeating: false,
+                bridge: Arc::new(heartbeat::BridgeSlot::default()),
                 _wake: crate::wake_lock::Guard::new(),
             },
         );
@@ -311,11 +317,16 @@ impl VncManager {
         // Identifies THIS bridge when it ends (see `clear_rdp_input`); weak, so it
         // does not keep the input channel open.
         let bridge = rdp_tx.downgrade();
+        // The bridge's progress stamp (F4b): the heartbeat of the session reads it, the bridge
+        // writes it. Created and published in the same step as the input route, so a bridge that
+        // never gets to run is a stamp that goes old.
+        let progress = heartbeat::BridgeStamp::new();
         let (cancel, quality, fps) = {
             let mut sessions = self.sessions.write().await;
             let Some(entry) = sessions.get_mut(session_id) else { return };
             entry.capture_cancel.cancel();
             entry.rdp_input = Some(rdp_tx);
+            entry.bridge.set(progress.clone());
             (entry.cancel.child_token(), entry.quality, entry.fps)
         };
         // From now on this session is an RDP-bridge session: a desktop that does not change sends
@@ -343,7 +354,18 @@ impl VncManager {
                     }
                 };
                 rt.block_on(async move {
-                    rdp::run(sid.clone(), tx, login, quality, fps, cancel, rdp_rx, host).await;
+                    rdp::run(
+                        sid.clone(),
+                        tx,
+                        login,
+                        quality,
+                        fps,
+                        cancel,
+                        rdp_rx,
+                        host,
+                        progress,
+                    )
+                    .await;
                     // Bridge ended (error, wrong password, viewer left): allow
                     // the viewer to try another login on the same WebSocket.
                     let mut map = sessions.write().await;
@@ -481,6 +503,8 @@ fn clear_rdp_input(
     };
     if ours {
         entry.rdp_input = None;
+        // no bridge is running now: the heartbeat has nothing to watch (F4b)
+        entry.bridge.clear();
     }
 }
 
@@ -592,3 +616,7 @@ mod r4aqa_tests;
 // VEZHA-26 R4a-2 QA: the heartbeat rules (a stop racing the takeover, a wedged bridge) and the live capture pin.
 #[cfg(test)]
 mod heartbeat_r4a2qa_tests;
+
+// VEZHA-26 R4a-3: a wedged RDP bridge goes quiet (F4b).
+#[cfg(test)]
+mod heartbeat_r4a3_tests;
