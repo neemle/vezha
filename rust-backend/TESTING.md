@@ -57455,3 +57455,168 @@ Cleaned at the end: the containers `qar4a3-w` and `qar4a3-ww-*` (stopped and rem
 6. `2bff86e5`: the floors `agent` 1724 -> 1741 and `agent-windows-rdp` 200 -> 206 (both copies), the golden export list (500 files) and the scrub checklist (902 entry lines);
 7. `f2b5415e`: the thousand-calls test accepts a call whose child did not start in 20 ms (6 failures in 12 runs), the reader test no longer expects `sh` in 100 ms, the same on the Windows variant;
 8. this section.
+
+## VEZHA-26 R4a-4
+
+The fixes for the findings F12, F4c and F8d of the R4a-3 QA and TL review (section `## VEZHA-26 R4a-3 QA and TL review` above) and two of its notes (the unbounded marker file, `sc start TermService` on an unread setting), made on the decision paragraph of that review. Branch `run8-agent-r4a4`, cut from `run8-agent-r4a3-qa` (tip `0d6227e9`; the chain up to `r4a2-qa` is in main via batch 7, `r4a3` and `r4a3-qa` are merged later, in this order, before this branch). Agent only: no frontend, backend or `stack/` file changed. Not pushed, not merged. Host: Windows 11 Pro 10.0.26300, NOT elevated (token checked); Linux work in the container `r4a4-w` (image `vezha165-live:1`, Rust 1.100.0, `--memory 12g`, `--cpus 4`, offline, `--locked`, one heavy job at a time) and, for the Windows executable, the throw-away image `r4a4-win:1` (the same image plus `mingw-w64` and the `x86_64-pc-windows-gnu` target).
+
+### 1. What changed
+
+| Finding | Decision | What was done | Where |
+|---|---|---|---|
+| F12 (an enable, `reg add ... 0`, killed at its limit after the registry took the write, left Remote Desktop ON with no marker and no record) | write 1 on the error branch, keep or record the state so that the next start restores | The error branch of the enable calls `settle_failed_enable` (under the state lock). It writes 1 back at once. Written: the setting is refused, the marker is removed, nothing is owned. Refused too: the setting is READ (`read_deny`): `Value(non-zero)` or `Absent` = the enable did not land (a host that refuses every write, e.g. a non-elevated agent): marker removed, nothing owned, NO retry thread; `Value(0)` or `Unknown` = it may be ON because of us: `flipped` is set and the marker KEPT, and the one retry thread of R4a-2 is started, so the retry, the next last guard and the next start (`restore_pending`) put it back by the machinery that already restores a failed restore (F2). The error returned to the viewer is unchanged (`Could not enable Remote Desktop: ...`). | `vnc/rdp_host.rs` |
+| F4c (a bridge stuck in `write_all`, `out.send` or the graceful write of the cancel arm was ended by neither `stop_session` nor the reaper and kept its host guard) | give `Out` the cancel token, route both `write_all` through `until_cancelled`, short timeout on the graceful write | `Out` carries the session's `CancellationToken` (`Out::new`). `Out::send` tries `try_send` first (a message that finds room goes even after the cancel: the last status of an ending session still reaches the viewer) and only the WAIT for room is `until_cancelled`. The response frames of the main loop go through `write_to_server` (`until_cancelled(cancel, writer.write_all(..))`; a cancelled write ends the session). The goodbye of the cancel arm goes through `write_goodbye`: all frames within ONE `GOODBYE_WRITE_LIMIT` = 2 s (`tokio::time::timeout`), best effort. With these the only direct `writer.write_all` left in `run_bridge` is the reactivation's, already inside `until_cancelled` (R4a-3). | `vnc/rdp.rs` |
+| F8d (a chatty grandchild kept the reader thread of a finished call spinning) | bound the post-exit reading | `read_pipe` (the reader thread, extracted from `run_within`) checks an `over` flag after every read, also past the 1 MiB cap; `run_within` holds a `SetOnDrop` guard so that every way out of the call (answer, kill, error) sets it. The reader then lets the pipe go at its next read, and the grandchild gets a broken pipe at its next write. A quiet pipe keeps the thread parked in `read` (no CPU) as before. While the call is running the reader still drains past the cap (the child must not die of a broken pipe: F8c). | `vnc/rdp_host.rs` |
+| marker file size cap (note) | read at most 64 KiB; larger = corrupt = restore to 1 | `FileMarkerStore::load` opens the file and reads through `read_capped(file, MARKER_MAX_BYTES = 64 * 1024)` (`take(max + 1)`): at most 64 KiB + 1 byte are read; a file over the cap reads as the refused marker (`Marker::ORIGINALLY_DENIED`) without being parsed, so it restores to 1 and is consumed (the R4a-3 rule). A file of exactly 64 KiB is parsed as before. A path that cannot be read at all (a directory) is still an error (`Failed`). | `vnc/rdp_host.rs` |
+| `sc start TermService` on an unread setting (note) | must not run when the setting could not be read | `acquire_with` skips `ops.start_term_service()` when the setting read is `Unknown`. The port wait stays. Every readable answer (on, refused, absent) still starts the service, as before (see decision 1). | `vnc/rdp_host.rs` |
+| the two `#[ignore]`d reproductions of the R4a-3 QA | turn into normal tests | `qa_f12_...` has no `#[ignore]` (name without `repro`). `qa_f8d_...` is now a normal test that does not measure CPU ticks: it waits (up to 10 s, passes at the first look) until the grandchild `yes` is gone (no `/proc` entry or a zombie), which only a closed pipe can cause; on a starved machine whose `sh` is not up within 2 s it has nothing to judge and returns, like the other QA tests of this file. | `vnc/rdp_host_r4a3qa_tests.rs` |
+
+### 2. Tests (numbers measured on this tree)
+
+50 new tests in two files, plus the two former `#[ignore]`d reproductions turned into normal tests and one changed expectation; both new files are declared at the end of `rdp_host.rs` and `rdp.rs` and are formatted by rustfmt (new files: 0 diff lines).
+
+`vnc/rdp_host_r4a4_tests.rs` (28): the host is a double (`Host`: the registry in memory, an enable that errors and may or may not land, a write of 1 that may fail, a setting that may stop being readable after the enable), the marker store is in memory (`MemStore`) and the retry is fired by hand (`ManualRetry`), so no clock, no thread and no sleep.
+
+| Area | Tests |
+|---|---|
+| F12, every transition | landed + written back at once (host 1, marker gone, nothing owned, no retry, writes are exactly `set 0`, `set 1`); not landed + write of 1 refused + reads refused (nothing owned, NO retry); reads absent (nothing owned); landed + write refused (host ON, marker kept, `flipped`, one retry; the retry fails while the registry refuses and keeps everything, then puts it back and clears the marker); unreadable after the enable (treated as ON: same, and a restore that works ends the ownership); the next START restores what a failed enable left on (`restore_pending` -> `PutBack`, marker consumed); the next session over a landed enable is served and its end restores (flip was ours); no store and no retry (still tracked: `(0, true)`); a clean enable and restore are unchanged (`set 0`, `set 1` only); and the whole table: landed x write-1 fails x unreadable x store x clear fails x retry armed = 64 hosts, each asserting `flipped == (write1 fails && (landed || unreadable))`, a host left ON is owned (flip, marker, retry started once iff armed), a host whose write of 1 worked is 1, no marker owning nothing (unless the clear itself failed), and what is owned is put back by the retry or by the next start |
+| `sc start TermService` | unread setting: no service start, no write, no marker, the port is still waited for; unread + a port that never opens: the port error names the unread setting and still no service start; every readable answer (on, refused, absent, 7) still starts it |
+| marker cap | the cap is 64 KiB; `read_capped` boundaries (0, cap - 1, cap, cap + 1, huge) and an error; a counting 64 MiB source is never read past `max + 1` bytes, for five caps; a marker of exactly 64 KiB that names 0 is `Ignored` as before; one byte more reads as the refused marker, restores to 1 and is consumed (writes are exactly `set 1`); 3 MiB of junk on a host already at 1 is consumed with no write; a big binary file; a normal marker round-trips; a directory at the marker path is still an error and `Failed` |
+| F8d | `read_pipe` over a pipe that never ends: it stops at the very read during which the call became over, also past the cap (300 reads, exactly the cap kept); a call that is already over reads once and sends nothing; while the call is not over it drains to the end (501 reads) with exactly the cap kept; it still ends when the caller dropped the channel; `SetOnDrop` sets its flag on drop and not before |
+
+`vnc/rdp_r4a4_tests.rs` (22): writers are `AsyncWrite` doubles under the real `TokioFramed` (the type of the session's writer): one that never takes a byte (`Stalled`), one that takes the first write and stops (`StallsAfterOne`), one whose connection is gone (`Gone`), and a `tokio::io::duplex` that works.
+
+| Area | Tests |
+|---|---|
+| `write_to_server` | a working server gets the bytes; a failing one is `false`; a stalled one ends with the cancel (the stop comes from a task after 8 yields; the 10 s of `within` is only the guard against a hang); a write after the cancel is not even started (the server reads end-of-file and nothing else) |
+| `write_goodbye` (PAUSED clock: time moves only when everything waits, so the bound is measured in virtual time) | a stalled server ends at exactly the limit (limit <= took <= limit + 5 ms for the timer wheel) and not before; the limit it is GIVEN is the one honoured (300 ms); the limit is for all frames together, not each (the second frame stalls: still one limit); a server that takes it gets all frames whole, in order, with no waiting; no frames = success with no waiting; a gone server fails at once; the constant is between 500 ms and 5 s |
+| `response_frames` | only `ResponseFrame` items of a graceful shutdown, in order, nothing else |
+| `Out::send` | with room it goes even after the cancel; a closed stream is `false`; with no cancel it waits for room (back-pressure kept) and goes when the receiver reads; waiting for room it ends with the cancel and queues nothing; full + already cancelled returns at once; `status` and `try_send` follow the same rules |
+| the bridge | `run_with_host` against a stream that is full and never read: it is stuck (on the paused clock a 60 s timeout elapses with the host not yet taken), then the cancel ends it, it goes through the start (host flipped), and the end puts the setting back: writes exactly `[0, 1]`, host 1, nothing queued behind the filler (before R4a-4 this test hangs: the `rdp_connecting` send never returned) |
+| text pins of the loop (as the earlier slices' pins of wiring that no double can reach) | `Out::new(tx, sid.clone(), cancel.clone())` in `run_bridge`; the only `self.tx.send(` is the one inside `until_cancelled(&self.cancel, ..)`; the only direct `writer.write_all(` in `run_bridge` is the reactivation's; the response-frame write is `if !write_to_server(&cancel, &mut writer, &f).await { break 'session; }`; the cancel arm is `response_frames(o)` + `write_goodbye(.., GOODBYE_WRITE_LIMIT)` and has no `writer.write_all(`; the helpers are `until_cancelled(cancel, writer.write_all(frame))` and `tokio::time::timeout(limit, ..)` |
+
+Changed or converted:
+
+* `rdp_host_r4a3qa_tests.rs`: `qa_f12_repro_...` -> `qa_f12_an_enable_that_landed_but_was_reported_failed_is_put_back`, `#[ignore]` removed, passes. `qa_f8d_repro_...` -> `qa_f8d_a_chatty_grandchild_gets_a_broken_pipe_once_the_call_has_returned`, `#[ignore]` removed and the CPU-ticks measure (a threshold on a clock) replaced: it waits, up to 10 s and passing at the first look, until the grandchild `yes` is gone (no `/proc` entry or a zombie: a PID 1 that never waits for its children leaves zombies, which `kill -0` would still see). Without the fix `yes` writes for ever and the test fails after the 10 s (the planted mutant F8d2 below). The call limit is 2 s instead of 300 ms and an `Err` (`sh` not up) returns: nothing to judge.
+* `rdp_host_marker_tests.rs::a_failed_enable_removes_the_marker_it_wrote`: the sequence of calls is now `save, set 0, set 1, clear` (the write of 1 is the new best-effort write-back; here it is refused as well and the setting reads refused, so the marker still goes). It was `save, set 0, clear`. The assertions on the marker and on the error are unchanged.
+* No test was deleted.
+
+### 3. Measured
+
+| | Base (`0d6227e9`, R4a-3 QA tip) | This tree |
+|---|---|---|
+| agent tests (Linux container, all 8 binaries) | 1741 passed, 34 ignored | **1793 passed, 0 failed, 32 ignored** (+50 new, +2 converted from `#[ignore]`; 282 s warm, 431 s on the first run) |
+| `vnc::` alone (Linux) | 309 | 361 (8 runs: 3 default, 2 `--test-threads=1`, 1 with 64 threads, 2 as `nobody` (uid 65534): 361 passed every time) |
+| floor `agent` | 1741 | **1793** (both copies: `ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt`) |
+| floor `agent-windows-rdp` | 206 | **257** = native `vnc::rdp::` 106 + `vnc::rdp_host::` 151 (both copies) |
+| clippy agent | 23 in 17 | 23 in 17 (no new finding) |
+| fmt agent | 1119 in 23 | 1119 in 23 (the two new files and the four edited ones have 0 diff lines, checked file by file with `rustfmt --check` before the gate) |
+| arch ratchet | 1070 in 189 | 1070 in 189 |
+| `check-agent-ports.sh` | OK | OK |
+| `check-ci-guards.sh` | OK | OK; the floor self-test (`test-agent-tests.sh`) OK with the new floors |
+| export | 500 files | 502 (the two new test files), `export-standalone.sh --check-only` OK |
+| scrub checklist | 902 entry lines | 913 (regenerated with `gen-scrub-checklist.sh`, then `--check` reproduces it exactly) |
+
+Native Windows 11 Pro (this host, PowerShell NOT elevated: `IsInRole(Administrator)` False), the executable cross-built in the throw-away container (`x86_64-pc-windows-gnu`, `+crt-static`, 11 min 31 s), only exact module paths, `TEMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData` and `ProgramFiles` pointed at a throw-away folder, the working directory in it:
+
+| Module path | Result |
+|---|---|
+| `vnc::rdp_host::` | **151 passed**, 0 ignored (was 122 passed, 1 ignored: the F12 test now runs) |
+| `vnc::rdp::` | **106 passed** (was 84) |
+| `vnc::idle_tests::` | 21 passed |
+| `vnc::platform_tests::` | 7 passed |
+| `vnc::heartbeat_tests::`, `heartbeat_r4a2_tests::`, `heartbeat_r4a2qa_tests::`, `heartbeat_r4a3_tests::` | 15, 7, 3, 12 passed |
+| `vnc::heartbeat::r4a3qa_tests::` | 6 passed |
+| `vnc::secret_tests::`, `vnc::r4aqa_tests::` | 6, 11 passed |
+| `adapters::commands::tests::the_registry_built_on_a_platform_runs_its_vnc_sessions_on_it` (`--exact`) | 1 passed |
+| `cargo check --release --features enigo --target x86_64-pc-windows-gnu` | green, 41 warnings (the same number as at R4a-3; none in `rdp.rs`, `rdp_host.rs` or the new files; the test profile has none in them either) |
+
+Host snapshots (read-only: the Terminal Server values, port, listeners, the four services, a hash of the key, the firewall rule list; before everything, before the run, after the run): `fDenyTSConnections` 0 (RDP was already enabled on this host by its owner before this work; nothing here wrote it), port 3389, the same listener (pid 8828), `TermService`/`SessionEnv`/`UmRdpService` Running Manual and `VezhaAgent` Running Automatic, `tsKeyHash` `C22795968062E105`, 702 firewall rules, hash `EF715E69D9F5E2D0`: **identical in all three snapshots**. Only the hash of all services drifts (`57ABB8CCDA19D055` -> `9D7D485300D72040` -> `E07EF9ED49682AA0`: services of other programs change state, as in the earlier slices' snapshots). No `ping` process and no marker file were left; the throw-away folder holds only the test logs.
+
+### 4. Plants and mutants
+
+Each one replaces one exact text of the production file in the container, runs `cargo test --bin vezha-agent vnc::` (the whole `vnc::` set: 360 tests at the time, 361 now) and restores the file (`mut.sh`). 35 valid mutants (29 in the first round, 6 in the second): **34 killed, 1 survived and was killed after a refactor**; 2 did not compile (a match that was no longer exhaustive) and were replaced by 3 that do.
+
+| Id | Mutant | Result |
+|---|---|---|
+| F12a | the write-back of 1 on the error branch is never done (always refused) | killed (`a_failed_enable_removes_the_marker_it_wrote`, the QA F12 test, `f12_an_enable_that_did_not_land_...`) |
+| F12b | a successful write-back leaves the marker | killed (`the_guard_over_every_read_every_failure_and_every_order_never_breaks_its_promises`, ...) |
+| F12c (did not compile) -> F12c2 | an unreadable setting after the failed enable counts as "refused" (not owned) | killed (`f12_a_setting_that_cannot_be_read_after_a_failed_enable_is_treated_as_on`) |
+| F12c3 | a setting that reads 0 after the failed enable counts as "refused" | killed (`f12_a_failed_enable_with_no_store_and_no_retry_is_still_tracked`, ...) |
+| F12d | the flip is not recorded when the write-back fails | killed (`f12_a_failed_enable_with_no_store_...`, the 64-host table) |
+| F12e | the retry is not started when the write-back fails | killed (`f12_a_setting_that_cannot_be_read_...`, the table) |
+| F12f | the marker is not removed when the enable did not land | killed (`a_failed_enable_removes_the_marker_it_wrote`) |
+| F12g | a setting that reads refused after the failed enable is owned too (an endless retry on a host that refuses every write) | killed (`a_failed_enable_removes_the_marker_it_wrote`, `f12_an_enable_that_did_not_land_and_cannot_be_written_back_...`) |
+| F12h | the whole new branch is replaced by the old one (`clear_marker`) | killed (`a_failed_enable_removes_the_marker_it_wrote`, the QA F12 test, ...) |
+| F12i (did not compile) -> F12i2 | an absent setting after the failed enable counts as ON | killed (`f12_a_setting_that_reads_absent_after_a_failed_enable_owns_nothing`) |
+| SC1 | the service is started whatever the setting read | killed (`a_setting_that_could_not_be_read_does_not_start_the_service_and_changes_nothing`) |
+| SC2 | the condition is inverted (started only when the setting could not be read) | killed (`the_session_drives_windows_host_with_the_exact_commands_and_restores_at_the_end`, ...) |
+| CAP1 | the cap is 1 MiB | killed (`the_cap_is_64_kib`) |
+| CAP2 | a file over the cap is parsed from what was read instead of being corrupt | killed (`a_marker_one_byte_over_the_cap_is_corrupt_and_restores_to_one`) |
+| CAP3 | `take(max)` instead of `take(max + 1)` (a file of exactly the cap cannot be told from a longer one) | killed (same test) |
+| CAP4 | a file over the cap is "no marker" | killed (`a_big_binary_marker_is_corrupt_too`) |
+| CAP5 | `<` instead of `<=` (a file of exactly the cap is corrupt) | killed (`a_marker_of_exactly_the_cap_is_read_as_it_is`) |
+| CAP6 | the store reads with a cap of `usize::MAX / 2` | killed (`a_marker_one_byte_over_the_cap_is_corrupt_and_restores_to_one`) |
+| F8d1 | the reader never looks at the flag | killed (`the_reader_ends_at_the_first_read_after_the_call_is_over_also_past_the_cap`) |
+| F8d2 | `run_within` hands the reader a flag nobody sets | killed (`qa_f8d_a_chatty_grandchild_gets_a_broken_pipe_once_the_call_has_returned`, after its 10 s) |
+| F8d3 | the guard stores `false` | killed (`the_over_flag_is_set_when_the_guard_is_dropped_and_not_before`) |
+| F8d4 | the reader looks at the flag only while below the cap | killed (the first test of F8d1) |
+| F4c1 | a full stream is awaited without the cancel | killed (`a_bridge_stuck_on_a_stream_with_no_room_is_ended_by_the_cancel_and_releases_the_host`, the `Out::send` tests) |
+| F4c2 | a closed stream is "sent" | killed (`a_send_to_a_closed_stream_is_false`) |
+| F4c3 | `write_to_server` without `until_cancelled` | killed (`a_write_after_the_cancel_is_not_started`, `the_helpers_use_the_cancel_and_the_clock`) |
+| F4c4 | `write_goodbye` answers `true` on the timeout | killed (`the_goodbye_to_a_server_that_never_reads_...`, `the_goodbye_honours_the_limit_it_is_given`) |
+| F4c5 | the goodbye limit is 60 s | killed (`the_goodbye_limit_is_short`, the pin) |
+| F4c6 | the response-frame write is the raw `writer.write_all` | killed (`every_write_of_the_session_loop_is_ended_by_the_cancel_or_bounded`) |
+| F4c7 | the cancel arm gives the goodbye a limit of an hour | killed (same pin) |
+| F4c8 | `run_bridge` gives its `Out` a token that is never cancelled | killed (`a_bridge_stuck_on_a_stream_with_no_room_...`) |
+| F4c9 | the goodbye frames are filtered to nothing (the filter was an inline closure in the cancel arm) | **SURVIVED**: no double can run the cancel arm of the real loop. Fixed by extracting `response_frames` and testing it: |
+| F4c9b | the same mutant on `response_frames` | killed (`only_the_response_frames_of_a_graceful_shutdown_are_written_and_in_order`) |
+| F4c10 | `write_goodbye` answers `true` on a write error | killed (`a_goodbye_to_a_gone_server_fails_at_once`) |
+| F4c11 | `write_to_server` answers `true` for a cancelled write | killed (`a_write_after_the_cancel_is_not_started`, `a_write_to_a_server_that_never_reads_ends_with_the_cancel`) |
+| F4c12 | `write_goodbye` writes only the first frame | killed (`a_goodbye_the_server_takes_is_written_whole_at_once_in_order`) |
+
+No native Windows mutant was run: the production code and the tests of F12, the marker cap and the bridge are the same on both platforms (a Windows build is 11 minutes), and the Windows-only parts of this slice (none were added) do not exist. The F8d integration test is Unix-only; the portable `read_pipe` tests (the reader against a pipe double) run natively.
+
+### 5. Decisions taken (flagged where the owner may want another)
+
+1. **`sc start TermService` still runs when the setting is read as enabled.** The brief says "must not run when the setting could not be read (Unknown): only when a flip is actually performed". The Unknown case is fixed as asked. The words "only when a flip is performed" read literally would also stop the service start on a host whose administrator enabled Remote Desktop (setting 0), which the R1 QA test `qa_an_enabled_host_only_reads_starts_and_waits` pins and which is the case of a Remote Desktop that is on while the on-demand service happens to be stopped. I kept that behaviour (no regression of a pinned call order); dropping the start for a read 0 is a one-line change (`if setting != DenySetting::Unknown` -> `if flipped_here`) and that test then changes with it.
+2. **The write-back of 1 comes BEFORE the read on the failure branch**, and the read decides only what is owned when the write-back fails. A host that refuses every write (a non-elevated agent) reads refused and owns nothing: otherwise every login would start a retry thread that writes every minute for ever. A host where the read is 0 or unreadable is treated as ON because of us, even when it may be an administrator's setting that flipped at that moment: the same class as the documented F9 limit (a restore that switches off a setting enabled in the meantime), accepted for the same reason.
+3. **The cost of the failure branch is up to two more host calls under the state lock** (the write of 1 and the read, each up to `COMMAND_TIMEOUT` = 10 s): only on the path where the enable has already failed, which itself can take 10 s. Other guards wait for that lock as they already do for the enable.
+4. **A status that needs room and finds none after the cancel is dropped** (`Out::send`): the viewer that is ending its session may miss the last `rdp_error`. A message that finds room is still sent after the cancel.
+5. **A write cut short by the cancel may leave a partial frame on the loopback connection**, which the session closes at once; the goodbye is skipped in that case (the cancel arm is not reached: the session breaks out of the write).
+6. **The goodbye limit is 2 s** (`GOODBYE_WRITE_LIMIT`): a courtesy to a server that is being closed on; an order of magnitude over the time a working loopback needs, well under the idle reaper's and the viewer's timers.
+7. **F8d is bounded at the NEXT read, not by closing the pipe from the caller's side.** A pipe that is quiet keeps the reader parked in `read` until its writer writes or ends (no CPU, a thread and a handle for as long as a grandchild lives and is silent): the limit of the design that has no portable way to interrupt a blocking read of an anonymous pipe. `reg.exe` and `sc.exe` start no children, so the real programs do not reach it.
+
+### 6. NOT verified
+
+* The real bridge against a stuck server: the stalled write, the stalled send and the stalled goodbye are tested through the helpers, the `Out` and a bridge stuck at its first send; the loop itself needs an RDP server (the xrdp harness of the runbook, R2) and is pinned by text where no double reaches it.
+* A real `reg add` killed at its limit after the registry took the value, and a real elevated crash + restart (R8): every host here is a double; nothing started `reg.exe`, `sc.exe` or touched the registry, services or firewall (the host snapshots below).
+* The hosted runner (not root, small disk, slower): nothing here depends on uid 0, on a wall-clock threshold or on the number of races won; the one test that waits for a process (`qa_f8d_...`) passes at its first look and only fails after 10 s, and returns without judging when `sh` is not up in 2 s. The `vnc::` tests were run twice as `nobody` (uid 65534) with the built test executable: 361 passed both times.
+* A marker file of many gigabytes (the cap is tested with a counting reader of 64 MiB and files of 3 MiB; a sparse file of that size was not made).
+* The viewer and the backend (agent only).
+* `acquire_host.await` (the blocking pool: `reg`, `sc` and the wait for the port, each bounded by its own limit, about 10 s + 10 s) and `drop(host)` at the end of the session (`reg add` up to 10 s) are still not ended by the cancel: they are bounded, not cancellable. Unchanged, listed so that nobody takes F4c for "no wait of the bridge can outlast a stop".
+
+### 7. Leftovers
+
+* The scratchpad `...\scratchpad\r4a4\` (scripts, logs, the host snapshots, `winout\final\build.log`, `iso-final\` with test logs only; the 60 MB tarballs and the 180 MB test executable were removed by name). Its sub-folders cannot be removed here (recursive removal is blocked by the hook).
+* The harness worktree of this session (`...\.claude\worktrees\agent-a8a5409865c3e88e0`, branch `run8-agent-r4a4`) and the worktrees of the other agents are not touched.
+* Removed: the container `r4a4-w`, the image `r4a4-win:1`, both cargo target directories (`cargo clean --target-dir /target/r4a4` and `/target/r4a4w`: 4.6 GiB and 5.5 GiB removed, both directories gone), the Windows build container (it ran with `--rm`). The shared volumes (`vezha165-target`, `vezha-shared-cargo`) are the other agents' and stay. C: has 103 GB free.
+* The mutants were applied to the container's copy only; the worktree was not edited by them (`git status` was clean after the last commit).
+
+### 8. Commits (author Pavlo Ratushnyi, no attribution lines, staged by explicit path, on `0d6227e9`)
+
+1. `4a420654` host guard: F12, the marker cap, `sc start` on an unread setting, F8d; `rdp_host.rs`, the new `rdp_host_r4a4_tests.rs`, the two QA reproductions turned into tests (`rdp_host_r4a3qa_tests.rs`) and the one changed expectation (`rdp_host_marker_tests.rs`);
+2. `ac559b3f` bridge: F4c; `rdp.rs` and the new `rdp_r4a4_tests.rs`;
+3. `9ce3aa02` baseline: the floors `agent` 1741 -> 1793 and `agent-windows-rdp` 206 -> 257 (both copies), the golden export list (502 files) and the scrub checklist (913 entry lines);
+4. this section of `rust-backend/TESTING.md`.
+
+### 9. Handover to QA (what to attack)
+
+1. `settle_failed_enable`: a host whose `reg query` is slow or lies right after the failed `reg add` (the read says refused while the setting is on); the state lock held for up to 20 s more on this path; an administrator who enables Remote Desktop between the failed enable and the read (restored to 1 by the retry: the same class as F9).
+2. The retry after `settle_failed_enable` when `active > 0` (another guard alive): the retry leaves the setting while a session uses it; the end of that session restores. A concurrency attack with two logins on a host that fails its enable.
+3. `Out::send` after the cancel on a full stream (a dropped status), and a stream that is full while the cancel never comes (the reaper is the one to end the session): the bridge still blocks until then by design, with the stamp going old after 45 s (R4a-3).
+4. The goodbye: a server that takes the first frame and not the second; a goodbye of many frames; the partial frame after a cancelled write (no double reaches it).
+5. `read_pipe`: a grandchild that writes after the call but whose first write after the call is the LAST one (nothing breaks the pipe), and a quiet grandchild that keeps a thread parked; the flag is set by `Drop`, so a panic in `run_within` also sets it.
+6. The marker cap: a FIFO or a device at the marker path (`File::open` blocks on a FIFO with no writer: before this slice `fs::read` did the same), a file that grows while it is read, a marker file of exactly 64 KiB with the key at the end of a long run of blanks.
+7. `sc start TermService` for a setting read as 0 (decision 1).
+8. The new text pins: `rdp_r4a4_tests::every_write_of_the_session_loop_is_ended_by_the_cancel_or_bounded` counts `writer.write_all(` in the production text of `run_bridge`; a rename of `writer` makes it fail loudly (the `.expect` of the splits) or pass vacuously if the loop is restructured: read it with the loop.
