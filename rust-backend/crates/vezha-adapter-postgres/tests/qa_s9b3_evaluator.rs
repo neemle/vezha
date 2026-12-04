@@ -169,6 +169,9 @@ async fn the_failure_text_cut_never_splits_a_character_and_the_bound_is_in_chara
     }
 }
 
+/// What one pass does (the scripted prune answers), the streak it reports and the delay to the next full tick.
+type Pass = (Vec<Result<PruneBatch, RepoError>>, u32, i64);
+
 fn budget() -> Vec<Result<PruneBatch, RepoError>> {
     let more = PruneBatch {
         removed: Pruned {
@@ -187,7 +190,7 @@ async fn a_hostile_sequence_of_passes_always_waits_the_delay_of_the_streak_that_
     let w = world().await;
     let fail = || vec![Err(RepoError::Timeout)];
     let clean = || vec![Ok(PruneBatch::default())];
-    let plan: [(Vec<Result<PruneBatch, RepoError>>, u32, i64); 9] = [
+    let plan: [Pass; 9] = [
         (fail(), 1, 300),
         (fail(), 2, 600),
         (budget(), 0, 300),
