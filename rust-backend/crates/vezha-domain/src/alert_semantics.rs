@@ -28,7 +28,9 @@
 //!
 //! * off unless the rule sets `noDataSeconds`;
 //! * ONLY while the agent is connected (`connected_since_secs` is `Some`). A disconnected agent has its own
-//!   alert (the offline alert); a rule per metric must not add one incident per series to every outage;
+//!   incident: the offline-agent incident (VEZHA-208 E-INC, `crate::alerting_incident`: one `Connectivity` incident
+//!   per server once its `last_seen_at` is the cluster's offline threshold old; before E-INC this sentence named an
+//!   alert that did not exist). A rule per metric must not add one incident per series to every outage;
 //! * only for a series that was seen at least once (`last_sample_secs` is `Some`): a key that never arrived is a
 //!   collector that is not running, not a vanished metric;
 //! * the silence is counted from the LATER of the last sample and the moment the agent connected, so an agent that
@@ -315,7 +317,7 @@ pub struct NoDataInput {
 pub enum NoDataVerdict {
     /// The rule does not ask for no-data detection.
     Disabled,
-    /// The agent is not connected: its offline alert speaks, this rule does not.
+    /// The agent is not connected: its offline-agent incident (E-INC) speaks, this rule does not.
     AgentDisconnected,
     /// No sample of the series was ever seen.
     NeverSeen,

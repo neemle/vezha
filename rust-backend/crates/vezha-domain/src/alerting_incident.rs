@@ -24,6 +24,7 @@
 //! never seen is not offline (it has not gone anywhere), and the threshold is at least [`MIN_OFFLINE_SECS`] for
 //! alerting (two presence refreshes), whatever the cluster stores.
 use crate::alerting::{Severity, effective_cooldown_secs};
+use crate::notification_policy::AlertKey;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -57,6 +58,51 @@ pub fn rule_alert_key(rule_id: Uuid, dim_hash: &str) -> String {
 /// The alert key of an AND-group.
 pub fn group_alert_key(group_id: Uuid) -> String {
     format!("group:{group_id}")
+}
+
+/// The `rule` of the policy engine's alert key for the agent-offline condition (an offline agent has no rule): a fixed
+/// id that no generated rule id can be (`Uuid::new_v4` sets the version and variant bits, this one is not a v4).
+pub const AGENT_OFFLINE_RULE_ID: Uuid = Uuid::from_u128(0xa6e7_0ff1_14e0_0000_8000_0000_0000_0001);
+
+/// What an incident is a condition OF: the unit the evaluator keeps ONE open incident for, and the unit the notification
+/// policy engine keeps ONE alert for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertCondition<'a> {
+    /// A rule and the dimension (`compute_dim_hash`) that breached.
+    Rule { rule_id: Uuid, dim_hash: &'a str },
+    /// An AND-group.
+    Group { group_id: Uuid },
+    /// The agent of the server is offline.
+    AgentOffline,
+}
+
+impl AlertCondition<'_> {
+    /// The text stored in `incidents.alert_key` (inside one cluster and server).
+    pub fn alert_key(&self) -> String {
+        match self {
+            AlertCondition::Rule { rule_id, dim_hash } => rule_alert_key(*rule_id, dim_hash),
+            AlertCondition::Group { group_id } => group_alert_key(*group_id),
+            AlertCondition::AgentOffline => AGENT_OFFLINE_KEY.to_string(),
+        }
+    }
+
+    /// The same condition as the policy engine's alert key, so that the evaluator's one open incident and the engine's
+    /// one alert are the same thing the day the evaluator feeds the engine: a rule keeps its id and dimension, a
+    /// group is keyed by its id in `rule` with an empty dimension (as the engine documents), the offline agent by
+    /// [`AGENT_OFFLINE_RULE_ID`].
+    pub fn policy_key(&self, cluster: Uuid, server: Uuid) -> AlertKey {
+        let (rule, dim) = match self {
+            AlertCondition::Rule { rule_id, dim_hash } => (*rule_id, (*dim_hash).to_string()),
+            AlertCondition::Group { group_id } => (*group_id, String::new()),
+            AlertCondition::AgentOffline => (AGENT_OFFLINE_RULE_ID, String::new()),
+        };
+        AlertKey {
+            cluster,
+            server,
+            rule,
+            dim,
+        }
+    }
 }
 
 /// A uuid in its canonical 36-character form, as the key spells it (lower case); anything else is not one. The SQL of

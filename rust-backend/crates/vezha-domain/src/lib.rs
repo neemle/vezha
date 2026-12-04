@@ -24,6 +24,8 @@ pub mod alerting_filter;
 mod alerting_filter_tests;
 pub mod alerting_incident;
 #[cfg(test)]
+mod alerting_incident_policy_tests;
+#[cfg(test)]
 mod alerting_incident_tests;
 pub mod alerting_judge;
 #[cfg(test)]
