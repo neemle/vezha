@@ -318,6 +318,9 @@ agent/src/vnc/heartbeat_r4a2qa_tests.rs
 agent/src/vnc/heartbeat_r4a3_tests.rs
 agent/src/vnc/heartbeat_r4a3qa_tests.rs
 agent/src/vnc/heartbeat_tests.rs
+agent/src/vnc/hello.rs
+agent/src/vnc/hello_qa_tests.rs
+agent/src/vnc/hello_tests.rs
 agent/src/vnc/idle_tests.rs
 agent/src/vnc/input.rs
 agent/src/vnc/mod.rs
@@ -384,6 +387,7 @@ agent/tests/fixtures/rdp_inband/input_mousedown.json
 agent/tests/fixtures/rdp_inband/input_mouseup.json
 agent/tests/fixtures/rdp_inband/input_resize.json
 agent/tests/fixtures/rdp_inband/input_resize_tiny.json
+agent/tests/fixtures/rdp_inband/input_vnc_probe.json
 agent/tests/fixtures/rdp_inband/input_wheel_down.json
 agent/tests/fixtures/rdp_inband/legacy_raw_jpeg_prefix.hex
 agent/tests/fixtures/rdp_inband/login_clamped.json
@@ -400,6 +404,9 @@ agent/tests/fixtures/rdp_inband/status_mic_open.json
 agent/tests/fixtures/rdp_inband/status_rdp_connected.json
 agent/tests/fixtures/rdp_inband/status_rdp_connecting.json
 agent/tests/fixtures/rdp_inband/status_rdp_error.json
+agent/tests/fixtures/rdp_inband/status_vnc_hello_interactive.json
+agent/tests/fixtures/rdp_inband/status_vnc_hello_no_bridge.json
+agent/tests/fixtures/rdp_inband/status_vnc_hello_service.json
 agent/tests/pack_sign.rs
 agent/tests/qa_conformance.rs
 agent/tests/vezha61bq_run_refusal.rs

@@ -23,7 +23,9 @@
 //! * `[0x01] + JPEG`: a frame.
 //! * `[0x02] + u32le rate + u8 channels + PCM s16le`: desktop audio.
 //! * `[0x03] + JSON`: status (`rdp_connecting|rdp_connected|rdp_error|
-//!   mic_open|mic_close`).
+//!   mic_open|mic_close`), and the capability hello `vnc_hello` the viewer asks for with a
+//!   `{"type":"vnc_probe"}` input message (what the session shows: `capture`, `rdp_bridge`; see
+//!   `hello.rs`, VEZHA-26 E-VIEW).
 //! * an EMPTY message (no tag, no bytes): the session's heartbeat, sent by the
 //!   VNC manager every 15 s whatever the session is doing (`heartbeat.rs`); a
 //!   viewer ignores it, its only job is to prove the pipeline is alive.

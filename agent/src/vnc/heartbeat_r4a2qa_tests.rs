@@ -120,11 +120,15 @@ fn the_live_capture_answers_true_where_it_starts_a_loop_and_false_only_as_a_serv
         1,
         "one early `false`"
     );
+    // VEZHA-26 E-VIEW: the service test moved into `available()` (ONE source for `start` and for
+    // the capability hello); the early `false` of `start` is that question
     assert!(
-        body.contains(
-            "AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed) {\n            return false;"
-        ),
-        "the early `false` is the service branch"
+        body.contains("if !self.available() {\n            return false;"),
+        "the early `false` of `start` is the service branch, asked through `available`"
+    );
+    assert!(
+        body.contains("!crate::service::AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed)"),
+        "`available` is false exactly as a service"
     );
     assert!(
         body.trim_end().ends_with("        true\n    }\n}"),

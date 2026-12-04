@@ -521,7 +521,7 @@ describe('VncComponent QA: transitions, timers, invariants (VEZHA-26 R4v-2)', ()
       expect(q('[data-testid="vnc-waiting"]') !== null, `waiting text iff liveState; ${ctx}`).toBe(c.liveState() === 'waiting');
       expect(qa('[data-testid="vnc-live"]').length).toBe(1);
       if (c.rdpState() === 'connected') expect(q('form.rdp-login'), `no form on a live desktop; ${ctx}`).toBeNull();
-      if (c.viewerPath() === 'legacy') expect(q('form.rdp-login'), `no login form on the legacy path; ${ctx}`).toBeNull();
+      if (c.viewerPath() === 'legacy' && !c.bridgeOffered()) expect(q('form.rdp-login'), `no login form on the legacy path; ${ctx}`).toBeNull();
       expect(vi.getTimerCount(), `timers stay bounded; ${ctx}`).toBeLessThanOrEqual(14);
     }
 

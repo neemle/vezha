@@ -562,7 +562,14 @@ fn restore_flip(ops: &Arc<dyn HostOps>, state: &Arc<HostState>, st: &mut Counts)
 /// path.
 fn settle_failed_enable(ops: &Arc<dyn HostOps>, state: &Arc<HostState>, st: &mut Counts) {
     match ops.set_deny_ts_connections(RESTORE_TO) {
-        Ok(()) => clear_marker(state, "the enable failed and the setting was put back"),
+        Ok(()) => {
+            clear_marker(state, "the enable failed and the setting was put back");
+            // nothing is owned now: a flip that was already on record (an older restore that failed,
+            // its retry waiting for its next turn) is settled by this write of 1 too, and its marker
+            // went with the one above. Left set, the waiting retry would later write 1 over a
+            // setting an administrator enabled in the meantime (QA R4a-4, F14).
+            st.flipped = false;
+        }
         Err(e) => match ops.read_deny() {
             DenySetting::Value(0) | DenySetting::Unknown => {
                 tracing::warn!(
@@ -573,6 +580,9 @@ fn settle_failed_enable(ops: &Arc<dyn HostOps>, state: &Arc<HostState>, st: &mut
             }
             DenySetting::Value(_) | DenySetting::Absent => {
                 clear_marker(state, "the enable failed and did not land");
+                // the same settlement as above: the setting reads refused (or is absent), so an
+                // older flip on record has nothing left to put back
+                st.flipped = false;
             }
         },
     }
