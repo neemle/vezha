@@ -329,14 +329,18 @@ mod qa_pg2c1b_matrix_tests;
 #[cfg(test)]
 mod qa_pg2c2_review_tests;
 #[cfg(test)]
-mod qa_pg2c3qa_generation_tests;
-#[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]
 pub(crate) use pg_pool::{BackoffClock, ReconnectBackoff};
 pub(crate) use pg_pool::{
     CallerClass, PgConn, PgPool, TICK_CONNECTION, connect_postgres, connect_postgres_within,
 };
+#[cfg(test)]
+mod pg2c4_bounds_tests;
+#[cfg(test)]
+mod pg2c4_channel_read_tests;
+#[cfg(test)]
+mod pg2c4_pool_verify_tests;
 #[cfg(test)]
 mod pg_pool_qa_tests;
 #[cfg(test)]
