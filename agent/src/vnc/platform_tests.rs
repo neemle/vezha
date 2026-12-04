@@ -160,7 +160,9 @@ async fn the_manager_in_this_file_is_never_built_on_the_real_machine() {
     mgr.start_session("s", 50, 10).await;
     mgr.handle_input("s", LOGIN).await;
     assert!(wait_route_freed(&mgr, "s").await);
-    assert_eq!((doubles.capture.starts(), doubles.host.asked()), (1, 1));
+    // two starts of the capture: the session's own, and the one that gives the desktop stream back
+    // when the refused login's bridge has ended (VEZHA-26 E-VIEW-2, QA F3; it was 1 before)
+    assert_eq!((doubles.capture.starts(), doubles.host.asked()), (2, 1));
 
     let (tx, _rx) = channel();
     let mgr = VncManager::for_test(tx);

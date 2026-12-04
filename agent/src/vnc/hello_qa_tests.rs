@@ -208,15 +208,15 @@ fn the_hello_carries_exactly_the_documented_keys_and_no_secret() {
 
 const LOGIN: &[u8] = br#"{"type":"rdp_login","username":"u","password":"p"}"#;
 
-/// QA F3 (repro, ignored). The hello says `capture: legacy` for the agent of a user session and the
-/// viewer then offers "Sign in" beside the desktop and "Back to the screen" from the form. But
-/// `start_rdp` cancels the capture loop of the session BEFORE the host is asked (and so before the
-/// login can fail), and nothing starts it again when the bridge ends: after a refused or failed
-/// sign-in the session has no picture to go back to, only the heartbeat that keeps the viewer's
-/// 120 s stall watchdog fed, so the viewer shows the last frame frozen until the page is reloaded.
-/// (`mod.rs`, `start_rdp`: "the session sits at the login form with no capture loop to come back".)
+/// QA F3 (the repro, a normal test since VEZHA-26 E-VIEW-2). The hello says `capture: legacy` for
+/// the agent of a user session and the viewer then offers "Sign in" beside the desktop and "Back to
+/// the screen" from the form. `start_rdp` cancels the capture loop of the session BEFORE the host is
+/// asked (and so before the login can fail); it used to start nothing again when the bridge ended,
+/// so after a refused or failed sign-in the session had no picture to go back to, only the
+/// heartbeat that keeps the viewer's 120 s stall watchdog fed, and the viewer showed the last frame
+/// frozen until the page was reloaded. Now the end of the bridge starts the capture loop again
+/// (`mod.rs`, `bridge_ended`).
 #[tokio::test]
-#[ignore = "QA F3: a failed sign-in of a user-session agent ends its desktop stream for good"]
 async fn after_a_failed_sign_in_the_desktop_stream_of_a_user_session_comes_back() {
     let (tx, mut rx) = mpsc::channel(64);
     let (platform, doubles) = platform();
