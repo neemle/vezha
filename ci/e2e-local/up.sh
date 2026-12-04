@@ -94,8 +94,29 @@ log "bootstrap: test user, cluster, join codes"
 bash "$E2E_DIR/bootstrap.sh"
 
 if [ "$AGENTS" = 1 ]; then
-  log "starting the agent hosts"
-  c --profile agents up -d --remove-orphans
+  # one code per agent, minted right before it joins (a cluster holds one outstanding code)
+  n=0
+  for svc in agent-web01 agent-docker01 agent-stats01 agent-log01 agent-snmp01; do
+    n=$((n + 1))
+    name="e2e-$svc"
+    if docker ps -a --format '{{.Names}}' | grep -qx "$name" && docker exec "$name" test -f /etc/vezha/agent.toml 2>/dev/null; then
+      log "$svc already enrolled: starting it again without a code"
+      c --profile agents up -d --no-deps "$svc"
+      continue
+    fi
+    otp="$(bash "$E2E_DIR/mint-otp.sh")"
+    log "joining $svc"
+    export "E2E_OTP_$n=$otp"
+    c --profile agents up -d --no-deps --force-recreate "$svc"
+    for i in $(seq 1 30); do
+      docker logs "$name" 2>&1 | grep -q 'Config saved' && break
+      [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || { docker logs --tail 10 "$name" 2>&1 | cut -c1-200; die "$svc exited during its join"; }
+      sleep 2
+    done
+    unset "E2E_OTP_$n"
+  done
+  # the throw-away app containers of the docker host (they share its network namespace)
+  c --profile agents up -d --no-deps app-nginx app-redis
 fi
 log "up. SPA: http://localhost:$API_PORT   Keycloak: http://localhost:$KC_PORT   (credentials: $E2E_STATE_DIR/stack.env)"
 c ps --format 'table {{.Name}}\t{{.Status}}'

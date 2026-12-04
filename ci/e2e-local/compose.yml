@@ -100,8 +100,12 @@ services:
     tmpfs: ["/data:size=128m"]
     healthcheck: { test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz"], interval: 5s, timeout: 5s, retries: 20 }
 
+  # NOT started by default (profile s3): on 2026-12-04 `minio/minio` and `minio/mc` were no longer pullable
+  # (Docker Hub: "pull access denied ... repository does not exist"; quay.io/minio: 401), so audit-export runs
+  # with S3_ENDPOINT pointing at nothing (its start only checks that the S3_* variables are present).
   minio:
     image: minio/minio:latest
+    profiles: [s3]
     container_name: e2e-minio
     networks: [e2e-net]
     mem_limit: 384m
@@ -112,6 +116,7 @@ services:
 
   minio-init:
     image: minio/mc:latest
+    profiles: [s3]
     container_name: e2e-minio-init
     networks: [e2e-net]
     mem_limit: 128m
@@ -195,7 +200,7 @@ services:
     container_name: e2e-audit-export
     mem_limit: 256m
     environment: { <<: *backend-env, MODE: audit-export }
-    depends_on: { business-api: { condition: service_healthy }, minio-init: { condition: service_completed_successfully } }
+    depends_on: { business-api: { condition: service_healthy } }
 
   # ---- targets and helpers ----
   snmpd:
