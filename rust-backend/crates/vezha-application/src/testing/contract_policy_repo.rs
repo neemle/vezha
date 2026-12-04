@@ -294,10 +294,12 @@ pub async fn port_contract_notification_policy_repo(
     scenarios::a_saved_policy_invalidates_a_slice_and_asks_for_a_full_tick(repo, fixture).await;
     scenarios::a_slice_carries_the_policy_of_its_version(repo, fixture).await;
     scenarios::a_full_tick_that_left_retention_work_comes_back_soon(repo, fixture).await;
+    scenarios::a_failing_retention_backs_off_and_a_clean_pass_resets_it(repo, fixture).await;
     scenarios::the_outbox_is_written_with_the_state_and_marked_sent(repo, fixture).await;
     scenarios::the_decision_log_is_newest_first(repo, fixture).await;
     scenarios::clusters_wake_when_their_earliest_row_is_due(repo, fixture).await;
     scenarios::clusters_do_not_see_each_other_and_a_deleted_cluster_vanishes(repo, fixture).await;
     scenarios::retention_removes_old_log_and_sent_notices_only(repo, fixture).await;
+    scenarios::a_prune_says_whether_it_took_a_full_batch_of_either_kind(repo, fixture).await;
     scenarios::extreme_times_and_hostile_text_survive(repo, fixture).await;
 }

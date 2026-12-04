@@ -2,7 +2,7 @@
 //! deterministically, a product should refuse them. [`validate_policy`] lists EVERY issue of a policy, in a fixed
 //! order, so a caller can show them all at once; an empty list means the policy may be stored.
 use super::flap::{FlapConfig, MAX_HISTORY};
-use super::routing::{Grouping, LabelMatcher, Repeat, Route, Scope};
+use super::routing::{Grouping, LabelMatcher, LabelOp, Repeat, Route, Scope};
 use super::silence::{DAY_SECS, MAX_UTC_OFFSET_SECS, Recurrence, Silence, WEEK_SECS, WeeklyWindow};
 use super::state::{Mode, PolicySet};
 use super::types::MIN_REPEAT_SECS;
@@ -41,6 +41,10 @@ pub enum PolicyIssue {
     SilenceEndsBeforeItStarts(Uuid),
     OffsetTooLarge(Uuid),
     BadWindow(Uuid),
+    /// A text of the route or silence (a name, a comment, a label name or value, a grouping label) holds a NUL
+    /// character, which the stored `jsonb` cannot hold (S9b-3, S9b-2 QA F-13): refused here, with the route or
+    /// silence named, instead of a database error when the policy is saved.
+    NulInText(Uuid),
     FlapMaxTooHigh,
 }
 
@@ -98,6 +102,36 @@ fn route_issues(route: &Route, issues: &mut Vec<PolicyIssue>) {
     if scope_has_empty_label_name(&route.scope) {
         issues.push(PolicyIssue::EmptyLabelName(id));
     }
+    if route_text_has_nul(route) {
+        issues.push(PolicyIssue::NulInText(id));
+    }
+}
+
+fn has_nul(text: &str) -> bool {
+    text.contains('\0')
+}
+
+fn route_text_has_nul(route: &Route) -> bool {
+    let grouped = route
+        .grouping
+        .as_ref()
+        .is_some_and(|grouping| grouping.group_by.iter().any(|name| has_nul(name)));
+    has_nul(&route.name) || grouped || scope_text_has_nul(&route.scope)
+}
+
+fn scope_text_has_nul(scope: &Scope) -> bool {
+    scope
+        .labels
+        .iter()
+        .any(|matcher| has_nul(&matcher.name) || operand_has_nul(&matcher.op))
+}
+
+fn operand_has_nul(op: &LabelOp) -> bool {
+    match op {
+        LabelOp::Eq(value) | LabelOp::Ne(value) => has_nul(value),
+        LabelOp::OneOf(values) => values.iter().any(|value| has_nul(value)),
+        LabelOp::Present | LabelOp::Absent => false,
+    }
 }
 
 fn grouping_issues(id: Uuid, grouping: &Grouping, issues: &mut Vec<PolicyIssue>) {
@@ -132,6 +166,9 @@ fn silence_issues(silence: &Silence, issues: &mut Vec<PolicyIssue>) {
     }
     if scope_has_empty_label_name(&silence.scope) {
         issues.push(PolicyIssue::EmptyLabelName(id));
+    }
+    if has_nul(&silence.comment) || scope_text_has_nul(&silence.scope) {
+        issues.push(PolicyIssue::NulInText(id));
     }
     if let Some(recurrence) = &silence.recurrence {
         recurrence_issues(id, recurrence, issues);

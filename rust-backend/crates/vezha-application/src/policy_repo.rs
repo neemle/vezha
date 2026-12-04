@@ -30,7 +30,8 @@
 //! * A saved policy asks for a FULL tick at once (every wake-up is recomputed under the new silences and routes), and a
 //!   commit that says it ran the full tick moves the next one a day away ([`FULL_TICK_PERIOD_SECS`]), or only
 //!   [`RETENTION_RETRY_SECS`] away when it says the retention pass left rows behind
-//!   ([`StateChange::retention_unfinished`], S9b QA F-2).
+//!   ([`StateChange::retention_unfinished`], S9b QA F-2); when the pass FAILED, the delay doubles with every failure of
+//!   a streak up to the day ([`retention_retry_secs`], [`StateChange::retention_failures`], S9b-2 QA F-17).
 //! * A slice read with [`SliceRequest::policy`] carries the policy of the version it carries (S9b QA F-3).
 //! * Times are whole seconds (`Secs`) of the caller's clock; the store has no clock of its own for anything it decides.
 
@@ -56,6 +57,25 @@ pub const DEFAULT_DUE_LIMIT: usize = 500;
 /// How far away the next full tick is when the retention pass of the full tick did not finish (it hit its budget of
 /// rows or failed), in seconds: the cluster comes back for the rest soon and not a day later (S9b QA F-2).
 pub const RETENTION_RETRY_SECS: i64 = 300;
+
+/// The longest the next full tick is put off after a retention pass that did not finish: the daily cadence of a full
+/// tick (S9b-3, S9b-2 QA F-17).
+pub const RETENTION_RETRY_MAX_SECS: i64 = FULL_TICK_PERIOD_SECS;
+
+/// How many times the retry delay of a failing retention doubles at most (300 s doubled 16 times is far above a day).
+const RETENTION_MAX_DOUBLINGS: u32 = 16;
+
+/// How far away the next full tick is after a retention pass that did not finish, in seconds, given how many retention
+/// passes of the cluster have failed in a row counting this one (S9b-3, S9b-2 QA F-17): `0` is a pass that only ran out
+/// of its budget (progress was made: [`RETENTION_RETRY_SECS`]), and each failure of a streak doubles the delay
+/// (300, 600, 1 200, .. seconds) up to [`RETENTION_RETRY_MAX_SECS`], so a retention that keeps failing costs a full
+/// tick a day in the end and not one every five minutes.
+pub fn retention_retry_secs(failures: u32) -> i64 {
+    let doublings = failures.saturating_sub(1).min(RETENTION_MAX_DOUBLINGS);
+    RETENTION_RETRY_SECS
+        .saturating_mul(1_i64 << doublings)
+        .min(RETENTION_RETRY_MAX_SECS)
+}
 
 /// The legacy incidents are forgotten by the full tick when they ended longer ago than this (seven days: the evaluator
 /// validates a cooldown to one day, and a rule stored before that check may hold a longer one).
@@ -123,6 +143,9 @@ pub struct StateSlice {
     /// the version, so a policy saved afterwards bumps the version and the commit of a decision made under this one is
     /// a conflict. Only when [`SliceRequest::policy`] asked for it; otherwise the empty policy at version `0`.
     pub policy: StoredPolicy,
+    /// How many retention passes of the cluster failed in a row, as of `version` (`0`: the last full tick's pass did
+    /// not fail): the full tick that reads this slice adds one when its own pass fails (S9b-2 QA F-17).
+    pub retention_failures: u32,
     /// The earliest `wake_at` of the whole cluster at the time of the read (`None`: nothing waits).
     pub wakeup: Option<Secs>,
     /// Everything of the cluster was loaded (the full tick).
@@ -228,8 +251,11 @@ pub struct StateChange {
     /// This change is the result of a full tick: the next one is [`FULL_TICK_PERIOD_SECS`] away.
     pub full_tick_done: bool,
     /// With `full_tick_done`: the retention pass of the tick did not finish, so the next full tick is only
-    /// [`RETENTION_RETRY_SECS`] away.
+    /// [`retention_retry_secs`] of `retention_failures` away.
     pub retention_unfinished: bool,
+    /// With `full_tick_done`: the retention failure streak AFTER this tick (`0`: its pass did not fail), stored with
+    /// the commit and read back in [`StateSlice::retention_failures`].
+    pub retention_failures: u32,
     /// The alert rows.
     pub alerts: Writes<AlertState>,
     /// The group rows.
@@ -254,6 +280,7 @@ impl StateChange {
             now,
             full_tick_done: false,
             retention_unfinished: false,
+            retention_failures: 0,
             alerts: Writes::default(),
             groups: Writes::default(),
             flaps: Writes::default(),
@@ -337,6 +364,20 @@ impl Pruned {
     }
 }
 
+/// What one call of [`NotificationPolicyRepo::prune`] did (S9b-3, S9b-2 QA F-12).
+///
+/// `more` is about the rows SELECTED for the batch, never about how many were deleted: two evaluators that prune one
+/// cluster at once must not take each other's rows for the end of the backlog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneBatch {
+    /// What this call removed.
+    pub removed: Pruned,
+    /// The call selected a FULL batch (`limit` rows) of either kind, so rows may be left: call again. `false`: it found
+    /// fewer than `limit` rows it could take of each kind, so nothing is left for it (rows another call holds are that
+    /// call's to remove).
+    pub more: bool,
+}
+
 /// The notification policy store.
 #[async_trait]
 pub trait NotificationPolicyRepo: Send + Sync {
@@ -396,11 +437,15 @@ pub trait NotificationPolicyRepo: Send + Sync {
     /// Removes the decisions of `cluster` logged before `decisions_before` and its sent notices marked before
     /// `sent_before`, at most `limit` rows of each kind per call (oldest first); the notices that wait are never
     /// removed. The full tick of a cluster calls it for that cluster, so the retention costs one statement a day each.
+    ///
+    /// The rows of a batch are TAKEN (locked, in a store that has locks) before they are removed, and a row another
+    /// concurrent call has taken is skipped, not waited for: two callers pruning one cluster at once remove different
+    /// rows (S9b-3, S9b-2 QA F-12). The answer says whether the call selected a full batch ([`PruneBatch::more`]).
     async fn prune(
         &self,
         cluster: Uuid,
         decisions_before: Secs,
         sent_before: Secs,
         limit: usize,
-    ) -> Result<Pruned, RepoError>;
+    ) -> Result<PruneBatch, RepoError>;
 }

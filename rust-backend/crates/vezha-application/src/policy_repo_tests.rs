@@ -13,7 +13,7 @@ use uuid::Uuid;
 use vezha_domain::notification_policy::Secs;
 
 use crate::policy_repo::{
-    CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry, Pruned, SaveOutcome,
+    CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry, PruneBatch, SaveOutcome,
     SliceRequest, StateChange, StateSlice, StoredPolicy,
 };
 use crate::repo::RepoError;
@@ -63,9 +63,14 @@ enum Flaw {
     SliceCarriesTheFirstPolicyForEver,
     SliceCarriesThePolicyUnasked,
     RetentionHintIgnored,
+    PruneNeverSaysMore,
+    PruneAlwaysSaysMore,
+    PruneSaysMoreOfTheLogOnly,
+    RetentionStreakNotStored,
+    RetentionStreakNeverRead,
 }
 
-const FLAWS: [Flaw; 22] = [
+const FLAWS: [Flaw; 27] = [
     Flaw::CommitIgnoresTheVersion,
     Flaw::RefusedCommitStillWritesItsNotices,
     Flaw::SaveIgnoresTheVersion,
@@ -88,6 +93,11 @@ const FLAWS: [Flaw; 22] = [
     Flaw::SliceCarriesTheFirstPolicyForEver,
     Flaw::SliceCarriesThePolicyUnasked,
     Flaw::RetentionHintIgnored,
+    Flaw::PruneNeverSaysMore,
+    Flaw::PruneAlwaysSaysMore,
+    Flaw::PruneSaysMoreOfTheLogOnly,
+    Flaw::RetentionStreakNotStored,
+    Flaw::RetentionStreakNeverRead,
 ];
 
 /// The double with one thing wrong.
@@ -105,6 +115,24 @@ impl Flawed {
             flaw,
             seen: Mutex::new(Vec::new()),
             first_policy: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The flaws of what the cluster's own row says: its earliest wake-up and its retention failure streak.
+    fn spoil_the_head(&self, slice: &mut StateSlice) {
+        match self.flaw {
+            Flaw::NoClusterWakeup => slice.wakeup = None,
+            Flaw::RetentionStreakNeverRead => slice.retention_failures = 0,
+            _ => {}
+        }
+    }
+
+    /// The flaws of what a commit says about the retention of its full tick.
+    fn spoil_the_retention(&self, change: &mut StateChange) {
+        match self.flaw {
+            Flaw::RetentionHintIgnored => change.retention_unfinished = false,
+            Flaw::RetentionStreakNotStored => change.retention_failures = 0,
+            _ => {}
         }
     }
 
@@ -216,9 +244,7 @@ impl NotificationPolicyRepo for Flawed {
         if request.policy {
             self.spoil_the_policy(cluster, &mut slice);
         }
-        if self.flaw == Flaw::NoClusterWakeup {
-            slice.wakeup = None;
-        }
+        self.spoil_the_head(&mut slice);
         if self.flaw == Flaw::SliceLeaksOtherClusters {
             self.leak_other_clusters(cluster, request, &mut slice)
                 .await?;
@@ -232,6 +258,7 @@ impl NotificationPolicyRepo for Flawed {
         mut change: StateChange,
     ) -> Result<CommitOutcome, RepoError> {
         self.remember(cluster);
+        self.spoil_the_retention(&mut change);
         match self.flaw {
             Flaw::CommitIgnoresTheVersion => {
                 change.expected_version = self.version_of(cluster).await
@@ -240,7 +267,6 @@ impl NotificationPolicyRepo for Flawed {
             Flaw::CommitDropsTheHeldClears => change.held_clears = Default::default(),
             Flaw::CommitDropsTheLog => change.log.clear(),
             Flaw::FullTickNeverMoves => change.full_tick_done = false,
-            Flaw::RetentionHintIgnored => change.retention_unfinished = false,
             Flaw::RefusedCommitStillWritesItsNotices => {
                 let current = self.version_of(cluster).await;
                 if current != change.expected_version {
@@ -321,15 +347,25 @@ impl NotificationPolicyRepo for Flawed {
         decisions_before: Secs,
         sent_before: Secs,
         limit: usize,
-    ) -> Result<Pruned, RepoError> {
+    ) -> Result<PruneBatch, RepoError> {
         let limit = if self.flaw == Flaw::PruneIgnoresTheLimit {
             usize::MAX
         } else {
             limit
         };
-        self.inner
+        let mut batch = self
+            .inner
             .prune(cluster, decisions_before, sent_before, limit)
-            .await
+            .await?;
+        match self.flaw {
+            Flaw::PruneNeverSaysMore => batch.more = false,
+            Flaw::PruneAlwaysSaysMore => batch.more = true,
+            Flaw::PruneSaysMoreOfTheLogOnly => {
+                batch.more = limit > 0 && batch.removed.decisions >= limit as u64;
+            }
+            _ => {}
+        }
+        Ok(batch)
     }
 }
 

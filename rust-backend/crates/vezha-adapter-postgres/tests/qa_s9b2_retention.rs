@@ -10,7 +10,9 @@ use common::qa_s9b::{Setup, chan, count, id};
 use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
 use uuid::Uuid;
 use vezha_application::testing::{POLICY_T0, PolicyFixture};
-use vezha_application::{Backoff, PolicyEvaluator, Pruned, SaveOutcome, TickSummary};
+use vezha_application::{
+    Backoff, NotificationPolicyRepo, PolicyEvaluator, Pruned, SaveOutcome, TickSummary,
+};
 use vezha_domain::notification_policy::{PolicySet, Route};
 
 const DAY: i64 = 86_400;
@@ -114,16 +116,45 @@ async fn a_batch_that_fails_in_the_middle_of_a_pass_is_shown_keeps_the_rest_and_
     );
     assert_eq!(expired_left(&s, s.cluster).await, (2_001, 2_000));
     assert_eq!(next_full_tick_in(&s, s.cluster).await, 300, "five minutes");
+    assert_eq!(
+        streaks(&summary),
+        [(1, true)],
+        "S9b-3: the first failure of a streak, with its text"
+    );
+    assert!(!summary.retention_errors[0].error.is_empty());
+    the_poison_is_still_there_and_the_second_failure_waits_twice_as_long(&s).await;
     the_poison_goes_and_the_next_pass_removes_the_rest(&s, conn).await;
+}
+
+/// (streak, starts a streak) of every failure a pass reports.
+fn streaks(summary: &TickSummary) -> Vec<(u32, bool)> {
+    let failures = summary.retention_errors.iter();
+    failures
+        .map(|failure| (failure.streak, failure.starts_a_streak()))
+        .collect()
+}
+
+/// S9b-3 (S9b-2 QA F-17): a retention that keeps failing is asked again after 5 minutes, then 10, and so on.
+async fn the_poison_is_still_there_and_the_second_failure_waits_twice_as_long(s: &Setup) {
+    s.clock.advance_seconds(300);
+    let second = s.eval.tick_due(10).await.unwrap();
+    assert_eq!(flags(&second), (1, 1));
+    assert_eq!(
+        streaks(&second),
+        [(2, false)],
+        "the second of the streak is no new line"
+    );
+    assert_eq!(next_full_tick_in(s, s.cluster).await, 600, "ten minutes");
+    assert_eq!(expired_left(s, s.cluster).await, (2_001, 2_000));
 }
 
 async fn the_poison_goes_and_the_next_pass_removes_the_rest(
     s: &Setup,
     mut conn: AsyncPgConnection,
 ) {
-    s.clock.advance_seconds(299);
+    s.clock.advance_seconds(599);
     let early = s.eval.tick_due(10).await.unwrap();
-    assert_eq!(early.ticked, 0, "not before five minutes");
+    assert_eq!(early.ticked, 0, "not before ten minutes");
     let drop = "DROP TRIGGER qa_poison ON notification_policy_log";
     conn.batch_execute(drop).await.unwrap();
     s.clock.advance_seconds(1);
@@ -146,14 +177,12 @@ async fn a_batch_slower_than_the_statement_timeout_is_an_error_of_the_pass_and_n
     let mut conn = s.db.connection().await;
     conn.batch_execute(SLOW).await.unwrap();
     s.clock.advance_seconds(DAY + 1);
-    let started = std::time::Instant::now();
     let summary = s.eval.tick_due(10).await.unwrap();
-    let took = started.elapsed();
-    assert!(
-        took.as_secs() < 25,
-        "the 15 s timeout ended it, not the 50 s of rows: {took:?}"
+    assert_eq!(
+        flags(&summary),
+        (1, 1),
+        "the statement timeout ended the batch (the rows alone would have taken 50 s and succeeded)"
     );
-    assert_eq!(flags(&summary), (1, 1));
     assert_eq!(summary.pruned, Pruned::default());
     let left = expired_left(&s, s.cluster).await;
     assert_eq!(left, (5_000, 5_000), "a timed-out batch removes nothing");
@@ -301,24 +330,91 @@ async fn two_evaluators_ticking_a_backlog_at_once_delete_nothing_fresh_and_the_b
  {
     let _ = NEEDS_DATABASE;
     let s = Setup::with_route(4, route()).await;
-    let mut lost_marks = 0;
-    for round in 0..2 {
-        let cluster = due_cluster_with(&s, &s.eval, 60_000).await;
-        let (log_left, sent_left, next) = two_tick_at_once(&s, cluster).await;
-        let lost = (log_left > 0 || sent_left > 0) && next > 300;
-        eprintln!(
-            "RACE round {round}: left ({log_left}, {sent_left}), next full tick in {next} s, mark lost: {lost}"
-        );
-        lost_marks += usize::from(lost);
-        let took = ticks_until_clean(&s, cluster, 4).await;
-        assert!(
-            took.is_some(),
-            "round {round}: the backlog is still there after four more full ticks"
-        );
+    for rows in [60_000, 130_000] {
+        for round in 0..4 {
+            two_evaluators_on_a_backlog(&s, rows, round).await;
+        }
     }
-    eprintln!(
-        "RACE: the unfinished mark was lost in {lost_marks} of 2 rounds (QA S9b-2 F-12: a day instead of five minutes)"
+}
+
+/// S9b-3 (S9b-2 QA F-12): two evaluators that tick one cluster at the same moment take DIFFERENT rows (`FOR UPDATE SKIP
+/// LOCKED`), so together they remove what both budgets hold (`min(rows, 100 000)` of each kind), and a pass that left
+/// rows is never taken for finished: the cluster is due again in 300 s whoever's commit won.
+async fn two_evaluators_on_a_backlog(s: &Setup, rows: i64, round: usize) {
+    let cluster = due_cluster_with(s, &s.eval, rows).await;
+    let (log_left, sent_left, next) = two_tick_at_once(s, cluster).await;
+    let want_left = (rows - 2 * 50_000).max(0);
+    let said = format!(
+        "{rows} rows, round {round}: left ({log_left}, {sent_left}), next full tick in {next} s"
     );
+    assert_eq!((log_left, sent_left), (want_left, want_left), "{said}");
+    if want_left > 0 {
+        assert_eq!(next, 300, "{said}: the mark of an unfinished pass was lost");
+    } else {
+        assert!(next == 300 || next == DAY, "{said}");
+    }
+    let took = ticks_until_clean(s, cluster, 2).await;
+    assert!(
+        took.is_some(),
+        "{said}: still there after two more full ticks"
+    );
+}
+
+/// S9b-3 (S9b-2 QA F-12): a prune skips the rows another prune holds and takes the NEXT ones, at once. Another
+/// connection holds (open transaction, `FOR UPDATE`) the oldest 5 000 decisions and the oldest 5 000 notices; a
+/// prune of batches of 5 000 must answer without waiting for them, remove the 5 000 after each and say there may be
+/// more. A plain `FOR UPDATE` would wait for the holder (and end in the lock timeout), a select with no lock would
+/// take the held rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_prune_skips_the_rows_another_call_holds_and_takes_the_next_ones_without_waiting() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    seed_spread(&s, s.cluster, 12_000).await;
+    let mut holder = hold_the_oldest_5000_of_each_kind(&s).await;
+    let store = policy_store(&s.db, 2);
+    let asked = store.prune(s.cluster, i64::MAX, i64::MAX, 5_000);
+    let batch = tokio::time::timeout(std::time::Duration::from_secs(60), asked)
+        .await
+        .expect("the prune waited for the rows another call holds")
+        .unwrap();
+    let removed = (batch.removed.decisions, batch.removed.outbox, batch.more);
+    assert_eq!(removed, (5_000, 5_000, true), "the next 5 000 of each kind");
+    the_held_rows_stayed(&s).await;
+    holder.batch_execute("COMMIT").await.unwrap();
+    let after = store
+        .prune(s.cluster, i64::MAX, i64::MAX, 5_000)
+        .await
+        .unwrap();
+    let again = (after.removed.decisions, after.removed.outbox, after.more);
+    assert_eq!(again, (5_000, 5_000, true), "the rows that were held");
+}
+
+/// A connection with an open transaction that holds the oldest 5 000 decisions and the oldest 5 000 sent notices.
+async fn hold_the_oldest_5000_of_each_kind(s: &Setup) -> AsyncPgConnection {
+    let mut holder = s.db.connection().await;
+    let (log, outbox) = ("notification_policy_log", "notification_policy_outbox");
+    let c = s.cluster;
+    holder
+        .batch_execute(&format!(
+            "BEGIN; \
+             SELECT id FROM {log} WHERE cluster_id = '{c}' ORDER BY logged_at, id LIMIT 5000 FOR UPDATE; \
+             SELECT id FROM {outbox} WHERE cluster_id = '{c}' ORDER BY sent_at, id LIMIT 5000 FOR UPDATE"
+        ))
+        .await
+        .unwrap();
+    holder
+}
+
+async fn the_held_rows_stayed(s: &Setup) {
+    let log = "SELECT min(logged_at) FROM notification_policy_log";
+    let sent = "SELECT min(sent_at) FROM notification_policy_outbox";
+    assert_eq!(count(&s.db, log).await, OLD + 1, "the held rows stayed");
+    assert_eq!(count(&s.db, sent).await, OLD + 1, "the held notices stayed");
+    let left = "SELECT count(*) FROM notification_policy_log";
+    assert_eq!(count(&s.db, left).await, 7_000);
+    let kept = "SELECT count(*) FROM notification_policy_outbox";
+    assert_eq!(count(&s.db, kept).await, 7_000);
 }
 
 /// `rows` decisions and `rows` sent notices for `cluster`, every one with a time of its own (`OLD + 1 ..= OLD + rows`).
