@@ -128,7 +128,10 @@ async fn world() -> World {
         Arc::new(ScriptedJitter::always(0)),
     );
     let eval = PolicyEvaluator::new(store.clone(), clock.clone(), backoff);
-    let route = Route::new(Uuid::from_u128(1), vec![Target::Channel(Uuid::from_u128(11))]);
+    let route = Route::new(
+        Uuid::from_u128(1),
+        vec![Target::Channel(Uuid::from_u128(11))],
+    );
     let saved = eval
         .save_policy(cluster, &PolicySet::routed(vec![route]), 0)
         .await;
@@ -322,7 +325,10 @@ fn every_string_of_the_stored_policy_that_can_hold_a_nul_is_refused_when_it_does
         };
         free_text += 1;
         let issues = validate_policy(&read);
-        if !issues.iter().any(|i| matches!(i, PolicyIssue::NulInText(_))) {
+        if !issues
+            .iter()
+            .any(|i| matches!(i, PolicyIssue::NulInText(_)))
+        {
             missed.push(path.join("/"));
         }
     }
@@ -330,6 +336,9 @@ fn every_string_of_the_stored_policy_that_can_hold_a_nul_is_refused_when_it_does
         "STRINGS {}: free text {free_text}, typed (uuid, enum) {typed}",
         paths.len()
     );
-    assert!(free_text >= 14, "the walk found only {free_text} free texts");
+    assert!(
+        free_text >= 14,
+        "the walk found only {free_text} free texts"
+    );
     assert!(missed.is_empty(), "a NUL here is not refused: {missed:?}");
 }
