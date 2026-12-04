@@ -627,12 +627,16 @@ fn qa_f12_other_callers_wait_for_the_settlement_and_then_go() {
     // The cost of the failure path: the lock is held through the enable, the write of 1 and the
     // read. A slow host (40 ms a call) makes it 120 ms; a second login waits that long and is then
     // served; it does not deadlock and it does not run in between.
-    struct Slow(World);
+    struct Slow(World, Mutex<Option<std::sync::mpsc::Sender<()>>>);
     impl HostOps for Slow {
         fn read_dword(&self, k: &str, n: &str) -> Option<u32> {
             self.0.read_dword(k, n)
         }
         fn set_deny_ts_connections(&self, v: u32) -> Result<(), String> {
+            // the first write is the enable: the first login is inside the settlement from here
+            if let Some(tx) = self.1.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
             std::thread::sleep(Duration::from_millis(40));
             self.0.set_deny_ts_connections(v)
         }
@@ -654,7 +658,8 @@ fn qa_f12_other_callers_wait_for_the_settlement_and_then_go() {
     let mut w = World::new(Some(1), marks.clone());
     w.write1_fails = AtomicBool::new(true);
     w.read_after = ReadAfter::Unknown;
-    let ops = Arc::new(Slow(w));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let ops = Arc::new(Slow(w, Mutex::new(Some(entered_tx))));
     let state = Arc::new(HostState::with_store(marks.clone()));
     let first = {
         let (ops, state) = (ops.clone(), state.clone());
@@ -664,7 +669,9 @@ fn qa_f12_other_callers_wait_for_the_settlement_and_then_go() {
             (r.is_err(), t.elapsed())
         })
     };
-    std::thread::sleep(Duration::from_millis(10));
+    entered_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the first login never reached the enable");
     let t = std::time::Instant::now();
     let second = HostGuard::acquire_with(ops.clone(), state.clone());
     let waited = t.elapsed();
