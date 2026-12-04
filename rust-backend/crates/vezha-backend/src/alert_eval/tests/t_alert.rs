@@ -672,20 +672,28 @@ fn function_text<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
     let source = include_str!("../../alert_eval.rs");
-    // the firing: the transaction block ends (`drop(conn)`) before the first publish
+    // the firing (VEZHA-208 E-INC): the transaction and its connection live in `open_or_renotify`, which commits and
+    // RETURNS before the first publish; the two fire functions hold no connection and open no transaction themselves
     for signature in ["async fn fire_incident(", "async fn fire_group_incident("] {
         let body = function_text(source, signature);
-        let dropped = body
-            .find("drop(conn);")
+        let opened = body
+            .find("open_or_renotify(")
             .unwrap_or_else(|| panic!("{signature}"));
         let publish = body
             .find("publish_incident_started(")
             .unwrap_or_else(|| panic!("{signature}"));
-        let commit = body
-            .find("tx.commit()")
-            .unwrap_or_else(|| panic!("{signature}"));
-        assert!(commit < dropped && dropped < publish, "{signature}");
+        assert!(opened < publish, "{signature}");
+        assert!(
+            !body.contains("step_conn(") && !body.contains(".begin()"),
+            "{signature} holds no connection of its own"
+        );
     }
+    let open = function_text(source, "async fn open_or_renotify(");
+    let commit = open.find("tx.commit()").expect("commit");
+    assert!(
+        !open[commit..].contains("publish_"),
+        "open_or_renotify publishes nothing: its caller does, after it returned"
+    );
     // the notification: the lookups' connection is dropped before the first publish
     let notify = function_text(source, "async fn send_notification_requests(");
     let dropped = notify.find("drop(conn);").expect("drop");
@@ -693,11 +701,15 @@ fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
         .find("publish_notification_request(")
         .expect("publish");
     assert!(dropped < publish);
-    // the closing: the transaction block ends before the sample copies and the publish
+    // the closing (VEZHA-208 E-INC: `close_incident` owns the transaction and returns before the sample copies and the
+    // publish; the offline pass closes through the same function)
     let resolve = function_text(source, "async fn resolve_stale_incidents(");
-    let commit = resolve.find("tx.commit()").expect("commit");
+    let closed = resolve.find("close_incident(").expect("close_incident");
     let publish = resolve.find("publish_incident_resolved(").expect("publish");
-    assert!(commit < publish);
+    assert!(closed < publish);
+    let close = function_text(source, "async fn close_incident(");
+    let commit = close.find("tx.commit()").expect("commit");
+    assert!(!close[commit..].contains("publish_"));
     // the two pools are never held together: the metrics connection is dropped before the
     // business one is asked for, in the loop and in the copy
     let run = function_text(source, "pub async fn run(");

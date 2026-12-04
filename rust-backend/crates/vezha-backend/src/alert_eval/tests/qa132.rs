@@ -149,7 +149,7 @@ pub(super) async fn resolve_all(w: &World) {
 pub(super) async fn age_incidents(w: &World) {
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '400 seconds'
+            "UPDATE incidents SET started_at = NOW() - interval '400 seconds', last_notified_at = NOW() - interval '400 seconds'
              WHERE ended_at IS NULL",
             &[],
         )

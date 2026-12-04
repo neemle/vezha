@@ -338,7 +338,7 @@ async fn a_stored_cooldown_of_zero_negative_or_huge_resolves_on_the_clamped_wind
 
         w.biz
             .execute(
-                "UPDATE incidents SET started_at = NOW() - interval '80 seconds'",
+                "UPDATE incidents SET started_at = NOW() - interval '80 seconds', last_notified_at = NOW() - interval '80 seconds'",
                 &[],
             )
             .await

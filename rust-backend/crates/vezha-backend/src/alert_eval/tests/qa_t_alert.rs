@@ -584,13 +584,14 @@ async fn qa_the_check_under_the_lock_decides_when_another_replica_committed_firs
     w.biz
         .execute(
             "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, \
-                started_at, metadata_json) \
+                started_at, metadata_json, alert_key, last_notified_at) \
              VALUES (gen_random_uuid(), $1, $2, 'the other replica', 'MetricAlert', 'Warning', \
-                false, NOW(), $3)",
+                false, NOW(), $3, $4, NOW())",
             &[
                 &cluster,
                 &web,
                 &format!(r#"{{"rule_id":"{}","dim_hash":"default"}}"#, rule.id),
+                &rule_alert_key(rule.id, "default"),
             ],
         )
         .await

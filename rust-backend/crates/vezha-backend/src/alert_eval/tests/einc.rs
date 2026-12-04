@@ -14,7 +14,8 @@
 use super::dev133::{CPU, Feed, auto_resolved_events, closed, open, resolved_notices};
 use super::*;
 
-const IGNORE: &str = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)";
+const IGNORE: &str =
+    "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)";
 
 async fn fire(w: &World, rule: &EvaluatorRule, severity: Severity, avg: f64) {
     fire_incident(
@@ -115,7 +116,11 @@ async fn a_persisting_breach_opens_one_incident_and_notifies_it_again_after_each
         )]
     );
     assert_eq!(w.published("vezha.incident.started").await.len(), 1);
-    assert_eq!(subjects(&w).await.len(), 2, "the owner's two verified channels");
+    assert_eq!(
+        subjects(&w).await.len(),
+        2,
+        "the owner's two verified channels"
+    );
 
     // inside the cooldown: the same breach, again and again, changes nothing at all
     backdate(&w, 200).await;
@@ -146,8 +151,16 @@ async fn a_persisting_breach_opens_one_incident_and_notifies_it_again_after_each
         "a repeat is not a new incident"
     );
     let all = subjects(&w).await;
-    assert_eq!(all.len(), 4, "two more notices, one per verified channel: {all:?}");
-    assert!(all[2..].iter().all(|s| s == "Alert: cpu.total Critical threshold (repeat 1)"));
+    assert_eq!(
+        all.len(),
+        4,
+        "two more notices, one per verified channel: {all:?}"
+    );
+    assert!(
+        all[2..]
+            .iter()
+            .all(|s| s == "Alert: cpu.total Critical threshold (repeat 1)")
+    );
     let message: String = w
         .biz
         .query_one(
@@ -205,7 +218,11 @@ async fn an_incident_that_closed_is_followed_by_a_new_one_on_the_next_breach() {
     // the breach goes on past the cooldown: still the one incident (the evaluation notifies it again)
     backdate(&w, 400).await;
     agent.send_n(3, &[CPU]).await;
-    assert_eq!((open(&w).await, closed(&w).await), (1, 0), "no second incident");
+    assert_eq!(
+        (open(&w).await, closed(&w).await),
+        (1, 0),
+        "no second incident"
+    );
     assert_eq!(incident_rows(&w).await[0].2, 1, "one repeat");
 
     // recovery closes it (the cooldown is long past), with the resolved event, once
@@ -215,7 +232,11 @@ async fn an_incident_that_closed_is_followed_by_a_new_one_on_the_next_breach() {
     assert_eq!(auto_resolved_events(&w).await, 1);
     assert_eq!(resolved_notices(&w).await, 2, "one per verified channel");
     agent.send_n(3, &[low]).await;
-    assert_eq!(auto_resolved_events(&w).await, 1, "a second clear closes nothing again");
+    assert_eq!(
+        auto_resolved_events(&w).await,
+        1,
+        "a second clear closes nothing again"
+    );
 
     // the breach comes back: a NEW incident, again exactly one open
     agent.send_n(10, &[CPU]).await;
@@ -226,6 +247,40 @@ async fn an_incident_that_closed_is_followed_by_a_new_one_on_the_next_breach() {
         "the history has both"
     );
     assert_eq!(w.published("vezha.incident.started").await.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_incident_is_closed_once_whatever_the_number_of_evaluators_that_find_it_clear() {
+    let w = world().await;
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    fire(&w, &rule, Severity::Warn, 90.0).await;
+    let id: Uuid = w
+        .biz
+        .query_one("SELECT id FROM incidents", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let pool = w.biz_pool.clone();
+        tasks.push(tokio::spawn(async move {
+            close_incident(&pool, id, "recovered").await
+        }));
+    }
+    let mut closed_by = 0;
+    for task in tasks {
+        closed_by += usize::from(task.await.unwrap());
+    }
+    assert_eq!(closed_by, 1, "exactly one evaluator closed it");
+    assert_eq!(auto_resolved_events(&w).await, 1, "and one event says so");
+    assert!(
+        !close_incident(&w.biz_pool, id, "again").await,
+        "a closed incident closes no more"
+    );
+    assert_eq!(auto_resolved_events(&w).await, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +307,11 @@ async fn a_warning_that_becomes_critical_is_raised_at_once_and_notified_at_the_c
     fire(&w, &rule, Severity::Crit, 97.0).await;
     let rows = incident_rows(&w).await;
     assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].1.as_str(), rows[0].2), ("Critical", 0), "raised, not yet repeated");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].2),
+        ("Critical", 0),
+        "raised, not yet repeated"
+    );
     let title: String = w
         .biz
         .query_one("SELECT title FROM incidents", &[])
@@ -273,7 +332,11 @@ async fn a_warning_that_becomes_critical_is_raised_at_once_and_notified_at_the_c
     fire(&w, &rule, Severity::Warn, 85.0).await;
     let all = subjects(&w).await;
     assert_eq!(all.len(), 4);
-    assert!(all[2..].iter().all(|s| s == "Alert: cpu.total Warning threshold (repeat 1)"));
+    assert!(
+        all[2..]
+            .iter()
+            .all(|s| s == "Alert: cpu.total Warning threshold (repeat 1)")
+    );
     assert_eq!(
         incident_rows(&w).await[0].1,
         "Critical",
@@ -316,8 +379,12 @@ async fn an_acknowledged_incident_stays_open_and_is_not_notified_again() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn two_rules_and_two_dimensions_are_four_conditions_each_with_one_open_incident() {
     let w = world().await;
-    let a = w.rule("cpu.total", "Above", Some(80), None, 300, None).await;
-    let b = w.rule("mem.used_pct", "Above", Some(80), None, 300, None).await;
+    let a = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
+    let b = w
+        .rule("mem.used_pct", "Above", Some(80), None, 300, None)
+        .await;
     for dim in ["default", "d1", "d2"] {
         for _ in 0..3 {
             fire_incident(
@@ -347,7 +414,11 @@ async fn two_rules_and_two_dimensions_are_four_conditions_each_with_one_open_inc
     backdate(&w, 301).await;
     fire(&w, &b, Severity::Warn, 90.0).await;
     let after = incident_rows(&w).await;
-    assert_eq!(after.iter().filter(|r| r.2 == 1).count(), 1, "only the rule that was breached again");
+    assert_eq!(
+        after.iter().filter(|r| r.2 == 1).count(),
+        1,
+        "only the rule that was breached again"
+    );
     assert_eq!(open(&w).await, 4);
 }
 
@@ -373,7 +444,11 @@ async fn a_group_has_one_open_incident_and_notifies_it_again_after_the_cooldown_
     assert_eq!(rows.len(), 1, "still one group incident: {rows:?}");
     assert_eq!(rows[0].2, 1);
     let all = subjects(&w).await;
-    assert!(all.iter().any(|s| s.starts_with("Alert Group:") && s.ends_with("(repeat 1)")), "{all:?}");
+    assert!(
+        all.iter()
+            .any(|s| s.starts_with("Alert Group:") && s.ends_with("(repeat 1)")),
+        "{all:?}"
+    );
     assert_eq!(w.published("vezha.incident.started").await.len(), 1);
 }
 
@@ -392,17 +467,37 @@ async fn concurrent_evaluators_of_one_breach_open_exactly_one_incident_and_annou
     for round in 0..3 {
         let mut tasks = Vec::new();
         for _ in 0..12 {
-            let (biz, met, bus, rule) = (w.biz_pool.clone(), w.met_pool.clone(), w.bus.clone(), rule.clone());
+            let (biz, met, bus, rule) = (
+                w.biz_pool.clone(),
+                w.met_pool.clone(),
+                w.bus.clone(),
+                rule.clone(),
+            );
             let (server, cluster) = (w.id("server_id"), w.id("cluster_id"));
             tasks.push(tokio::spawn(async move {
-                fire_incident(&biz, &met, &bus, &rule, server, cluster, Severity::Crit, 97.0, "default").await;
+                fire_incident(
+                    &biz,
+                    &met,
+                    &bus,
+                    &rule,
+                    server,
+                    cluster,
+                    Severity::Crit,
+                    97.0,
+                    "default",
+                )
+                .await;
             }));
         }
         for task in tasks {
             task.await.unwrap();
         }
         assert_eq!(open(&w).await, 1, "round {round}");
-        assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1, "round {round}");
+        assert_eq!(
+            w.count("SELECT count(*) FROM incidents").await,
+            1,
+            "round {round}"
+        );
         assert_eq!(events_of(&w, "AlertTriggered").await, 1, "round {round}");
         backdate(&w, 301).await;
     }
@@ -410,7 +505,11 @@ async fn concurrent_evaluators_of_one_breach_open_exactly_one_incident_and_annou
     assert_eq!(w.published("vezha.incident.started").await.len(), 1);
     assert_eq!(incident_rows(&w).await[0].2, 2);
     assert_eq!(events_of(&w, "AlertRepeated").await, 2);
-    assert_eq!(subjects(&w).await.len(), 6, "three notices times two channels");
+    assert_eq!(
+        subjects(&w).await.len(),
+        6,
+        "three notices times two channels"
+    );
 }
 
 #[tokio::test]
@@ -425,7 +524,10 @@ async fn the_unique_index_alone_refuses_a_second_open_incident_of_a_key_even_wit
         .execute(insert, &[&Uuid::new_v4(), &cluster, &server])
         .await
         .unwrap();
-    let second = w.biz.execute(insert, &[&Uuid::new_v4(), &cluster, &server]).await;
+    let second = w
+        .biz
+        .execute(insert, &[&Uuid::new_v4(), &cluster, &server])
+        .await;
     let error = second.expect_err("a second open incident of one key is refused");
     assert_eq!(error.code().map(|c| c.code()), Some("23505"));
     // another server, another key, a closed one and a row without a key are all free
@@ -434,7 +536,10 @@ async fn the_unique_index_alone_refuses_a_second_open_incident_of_a_key_even_wit
         .await
         .unwrap();
     w.biz
-        .execute("UPDATE incidents SET ended_at = NOW() WHERE server_id = $1", &[&server])
+        .execute(
+            "UPDATE incidents SET ended_at = NOW() WHERE server_id = $1",
+            &[&server],
+        )
         .await
         .unwrap();
     w.biz
@@ -459,7 +564,9 @@ async fn a_loser_of_the_insert_race_announces_nothing_and_leaves_the_winners_inc
     // two transactions insert the same key without the advisory lock: the second waits for the first's commit and then
     // gets no row (`ON CONFLICT DO NOTHING`): `insert_incident` answers `None`, so no event, no notice, no started event
     let w = world().await;
-    let rule = w.rule("cpu.total", "Above", Some(80), None, 300, None).await;
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
     let key = rule_alert_key(rule.id, "default");
     let lock_name = "vezha:test:no-lock".to_string();
     let condition = |title: &'static str| Condition {
@@ -483,7 +590,8 @@ async fn a_loser_of_the_insert_race_announces_nothing_and_leaves_the_winners_inc
     assert!(insert_incident(&*tx1, &condition("winner")).await.is_some());
     // the loser's insert waits on the winner's uncommitted row; the winner commits meanwhile (whichever of the two
     // runs first, the answer is the same: the key is taken)
-    let (lost, ()) = tokio::join!(insert_incident(&*tx2, &condition("loser")), async {
+    let loser = condition("loser");
+    let (lost, ()) = tokio::join!(insert_incident(&*tx2, &loser), async {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         tx1.commit().await.unwrap();
     });
@@ -495,7 +603,11 @@ async fn a_loser_of_the_insert_race_announces_nothing_and_leaves_the_winners_inc
         1
     );
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
-    assert_eq!(events_of(&w, "AlertTriggered").await, 1, "the loser stored no event");
+    assert_eq!(
+        events_of(&w, "AlertTriggered").await,
+        1,
+        "the loser stored no event"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -548,7 +660,8 @@ async fn offline_incidents(w: &World) -> Vec<(bool, bool, String, bool, String)>
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_agent_offline_for_the_threshold_opens_one_incident_and_it_closes_when_the_agent_returns() {
+async fn an_agent_offline_for_the_threshold_opens_one_incident_and_it_closes_when_the_agent_returns()
+ {
     let w = world().await;
     w.channels().await;
     let seen = datetime::now();
@@ -562,19 +675,33 @@ async fn an_agent_offline_for_the_threshold_opens_one_incident_and_it_closes_whe
     pass(&w, datetime::plus_seconds(seen, 120)).await;
     assert_eq!(
         offline_incidents(&w).await,
-        [(true, true, "Connectivity".to_string(), true, "agent-offline".to_string())]
+        [(
+            true,
+            true,
+            "Connectivity".to_string(),
+            true,
+            "agent-offline".to_string()
+        )]
     );
     assert_eq!(events_of(&w, "AgentOffline").await, 1);
     let started = w.published("vezha.incident.started").await;
     assert_eq!(started.len(), 1);
     assert_eq!(started[0].json()["metric_key"], "agent.offline");
     assert_eq!(started[0].json()["severity"], "Critical");
-    assert_eq!(subjects(&w).await, ["Alert: agent offline", "Alert: agent offline"]);
+    assert_eq!(
+        subjects(&w).await,
+        ["Alert: agent offline", "Alert: agent offline"]
+    );
     let body: String = w.published("vezha.notification.request").await[0].json()["body"]
         .as_str()
         .unwrap()
         .to_string();
-    assert!(body.starts_with("Server web-01: No heartbeat from the agent for 120 s (offline after 120 s)"), "{body}");
+    assert!(
+        body.starts_with(
+            "Server web-01: No heartbeat from the agent for 120 s (offline after 120 s)"
+        ),
+        "{body}"
+    );
 
     // the passes that follow, whatever the silence, open nothing and say nothing
     for extra in [121, 130, 600, 3599] {
@@ -589,14 +716,23 @@ async fn an_agent_offline_for_the_threshold_opens_one_incident_and_it_closes_whe
     pass(&w, datetime::plus_seconds(back, 10)).await;
     assert_eq!(
         offline_incidents(&w).await,
-        [(false, true, "Connectivity".to_string(), true, "agent-offline".to_string())]
+        [(
+            false,
+            true,
+            "Connectivity".to_string(),
+            true,
+            "agent-offline".to_string()
+        )]
     );
     assert_eq!(auto_resolved_events(&w).await, 1);
     assert_eq!(w.published("vezha.incident.resolved").await.len(), 1);
     assert_eq!(resolved_notices(&w).await, 2);
     let message: String = w
         .biz
-        .query_one("SELECT message FROM incident_events WHERE event_type = 'AutoResolved'", &[])
+        .query_one(
+            "SELECT message FROM incident_events WHERE event_type = 'AutoResolved'",
+            &[],
+        )
         .await
         .unwrap()
         .get(0);
@@ -627,7 +763,11 @@ async fn an_agent_that_flaps_never_has_two_open_incidents_and_each_outage_is_its
     pass(&w, datetime::plus_seconds(seen, 5)).await;
     assert_eq!(open(&w).await, 0);
     let all = offline_incidents(&w).await;
-    assert_eq!(all.len(), 4, "four outages, four incidents, all closed: {all:?}");
+    assert_eq!(
+        all.len(),
+        4,
+        "four outages, four incidents, all closed: {all:?}"
+    );
     assert!(all.iter().all(|r| !r.0));
     assert_eq!(events_of(&w, "AgentOffline").await, 4);
     assert_eq!(auto_resolved_events(&w).await, 4);
@@ -635,12 +775,16 @@ async fn an_agent_that_flaps_never_has_two_open_incidents_and_each_outage_is_its
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_paused_server_a_server_never_seen_and_a_small_threshold_are_judged_by_the_one_definition() {
+async fn a_paused_server_a_server_never_seen_and_a_small_threshold_are_judged_by_the_one_definition()
+ {
     let w = world().await;
     let seen = datetime::now();
     // never seen: not offline however late it is
     w.biz
-        .execute("UPDATE servers SET last_seen_at = NULL WHERE id = $1", &[&w.id("server_id")])
+        .execute(
+            "UPDATE servers SET last_seen_at = NULL WHERE id = $1",
+            &[&w.id("server_id")],
+        )
         .await
         .unwrap();
     pass(&w, datetime::plus_seconds(seen, 1_000_000)).await;
@@ -649,7 +793,10 @@ async fn a_paused_server_a_server_never_seen_and_a_small_threshold_are_judged_by
     // paused by the platform: not offline
     seen_at(&w, seen, 120).await;
     w.biz
-        .execute("UPDATE servers SET platform_paused = true WHERE id = $1", &[&w.id("server_id")])
+        .execute(
+            "UPDATE servers SET platform_paused = true WHERE id = $1",
+            &[&w.id("server_id")],
+        )
         .await
         .unwrap();
     pass(&w, datetime::plus_seconds(seen, 10_000)).await;
@@ -664,7 +811,10 @@ async fn a_paused_server_a_server_never_seen_and_a_small_threshold_are_judged_by
 
     // an open incident of a server that is then paused closes
     w.biz
-        .execute("UPDATE servers SET platform_paused = true WHERE id = $1", &[&w.id("server_id")])
+        .execute(
+            "UPDATE servers SET platform_paused = true WHERE id = $1",
+            &[&w.id("server_id")],
+        )
         .await
         .unwrap();
     pass(&w, datetime::plus_seconds(seen, 61)).await;
@@ -691,14 +841,25 @@ async fn an_agent_that_stays_offline_is_reminded_hourly_and_an_acknowledged_one_
     pass(&w, datetime::plus_seconds(seen, 100_000)).await;
     let all = subjects(&w).await;
     assert_eq!(all.len(), 4, "{all:?}");
-    assert!(all[2..].iter().all(|s| s == "Alert: agent offline (repeat 1)"));
+    assert!(
+        all[2..]
+            .iter()
+            .all(|s| s == "Alert: agent offline (repeat 1)")
+    );
     assert_eq!(offline_incidents(&w).await.len(), 1);
     assert_eq!(incident_rows(&w).await[0].2, 1);
-    assert_eq!(w.published("vezha.incident.started").await.len(), 1, "a reminder is not a start");
+    assert_eq!(
+        w.published("vezha.incident.started").await.len(),
+        1,
+        "a reminder is not a start"
+    );
 
     // acknowledged: quiet for good
     w.biz
-        .execute("UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $1", &[&w.id("owner_user_id")])
+        .execute(
+            "UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $1",
+            &[&w.id("owner_user_id")],
+        )
         .await
         .unwrap();
     backdate(&w, 7200).await;
@@ -717,7 +878,9 @@ async fn concurrent_offline_passes_open_exactly_one_incident() {
     let mut tasks = Vec::new();
     for _ in 0..8 {
         let (pool, bus) = (w.biz_pool.clone(), w.bus.clone());
-        tasks.push(tokio::spawn(async move { offline_pass(&pool, &bus, now).await }));
+        tasks.push(tokio::spawn(
+            async move { offline_pass(&pool, &bus, now).await },
+        ));
     }
     for task in tasks {
         task.await.unwrap();
@@ -736,7 +899,10 @@ async fn the_offline_scan_agrees_with_the_one_rule_at_the_edges_of_the_second() 
     let w = world().await;
     let base = datetime::now();
     for fraction_ms in [0_i64, 1, 499, 500, 501, 999] {
-        w.biz.execute("DELETE FROM incident_events; DELETE FROM incidents", &[]).await.unwrap();
+        w.biz
+            .batch_execute("DELETE FROM incident_events; DELETE FROM incidents")
+            .await
+            .unwrap();
         let seen = datetime::plus_seconds(base, 0);
         seen_at(&w, seen, 120).await;
         w.biz
@@ -749,14 +915,20 @@ async fn the_offline_scan_agrees_with_the_one_rule_at_the_edges_of_the_second() 
             .unwrap();
         let stored: Timestamp = w
             .biz
-            .query_one("SELECT last_seen_at FROM servers WHERE id = $1", &[&w.id("server_id")])
+            .query_one(
+                "SELECT last_seen_at FROM servers WHERE id = $1",
+                &[&w.id("server_id")],
+            )
             .await
             .unwrap()
             .get(0);
         let seen_secs = datetime::unix_secs(stored);
         for offset in 118..=122 {
             let now = datetime::plus_seconds(stored, offset);
-            w.biz.execute("DELETE FROM incident_events; DELETE FROM incidents", &[]).await.unwrap();
+            w.biz
+                .batch_execute("DELETE FROM incident_events; DELETE FROM incidents")
+                .await
+                .unwrap();
             pass(&w, now).await;
             let by_the_rule = vezha_domain::alerting_incident::is_agent_offline(
                 Some(seen_secs),
@@ -765,8 +937,15 @@ async fn the_offline_scan_agrees_with_the_one_rule_at_the_edges_of_the_second() 
                 false,
             );
             let opened = !offline_incidents(&w).await.is_empty();
-            assert!(!opened || by_the_rule, "fraction {fraction_ms} ms, offset {offset}: opened an incident for an agent the rule calls online");
-            assert_eq!(opened, offset >= 120, "fraction {fraction_ms} ms, offset {offset} (whole-second offsets from the stored instant)");
+            assert!(
+                !opened || by_the_rule,
+                "fraction {fraction_ms} ms, offset {offset}: opened an incident for an agent the rule calls online"
+            );
+            assert_eq!(
+                opened,
+                offset >= 120,
+                "fraction {fraction_ms} ms, offset {offset} (whole-second offsets from the stored instant)"
+            );
         }
     }
 }
@@ -777,21 +956,40 @@ async fn the_offline_scan_agrees_with_the_one_rule_at_the_edges_of_the_second() 
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_failed_incident_statement_logs_the_sqlstate_and_a_bounded_message_and_leaves_nothing_behind() {
+async fn a_failed_incident_statement_logs_the_sqlstate_and_a_bounded_message_and_leaves_nothing_behind()
+ {
     let w = world().await;
-    let rule = w.rule("cpu.total", "Above", Some(80), None, 300, None).await;
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), None, 300, None)
+        .await;
     // the event table is gone: the first event cannot be stored, so the whole opening rolls back
     w.biz
-        .execute("ALTER TABLE incident_events RENAME TO incident_events_gone", &[])
+        .execute(
+            "ALTER TABLE incident_events RENAME TO incident_events_gone",
+            &[],
+        )
         .await
         .unwrap();
     let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
     fire(&w, &rule, Severity::Warn, 90.0).await;
     let text = log.text();
-    assert!(text.contains("[0x00050002] failed to store an incident event"), "{text}");
-    assert!(text.contains("sqlstate=42P01"), "the SQLSTATE of the missing relation: {text}");
+    assert!(
+        text.contains("[0x00050002] failed to store an incident event"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sqlstate=42P01"),
+        "the SQLSTATE of the missing relation: {text}"
+    );
     assert!(text.contains("incident_events"), "{text}");
-    assert!(!text.contains("db error"), "the driver's bare text is not the whole line: {text}");
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0, "no incident without its event");
+    assert!(
+        !text.contains("db error"),
+        "the driver's bare text is not the whole line: {text}"
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents").await,
+        0,
+        "no incident without its event"
+    );
     assert!(w.published("vezha.incident.started").await.is_empty());
 }

@@ -183,7 +183,7 @@ async fn the_differential_transcript_of_the_scenario_set() {
     // everything recovers inside the cooldowns of the incidents
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '100 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '100 seconds', last_notified_at = NOW() - interval '100 seconds'",
             &[],
         )
         .await
@@ -207,7 +207,7 @@ async fn the_differential_transcript_of_the_scenario_set() {
         .unwrap();
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '400 seconds' WHERE title <> 'orphan'",
+            "UPDATE incidents SET started_at = NOW() - interval '400 seconds', last_notified_at = NOW() - interval '400 seconds' WHERE title <> 'orphan'",
             &[],
         )
         .await

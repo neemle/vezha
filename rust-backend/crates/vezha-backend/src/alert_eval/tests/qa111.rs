@@ -187,7 +187,7 @@ async fn an_incident_with_null_or_json_that_is_no_object_next_to_a_group_inciden
     }
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '80 seconds' \
+            "UPDATE incidents SET started_at = NOW() - interval '80 seconds', last_notified_at = NOW() - interval '80 seconds' \
              WHERE metadata_json LIKE '%group_id%'",
             &[],
         )
@@ -223,18 +223,20 @@ async fn a_flapping_rule_opens_no_second_incident_inside_the_window_and_one_afte
     resolve_with(&w, &[(&rules[0], true), (&rules[1], true)]).await;
     assert_eq!(open_incidents(&w).await, 1, "still triggering: stays open");
     fire_groups(&w, &rules).await;
+    // (VEZHA-208 E-INC resolved the owner note this test pinned: the group past its cooldown that breaches again no
+    // longer opens a second incident while the first is open, it notifies the first one again)
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
-        2,
-        "the group is past its cooldown and breaches: a second incident while the first is open"
-    );
-    // one clear message closes both (each is past its own window? the new one is not)
-    resolve_with(&w, &[(&rules[0], false)]).await;
-    assert_eq!(
-        open_incidents(&w).await,
         1,
-        "the old one closed, the new one is inside its window"
+        "the group is past its cooldown and breaches: the one incident notifies again"
     );
+    assert_eq!(
+        w.count("SELECT repeat_count::BIGINT FROM incidents").await,
+        1
+    );
+    // one clear message closes it (it is past its window)
+    resolve_with(&w, &[(&rules[0], false)]).await;
+    assert_eq!(open_incidents(&w).await, 0, "the one incident closed");
 }
 
 #[tokio::test]

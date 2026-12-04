@@ -141,7 +141,7 @@ pub(super) async fn nothing_was_resolved(w: &World, when: &str) {
 pub(super) async fn age(w: &World) {
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '400 seconds' WHERE ended_at IS NULL",
+            "UPDATE incidents SET started_at = NOW() - interval '400 seconds', last_notified_at = NOW() - interval '400 seconds' WHERE ended_at IS NULL",
             &[],
         )
         .await
@@ -222,11 +222,17 @@ async fn an_agent_reconnect_does_not_close_an_incident_that_still_breaches() {
     agent.send(&[CPU]).await;
     nothing_was_resolved(&w, "message 2 of the new session").await;
     // message 3: the window is warm and breaches. The old incident is still open and older than
-    // the cooldown, so (as in the steady state without a reconnect) another one opens; nothing is
-    // closed and nobody is told the metric recovered
+    // the cooldown, so (as in the steady state without a reconnect) it notifies again; nothing is
+    // closed and nobody is told the metric recovered. (Before VEZHA-208 E-INC "another one opens":
+    // two open incidents; now the one open incident is the incident, and it was told again.)
     agent.send(&[CPU]).await;
     nothing_was_resolved(&w, "message 3 of the new session").await;
-    assert_eq!(open(&w).await, 2);
+    assert_eq!(open(&w).await, 1);
+    assert_eq!(
+        w.count("SELECT repeat_count::BIGINT FROM incidents").await,
+        1,
+        "it notified again"
+    );
 }
 
 #[tokio::test]
@@ -363,7 +369,7 @@ async fn a_recovered_metric_closes_the_incident_after_its_cooldown_with_the_same
     // clear, but the incident is only 100 s old: the cooldown delay holds it open
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '100 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '100 seconds', last_notified_at = NOW() - interval '100 seconds'",
             &[],
         )
         .await
@@ -544,7 +550,7 @@ async fn a_group_incident_waits_for_a_message_that_evaluates_its_group_and_a_del
     age(&w).await;
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '3600 seconds'
+            "UPDATE incidents SET started_at = NOW() - interval '3600 seconds', last_notified_at = NOW() - interval '3600 seconds'
              WHERE metadata_json LIKE '%dim_hash%'",
             &[],
         )

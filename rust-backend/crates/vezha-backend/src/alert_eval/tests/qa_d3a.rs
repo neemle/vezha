@@ -339,8 +339,9 @@ fn qa_d3a_nothing_with_a_cfg_test_attribute_sits_above_the_tests_module_of_the_e
         "async fn fire_incident(",
         "async fn resolve_stale_incidents(",
         // (`judge_message` and `compute_dim_hash` were the far-end functions of this list until D3a2 moved them to the domain
-        // crate; `note_malformed_filter` is the function nearest the end of the production part now)
-        "fn note_malformed_filter(",
+        // crate; `spawn_offline_watch` is the function nearest the end of the production part now: the malformed-filter log
+        // moved to `alert_eval/malformed_filter.rs` with E-INC, the evaluator being at the size limit of the arch gate)
+        "fn spawn_offline_watch(",
         "judge_message(",
     ] {
         assert!(

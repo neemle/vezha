@@ -22,7 +22,7 @@ const MARGIN_SECS: i32 = 20;
 async fn age_all(w: &World, secs: i32) {
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - make_interval(secs => $1)",
+            "UPDATE incidents SET started_at = NOW() - make_interval(secs => $1), last_notified_at = NOW() - make_interval(secs => $1)",
             &[&f64::from(secs)],
         )
         .await

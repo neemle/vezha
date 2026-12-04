@@ -109,8 +109,10 @@ fn qa_d3a2_the_evaluator_hands_its_own_logger_to_judge_message_and_not_a_closure
         "one production call of judge_message; a second would need its own logger and its own look"
     );
     // and the logger is the one-line-per-rule-id memory, not a rewrite of it
-    assert!(production.contains("fn note_malformed_filter(rule_id: Uuid) {"));
-    assert!(production.contains("track_malformed_filter(reported, overflowed, rule_id)"));
+    // (the logger moved to `alert_eval/malformed_filter.rs` with E-INC: the evaluator is at the arch gate's size limit)
+    let logger = include_str!("../malformed_filter.rs");
+    assert!(logger.contains("fn note_malformed_filter(rule_id: Uuid) {"));
+    assert!(logger.contains("track_malformed_filter(reported, overflowed, rule_id)"));
 }
 
 fn standalone(
