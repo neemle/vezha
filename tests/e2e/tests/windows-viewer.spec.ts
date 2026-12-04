@@ -82,6 +82,10 @@ test.describe('Windows viewer against the mock RDP agent', () => {
   let winId: string;
   let legacy: MockAgentHandle;
   let legacyId: string;
+  let interactive: MockAgentHandle;
+  let interactiveId: string;
+  let interactiveNoHello: MockAgentHandle;
+  let interactiveNoHelloId: string;
   const logs: string[] = [];
 
   test.beforeAll(async ({}, testInfo) => {
@@ -92,15 +96,17 @@ test.describe('Windows viewer against the mock RDP agent', () => {
     api = new ApiClient(await signInOnce());
     clusterId = await createCluster(api, `r3-${user.username}`);
 
-    const start = async (name: string, legacyMode: boolean) => {
+    const start = async (name: string, mode: 'service' | 'legacy' | 'interactive' | 'interactive-no-hello') => {
       const rdpLog = join(tmpdir(), `r3-${user.username}-${name}.jsonl`);
       logs.push(rdpLog);
       const agent = await startMockAgent({
         clusterId,
         otp: await generateOtp(api, clusterId),
         hostname: `${name}-${user.username}`,
-        rdpSim: !legacyMode,
-        rdpLegacy: legacyMode,
+        rdpSim: mode === 'service',
+        rdpLegacy: mode === 'legacy',
+        rdpInteractive: mode === 'interactive' || mode === 'interactive-no-hello',
+        rdpNoHello: mode === 'interactive-no-hello',
         rdpLog,
       });
       expect(agent.serverId, 'the join returned a server id').toMatch(/^[0-9a-f-]{36}$/);
@@ -109,15 +115,21 @@ test.describe('Windows viewer against the mock RDP agent', () => {
       await issueLicense(api, agent.serverId);
       return agent;
     };
-    win = await start('win', false);
+    win = await start('win', 'service');
     winId = win.serverId;
-    legacy = await start('legacy', true);
+    legacy = await start('legacy', 'legacy');
     legacyId = legacy.serverId;
+    interactive = await start('interactive', 'interactive');
+    interactiveId = interactive.serverId;
+    interactiveNoHello = await start('interactive-nohello', 'interactive-no-hello');
+    interactiveNoHelloId = interactiveNoHello.serverId;
   });
 
   test.afterAll(async () => {
     await win?.stop();
     await legacy?.stop();
+    await interactive?.stop();
+    await interactiveNoHello?.stop();
     for (const f of logs) rmSync(f, { force: true });
   });
 
@@ -861,30 +873,78 @@ test.describe('Windows viewer against the mock RDP agent', () => {
   });
 
 
-  // ───────────── an agent from before the bridge (VEZHA-26 G4, R4v) ─────────────
+  // ───────────── what the agent can show (VEZHA-26 G4, R4v, E-VIEW) ─────────────
+  //
+  // Until E-VIEW the viewer took the first raw 0xFF frame of a Windows server for "an agent from before
+  // the bridge" and refused to draw it: the agent of a USER session (capture loop on, bridge present)
+  // was told to update. Now the agent says what it can show (`vnc_hello`), and without a hello a raw
+  // frame is a desktop.
 
-  test.describe('an old Windows agent (raw 0xFF frames, rdp_login ignored)', () => {
-    test('the viewer shows the "agent too old" alert instead of the login form and draws nothing', async ({
+  const drawsOf = (page: Page) => page.evaluate(() => ((window as any).__draws as number[][]).length);
+
+  test.describe('an old Windows agent (raw 0xFF frames, rdp_login ignored, no hello)', () => {
+    test('its desktop is drawn: no "too old" alert, the sign-in is offered beside the picture', async ({
       page,
     }) => {
       await instrument(page);
       await page.goto(viewerUrl(legacyId));
-      // the first raw 0xFF frame replaces the login form (the old agent streams from the start)
-      const alert = page.locator('[data-testid="rdp-agent-too-old"]');
-      await expect(alert, 'the agent-too-old alert').toBeVisible({ timeout: 20_000 });
-      await expect(alert).toHaveAttribute('role', 'alert');
-      await expect(alert).toContainText('The agent on this computer is too old');
-      await expect(alert).toContainText('vezha-agent install');
-      await expect(page.locator('form.rdp-login'), 'the login form is gone').toHaveCount(0);
-      await expect(page.locator('canvas.vnc-canvas')).toHaveClass(/vnc-hidden/);
-      await expect(page.locator('.rdp-toolbar')).toHaveCount(0);
-      // the old agent keeps streaming raw frames; none is drawn, the alert stays
-      await page.waitForTimeout(1500);
-      await expect(alert).toBeVisible();
-      expect(
-        await page.evaluate(() => ((window as any).__draws as number[][]).length),
-        'no legacy frame was painted',
-      ).toBe(0);
+      await expect.poll(() => drawsOf(page), { message: 'a legacy frame was painted', timeout: 20_000 }).toBeGreaterThan(0);
+      await expect(page.locator('[data-testid="rdp-agent-too-old"]')).toHaveCount(0);
+      await expect(page.locator('canvas.vnc-canvas')).not.toHaveClass(/vnc-hidden/);
+      await expect(page.locator('[data-testid="vnc-open-login"]')).toBeVisible();
+      await expect(page.locator('[data-testid="vnc-diag-caps"]')).toContainText('nothing');
+    });
+  });
+
+  test.describe('the agent of a user session (hello: capture legacy, bridge available)', () => {
+    test('shows the desktop, answers the probe, and a sign-in takes the session over', async ({ page }) => {
+      await instrument(page);
+      await page.goto(viewerUrl(interactiveId));
+      await expect.poll(() => drawsOf(page), { message: 'the desktop stream was painted', timeout: 20_000 }).toBeGreaterThan(0);
+      await expect(page.locator('[data-testid="vnc-diag-path"]')).toHaveAttribute('data-source', 'agent');
+      await expect(page.locator('[data-testid="vnc-diag-path"]')).toHaveAttribute('data-path', 'legacy');
+      await expect(page.locator('[data-testid="vnc-diag-caps"]')).toContainText('Windows sign-in available');
+      await expect(page.locator('[data-testid="rdp-agent-too-old"]')).toHaveCount(0);
+      await expect(page.locator('[data-testid="agent-predates-bridge"]')).toHaveCount(0);
+      await expect(page.locator('form.rdp-login')).toHaveCount(0);
+      // the simulator logged the probe and that it answered it
+      await expect
+        .poll(() => interactive.readLog().some((e) => e.kind === 'probe' && (e as any).answered === true))
+        .toBe(true);
+      // one click opens the sign-in over the picture; connecting moves the session to the bridge
+      await page.locator('[data-testid="vnc-open-login"]').click();
+      await expect(page.locator('form.rdp-login')).toBeVisible();
+      await connect(page);
+      const drawsAtConnect = await drawsOf(page);
+      expect(drawsAtConnect).toBeGreaterThan(0);
+      await expect(page.locator('[data-testid="rdp-agent-too-old"]')).toHaveCount(0);
+    });
+  });
+
+  test.describe('a bridge agent from before the hello, in a user session (raw frames, no answer to the probe)', () => {
+    test('is not "too old" either: the desktop is drawn and the sign-in works', async ({ page }) => {
+      await instrument(page);
+      await page.goto(viewerUrl(interactiveNoHelloId));
+      await expect.poll(() => drawsOf(page), { message: 'the desktop stream was painted', timeout: 20_000 }).toBeGreaterThan(0);
+      await expect(page.locator('[data-testid="vnc-diag-path"]')).toHaveAttribute('data-source', 'detected');
+      await expect(page.locator('[data-testid="rdp-agent-too-old"]')).toHaveCount(0);
+      await expect
+        .poll(() => interactiveNoHello.readLog().filter((e) => e.kind === 'probe').length, { message: 'it was asked', timeout: 20_000 })
+        .toBeGreaterThan(0);
+      expect(interactiveNoHello.readLog().some((e) => e.kind === 'probe' && (e as any).answered === true)).toBe(false);
+      await page.locator('[data-testid="vnc-open-login"]').click();
+      await connect(page);
+    });
+  });
+
+  test.describe('the service (hello: capture none, bridge available)', () => {
+    test('offers the sign-in at once and sends no picture', async ({ page }) => {
+      await instrument(page);
+      await page.goto(viewerUrl(winId));
+      await expect(page.locator('form.rdp-login')).toBeVisible();
+      await expect(page.locator('[data-testid="vnc-diag-path"]')).toHaveAttribute('data-source', 'agent');
+      await expect(page.locator('[data-testid="vnc-diag-caps"]')).toContainText('no screen to stream');
+      expect(await drawsOf(page)).toBe(0);
     });
   });
 });

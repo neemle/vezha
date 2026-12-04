@@ -371,10 +371,21 @@ docker exec -w /work -e VEZHA_E2E_GRPC_ENDPOINT=http://localhost:5001 \
   the answer is at once; the login and resize frames bypass the fps limiter; the picture is four flat
   scenes, so which input "changes the screen" is a rule of the simulator; the host guard, NLA and the
   30 s connect timeout are scenarios; the real encoder's JPEG quality and 4:2:0 subsampling.
-* **An agent from before the bridge** (`--rdp-legacy`: raw 0xFF JPEG frames, `rdp_login` ignored): the
-  viewer (R4v) replaces the login form with `data-testid="rdp-agent-too-old"` (`role="alert"`, text
-  "The agent on this computer is too old", "vezha-agent install") on the first raw frame and draws
-  none; one test pins that. The old `VEZHA_E2E_EXPECT_LEGACY_TIMEOUT` switch is gone.
+* **What the agent can show** (VEZHA-26 E-VIEW). The viewer sends `{"type":"vnc_probe"}` when its socket
+  opens and the agent answers a `vnc_hello` (`capture`: `legacy` = it streams the desktop of its machine as
+  raw 0xFF frames, `none` = a service with no desktop; `rdp_bridge`: `available` / `unavailable`). The
+  simulator plays all of them: `--rdp-sim` is the SERVICE (silent until the login, `capture: none`),
+  `--rdp-interactive` the agent of a USER session (raw frames until a login moves the session to the
+  bridge, `capture: legacy`), `--rdp-no-hello` a bridge agent from before the hello (never answers the
+  probe), `--rdp-black` black capture frames (a locked console). `--rdp-legacy` is an agent from before the
+  bridge (raw frames, `rdp_login` ignored, no answer to anything). Before E-VIEW the viewer took the first
+  raw frame of a Windows server for an agent that is too old and drew nothing (R4v; wrong for the user
+  session agent: VEZHA-208 E2E finding 1); now a raw frame is a desktop, drawn, with the sign-in one click
+  away (`data-testid="vnc-open-login"`); "too old" is said only for a version below the first bridge
+  release (`agent-predates-bridge`), and a login that gets no answer says so (`rdp-no-ack`). Four tests
+  pin it (the old agent, the user session agent with and without the hello, the service). Not run in
+  this slice (no Playwright run); the same cases are covered by the SPA's vitest specs and were seen live.
+  The old `VEZHA_E2E_EXPECT_LEGACY_TIMEOUT` switch is gone.
 * **The viewer's own deadlines** (R4v: 15 s for the login acknowledgement, 75 s for the desktop) are
   constants of the SPA with no test hook, so the specs do not wait for them: `page.clock` jumps the
   page's timers after the real `rdp_login` went out. The simulator side is `mute` (no answer: the
