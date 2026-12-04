@@ -461,10 +461,6 @@ impl SimSession {
         self
     }
 
-    pub fn is_legacy(&self) -> bool {
-        self.legacy
-    }
-
     /// A bridge agent in a user session: raw capture frames until a login (see the field).
     pub fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
