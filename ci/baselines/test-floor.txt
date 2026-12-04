@@ -12,7 +12,26 @@ db 2220
 # The agent script still only prints the line to raise the floor to.
 
 agent 2020
-# agent-windows-rdp (VEZHA-26 R1 QA-fix): the passing vnc::rdp:: and vnc::rdp_host:: tests the `Agent tests (Windows)` job must see
-# (scripts/ci/windows-agent-tests-check.sh, self-test in test-agent-tests.sh). Measured on a Linux run of the same modules; a Windows
-# run that counts differently sets the Windows number. Not read by backend-tests.sh or agent-tests.sh.
+# agent-windows-<set> (VEZHA-26 R1 QA-fix; one line per set since run8-ci-r1): the passing tests of each set of the
+# `Agent tests (Windows)` job (the sets and their allow-listed module paths are in ci/windows-test-sets.txt; the runner is
+# scripts/ci/windows-agent-tests.sh, the checks are scripts/ci/windows-agent-tests-check.sh, the self-test is test-agent-tests.sh).
+# Each number was MEASURED NATIVELY on Windows 11 (the agent test executable cross-built for x86_64-pc-windows-gnu, run with the
+# exact filters of the set; a Linux run counts differently: Unix-only tests are compiled out here and Linux-only ones there).
+# A set below its floor fails; one above prints the line to raise. Every set of the sets file needs its line here and every line
+# here a set. Not read by backend-tests.sh or agent-tests.sh.
+#   rdp      vnc::rdp::, vnc::rdp_host::                              (183 passed, 1 ignored)
+#   vnc      idle, platform, heartbeat x3, secret scrub, source scans (71 passed)
+#   commands the registry built on the platform doubles               (1 passed)
+#   log      log tail, rotation, S4c Windows file identity            (82 passed, 4 ignored)
+#   statsd   the statsd listener and its Windows socket errors        (45 passed)
+#   files    packs, discovery files, loader, bindings, TOML paths     (140 passed)
+#   engine   seeded parser tests (qa_tests), HTTP scrape tests        (62 passed, 6 ignored)
+#   clock    the clock (100 ns ticks of a Windows SystemTime)         (16 passed)
 agent-windows-rdp 279
+agent-windows-vnc 71
+agent-windows-commands 1
+agent-windows-log 82
+agent-windows-statsd 45
+agent-windows-files 140
+agent-windows-engine 62
+agent-windows-clock 16

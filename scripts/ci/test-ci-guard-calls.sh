@@ -639,6 +639,42 @@ check "PASS CI=true in a repository whose frames are unchanged (control)" 0 'OK:
 fresh; grepo; frame_changed; CI=true guards
 check "PLANTED CI=true, a changed frame: still red" 1 'frames changed but proto/CONTRACT_VERSION is still'
 
+# ---------------------------------------------------------------- VEZHA-26 R1 (run8-ci-r1), item 16: the Windows agent test job runs the allow-listed sets only
+fresh; guards
+check "PASS the real tree: the Windows job has its one windows-agent-tests.sh step and no cargo test (item 16)" 0 'OK:'
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#        run: cd agent \&\& cargo test --locked vnc::rdp#'; guards
+check "PLANTED the Windows job's step replaced by a direct cargo test (the first form of the job)" 1 'job test-agent-windows has 0 steps .run: bash scripts/ci/windows-agent-tests\.sh.*(runs cargo test itself|exactly one)'
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#&\n\n      - name: Everything, quickly\n        shell: bash\n        working-directory: agent\n        run: cargo test --locked#'; guards
+check "PLANTED a second step in the Windows job that runs the whole agent suite" 1 'job test-agent-windows runs cargo test itself'
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#        run: bash scripts/ci/windows-agent-tests.sh \&\& cargo nextest run#'; guards
+check "PLANTED cargo nextest after the call in the same line (the line is not the plain call either)" 1 'job test-agent-windows'
+fresh; edit '/^  test-agent-windows:/,/^  [a-z-]*:$/{/^        run: bash scripts\/ci\/windows-agent-tests\.sh$/d}'; guards
+check "PLANTED the Windows job's test step deleted (the job would be green having run nothing)" 1 'job test-agent-windows has 0 steps'
+fresh; edit '/^  test-agent-windows:/,/^  [a-z-]*:$/s#^(        timeout-minutes: 45)$#\1\n        continue-on-error: true#'; guards
+check "PLANTED continue-on-error on the Windows test step" 1 'job test-agent-windows has a continue-on-error'
+fresh; edit 's#^(  test-agent-windows:)$#  test-agent-windows-x:#'; guards
+check "PLANTED the Windows job renamed (the coverage would go without a sound)" 1 'job test-agent-windows is missing'
+fresh; edit 's#^(        run: bash scripts/ci/windows-agent-tests\.sh)$#        env:\n          VEZHA_CI_WINDOWS_SETS_FILE: ci/everything.txt\n\1#'; guards
+check "PLANTED a sets-file override in the workflow" 1 'sets VEZHA_CI_WINDOWS_SETS_FILE or VEZHA_CI_WINDOWS_FLOOR_FILE'
+fresh; rm "$tmp/g/scripts/ci/windows-agent-tests.sh"; guards
+check "PLANTED the runner script deleted" 1 'windows-agent-tests\.sh or scripts/ci/windows-agent-tests-check\.sh is missing'
+fresh; edit '/^  test-agent-windows:/,/^  [a-z-]*:$/s|^(        shell: bash)$|\1\n        # cargo test --locked is not run here|'; guards
+check "PASS a comment that names cargo test in the Windows job is not a call (control)" 0 'OK:'
+
+# ---- run8-ci-r1-qa: forms of the whole suite and of a skipped step that the first version of item 16 let through
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#&\n\n      - name: Everything, by the alias\n        shell: bash\n        run: cd agent \&\& cargo t --locked#'; guards
+check "PLANTED a second step in the Windows job that runs the whole agent suite as cargo t (the alias of cargo test)" 1 'job test-agent-windows runs cargo test itself'
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#&\n\n      - name: Everything, with a toolchain\n        shell: bash\n        run: cd agent \&\& cargo +stable test --locked#'; guards
+check "PLANTED a second step that runs cargo +stable test" 1 'job test-agent-windows runs cargo test itself'
+fresh; edit 's#^        run: bash scripts/ci/windows-agent-tests\.sh$#&\n\n      - name: Everything, as an exe\n        shell: bash\n        run: cd agent \&\& cargo.exe --locked test#'; guards
+check "PLANTED a second step that runs cargo.exe --locked test" 1 'job test-agent-windows runs cargo test itself'
+fresh; edit 's#^(        run: bash scripts/ci/windows-agent-tests\.sh)$#        if: ${{ false }}\n\1#'; guards
+check "PLANTED the one test step of the Windows job switched off by an if: (the job would be green having run nothing)" 1 'job test-agent-windows has an if: on a step'
+fresh; edit '/^  test-agent-windows:/,/^  [a-z-]*:$/s#^(      - name: Read the pinned Rust version)$#      - if: github.ref == '"'"'refs/heads/never'"'"'\n        name: Read the pinned Rust version#'; guards
+check "PLANTED an if: on another step of the Windows job (in the list-item form)" 1 'job test-agent-windows has an if: on a step'
+fresh; guards
+check "PASS the job's own if: (one level under the job) is not a step if: (control)" 0 'OK:'
+
 
 echo
 echo "test-ci-guard-calls: $cases cases, $planted planted failures went red as expected, $failures unexpected"
