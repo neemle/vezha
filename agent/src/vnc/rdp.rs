@@ -151,9 +151,17 @@ fn clamp_size(w: u64, h: u64) -> (u16, u16) {
 struct Out {
     tx: mpsc::Sender<AgentToServer>,
     sid: String,
+    /// The session's cancel: an awaited send that is waiting for room ends with it (VEZHA-26
+    /// R4a-4, F4c), so a stuck gRPC stream cannot keep the bridge (and its host guard) alive past
+    /// `stop_session` or the reaper.
+    cancel: CancellationToken,
 }
 
 impl Out {
+    fn new(tx: mpsc::Sender<AgentToServer>, sid: String, cancel: CancellationToken) -> Self {
+        Self { tx, sid, cancel }
+    }
+
     fn msg(&self, bytes: Vec<u8>) -> AgentToServer {
         AgentToServer {
             payload: Some(agent_to_server::Payload::VncData(VncData {
@@ -164,9 +172,20 @@ impl Out {
         }
     }
 
-    /// Awaited send, for frames and status (back-pressure is fine).
+    /// Awaited send, for frames and status (back-pressure is fine). False when the stream is gone
+    /// or the session was cancelled while it waited for room. A message that finds room is sent
+    /// even after the cancel (the last status of an ending session still reaches the viewer); only
+    /// the WAIT for room ends with the cancel (F4c).
     async fn send(&self, bytes: Vec<u8>) -> bool {
-        self.tx.send(self.msg(bytes)).await.is_ok()
+        use mpsc::error::TrySendError;
+        match self.tx.try_send(self.msg(bytes)) {
+            Ok(()) => true,
+            Err(TrySendError::Closed(_)) => false,
+            Err(TrySendError::Full(msg)) => matches!(
+                until_cancelled(&self.cancel, self.tx.send(msg)).await,
+                Some(Ok(()))
+            ),
+        }
     }
 
     /// Non-blocking send for callbacks running inside the session loop
@@ -854,6 +873,55 @@ async fn until_cancelled<T>(
     }
 }
 
+/// How long the goodbye frames of a cancelled session may take to be written to the server
+/// (VEZHA-26 R4a-4, F4c). They are a courtesy: the connection is closed right after.
+const GOODBYE_WRITE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Write one frame to the server; false when the write failed or the session was cancelled while
+/// it waited (F4c). A write cut short by the cancel may leave a partial frame on the connection,
+/// which the session closes right after.
+async fn write_to_server<W: FramedWrite>(
+    cancel: &CancellationToken,
+    writer: &mut W,
+    frame: &[u8],
+) -> bool {
+    matches!(
+        until_cancelled(cancel, writer.write_all(frame)).await,
+        Some(Ok(()))
+    )
+}
+
+/// The frames to put on the wire among the `outputs` of a graceful shutdown (anything else is of no
+/// use to a session that is ending), in order.
+fn response_frames(outputs: Vec<ActiveStageOutput>) -> Vec<Vec<u8>> {
+    outputs
+        .into_iter()
+        .filter_map(|item| match item {
+            ActiveStageOutput::ResponseFrame(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Write the goodbye `frames` of a cancelled session, all within `limit` (the cancel has already
+/// fired, so the bound is a clock). False when the write failed or did not finish in time (F4c).
+async fn write_goodbye<W: FramedWrite>(
+    writer: &mut W,
+    frames: &[Vec<u8>],
+    limit: Duration,
+) -> bool {
+    tokio::time::timeout(limit, async {
+        for frame in frames {
+            if writer.write_all(frame).await.is_err() {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// [`run`] with the host guard supplied as a future, so the session logic runs
 /// against any host (the tests use a fake one). The guard is awaited after the
 /// `rdp_connecting` status, as it always was, and dropped when the session ends.
@@ -875,10 +943,7 @@ async fn run_bridge<H>(
 ) where
     H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
 {
-    let out = Out {
-        tx,
-        sid: sid.clone(),
-    };
+    let out = Out::new(tx, sid.clone(), cancel.clone());
     out.status(build_connecting()).await;
     progress.stamp();
 
@@ -956,12 +1021,11 @@ async fn run_bridge<H>(
     'session: loop {
         let outputs: Vec<ActiveStageOutput> = tokio::select! {
             _ = cancel.cancelled() => {
+                // The goodbye to the server is best effort and bounded (F4c): a server that does
+                // not read must not keep the session, and its host guard, from ending.
                 if let Ok(o) = stage.graceful_shutdown() {
-                    for item in o {
-                        if let ActiveStageOutput::ResponseFrame(f) = item {
-                            let _ = writer.write_all(&f).await;
-                        }
-                    }
+                    let frames = response_frames(o);
+                    let _ = write_goodbye(&mut writer, &frames, GOODBYE_WRITE_LIMIT).await;
                 }
                 break 'session;
             }
@@ -1030,7 +1094,9 @@ async fn run_bridge<H>(
         for item in outputs {
             match item {
                 ActiveStageOutput::ResponseFrame(f) => {
-                    if writer.write_all(&f).await.is_err() {
+                    // ends with the cancel too (F4c): a write the server does not take must not
+                    // outlive `stop_session`
+                    if !write_to_server(&cancel, &mut writer, &f).await {
                         break 'session;
                     }
                 }
@@ -1359,10 +1425,7 @@ mod wire_tests {
     #[test]
     fn the_wire_envelope_of_a_status_is_a_frame_action_vnc_data() {
         let (tx, mut rx) = mpsc::channel(4);
-        let out = Out {
-            tx,
-            sid: "sess-1".to_owned(),
-        };
+        let out = Out::new(tx, "sess-1".to_owned(), CancellationToken::new());
         out.try_send(Out::status_bytes(
             serde_json::json!({ "type": "mic_close" }),
         ));
@@ -1710,10 +1773,7 @@ mod wire_tests {
     #[test]
     fn desktop_audio_reaches_the_viewer_as_the_golden_packet() {
         let (tx, mut rx) = mpsc::channel(4);
-        let out = Out {
-            tx,
-            sid: "s".to_owned(),
-        };
+        let out = Out::new(tx, "s".to_owned(), CancellationToken::new());
         let mut sound = SoundOut {
             formats: pcm_formats(),
             out,
@@ -1732,10 +1792,7 @@ mod wire_tests {
     #[test]
     fn microphone_open_and_close_announce_themselves_to_the_viewer() {
         let (tx, mut rx) = mpsc::channel(8);
-        let out = Out {
-            tx,
-            sid: "s".to_owned(),
-        };
+        let out = Out::new(tx, "s".to_owned(), CancellationToken::new());
         let state = Arc::new(Mutex::new(MicState::default()));
         let mut mic = MicIn {
             formats: pcm_formats(),
@@ -2617,3 +2674,8 @@ mod r4a3_tests;
 #[cfg(test)]
 #[path = "rdp_r4a3qa_tests.rs"]
 mod r4a3qa_tests;
+
+// VEZHA-26 R4a-4 (F4c): the sends and writes of the bridge end with the session.
+#[cfg(test)]
+#[path = "rdp_r4a4_tests.rs"]
+mod r4a4_tests;
