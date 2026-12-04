@@ -576,13 +576,21 @@ fn qa_f14_the_other_settlement_that_owns_nothing_clears_an_older_flip_too() {
     }
     marks.save(Marker::ORIGINALLY_DENIED).unwrap();
     fail_acquire(&world, &state);
-    assert_eq!(state.snapshot(), (0, false), "nothing is owned, no flip on record");
+    assert_eq!(
+        state.snapshot(),
+        (0, false),
+        "nothing is owned, no flip on record"
+    );
     assert!(!marks.present());
     *world.deny.lock().unwrap() = Some(0); // the administrator
     world.write1_fails.store(false, Ordering::SeqCst);
     let writes_before = world.writes().len();
     manual.fire();
-    assert_eq!(world.deny(), Some(0), "the retry switched off an administrator's setting");
+    assert_eq!(
+        world.deny(),
+        Some(0),
+        "the retry switched off an administrator's setting"
+    );
     assert_eq!(world.writes().len(), writes_before);
 }
 

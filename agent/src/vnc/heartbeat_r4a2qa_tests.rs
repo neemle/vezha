@@ -127,9 +127,7 @@ fn the_live_capture_answers_true_where_it_starts_a_loop_and_false_only_as_a_serv
         "the early `false` of `start` is the service branch, asked through `available`"
     );
     assert!(
-        body.contains(
-            "!crate::service::AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed)"
-        ),
+        body.contains("!crate::service::AS_SERVICE.load(std::sync::atomic::Ordering::Relaxed)"),
         "`available` is false exactly as a service"
     );
     assert!(

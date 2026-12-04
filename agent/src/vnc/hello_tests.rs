@@ -38,7 +38,9 @@ const PROBE: &[u8] = br#"{"type":"vnc_probe","v":1}"#;
 fn only_the_probe_is_a_probe() {
     assert!(hello::is_probe(PROBE));
     assert!(hello::is_probe(br#"{"type":"vnc_probe"}"#));
-    assert!(hello::is_probe(br#"{"v":1,"type":"vnc_probe","extra":[1,2]}"#));
+    assert!(hello::is_probe(
+        br#"{"v":1,"type":"vnc_probe","extra":[1,2]}"#
+    ));
     for not in [
         &b""[..],
         b"{",
@@ -91,13 +93,44 @@ fn the_hello_frame_is_a_status_with_the_documented_fields() {
         })
     };
     for (caps, capture, bridge) in [
-        (Capabilities { capture: true, rdp_bridge: true }, "legacy", "available"),
-        (Capabilities { capture: false, rdp_bridge: true }, "none", "available"),
-        (Capabilities { capture: true, rdp_bridge: false }, "legacy", "unavailable"),
-        (Capabilities { capture: false, rdp_bridge: false }, "none", "unavailable"),
+        (
+            Capabilities {
+                capture: true,
+                rdp_bridge: true,
+            },
+            "legacy",
+            "available",
+        ),
+        (
+            Capabilities {
+                capture: false,
+                rdp_bridge: true,
+            },
+            "none",
+            "available",
+        ),
+        (
+            Capabilities {
+                capture: true,
+                rdp_bridge: false,
+            },
+            "legacy",
+            "unavailable",
+        ),
+        (
+            Capabilities {
+                capture: false,
+                rdp_bridge: false,
+            },
+            "none",
+            "unavailable",
+        ),
     ] {
         let frame = hello::hello_frame(caps);
-        assert_eq!(frame[0], 0x03, "a status frame: it can never be mistaken for a raw JPEG (0xFF)");
+        assert_eq!(
+            frame[0], 0x03,
+            "a status frame: it can never be mistaken for a raw JPEG (0xFF)"
+        );
         let json: serde_json::Value = serde_json::from_slice(&frame[1..]).unwrap();
         assert_eq!(json, want(capture, bridge), "{caps:?}");
     }
@@ -119,15 +152,24 @@ fn the_hello_wire_is_pinned_against_the_golden_fixtures() {
     }
     for (caps, fixture) in [
         (
-            Capabilities { capture: true, rdp_bridge: true },
+            Capabilities {
+                capture: true,
+                rdp_bridge: true,
+            },
             fixture!("status_vnc_hello_interactive.json"),
         ),
         (
-            Capabilities { capture: false, rdp_bridge: true },
+            Capabilities {
+                capture: false,
+                rdp_bridge: true,
+            },
             fixture!("status_vnc_hello_service.json"),
         ),
         (
-            Capabilities { capture: true, rdp_bridge: false },
+            Capabilities {
+                capture: true,
+                rdp_bridge: false,
+            },
             fixture!("status_vnc_hello_no_bridge.json"),
         ),
     ] {
@@ -168,7 +210,11 @@ async fn a_service_with_no_screen_says_capture_none() {
     let (platform, doubles) = service_platform();
     let mgr = VncManager::for_test_with(tx, IdlePolicy::default(), platform.with_rdp_bridge(true));
     mgr.start_session("s", 50, 10).await;
-    assert_eq!(doubles.capture.starts(), 1, "the capture was asked and said no");
+    assert_eq!(
+        doubles.capture.starts(),
+        1,
+        "the capture was asked and said no"
+    );
     frames(&mut rx);
     mgr.handle_input("s", PROBE).await;
     let seen = hellos(&mut rx);
@@ -243,7 +289,11 @@ async fn every_probe_is_answered() {
     for _ in 0..3 {
         mgr.handle_input("s", PROBE).await;
     }
-    assert_eq!(hellos(&mut rx).len(), 3, "the viewer re-asks until it hears: each ask is answered");
+    assert_eq!(
+        hellos(&mut rx).len(),
+        3,
+        "the viewer re-asks until it hears: each ask is answered"
+    );
 }
 
 #[tokio::test]
@@ -258,8 +308,15 @@ async fn a_probe_is_not_a_login_not_input_and_not_forwarded_to_a_running_bridge(
     mgr.sessions.write().await.get_mut("s").unwrap().rdp_input = Some(route_tx);
     mgr.handle_input("s", PROBE).await;
     assert_eq!(hellos(&mut rx).len(), 1, "answered while a bridge runs");
-    assert!(route_rx.try_recv().is_err(), "the bridge never sees the probe");
-    assert_eq!(doubles.host.asked(), 0, "and a probe asks nothing of the host");
+    assert!(
+        route_rx.try_recv().is_err(),
+        "the bridge never sees the probe"
+    );
+    assert_eq!(
+        doubles.host.asked(),
+        0,
+        "and a probe asks nothing of the host"
+    );
 }
 
 #[tokio::test]
@@ -272,7 +329,10 @@ async fn a_probe_counts_as_liveness_like_every_inbound_message() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     mgr.handle_input("s", PROBE).await;
     let after = mgr.sessions.read().await.get("s").unwrap().last_activity;
-    assert!(after > before, "the idle reaper must see the viewer that probes");
+    assert!(
+        after > before,
+        "the idle reaper must see the viewer that probes"
+    );
 }
 
 #[tokio::test]
@@ -285,7 +345,8 @@ async fn a_message_that_only_looks_like_a_probe_is_still_input() {
     mgr.start_session("s", 50, 10).await;
     frames(&mut rx);
     mgr.handle_input("s", br#"{"type":"vnc_hello"}"#).await;
-    mgr.handle_input("s", br#"{"type":"mousemove","x":1,"y":1}"#).await;
+    mgr.handle_input("s", br#"{"type":"mousemove","x":1,"y":1}"#)
+        .await;
     assert!(hellos(&mut rx).is_empty());
 }
 
