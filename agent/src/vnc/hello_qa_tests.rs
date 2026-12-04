@@ -26,7 +26,6 @@ fn frames(rx: &mut mpsc::Receiver<AgentToServer>) -> Vec<(String, i32, Vec<u8>)>
 /// reason; the module docs of `hello.rs` say a full stream "loses the hello and the viewer asks
 /// again".
 #[tokio::test]
-#[ignore = "QA finding F1: send_hello awaits room in a full uplink (fixed in the next commit)"]
 async fn a_probe_into_a_full_uplink_returns_at_once_and_the_hello_is_lost() {
     let (tx, mut rx) = mpsc::channel(1);
     let (platform, _doubles) = platform();
@@ -54,9 +53,9 @@ async fn a_probe_flood_is_answered_one_for_one_and_leaves_the_session_alone() {
     }
     let seen = frames(&mut rx);
     assert_eq!(seen.len(), 10_000);
-    assert!(seen
-        .iter()
-        .all(|(sid, action, data)| sid == "s" && *action == i32::from(VncAction::Frame) && data[0] == 0x03));
+    assert!(seen.iter().all(|(sid, action, data)| sid == "s"
+        && *action == i32::from(VncAction::Frame)
+        && data[0] == 0x03));
     // the capture was started once, by the session, and by no probe
     assert_eq!(doubles.capture.starts(), 1);
     assert!(mgr.sessions.read().await.contains_key("s"));
@@ -98,8 +97,19 @@ async fn a_probe_storm_on_one_session_does_not_disturb_the_other() {
     mgr.start_session("first", 50, 10).await;
     mgr.start_session("second", 50, 10).await;
     let (route_tx, mut route_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    mgr.sessions.write().await.get_mut("first").unwrap().rdp_input = Some(route_tx);
-    let stamp = mgr.sessions.read().await.get("first").unwrap().last_activity;
+    mgr.sessions
+        .write()
+        .await
+        .get_mut("first")
+        .unwrap()
+        .rdp_input = Some(route_tx);
+    let stamp = mgr
+        .sessions
+        .read()
+        .await
+        .get("first")
+        .unwrap()
+        .last_activity;
     frames(&mut rx);
     for _ in 0..1_000 {
         mgr.handle_input("second", PROBE).await;
@@ -108,7 +118,11 @@ async fn a_probe_storm_on_one_session_does_not_disturb_the_other() {
     assert_eq!(seen.len(), 1_000);
     assert!(seen.iter().all(|(sid, ..)| sid == "second"));
     let sessions = mgr.sessions.read().await;
-    assert_eq!(sessions.get("first").unwrap().last_activity, stamp, "the other viewer is not kept alive by it");
+    assert_eq!(
+        sessions.get("first").unwrap().last_activity,
+        stamp,
+        "the other viewer is not kept alive by it"
+    );
     assert!(sessions.get("first").unwrap().rdp_input.is_some());
     assert!(route_rx.try_recv().is_err());
     assert_eq!(doubles.host.asked(), 0);
@@ -126,19 +140,23 @@ async fn near_probes_go_where_every_other_message_goes() {
     let (route_tx, mut route_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     mgr.sessions.write().await.get_mut("s").unwrap().rdp_input = Some(route_tx);
     let near: [&[u8]; 6] = [
-        b" {\"type\":\"vnc_probe\"}",                    // a leading space: not a JSON object start
-        b"{\"type\":\"vnc_probe\"} ",                    // trailing space is still JSON
-        b"{\"type\":\"vnc_probe\"}x",                    // trailing garbage: not JSON
-        b"{\"type\":[\"vnc_probe\"]}",                   // type as an array
-        b"{\"type\":\"vnc_probe\\u0000\"}",              // an embedded NUL changes the string
-        b"\xef\xbb\xbf{\"type\":\"vnc_probe\"}",         // a byte order mark
+        b" {\"type\":\"vnc_probe\"}", // a leading space: not a JSON object start
+        b"{\"type\":\"vnc_probe\"} ", // trailing space is still JSON
+        b"{\"type\":\"vnc_probe\"}x", // trailing garbage: not JSON
+        b"{\"type\":[\"vnc_probe\"]}", // type as an array
+        b"{\"type\":\"vnc_probe\\u0000\"}", // an embedded NUL changes the string
+        b"\xef\xbb\xbf{\"type\":\"vnc_probe\"}", // a byte order mark
     ];
     for msg in near {
         mgr.handle_input("s", msg).await;
     }
     // only the one with trailing whitespace is a probe (serde_json accepts it); the others reached the bridge
     let hellos = frames(&mut rx);
-    assert_eq!(hellos.len(), 1, "exactly one near-probe is a probe (trailing space)");
+    assert_eq!(
+        hellos.len(),
+        1,
+        "exactly one near-probe is a probe (trailing space)"
+    );
     let mut routed = 0;
     while route_rx.try_recv().is_ok() {
         routed += 1;
@@ -152,8 +170,13 @@ async fn near_probes_go_where_every_other_message_goes() {
 async fn the_hello_capture_field_is_the_answer_the_capture_start_gave() {
     for service in [false, true] {
         let (tx, mut rx) = mpsc::channel(64);
-        let (platform, doubles) = if service { service_platform() } else { platform() };
-        let mgr = VncManager::for_test_with(tx, IdlePolicy::default(), platform.with_rdp_bridge(true));
+        let (platform, doubles) = if service {
+            service_platform()
+        } else {
+            platform()
+        };
+        let mgr =
+            VncManager::for_test_with(tx, IdlePolicy::default(), platform.with_rdp_bridge(true));
         mgr.start_session("s", 50, 10).await;
         frames(&mut rx);
         mgr.handle_input("s", PROBE).await;
@@ -175,7 +198,10 @@ fn the_hello_carries_exactly_the_documented_keys_and_no_secret() {
     let v: serde_json::Value = serde_json::from_slice(&frame[1..]).unwrap();
     let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["agent_version", "capture", "os", "rdp_bridge", "type", "v"]);
+    assert_eq!(
+        keys,
+        ["agent_version", "capture", "os", "rdp_bridge", "type", "v"]
+    );
     // a short frame: an unsolicited-size amplification of the probe is at most a few hundred bytes
     assert!(frame.len() < 200, "{}", frame.len());
 }

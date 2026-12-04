@@ -463,16 +463,15 @@ impl VncManager {
             return;
         }
         let frame = hello::hello_frame(self.platform.capabilities());
-        let _ = self
-            .tx
-            .send(AgentToServer {
-                payload: Some(agent_to_server::Payload::VncData(VncData {
-                    session_id: session_id.to_owned(),
-                    data: frame,
-                    action: VncAction::Frame.into(),
-                })),
-            })
-            .await;
+        // `try_send`, like the heartbeat: this runs in the command loop, which must not wait for
+        // room in an uplink that is backed up (QA F1); the viewer asks again.
+        let _ = self.tx.try_send(AgentToServer {
+            payload: Some(agent_to_server::Payload::VncData(VncData {
+                session_id: session_id.to_owned(),
+                data: frame,
+                action: VncAction::Frame.into(),
+            })),
+        });
     }
 
     /// Explicit stop (the backend's `VncStop` command). Idempotent: only the
