@@ -4,7 +4,7 @@
 # run is above it: raise the floor in the same commit that adds tests, and lower it only in the commit that
 # removes tests on purpose.
 #   agent: `cargo test --locked` in agent/ (default features, Unix-only tests included: run it on Linux or macOS)
-agent 2020
+agent 2154
 # agent-windows-<set>: the passing tests of each set of a Windows run of the agent tests (ci/windows-test-sets.txt in the
 # private repository), measured natively on Windows. They equal the private lines (scripts/ci/export-standalone.sh checks it).
 agent-windows-rdp 279

@@ -11,7 +11,7 @@ db 2220
 # Unix-only tests included (Linux). It is not read by backend-tests.sh, which looks up only plain and db.
 # The agent script still only prints the line to raise the floor to.
 
-agent 2020
+agent 2154
 # agent-windows-<set> (VEZHA-26 R1 QA-fix; one line per set since run8-ci-r1): the passing tests of each set of the
 # `Agent tests (Windows)` job (the sets and their allow-listed module paths are in ci/windows-test-sets.txt; the runner is
 # scripts/ci/windows-agent-tests.sh, the checks are scripts/ci/windows-agent-tests-check.sh, the self-test is test-agent-tests.sh).
