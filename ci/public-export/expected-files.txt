@@ -312,6 +312,7 @@ agent/src/vnc/heartbeat_r4a3_tests.rs
 agent/src/vnc/heartbeat_r4a3qa_tests.rs
 agent/src/vnc/heartbeat_tests.rs
 agent/src/vnc/hello.rs
+agent/src/vnc/hello_qa_tests.rs
 agent/src/vnc/hello_tests.rs
 agent/src/vnc/idle_tests.rs
 agent/src/vnc/input.rs
