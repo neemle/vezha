@@ -94,18 +94,34 @@ log "bootstrap: test user, cluster, join codes"
 bash "$E2E_DIR/bootstrap.sh"
 
 if [ "$AGENTS" = 1 ]; then
-  # one code per agent, minted right before it joins (a cluster holds one outstanding code)
+  # One code per agent, minted right before it joins (a cluster holds one outstanding code).
+  # An agent container that already holds its enrolment is only STARTED (docker start): recreating it
+  # (compose does that whenever its environment changes) would lose /etc/vezha, so the compose
+  # environment of an agent must never be re-applied after its join. A recreated container of a
+  # server that is already known to the cluster RECONNECTS (a reconnect code) instead of joining anew.
+  cid="$(cat "$E2E_STATE_DIR/cluster-id")"
+  servers_json="$(bash "$E2E_DIR/api.sh" GET "/api/clusters/$cid/servers" | head -1)"
   n=0
   for svc in agent-web01 agent-docker01 agent-stats01 agent-log01 agent-snmp01; do
     n=$((n + 1))
-    name="e2e-$svc"
-    if docker ps -a --format '{{.Names}}' | grep -qx "$name" && docker exec "$name" test -f /etc/vezha/agent.toml 2>/dev/null; then
-      log "$svc already enrolled: starting it again without a code"
-      c --profile agents up -d --no-deps "$svc"
+    name="e2e-$svc"; host="e2e-${svc#agent-}"
+    if docker ps -a --format '{{.Names}}' | grep -qx "$name" && docker cp "$name:/etc/vezha/agent.toml" - >/dev/null 2>&1; then
+      log "$svc is enrolled: docker start"
+      docker start "$name" >/dev/null
       continue
     fi
-    otp="$(bash "$E2E_DIR/mint-otp.sh")"
-    log "joining $svc"
+    sid="$(echo "$servers_json" | sed -n "s/.*\"id\":\"\([^\"]*\)\",\"clusterId\":\"[^\"]*\",\"name\":\"$host\".*/\1/p")"
+    if [ -n "$sid" ]; then
+      log "joining $svc as the known server $sid (reconnect code)"
+      body="$(bash "$E2E_DIR/api.sh" POST "/api/clusters/$cid/servers/$sid/reconnect-otp" '{}')"
+      export "E2E_RECONNECT_ID=$sid"
+    else
+      log "joining $svc (new server)"
+      body="$(bash "$E2E_DIR/api.sh" POST "/api/clusters/$cid/servers/generate-otp" '{}')"
+      export "E2E_RECONNECT_ID="
+    fi
+    otp="$(echo "$body" | sed -n 's/.*"otp":"\([^"]*\)".*/\1/p')"
+    [ -n "$otp" ] || die "no code for $svc: $(echo "$body" | tail -2)"
     export "E2E_OTP_$n=$otp"
     c --profile agents up -d --no-deps --force-recreate "$svc"
     for i in $(seq 1 30); do
@@ -113,10 +129,13 @@ if [ "$AGENTS" = 1 ]; then
       [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || { docker logs --tail 10 "$name" 2>&1 | cut -c1-200; die "$svc exited during its join"; }
       sleep 2
     done
-    unset "E2E_OTP_$n"
+    unset "E2E_OTP_$n" E2E_RECONNECT_ID
   done
   # the throw-away app containers of the docker host (they share its network namespace)
-  c --profile agents up -d --no-deps app-nginx app-redis
+  for app in app-nginx app-redis; do
+    if [ "$(docker inspect -f '{{.State.Running}}' "e2e-$app" 2>/dev/null)" = true ]; then continue; fi
+    c --profile agents up -d --no-deps --force-recreate "$app"
+  done
 fi
 log "up. SPA: http://localhost:$API_PORT   Keycloak: http://localhost:$KC_PORT   (credentials: $E2E_STATE_DIR/stack.env)"
 c ps --format 'table {{.Name}}\t{{.Status}}'

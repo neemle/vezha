@@ -16,8 +16,14 @@ mkdir -p "$CONF/collectors" "$DATA"
 
 if [ ! -f "$CONF/agent.toml" ]; then
   echo "[entry] joining $CLUSTER_ID as $(hostname) (personality ${PERSONALITY:-plain})"
-  vezha-agent join --cluster-id "$CLUSTER_ID" --endpoint "$ENROLL_URL" --ingress-endpoint "$INGRESS_URL" \
-    --allow-insecure-transport
+  if [ -n "${RECONNECT_SERVER_ID:-}" ]; then
+    echo "[entry] reconnecting as the known server $RECONNECT_SERVER_ID"
+    vezha-agent reconnect --server-id "$RECONNECT_SERVER_ID" --endpoint "$ENROLL_URL" --ingress-endpoint "$INGRESS_URL" \
+      --allow-insecure-transport
+  else
+    vezha-agent join --cluster-id "$CLUSTER_ID" --endpoint "$ENROLL_URL" --ingress-endpoint "$INGRESS_URL" \
+      --allow-insecure-transport
+  fi
   unset VEZHA_OTP
   case "${PERSONALITY:-plain}" in
     docker)

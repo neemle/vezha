@@ -52,6 +52,7 @@ x-agent: &agent
   cpus: 0.5
   environment: &agent-env
     CLUSTER_ID: ${E2E_CLUSTER_ID:-unset}
+    RECONNECT_SERVER_ID: ${E2E_RECONNECT_ID:-}
     ENROLL_URL: http://enrollment:8080
     INGRESS_URL: http://ingress:8080
     RUST_LOG: ${E2E_AGENT_RUST_LOG:-vezha_agent=info}
