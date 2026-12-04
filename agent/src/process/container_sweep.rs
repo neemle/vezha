@@ -12,9 +12,19 @@
 //! * the stats are fetched `concurrency` at a time, each call with its own time limit, all of them within
 //!   the budget of the cycle. A slow or hung container holds ONE slot for at most its limit; the others
 //!   go past it (no head-of-line blocking);
-//! * the containers are visited in the order of their last attempt, never tried first, so a cycle that ran
-//!   out of budget leaves the rest at the head of the next one and every container gets fresh stats over
-//!   a few cycles (a round robin that survives containers coming and going: no cursor to keep in step);
+//! * the containers are visited in this order (`fetch_order`): the ones whose last calls did not fail
+//!   first, never answered before answered, then answered longest ago, then tried longest ago. A cycle that
+//!   ran out of budget so leaves the rest at the head of the next one and every container gets fresh stats
+//!   over a few cycles (a round robin that survives containers coming and going: no cursor to keep in step).
+//!   A container whose last call failed or ran into its own limit has a STRIKE (cleared by an answer) and
+//!   goes after all the others: containers that hang for good cannot use up the budget in front of the
+//!   healthy ones (VEZHA-208 E-CONT-2, QA finding F1: with 12 or more of them no healthy container was
+//!   called at all). It is still called every cycle after the others, and one of them, the one tried longest
+//!   ago, is called FIRST once it has waited `PROBE_GAP` cycles, so a container that recovered is found even
+//!   when the healthy ones use the whole budget;
+//! * a container is "live" when the engine lists it as running, paused or restarting (what the old
+//!   `/containers/json` without `all` listed, and what the docker groups of the process page were made of);
+//!   exited, created, removing and dead containers cost no call;
 //! * the call is `stream=false&one-shot=true`: the engine answers at once, from ONE sample. A one-shot
 //!   answer has an empty `precpu_stats`, so the CPU is the delta against the counters of this container's
 //!   previous answer (kept here); an engine that does not know `one-shot` (before API 1.41) answers with
@@ -49,6 +59,10 @@ use crate::wire::{
 const CARRY_CYCLES: u64 = 5;
 /// Consecutive cycles whose list failed that keep publishing the last list before it is emptied.
 const KEEP_ON_LIST_FAILURE: u32 = 3;
+/// Cycles a container with a strike waits since its last call before it is called FIRST (a probe, at most
+/// one container per cycle): the way back for a container that recovered while the healthy ones took the
+/// whole budget.
+const PROBE_GAP: u64 = 4;
 
 /// What the list call found.
 pub(crate) enum Listing {
@@ -120,30 +134,40 @@ struct Memory {
     sampled: u64,
     /// The cycle a call was last started for it (0 = never): the order of the next cycle.
     attempted: u64,
+    /// Calls in a row that failed or ran into their own limit (a call cut by the budget is no strike).
+    strikes: u32,
 }
 
 /// A listed container.
 struct Entry {
     id: String,
     info: Value,
-    running: bool,
+    /// Running, paused or restarting: the containers the engine lists without `all`.
+    live: bool,
 }
 
 impl Entry {
     fn from_json(info: Value) -> Option<Self> {
         let id = info["Id"].as_str().filter(|id| !id.is_empty())?.to_string();
-        let running = parse_container_state(&info) == ContainerState::Running as i32;
-        Some(Self { id, info, running })
+        let state = parse_container_state(&info);
+        let live = [
+            ContainerState::Running,
+            ContainerState::Paused,
+            ContainerState::Restarting,
+        ]
+        .iter()
+        .any(|live| state == *live as i32);
+        Some(Self { id, info, live })
     }
 }
 
-/// How a running container's stats stand in a cycle's list.
+/// How a live container's stats stand in a cycle's list.
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
     Fresh,
     Carried,
     Missing,
-    NotRunning,
+    NotLive,
 }
 
 /// What one cycle did, for the self-metrics and the logs.
@@ -151,17 +175,17 @@ enum Source {
 pub(crate) struct CycleReport {
     /// Containers in the list (every state).
     pub listed: usize,
-    /// Running containers whose stats are from this cycle.
+    /// Live containers whose stats are from this cycle.
     pub fresh: usize,
-    /// Running containers published with the values of an earlier answer.
+    /// Live containers published with the values of an earlier answer.
     pub carried: usize,
-    /// Running containers published with no values (zeros).
+    /// Live containers published with no values (zeros).
     pub missing: usize,
     /// Stats calls that hit their limit or were given up at the end of the budget.
     pub timed_out: usize,
     /// Stats calls the engine answered with an error (or with something that is not stats).
     pub failed: usize,
-    /// Running containers no call was started for before the budget was spent.
+    /// Live containers no call was started for before the budget was spent.
     pub deferred: usize,
     /// How long the cycle took, on the clock the sweep runs on.
     pub duration: Duration,
@@ -173,7 +197,7 @@ pub(crate) struct CycleReport {
 
 impl CycleReport {
     /// The self-metrics of the collector: how many containers were listed, how many have fresh stats, how many
-    /// calls timed out, how many running containers have no fresh stats, how long the cycle took.
+    /// calls timed out, how many live containers have no fresh stats, how long the cycle took.
     pub(crate) fn metrics(&self) -> Vec<MetricPoint> {
         if !self.engine_seen {
             return Vec::new();
@@ -197,7 +221,7 @@ impl CycleReport {
             Source::Fresh => self.fresh += 1,
             Source::Carried => self.carried += 1,
             Source::Missing => self.missing += 1,
-            Source::NotRunning => {}
+            Source::NotLive => {}
         }
     }
 }
@@ -206,13 +230,13 @@ impl CycleReport {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Published {
     pub infos: Vec<ContainerInfo>,
-    /// The ids of the running containers whose stats are in `infos` (fresh or carried).
+    /// The ids of the live containers whose stats are in `infos` (fresh or carried).
     pub measured: HashSet<String>,
     pub report: CycleReport,
 }
 
 impl Published {
-    /// The docker groups of the process list: one per running container that has stats (a group with no
+    /// The docker groups of the process list: one per live container that has stats (a group with no
     /// stats would be a group of zeros, which the process list ranks by CPU; the container list is where
     /// a container without stats is shown).
     pub(crate) fn docker_groups(&self) -> Vec<ProcessGroupSample> {
@@ -343,28 +367,48 @@ impl Sweep {
         held
     }
 
-    /// Containers that left the list, and stopped ones, start from nothing when they are seen running.
+    /// Containers that left the list, and stopped ones, start from nothing when they are seen live again.
     fn forget_gone(&mut self, entries: &[Entry]) {
-        let running: HashSet<&str> = entries
+        let live: HashSet<&str> = entries
             .iter()
-            .filter(|e| e.running)
+            .filter(|e| e.live)
             .map(|e| e.id.as_str())
             .collect();
-        self.memory.retain(|id, _| running.contains(id.as_str()));
+        self.memory.retain(|id, _| live.contains(id.as_str()));
     }
 
-    /// The running containers: the ones never answered first, then the one answered longest ago, among
-    /// equals the one tried longest ago (a stable sort: the list's order among the rest). Sorting by the
-    /// last TRY alone would send a container whose call was given up to the back of the queue behind ones
-    /// it has just served, and leave it there.
+    /// The live containers: the ones without a strike first, among them the ones never answered, then the
+    /// one answered longest ago, among equals the one tried longest ago (a stable sort: the list's order
+    /// among the rest); then the ones with a strike in the same order. Sorting by the last TRY alone would
+    /// send a container whose call was given up to the back of the queue behind ones it has just served, and
+    /// leave it there. The probe (`probe_due`) goes in front of all of them.
     fn fetch_order(&self, entries: &[Entry]) -> Vec<String> {
-        let mut running: Vec<&Entry> = entries.iter().filter(|e| e.running).collect();
-        running.sort_by_key(|e| {
-            self.memory
-                .get(&e.id)
-                .map_or((0, 0), |m| (m.sampled, m.attempted))
+        let mut live: Vec<&Entry> = entries.iter().filter(|e| e.live).collect();
+        live.sort_by_key(|e| {
+            let memory = self.memory.get(&e.id);
+            memory.map_or((false, 0, 0), |m| (m.strikes > 0, m.sampled, m.attempted))
         });
-        running.into_iter().map(|e| e.id.clone()).collect()
+        let mut order: Vec<String> = live.into_iter().map(|e| e.id.clone()).collect();
+        if let Some(due) = self.probe_due(&order) {
+            let probe = order.remove(due);
+            order.insert(0, probe);
+        }
+        order
+    }
+
+    /// The position in `order` of the container to call first although it has a strike: the one tried
+    /// longest ago among those that have waited `PROBE_GAP` cycles since their last call. At most one a
+    /// cycle, so containers that hang for good cost one slot of the cycle and not the whole budget.
+    fn probe_due(&self, order: &[String]) -> Option<usize> {
+        let waited =
+            |m: &Memory| m.strikes > 0 && self.cycle_no.saturating_sub(m.attempted) >= PROBE_GAP;
+        let due = order.iter().enumerate().filter_map(|(at, id)| {
+            self.memory
+                .get(id)
+                .filter(|m| waited(m))
+                .map(|m| (m.attempted, at))
+        });
+        due.min().map(|(_, at)| at)
     }
 
     fn call_limit(&self) -> Duration {
@@ -409,9 +453,21 @@ impl Sweep {
                 self.absorb(id, &value);
                 tally.fresh += 1;
             }
-            Probe::Failed => tally.failed += 1,
-            Probe::TimedOut => tally.timed_out += 1,
+            Probe::Failed => {
+                self.strike(id);
+                tally.failed += 1;
+            }
+            Probe::TimedOut => {
+                self.strike(id);
+                tally.timed_out += 1;
+            }
         }
+    }
+
+    /// A call that failed or ran into its own limit (a call the end of the budget cut is none).
+    fn strike(&mut self, id: &str) {
+        let memory = self.memory.entry(id.to_string()).or_default();
+        memory.strikes = memory.strikes.saturating_add(1);
     }
 
     /// An answer is in: the container's values, and the counters the next one is a delta against.
@@ -421,16 +477,17 @@ impl Sweep {
         memory.counters = cpu_counters(&value["cpu_stats"]);
         memory.stats = Some(stats_from(value, cpu.unwrap_or(0.0)));
         memory.sampled = self.cycle_no;
+        memory.strikes = 0;
         self.two_samples = engine_gave_delta(value);
     }
 
     fn source(&self, entry: &Entry) -> (Option<ContainerStats>, Source) {
         let memory = self.memory.get(&entry.id);
         match (
-            entry.running,
+            entry.live,
             memory.and_then(|m| m.stats.map(|s| (s, m.sampled))),
         ) {
-            (false, _) => (None, Source::NotRunning),
+            (false, _) => (None, Source::NotLive),
             (true, Some((stats, at))) if at == self.cycle_no => (Some(stats), Source::Fresh),
             (true, Some((stats, at))) if self.cycle_no - at <= CARRY_CYCLES => {
                 (Some(stats), Source::Carried)
