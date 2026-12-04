@@ -1,3 +1,14 @@
+pub mod container_sweep;
+#[cfg(all(test, windows))]
+mod container_sweep_qa_pipe_tests;
+#[cfg(all(test, unix))]
+mod container_sweep_qa_socket_tests;
+#[cfg(test)]
+mod container_sweep_qa_tests;
+#[cfg(all(test, unix))]
+mod container_sweep_socket_tests;
+#[cfg(test)]
+mod container_sweep_tests;
 pub mod docker;
 pub mod docker_input;
 #[cfg(all(test, unix))]

@@ -1,0 +1,676 @@
+//! The container sweep (VEZHA-208 E-CONT): the list of containers of the engine, and their stats, one
+//! cycle at a time.
+//!
+//! The old collector asked for the stats of EVERY container at once and dropped the whole list when the
+//! slowest answer was not there within 5 s. A host with 30 containers has a `stats?stream=false` call per
+//! container that waits 1 to 2 s for its second sample, and the engine serves them one after the other
+//! under load: the budget was missed on every cycle and the page showed "0 containers" (the E2E finding 2
+//! of VEZHA-208). The rules of this sweep:
+//!
+//! * the list is cheap and is ALWAYS published: every listed container goes out with its identity, state,
+//!   image, ports and health, whatever happened to its stats;
+//! * the stats are fetched `concurrency` at a time, each call with its own time limit, all of them within
+//!   the budget of the cycle. A slow or hung container holds ONE slot for at most its limit; the others
+//!   go past it (no head-of-line blocking);
+//! * the containers are visited in the order of their last attempt, never tried first, so a cycle that ran
+//!   out of budget leaves the rest at the head of the next one and every container gets fresh stats over
+//!   a few cycles (a round robin that survives containers coming and going: no cursor to keep in step);
+//! * the call is `stream=false&one-shot=true`: the engine answers at once, from ONE sample. A one-shot
+//!   answer has an empty `precpu_stats`, so the CPU is the delta against the counters of this container's
+//!   previous answer (kept here); an engine that does not know `one-shot` (before API 1.41) answers with
+//!   two samples and its own `precpu_stats`, which is used as it always was, and the slower answer
+//!   gets a longer limit;
+//! * a container whose stats missed the cycle keeps the values of its last answer for `carry_cycles`
+//!   cycles; after that (or if it never had any) it goes out with zeros. The wire has no "no value"
+//!   for a double: the report ([`CycleReport`]) says how many containers are in that state.
+//!
+//! The engine is a trait, so that the tests drive the sweep with a fake one on a clock they move.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
+use serde_json::Value;
+use tokio::time::{timeout, timeout_at, Instant};
+
+use super::docker::{
+    compute_blkio, container_name, docker_get_status, docker_socket_exists, docker_socket_path,
+    extract_health_status, online_cpus, parse_container_state, parse_ports,
+};
+use super::docker_input::validate_container_id;
+use crate::wire::{
+    ContainerInfo, ContainerState, MetricPoint, ProcessGroupKind, ProcessGroupSample,
+};
+
+/// Cycles a container keeps the values of its last stats when its stats miss a cycle.
+const CARRY_CYCLES: u64 = 5;
+/// Consecutive cycles whose list failed that keep publishing the last list before it is emptied.
+const KEEP_ON_LIST_FAILURE: u32 = 3;
+
+/// What the list call found.
+pub(crate) enum Listing {
+    /// No engine on this host (no socket): nothing to publish, no self-metrics.
+    NoEngine,
+    /// The containers, as the engine lists them (`/containers/json?all=true`).
+    Containers(Vec<Value>),
+}
+
+/// The container engine, as far as the sweep needs it.
+pub(crate) trait Engine {
+    fn list(&self) -> impl Future<Output = Result<Listing, String>> + Send;
+    /// The JSON of one stats answer of the container.
+    fn stats(&self, id: &str) -> impl Future<Output = Result<Value, String>> + Send;
+}
+
+/// How a sweep is bounded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SweepConfig {
+    /// The cycle starts no stats call after this long from its start and gives up the calls in flight.
+    budget: Duration,
+    /// Stats calls in flight at once.
+    concurrency: usize,
+    /// The limit of one stats call (twice as long for an engine that answers with two samples).
+    stats_timeout: Duration,
+    /// The limit of the list call.
+    list_timeout: Duration,
+}
+
+impl SweepConfig {
+    pub(crate) fn bounded(
+        budget: Duration,
+        concurrency: usize,
+        stats_timeout: Duration,
+        list_timeout: Duration,
+    ) -> Self {
+        Self {
+            budget,
+            concurrency,
+            stats_timeout,
+            list_timeout,
+        }
+    }
+}
+
+/// The values of one answer (zeros are what the wire carries for "none").
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ContainerStats {
+    pub cpu_pct: f64,
+    pub mem_mib: f64,
+    pub mem_limit_mib: f64,
+    pub read_kib: f64,
+    pub write_kib: f64,
+}
+
+/// The cumulative CPU counters of an answer: what a one-shot CPU percentage is a delta of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CpuCounters {
+    total: f64,
+    system: f64,
+}
+
+/// What the sweep remembers of a container between cycles.
+#[derive(Default)]
+struct Memory {
+    stats: Option<ContainerStats>,
+    counters: Option<CpuCounters>,
+    /// The cycle of the last answer (0 = none).
+    sampled: u64,
+    /// The cycle a call was last started for it (0 = never): the order of the next cycle.
+    attempted: u64,
+}
+
+/// A listed container.
+struct Entry {
+    id: String,
+    info: Value,
+    running: bool,
+}
+
+impl Entry {
+    fn from_json(info: Value) -> Option<Self> {
+        let id = info["Id"].as_str().filter(|id| !id.is_empty())?.to_string();
+        let running = parse_container_state(&info) == ContainerState::Running as i32;
+        Some(Self { id, info, running })
+    }
+}
+
+/// How a running container's stats stand in a cycle's list.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Fresh,
+    Carried,
+    Missing,
+    NotRunning,
+}
+
+/// What one cycle did, for the self-metrics and the logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct CycleReport {
+    /// Containers in the list (every state).
+    pub listed: usize,
+    /// Running containers whose stats are from this cycle.
+    pub fresh: usize,
+    /// Running containers published with the values of an earlier answer.
+    pub carried: usize,
+    /// Running containers published with no values (zeros).
+    pub missing: usize,
+    /// Stats calls that hit their limit or were given up at the end of the budget.
+    pub timed_out: usize,
+    /// Stats calls the engine answered with an error (or with something that is not stats).
+    pub failed: usize,
+    /// Running containers no call was started for before the budget was spent.
+    pub deferred: usize,
+    /// How long the cycle took, on the clock the sweep runs on.
+    pub duration: Duration,
+    /// The list call failed or timed out: the list is the previous one (or empty).
+    pub list_failed: bool,
+    /// An engine has answered the list call at least once (no self-metrics before that).
+    engine_seen: bool,
+}
+
+impl CycleReport {
+    /// The self-metrics of the collector: how many containers were listed, how many have fresh stats, how many
+    /// calls timed out, how many running containers have no fresh stats, how long the cycle took.
+    pub(crate) fn metrics(&self) -> Vec<MetricPoint> {
+        if !self.engine_seen {
+            return Vec::new();
+        }
+        let point = |key: &str, value: f64| MetricPoint {
+            metric_key: format!("agent.docker.{key}"),
+            labels: HashMap::new(),
+            value,
+        };
+        vec![
+            point("containers_listed", self.listed as f64),
+            point("stats_fresh", self.fresh as f64),
+            point("stats_timed_out", self.timed_out as f64),
+            point("stats_unavailable", (self.carried + self.missing) as f64),
+            point("cycle_ms", self.duration.as_secs_f64() * 1000.0),
+        ]
+    }
+
+    fn count(&mut self, source: Source) {
+        match source {
+            Source::Fresh => self.fresh += 1,
+            Source::Carried => self.carried += 1,
+            Source::Missing => self.missing += 1,
+            Source::NotRunning => {}
+        }
+    }
+}
+
+/// A cycle's answer: the containers to publish and what the cycle did.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Published {
+    pub infos: Vec<ContainerInfo>,
+    /// The ids of the running containers whose stats are in `infos` (fresh or carried).
+    pub measured: HashSet<String>,
+    pub report: CycleReport,
+}
+
+impl Published {
+    /// The docker groups of the process list: one per running container that has stats (a group with no
+    /// stats would be a group of zeros, which the process list ranks by CPU; the container list is where
+    /// a container without stats is shown).
+    pub(crate) fn docker_groups(&self) -> Vec<ProcessGroupSample> {
+        let measured = self
+            .infos
+            .iter()
+            .filter(|c| self.measured.contains(&c.container_id));
+        measured.map(docker_group_of).collect()
+    }
+}
+
+fn docker_group_of(info: &ContainerInfo) -> ProcessGroupSample {
+    let point = |key: &str, value: f64| MetricPoint {
+        metric_key: key.to_string(),
+        labels: HashMap::new(),
+        value,
+    };
+    let labels = [
+        ("image", &info.image),
+        ("stack", &info.stack_name),
+        ("service", &info.service_name),
+    ];
+    ProcessGroupSample {
+        group_kind: ProcessGroupKind::Docker as i32,
+        group_id: info.name.clone(),
+        labels: labels
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(key, value)| (key.to_string(), value.clone()))
+            .collect(),
+        metrics: vec![
+            point("proc.cpu_pct", info.cpu_pct),
+            point("proc.rss_mib", info.memory_mib),
+            point("proc.read_kib_s", info.read_kib_s),
+            point("proc.write_kib_s", info.write_kib_s),
+        ],
+        is_watched: false,
+    }
+}
+
+/// How one stats call ended.
+enum Probe {
+    Stats(Value),
+    Failed,
+    TimedOut,
+}
+
+#[derive(Default)]
+struct Tally {
+    fresh: usize,
+    timed_out: usize,
+    failed: usize,
+    deferred: usize,
+}
+
+/// The state of a sweep between cycles.
+pub(crate) struct Sweep {
+    config: SweepConfig,
+    cycle_no: u64,
+    memory: HashMap<String, Memory>,
+    /// The last engine answer had two samples (an engine without `one-shot`): its calls are slower.
+    two_samples: bool,
+    list_failures: u32,
+    engine_seen: bool,
+    last: Option<Published>,
+}
+
+impl Sweep {
+    pub(crate) fn new(config: SweepConfig) -> Self {
+        Self {
+            config,
+            cycle_no: 0,
+            memory: HashMap::new(),
+            two_samples: false,
+            list_failures: 0,
+            engine_seen: false,
+            last: None,
+        }
+    }
+
+    /// One cycle. `None`: this host has no engine (publish nothing).
+    pub(crate) async fn cycle<E: Engine + Sync>(&mut self, engine: &E) -> Option<Published> {
+        let started = Instant::now();
+        self.cycle_no += 1;
+        let entries = match self.list(engine).await {
+            Ok(Some(entries)) => entries,
+            Ok(None) => return None,
+            Err(()) => return Some(self.list_failed(started)),
+        };
+        self.engine_seen = true;
+        self.list_failures = 0;
+        self.forget_gone(&entries);
+        let order = self.fetch_order(&entries);
+        let tally = self.fetch(engine, order, started).await;
+        let published = self.publish(&entries, &tally, started);
+        self.last = Some(published.clone());
+        Some(published)
+    }
+
+    async fn list<E: Engine>(&self, engine: &E) -> Result<Option<Vec<Entry>>, ()> {
+        match timeout(self.config.list_timeout, engine.list()).await {
+            Ok(Ok(Listing::NoEngine)) => Ok(None),
+            Ok(Ok(Listing::Containers(raw))) => {
+                Ok(Some(raw.into_iter().filter_map(Entry::from_json).collect()))
+            }
+            Ok(Err(e)) => {
+                tracing::debug!("Container list unavailable: {e}");
+                Err(())
+            }
+            Err(_) => {
+                tracing::debug!("Container list timed out");
+                Err(())
+            }
+        }
+    }
+
+    /// The list failed: the last list stays for a few cycles (a blip of the engine is not "no containers").
+    fn list_failed(&mut self, started: Instant) -> Published {
+        self.list_failures += 1;
+        let keep = self.list_failures <= KEEP_ON_LIST_FAILURE;
+        let mut held = match (&self.last, keep) {
+            (Some(last), true) => last.clone(),
+            _ => Published::default(),
+        };
+        held.report.list_failed = true;
+        held.report.engine_seen = self.engine_seen;
+        held.report.duration = started.elapsed();
+        held
+    }
+
+    /// Containers that left the list, and stopped ones, start from nothing when they are seen running.
+    fn forget_gone(&mut self, entries: &[Entry]) {
+        let running: HashSet<&str> = entries
+            .iter()
+            .filter(|e| e.running)
+            .map(|e| e.id.as_str())
+            .collect();
+        self.memory.retain(|id, _| running.contains(id.as_str()));
+    }
+
+    /// The running containers: the ones never answered first, then the one answered longest ago, among
+    /// equals the one tried longest ago (a stable sort: the list's order among the rest). Sorting by the
+    /// last TRY alone would send a container whose call was given up to the back of the queue behind ones
+    /// it has just served, and leave it there.
+    fn fetch_order(&self, entries: &[Entry]) -> Vec<String> {
+        let mut running: Vec<&Entry> = entries.iter().filter(|e| e.running).collect();
+        running.sort_by_key(|e| {
+            self.memory
+                .get(&e.id)
+                .map_or((0, 0), |m| (m.sampled, m.attempted))
+        });
+        running.into_iter().map(|e| e.id.clone()).collect()
+    }
+
+    fn call_limit(&self) -> Duration {
+        match self.two_samples {
+            true => self.config.stats_timeout * 2,
+            false => self.config.stats_timeout,
+        }
+    }
+
+    async fn fetch<E: Engine + Sync>(
+        &mut self,
+        engine: &E,
+        order: Vec<String>,
+        started: Instant,
+    ) -> Tally {
+        let deadline = started + self.config.budget;
+        let mut round = Round::new(order, deadline, self.config.concurrency, self.call_limit());
+        let mut tally = Tally::default();
+        loop {
+            for id in round.fill(engine) {
+                self.memory.entry(id).or_default().attempted = self.cycle_no;
+            }
+            if round.flight.is_empty() {
+                break;
+            }
+            match timeout_at(deadline, round.flight.next()).await {
+                Ok(Some((id, probe))) => self.record(&id, probe, &mut tally),
+                Ok(None) => break,
+                Err(_) => {
+                    tally.timed_out += round.flight.len();
+                    break;
+                }
+            }
+        }
+        tally.deferred = round.queue.len();
+        tally
+    }
+
+    fn record(&mut self, id: &str, probe: Probe, tally: &mut Tally) {
+        match probe {
+            Probe::Stats(value) => {
+                self.absorb(id, &value);
+                tally.fresh += 1;
+            }
+            Probe::Failed => tally.failed += 1,
+            Probe::TimedOut => tally.timed_out += 1,
+        }
+    }
+
+    /// An answer is in: the container's values, and the counters the next one is a delta against.
+    fn absorb(&mut self, id: &str, value: &Value) {
+        let memory = self.memory.entry(id.to_string()).or_default();
+        let cpu = cpu_pct(value, memory.counters).or(memory.stats.map(|s| s.cpu_pct));
+        memory.counters = cpu_counters(&value["cpu_stats"]);
+        memory.stats = Some(stats_from(value, cpu.unwrap_or(0.0)));
+        memory.sampled = self.cycle_no;
+        self.two_samples = engine_gave_delta(value);
+    }
+
+    fn source(&self, entry: &Entry) -> (Option<ContainerStats>, Source) {
+        let memory = self.memory.get(&entry.id);
+        match (
+            entry.running,
+            memory.and_then(|m| m.stats.map(|s| (s, m.sampled))),
+        ) {
+            (false, _) => (None, Source::NotRunning),
+            (true, Some((stats, at))) if at == self.cycle_no => (Some(stats), Source::Fresh),
+            (true, Some((stats, at))) if self.cycle_no - at <= CARRY_CYCLES => {
+                (Some(stats), Source::Carried)
+            }
+            (true, _) => (None, Source::Missing),
+        }
+    }
+
+    fn publish(&self, entries: &[Entry], tally: &Tally, started: Instant) -> Published {
+        let mut report = CycleReport {
+            listed: entries.len(),
+            timed_out: tally.timed_out,
+            failed: tally.failed,
+            deferred: tally.deferred,
+            engine_seen: true,
+            ..CycleReport::default()
+        };
+        let mut infos = Vec::with_capacity(entries.len());
+        let mut measured = HashSet::new();
+        for entry in entries {
+            let (stats, source) = self.source(entry);
+            report.count(source);
+            if matches!(source, Source::Fresh | Source::Carried) {
+                measured.insert(entry.id.clone());
+            }
+            infos.push(container_info_from(&entry.id, &entry.info, stats.as_ref()));
+        }
+        report.duration = started.elapsed();
+        Published {
+            infos,
+            measured,
+            report,
+        }
+    }
+}
+
+/// The calls of one cycle: a queue to start from and the calls in flight.
+struct Round<'e> {
+    queue: std::vec::IntoIter<String>,
+    flight: FuturesUnordered<BoxFuture<'e, (String, Probe)>>,
+    deadline: Instant,
+    width: usize,
+    limit: Duration,
+}
+
+impl<'e> Round<'e> {
+    fn new(order: Vec<String>, deadline: Instant, width: usize, limit: Duration) -> Self {
+        Self {
+            queue: order.into_iter(),
+            flight: FuturesUnordered::new(),
+            deadline,
+            width: width.max(1),
+            limit,
+        }
+    }
+
+    /// Start calls until `width` are in flight, the queue is empty or the budget is spent; the ids started.
+    fn fill<E: Engine + Sync>(&mut self, engine: &'e E) -> Vec<String> {
+        let mut started = Vec::new();
+        while self.flight.len() < self.width && Instant::now() < self.deadline {
+            let Some(id) = self.queue.next() else { break };
+            started.push(id.clone());
+            self.flight.push(probe(engine, id, self.limit).boxed());
+        }
+        started
+    }
+}
+
+async fn probe<E: Engine + Sync>(engine: &E, id: String, limit: Duration) -> (String, Probe) {
+    let outcome = match timeout(limit, engine.stats(&id)).await {
+        Ok(Ok(value)) if is_stats(&value) => Probe::Stats(value),
+        Ok(Ok(_)) => {
+            tracing::debug!("Container stats answer is not a stats object");
+            Probe::Failed
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("Container stats unavailable: {e}");
+            Probe::Failed
+        }
+        Err(_) => Probe::TimedOut,
+    };
+    (id, outcome)
+}
+
+/// Whether an answer is a stats object. A status 200 with `{}`, `null` or a bare error message is not one: read
+/// as stats it would replace the last good values with zeros and count as fresh. (A container that stopped
+/// between the list and the call does answer with a stats object, all zeros: that is stats.)
+fn is_stats(answer: &Value) -> bool {
+    answer["cpu_stats"].is_object() || answer["memory_stats"].is_object()
+}
+
+/// A number of an answer as it goes on the wire: the backend drops a container whole for one that is not
+/// finite, and a negative figure (a page cache read a moment after the usage) has no meaning.
+fn sane(value: f64) -> f64 {
+    match value.is_finite() {
+        true => value.max(0.0),
+        false => 0.0,
+    }
+}
+
+fn cpu_counters(cpu: &Value) -> Option<CpuCounters> {
+    Some(CpuCounters {
+        total: cpu["cpu_usage"]["total_usage"].as_f64()?,
+        system: cpu["system_cpu_usage"].as_f64()?,
+    })
+}
+
+/// The answer carries the engine's own `precpu_stats` (two samples), not an empty one (one-shot).
+fn engine_gave_delta(stats: &Value) -> bool {
+    stats["precpu_stats"]["system_cpu_usage"]
+        .as_f64()
+        .is_some_and(|v| v > 0.0)
+}
+
+/// The CPU percentage of an answer: the engine's own delta when it gave one, else the delta against the
+/// counters of the container's previous answer; `None` when there is none (the first answer) or the
+/// counters did not move forward.
+fn cpu_pct(stats: &Value, previous: Option<CpuCounters>) -> Option<f64> {
+    let now = cpu_counters(&stats["cpu_stats"])?;
+    let base = match engine_gave_delta(stats) {
+        true => cpu_counters(&stats["precpu_stats"])?,
+        false => previous?,
+    };
+    let (used, system) = (now.total - base.total, now.system - base.system);
+    let cpus = online_cpus(&stats["cpu_stats"]) as f64;
+    (system > 0.0 && used >= 0.0).then(|| used / system * cpus * 100.0)
+}
+
+fn stats_from(stats: &Value, cpu_pct: f64) -> ContainerStats {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let memory = &stats["memory_stats"];
+    let mem_mib = memory["usage"]
+        .as_f64()
+        .map(|usage| (usage - memory["stats"]["cache"].as_f64().unwrap_or(0.0)) / MIB)
+        .unwrap_or(0.0);
+    let (read_kib, write_kib) = compute_blkio(stats);
+    ContainerStats {
+        cpu_pct: sane(cpu_pct),
+        mem_mib: sane(mem_mib),
+        mem_limit_mib: sane(memory["limit"].as_f64().map_or(0.0, |limit| limit / MIB)),
+        read_kib: sane(read_kib),
+        write_kib: sane(write_kib),
+    }
+}
+
+/// The stack and the service of a container from its labels. Docker Compose: com.docker.compose.{project,service};
+/// Swarm: com.docker.stack.namespace and com.docker.swarm.service.name ("stack_service": the stack prefix is
+/// stripped).
+fn stack_and_service(labels: &Value) -> (String, String) {
+    let stack_name = labels["com.docker.compose.project"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| labels["com.docker.stack.namespace"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    let service_name = labels["com.docker.compose.service"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            labels["com.docker.swarm.service.name"]
+                .as_str()
+                .map(|name| name.strip_prefix(&format!("{stack_name}_")).unwrap_or(name))
+        })
+        .unwrap_or_default()
+        .to_string();
+    (stack_name, service_name)
+}
+
+/// The wire message of a listed container, with its stats (zeros when `None`).
+pub(crate) fn container_info_from(
+    id: &str,
+    info: &Value,
+    stats: Option<&ContainerStats>,
+) -> ContainerInfo {
+    let stats = stats.copied().unwrap_or_default();
+    let (stack_name, service_name) = stack_and_service(&info["Labels"]);
+    ContainerInfo {
+        container_id: id.to_string(),
+        name: container_name(info),
+        image: info["Image"].as_str().unwrap_or_default().to_string(),
+        state: parse_container_state(info),
+        status: info["Status"].as_str().unwrap_or_default().to_string(),
+        created: info["Created"].as_i64().unwrap_or(0),
+        stack_name,
+        service_name,
+        ports: parse_ports(info),
+        cpu_pct: stats.cpu_pct,
+        memory_mib: stats.mem_mib,
+        memory_limit_mib: stats.mem_limit_mib,
+        health_status: extract_health_status(info),
+        read_kib_s: stats.read_kib,
+        write_kib_s: stats.write_kib,
+    }
+}
+
+/// The engine on this host: the socket `docker_socket_path` finds (or the pipe on Windows).
+pub(crate) struct LiveEngine {
+    socket: String,
+}
+
+impl LiveEngine {
+    pub(crate) fn detect() -> Self {
+        Self::at(docker_socket_path())
+    }
+
+    pub(crate) fn at(socket: &str) -> Self {
+        Self {
+            socket: socket.to_string(),
+        }
+    }
+
+    async fn get(&self, path: &str) -> Result<String, String> {
+        let (status, body) = docker_get_status(&self.socket, path)
+            .await
+            .map_err(|e| e.to_string())?;
+        match status.is_success() {
+            true => Ok(body),
+            false => Err(format!("the engine answered {status}")),
+        }
+    }
+}
+
+impl Engine for LiveEngine {
+    async fn list(&self) -> Result<Listing, String> {
+        if !docker_socket_exists(&self.socket) {
+            return Ok(Listing::NoEngine);
+        }
+        let body = self.get("/containers/json?all=true").await?;
+        serde_json::from_str(&body)
+            .map(Listing::Containers)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn stats(&self, id: &str) -> Result<Value, String> {
+        let id = validate_container_id(id).map_err(|e| e.to_string())?;
+        let body = self
+            .get(&format!(
+                "/containers/{id}/stats?stream=false&one-shot=true"
+            ))
+            .await?;
+        serde_json::from_str(&body).map_err(|e| e.to_string())
+    }
+}

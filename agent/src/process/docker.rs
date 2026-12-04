@@ -1,146 +1,9 @@
-use std::collections::HashMap;
-
 use super::docker_input::{
     validate_container_action, validate_container_id, validate_log_tail, InvalidDockerInput,
 };
-use crate::grpc::proto::{
-    ContainerInfo, ContainerPort, ContainerState, MetricPoint,
-    ProcessGroupKind, ProcessGroupSample,
-};
+use crate::grpc::proto::{ContainerPort, ContainerState};
 
-pub async fn collect_docker_groups() -> Vec<ProcessGroupSample> {
-    match try_collect().await {
-        Ok(groups) => groups,
-        Err(e) => {
-            tracing::debug!("Docker metrics unavailable: {}", e);
-            Vec::new()
-        }
-    }
-}
-
-pub async fn collect_container_infos() -> Vec<ContainerInfo> {
-    match try_collect_infos().await {
-        Ok(infos) => infos,
-        Err(e) => {
-            tracing::debug!("Container info unavailable: {}", e);
-            Vec::new()
-        }
-    }
-}
-
-async fn try_collect_infos(
-) -> Result<Vec<ContainerInfo>, Box<dyn std::error::Error + Send + Sync>> {
-    let socket_path = docker_socket_path();
-    if !docker_socket_exists(socket_path) {
-        return Ok(Vec::new());
-    }
-    let containers = list_all_containers(socket_path).await?;
-    let futs: Vec<_> = containers
-        .into_iter()
-        .filter_map(|c| {
-            let id = c["Id"].as_str().unwrap_or_default().to_string();
-            if id.is_empty() {
-                return None;
-            }
-            Some(build_container_info_owned(socket_path, id, c))
-        })
-        .collect();
-    let results = futures::future::join_all(futs).await;
-    Ok(results.into_iter().filter_map(|r| r.ok()).collect())
-}
-
-async fn build_container_info_owned(
-    socket: &str,
-    id: String,
-    info: serde_json::Value,
-) -> Result<ContainerInfo, Box<dyn std::error::Error + Send + Sync>> {
-    build_container_info(socket, &id, &info).await
-}
-
-async fn build_container_info(
-    socket: &str,
-    id: &str,
-    info: &serde_json::Value,
-) -> Result<ContainerInfo, Box<dyn std::error::Error + Send + Sync>> {
-    let state = parse_container_state(info);
-    let is_running = state == ContainerState::Running as i32;
-
-    let (cpu_pct, mem_mib, mem_limit, read_kib, write_kib) = if is_running {
-        fetch_container_stats(socket, id).await.unwrap_or_default()
-    } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0)
-    };
-
-    let docker_labels = &info["Labels"];
-    // Docker Compose uses com.docker.compose.{project,service}
-    // Docker Swarm uses com.docker.stack.namespace + container name pattern
-    let stack_name = docker_labels["com.docker.compose.project"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| docker_labels["com.docker.stack.namespace"].as_str())
-        .unwrap_or_default()
-        .to_string();
-    let service_name = docker_labels["com.docker.compose.service"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            // Swarm service name from com.docker.swarm.service.name
-            // Format is typically "stack_service", strip the stack prefix
-            docker_labels["com.docker.swarm.service.name"]
-                .as_str()
-                .map(|sn| {
-                    sn.strip_prefix(&format!("{}_", stack_name))
-                        .unwrap_or(sn)
-                })
-        })
-        .unwrap_or_default()
-        .to_string();
-    Ok(ContainerInfo {
-        container_id: id.to_string(),
-        name: container_name(info),
-        image: info["Image"].as_str().unwrap_or_default().to_string(),
-        state,
-        status: info["Status"].as_str().unwrap_or_default().to_string(),
-        created: info["Created"].as_i64().unwrap_or(0),
-        stack_name,
-        service_name,
-        ports: parse_ports(info),
-        cpu_pct,
-        memory_mib: mem_mib,
-        memory_limit_mib: mem_limit,
-        health_status: extract_health_status(info),
-        read_kib_s: read_kib,
-        write_kib_s: write_kib,
-    })
-}
-
-async fn fetch_container_stats(
-    socket: &str,
-    id: &str,
-) -> Result<(f64, f64, f64, f64, f64), Box<dyn std::error::Error + Send + Sync>> {
-    let path = format!("/containers/{}/stats?stream=false", id);
-    let body = docker_get(socket, &path).await?;
-    let stats: serde_json::Value = serde_json::from_str(&body)?;
-
-    let cpu_pct = compute_cpu_pct(&stats);
-    let mem_mib = stats["memory_stats"]["usage"]
-        .as_f64()
-        .map(|u| {
-            let cache = stats["memory_stats"]["stats"]["cache"]
-                .as_f64()
-                .unwrap_or(0.0);
-            (u - cache) / (1024.0 * 1024.0)
-        })
-        .unwrap_or(0.0);
-    let mem_limit = stats["memory_stats"]["limit"]
-        .as_f64()
-        .map(|l| l / (1024.0 * 1024.0))
-        .unwrap_or(0.0);
-    let (read_kib, write_kib) = compute_blkio(&stats);
-    Ok((cpu_pct, mem_mib, mem_limit, read_kib, write_kib))
-}
-
-fn parse_container_state(info: &serde_json::Value) -> i32 {
+pub(super) fn parse_container_state(info: &serde_json::Value) -> i32 {
     match info["State"]
         .as_str()
         .unwrap_or("")
@@ -158,7 +21,7 @@ fn parse_container_state(info: &serde_json::Value) -> i32 {
     }
 }
 
-fn parse_ports(info: &serde_json::Value) -> Vec<ContainerPort> {
+pub(super) fn parse_ports(info: &serde_json::Value) -> Vec<ContainerPort> {
     info["Ports"]
         .as_array()
         .map(|arr| {
@@ -177,7 +40,7 @@ fn parse_ports(info: &serde_json::Value) -> Vec<ContainerPort> {
         .unwrap_or_default()
 }
 
-fn extract_health_status(info: &serde_json::Value) -> String {
+pub(super) fn extract_health_status(info: &serde_json::Value) -> String {
     info["Status"]
         .as_str()
         .and_then(|s| {
@@ -292,38 +155,7 @@ pub async fn docker_image_prune(
     docker_post(socket, "/images/prune").await
 }
 
-// --- Existing functions (process group collection) ---
-
-async fn try_collect(
-) -> Result<Vec<ProcessGroupSample>, Box<dyn std::error::Error + Send + Sync>> {
-    let socket_path = docker_socket_path();
-    if !docker_socket_exists(socket_path) {
-        return Ok(Vec::new());
-    }
-    let containers = list_containers(socket_path).await?;
-    let futs: Vec<_> = containers
-        .into_iter()
-        .filter_map(|c| {
-            let id = c["Id"].as_str().unwrap_or_default().to_string();
-            if id.is_empty() {
-                return None;
-            }
-            Some(fetch_container_sample_owned(socket_path, id, c))
-        })
-        .collect();
-    let results = futures::future::join_all(futs).await;
-    Ok(results.into_iter().filter_map(|r| r.ok()).collect())
-}
-
-async fn fetch_container_sample_owned(
-    socket: &str,
-    id: String,
-    info: serde_json::Value,
-) -> Result<ProcessGroupSample, Box<dyn std::error::Error + Send + Sync>> {
-    fetch_container_sample(socket, &id, &info).await
-}
-
-fn docker_socket_exists(path: &str) -> bool {
+pub(super) fn docker_socket_exists(path: &str) -> bool {
     if cfg!(windows) {
         // Named pipes (\\.\pipe\...) are not visible to Path::exists().
         // Always attempt connection; errors are handled by docker_get/docker_post.
@@ -333,7 +165,7 @@ fn docker_socket_exists(path: &str) -> bool {
     }
 }
 
-fn docker_socket_path() -> &'static str {
+pub(super) fn docker_socket_path() -> &'static str {
     static SOCKET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let path = SOCKET.get_or_init(|| {
         // Respect DOCKER_HOST env var on all platforms
@@ -388,14 +220,6 @@ async fn list_containers(
     Ok(containers)
 }
 
-async fn list_all_containers(
-    socket: &str,
-) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
-    let body = docker_get(socket, "/containers/json?all=true").await?;
-    let containers: Vec<serde_json::Value> = serde_json::from_str(&body)?;
-    Ok(containers)
-}
-
 /// Public wrapper: list running containers. Used by log-source discovery
 /// to find containerised nginx/apache/traefik instances whose access logs
 /// are bind-mounted to the host.
@@ -436,27 +260,7 @@ pub async fn fetch_logs_since(
     docker_get(socket, &path).await
 }
 
-async fn fetch_container_sample(
-    socket: &str,
-    id: &str,
-    info: &serde_json::Value,
-) -> Result<ProcessGroupSample, Box<dyn std::error::Error + Send + Sync>> {
-    let path = format!("/containers/{}/stats?stream=false", id);
-    let body = docker_get(socket, &path).await?;
-    let stats: serde_json::Value = serde_json::from_str(&body)?;
-    let labels = extract_labels(info);
-    let name = container_name(info);
-    let metrics = compute_metrics(&stats);
-    Ok(ProcessGroupSample {
-        group_kind: ProcessGroupKind::Docker as i32,
-        group_id: name,
-        labels,
-        metrics,
-        is_watched: false,
-    })
-}
-
-fn container_name(info: &serde_json::Value) -> String {
+pub(super) fn container_name(info: &serde_json::Value) -> String {
     info["Names"]
         .as_array()
         .and_then(|a| a.first())
@@ -472,80 +276,7 @@ fn container_name(info: &serde_json::Value) -> String {
         })
 }
 
-fn extract_labels(info: &serde_json::Value) -> HashMap<String, String> {
-    let mut labels = HashMap::new();
-    if let Some(image) = info["Image"].as_str() {
-        labels.insert("image".to_string(), image.to_string());
-    }
-    let docker_labels = &info["Labels"];
-    // Compose labels, with Swarm label fallbacks
-    let stack = docker_labels["com.docker.compose.project"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| docker_labels["com.docker.stack.namespace"].as_str());
-    if let Some(stack) = stack {
-        labels.insert("stack".to_string(), stack.to_string());
-    }
-    let service = docker_labels["com.docker.compose.service"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            docker_labels["com.docker.swarm.service.name"]
-                .as_str()
-                .map(|sn| {
-                    stack
-                        .and_then(|st| sn.strip_prefix(&format!("{}_", st)))
-                        .unwrap_or(sn)
-                })
-        });
-    if let Some(service) = service {
-        labels.insert("service".to_string(), service.to_string());
-    }
-    labels
-}
-
-fn compute_metrics(stats: &serde_json::Value) -> Vec<MetricPoint> {
-    let cpu_pct = compute_cpu_pct(stats);
-    let rss_mib = stats["memory_stats"]["usage"]
-        .as_f64()
-        .map(|u| {
-            let cache = stats["memory_stats"]["stats"]["cache"]
-                .as_f64()
-                .unwrap_or(0.0);
-            (u - cache) / (1024.0 * 1024.0)
-        })
-        .unwrap_or(0.0);
-    let (read_kib_s, write_kib_s) = compute_blkio(stats);
-    vec![
-        metric("proc.cpu_pct", cpu_pct),
-        metric("proc.rss_mib", rss_mib),
-        metric("proc.read_kib_s", read_kib_s),
-        metric("proc.write_kib_s", write_kib_s),
-    ]
-}
-
-fn compute_cpu_pct(stats: &serde_json::Value) -> f64 {
-    let cpu = &stats["cpu_stats"];
-    let precpu = &stats["precpu_stats"];
-    let delta = cpu["cpu_usage"]["total_usage"]
-        .as_f64()
-        .unwrap_or(0.0)
-        - precpu["cpu_usage"]["total_usage"]
-            .as_f64()
-            .unwrap_or(0.0);
-    let sys_delta = cpu["system_cpu_usage"]
-        .as_f64()
-        .unwrap_or(0.0)
-        - precpu["system_cpu_usage"].as_f64().unwrap_or(0.0);
-    if sys_delta > 0.0 && delta >= 0.0 {
-        let ncpus = online_cpus(cpu);
-        (delta / sys_delta) * ncpus as f64 * 100.0
-    } else {
-        0.0
-    }
-}
-
-fn online_cpus(cpu_stats: &serde_json::Value) -> u64 {
+pub(super) fn online_cpus(cpu_stats: &serde_json::Value) -> u64 {
     cpu_stats["online_cpus"]
         .as_u64()
         .filter(|&n| n > 0)
@@ -557,7 +288,7 @@ fn online_cpus(cpu_stats: &serde_json::Value) -> u64 {
         .unwrap_or(1)
 }
 
-fn compute_blkio(stats: &serde_json::Value) -> (f64, f64) {
+pub(super) fn compute_blkio(stats: &serde_json::Value) -> (f64, f64) {
     let entries = stats["blkio_stats"]["io_service_bytes_recursive"]
         .as_array();
     let (mut read_bytes, mut write_bytes) = (0u64, 0u64);
@@ -582,14 +313,6 @@ fn compute_blkio(stats: &serde_json::Value) -> (f64, f64) {
     (read_bytes as f64 / 1024.0, write_bytes as f64 / 1024.0)
 }
 
-fn metric(key: &str, value: f64) -> MetricPoint {
-    MetricPoint {
-        metric_key: key.to_string(),
-        labels: HashMap::new(),
-        value,
-    }
-}
-
 #[cfg(unix)]
 async fn docker_get(
     socket: &str,
@@ -711,5 +434,59 @@ async fn docker_post(
         Ok(text)
     } else {
         Err(format!("Docker API error {}: {}", status, text).into())
+    }
+}
+
+/// A GET that hands back the status with the body (`docker_get` keeps only the body and so reads
+/// the error answer of the engine, a JSON `{"message": ...}`, as if it were the answer). The
+/// container sweep (`container_sweep.rs`) needs to tell the two apart.
+pub(super) async fn docker_get_status(
+    socket: &str,
+    path: &str,
+) -> Result<(hyper::StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::Request;
+    use hyper_util::rt::TokioIo;
+
+    #[cfg(unix)]
+    let io = TokioIo::new(tokio::net::UnixStream::connect(socket).await?);
+    #[cfg(windows)]
+    let io = TokioIo::new(open_pipe(socket).await?);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!("Docker connection error: {}", e);
+        }
+    });
+    let req = Request::builder()
+        .uri(path)
+        .header("Host", "localhost")
+        .body(Empty::<hyper::body::Bytes>::new())?;
+    let resp = sender.send_request(req).await?;
+    let status = resp.status();
+    let body = resp.into_body().collect().await?.to_bytes();
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// Opens the engine's named pipe, trying again while every instance of it is busy (ERROR_PIPE_BUSY, 231).
+/// The engine serves a pipe with one instance waiting for the next client, so the six calls the container
+/// sweep makes at once meet "all pipe instances are busy" (measured on Docker Desktop: 14 of 24 calls failed
+/// with it): a busy pipe is a wait of milliseconds, not a failed call. At most 100 tries, 10 ms apart; the
+/// caller's own limit on the call is shorter.
+#[cfg(windows)]
+async fn open_pipe(
+    socket: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut tries = 0;
+    loop {
+        match ClientOptions::new().open(socket) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            other => return other,
+        }
     }
 }
