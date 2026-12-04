@@ -111,7 +111,24 @@ async fn more_is_true_for_a_batch_that_selected_exactly_the_limit_and_false_one_
     let s = Setup::with_route(4, route()).await;
     let store = policy_store(&s.db, 2);
     let limit = 500usize;
-    let cases = [
+    for (logs, sent, want) in boundary_cases() {
+        let cluster = s.fixture.cluster().await;
+        seed(&s, cluster, logs, sent).await;
+        let mut got = Vec::new();
+        for _ in 0..want.len() {
+            got.push(prune_once(&store, cluster, limit).await);
+        }
+        let said = format!("{logs} decisions and {sent} notices, limit {limit}");
+        assert_eq!(got, want, "{said}");
+        assert_eq!(left(&s, cluster).await, (0, 0));
+    }
+}
+
+type Call = (u64, u64, bool);
+
+/// (decisions, notices, what each call answers) around the batch of 500.
+fn boundary_cases() -> Vec<(i64, i64, Vec<Call>)> {
+    vec![
         (499, 0, vec![(499, 0, false)]),
         (500, 0, vec![(500, 0, true), (0, 0, false)]),
         (501, 0, vec![(500, 0, true), (1, 0, false)]),
@@ -124,24 +141,16 @@ async fn more_is_true_for_a_batch_that_selected_exactly_the_limit_and_false_one_
         (499, 500, vec![(499, 500, true), (0, 0, false)]),
         (500, 499, vec![(500, 499, true), (0, 0, false)]),
         (499, 499, vec![(499, 499, false)]),
-    ];
-    for (logs, sent, want) in cases {
-        let cluster = s.fixture.cluster().await;
-        seed(&s, cluster, logs, sent).await;
-        let mut got = Vec::new();
-        for _ in 0..want.len() {
-            let batch = store
-                .prune(cluster, i64::MAX, i64::MAX, limit)
-                .await
-                .unwrap();
-            got.push((batch.removed.decisions, batch.removed.outbox, batch.more));
-        }
-        assert_eq!(
-            got, want,
-            "{logs} decisions and {sent} notices, limit {limit}"
-        );
-        assert_eq!(left(&s, cluster).await, (0, 0));
-    }
+    ]
+}
+
+/// One prune call as (decisions removed, notices removed, more).
+async fn prune_once(store: &PgNotificationPolicy, cluster: Uuid, limit: usize) -> Call {
+    let batch = store
+        .prune(cluster, i64::MAX, i64::MAX, limit)
+        .await
+        .unwrap();
+    (batch.removed.decisions, batch.removed.outbox, batch.more)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -151,22 +160,10 @@ async fn the_limits_zero_one_and_the_largest_are_answered_without_a_panic_or_an_
     let s = Setup::with_route(4, route()).await;
     seed(&s, s.cluster, 5, 5).await;
     let store = policy_store(&s.db, 2);
-    let zero = store.prune(s.cluster, i64::MAX, i64::MAX, 0).await.unwrap();
+    assert_eq!(prune_once(&store, s.cluster, 0).await, (0, 0, false));
+    assert_eq!(prune_once(&store, s.cluster, 1).await, (1, 1, true));
     assert_eq!(
-        (zero.removed.decisions, zero.removed.outbox, zero.more),
-        (0, 0, false)
-    );
-    let one = store.prune(s.cluster, i64::MAX, i64::MAX, 1).await.unwrap();
-    assert_eq!(
-        (one.removed.decisions, one.removed.outbox, one.more),
-        (1, 1, true)
-    );
-    let huge = store
-        .prune(s.cluster, i64::MAX, i64::MAX, usize::MAX)
-        .await
-        .unwrap();
-    assert_eq!(
-        (huge.removed.decisions, huge.removed.outbox, huge.more),
+        prune_once(&store, s.cluster, usize::MAX).await,
         (4, 4, false)
     );
 }
@@ -178,17 +175,7 @@ async fn retention_is_per_kind_strict_and_never_takes_a_notice_that_waits() {
     let s = Setup::with_route(4, route()).await;
     let c = s.cluster;
     let (log_bound, sent_bound) = (POLICY_T0 - 30 * DAY, POLICY_T0 - 7 * DAY);
-    let mut conn = s.db.connection().await;
-    conn.batch_execute(&format!(
-        "INSERT INTO {LOG} (cluster_id, logged_at, word, alert, decision) VALUES \
-           ('{c}', {log_bound} - 1, 'old', 'x', '{{}}'), ('{c}', {log_bound}, 'edge', 'x', '{{}}'), \
-           ('{c}', {sent_bound} - 1, 'between', 'x', '{{}}'), ('{c}', {POLICY_T0}, 'new', 'x', '{{}}'); \
-         INSERT INTO {OUTBOX} (cluster_id, state_version, ordinal, identity, notice, created_at, sent_at) VALUES \
-           ('{c}', 1001, 0, 'sent-old', '{{}}', 1, {sent_bound} - 1), ('{c}', 1002, 0, 'sent-edge', '{{}}', 1, {sent_bound}), \
-           ('{c}', 1003, 0, 'sent-new', '{{}}', 1, {POLICY_T0}), ('{c}', 1004, 0, 'waits-ancient', '{{}}', 1, NULL);"
-    ))
-    .await
-    .unwrap();
+    seed_ages(&s, log_bound, sent_bound).await;
     let store = policy_store(&s.db, 2);
     let batch = store.prune(c, log_bound, sent_bound, 100).await.unwrap();
     assert_eq!(
@@ -208,6 +195,44 @@ async fn retention_is_per_kind_strict_and_never_takes_a_notice_that_waits() {
     );
 }
 
+/// Decisions just either side of the log bound and notices just either side of the sent bound, and one notice that
+/// waits (never sent) with an ancient time.
+async fn seed_ages(s: &Setup, log_bound: i64, sent_bound: i64) {
+    let c = s.cluster;
+    let logs = [
+        (log_bound - 1, "old"),
+        (log_bound, "edge"),
+        (sent_bound - 1, "between"),
+        (POLICY_T0, "new"),
+    ];
+    let notices = [
+        ("sent-old", Some(sent_bound - 1)),
+        ("sent-edge", Some(sent_bound)),
+        ("sent-new", Some(POLICY_T0)),
+        ("waits-ancient", None),
+    ];
+    let mut sql = String::new();
+    for (at, word) in logs {
+        sql += &format!(
+            "INSERT INTO {LOG} (cluster_id, logged_at, word, alert, decision) \
+             VALUES ('{c}', {at}, '{word}', 'x', '{{}}'); "
+        );
+    }
+    for (n, (identity, sent)) in notices.into_iter().enumerate() {
+        sql += &notice_sql(c, 1001 + n, identity, sent);
+    }
+    s.db.connection().await.batch_execute(&sql).await.unwrap();
+}
+
+/// One outbox row; `sent` is the time it was sent, `None` for a notice that waits.
+fn notice_sql(cluster: Uuid, version: usize, identity: &str, sent: Option<i64>) -> String {
+    let sent = sent.map_or("NULL".to_string(), |at| at.to_string());
+    format!(
+        "INSERT INTO {OUTBOX} (cluster_id, state_version, ordinal, identity, notice, created_at, sent_at) \
+         VALUES ('{cluster}', {version}, 0, '{identity}', '{{}}', 1, {sent}); "
+    )
+}
+
 #[derive(diesel::QueryableByName)]
 struct Text1 {
     #[diesel(sql_type = diesel::sql_types::Text)]
@@ -220,12 +245,8 @@ async fn text_on(conn: &mut AsyncPgConnection, sql: &str) -> String {
     rows.into_iter().next().map(|r| r.text).unwrap_or_default()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_evaluator_that_dies_holding_a_batch_leaves_it_to_the_next_prune() {
-    let _ = NEEDS_DATABASE;
-    let s = Setup::with_route(4, route()).await;
-    seed(&s, s.cluster, 12_000, 12_000).await;
+/// A connection with an open transaction that holds the oldest 5 000 decisions and notices, and its backend pid.
+async fn hold_the_oldest_5000_of_each_kind(s: &Setup) -> (AsyncPgConnection, String) {
     let mut holder = s.db.connection().await;
     holder
         .batch_execute(&format!(
@@ -236,24 +257,27 @@ async fn an_evaluator_that_dies_holding_a_batch_leaves_it_to_the_next_prune() {
         .await
         .unwrap();
     let pid = text_on(&mut holder, "SELECT pg_backend_pid()::text AS text").await;
+    (holder, pid)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_evaluator_that_dies_holding_a_batch_leaves_it_to_the_next_prune() {
+    let _ = NEEDS_DATABASE;
+    let s = Setup::with_route(4, route()).await;
+    seed(&s, s.cluster, 12_000, 12_000).await;
+    let (_holder, pid) = hold_the_oldest_5000_of_each_kind(&s).await;
     let store = policy_store(&s.db, 2);
-    let first = store
-        .prune(s.cluster, i64::MAX, i64::MAX, 5_000)
-        .await
-        .unwrap();
     assert_eq!(
-        (first.removed.decisions, first.removed.outbox, first.more),
+        prune_once(&store, s.cluster, 5_000).await,
         (5_000, 5_000, true)
     );
     let kill = format!("SELECT pg_terminate_backend({pid})::text AS text");
     assert_eq!(text_of(&s.db, &kill).await, "true");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let second = store
-        .prune(s.cluster, i64::MAX, i64::MAX, 5_000)
-        .await
-        .unwrap();
+    let second = prune_once(&store, s.cluster, 5_000).await;
     assert_eq!(
-        (second.removed.decisions, second.removed.outbox),
+        (second.0, second.1),
         (5_000, 5_000),
         "the rows the dead holder had taken are taken by the next prune"
     );
@@ -316,31 +340,25 @@ async fn a_pruner_killed_in_the_middle_of_its_delete_removes_nothing_and_release
         async move { store.prune(cluster, i64::MAX, i64::MAX, 3_000).await }
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let kill = "SELECT count(pg_terminate_backend(pid))::text AS text FROM pg_stat_activity \
-                WHERE datname = current_database() AND query LIKE 'DELETE FROM%notification_policy_log%'";
-    assert_eq!(text_of(&s.db, kill).await, "1", "one backend was deleting");
+    assert_eq!(kill_the_deleting_backends(&s).await, "1");
     let answered = pruning.await.unwrap();
     assert!(answered.is_err(), "{answered:?}");
-    assert_eq!(
-        left(&s, cluster).await,
-        (3_000, 3_000),
-        "nothing was removed"
-    );
-    conn.batch_execute("DROP TRIGGER qa_slow ON notification_policy_log")
-        .await
-        .unwrap();
-    let again = store
-        .prune(cluster, i64::MAX, i64::MAX, 3_000)
-        .await
-        .unwrap();
-    assert_eq!(
-        (again.removed.decisions, again.removed.outbox),
-        (3_000, 3_000)
-    );
+    assert_eq!(left(&s, cluster).await, (3_000, 3_000), "nothing removed");
+    let drop = "DROP TRIGGER qa_slow ON notification_policy_log";
+    conn.batch_execute(drop).await.unwrap();
+    let again = prune_once(&store, cluster, 3_000).await;
+    assert_eq!((again.0, again.1), (3_000, 3_000));
 }
 
-/// Pruners against the application's cluster delete (the foreign keys cascade into the same tables): no deadlock, no lock
-/// timeout, no error but the connection the delete itself may cost nobody.
+/// Ends every backend of the test's database that is running a delete on the log; how many were ended.
+async fn kill_the_deleting_backends(s: &Setup) -> String {
+    let kill = "SELECT count(pg_terminate_backend(pid))::text AS text FROM pg_stat_activity \
+                WHERE datname = current_database() AND query LIKE 'DELETE FROM%notification_policy_log%'";
+    text_of(&s.db, kill).await
+}
+
+/// Pruners against the application's cluster delete (the foreign keys cascade into the same tables): no deadlock,
+/// no lock timeout, no error at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn pruners_against_a_cluster_delete_never_deadlock() {
@@ -535,15 +553,7 @@ async fn the_column_is_added_to_a_populated_table_without_a_rewrite_and_a_rerun_
     let _ = NEEDS_DATABASE;
     let s = Setup::with_route(4, route()).await;
     let mut conn = s.db.connection().await;
-    conn.batch_execute(&format!(
-        "SET session_replication_role = replica; \
-         INSERT INTO notification_policy_clusters (cluster_id, full_tick_at, state_version) \
-         SELECT gen_random_uuid(), 100 + g, 3 FROM generate_series(1, 300000) g; \
-         ALTER TABLE notification_policy_clusters DROP COLUMN retention_failures; \
-         ANALYZE notification_policy_clusters"
-    ))
-    .await
-    .unwrap();
+    a_populated_table_without_the_column(&mut conn).await;
     let node = "SELECT relfilenode::text AS text FROM pg_class WHERE relname = 'notification_policy_clusters'";
     let before = text_on(&mut conn, node).await;
     let started = std::time::Instant::now();
@@ -554,25 +564,48 @@ async fn the_column_is_added_to_a_populated_table_without_a_rewrite_and_a_rerun_
     assert_eq!(before, after, "the table was rewritten");
     let zero = "SELECT count(*)::text AS text FROM notification_policy_clusters WHERE retention_failures = 0";
     assert_eq!(text_on(&mut conn, zero).await, "300001");
-    // an S9b-2 binary names no such column: its insert and its update leave the streak at the default
+    an_s9b2_binary_names_no_such_column(&mut conn, s.cluster).await;
+    let held = exclusive_locks_of_a_rerun(&mut conn).await;
+    assert_eq!(held, "", "a re-run holds an exclusive-class lock: {held}");
+}
+
+/// 300 000 more rows (foreign keys off for the session) in `notification_policy_clusters`, and the column dropped.
+async fn a_populated_table_without_the_column(conn: &mut AsyncPgConnection) {
+    conn.batch_execute(
+        "SET session_replication_role = replica; \
+         INSERT INTO notification_policy_clusters (cluster_id, full_tick_at, state_version) \
+         SELECT gen_random_uuid(), 100 + g, 3 FROM generate_series(1, 300000) g; \
+         ALTER TABLE notification_policy_clusters DROP COLUMN retention_failures; \
+         ANALYZE notification_policy_clusters",
+    )
+    .await
+    .unwrap();
+}
+
+/// The insert and the update an S9b-2 binary makes name no `retention_failures`: the streak stays at its default.
+async fn an_s9b2_binary_names_no_such_column(conn: &mut AsyncPgConnection, cluster: Uuid) {
     conn.batch_execute(&format!(
         "INSERT INTO notification_policy_clusters (cluster_id, full_tick_at, state_version) \
-         VALUES (gen_random_uuid(), 5, 0); \
+         VALUES ('{}', 5, 0); \
          UPDATE notification_policy_clusters SET full_tick_at = 9, state_version = state_version + 1 \
-         WHERE cluster_id = '{}'",
-        s.cluster
+         WHERE cluster_id = '{cluster}'",
+        Uuid::new_v4()
     ))
     .await
     .unwrap();
+    let streaks = "SELECT string_agg(DISTINCT retention_failures::text, ',') AS text \
+                   FROM notification_policy_clusters";
+    assert_eq!(text_on(conn, streaks).await, "0");
+}
+
+/// The exclusive-class locks (`%Exclusive%`) one more run of the block holds on the tables of the policy store.
+async fn exclusive_locks_of_a_rerun(conn: &mut AsyncPgConnection) -> String {
     conn.batch_execute("BEGIN").await.unwrap();
     conn.batch_execute(&the_block()).await.unwrap();
     let modes = "SELECT coalesce(string_agg(DISTINCT mode, ',' ORDER BY mode), '') AS text FROM pg_locks \
                  WHERE pid = pg_backend_pid() AND granted AND locktype = 'relation' \
                  AND relation::regclass::text LIKE 'notification_policy_%' AND mode LIKE '%Exclusive%'";
-    let held = text_on(&mut conn, modes).await;
+    let held = text_on(conn, modes).await;
     conn.batch_execute("ROLLBACK").await.unwrap();
-    assert_eq!(
-        held, "",
-        "a re-run holds no exclusive-class lock on any table of the block: {held}"
-    );
+    held
 }

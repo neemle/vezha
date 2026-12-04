@@ -25,7 +25,7 @@ use vezha_domain::notification_policy::{
 const MAX_ERROR_TEXT_CHARS: usize = 200;
 const PRUNE_MAX_ROUNDS: usize = 10;
 
-/// The in-memory store whose prune answers what the test scripted (the empty batch, which ends a pass, when nothing is).
+/// The in-memory store whose prune answers what the test scripted (the empty batch, which ends a pass, if nothing).
 struct Scripted {
     inner: Arc<InMemoryPolicyStore>,
     script: Mutex<VecDeque<Result<PruneBatch, RepoError>>>,
@@ -187,7 +187,6 @@ async fn a_hostile_sequence_of_passes_always_waits_the_delay_of_the_streak_that_
     let w = world().await;
     let fail = || vec![Err(RepoError::Timeout)];
     let clean = || vec![Ok(PruneBatch::default())];
-    // (what the pass does, the streak it reports, the delay to the next full tick)
     let plan: [(Vec<Result<PruneBatch, RepoError>>, u32, i64); 9] = [
         (fail(), 1, 300),
         (fail(), 2, 600),
@@ -222,23 +221,25 @@ fn matcher(name: &str, op: LabelOp) -> LabelMatcher {
     }
 }
 
-fn every_text_set() -> PolicySet {
-    let labels = || {
-        vec![
-            matcher("n1", LabelOp::Eq("v1".to_string())),
-            matcher("n2", LabelOp::Ne("v2".to_string())),
-            matcher("n3", LabelOp::OneOf(vec!["a".to_string(), "b".to_string()])),
-            matcher("n4", LabelOp::Present),
-            matcher("n5", LabelOp::Absent),
-        ]
-    };
+fn a_scope_with_every_label_operator() -> Scope {
+    let labels = vec![
+        matcher("n1", LabelOp::Eq("v1".to_string())),
+        matcher("n2", LabelOp::Ne("v2".to_string())),
+        matcher("n3", LabelOp::OneOf(vec!["a".to_string(), "b".to_string()])),
+        matcher("n4", LabelOp::Present),
+        matcher("n5", LabelOp::Absent),
+    ];
+    Scope {
+        labels,
+        ..Scope::default()
+    }
+}
+
+fn a_route_with_every_text() -> Route {
     let id = Uuid::from_u128;
     let mut route = Route::new(id(1), vec![Target::Channel(id(11))]);
     route.name = "name".to_string();
-    route.scope = Scope {
-        labels: labels(),
-        ..Scope::default()
-    };
+    route.scope = a_scope_with_every_label_operator();
     route.grouping = Some(Grouping {
         group_by: vec!["g1".to_string(), "g2".to_string()],
         wait_secs: 10,
@@ -251,20 +252,22 @@ fn every_text_set() -> PolicySet {
         every_secs: 600,
         max_repeats: 2,
     });
+    route
+}
+
+fn every_text_set() -> PolicySet {
+    let id = Uuid::from_u128;
     let silence = Silence {
         id: id(7),
         creator: id(8),
         created_at: 1,
         comment: "comment".to_string(),
-        scope: Scope {
-            labels: labels(),
-            ..Scope::default()
-        },
+        scope: a_scope_with_every_label_operator(),
         start: 10,
         end: 20,
         recurrence: None,
     };
-    let mut policy = PolicySet::routed(vec![route]);
+    let mut policy = PolicySet::routed(vec![a_route_with_every_text()]);
     policy.silences.push(silence);
     policy
 }
@@ -314,31 +317,34 @@ fn every_string_of_the_stored_policy_that_can_hold_a_nul_is_refused_when_it_does
     let json = serde_json::to_value(&policy).unwrap();
     let mut paths = Vec::new();
     string_paths(&json, &mut Vec::new(), &mut paths);
-    let (mut free_text, mut typed) = (0, 0);
-    let mut missed = Vec::new();
-    for path in &paths {
-        let mut changed = json.clone();
-        replace_at(&mut changed, path, "x\u{0}y");
-        let Ok(read) = serde_json::from_value::<PolicySet>(changed) else {
-            typed += 1;
-            continue;
-        };
-        free_text += 1;
-        let issues = validate_policy(&read);
-        if !issues
-            .iter()
-            .any(|i| matches!(i, PolicyIssue::NulInText(_)))
-        {
-            missed.push(path.join("/"));
-        }
-    }
-    eprintln!(
-        "STRINGS {}: free text {free_text}, typed (uuid, enum) {typed}",
-        paths.len()
-    );
+    let (free_text, missed) = the_texts_with_a_nul_that_are_not_refused(&json, &paths);
+    eprintln!("STRINGS {}: free text {free_text}", paths.len());
     assert!(
         free_text >= 14,
         "the walk found only {free_text} free texts"
     );
     assert!(missed.is_empty(), "a NUL here is not refused: {missed:?}");
+}
+
+/// (how many strings are free text, the paths of the free texts whose NUL the validation does not refuse).
+fn the_texts_with_a_nul_that_are_not_refused(
+    json: &Value,
+    paths: &[Vec<String>],
+) -> (usize, Vec<String>) {
+    let (mut free_text, mut missed) = (0, Vec::new());
+    for path in paths {
+        let mut changed = json.clone();
+        replace_at(&mut changed, path, "x\u{0}y");
+        let Ok(read) = serde_json::from_value::<PolicySet>(changed) else {
+            continue;
+        };
+        free_text += 1;
+        let refused = validate_policy(&read)
+            .iter()
+            .any(|issue| matches!(issue, PolicyIssue::NulInText(_)));
+        if !refused {
+            missed.push(path.join("/"));
+        }
+    }
+    (free_text, missed)
 }
