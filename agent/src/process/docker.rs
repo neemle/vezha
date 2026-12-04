@@ -451,7 +451,7 @@ pub(super) async fn docker_get_status(
     #[cfg(unix)]
     let io = TokioIo::new(tokio::net::UnixStream::connect(socket).await?);
     #[cfg(windows)]
-    let io = TokioIo::new(tokio::net::windows::named_pipe::ClientOptions::new().open(socket)?);
+    let io = TokioIo::new(open_pipe(socket).await?);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
     tokio::spawn(async move {
         if let Err(e) = conn.await {
@@ -466,4 +466,27 @@ pub(super) async fn docker_get_status(
     let status = resp.status();
     let body = resp.into_body().collect().await?.to_bytes();
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+/// Opens the engine's named pipe, trying again while every instance of it is busy (ERROR_PIPE_BUSY, 231).
+/// The engine serves a pipe with one instance waiting for the next client, so the six calls the container
+/// sweep makes at once meet "all pipe instances are busy" (measured on Docker Desktop: 14 of 24 calls failed
+/// with it): a busy pipe is a wait of milliseconds, not a failed call. At most 100 tries, 10 ms apart; the
+/// caller's own limit on the call is shorter.
+#[cfg(windows)]
+async fn open_pipe(
+    socket: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let mut tries = 0;
+    loop {
+        match ClientOptions::new().open(socket) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tries < 100 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            other => return other,
+        }
+    }
 }
