@@ -196,7 +196,7 @@ fn fail_acquire(world: &Arc<World>, state: &Arc<HostState>) -> String {
 #[test]
 fn qa_f12_the_settlement_over_every_combination_keeps_its_promises() {
     // before x stale flip x landed x write-1 fails x admin enables during the write-back x read x
-    // store (with a clear that may fail) x retry: 2 x 2 x 2 x 2 x 2 x 5 x 3 x 2 = 1 920 hosts.
+    // store (with a clear that may fail) x retry: 2 x 2 x 2 x 2 x 2 x 5 x 3 x 2 = 960 hosts.
     let mut runs = 0usize;
     let mut owned_runs = 0usize;
     for before in [Some(1u32), None] {
@@ -317,7 +317,7 @@ fn qa_f12_the_settlement_over_every_combination_keeps_its_promises() {
             }
         }
     }
-    assert_eq!(runs, 1920);
+    assert_eq!(runs, 960);
     assert!(owned_runs > 100, "{owned_runs}");
 }
 
@@ -504,29 +504,41 @@ fn qa_f12_the_lying_read_owns_nothing_and_that_is_all_that_can_be_said() {
 }
 
 #[test]
-fn qa_f12_a_stale_flip_left_by_a_restore_that_landed_is_not_cleared_by_a_settled_enable() {
-    // KNOWN LIMIT (reported, low): the flip is still on record from a restore that failed (killed
-    // after the registry took the 1: the setting reads refused). The next login flips, the enable
-    // fails, the write of 1 works: nothing is owned and the marker goes, but `flipped` stays set,
-    // so the retry that is waiting for its next turn writes 1 again to whatever the setting is by
-    // then. An administrator who enabled Remote Desktop in that window gets it switched off.
-    // The line that would end it is `st.flipped = false` in the `Ok` arm of the settlement.
+#[ignore = "QA F14: a settled failed enable leaves a flip that was already on record, so a waiting retry later writes 1 over an administrator's 0"]
+fn qa_f14_repro_a_settled_failed_enable_does_not_clear_an_older_flip() {
+    // The flip is on record from a restore that failed (killed after the registry took the 1: the
+    // setting reads refused) and its retry thread is waiting for its next turn. The next login
+    // flips, the enable fails, the write of 1 works: nothing is owned and the marker goes, but
+    // `flipped` stays set. An administrator then enables Remote Desktop, and the waiting retry
+    // writes 1 over it: the setting an administrator enabled is switched off. (A triple fault: a
+    // restore, an enable and the administrator inside one retry pause of at most a minute. The
+    // same class as F9, but reachable from the new branch.) The line that ends it is
+    // `st.flipped = false` in the `Ok` arm of `settle_failed_enable`.
     let marks = Marks::new(false);
-    let mut w = World::new(Some(1), marks.clone());
-    w.write1_fails = AtomicBool::new(false);
+    let w = World::new(Some(1), marks.clone());
     let world = Arc::new(w);
     let manual = Arc::new(Manual::default());
     let state = Arc::new(HostState::with_store(marks.clone()).with_retry(manual.clone()));
-    state.counts.lock().unwrap().flipped = true;
+    {
+        let ops: Arc<dyn HostOps> = world.clone();
+        let mut st = state.counts.lock().unwrap();
+        st.flipped = true;
+        start_retry(&ops, &state, &mut st);
+    }
     marks.save(Marker::ORIGINALLY_DENIED).unwrap();
     fail_acquire(&world, &state);
     assert_eq!(world.deny(), Some(1));
     assert!(!marks.present(), "the marker of the old flip went with it");
-    let (_, flipped) = state.snapshot();
-    assert!(
-        flipped,
-        "if this fails the stale flip is gone: delete this test and the note"
+    // the administrator enables Remote Desktop; the retry takes its next turn
+    *world.deny.lock().unwrap() = Some(0);
+    let writes_before = world.writes().len();
+    manual.fire();
+    assert_eq!(
+        world.deny(),
+        Some(0),
+        "the retry switched off a setting an administrator enabled"
     );
+    assert_eq!(world.writes().len(), writes_before);
 }
 
 #[test]
@@ -544,7 +556,7 @@ fn qa_f12_concurrent_logins_on_a_failing_host_serialise_and_end_owning_nothing()
             self.inner.start(attempt)
         }
     }
-    for round in 0..40 {
+    for round in 0..40u64 {
         let marks = Marks::new(false);
         let mut w = World::new(Some(1), marks.clone());
         w.enable_lands = true;
@@ -569,7 +581,7 @@ fn qa_f12_concurrent_logins_on_a_failing_host_serialise_and_end_owning_nothing()
         }
         barrier.wait();
         // the registry takes writes after a few logins have failed
-        std::thread::sleep(Duration::from_millis(u64::from(round % 3)));
+        std::thread::sleep(Duration::from_millis(round % 3));
         world.write1_fails.store(false, Ordering::SeqCst);
         for _ in 0..6 {
             done_rx
