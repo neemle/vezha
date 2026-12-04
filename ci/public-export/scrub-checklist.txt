@@ -77,9 +77,10 @@ D02 agent/src/metrics/streamweb.rs:415
 D02 agent/src/metrics/webstats.rs:793
 D02 agent/src/metrics/webstats.rs:800
 D02 agent/src/metrics/webstats.rs:1144
-D02 agent/src/process/container_sweep.rs:567
-D02 agent/src/process/container_sweep.rs:568
-D02 agent/src/process/container_sweep.rs:579
+D02 agent/src/process/container_sweep.rs:580
+D02 agent/src/process/container_sweep.rs:593
+D02 agent/src/process/container_sweep_qa_tests.rs:575
+D02 agent/src/process/container_sweep_qa_tests.rs:589
 D02 agent/src/terminal/mod.rs:18
 D02 agent/src/terminal/pty_session.rs:21
 D02 proto/vezha/v1/events.proto:193
@@ -310,6 +311,7 @@ T01 agent/src/adapters/collectors/descriptors.rs:1
 T01 agent/src/adapters/collectors/descriptors.rs:40
 T01 agent/src/adapters/collectors/disk.rs:1
 T01 agent/src/adapters/collectors/disk_detail.rs:1
+T01 agent/src/adapters/collectors/econt_wiring_qa_tests.rs:1
 T01 agent/src/adapters/collectors/filesystem.rs:1
 T01 agent/src/adapters/collectors/golden_tests.rs:1
 T01 agent/src/adapters/collectors/host_config.rs:1
@@ -658,6 +660,9 @@ T01 agent/src/ports/scheduler_tests.rs:1
 T01 agent/src/ports/scheduler_tests.rs:260
 T01 agent/src/process/container_sweep.rs:1
 T01 agent/src/process/container_sweep.rs:8
+T01 agent/src/process/container_sweep_qa_pipe_tests.rs:1
+T01 agent/src/process/container_sweep_qa_socket_tests.rs:1
+T01 agent/src/process/container_sweep_qa_tests.rs:1
 T01 agent/src/process/container_sweep_socket_tests.rs:1
 T01 agent/src/process/container_sweep_tests.rs:1
 T01 agent/src/process/docker.rs:61
