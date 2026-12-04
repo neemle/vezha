@@ -4,7 +4,7 @@ FROM debian:bookworm-slim
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
     && apt-get clean && useradd --system --no-create-home --uid 10001 vezha
 WORKDIR /app
-COPY vezha-backend /app/vezha-backend
+COPY --chmod=0755 vezha-backend /app/vezha-backend
 COPY wwwroot/ /app/wwwroot/
 COPY geoip/ /app/geoip/
 ENV PORT=8080 WWWROOT_PATH=/app/wwwroot

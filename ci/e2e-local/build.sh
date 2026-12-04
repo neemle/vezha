@@ -88,7 +88,7 @@ build_agent_windows() {
 }
 
 build_images() {
-  [ -x "$E2E_STATE_DIR/bin/vezha-backend" ] || die "no backend binary: build.sh backend first"
+  [ -f "$E2E_STATE_DIR/bin/vezha-backend" ] || die "no backend binary: build.sh backend first"
   [ -f "$E2E_STATE_DIR/bin/vezha-agent-linux" ] || die "no Linux agent binary: build.sh agent-linux first"
   [ -f "$E2E_STATE_DIR/wwwroot/index.html" ] || die "no SPA: build.sh spa first"
   local ctx="$E2E_STATE_DIR/ctx"
@@ -97,10 +97,10 @@ build_images() {
   cp -r "$E2E_STATE_DIR/wwwroot/." "$ctx/wwwroot/"
   cp "$E2E_DIR"/Dockerfile.* "$E2E_DIR/agent-entry.sh" "$E2E_DIR/snmpd.conf" "$ctx/"
   cp "$REPO_ROOT"/docker/geoip/*.mmdb "$ctx/geoip/" 2>/dev/null || true
-  docker build -q -f "$ctx/Dockerfile.backend" -t "$E2E_PREFIX-backend:local" "$ctx"
-  docker build -q -f "$ctx/Dockerfile.agent" -t "$E2E_PREFIX-agent:local" "$ctx"
-  docker build -q -f "$ctx/Dockerfile.snmpd" -t "$E2E_PREFIX-snmpd:local" "$ctx"
-  docker build -q -f "$ctx/Dockerfile.tools" -t "$E2E_PREFIX-tools:local" "$ctx"
+  docker build -q -f "$STATE/ctx/Dockerfile.backend" -t "$E2E_PREFIX-backend:local" "$STATE/ctx"
+  docker build -q -f "$STATE/ctx/Dockerfile.agent" -t "$E2E_PREFIX-agent:local" "$STATE/ctx"
+  docker build -q -f "$STATE/ctx/Dockerfile.snmpd" -t "$E2E_PREFIX-snmpd:local" "$STATE/ctx"
+  docker build -q -f "$STATE/ctx/Dockerfile.tools" -t "$E2E_PREFIX-tools:local" "$STATE/ctx"
   log "images: $(docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep "^$E2E_PREFIX-" | tr '\n' ' ')"
 }
 
