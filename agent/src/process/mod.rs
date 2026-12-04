@@ -1,5 +1,9 @@
 pub mod container_sweep;
 #[cfg(all(test, unix))]
+mod container_sweep_qa_socket_tests;
+#[cfg(test)]
+mod container_sweep_qa_tests;
+#[cfg(all(test, unix))]
 mod container_sweep_socket_tests;
 #[cfg(test)]
 mod container_sweep_tests;
