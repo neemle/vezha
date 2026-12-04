@@ -1,0 +1,13 @@
+# Runtime image of the local stack's backend: the glibc release binary built by build.sh (in the
+# rust:<pin>-bookworm container, so the glibc matches debian:bookworm) and the SPA.
+FROM debian:bookworm-slim
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
+    && apt-get clean && useradd --system --no-create-home --uid 10001 vezha
+WORKDIR /app
+COPY vezha-backend /app/vezha-backend
+COPY wwwroot/ /app/wwwroot/
+COPY geoip/ /app/geoip/
+ENV PORT=8080 WWWROOT_PATH=/app/wwwroot
+EXPOSE 8080
+USER vezha
+ENTRYPOINT ["/app/vezha-backend"]

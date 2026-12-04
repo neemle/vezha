@@ -1,0 +1,286 @@
+# The local E2E stack: the server side, a handful of Linux agent "hosts" and the throw-away targets
+# the collectors look at. Driven by up.sh / down.sh; every value in ${...} comes from the generated
+# $E2E_STATE_DIR/stack.env (random credentials, never committed).
+#
+# Everything is named e2e-*, has a memory limit, publishes only on 127.0.0.1, and keeps NO
+# persistent data (databases live on tmpfs, which counts against each container's memory limit).
+# Compared with stack/stack.yml: same images' roles and the same MODEs, but plain http on loopback,
+# no Traefik, no Grafana/Loki/Prometheus, and INSECURE_DEV_COOKIES=1 instead of PRODUCTION=true.
+
+name: e2e
+
+x-backend: &backend
+  image: e2e-backend:local
+  restart: "no"
+  networks: [e2e-net]
+  environment: &backend-env
+    ConnectionStrings__BusinessDb: "Host=postgres;Port=5432;Database=vezha;Username=vezha;Password=${E2E_PG_PASSWORD}"
+    ConnectionStrings__MetricsDb: "Host=timescaledb;Port=5432;Database=vezha_metrics;Username=vezha;Password=${E2E_PG_PASSWORD}"
+    REDIS_CONNECTION: redis:6379
+    NATS_URL: nats://nats:4222
+    S3_ENDPOINT: http://minio:9000
+    S3_ACCESS_KEY: ${E2E_S3_ACCESS_KEY}
+    S3_SECRET_KEY: ${E2E_S3_SECRET_KEY}
+    S3_AUDIT_BUCKET: vezha-audit
+    OIDC_ISSUER_URL: http://keycloak:8080/realms/vezha
+    OIDC_EXTERNAL_ISSUER_URL: http://localhost:${E2E_KC_PORT}/realms/vezha
+    OIDC_CLIENT_ID: vezha-api
+    KEYCLOAK_ADMIN: ${E2E_KC_ADMIN}
+    KEYCLOAK_ADMIN_PASSWORD: ${E2E_KC_ADMIN_PASSWORD}
+    GEOIP_DB_PATH: /app/geoip/GeoLite2-Country.mmdb
+    INSECURE_DEV_COOKIES: "1"
+    INSECURE_DEV_UPGRADE_URL_FROM_HEADERS: "1"
+    # the notification-channel secret cipher: set only by `up.sh --with-keys` (first run is WITHOUT, on purpose)
+    VEZHA_SECRET_KEYS_FILE: ${E2E_SECRET_KEYS_FILE_ENV:-}
+    # private networks a webhook may target (empty: every private address stays refused)
+    NOTIFY_ALLOW_PRIVATE_NETWORKS: ${E2E_NOTIFY_PRIVATE:-}
+    RUST_LOG: ${E2E_RUST_LOG:-info}
+  volumes:
+    - ${E2E_KEYS_FILE_PATH}:/run/secrets/e2e-secret-keys:ro
+  depends_on: &backend-deps
+    postgres: { condition: service_healthy }
+    timescaledb: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    nats: { condition: service_healthy }
+
+x-agent: &agent
+  image: e2e-agent:local
+  restart: "no"
+  networks: [e2e-net]
+  mem_limit: 256m
+  memswap_limit: 256m
+  cpus: 0.5
+  environment: &agent-env
+    CLUSTER_ID: ${E2E_CLUSTER_ID:-unset}
+    ENROLL_URL: http://enrollment:8080
+    INGRESS_URL: http://ingress:8080
+    RUST_LOG: ${E2E_AGENT_RUST_LOG:-vezha_agent=info}
+  profiles: [agents]
+
+services:
+  # ---- infrastructure ----
+  postgres:
+    image: postgres:18-alpine
+    container_name: e2e-postgres
+    networks: [e2e-net]
+    mem_limit: 768m
+    environment: { POSTGRES_USER: vezha, POSTGRES_PASSWORD: "${E2E_PG_PASSWORD}", POSTGRES_DB: vezha }
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=128MB"]
+    tmpfs: ["/var/lib/postgresql:size=1g"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U vezha -d vezha"], interval: 5s, timeout: 5s, retries: 20 }
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg18
+    container_name: e2e-timescaledb
+    networks: [e2e-net]
+    mem_limit: 1g
+    environment: { POSTGRES_USER: vezha, POSTGRES_PASSWORD: "${E2E_PG_PASSWORD}", POSTGRES_DB: vezha_metrics }
+    # the tuning of docker-compose.yml (BUG-004: enough worker slots for the policy jobs), smaller buffers
+    command: ["postgres", "-c", "shared_preload_libraries=timescaledb", "-c", "max_connections=200", "-c", "shared_buffers=192MB",
+              "-c", "effective_cache_size=512MB", "-c", "work_mem=8MB", "-c", "max_worker_processes=16", "-c", "max_parallel_workers=4",
+              "-c", "max_parallel_workers_per_gather=2", "-c", "timescaledb.max_background_workers=8"]
+    tmpfs: ["/var/lib/postgresql:size=1g"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U vezha -d vezha_metrics"], interval: 5s, timeout: 5s, retries: 20 }
+
+  redis:
+    image: redis:7-alpine
+    container_name: e2e-redis
+    networks: [e2e-net]
+    mem_limit: 192m
+    command: ["redis-server", "--maxmemory", "128mb", "--save", "", "--appendonly", "no"]
+    tmpfs: ["/data:size=64m"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 5s, retries: 20 }
+
+  nats:
+    image: nats:2-alpine
+    container_name: e2e-nats
+    networks: [e2e-net]
+    mem_limit: 256m
+    command: ["--jetstream", "--store_dir", "/data", "-m", "8222"]
+    tmpfs: ["/data:size=128m"]
+    healthcheck: { test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz"], interval: 5s, timeout: 5s, retries: 20 }
+
+  minio:
+    image: minio/minio:latest
+    container_name: e2e-minio
+    networks: [e2e-net]
+    mem_limit: 384m
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment: { MINIO_ROOT_USER: "${E2E_S3_ACCESS_KEY}", MINIO_ROOT_PASSWORD: "${E2E_S3_SECRET_KEY}" }
+    tmpfs: ["/data:size=128m"]
+    healthcheck: { test: ["CMD", "mc", "ready", "local"], interval: 10s, timeout: 5s, retries: 10 }
+
+  minio-init:
+    image: minio/mc:latest
+    container_name: e2e-minio-init
+    networks: [e2e-net]
+    mem_limit: 128m
+    depends_on: { minio: { condition: service_healthy } }
+    entrypoint: ["/bin/sh", "-c", "mc alias set local http://minio:9000 \"$$S3_ACCESS_KEY\" \"$$S3_SECRET_KEY\" && mc mb local/vezha-audit --ignore-existing"]
+    environment: { S3_ACCESS_KEY: "${E2E_S3_ACCESS_KEY}", S3_SECRET_KEY: "${E2E_S3_SECRET_KEY}" }
+    restart: "no"
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1
+    container_name: e2e-keycloak
+    networks: [e2e-net]
+    mem_limit: 1280m
+    ports: ["127.0.0.1:${E2E_KC_PORT}:8080"]
+    command: ["start-dev", "--http-port=8080", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${E2E_KC_ADMIN}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${E2E_KC_ADMIN_PASSWORD}
+      KC_HOSTNAME: http://localhost:${E2E_KC_PORT}
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+      JAVA_OPTS_KC_HEAP: "-Xms256m -Xmx768m"
+    volumes:
+      - ../../docker/keycloak/vezha-realm.json:/opt/keycloak/data/import/vezha-realm.json:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 60s
+
+  # ---- backend, one container per MODE (as stack/stack.yml) ----
+  business-api:
+    <<: *backend
+    container_name: e2e-business-api
+    mem_limit: 512m
+    ports: ["127.0.0.1:${E2E_API_PORT}:8080"]
+    environment: { <<: *backend-env, MODE: business-api }
+    depends_on: { <<: *backend-deps, keycloak: { condition: service_healthy } }
+    healthcheck: { test: ["CMD", "/app/vezha-backend", "healthcheck"], interval: 10s, timeout: 5s, retries: 30, start_period: 20s }
+
+  enrollment:
+    <<: *backend
+    container_name: e2e-enrollment
+    mem_limit: 256m
+    ports: ["127.0.0.1:${E2E_ENROLL_PORT}:8080"]
+    environment: { <<: *backend-env, MODE: enrollment }
+    depends_on: { business-api: { condition: service_healthy } }
+
+  ingress:
+    <<: *backend
+    container_name: e2e-ingress
+    mem_limit: 384m
+    ports: ["127.0.0.1:${E2E_INGRESS_PORT}:8080"]
+    environment: { <<: *backend-env, MODE: ingress }
+    depends_on: { business-api: { condition: service_healthy } }
+
+  live-view:
+    <<: *backend
+    container_name: e2e-live-view
+    mem_limit: 256m
+    environment: { <<: *backend-env, MODE: live-view }
+    depends_on: { business-api: { condition: service_healthy } }
+
+  alert-evaluator:
+    <<: *backend
+    container_name: e2e-alert-evaluator
+    mem_limit: 256m
+    environment: { <<: *backend-env, MODE: alert-evaluator }
+    depends_on: { business-api: { condition: service_healthy } }
+
+  notifications:
+    <<: *backend
+    container_name: e2e-notifications
+    mem_limit: 256m
+    environment: { <<: *backend-env, MODE: notifications }
+    depends_on: { business-api: { condition: service_healthy } }
+
+  audit-export:
+    <<: *backend
+    container_name: e2e-audit-export
+    mem_limit: 256m
+    environment: { <<: *backend-env, MODE: audit-export }
+    depends_on: { business-api: { condition: service_healthy }, minio-init: { condition: service_completed_successfully } }
+
+  # ---- targets and helpers ----
+  snmpd:
+    image: e2e-snmpd:local
+    container_name: e2e-snmpd
+    networks: { e2e-net: { ipv4_address: "${E2E_SNMP_IP}" } }
+    mem_limit: 64m
+
+  webhook:
+    image: e2e-tools:local
+    container_name: e2e-webhook
+    networks: [e2e-net]
+    mem_limit: 64m
+    # an HTTPS receiver with a self-signed certificate: the backend's client trusts the public roots only
+    entrypoint: ["/bin/sh", "-c", "openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/k.pem -out /tmp/c.pem -subj /CN=webhook -days 1 -addext subjectAltName=DNS:webhook,DNS:e2e-webhook >/dev/null 2>&1 && exec openssl s_server -accept 8443 -cert /tmp/c.pem -key /tmp/k.pem -www -msg 2>&1"]
+
+  # ---- agent hosts (profile: agents; started by up.sh once the cluster and the one-time codes exist) ----
+  agent-web01:
+    <<: *agent
+    container_name: e2e-agent-web01
+    hostname: e2e-web01
+    labels: { e2e.personality: plain }
+    environment: { <<: *agent-env, PERSONALITY: plain, VEZHA_OTP: "${E2E_OTP_1:-}" }
+
+  agent-docker01:
+    <<: *agent
+    container_name: e2e-agent-docker01
+    hostname: e2e-docker01
+    labels: { e2e.personality: docker }
+    # NOTE: a ":ro" bind of the socket does not make the Docker API read-only; it only stops the agent unlinking the socket
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+    environment: { <<: *agent-env, PERSONALITY: docker, VEZHA_OTP: "${E2E_OTP_2:-}" }
+
+  agent-stats01:
+    <<: *agent
+    container_name: e2e-agent-stats01
+    hostname: e2e-stats01
+    labels: { e2e.personality: statsd }
+    environment: { <<: *agent-env, PERSONALITY: statsd, VEZHA_OTP: "${E2E_OTP_3:-}" }
+
+  agent-log01:
+    <<: *agent
+    container_name: e2e-agent-log01
+    hostname: e2e-log01
+    labels: { e2e.personality: logtail }
+    environment: { <<: *agent-env, PERSONALITY: logtail, VEZHA_OTP: "${E2E_OTP_4:-}" }
+
+  agent-snmp01:
+    <<: *agent
+    container_name: e2e-agent-snmp01
+    hostname: e2e-snmp01
+    labels: { e2e.personality: snmp }
+    depends_on: [snmpd]
+    environment: { <<: *agent-env, PERSONALITY: snmp, VEZHA_OTP: "${E2E_OTP_5:-}", SNMP_TARGET_IP: "${E2E_SNMP_IP}" }
+
+  # the throw-away app containers the Docker discovery finds; they share the docker01 agent's network namespace
+  app-nginx:
+    image: nginx:alpine
+    container_name: e2e-app-nginx
+    network_mode: "service:agent-docker01"
+    mem_limit: 64m
+    profiles: [agents]
+    configs: [{ source: nginx_status, target: /etc/nginx/conf.d/default.conf }]
+    depends_on: [agent-docker01]
+
+  app-redis:
+    image: redis:7-alpine
+    container_name: e2e-app-redis
+    network_mode: "service:agent-docker01"
+    mem_limit: 64m
+    profiles: [agents]
+    command: ["redis-server", "--maxmemory", "32mb", "--save", "", "--appendonly", "no"]
+    tmpfs: ["/data:size=16m"]
+    depends_on: [agent-docker01]
+
+configs:
+  nginx_status:
+    content: |
+      server {
+        listen 8081;
+        location /basic_status { stub_status; }
+      }
+
+networks:
+  e2e-net:
+    name: e2e-net
+    ipam:
+      config: [{ subnet: "${E2E_SUBNET}" }]
