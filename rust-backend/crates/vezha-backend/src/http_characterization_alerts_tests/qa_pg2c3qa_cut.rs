@@ -22,9 +22,7 @@ use crate::characterization::status_code_text;
 const NO_CHANNEL: &str = "00000000-0000-0000-0000-00000000c0c0";
 
 /// `(label, method, path, body, caller, table to lock, application_name of the session that reads)`.
-fn cases(
-    favorite: &str,
-) -> Vec<(
+type Case = (
     String,
     &'static str,
     String,
@@ -32,7 +30,9 @@ fn cases(
     Who,
     &'static str,
     &'static str,
-)> {
+);
+
+fn cases(favorite: &str) -> Vec<Case> {
     let channels = "/api/clusters/{cluster_id}/notification-channels";
     let channel_body = r#"{"kind":"Webhook","displayName":"qa","config":{"url":"http://127.0.0.1:9/x"},"minSeverity":"Warning","retry":{"maxAttempts":1,"backoffSeconds":1}}"#;
     let mut cases = vec![
