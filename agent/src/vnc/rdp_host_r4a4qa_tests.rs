@@ -269,11 +269,11 @@ fn qa_f12_the_settlement_over_every_combination_keeps_its_promises() {
                                     let owned_now = w1_fails && may_be_on;
                                     if owned_now {
                                         assert!(flipped, "{label}");
-                                    } else if !stale {
+                                    } else {
+                                        // nothing is owned now, so no flip stays on record: not even
+                                        // an older one (F14, fixed in VEZHA-26 E-VIEW)
                                         assert!(!flipped, "{label}");
                                     }
-                                    // (with an older flip on record and nothing owned now,
-                                    // `flipped` may stay set: F14, the #[ignore]d reproduction)
 
                                     if owned_now {
                                         owned_runs += 1;
@@ -518,8 +518,9 @@ fn qa_f12_the_lying_read_owns_nothing_and_that_is_all_that_can_be_said() {
 }
 
 #[test]
-#[ignore = "QA F14: a settled failed enable leaves a flip that was already on record, so a waiting retry later writes 1 over an administrator's 0"]
-fn qa_f14_repro_a_settled_failed_enable_does_not_clear_an_older_flip() {
+fn qa_f14_a_settled_failed_enable_clears_an_older_flip() {
+    // (the reproduction of QA F14, an #[ignore]d test until VEZHA-26 E-VIEW put `st.flipped = false`
+    // into the settlement)
     // The flip is on record from a restore that failed (killed after the registry took the 1: the
     // setting reads refused) and its retry thread is waiting for its next turn. The next login
     // flips, the enable fails, the write of 1 works: nothing is owned and the marker goes, but
@@ -552,6 +553,36 @@ fn qa_f14_repro_a_settled_failed_enable_does_not_clear_an_older_flip() {
         Some(0),
         "the retry switched off a setting an administrator enabled"
     );
+    assert_eq!(world.writes().len(), writes_before);
+}
+
+#[test]
+fn qa_f14_the_other_settlement_that_owns_nothing_clears_an_older_flip_too() {
+    // VEZHA-26 E-VIEW: the same older flip, but the write of 1 FAILS and the read after it says
+    // the setting is refused (the enable did not land): that arm owns nothing as well, so it clears
+    // the flip as the `Ok` arm does. Without it the waiting retry still writes 1 over an
+    // administrator's 0 later.
+    let marks = Marks::new(false);
+    let mut w = World::new(Some(1), marks.clone());
+    w.write1_fails = AtomicBool::new(true);
+    let world = Arc::new(w);
+    let manual = Arc::new(Manual::default());
+    let state = Arc::new(HostState::with_store(marks.clone()).with_retry(manual.clone()));
+    {
+        let ops: Arc<dyn HostOps> = world.clone();
+        let mut st = state.counts.lock().unwrap();
+        st.flipped = true;
+        start_retry(&ops, &state, &mut st);
+    }
+    marks.save(Marker::ORIGINALLY_DENIED).unwrap();
+    fail_acquire(&world, &state);
+    assert_eq!(state.snapshot(), (0, false), "nothing is owned, no flip on record");
+    assert!(!marks.present());
+    *world.deny.lock().unwrap() = Some(0); // the administrator
+    world.write1_fails.store(false, Ordering::SeqCst);
+    let writes_before = world.writes().len();
+    manual.fire();
+    assert_eq!(world.deny(), Some(0), "the retry switched off an administrator's setting");
     assert_eq!(world.writes().len(), writes_before);
 }
 
