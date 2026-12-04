@@ -18,7 +18,7 @@
 # The agent is the build.sh agent-windows binary: no `enigo` feature, so it cannot inject input
 # (mouse/keyboard) into this desktop. prevent_sleep and rdp_auto_enable are written as false.
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('start', 'status', 'stop')][string]$Action,
+  [Parameter(Mandatory = $true)][ValidateSet('start', 'run', 'status', 'stop')][string]$Action,
   [Parameter(Mandatory = $true)][string]$StateDir,
   [string]$Root = (Join-Path $env:TEMP 'e2e-win-agent'),
   [string]$EnrollEndpoint = 'http://127.0.0.1:15101',
@@ -87,6 +87,19 @@ switch ($Action) {
     $proc.Id | Set-Content $pidFile
     Write-Host "agent started: pid $($proc.Id), log $log, error log $errLog, directory $cfgDir"
     Write-Host 'real agent files after:'; Show-RealAgentFiles
+  }
+  'run' {
+    # start the already enrolled agent again (after a `stop`, or to test an offline / recover cycle): no join, no code
+    Test-NotElevated
+    $cfg = Join-Path $cfgDir 'agent.toml'
+    if (-not (Test-Path (Join-Path $cfgDir 'client.crt'))) { throw "not enrolled yet: use -Action start" }
+    $env:ProgramData = $pd
+    $env:TEMP = $tmp
+    $env:TMP = $tmp
+    $proc = Start-Process -FilePath $exe -ArgumentList @('run', '--config', $cfg) -WorkingDirectory $Root `
+      -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru -WindowStyle Hidden
+    $proc.Id | Set-Content $pidFile
+    Write-Host "agent started again: pid $($proc.Id)"
   }
   'status' {
     if (Test-Path $pidFile) {
