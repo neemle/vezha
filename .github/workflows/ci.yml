@@ -28,10 +28,11 @@ jobs:
     name: Backend tests (unit + integration)
     runs-on: ubuntu-latest
     # The scripts bound each test tier themselves (VEZHA_CI_PLAIN_TIMEOUT / VEZHA_CI_DB_TIMEOUT,
-    # 20 min for the plain tier, 65 min for the database tier (2071 tests: 2078 s on the first full
-    # hosted run, and the old 40 min bound timed out on the second), each with a clear message); the
-    # step limits below sit just above those bounds and the job limit above all of them.
-    timeout-minutes: 110
+    # 20 min for the plain tier, 90 min for the database tier (2071 tests: 2078 s on the first full
+    # hosted run, and the old 40 min bound timed out on the second; 2199 tests: 1975 s on the hosted
+    # run of 542cb7c5), each with a clear message); the step limits below sit just above those bounds
+    # and the job limit above all of them.
+    timeout-minutes: 130
     env:
       # One place for the disposable Postgres: start-postgres.sh publishes PG_PORT on 127.0.0.1
       # and names the container PG_CONTAINER (unique per run and attempt); the wait, the test
@@ -81,7 +82,7 @@ jobs:
         run: bash scripts/ci/wait-for-tcp.sh 127.0.0.1 "$PG_PORT" 60 --postgres
 
       - name: Integration tests (database tier)
-        timeout-minutes: 70
+        timeout-minutes: 95
         env:
           VEZHA_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ env.PG_PORT }}/postgres
         run: bash scripts/ci/backend-tests.sh db
