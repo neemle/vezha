@@ -61473,3 +61473,12 @@ Plants beyond the dev's 18 (one-line mutants applied to the committed files, the
 * Containers: the 44 throw-away `qecont-*` containers (40 + `qecont-ref`, `qecont-paused`, `qecont-stopped`, `qecont-cache`) were stopped and removed by name, no `-f`; the workers `qecont-w` and `qecont-w2` were removed by name at the end. No other session's container, volume or network was touched; `docker stats` was read before the starts (the host held 9 to 20 other containers, none above 12 GiB limit of mine).
 * Target directories `tgt`, `tgt-probe`, `tgt-win`, `tgt-clippy`, `tgt-arch`, `tgt-light` of the volume `r8int11-v` were cleaned with `cargo clean --target-dir` and listed empty. **No new volume was made.** In `r8int11-v` remain (hook-blocked: no recursive delete; only `docker volume rm` takes them): `/qecont` (the trees `t`, `w`, `base`, `pr`, `fin`, `win`, `f1`, `g`, tars, logs, scripts: about 1 GB), and the volume `r8int10-cargo` was used offline. **Hook-blocked leftovers: `/qecont` in `r8int11-v`.**
 * Temporary files in the session scratchpad (`qecont\`): tars of the trees, the Windows test executables (175 MB each), scripts, logs.
+
+## VEZHA-208 E-CONT-2
+
+Branch `run8-agent-econt2`, cut from `run8-agent-econt-qa` (QA tip `456b8bf8`, on `e13957f1`; E-CONT is not in local main yet, it merges in batch 10). Nothing is pushed, nothing is triggered on the remote, no tracker ticket was made. The slice is the follow-up decided in the comment "E-CONT QA+TL" of VEZHA-208: QA findings F1 (strikes in the order of the stats calls), F3 (cap on the answers of the engine), F4 (paused and restarting containers are docker groups again) and the interim for `stats_pending` (the Containers page draws a dash). This section is written in steps (progress notes first, the numbers at the end).
+
+### Progress notes
+
+* Worker `econt2-w` (image `vezha165-live:1`, `--cpus 4 --memory 12g --network none`, the cargo volume `r8int10-cargo` mounted at `/ch` for offline builds, the tree in the container's own layer under `/w`: no new volume), throw-away containers will be named `econt2-*`.
+* F1, F3, F4 and the frontend change are written; the tests are written; the first test run and the commits follow below.
