@@ -386,6 +386,25 @@ async fn the_first_answer_is_zero_cpu_and_the_second_is_the_real_value() {
     assert!((info(&second, "c00").cpu_pct - 100.0).abs() < 1e-6);
 }
 
+/// The figures of one answer in the units of the wire: memory is the usage minus the page cache of cgroup v1
+/// (`stats.cache`) in MiB, the limit in MiB, the block I/O in KiB, whatever the case of `op` (plants S21, S22).
+#[tokio::test(start_paused = true)]
+async fn memory_limit_and_block_io_are_in_the_units_of_the_wire() {
+    let engine = Engine6::with(running(1));
+    let mut stats = one_shot(0, 0, 100);
+    stats["memory_stats"]["stats"]["cache"] = json!(40 * MIB);
+    stats["memory_stats"]["limit"] = json!(256 * MIB);
+    stats["blkio_stats"]["io_service_bytes_recursive"] = json!([
+        {"op": "Read", "value": 10240}, {"op": "write", "value": 20480}, {"op": "Total", "value": 30720}
+    ]);
+    engine.reply_all(Reply::After(10, stats));
+    let published = cycle(&mut standard(), &engine).await;
+    let c = info(&published, "c00");
+    assert_eq!(c.memory_mib, 60.0);
+    assert_eq!(c.memory_limit_mib, 256.0);
+    assert_eq!((c.read_kib_s, c.write_kib_s), (10.0, 20.0));
+}
+
 /// A container that was busy and goes idle reads 0 %, not the old busy value: a delta of zero used time is a
 /// real answer (plant S05: `used > 0.0` read it as "no delta" and carried the busy value for good).
 #[tokio::test(start_paused = true)]
