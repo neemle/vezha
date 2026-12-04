@@ -501,7 +501,11 @@ impl<'e> Round<'e> {
 
 async fn probe<E: Engine + Sync>(engine: &E, id: String, limit: Duration) -> (String, Probe) {
     let outcome = match timeout(limit, engine.stats(&id)).await {
-        Ok(Ok(value)) => Probe::Stats(value),
+        Ok(Ok(value)) if is_stats(&value) => Probe::Stats(value),
+        Ok(Ok(_)) => {
+            tracing::debug!("Container stats answer is not a stats object");
+            Probe::Failed
+        }
         Ok(Err(e)) => {
             tracing::debug!("Container stats unavailable: {e}");
             Probe::Failed
@@ -509,6 +513,22 @@ async fn probe<E: Engine + Sync>(engine: &E, id: String, limit: Duration) -> (St
         Err(_) => Probe::TimedOut,
     };
     (id, outcome)
+}
+
+/// Whether an answer is a stats object. A status 200 with `{}`, `null` or a bare error message is not one: read
+/// as stats it would replace the last good values with zeros and count as fresh. (A container that stopped
+/// between the list and the call does answer with a stats object, all zeros: that is stats.)
+fn is_stats(answer: &Value) -> bool {
+    answer["cpu_stats"].is_object() || answer["memory_stats"].is_object()
+}
+
+/// A number of an answer as it goes on the wire: the backend drops a container whole for one that is not
+/// finite, and a negative figure (a page cache read a moment after the usage) has no meaning.
+fn sane(value: f64) -> f64 {
+    match value.is_finite() {
+        true => value.max(0.0),
+        false => 0.0,
+    }
 }
 
 fn cpu_counters(cpu: &Value) -> Option<CpuCounters> {
@@ -548,11 +568,11 @@ fn stats_from(stats: &Value, cpu_pct: f64) -> ContainerStats {
         .unwrap_or(0.0);
     let (read_kib, write_kib) = compute_blkio(stats);
     ContainerStats {
-        cpu_pct,
-        mem_mib,
-        mem_limit_mib: memory["limit"].as_f64().map_or(0.0, |limit| limit / MIB),
-        read_kib,
-        write_kib,
+        cpu_pct: sane(cpu_pct),
+        mem_mib: sane(mem_mib),
+        mem_limit_mib: sane(memory["limit"].as_f64().map_or(0.0, |limit| limit / MIB)),
+        read_kib: sane(read_kib),
+        write_kib: sane(write_kib),
     }
 }
 

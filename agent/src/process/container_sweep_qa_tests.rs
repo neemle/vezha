@@ -107,14 +107,7 @@ fn info<'a>(published: &'a Published, id: &str) -> &'a ContainerInfo {
 /// An answer the engine gives with status 200 that is not a stats answer at all must not count as stats: it
 /// would replace the last good values with zeros and say "fresh".
 #[tokio::test(start_paused = true)]
-#[ignore = "F2: red until the fix commit"]
 async fn a_200_answer_that_is_not_stats_does_not_replace_the_last_good_values() {
-    let engine = Engine6::with(running(1));
-    let mut sweep = standard();
-    engine.reply_all(Reply::After(10, one_shot(0, 0, 200)));
-    let good = cycle(&mut sweep, &engine).await;
-    assert_eq!(info(&good, "c00").memory_mib, 200.0);
-
     for junk in [
         json!({}),
         json!(null),
@@ -123,6 +116,12 @@ async fn a_200_answer_that_is_not_stats_does_not_replace_the_last_good_values() 
         json!(42),
         json!({"message": "No such container: c00"}),
     ] {
+        // a fresh sweep for each: the carry of a good answer ends after five cycles
+        let engine = Engine6::with(running(1));
+        let mut sweep = standard();
+        engine.reply_all(Reply::After(10, one_shot(0, 0, 200)));
+        let good = cycle(&mut sweep, &engine).await;
+        assert_eq!(info(&good, "c00").memory_mib, 200.0);
         engine.reply_all(Reply::After(10, junk.clone()));
         let next = cycle(&mut sweep, &engine).await;
         assert_eq!(
@@ -139,7 +138,6 @@ async fn a_200_answer_that_is_not_stats_does_not_replace_the_last_good_values() 
 /// container with a non-finite number WHOLE (`telemetry_ingest::filter_lists`), so one inf would remove the
 /// container from the page, identity and all.
 #[tokio::test(start_paused = true)]
-#[ignore = "F2: red until the fix commit"]
 async fn numbers_that_overflow_or_go_negative_do_not_reach_the_wire() {
     let engine = Engine6::with(running(1));
     let mut sweep = standard();
