@@ -641,26 +641,19 @@ jobs:
   #
   # The Windows runner above only BUILDS the agent; every #[cfg(windows)] line (the RDP bridge
   # entry point, the registry/service calls of vnc/rdp_host.rs, the Windows service) was never
-  # executed in CI. This job runs the Windows-relevant SETS of the agent tests on windows-latest:
-  # an explicit allow-list of module paths (ci/windows-test-sets.txt), one `cargo test` per set, a floor
-  # per set (`agent-windows-<set>` in ci/baselines/test-floor.txt), all through ONE script
-  # (scripts/ci/windows-agent-tests.sh). It is never the whole agent suite: a Windows runner is a real
-  # Windows host, and an RDP test that reached its Remote Desktop settings would change the runner.
-  # There is no `cargo test` line in this file on purpose: a bare one would run everything.
+  # executed in CI. This job runs `cargo test` for the agent on windows-latest.
   #
-  # NOT YET PROVEN GREEN ON GITHUB: the sets were measured natively on a Windows 11 machine (a GNU cross-build
-  # of the same tests, not the MSVC build of this job), never on a hosted runner, so the job is
+  # NOT YET PROVEN GREEN: it could not be run where it was written (no Windows machine), so it is
   # skipped on pull requests (`!= pull_request`) and cannot block one. It runs on pushes to branches
   # (so it runs on the branch and on main after the merge). Remove the `if:` once it has been green
-  # on GitHub (rust-backend/TESTING.md, "VEZHA-26 R1 (Windows job coverage)"). Default features, NOT
-  # `--features enigo`: the enigo build would let a test that reaches the input layer move the runner's
-  # real mouse. Windows runners count 2x against the quota: the job is about 15 minutes with a warm
-  # cache, 35 cold (an estimate, ci/README.md); the sets themselves are 4 to 8 of those.
+  # on GitHub (rust-backend/TESTING.md, "VEZHA-26 R1"). Default features, NOT `--features enigo`:
+  # the enigo build would let a test that reaches the input layer move the runner's real mouse.
+  # Windows runners count 2x against the quota.
   test-agent-windows:
     name: Agent tests (Windows)
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
-    timeout-minutes: 55
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0 (v4), 2026-07-16
         with:
@@ -690,18 +683,24 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # The step is only green when, in every set of ci/windows-test-sets.txt, tests really ran (a `test result:`
-      # line, a passing test for every entry of the allow-list, at least the floor), none failed and NONE OUTSIDE
-      # the allow-list ran (the VEZHA-54 failure class was a green job that ran nothing; this job's own failure class is
-      # one that runs too much). The first run on windows-latest (23:10 on 2026-11-25) ran all 342 agent tests and found
-      # three that assumed Unix, among them vnc::idle_tests::*, which hung for 35 minutes: the sets exist because of it. The
-      # script bounds every set with `timeout`, builds the unit tests of the agent binary only (no integration-test
-      # executables) and compiles them in its first set (VEZHA_CI_WINDOWS_BUILD_TIMEOUT, 1800 s; a set 900 s); the
-      # script and its self-test (scripts/ci/test-agent-tests.sh, run by lint-rust) hold the rest.
+      # The step is only green when tests really ran and the Windows-only code was among them:
+      # a `test result:` line, no failure, and at least one test of each RDP module (the VEZHA-54
+      # failure class was a green job that ran nothing).
       - name: Agent tests (Windows)
-        timeout-minutes: 45
+        timeout-minutes: 35
         shell: bash
-        run: bash scripts/ci/windows-agent-tests.sh
+        working-directory: agent
+        run: |
+          set -euo pipefail
+          # Only the RDP modules (`vnc::rdp::` and `vnc::rdp_host::`, the filter `vnc::rdp` matches both): the first
+          # run on windows-latest (23:10 on 2026-11-25) ran all 342 agent tests and found three that assume Unix
+          # (clock::tests::system_times_become_instants_before_and_after_the_epoch, a source-path tripwire in
+          # upgrade::tests::qa8 and vnc::idle_tests::* which hang for 35 minutes); those are Linux/macOS-only
+          # until each is fixed on a Windows host (VEZHA-26 follow-up), the RDP tests are what this job is for.
+          cargo test --locked vnc::rdp 2>&1 | tee "$RUNNER_TEMP/agent-tests-windows.log"
+          # the checks (a result line, no failure, both RDP modules, the passed-count floor) live in a script
+          # with a self-test (scripts/ci/test-agent-tests.sh, run by lint-rust); run from the repo root
+          bash ../scripts/ci/windows-agent-tests-check.sh "$RUNNER_TEMP/agent-tests-windows.log"
 
   # ── Security audits ─────────────────────────────────────────────────
   #

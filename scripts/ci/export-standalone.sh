@@ -24,9 +24,8 @@
 #   1. export.sh --no-identities --allow-unfilled-denylist TREE   (export + overlay + the secret/identity scan + the
 #      workflow validator; the owner WARN findings do not fail, FAIL findings do)
 #   2. structure of the tree: no .git, agent/Cargo.lock + agent/build.rs + every .proto build.rs names are there,
-#      ci/baselines/test-floor.txt carries ONLY `agent N` and `agent-windows-<set> N` lines (VEZHA-26 R1: one per set of
-#      ci/windows-test-sets.txt) and they equal the private ones, a line only one copy has included (a drift of the two copies
-#      fails), and (VEZHA-59 QA Q2/Q4) the exported FILE LIST equals the golden
+#      ci/baselines/test-floor.txt carries ONLY `agent N` and `agent-windows-rdp N` lines and they equal the
+#      private ones (a drift of the two copies fails), and (VEZHA-59 QA Q2/Q4) the exported FILE LIST equals the golden
 #      list ci/public-export/expected-files.txt: a file the allow-list or the overlay starts to publish, and a file that
 #      disappears (also one that neither the build nor a test reads: clippy.toml, deny.toml, the Dockerfiles ...), turns
 #      this red until the golden list is edited in the same commit: that edit is the review point of the publication.
@@ -151,11 +150,9 @@ done
 
 # the exported floor file: agent lines only, the same numbers as the private file
 floor_of() { awk -v tier="$2" '$1 == tier { n++; v = $2 } END { if (n == 1 && v ~ /^[0-9]+$/) { print v; exit 0 } exit 1 }' "$1"; }
-leak=$(awk '!/^[[:space:]]*(#.*)?$/ && $1 != "agent" && $1 !~ /^agent-windows-[a-z0-9]+(-[a-z0-9]+)*$/ { print $1 }' "$tree/ci/baselines/test-floor.txt" | sort -u | tr '\n' ' ')
+leak=$(awk '!/^[[:space:]]*(#.*)?$/ && $1 != "agent" && $1 != "agent-windows-rdp" { print $1 }' "$tree/ci/baselines/test-floor.txt" | sort -u | tr '\n' ' ')
 [ -z "$leak" ] || fail "the exported ci/baselines/test-floor.txt carries lines of other tiers (${leak}): the backend floors must not leave the private repository (overlay: ci/public-export/repo-files/test-floor.txt)"
-# the tiers to compare: `agent` and every `agent-windows-<set>` line of EITHER copy (a set that only one copy has is a drift too)
-tiers="agent $(awk '$1 ~ /^agent-windows-/ { print $1 }' "$tree/ci/baselines/test-floor.txt" "$private_floor" | sort -u | tr '\n' ' ')"
-for tier in $tiers; do
+for tier in agent agent-windows-rdp; do
   pub=$(floor_of "$tree/ci/baselines/test-floor.txt" "$tier") || fail "the exported floor file has no single '${tier} <number>' line"
   priv=$(floor_of "$private_floor" "$tier") || fail "the private floor file has no single '${tier} <number>' line"
   [ "$pub" = "$priv" ] || fail "floor drift: '${tier}' is ${pub} in ci/public-export/repo-files/test-floor.txt (exported) but ${priv} in ci/baselines/test-floor.txt: set both in the same commit"

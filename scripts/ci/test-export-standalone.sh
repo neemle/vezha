@@ -80,14 +80,6 @@ sed -E 's/^agent-windows-rdp ([0-9]+)$/agent-windows-rdp 1\1/' "$floor" >"$tmp/f
 run --private-floor "$tmp/floor-drift2.txt"
 check "PLANTED a private agent-windows-rdp floor that differs from the exported one" 1 "floor drift: 'agent-windows-rdp'"
 
-# VEZHA-26 R1 (run8-ci-r1): one agent-windows-<set> line per set, all of them compared
-sed -E 's/^agent-windows-files ([0-9]+)$/agent-windows-files 1\1/' "$floor" >"$tmp/floor-drift3.txt"
-run --private-floor "$tmp/floor-drift3.txt"
-check "PLANTED a private agent-windows-files floor that differs from the exported one" 1 "floor drift: 'agent-windows-files'"
-{ cat "$floor"; echo "agent-windows-newset 5"; } >"$tmp/floor-extra.txt"
-run --private-floor "$tmp/floor-extra.txt"
-check "PLANTED a set floor line that only the private copy has" 1 "the exported floor file has no single 'agent-windows-newset <number>' line"
-
 # the golden file list (QA Q2/Q4): the exported file set is the reviewed one, nothing more, nothing less
 golden="$root/ci/public-export/expected-files.txt"
 { cat "$allow"; echo 'tools/arch-check/Cargo.toml'; } >"$tmp/allow-extra.txt"
