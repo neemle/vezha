@@ -289,6 +289,7 @@ agent/src/vnc/rdp_host_r4a2qa_tests.rs
 agent/src/vnc/rdp_host_r4a3_tests.rs
 agent/src/vnc/rdp_host_r4a3qa_tests.rs
 agent/src/vnc/rdp_host_r4a4_tests.rs
+agent/src/vnc/rdp_host_r4a4qa_tests.rs
 agent/src/vnc/rdp_host_r4aqa_tests.rs
 agent/src/vnc/rdp_hygiene_tests.rs
 agent/src/vnc/rdp_qa_tests.rs
@@ -296,6 +297,7 @@ agent/src/vnc/rdp_r4a2_tests.rs
 agent/src/vnc/rdp_r4a3_tests.rs
 agent/src/vnc/rdp_r4a3qa_tests.rs
 agent/src/vnc/rdp_r4a4_tests.rs
+agent/src/vnc/rdp_r4a4qa_tests.rs
 agent/src/vnc/rdp_r4aqa_tests.rs
 agent/src/vnc/secret.rs
 agent/src/vnc/secret_tests.rs
