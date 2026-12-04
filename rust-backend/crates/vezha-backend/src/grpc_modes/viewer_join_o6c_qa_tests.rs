@@ -443,7 +443,11 @@ async fn three_hundred_clients_and_a_lock_holder_leave_no_viewer_and_a_quiet_hub
         hub.push_collection_config(server).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         reader.abort();
-        let last = last.lock().unwrap().clone().expect("the agent was told something");
+        let last = last
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the agent was told something");
         assert_eq!(
             on_demand(&last),
             Vec::<i32>::new(),
@@ -543,7 +547,10 @@ async fn an_armed_guard_at_the_extremes_never_wraps() {
     let hub = AgentHub::new();
     let server = Uuid::new_v4();
     let counts = Arc::new(ViewerCounts::new());
-    hub.viewer_counts.write().await.insert(server, counts.clone());
+    hub.viewer_counts
+        .write()
+        .await
+        .insert(server, counts.clone());
     counts.services.store(u32::MAX, Ordering::Relaxed);
     drop(ViewerJoinGuard::arm(&hub, &counts, server, "services"));
     assert_eq!(counts.services.load(Ordering::Relaxed), u32::MAX - 1);
