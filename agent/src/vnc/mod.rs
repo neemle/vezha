@@ -654,3 +654,7 @@ mod heartbeat_r4a3_tests;
 // VEZHA-26 E-VIEW: the capability hello, for both capture modes.
 #[cfg(test)]
 mod hello_tests;
+
+// VEZHA-26 E-VIEW QA: the hello under a backed-up uplink, a flood, races and near-probes.
+#[cfg(test)]
+mod hello_qa_tests;
