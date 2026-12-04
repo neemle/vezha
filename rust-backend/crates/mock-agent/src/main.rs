@@ -115,6 +115,11 @@ struct Cli {
     /// With `--rdp-interactive`: the capture frames are black (a locked console).
     #[arg(long)]
     rdp_black: bool,
+    /// With `--rdp-interactive`: an agent from before VEZHA-26 E-VIEW-2 (QA F3): once a sign-in has
+    /// stopped the capture loop it never comes back, however the bridge ended. The default plays
+    /// the current agent, whose capture loop restarts when the bridge ends.
+    #[arg(long)]
+    rdp_no_resume: bool,
     /// With `--rdp-sim`: append what the viewer sent to this file, one JSON object per line.
     #[arg(long)]
     rdp_log: Option<std::path::PathBuf>,
@@ -131,6 +136,7 @@ impl Cli {
             interactive: self.rdp_interactive,
             no_hello: self.rdp_no_hello,
             black: self.rdp_black,
+            no_resume: self.rdp_no_resume,
         }
     }
 

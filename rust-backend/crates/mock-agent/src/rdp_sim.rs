@@ -51,6 +51,9 @@ pub struct SimOptions {
     pub no_hello: bool,
     /// The capture frames are black (a locked console).
     pub black: bool,
+    /// An agent from before VEZHA-26 E-VIEW-2: the capture loop a sign-in stopped never comes
+    /// back when the bridge ends (QA F3).
+    pub no_resume: bool,
 }
 
 pub struct Sim {
@@ -198,6 +201,7 @@ impl Sim {
             .with_interactive(self.opts.interactive)
             .with_hello(!self.opts.no_hello)
             .with_black(self.opts.black)
+            .with_resume(!self.opts.no_resume)
             .with_fps(fps);
         let mut tick = tokio::time::interval(SESSION_TICK);
         let mut legacy_tick = tokio::time::interval(LEGACY_FRAME_EVERY);
