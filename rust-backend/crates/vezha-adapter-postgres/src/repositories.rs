@@ -94,53 +94,69 @@ impl PgNotificationRepositories {
     }
 }
 
-/// Every repository of the crate, on two pools.
+/// Every repository of the crate, on three pools (VEZHA-35 PG2c-4: the account standing has a small pool of its own, F-4 of the PG2c-3 QA).
 #[derive(Clone)]
 pub struct PgRepositories {
     /// The process favourites, on the favourites pool.
     pub favorites: PgProcessFavorites,
     /// The clusters, on the directory pool.
     pub clusters: PgClusterDirectory,
-    /// The facts the access rules of the routes read: the owner and its standing, the member rows, the legacy grants. On the
-    /// directory pool, with the clusters.
+    /// The facts the access rules of the routes read: the owner and its standing, the member rows, the legacy grants, on the
+    /// directory pool, with the clusters; the ACCOUNT standing (`account_standing`) on the account pool.
     pub access: PgClusterAccess,
     directory_pool: PgPool,
     favorites_pool: PgPool,
+    account_pool: PgPool,
 }
 
 impl PgRepositories {
-    /// The repositories over the two pools: the clusters and the access reads over a clone of `directory_pool`, the favourites over a
-    /// clone of `favorites_pool`. Two pools that are one (the same [`PgPool`] twice) would be the layout of PG2a, which the tests of
-    /// this crate and of the backend refuse.
-    pub fn new(directory_pool: PgPool, favorites_pool: PgPool) -> Self {
+    /// The repositories over the three pools: the clusters and the access reads over a clone of `directory_pool`, the account standing
+    /// over `account_pool` (a small pool of its own: the sign-in family and every authenticated request read the account FIRST, and the
+    /// read touches `app_users` alone, so a lock on the member rows that fills the directory pool with waiting gate reads must not be
+    /// able to turn it away; its connect and its hold-off after a failed connect are its own, the pool's), the favourites over a clone of
+    /// `favorites_pool`. Pools that are one (the same [`PgPool`] twice) would be the layout of PG2a, which the tests of this crate and of
+    /// the backend refuse.
+    pub fn new(directory_pool: PgPool, favorites_pool: PgPool, account_pool: PgPool) -> Self {
         Self {
             favorites: PgProcessFavorites::new(favorites_pool.clone()),
             clusters: PgClusterDirectory::new(directory_pool.clone()),
-            access: PgClusterAccess::new(directory_pool.clone()),
+            access: PgClusterAccess::new(directory_pool.clone())
+                .with_account_pool(account_pool.clone()),
             directory_pool,
             favorites_pool,
+            account_pool,
         }
     }
 
-    /// The repositories on two NEW pools built from `directory` and `favorites`, each with its first connection open: the start of a
-    /// process that cannot reach its database through them fails, with the reason.
-    pub async fn connect(directory: &PgConfig, favorites: &PgConfig) -> Result<Self, RepoError> {
+    /// The repositories on three NEW pools built from `directory`, `favorites` and `account`, each with its first connection open: the
+    /// start of a process that cannot reach its database through them fails, with the reason.
+    pub async fn connect(
+        directory: &PgConfig,
+        favorites: &PgConfig,
+        account: &PgConfig,
+    ) -> Result<Self, RepoError> {
         Ok(Self::new(
             PgPool::connect(directory).await?,
             PgPool::connect(favorites).await?,
+            PgPool::connect(account).await?,
         ))
     }
 
-    /// The repositories on two new pools WITHOUT dialling: the first call of a repository connects, and each pool grows on demand up
+    /// The repositories on three new pools WITHOUT dialling: the first call of a repository connects, and each pool grows on demand up
     /// to its configuration's size, for the repositories on it together.
-    pub fn lazy(directory: &PgConfig, favorites: &PgConfig) -> Result<Self, RepoError> {
+    pub fn lazy(
+        directory: &PgConfig,
+        favorites: &PgConfig,
+        account: &PgConfig,
+    ) -> Result<Self, RepoError> {
         Ok(Self::new(
             PgPool::build(directory)?,
             PgPool::build(favorites)?,
+            PgPool::build(account)?,
         ))
     }
 
-    /// The pool of the cluster directory and the access port.
+    /// The pool of the cluster directory and the access port's gate reads.
     pub fn pool(&self) -> &PgPool {
         &self.directory_pool
     }
@@ -148,5 +164,10 @@ impl PgRepositories {
     /// The pool of the favourites.
     pub fn favorites_pool(&self) -> &PgPool {
         &self.favorites_pool
+    }
+
+    /// The pool of the account standing.
+    pub fn account_pool(&self) -> &PgPool {
+        &self.account_pool
     }
 }

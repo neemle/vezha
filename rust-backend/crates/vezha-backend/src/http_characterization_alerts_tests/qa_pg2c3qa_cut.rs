@@ -315,7 +315,7 @@ async fn qa_pg2c3qa_a_tick_under_killed_sessions_is_never_a_wrong_answered_verdi
                 if let Ok(n) = probe
                     .execute(
                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() \
-                         AND application_name = 'pg2c1b-dir' AND pid <> pg_backend_pid() AND random() < 0.3",
+                         AND application_name IN ('pg2c1b-dir', 'pg2c1b-acct') AND pid <> pg_backend_pid() AND random() < 0.3",
                         &[],
                     )
                     .await

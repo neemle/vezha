@@ -297,12 +297,30 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
 /// and this is its ceiling FOR THE REPOSITORIES ON IT TOGETHER; the adapter has no idle timeout: once calls have opened them, up to this
 /// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
 /// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
-/// business-api replica holds at most 10 (in-tree) + 8 + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) = **22** connections.
+/// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) =
+/// **22** connections.
 ///
-/// **Eight, not four (PG2c-1 QA F-1, measured in `## VEZHA-35 PG2c-1b`)**: every gate of the platform reads on this pool, up to four
+/// **Six, with two of the eight for the account (PG2c-4, the F-4 of the PG2c-3 QA)**: the account standing has a pool of its own
+/// ([`ACCOUNT_POOL_MAX_SIZE`]) carved out of the eight the directory pool had since PG2c-1b (the accounting of 22 per replica is
+/// unchanged), so that a lock on the member rows, which fills this pool with gate reads that wait for it, cannot turn away the sign-in.
+/// Eight, not four (PG2c-1 QA F-1, measured in `## VEZHA-35 PG2c-1b`): every gate of the platform reads on this pool, up to four
 /// checkouts one after the other (the server's cluster, the owner, the member row, the grant: never two held at once, so a pool of ONE
-/// serves every gate), and a crowd of 2000 gate calls at once on a host under load refused 40 to 200 of every 500 at a pool of four.
-pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 8;
+/// serves every gate), and a crowd of 2000 gate calls at once on a host under load refused 40 to 200 of every 500 at a pool of four;
+/// the size does not decide under CPU saturation, the acquire bound does (PG2c-1b), and the six are measured in `## VEZHA-35 PG2c-4`.
+pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 6;
+
+/// The most connections the ACCOUNT pool may open (VEZHA-35 PG2c-4, F-4 of the PG2c-3 QA): the pool of the account standing alone
+/// (`ClusterAccess::account_standing`: the first read of every authenticated request, of the sign-in family and of the session
+/// watchdog's tick). One statement by the primary key of `app_users`, which never waits for the lock a gate read waits for (the member
+/// rows), on connections no gate read can hold. Two: the read lasts a millisecond, and the QA measured 120 of 120 sign-ins answered
+/// beside a lock held on the member rows with a pool of exactly this size (99 of 120 without it, 84 in PG2c-3's own measurement).
+pub(crate) const ACCOUNT_POOL_MAX_SIZE: usize = 2;
+
+/// The hold-off of the ACCOUNT pool after a failed connect (VEZHA-35 PG2c-4): the pool's own, 1 s (the other repositories' pools hold
+/// off 3 s, `DEFAULT_RECONNECT_BACKOFF`). The pool has two connections and its attempts are single-flight, so a database that is down
+/// is asked once a second per replica, not once per sign-in; and a connect that failed on a starved host (the QA's measurement: one slow
+/// connect of a lazy pool arms the window for everybody) turns away the sign-ins of one second, not three.
+pub(crate) const ACCOUNT_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a call of the DIRECTORY pool waits for a free connection (and the connect that may follow) before the pool refuses it as
 /// `Unavailable`, a 503 to retry. **3 s** (VEZHA-35 PG2c-3, the F-5 of the PG2c-2 QA; it was 2 s since PG2c-1b, PG2c-1 QA F-1: the in-tree
@@ -343,6 +361,33 @@ pub(crate) fn repository_pool_config(
     business_pool_size: usize,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
     repository_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
+}
+
+/// The configuration of the ACCOUNT pool (VEZHA-35 PG2c-4): the directory pool's string and bounds (a lock bound, the acquire bound), at
+/// most [`ACCOUNT_POOL_MAX_SIZE`] connections (and at most the in-tree pool's size), and its own hold-off ([`ACCOUNT_RECONNECT_BACKOFF`]).
+pub(crate) fn account_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    account_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
+}
+
+/// [`account_pool_config`] with the statement bound given (the seam of the tests).
+pub(crate) fn account_pool_config_with(
+    connection: &str,
+    business_pool_size: usize,
+    statement_timeout: std::time::Duration,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    let mut config = pool_config_with(
+        connection,
+        business_pool_size.min(ACCOUNT_POOL_MAX_SIZE),
+        statement_timeout,
+        Some(DIRECTORY_LOCK_TIMEOUT),
+        "account",
+    )?;
+    config.acquire_timeout = DIRECTORY_ACQUIRE_TIMEOUT;
+    config.reconnect_backoff = ACCOUNT_RECONNECT_BACKOFF;
+    Ok(config)
 }
 
 /// The configuration of the FAVOURITES pool: the same string and bounds as [`repository_pool_config`], at most
@@ -484,6 +529,7 @@ pub(crate) fn open_pg_adapters(connection: &str, business_pool_size: usize) -> R
     open_pg_adapters_on(
         repository_pool_config(connection, business_pool_size)?,
         favorites_pool_config(connection, business_pool_size)?,
+        account_pool_config(connection, business_pool_size)?,
         notification_pool_config(connection, business_pool_size)?,
     )
 }
@@ -498,6 +544,7 @@ pub(crate) fn open_pg_adapters_with(
     open_pg_adapters_on(
         repository_pool_config_with(connection, business_pool_size, statement_timeout)?,
         favorites_pool_config_with(connection, business_pool_size, statement_timeout)?,
+        account_pool_config_with(connection, business_pool_size, statement_timeout)?,
         notification_pool_config_with(connection, business_pool_size, statement_timeout)?,
     )
 }
@@ -513,6 +560,7 @@ pub(crate) fn open_pg_adapters_for_each_pool(
     open_pg_adapters_on(
         repository_pool_config(directory_connection, business_pool_size)?,
         favorites_pool_config(favorites_connection, business_pool_size)?,
+        account_pool_config(directory_connection, business_pool_size)?,
         notification_pool_config(directory_connection, business_pool_size)?,
     )
 }
@@ -520,9 +568,10 @@ pub(crate) fn open_pg_adapters_for_each_pool(
 fn open_pg_adapters_on(
     directory: vezha_adapter_postgres::PgConfig,
     favorites: vezha_adapter_postgres::PgConfig,
+    account: vezha_adapter_postgres::PgConfig,
     notification: vezha_adapter_postgres::PgConfig,
 ) -> Result<PgPorts> {
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
+    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
         .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))?;
     // VEZHA-208 S7b-2: the notification use cases, on a pool of their own, from the key and the allow-list the deployment configured.
     // A configuration that cannot be used (a key text the ring refuses, a key file that cannot be read, an entry of the allow-list that is

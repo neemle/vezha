@@ -308,14 +308,17 @@ fn account_apart(built: &mut Built) {
     built.app.state = state;
 }
 
-/// VEZHA-35 PG2c-3, database tier: the ACCOUNT read of every authenticated request is on the directory pool, so a stalled pool refuses
-/// the sign-in of a crowd with the family's 503 `0x00010028` (`Retry-After: 5`) within about the pool's acquire bound, holds NO
-/// connection of the in-tree pool while it waits (the account is read after the in-tree lookup has given its connection back), leaves the
-/// routes that need no account alone (`/api/health` answers), and everything is served again once the pool is free. The directory pool
-/// has ONE connection and the test holds it; the acquire bound is the production one (`DIRECTORY_ACQUIRE_TIMEOUT`, 3 s).
+/// VEZHA-35 PG2c-3, PG2c-4, database tier: a stalled DIRECTORY pool refuses what needs a gate read with the pool's 503 `0x00090001`
+/// within about its acquire bound, holds NO connection of the in-tree pool while it waits (the gate is read before the in-tree connection
+/// is taken), leaves the routes that need no account alone (`/api/health` answers), and everything is served again once the pool is free.
+/// PG2c-3 put the ACCOUNT read of every authenticated request on that pool too, so the sign-in of a crowd was refused with the family's
+/// 503 `0x00010028` (`Retry-After: 5`) as well; PG2c-4 (the F-4 of the PG2c-3 QA) gave the account standing a pool of its own, so the
+/// sign-in (`/api/auth/me`) and the routes that read nothing else (`/api/clusters`) are ANSWERED while the directory pool is held, and
+/// only the route with a gate read (the servers of a cluster) is refused. The directory pool has ONE connection and the test holds it; the
+/// acquire bound is the production one (`DIRECTORY_ACQUIRE_TIMEOUT`, 3 s).
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_stalled_directory_pool_refuses_the_sign_in_with_the_family_503_and_holds_no_in_tree_connection()
+async fn a_stalled_directory_pool_refuses_the_gate_routes_serves_the_sign_in_and_holds_no_in_tree_connection()
  {
     assert_clean_environment();
     let _serial = SERIAL.lock().await;
@@ -344,6 +347,7 @@ async fn a_stalled_directory_pool_refuses_the_sign_in_with_the_family_503_and_ho
             let asked = Instant::now();
             let r = call(&built, Some(who), "GET", path, None).await;
             (
+                path,
                 r.status,
                 r.text(),
                 r.header("retry-after").map(str::to_string),
@@ -379,23 +383,34 @@ async fn a_stalled_directory_pool_refuses_the_sign_in_with_the_family_503_and_ho
         health.status
     );
     let mut slowest = Duration::ZERO;
+    let (mut answered, mut refused) = (0, 0);
     for task in crowd {
-        let (status, body, retry_after, took) = task.await.expect("a request");
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert!(body.contains("0x00010028"), "the family's code: {body}");
-        assert_eq!(retry_after.as_deref(), Some("5"));
-        let acquire = crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT;
-        assert!(
-            took >= acquire - Duration::from_millis(500),
-            "refused at the acquire bound ({acquire:?}), not before: {took:?}"
-        );
-        slowest = slowest.max(took);
+        let (path, status, body, retry_after, took) = task.await.expect("a request");
+        if path == "/api/clusters/{cluster_id}/servers" {
+            // the gate read waits for the held directory pool and is refused at its acquire bound, with the POOL's 503
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+            assert!(body.contains("0x00090001"), "the pool's code: {body}");
+            assert_eq!(retry_after.as_deref(), Some("5"));
+            let acquire = crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT;
+            assert!(
+                took >= acquire - Duration::from_millis(500),
+                "refused at the acquire bound ({acquire:?}), not before: {took:?}"
+            );
+            slowest = slowest.max(took);
+            refused += 1;
+        } else {
+            // PG2c-4: the account standing is on a pool of its own, which nothing holds: the sign-in and the route that reads only
+            // the account are answered, with no wait for the directory pool
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            answered += 1;
+        }
     }
     eprintln!(
-        "pg2c3 stall | the sign-in of a crowd of {} at a held directory pool: all 503 0x00010028 Retry-After 5, the slowest {slowest:?} after {:?}",
+        "pg2c4 stall | a crowd of {} at a held directory pool: {answered} answered (the sign-in and the list), {refused} refused 503 0x00090001 Retry-After 5, the slowest refusal {slowest:?} after {:?}",
         in_tree_size * 3,
         started.elapsed()
     );
+    assert!(answered >= 1 && refused >= 1, "both kinds were in the crowd");
     assert!(
         slowest < crate::bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT + Duration::from_secs(6),
         "every refusal comes within the acquire bound plus the request's own work: {slowest:?}"

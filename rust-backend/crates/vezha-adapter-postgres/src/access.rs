@@ -117,13 +117,31 @@ mod joins {
 #[derive(Clone)]
 pub struct PgClusterAccess {
     pool: PgPool,
+    /// The pool of the account standing alone (VEZHA-35 PG2c-4, the F-4 of the PG2c-3 QA), or the same as `pool` when none was given.
+    account_pool: PgPool,
 }
 
 impl PgClusterAccess {
     /// The repository over `pool` (the pool is cheap to clone and shared with whatever else uses it: a process builds the directory pool once, see
-    /// [`crate::PgRepositories`], and has no constructor here that builds another).
+    /// [`crate::PgRepositories`], and has no constructor here that builds another). The account standing is read on the same pool
+    /// until [`with_account_pool`](Self::with_account_pool) gives it one of its own.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            account_pool: pool.clone(),
+            pool,
+        }
+    }
+
+    /// The same repository with the account standing (`ClusterAccess::account_standing`: the first read of every authenticated request,
+    /// of the sign-in family and of the session watchdog's tick) on `account_pool`, a small pool of its own with its own single-flight
+    /// connect and its own hold-off (VEZHA-35 PG2c-4, F-4 of the PG2c-3 QA): a lock on the member rows (an `ACCESS EXCLUSIVE` held by a
+    /// migration or an operator) fills the directory pool with gate reads that wait for it, and the account read, which touches
+    /// `app_users` alone and never waits for that lock, must not queue behind them, nor be refused by the hold-off a failed connect of
+    /// THAT pool arms. [`crate::PgRepositories`] builds both.
+    #[must_use]
+    pub fn with_account_pool(mut self, account_pool: PgPool) -> Self {
+        self.account_pool = account_pool;
+        self
     }
 }
 
@@ -176,7 +194,7 @@ impl ClusterAccess for PgClusterAccess {
     }
 
     async fn account_standing(&self, user: Uuid) -> Result<Option<OwnerStanding>, PortError> {
-        let mut conn = checkout(&self.pool).await?;
+        let mut conn = checkout(&self.account_pool).await?;
         let result = account_of(&mut conn, user).await;
         finish(conn, result)
     }

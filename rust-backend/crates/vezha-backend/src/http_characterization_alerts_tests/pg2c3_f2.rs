@@ -327,7 +327,7 @@ async fn killed_connections_under_a_hammer_never_open_a_blocked_account_or_answe
                 if let Ok(n) = probe
                     .execute(
                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                         WHERE datname = current_database() AND application_name = 'pg2c1b-dir' AND pid <> pg_backend_pid() AND random() < 0.3",
+                         WHERE datname = current_database() AND application_name IN ('pg2c1b-dir', 'pg2c1b-acct') AND pid <> pg_backend_pid() AND random() < 0.3",
                         &[],
                     )
                     .await

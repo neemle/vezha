@@ -28,12 +28,14 @@ use super::{Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_
 use crate::characterization::status_code_text;
 
 /// What the SIGN-IN (the account read of `GET /api/auth/me`) meets while a lock holds the member rows, with and without traffic on the
-/// routes that read them. Since PG2c-3 the account read is on the directory pool, whose connections a gate read blocked behind the lock
-/// holds for the pool's `lock_timeout` (2 s): a stream of gate requests during the lock takes all eight of them and the sign-in waits in
-/// the same queue (before PG2c-3 it was on the in-tree pool and was never behind a gate). The numbers are printed (the lock is held for
-/// 6 s, 20 requests a second of each kind); the assertions do not depend on the host: only the 200 and the retryable 503 are answered,
-/// the sign-in of a pool with no gate traffic is never refused (it reads `app_users`, which nobody locks), and everything is served
-/// again when the lock is released.
+/// routes that read them. PG2c-3 put the account read on the directory pool, whose connections a gate read blocked behind the lock
+/// holds for the pool's `lock_timeout` (2 s): a stream of gate requests during the lock took all eight of them and the sign-in waited in
+/// the same queue (before PG2c-3 it was on the in-tree pool and was never behind a gate); the numbers of that measurement are in
+/// `## VEZHA-35 PG2c-3`, section 7 (84 of 120 answered). PG2c-4 (F-4 of the PG2c-3 QA) gave the account standing a pool of its own:
+/// the sign-in beside the gate requests is now answered every time, which `pg2c4_bulkhead` asserts on a WARMED account pool; this test
+/// keeps its host-independent assertions (the numbers are printed: the lock is held for 6 s, 20 requests a second of each kind): only
+/// the 200 and the retryable 503 are answered, the sign-in with no gate traffic is never refused (it reads `app_users`, which nobody
+/// locks), and everything is served again when the lock is released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_sign_in_while_the_member_rows_are_locked_is_refused_only_when_gate_requests_fill_the_pool()

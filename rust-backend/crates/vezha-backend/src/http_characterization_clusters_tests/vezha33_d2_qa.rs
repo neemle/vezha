@@ -801,8 +801,18 @@ fn rewire_directory_acquire(
     directory.connect_timeout = acquire;
     let favorites = crate::bootstrap::config::favorites_pool_config(&url, business_pool_size)
         .expect("the favourites pool's configuration");
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
-        .expect("the repositories");
+    // (PG2c-4: the account standing's pool of its own; the storm is about the answers of a crowd, so its bounds cover the crowd too)
+    let mut account = crate::bootstrap::config::account_pool_config_with(
+        &url,
+        business_pool_size,
+        crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT,
+    )
+    .expect("the account pool's configuration");
+    account.acquire_timeout = acquire;
+    account.connect_timeout = acquire;
+    let repositories =
+        vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
+            .expect("the repositories");
     let mut state = (*built.app.state).clone();
     state.ports = std::sync::Arc::new(vezha_application::Ports {
         favorites: std::sync::Arc::new(repositories.favorites.clone()),

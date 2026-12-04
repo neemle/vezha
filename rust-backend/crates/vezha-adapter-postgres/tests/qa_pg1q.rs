@@ -424,6 +424,7 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
         PgRepositories::lazy(
             &named_config(&db, &directory, 4),
             &named_config(&db, &favorites, 2),
+            &named_config(&db, &format!("f10-account-{tag}"), 2),
         )
         .unwrap(),
     );
@@ -453,6 +454,7 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
         PgRepositories::connect(
             &named_config(&db, &directory, 4),
             &named_config(&db, &favorites, 2),
+            &named_config(&db, &format!("f10-account-{tag}"), 2),
         )
         .await
         .unwrap(),
@@ -547,11 +549,11 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
     // `::lazy`, which built a pool of their own, are gone)
     // (PG2c-1: `connect` opens one connection per pool, two, which a role of ONE does not fit: the first replica takes its one
     // connection lazily, by its first call, as it always could)
-    let first = PgRepositories::lazy(&config, &config).unwrap().favorites;
+    let first = PgRepositories::lazy(&config, &config, &config).unwrap().favorites;
     // hold it: a second pool (a second replica) cannot connect
     let held = first.list(Uuid::new_v4()).await;
     assert!(held.is_ok(), "{held:?}");
-    let second = PgRepositories::connect(&config, &config).await;
+    let second = PgRepositories::connect(&config, &config, &config).await;
     let error = second
         .err()
         .expect("the second connection is refused by the role's limit");
@@ -572,7 +574,7 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
         "{text}"
     );
     // through the port: the same error is `Unavailable` (the handler's 503), NOT a 500
-    let lazy = PgRepositories::lazy(&config, &config).unwrap().favorites;
+    let lazy = PgRepositories::lazy(&config, &config, &config).unwrap().favorites;
     // `first` still holds the only connection of the role while it is idle in ITS pool
     let refused = lazy.list(Uuid::new_v4()).await.unwrap_err();
     assert!(refused.is_unavailable(), "{refused:?}");

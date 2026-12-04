@@ -38,7 +38,7 @@ async fn the_access_repository_of_the_shared_pool_passes_the_contract_on_a_pool_
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let fixture = db.access_fixture().await;
-    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2)).unwrap();
+    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2), &db.config(2)).unwrap();
     port_contract_cluster_access(&repositories.access, &fixture).await;
     // the other repositories answer over their pools, and no pool grew past its size
     let user = ClusterFixture::user(&fixture).await;

@@ -178,12 +178,13 @@ async fn qa_a_starved_directory_pool_answers_a_crowd_with_503_within_the_acquire
         let (status, retry_after, text, took) = task.await.expect("a request");
         slowest = slowest.max(took);
         fastest = fastest.min(took);
-        // VEZHA-35 PG2c-3: the account standing of the caller is the first read of every request and it is on the directory pool now,
-        // so a starved pool refuses the request there, with the family's answer for a failed standing read (503 `0x00010028`,
-        // Retry-After 5), before any gate is reached; the gates' own refusal (`0x00090001`) is what the gate-alone crowd below pins
+        // VEZHA-35 PG2c-3 put the account standing of the caller (the first read of every request) on the directory pool, so a starved pool
+        // refused the request AT THE ACCOUNT READ with the family's 503 `0x00010028`, before any gate was reached, and this assertion was
+        // changed to say so. VEZHA-35 PG2c-4 (F-4) gave the account standing a pool of its own that the starved directory pool does not
+        // touch: the request passes the account read and is refused at the GATE with the pool's `0x00090001`, as it was before PG2c-3.
         if status != StatusCode::SERVICE_UNAVAILABLE
             || retry_after.as_deref() != Some("5")
-            || !text.contains("0x00010028")
+            || !text.contains("0x00090001")
         {
             bad.push(format!("{status} {retry_after:?} {text} after {took:?}"));
         }
@@ -273,7 +274,7 @@ async fn qa_killed_connections_under_a_hammer_never_change_a_decision() {
                 if let Ok(n) = probe
                     .execute(
                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                         WHERE datname = current_database() AND application_name = 'pg2c1b-dir' AND pid <> pg_backend_pid() AND random() < 0.25",
+                         WHERE datname = current_database() AND application_name IN ('pg2c1b-dir', 'pg2c1b-acct') AND pid <> pg_backend_pid() AND random() < 0.25",
                         &[],
                     )
                     .await
