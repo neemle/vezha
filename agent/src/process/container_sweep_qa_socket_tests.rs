@@ -9,7 +9,9 @@
 //! * an engine that trickles its answer, one that cuts it short, one that answers an error, one that answers
 //!   something that is not JSON;
 //! * an engine that does not accept connections at all (a full backlog);
-//! * an engine that sends an endless body (ignored, run by hand: the body is not capped, finding F3).
+//! * an engine that sends an endless body (finding F3, fixed in VEZHA-208 E-CONT-2: an answer over the cap of
+//!   32 MiB is an error for the list, the stats and the inspect; the cap is exact; the memory of a read that is cut
+//!   at it is measured in a child process).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -30,6 +32,8 @@ enum Mode {
     Hold,
     /// The headers of a long answer, then one byte of body every 20 ms.
     Trickle,
+    /// Write these bytes, then say nothing until the client closes (an answer that never ends).
+    RawThenHold(Vec<u8>),
     /// A chunked answer of this many bytes of `[`, then silence.
     Endless(usize),
 }
@@ -98,6 +102,11 @@ async fn serve(mut stream: UnixStream, mode: Mode, _open: Open, sent: Arc<Atomic
         Mode::Hold => {
             // until the client closes
             while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+        }
+        Mode::RawThenHold(bytes) => {
+            if stream.write_all(&bytes).await.is_ok() {
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+            }
         }
         Mode::Trickle => {
             let head = b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n";
@@ -277,42 +286,162 @@ async fn an_engine_that_does_not_accept_is_bounded_by_the_list_limit() {
     drop(parked);
 }
 
-/// FINDING F3 (low; the engine socket is root-equivalent, so this is hardening against a broken engine or
-/// proxy, not an attack): the body of an answer is not capped. `docker_get_status` collects all of it, makes
-/// a `Bytes`, then a `String` (`from_utf8_lossy(..).into_owned()`), then `serde_json` a `Value` tree: an
-/// engine that sends gigabytes in the 4 s of the list limit makes the agent allocate them. Run by hand:
-/// `cargo test --bin vezha-agent an_endless_body -- --ignored --nocapture` (it sends 192 MiB and prints how
-/// much of it the agent held).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "F3: sends 192 MiB; run by hand"]
-async fn an_endless_body_is_not_held_in_memory_without_a_bound() {
-    fn rss_kib() -> usize {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let line = status
-            .lines()
-            .find(|l| l.starts_with("VmHWM:"))
-            .unwrap_or("VmHWM: 0 kB");
-        line.split_whitespace()
-            .nth(1)
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0)
+// ---------------------------------------------------------------------------------------------------------
+// FINDING F3 (VEZHA-208 E-CONT-2): the answers of the engine are capped at `MAX_ENGINE_ANSWER` (32 MiB)
+//
+// F3 (low; the engine socket is root-equivalent, so this is hardening against a broken engine or a proxy, not
+// an attack): the body of an answer was not capped. `docker_get_status` collected all of it, made a `Bytes`, then
+// a `String`, then `serde_json` a `Value` tree: an engine that sent 192 MiB in the 3 s the list is given made the
+// agent hold 203 MiB more. Now an answer over the cap is an error and nothing past it is read.
+// ---------------------------------------------------------------------------------------------------------
+
+const CAP: usize = super::docker::MAX_ENGINE_ANSWER;
+const MIB_BYTES: usize = 1 << 20;
+/// What `Server::sent` may be after a read that was cut at the cap: the cap, the frame that crossed it and what
+/// the socket buffers took before the client closed (a few hundred KiB; 8 MiB is a wide margin).
+const SENT_AT_MOST: usize = CAP + 8 * MIB_BYTES;
+
+/// The four reads of a JSON answer of the engine: the sweep's list and stats, the list of running containers
+/// and an inspect (the last two are what the log-source discovery and the web collectors call).
+const READS: [&str; 4] = ["list", "stats", "running list", "inspect"];
+
+async fn read_by_name(engine: &LiveEngine, socket: &str, name: &str) -> Result<(), String> {
+    let text = |e: Box<dyn std::error::Error + Send + Sync>| e.to_string();
+    match name {
+        "list" => engine.list().await.map(|_| ()),
+        "stats" => engine.stats("c00").await.map(|_| ()),
+        "running list" => super::docker::list_containers(socket)
+            .await
+            .map(|_| ())
+            .map_err(text),
+        _ => super::docker::inspect_container_at(socket, "c00")
+            .await
+            .map(|_| ())
+            .map_err(text),
     }
-    let server = Server::start(Mode::Endless(192 << 20));
-    let before = rss_kib();
-    let result = timeout(Duration::from_secs(3), server.engine().list()).await;
-    let grown_mib = (rss_kib().saturating_sub(before)) / 1024;
-    println!(
-        "the engine sent {} MiB; peak resident memory grew by {grown_mib} MiB; the call: {}",
-        server.sent.load(Ordering::SeqCst) >> 20,
-        if result.is_err() {
-            "cut at the limit"
-        } else {
-            "answered"
+}
+
+/// An engine that sends 64 MiB (twice the cap) as a chunked answer and then goes silent: every read is an
+/// ERROR (not a hang, which is what an uncapped read ends in once the 64 MiB are in: the answer never ends), the
+/// error names the cap, and the agent read no more than the cap plus a margin (it closed the connection).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_over_the_cap_is_an_error_for_the_list_the_stats_and_the_inspect() {
+    for name in READS {
+        let server = Server::start(Mode::Endless(64 * MIB_BYTES));
+        let socket = server.dir.path().join("docker.sock").display().to_string();
+        let engine = server.engine();
+        let read = read_by_name(&engine, &socket, name);
+        let result = timeout(Duration::from_secs(30), read).await;
+        let result = result.unwrap_or_else(|_| panic!("{name}: no answer within 30 s: not capped"));
+        let error = result.expect_err(&format!("{name}: an answer over the cap must be an error"));
+        assert!(
+            error.contains(&CAP.to_string()),
+            "{name}: the error names the cap: {error}"
+        );
+        let sent = server.sent.load(Ordering::SeqCst);
+        assert!(
+            (CAP..=SENT_AT_MOST).contains(&sent),
+            "{name}: the engine was read for {} MiB (the cap is {} MiB)",
+            sent / MIB_BYTES,
+            CAP / MIB_BYTES
+        );
+    }
+}
+
+/// The edge: an answer of exactly the cap is read, one byte more is an error. The body is a JSON array padded
+/// with blanks, so the list read parses what it got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_of_exactly_the_cap_is_read_and_one_byte_more_is_not() {
+    for (extra, fits) in [(0usize, true), (1, false)] {
+        let body = format!("[{}]", " ".repeat(CAP + extra - 2));
+        assert_eq!(body.len(), CAP + extra);
+        let server = Server::start(Mode::Raw(http("200 OK", &body)));
+        let result = timeout(Duration::from_secs(30), server.engine().list())
+            .await
+            .expect("an answer");
+        match (fits, result) {
+            (true, Ok(Listing::Containers(list))) => assert!(list.is_empty()),
+            (false, Err(e)) => assert!(e.contains(&CAP.to_string()), "{e}"),
+            (_, other) => panic!("a body of cap + {extra} bytes: {:?}", other.map(|_| ())),
         }
+    }
+}
+
+/// An answer whose Content-Length is over the cap is refused at once, without waiting for a body the engine
+/// never sends (it holds the connection open after the head and one byte).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_content_length_over_the_cap_is_refused_before_the_body() {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n[",
+        CAP + 1
     );
+    let server = Server::start(Mode::RawThenHold(head.into_bytes()));
+    let result = timeout(Duration::from_secs(30), server.engine().list()).await;
+    match result {
+        Ok(Err(e)) => assert!(e.contains(&CAP.to_string()), "{e}"),
+        other => panic!("expected an error naming the cap: {:?}", other.map(|_| ())),
+    }
+}
+
+/// The child of the memory test: the engine sends 64 MiB (twice the cap); this process reports how far its peak
+/// resident memory (`VmHWM`) rose and what came of the read. A process of its own, because the peak of a test
+/// binary that has run thousands of tests says nothing about one read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "the child of the memory test: run only by it"]
+async fn child_reads_an_endless_answer() {
+    fn peak_kib() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:"));
+        let kib = line.and_then(|l| l.split_whitespace().nth(1));
+        kib.and_then(|n| n.parse().ok()).unwrap_or(0)
+    }
+    let server = Server::start(Mode::Endless(64 * MIB_BYTES));
+    let before = peak_kib();
+    let result = timeout(Duration::from_secs(20), server.engine().list()).await;
+    let grown_mib = peak_kib().saturating_sub(before) / 1024;
+    let outcome = match result {
+        Ok(Err(_)) => "error",
+        Ok(Ok(_)) => "answered",
+        Err(_) => "timeout",
+    };
+    let sent_mib = server.sent.load(Ordering::SeqCst) / MIB_BYTES;
+    println!("ENDLESS {outcome} {grown_mib} {sent_mib}");
+}
+
+/// How much memory one capped read takes, measured: the engine sends 64 MiB of a list that never ends, and the
+/// peak resident memory of the process that reads it rises by about the cap (the frames held until the cap is
+/// passed), not by the 64 MiB sent (and not by the 192 MiB QA sent before the cap: +203 MiB). The bound is the
+/// cap plus 24 MiB for the runtime, the buffers of the socket and the allocator.
+#[test]
+fn the_memory_of_a_read_that_is_cut_at_the_cap_stays_bounded() {
+    let output = std::process::Command::new(std::env::current_exe().expect("this binary"))
+        .args([
+            "--exact",
+            "process::container_sweep_qa_socket_tests::child_reads_an_endless_answer",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .expect("run the child");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let line = text
+        .lines()
+        .find_map(|l| l.split_once("ENDLESS ").map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("the child printed no result: {text}"));
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let (outcome, grown, sent): (&str, usize, usize) = (
+        fields[0],
+        fields[1].parse().expect("a number"),
+        fields[2].parse().expect("a number"),
+    );
+    eprintln!("the child: {outcome}, peak resident memory +{grown} MiB, {sent} MiB sent");
+    assert_eq!(outcome, "error", "the read is cut at the cap");
+    assert!(sent <= SENT_AT_MOST / MIB_BYTES);
     assert!(
-        grown_mib < 64,
-        "the agent held {grown_mib} MiB of one answer"
+        grown <= CAP / MIB_BYTES + 24,
+        "one answer took {grown} MiB of peak memory (the cap is {} MiB)",
+        CAP / MIB_BYTES
     );
 }
 

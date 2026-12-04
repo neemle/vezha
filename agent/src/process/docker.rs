@@ -212,10 +212,10 @@ pub(super) fn docker_socket_path() -> &'static str {
     unsafe { &*(path.as_str() as *const str) }
 }
 
-async fn list_containers(
+pub(super) async fn list_containers(
     socket: &str,
 ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
-    let body = docker_get(socket, "/containers/json").await?;
+    let body = docker_get_answer(socket, "/containers/json").await?;
     let containers: Vec<serde_json::Value> = serde_json::from_str(&body)?;
     Ok(containers)
 }
@@ -238,9 +238,16 @@ pub async fn list_running_containers(
 pub async fn inspect_container(
     id: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-    let socket = docker_socket_path();
+    inspect_container_at(docker_socket_path(), id).await
+}
+
+/// [`inspect_container`] on a given socket (the tests serve a fake one).
+pub(super) async fn inspect_container_at(
+    socket: &str,
+    id: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let path = format!("/containers/{id}/json");
-    let body = docker_get(socket, &path).await?;
+    let body = docker_get_answer(socket, &path).await?;
     Ok(serde_json::from_str(&body)?)
 }
 
@@ -444,7 +451,7 @@ pub(super) async fn docker_get_status(
     socket: &str,
     path: &str,
 ) -> Result<(hyper::StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
-    use http_body_util::{BodyExt, Empty};
+    use http_body_util::Empty;
     use hyper::Request;
     use hyper_util::rt::TokioIo;
 
@@ -464,8 +471,45 @@ pub(super) async fn docker_get_status(
         .body(Empty::<hyper::body::Bytes>::new())?;
     let resp = sender.send_request(req).await?;
     let status = resp.status();
-    let body = resp.into_body().collect().await?.to_bytes();
-    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    let body = read_capped(resp.into_body(), MAX_ENGINE_ANSWER).await?;
+    Ok((status, body))
+}
+
+/// The most bytes of one answer of the engine that the agent reads for a list, a stats call or an inspect
+/// (VEZHA-208 E-CONT-2, QA finding F3). A real answer is far under it (a list of 10 000 containers is about
+/// 16 MB); a broken engine or a proxy that sends more is an error, and nothing past the limit is read: the
+/// agent holds at most this much of one answer (and the string made of it), not whatever the peer sends in
+/// the time the call is given.
+pub(super) const MAX_ENGINE_ANSWER: usize = 32 * 1024 * 1024;
+
+/// The body of an answer as text, at most `max` bytes; one byte more is an error (no more is read).
+async fn read_capped(
+    body: hyper::body::Incoming,
+    max: usize,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    use http_body_util::{BodyExt, Limited};
+    use hyper::body::Body;
+
+    // an engine that says how long the answer is, and says more than the cap, is not read at all
+    if body.size_hint().lower() > max as u64 {
+        return Err(format!("the answer of the engine is over {max} bytes").into());
+    }
+    let bytes = Limited::new(body, max)
+        .collect()
+        .await
+        .map_err(|e| format!("the answer of the engine is over {max} bytes or broke off: {e}"))?
+        .to_bytes();
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A GET for the answers the agent parses as JSON (the list of running containers, an inspect): the body
+/// of the answer whatever its status (as `docker_get`, which the log reads keep), but capped at
+/// [`MAX_ENGINE_ANSWER`], and on Windows with the retry while the pipe is busy.
+pub(super) async fn docker_get_answer(
+    socket: &str,
+    path: &str,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(docker_get_status(socket, path).await?.1)
 }
 
 /// Opens the engine's named pipe, trying again while every instance of it is busy (ERROR_PIPE_BUSY, 231).
