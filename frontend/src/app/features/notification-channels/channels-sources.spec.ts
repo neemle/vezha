@@ -40,7 +40,6 @@ const FEATURE_DIR = `${APP}/features/notification-channels`;
 const EXTRA_SOURCES = [
   `${APP}/core/models/channel-kind-catalog.ts`,
   `${APP}/core/models/channel-kind-presentation.ts`,
-  `${APP}/core/models/channel-pattern.ts`,
   `${APP}/core/models/notification-channel.model.ts`,
   `${APP}/core/utils/channel-errors.ts`,
   `${APP}/core/utils/channel-form.ts`,
@@ -74,6 +73,9 @@ const PARAMS: Record<string, string[]> = {
   'channels.form.incidentWarning': ['service'],
   'channels.form.retypeNote': ['fields'],
   'channels.form.defaultOption': ['value'],
+  'channels.form.patternFormat': ['pattern'],
+  'channels.error.fieldRejectedWith': ['reason'],
+  'channels.error.serverDetail': ['text'],
   'channels.rule.tooShort': ['min'],
   'channels.rule.tooLong': ['max'],
   'channels.rule.host': ['hosts'],
@@ -219,6 +221,9 @@ describe('cluster notification channel sources (rule 903, no sinks, links, icons
       ['dynamic code', /\beval\s*\(|new\s+Function\s*\(/],
       ['clipboard', /navigator\s*\.\s*clipboard/],
       ['URL with a value', /queryParams|\[queryParams\]|\?\w+=\$\{/],
+      // S7c-5: the catalog's `pattern` is text; nothing of the feature builds an expression (a literal /.../ is fine) or sets a pattern attribute
+      ['RegExp constructor', /\bRegExp\b/],
+      ['pattern attribute', /\[attr\.pattern\]|\[pattern\]|\bpattern\s*=\s*["']/],
     ];
 
     it('uses none of them in the feature, the catalog, the form rules, the errors or the client', () => {
@@ -381,6 +386,8 @@ describe('no raw bidi or zero-width character in the channel sources (S7c-3)', (
       // S7c-4 QA (QA4-5): the shared dialog helper holds the confirm wiring of this page (QA3-6) and is not named channel-*
       `${APP}/core/utils/dialog-a11y.ts`,
       `${APP}/core/utils/dialog-a11y.spec.ts`,
+      // S7c-5: the motion guard and its spec live next to it
+      `${APP}/core/utils/dialog-motion.spec.ts`,
     ];
     expect(files.length).toBeGreaterThan(30); // the scan did walk the feature (37 at the time of writing)
     const found: string[] = [];

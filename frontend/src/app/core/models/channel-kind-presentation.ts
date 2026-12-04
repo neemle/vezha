@@ -53,7 +53,7 @@ export const HINTED_FIELDS: Readonly<Record<string, readonly string[]>> = {
   twilio: ['auth_token', 'api_key_sid', 'from'],
 };
 
-/** The i18n key that says what a field's `pattern` expects, by `<kind>.<name>`. */
+/** The i18n key that says in words what a field's `pattern` expects, by `<kind>.<name>` (a help text, not a check). */
 export const PATTERN_HINT_KEYS: Readonly<Record<string, string>> = {
   'matrix.room_id': 'channels.rule.matrixRoomId',
   'ntfy.topic': 'channels.rule.ntfyTopic',
@@ -78,11 +78,11 @@ export function hasHint(kind: string, field: string): boolean {
   return own(HINTED_FIELDS, kind) && HINTED_FIELDS[kind].includes(field);
 }
 
-/** The i18n key that says what the pattern of `<kind>.<field>` expects: the page's own words, or the generic ones. */
-export function patternHintKey(kind: string, field: string): string {
+/**
+ * The i18n key of the page's own words for what the pattern of `<kind>.<field>` expects, or null for a field the page
+ * has no words for (the form then shows the server's pattern text, as text). The pattern is never executed (S7c-5).
+ */
+export function patternHintKey(kind: string, field: string): string | null {
   const pair = `${kind}.${field}`;
-  return own(PATTERN_HINT_KEYS, pair) ? PATTERN_HINT_KEYS[pair] : GENERIC_PATTERN_HINT_KEY;
+  return own(PATTERN_HINT_KEYS, pair) ? PATTERN_HINT_KEYS[pair] : null;
 }
-
-/** What a pattern that has no entry above says. */
-export const GENERIC_PATTERN_HINT_KEY = 'channels.rule.pattern';

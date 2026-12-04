@@ -458,9 +458,7 @@ describe('the catalog texts exist in en.json', () => {
   const isText = (key: string): boolean => typeof lookup(key) === 'string' && (lookup(key) as string).length > 0;
 
   const rulesKeys = (kind: ChannelKindSpec): string[] =>
-    kind.fields.flatMap((f) =>
-      (f.rules ?? []).flatMap((r) => (r.type === 'pattern' ? [r.hintKey] : [])),
-    );
+    kind.fields.flatMap((f) => (f.pattern?.hintKey ? [f.pattern.hintKey] : []));
 
   it('has a label for every field, a hint for every field that declares one, and a help text per kind', () => {
     for (const kind of TEST_CATALOG.kinds) {
@@ -497,7 +495,13 @@ describe('checkField (the hints that spare a round trip; the server stays the au
   const field = (kind: string, name: string): ChannelFieldSpec =>
     catalogKind(kind)!.fields.find((f) => f.name === name)!;
 
-  const cases: [string, string, string, boolean][] = [
+  /**
+   * `true`: the page takes it; `false`: a rule of the page refuses it (length, visible ASCII, https, host, no query);
+   * `'text'` (S7c-5): only the server's PATTERN refuses it, and the pattern is text the page shows, not a check it runs,
+   * so the page takes the value and the server answers 400 at the field (the refusal rows of S7c-2 to S7c-4, kept as
+   * cases that the page does NOT judge).
+   */
+  const cases: [string, string, string, boolean | 'text'][] = [
     // kind, field, value, ok
     ['webhook', 'url', 'https://hooks.example.org/in', true],
     ['webhook', 'url', 'http://hooks.example.org/in', false],
@@ -506,14 +510,14 @@ describe('checkField (the hints that spare a round trip; the server stays the au
     ['webhook', 'url', 'https://', false],
     ['matrix', 'homeserver', 'https://matrix.example.org', true],
     ['matrix', 'room_id', '!abc:example.org', true],
-    ['matrix', 'room_id', '#alias:example.org', false],
-    ['matrix', 'room_id', '!abc', false],
+    ['matrix', 'room_id', '#alias:example.org', 'text'],
+    ['matrix', 'room_id', '!abc', 'text'],
     // S7c QA: the adapters' own validators (matrix.rs room_id, config.rs token / opt_token, pagerduty.rs is_alnum)
-    ['matrix', 'room_id', '!abc/def:example.org', false],
-    ['matrix', 'room_id', '!abc:example.org?x', false],
-    ['matrix', 'room_id', '!abc:example.org#x', false],
-    ['matrix', 'room_id', '!abc\\def:example.org', false],
-    ['matrix', 'room_id', '!abc def:example.org', false],
+    ['matrix', 'room_id', '!abc/def:example.org', 'text'],
+    ['matrix', 'room_id', '!abc:example.org?x', 'text'],
+    ['matrix', 'room_id', '!abc:example.org#x', 'text'],
+    ['matrix', 'room_id', '!abc\\def:example.org', 'text'],
+    ['matrix', 'room_id', '!abc def:example.org', 'text'],
     ['matrix', 'room_id', '!:example.org', true], // the server only needs "!" and a ":"
     ['matrix', 'room_id', '!' + 'a'.repeat(253) + ':b', false], // 255 characters at most (this one has 256)
     ['matrix', 'access_token', 'a'.repeat(7), false],
@@ -529,20 +533,20 @@ describe('checkField (the hints that spare a round trip; the server stays the au
     ['mattermost', 'username', 'u'.repeat(65), false],
     ['pushbullet', 'email', 'e'.repeat(255), false],
     ['pushbullet', 'device_iden', 'd'.repeat(254), true],
-    ['pagerduty', 'routing_key', 'r'.repeat(31) + '!', false], // 32 characters but not letters and digits
+    ['pagerduty', 'routing_key', 'r'.repeat(31) + '!', 'text'], // 32 characters but not letters and digits
     ['pagerduty', 'routing_key', 'R0'.repeat(16), true],
     ['webhook', 'url', 'https://h.example/' + 'a'.repeat(2031), false], // 2049 characters
     ['ntfy', 'topic', 'my-alerts_01', true],
     ['ntfy', 'topic', 'a'.repeat(64), true],
     ['ntfy', 'topic', 'a'.repeat(65), false],
-    ['ntfy', 'topic', 'has space', false],
+    ['ntfy', 'topic', 'has space', 'text'],
     ['pushover', 'app_token', 'a'.repeat(20), true],
     ['pushover', 'app_token', 'a'.repeat(19), false],
     ['pushover', 'app_token', 'a'.repeat(41), false],
     ['pushover', 'device', 'phone-1', true],
-    ['pushover', 'device', 'my phone', false],
+    ['pushover', 'device', 'my phone', 'text'],
     ['pushover', 'sound', 'pushover', true],
-    ['pushover', 'sound', 'Loud', false],
+    ['pushover', 'sound', 'Loud', 'text'],
     ['gotify', 'app_token', 'a'.repeat(8), true],
     ['gotify', 'app_token', 'a'.repeat(7), false],
     ['pagerduty', 'routing_key', 'r'.repeat(32), true],
@@ -550,24 +554,24 @@ describe('checkField (the hints that spare a round trip; the server stays the au
     ['opsgenie', 'api_key', 'k'.repeat(8), true],
     ['opsgenie', 'api_key', 'k'.repeat(129), false],
     ['twilio', 'account_sid', 'AC' + '0a'.repeat(16), true],
-    ['twilio', 'account_sid', 'AC' + '0g'.repeat(16), false],
-    ['twilio', 'account_sid', 'SK' + '0a'.repeat(16), false],
+    ['twilio', 'account_sid', 'AC' + '0g'.repeat(16), 'text'],
+    ['twilio', 'account_sid', 'SK' + '0a'.repeat(16), 'text'],
     ['twilio', 'api_key_sid', 'SK' + '0A'.repeat(16), true],
     ['twilio', 'from', '+15550100', true],
     ['twilio', 'from', 'MG' + '1f'.repeat(16), true],
-    ['twilio', 'from', '15550100', false],
+    ['twilio', 'from', '15550100', 'text'],
     ['twilio', 'to', '+15550100', true],
-    ['twilio', 'to', '+0555010', false],
-    ['twilio', 'to', '+123456', false],
-    ['twilio', 'to', '+' + '1'.repeat(16), false],
+    ['twilio', 'to', '+0555010', 'text'],
+    ['twilio', 'to', '+123456', 'text'],
+    ['twilio', 'to', '+' + '1'.repeat(16), 'text'],
     ['discord', 'username', 'u'.repeat(80), true],
     ['discord', 'username', 'u'.repeat(81), false],
     ['rocketchat', 'alias', 'a'.repeat(65), false],
   ];
   for (const [kind, name, value, ok] of cases) {
     const shown = value.length > 24 ? `${value.slice(0, 12)}…(${value.length})` : value;
-    it(`${kind}.${name} ${ok ? 'accepts' : 'refuses'} ${shown}`, () => {
-      expect(checkField(field(kind, name), value) === null).toBe(ok);
+    it(`${kind}.${name} ${ok === 'text' ? 'leaves to the server (pattern text only)' : ok ? 'accepts' : 'refuses'} ${shown}`, () => {
+      expect(checkField(field(kind, name), value) === null).toBe(ok !== false);
     });
   }
 

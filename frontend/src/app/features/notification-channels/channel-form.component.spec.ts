@@ -617,7 +617,7 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
   });
 
   // ---------------------------------------------------------------------------------------------
-  describe('the server refuses: the page says it in its own words and never echoes a value', () => {
+  describe('the server refuses: the page says it in its own words (plus the server\'s screened reason, S7c-5) and never echoes a value', () => {
     async function fillAndSubmit(kindId = 'slack'): Promise<ReturnType<HttpTestingController['expectOne']>> {
       await open();
       await pick(kindId);
@@ -626,16 +626,20 @@ describe('ChannelFormComponent (VEZHA-208 S7c)', () => {
       return http.expectOne(`/api/clusters/${CLUSTER}/notification-channels`);
     }
 
-    it('400 0x00110011 naming a field marks that field, with the page\'s text and not the server\'s', async () => {
+    it('400 0x00110011 naming a field marks that field, with the page\'s words and the server\'s reason; a reason that holds what was typed is dropped', async () => {
       const req = await fillAndSubmit('slack');
+      const typed = validValue('slack', 'url');
       req.flush(
-        { error: `invalid notification channel: url is not a ${CANARY} address`, code: '0x00110011' },
+        { error: `invalid notification channel: url is not ${typed} ${CANARY}`, code: '0x00110011' },
         { status: 400, statusText: 'Bad Request' },
       );
       await settle();
+      // the reason echoes the typed address: not shown (the page's own words only)
       expect(q('channel-error-url')?.textContent).toContain('did not accept this value');
+      expect(q('channel-error-url')?.textContent).not.toContain('is not');
       expect(input('url')!.getAttribute('aria-invalid')).toBe('true');
       expect(q('channel-form-error')?.textContent).toContain('did not accept the channel');
+      expect(el().innerHTML).not.toContain(typed);
       expect(el().innerHTML).not.toContain(CANARY);
       expect(ref.close).not.toHaveBeenCalled();
     });

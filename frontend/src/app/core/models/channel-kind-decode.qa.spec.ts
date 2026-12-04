@@ -3,6 +3,7 @@ import { hasHint, kindIcon, patternHintKey } from './channel-kind-presentation';
 import { ChannelCatalogWire, ChannelFieldWire, ChannelKindWire } from './notification-channel.model';
 import { initialFormValues, validateForm } from '../utils/channel-form';
 import { apiChannel, catalogWire } from '../../features/notification-channels/testing/channel-fixtures.testing';
+import { HOSTILE_PATTERNS, RegExpSpy, spyOnRegExp } from '../../features/notification-channels/testing/regexp-spy.testing';
 
 /**
  * VEZHA-208 S7c-2 QA: hostile catalog documents against `decodeChannelCatalog` (prototype-named kinds and fields,
@@ -43,7 +44,7 @@ describe('QA: names that are keys of Object.prototype', () => {
       expect(findKind(cat, n)?.kind).toBe(n);
       expect(kindIcon(n)).toBe('notification');
       expect(hasHint(n, 'url')).toBe(false);
-      expect(patternHintKey(n, 'url')).toBe('channels.rule.pattern');
+      expect(patternHintKey(n, 'url')).toBeNull(); // no words of the page for it: the form shows the server's text (S7c-5)
     }
   });
 
@@ -272,40 +273,90 @@ describe('QA: host and path rules', () => {
   });
 });
 
-describe('QA: regular expressions from the server', () => {
+describe('QA: regular expressions from the server are TEXT, never run (S7c-5)', () => {
   const withPattern = (pattern: unknown) =>
     decodeChannelCatalog(withKinds([kind('k', [field({ name: 'url', pattern: pattern as string })])]))!.kinds[0].fields[0];
 
-  it('an invalid, empty, non-string or over-long pattern is skipped without throwing (the field stays, with no pattern rule)', () => {
-    for (const p of ['(', '[', '\\', '(?<n>', '*a', 'a{2,1}', '(?<=a)(?<n', '', 5, {}, [], null, 'a'.repeat(513)]) {
+  afterEach(() => spy?.restore());
+  let spy: RegExpSpy | undefined;
+
+  it('a non-string, empty or over-long pattern is dropped without throwing (the field stays, with no pattern text)', () => {
+    for (const p of ['', 5, {}, [], null, 'a'.repeat(257)]) {
       const f = withPattern(p);
-      expect((f.rules ?? []).some((r) => r.type === 'pattern'), String(p)).toBe(false);
+      expect(f.pattern, String(p)).toBeUndefined();
+      expect(f.name).toBe('url');
     }
   });
 
-  it('a pattern is compiled WITHOUT flags: no global or sticky state between two checks', () => {
-    const f = withPattern('^a$');
-    expect(checkField(f, 'a')).toBeNull();
-    expect(checkField(f, 'a')).toBeNull();
-    expect(checkField(f, 'a')).toBeNull();
-  });
-
-  it('a pattern that is only a lookahead or a backreference is IGNORED (outside the safe grammar; S7c-3 QA-2): no rule, no error', () => {
-    for (const p of ['^(?=a)a$', '^(a)\\1$']) {
-      const f = withPattern(p);
-      expect((f.rules ?? []).some((r) => r.type === 'pattern'), p).toBe(false);
-      expect(checkField(f, 'zzz'), p).toBeNull();
+  it('a pattern with a control or bidi character is dropped (it would be drawn), whatever else is in it', () => {
+    const raw = (code: number): string => `^a${String.fromCharCode(code)}$`;
+    for (const p of [raw(10), raw(0), raw(0x202e), raw(0x200b), raw(0x2066), raw(0x7f)]) {
+      expect(withPattern(p).pattern, JSON.stringify(p)).toBeUndefined();
     }
   });
 
-  it('decoding a catastrophic pattern is instant and the checks of it too: the pattern is ignored (QA-2; was 12.5 s and 30.5 s on 30 characters)', () => {
-    const t = now();
-    for (const [p, v] of [['^(a+)+$', `${'a'.repeat(30)}!`], ['^(a*)*b$', 'a'.repeat(30)]] as const) {
-      const f = withPattern(p);
-      expect((f.rules ?? []).some((r) => r.type === 'pattern'), p).toBe(false);
-      expect(checkField(f, v), p).toBeNull();
+  it('every hostile pattern of the three review rounds (and the malformed ones) is kept as the server\'s own text and NO expression is built from it', () => {
+    spy = spyOnRegExp();
+    try {
+      const t = now();
+      for (const p of HOSTILE_PATTERNS) {
+        const f = withPattern(p);
+        expect(f.pattern?.text, p).toBe(p);
+        expect(f.rules ?? [], p).toEqual([]);
+        // the hostile values of the reviews, run through every rule of the page: no rule exists for a pattern
+        for (const v of ['a'.repeat(1000), 'a'.repeat(1000) + 'b', 'a'.repeat(1000) + '!', 'a'.repeat(30) + '!', '', ' ']) {
+          expect(checkField(f, v), `${p} on a ${v.length}-character value`).toBeNull();
+        }
+      }
+      // decoding the whole recorded catalog and checking every field of every kind with a hostile value builds nothing either
+      const catalog = decodeChannelCatalog(withKinds([kind('k', HOSTILE_PATTERNS.map((p, i) => field({ name: `f${i}`, pattern: p })))]))!;
+      for (const f of catalog.kinds[0].fields) checkField(f, 'a'.repeat(1024));
+      expect(now() - t, 'never executed: instant').toBeLessThan(1000);
+      // the whole pattern, or a distinctive piece of one (an escaped or trimmed copy would still carry it)
+      const pieces = ['a{1000}', 'a{0,100}', '(unclosed', '(a+)+', '(a*)*', '(?=a)', '(a)\\1', '(.*?)*', '\\S{1000}'];
+      const seen = spy.sources.filter((s) => HOSTILE_PATTERNS.includes(s) || pieces.some((piece) => s.includes(piece)));
+      expect(seen, 'no expression built from catalog data').toEqual([]);
+    } finally {
+      spy.restore();
     }
-    expect(now() - t).toBeLessThan(250);
+  });
+
+  it('the spy itself sees a RegExp that is built from such a text (the instrument is not blind)', () => {
+    spy = spyOnRegExp();
+    try {
+      const p = HOSTILE_PATTERNS[3];
+      const viaNew = new RegExp(p);
+      const viaCall = RegExp(p);
+      expect(viaNew.source).toBe(p);
+      expect(viaCall.source).toBe(p);
+      expect(spy.sources.filter((s) => s === p).length).toBe(2);
+      expect(viaNew instanceof RegExp).toBe(true);
+    } finally {
+      spy.restore();
+    }
+    // restored: a later expression is not recorded and is the real constructor again
+    const before = spy.sources.length;
+    expect(new RegExp('x').test('x')).toBe(true);
+    expect(spy.sources.length).toBe(before);
+  });
+
+  it('the golden catalog\'s own patterns are text too: no expression is built from any of the 11', () => {
+    spy = spyOnRegExp();
+    try {
+      const catalog = decodeChannelCatalog(catalogWire())!;
+      let seen = 0;
+      for (const k of catalog.kinds) {
+        for (const f of k.fields) {
+          if (f.pattern) seen++;
+          checkField(f, 'AC' + '0'.repeat(32));
+        }
+      }
+      expect(seen).toBe(11);
+      const goldenPatterns = catalogWire().kinds.flatMap((k) => k.fields.flatMap((f) => (f.pattern ? [f.pattern] : [])));
+      expect(spy.sources.filter((s) => goldenPatterns.includes(s))).toEqual([]);
+    } finally {
+      spy.restore();
+    }
   });
 });
 

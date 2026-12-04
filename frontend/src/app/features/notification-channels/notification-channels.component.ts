@@ -31,7 +31,13 @@ import { kindIcon } from '../../core/models/channel-kind-presentation';
 import { ChannelLastDelivery, ChannelTestResult, ClusterChannel } from '../../core/models/notification-channel.model';
 import { mayModifyChannel, mayUseChannels } from '../../core/utils/channel-roles';
 import { ChannelErrorInfo, classifyChannelError } from '../../core/utils/channel-errors';
-import { labelConfirmDialog, labelDialog } from '../../core/utils/dialog-a11y';
+import {
+  focusDialogControl,
+  guardDialogMotion,
+  labelConfirmDialog,
+  labelDialog,
+  prefersReducedMotion,
+} from '../../core/utils/dialog-a11y';
 import { escapeHtml } from '../../core/utils/escape-html';
 import { MyRole, isGrantHolderAnswer } from '../../core/utils/server-roles';
 import { EmptyStateComponent, LoadingSpinnerComponent } from '../../shared/components';
@@ -124,10 +130,21 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   /** The server answered 503 `0x00110017`: it holds no secret key. */
   readonly cipherMissing = signal(false);
   /**
-   * The create / edit dialog was closed while the server had not answered its save (S7c-4, QA3-7): the channel may or may
-   * not exist now. The notice asks for a Refresh, which clears it.
+   * The create / edit dialogs that were closed while the server had not answered their save (S7c-4, QA3-7), one entry per
+   * SAVE (S7c-5, QA4-3): the channel of each may or may not exist now. An unrelated save that succeeds, or the late answer
+   * of another one, takes out only its own entry; the notice asks for a Refresh, which clears them all.
    */
-  readonly saveUnknown = signal(false);
+  readonly unknownSaves = signal<ReadonlySet<number>>(new Set());
+  /** The notice is shown while any save is still unknown. */
+  readonly saveUnknown = computed(() => this.unknownSaves().size > 0);
+  private nextSave = 0;
+  /**
+   * Channels this page deleted (`<cluster>/<id>`, the newest 256): the late answer of a create for one of them is stale
+   * (the server had the channel when the delete was sent, so the create was done before it) and must not bring it back.
+   */
+  private readonly deleted = new Set<string>();
+  /** The page is gone: a late answer is not drawn (and says nothing on whatever page the user is on now). */
+  private destroyed = false;
   readonly members = signal<ReadonlyMap<string, string>>(new Map());
 
   // ---- the catalog (kinds, fields, limits, whether secrets can be stored) ----
@@ -225,6 +242,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     for (const timer of this.unblockTimers.values()) clearTimeout(timer);
     this.unblockTimers.clear();
   }
@@ -240,7 +258,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     this.channels.set([]);
     this.listInFlight = null;
     this.catalogInFlight = null;
-    this.saveUnknown.set(false);
+    this.unknownSaves.set(new Set());
     this.loading.set(false);
     this.loaded.set(false);
     this.error.set(null);
@@ -349,7 +367,7 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   loadChannels(): void {
     this.loading.set(true);
     this.error.set(null);
-    this.saveUnknown.set(false); // the list is read now: what the server holds is about to be shown
+    this.unknownSaves.set(new Set()); // the list is read now: what the server holds is about to be shown
     this.requestList(false);
     // the notice about the secret key is read again with the list: a key provisioned since then clears it (QA-6)
     if (this.cipherNotice()) this.refreshCatalogQuietly();
@@ -473,7 +491,8 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
     if (catalog === null) return; // the form is generated from the server's catalog: no catalog, no form
     const title = this.translate.instant(channel ? 'channels.form.editTitle' : 'channels.form.createTitle');
     const cluster = this.clusterId();
-    const ref =this.modal.create<ChannelFormComponent, ChannelFormData, ClusterChannel | null>({
+    const save = this.nextSave++; // this dialog's save: the notice of its unknown result is its own (QA4-3)
+    const ref = this.modal.create<ChannelFormComponent, ChannelFormData, ClusterChannel | null>({
       nzTitle: title,
       nzContent: ChannelFormComponent,
       nzData: {
@@ -481,12 +500,11 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
         channel,
         catalog,
         onCipherMissing: () => this.cipherMissing.set(true),
-        onSaveUnknown: () => this.markSaveUnknown(cluster),
-        onSavedAfterLeaving: (saved: ClusterChannel) => {
-          if (cluster === this.clusterId()) this.onSaved(saved, channel === null);
-        },
+        onSaveUnknown: () => this.markSaveUnknown(cluster, save),
+        onSavedAfterLeaving: (saved: ClusterChannel) => this.onLateAnswer(cluster, save, saved, channel === null),
       },
       nzFooter: null,
+      nzNoAnimation: prefersReducedMotion(), // QA4-4: no enter or leave animation to wait for
       nzMaskClosable: false,
       // QA-8: Esc, the close button and the dialog's own Cancel go through nzOnCancel; while a save is in flight the
       // dialog stays (closing it would hide a channel that is still being created) ... until it has waited too long
@@ -500,6 +518,8 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
       nzWidth: 640,
     });
     labelDialog(ref, title);
+    guardDialogMotion(ref);
+    focusDialogControl(ref, '.ant-modal-close'); // the control autofocus 'auto' reaches (see focusDialogControl)
     ref.afterClose.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((saved) => {
       // a channel saved for another cluster than the one the page shows now is not this list's
       if (saved && cluster === this.clusterId()) this.onSaved(saved, channel === null);
@@ -516,17 +536,35 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   }
 
   /** The dialog of `cluster` was left while its save had no answer (QA3-7): ask for a Refresh, unless the page moved on. */
-  private markSaveUnknown(cluster: string): void {
+  private markSaveUnknown(cluster: string, save: number): void {
     if (cluster !== this.clusterId()) return;
-    this.saveUnknown.set(true);
+    this.unknownSaves.update((s) => new Set(s).add(save));
     this.statusText.set(this.translate.instant('channels.saveUnknown.title'));
+  }
+
+  /**
+   * The answer of a save that arrived AFTER its dialog was left. It settles that save's notice and no other (QA4-3). It is
+   * dropped when the page is gone (QA4-6: no toast on the page the user is on now: the next visit reads the list), when the
+   * page shows another cluster, and for a channel this page deleted since (QA4-6: the create was done before the delete, so
+   * the answer is stale and must not bring the channel back).
+   */
+  private onLateAnswer(cluster: string, save: number, saved: ClusterChannel, created: boolean): void {
+    if (this.destroyed || cluster !== this.clusterId()) return;
+    this.unknownSaves.update((s) => {
+      if (!s.has(save)) return s;
+      const next = new Set(s);
+      next.delete(save);
+      return next;
+    });
+    if (this.deleted.has(`${cluster}/${saved.id}`)) return;
+    this.onSaved(saved, created);
   }
 
   private onSaved(saved: ClusterChannel, created: boolean): void {
     // the save went through, so the server holds a key now (a notice raised by an earlier 503 is stale), and the list
-    // read that may be in flight was asked for before this change (QA-6, QA-7)
+    // read that may be in flight was asked for before this change (QA-6, QA-7). The notice of a save that is still
+    // unknown is NOT touched here: only the answer of that save settles it (`onLateAnswer`)
     this.cipherMissing.set(false);
-    this.saveUnknown.set(false); // the answer came (late, when the dialog had been left): the result is known now
     if (this.catalog()?.secretStorageAvailable === false) this.refreshCatalogQuietly();
     this.reconcileListRead();
     // a create and an update answer carry no `lastDelivery` (it is a field of the list): a new channel has none, an
@@ -563,9 +601,12 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
       nzCancelText: this.translate.instant('common.cancel'),
       // QA3-6: the focus starts on the safe answer (Cancel), not on the close button, and the dialog has a name and a description
       nzAutofocus: 'cancel',
+      nzNoAnimation: prefersReducedMotion(), // QA4-4
       nzOnOk: () => this.doDelete(channel),
     });
     labelConfirmDialog(ref);
+    guardDialogMotion(ref);
+    focusDialogControl(ref, '[cdkfocusinitial]');
   }
 
   private doDelete(channel: ClusterChannel): void {
@@ -614,10 +655,18 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
   }
 
   private removeLocal(id: string): void {
+    this.rememberDeleted(`${this.clusterId()}/${id}`);
     this.reconcileListRead();
     this.channels.update((list) => list.filter((c) => c.id !== id));
     if (this.logChannelId() === id) this.logChannelId.set('');
     if (this.testOutcome()?.channelId === id) this.testOutcome.set(null);
+  }
+
+  /** Remembers a channel this page removed (the newest 256 only: a late answer is a matter of minutes). */
+  private rememberDeleted(key: string): void {
+    this.deleted.delete(key);
+    this.deleted.add(key);
+    if (this.deleted.size > 256) this.deleted.delete(this.deleted.values().next().value as string);
   }
 
   // ---- test send ----
@@ -647,9 +696,12 @@ export class NotificationChannelsComponent implements OnInit, OnDestroy {
         nzCancelText: this.translate.instant('common.cancel'),
         // QA3-6: this is the one safety question of the page: the focus starts on Cancel, the dialog has a name and a description
         nzAutofocus: 'cancel',
+        nzNoAnimation: prefersReducedMotion(), // QA4-4
         nzOnOk: () => this.runTest(channel),
       });
       labelConfirmDialog(ref);
+      guardDialogMotion(ref);
+      focusDialogControl(ref, '[cdkfocusinitial]');
       return;
     }
     this.runTest(channel);

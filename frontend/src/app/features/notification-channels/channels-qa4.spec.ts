@@ -391,11 +391,11 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-4 fixes (VEZHA-20
       // the channel exists on the server; the toast "Channel created" is shown on whatever page is open now (a stray toast is the
       // lesser evil: the user otherwise never learns it was saved)
       expect(toast.error).not.toHaveBeenCalled();
-      // INFORMATIONAL (QA4-6): the answer is applied by a page that no longer exists and says "Channel created" on the page the user is on
-      expect(toast.success).toHaveBeenCalledTimes(1);
+      // QA4-6 (fixed in S7c-5): a page that no longer exists says nothing on the page the user is on now
+      expect(toast.success).not.toHaveBeenCalled();
     });
 
-    it('GHOST: a late create answer after the channel was LISTED by a Refresh and DELETED by the user brings it back (the answer is stale)', async () => {
+    it('GHOST (fixed in S7c-5): a late create answer after the channel was LISTED by a Refresh and DELETED by the user does NOT bring it back (the answer is stale)', async () => {
       await boot([]);
       await openCreateWebhook();
       const post = await submitWithFakeTimers();
@@ -417,8 +417,10 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-4 fixes (VEZHA-20
       expect(component.channels()).toEqual([]);
       post.flush(created(), { status: 201, statusText: 'Created' });
       await settle();
-      // KNOWN LIMIT (QA4-3, informational): a stale answer is applied as if it were news
-      expect(component.channels().map((c) => c.id)).toEqual(['c-new']);
+      // QA4-6 (fixed in S7c-5): the page deleted that channel, so the late answer of the create is stale and brings nothing back
+      expect(component.channels()).toEqual([]);
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(component.saveUnknown(), 'the answer of that save came: its notice is gone').toBe(false);
     });
 
     it('a cluster change and a RETURN to the first cluster before the late answer: one row, the notice gone, no row in the other cluster', async () => {
@@ -469,12 +471,17 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-4 fixes (VEZHA-20
       await flushFake();
       const get = http.expectOne((r) => r.method === 'GET' && r.url === `${BASE}/c-hook`);
       expect(q('channel-form')!.getAttribute('aria-busy')).toBe('true');
+      // QA4-6 (fixed in S7c-5): reading the channel again is not "Saving..."
+      expect(q('channel-form-saving')!.textContent).toContain(en.channels.form.reloading);
+      expect(q('channel-form-saving')!.textContent).not.toContain(en.channels.form.saving);
       await flushFake(SAVE_STALL_MS - 1);
       escape();
       await flushFake();
       expect(dialogOpen()).toBe(true);
       await flushFake(1);
       expect(q('channel-form-stalled')).not.toBeNull();
+      expect(q('channel-form-stalled')!.textContent).toContain(en.channels.form.stalledReload);
+      expect(q('channel-form-stalled')!.textContent).not.toContain('whether the channel is saved');
       (q('channel-form-cancel') as HTMLButtonElement).click();
       await flushFake();
       vi.useRealTimers();
@@ -487,7 +494,7 @@ describe('NotificationChannelsComponent: QA attacks on the S7c-4 fixes (VEZHA-20
       expect(toast.success).not.toHaveBeenCalled();
     });
 
-    it.fails('KNOWN DEFECT QA4-3: an UNRELATED save that succeeds clears the "result unknown" notice of the first save, which is still unknown', async () => {
+    it('QA4-3 (fixed in S7c-5, the notice is kept per save): an UNRELATED save that succeeds leaves the "result unknown" notice of the first save, which is still unknown', async () => {
       await boot([]);
       await openCreateWebhook();
       await submitWithFakeTimers(); // save 1: hung, never answered in this case

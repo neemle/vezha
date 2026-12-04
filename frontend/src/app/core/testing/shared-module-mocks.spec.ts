@@ -141,9 +141,12 @@ async function loadTree(): Promise<Map<string, string>> {
 describe('shared module mocks (isolate:false guard)', () => {
   describe('on the real tree', () => {
     let files: Map<string, string>;
+    // The tree is read with synchronous file reads (295 files, 2.5 MB): 25 ms on a local disk, 8 to 12 s through a bind mount
+    // of a Windows checkout into a container under load (measured in the S7c-5 QA), which is longer than the default hook
+    // timeout of 10 s and turned a slow disk into a red guard once. The guard is not time-sensitive: it gets its own bound.
     beforeAll(async () => {
       files = await loadTree();
-    });
+    }, 120_000);
 
     it('every spec that mocks a shared module builds the mock from the shared helper', () => {
       const offenders = [...files]
