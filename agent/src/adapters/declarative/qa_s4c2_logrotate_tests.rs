@@ -94,15 +94,19 @@ struct Writer {
     hup: Arc<AtomicBool>,
     written: Arc<AtomicU64>,
     ids: Arc<Mutex<f64>>,
+    /// While set the writer writes nothing and its schedule does not move (no burst afterwards).
+    paused: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 fn start_writer(path: PathBuf, kind: String, rate: u64) -> Writer {
     let stop = Arc::new(AtomicBool::new(false));
     let hup = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicU64::new(0));
     let ids = Arc::new(Mutex::new(0f64));
     let (s, h, w, i) = (stop.clone(), hup.clone(), written.clone(), ids.clone());
+    let p = paused.clone();
     let handle = std::thread::spawn(move || {
         let open = || {
             std::fs::OpenOptions::new()
@@ -114,8 +118,17 @@ fn start_writer(path: PathBuf, kind: String, rate: u64) -> Writer {
         let mut file = if kind == "held" { Some(open()) } else { None };
         let started = Instant::now();
         let mut n = 0u64;
+        let mut lag = Duration::ZERO;
         while !s.load(Ordering::Acquire) {
-            let due = (started.elapsed().as_secs_f64() * rate as f64) as u64;
+            if p.load(Ordering::Acquire) {
+                let since = Instant::now();
+                while p.load(Ordering::Acquire) && !s.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                lag += since.elapsed();
+                continue;
+            }
+            let due = (started.elapsed().saturating_sub(lag).as_secs_f64() * rate as f64) as u64;
             while n < due {
                 n += 1;
                 if h.swap(false, Ordering::AcqRel) && kind == "held" {
@@ -135,6 +148,7 @@ fn start_writer(path: PathBuf, kind: String, rate: u64) -> Writer {
     Writer {
         stop,
         hup,
+        paused,
         written,
         ids,
         handle: Some(handle),
@@ -167,7 +181,11 @@ fn qa_real_logrotate_run() {
     let rotations = env_u64("QA_LR_ROTATIONS", 100);
     let spacing_ms = env_u64("QA_LR_SPACING_MS", 1000);
     let hup_ms = env_u64("QA_LR_HUP_MS", 50);
-    let prepoll = env_u64("QA_LR_PREPOLL", 0) == 1;
+    // 1: poll right before each rotation; 2: the writer is also paused from the poll to the end of the
+    // rotation, so nothing is written between the copy and the truncate and nothing is unread at the
+    // truncation: what the tail still loses is its own (the regrow it cannot see)
+    let prepoll_mode = env_u64("QA_LR_PREPOLL", 0);
+    let prepoll = prepoll_mode >= 1;
     let mut rng = Rng(env_u64("QA_LR_SEED", 7) | 1);
 
     let dir = tempfile::tempdir().unwrap();
@@ -208,10 +226,17 @@ fn qa_real_logrotate_run() {
 
     std::thread::sleep(Duration::from_millis(spacing_ms / 2));
     for _ in 0..rotations {
+        if prepoll_mode == 2 {
+            writer.paused.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if prepoll {
             poll_once(&src, &seen);
         }
         logrotate(&conf, &state);
+        if prepoll_mode == 2 {
+            writer.paused.store(false, Ordering::Release);
+        }
         if mode == "create" && writer_kind == "held" {
             std::thread::sleep(Duration::from_millis(hup_ms));
             writer.hup.store(true, Ordering::Release);
