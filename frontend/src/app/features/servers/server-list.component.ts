@@ -14,16 +14,26 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzDropDownModule } from 'ng-zorro-antd/dropdown';
 import { NzMenuModule } from 'ng-zorro-antd/menu';
-import { TranslateModule } from '@ngx-translate/core';
+import { NzAlertModule } from 'ng-zorro-antd/alert';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
-import { EmptyStateComponent } from '../../shared/components';
+import { EmptyStateComponent, IngestStateComponent } from '../../shared/components';
 import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
+import { JoinCodeTracker } from '../../core/api/join-code-tracker.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
 import { grpcEndpoint } from '../../core/utils/grpc-endpoint';
+import { enrolmentCommand } from '../../core/utils/enrolment-command';
+import {
+  focusDialogControl,
+  guardDialogMotion,
+  labelConfirmDialog,
+  prefersReducedMotion,
+} from '../../core/utils/dialog-a11y';
 import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
+import { INGEST_KIND_RANK, ingestKindOf, isIngesting } from '../../core/utils/server-ingest';
 import {
   isGrantHolderAnswer,
   MyRole,
@@ -46,9 +56,11 @@ import {
     NzInputModule,
     NzDropDownModule,
     NzMenuModule,
+    NzAlertModule,
     TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
+    IngestStateComponent,
     RelativeTimePipe,
     LocalDatetimePipe,
   ],
@@ -61,6 +73,8 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   private readonly router = inject(Router);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
+  private readonly translate = inject(TranslateService);
+  private readonly joinCodes = inject(JoinCodeTracker);
 
   readonly id = input.required<string>();
 
@@ -68,6 +82,13 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly otpResult = signal<OtpResponse | null>(null);
+  /** The join code on the card voided another one that was still valid (the server said so). */
+  readonly otpVoidedExpiry = computed<string | null>(() => {
+    const result = this.otpResult();
+    return result?.serverId == null && result?.replacedPrevious === true
+      ? (result.previousExpiresAt ?? '')
+      : null;
+  });
 
   /** The caller's role in this cluster (`my-role`), null while it loads and when it cannot be
    *  read, so every gated control is hidden (fail closed) until it is known (VEZHA-227).
@@ -105,12 +126,15 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   joinCommand(otp: OtpResponse): string {
     // VEZHA-232: --endpoint and --ingress-endpoint come from the same source as the Agent page;
     // without them a self-hosted agent would use the CLI default grpc.app.vezha.io.
-    const endpoint = grpcEndpoint();
-    const endpoints = ` \\\n  --endpoint ${endpoint} \\\n  --ingress-endpoint ${endpoint}`;
-    if (otp.serverId) {
-      return `vezha-agent reconnect \\\n  --server-id ${otp.serverId} \\\n  --otp ${otp.otp}${endpoints}`;
-    }
-    return `vezha-agent join \\\n  --cluster-id ${this.id()} \\\n  --otp ${otp.otp}${endpoints}`;
+    // VEZHA-208 E-UX1 (finding 8): the code goes in VEZHA_OTP, not in `--otp` (the agent calls that
+    // flag DEPRECATED: it shows in the process list and the shell history of every local user).
+    return enrolmentCommand({
+      target: otp.serverId
+        ? { kind: 'reconnect', serverId: otp.serverId }
+        : { kind: 'join', clusterId: this.id() },
+      otp: otp.otp,
+      endpoint: grpcEndpoint(),
+    });
   }
 
   async copyJoinCommand(otp: OtpResponse): Promise<void> {
@@ -129,7 +153,13 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   readonly sortByName = (a: Server, b: Server): number => (a.name ?? '').localeCompare(b.name ?? '');
   readonly sortByHostname = (a: Server, b: Server): number => a.hostname.localeCompare(b.hostname);
   readonly sortByOs = (a: Server, b: Server): number => a.os.localeCompare(b.os);
-  readonly sortByIngestMode = (a: Server, b: Server): number => a.ingestMode.localeCompare(b.ingestMode);
+  readonly sortByIngestMode = (a: Server, b: Server): number =>
+    INGEST_KIND_RANK[ingestKindOf(a)] - INGEST_KIND_RANK[ingestKindOf(b)];
+
+  /** True while the server's telemetry is taken (the Running tag is drawn only then). */
+  isIngesting(server: Server): boolean {
+    return isIngesting(server);
+  }
   readonly sortByCreatedAt = (a: Server, b: Server): number => a.createdAt.localeCompare(b.createdAt);
 
   ngOnInit(): void {
@@ -246,10 +276,48 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
     });
   }
 
+  /**
+   * VEZHA-208 E-UX1 (finding 7): a cluster holds ONE outstanding join code, so a second mint voids
+   * the first (an agent that has not used it yet is refused). When this browser knows of a code that
+   * is still alive, the operator is asked first; the question shows its age and expiry, never the code.
+   */
   generateJoinOtp(): void {
-    this.serverService.generateJoinOtp(this.id()).subscribe({
+    const clusterId = this.id();
+    const outstanding = this.joinCodes.outstanding(clusterId);
+    if (outstanding === null) {
+      this.mintJoinOtp();
+      return;
+    }
+    const now = Date.now();
+    const ageSeconds = Math.max(0, Math.floor((now - outstanding.mintedAt) / 1000));
+    const ref = this.modal.confirm({
+      nzTitle: this.translate.instant('servers.voidJoinCode.title'),
+      nzContent: this.translate.instant('servers.voidJoinCode.body', {
+        minutes: Math.floor(ageSeconds / 60),
+        seconds: ageSeconds % 60,
+        until: new Date(outstanding.expiresAt).toLocaleTimeString(),
+      }),
+      nzOkText: this.translate.instant('servers.voidJoinCode.confirm'),
+      nzOkDanger: true,
+      nzCancelText: this.translate.instant('common.cancel'),
+      // the focus starts on the safe answer (Cancel); the dialog has a name and a description (QA3-6)
+      nzAutofocus: 'cancel',
+      nzNoAnimation: prefersReducedMotion(),
+      nzOnOk: () => this.mintJoinOtp(),
+    });
+    labelConfirmDialog(ref);
+    guardDialogMotion(ref);
+    focusDialogControl(ref, '[cdkfocusinitial]');
+  }
+
+  private mintJoinOtp(): void {
+    const clusterId = this.id();
+    this.serverService.generateJoinOtp(clusterId).subscribe({
       next: (result) => {
-        this.otpResult.set(result);
+        this.joinCodes.remember(clusterId, result.expiresAt);
+        // the card belongs to the cluster the page shows now: an answer that arrives after the page
+        // moved to another cluster is remembered (it voided a code) but not drawn
+        if (clusterId === this.id()) this.otpResult.set(result);
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {

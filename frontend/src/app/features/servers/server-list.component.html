@@ -14,6 +14,16 @@
     <nz-card [nzTitle]="(otpResult()!.serverId ? 'servers.reconnectOtp' : 'servers.joinOtp') | translate" class="otp-card">
       <div class="otp-display">{{ otpResult()!.otp }}</div>
       <p class="otp-expiry">{{ 'servers.expires' | translate }} {{ otpResult()!.expiresAt | localDatetime }}</p>
+      @if (otpVoidedExpiry() !== null) {
+        <!-- VEZHA-208 E-UX1 (finding 7): this code voided one that was still valid; say so, never show that code -->
+        <p class="otp-voided" role="status" data-testid="otp-voided">
+          <span nz-icon nzType="warning" aria-hidden="true"></span>
+          {{ 'servers.voidedNotice' | translate }}
+          @if (otpVoidedExpiry()) {
+            ({{ 'servers.voidedWouldExpire' | translate }} {{ otpVoidedExpiry() | localDatetime }})
+          }
+        </p>
+      }
       <!-- VEZHA-232: the same text for the join and the reconnect code; it never depends on the
            state of the code (a locked, wrong and expired code look alike on the server). -->
       <p class="otp-help" data-testid="otp-help">{{ 'servers.otpHelp' | translate }}</p>
@@ -97,16 +107,16 @@
               }
             </td>
             <td>
-              <span [class.active-mode]="server.ingestMode === 'Active'"
-                    [class.ignore-mode]="server.ingestMode !== 'Active'">
-                {{ server.ingestMode }}
-              </span>
+              <app-ingest-state [server]="server" [showLink]="true" />
             </td>
             <td>
               @if (server.platformPaused) {
                 <nz-tag nzColor="red">{{ 'servers.paused' | translate }}</nz-tag>
-              } @else {
+              } @else if (isIngesting(server)) {
                 <nz-tag nzColor="green">{{ 'servers.running' | translate }}</nz-tag>
+              } @else {
+                <!-- VEZHA-208 E-UX1: online but its agent sends nothing: never a green "Running" -->
+                <nz-tag nzColor="orange" data-testid="not-ingesting-status">{{ 'servers.notIngesting' | translate }}</nz-tag>
               }
             </td>
             <td>{{ server.createdAt | relativeTime }}</td>

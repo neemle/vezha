@@ -18,6 +18,18 @@
   color: var(--vzh-text-secondary);
 }
 
+.otp-voided {
+  margin: 8px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--vzh-text);
+
+  [nz-icon] {
+    color: #faad14;
+    margin-right: 4px;
+  }
+}
+
 .otp-help {
   text-align: center;
   font-size: 13px;
@@ -68,14 +80,6 @@
 
 .data-table {
   width: 100%;
-}
-
-.active-mode {
-  color: #4caf50;
-}
-
-.ignore-mode {
-  color: #ff9800;
 }
 
 .license-warn {

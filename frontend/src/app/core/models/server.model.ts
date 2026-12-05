@@ -9,6 +9,11 @@ export interface Server {
   ingestMode: string;
   createdAt: string;
   effectiveLicenseLevel: string;
+  /** VEZHA-208 E-UX1: why the agent of this server is told to ignore its telemetry although the server
+   *  is online. Absent while the server ingests (and from a backend that does not know the field, and
+   *  when the licence lookup failed: nothing is claimed then). Geo and address decisions are per
+   *  connection and are not reflected. */
+  ingestBlockedReason?: IngestBlockedReason;
   alias: string | null;
   agentVersion: string | null;
   latestAgentVersion: string;
@@ -37,10 +42,18 @@ export interface Server {
   hasGui?: boolean;
 }
 
+/** The three reasons a server can tell for a not-ingesting agent (`ingestBlockedReason`). */
+export type IngestBlockedReason = 'licenceRequired' | 'platformPaused' | 'ignoreMode';
+
 export interface OtpResponse {
   otp: string;
   expiresAt: string;
   serverId: string | null;
+  /** VEZHA-208 E-UX1, join code only: this code voided a code that was still valid (a cluster holds one
+   *  outstanding join code). Absent on a reconnect code and from a backend that does not say. */
+  replacedPrevious?: boolean;
+  /** Join code only, with `replacedPrevious`: when the voided code would have expired. Never the code. */
+  previousExpiresAt?: string;
 }
 
 export interface UpdateServerDto {

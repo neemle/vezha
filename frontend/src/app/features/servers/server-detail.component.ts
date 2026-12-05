@@ -1,6 +1,7 @@
 import { Component, inject, signal, OnInit, input } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { Router } from '@angular/router';
+import { Router, RouterLink } from '@angular/router';
+import { NzAlertModule } from 'ng-zorro-antd/alert';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzButtonModule } from 'ng-zorro-antd/button';
 import { NzIconModule } from 'ng-zorro-antd/icon';
@@ -14,8 +15,9 @@ import { TranslateModule } from '@ngx-translate/core';
 import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { HttpErrorResponse } from '@angular/common/http';
-import { LoadingSpinnerComponent } from '../../shared/components';
+import { IngestStateComponent, LoadingSpinnerComponent } from '../../shared/components';
 import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
+import { AuthService } from '../../core/auth/auth.service';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { Server } from '../../core/models/server.model';
@@ -31,6 +33,8 @@ import {
   standalone: true,
   imports: [
     FormsModule,
+    RouterLink,
+    NzAlertModule,
     NzCardModule,
     NzButtonModule,
     NzIconModule,
@@ -42,6 +46,7 @@ import {
     NzMenuModule,
     TranslateModule,
     LoadingSpinnerComponent,
+    IngestStateComponent,
     RelativeTimePipe,
     LocalDatetimePipe,
     McpServerCardComponent,
@@ -62,6 +67,8 @@ export class ServerDetailComponent implements OnInit {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly isAdmin = signal(false);
+  /** A platform admin: the licence alert links to the admin page of the server's licences. */
+  readonly isPlatformAdmin = inject(AuthService).isPlatformAdmin;
   /** The caller's `my-role` answer (the MCP card decides what to show from it). */
   readonly me = signal<MyRole | null>(null);
   /** `my-role` answered 403 although the server loaded: a legacy access-grant holder. */
