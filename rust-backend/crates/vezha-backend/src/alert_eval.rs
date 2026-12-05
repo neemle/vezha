@@ -370,7 +370,22 @@ async fn scan_offline(db: &DbPool, now: Timestamp) -> Option<OfflineScan> {
         .await;
     match rows {
         Ok(rows) => Some(OfflineScan::of(
-            rows.iter().map(OfflineRow::from_row).collect(),
+            rows.iter()
+                .map(|row| OfflineRow {
+                    server: OfflineServer {
+                        server_id: row.get("server_id"),
+                        cluster_id: row.get("cluster_id"),
+                        owner_id: row.get("owner_id"),
+                        threshold_secs: row.get("threshold"),
+                        seen_secs: row.get("seen_secs"),
+                    },
+                    incident: row.get("incident_id"),
+                    paused: row.get("paused"),
+                    opened_secs: row.get("opened_secs"),
+                    cluster_total: row.get::<_, i64>("cluster_total").max(0) as usize,
+                    newest_all: row.get("newest_all"),
+                })
+                .collect(),
         )),
         Err(e) => {
             warn!(failure = %sql_failure!(e), "alert_eval: the offline scan failed");
@@ -1679,7 +1694,22 @@ async fn resolve_stale_incidents(
         // event that says so, and one that could not be closed stays open for the next message.
         // why it closes, in words that are true (F-7): the series is clear; but when the rule was edited or its
         // alert of this severity switched off the metric has not necessarily moved
-        let reason = closing_reason(row, group.is_some());
+        let limits = row
+            .try_get::<_, Option<bool>>("warn_enabled")
+            .ok()
+            .flatten()
+            .filter(|_| group.is_none())
+            .and_then(|warn_on| {
+                Some((
+                    warn_on,
+                    row.try_get("warn_threshold").ok()?,
+                    row.try_get("crit_enabled").ok()?,
+                    row.try_get("crit_threshold").ok()?,
+                ))
+            });
+        let severity: String = row.try_get("severity").unwrap_or_default();
+        let breached: Option<String> = row.try_get("breached_threshold").ok().flatten();
+        let reason = closing_reason(&severity, breached.as_deref(), limits);
         if !close_incident(db, incident_id, &reason.event_message()).await {
             continue;
         }

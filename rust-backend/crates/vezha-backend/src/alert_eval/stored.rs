@@ -167,47 +167,25 @@ pub(super) fn log_offline_plan(plan: &OfflinePlan) {
 
 /// Why the metric incident of a row of the auto-resolve query closes (`MetricClose`): the rule as it is now against the
 /// threshold the incident opened with. A group incident has no rule of its own to compare with.
-pub(super) fn closing_reason(row: &tokio_postgres::Row, is_group: bool) -> MetricClose {
-    let rule = row
-        .try_get::<_, Option<bool>>("warn_enabled")
-        .ok()
-        .flatten()
-        .filter(|_| !is_group)
-        .and_then(|warn_enabled| {
-            Some(RuleNow {
-                warn_enabled,
-                warn_threshold: row.try_get("warn_threshold").ok()?,
-                crit_enabled: row.try_get("crit_enabled").ok()?,
-                crit_threshold: row.try_get("crit_threshold").ok()?,
-            })
-        });
-    let breached = row
-        .try_get::<_, Option<String>>("breached_threshold")
-        .ok()
-        .flatten()
-        .and_then(|text| text.parse::<i64>().ok());
-    let severity: String = row.try_get("severity").unwrap_or_default();
-    metric_close_reason(&severity, breached, rule.as_ref())
-}
-
-impl OfflineRow {
-    /// A row of `OFFLINE_SCAN_SQL`.
-    pub(super) fn from_row(row: &tokio_postgres::Row) -> Self {
-        Self {
-            server: OfflineServer {
-                server_id: row.get("server_id"),
-                cluster_id: row.get("cluster_id"),
-                owner_id: row.get("owner_id"),
-                threshold_secs: row.get("threshold"),
-                seen_secs: row.get("seen_secs"),
-            },
-            incident: row.get("incident_id"),
-            paused: row.get("paused"),
-            opened_secs: row.get("opened_secs"),
-            cluster_total: row.get::<_, i64>("cluster_total").max(0) as usize,
-            newest_all: row.get("newest_all"),
-        }
-    }
+///
+/// The row's values are read by the caller (this file names no driver type): the incident's `severity`, the `threshold`
+/// text of its metadata, and the rule's `(warn_enabled, warn_threshold, crit_enabled, crit_threshold)` as it is now
+/// (`None`: no rule, or a group incident).
+pub(super) fn closing_reason(
+    severity: &str,
+    breached: Option<&str>,
+    limits: Option<(bool, i32, bool, i32)>,
+) -> MetricClose {
+    let rule = limits.map(
+        |(warn_enabled, warn_threshold, crit_enabled, crit_threshold)| RuleNow {
+            warn_enabled,
+            warn_threshold,
+            crit_enabled,
+            crit_threshold,
+        },
+    );
+    let breached = breached.and_then(|text| text.parse::<i64>().ok());
+    metric_close_reason(severity, breached, rule.as_ref())
 }
 
 impl OfflineServer {
