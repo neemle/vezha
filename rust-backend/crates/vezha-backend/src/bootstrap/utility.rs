@@ -142,6 +142,17 @@ pub(crate) fn one_open_index_warning(open: i64) -> String {
     )
 }
 
+/// What `report_missing_trial_index` reads, in one statement: whether the trial index exists, whether the one-open
+/// incident index is absent (or INVALID), and, only then, how many incidents are open.
+const START_UP_INDEXES_SQL: &str = "WITH one_open AS (SELECT EXISTS (SELECT 1 FROM pg_index x \
+         JOIN pg_class c ON c.oid = x.indexrelid WHERE c.relname = 'idx_incidents_one_open_per_alert' \
+         AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid) AS present) \
+     SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_licenses_one_trial_per_customer'), \
+         NOT one_open.present, \
+         CASE WHEN one_open.present THEN 0 \
+              ELSE (SELECT count(*) FROM incidents WHERE ended_at IS NULL) END \
+     FROM one_open";
+
 /// VEZHA-164 (BERSERK fix batch 1): the start-up schema block that builds
 /// `idx_licenses_one_trial_per_customer` downgrades its own failure to a WARNING (it must not
 /// stop a start-up), and a warning raised inside the SQL script is only a database notice nobody
@@ -155,39 +166,31 @@ pub(crate) fn one_open_index_warning(open: i64) -> String {
 /// `idx_incidents_one_open_per_alert` is absent or INVALID the check logs ONE warning per start that names the
 /// owner-run script (`one_open_index_warning`); the return value is still the trial index's.
 pub(crate) async fn report_missing_trial_index(client: &tokio_postgres::Client) -> bool {
-    match client
-        .query_one(
-            "WITH one_open AS (SELECT EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid \
-                 WHERE c.relname = 'idx_incidents_one_open_per_alert' \
-                 AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid) AS present) \
-             SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_licenses_one_trial_per_customer'), \
-                 NOT one_open.present, \
-                 CASE WHEN one_open.present THEN 0 \
-                      ELSE (SELECT count(*) FROM incidents WHERE ended_at IS NULL) END \
-             FROM one_open",
-            &[],
-        )
-        .await
-    {
+    match client.query_one(START_UP_INDEXES_SQL, &[]).await {
         Ok(row) => {
             if row.get::<_, bool>(1) {
                 warn!("{}", one_open_index_warning(row.get::<_, i64>(2)));
             }
-            if row.get::<_, bool>(0) {
-                return false;
+            let trial_index_is_there = row.get::<_, bool>(0);
+            if !trial_index_is_there {
+                log_trial_index_missing();
             }
-            error!(
-                "VEZHA-164: idx_licenses_one_trial_per_customer is ABSENT after the start-up schema script: \
-                 either another start-up was creating it, or a customer holds more than one trial licence \
-                 (SELECT customer_id FROM licenses WHERE is_trial GROUP BY customer_id HAVING count(*) > 1). \
-                 The join statement still mints at most one trial per customer through its NOT EXISTS, but two \
-                 racing joins are no longer stopped by the index; review the rows and restart"
-            );
-            true
+            !trial_index_is_there
         }
         Err(err) => {
             warn!(%err, "could not check that the start-up indexes exist");
             false
         }
     }
+}
+
+/// The ERROR line of an absent trial index (VEZHA-164): why it may be absent, what still holds, what to do.
+fn log_trial_index_missing() {
+    error!(
+        "VEZHA-164: idx_licenses_one_trial_per_customer is ABSENT after the start-up schema script: \
+         either another start-up was creating it, or a customer holds more than one trial licence \
+         (SELECT customer_id FROM licenses WHERE is_trial GROUP BY customer_id HAVING count(*) > 1). \
+         The join statement still mints at most one trial per customer through its NOT EXISTS, but two \
+         racing joins are no longer stopped by the index; review the rows and restart"
+    );
 }

@@ -11,9 +11,9 @@ use uuid::Uuid;
 use vezha_domain::alerting::{CooldownKey, Severity, cooldown_lock_name};
 use vezha_domain::alerting_incident::{
     AGENT_OFFLINE_KEY, AGENT_OFFLINE_RULE_ID, CONNECTIVITY_TYPE, MetricClose, OFFLINE_REPEAT_SECS,
-    RuleNow, effective_offline_secs, metric_close_reason,
+    RuleNow, effective_offline_secs, is_agent_offline, metric_close_reason,
 };
-use vezha_domain::alerting_offline::OfflinePlan;
+use vezha_domain::alerting_offline::{OfflinePlan, StaleServer};
 
 /// The open incident that notifies again: its id, its repeat count now, the STORED severity (the highest it has had,
 /// which the notice carries whatever this breach observes) and whether this notice announces an escalation.
@@ -123,6 +123,29 @@ impl OfflineScan {
             totals,
             newest_seen,
         }
+    }
+
+    /// The servers with no open offline incident that are offline at `now_secs` (what `OfflineWatch` judges).
+    pub(super) fn stale(&self, now_secs: i64) -> Vec<StaleServer> {
+        let is_stale = |r: &&OfflineRow| r.incident.is_none() && r.is_offline(now_secs);
+        let stale_of = |r: &OfflineRow| StaleServer {
+            server: r.server.server_id,
+            cluster: r.server.cluster_id,
+        };
+        self.rows.iter().filter(is_stale).map(stale_of).collect()
+    }
+}
+
+impl OfflineRow {
+    /// The one definition of an offline agent (`is_agent_offline`) applied to this row at `now_secs`.
+    pub(super) fn is_offline(&self, now_secs: i64) -> bool {
+        let threshold = self.server.threshold_secs;
+        is_agent_offline(
+            Some(self.server.seen_secs),
+            now_secs,
+            threshold,
+            self.paused,
+        )
     }
 }
 

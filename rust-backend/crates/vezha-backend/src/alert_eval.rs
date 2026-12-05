@@ -60,13 +60,13 @@ use vezha_domain::alerting::{
 // the message judgement, the verdicts and the readers of an incident's metadata (VEZHA-34 D3a2)
 use vezha_domain::alerting_incident::{
     METRIC_ALERT_TYPE, MIN_OFFLINE_SECS, OFFLINE_REPEAT_SECS, OFFLINE_START_DELAY_SECS,
-    describe_db_failure, group_alert_key, is_agent_offline, is_renotify_due, offline_event_message,
-    raises_severity, repeat_label, rule_alert_key, touch_event,
+    describe_db_failure, group_alert_key, is_renotify_due, offline_event_message, raises_severity,
+    repeat_label, rule_alert_key, touch_event,
 };
 use vezha_domain::alerting_judge::{
     GroupIncidentRef, MetricPoint, TelemetryAccepted, Verdicts, judge_message,
 };
-use vezha_domain::alerting_offline::{OfflineWatch, StaleServer, offline_close_reason};
+use vezha_domain::alerting_offline::{OfflineWatch, offline_close_reason};
 // (no test-only import here: the source scans of the tests read this file up to the first cfg-test attribute as "the
 // production part", so the names only the tests use are imported in `alert_eval/tests.rs`)
 
@@ -400,25 +400,11 @@ async fn offline_pass(
         return watch.nothing_stale();
     }
     let now_secs = datetime::unix_secs(now);
-    let is_offline = |r: &OfflineRow| {
-        is_agent_offline(
-            Some(r.server.seen_secs),
-            now_secs,
-            r.server.threshold_secs,
-            r.paused,
-        )
-    };
-    let stale: Vec<StaleServer> = (scan.rows.iter())
-        .filter(|r| r.incident.is_none() && is_offline(r))
-        .map(|r| StaleServer {
-            server: r.server.server_id,
-            cluster: r.server.cluster_id,
-        })
-        .collect();
+    let stale = scan.stale(now_secs);
     let plan = watch.plan(now_secs, scan.newest_seen, &scan.totals, &stale);
     log_offline_plan(&plan);
     for row in &scan.rows {
-        match (row.incident, is_offline(row)) {
+        match (row.incident, row.is_offline(now_secs)) {
             (Some(incident_id), false) => agent_is_back(db, nats, row, incident_id).await,
             (Some(_), true) if !plan.warming_up => {
                 agent_is_offline(db, nats, &row.server, now_secs).await;

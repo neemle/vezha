@@ -286,10 +286,11 @@ async fn an_acknowledged_warning_that_becomes_critical_loses_its_acknowledgement
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_raise_is_announced_at_once_even_a_second_into_a_cooldown_of_an_hour() {
+async fn a_raise_is_announced_at_once_and_the_cooldown_restarts_from_the_announcement() {
     // QA finding F-1 (the unacknowledged half), fixed on purpose (was `qa_pin_a_raise_waits_for_the_whole_cooldown_
-    // before_anyone_hears_of_it`): a warning that becomes critical one second after the start is told at once, as the
-    // engine tells it, not at the end of the cooldown (here 3600 s); and the cooldown restarts from that notice.
+    // before_anyone_hears_of_it`): a warning that becomes critical is told at once, as the engine tells it, not at the
+    // end of the cooldown (here 3600 s); and the cooldown restarts from that notice (the raise comes 3000 s into the
+    // window, so a raise that left the last notice where it was would be told again 100 s later).
     let w = world().await;
     w.channels().await;
     let rule = w
@@ -297,6 +298,8 @@ async fn a_raise_is_announced_at_once_even_a_second_into_a_cooldown_of_an_hour()
         .await;
     fire(&w, &rule, Severity::Warn, 85.0).await;
     let told = subjects(&w).await.len();
+    // 3000 s into the cooldown of 3600 s: the cooldown would not tell it for 600 s more
+    backdate(&w, 3000).await;
     fire(&w, &rule, Severity::Crit, 99.0).await;
     assert_eq!(
         subjects(&w).await.len(),

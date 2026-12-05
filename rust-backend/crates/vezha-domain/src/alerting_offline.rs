@@ -105,46 +105,68 @@ impl OfflineWatch {
         stale: &[StaleServer],
     ) -> OfflinePlan {
         if !newest_seen_secs.is_some_and(|newest| newest >= self.started_secs) {
-            self.scan_failed();
-            let first = !self.announced_warm_up;
-            self.announced_warm_up = true;
-            return OfflinePlan {
-                warming_up: true,
-                warming_up_first: first,
-                ..OfflinePlan::default()
-            };
+            return self.warm_up();
         }
+        let ready = self.sightings(now_secs, stale);
+        self.held.retain(|cluster, _| ready.contains_key(cluster));
+        let mut plan = OfflinePlan::default();
+        for (cluster, servers) in ready {
+            let total = totals.get(&cluster).copied().unwrap_or(0);
+            self.judge_cluster(now_secs, (cluster, servers, total), &mut plan);
+        }
+        plan
+    }
+
+    /// No presence is fresh since the evaluator started: nothing opens, nothing stands, the first such pass says so.
+    fn warm_up(&mut self) -> OfflinePlan {
+        self.scan_failed();
+        let first = !self.announced_warm_up;
+        self.announced_warm_up = true;
+        OfflinePlan {
+            warming_up: true,
+            warming_up_first: first,
+            ..OfflinePlan::default()
+        }
+    }
+
+    /// Records the sightings of this pass (a server that is not stale any more is forgotten) and answers, per cluster,
+    /// the servers whose FIRST sighting is at least [`OFFLINE_CONFIRM_SECS`] old.
+    fn sightings(&mut self, now_secs: i64, stale: &[StaleServer]) -> HashMap<Uuid, Vec<Uuid>> {
         let still_stale: HashSet<Uuid> = stale.iter().map(|s| s.server).collect();
         self.pending
             .retain(|server, _| still_stale.contains(server));
         for server in &still_stale {
             self.pending.entry(*server).or_insert(now_secs);
         }
-        let mut plan = OfflinePlan::default();
         let mut ready: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
         for s in stale {
-            let first = self.pending[&s.server];
-            if now_secs - first >= OFFLINE_CONFIRM_SECS {
+            if now_secs - self.pending[&s.server] >= OFFLINE_CONFIRM_SECS {
                 ready.entry(s.cluster).or_default().push(s.server);
             }
         }
-        self.held.retain(|cluster, _| ready.contains_key(cluster));
-        for (cluster, servers) in ready {
-            let total = totals.get(&cluster).copied().unwrap_or(0);
-            if servers.len() <= mass_flip_limit(total) {
-                self.held.remove(&cluster);
-                plan.open.extend(servers);
-                continue;
-            }
-            let since = *self.held.entry(cluster).or_insert_with(|| {
-                plan.newly_held.push((cluster, servers.len(), total));
-                now_secs
-            });
-            if now_secs - since >= MASS_FLIP_GRACE_SECS {
-                plan.open.extend(servers);
-            }
+        ready
+    }
+
+    /// The servers of one cluster that are ready to open (`cluster`, the servers, the cluster's size): all of them within
+    /// the mass-flip limit, none inside the grace of a hold, all of them once the grace is over.
+    fn judge_cluster(
+        &mut self,
+        now_secs: i64,
+        (cluster, servers, total): (Uuid, Vec<Uuid>, usize),
+        plan: &mut OfflinePlan,
+    ) {
+        if servers.len() <= mass_flip_limit(total) {
+            self.held.remove(&cluster);
+            plan.open.extend(servers);
+            return;
         }
-        plan
+        let since = *self.held.entry(cluster).or_insert_with(|| {
+            plan.newly_held.push((cluster, servers.len(), total));
+            now_secs
+        });
+        if now_secs - since >= MASS_FLIP_GRACE_SECS {
+            plan.open.extend(servers);
+        }
     }
 }
 
