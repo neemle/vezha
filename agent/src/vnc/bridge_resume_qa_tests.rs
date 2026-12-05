@@ -8,6 +8,8 @@
 //! NO route is set and exactly ONE capture loop runs (a machine with a screen); for a session
 //! that is gone, NO loop runs.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
