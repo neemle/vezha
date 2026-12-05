@@ -61656,7 +61656,7 @@ Container `--cpus 4 --memory 12g` (the guards `--network none`), a host that hel
 * **A notification worker and a real NATS in the loop**: notices were checked as the requests the evaluator publishes; **the frontend** was not run (it shows event types and the incident title as text; the new event messages are plain sentences); **Windows**, `cargo build --release`, `verify-action-pins.sh`, `agent`, `agent-windows-rdp`.
 * **Duration statistics**: there is none in the code (section 1, F-10), so "ignore Superseded" has no consumer to be tested against.
 * **The plants ran on the code before the three splits of rulebook 301** (`plan`, `offline_pass`, `report_missing_trial_index`; no behaviour change); the full tiers and the gates ran on the final code, and the evaluator's tests that the plants rely on are in them.
-* The tests that embed `TESTING.md` were run on the tree before this section was written (they assert on headings and named statements of earlier sections).
+* The tests that embed `TESTING.md` (`disk_usage_tests`, `enrolment_lockout_tests`, `http_characterization_alerts_tests`, `platform_admin_constraint_tests`, `remote_action_audit_tests`, `pg_test_harness`) were run on the tree WITH this section (the plain, non-ignored tests of those modules and the evaluator's `einc` ones: 58 passed, 0 failed); the db-tier ones among them ran in the full run before it was appended, and assert only on headings and named statements of earlier sections.
 
 ### 9. Leftovers (hook-blocked removals, listed for the owner)
 
