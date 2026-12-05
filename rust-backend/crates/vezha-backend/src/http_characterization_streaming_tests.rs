@@ -72,6 +72,7 @@ mod qa151;
 mod qa198;
 mod qa205;
 mod qa206;
+mod qa_o6d;
 mod qa_run8_be_permit;
 mod qa_vezha146;
 mod qa_vezha189;
