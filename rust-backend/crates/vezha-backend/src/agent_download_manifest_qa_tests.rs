@@ -26,7 +26,11 @@ async fn symlinks_in_the_directory_are_judged_by_their_target_like_the_download_
     symlink(&outside, dir.join(macos_x86)).unwrap();
     // a link to nothing, and a link that loops on itself: opening fails, not listed, no hang
     symlink(dir.join("nowhere"), dir.join(macos_arm)).unwrap();
-    symlink(dir.join(format!("{linux}.sfx")), dir.join(format!("{linux}.sfx"))).ok();
+    symlink(
+        dir.join(format!("{linux}.sfx")),
+        dir.join(format!("{linux}.sfx")),
+    )
+    .ok();
     symlink(dir.join(linux), dir.join(linux)).ok();
     let present = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -49,7 +53,9 @@ async fn symlinks_in_the_directory_are_judged_by_their_target_like_the_download_
         "the route and the manifest agree on a link"
     );
     let json = agent_download_manifest(&dir).await;
-    let bytes = axum::body::to_bytes(json.into_body(), 1 << 20).await.unwrap();
+    let bytes = axum::body::to_bytes(json.into_body(), 1 << 20)
+        .await
+        .unwrap();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     assert!(
         !text.contains("secret") && !text.contains(outside.to_str().unwrap()),
@@ -75,7 +81,7 @@ async fn a_huge_sparse_file_is_listed_by_its_size_without_being_read() {
         started.elapsed()
     );
     // the number stays inside what a browser reads exactly (2^53)
-    assert!(6u64 * 1024 * 1024 * 1024 < (1u64 << 53));
+    assert!(present[0].1 < (1u64 << 53));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -122,7 +128,8 @@ async fn odd_spellings_of_the_manifest_name_answer_the_manifest_or_nothing_never
 }
 
 #[tokio::test]
-async fn a_flood_of_manifest_requests_from_one_address_is_answered_and_costs_the_download_limits_nothing() {
+async fn a_flood_of_manifest_requests_from_one_address_is_answered_and_costs_the_download_limits_nothing()
+ {
     let dir = scratch_dir("flood");
     for name in AGENT_BINARY_FILENAMES {
         std::fs::write(dir.join(name), b"x").unwrap();
@@ -153,8 +160,11 @@ async fn a_flood_of_manifest_requests_from_one_address_is_answered_and_costs_the
     // the download slot of that address was not spent by the flood
     let download = app
         .fetch(
-            TestRequest::new("GET", &format!("/api/downloads/{}", AGENT_BINARY_FILENAMES[0]))
-                .client_ip(&ip),
+            TestRequest::new(
+                "GET",
+                &format!("/api/downloads/{}", AGENT_BINARY_FILENAMES[0]),
+            )
+            .client_ip(&ip),
         )
         .await;
     assert_eq!(download.status, StatusCode::OK);

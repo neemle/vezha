@@ -24,7 +24,10 @@ async fn http_reason(world: &World, server_id: Uuid) -> Option<&'static str> {
 /// `(mode, reasons, owner)` of a `ServerPolicy::probe` line.
 fn parse(line: &str) -> (i32, Vec<i32>, String) {
     let field = |key: &str| -> String {
-        let start = line.find(key).unwrap_or_else(|| panic!("`{key}` in `{line}`")) + key.len();
+        let start = line
+            .find(key)
+            .unwrap_or_else(|| panic!("`{key}` in `{line}`"))
+            + key.len();
         let rest = &line[start..];
         let end = if rest.starts_with('[') {
             rest.find(']').expect("a closing bracket") + 1
@@ -52,7 +55,11 @@ async fn the_http_reason_is_the_one_the_real_policy_tells_for_every_seeded_serve
         .query("SELECT id, name FROM servers ORDER BY name", &[])
         .await
         .expect("the servers");
-    assert!(rows.len() >= 25, "the world seeds many servers: {}", rows.len());
+    assert!(
+        rows.len() >= 25,
+        "the world seeds many servers: {}",
+        rows.len()
+    );
     // no geo rules, a plain public address, no pin: the three facts are the whole policy here
     let ip: Option<std::net::IpAddr> = Some("198.51.100.7".parse().expect("an address"));
     let mut differ: Vec<String> = Vec::new();
