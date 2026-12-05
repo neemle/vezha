@@ -1,7 +1,7 @@
 //! VEZHA-36 O6d QA and TL review: the adjacency rule of `config_lists` (F-1), attacked on the function itself.
 //!
-//! `config_lists` drops the config update that a `PolicyUpdate` directly follows: that is the end of a tick of the policy
-//! loop (`policy.rs`: the config push, then the `PolicyUpdate`; the loop is the only sender of a `PolicyUpdate`). These
+//! `config_lists` drops the config update that a `PolicyUpdate` directly follows: that is the end of a tick of the
+//! policy loop (`policy.rs`: the config push, then the `PolicyUpdate`; the loop is the only sender of one). These
 //! pure tests pin what the rule does with every order of the two messages that can come, so that a decision about it
 //! is made on the facts: it is exact for every order the streaming tier can produce, and it has ONE blind spot (a
 //! viewer's push between the tick's config and its `PolicyUpdate`: the tick's list stays and the viewer's goes), which

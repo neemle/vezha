@@ -103,9 +103,9 @@ impl Rng {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // 1. the model with a stuck agent
-// ---------------------------------------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 const FEATURES: [OnDemandFeature; 2] = [OnDemandFeature::Processes, OnDemandFeature::Containers];
 
@@ -169,6 +169,14 @@ impl World {
         }
     }
 
+    /// `times` reads of one message, each followed by a settle.
+    async fn read_many(&mut self, times: usize) {
+        for _ in 0..times {
+            self.read_one();
+            settle().await;
+        }
+    }
+
     /// The joins in flight that have room now complete.
     async fn poll_in_flight(&mut self) {
         let mut waiting = Vec::new();
@@ -220,37 +228,35 @@ impl World {
         }
     }
 
+    /// I0, I1 and I3 of one feature (see the head of the file).
+    fn check_feature(&self, feature: usize, what: &str) {
+        let name = name_of(feature);
+        let count = count_in(&self.hub, self.server, name);
+        let log = &self.log;
+        let expected = self.held[feature] + self.in_flight_of(feature);
+        assert_eq!(count, expected, "I0 {name} after {what}: {log:?}");
+        let entry = has_debounce(&self.hub, self.server, name);
+        if entry {
+            assert_eq!(
+                count, 0,
+                "I1 {name}: an entry under a viewer after {what}: {log:?}"
+            );
+        }
+        if let Some(at) = self.registered[feature]
+            && count == 0
+            && tokio::time::Instant::now().duration_since(at) < Duration::from_secs(4)
+        {
+            assert!(
+                entry,
+                "I3 {name}: a young debounce is not in the map after {what}: {log:?}"
+            );
+        }
+    }
+
     async fn check(&mut self, what: &str) {
         settle().await;
-        let now = tokio::time::Instant::now();
         for feature in 0..2 {
-            let name = name_of(feature);
-            let count = count_in(&self.hub, self.server, name);
-            assert_eq!(
-                count,
-                self.held[feature] + self.in_flight_of(feature),
-                "I0 {name} after {what}: {:?}",
-                self.log
-            );
-            let entry = has_debounce(&self.hub, self.server, name);
-            if entry {
-                assert_eq!(
-                    count, 0,
-                    "I1 {name}: an entry in the map under a viewer after {what}: {:?}",
-                    self.log
-                );
-            }
-            if let Some(at) = self.registered[feature]
-                && count == 0
-                && now.duration_since(at) < Duration::from_secs(4)
-            {
-                assert!(
-                    entry,
-                    "I3 {name}: the debounce registered {:?} ago is not in the map after {what}: {:?}",
-                    now.duration_since(at),
-                    self.log
-                );
-            }
+            self.check_feature(feature, what);
         }
     }
 
@@ -273,70 +279,105 @@ impl World {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Join(usize),
+    Leave(usize),
+    Drop(usize),
+    Read,
+    Advance(u64),
+    Skip,
+}
+
+impl World {
+    fn pick(&self, rng: &mut Rng) -> Op {
+        let feature = rng.below(2) as usize;
+        match rng.below(100) {
+            0..25 => Op::Join(feature),
+            25..45 if self.held[feature] > 0 => Op::Leave(feature),
+            45..55 if !self.in_flight.is_empty() => {
+                Op::Drop(rng.below(self.in_flight.len() as u64) as usize)
+            }
+            55..70 => Op::Read,
+            70..100 => Op::Advance(1 + rng.below(7)),
+            _ => Op::Skip,
+        }
+    }
+
+    async fn run(&mut self, op: Op) -> String {
+        match op {
+            Op::Join(feature) => {
+                self.join(feature).await;
+                format!("join {}", name_of(feature))
+            }
+            Op::Leave(feature) => {
+                self.leave(feature).await;
+                format!("leave {}", name_of(feature))
+            }
+            Op::Drop(pick) => {
+                let name = name_of(self.in_flight[pick].0);
+                self.drop_in_flight(pick);
+                format!("drop a join in flight of {name}")
+            }
+            Op::Read => {
+                self.read_one();
+                settle().await;
+                self.poll_in_flight().await;
+                "the agent reads one".to_string()
+            }
+            Op::Advance(seconds) => {
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                format!("advance {seconds} s")
+            }
+            Op::Skip => "skipped".to_string(),
+        }
+    }
+
+    /// I2 of one feature: the map is empty, no viewer is held, the agent was left collecting nothing.
+    fn check_quiet(&self, feature: usize, seed: u64) {
+        let name = name_of(feature);
+        let log = &self.log;
+        assert!(
+            !has_debounce(&self.hub, self.server, name),
+            "I2 {name}: map not empty, seed {seed}: {log:?}"
+        );
+        assert_eq!(count_in(&self.hub, self.server, name), 0, "seed {seed}");
+        assert!(
+            !self.told[feature],
+            "I2 {name}: the agent keeps collecting it, seed {seed}: {log:?}"
+        );
+    }
+
+    /// The clients go (every join in flight is dropped, every viewer leaves), the clock runs out: I2.
+    async fn end_and_check(&mut self, seed: u64) {
+        while !self.in_flight.is_empty() {
+            self.drop_in_flight(0);
+        }
+        for feature in 0..2 {
+            while self.held[feature] > 0 {
+                self.leave(feature).await;
+            }
+        }
+        self.log.push("everybody left".to_string());
+        self.flush().await;
+        for feature in 0..2 {
+            self.check_quiet(feature, seed);
+        }
+    }
+}
+
 async fn run_sequence(seed: u64, steps: usize) {
     let (mut world, _registration) = World::new().await;
     let mut rng = Rng::new(seed);
     for step in 0..steps {
-        let feature = rng.below(2) as usize;
-        let roll = rng.below(100);
-        let what = if roll < 25 {
-            world.join(feature).await;
-            format!("join {}", name_of(feature))
-        } else if roll < 45 {
-            if world.held[feature] > 0 {
-                world.leave(feature).await;
-                format!("leave {}", name_of(feature))
-            } else {
-                "leave of nobody skipped".to_string()
-            }
-        } else if roll < 55 {
-            if world.in_flight.is_empty() {
-                "drop skipped".to_string()
-            } else {
-                let pick = rng.below(world.in_flight.len() as u64) as usize;
-                let name = name_of(world.in_flight[pick].0);
-                world.drop_in_flight(pick);
-                format!("drop a join in flight of {name}")
-            }
-        } else if roll < 70 {
-            world.read_one();
-            settle().await;
-            world.poll_in_flight().await;
-            "the agent reads one".to_string()
-        } else {
-            let seconds = 1 + rng.below(7);
-            tokio::time::advance(Duration::from_secs(seconds)).await;
-            format!("advance {seconds} s")
-        };
+        let op = world.pick(&mut rng);
+        let what = world.run(op).await;
         world.log.push(format!("{step}:{what}"));
-        let at = format!("step {step} ({what}), seed {seed}");
-        world.check(&at).await;
+        world
+            .check(&format!("step {step} ({what}), seed {seed}"))
+            .await;
     }
-    // the clients go: every join in flight is dropped, every viewer leaves
-    while !world.in_flight.is_empty() {
-        world.drop_in_flight(0);
-    }
-    for feature in 0..2 {
-        while world.held[feature] > 0 {
-            world.leave(feature).await;
-        }
-    }
-    world.log.push("everybody left".to_string());
-    world.flush().await;
-    for feature in 0..2 {
-        let name = name_of(feature);
-        assert!(
-            !has_debounce(&world.hub, world.server, name),
-            "I2 {name}: the map is not empty after the clock ran out, seed {seed}: {:?}",
-            world.log
-        );
-        assert_eq!(count_in(&world.hub, world.server, name), 0, "seed {seed}");
-        assert!(
-            !world.told[feature],
-            "I2 {name}: the agent was left collecting it, seed {seed}: {:?}",
-            world.log
-        );
-    }
+    world.end_and_check(seed).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -346,33 +387,55 @@ async fn the_map_and_the_count_follow_a_model_with_a_stuck_agent() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // 2. three debounces of one key, the oldest mid-push
-// ---------------------------------------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
-/// D1 mid-push (the channel is full); a viewer joins and leaves (D2), joins and leaves again (D3). When the agent reads, the
-/// push of D1 goes in and D1 ends: D2 (cancelled by the second join, it pushes nothing) and D3 must keep their meaning: the
-/// entry is D3's until D3's own timer ends, 5 s after its registration, and the map is empty after.
+/// D1 mid-push (the channel is full); a viewer joins and leaves (D2), joins and leaves again (D3). When the agent
+/// reads, the push of D1 goes in and D1 ends: D2 (cancelled by the second join, it pushes nothing) and D3 must keep
+/// their meaning: the entry is D3's until D3's own timer ends, 5 s after its registration, and the map is empty after.
 #[tokio::test(start_paused = true)]
 async fn the_oldest_of_three_timers_leaves_the_entry_of_the_newest() {
     let (mut world, _registration) = World::new().await;
-    // D1
+    d1_is_mid_push(&mut world).await;
+    d2_and_d3_are_registered_by_dropped_joins(&world).await;
+    // the agent reads: D1's push goes in, D1's timer ends
+    world.read_many(6).await;
+    let server = world.server;
+    assert!(
+        has_debounce(&world.hub, server, "processes"),
+        "an older timer removed the entry of the newest debounce"
+    );
+    // the newest fires 5 s after its registration and leaves the map empty
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        world.read_many(1).await;
+    }
+    world.read_many(4).await;
+    assert!(!has_debounce(&world.hub, server, "processes"));
+}
+
+/// D1: a viewer joins and leaves; a viewer of the OTHER feature fills the channel with its start push, so D1's stop
+/// push waits for room, with its entry in the map.
+async fn d1_is_mid_push(world: &mut World) {
     world.join(0).await;
     world.read_one();
     world.leave(0).await;
     settle().await;
-    // a viewer of the OTHER feature fills the channel with its start push, so D1's push waits
     world.join(1).await;
     tokio::time::advance(Duration::from_secs(6)).await;
     settle().await;
     assert!(has_debounce(&world.hub, world.server, "processes"));
-    // D2 and D3 while D1 waits (each join removes the entry, each leave registers a newer one)
+}
+
+/// D2 and D3 while D1 waits: each join removes the entry and is dropped in its own push, which registers a newer one.
+async fn d2_and_d3_are_registered_by_dropped_joins(world: &World) {
     for _ in 0..2 {
-        let mut again = Box::pin(
-            world
-                .directory
-                .viewer_joined(world.server, OnDemandFeature::Processes),
-        );
+        let joined = world
+            .directory
+            .viewer_joined(world.server, OnDemandFeature::Processes);
+        let mut again = Box::pin(joined);
         assert!(
             poll_once(&mut again).await.is_pending(),
             "the join waits for room"
@@ -382,62 +445,52 @@ async fn the_oldest_of_three_timers_leaves_the_entry_of_the_newest() {
         assert_eq!(count_in(&world.hub, world.server, "processes"), 0);
         assert!(has_debounce(&world.hub, world.server, "processes"));
     }
-    // the agent reads: D1's push goes in, D1's timer ends
-    for _ in 0..6 {
-        world.read_one();
-        settle().await;
-    }
-    assert!(
-        has_debounce(&world.hub, world.server, "processes"),
-        "an older timer removed the entry of the newest debounce"
-    );
-    // the newest fires 5 s after its registration and leaves the map empty
-    for _ in 0..3 {
-        tokio::time::advance(Duration::from_secs(2)).await;
-        settle().await;
-        world.read_one();
-        settle().await;
-    }
-    for _ in 0..4 {
-        world.read_one();
-        settle().await;
-    }
-    assert!(!has_debounce(&world.hub, world.server, "processes"));
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // 3. no growth
-// ---------------------------------------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
-#[tokio::test(start_paused = true)]
-async fn many_cycles_over_many_keys_leave_an_empty_map_and_no_timer_task() {
-    let hub = AgentHub::new();
-    let directory = Arc::new(LocalAgentDirectory::new(hub.clone()));
+fn alive_tasks() -> usize {
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
+}
+
+/// Twelve servers, each with an agent whose channel is big enough never to fill.
+async fn twelve_servers(hub: &Arc<AgentHub>) -> (Vec<Uuid>, Vec<Inbox>, Vec<StreamRegistration>) {
     let servers: Vec<Uuid> = (0..12).map(|_| Uuid::new_v4()).collect();
-    let mut inboxes = Vec::new();
-    let mut registrations = Vec::new();
+    let (mut inboxes, mut registrations) = (Vec::new(), Vec::new());
     for server in &servers {
         let (tx, inbox) = mpsc::channel::<Result<grpc::ServerToAgent, Status>>(4096);
         registrations.push(hub.register(*server, tx).await);
         inboxes.push(inbox);
     }
+    (servers, inboxes, registrations)
+}
+
+/// One viewer joins and leaves, or two do (a join of a second viewer, then both leave).
+async fn one_cycle(directory: &LocalAgentDirectory, rng: &mut Rng, servers: &[Uuid]) {
+    let server = servers[rng.below(12) as usize];
+    let feature = FEATURES[rng.below(2) as usize];
+    directory.viewer_joined(server, feature).await;
+    if rng.below(4) == 0 {
+        directory.viewer_joined(server, feature).await;
+        directory.viewer_left(server, feature).await;
+    }
+    directory.viewer_left(server, feature).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_cycles_over_many_keys_leave_an_empty_map_and_no_timer_task() {
+    let hub = AgentHub::new();
+    let directory = LocalAgentDirectory::new(hub.clone());
+    let (servers, mut inboxes, _registrations) = twelve_servers(&hub).await;
     settle().await;
-    let baseline = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let baseline = alive_tasks();
     let mut rng = Rng::new(7);
     for cycle in 0..3000u64 {
-        let server = servers[rng.below(12) as usize];
-        let feature = FEATURES[rng.below(2) as usize];
-        directory.viewer_joined(server, feature).await;
-        if rng.below(4) != 0 {
-            directory.viewer_left(server, feature).await;
-        } else {
-            // a second viewer, then both leave
-            directory.viewer_joined(server, feature).await;
-            directory.viewer_left(server, feature).await;
-            directory.viewer_left(server, feature).await;
-        }
+        one_cycle(&directory, &mut rng, &servers).await;
         if cycle % 50 == 0 {
             tokio::time::advance(Duration::from_secs(1)).await;
             settle().await;
@@ -448,26 +501,21 @@ async fn many_cycles_over_many_keys_leave_an_empty_map_and_no_timer_task() {
         tokio::time::advance(Duration::from_secs(6)).await;
         settle().await;
     }
-    assert_eq!(
-        hub.pending_stop_debounces().await,
-        0,
-        "the map did not shrink"
-    );
-    let alive = tokio::runtime::Handle::current()
-        .metrics()
-        .num_alive_tasks();
+    let pending = hub.pending_stop_debounces().await;
+    let alive = alive_tasks();
+    assert_eq!(pending, 0, "the map did not shrink");
     assert!(
         alive <= baseline,
-        "{alive} tasks are alive, {baseline} before the cycles: a timer task is left"
+        "{alive} tasks alive, {baseline} before: a timer task is left"
     );
-    for inbox in &mut inboxes {
-        while inbox.try_recv().is_ok() {}
-    }
+    inboxes
+        .iter_mut()
+        .for_each(|inbox| while inbox.try_recv().is_ok() {});
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 // 4. the order of the tick's two messages
-// ---------------------------------------------------------------------------------------------------------------------------------
+// ----------------------------------------------------------------------
 
 /// What the agent was told, in order: a config list (does it hold processes?) or a policy update.
 #[derive(Clone, Debug, PartialEq)]
@@ -508,129 +556,168 @@ async fn the_end_of_a_tick(
     policy::send_policy_update(hub, server, registration.generation, tx, &cancel, msg).await;
 }
 
+/// The agent reads whatever comes, over four settles.
+async fn read_for_a_while(inbox: &mut Inbox) -> Vec<Told> {
+    let mut told = Vec::new();
+    for _ in 0..4 {
+        settle().await;
+        told.extend(drain_told(inbox));
+    }
+    told
+}
+
+fn config(processes: bool) -> Told {
+    Told::Config { processes }
+}
+
+/// Is there a list WITHOUT processes, then one WITH it, then the `PolicyUpdate`: a viewer's push between a tick's
+/// config and its `PolicyUpdate`, the one order the adjacency rule of `config_lists` gets wrong?
+fn a_viewer_parted_a_tick(told: &[Told]) -> bool {
+    told.windows(3).any(|w| {
+        matches!(
+            w,
+            [
+                Told::Config { processes: false },
+                Told::Config { processes: true },
+                Told::Policy
+            ]
+        )
+    })
+}
+
+async fn yields(times: usize) {
+    for _ in 0..times {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// One round on one task, with room in the channel: the end of a tick after `tick_yields` yields and a viewer's join
+/// after `join_yields`; what the agent was told.
+async fn one_round(tick_yields: usize, join_yields: usize) -> Vec<Told> {
+    let hub = AgentHub::new();
+    let directory = LocalAgentDirectory::new(hub.clone());
+    let server = Uuid::new_v4();
+    let (tx, mut inbox) = mpsc::channel::<Result<grpc::ServerToAgent, Status>>(64);
+    let registration = hub.register(server, tx.clone()).await;
+    let tick = async {
+        yields(tick_yields).await;
+        the_end_of_a_tick(&hub, server, &registration, &tx).await;
+    };
+    let viewer = async {
+        yields(join_yields).await;
+        let feature = OnDemandFeature::Processes;
+        directory.viewer_joined(server, feature).await;
+    };
+    tokio::join!(tick, viewer);
+    drain_told(&mut inbox)
+}
+
 /// With room in the channel (a reading agent) nothing suspends between the tick's config push and its `PolicyUpdate`
 /// (`try_send` is synchronous, the select over the cancel token is ready on its first poll), so on the current-thread
-/// runtime of the streaming tier no viewer's push can land between them, however the tasks are interleaved: the one
-/// pattern the adjacency rule of `config_lists` would get wrong (a list WITHOUT the viewer's collector, one WITH it, then
-/// the `PolicyUpdate`) never comes.
+/// runtime of the streaming tier no viewer's push can land between them, however the tasks are interleaved.
 #[tokio::test]
 async fn with_room_in_the_channel_no_viewer_push_parts_a_tick_from_its_policy_update() {
-    for yields_before_join in 0..12 {
-        for yields_before_tick in 0..12 {
-            let hub = AgentHub::new();
-            let directory = Arc::new(LocalAgentDirectory::new(hub.clone()));
-            let server = Uuid::new_v4();
-            let (tx, mut inbox) = mpsc::channel::<Result<grpc::ServerToAgent, Status>>(64);
-            let registration = hub.register(server, tx.clone()).await;
-            let tick = async {
-                for _ in 0..yields_before_tick {
-                    tokio::task::yield_now().await;
-                }
-                the_end_of_a_tick(&hub, server, &registration, &tx).await;
-            };
-            let viewer = async {
-                for _ in 0..yields_before_join {
-                    tokio::task::yield_now().await;
-                }
-                directory
-                    .viewer_joined(server, OnDemandFeature::Processes)
-                    .await;
-            };
-            tokio::join!(tick, viewer);
-            let told = drain_told(&mut inbox);
-            let parted = told.windows(3).any(|w| {
-                matches!(
-                    w,
-                    [
-                        Told::Config { processes: false },
-                        Told::Config { processes: true },
-                        Told::Policy
-                    ]
-                )
-            });
+    for join_yields in 0..12 {
+        for tick_yields in 0..12 {
+            let told = one_round(tick_yields, join_yields).await;
+            let at = format!("({tick_yields}, {join_yields}): {told:?}");
             assert!(
-                !parted,
-                "a viewer's push between the tick's config and its policy update ({yields_before_tick}, {yields_before_join}): {told:?}"
+                !a_viewer_parted_a_tick(&told),
+                "a viewer's push parted a tick {at}"
             );
-            assert!(told.contains(&Told::Policy), "{told:?}");
+            assert!(told.contains(&Told::Policy), "{at}");
         }
     }
 }
 
-/// The one place where the tick suspends between its two statements, with its viewer. The agent does not read (its channel
-/// holds ONE message): the tick's config waits for room, takes the slot when the agent reads, and the `PolicyUpdate` finds
-/// the channel full again and goes for the connection lock (somebody holds it: the registration of a new stream takes it for
-/// writing), before it is queued for room. A viewer that joins now needs the same lock for its push, behind the tick's
-/// request: when the lock is released the tick is served first, so the agent is told the first config, the tick's config,
-/// the `PolicyUpdate` and only then the viewer's config. The adjacency rule of `config_lists` has no blind spot here: the
-/// viewer's push does not land between the tick's two messages (it would on a multi-thread runtime, where its `try_send`
-/// can run on another thread in the microseconds between the tick's two `try_send`s; the streaming tier has none).
-#[tokio::test(start_paused = true)]
-async fn a_full_channel_and_a_held_connection_lock_queue_a_viewer_behind_the_ticks_policy_update() {
+/// A hub, a registered agent whose channel holds ONE message and is full (the first viewer's config, of containers,
+/// took the slot).
+struct FullChannel {
+    hub: Arc<AgentHub>,
+    directory: Arc<LocalAgentDirectory>,
+    server: Uuid,
+    inbox: Inbox,
+    tx: AgentTx,
+    registration: Arc<StreamRegistration>,
+}
+
+async fn a_full_channel() -> FullChannel {
     let hub = AgentHub::new();
     hub.set_agent_send_timeout(Duration::from_secs(3600));
     let directory = Arc::new(LocalAgentDirectory::new(hub.clone()));
     let server = Uuid::new_v4();
-    let (tx, mut inbox) = mpsc::channel::<Result<grpc::ServerToAgent, Status>>(1);
+    let (tx, inbox) = mpsc::channel::<Result<grpc::ServerToAgent, Status>>(1);
     let registration = Arc::new(hub.register(server, tx.clone()).await);
-    // the channel is full: the first viewer's config (containers) takes the only slot
-    directory
-        .viewer_joined(server, OnDemandFeature::Containers)
-        .await;
-    // the tick's config waits for room
-    let tick = tokio::spawn({
-        let hub = hub.clone();
-        let tx = tx.clone();
-        let registration = registration.clone();
-        async move { the_end_of_a_tick(&hub, server, &registration, &tx).await }
-    });
-    settle().await;
-    // the connection lock is taken now, while the tick waits for room (nobody holds it at this instant)
-    let held = hub.connections.write().await;
-    // the agent reads the first config; the tick's config takes the slot; its PolicyUpdate finds the channel full and
-    // waits for the connection lock, before it is queued for room
-    let mut told = drain_told(&mut inbox);
-    settle().await;
-    // the agent reads the tick's config: the slot is free and nobody is queued for it
-    told.extend(drain_told(&mut inbox));
-    assert_eq!(
-        told,
-        vec![
-            Told::Config { processes: false },
-            Told::Config { processes: false }
-        ],
-        "the first config and the tick's config are out, the PolicyUpdate waits for the lock"
-    );
-    // a viewer joins: its push needs the lock too, behind the tick's request
-    let viewer = tokio::spawn({
-        let directory = directory.clone();
-        async move {
+    let containers = OnDemandFeature::Containers;
+    directory.viewer_joined(server, containers).await;
+    FullChannel {
+        hub,
+        directory,
+        server,
+        inbox,
+        tx,
+        registration,
+    }
+}
+
+impl FullChannel {
+    fn start_the_end_of_a_tick(&self) -> tokio::task::JoinHandle<()> {
+        let (hub, tx, registration) =
+            (self.hub.clone(), self.tx.clone(), self.registration.clone());
+        let server = self.server;
+        tokio::spawn(async move { the_end_of_a_tick(&hub, server, &registration, &tx).await })
+    }
+
+    fn start_a_viewer(&self) -> tokio::task::JoinHandle<u32> {
+        let (directory, server) = (self.directory.clone(), self.server);
+        tokio::spawn(async move {
             directory
                 .viewer_joined(server, OnDemandFeature::Processes)
                 .await
-        }
-    });
+        })
+    }
+}
+
+/// The one place where the tick suspends between its two statements, with its viewer. The agent does not read: the
+/// tick's config waits for room, takes the slot when the agent reads, and the `PolicyUpdate` finds the channel full
+/// again and goes for the connection lock (somebody holds it: the registration of a new stream takes it for writing),
+/// before it is queued for room. A viewer that joins now needs the same lock for its push, behind the tick's request:
+/// when the lock is released the tick is served first, so the agent is told the first config, the tick's config, the
+/// `PolicyUpdate` and only then the viewer's config. The adjacency rule of `config_lists` has no blind spot here: the
+/// viewer's push does not land between the tick's two messages (it does on a multi-thread runtime, where its
+/// `try_send` can run on another thread in the microseconds between the tick's two `try_send`s; the streaming tier
+/// has none).
+#[tokio::test(start_paused = true)]
+async fn a_full_channel_and_a_held_connection_lock_queue_a_viewer_behind_the_ticks_policy_update() {
+    let mut rig = a_full_channel().await;
+    let tick = rig.start_the_end_of_a_tick();
+    settle().await;
+    // the lock is taken while the tick waits for room (nobody holds it at this instant); the agent reads the first
+    // config, the tick's config takes the slot and its PolicyUpdate waits for the lock before it is queued for room
+    let held = rig.hub.connections.write().await;
+    let mut told = drain_told(&mut rig.inbox);
+    settle().await;
+    told.extend(drain_told(&mut rig.inbox));
+    assert_eq!(
+        told,
+        vec![config(false), config(false)],
+        "the PolicyUpdate waits for the lock"
+    );
+    // a viewer joins: its push needs the lock too, behind the tick's request
+    let viewer = rig.start_a_viewer();
     settle().await;
     assert!(
-        drain_told(&mut inbox).is_empty(),
+        drain_told(&mut rig.inbox).is_empty(),
         "nothing moves while the lock is held"
     );
     drop(held);
-    for _ in 0..4 {
-        settle().await;
-        told.extend(drain_told(&mut inbox));
-    }
+    told.extend(read_for_a_while(&mut rig.inbox).await);
     assert_eq!(viewer.await.expect("the join ends"), 1);
     tick.await.expect("the tick ends");
-    told.extend(drain_told(&mut inbox));
+    told.extend(drain_told(&mut rig.inbox));
+    let expected = vec![config(false), config(false), Told::Policy, config(true)];
     assert_eq!(
-        told,
-        vec![
-            Told::Config { processes: false },
-            Told::Config { processes: false },
-            Told::Policy,
-            Told::Config { processes: true },
-        ],
+        told, expected,
         "the viewer's push must queue behind the tick's policy update"
     );
 }
