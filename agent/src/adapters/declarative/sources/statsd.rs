@@ -6,9 +6,12 @@
 //! `c` counter (scaled by `1/sample_rate`), `g` gauge (a leading `+` or `-` is a change, not a
 //! value), `ms` / `h` / `d` timer, histogram, distribution (all read as timers), `s` set. A line that
 //! does not parse is skipped; a datagram is read up to 8 KiB (the socket reads it whole, up to the largest
-//! UDP payload, and the rest is cut off before the parse: the same on every system; a datagram that
-//! Windows reports as too large to hand over, WSAEMSGSIZE, is dropped and counted with the other drops, and a
-//! WSAECONNRESET, the ICMP answer of an earlier send, is ignored: the listener goes on).
+//! UDP payload, and the rest is cut off before the parse: the same on every system). The line that the cut
+//! leaves incomplete, and the lines after it, are NOT parsed (S4c-2: a cut `|@0.25` would count at rate
+//! 0.2): they are dropped and counted in `dropped_events`. A datagram that Windows reports as too large to
+//! hand over, WSAEMSGSIZE, is dropped and counted with the other drops (and goes through the packet budget
+//! like any datagram), and a WSAECONNRESET, the ICMP answer of an earlier send, is ignored: the listener
+//! goes on.
 //!
 //! BOUNDED MEMORY, DROP ON OVERFLOW. The listener keeps at most `max_series` distinct series (a name,
 //! a type and a tag set; default 1000); a new series over the cap is dropped and counted (the `dropped_series`
@@ -845,7 +848,7 @@ pub fn serve(
 /// [`serve`] with the datagram budget of the collector's table (S4a): the datagrams over it are
 /// counted in `budget_dropped`.
 pub fn serve_budgeted(
-    mut recv: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    recv: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
     stop: &AtomicBool,
     shared: &Mutex<Aggregator>,
     datagrams: &AtomicU64,
@@ -853,12 +856,39 @@ pub fn serve_budgeted(
     wanted: &[StatExpr],
     per_sec: u32,
 ) {
+    serve_paced(
+        recv,
+        stop,
+        shared,
+        datagrams,
+        budget_dropped,
+        wanted,
+        per_sec,
+        Instant::now,
+        |left, stop| rest_unless_stopped(left, stop),
+    );
+}
+
+/// [`serve_budgeted`] with the clock and the rest given: the tests drive the budget's window by hand, so
+/// that no outcome depends on how long the host took between two reads.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_paced(
+    mut recv: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    stop: &AtomicBool,
+    shared: &Mutex<Aggregator>,
+    datagrams: &AtomicU64,
+    budget_dropped: &AtomicU64,
+    wanted: &[StatExpr],
+    per_sec: u32,
+    mut now: impl FnMut() -> Instant,
+    mut rest: impl FnMut(Duration, &AtomicBool),
+) {
     // the buffer holds the largest datagram there is: Windows reports a datagram that does not fit as
     // an error (WSAEMSGSIZE) and gives the data up, where Unix cuts it silently. The size policy is
     // the one of the format: a datagram is parsed up to `MAX_DATAGRAM` bytes
     let mut buf = vec![0u8; RECV_BUFFER];
     let mut resets = 0u32;
-    let mut budget = PacketBudget::new(per_sec, Instant::now());
+    let mut budget = PacketBudget::new(per_sec, now());
     let mut warned = false;
     while !stop.load(Ordering::Acquire) {
         let outcome = classify(recv(&mut buf));
@@ -866,12 +896,17 @@ pub fn serve_budgeted(
             resets = 0;
         }
         match outcome {
-            Recv::Datagram(n) => {
+            // an oversize (Windows: a datagram the system could not hand over) is a datagram like the
+            // others for the budget: S4c-2, it used to be counted with no allowance and no rest, so a
+            // flood of them ran the loop and took the lock of the aggregator at the speed of the receive
+            Recv::Datagram(_) | Recv::Oversize => {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                datagrams.fetch_add(1, Ordering::Relaxed);
-                match budget.admit(Instant::now()) {
+                if let Recv::Datagram(_) = outcome {
+                    datagrams.fetch_add(1, Ordering::Relaxed);
+                }
+                match budget.admit(now()) {
                     Admit::Parse => {}
                     Admit::Drop => {
                         budget_dropped.fetch_add(1, Ordering::Relaxed);
@@ -886,7 +921,7 @@ pub fn serve_budgeted(
                     }
                     Admit::Sleep(left) => {
                         budget_dropped.fetch_add(1, Ordering::Relaxed);
-                        rest_unless_stopped(left, stop);
+                        rest(left, stop);
                         continue;
                     }
                 }
@@ -894,15 +929,17 @@ pub fn serve_budgeted(
                     // a new window that is not over the budget: say it again if it recurs
                     warned = false;
                 }
-                ingest_datagram(&buf[..n.min(MAX_DATAGRAM)], shared, wanted);
-            }
-            Recv::Oversize => {
-                // a datagram the system could not hand over: dropped and counted with the other
-                // drops (the `dropped_series` point shows it), the loop goes on
-                shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .dropped_events += 1;
+                match outcome {
+                    Recv::Datagram(n) => ingest_datagram(&buf[..n], shared, wanted),
+                    _ => {
+                        // the data is gone: dropped and counted with the other drops (the
+                        // `dropped_series` point shows it)
+                        shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .dropped_events += 1;
+                    }
+                }
             }
             Recv::Reset => {
                 // a Windows quirk: an ICMP "port unreachable" answer to a datagram this socket sent is
@@ -919,12 +956,39 @@ pub fn serve_budgeted(
     }
 }
 
-/// Parse one datagram (already cut to the size policy) and fold the events the collector asks for.
-fn ingest_datagram(bytes: &[u8], shared: &Mutex<Aggregator>, wanted: &[StatExpr]) {
+/// The part of a datagram that the size policy lets be parsed, and the number of lines that it does not
+/// (S4c-2, QA F-2). A datagram over `MAX_DATAGRAM` is cut there; a line that the cut leaves incomplete is
+/// NOT parsed as far as it goes (`app.hits:1|c|@0.25` cut after `@0.2` would count 5 where the sender meant
+/// 4, a cut tag would be another series): it, and every line after it, is dropped, and the non-blank ones
+/// are counted. A line is complete when its end is inside the cut: the byte at the cut is a line break,
+/// or the cut falls on one.
+pub fn within_limit(full: &[u8]) -> (&[u8], u64) {
+    if full.len() <= MAX_DATAGRAM {
+        return (full, 0);
+    }
+    let complete = if full[MAX_DATAGRAM] == b'\n' {
+        MAX_DATAGRAM
+    } else {
+        full[..MAX_DATAGRAM]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1)
+    };
+    let lost = full[complete..]
+        .split(|b| *b == b'\n')
+        .filter(|line| !String::from_utf8_lossy(line).trim().is_empty())
+        .count();
+    (&full[..complete], lost as u64)
+}
+
+/// Parse one datagram as the size policy allows and fold the events the collector asks for.
+fn ingest_datagram(full: &[u8], shared: &Mutex<Aggregator>, wanted: &[StatExpr]) {
+    let (bytes, lost) = within_limit(full);
     let mut bad = 0;
     let events = parse_packet(bytes, &mut bad);
     let mut agg = shared.lock().unwrap_or_else(|e| e.into_inner());
     agg.bad_lines += bad as u64;
+    agg.dropped_events += lost;
     for event in events {
         if wanted.iter().any(|w| w.matches(&event.name).is_some()) {
             agg.ingest(event);
