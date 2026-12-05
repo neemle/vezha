@@ -17,7 +17,8 @@ import { OtpResponse, Server } from '../../core/models/server.model';
  * VEZHA-208 E-UX1 QA (attack on finding 7, the join-code confirmation): double clicks, answers that
  * arrive out of order, a mint that fails after "OK", and a hostile `previousExpiresAt`.
  *
- * The cases marked `it.fails` are QA FINDINGS: they state the behaviour a careful operator needs and
+ * The double-click case was reproduced in a real browser (two POSTs, and the card showed the VOIDED
+ * code: the stored one was a different string). The cases marked `it.fails` are QA FINDINGS: they state the behaviour a careful operator needs and
  * they fail today (vitest reports them as expected failures; when the defect is fixed they start to
  * pass and vitest says so, which is the cue to remove the marker).
  */
@@ -99,15 +100,9 @@ describe('ServerListComponent, VEZHA-208 E-UX1 QA', () => {
     expect(component.otpResult()!.otp).toBe('222222');
   });
 
-  // QA-2: two clicks on "Generate Join OTP" while a code is outstanding open TWO dialogs.
-  it.fails('two quick clicks with a code outstanding open one question, not two', () => {
-    serverService.generateJoinOtp.mockReturnValue(of(otp({})));
-    component.generateJoinOtp();
-    vi.setSystemTime(NOW + 60_000);
-    component.generateJoinOtp();
-    component.generateJoinOtp();
-    expect(modal.confirm).toHaveBeenCalledTimes(1);
-  });
+  // QA-2 (withdrawn): with the component's method called twice and a MOCKED modal, two dialogs open; in
+  // the real app the mask of the first dialog swallows the second click (browser pass: a double click
+  // with a code outstanding opened exactly one question), so no case is kept for it.
 
   it('a mint that fails after OK leaves the old code remembered and says so', async () => {
     serverService.generateJoinOtp.mockReturnValue(of(otp({})));
