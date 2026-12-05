@@ -893,7 +893,7 @@ fn qa_a_datagram_of_only_line_breaks_costs_nothing() {
         vec![
             Ok(vec![b'\n'; 65_000]),
             Ok(b"\n".to_vec()),
-            Ok(vec![b'\n', b'\r', b' '].repeat(20_000)),
+            Ok([b'\n', b'\r', b' '].repeat(20_000)),
         ],
         100,
         one_second_apart,
@@ -935,7 +935,7 @@ fn qa_a_crlf_datagram_cut_between_the_return_and_the_newline_keeps_the_complete_
     // a pad line of `#` that ends `\r\n` with its `\n` at index `nl`, between a metric and two more
     let build = |nl: usize| {
         let mut d = b"app.hits:1|c\r\n".to_vec();
-        d.extend(std::iter::repeat(b'#').take(nl - 1 - d.len()));
+        d.extend(std::iter::repeat_n(b'#', nl - 1 - d.len()));
         d.extend_from_slice(b"\r\n");
         assert_eq!(d[nl], b'\n');
         d.extend_from_slice(b"app.hits:5|c\r\napp.hits:7|c\r\n");
