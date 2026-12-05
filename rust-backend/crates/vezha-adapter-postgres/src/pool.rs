@@ -159,7 +159,7 @@ impl PgPool {
     /// tests that start against a database that is down.
     pub fn build(config: &PgConfig) -> Result<Self, RepoError> {
         let url = config
-            .dial_string()
+            .dial_url()
             .map_err(|e| RepoError::Internal(e.to_string()))?;
         let mut manager_config = ManagerConfig::<Conn>::default();
         manager_config.recycling_method = RecyclingMethod::Verified;

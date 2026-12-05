@@ -223,17 +223,26 @@ impl PgConfig {
 
     /// The connection string the pool dials: the normalised one, with the `options` parameter that carries the
     /// per-connection `statement_timeout` and `lock_timeout` when there are any. A string that already sets `options` is
-    /// refused (two settings of the same parameter would leave the winner to the driver). With a [`SocketGuard`] the string also
-    /// carries `tcp_user_timeout` and the keepalive keys the connection string does not set itself (independent of `options`).
+    /// refused (two settings of the same parameter would leave the winner to the driver). This is the SERVER-side half of what the pool
+    /// dials and it has been so since PG0b (tests pin it string for string); the string the pool really dials is [`dial_url`], which
+    /// adds the kernel-level [`SocketGuard`] to it.
+    ///
+    /// [`dial_url`]: Self::dial_url
     pub fn dial_string(&self) -> Result<String, ConfigError> {
-        let with_options = if self.statement_timeout.is_none() && self.lock_timeout.is_none() {
-            self.connection.clone()
-        } else {
-            with_server_settings(&self.connection, self.statement_timeout, self.lock_timeout)?
-        };
+        if self.statement_timeout.is_none() && self.lock_timeout.is_none() {
+            return Ok(self.connection.clone());
+        }
+        with_server_settings(&self.connection, self.statement_timeout, self.lock_timeout)
+    }
+
+    /// The connection string the pool DIALS: [`dial_string`](Self::dial_string) and, with a [`SocketGuard`], `tcp_user_timeout` and the
+    /// keepalive keys the connection string does not set itself (independent of `options`; VEZHA-35 PG2c-5). Without a guard it is
+    /// `dial_string` exactly.
+    pub fn dial_url(&self) -> Result<String, ConfigError> {
+        let server_side = self.dial_string()?;
         Ok(match &self.socket_guard {
-            Some(guard) => with_socket_guard(&with_options, guard),
-            None => with_options,
+            Some(guard) => with_socket_guard(&server_side, guard),
+            None => server_side,
         })
     }
 }
@@ -736,7 +745,7 @@ mod tests {
         let url = PgConfig::new("postgres://u@h/db", 2)
             .unwrap()
             .with_socket_guard(guard)
-            .dial_string()
+            .dial_url()
             .unwrap();
         assert_eq!(url, format!("postgres://u@h/db?{guarded}"));
         let url = PgConfig::new("postgres://u@h/db?sslmode=disable", 2)
@@ -744,7 +753,7 @@ mod tests {
             .with_statement_timeout(Duration::from_secs(15))
             .with_lock_timeout(Duration::from_secs(2))
             .with_socket_guard(guard)
-            .dial_string()
+            .dial_url()
             .unwrap();
         assert_eq!(
             url,
@@ -755,7 +764,7 @@ mod tests {
         let kv = PgConfig::new("Host=h;Database=d;Username=u", 2)
             .unwrap()
             .with_socket_guard(guard)
-            .dial_string()
+            .dial_url()
             .unwrap();
         assert!(
             kv.ends_with(
@@ -766,7 +775,8 @@ mod tests {
         // no guard: exactly the string of before
         let plain = PgConfig::new("postgres://u@h/db", 2).unwrap();
         assert_eq!(plain.socket_guard, None);
-        assert_eq!(plain.dial_string().unwrap(), "postgres://u@h/db");
+        assert_eq!(plain.dial_url().unwrap(), "postgres://u@h/db");
+        assert_eq!(plain.dial_url().unwrap(), plain.dial_string().unwrap());
     }
 
     /// A key the connection string sets itself is the operator's: it is not added a second time (a repeated key would leave the winner
@@ -777,7 +787,7 @@ mod tests {
         let url = PgConfig::new("postgres://u@h/db?keepalives_idle=60&TCP_USER_TIMEOUT=0", 1)
             .unwrap()
             .with_socket_guard(guard)
-            .dial_string()
+            .dial_url()
             .unwrap();
         assert_eq!(
             url,
@@ -798,7 +808,7 @@ mod tests {
         let off = PgConfig::new("postgres://u@h/db?keepalives=0", 1)
             .unwrap()
             .with_socket_guard(guard)
-            .dial_string()
+            .dial_url()
             .unwrap();
         assert!(off.contains("&keepalives_idle=10"), "{off}");
     }

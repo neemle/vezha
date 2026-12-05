@@ -78,7 +78,7 @@ fn every_pool_of_the_repositories_dials_with_the_kernel_level_guard() {
         ),
     ];
     for (name, config) in &pools {
-        let dial = config.dial_string().expect("dial string");
+        let dial = config.dial_url().expect("dial string");
         let parsed: tokio_postgres::Config = dial.parse().expect("the driver parses it");
         assert_eq!(
             effective(&parsed),
@@ -100,7 +100,7 @@ fn every_pool_of_the_repositories_dials_with_the_kernel_level_guard() {
         crate::bootstrap::config::notification_pool_config(own_options, 10).expect("config"),
     ] {
         let parsed: tokio_postgres::Config =
-            config.dial_string().expect("dial").parse().expect("parse");
+            config.dial_url().expect("dial").parse().expect("parse");
         assert_eq!(
             effective(&parsed),
             production_guard_as_the_driver_reads_it()
@@ -128,7 +128,7 @@ fn the_in_tree_pool_dials_with_the_same_guard_as_the_adapters_pools() {
     // the adapter's string and the in-tree configuration agree
     let adapter = crate::bootstrap::config::repository_pool_config(URL, 10).expect("config");
     let from_string: tokio_postgres::Config =
-        adapter.dial_string().expect("dial").parse().expect("parse");
+        adapter.dial_url().expect("dial").parse().expect("parse");
     assert_eq!(
         effective(&from_string),
         effective(&guarded_config(URL).expect("a configuration"))
