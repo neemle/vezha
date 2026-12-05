@@ -23,8 +23,9 @@
 //! the path names a file again, as it does on Unix. (3) Long paths: std prefixes `\\?\` itself.
 //!
 //! What it does not do: it does not see a rotation that leaves the same identity (a copy over the old file
-//! that keeps the index, which is what `copytruncate` is: the shrink of the file is the signal of the tail,
-//! as before); on ReFS the 64 bit file index is the low half of a 128 bit id (a collision is not impossible
+//! that keeps the index, which is what `copytruncate` is: the signal of the tail is the shape of what it has
+//! read, `file_shape.rs`: a file that shrank, or whose bytes before the position are not the ones read, S4c-2);
+//! on ReFS the 64 bit file index is the low half of a 128 bit id (a collision is not impossible
 //! and is not defended against); the fingerprint cannot tell two files with the same creation time and the
 //! same first 64 bytes apart.
 
