@@ -1,0 +1,189 @@
+import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { provideZonelessChangeDetection } from '@angular/core';
+import { provideAnimationsAsync } from '@angular/platform-browser/animations/async';
+import { provideHttpClient } from '@angular/common/http';
+import { provideRouter } from '@angular/router';
+import { Subject, of, throwError } from 'rxjs';
+import { NzMessageService } from 'ng-zorro-antd/message';
+import { NzModalService } from 'ng-zorro-antd/modal';
+import { TranslateModule } from '@ngx-translate/core';
+import { ServerListComponent } from './server-list.component';
+import { ServerService } from '../../core/api/server.service';
+import { ClusterService } from '../../core/api/cluster.service';
+import { JoinCodeTracker } from '../../core/api/join-code-tracker.service';
+import { OtpResponse, Server } from '../../core/models/server.model';
+
+/**
+ * VEZHA-208 E-UX1 QA (attack on finding 7, the join-code confirmation): double clicks, answers that
+ * arrive out of order, a mint that fails after "OK", and a hostile `previousExpiresAt`.
+ *
+ * The cases marked `it.fails` are QA FINDINGS: they state the behaviour a careful operator needs and
+ * they fail today (vitest reports them as expected failures; when the defect is fixed they start to
+ * pass and vitest says so, which is the cue to remove the marker).
+ */
+const NOW = Date.parse('2026-12-05T10:00:00Z');
+
+function otp(over: Partial<OtpResponse>): OtpResponse {
+  return { otp: '111111', expiresAt: '2026-12-05T10:10:00Z', serverId: null, ...over };
+}
+
+describe('ServerListComponent, VEZHA-208 E-UX1 QA', () => {
+  let fixture: ComponentFixture<ServerListComponent>;
+  let component: ServerListComponent;
+  let serverService: {
+    getByCluster: ReturnType<typeof vi.fn>;
+    generateJoinOtp: ReturnType<typeof vi.fn>;
+    generateReconnectOtp: ReturnType<typeof vi.fn>;
+  };
+  let modal: { confirm: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn> };
+  let message: { success: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> };
+  let tracker: JoinCodeTracker;
+
+  async function render(): Promise<HTMLElement> {
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    return fixture.nativeElement as HTMLElement;
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW);
+    serverService = { getByCluster: vi.fn(), generateJoinOtp: vi.fn(), generateReconnectOtp: vi.fn() };
+    serverService.getByCluster.mockReturnValue(of([] as Server[]));
+    modal = { confirm: vi.fn(), info: vi.fn() };
+    message = { success: vi.fn(), error: vi.fn() };
+    await TestBed.configureTestingModule({
+      imports: [ServerListComponent, TranslateModule.forRoot()],
+      providers: [
+        provideZonelessChangeDetection(),
+        provideAnimationsAsync(),
+        provideHttpClient(),
+        provideRouter([]),
+        { provide: ServerService, useValue: serverService },
+        {
+          provide: ClusterService,
+          useValue: { getMyRole: vi.fn().mockReturnValue(of({ role: 'Owner', isPlatformAdmin: false })) },
+        },
+        { provide: NzMessageService, useValue: message },
+        { provide: NzModalService, useValue: modal },
+      ],
+    }).compileComponents();
+    fixture = TestBed.createComponent(ServerListComponent);
+    component = fixture.componentInstance;
+    fixture.componentRef.setInput('id', 'cluster-1');
+    tracker = TestBed.inject(JoinCodeTracker);
+  });
+
+  afterEach(() => vi.useRealTimers());
+
+  // QA-1: two clicks before the first answer arrive: nothing is outstanding yet, so BOTH mint, the
+  // second silently voids the first, and when the answers cross the card shows the VOIDED code.
+  it.fails('a second click while the first mint is still in flight does not mint a second code', () => {
+    const first = new Subject<OtpResponse>();
+    serverService.generateJoinOtp.mockReturnValueOnce(first);
+    component.generateJoinOtp();
+    component.generateJoinOtp();
+    expect(serverService.generateJoinOtp).toHaveBeenCalledTimes(1);
+  });
+
+  it.fails('answers that cross: the card shows the code of the LAST mint the operator made', () => {
+    const first = new Subject<OtpResponse>();
+    const second = new Subject<OtpResponse>();
+    serverService.generateJoinOtp.mockReturnValueOnce(first).mockReturnValueOnce(second);
+    component.generateJoinOtp();
+    component.generateJoinOtp();
+    // the server handled the mints in order (first, second) but the answers arrive second, first
+    second.next(otp({ otp: '222222', replacedPrevious: false }));
+    first.next(otp({ otp: '111111', replacedPrevious: false }));
+    expect(component.otpResult()!.otp).toBe('222222');
+  });
+
+  // QA-2: two clicks on "Generate Join OTP" while a code is outstanding open TWO dialogs.
+  it.fails('two quick clicks with a code outstanding open one question, not two', () => {
+    serverService.generateJoinOtp.mockReturnValue(of(otp({})));
+    component.generateJoinOtp();
+    vi.setSystemTime(NOW + 60_000);
+    component.generateJoinOtp();
+    component.generateJoinOtp();
+    expect(modal.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('a mint that fails after OK leaves the old code remembered and says so', async () => {
+    serverService.generateJoinOtp.mockReturnValue(of(otp({})));
+    component.generateJoinOtp();
+    vi.setSystemTime(NOW + 60_000);
+    component.generateJoinOtp();
+    serverService.generateJoinOtp.mockReturnValue(throwError(() => new Error('boom')));
+    modal.confirm.mock.calls[0][0].nzOnOk();
+    expect(tracker.outstanding('cluster-1')).not.toBeNull(); // the old code is still the live one
+    expect(component.otpResult()!.otp).toBe('111111');
+    await render();
+  });
+
+  describe('a hostile previousExpiresAt', () => {
+    async function noticeFor(previous: unknown): Promise<Element | null> {
+      serverService.generateJoinOtp.mockReturnValue(
+        of(otp({ otp: '444444', replacedPrevious: true, previousExpiresAt: previous as string })),
+      );
+      component.generateJoinOtp();
+      const el = await render();
+      return el.querySelector('[data-testid="otp-voided"]');
+    }
+
+    it('markup stays text and creates no element', async () => {
+      const hostile = '<img src=x onerror=alert(1)>2026-12-05T10:07:00Z<script>alert(2)</script>';
+      const notice = await noticeFor(hostile);
+      expect(notice).not.toBeNull();
+      expect(notice!.querySelector('img, script')).toBeNull();
+      expect(fixture.nativeElement.querySelector('img[src="x"]')).toBeNull();
+    });
+
+    it('a value that is not a date is shown as the text it is: no "Invalid Date", no throw (wrong types included)', async () => {
+      for (const bad of ['garbage', '9999999999999999-01-01', 12345, {}, [], true]) {
+        component.otpResult.set(null);
+        tracker.forget('cluster-1'); // a code still remembered would turn the next click into a question
+        const notice = await noticeFor(bad);
+        expect(notice, String(bad)).not.toBeNull();
+        expect(notice!.textContent, String(bad)).not.toMatch(/Invalid Date|undefined/);
+      }
+    });
+
+    it('replacedPrevious true with no expiry still tells that a code was voided', async () => {
+      const notice = await noticeFor(undefined);
+      expect(notice).not.toBeNull();
+      expect(notice!.textContent).not.toContain('servers.voidedWouldExpire');
+    });
+
+    it('a string "true" or 1 is not a replaced code (the check is strict)', async () => {
+      for (const odd of ['true', 1, 'false']) {
+        serverService.generateJoinOtp.mockReturnValue(
+          of(otp({ replacedPrevious: odd as unknown as boolean, previousExpiresAt: '2026-12-05T10:07:00Z' })),
+        );
+        component.otpResult.set(null);
+        component.generateJoinOtp();
+        tracker.forget('cluster-1');
+        const el = await render();
+        expect(el.querySelector('[data-testid="otp-voided"]'), String(odd)).toBeNull();
+      }
+    });
+  });
+
+  it('a malformed or far-past expiry from the server is never remembered as a live code', () => {
+    for (const bad of ['', 'garbage', '1970-01-01T00:00:00Z', '2026-12-05T09:00:00Z']) {
+      tracker.forget('cluster-1');
+      serverService.generateJoinOtp.mockReturnValue(of(otp({ expiresAt: bad })));
+      component.generateJoinOtp();
+      expect(tracker.outstanding('cluster-1'), bad).toBeNull();
+    }
+  });
+
+  // QA-3: a hostile or buggy server that answers an expiry far in the future makes the tracker ask
+  // "still valid until ..." for ever, for a code that cannot be live: the join code lives 10 minutes.
+  it.fails('an expiry further away than the 10 minutes a join code can live is not trusted', () => {
+    serverService.generateJoinOtp.mockReturnValue(of(otp({ expiresAt: '2099-01-01T00:00:00Z' })));
+    component.generateJoinOtp();
+    vi.setSystemTime(NOW + 3 * 3_600_000); // three hours later
+    expect(tracker.outstanding('cluster-1')).toBeNull();
+  });
+});

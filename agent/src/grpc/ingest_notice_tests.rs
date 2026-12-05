@@ -112,6 +112,31 @@ fn a_changed_reason_is_said_again() {
     }
 }
 
+/// QA finding (VEZHA-208 E-UX1 QA, F-1): the Welcome's own sentence is logged but never remembered, so
+/// `serve_messages` starts its loop with `previous_notice = None`. For a stream that STARTED ignored, a
+/// later change of the reasons (a licence-less server that the platform then pauses) is therefore
+/// judged "no notice before, same mode" and stays silent until the mode flips; the "once per change"
+/// promise holds only for streams that began Active. The fix is wiring (seed `last_ingest_notice` from
+/// the Welcome in `run_stream`), not this rule. Ignored: it states what must hold and fails today.
+#[test]
+#[ignore = "QA finding F-1: the Welcome notice is not remembered by the message loop (see TESTING.md, E-UX1 QA)"]
+fn a_changed_reason_of_a_stream_that_started_ignored_is_said_again() {
+    // what the loop passes today: nothing (the Welcome's sentence was only logged)
+    let passed_today: Option<&str> = None;
+    assert!(
+        matches!(
+            policy_log(
+                IngestMode::Ignore,
+                passed_today,
+                IngestMode::Ignore,
+                &[LICENCE, PAUSED]
+            ),
+            PolicyLog::Ignored(_)
+        ),
+        "the server now says licence AND pause: that is a change after the Welcome and must be logged"
+    );
+}
+
 #[test]
 fn coming_back_to_active_is_said_once_and_an_active_stream_stays_silent() {
     assert_eq!(
