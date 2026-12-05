@@ -35,6 +35,17 @@
 //! the failure texts of the connect are scrubbed of the login's values before
 //! they reach the log or the viewer (`scrub_credentials`).
 //!
+//! # The desktop stream around a bridge (VEZHA-26 E-VIEW-2)
+//!
+//! An agent in a user session streams raw desktop frames (the legacy capture loop) until a login
+//! arrives; the manager stops that loop when it accepts the login, before the host is asked. When
+//! the bridge ENDS, whether it never connected (`rdp_error`: the login failed, was cancelled or
+//! timed out) or connected and then ended (`rdp_error`: the connection closed), the manager starts
+//! the capture loop again (`bridge_ended` in `mod.rs`), so the viewer's "Back to the screen" finds
+//! a live picture. A machine with no screen (a Windows service) has no loop to restart and stays a
+//! bridge-only session. The table in `tests/fixtures/rdp_inband/bridge_lifecycle.json` pins this
+//! for the agent's tests and for the simulator of `mock-agent`.
+//!
 //! # Off-Windows tests (VEZHA-26 R1)
 //!
 //! Nothing in this file is a Windows API: the loopback client, the parsers and
