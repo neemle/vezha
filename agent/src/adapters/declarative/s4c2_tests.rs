@@ -188,7 +188,8 @@ impl Rng {
 // ── the end of a rotated-away file is read across runs ──────────────────────────────────────────
 
 #[test]
-fn the_end_of_an_old_file_over_the_budget_is_read_by_the_runs_that_follow_and_before_the_new_file() {
+fn the_end_of_an_old_file_over_the_budget_is_read_by_the_runs_that_follow_and_before_the_new_file()
+{
     // 30 lines of 50 bytes = 1500 bytes, a run reads 400: the end of the old file takes four runs
     let t = Rig::new(Some(400));
     t.poll();
@@ -201,13 +202,19 @@ fn the_end_of_an_old_file_over_the_budget_is_read_by_the_runs_that_follow_and_be
     let mut got = Vec::new();
     for _ in 0..12 {
         let s = t.poll();
-        assert!(s.last >= last, "the lines are read in the order they were written: {s:?}");
+        assert!(
+            s.last >= last,
+            "the lines are read in the order they were written: {s:?}"
+        );
         assert!(s.lines <= 33.0 && s.dropped == 0, "{s:?}");
         last = s.last;
         got.push(s.lines);
     }
     let end = *got.last().unwrap();
-    assert_eq!(end, 33.0, "all of the old file and the whole of the new one: {got:?}");
+    assert_eq!(
+        end, 33.0,
+        "all of the old file and the whole of the new one: {got:?}"
+    );
     assert!(
         got.iter().take(4).all(|n| *n < 33.0),
         "it took more than one run: {got:?}"
@@ -230,8 +237,14 @@ fn qa_f1_of_s4c_with_the_real_budget_of_a_run() {
     for _ in 0..4 {
         seen.push(t.poll());
     }
-    assert_eq!(seen[0].lines, 0.0, "the first run is all filler of the old file");
-    assert_eq!(seen[3].lines, 2.0, "the end of the old file and the new one: {seen:?}");
+    assert_eq!(
+        seen[0].lines, 0.0,
+        "the first run is all filler of the old file"
+    );
+    assert_eq!(
+        seen[3].lines, 2.0,
+        "the end of the old file and the new one: {seen:?}"
+    );
     assert_eq!(t.src.given_up(), (0, 0));
 }
 
@@ -295,7 +308,10 @@ fn a_queue_over_the_limit_gives_up_the_oldest_and_counts_exactly_what_it_gave_up
     assert_eq!(t.src.retired(), MAX_RETIRED, "the queue is full, not over");
     let (files, bytes) = t.src.given_up();
     assert_eq!(files, 1, "one file over the queue");
-    assert_eq!(dropped_points, 1, "and it is in dropped_series, one for the file");
+    assert_eq!(
+        dropped_points, 1,
+        "and it is in dropped_series, one for the file"
+    );
     // everything else is read
     let mut end = t.poll();
     for _ in 0..300 {
@@ -377,7 +393,8 @@ mod windows {
     }
 
     #[test]
-    fn a_classically_deleted_file_with_an_end_over_the_budget_is_given_up_counted_and_its_name_is_freed() {
+    fn a_classically_deleted_file_with_an_end_over_the_budget_is_given_up_counted_and_its_name_is_freed(
+    ) {
         let t = Rig::new(Some(200));
         t.poll();
         for id in 1..=20 {
@@ -426,7 +443,10 @@ fn copytruncate_that_regrows_past_the_old_position_is_read_from_its_start() {
         append(&t.path(), &line(id, 20)); // 30 lines against the 10 the position stands for
     }
     let s = t.poll();
-    assert_eq!(s.lines, 40.0, "the 30 lines of the new content, from its first: {s:?}");
+    assert_eq!(
+        s.lines, 40.0,
+        "the 30 lines of the new content, from its first: {s:?}"
+    );
     assert_eq!(s.ids, (40 * 41 / 2) as f64);
     // and nothing is read twice afterwards
     assert_eq!(t.poll().lines, 40.0);
@@ -485,7 +505,11 @@ fn a_regrow_that_keeps_the_last_bytes_but_not_the_beginning_is_seen_by_the_head(
     assert_eq!(t.poll().lines, 1.0);
     copy_and_truncate(&t, "app.log.1");
     append(&t.path(), &(line(2, 5) + &filler + &line(3, 5)));
-    assert_eq!(t.poll().lines, 3.0, "the new content from its start: lines 2 and 3");
+    assert_eq!(
+        t.poll().lines,
+        3.0,
+        "the new content from its start: lines 2 and 3"
+    );
 }
 
 #[test]
@@ -538,7 +562,11 @@ fn a_partial_line_before_the_truncation_does_not_stick_to_the_first_line_of_the_
     File::create(t.path()).unwrap();
     append(&t.path(), &(line(2, 30) + &line(3, 30)));
     let s = t.poll();
-    assert_eq!((s.lines, s.ids), (2.0, 5.0), "the two new lines, and nothing of the half one: {s:?}");
+    assert_eq!(
+        (s.lines, s.ids),
+        (2.0, 5.0),
+        "the two new lines, and nothing of the half one: {s:?}"
+    );
 }
 
 #[test]
@@ -572,7 +600,10 @@ fn a_log_that_only_grows_is_never_taken_for_a_rewrite() {
             next += 1;
         }
         let s = t.poll();
-        assert!(s.lines <= lines && s.ids <= ids, "a line twice: {s:?} against {lines}");
+        assert!(
+            s.lines <= lines && s.ids <= ids,
+            "a line twice: {s:?} against {lines}"
+        );
     }
     t.catch_up(lines, ids);
 }
@@ -593,7 +624,11 @@ fn the_limit_a_rewrite_that_leaves_every_checked_byte_the_same_is_not_seen() {
     for _ in 0..10 {
         append(&t.path(), "ERROR id=7 same\n");
     }
-    assert_eq!(t.poll().lines, 10.0, "6 more lines of the 10: the first 4 are the limit");
+    assert_eq!(
+        t.poll().lines,
+        10.0,
+        "6 more lines of the 10: the first 4 are the limit"
+    );
 }
 
 // the shape on its own
@@ -613,7 +648,11 @@ fn the_window_is_the_last_bytes_read_and_no_more() {
     s.read(&[3u8; 100]);
     assert_eq!(s.window().len(), WINDOW_BYTES);
     // 300 bytes were read: the first 44 are gone
-    assert_eq!(&s.window()[..56], &[1u8; 56][..], "the oldest bytes go first");
+    assert_eq!(
+        &s.window()[..56],
+        &[1u8; 56][..],
+        "the oldest bytes go first"
+    );
     assert_eq!(&s.window()[56..156], &[2u8; 100][..]);
     assert_eq!(&s.window()[156..], &[3u8; 100][..]);
 }
@@ -708,7 +747,11 @@ fn a_positional_read_leaves_the_position_of_the_handle_where_it_was() {
     f.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, b"456789");
     let mut big = [0u8; 20];
-    assert_eq!(read_at(&f, 7, &mut big).unwrap(), 3, "short at the end of the file");
+    assert_eq!(
+        read_at(&f, 7, &mut big).unwrap(),
+        3,
+        "short at the end of the file"
+    );
 }
 
 // ── the model ───────────────────────────────────────────────────────────────────────────────────
@@ -748,7 +791,11 @@ fn model(seed: u64, steps: usize) {
                 let k = 1 + rng.below(6);
                 let first = next.get();
                 let s = text(&mut rng, k, &mut lines, &mut ids);
-                t.note(format!("append ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
+                t.note(format!(
+                    "append ids {first}..{} ({} bytes)",
+                    next.get() - 1,
+                    s.len()
+                ));
                 append(&t.path(), &s);
             }
             2 | 3 => {
@@ -765,7 +812,11 @@ fn model(seed: u64, steps: usize) {
                 let k = rng.below(31);
                 let first = next.get();
                 let s = text(&mut rng, k, &mut lines, &mut ids);
-                t.note(format!("copytruncate, regrow ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
+                t.note(format!(
+                    "copytruncate, regrow ids {first}..{} ({} bytes)",
+                    next.get() - 1,
+                    s.len()
+                ));
                 append(&t.path(), &(BANNER.to_string() + &s));
             }
             6 if exists => {
@@ -785,7 +836,11 @@ fn model(seed: u64, steps: usize) {
                     let k = rng.below(5);
                     let first = next.get();
                     let s = text(&mut rng, k, &mut lines, &mut ids);
-                    t.note(format!("new file ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
+                    t.note(format!(
+                        "new file ids {first}..{} ({} bytes)",
+                        next.get() - 1,
+                        s.len()
+                    ));
                     std::fs::write(t.path(), BANNER.to_string() + &s).unwrap();
                     exists = true;
                     unseen = true;
@@ -798,7 +853,11 @@ fn model(seed: u64, steps: usize) {
                 let k = rng.below(5);
                 let first = next.get();
                 let s = text(&mut rng, k, &mut lines, &mut ids);
-                t.note(format!("delete, recreate ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
+                t.note(format!(
+                    "delete, recreate ids {first}..{} ({} bytes)",
+                    next.get() - 1,
+                    s.len()
+                ));
                 std::fs::write(t.path(), BANNER.to_string() + &s).unwrap();
                 unseen = true;
             }
@@ -806,7 +865,11 @@ fn model(seed: u64, steps: usize) {
                 let k = rng.below(5);
                 let first = next.get();
                 let s = text(&mut rng, k, &mut lines, &mut ids);
-                t.note(format!("create ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
+                t.note(format!(
+                    "create ids {first}..{} ({} bytes)",
+                    next.get() - 1,
+                    s.len()
+                ));
                 std::fs::write(t.path(), BANNER.to_string() + &s).unwrap();
                 exists = true;
                 unseen = true;
@@ -850,7 +913,11 @@ fn a_model_with_copytruncate_and_regrow_only_loses_no_line_in_1000_rounds() {
         let n = 1 + rng.below(8);
         write(&t, &mut rng, &mut next, n, &mut lines, &mut ids);
         let s = t.poll();
-        assert_eq!((s.lines, s.ids), (lines, ids), "round {round}: before the truncation");
+        assert_eq!(
+            (s.lines, s.ids),
+            (lines, ids),
+            "round {round}: before the truncation"
+        );
         copy_and_truncate(&t, "app.log.1");
         // the file grows past where the tail is before it looks, or does not
         let n = rng.below(40);
@@ -910,7 +977,11 @@ fn a_cut_line_and_every_line_after_it_are_dropped_and_counted() {
     d.push(b'\n');
     d.extend_from_slice(b"app.hits:1|c|@0.25\napp.hits:1|c\n");
     let (kept, lost) = within_limit(&d);
-    assert_eq!(kept.len(), MAX_DATAGRAM - 17, "up to and with the break before the cut line");
+    assert_eq!(
+        kept.len(),
+        MAX_DATAGRAM - 17,
+        "up to and with the break before the cut line"
+    );
     assert_eq!(lost, 2, "the cut line and the one after it");
     // the break is exactly at the cut: the line before it is whole, and what follows is lost
     let mut d = vec![b'x'; MAX_DATAGRAM - 1];
@@ -923,7 +994,11 @@ fn a_cut_line_and_every_line_after_it_are_dropped_and_counted() {
     d.push(b'\n');
     d.extend_from_slice(b"app.hits:5|c\n");
     let (kept, lost) = within_limit(&d);
-    assert_eq!((kept.len(), lost), (MAX_DATAGRAM, 1), "a single line that fills the limit is whole");
+    assert_eq!(
+        (kept.len(), lost),
+        (MAX_DATAGRAM, 1),
+        "a single line that fills the limit is whole"
+    );
     // no break in the cut at all: nothing is kept
     let d = vec![b'x'; MAX_DATAGRAM + 5];
     assert_eq!(within_limit(&d), (&b""[..], 1));
@@ -938,7 +1013,8 @@ fn the_cut_agrees_with_a_second_reading_of_the_rule_on_random_datagrams() {
     let mut rng = Rng(0x57A7_5D01);
     for case in 0..2000 {
         let mut d = Vec::new();
-        let target = MAX_DATAGRAM - 40 + rng.below(120) as usize + if case % 3 == 0 { 3000 } else { 0 };
+        let target =
+            MAX_DATAGRAM - 40 + rng.below(120) as usize + if case % 3 == 0 { 3000 } else { 0 };
         while d.len() < target {
             match rng.below(6) {
                 0 => d.extend_from_slice(b"app.hits:1|c|@0.25\n"),
@@ -950,7 +1026,12 @@ fn the_cut_agrees_with_a_second_reading_of_the_rule_on_random_datagrams() {
         }
         let (kept, lost) = within_limit(&d);
         let (want_kept, want_lost) = reference_cut(&d);
-        assert_eq!((kept.to_vec(), lost), (want_kept, want_lost), "case {case}, {} bytes", d.len());
+        assert_eq!(
+            (kept.to_vec(), lost),
+            (want_kept, want_lost),
+            "case {case}, {} bytes",
+            d.len()
+        );
         assert!(kept.len() <= MAX_DATAGRAM || d.len() <= MAX_DATAGRAM);
     }
 }
@@ -1023,7 +1104,10 @@ fn qa_f2_of_s4c_a_line_cut_by_the_limit_is_dropped_and_counted_not_counted_with_
     d.push(b'\n');
     d.extend_from_slice(b"app.hits:1|c|@0.25\n"); // cut after `|@0.2`: it would have counted 5, not 4
     let s = serve_clocked(vec![Ok(d)], 100);
-    assert!(s.views.iter().all(|v| v.name != "app.hits"), "nothing of the cut line");
+    assert!(
+        s.views.iter().all(|v| v.name != "app.hits"),
+        "nothing of the cut line"
+    );
     assert_eq!(s.dropped, 1, "it is counted");
 }
 
@@ -1062,14 +1146,19 @@ fn the_real_socket_cuts_a_big_datagram_at_a_line() {
     let mut got = None;
     for i in 0..500 {
         em = Emitter::new("statsdapp", "inst", 50);
-        src.run(&mut em, Instant::now() + Duration::from_secs(i)).unwrap();
+        src.run(&mut em, Instant::now() + Duration::from_secs(i))
+            .unwrap();
         if em.dropped > 0 {
             got = Some(em.dropped);
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(got, Some(2), "the cut line, and the line of `z` after it that has no end");
+    assert_eq!(
+        got,
+        Some(2),
+        "the cut line, and the line of `z` after it that has no end"
+    );
     let rows: Vec<_> = em.into_points().iter().map(row).collect();
     assert_eq!(
         value_of(&rows, "app.statsdapp.queue", ""),
@@ -1088,12 +1177,23 @@ fn an_oversize_datagram_takes_a_slot_of_the_packet_budget_like_any_datagram() {
     // window 1: oversizes 1-3 are parsed slots (counted drops of the listener), 4-6 are read and dropped,
     // the 7th has nothing left and the loop rests; window 2: 8-10 are slots again, the datagram is the 4th
     assert_eq!(s.dropped, 6, "two windows of three slots");
-    assert_eq!(s.budget_dropped, 3 + 1 + 1, "three read and dropped, the one that made it rest, the datagram");
+    assert_eq!(
+        s.budget_dropped,
+        3 + 1 + 1,
+        "three read and dropped, the one that made it rest, the datagram"
+    );
     assert_eq!(s.rests.len(), 1);
     assert!(s.rests[0] > Duration::ZERO && s.rests[0] <= Duration::from_secs(1));
-    assert_eq!(s.dropped + s.budget_dropped, 11, "every one of them is somewhere");
+    assert_eq!(
+        s.dropped + s.budget_dropped,
+        11,
+        "every one of them is somewhere"
+    );
     assert!(s.views.is_empty(), "the datagram was over the budget");
-    assert_eq!(s.datagrams, 1, "oversizes are not datagrams the listener took (as before)");
+    assert_eq!(
+        s.datagrams, 1,
+        "oversizes are not datagrams the listener took (as before)"
+    );
 }
 
 #[test]
@@ -1102,10 +1202,23 @@ fn a_flood_of_oversize_datagrams_costs_the_lock_only_up_to_the_budget() {
     let script: Vec<io::Result<Vec<u8>>> = (0..10_000).map(|_| Err(msgsize())).collect();
     let s = serve_clocked(script, 50);
     // a window is 50 slots, 50 reads that are dropped and one that makes the loop rest: 101 events
-    assert_eq!(s.rests.len(), 10_000 / 101, "the loop rests when the allowance is used");
-    assert_eq!(s.dropped, (10_000 / 101) * 50 + (10_000 % 101).min(50) as u64);
-    assert_eq!(s.dropped + s.budget_dropped, 10_000, "every one is somewhere");
-    assert!(s.dropped < 5_000, "the aggregator was not locked 10,000 times: {}", s.dropped);
+    assert_eq!(
+        s.rests.len(),
+        10_000 / 101,
+        "the loop rests when the allowance is used"
+    );
+    // 99 whole windows (50 slots each) and one oversize left over, which takes the first slot of the next
+    assert_eq!(s.dropped, 99 * 50 + 1);
+    assert_eq!(
+        s.dropped + s.budget_dropped,
+        10_000,
+        "every one is somewhere"
+    );
+    assert!(
+        s.dropped < 5_000,
+        "the aggregator was not locked 10,000 times: {}",
+        s.dropped
+    );
 }
 
 #[test]
@@ -1120,8 +1233,16 @@ fn oversizes_and_datagrams_share_one_allowance() {
         ],
         2,
     );
-    let gauge = s.views.iter().find(|v| v.name == "app.queue").map(|v| v.gauge);
-    assert_eq!(gauge, Some(1.0), "the datagrams after the oversize were over the allowance");
+    let gauge = s
+        .views
+        .iter()
+        .find(|v| v.name == "app.queue")
+        .map(|v| v.gauge);
+    assert_eq!(
+        gauge,
+        Some(1.0),
+        "the datagrams after the oversize were over the allowance"
+    );
     assert_eq!(s.dropped, 1, "the oversize took the second slot");
     assert_eq!(s.budget_dropped, 2);
 }

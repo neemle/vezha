@@ -638,7 +638,11 @@ fn qa_a_random_script_of_receive_results_is_counted_exactly() {
     assert_eq!(s.datagrams, ok);
     // every oversize is one drop; since S4c-2 the lines that a cut leaves out of a datagram over 8 KiB are
     // counted as well (their number is held by `s4c2_tests`), so the drops are at least the oversizes
-    assert!(s.dropped >= over, "{} drops for {over} oversizes", s.dropped);
+    assert!(
+        s.dropped >= over,
+        "{} drops for {over} oversizes",
+        s.dropped
+    );
 }
 
 #[test]
@@ -658,7 +662,10 @@ fn qa_a_datagram_of_exactly_the_policy_size_and_one_byte_over_it() {
     exact.push(b'0');
     let s = serve_script(vec![Ok(exact)]);
     let hits = s.views.iter().find(|v| v.name == "app.hits").unwrap();
-    assert_eq!(hits.counter_total, 3.0, "only the line that ends inside the limit");
+    assert_eq!(
+        hits.counter_total, 3.0,
+        "only the line that ends inside the limit"
+    );
     assert_eq!(s.dropped, 1, "the cut line is counted");
 }
 

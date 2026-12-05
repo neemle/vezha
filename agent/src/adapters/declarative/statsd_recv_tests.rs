@@ -438,8 +438,14 @@ fn the_receive_loop_applies_the_packet_budget_to_a_scripted_source() {
     // it bypassed it): with two a second, d1 and d2 are parsed, d3 and the oversize are read and dropped,
     // d4 is the one that makes the loop rest
     assert_eq!(datagrams, 4, "the four datagrams that arrived");
-    assert_eq!(oversize, 0, "the oversize datagram came over the allowance: it is a budget drop");
-    assert_eq!(budget_dropped, 3, "d3, the oversize, and d4 over the allowance of two a second");
+    assert_eq!(
+        oversize, 0,
+        "the oversize datagram came over the allowance: it is a budget drop"
+    );
+    assert_eq!(
+        budget_dropped, 3,
+        "d3, the oversize, and d4 over the allowance of two a second"
+    );
     assert_eq!(
         last,
         Some(2.0),

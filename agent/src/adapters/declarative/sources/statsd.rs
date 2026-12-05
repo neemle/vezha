@@ -865,7 +865,7 @@ pub fn serve_budgeted(
         wanted,
         per_sec,
         Instant::now,
-        |left, stop| rest_unless_stopped(left, stop),
+        rest_unless_stopped,
     );
 }
 
