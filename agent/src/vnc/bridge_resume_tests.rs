@@ -256,3 +256,78 @@ async fn a_session_that_is_being_torn_down_gets_no_loop() {
     bridge_ended(&mgr.sessions, "s", &route, capture.as_ref() as &dyn Capture, &mgr.tx).await;
     assert_eq!(capture.starts(), 1, "no loop for a session that is ending");
 }
+
+/// A capture whose loop is a task of the runtime it is started on, as `LiveCapture` is (it
+/// `tokio::spawn`s). `live` counts the loops that are running: a loop counts from its first poll
+/// until it is cancelled OR dropped (a task of a runtime that went away is dropped).
+struct SpawningCapture {
+    live: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct LiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Capture for SpawningCapture {
+    fn start(
+        &self,
+        _sid: String,
+        _tx: mpsc::Sender<AgentToServer>,
+        _quality: u8,
+        _fps: u32,
+        cancel: CancellationToken,
+    ) -> bool {
+        let live = self.live.clone();
+        tokio::spawn(async move {
+            live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _guard = LiveGuard(live);
+            cancel.cancelled().await;
+        });
+        true
+    }
+}
+
+/// The bridge runs on a thread of its own with a runtime of its own, which is gone when the bridge
+/// has ended. The capture loop that comes back must not be spawned there: it would be dropped with
+/// that runtime and the viewer would get no picture, whatever the registry says. (The doubles of
+/// the other tests record the start and run nothing, so they cannot see this; the live capture
+/// `tokio::spawn`s.)
+#[tokio::test]
+async fn the_capture_loop_that_comes_back_is_a_task_of_the_agents_runtime() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let live = Arc::new(AtomicUsize::new(0));
+    let (base, _doubles) = super::testing::platform();
+    let bridge = super::testing::ScriptedBridge::new(BridgeScript::NeverConnects);
+    let platform = VncPlatform::new(
+        Arc::new(SpawningCapture { live: live.clone() }),
+        base.host.clone(),
+    )
+    .with_bridge(bridge.clone())
+    .with_rdp_bridge(true);
+    let (tx, _rx) = mpsc::channel(64);
+    let mgr = VncManager::for_test_with(tx, IdlePolicy::default(), platform);
+    mgr.start_session("s", 50, 10).await;
+    until("the first loop runs", || live.load(Ordering::SeqCst) == 1).await;
+    mgr.handle_input("s", LOGIN).await;
+    until("the bridge ended", || bridge.ended() == 1).await;
+    wait_route_freed(&mgr, "s").await;
+    // the first loop was stopped by the login, the second is the one that came back: exactly one
+    // runs, and it keeps running after the bridge thread is gone
+    until("the loop that came back runs", || live.load(Ordering::SeqCst) == 1).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            1,
+            "the restarted loop must outlive the bridge's thread"
+        );
+    }
+    // and it ends with the session
+    mgr.stop_session("s").await;
+    until("the loop ended with the session", || live.load(Ordering::SeqCst) == 0).await;
+}
