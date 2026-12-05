@@ -399,8 +399,11 @@ fn the_receive_loop_applies_the_packet_budget_to_a_scripted_source() {
         Err(io::Error::from_raw_os_error(WSAEMSGSIZE)),
         Ok(b"app.queue:4|g\n".to_vec()),
     ]);
-    let started = Instant::now();
-    serve_budgeted(
+    // S4c-2: the clock of the budget is held by the test (it moves only when the loop rests), so the split
+    // below is exact on every host, however long it stalled
+    let base = Instant::now();
+    let offset = std::cell::Cell::new(Duration::ZERO);
+    serve_paced(
         |buf| match script.pop_front() {
             Some(Ok(bytes)) => {
                 buf[..bytes.len()].copy_from_slice(&bytes);
@@ -418,8 +421,9 @@ fn the_receive_loop_applies_the_packet_budget_to_a_scripted_source() {
         &budget_dropped,
         &wanted,
         2,
+        || base + offset.get(),
+        |left, _| offset.set(offset.get() + left),
     );
-    let quick = started.elapsed() < Duration::from_millis(900);
     let mut agg = shared.lock().unwrap();
     let oversize = agg.dropped_events;
     let views = agg.drain();
@@ -429,20 +433,16 @@ fn the_receive_loop_applies_the_packet_budget_to_a_scripted_source() {
         .map(|v| v.gauge);
     let budget_dropped = budget_dropped.load(Ordering::SeqCst);
     let datagrams = datagrams.load(Ordering::SeqCst);
-    // always: the four datagrams that arrived are counted, and the oversize one is counted with the other
-    // drops, not against the budget (a reset is not a datagram)
+    // the four datagrams that arrived are counted (a reset is not a datagram, an oversize is not one that
+    // was taken). Since S4c-2 the oversize one goes through the budget like the others (the note of batch 6:
+    // it bypassed it): with two a second, d1 and d2 are parsed, d3 and the oversize are read and dropped,
+    // d4 is the one that makes the loop rest
     assert_eq!(datagrams, 4, "the four datagrams that arrived");
+    assert_eq!(oversize, 0, "the oversize datagram came over the allowance: it is a budget drop");
+    assert_eq!(budget_dropped, 3, "d3, the oversize, and d4 over the allowance of two a second");
     assert_eq!(
-        oversize, 1,
-        "the oversize datagram is counted, not budgeted"
+        last,
+        Some(2.0),
+        "the first two were parsed, the rest dropped unparsed"
     );
-    // on a host that did not stall for a whole window (the budget's window is a second): the exact split
-    if quick {
-        assert_eq!(budget_dropped, 2, "two over the allowance of two a second");
-        assert_eq!(
-            last,
-            Some(2.0),
-            "the first two were parsed, the rest dropped unparsed"
-        );
-    }
 }
