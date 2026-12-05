@@ -62,15 +62,15 @@ the fixture cluster / audit / outsider | 403 Forbidden | retry-after=- | body={"
     rows: 3 clusters, 10 members, 3 audit, 3 groups, 4 favourites, 2 join otps, -
 the fixture cluster / servers / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 3 clusters, 10 members, 3 audit, 3 groups, 4 favourites, 2 join otps, -
-the fixture cluster / servers / platform-admin | 200 OK | retry-after=- | body=701 bytes, fnv 79198b0708df19f2, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
+the fixture cluster / servers / platform-admin | 200 OK | retry-after=- | body=741 bytes, fnv 0200934509dfcba6, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
     rows: 3 clusters, 10 members, 3 audit, 3 groups, 4 favourites, 2 join otps, -
-the fixture cluster / servers / owner | 200 OK | retry-after=- | body=701 bytes, fnv 79198b0708df19f2, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
+the fixture cluster / servers / owner | 200 OK | retry-after=- | body=741 bytes, fnv 0200934509dfcba6, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
     rows: 3 clusters, 10 members, 3 audit, 3 groups, 4 favourites, 2 join otps, -
-the fixture cluster / servers / cluster-admin | 200 OK | retry-after=- | body=701 bytes, fnv 79198b0708df19f2, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
+the fixture cluster / servers / cluster-admin | 200 OK | retry-after=- | body=741 bytes, fnv 0200934509dfcba6, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
     rows: 3 clusters, 10 members, 3 audit, 3 groups, 4 favourites, 2 join otps, -
-the fixture cluster / servers / manager | 200 OK | retry-after=- | body=701 bytes, fnv 79198b0708df19f2, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
+the fixture cluster / servers / manager | 200 OK | retry-after=- | body=741 bytes, fnv 0200934509dfcba6, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
     rows: 3 clusters, 10 members, 3 audit, 3 groups, 4 favourites, 2 join otps, -
-the fixture cluster / servers / viewer | 200 OK | retry-after=- | body=701 bytes, fnv 79198b0708df19f2, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
+the fixture cluster / servers / viewer | 200 OK | retry-after=- | body=741 bytes, fnv 0200934509dfcba6, [{"id":"<server-web>","clusterId":"<cluster-a>","name":"web-01","hostname":"web-01.example.test","os":"linux","pinnedIp":"","platformPaused":false,"ingestMode":"Active","alias":null,"ipStickMode":true...
     rows: 3 clusters, 10 members, 3 audit, 3 groups, 4 favourites, 2 join otps, -
 the fixture cluster / servers / outsider | 403 Forbidden | retry-after=- | body={"code":"0x00030002","error":"cluster access denied"}
     rows: 3 clusters, 10 members, 3 audit, 3 groups, 4 favourites, 2 join otps, -
@@ -178,11 +178,11 @@ the fixture cluster / favourite-create / outsider | 403 Forbidden | retry-after=
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<outsider> resource_kind=cluster resource_id=<cluster-a> required_role=Manager caller_role=none code=0x000F0005 suppressed_since_last_line=0
 the fixture cluster / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 3 clusters, 10 members, 11 audit, 7 groups, 8 favourites, 2 join otps, -
-the fixture cluster / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+the fixture cluster / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 3 clusters, 10 members, 12 audit, 7 groups, 8 favourites, 2 join otps, -
-the fixture cluster / generate-otp / owner | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+the fixture cluster / generate-otp / owner | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 3 clusters, 10 members, 13 audit, 7 groups, 8 favourites, 2 join otps, -
-the fixture cluster / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+the fixture cluster / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 3 clusters, 10 members, 14 audit, 7 groups, 8 favourites, 2 join otps, -
 the fixture cluster / generate-otp / manager | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 3 clusters, 10 members, 14 audit, 7 groups, 8 favourites, 2 join otps, -
@@ -647,11 +647,11 @@ a bare cluster / favourite-create / outsider | 201 Created | retry-after=- | bod
     rows: 4 clusters, 13 members, 22 audit, 11 groups, 12 favourites, 2 join otps, golden 94|golden bare
 a bare cluster / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 4 clusters, 13 members, 22 audit, 11 groups, 12 favourites, 2 join otps, golden 94|golden bare
-a bare cluster / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a bare cluster / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":false}
     rows: 4 clusters, 13 members, 23 audit, 11 groups, 12 favourites, 3 join otps, golden 94|golden bare
 a bare cluster / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 4 clusters, 13 members, 23 audit, 11 groups, 12 favourites, 3 join otps, golden 94|golden bare
-a bare cluster / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a bare cluster / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 4 clusters, 13 members, 24 audit, 11 groups, 12 favourites, 3 join otps, golden 94|golden bare
 a bare cluster / generate-otp / manager | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 4 clusters, 13 members, 24 audit, 11 groups, 12 favourites, 3 join otps, golden 94|golden bare
@@ -659,7 +659,7 @@ a bare cluster / generate-otp / manager | 403 Forbidden | retry-after=- | body={
 a bare cluster / generate-otp / viewer | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 4 clusters, 13 members, 24 audit, 11 groups, 12 favourites, 3 join otps, golden 94|golden bare
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<viewer> resource_kind=cluster resource_id=<bare> required_role=Admin caller_role=Viewer code=0x0003002A suppressed_since_last_line=0
-a bare cluster / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a bare cluster / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 4 clusters, 13 members, 25 audit, 11 groups, 12 favourites, 3 join otps, golden 94|golden bare
 a bare cluster / rename / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 4 clusters, 13 members, 25 audit, 11 groups, 12 favourites, 3 join otps, golden 94|golden bare
@@ -890,11 +890,11 @@ a full cluster / favourite-create / outsider | 201 Created | retry-after=- | bod
     rows: 5 clusters, 16 members, 33 audit, 15 groups, 16 favourites, 3 join otps, golden 321|golden 94|golden full
 a full cluster / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 5 clusters, 16 members, 33 audit, 15 groups, 16 favourites, 3 join otps, golden 321|golden 94|golden full
-a full cluster / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a full cluster / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":false}
     rows: 5 clusters, 16 members, 34 audit, 15 groups, 16 favourites, 4 join otps, golden 321|golden 94|golden full
 a full cluster / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 5 clusters, 16 members, 34 audit, 15 groups, 16 favourites, 4 join otps, golden 321|golden 94|golden full
-a full cluster / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a full cluster / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 5 clusters, 16 members, 35 audit, 15 groups, 16 favourites, 4 join otps, golden 321|golden 94|golden full
 a full cluster / generate-otp / manager | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 5 clusters, 16 members, 35 audit, 15 groups, 16 favourites, 4 join otps, golden 321|golden 94|golden full
@@ -902,7 +902,7 @@ a full cluster / generate-otp / manager | 403 Forbidden | retry-after=- | body={
 a full cluster / generate-otp / viewer | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 5 clusters, 16 members, 35 audit, 15 groups, 16 favourites, 4 join otps, golden 321|golden 94|golden full
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<viewer> resource_kind=cluster resource_id=<full> required_role=Admin caller_role=Viewer code=0x0003002A suppressed_since_last_line=0
-a full cluster / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a full cluster / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 5 clusters, 16 members, 36 audit, 15 groups, 16 favourites, 4 join otps, golden 321|golden 94|golden full
 a full cluster / rename / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 5 clusters, 16 members, 36 audit, 15 groups, 16 favourites, 4 join otps, golden 321|golden 94|golden full
@@ -1135,11 +1135,11 @@ a cluster of a live owner / favourite-create / outsider | 403 Forbidden | retry-
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<outsider> resource_kind=cluster resource_id=<of-a-ghost> required_role=Manager caller_role=none code=0x000F0005 suppressed_since_last_line=0
 a cluster of a live owner / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 6 clusters, 19 members, 42 audit, 18 groups, 19 favourites, 4 join otps, golden 321|golden 433|golden 94|golden of-a-ghost
-a cluster of a live owner / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster of a live owner / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":false}
     rows: 6 clusters, 19 members, 43 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 94|golden of-a-ghost
 a cluster of a live owner / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 6 clusters, 19 members, 43 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 94|golden of-a-ghost
-a cluster of a live owner / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster of a live owner / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 6 clusters, 19 members, 44 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 94|golden of-a-ghost
 a cluster of a live owner / generate-otp / manager | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 6 clusters, 19 members, 44 audit, 18 groups, 19 favourites, 5 join otps, golden 321|golden 433|golden 94|golden of-a-ghost
@@ -1381,11 +1381,11 @@ a cluster of a blocked owner / favourite-create / outsider | 403 Forbidden | ret
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<outsider> resource_kind=cluster resource_id=<of-a-ghost> required_role=Manager caller_role=none code=0x000F0005 suppressed_since_last_line=0
 a cluster of a blocked owner / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 6 clusters, 19 members, 50 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
-a cluster of a blocked owner / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster of a blocked owner / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 6 clusters, 19 members, 51 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
 a cluster of a blocked owner / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 6 clusters, 19 members, 51 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
-a cluster of a blocked owner / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster of a blocked owner / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 6 clusters, 19 members, 52 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
 a cluster of a blocked owner / generate-otp / manager | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 6 clusters, 19 members, 52 audit, 21 groups, 22 favourites, 5 join otps, golden 321|golden 433|golden 542|golden 94
@@ -1627,7 +1627,7 @@ a cluster of a deleted owner / favourite-create / outsider | 403 Forbidden | ret
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<outsider> resource_kind=cluster resource_id=<of-a-ghost> required_role=Manager caller_role=none code=0x000F0005 suppressed_since_last_line=0
 a cluster of a deleted owner / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 6 clusters, 19 members, 54 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 654|golden 94
-a cluster of a deleted owner / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster of a deleted owner / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 6 clusters, 19 members, 55 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 654|golden 94
 a cluster of a deleted owner / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 6 clusters, 19 members, 55 audit, 22 groups, 23 favourites, 5 join otps, golden 321|golden 433|golden 654|golden 94
@@ -1868,11 +1868,11 @@ a cluster of an owner that is back / favourite-create / outsider | 403 Forbidden
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<outsider> resource_kind=cluster resource_id=<of-a-ghost> required_role=Manager caller_role=none code=0x000F0005 suppressed_since_last_line=0
 a cluster of an owner that is back / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 6 clusters, 19 members, 61 audit, 25 groups, 26 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
-a cluster of an owner that is back / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster of an owner that is back / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 6 clusters, 19 members, 62 audit, 25 groups, 26 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
 a cluster of an owner that is back / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 6 clusters, 19 members, 62 audit, 25 groups, 26 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
-a cluster of an owner that is back / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster of an owner that is back / generate-otp / cluster-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 6 clusters, 19 members, 63 audit, 25 groups, 26 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
 a cluster of an owner that is back / generate-otp / manager | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 6 clusters, 19 members, 63 audit, 25 groups, 26 favourites, 5 join otps, golden 321|golden 433|golden 764|golden 94
@@ -2112,7 +2112,7 @@ before the hand-over / favourite-create / outsider | 201 Created | retry-after=-
     rows: 7 clusters, 19 members, 67 audit, 27 groups, 28 favourites, 5 join otps, golden 321|golden 433|golden 878|golden 94|golden handed-over
 before the hand-over / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 7 clusters, 19 members, 67 audit, 27 groups, 28 favourites, 5 join otps, golden 321|golden 433|golden 878|golden 94|golden handed-over
-before the hand-over / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+before the hand-over / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":false}
     rows: 7 clusters, 19 members, 68 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden handed-over
 before the hand-over / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 68 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden handed-over
@@ -2122,7 +2122,7 @@ before the hand-over / generate-otp / manager | 403 Forbidden | retry-after=- | 
     rows: 7 clusters, 19 members, 68 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden handed-over
 before the hand-over / generate-otp / viewer | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 68 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden handed-over
-before the hand-over / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+before the hand-over / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden handed-over
 before the hand-over / rename / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 7 clusters, 19 members, 69 audit, 27 groups, 28 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden handed-over
@@ -2350,13 +2350,13 @@ after the hand-over / favourite-create / outsider | 403 Forbidden | retry-after=
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<outsider> resource_kind=cluster resource_id=<handed-over> required_role=Manager caller_role=none code=0x000F0005 suppressed_since_last_line=0
 after the hand-over / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 7 clusters, 19 members, 73 audit, 29 groups, 30 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
-after the hand-over / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+after the hand-over / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 7 clusters, 19 members, 74 audit, 29 groups, 30 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
 after the hand-over / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 74 audit, 29 groups, 30 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
 after the hand-over / generate-otp / cluster-admin | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 74 audit, 29 groups, 30 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
-after the hand-over / generate-otp / manager | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+after the hand-over / generate-otp / manager | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
 after the hand-over / generate-otp / viewer | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 75 audit, 29 groups, 30 favourites, 6 join otps, golden 321|golden 433|golden 878|golden 94|golden 993
@@ -2588,7 +2588,7 @@ after the hand-back / favourite-create / outsider | 201 Created | retry-after=- 
     rows: 7 clusters, 19 members, 79 audit, 31 groups, 32 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
 after the hand-back / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 7 clusters, 19 members, 79 audit, 31 groups, 32 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
-after the hand-back / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+after the hand-back / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 7 clusters, 19 members, 80 audit, 31 groups, 32 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
 after the hand-back / generate-otp / owner | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 80 audit, 31 groups, 32 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
@@ -2598,7 +2598,7 @@ after the hand-back / generate-otp / manager | 403 Forbidden | retry-after=- | b
     rows: 7 clusters, 19 members, 80 audit, 31 groups, 32 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
 after the hand-back / generate-otp / viewer | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 7 clusters, 19 members, 80 audit, 31 groups, 32 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
-after the hand-back / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+after the hand-back / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 7 clusters, 19 members, 81 audit, 31 groups, 32 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
 after the hand-back / rename / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 7 clusters, 19 members, 81 audit, 31 groups, 32 favourites, 6 join otps, golden 1103|golden 321|golden 433|golden 878|golden 94
@@ -2826,9 +2826,9 @@ a cluster, no grants table / favourite-create / outsider | 403 Forbidden | retry
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<outsider> resource_kind=cluster resource_id=<grants> required_role=Manager caller_role=none code=0x000F0005 suppressed_since_last_line=0
 a cluster, no grants table / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 19 members, 85 audit, 33 groups, 34 favourites, 6 join otps, golden 1217|golden 321|golden 433|golden 878|golden 94|golden grants
-a cluster, no grants table / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster, no grants table / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":false}
     rows: 8 clusters, 19 members, 86 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 321|golden 433|golden 878|golden 94|golden grants
-a cluster, no grants table / generate-otp / owner | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster, no grants table / generate-otp / owner | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 321|golden 433|golden 878|golden 94|golden grants
 a cluster, no grants table / generate-otp / cluster-admin | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 8 clusters, 19 members, 87 audit, 33 groups, 34 favourites, 7 join otps, golden 1217|golden 321|golden 433|golden 878|golden 94|golden grants
@@ -3060,17 +3060,17 @@ a cluster, the grants table with two holders / favourite-create / outsider | 201
     rows: 8 clusters, 19 members, 95 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
 a cluster, the grants table with two holders / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 19 members, 95 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
-a cluster, the grants table with two holders / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster, the grants table with two holders / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 8 clusters, 19 members, 96 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
-a cluster, the grants table with two holders / generate-otp / owner | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster, the grants table with two holders / generate-otp / owner | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 8 clusters, 19 members, 97 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
 a cluster, the grants table with two holders / generate-otp / cluster-admin | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 8 clusters, 19 members, 97 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
 a cluster, the grants table with two holders / generate-otp / manager | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 8 clusters, 19 members, 97 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
-a cluster, the grants table with two holders / generate-otp / viewer | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster, the grants table with two holders / generate-otp / viewer | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 8 clusters, 19 members, 98 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
-a cluster, the grants table with two holders / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a cluster, the grants table with two holders / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 8 clusters, 19 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
 a cluster, the grants table with two holders / rename / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 19 members, 99 audit, 37 groups, 38 favourites, 7 join otps, golden 1217|golden 1325|golden 321|golden 433|golden 878|golden 94
@@ -3298,9 +3298,9 @@ a grant holder that is also a Viewer member / favourite-create / outsider | 201 
     rows: 8 clusters, 20 members, 105 audit, 40 groups, 41 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
 a grant holder that is also a Viewer member / generate-otp / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 20 members, 105 audit, 40 groups, 41 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
-a grant holder that is also a Viewer member / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a grant holder that is also a Viewer member / generate-otp / platform-admin | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 8 clusters, 20 members, 106 audit, 40 groups, 41 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
-a grant holder that is also a Viewer member / generate-otp / owner | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a grant holder that is also a Viewer member / generate-otp / owner | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 8 clusters, 20 members, 107 audit, 40 groups, 41 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
 a grant holder that is also a Viewer member / generate-otp / cluster-admin | 403 Forbidden | retry-after=- | body={"code":"0x0003000C","error":"cluster access denied"}
     rows: 8 clusters, 20 members, 107 audit, 40 groups, 41 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
@@ -3309,7 +3309,7 @@ a grant holder that is also a Viewer member / generate-otp / manager | 403 Forbi
 a grant holder that is also a Viewer member / generate-otp / viewer | 403 Forbidden | retry-after=- | body={"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
     rows: 8 clusters, 20 members, 107 audit, 40 groups, 41 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
     log:  WARN vezha_backend::http::middleware: role gate refused the request user_id=<viewer> resource_kind=cluster resource_id=<grants> required_role=Admin caller_role=Viewer code=0x0003002A suppressed_since_last_line=0
-a grant holder that is also a Viewer member / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>"}
+a grant holder that is also a Viewer member / generate-otp / outsider | 200 OK | retry-after=- | body={"otp":<otp>,"expiresAt":"<time>","replacedPrevious":true,"previousExpiresAt":"<time>"}
     rows: 8 clusters, 20 members, 108 audit, 40 groups, 41 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94
 a grant holder that is also a Viewer member / rename / anonymous | 401 Unauthorized | retry-after=- | body={"code":"0x00010023","error":"missing bearer token"}
     rows: 8 clusters, 20 members, 108 audit, 40 groups, 41 favourites, 7 join otps, golden 1217|golden 1437|golden 321|golden 433|golden 878|golden 94

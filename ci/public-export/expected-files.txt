@@ -206,6 +206,8 @@ agent/src/events/mod.rs
 agent/src/events/storage.rs
 agent/src/grpc/client.rs
 agent/src/grpc/client/qa23_tests.rs
+agent/src/grpc/ingest_notice.rs
+agent/src/grpc/ingest_notice_tests.rs
 agent/src/grpc/mod.rs
 agent/src/grpc/reconnect.rs
 agent/src/grpc/renewal.rs
