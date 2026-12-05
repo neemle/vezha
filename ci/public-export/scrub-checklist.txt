@@ -662,6 +662,9 @@ T01 agent/src/ports/scheduler_tests.rs:260
 T01 agent/src/process/container_sweep.rs:1
 T01 agent/src/process/container_sweep.rs:8
 T01 agent/src/process/container_sweep.rs:21
+T01 agent/src/process/container_sweep_qa2_pipe_tests.rs:1
+T01 agent/src/process/container_sweep_qa2_socket_tests.rs:1
+T01 agent/src/process/container_sweep_qa2_tests.rs:1
 T01 agent/src/process/container_sweep_qa_pipe_tests.rs:1
 T01 agent/src/process/container_sweep_qa_pipe_tests.rs:85
 T01 agent/src/process/container_sweep_qa_pipe_tests.rs:183
