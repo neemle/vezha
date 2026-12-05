@@ -264,6 +264,32 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
       expect(reconnectNow).toHaveBeenCalledTimes(2);
     });
 
+    it('a socket that reconnected by itself while the error was on screen: Back does not ask for yet another session', async () => {
+      await userSessionAgent();
+      comp.openLogin();
+      fixture.detectChanges();
+      signIn();
+      failedByAgent();
+      reopen(); // the connection dropped and came back; the error is still shown, the new session streams
+      expect(comp.rdpState()).toBe('error');
+      comp.closeLogin();
+      expect(reconnectNow).not.toHaveBeenCalled();
+    });
+
+    it('closing the form again, with no sign-in attempt, does not ask for a session a second time', async () => {
+      await userSessionAgent();
+      comp.openLogin();
+      fixture.detectChanges();
+      signIn();
+      failedByAgent();
+      comp.closeLogin(); // no raw frame since the failure: a new session is asked for (the mock does not reopen)
+      expect(reconnectNow).toHaveBeenCalledTimes(1);
+      comp.openLogin();
+      fixture.detectChanges();
+      comp.closeLogin(); // nothing was attempted this time
+      expect(reconnectNow).toHaveBeenCalledTimes(1);
+    });
+
     it('a service (capture none) has no desktop to go back to: no Back button, no reconnect on a failure', async () => {
       await mountWindows();
       deliver(hello('none', 'available'));
