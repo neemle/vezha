@@ -78,6 +78,7 @@ use super::characterization::{
 use super::cluster_fixture;
 use super::http_harness::{TestRequest, next_client_ip};
 
+mod eux1;
 mod keyed_upgrade;
 mod qa_first_sign_in_race;
 mod qa_vezha75;

@@ -38,7 +38,7 @@ pub(crate) async fn list_servers_by_cluster(
     for row in &rows {
         let server = server_from_row(row);
         let mut resp = server_to_response(&server);
-        resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
+        apply_licence_state(&mut resp, client, &server).await;
         servers.push(resp);
     }
     Ok(Json(servers))

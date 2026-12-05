@@ -47,6 +47,14 @@ pub(crate) struct AddClusterMemberRequest {
 pub(crate) struct OtpResponse {
     pub(crate) otp: String,
     pub(crate) expires_at: String,
+    /// VEZHA-208 E-UX1, join code only: a code that was still valid was voided by this one (a cluster
+    /// holds one outstanding join code). Absent on a reconnect code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) replaced_previous: Option<bool>,
+    /// Join code only, with `replacedPrevious`: when the voided code would have expired. Never the
+    /// voided code itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_expires_at: Option<String>,
 }
 
 #[derive(Serialize)]

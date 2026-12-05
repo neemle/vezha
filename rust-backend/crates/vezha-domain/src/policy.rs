@@ -311,6 +311,53 @@ pub struct PolicyDecision {
     pub ip_mismatch_policy: IpMismatchPolicy,
 }
 
+/// Why the agent of a server is told to ignore its telemetry, as the HTTP side can tell it WITHOUT the
+/// request-time facts (the geo rules and the address check need the connection of the agent): the three
+/// reasons that are properties of the server. VEZHA-208 E-UX1: a server that holds no licence is online and
+/// its row says `Active`, yet its agent is told `Ignore` and sends nothing, so the list has to say it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestBlock {
+    /// The server holds no licence that counts (`IgnoreReason::LicenseExpired` on the wire).
+    LicenceRequired,
+    /// The platform paused the server (`IgnoreReason::PlatformPaused`).
+    PlatformPaused,
+    /// Only the server row's own `ingest_mode = Ignore` ignores it (no reason on the wire).
+    IgnoreMode,
+}
+
+impl IngestBlock {
+    /// The one spelling of the JSON field `ingestBlockedReason` of a server.
+    pub fn wire(self) -> &'static str {
+        match self {
+            IngestBlock::LicenceRequired => "licenceRequired",
+            IngestBlock::PlatformPaused => "platformPaused",
+            IngestBlock::IgnoreMode => "ignoreMode",
+        }
+    }
+}
+
+/// What keeps a server from ingesting, in the order of [`decide_policy`] (no licence, then the pause, then the
+/// row's own Ignore, which only counts when no reason did). `holds_licence` is `Some(true)` when the licence
+/// lookup found a licence that counts, `Some(false)` when it found none and `None` when the lookup FAILED
+/// (VEZHA-214: that is not "no licence": nothing is claimed about the licence then). `None` is returned for a
+/// server that ingests as far as these three facts say.
+pub fn ingest_block(
+    holds_licence: Option<bool>,
+    platform_paused: bool,
+    stored_ingest_mode: &str,
+) -> Option<IngestBlock> {
+    if holds_licence == Some(false) {
+        return Some(IngestBlock::LicenceRequired);
+    }
+    if platform_paused {
+        return Some(IngestBlock::PlatformPaused);
+    }
+    if stored_ingest_mode == "Ignore" {
+        return Some(IngestBlock::IgnoreMode);
+    }
+    None
+}
+
 /// The policy of a server. Reasons are added in this order: no licence, paused by the platform, geo blocked, address
 /// mismatch; the server row's own `Ignore` only sets the mode (and only when no reason did).
 pub fn decide_policy(facts: &PolicyFacts) -> PolicyDecision {

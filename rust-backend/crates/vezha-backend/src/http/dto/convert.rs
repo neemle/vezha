@@ -191,19 +191,6 @@ pub(crate) fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
     }
 }
 
-/// The effective license level of a server for DISPLAY: `None` for "no active license" and, as
-/// before, for a lookup that failed (an absent value is shown as "no data"). A gate that
-/// decides on the level must tell the two apart: [`try_effective_license_level`].
-pub(crate) async fn resolve_effective_license_level(
-    client: &tokio_postgres::Client,
-    server_id: Uuid,
-) -> Option<String> {
-    try_effective_license_level(client, server_id)
-        .await
-        .ok()
-        .flatten()
-}
-
 /// The effective license level of a server: `Ok(None)` when no license is active (the server
 /// is on the Free level), `Err` when the lookup itself FAILED (VEZHA-214: that is not Free).
 /// Decided by the same loader and resolver as the agent handshake (VEZHA-162): a paused, deleted,
@@ -258,6 +245,7 @@ pub(crate) fn server_to_response(server: &Server) -> ServerResponse {
         ip_stick_mode: server.ip_stick_mode,
         created_at: to_rfc3339(server.created_at),
         effective_license_level: None,
+        ingest_blocked_reason: None,
         agent_version: server.agent_version.clone(),
         latest_agent_version: LATEST_AGENT_VERSION.to_string(),
         arch: server.arch.clone(),
@@ -287,8 +275,28 @@ pub(crate) async fn server_response_db(
     server: &Server,
 ) -> ServerResponse {
     let mut resp = server_to_response(server);
-    resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
+    apply_licence_state(&mut resp, client, server).await;
     resp
+}
+
+/// Fills the two answers that come from the licence lookup: the displayed level and, since VEZHA-208
+/// E-UX1, `ingestBlockedReason` (why the agent of the server is told to ignore its telemetry, so the
+/// list can say "licence required - not ingesting" instead of a green "Active" next to an agent that
+/// sends nothing). One lookup serves both; a lookup that FAILED leaves the level absent, as before,
+/// and claims nothing about the licence (`ingest_block` is told `None`).
+pub(crate) async fn apply_licence_state(
+    resp: &mut ServerResponse,
+    client: &tokio_postgres::Client,
+    server: &Server,
+) {
+    let lookup = try_effective_license_level(client, server.id).await.ok();
+    resp.ingest_blocked_reason = vezha_domain::policy::ingest_block(
+        lookup.as_ref().map(|level| level.is_some()),
+        server.platform_paused,
+        &server.ingest_mode,
+    )
+    .map(|block| block.wire());
+    resp.effective_license_level = lookup.flatten();
 }
 
 /// Populate the web-discovery capability flags on a server response from

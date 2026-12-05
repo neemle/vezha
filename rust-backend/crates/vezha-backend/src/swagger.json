@@ -340,7 +340,9 @@
         "required": ["otp", "expiresAt"],
         "properties": {
           "otp": {"type": "string"},
-          "expiresAt": {"type": "string", "format": "date-time"}
+          "expiresAt": {"type": "string", "format": "date-time"},
+          "replacedPrevious": {"type": "boolean", "description": "Join code only: true when a code that was still valid (unexpired) was voided by this one. A cluster holds one outstanding join code."},
+          "previousExpiresAt": {"type": "string", "format": "date-time", "description": "Join code only, with replacedPrevious: when the voided code would have expired. Never the voided code itself."}
         }
       },
       "ServerLicenseAssignmentResponse": {
@@ -474,7 +476,8 @@
           "ingestMode": {"type": "string", "enum": ["Active", "Paused"]},
           "alias": {"type": "string", "nullable": true},
           "createdAt": {"type": "string", "format": "date-time"},
-          "effectiveLicenseLevel": {"type": "string", "nullable": true, "enum": ["360", "720", "Total"]}
+          "effectiveLicenseLevel": {"type": "string", "nullable": true, "enum": ["360", "720", "Total"]},
+          "ingestBlockedReason": {"type": "string", "enum": ["licenceRequired", "platformPaused", "ignoreMode"], "description": "Why the agent of this server is told to ignore its telemetry although the server is online. Absent while the server ingests and when the licence lookup failed. Geo rules and the address check are decided per connection and are not reflected."}
         }
       },
       "UpdateServerRequest": {

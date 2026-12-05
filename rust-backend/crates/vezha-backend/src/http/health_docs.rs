@@ -33,6 +33,12 @@ pub(crate) async fn serve_agent_download(
     // whose file is absent) is a 404 that costs nobody a slot, so it cannot lock the fleet out.
     // VEZHA-64 (8): the directory of the state (`AppConfig.agent_binary_dir`, the one the
     // checksums and the upgrade sidecars are read from), not the literal of the image.
+    // VEZHA-208 E-UX1 (finding 8): `manifest.json` is the list of what the route CAN serve right
+    // now, so the Install Agent page offers only files that exist. It is not a binary: it opens
+    // no file for streaming, takes no download slot and is not charged to the download limits.
+    if filename == AGENT_DOWNLOAD_MANIFEST_NAME {
+        return agent_download_manifest(&state.agent_binary_dir).await;
+    }
     let Some(found) = locate_agent_download(&state.agent_binary_dir, &filename).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -41,6 +47,50 @@ pub(crate) async fn serve_agent_download(
         Err(refusal) => return refusal.into_response(),
     };
     stream_agent_download(found, Some(permit))
+}
+
+/// The name under which `/api/downloads/{name}` serves the manifest instead of a binary. It is not
+/// in `AGENT_BINARY_FILENAMES`, so it can never name a file on disk.
+pub(crate) const AGENT_DOWNLOAD_MANIFEST_NAME: &str = "manifest.json";
+
+/// The agent binaries that can be downloaded right now, in the order of `AGENT_BINARY_FILENAMES`,
+/// each with the size of the file the download route would serve (the self-extracting `.sfx` first,
+/// else the raw binary: the same candidates, in the same order, as `locate_agent_download`). A name
+/// with no regular file behind it is absent, so the list never offers a 404.
+pub(crate) async fn present_agent_downloads(base: &Path) -> Vec<(&'static str, u64)> {
+    let mut present = Vec::new();
+    for filename in AGENT_BINARY_FILENAMES {
+        let Some(candidates) = agent_download_candidates(base, filename) else {
+            continue;
+        };
+        for (path, _serve_name) in candidates {
+            if let Some((_file, len)) = open_regular_file(&path).await {
+                present.push((*filename, len));
+                break;
+            }
+        }
+    }
+    present
+}
+
+/// The manifest of the downloads this server has: `{"artifacts":[{"filename":..,"size":..}]}`.
+/// Public like the downloads themselves (it names no path, no checksum and no secret, only what a
+/// `GET` of the same names would answer 200 to), and never cached: it must follow the directory.
+pub(crate) async fn agent_download_manifest(base: &Path) -> Response {
+    let artifacts: Vec<serde_json::Value> = present_agent_downloads(base)
+        .await
+        .into_iter()
+        .map(|(filename, size)| serde_json::json!({ "filename": filename, "size": size }))
+        .collect();
+    let body = serde_json::json!({ "artifacts": artifacts }).to_string();
+    let mut response = Response::new(axum::body::Body::from(body));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// The size of one read of an agent binary being served.
