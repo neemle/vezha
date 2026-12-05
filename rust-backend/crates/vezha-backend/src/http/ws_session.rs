@@ -505,6 +505,8 @@ pub(crate) async fn session_watchdog_within(
     recheck: SessionRecheck,
     tick_limit: StdDuration,
 ) -> abuse_limits::SessionEnd {
+    #[cfg(test)]
+    let _live = tick_probe::Live::start();
     let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
     interval.tick().await; // skip immediate first tick
     let mut grace = UnansweredTicks::default();
@@ -523,7 +525,11 @@ pub(crate) async fn session_watchdog_within(
     loop {
         let tick = async {
             interval.tick().await;
+            #[cfg(test)]
+            let mut probe = tick_probe::Tick::begin();
             let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
+            #[cfg(test)]
+            probe.outcome(outcome.answered);
             grace.learn(&outcome);
             let verdict = grace.after_tick(
                 outcome,
@@ -572,6 +578,220 @@ pub(crate) async fn session_watchdog_within(
                     return abuse_limits::SessionEnd::Withdrawn;
                 }
             }
+        }
+    }
+}
+
+/// What a test can see of the session watchdogs of ITS runtime (VEZHA-36 O6e, F-3 of the O6d QA):
+/// how many watchdogs are alive, how many ticks have begun, how many are still running and how many
+/// of the ticks could not be answered. Test-only (`#[cfg(test)]`): the production watchdog is the
+/// same code without it. The counters are THREAD-LOCAL, so every test (the streaming tier runs each
+/// on its own current-thread runtime, the watchdogs are tasks of that thread) reads its own
+/// watchdogs only; a test that moved the watchdogs to other threads would see nothing of them and its
+/// round would never count as over (the safe side: it then waits as it did before the probe).
+///
+/// Why: a test that revoked a session and jumped the clock could not tell a tick that was never
+/// answered (the database was too slow: the session is kept BY DESIGN and the next tick asks again)
+/// from a tick that was answered and did not end the session (a defect); it had to wait for the
+/// next tick in both cases, so a revocation that came one, two or three ticks late passed.
+#[cfg(test)]
+pub(crate) mod tick_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WATCHDOGS: Cell<usize> = const { Cell::new(0) };
+        static BEGUN: Cell<u64> = const { Cell::new(0) };
+        static RUNNING: Cell<usize> = const { Cell::new(0) };
+        static UNANSWERED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn bump(counter: &'static std::thread::LocalKey<Cell<u64>>) {
+        counter.with(|n| n.set(n.get() + 1));
+    }
+
+    fn adjust(counter: &'static std::thread::LocalKey<Cell<usize>>, up: bool) {
+        counter.with(|n| {
+            n.set(if up {
+                n.get() + 1
+            } else {
+                n.get().saturating_sub(1)
+            })
+        });
+    }
+
+    /// A watchdog is alive from its first poll to its end (or to the drop of its future).
+    pub(super) struct Live;
+
+    impl Live {
+        pub(super) fn start() -> Self {
+            adjust(&WATCHDOGS, true);
+            Self
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            adjust(&WATCHDOGS, false);
+        }
+    }
+
+    /// One tick, from the moment the interval fired to the end of everything the tick does (the
+    /// gate, the identity provider's standing): a tick whose future is dropped before it was
+    /// answered counts as unanswered.
+    pub(super) struct Tick {
+        answered: bool,
+    }
+
+    impl Tick {
+        pub(super) fn begin() -> Self {
+            bump(&BEGUN);
+            adjust(&RUNNING, true);
+            Self { answered: false }
+        }
+
+        pub(super) fn outcome(&mut self, answered: bool) {
+            self.answered = answered;
+        }
+    }
+
+    impl Drop for Tick {
+        fn drop(&mut self) {
+            adjust(&RUNNING, false);
+            if !self.answered {
+                bump(&UNANSWERED);
+            }
+        }
+    }
+
+    /// The state of the watchdogs when a test is about to jump the clock: the jump makes EVERY live
+    /// watchdog tick once (a jump of 61 s over an interval of 60 s: one missed tick, `Burst`).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Round {
+        watchdogs: usize,
+        begun: u64,
+        unanswered: u64,
+    }
+
+    /// Call right before the jump.
+    pub(crate) fn round_begins() -> Round {
+        Round {
+            watchdogs: WATCHDOGS.with(Cell::get),
+            begun: BEGUN.with(Cell::get),
+            unanswered: UNANSWERED.with(Cell::get),
+        }
+    }
+
+    impl Round {
+        /// Every watchdog that was alive at the jump has begun its tick, and no tick is running:
+        /// the round is over (a tick that began before the jump keeps it open until it is done).
+        fn is_over(&self) -> bool {
+            let begun = BEGUN.with(Cell::get) - self.begun;
+            begun >= self.watchdogs as u64 && RUNNING.with(Cell::get) == 0
+        }
+
+        /// The round is over and every tick of it got an answer from the database: a session that is
+        /// still open now was kept by an ANSWER, not for want of one, so it will not be ended by
+        /// waiting for a later tick. Reads false while any tick of the round is unanswered, however
+        /// late, and while the round is not over.
+        pub(crate) fn every_tick_was_answered(&self) -> bool {
+            self.is_over() && UNANSWERED.with(Cell::get) == self.unanswered
+        }
+    }
+
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_round_with_no_watchdog_is_over_at_once_and_answered() {
+            let round = round_begins();
+            assert!(round.every_tick_was_answered());
+        }
+
+        #[test]
+        fn a_round_is_over_when_every_live_watchdog_has_ticked_and_none_is_running() {
+            let (first, second) = (Live::start(), Live::start());
+            let round = round_begins();
+            assert!(!round.every_tick_was_answered(), "no tick has begun");
+            let mut tick = Tick::begin();
+            tick.outcome(true);
+            assert!(
+                !round.every_tick_was_answered(),
+                "one tick is running and one has not begun"
+            );
+            drop(tick);
+            assert!(
+                !round.every_tick_was_answered(),
+                "the second watchdog has not ticked"
+            );
+            let mut tick = Tick::begin();
+            tick.outcome(true);
+            assert!(
+                !round.every_tick_was_answered(),
+                "the second tick is running"
+            );
+            drop(tick);
+            assert!(round.every_tick_was_answered());
+            drop((first, second));
+        }
+
+        #[test]
+        fn one_unanswered_tick_keeps_the_round_from_ever_reading_answered() {
+            let watchdog = Live::start();
+            let round = round_begins();
+            let mut tick = Tick::begin();
+            tick.outcome(false);
+            drop(tick);
+            assert!(!round.every_tick_was_answered());
+            drop(watchdog);
+            assert!(!round.every_tick_was_answered(), "the count stays");
+        }
+
+        #[test]
+        fn a_tick_dropped_before_its_outcome_is_unanswered() {
+            let watchdog = Live::start();
+            let round = round_begins();
+            drop(Tick::begin());
+            assert!(!round.every_tick_was_answered());
+            drop(watchdog);
+        }
+
+        #[test]
+        fn a_tick_that_began_before_the_jump_keeps_the_round_open_but_is_not_its_tick() {
+            let watchdog = Live::start();
+            let earlier = Tick::begin();
+            let round = round_begins();
+            let mut mine = Tick::begin();
+            mine.outcome(true);
+            drop(mine);
+            assert!(
+                !round.every_tick_was_answered(),
+                "the earlier tick is still running"
+            );
+            let mut earlier = earlier;
+            earlier.outcome(true);
+            drop(earlier);
+            assert!(round.every_tick_was_answered());
+            drop(watchdog);
+        }
+
+        #[test]
+        fn the_counters_belong_to_the_thread() {
+            let _watchdog = Live::start();
+            let round = round_begins();
+            std::thread::spawn(|| {
+                let _other = Live::start();
+                let other = round_begins();
+                let mut tick = Tick::begin();
+                tick.outcome(true);
+                drop(tick);
+                assert!(other.every_tick_was_answered());
+            })
+            .join()
+            .expect("the other thread");
+            assert!(
+                !round.every_tick_was_answered(),
+                "this thread's watchdog has not ticked"
+            );
         }
     }
 }
