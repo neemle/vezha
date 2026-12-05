@@ -501,8 +501,8 @@ CREATE TABLE IF NOT EXISTS incident_events (
 -- dropped and built again), so in steady state a start-up touches no row. ABOVE 10000 OPEN incidents it does nothing
 -- but WARN and name the owner-run script (the collapse and the index build hold `incidents` for about 0.7 ms per open
 -- incident, tens of seconds from there on, and from about 400000 open incidents the statement bound cancels it at every
--- start, E-INC QA F-2): the service starts without the index (the evaluator still keeps one open incident per key by its
--- advisory lock and its check under it) and `report_missing_one_open_index` of the start-up logs that, once per start.
+-- start, E-INC QA F-2): the service starts without the index (the evaluator still keeps one open incident per key by
+-- its advisory lock and its check under it) and `report_missing_trial_index` of the start-up logs that, once per start.
 -- Otherwise it (1) reads the key of the OPEN incidents stored before the keys (`legacy_alert_key` in vezha-domain is
 -- the same reading in Rust, a test compares them; a `dim_hash` longer than 64 characters is not keyed: it could not be
 -- indexed, F-8), (2) closes every duplicate open incident of one key but the OLDEST, writing a `Superseded` event on
