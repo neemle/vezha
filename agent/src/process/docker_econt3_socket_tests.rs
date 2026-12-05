@@ -429,3 +429,28 @@ async fn the_log_command_of_a_twenty_mib_log_answers_with_its_most_recent_lines_
         "the newest line is kept"
     );
 }
+
+/// PRE-EXISTING, found while reading `fetch_logs_since` for F15 and NOT fixed in E-CONT-3: the poll hands the body
+/// back as a `String` made with `from_utf8_lossy`, and a frame header whose size has a byte over 0x7f (a line of 128
+/// to 255 bytes: the size ends in 0x80..0xff) is not valid UTF-8, so it is replaced by U+FFFD and the frames after
+/// it are read out of step. Access-log lines are usually 100 to 300 bytes. A repro for a follow-up (the answer
+/// should be bytes, and the demux should read bytes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a repro of a pre-existing defect: the lossy conversion breaks the frames of lines of 128 to 255 bytes"]
+async fn a_poll_of_lines_of_two_hundred_bytes_is_read_line_by_line() {
+    let lines: Vec<String> = (0..100)
+        .map(|n| format!("{n:04} {}\n", "y".repeat(194)))
+        .collect();
+    let mut body = Vec::new();
+    for line in &lines {
+        body.extend_from_slice(&[1, 0, 0, 0]);
+        body.extend_from_slice(&(line.len() as u32).to_be_bytes());
+        body.extend_from_slice(line.as_bytes());
+    }
+    let server = Server::start(Answer::Plain(Arc::new(body)));
+    let text = fetch_logs_since_at(&server.socket(), LOG_PATH_ID, 0)
+        .await
+        .expect("the poll");
+    let read = demux_docker_log_stream(&text);
+    assert_eq!(read.len(), 100, "lines read: {}", read.len());
+}

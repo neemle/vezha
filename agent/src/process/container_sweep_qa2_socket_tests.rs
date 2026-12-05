@@ -314,7 +314,8 @@ fn run_child(name: &str, marker: &str, entries: Option<usize>) -> Vec<String> {
 }
 
 /// Six stats answers of exactly the cap at once: the peak memory of the process (the cap is per call, the
-/// sweep has six in flight).
+/// sweep has six in flight). Before E-CONT-3 (F14): +240 MiB. A stats answer is capped at 1 MiB now, so the six
+/// answers of 32 MiB are six errors (the same run: 0 answered, +12 MiB).
 #[test]
 #[ignore = "a measurement: run by hand with --ignored --nocapture"]
 fn qa_six_stats_answers_of_the_cap_at_once() {
@@ -373,8 +374,8 @@ async fn child_a_log_read_of_a_huge_log() {
     );
 }
 
-/// A log read is NOT capped on the wire (the dev's decision, to be judged): the agent holds the whole body
-/// and cuts it to 3 MiB afterwards.
+/// A log read held the whole body and cut it to 3 MiB afterwards (192 MiB: +394 MiB of peak memory, F15). Since
+/// E-CONT-3 the read keeps the most recent 8 MiB while it goes (the same log: +35 MiB).
 #[test]
 #[ignore = "a measurement: run by hand with --ignored --nocapture"]
 fn qa_a_log_read_holds_the_whole_log_before_it_cuts_it() {

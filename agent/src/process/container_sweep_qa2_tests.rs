@@ -372,7 +372,7 @@ async fn qa_spike_table() {
 /// F12 (repro): a spike of timeouts that is over must be over within a few cycles. Struck containers wait
 /// for the one probe a cycle behind the whole round robin, and go out with zeros once their 5 carried cycles end.
 #[tokio::test(start_paused = true)]
-#[ignore = "QA finding F12: repro, fails until a strike needs more than one miss to send a container to the back"]
+#[ignore = "QA finding F12: a repro that no schedule can pass (a 6-cycle spike outlasts the 5 carried cycles); E-CONT-3 brings the last container back after 8 cycles, pinned in container_sweep_econt3_tests"]
 async fn a_spike_of_timeouts_that_is_over_does_not_leave_containers_without_values() {
     let (missing, _) = spike_on_a_big_host(30, 6).await;
     let worst = missing.iter().max().copied().unwrap_or(0);
@@ -451,7 +451,7 @@ async fn qa_sudden_fault_table() {
 /// hung ones, last answered earlier, are in front of them). 60 of 90 are absorbed by the 5 carried cycles; with
 /// 120 of 150 the healthy ones lose their values twice, for five or six cycles each.
 #[tokio::test(start_paused = true)]
-#[ignore = "QA finding F13: repro, fails while the hung containers are found a dozen a cycle"]
+#[ignore = "QA finding F13: documented, not fixed (E-CONT-3): the healthy ones lose their values once, for 5 cycles, from cycle 6"]
 async fn a_hundred_and_twenty_containers_that_start_to_hang_do_not_take_the_values_of_the_healthy_ones(
 ) {
     let by_cycle = values_after_the_fault(120, 30, 20, false, 40).await;
