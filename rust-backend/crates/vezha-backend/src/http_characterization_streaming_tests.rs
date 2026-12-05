@@ -2114,12 +2114,12 @@ async fn watch_a_round(
 /// The events of `stream` after one jump of the clock (`round`: the watchdogs as they were at the jump), until the
 /// stream ends, or until `SESSION_TICK_TIMEOUT + STEP` of REAL time went by (a tick that overran its bound keeps
 /// the session), or, once EVERY tick of the round was answered and the stream is still open, `STEP` more for the end
-/// to reach it: then the tick that decided on it said `Keep` and no later tick is owed. The caller asserts
-/// `ended()`.
+/// to reach it: then the tick that decided on it said `Keep` and no later tick is owed. Returns the events and
+/// whether the round ended that way (every tick answered, the stream open).
 async fn events_until_the_round_is_over(
     stream: &mut SseStream,
     round: crate::http::ws_session::tick_probe::Round,
-) -> Vec<SseEvent> {
+) -> (Vec<SseEvent>, bool) {
     let round_end = crate::http::ws_session::SESSION_TICK_TIMEOUT + STEP;
     let deadline = tokio::time::Instant::now() + round_end;
     let mut settle_by = None;
@@ -2128,11 +2128,11 @@ async fn events_until_the_round_is_over(
         let now = tokio::time::Instant::now();
         let over = settle_by.map_or(now >= deadline, |by| now >= by);
         if over {
-            return events;
+            return (events, settle_by.is_some());
         }
         events.extend(stream.next_event(WATCHDOG_LOOK).await);
         if stream.ended() {
-            return events;
+            return (events, false);
         }
         if settle_by.is_none() && round.every_tick_was_answered() {
             settle_by = Some(tokio::time::Instant::now() + STEP);
@@ -2153,8 +2153,9 @@ async fn read_to_end_after_a_tick(stream: &mut SseStream) -> Vec<SseEvent> {
     for _ in 0..WATCHDOG_TICKS_ASKED {
         let round = crate::http::ws_session::tick_probe::round_begins();
         let_the_watchdog_run().await;
-        events = events_until_the_round_is_over(stream, round).await;
-        if stream.ended() {
+        let (round_events, answered) = events_until_the_round_is_over(stream, round).await;
+        events = round_events;
+        if stream.ended() || answered {
             break;
         }
     }
