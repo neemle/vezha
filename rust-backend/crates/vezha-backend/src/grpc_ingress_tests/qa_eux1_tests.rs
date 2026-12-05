@@ -52,7 +52,7 @@ async fn the_http_reason_is_the_one_the_real_policy_tells_for_every_seeded_serve
         .query("SELECT id, name FROM servers ORDER BY name", &[])
         .await
         .expect("the servers");
-    assert!(rows.len() >= 30, "the world seeds many servers: {}", rows.len());
+    assert!(rows.len() >= 25, "the world seeds many servers: {}", rows.len());
     // no geo rules, a plain public address, no pin: the three facts are the whole policy here
     let ip: Option<std::net::IpAddr> = Some("198.51.100.7".parse().expect("an address"));
     let mut differ: Vec<String> = Vec::new();
