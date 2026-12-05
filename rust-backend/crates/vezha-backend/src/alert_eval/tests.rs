@@ -2775,9 +2775,12 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
     let other_server = insert(w.id("db_server_id"), "MetricAlert", 3600, None).await;
     let other_type = insert(web, "Maintenance", 3600, None).await;
     // VEZHA-113: a raw cooldown of 30 s is a 60 s window for resolving as it is for firing
-    let short_cooldown = insert(web, "MetricAlert", 40, Some(metadata(quick.id, "load.1m"))).await;
-    let short_cooldown_past =
-        insert(web, "MetricAlert", 70, Some(metadata(quick.id, "load.1m"))).await;
+    // (E-INC-2, F-7: the incidents of `quick` carry ITS threshold, 1, as a real one does; with the 80 of the helper the
+    // rule would look edited since they opened and the closing words would differ, which is not what this test is about)
+    let quick_metadata =
+        metadata(quick.id, "load.1m").replace(r#""threshold":80"#, r#""threshold":1"#);
+    let short_cooldown = insert(web, "MetricAlert", 40, Some(quick_metadata.clone())).await;
+    let short_cooldown_past = insert(web, "MetricAlert", 70, Some(quick_metadata)).await;
 
     let telemetry = w.telemetry("server_id", 1, &[]);
     // `busy` breaches on this message, the other two rules are evaluated and clear
