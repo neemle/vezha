@@ -154,24 +154,51 @@ fn only_the_two_fire_functions_insert_incidents_and_both_ask_the_cooldown_first(
     inserting.sort();
     assert_eq!(
         inserting,
-        vec![("alert_eval.rs".to_string(), 2)],
-        "an incident insert outside the two fire functions of alert_eval"
+        vec![("alert_eval.rs".to_string(), 1)],
+        "an incident insert outside `INSERT_INCIDENT_SQL` of alert_eval (VEZHA-208 E-INC: one statement for every kind)"
     );
     let eval = &files.iter().find(|(n, _)| n == "alert_eval.rs").unwrap().1;
-    for function in ["async fn fire_incident(", "async fn fire_group_incident("] {
-        let body_start = eval.find(function).expect(function);
-        let rest = &eval[body_start..];
-        let end = rest[function.len()..]
+    // the statement is used by ONE function, which only `open_or_renotify` calls, after it has read the open incident
+    // of the key under the lock; the two fire functions and the offline pass reach the table only through it
+    assert_eq!(
+        eval.matches("INSERT_INCIDENT_SQL").count(),
+        2,
+        "the constant and its one use"
+    );
+    assert_eq!(
+        eval.matches("insert_incident(").count(),
+        2,
+        "the function and its one call"
+    );
+    let open = eval
+        .find("async fn open_or_renotify(")
+        .expect("open_or_renotify");
+    let body = &eval[open..];
+    let body = &body[..body.find("\n}\n").expect("the end of open_or_renotify")];
+    let lock = body.find("lock_cooldown(").expect("the lock");
+    let decide = body.find("decide(").expect("the decision under the lock");
+    assert!(lock < decide, "lock, then the decision");
+    // `decide` reads the open incident of the key (`existing`) before anything writes (`insert_incident`)
+    let decide_at = eval.find("async fn decide(").expect("decide");
+    let decision = &eval[decide_at..];
+    let decision = &decision[..decision.find("\n}\n").expect("the end of decide")];
+    let check = decision.find("existing(").expect("the check");
+    let insert = decision.find("insert_incident(").expect("the insert");
+    assert!(check < insert, "check, then insert");
+    for caller in [
+        "async fn fire_incident(",
+        "async fn fire_group_incident(",
+        "async fn agent_is_offline(",
+    ] {
+        let start = eval.find(caller).expect(caller);
+        let rest = &eval[start + caller.len()..];
+        let end = rest
             .find("\nasync fn ")
-            .or_else(|| rest[function.len()..].find("\nfn "))
-            .map(|i| i + function.len())
+            .or_else(|| rest.find("\nfn "))
             .unwrap_or(rest.len());
-        let body = &rest[..end];
-        let guard = body.find("in_cooldown(").expect(function);
-        let insert = body.find("INTO incidents").expect(function);
         assert!(
-            guard < insert,
-            "{function} inserts before it asks the cooldown"
+            rest[..end].contains("open_or_renotify("),
+            "{caller} must go through open_or_renotify"
         );
     }
 }
@@ -182,18 +209,24 @@ fn only_the_two_fire_functions_insert_incidents_and_both_ask_the_cooldown_first(
 
 /// One incident row of the server `web`, started `ago_secs` seconds ago, with the given metadata
 /// (`None` = NULL).
+///
+/// VEZHA-208 E-INC: the row is stored as the migration leaves a row of the previous release, keyed by
+/// `legacy_alert_key` (the same reading in SQL: `incident_one_open_schema` compares them); a row whose metadata says
+/// nothing has no key, is not constrained and is never found by the evaluator's open-incident lookup.
 async fn stored(w: &World, ago_secs: i64, metadata: Option<&str>) {
+    let key = vezha_domain::alerting_incident::legacy_alert_key("MetricAlert", metadata);
     w.biz
         .execute(
             "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global,
-                                    started_at, metadata_json)
+                                    started_at, metadata_json, alert_key)
              VALUES (gen_random_uuid(), $1, $2, 't', 'MetricAlert', 'Warning', false,
-                     NOW() - make_interval(secs => $3::DOUBLE PRECISION), $4)",
+                     NOW() - make_interval(secs => $3::DOUBLE PRECISION), $4, $5)",
             &[
                 &w.id("cluster_id"),
                 &w.id("server_id"),
                 &(ago_secs as f64),
                 &metadata,
+                &key,
             ],
         )
         .await
@@ -274,7 +307,7 @@ async fn rows_with_unreadable_metadata_in_the_window_do_not_block_a_rule_and_do_
     w.biz.execute("DELETE FROM incidents", &[]).await.unwrap();
     stored(&w, 10, Some(r#"{"group_id":"#)).await;
     let key = CooldownKey::Group { group_id: group };
-    assert!(!in_cooldown(&w.biz, w.id("cluster_id"), web, 300, &key).await);
+    assert!(!incident_holds_cooldown(Some(r#"{"group_id":"#), &key));
 }
 
 /// Found by QA of VEZHA-110 (a defect of its own), FIXED by the TL of VEZHA-111: the resolve
@@ -386,20 +419,28 @@ async fn the_window_query_scales_with_many_incidents_and_still_finds_a_holder_in
         "held {held_in:?}, free {free_in:?}"
     );
 
-    // what the planner does with the window query (there is no index on incidents beyond the key)
+    // what the planner does with the open-incident lookup of VEZHA-208 E-INC (the unique partial index of the key; the
+    // old window query this printed is gone)
+    let key = rule_alert_key(held.id, "default");
+    let mut plan = String::new();
     for row in w
         .biz
         .query(
-            "EXPLAIN (ANALYZE, BUFFERS) SELECT metadata_json FROM incidents
-             WHERE cluster_id = $1 AND server_id = $2 AND type = 'MetricAlert'
-             AND started_at > NOW() - ('300' || ' seconds')::INTERVAL",
-            &[&cluster, &web],
+            "EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM incidents
+             WHERE cluster_id = $1 AND server_id = $2 AND alert_key = $3 AND ended_at IS NULL",
+            &[&cluster, &web, &key],
         )
         .await
         .unwrap()
     {
-        eprintln!("QA110 EXPLAIN: {}", row.get::<_, String>(0));
+        let line: String = row.get(0);
+        eprintln!("QA110 EXPLAIN: {line}");
+        plan.push_str(&line);
     }
+    assert!(
+        plan.contains("idx_incidents_one_open_per_alert"),
+        "the lookup of the open incident of a key is an index probe among 250 000 rows: {plan}"
+    );
     for row in w
         .biz
         .query(
@@ -501,8 +542,9 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
         )),
     )
     .await;
-    // the legacy group incident holds no rule and no group; the legacy rule incident holds only
-    // its own rule, whatever the dimension
+    // the legacy group incident holds no rule and no group; the legacy rule incident (no dim_hash) is the `default`
+    // dimension of its rule and holds that key only (VEZHA-208 E-INC: the migration keys it so; before it held every
+    // dimension of its rule)
     fire(&w, &other, web, "default").await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
@@ -514,8 +556,8 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     }
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
-        3,
-        "legacy rule holds all its dims"
+        5,
+        "the legacy rule incident holds its `default` dimension only: `a` and `b` opened their own"
     );
     let mut triggers = HashMap::new();
     triggers.insert(member.id, trigger(&member, Severity::Warn, 90.0));
@@ -532,8 +574,8 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     .await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
-        4,
-        "the legacy group incident (no group id) does not hold the group: one extra, by design"
+        6,
+        "the legacy group incident (no group id, no key) does not hold the group: one extra, by design"
     );
     evaluate_groups(
         &w.biz_pool,
@@ -546,7 +588,7 @@ async fn rows_written_before_the_change_in_both_shapes_against_every_key() {
     .await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
-        4,
+        6,
         "and the new one does"
     );
 }

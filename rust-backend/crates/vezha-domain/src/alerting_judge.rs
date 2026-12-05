@@ -192,6 +192,11 @@ impl GroupIncidentRef {
 
 /// Whether an existing incident, by its `metadata_json`, holds the cooldown of `key`.
 ///
+/// NOT USED BY THE EVALUATOR since VEZHA-208 E-INC: an incident is found by its stored `alert_key` (one open incident
+/// per key, `alerting_incident`), not by reading the metadata of every recent incident. It stays as the pinned reading
+/// of the metadata the previous release wrote (the migration's `legacy_alert_key` is the same reading, extended with the
+/// canonical form of the ids) and for its tests.
+///
 /// * a rule incident holds it for the same rule and the same dimension; an incident written
 ///   before VEZHA-110 has no `dim_hash` and holds it for every dimension of its rule (it was
 ///   per server before, so this never fires more than the old guard did);

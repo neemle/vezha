@@ -22,6 +22,11 @@ mod alerting_d3a2_qa_tests;
 pub mod alerting_filter;
 #[cfg(test)]
 mod alerting_filter_tests;
+pub mod alerting_incident;
+#[cfg(test)]
+mod alerting_incident_policy_tests;
+#[cfg(test)]
+mod alerting_incident_tests;
 pub mod alerting_judge;
 #[cfg(test)]
 mod alerting_judge_tests;

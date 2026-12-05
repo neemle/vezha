@@ -107,7 +107,7 @@ async fn the_standard_lifecycle_leaves_these_exact_traces() {
     // recovered, but only 100 s old: the cooldown holds it
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '100 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '100 seconds', last_notified_at = NOW() - interval '100 seconds'",
             &[],
         )
         .await
@@ -120,7 +120,7 @@ async fn the_standard_lifecycle_leaves_these_exact_traces() {
     // past the cooldown: resolved
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '400 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '400 seconds', last_notified_at = NOW() - interval '400 seconds'",
             &[],
         )
         .await

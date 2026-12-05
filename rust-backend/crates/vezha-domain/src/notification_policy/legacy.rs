@@ -7,6 +7,16 @@
 //! than the window (`age > window`), one notice each, and leaves the younger ones open for a later clear. A change of
 //! severity inside the window changes nothing. Neither a duplicate breach nor an early clear is a decision.
 //!
+//! SINCE VEZHA-208 E-INC the evaluator no longer behaves like this model: one incident is open per alert key
+//! (`incidents.alert_key`, `alerting_incident::AlertCondition`, which names the same key as [`AlertKey`]), a breach that
+//! goes on past the window does not open a NEW incident but notifies the SAME one again (a `Repeat` notice of the same
+//! episode, whose `step` is the repeat count so that no two share an identity), it stays open until a clear, and an
+//! agent that is offline has its own alert key. This model, its row-model proofs (`qa_legacy_tests`) and the stored form
+//! of its state are the evaluator BEFORE that change and are left as they are: nothing feeds the engine yet, and the
+//! cut-over of the evaluator onto it (VEZHA-37) must bring this policy to the new rule, and its proofs with it, before
+//! it can be called equivalent. The keys and the identity of a re-notification are pinned today
+//! (`alerting_incident_policy_tests`).
+//!
 //! Not modelled: the 300 s orphan grace of an incident that has no rule to ask, and the stored incidents that carry no
 //! dimension hash (they predate VEZHA-110); both are the evaluator's reading of rows, not a policy.
 use super::types::{

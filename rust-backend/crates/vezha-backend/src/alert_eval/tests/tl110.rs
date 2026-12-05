@@ -22,10 +22,14 @@ fn the_schema_has_an_additive_idempotent_index_for_the_cooldown_window() {
             .unwrap();
         assert!(at < index_at, "{column} must precede the index");
     }
-    assert!(
-        !sql.contains("DROP INDEX"),
-        "the migration stays additive (no DROP INDEX)"
+    // (VEZHA-208 E-INC: the one DROP INDEX is the replacement of an INVALID leftover of its own index, inside the block
+    // that runs only while that index is missing or invalid; it drops nothing that was ever valid)
+    assert_eq!(
+        sql.matches("DROP INDEX").count(),
+        1,
+        "the migration stays additive (no DROP INDEX but the E-INC leftover one)"
     );
+    assert!(sql.contains("DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;"));
 }
 
 #[tokio::test]

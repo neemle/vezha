@@ -48,6 +48,7 @@ use vezha_domain::alerting_filter::{
     FilterPairs, MAX_FILTER_JSON_BYTES, MAX_FILTER_KEY_BYTES, MAX_FILTER_KEYS,
     MAX_FILTER_VALUE_BYTES, compute_dim_hash, validate_dimension_filter,
 };
+use vezha_domain::alerting_judge::incident_holds_cooldown;
 
 /// The evaluator's `matches_dimension_filter`: the domain rule with the evaluator's logger of a filter that does not parse.
 fn matches_dimension_filter(
@@ -1754,6 +1755,19 @@ async fn incidents_of(w: &World, rule: &EvaluatorRule, dim: &str) -> i64 {
         .get(0)
 }
 
+/// How many times the incidents of a rule and dimension have notified again (`repeat_count`, VEZHA-208 E-INC).
+async fn repeats_of(w: &World, rule: &EvaluatorRule, dim: &str) -> i64 {
+    w.biz
+        .query_one(
+            "SELECT COALESCE(sum(repeat_count), 0)::BIGINT FROM incidents
+             WHERE metadata_json::JSONB ->> 'rule_id' = $1 AND metadata_json::JSONB ->> 'dim_hash' = $2",
+            &[&rule.id.to_string(), &dim],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn two_rules_of_one_server_both_open_an_incident_and_each_keeps_its_own_cooldown() {
@@ -1785,7 +1799,7 @@ async fn two_rules_of_one_server_both_open_an_incident_and_each_keeps_its_own_co
     let count = w
         .inside_the_edge(
             std::time::Duration::from_millis(900),
-            "UPDATE incidents SET started_at = NOW() - interval '299 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '299 seconds', last_notified_at = NOW() - interval '299 seconds'",
             || fire_both(&w, &cpu, &mem, web),
             "SELECT count(*) FROM incidents",
             2,
@@ -1797,10 +1811,11 @@ async fn two_rules_of_one_server_both_open_an_incident_and_each_keeps_its_own_co
         "the same rule inside its cooldown does not re-fire"
     );
 
-    // 301 s later: outside both, each fires again
+    // 301 s later: outside both windows, each rule notifies its own incident again (VEZHA-208 E-INC: the breach that goes
+    // on is no new incident; before it, this was 4 incidents)
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '301 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds', last_notified_at = NOW() - interval '301 seconds'",
             &[],
         )
         .await
@@ -1808,15 +1823,17 @@ async fn two_rules_of_one_server_both_open_an_incident_and_each_keeps_its_own_co
     fire_both(&w, &cpu, &mem, web).await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
-        4,
-        "after its cooldown a rule fires again"
+        2,
+        "after its cooldown a rule notifies its one incident again, it opens no other"
     );
-    assert_eq!(incidents_of(&w, &cpu, "default").await, 2);
-    assert_eq!(incidents_of(&w, &mem, "default").await, 2);
+    assert_eq!(incidents_of(&w, &cpu, "default").await, 1);
+    assert_eq!(incidents_of(&w, &mem, "default").await, 1);
+    assert_eq!(repeats_of(&w, &cpu, "default").await, 1);
+    assert_eq!(repeats_of(&w, &mem, "default").await, 1);
 
-    // another server is not affected
+    // another server is not affected: its own incident
     fire(&w, &cpu, w.id("db_server_id"), "default").await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 5);
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
 }
 
 #[tokio::test]
@@ -1836,14 +1853,17 @@ async fn each_rule_is_held_back_for_the_window_of_its_own_cooldown() {
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '200 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '200 seconds', last_notified_at = NOW() - interval '200 seconds'",
             &[],
         )
         .await
         .unwrap();
     fire_both(&w, &slow, &quick, web).await;
-    assert_eq!(incidents_of(&w, &slow, "default").await, 1, "300 s window");
-    assert_eq!(incidents_of(&w, &quick, "default").await, 2, "120 s window");
+    // (VEZHA-208 E-INC: the rule past its window notifies its own incident again, it opens no second one)
+    assert_eq!(incidents_of(&w, &slow, "default").await, 1);
+    assert_eq!(incidents_of(&w, &quick, "default").await, 1);
+    assert_eq!(repeats_of(&w, &slow, "default").await, 0, "300 s window");
+    assert_eq!(repeats_of(&w, &quick, "default").await, 1, "120 s window");
 }
 
 #[tokio::test]
@@ -1869,10 +1889,10 @@ async fn two_dimensions_of_one_rule_each_have_their_own_cooldown() {
     fire(&w, &rule, web, &data).await;
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
 
-    // only the dimension past its cooldown fires
+    // only the dimension past its cooldown notifies again, on its own incident (VEZHA-208 E-INC: no second incident)
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '301 seconds'
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds', last_notified_at = NOW() - interval '301 seconds'
              WHERE metadata_json::JSONB ->> 'dim_hash' = $1",
             &[&root],
         )
@@ -1880,8 +1900,10 @@ async fn two_dimensions_of_one_rule_each_have_their_own_cooldown() {
         .unwrap();
     fire(&w, &rule, web, &root).await;
     fire(&w, &rule, web, &data).await;
-    assert_eq!(incidents_of(&w, &rule, &root).await, 2);
+    assert_eq!(incidents_of(&w, &rule, &root).await, 1);
     assert_eq!(incidents_of(&w, &rule, &data).await, 1);
+    assert_eq!(repeats_of(&w, &rule, &root).await, 1);
+    assert_eq!(repeats_of(&w, &rule, &data).await, 0);
 }
 
 #[tokio::test]
@@ -2113,9 +2135,12 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_incident_stored_before_the_dimension_was_recorded_holds_every_dimension_of_its_rule() {
-    // VEZHA-110 upgrade path: an open incident from before this change has no `dim_hash`; it
-    // keeps holding its rule (as the per-server guard did, so no extra alert), and only its rule.
+async fn an_incident_stored_before_the_dimension_was_recorded_is_the_default_dimension_of_its_rule()
+{
+    // VEZHA-110 upgrade path, as VEZHA-208 E-INC reads it: an open incident from before the dimension was recorded has no
+    // `dim_hash`; the migration keys it as the `default` dimension of its rule (`legacy_alert_key`), so it holds that
+    // key and only that key: the other dimensions of its rule open their own incidents (before E-INC it held every
+    // dimension of its rule through the cooldown guard, which is gone), and other rules are as free as ever.
     let w = world().await;
     let web = w.id("server_id");
     let cluster = w.id("cluster_id");
@@ -2125,39 +2150,37 @@ async fn an_incident_stored_before_the_dimension_was_recorded_holds_every_dimens
     let other = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
+    let metadata = format!(
+        r#"{{"rule_id":"{}","metric_key":"disk.used_pct","avg_value":90.0,"threshold":80}}"#,
+        rule.id
+    );
+    let key = vezha_domain::alerting_incident::legacy_alert_key("MetricAlert", Some(&metadata));
+    assert_eq!(key, Some(format!("rule:{}:default", rule.id)));
     w.biz
         .execute(
             "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global,
-                                    started_at, metadata_json)
-             VALUES (gen_random_uuid(), $1, $2, 't', 'MetricAlert', 'Warning', false, NOW(), $3)",
-            &[
-                &cluster,
-                &web,
-                &format!(
-                    r#"{{"rule_id":"{}","metric_key":"disk.used_pct","avg_value":90.0,"threshold":80}}"#,
-                    rule.id
-                ),
-            ],
+                                    started_at, metadata_json, alert_key)
+             VALUES (gen_random_uuid(), $1, $2, 't', 'MetricAlert', 'Warning', false, NOW(), $3, $4)",
+            &[&cluster, &web, &metadata, &key],
         )
         .await
         .unwrap();
-    fire(
-        &w,
-        &rule,
-        web,
-        &compute_dim_hash(&labels(&[("mount", "/")])),
-    )
-    .await;
-    fire(
-        &w,
-        &rule,
-        web,
-        &compute_dim_hash(&labels(&[("mount", "/data")])),
-    )
-    .await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
+    // a dimension of its rule that the old incident does not name opens its own incident
+    for mount in ["/", "/data"] {
+        fire(
+            &w,
+            &rule,
+            web,
+            &compute_dim_hash(&labels(&[("mount", mount)])),
+        )
+        .await;
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
+    // the `default` dimension is the old incident's: held, nothing new
+    fire(&w, &rule, web, "default").await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 3);
     fire(&w, &other, web, "default").await;
-    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 4);
 }
 
 #[tokio::test]
@@ -2197,7 +2220,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
     let count = w
         .inside_the_edge(
             std::time::Duration::from_millis(400),
-            "UPDATE incidents SET started_at = NOW() - interval '59.5 seconds' WHERE type = 'MetricAlert'",
+            "UPDATE incidents SET started_at = NOW() - interval '59.5 seconds', last_notified_at = NOW() - interval '59.5 seconds' WHERE type = 'MetricAlert'",
             || {
                 fire_incident(
                     &w.biz_pool,
@@ -2219,7 +2242,7 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
     assert_eq!(count, 1, "59.5 s < 60 s");
 
     w.biz
-        .execute("UPDATE incidents SET started_at = NOW() - interval '60.5 seconds' WHERE type = 'MetricAlert'", &[])
+        .execute("UPDATE incidents SET started_at = NOW() - interval '60.5 seconds', last_notified_at = NOW() - interval '60.5 seconds' WHERE type = 'MetricAlert'", &[])
         .await
         .unwrap();
     fire_incident(
@@ -2237,8 +2260,14 @@ async fn a_cooldown_under_sixty_seconds_is_raised_to_sixty_and_other_incident_ty
     assert_eq!(
         w.count("SELECT count(*) FROM incidents WHERE type = 'MetricAlert'")
             .await,
-        2,
-        "60.5 s > 60 s"
+        1,
+        "60.5 s > 60 s: the same incident (VEZHA-208 E-INC)"
+    );
+    assert_eq!(
+        w.count("SELECT repeat_count::BIGINT FROM incidents WHERE type = 'MetricAlert'")
+            .await,
+        1,
+        "60.5 s > 60 s: notified again"
     );
 }
 
@@ -2428,7 +2457,7 @@ async fn a_group_incident_stored_before_vezha_111_is_still_auto_resolved_after_3
     // old row, which production keeps as it is)
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '301 seconds',
+            "UPDATE incidents SET started_at = NOW() - interval '301 seconds', last_notified_at = NOW() - interval '301 seconds',
                     metadata_json = $1",
             &[&format!(r#"{{"group_id":"{group}"}}"#)],
         )
@@ -3174,9 +3203,13 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
         "default",
     )
     .await;
-    for (age, expected) in [("59.5", 1), ("60.5", 2)] {
-        let place = format!("UPDATE incidents SET started_at = NOW() - interval '{age} seconds'");
-        let count = if expected == 1 {
+    // (VEZHA-208 E-INC: what the boundary shows is a re-notification of the one incident, `repeat_count`, not a second one)
+    let repeats = "SELECT COALESCE(sum(repeat_count), 0)::BIGINT FROM incidents";
+    for (age, expected) in [("59.5", 0), ("60.5", 1)] {
+        let place = format!(
+            "UPDATE incidents SET started_at = NOW() - interval '{age} seconds', last_notified_at = NOW() - interval '{age} seconds'"
+        );
+        let count = if expected == 0 {
             // the inside edge: only still inside if the evaluation runs within 0.5 s (see the helper)
             w.inside_the_edge(
                 std::time::Duration::from_millis(400),
@@ -3194,9 +3227,9 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
                         "default",
                     )
                 },
-                "SELECT count(*) FROM incidents",
-                1,
-                "DELETE FROM incidents WHERE id <> (SELECT id FROM incidents ORDER BY started_at, id LIMIT 1)",
+                repeats,
+                0,
+                "UPDATE incidents SET repeat_count = 0",
             )
             .await
         } else {
@@ -3214,11 +3247,14 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
                 "default",
             )
             .await;
-            w.count("SELECT count(*) FROM incidents").await
+            w.count(repeats).await
         };
         assert_eq!(count, expected, "standalone, started {age} s ago");
-        // keep exactly one open incident for the next step
-        w.biz.execute("DELETE FROM incidents WHERE id <> (SELECT id FROM incidents ORDER BY started_at DESC LIMIT 1)", &[]).await.unwrap();
+        assert_eq!(
+            w.count("SELECT count(*) FROM incidents").await,
+            1,
+            "never a second incident"
+        );
     }
 
     // a group whose own cooldown is 5 s is clamped to 60 s as well
@@ -3251,7 +3287,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 1);
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '30 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '30 seconds', last_notified_at = NOW() - interval '30 seconds'",
             &[],
         )
         .await
@@ -3272,7 +3308,7 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     );
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '60.5 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '60.5 seconds', last_notified_at = NOW() - interval '60.5 seconds'",
             &[],
         )
         .await
@@ -3288,8 +3324,13 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
     .await;
     assert_eq!(
         w.count("SELECT count(*) FROM incidents").await,
-        2,
-        "60.5 s: past the clamp"
+        1,
+        "60.5 s: still the one group incident"
+    );
+    assert_eq!(
+        w.count("SELECT repeat_count::BIGINT FROM incidents").await,
+        1,
+        "60.5 s: past the clamp, it notifies again"
     );
 }
 
@@ -3359,7 +3400,7 @@ async fn a_still_breaching_incident_stays_open_while_the_window_is_warming_up_af
     );
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '400 seconds'",
+            "UPDATE incidents SET started_at = NOW() - interval '400 seconds', last_notified_at = NOW() - interval '400 seconds'",
             &[],
         )
         .await
@@ -3834,7 +3875,7 @@ async fn a_group_rule_and_an_ssl_rule_with_a_malformed_filter_fire_nothing_until
     // the SSL rule is fixed (the group incident is moved out of the cooldown): it fires
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - interval '1 day'",
+            "UPDATE incidents SET started_at = NOW() - interval '1 day', last_notified_at = NOW() - interval '1 day'",
             &[],
         )
         .await
@@ -3943,3 +3984,11 @@ mod d3a2;
 // VEZHA-34 D3a2 independent QA: the logger under concurrent calls and the call site of the seam, the exact JSON text of the
 // incident metadata that stayed in the evaluator
 mod qa_d3a2;
+
+// VEZHA-208 E-INC: one open incident per alert condition, re-notification, the offline agent
+mod einc;
+
+// VEZHA-208 E-INC QA: the attacks on the one-open rule, the severity and the offline pass
+mod qa_einc;
+mod qa_einc_survivors;
+mod qa_einc_wiring;

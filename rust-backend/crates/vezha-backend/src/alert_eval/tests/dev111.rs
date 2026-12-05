@@ -73,7 +73,7 @@ pub(super) async fn fire_groups(w: &World, rules: &[EvaluatorRule]) {
 pub(super) async fn age_all(w: &World, secs: i32) {
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - make_interval(secs => $1)",
+            "UPDATE incidents SET started_at = NOW() - make_interval(secs => $1), last_notified_at = NOW() - make_interval(secs => $1)",
             &[&f64::from(secs)],
         )
         .await

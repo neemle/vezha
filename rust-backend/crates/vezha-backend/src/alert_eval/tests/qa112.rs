@@ -492,7 +492,7 @@ async fn the_worst_label_set_is_still_closed_by_the_auto_resolve_when_every_labe
     // the incident is older than the rule's cooldown
     w.biz
         .execute(
-            "UPDATE incidents SET started_at = NOW() - make_interval(secs => 400)",
+            "UPDATE incidents SET started_at = NOW() - make_interval(secs => 400), last_notified_at = NOW() - make_interval(secs => 400)",
             &[],
         )
         .await

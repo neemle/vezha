@@ -116,7 +116,7 @@ fn the_group_path_reuses_the_code_of_the_rule_path() {
             "publish_incident_started(",
             "server_display_name(",
             "send_notification_requests(",
-            "effective_cooldown_secs(",
+            "open_or_renotify(",
         ] {
             assert!(
                 body(signature).contains(shared),
