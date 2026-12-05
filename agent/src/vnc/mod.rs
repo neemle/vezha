@@ -715,3 +715,11 @@ mod hello_qa_tests;
 // VEZHA-26 E-VIEW-2 (QA F3): the desktop stream comes back when the bridge of a session ends.
 #[cfg(test)]
 mod bridge_resume_tests;
+
+// VEZHA-26 E-VIEW-2 QA: the restart under a login storm, races, the one-loop invariant and a panicking bridge.
+#[cfg(test)]
+mod bridge_resume_qa_tests;
+
+// VEZHA-26 E-VIEW-2 QA: the restart with the REAL capture, native Windows only, ignored (handles, threads, GDI, the keep-frame rhythm).
+#[cfg(all(test, windows))]
+mod bridge_resume_win_qa_tests;
