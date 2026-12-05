@@ -56,7 +56,8 @@ fn several_reasons_are_all_named_once_in_the_order_listed() {
 }
 
 #[test]
-fn an_ignored_stream_with_no_reason_is_the_servers_own_setting_and_an_unknown_reason_says_none_given() {
+fn an_ignored_stream_with_no_reason_is_the_servers_own_setting_and_an_unknown_reason_says_none_given(
+) {
     let own = ingest_notice(IngestMode::Ignore, &[]).expect("ignored");
     assert!(own.contains("set to ignore telemetry"), "{own}");
     let unknown = ingest_notice(IngestMode::Ignore, &[0, 99]).expect("ignored");
@@ -76,24 +77,36 @@ fn a_stream_that_started_ignored_is_not_announced_again_by_its_first_refresh() {
 
 #[test]
 fn going_from_active_to_ignored_is_a_warning_and_staying_ignored_is_silent() {
-    let PolicyLog::Ignored(first) = policy_log(IngestMode::Active, None, IngestMode::Ignore, &[LICENCE])
+    let PolicyLog::Ignored(first) =
+        policy_log(IngestMode::Active, None, IngestMode::Ignore, &[LICENCE])
     else {
         panic!("a change to Ignore must be said");
     };
     // the refresh 30 s later: same mode, same reason: nothing
     assert_eq!(
-        policy_log(IngestMode::Ignore, Some(&first), IngestMode::Ignore, &[LICENCE]),
+        policy_log(
+            IngestMode::Ignore,
+            Some(&first),
+            IngestMode::Ignore,
+            &[LICENCE]
+        ),
         PolicyLog::Silent
     );
 }
 
 #[test]
 fn a_changed_reason_is_said_again() {
-    let PolicyLog::Ignored(first) = policy_log(IngestMode::Active, None, IngestMode::Ignore, &[PAUSED])
+    let PolicyLog::Ignored(first) =
+        policy_log(IngestMode::Active, None, IngestMode::Ignore, &[PAUSED])
     else {
         panic!("said");
     };
-    match policy_log(IngestMode::Ignore, Some(&first), IngestMode::Ignore, &[LICENCE]) {
+    match policy_log(
+        IngestMode::Ignore,
+        Some(&first),
+        IngestMode::Ignore,
+        &[LICENCE],
+    ) {
         PolicyLog::Ignored(second) => assert_ne!(first, second),
         other => panic!("a new reason must be said, got {other:?}"),
     }

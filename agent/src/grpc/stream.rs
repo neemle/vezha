@@ -5,13 +5,13 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use uuid::Uuid;
 
+use super::ingest_notice;
 use super::proto::{
     agent_control_client::AgentControlClient,
     agent_to_server, server_to_agent,
     AgentToServer, Hello,
     CommandResult, IngestMode,
 };
-use super::ingest_notice;
 use crate::config::AgentConfig;
 use crate::events;
 use crate::ports::command::{CommandExecutor, Outcome, SessionFrame};
