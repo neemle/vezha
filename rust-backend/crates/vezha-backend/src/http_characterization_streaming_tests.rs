@@ -2315,7 +2315,7 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
         ),
     )
     .await;
-    let mut late = vec![("the late marker", late_marker)];
+    let mut late = vec![("the late marker", *late_marker)];
     the_watchdog_ends_every_socket(&mut late, "the late marker at the LAST tick").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_all_open(&mut keepers, "was closed at extra tick 4").await;
