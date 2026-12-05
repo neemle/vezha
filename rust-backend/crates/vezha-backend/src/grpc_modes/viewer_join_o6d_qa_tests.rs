@@ -160,11 +160,11 @@ impl World {
 
     /// One message off the agent's channel, if there is one.
     fn read_one(&mut self) {
-        if let Ok(message) = self.inbox.try_recv() {
-            if let Some(list) = collectors(&message.expect("no error frame")) {
-                for (index, feature) in FEATURES.iter().enumerate() {
-                    self.told[index] = holds(&list, *feature);
-                }
+        if let Ok(message) = self.inbox.try_recv()
+            && let Some(list) = collectors(&message.expect("no error frame"))
+        {
+            for (index, feature) in FEATURES.iter().enumerate() {
+                self.told[index] = holds(&list, *feature);
             }
         }
     }
@@ -240,15 +240,16 @@ impl World {
                     self.log
                 );
             }
-            if let Some(at) = self.registered[feature] {
-                if count == 0 && now.duration_since(at) < Duration::from_secs(4) {
-                    assert!(
-                        entry,
-                        "I3 {name}: the debounce registered {:?} ago is not in the map after {what}: {:?}",
-                        now.duration_since(at),
-                        self.log
-                    );
-                }
+            if let Some(at) = self.registered[feature]
+                && count == 0
+                && now.duration_since(at) < Duration::from_secs(4)
+            {
+                assert!(
+                    entry,
+                    "I3 {name}: the debounce registered {:?} ago is not in the map after {what}: {:?}",
+                    now.duration_since(at),
+                    self.log
+                );
             }
         }
     }
