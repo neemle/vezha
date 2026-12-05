@@ -61482,4 +61482,105 @@ Branch `run8-agent-econt2`, cut from `run8-agent-econt-qa` (QA tip `456b8bf8`, o
 
 * Worker `econt2-w` (image `vezha165-live:1`, `--cpus 4 --memory 12g --network none`, the cargo volume `r8int10-cargo` mounted at `/ch` for offline builds, the tree in the container's own layer under `/w`: no new volume), throw-away containers will be named `econt2-*`.
 * F1, F3, F4 and the frontend change are written and committed (`28a7cd01` F1 + F4, `7dc73291` F3, `6c3a4ff5` frontend, `f61b5826` floor 2083 -> 2096). Agent tests measured: 2096 passed, 0 failed, 48 ignored, 8 binaries, 1114 s (`VEZHA_CI_AGENT_TIMEOUT=3600`). Frontend measured in `node:24` (throw-away container `econt2-fe`, node_modules on tmpfs, no volume, removed): 164 files, 3383 passed + 7 expected fail + 1 skipped in all three orders (parallel 131 s, one worker in path order 271 s, in reverse path order 382 s; base 163 / 3377), tsc app and spec clean, production build ok (initial total 830.99 kB), `npm audit --omit=dev --audit-level=high` 0 vulnerabilities; 8 frontend plants, all killed.
-* Still to do when this note was written: the Rust plants (20), the live before/after, the Windows spot check, clippy, fmt, arch, port and ci-guard checks, export check and scrub; the numbers are filled in below when they are in.
+* Later in the session: Rust plants (20, all killed), the live before/after, the native Windows run, clippy, fmt, arch, ports, ci-guards and their self-tests, export check and scrub regeneration; all of it is in the sections below.
+
+**Result:** F1, F3, F4 and the dash are done; every gate is at its baseline or above it; nothing is pushed.
+
+### 1. What changed
+
+* `agent/src/process/container_sweep.rs` (F1, F4):
+  * **Strikes.** A stats call that failed (an error status, or an answer that is not stats) or ran into its own limit gives its container a strike (`Memory.strikes`, cleared by any answer). A call the end of the budget cut is no strike. `fetch_order` sorts by `(strikes > 0, sampled, attempted)`: containers that hang for good go behind all the others and cannot use up the budget in front of the healthy ones. They are still called every cycle after the others.
+  * **Probe.** `PROBE_GAP = 4`: a container with a strike whose last call is 4 or more cycles old is called FIRST (the one tried longest ago, at most one container a cycle: one slot for at most its limit), so a container that recovered while the healthy ones took the whole budget is found again. Without it a struck container behind a queue that fills the budget is never called.
+  * **Live containers (F4).** `Entry.live` is running, paused or restarting (what the old `/containers/json` without `all` listed, checked on the real engine below); only live containers get a stats call, a carry and a docker group. Exited, created, removing and dead containers cost no call. The list is still `all=true`, so the Containers page still shows every container. The report fields count live containers.
+* `agent/src/process/docker.rs` (F3): `MAX_ENGINE_ANSWER = 32 MiB`. `docker_get_status` reads the body through `http_body_util::Limited` (`read_capped`): one byte over the cap is an error that names the cap, nothing past it is read, and a `Content-Length` over the cap is refused before the body. The list of running containers (`list_containers`) and the inspect (`inspect_container`, new `inspect_container_at` for the tests) used the unbounded `docker_get`; they go through `docker_get_answer` (the same capped read, the body whatever the status as before, and on Windows the retry on a busy pipe). NOT capped, on purpose: the log reads (`docker_get`, cut to 3 MiB afterwards by `cap_log_output`) and the container actions (`docker_post`).
+* `frontend/.../container-list.component.{ts,html}`: `statsMissing(c)` is true for a container with `state === 'running'`, `memoryMib === 0` and `memoryLimitMib === 0`; the CPU and the memory cell then show an en dash (`&ndash;`) instead of `0.0%` and `0 MiB`. No proto change, no new i18n key (a dash needs no translation). Not running containers keep their zeros.
+* Not changed: the proto contract (`stats_pending` stays a decision of the owner; the interim is this dash), the backend, `stack/`, the log reads and the container actions of `docker.rs`, `containers.rs` and `process.rs` (the wiring is unchanged: both collectors run their own sweep as before).
+
+**Tests changed under rule 701.1** (approved by the orchestrator in the task: each assertion follows the intended new behaviour; the reason is in the commit message `28a7cd01` and in the comment above the test):
+
+| Test | Change | Reason |
+|---|---|---|
+| `container_sweep_qa_tests::only_running_containers_with_stats_are_groups_paused_and_restarting_ones_are_not` -> `the_live_containers_with_stats_are_groups_and_stopped_ones_are_not` | groups `["r1"]` -> `["p1", "r1", "s1"]`; also pins no call for exited, created, dead and removing | it pinned the behaviour QA finding F4 reports as the defect |
+| `container_sweep_qa_tests::many_hung_containers_do_not_starve_the_healthy_ones` | `#[ignore]` removed; covers 12, 13, 14, 20, 40 hung containers, first and last in the list | the ignored repro of F1 becomes a normal test |
+| `econt_wiring_qa_tests` (wiring test) | the fake engine answers stats for the paused `p1`; expects 3 containers with stats and 3 groups, `stats_fresh` 3 | a paused container is live again |
+| `container_sweep_tests::the_ids_of_the_list_that_are_not_running_cost_no_call_and_keep_their_identity` | its third stopped container, a paused one, is a dead one | paused containers have a call now; paused is covered by a new test |
+| `container_sweep_qa_socket_tests::an_endless_body_is_not_held_in_memory_without_a_bound` (ignored, run by hand) | replaced by four normal tests (below) | it was the manual repro of F3 |
+| `container_sweep_qa_pipe_tests` `answer` (Windows fake pipe) | waits for the client to close before `disconnect` | a 32 MiB answer lost its tail on `DisconnectNamedPipe`: the harness, not the agent (found by the native run) |
+
+**No dev test that pins the ORDER of the calls needed a change** (`the_next_cycle_starts_where_the_last_stopped`, `a_spent_budget_still_publishes_the_list_and_the_next_cycles_reach_the_rest`, `a_container_that_never_answers_is_tried_again_each_cycle_and_blocks_nobody`, `a_hung_container_is_called_in_every_cycle` all pass unchanged: the containers they leave unanswered are cut by the budget, which is no strike, or are still called every cycle). Two of them are among the tests that kill the plant P03 below, so they do pin the "budget cut is no strike" half of the rule.
+
+### 2. Before and after (live)
+
+Both binaries are unit-test binaries of the QA tip (`456b8bf8`, "before") and of this branch ("after"), each with the same throw-away probe test (NOT in the repository: it runs the real `ContainerCollector` and `ProcessCollector` and prints `collect()` once a second). Docker Desktop 4.99 on this host, Docker engine 29.9.3, cgroup v2.
+
+**15 hung + 30 healthy fake containers** (a fake engine on a unix socket: 15 containers whose stats never answer, listed first, 30 that answer in 150 ms; 60 s):
+
+| | before (QA tip) | after (this branch) |
+|---|---|---|
+| first list published | t = 4 s (45 containers) | t = 5 s (45 containers) |
+| healthy containers with stats | 30 from t = 10 to t = 45, then **0** from t = 46 | **30 from t = 11 to the end (t = 60)** |
+| seconds with 30 FRESH stats (`stats_fresh`) | **6 of 60** (one cycle: the second; after it no healthy container was called, the values were the carried ones, 5 cycles = 30 s) | **50 of 60** (every cycle after the second) |
+| `stats_timed_out` per cycle | 12 | 12 (the hung ones are still called, after the healthy ones, until the budget ends) |
+
+**A real paused container on the real engine** (`econt2-run` running, `econt2-paused` paused with `docker pause`, `econt2-exited` exited, `econt2-restart` with `--restart always` that exits after 2 s; all alpine, `--memory 16m`; the collectors read in a container with the engine socket mounted, GETs only, 20 s each; `docker ps` without `all` lists the running, the paused and the restarting one and not the exited one, as the old list did):
+
+| container | before (QA tip) | after |
+|---|---|---|
+| `econt2-run` (running) | stats 2.6 MiB / 16, docker group | the same |
+| `econt2-paused` (state 3) | **0.0 MiB, no group** | **0.3 MiB / 16 MiB, docker group** |
+| `econt2-restart` (state 4) | 0.0 MiB, **no group** | docker group (its stats are the engine's: 0.0 MiB while it is down, 2.2 MiB in the moment it ran) |
+| `econt2-exited` (state 2) | 0 MiB, no group | 0 MiB, no group (no call) |
+| totals at t = 4 (28 listed, other sessions' containers included) | 11 with stats, 11 docker groups | 13 with stats, 14 docker groups |
+
+### 3. Tests and plants
+
+New tests: 13 passed (floor 2083 -> 2096): in `container_sweep_tests.rs` 8 (a container that hit its limit goes last; an error answer goes last; a call cut by the budget is no strike; an answer clears the strikes; the probe goes first after four cycles and the container comes back; at most one probe a cycle over nine cycles with three hung containers; paused and restarting containers get stats and exited ones do not; a paused container keeps its CPU counters), the former ignored F1 test (now normal), and in `container_sweep_qa_socket_tests.rs` 4 (a 64 MiB answer is an error for the sweep's list and stats, the list of running containers and the inspect, and the engine is read for at most the cap plus 8 MiB; the exact cap is read and one byte more is not; a Content-Length over the cap is refused before the body; the peak resident memory of a read cut at the cap, measured in a child process: **+46 MiB for 64 MiB sent**, bound 56 MiB; QA measured +203 MiB for 192 MiB before the cap); on Windows 1 more (`an_answer_over_the_cap_is_an_error_on_the_pipe_and_one_of_the_cap_is_read`). Ignored: 49 -> 48 (the F1 repro and the F3 manual test are normal or replaced, the child of the memory test is new). All sweep tests run on tokio's paused clock against a fake engine, the socket tests have no wall-clock threshold (the 30 s `timeout` around them is a hang guard, not an assertion).
+
+Plants (one-line mutants of the committed files, applied one at a time with `perl`, the module's tests run, the file restored; scripts in the session scratchpad, not in the repository). **20 of 20 turned at least one test red** (failures in brackets): F1: P01 no strike counted (6), P02 strikes never cleared (1), P03 a call cut by the budget is a strike (5), P04 probe never (2), P05 probe gap 1 (5), P06 the probe picks the newest instead of the oldest (1), P07 struck containers sort first (6), P08 an error answer is no strike (1), P09 a timeout is no strike (5); F4: P10 live = running only (3), P11 restarting is not live (2), P12 exited is live (7), P13 a paused container's memory is forgotten (1); F3: P14 cap 64 MiB (2), P15 `Limited` with no limit (2), P16 no Content-Length check (1), P17 cap off by one (1), P18 the list of running containers uncapped (1), P19 the inspect uncapped (1), P20 the status read uncapped (4). P10 to P12 and P19 were run a second time with regexes that fit the formatted code (the first try found no change to make: reported as such by the script, not counted). Frontend: 8 of 8 killed: no state check (2 specs red), `||` for `&&` (3), the limit not checked (2), the memory not checked (2), paused is a dash (2), memory cell not a dash (2), CPU cell not a dash (2), never a dash (build error in the plain form; 3 specs red in the form `state === 'never'`).
+
+### 4. Gates (Linux container, cargo 1.100.0, `--cpus 4`, `--memory 12g`, offline, `--locked`; the light gates in a throw-away repository of the committed tree)
+
+| What | Result |
+|---|---|
+| agent tests (`agent-tests.sh`, `VEZHA_CI_AGENT_TIMEOUT=3600`, the committed bound is 900 s: a cold build did not fit it, as QA reported) | **2096 passed, 0 failed, 48 ignored**, 8 binaries, **1114 s**; floor **2083 -> 2096** in `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt`; `agent-windows-rdp 183` untouched |
+| `clippy-gate.sh agent` | **23 in 17**, baseline 23 in 17, nothing new (605 s) |
+| `fmt-gate.sh agent` | **1091 in 23**, baseline 1091 in 23, nothing new, no slack; the four sweep files are rustfmt-clean (`docker.rs` keeps its 31 old diff lines; its new code is clean) |
+| `arch-gate.sh` | **1028 in 186**, baseline 1028 in 186, nothing new |
+| `check-agent-ports.sh` | OK (13 port files, 143 adapter files) |
+| `check-ci-guards.sh` and its self-tests | OK; `test-ci-guard-calls.sh` 195 cases, 171 planted failures red, 0 unexpected; `test-agent-tests.sh` all cases as expected; `test-baseline-guard.sh` 140 cases, 84 planted failures red, 0 unexpected (the conformance step says "SKIPPED: no merge base" in the throw-away repository, no `.proto` changed) |
+| `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check` | OK: 539 files (the golden list is unchanged: no file was added to `agent/` or `proto/`), floors in step; the scrub checklist regenerated twice (948, then 949 entry lines: the moved `D02` lines and new `T01` tracker references in the comments of the changed files), `06f54b9d` and `a33b38aa` |
+| Windows, native (this host, NOT elevated, no software installed, `TEMP`/`APPDATA` in a throw-away folder, cross-built `x86_64-pc-windows-gnu` in `qar4a4-win:1`, 18 min cold): `process::container_sweep` | **60 passed, 0 failed, 3 ignored** (QA tip: 50 / 0 / 4); the exe only opens named pipes of its own and a temp folder; nothing touches services, the registry or the firewall; the first run had one failure, the fake-pipe harness (see the table above), fixed in `3fa2cd70` and rerun; no warning in a file of this slice |
+| frontend (`node:24`, `npm ci`, node_modules on a tmpfs) | parallel `npm run test:ci`: **164 files, 3383 passed + 7 expected fail + 1 skipped** (131 s); one worker in path order (`maxWorkers: 1`, `fileParallelism: false`, a sequencer sorting by path; a runner config in the container only, not committed): the same 164 / 3383 (271 s, first file `app.component.spec.ts`); reverse path order: the same (382 s, first file `relative-time.pipe.spec.ts`); base 163 files / 3377 (+1 file, +6 specs); `tsc -p tsconfig.app.json` and `tsc -p tsconfig.spec.json` clean; `ng build --configuration production` ok, initial total 830.99 kB (S7c-5: 830.88 kB); `npm audit --omit=dev --audit-level=high` (the CI gate): 0 vulnerabilities (plain `npm audit` also counts the dev-only `tar` advisory, 1 high and 10 moderate: not what the gate reads, not changed here) |
+| backend | not changed, not run |
+| new code against rule 301 | read off the files with an awk over the `fn` lines and the closing brace (signature to closing brace, blank and comment lines included): `Entry::from_json` 12, `fetch_order` 13, `probe_due` 11, `record` 16, `strike` 4, `read_capped` 11 lines; `Sweep::fetch` (unchanged, 28 in E-CONT) and `Sweep::absorb` (9) are still under 30; a check of nesting depth and complexity was not run; line width at most 100 after rustfmt |
+
+### 5. Judgements and notes
+
+* **Restarting containers get a docker group of whatever the engine says.** A restarting container answers stats with an object (zeros while it is down), which counts as a fresh answer, so it is a docker group of zeros in that moment: the old collector did the same (the old list included it and it did not look at the values). It is not a running container, so the page does not draw the dash for it.
+* **The first cycle with many hung containers still gives the healthy ones their stats only in the second cycle** (t = 11 s instead of 5 s in the 15 + 30 run): in the first cycle nothing has a strike yet, so the hung ones sit in front in the order of the list. After that the order is right. Not changed (a container the sweep has never seen cannot be told from a healthy one).
+* **Strikes and the engine that is wedged for every container:** all containers get strikes, the order among them is `(sampled, attempted)` as before; nothing is worse than it was.
+* **`stats_pending`:** unchanged decision (no flag); the dash is the interim of the TL review. The rule "running, memory 0 and limit 0" is judged on the page; a container with a stats object of zeros (a stopped one in the moment between the list and the call) is also a dash for that cycle.
+
+### 6. Not verified
+
+* **No hosted CI run** (nothing pushed, by the owner's rule). The agent test job bound is 900 s and this host needed 1114 s (cold target, other sessions' load); the raise of `VEZHA_CI_AGENT_TIMEOUT` is still open (QA note F9 of E-CONT).
+* **Podman and Docker before 1.41, Windows containers**: not run (as in the E-CONT QA). The probe path (a struck container is still called) is engine independent; a Podman answer to the capped read was not seen.
+* **The page itself in a browser, and the backend against the new agent:** not looked at; the frontend change is covered by specs, the data the page gets was read from the collectors.
+* **The cap and the real engine:** no real engine sends 32 MiB for a list here (the host's list of 29 containers is about 50 KB); the cap is proven against a fake engine and, on Windows, a fake pipe. The real Docker Desktop pipe was not probed with the new exe (the ignored `qa_real_pipe_probe` of QA was not rerun).
+* **15 hung containers on a real engine:** a real engine cannot be made to hang a stats call from here; the hung containers are a fake engine on a socket (as in the QA run of E-CONT).
+* **Log reads and container actions are not capped** (the log read is cut to 3 MiB after it is held; the body of a very long log is held first): a separate hardening, not in this slice.
+* Rule 301: only function length was counted (awk); nesting depth and complexity were not checked.
+
+### 7. Handover to QA
+
+* Read: `fetch_order` and `probe_due` (is the key right when `sampled` and `strikes` disagree; can a probe ever starve a healthy container: it is one call a cycle at the front, holding one slot for at most its limit), `record` and `strike` (budget cut vs own limit), `Entry::from_json` (the live set), `read_capped` and `docker_get_answer` (the cap, the Content-Length check; `inspect_container_at`), the `statsMissing` rule in the component.
+* Attack ideas: strikes with `two_samples` (the limit doubles); a container that answers on the probe and hangs on the next call (strike, back of the queue, again 4 cycles); 5 000 containers with 1 000 hung; a chunked body of exactly the cap with a trailing chunk; an engine that sends a stats object of zeros for a restarting container (group of zeros); the dash for a container whose limit is zero but whose memory is not (shown as a number, as before).
+* The floor is 2096 in both copies; the golden list is unchanged (539); the scrub checklist has the new lines.
+
+### 8. Leftovers and cleanup
+
+* Containers: `econt2-w`, `econt2-win` (the build workers), `econt2-fe` (the frontend run), `econt2-probe` (the probe, with the engine socket mounted) and the throw-away `econt2-run`, `econt2-paused` (unpaused first), `econt2-exited`, `econt2-restart` were stopped and removed by name, no `-f`; `docker ps -a` lists none of them. No other session's container, volume or network was touched; `docker stats` was read before the starts (the host held 7 other containers, the largest 7 GiB).
+* Target directories: `/tgt`, `/tgtw`, `/tgt-clippy`, `/tgt-arch` (inside the workers' own layers, not in a volume) were cleaned with `cargo clean --target-dir` (4.1 GiB, 3.4 GiB, 1.0 GiB, 67 MiB) and listed as gone before the containers were removed (their layers went with them). **No volume was created** (the cargo volume `r8int10-cargo` was used offline and not changed in content; `docker volume ls` shows only older volumes); the frontend `node_modules` were on a tmpfs.
+* Scratchpad (`econt2\` of the session): the tars of the trees, the Windows exe (640 MB) and two empty temp folders were removed by name; scripts and logs (the plants, the probes) are left in it (small).
+* `C:` has 95 GB free (97 GB at the start).
+* Branch `run8-agent-econt2` stays in the worktree repository; nothing was pushed; no branch was deleted. Commands that name `git` in a compound form were refused by the worktree guard and redone as plain commands; commits by Pavlo Ratushnyi, staged by explicit path, no attribution lines, no amend.
