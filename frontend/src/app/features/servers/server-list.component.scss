@@ -96,3 +96,8 @@
   margin-left: 8px;
   cursor: pointer;
 }
+
+// the light theme's orange tag text (3.3:1) is darkened to the same 6.5:1 as the ingest tag
+:host-context(html[data-theme='light']) nz-tag[data-testid='not-ingesting-status'] {
+  color: #8a4600;
+}
