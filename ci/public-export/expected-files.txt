@@ -304,6 +304,7 @@ agent/src/upgrade/tests/tl.rs
 agent/src/upgrade/tests/tl61.rs
 agent/src/vezha61b_tests.rs
 agent/src/vezha61bq_tests.rs
+agent/src/vnc/bridge_guard_tests.rs
 agent/src/vnc/bridge_resume_qa_tests.rs
 agent/src/vnc/bridge_resume_tests.rs
 agent/src/vnc/bridge_resume_win_qa_tests.rs
