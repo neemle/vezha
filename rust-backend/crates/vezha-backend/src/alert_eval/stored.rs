@@ -60,7 +60,8 @@ pub(super) struct OfflineServer {
     pub(super) seen_secs: i64,
 }
 
-/// One row of the offline scan: the server, its open offline incident if it has one, and whether the platform paused it.
+/// One row of the offline scan: the server, its open offline incident if it has one, and whether the platform paused
+/// it.
 pub(super) struct OfflineRow {
     pub(super) server: OfflineServer,
     pub(super) incident: Option<Uuid>,

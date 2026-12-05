@@ -1,7 +1,7 @@
 //! `alerting_incident` against the notification policy engine (VEZHA-208 E-INC, the S9a / S9b contract): the stored
 //! key of an incident, the alert key the engine would keep for the same condition, and the identity of the notices
-//! of one incident. The evaluator does not feed the engine yet (the cut-over is VEZHA-37); these tests pin what makes the two
-//! describe one thing the day it does.
+//! of one incident. The evaluator does not feed the engine yet (the cut-over is VEZHA-37); these tests pin what makes
+//! the two describe one thing the day it does.
 use super::alerting_incident::*;
 use crate::notification_policy::{
     AlertKey, Notice, NoticeKind, Severity as PolicySeverity, Target, notice_identity,

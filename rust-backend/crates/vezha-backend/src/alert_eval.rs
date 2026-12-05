@@ -260,7 +260,8 @@ async fn touch_incident(
     add_event(tx, id, kind, &message).await.then_some(announce)
 }
 
-/// What the open incident of the condition needs, done inside the transaction of the caller (`None`: nothing to commit).
+/// What the open incident of the condition needs, done inside the transaction of the caller (`None`: nothing to
+/// commit).
 async fn decide(tx: &impl GenericClient, c: &Condition<'_>) -> Option<Opened> {
     match existing(tx, c).await {
         Existing::Quiet => None,
