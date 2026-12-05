@@ -372,6 +372,8 @@ mod qa_d5_entity_sync_tests;
 #[cfg(test)]
 mod qa_pg2c4qa_tests;
 #[cfg(test)]
+mod qa_pg2c5_tests;
+#[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]
 mod raw_h2;
