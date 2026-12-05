@@ -37,12 +37,13 @@ fn raised_alone(text: &str) -> Vec<usize> {
         }
         let from = at.saturating_sub(WINDOW);
         let to = (at + WINDOW + 1).min(lines.len());
+        // (QA PG2c-4: the twin must be an ASSIGNMENT of the connect bound; a mention of it, in a print or an assertion, is no twin)
         let twin = lines[from..to].iter().any(|neighbour| {
-            neighbour
-                .split("//")
-                .next()
-                .unwrap_or("")
-                .contains(".connect_timeout")
+            let code = neighbour.split("//").next().unwrap_or("");
+            code.match_indices(".connect_timeout").any(|(at, field)| {
+                let after = &code[at + field.len()..];
+                after.starts_with(" =") && !after.starts_with(" ==")
+            })
         });
         if !twin {
             found.push(at + 1);
@@ -89,6 +90,13 @@ fn the_scan_of_the_bounds_is_red_on_the_shape_it_exists_for() {
     let together = "directory.acquire_timeout = acquire;\ndirectory.connect_timeout = directory.connect_timeout.max(acquire);\n";
     let excused = "// bound-alone: the test is about the acquire bound of a pool whose connect never runs\nconfig.acquire_timeout = Duration::from_millis(300);\n";
     let a_comparison = "assert_eq!(config.acquire_timeout == bound);\n";
+    // QA PG2c-4: a mention of the connect bound is not its assignment (the twin the dev's first version of the scan accepted)
+    let mentioned =
+        "directory.acquire_timeout = acquire;\nlet _unused = directory.connect_timeout;\n";
+    let compared =
+        "directory.acquire_timeout = acquire;\nassert!(directory.connect_timeout == acquire);\n";
+    assert_eq!(raised_alone(mentioned), vec![1]);
+    assert_eq!(raised_alone(compared), vec![1]);
     assert_eq!(raised_alone(alone), vec![2]);
     assert!(raised_alone(together).is_empty());
     assert!(raised_alone(excused).is_empty());
