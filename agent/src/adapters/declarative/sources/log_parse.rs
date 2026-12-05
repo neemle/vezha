@@ -22,7 +22,13 @@
 //!   is read before the new one, in order. What is really given up is counted: a file over the queue, and
 //!   on Windows a file that is deleted, still waits for the handle and keeps the log from being opened (the
 //!   handle is let go so that the writer can create the name), as `dropped_series` of the run (one per file) with the unread bytes in
-//!   the log of the agent. Memory stays bounded: five handles and five partial lines of at most 16 KiB;
+//!   the log of the agent. Memory stays bounded: five handles and five partial lines of at most 16 KiB.
+//!   A rotated file whose end was reached is not let go at once (S4c-3): a writer that keeps its descriptor
+//!   until it is told to reopen goes on writing into it, so it is looked at in every run until
+//!   [`RETIRED_GRACE`] after its first end of file (the clock of the run), and then once more. All the log
+//!   collectors of the agent together hold at most [`MAX_OPEN_HANDLES`] files open (a [`HandleBudget`]); a
+//!   collector that needs a handle over it fails the run with the class [`HANDLE_CEILING`] and the log of the
+//!   agent says so;
 //! * truncation in place (`copytruncate`, a file that got shorter than the position, OR that was truncated
 //!   and grew past the position again before the next look: the bytes before the position are compared with
 //!   what was read, see `file_shape.rs`): reading starts again from the beginning; a file that is gone for a
@@ -37,9 +43,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{Read, Seek};
-use std::sync::Mutex;
-use std::time::Instant;
+use std::io::{self, Read, Seek};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::file_identity::{self, Identify, Identity, Native, Verdict};
 use super::file_shape::Shape;
@@ -54,7 +62,143 @@ pub const MAX_BYTES_PER_RUN: usize = 8 * 1024 * 1024;
 /// How many rotated-away files may wait to be read to their end (S4c-2). Over it the oldest is given up
 /// and counted.
 pub const MAX_RETIRED: usize = 4;
+/// How long a rotated-away file is still looked at after its end was first reached (S4c-3, QA F-1 of S4c-2).
+/// A writer that holds its descriptor until it is told to reopen goes on writing into the renamed file; those
+/// lines are read until the grace is over. The time is the clock of the run (`started`), so a test holds it.
+/// The file is looked at in EVERY run until a run whose instant is at least this long after the first end of
+/// file, and that run is the last look: the grace is a floor of one more look whatever the poll interval.
+pub const RETIRED_GRACE: Duration = Duration::from_secs(5);
+/// The ceiling on the file handles ALL log collectors of the agent hold together (S4c-3, QA F-4 of S4c-2):
+/// the live files and the rotated-away ones in their queues and in their grace. One collector holds at most
+/// `1 + MAX_RETIRED` = 5. A collector that needs a handle over the ceiling cannot open its log: the run fails
+/// with the class `handle_ceiling` and the agent log says so once (and once more when it is over).
+pub const MAX_OPEN_HANDLES: usize = 256;
+/// The class of a run that could not open its log because the ceiling is reached.
+pub const HANDLE_CEILING: &str = "handle_ceiling";
 const CHUNK: usize = 64 * 1024;
+
+/// The books of the open handles of the log tailers: how many are open, how many asks were refused at the
+/// ceiling, and whether the last ask was refused (the log says it on the change, not at every run).
+pub struct HandleBudget {
+    ceiling: usize,
+    open: AtomicUsize,
+    refused: AtomicU64,
+    degraded: AtomicBool,
+}
+
+impl HandleBudget {
+    pub fn new(ceiling: usize) -> Arc<Self> {
+        Arc::new(Self {
+            ceiling,
+            open: AtomicUsize::new(0),
+            refused: AtomicU64::new(0),
+            degraded: AtomicBool::new(false),
+        })
+    }
+
+    /// The budget of the whole agent (one for every log collector).
+    pub fn global() -> Arc<Self> {
+        static GLOBAL: OnceLock<Arc<HandleBudget>> = OnceLock::new();
+        GLOBAL
+            .get_or_init(|| HandleBudget::new(MAX_OPEN_HANDLES))
+            .clone()
+    }
+
+    /// Reserve one handle, or none when the ceiling is reached. Never over it, whatever the threads do.
+    fn take(self: &Arc<Self>) -> Option<Permit> {
+        let mut now = self.open.load(Ordering::Acquire);
+        loop {
+            if now >= self.ceiling {
+                return None;
+            }
+            match self
+                .open
+                .compare_exchange_weak(now, now + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    // "again" is said when a handle was granted with room left, not at the edge of the
+                    // ceiling, where one handle in and one out would flip it at every run
+                    if now + 1 < self.ceiling && self.degraded.swap(false, Ordering::AcqRel) {
+                        tracing::info!(
+                            open = now + 1,
+                            ceiling = self.ceiling,
+                            "log tail: handles are available again, the collectors that were refused open their logs"
+                        );
+                    }
+                    return Some(Permit(self.clone()));
+                }
+                Err(seen) => now = seen,
+            }
+        }
+    }
+
+    /// An ask was refused: counted, and said in the log on the first one of a stretch.
+    fn refuse(&self) {
+        self.refused.fetch_add(1, Ordering::AcqRel);
+        if !self.degraded.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                open = self.open.load(Ordering::Acquire),
+                ceiling = self.ceiling,
+                refused = self.refused.load(Ordering::Acquire),
+                "log tail DEGRADED: the ceiling on file handles held by log collectors is reached; a collector that needs a handle (a log not opened yet, or the new file after a rotation) cannot open its log and reports handle_ceiling until another one lets a handle go"
+            );
+        }
+    }
+
+    /// Handles open now.
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::Acquire)
+    }
+
+    /// Asks refused since the start.
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Acquire)
+    }
+
+    /// The ceiling.
+    pub fn ceiling(&self) -> usize {
+        self.ceiling
+    }
+}
+
+/// One handle of the budget, given back when it is dropped.
+struct Permit(Arc<HandleBudget>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// An open log file that is counted in the budget for as long as it lives.
+struct Counted {
+    file: File,
+    _permit: Permit,
+}
+
+impl Deref for Counted {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+impl DerefMut for Counted {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+}
+
+/// Why the log could not be opened: the class of the run, and whether the NAME is in the way. A name that
+/// names nothing (`NotFound`: renamed away, deleted with POSIX semantics, not created yet) is free; any other
+/// failure (access denied or a sharing violation of a delete that waits for its handle, a directory, a
+/// ceiling) is not (S4c-3, QA F-2 of S4c-2).
+struct OpenFailure {
+    class: SourceError,
+    name_blocked: bool,
+    /// The file was really tried (a refusal at the ceiling did not try it).
+    tried: bool,
+}
 
 type LabelSet = Vec<(String, String)>;
 
@@ -76,8 +220,11 @@ struct Cut {
 
 /// A file that was rotated away with a part not read yet (S4c-2).
 struct Retired {
-    file: File,
+    file: Counted,
     cut: Cut,
+    /// When a run first found the end of the file with nothing more to read: the grace runs from here.
+    /// `None` while there is a backlog.
+    eof_at: Option<Instant>,
 }
 
 /// How a read of a file ended.
@@ -89,7 +236,7 @@ struct Drained {
 
 #[derive(Default)]
 struct Tail {
-    file: Option<File>,
+    file: Option<Counted>,
     /// Who the file held open is (the inode on Unix; see `file_identity.rs`).
     held: Identity,
     /// What was read of it, to see a truncation that regrew (see `file_shape.rs`).
@@ -119,6 +266,10 @@ pub struct LogSource {
     series_cap: usize,
     /// The bytes a run reads (`MAX_BYTES_PER_RUN`; a test makes it small).
     run_budget: usize,
+    /// The books of the open handles (the agent's, unless a test brings its own).
+    handles: Arc<HandleBudget>,
+    /// Whether the file under a handle is deleted and waits for it (Windows; a test fakes the answer).
+    pending: Box<dyn Fn(&File) -> bool + Send + Sync>,
     tail: Mutex<Tail>,
 }
 
@@ -154,6 +305,8 @@ impl LogSource {
             metrics,
             series_cap: plan.series_budget,
             run_budget: MAX_BYTES_PER_RUN,
+            handles: HandleBudget::global(),
+            pending: Box::new(|file| Native.delete_pending(file)),
             tail: Mutex::new(tail),
         })
     }
@@ -163,6 +316,62 @@ impl LogSource {
     pub fn with_run_budget(mut self, bytes: usize) -> Self {
         self.run_budget = bytes;
         self
+    }
+
+    /// The books of the handles, replaced (a test holds a ceiling of its own: the agent's is shared by every
+    /// test of the process).
+    #[cfg(test)]
+    pub fn with_handles(mut self, handles: Arc<HandleBudget>) -> Self {
+        self.handles = handles;
+        self
+    }
+
+    /// The answer to "is this file deleted and waiting for its handle", replaced (a test makes a Linux file
+    /// look like the Windows one).
+    #[cfg(test)]
+    pub fn with_delete_pending(
+        mut self,
+        pending: impl Fn(&File) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.pending = Box::new(pending);
+        self
+    }
+
+    /// Open the log for the tail with a handle of the budget. A failure says whether the name is in the way.
+    fn open(&self, tail: &mut Tail) -> Result<(Counted, Identity), OpenFailure> {
+        let permit = match self.handles.take() {
+            Some(permit) => permit,
+            None => {
+                // the files of this collector that were read to their end only wait out the grace: they
+                // go first, so that a collector with a rotation behind it does not starve itself
+                tail.retired.retain(|r| r.eof_at.is_none());
+                match self.handles.take() {
+                    Some(permit) => permit,
+                    None => {
+                        self.handles.refuse();
+                        return Err(OpenFailure {
+                            class: SourceError(HANDLE_CEILING),
+                            name_blocked: true,
+                            tried: false,
+                        });
+                    }
+                }
+            }
+        };
+        match file_identity::open_regular(&self.path) {
+            Ok((file, id)) => Ok((
+                Counted {
+                    file,
+                    _permit: permit,
+                },
+                id,
+            )),
+            Err(e) => Err(OpenFailure {
+                class: SourceError("file"),
+                name_blocked: e.kind() != io::ErrorKind::NotFound,
+                tried: true,
+            }),
+        }
     }
 
     /// Match one line against every pattern.
@@ -256,7 +465,7 @@ impl LogSource {
     fn drain_file(
         &self,
         tail: &mut Tail,
-        file: &mut File,
+        file: &mut Counted,
         cut: &mut Cut,
         mut shape: Option<&mut Shape>,
         budget: usize,
@@ -287,26 +496,51 @@ impl LogSource {
     }
 
     /// The rotated-away files, oldest first, each read to its end before the next; at most `budget` bytes
-    /// in all. A file that is finished is let go and its partial last line is dropped (it does not stick to
-    /// the first line of the next). Returns what is left of the budget.
-    fn drain_retired(&self, tail: &mut Tail, mut budget: usize, name_blocked: bool) -> usize {
+    /// in all. A file whose end was reached is NOT let go at once (S4c-3): a writer that has not reopened its
+    /// log yet goes on writing into it, so it is looked at in every run until [`RETIRED_GRACE`] has passed
+    /// since its first end of file (`now` is the instant of the run), and the run that finds the grace over
+    /// is its last look. Then it is let go and its partial last line is dropped (it does not stick to the
+    /// first line of the next). A file that is deleted and only waits for its handle, while the name cannot
+    /// be opened (Windows: the writer cannot create the name until the handle closes), is let go at its end
+    /// with no grace. Returns what is left of the budget.
+    fn drain_retired(
+        &self,
+        tail: &mut Tail,
+        mut budget: usize,
+        name_blocked: bool,
+        now: Instant,
+    ) -> usize {
+        let mut kept = VecDeque::with_capacity(tail.retired.len());
+        let mut stalled = false;
         while let Some(mut old) = tail.retired.pop_front() {
+            if stalled {
+                kept.push_back(old);
+                continue;
+            }
             let out = self.drain_file(tail, &mut old.file, &mut old.cut, None, budget);
             budget -= out.read;
             if out.eof {
+                let first = *old.eof_at.get_or_insert(now);
+                let over = now.saturating_duration_since(first) >= RETIRED_GRACE;
+                let name_held = name_blocked && (self.pending)(&old.file);
+                if !over && !name_held {
+                    kept.push_back(old);
+                }
                 continue;
             }
-            // the budget is used up. A file that is deleted and only waits for its handle (Windows: the
-            // writer cannot create the name until it closes) is not held across runs while the log
-            // cannot be opened (`name_blocked`): given up. A file that is gone with POSIX semantics (the
-            // name is free, the new file is open) is read on
-            if name_blocked && Native.delete_pending(&old.file) {
+            // the budget is used up. A file that is deleted and only waits for its handle is not held
+            // across runs while the log cannot be opened (`name_blocked`): given up. A file that is gone
+            // with POSIX semantics (the name is free, the new file is open or the path names nothing) is
+            // read on
+            old.eof_at = None;
+            if name_blocked && (self.pending)(&old.file) {
                 self.give_up(tail, old);
             } else {
-                tail.retired.push_front(old);
+                kept.push_back(old);
             }
-            break;
+            stalled = true;
         }
+        tail.retired = kept;
         budget
     }
 
@@ -325,9 +559,24 @@ impl LogSource {
     }
 }
 
-/// Open the log for the tail: a regular file only; any failure is the class `file`.
-fn open_regular(path: &str) -> Result<(File, Identity), SourceError> {
-    file_identity::open_regular(path).map_err(|_| SourceError("file"))
+/// The system's answers, with the "delete pending" of the collector (the system's own, unless a test
+/// fakes it): the check of a rotation and the give-up rule must ask the same question.
+struct Probe<'a> {
+    pending: &'a (dyn Fn(&File) -> bool + Send + Sync),
+}
+
+impl Identify for Probe<'_> {
+    fn of_handle(&self, file: &File) -> io::Result<Identity> {
+        Native.of_handle(file)
+    }
+
+    fn of_path(&self, path: &str) -> io::Result<Identity> {
+        Native.of_path(path)
+    }
+
+    fn delete_pending(&self, file: &File) -> bool {
+        (self.pending)(file)
+    }
 }
 
 impl Source for LogSource {
@@ -336,20 +585,28 @@ impl Source for LogSource {
         let tail = &mut *tail;
         let budget = self.run_budget;
         // the first attempt of the collector's life honours `from_start`; a file that appears later
-        // (it was missing at the start) is new, and is read from its beginning
-        let first_attempt = !std::mem::replace(&mut tail.attempted, true);
+        // (it was missing at the start) is new, and is read from its beginning. An ask that the handle
+        // ceiling refused is not an attempt: the file was not looked at
+        let first_attempt = !tail.attempted;
         // a failure to open the file waits until the end of the run: the files that are queued are read
         // first whatever happens to the live one
         let mut failure = None;
+        // the log could not be opened and its NAME is in the way (not merely free): a file that is deleted
+        // and waits for its handle must not be held, the writer cannot create the name meanwhile
+        let mut name_blocked = false;
         if tail.file.is_none() {
-            match open_regular(&self.path) {
+            match self.open(tail) {
                 Ok((mut file, held)) => {
+                    tail.attempted = true;
                     tail.held = held;
                     tail.shape = Shape::default();
                     if first_attempt && !self.from_start {
                         match file.seek(std::io::SeekFrom::End(0)) {
                             Ok(end) => tail.shape.at(&file, end),
-                            Err(_) => failure = Some(SourceError("file")),
+                            Err(_) => {
+                                failure = Some(SourceError("file"));
+                                name_blocked = true;
+                            }
                         }
                     }
                     if failure.is_none() {
@@ -357,7 +614,11 @@ impl Source for LogSource {
                         tail.last_run = Some(started);
                     }
                 }
-                Err(e) => failure = Some(e),
+                Err(e) => {
+                    tail.attempted |= e.tried;
+                    failure = Some(e.class);
+                    name_blocked = e.name_blocked;
+                }
             }
         } else {
             // truncated in place, and possibly grown past the position again: start from the beginning.
@@ -373,7 +634,12 @@ impl Source for LogSource {
                 }
             }
             let verdict = match tail.file.as_ref() {
-                Some(file) => file_identity::check(&Native, file, &mut tail.held, &self.path),
+                Some(file) => {
+                    let probe = Probe {
+                        pending: &*self.pending,
+                    };
+                    file_identity::check(&probe, file, &mut tail.held, &self.path)
+                }
                 None => Verdict::Keep,
             };
             if verdict == Verdict::Replaced {
@@ -383,23 +649,34 @@ impl Source for LogSource {
                 // and the new one is started from its beginning
                 if let Some(old) = tail.file.take() {
                     let cut = std::mem::take(&mut tail.cut);
-                    tail.retired.push_back(Retired { file: old, cut });
+                    tail.retired.push_back(Retired {
+                        file: old,
+                        cut,
+                        eof_at: None,
+                    });
                 }
                 tail.shape = Shape::default();
-                match open_regular(&self.path) {
+                match self.open(tail) {
                     Ok((file, held)) => {
                         tail.held = held;
                         tail.file = Some(file);
                     }
-                    Err(e) => failure = Some(e),
+                    Err(e) => {
+                        failure = Some(e.class);
+                        name_blocked = e.name_blocked;
+                    }
                 }
             }
         }
-        let blocked = tail.file.is_none();
-        let budget = self.drain_retired(tail, budget, blocked);
+        let budget = self.drain_retired(tail, budget, name_blocked, started);
         while tail.retired.len() > MAX_RETIRED {
             if let Some(oldest) = tail.retired.pop_front() {
-                self.give_up(tail, oldest);
+                if oldest.eof_at.is_some() {
+                    // read to its end already: only the rest of its grace is cut short
+                    drop(oldest);
+                } else {
+                    self.give_up(tail, oldest);
+                }
             }
         }
         if let Some(e) = failure {
@@ -464,12 +741,34 @@ impl LogSource {
         (tail.given_up_files, tail.given_up_bytes)
     }
 
-    /// How many rotated-away files wait to be read to their end.
+    /// How many rotated-away files wait to be read to their end (a backlog).
     pub fn retired(&self) -> usize {
         self.tail
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retired
-            .len()
+            .iter()
+            .filter(|r| r.eof_at.is_none())
+            .count()
+    }
+
+    /// How many rotated-away files were read to their end and wait out the grace (S4c-3).
+    pub fn lingering(&self) -> usize {
+        self.tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retired
+            .iter()
+            .filter(|r| r.eof_at.is_some())
+            .count()
+    }
+
+    /// Whether the collector holds its live file.
+    pub fn holds_live_file(&self) -> bool {
+        self.tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .file
+            .is_some()
     }
 }
