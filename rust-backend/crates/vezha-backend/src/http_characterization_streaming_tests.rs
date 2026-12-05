@@ -2290,25 +2290,8 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
     )
     .await;
     the_watchdog_ends_every_socket(&mut marker, "the marker session of the removed member").await;
-    for tick in 1..=4 {
-        if tick == 4 {
-            run_sql(
-                &built,
-                "revoke the late marker",
-                &format!(
-                    "DELETE FROM servers WHERE id = '{}'",
-                    fixture.id("db_server_id")
-                ),
-            )
-            .await;
-        }
+    for tick in 1..=3 {
         let_the_watchdog_run().await;
-        if tick == 4 {
-            let end = late_marker
-                .expect_end("the watchdog to end the late marker at the LAST tick", STEP)
-                .await;
-            assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
-        }
         // a bounded real wait for the tick's queries (the clock is resumed)
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_all_open(&mut keepers, &format!("was closed at extra tick {tick}")).await;
@@ -2316,13 +2299,30 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
             ping_barrier(&mut owner).await.is_empty(),
             "the owner's terminal at tick {tick}"
         );
-        if tick < 4 {
-            assert!(
-                ping_barrier(&mut late_marker).await.is_empty(),
-                "the late marker was closed at extra tick {tick}, before its revocation"
-            );
-        }
+        assert!(
+            ping_barrier(&mut late_marker).await.is_empty(),
+            "the late marker was closed at extra tick {tick}, before its revocation"
+        );
     }
+    // the LAST tick (VEZHA-36 O6e: it waited `STEP` after one jump for the end, like the sites the O6d
+    // fixed: 7 runs of 12 timed out at 1 cpu under six busy loops with the whole family running)
+    run_sql(
+        &built,
+        "revoke the late marker",
+        &format!(
+            "DELETE FROM servers WHERE id = '{}'",
+            fixture.id("db_server_id")
+        ),
+    )
+    .await;
+    let mut late = vec![("the late marker", late_marker)];
+    the_watchdog_ends_every_socket(&mut late, "the late marker at the LAST tick").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_all_open(&mut keepers, "was closed at extra tick 4").await;
+    assert!(
+        ping_barrier(&mut owner).await.is_empty(),
+        "the owner's terminal at tick 4"
+    );
     drop(late_agent);
     // and it still relays
     owner.send_binary(b"still the owner").await;
