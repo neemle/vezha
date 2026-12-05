@@ -200,6 +200,40 @@ fn qa_a_huge_line_still_being_skipped_at_the_truncation_does_not_swallow_the_new
     );
 }
 
+#[test]
+fn qa_a_utf16_log_is_not_supported_but_costs_nothing_across_rotations_and_truncations() {
+    // documented as unsupported (S4c): the bytes are read as text with replacement characters and no line
+    // matches. What is held here: no panic, no growth of the carried line beyond its limit, no count, and
+    // the shape and the queue do not mind NUL bytes
+    let t = Rig::new(Some(300));
+    t.poll();
+    let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
+    for round in 0..40u64 {
+        let mut text = vec![0xFF, 0xFE];
+        for i in 0..20 {
+            text.extend(utf16(&format!("ERROR id={} utf16\r\n", round * 100 + i)));
+        }
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(t.path())
+            .unwrap()
+            .write_all(&text)
+            .unwrap();
+        t.poll();
+        match round % 3 {
+            0 => std::fs::rename(t.path(), t.rel("app.log.1")).unwrap(),
+            1 => copy_and_truncate(&t, "app.log.2"),
+            _ => {}
+        }
+        if round % 3 == 0 {
+            std::fs::write(t.path(), "").unwrap();
+        }
+    }
+    let s = t.settle_to_quiet();
+    assert_eq!(s.lines, 0.0, "nothing of a UTF-16 log matches an ASCII pattern");
+    assert_eq!(t.src.retired(), 0, "the queue drains");
+}
+
 // ── a log reached through a symlink ─────────────────────────────────────────────────────────────
 
 #[cfg(unix)]
