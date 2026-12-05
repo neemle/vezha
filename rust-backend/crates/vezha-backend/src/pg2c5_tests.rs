@@ -225,7 +225,6 @@ fn retry_after_is_five_seconds_for_a_busy_database_and_one_for_a_unit_to_run_aga
         "a connection cut under a read"
     );
     assert_eq!((BUSY, AGAIN), (5, 1));
-    assert!(AGAIN < BUSY);
     // the relation that makes the 5 s true: never earlier than a window a pool holds after a failed connect
     let hold_offs = [
         (
