@@ -66,10 +66,10 @@ impl Watch {
             let step = if elapsed.is_zero() { FIRST_STEP } else { STEP };
             tokio::time::sleep(step).await;
             while let Ok(msg) = rx.try_recv() {
-                if let Some(agent_to_server::Payload::VncData(v)) = msg.payload {
-                    if v.data.first() == Some(&0xFF) {
-                        self.frames.push(self.began.elapsed());
-                    }
+                if let Some(agent_to_server::Payload::VncData(v)) = msg.payload
+                    && v.data.first() == Some(&0xFF)
+                {
+                    self.frames.push(self.began.elapsed());
                 }
             }
         }
