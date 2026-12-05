@@ -92,8 +92,8 @@
                   </td>
                   <td>{{ c.status }}</td>
                   @if (statsMissing(c)) {
-                    <td class="no-stats">&ndash;</td>
-                    <td class="no-stats">&ndash;</td>
+                    <td class="no-stats" [attr.aria-label]="'containers.noStats' | translate" [attr.title]="'containers.noStats' | translate">&ndash;</td>
+                    <td class="no-stats" [attr.aria-label]="'containers.noStats' | translate" [attr.title]="'containers.noStats' | translate">&ndash;</td>
                   } @else {
                     <td>{{ c.cpuPct | number:'1.1-1' }}%</td>
                     <td>

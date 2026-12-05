@@ -8,6 +8,7 @@ import { ContainerListComponent } from './container-list.component';
 import { ContainerInfo } from '../../core/models/container.model';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
+import en from '../../../../public/assets/i18n/en.json';
 
 /**
  * VEZHA-208 E-CONT-2: a running container the agent has no stats for goes out with zeros (the wire
@@ -129,6 +130,44 @@ describe('ContainerListComponent containers without stats (VEZHA-208 E-CONT-2)',
     expect(cells('a').cpu).toBe(DASH);
     expect(cells('b').cpu).toBe('50.0%');
     expect(cells('c').memory).toBe(DASH);
+  });
+
+  /** The CPU and the memory cell (the elements) of the row of a container. */
+  function statCells(id: string): HTMLElement[] {
+    const rows = Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('tbody tr'));
+    const row = rows.find((r) => (r.textContent ?? '').includes(`name-${id}`));
+    expect(row, `the row of ${id}`).toBeTruthy();
+    const tds = Array.from(row!.querySelectorAll('td')) as HTMLElement[];
+    return [tds[4], tds[5]];
+  }
+
+  // E-CONT-3 (QA finding F16): the dash is the whole content of the cell, so a screen reader read "dash" or nothing
+  // and a sighted user had no word for it. Both cells now carry an accessible name and a title (the key stays a key
+  // here: the spec loads no translations).
+  it('gives the dash of each cell an accessible name and a title', async () => {
+    await show([container('dash1', 'running')]);
+    for (const cell of statCells('dash1')) {
+      expect(cell.getAttribute('aria-label')).toBe('containers.noStats');
+      expect(cell.getAttribute('title')).toBe('containers.noStats');
+      expect((cell.textContent ?? '').trim()).toBe(DASH);
+    }
+  });
+
+  it('puts no label on the cells that show numbers, nor on those of a container that is not running', async () => {
+    await show([
+      container('num1', 'running', { cpuPct: 5, memoryMib: 10, memoryLimitMib: 100 }),
+      container('off2', 'exited'),
+    ]);
+    for (const id of ['num1', 'off2']) {
+      for (const cell of statCells(id)) {
+        expect(cell.hasAttribute('aria-label'), id).toBe(false);
+        expect(cell.hasAttribute('title'), id).toBe(false);
+      }
+    }
+  });
+
+  it('has an English text for the label key', () => {
+    expect(en.containers.noStats).toBe('No statistics available');
   });
 
   it('statsMissing is true only for a running container whose memory and limit are both zero', async () => {
