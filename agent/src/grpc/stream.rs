@@ -9,7 +9,7 @@ use super::proto::{
     agent_control_client::AgentControlClient,
     agent_to_server, server_to_agent,
     AgentToServer, Hello,
-    CommandResult,
+    CommandResult, IngestMode,
 };
 use crate::config::AgentConfig;
 use crate::events;
@@ -324,6 +324,10 @@ async fn run_stream(
         initial_ingest,
         welcome.effective_license()
     );
+    // VEZHA-208 E-UX1: an agent told to ignore its stream says why it sends no telemetry
+    if let Some(notice) = ingest_notice::ingest_notice(initial_ingest, &welcome.ignore_reasons) {
+        tracing::warn!("{notice}");
+    }
 
     // The cells the telemetry loop reads and the message loop updates (ConfigUpdate, PolicyUpdate)
     let knobs = initial_knobs(&welcome, config.topn_size as u32);
@@ -461,6 +465,9 @@ where
     } = session;
     let _stop_collectors = StopCollectors(Arc::clone(&collectors));
 
+    // The sentence last logged about an ignored stream (VEZHA-208 E-UX1)
+    let mut last_ingest_notice: Option<String> = None;
+
     // Process server-to-agent messages
     loop {
         let msg = match tokio_stream::StreamExt::next(stream).await {
@@ -480,6 +487,26 @@ where
             Some(server_to_agent::Payload::PolicyUpdate(update)) => {
                 let new_mode = update.ingest_mode();
                 tracing::info!("Policy update: ingest_mode={:?}", new_mode);
+                // VEZHA-208 E-UX1: a refresh comes every 30 s; only a change of what the agent
+                // does, or of why, is a line of its own
+                let previous_mode = IngestMode::try_from(knobs.ingest.load(Ordering::Relaxed))
+                    .unwrap_or(IngestMode::Ignore);
+                match ingest_notice::policy_log(
+                    previous_mode,
+                    last_ingest_notice.as_deref(),
+                    new_mode,
+                    &update.ignore_reasons,
+                ) {
+                    ingest_notice::PolicyLog::Silent => {}
+                    ingest_notice::PolicyLog::Ignored(notice) => {
+                        tracing::warn!("{notice}");
+                        last_ingest_notice = Some(notice);
+                    }
+                    ingest_notice::PolicyLog::SendingAgain => {
+                        tracing::info!("The server told this agent to send telemetry again.");
+                        last_ingest_notice = None;
+                    }
+                }
                 knobs.ingest.store(new_mode as i32, Ordering::Relaxed);
             }
             Some(server_to_agent::Payload::ConfigUpdate(update)) => {
@@ -723,6 +750,11 @@ fn detect_gui_available() -> bool {
         false
     }
 }
+
+mod ingest_notice;
+
+#[cfg(test)]
+mod ingest_notice_tests;
 
 #[cfg(test)]
 mod test_support;
