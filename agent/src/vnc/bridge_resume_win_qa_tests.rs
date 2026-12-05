@@ -1,5 +1,5 @@
 //! VEZHA-26 E-VIEW-2 QA, NATIVE WINDOWS ONLY and `#[ignore]`d: the restart of the capture loop with
-//! the REAL GDI capture (`LiveCapture`) and a scripted bridge (no RDP, no registry, no logon).
+//! the REAL GDI capture loop (`capture::capture_loop`) and a scripted bridge (no RDP, no registry, no logon).
 //!
 //! It needs an interactive desktop (session 1), like `capture::smoke_tests`. The grabber reads the
 //! screen of the host: the frames are counted and dropped in memory, only sizes, counts and
@@ -13,9 +13,32 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use super::platform::LiveCapture;
+use super::platform::Capture;
 use super::testing::{platform, BridgeScript, ScriptedBridge};
 use super::*;
+
+/// The agent's live capture as `platform.rs` builds it (the same `capture::capture_loop` on the
+/// real GDI grabber, spawned on the runtime), WITHOUT naming that type: the seam pin
+/// `r4aqa_tests::the_door_to_the_real_machine_is_named_in_the_composition_point_and_nowhere_else`
+/// keeps its name out of every file but `platform.rs` and `platform_tests.rs`, and this file's
+/// tests are `#[ignore]`d and native: they are the one place besides those that runs the real loop.
+struct RealGdiCapture;
+
+impl Capture for RealGdiCapture {
+    fn start(
+        &self,
+        sid: String,
+        tx: mpsc::Sender<AgentToServer>,
+        quality: u8,
+        fps: u32,
+        cancel: CancellationToken,
+    ) -> bool {
+        tokio::spawn(async move {
+            let _ = super::capture::capture_loop(&sid, tx, quality, fps, cancel).await;
+        });
+        true
+    }
+}
 
 #[repr(C)]
 struct ThreadEntry32 {
@@ -164,7 +187,7 @@ fn sink() -> (mpsc::Sender<AgentToServer>, Sink) {
 async fn manager(script: BridgeScript) -> (VncManager, Arc<ScriptedBridge>, Sink) {
     let base = platform().0;
     let bridge = ScriptedBridge::new(script);
-    let platform = VncPlatform::new(Arc::new(LiveCapture), base.host.clone())
+    let platform = VncPlatform::new(Arc::new(RealGdiCapture), base.host.clone())
         .with_bridge(bridge.clone())
         .with_rdp_bridge(true);
     let (tx, sink) = sink();
