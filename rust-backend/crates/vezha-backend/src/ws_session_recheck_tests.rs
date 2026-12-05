@@ -1031,6 +1031,16 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
             fake.accepted() > base,
             "{kind:?}: the ticks are on the access adapter's connections"
         );
+        // VEZHA-35 PG2c-5 (the 701.1 hold of the PG2c-4 QA): the original assertion, relative to the in-tree pool's own connection
+        // (`accepted >= 2` was `base + 2` in a world where the in-tree pool's connection is the first one): the next tick made an attempt
+        // of ITS OWN (a second connection was dialled), it did not wait on or adopt the first tick's. Against the silent fake an
+        // attempt is a connect that never completes (see `pg2c5_silent_connect`), which is what a tick that reuses a stalled
+        // attempt could never produce. Run 10 of 10 together with the plain tier's other tick tests (TESTING.md, PG2c-5).
+        assert!(
+            fake.accepted() >= base + 2,
+            "{kind:?}: the next tick dialled a connection of its own: accepted {} after {base} before",
+            fake.accepted()
+        );
         advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
         tokio::time::sleep(StdDuration::from_millis(100)).await;
         assert!(
