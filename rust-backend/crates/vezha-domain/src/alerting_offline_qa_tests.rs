@@ -315,6 +315,47 @@ fn qa_pin_an_edited_threshold_that_lands_on_the_other_levels_value_reads_as_retu
 }
 
 #[test]
+fn qa_a_failed_or_an_empty_scan_in_the_middle_of_a_hold_starts_the_whole_wait_again() {
+    // after a database blip in the middle of a hold the same servers, still silent, must not open as soon as their
+    // sightings are 30 s old again on the grace of the OLD hold: the hold is forgotten with the sightings. (Plants
+    // PL2 /
+    // PL3 of the review, a failed or empty scan that keeps the holds, survive this test and are EQUIVALENT: the next
+    // `plan` finds no ready server, because the sightings are gone, and `held.retain` drops the hold.)
+    for failed in [true, false] {
+        let cluster = id(1);
+        let t = totals(&[(cluster, 40)]);
+        let s = stale(cluster, 100, 40);
+        let mut watch = OfflineWatch::new(START);
+        assert!(
+            watch
+                .plan(START + 100, Some(START + 100), &t, &s)
+                .open
+                .is_empty()
+        );
+        let held = watch.plan(START + 130, Some(START + 130), &t, &s);
+        assert_eq!(held.newly_held.len(), 1, "held since 130");
+        if failed {
+            watch.scan_failed();
+        } else {
+            watch.nothing_stale();
+        }
+        // silent all along: first sighting at 160, ready at 190, a NEW hold since 190 (the old one would end at 250)
+        let mut opened_at = None;
+        for step in 0..14 {
+            let now = START + 160 + step * PASS;
+            if opened_at.is_none() && !watch.plan(now, Some(now), &t, &s).open.is_empty() {
+                opened_at = Some(now - START);
+            }
+        }
+        assert_eq!(
+            opened_at,
+            Some(310),
+            "failed scan: {failed}: 190 + the grace of 120"
+        );
+    }
+}
+
+#[test]
 fn qa_a_disabled_alert_of_the_other_level_is_not_the_reason_a_critical_closes() {
     // Critical stored; only the Warning alert was switched off: the Critical incident closes on the metric, not on a
     // disabled alert
