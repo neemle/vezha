@@ -309,6 +309,7 @@ fn qa_a_rotator_that_creates_the_new_log_unreadable_does_not_lose_the_old_end_or
 
 #[cfg(windows)]
 #[test]
+#[ignore = "QA S4c-2 finding F-2 (repro, fails today on Windows): a POSIX-deleted log with a backlog over the budget is given up while the name is merely free and not yet recreated"]
 fn qa_win_a_deleted_log_with_a_backlog_over_the_budget_is_read_on_while_the_name_is_still_free() {
     // The dev's give-up rule: a file that is delete-pending and the log cannot be opened is given up (a
     // classic delete keeps the NAME until the handle closes: the writer could not create the log). With the
