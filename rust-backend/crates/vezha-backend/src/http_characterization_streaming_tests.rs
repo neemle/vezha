@@ -4595,22 +4595,25 @@ async fn a_terminal_browser_that_keeps_reading_gets_every_frame_once_in_order_an
 /// second, a full channel the whole time) is not stalled. 6000 frames of 4 KiB are flooded at it
 /// (more than the channel and the kernel buffers hold, so the stream task of the agent waits for
 /// room all along); its tunnel is never cut off, no stop is sent, and every frame arrives once and
-/// in order. The bound is lowered to 3 s, so the slow reading (7.5 s of sleeps, 14 to 16 s in all on an idle host) is
-/// well over two bounds. VEZHA-36 O6e: it was 1.5 s, and under load the test failed one run in five. The whole
-/// pipeline (the fake agent's flood, the hub, the relay, the WebSocket server and client, this reader) runs on ONE
-/// current-thread runtime, so on a starved runner the wait of the hub for ONE free slot of the full channel can
-/// cross a wall-clock bound that is tuned for an idle host, although no single stall nears it (measured: at 1 cpu
-/// or 2 cpus under six busy loops the cut came at frame 209 to 966 after 11 to 22 s, the largest gap between two
-/// frames 0.2 to 0.8 s, 0 of 10 green at 1.5 s; 5 of 5 green at 3 s and at 4.5 s). The hub is right to cut a consumer
-/// that frees no slot within the bound; the bound of the TEST is what moved.
+/// in order. The bound is lowered to 6 s (`SEND_BOUND`) and the slow reading is 3000 frames of 5 ms sleeps (15 s at
+/// the least), so it is two and a half bounds (it was five before VEZHA-36 O6e: 1500 frames against 1.5 s). That
+/// slice raised the bound from 1.5 s because under load the test failed (one run in five at 2 cpus; 10 of 10 at
+/// 1 cpu under six busy loops). The whole pipeline (the fake agent's flood, the hub, the relay, the WebSocket
+/// server and client, this reader) runs on ONE current-thread runtime, so on a starved runner the wait of the hub
+/// for ONE free slot of the full channel can cross a wall-clock bound that is tuned for an idle host, although no
+/// single stall nears it (measured: the cut came at frame 209 to 1595 after 11 to 50 s, the largest gap between two
+/// frames 0.2 to 0.8 s). At 1 cpu with six busy loops: 0 of 10 green at 1.5 s, 30 of 40 at 3 s, 40 of 40 at 6 s with
+/// the longer slow part. The hub is right to cut a consumer that frees no slot within the bound; the bound of the
+/// TEST is what moved, and the slow part with it, so that the channel is still full for several bounds.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_terminal_browser_that_reads_slowly_but_steadily_keeps_its_tunnel_under_a_flood() {
     const FRAMES: u32 = 6000;
-    const SLOWLY: u32 = 1500;
+    const SLOWLY: u32 = 3000;
+    const SEND_BOUND: Duration = Duration::from_millis(6000);
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let hub = built.app.state.agent_hub.clone();
-    hub.set_tunnel_send_timeout(Duration::from_millis(3000));
+    hub.set_tunnel_send_timeout(SEND_BOUND);
     let agent = built.agent.as_ref().expect("a fake agent");
     let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     let mark = agent.mark();
