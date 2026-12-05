@@ -485,7 +485,7 @@ fn the_other_one_second_keys_are_sent_by_the_collectors_the_catalog_says() {
         agent_src("metrics/ssl.rs"),
         agent_src("adapters/collectors/web.rs"),
         agent_src("process/mod.rs"),
-        agent_src("process/docker.rs"),
+        agent_src("process/container_sweep.rs"),
     ) else {
         eprintln!(
             "the agent tree is not next to the backend (a standalone export): nothing to compare"
