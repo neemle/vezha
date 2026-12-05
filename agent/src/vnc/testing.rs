@@ -254,7 +254,10 @@ impl Bridge for ScriptedBridge {
                 sid, tx, cancel, ..
             } = job;
             let _ = tx
-                .send(status_frame(&sid, serde_json::json!({"type": "rdp_connecting"})))
+                .send(status_frame(
+                    &sid,
+                    serde_json::json!({"type": "rdp_connecting"}),
+                ))
                 .await;
             match self.script {
                 BridgeScript::NeverConnects => {

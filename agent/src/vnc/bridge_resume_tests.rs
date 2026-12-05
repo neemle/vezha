@@ -157,8 +157,17 @@ async fn the_agent_follows_the_lifecycle_table() {
         );
         // the viewer was told what happened: the login's own status frames are not lost
         let said = statuses(&mut rx);
-        assert!(said.contains(&"rdp_error".to_owned()), "{}: {said:?}", case.name);
-        assert_eq!(said.contains(&"rdp_connected".to_owned()), case.connects, "{}", case.name);
+        assert!(
+            said.contains(&"rdp_error".to_owned()),
+            "{}: {said:?}",
+            case.name
+        );
+        assert_eq!(
+            said.contains(&"rdp_connected".to_owned()),
+            case.connects,
+            "{}",
+            case.name
+        );
     }
 }
 
@@ -198,7 +207,14 @@ async fn the_entry_keeps_the_token_of_the_restarted_loop() {
     mgr.handle_input("s", LOGIN).await;
     until("the bridge ended", || bridge.ended() == 1).await;
     wait_route_freed(&mgr, "s").await;
-    let entry_token = mgr.sessions.read().await.get("s").unwrap().capture_cancel.clone();
+    let entry_token = mgr
+        .sessions
+        .read()
+        .await
+        .get("s")
+        .unwrap()
+        .capture_cancel
+        .clone();
     entry_token.cancel();
     assert!(
         capture.token(1).is_cancelled(),
@@ -219,7 +235,13 @@ async fn a_bridge_that_ends_after_its_session_was_stopped_or_replaced_starts_not
     // the handle of the running bridge, as `start_rdp` keeps it
     let old_route = {
         let sessions = mgr.sessions.read().await;
-        sessions.get("s").unwrap().rdp_input.clone().unwrap().downgrade()
+        sessions
+            .get("s")
+            .unwrap()
+            .rdp_input
+            .clone()
+            .unwrap()
+            .downgrade()
     };
     // the viewer reconnected: a new session under the same id replaces the old one (and its bridge)
     mgr.start_session("s", 50, 10).await;
@@ -227,13 +249,34 @@ async fn a_bridge_that_ends_after_its_session_was_stopped_or_replaced_starts_not
     until("the old bridge ended", || bridge.ended() == 1).await;
     // the old bridge's end, run by hand and deterministically: the new session has no route of
     // that bridge, so nothing is started and nothing is touched
-    bridge_ended(&mgr.sessions, "s", &old_route, capture.as_ref() as &dyn Capture, &mgr.tx).await;
-    assert_eq!(capture.starts(), 2, "no loop for the new session from the old bridge");
-    assert!(!capture.token(1).is_cancelled(), "the new session's own loop is untouched");
+    bridge_ended(
+        &mgr.sessions,
+        "s",
+        &old_route,
+        capture.as_ref() as &dyn Capture,
+        &mgr.tx,
+    )
+    .await;
+    assert_eq!(
+        capture.starts(),
+        2,
+        "no loop for the new session from the old bridge"
+    );
+    assert!(
+        !capture.token(1).is_cancelled(),
+        "the new session's own loop is untouched"
+    );
 
     // a stopped session: no entry, nothing to give back
     mgr.stop_session("s").await;
-    bridge_ended(&mgr.sessions, "s", &old_route, capture.as_ref() as &dyn Capture, &mgr.tx).await;
+    bridge_ended(
+        &mgr.sessions,
+        "s",
+        &old_route,
+        capture.as_ref() as &dyn Capture,
+        &mgr.tx,
+    )
+    .await;
     assert_eq!(capture.starts(), 2);
 }
 
@@ -249,11 +292,24 @@ async fn a_session_that_is_being_torn_down_gets_no_loop() {
     until("connected", || bridge.is_connected()).await;
     let route = {
         let sessions = mgr.sessions.read().await;
-        sessions.get("s").unwrap().rdp_input.clone().unwrap().downgrade()
+        sessions
+            .get("s")
+            .unwrap()
+            .rdp_input
+            .clone()
+            .unwrap()
+            .downgrade()
     };
     mgr.sessions.read().await.get("s").unwrap().cancel.cancel();
     until("the bridge ended on the cancel", || bridge.ended() == 1).await;
-    bridge_ended(&mgr.sessions, "s", &route, capture.as_ref() as &dyn Capture, &mgr.tx).await;
+    bridge_ended(
+        &mgr.sessions,
+        "s",
+        &route,
+        capture.as_ref() as &dyn Capture,
+        &mgr.tx,
+    )
+    .await;
     assert_eq!(capture.starts(), 1, "no loop for a session that is ending");
 }
 
@@ -317,7 +373,10 @@ async fn the_capture_loop_that_comes_back_is_a_task_of_the_agents_runtime() {
     wait_route_freed(&mgr, "s").await;
     // the first loop was stopped by the login, the second is the one that came back: exactly one
     // runs, and it keeps running after the bridge thread is gone
-    until("the loop that came back runs", || live.load(Ordering::SeqCst) == 1).await;
+    until("the loop that came back runs", || {
+        live.load(Ordering::SeqCst) == 1
+    })
+    .await;
     for _ in 0..50 {
         tokio::task::yield_now().await;
         std::thread::sleep(Duration::from_millis(2));
@@ -329,5 +388,8 @@ async fn the_capture_loop_that_comes_back_is_a_task_of_the_agents_runtime() {
     }
     // and it ends with the session
     mgr.stop_session("s").await;
-    until("the loop ended with the session", || live.load(Ordering::SeqCst) == 0).await;
+    until("the loop ended with the session", || {
+        live.load(Ordering::SeqCst) == 0
+    })
+    .await;
 }

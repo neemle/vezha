@@ -15,5 +15,4 @@
 1 clippy::type_complexity src/tls/mod.rs
 1 clippy::useless_conversion src/vnc/capture.rs
 1 dead_code src/vnc/capture.rs
-1 dead_code src/vnc/mod.rs
 1 clippy::doc_lazy_continuation src/wake_lock.rs
