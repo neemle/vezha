@@ -68,9 +68,8 @@ pub const TAG_FRAME: u8 = 0x01;
 pub const TAG_AUDIO: u8 = 0x02;
 pub const TAG_STATUS: u8 = 0x03;
 
-/// VEZHA-26 E-VIEW: the viewer's capability probe (`{"type":"vnc_probe"}`, sent on every socket
-/// open) and the `type` of the agent's answer, a `[0x03]` status. The real agent's constants are in
-/// `agent/src/vnc/hello.rs`.
+/// VEZHA-26 E-VIEW: the viewer's capability probe (sent on every socket open) and the `type` of the
+/// agent's `[0x03]` answer; the real constants are in `agent/src/vnc/hello.rs`.
 pub const PROBE_TYPE: &str = "vnc_probe";
 pub const HELLO_TYPE: &str = "vnc_hello";
 
@@ -416,14 +415,9 @@ pub struct SimSession {
     hello: bool,
     /// The legacy capture is black (a locked console).
     black: bool,
-    /// The capture loop runs now. It is the agent's own state, mirrored: it starts running in a
-    /// user session, an accepted `rdp_login` stops it (`start_rdp` cancels it before the host is
-    /// even asked), and the END of the bridge starts it again (`bridge_ended` in `mod.rs`, VEZHA-26
-    /// E-VIEW-2) on a machine with a screen. `tests/fixtures/rdp_inband/bridge_lifecycle.json`
-    /// is the table both this and the agent's tests follow.
+    /// The agent's capture state (E-VIEW-2): stopped by a login, started again when the bridge ends.
     capture_running: bool,
-    /// Whether the end of the bridge restarts the capture loop (the current agent: yes; an agent
-    /// from before E-VIEW-2: no).
+    /// Whether the end of the bridge restarts the capture (an agent from before E-VIEW-2: no).
     resume: bool,
     /// `Some((w, h))` while a login succeeded and the "desktop" is up.
     connected: Option<(u16, u16)>,
@@ -472,7 +466,7 @@ impl SimSession {
         self
     }
 
-    /// A bridge agent in a user session: raw capture frames until a login (see the field).
+    /// A bridge agent in a user session (see the field).
     pub fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self.capture_running = interactive;
@@ -485,9 +479,7 @@ impl SimSession {
         self
     }
 
-    /// The bridge of this session has ended, however it ended (the login failed, or it connected
-    /// and the server closed the connection): the viewer may log in again, and a machine with a
-    /// screen gets its capture loop back, as the agent's `bridge_ended` does.
+    /// The bridge ended, however (login failed, or connected and closed): as the agent's `bridge_ended`.
     fn bridge_ended(&mut self) {
         self.bridge_live = false;
         self.connected = None;
@@ -508,9 +500,7 @@ impl SimSession {
         self
     }
 
-    /// The capture loop of this session is running: an old agent's always, an interactive bridge
-    /// agent's from its start until a login stops it, and again once the bridge has ended (unless
-    /// it plays an agent from before E-VIEW-2). The driver ticks `legacy_frame` while it is true.
+    /// The capture loop runs: an old agent's always, else see `capture_running`. The driver ticks `legacy_frame`.
     pub fn captures(&self) -> bool {
         self.legacy || self.capture_running
     }
@@ -704,8 +694,7 @@ impl SimSession {
                 json!({"kind": "rdp_login_rejected", "len": data.len()}),
             );
         };
-        // the agent stops the session's capture loop when it accepts a login, before the host is
-        // even asked, so before the login can fail (`start_rdp`)
+        // the agent stops the capture loop when it accepts a login, before it can fail (`start_rdp`)
         self.capture_running = false;
         let raw: Value = serde_json::from_slice(data).unwrap_or(Value::Null);
         let (sw, sh) = Self::server_size(&login);
@@ -825,8 +814,6 @@ impl SimSession {
         let num = |i: usize, default: u64| nums.get(i).copied().unwrap_or(default);
         match cmd {
             "end" => vec![Action::Stop],
-            // the server closes the connection of a connected bridge: what the agent says
-            // (`build_connection_closed`) and what it does next (`bridge_ended`)
             "close" if self.connected.is_some() => {
                 self.bridge_ended();
                 vec![Self::status(
@@ -1998,144 +1985,7 @@ mod tests {
         assert_eq!(wire, literal);
     }
 
-    // ----- VEZHA-26 E-VIEW-2 (QA F3, F6): the capture loop around a bridge, as the agent does it -----
-
-    /// The table the agent's tests follow too (`agent/src/vnc/bridge_resume_tests.rs`): one file,
-    /// two readers, so the simulator cannot say something the agent does not do.
-    const LIFECYCLE: &str = include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../agent/tests/fixtures/rdp_inband/bridge_lifecycle.json"
-    ));
-
-    fn session_of(screen: bool) -> SimSession {
-        SimSession::new(false).with_interactive(screen)
-    }
-
-    #[test]
-    fn the_simulator_follows_the_agents_lifecycle_table() {
-        let table: Value = serde_json::from_str(LIFECYCLE).expect("the lifecycle table");
-        let cases = table["cases"].as_array().expect("cases");
-        assert!(cases.len() >= 4, "the four rows of the table");
-        for case in cases {
-            let name = case["name"].as_str().unwrap();
-            let screen = match case["machine"].as_str().unwrap() {
-                "screen" => true,
-                "none" => false,
-                other => panic!("unknown machine {other}"),
-            };
-            let connects = match case["bridge_end"].as_str().unwrap() {
-                "never_connected" => false,
-                "connected_then_ended" => true,
-                other => panic!("unknown bridge_end {other}"),
-            };
-            let during = case["capture_during_bridge"].as_bool().unwrap();
-            let after = case["capture_after_bridge"].as_bool().unwrap();
-
-            let mut s = session_of(screen);
-            assert_eq!(s.captures(), screen, "{name}: the session starts with its capture");
-            if connects {
-                // a login that connects: the loop stops while the bridge is up, then the server
-                // closes the connection
-                s.on_input(&login_json("alice", "x", 1280, 720));
-                assert!(s.is_connected(), "{name}");
-                assert_eq!(s.captures(), during, "{name}: the capture during the bridge");
-                let a = s.on_command("close");
-                let st = status_of(&a);
-                assert_eq!(st.len(), 1, "{name}");
-                assert_eq!(st[0]["type"], "rdp_error", "{name}");
-                assert_eq!(st[0]["message"], "Remote Desktop connection closed", "{name}");
-            } else {
-                // a login that fails: the bridge never connects
-                let (a, _) = s.on_input(&login_json("baduser", "x", 1280, 720));
-                let st = status_of(&a);
-                assert_eq!(st.last().unwrap()["type"], "rdp_error", "{name}");
-                assert!(
-                    !st.iter().any(|j| j["type"] == "rdp_connected"),
-                    "{name}: never connected"
-                );
-            }
-            assert!(!s.is_connected(), "{name}");
-            assert!(!s.is_bridge_live(), "{name}: the viewer may log in again");
-            assert_eq!(s.captures(), after, "{name}: the capture after the bridge");
-        }
-    }
-
-    #[test]
-    fn every_failing_login_gives_the_desktop_back_to_a_user_session() {
-        for (user, pass) in [
-            ("baduser", "x"),
-            ("alice", WRONG_PASSWORD),
-            ("nlafail", "x"),
-            ("hostoff", "x"),
-            ("timeout", "x"),
-            ("dropper", "x"),
-        ] {
-            let mut s = session_of(true);
-            s.on_input(&login_json(user, pass, 1280, 720));
-            assert!(s.captures(), "{user}: the capture loop is back");
-            assert!(s.legacy_frame().first() == Some(&0xFF), "{user}");
-        }
-    }
-
-    #[test]
-    fn a_bridge_that_never_ends_keeps_the_capture_stopped() {
-        // `mute` and `stuck` are a hung bridge: it neither answers nor ends, so no loop is restarted
-        for user in ["mute", "stuck"] {
-            let mut s = session_of(true);
-            s.on_input(&login_json(user, "x", 1280, 720));
-            assert!(s.is_bridge_live(), "{user}");
-            assert!(!s.captures(), "{user}");
-        }
-    }
-
-    #[test]
-    fn a_service_never_gets_a_capture_loop() {
-        for (user, pass) in [("baduser", "x"), ("alice", WRONG_PASSWORD), ("dropper", "x")] {
-            let mut s = session_of(false);
-            s.on_input(&login_json(user, pass, 1280, 720));
-            assert!(!s.captures(), "{user}");
-        }
-    }
-
-    #[test]
-    fn an_agent_from_before_the_restart_never_gets_the_desktop_back() {
-        // `--rdp-no-resume`: what the agent did before E-VIEW-2, for testing the viewer's defence
-        let mut s = SimSession::new(false)
-            .with_interactive(true)
-            .with_resume(false);
-        assert!(s.captures());
-        s.on_input(&login_json("baduser", "x", 1280, 720));
-        assert!(!s.captures());
-        assert!(!s.is_bridge_live());
-        // and a login after the failure still works
-        let (a, _) = s.on_input(&login_json("alice", "x", 1280, 720));
-        assert_eq!(status_of(&a)[0]["type"], "rdp_connecting");
-    }
-
-    #[test]
-    fn a_second_login_stops_the_capture_that_came_back() {
-        let mut s = session_of(true);
-        s.on_input(&login_json("baduser", "x", 1280, 720));
-        assert!(s.captures());
-        s.on_input(&login_json("alice", "x", 1280, 720));
-        assert!(!s.captures());
-        assert!(s.is_connected());
-    }
-
-    #[test]
-    fn a_login_that_is_not_one_leaves_the_capture_alone() {
-        // `parse_login` refuses it, the agent starts no bridge and stops nothing
-        let mut s = session_of(true);
-        s.on_input(br#"{"type":"rdp_login","username":"  ","password":"x"}"#);
-        assert!(s.captures());
-    }
-
-    #[test]
-    fn close_only_ends_a_connected_bridge() {
-        let mut s = session_of(true);
-        assert!(s.on_command("close").is_empty(), "nothing to close");
-        assert!(s.captures());
-    }
+    mod lifecycle_tests;
 
     #[test]
     fn tone_is_s16le_interleaved() {
