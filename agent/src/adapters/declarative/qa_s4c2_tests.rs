@@ -893,7 +893,7 @@ fn qa_a_datagram_of_only_line_breaks_costs_nothing() {
         vec![
             Ok(vec![b'\n'; 65_000]),
             Ok(b"\n".to_vec()),
-            Ok([b'\n', b'\r', b' '].repeat(20_000)),
+            Ok(b"\n\r ".repeat(20_000)),
         ],
         100,
         one_second_apart,
