@@ -253,19 +253,127 @@ fn a_failure_text_never_carries_a_multibyte_cut() {
 }
 
 #[test]
-fn a_re_notification_and_a_quiet_raise_are_two_different_events() {
+fn a_re_notification_and_an_escalation_are_two_different_events_and_both_carry_the_stored_severity()
+{
     assert_eq!(
-        touch_event(true, "avg=99.50, threshold=95", 3, "Critical"),
+        touch_event(false, "avg=99.50, threshold=95", 3, "Critical"),
         (
             "AlertRepeated",
             "Still breaching: avg=99.50, threshold=95; notified again (repeat 3, severity Critical)".to_string()
         )
     );
+    let (kind, text) = touch_event(true, "avg=97.00, threshold=95", 4, "Critical");
+    assert_eq!(kind, "SeverityRaised");
+    assert!(
+        text.starts_with("Severity raised to Critical: avg=97.00, threshold=95"),
+        "{text}"
+    );
+    // the escalation is told at once, the acknowledgement goes, and it counts as a notice (repeat 4)
+    assert!(
+        text.contains("acknowledgement, if any, was cleared"),
+        "{text}"
+    );
+    assert!(text.contains("announced at once (repeat 4)"), "{text}");
+}
+
+#[test]
+fn a_metric_incident_closes_with_the_words_of_its_reason() {
+    let rule = |warn_on, crit_on, warn, crit| RuleNow {
+        warn_enabled: warn_on,
+        warn_threshold: warn,
+        crit_enabled: crit_on,
+        crit_threshold: crit,
+    };
+    let same = rule(true, true, 80, 95);
+    // the rule as it was (the incident opened at the Warning threshold or the Critical one): the metric returned
+    for (severity, opened_at) in [("Warning", 80), ("Critical", 95), ("Critical", 80)] {
+        assert_eq!(
+            metric_close_reason(severity, Some(opened_at), Some(&same)),
+            MetricClose::Returned,
+            "{severity} opened at {opened_at}"
+        );
+    }
+    // no rule, a group incident, an incident whose metadata has no threshold: nothing to compare with
     assert_eq!(
-        touch_event(false, "avg=97.00, threshold=95", 0, "Critical"),
-        (
-            "SeverityRaised",
-            "Severity raised to Critical: avg=97.00, threshold=95".to_string()
-        )
+        metric_close_reason("Warning", Some(80), None),
+        MetricClose::Returned
+    );
+    assert_eq!(
+        metric_close_reason("Warning", None, Some(&same)),
+        MetricClose::Returned
+    );
+    // the threshold was edited to a value neither of today's thresholds is
+    assert_eq!(
+        metric_close_reason("Warning", Some(80), Some(&rule(true, true, 90, 99))),
+        MetricClose::ThresholdEdited { was: 80 }
+    );
+    // the alert of the incident's severity was disabled (the other one may be on)
+    assert_eq!(
+        metric_close_reason("Warning", Some(80), Some(&rule(false, true, 80, 95))),
+        MetricClose::Disabled {
+            severity: "Warning".into()
+        }
+    );
+    assert_eq!(
+        metric_close_reason("Critical", Some(95), Some(&rule(true, false, 80, 95))),
+        MetricClose::Disabled {
+            severity: "Critical".into()
+        }
+    );
+    assert_eq!(
+        metric_close_reason("Critical", Some(95), Some(&rule(false, true, 80, 95))),
+        MetricClose::Returned,
+        "the Warning alert is off but the incident is a Critical one, whose alert is on"
+    );
+    // the words: the first is the one the event has always had
+    assert_eq!(
+        MetricClose::Returned.event_message(),
+        "Metric returned to normal range"
+    );
+    assert_eq!(
+        MetricClose::Returned.notice_text(),
+        "returned to normal range"
+    );
+    for reason in [
+        MetricClose::ThresholdEdited { was: 80 },
+        MetricClose::Disabled {
+            severity: "Warning".into(),
+        },
+    ] {
+        assert!(
+            !reason.event_message().contains("returned to normal range"),
+            "{reason:?}"
+        );
+        assert!(
+            !reason.notice_text().contains("returned to normal range"),
+            "{reason:?}"
+        );
+    }
+}
+
+#[test]
+fn the_label_of_a_repeat_says_whether_it_announces_an_escalation() {
+    assert_eq!(repeat_label(2, false), "repeat 2");
+    assert_eq!(repeat_label(2, true), "severity raised, repeat 2");
+}
+
+#[test]
+fn a_dimension_too_long_to_index_leaves_the_incident_without_a_key() {
+    let long = "d".repeat(MAX_DIM_HASH_CHARS + 1);
+    let edge = "d".repeat(MAX_DIM_HASH_CHARS);
+    let with = |dim: &str| format!(r#"{{"rule_id":"{RULE}","dim_hash":"{dim}"}}"#);
+    assert_eq!(legacy_alert_key("MetricAlert", Some(&with(&long))), None);
+    assert_eq!(
+        legacy_alert_key("MetricAlert", Some(&with(&edge))),
+        Some(format!("rule:{RULE}:{edge}"))
+    );
+    // the evaluator's own dimensions (16 hex characters, `default`) are far inside the bound
+    assert!(MAX_DIM_HASH_CHARS >= 16 && MAX_DIM_HASH_CHARS >= "default".len());
+    // characters, not bytes: 64 two-byte characters are still 64
+    let wide = "é".repeat(MAX_DIM_HASH_CHARS);
+    assert!(legacy_alert_key("MetricAlert", Some(&with(&wide))).is_some());
+    assert_eq!(
+        legacy_alert_key("MetricAlert", Some(&with(&format!("{wide}é")))),
+        None
     );
 }
