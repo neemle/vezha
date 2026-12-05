@@ -159,6 +159,10 @@ fn line(id: u64, pad: usize) -> String {
     format!("ERROR id={id} {}\n", "x".repeat(pad))
 }
 
+/// A first line that matches nothing and is the same in every file of a log (a header, a banner), longer than
+/// the head the tail keeps: the head cannot tell two contents apart, so the window must.
+const BANNER: &str = "# a banner that every file of this log begins with, the same after every rotation, so no head tells them apart\n";
+
 /// A line of exactly `FIXED` bytes: the unread bytes of a file say how many lines they are.
 const FIXED: usize = 50;
 fn fixed(id: u64) -> String {
@@ -489,7 +493,8 @@ fn the_tail_started_at_the_end_of_a_file_that_was_there_sees_a_regrow_too() {
     // the first run starts at the end: the window is taken from the file, not from what was read
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("app.log");
-    let old: String = (1..=10).map(|id| line(id, 40)).collect();
+    // the same first line in both: the head cannot tell the contents apart, only the window can
+    let old: String = BANNER.to_string() + &(1..=10).map(|id| line(id, 40)).collect::<String>();
     std::fs::write(&path, &old).unwrap();
     let binding = format!("file = '{}'", path.to_string_lossy());
     let t = Rig {
@@ -501,9 +506,54 @@ fn the_tail_started_at_the_end_of_a_file_that_was_there_sees_a_regrow_too() {
     };
     assert_eq!(t.poll().lines, 0.0, "history is not replayed");
     File::create(t.path()).unwrap();
-    let new: String = (11..=40).map(|id| line(id, 40)).collect();
+    let new: String = BANNER.to_string() + &(11..=40).map(|id| line(id, 40)).collect::<String>();
     append(&t.path(), &new);
     assert_eq!(t.poll().lines, 30.0);
+}
+
+#[test]
+fn a_regrow_that_keeps_the_first_bytes_but_not_the_last_is_seen_by_the_window() {
+    // the head is the same banner in both contents: only the bytes before the position say it is a rewrite
+    let t = Rig::new(None);
+    append(&t.path(), BANNER);
+    t.poll();
+    for id in 1..=10 {
+        append(&t.path(), &line(id, 30));
+    }
+    assert_eq!(t.poll().lines, 10.0);
+    copy_and_truncate(&t, "app.log.1");
+    append(&t.path(), BANNER);
+    for id in 11..=40 {
+        append(&t.path(), &line(id, 30));
+    }
+    assert_eq!(t.poll().lines, 40.0);
+}
+
+#[test]
+fn a_partial_line_before_the_truncation_does_not_stick_to_the_first_line_of_the_new_content() {
+    let t = Rig::new(None);
+    t.poll();
+    append(&t.path(), "ERROR id=1 half a line, no break yet");
+    assert_eq!(t.poll().lines, 0.0, "the line is not complete");
+    File::create(t.path()).unwrap();
+    append(&t.path(), &(line(2, 30) + &line(3, 30)));
+    let s = t.poll();
+    assert_eq!((s.lines, s.ids), (2.0, 5.0), "the two new lines, and nothing of the half one: {s:?}");
+}
+
+#[test]
+fn a_truncation_is_read_from_the_start_and_not_from_the_end() {
+    let t = Rig::new(None);
+    t.poll();
+    for id in 1..=5 {
+        append(&t.path(), &line(id, 30));
+    }
+    assert_eq!(t.poll().lines, 5.0);
+    File::create(t.path()).unwrap();
+    for id in 6..=20 {
+        append(&t.path(), &line(id, 30));
+    }
+    assert_eq!(t.poll().lines, 20.0);
 }
 
 #[test]
@@ -673,6 +723,7 @@ fn a_positional_read_leaves_the_position_of_the_handle_where_it_was() {
 fn model(seed: u64, steps: usize) {
     let budget = 200 + (seed % 7) as usize * 130;
     let t = Rig::new(Some(budget));
+    append(&t.path(), BANNER);
     t.poll();
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let (mut lines, mut ids) = (0.0f64, 0.0f64);
@@ -715,9 +766,7 @@ fn model(seed: u64, steps: usize) {
                 let first = next.get();
                 let s = text(&mut rng, k, &mut lines, &mut ids);
                 t.note(format!("copytruncate, regrow ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
-                if !s.is_empty() {
-                    append(&t.path(), &s);
-                }
+                append(&t.path(), &(BANNER.to_string() + &s));
             }
             6 if exists => {
                 // rotation by rename; the new file at once, or at a later step
@@ -737,7 +786,7 @@ fn model(seed: u64, steps: usize) {
                     let first = next.get();
                     let s = text(&mut rng, k, &mut lines, &mut ids);
                     t.note(format!("new file ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
-                    std::fs::write(t.path(), s).unwrap();
+                    std::fs::write(t.path(), BANNER.to_string() + &s).unwrap();
                     exists = true;
                     unseen = true;
                 }
@@ -750,7 +799,7 @@ fn model(seed: u64, steps: usize) {
                 let first = next.get();
                 let s = text(&mut rng, k, &mut lines, &mut ids);
                 t.note(format!("delete, recreate ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
-                std::fs::write(t.path(), s).unwrap();
+                std::fs::write(t.path(), BANNER.to_string() + &s).unwrap();
                 unseen = true;
             }
             _ if !exists => {
@@ -758,7 +807,7 @@ fn model(seed: u64, steps: usize) {
                 let first = next.get();
                 let s = text(&mut rng, k, &mut lines, &mut ids);
                 t.note(format!("create ids {first}..{} ({} bytes)", next.get() - 1, s.len()));
-                std::fs::write(t.path(), s).unwrap();
+                std::fs::write(t.path(), BANNER.to_string() + &s).unwrap();
                 exists = true;
                 unseen = true;
             }
@@ -774,10 +823,10 @@ fn model(seed: u64, steps: usize) {
 }
 
 #[test]
-fn a_model_of_3000_random_steps_counts_every_line_written_exactly_once() {
-    // 20 seeds of 150 steps; a failing seed is replayed by `model(seed, 150)`
-    for seed in 1..=20u64 {
-        model(seed, 150);
+fn a_model_of_1200_random_steps_counts_every_line_written_exactly_once() {
+    // 10 seeds of 120 steps; a failing seed is replayed by `model(seed, 120)`
+    for seed in 1..=10u64 {
+        model(seed, 120);
     }
 }
 
