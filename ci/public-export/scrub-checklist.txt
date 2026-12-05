@@ -507,6 +507,7 @@ T01 agent/src/grpc/client.rs:394
 T01 agent/src/grpc/client/qa23_tests.rs:1
 T01 agent/src/grpc/ingest_notice.rs:1
 T01 agent/src/grpc/ingest_notice_tests.rs:1
+T01 agent/src/grpc/ingest_notice_tests.rs:115
 T01 agent/src/grpc/mod.rs:9
 T01 agent/src/grpc/reconnect.rs:1
 T01 agent/src/grpc/reconnect.rs:7
