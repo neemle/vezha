@@ -127,13 +127,43 @@ async fn the_sign_in_beside_gate_requests_that_wait_for_a_lock_on_the_member_row
         .batch_execute("ROLLBACK")
         .await
         .expect("release the lock");
-    let r = call(
-        &built,
-        Some(Who::Viewer),
-        "GET",
-        "/api/clusters/{cluster_id}/members",
-        None,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "after the lock: {}", r.text());
+    // VEZHA-35 PG2c-5 (PG2c-4 QA T-5): the route works again once the lock is released, WHEN the pools have recovered. A starved host
+    // (1.5 CPUs: a request right after the release met the 3 s hold-off of a directory pool the host had emptied, 1 run of 3) loses
+    // connections to a failed connect and the pool then refuses for its hold-off: the first request after the release may be that
+    // refusal. So the property is asserted as it is true: every answer before the first 200 is a RETRYABLE 503 (never a 500 or a 403),
+    // and a 200 comes within the longest the pools may need: the hold-off of the directory pool (3 s), then its acquire bound (3 s) and
+    // one connect (10 s) is 16 s; twice that is the bound of the wait, a margin over a host that is slow, not a speed claim.
+    const RECOVERS_WITHIN: Duration = Duration::from_secs(32);
+    let released = Instant::now();
+    let mut refusals = Vec::new();
+    loop {
+        let r = call(
+            &built,
+            Some(Who::Viewer),
+            "GET",
+            "/api/clusters/{cluster_id}/members",
+            None,
+        )
+        .await;
+        if r.status == StatusCode::OK {
+            break;
+        }
+        let (status, code, _) = status_code_text(&r);
+        assert!(
+            status == StatusCode::SERVICE_UNAVAILABLE
+                && (code == "0x00090001" || code == "0x00010028"),
+            "after the lock: only a retryable 503 may precede the 200, got {status} {code}: {}",
+            r.text()
+        );
+        refusals.push(format!("{code} after {:?}", released.elapsed()));
+        assert!(
+            released.elapsed() < RECOVERS_WITHIN,
+            "no 200 within {RECOVERS_WITHIN:?} of the release: {refusals:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    eprintln!(
+        "pg2c4 member-row lock | after the release: 200 after {:?}, refusals before it {refusals:?}",
+        released.elapsed()
+    );
 }

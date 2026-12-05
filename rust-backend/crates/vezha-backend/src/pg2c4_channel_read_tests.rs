@@ -158,3 +158,83 @@ fn the_scan_of_the_channel_mappings_is_red_on_the_shapes_it_exists_for() {
     );
     assert!(misrouted(right).is_empty(), "{:?}", misrouted(right));
 }
+
+/// VEZHA-35 PG2c-5 (C-1 of the PG2c-4 QA): the scan above knows the NAMES of the reads (`get`, `list`, `deliveries`); a read route added
+/// later under another name (main's `list_cluster_notification_deliveries` calls `deliveries_of_cluster`, its list `list_with_last_delivery`)
+/// merged silently as `map_err(channel_error)`, the fixed 500 for a cut connection. This scan turns the rule round: only the four WRITES may
+/// be mapped with `channel_error`; the call above any other mapping with it, whatever it is called, is reported.
+const WRITE_CALLS: [&str; 4] = ["create", "update", "delete", "test_send"];
+
+fn mapped_like_a_write_but_not_a_write(source: &str) -> Vec<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut found = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if !line.contains(".map_err(channel_error)") {
+            continue;
+        }
+        // the handler's text above the mapping: from its `fn` line (a struct literal of an argument can be longer than any fixed window)
+        let start = (0..at)
+            .rev()
+            .find(|i| {
+                let l = lines[*i].trim_start();
+                l.starts_with("fn ")
+                    || l.starts_with("async fn ")
+                    || l.starts_with("pub(crate) fn ")
+                    || l.starts_with("pub(crate) async fn ")
+            })
+            .unwrap_or(0);
+        let context = lines[start..at].join("\n");
+        let Some(position) = context.rfind(".channels") else {
+            found.push(format!(
+                "line {}: no call of the channel service above the mapping",
+                at + 1
+            ));
+            continue;
+        };
+        let call: String = context[position + ".channels".len()..]
+            .trim_start()
+            .strip_prefix('.')
+            .unwrap_or("")
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if !WRITE_CALLS.contains(&call.as_str()) {
+            found.push(format!(
+                "line {}: `{call}` is mapped with channel_error but is not one of the writes {WRITE_CALLS:?}",
+                at + 1
+            ));
+        }
+    }
+    found
+}
+
+#[test]
+fn only_the_four_writes_of_the_channel_service_are_mapped_with_the_write_mapping() {
+    let source = include_str!("http/notification_channels.rs");
+    let production = source
+        .split("\n#[cfg(test)]")
+        .next()
+        .expect("the production text");
+    let found = mapped_like_a_write_but_not_a_write(production);
+    assert!(found.is_empty(), "{found:#?}");
+    assert_eq!(
+        production.matches(".map_err(channel_error)").count(),
+        WRITE_CALLS.len(),
+        "the scan sees one mapping per write"
+    );
+}
+
+#[test]
+fn the_scan_by_the_write_names_is_red_on_a_new_read_under_any_name() {
+    let new_read = "let rows = state\n    .channels\n    .deliveries_of_cluster(cluster_id, channel, cursor, limit)\n    .await\n    .map_err(channel_error)?;";
+    let new_list = "let channels = state\n    .channels\n    .list_with_last_delivery(cluster_id)\n    .await\n    .map_err(channel_error)?;";
+    let write = "let view = state\n    .channels\n    .create(CreateChannel {\n        id: 1,\n    })\n    .await\n    .map_err(channel_error)?;";
+    assert_eq!(
+        mapped_like_a_write_but_not_a_write(new_read).len(),
+        1,
+        "{:?}",
+        mapped_like_a_write_but_not_a_write(new_read)
+    );
+    assert_eq!(mapped_like_a_write_but_not_a_write(new_list).len(), 1);
+    assert!(mapped_like_a_write_but_not_a_write(write).is_empty());
+}
