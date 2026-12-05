@@ -1174,8 +1174,16 @@ impl PgPool {
     /// Hands out `slot` to a caller that holds `permit`. Inside a bounded step the id is remembered
     /// (`TICK_CONNECTION`).
     fn hand_out(&self, slot: Slot, permit: OwnedSemaphorePermit) -> PgConn {
-        self.shared.lock().checked_out.insert(slot.id);
-        self.conn_of(slot, permit)
+        let id = slot.id;
+        let _ = TICK_CONNECTION.try_with(|scope| scope.record(id));
+        // (a slot that `pop_idle` took as `Idle::Fresh` is recorded already: the set takes the id once)
+        self.shared.lock().checked_out.insert(id);
+        PgConn {
+            slot: Some(slot),
+            shared: self.shared.clone(),
+            permit: Some(permit),
+            dirty: false,
+        }
     }
 
     /// The most recently used idle connection that may still be used, handed out under `permit`; the
@@ -1185,7 +1193,7 @@ impl PgPool {
     /// answer).
     fn take_idle(&self, permit: OwnedSemaphorePermit) -> Result<PgConn, OwnedSemaphorePermit> {
         match self.pop_idle(None) {
-            Idle::Fresh(slot) => Ok(self.conn_of(slot, permit)),
+            Idle::Fresh(slot) => Ok(self.hand_out(slot, permit)),
             Idle::None | Idle::Stale(_) => Err(permit),
         }
     }
@@ -1218,18 +1226,6 @@ impl PgPool {
         found
     }
 
-    /// The connection a caller gets for a `slot` that is recorded as checked out already.
-    fn conn_of(&self, slot: Slot, permit: OwnedSemaphorePermit) -> PgConn {
-        let id = slot.id;
-        let _ = TICK_CONNECTION.try_with(|scope| scope.record(id));
-        PgConn {
-            slot: Some(slot),
-            shared: self.shared.clone(),
-            permit: Some(permit),
-            dirty: false,
-        }
-    }
-
     /// [`take_idle`](Self::take_idle) for a caller that waits for an answer (`get_as`), VEZHA-35 PG2c-4 (the F-1 of the PG2c-3 QA).
     /// A connection that has been idle for longer than [`VERIFY_IDLE_AFTER`] answers an empty query (at most [`VERIFY_TIMEOUT`], and never
     /// beyond `deadline`, the caller's own) before it is handed out; one used a moment ago is handed out as it is (no round trip on the
@@ -1253,7 +1249,7 @@ impl PgPool {
         loop {
             let slot = match self.pop_idle(Some(after)) {
                 Idle::None => return Err(permit),
-                Idle::Fresh(slot) => return Ok(self.conn_of(slot, permit)),
+                Idle::Fresh(slot) => return Ok(self.hand_out(slot, permit)),
                 Idle::Stale(slot) => slot,
             };
             let remaining = deadline.saturating_duration_since(TokioInstant::now());
@@ -1268,9 +1264,10 @@ impl PgPool {
         }
     }
 
-    /// Asks `slot` an empty query (the ping of a connection pool, as r2d2-postgres asks it: a Parse, Bind, Execute, Sync of the empty statement, one round trip, no SQL) for at most `bound`: the connection back when it answered (and may still be used: a forced reconnect or
-    /// the lifetime can have made it unusable meanwhile), `None` when it did not, in which case it is closed here. A check that got no
-    /// answer at all sweeps the other connections that have been idle for longer than `after` (see [`take_idle_verified`]).
+    /// Asks `slot` an empty query (the ping of a connection pool, as r2d2-postgres asks it: the empty statement, no SQL text) for at
+    /// most `bound`: the connection back when it answered (and may still be used: a forced reconnect or the lifetime can have made it
+    /// unusable meanwhile), `None` when it did not, in which case it is closed here. A check that got no answer at all sweeps the
+    /// other connections that have been idle for longer than `after` (see [`take_idle_verified`]).
     ///
     /// [`take_idle_verified`]: Self::take_idle_verified
     async fn check_idle(&self, slot: Slot, bound: StdDuration, after: StdDuration) -> Option<Slot> {
