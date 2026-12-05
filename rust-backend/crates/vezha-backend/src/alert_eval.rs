@@ -1691,8 +1691,8 @@ async fn resolve_stale_incidents(
 
         // The closing and its event are one transaction: an incident is never closed without the
         // event that says so, and one that could not be closed stays open for the next message.
-        // why it closes, in words that are true (F-7): the series is clear; but when the rule was edited or its alert of
-        // this severity switched off the metric has not necessarily moved
+        // why it closes, in words that are true (F-7): the series is clear; but when the rule was edited or its
+        // alert of this severity switched off the metric has not necessarily moved
         let reason = closing_reason(row, group.is_some());
         if !close_incident(db, incident_id, &reason.event_message()).await {
             continue;

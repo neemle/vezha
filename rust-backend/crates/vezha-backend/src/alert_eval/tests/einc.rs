@@ -1,16 +1,13 @@
 //! VEZHA-208 E-INC: ONE open incident per alert condition, a persisting breach notifies the SAME incident again after
-//! the
-//! cooldown (`last_notified_at`, `repeat_count`, an `AlertRepeated` event) and the incident closes on recovery; an
-//! agent
-//! that has not been seen for its cluster's offline threshold has its own incident (`offline_pass`, a `Connectivity`
-//! incident with the key `agent-offline`), under the same rule.
+//! the cooldown (`last_notified_at`, `repeat_count`, an `AlertRepeated` event) and the incident closes on recovery; an
+//! agent that has not been seen for its cluster's offline threshold has its own incident (`offline_pass`, a
+//! `Connectivity` incident with the key `agent-offline`), under the same rule.
 //!
 //! Before this change a breach that went on opened a NEW incident every cooldown and left the old ones open (506
 //! incidents, 301 open, in 56 minutes from 6 rules: finding 3 of the local-stack run), and a killed agent was offline
-//! for
-//! minutes with no incident (finding 12). Database tier; the time is the database's `NOW()` for the cooldown (a test
-//! backdates the stored times, it never waits) and an ARGUMENT for the offline pass (`now`), so no test depends on how
-//! long it ran. No test asserts on a process-global counter.
+//! for minutes with no incident (finding 12). Database tier; the time is the database's `NOW()` for the cooldown (a
+//! test backdates the stored times, it never waits) and an ARGUMENT for the offline pass (`now`), so no test depends
+//! on how long it ran. No test asserts on a process-global counter.
 //!
 //! A child module of the evaluator tests (shares `world()`, `Feed`, the fixture).
 
@@ -937,8 +934,8 @@ async fn concurrent_offline_passes_open_exactly_one_incident() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_offline_scan_agrees_with_the_one_rule_at_the_edges_of_the_second() {
     // the scan SQL is a prefilter of `is_agent_offline`; around the threshold, with a last-seen that has a fraction
-    // of a
-    // second, the database may leave a row for the next pass but must never return one the rule calls online as offline
+    // of a second, the database may leave a row for the next pass but must never return one the rule calls online as
+    // offline
     let w = world().await;
     let base = datetime::now();
     for fraction_ms in [0_i64, 1, 499, 500, 501, 999] {

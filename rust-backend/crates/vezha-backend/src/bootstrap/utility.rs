@@ -152,8 +152,8 @@ pub(crate) fn one_open_index_warning(open: i64) -> String {
 ///
 /// VEZHA-208 E-INC-2 (F-2) rides the same read, for the same reason (the warning the schema block raises when it
 /// refuses to build the one-open incident index above 10 000 open incidents is a database notice nobody reads): when
-/// `idx_incidents_one_open_per_alert` is absent or INVALID the check logs ONE warning per start that names the owner-run
-/// script (`one_open_index_warning`); the return value is still the trial index's.
+/// `idx_incidents_one_open_per_alert` is absent or INVALID the check logs ONE warning per start that names the
+/// owner-run script (`one_open_index_warning`); the return value is still the trial index's.
 pub(crate) async fn report_missing_trial_index(client: &tokio_postgres::Client) -> bool {
     match client
         .query_one(

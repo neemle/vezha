@@ -5,8 +5,8 @@
 //! Two kinds of test live here. The ATTACKS that hold (a storm of racers, a close that races repeats, a hostile
 //! table of legacy rows) assert the invariant. The CHARACTERISATIONS (named `qa_pin_...`) pin what the code does TODAY
 //! where QA judges that behaviour a finding (see `## VEZHA-208 E-INC QA and TL review` in rust-backend/TESTING.md):
-//! each
-//! says in a comment what it pins and which finding it belongs to, so that a fix has to change the test on purpose.
+//! each says in a comment what it pins and which finding it belongs to, so that a fix has to change the test on
+//! purpose.
 //!
 //! A child module of the evaluator tests (shares `world()`, the fixture and the production functions).
 
@@ -330,9 +330,8 @@ async fn a_migrated_open_incident_is_not_told_again_at_its_first_breach_after_th
     // `last_notified_at` NULL on a survivor that had no duplicate, and the evaluator read the age from `started_at`
     // then. The migration now gives every open keyed incident that never notified a last notice of NOW (idempotently:
     // only rows without a value), so the first breach after the upgrade tells nobody, and the incident is told again
-    // one
-    // cooldown later like any other. The rows here are the previous release's (no key, no last notice), migrated by the
-    // real start-up schema block with the index missing.
+    // one cooldown later like any other. The rows here are the previous release's (no key, no last notice), migrated
+    // by the real start-up schema block with the index missing.
     let w = world().await;
     w.channels().await;
     let mut rules = Vec::new();
@@ -490,12 +489,11 @@ pub(super) async fn more_servers(w: &World, n: usize, seen: Timestamp) -> Vec<uu
 async fn a_stale_presence_column_of_forty_servers_opens_no_incident_and_sends_no_notice() {
     // QA finding F-3 (medium), fixed in E-INC-2 on purpose (was `qa_pin_a_stale_presence_column_opens_an_incident_and_
     // two_notices_for_every_server_at_once`: 40 incidents and 80 notices in ONE pass, then 80 `Resolved`). What the
-    // pass
-    // reads is `servers.last_seen_at`; after a database outage longer than the cluster's threshold (or a stack that
-    // restarted as a whole and whose agents are not back yet) EVERY row is stale for up to one presence refresh (30 s)
-    // and the pass runs every 15 s. Now: a server needs two sightings 30 s apart, and more than max(5, 25 %) of a
-    // cluster at once is a mass flip that is held and told once; the presence lands before the grace and nothing was
-    // ever opened or sent. The injected clock is the whole timeline: no test waits.
+    // pass reads is `servers.last_seen_at`; after a database outage longer than the cluster's threshold (or a stack
+    // that restarted as a whole and whose agents are not back yet) EVERY row is stale for up to one presence refresh
+    // (30 s) and the pass runs every 15 s. Now: a server needs two sightings 30 s apart, and more than max(5, 25 %)
+    // of a cluster at once is a mass flip that is held and told once; the presence lands before the grace and nothing
+    // was ever opened or sent. The injected clock is the whole timeline: no test waits.
     let w = world().await;
     w.channels().await;
     let now = datetime::now();

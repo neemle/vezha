@@ -1,10 +1,11 @@
 //! VEZHA-208 E-INC-2: the follow-ups of the E-INC QA review that need a database. An escalation of a GROUP incident is
 //! announced at once like a rule's (F-1, F-5), the closing words of a metric incident follow the reason (F-7: the rule
-//! was edited, its alert of the severity was switched off), the offline pass's guards are wired to the database (F-3: the
-//! size of the cluster, the facts of the scan, a reminder during the warm-up, a failed scan). The tests of the escalation,
-//! the migration, the hysteresis and the closing words of an OFFLINE incident are with the tests they replace
-//! (`einc.rs`, `qa_einc.rs`, the adapter's `incident_one_open_schema.rs`). Database tier. A child module of the evaluator
-//! tests; no test waits: the clock of the offline pass is an argument and the cooldowns are moved back with an `UPDATE`.
+//! was edited, its alert of the severity was switched off), the offline pass's guards are wired to the database (F-3:
+//! the size of the cluster, the facts of the scan, a reminder during the warm-up, a failed scan). The tests of the
+//! escalation, the migration, the hysteresis and the closing words of an OFFLINE incident are with the tests they
+//! replace (`einc.rs`, `qa_einc.rs`, the adapter's `incident_one_open_schema.rs`). Database tier. A child module of the
+//! evaluator tests; no test waits: the clock of the offline pass is an argument and the cooldowns are moved back with
+//! an `UPDATE`.
 
 use super::qa_einc::{backdate, cluster_of, events_of, fire, open_count, subjects};
 use super::*;
@@ -89,9 +90,9 @@ async fn a_group_whose_worst_breach_becomes_critical_is_announced_at_once_and_un
 // The words of a metric incident that closes (F-7)
 // ---------------------------------------------------------------------------
 
-/// A rule with a Warning incident open on the fixture's server, aged past its window, and the rule edited by `edit`; the
-/// message that resolves it finds the series clear. Returns the message of the `AutoResolved` event and the body of the
-/// `Resolved` notice.
+/// A rule with a Warning incident open on the fixture's server, aged past its window, and the rule edited by `edit`;
+/// the message that resolves it finds the series clear. Returns the message of the `AutoResolved` event and the body
+/// of the `Resolved` notice.
 async fn resolved_after(edit: &str) -> (String, String) {
     let w = world().await;
     w.channels().await;
@@ -171,8 +172,9 @@ async fn a_metric_incident_whose_alert_was_switched_off_says_so() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_mass_flip_limit_follows_the_size_of_the_cluster_the_database_reports() {
-    // ten of forty are the limit (max(5, 25 %)): they open; six of six are more than the floor of five: held. A scan that
-    // reported the wrong cluster size (one, or forty for the small cluster) would hold the first or open the second.
+    // ten of forty are the limit (max(5, 25 %)): they open; six of six are more than the floor of five: held. A scan
+    // that reported the wrong cluster size (one, or forty for the small cluster) would hold the first or open the
+    // second.
     let now = datetime::now();
     let big = world().await;
     big.channels().await;

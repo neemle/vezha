@@ -1846,8 +1846,7 @@ async fn two_rules_of_one_server_both_open_an_incident_and_each_keeps_its_own_co
     );
 
     // 301 s later: outside both windows, each rule notifies its own incident again (VEZHA-208 E-INC: the breach that
-    // goes
-    // on is no new incident; before it, this was 4 incidents)
+    // goes on is no new incident; before it, this was 4 incidents)
     w.biz
         .execute(
             "UPDATE incidents SET started_at = NOW() - interval '301 seconds', last_notified_at = NOW() - interval '301 seconds'",
@@ -2173,10 +2172,9 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
 async fn an_incident_stored_before_the_dimension_was_recorded_is_the_default_dimension_of_its_rule()
 {
     // VEZHA-110 upgrade path, as VEZHA-208 E-INC reads it: an open incident from before the dimension was recorded
-    // has no
-    // `dim_hash`; the migration keys it as the `default` dimension of its rule (`legacy_alert_key`), so it holds that
-    // key and only that key: the other dimensions of its rule open their own incidents (before E-INC it held every
-    // dimension of its rule through the cooldown guard, which is gone), and other rules are as free as ever.
+    // has no `dim_hash`; the migration keys it as the `default` dimension of its rule (`legacy_alert_key`), so it
+    // holds that key and only that key: the other dimensions of its rule open their own incidents (before E-INC it
+    // held every dimension of its rule through the cooldown guard, which is gone), and other rules are as free as ever.
     let w = world().await;
     let web = w.id("server_id");
     let cluster = w.id("cluster_id");
@@ -2776,7 +2774,8 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
     let other_type = insert(web, "Maintenance", 3600, None).await;
     // VEZHA-113: a raw cooldown of 30 s is a 60 s window for resolving as it is for firing
     // (E-INC-2, F-7: the incidents of `quick` carry ITS threshold, 1, as a real one does; with the 80 of the helper the
-    // rule would look edited since they opened and the closing words would differ, which is not what this test is about)
+    // rule would look edited since they opened and the closing words would differ, which is not what this test is
+    // about)
     let quick_metadata =
         metadata(quick.id, "load.1m").replace(r#""threshold":80"#, r#""threshold":1"#);
     let short_cooldown = insert(web, "MetricAlert", 40, Some(quick_metadata.clone())).await;

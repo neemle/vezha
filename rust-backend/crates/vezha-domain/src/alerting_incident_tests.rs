@@ -359,8 +359,8 @@ fn the_label_of_a_repeat_says_whether_it_announces_an_escalation() {
 
 #[test]
 fn a_dimension_too_long_to_index_leaves_the_incident_without_a_key() {
-    // the bound is spelled out here (the SQL of the migration says 64 too): a test that built its edge from the constant
-    // would follow the constant wherever it was moved
+    // the bound is spelled out here (the SQL of the migration says 64 too): a test that built its edge from the
+    // constant would follow the constant wherever it was moved
     assert_eq!(MAX_DIM_HASH_CHARS, 64);
     let long = "d".repeat(65);
     let edge = "d".repeat(64);

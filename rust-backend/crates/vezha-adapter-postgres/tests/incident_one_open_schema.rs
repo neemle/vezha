@@ -230,8 +230,7 @@ fn set(rows: &mut [Row], n: u32, severity: &'static str, acked_ago: Option<i64>)
 
 /// The table of incidents a deployment can hold: the duplicates the old evaluator made (one per cooldown for as long as
 /// a breach lasted), rows it could not make a key of, other types, closed rows, rows with no server, legacy rows with
-/// no
-/// `started_at`, ties.
+/// no `started_at`, ties.
 fn dataset() -> Vec<Row> {
     let m = Some;
     let mut rows = vec![
@@ -388,8 +387,7 @@ fn dataset() -> Vec<Row> {
     set(&mut rows, 7, "Warning", Some(100));
     set(&mut rows, 8, "Warning", Some(40));
     // group (server 1, R2, default) = rows 5, 6: the survivor is already Critical and unacknowledged, the Warning
-    // that is
-    // acknowledged does not acknowledge it
+    // that is acknowledged does not acknowledge it
     set(&mut rows, 5, "Critical", None);
     set(&mut rows, 6, "Warning", Some(60));
     // group (server 5, R1, dddd) = rows 28, 29: the survivor is Critical and keeps its own acknowledgement
@@ -486,8 +484,7 @@ async fn columns_of_incidents(conn: &mut AsyncPgConnection) -> String {
 }
 
 /// The part of the data of the OLD shape: per incident its open flag, its type, its metadata, its times. (Not the
-/// severity,
-/// the title and the acknowledgement of a SURVIVOR: it carries those of its group, `carried`.)
+/// severity, the title and the acknowledgement of a SURVIVOR: it carries those of its group, `carried`.)
 async fn old_data(conn: &mut AsyncPgConnection) -> String {
     text(
         conn,
@@ -523,8 +520,7 @@ async fn events_count(conn: &mut AsyncPgConnection) -> String {
 }
 
 /// What the migration decided, per incident of the dataset, in a form that two databases with the same data compare
-/// equal
-/// (the times are read as seconds relative to the row's own start).
+/// equal (the times are read as seconds relative to the row's own start).
 async fn outcome(conn: &mut AsyncPgConnection) -> String {
     text(
         conn,
@@ -544,8 +540,7 @@ fn old_rows(sql_rows: &[Row]) -> Vec<&Row> {
 }
 
 /// The oracle: what the migration must do to the dataset. Returns, per row number, the expected key, whether it stays
-/// open
-/// and, for a survivor, the numbers of the rows it superseded.
+/// open and, for a survivor, the numbers of the rows it superseded.
 struct Expected {
     key: Option<String>,
     open: bool,
@@ -813,8 +808,7 @@ async fn the_owner_run_script_ends_where_the_start_up_script_does() {
     // A: the start-up script
     exec(&mut a, baseline_schema_sql()).await;
     // B: the owner-run script, a statement at a time (each is its own transaction: CONCURRENTLY needs that), and then
-    // the
-    // start-up script of the release, which must find the index and build nothing
+    // the start-up script of the release, which must find the index and build nothing
     for statement in statements(UP_SCRIPT) {
         exec(&mut b, &statement).await;
     }
@@ -1006,8 +1000,7 @@ async fn the_previous_release_keeps_writing_the_table_after_the_migration() {
 }
 
 /// A database in the shape BEFORE E-INC with `total` MetricAlert incidents of the previous release, the first `open`
-/// of them
-/// open (ten keys: ten servers, the dimension following the server), the rest closed.
+/// of them open (ten keys: ten servers, the dimension following the server), the rest closed.
 async fn database_with_incidents(open: u32, total: u32) -> (AsyncPgConnection, String, String) {
     let (url, name, admin_url) = empty_database().await;
     let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
@@ -1048,8 +1041,7 @@ async fn the_start_up_builds_the_index_itself_up_to_ten_thousand_open_incidents_
     // F-2 of the E-INC QA review: the plain start-up form holds `incidents` in proportion to the OPEN incidents (0.7 ms
     // each), so above 10 000 of them it does nothing but warn (and name the owner-run script) and the service starts
     // without the index. The edges: exactly 10 000 open is built inline, 10 001 is refused; CLOSED incidents do not
-    // count
-    // (10 001 rows of which one is closed are 10 000 open).
+    // count (10 001 rows of which one is closed are 10 000 open).
     let _ = NEEDS_DATABASE;
     for (open, total, inline) in [
         (10_000, 10_000, true),
@@ -1112,8 +1104,7 @@ async fn one_incident_with_a_dimension_too_long_to_index_no_longer_stops_the_ind
     // F-8 of the E-INC QA review: an open incident whose `dim_hash` is an incompressible 2.7 kB failed the unique index
     // (54000), the block's handler turned it into a WARNING and rolled the WHOLE block back at every start for the life
     // of the table. Now it is not keyed (like a row with damaged metadata): the index builds, and the row stays open
-    // and
-    // keyless for the resolve path to close.
+    // and keyless for the resolve path to close.
     let _ = NEEDS_DATABASE;
     let (mut conn, name, admin_url) = database_with_incidents(20, 20).await;
     exec(
