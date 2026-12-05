@@ -221,6 +221,100 @@ async fn flapping_containers_do_not_take_the_stats_of_the_stable_ones() {
     }
 }
 
+/// The probe takes a container out of its place and puts it first: it must not stay in its place too. Cycle 1
+/// strikes `h0000`; cycles 2 to 4 are slow (600 ms a call: 40 calls a cycle, the 100 healthy ones fill the budget,
+/// the struck one is not reached); cycle 5 is fast (everything fits) and `h0000` is due its probe, which must be
+/// its ONE call of the cycle.
+#[tokio::test(start_paused = true)]
+async fn the_probe_is_the_one_call_of_its_cycle_even_when_the_budget_has_room_for_more() {
+    let mut list = running_ids("h", 1);
+    list.extend(running_ids("c", 100));
+    let engine = Scripted::new(list, 20, |id, _, phase| match (id, phase) {
+        ("h0000", _) => Reply::Hang,
+        (_, 0) => Reply::After(600, one_shot(0, 0, 64)),
+        _ => Reply::After(50, one_shot(0, 0, 64)),
+    });
+    let mut sweep = standard();
+    run(&mut sweep, &engine).await;
+    engine.taken();
+    for _ in 2..=4 {
+        run(&mut sweep, &engine).await;
+        assert_eq!(
+            count_of(&engine.taken(), "h0000"),
+            0,
+            "behind the healthy ones"
+        );
+    }
+    engine.set_phase(1);
+    run(&mut sweep, &engine).await;
+    let calls = engine.taken();
+    assert_eq!(calls[0], "h0000", "the probe goes first");
+    assert_eq!(
+        count_of(&calls, "h0000"),
+        1,
+        "and is the only call of its cycle"
+    );
+    let mut sorted = calls.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        calls.len(),
+        "no container is called twice in a cycle"
+    );
+}
+
+/// On a host with more containers than the strict round robin can reach in four cycles (800 healthy ones, about
+/// 150 calls a cycle: five and a half cycles) a struck container is still probed every four or five cycles:
+/// the probe is for STRUCK containers, and the healthy ones that were tried four cycles ago do not take its turn.
+#[tokio::test(start_paused = true)]
+async fn on_a_host_with_a_long_round_robin_a_struck_container_is_still_probed_every_few_cycles() {
+    let mut list = running_ids("h", 1);
+    list.extend(running_ids("c", 800));
+    let engine = Scripted::new(list, 20, |id, _, _| match id {
+        "h0000" => Reply::Hang,
+        _ => answer(),
+    });
+    let mut sweep = standard();
+    let mut called_at = Vec::new();
+    for cycle in 1..=40usize {
+        run(&mut sweep, &engine).await;
+        if count_of(&engine.taken(), "h0000") > 0 {
+            called_at.push(cycle);
+        }
+    }
+    println!("h0000 called in cycles {called_at:?}");
+    let gaps: Vec<usize> = called_at.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(called_at.len() >= 8, "called in cycles {called_at:?}");
+    assert!(gaps.iter().all(|g| (4..=5).contains(g)), "gaps {gaps:?}");
+}
+
+/// An engine that answered with two samples and then answers one-shot (it was replaced, or it is another engine
+/// behind the same socket) gets the single limit of a call back: a call of 3 s is answered while the last answer
+/// had two samples (the limit is 4 s) and is given up at 2 s once the last answer was a one-shot one.
+#[tokio::test(start_paused = true)]
+async fn the_doubled_limit_of_a_two_sample_engine_ends_when_its_answers_are_one_shot_again() {
+    let list = vec![listed("a0000", "running"), listed("slow0", "running")];
+    let engine = Scripted::new(list, 20, |id, _, phase| match (id, phase) {
+        ("slow0", 1) => Reply::After(3000, one_shot(0, 0, 64)),
+        (_, 0) => two_sample_answer(),
+        _ => answer(),
+    });
+    let mut sweep = standard();
+    run(&mut sweep, &engine).await; // phase 0: two samples seen
+    engine.set_phase(1);
+    let second = run(&mut sweep, &engine).await; // limit 4 s: the 3 s call is answered
+    assert_eq!(second.report.timed_out, 0);
+    assert_eq!(second.report.fresh, 2);
+    let third = run(&mut sweep, &engine).await; // the last answers were one-shot: limit 2 s
+    assert_eq!(
+        third.report.timed_out, 1,
+        "the 3 s call is given up again: {:?}",
+        third.report
+    );
+    assert_eq!(third.report.fresh, 1);
+}
+
 // ---- a transient burst of timeouts on a host that a cycle cannot serve whole ---------------------------
 
 /// 200 containers (a cycle holds about 150 calls: the sweep is a round robin of about two cycles); for
@@ -558,6 +652,33 @@ async fn the_live_set_is_the_state_word_in_lower_case_and_nothing_else_costs_a_c
     );
     assert_eq!(published.report.fresh, 4);
     assert_eq!(published.docker_groups().len(), 4);
+}
+
+/// An answer with only ONE of the two objects of a stats answer is stats (the test is "or"): a stopped
+/// container answers `memory_stats: {}` and a Windows container has no `system_cpu_usage`; an answer with
+/// neither (a bare message, objects of the wrong type) is not, and is a failed call.
+#[tokio::test(start_paused = true)]
+async fn an_answer_with_only_one_of_the_two_stats_objects_is_stats_and_one_with_none_is_not() {
+    let mib = 1024 * 1024;
+    let cases = [
+        (
+            json!({"memory_stats": {"usage": 5 * mib, "limit": 64 * mib}}),
+            1,
+            5.0,
+        ),
+        (json!({"cpu_stats": {}}), 1, 0.0),
+        (json!({"cpu_stats": "x", "memory_stats": []}), 0, 0.0),
+        (json!({"read": "2026-12-05T00:00:00Z"}), 0, 0.0),
+    ];
+    for (body, fresh, memory) in cases {
+        let reply = body.clone();
+        let list = vec![listed("a0000", "running")];
+        let engine = Scripted::new(list, 20, move |_, _, _| Reply::After(10, reply.clone()));
+        let published = run(&mut standard(), &engine).await;
+        assert_eq!(published.report.fresh, fresh, "{body}");
+        assert_eq!(published.report.failed, 1 - fresh, "{body}");
+        assert_eq!(published.infos[0].memory_mib, memory, "{body}");
+    }
 }
 
 /// A container that leaves the live set (it exited) is forgotten, strikes included: when it is live again
