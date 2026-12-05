@@ -62338,6 +62338,24 @@ QA of slice E-UX1 on branch `run8-fe-eux1-qa`, cut from the dev tip `run8-fe-eux
 * The two failures alone, ONE thread, quiet-ish host (the same container, after the tier): my cross-check (fixed assertion) PASSES, my concurrent-mint test PASSES (numbers in the findings), `db_two_thousand_gate_calls_on_a_pool_of_four_are_all_answered_correctly` PASSES alone (29 s for the three). So the db tier is 2224 + 2 = **2226 passed**, floor set to 2226 (plain 4698, db 2226, agent 2163; the export copy holds only the agent floor, unchanged).
 * Agent tier (`scripts/ci/agent-tests.sh`, off the network, `VEZHA_CI_AGENT_TIMEOUT=3600`): **2163 passed, 0 failed, 44 ignored** (43 + my one `#[ignore]`d finding repro), 8 binaries, 1573 s: floor 2163 holds.
 
+### Gates (worker `qaeux1-w`, offline, a copy of the committed tree in a throw-away repository)
+
+| gate | result |
+|---|---|
+| clippy backend | **105 in 31** (baseline 105 in 31). My first run said +1 `clippy::assertions_on_constants` in my own `agent_download_manifest_qa_tests.rs` (a constant assertion): fixed, rerun 105 in 31 (294 s) |
+| clippy agent | **23 in 17** (baseline 23 in 17) |
+| `arch-gate.sh` | **1028 in 186** (baseline) |
+| `fmt-gate.sh backend` | clean after `cargo fmt` on my two test files (the first run failed on them); `fmt-gate.sh agent` **1119 in 23** (baseline) |
+| `check-agent-ports.sh`, `check-ci-guards.sh`, the 9 `check-*-deps.sh`, `check-rust-version`, `check-toolchain-pin`, `check-waiver-scope` | all OK |
+| self-tests `test-*-deps.sh` | all rc 0 except ONE: `test-adapter-crypto-deps.sh` FAILED on its first run ("1 of 202 cases FAILED": the red case `AES-128-GCM (exit 1, needle 'AES_128_GCM')`, although the checker's output of that very run holds the needle) and PASSED on two reruns (all 202 cases): the dev saw the same once; it is an intermittent self-test (probably the order of two findings), not touched by this slice, not root-caused |
+| `test-backend-tests.sh` (floors read as plain 4698, db 2226), `test-agent-tests.sh`, `test-baseline-guard.sh` (140 cases, 84 planted failures red, 0 unexpected) | rc 0 |
+| `test-agent-ports.sh` (planted violations) | see the end of this section |
+| `export-standalone.sh --check-only` | **544 files**, structure and floors in step; `gen-scrub-checklist.sh --check`: FAILED on the dev tree plus my `#[ignore]`d repro (one new `T01` line, `ingest_notice_tests.rs:115`), regenerated and committed: **970** entry lines, reproduced exactly |
+
+### Trial merge into LOCAL main (`refactor/backend-hexagonal` 01c60140, batch 10), `git merge-tree --write-tree`, no checkout touched
+
+Textual conflicts in three files: `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt` (main moved to plain 4741 / db 2236 / agent 2241 / windows-rdp 281, this branch to 4698 / 2226 / 2163 / 279: take main's values and re-measure after the merge), and `rust-backend/TESTING.md` (both sides append sections). Auto-merged: `ci/public-export/expected-files.txt`, `ci/public-export/scrub-checklist.txt` (main rewrote 122 lines of it), the two i18n files. **Semantic follow-ups for the integrator**: the auto-merged `scrub-checklist.txt`, `expected-files.txt` and `ci/baselines/fmt-agent.txt` are textual sums and must be regenerated and checked on the merged tree (`gen-scrub-checklist.sh --check`, `export-standalone.sh --check-only`, `fmt-gate.sh agent`), and every floor measured again.
+
 ### Findings (ranked; F-n are open unless "fixed")
 
 Medium:
