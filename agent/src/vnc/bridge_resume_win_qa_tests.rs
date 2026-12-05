@@ -350,3 +350,31 @@ async fn qa_the_loop_that_came_back_keeps_the_keep_frame_rhythm() {
     mgr.stop_session("s").await;
     assert!(gap < 8_000, "the longest gap between two frames was {gap} ms");
 }
+
+/// QA finding F-QA-3 (low): every capture loop that ends leaves ONE kernel handle behind. The 200-cycle
+/// test above measures +1.05 handles per restart (GDI objects, threads and memory are returned); this
+/// isolates the source: `DesktopFollower` (win_desktop.rs) keeps the handle of the input desktop it
+/// attached its thread to (`OpenInputDesktop`), has no `Drop`, and `FrameGrabber::cleanup` releases the
+/// DCs and the bitmap but not the follower. `CloseDesktop` of the desktop the thread is still attached
+/// to fails (busy), so a fix has to `SetThreadDesktop` back to another handle first: not a one-liner.
+#[test]
+#[ignore = "QA finding F-QA-3: native Windows, needs an interactive desktop; red until the follower closes its desktop"]
+fn qa_a_dropped_desktop_follower_leaks_its_desktop_handle() {
+    use super::win_desktop::DesktopFollower;
+    let before = usage();
+    for _ in 0..50 {
+        let mut f = DesktopFollower::new();
+        f.follow();
+        drop(f);
+    }
+    let after = usage();
+    println!(
+        "QAEVIEW2 follower before={before:?} after={after:?} handles_per_drop={:.2}",
+        (after.handles as f64 - before.handles as f64) / 50.0
+    );
+    assert!(
+        after.handles <= before.handles + 2,
+        "50 dropped followers left {} handles behind",
+        after.handles - before.handles
+    );
+}
