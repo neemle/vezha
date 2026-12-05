@@ -257,15 +257,16 @@ async fn a_few_hung_containers_do_not_take_the_stats_of_the_others() {
     }
 }
 
-/// FINDING F1 (low to medium): a container that has never answered sorts before every container that has
-/// (`fetch_order`: `(sampled, attempted)` with `sampled = 0`), so containers that hang for good are tried
-/// first in every cycle, ordered by their last try. Each holds a slot for the 2 s limit; with 6 slots and a 4 s
-/// budget a cycle fits 12 of them and nothing else: with 12 or more hung containers the healthy ones are not
-/// called at all, and after the 5 carried cycles go out with zeros. This test is the repro; it prints the
-/// table of how many of 30 healthy containers have stats after 12 cycles. Run:
-/// `cargo test --bin vezha-agent qa_starvation_table -- --ignored --nocapture`.
+/// FINDING F1 (low to medium; fixed in VEZHA-208 E-CONT-2): a container that had never answered sorted before
+/// every container that had (`fetch_order`: `(sampled, attempted)` with `sampled = 0`), so containers that hung
+/// for good were tried first in every cycle. Each held a slot for the 2 s limit; with 6 slots and a 4 s budget a
+/// cycle fits 12 of them and nothing else: with 12 or more hung containers the healthy ones were not called at
+/// all, and after the 5 carried cycles went out with zeros. The table of how many of 30 healthy containers have
+/// stats after 12 cycles was 30 of 30 for 0 to 11 hung containers and 0 of 30 for 12, 13, 14, 20 and 40, with
+/// the hung ones first or last in the list; now every row is 30 | 30 (the strike in the sort key). It is
+/// printed with `cargo test --bin vezha-agent qa_starvation_table -- --ignored --nocapture`.
 #[tokio::test(start_paused = true)]
-#[ignore = "F1: prints the starvation table (hung containers vs healthy ones with stats)"]
+#[ignore = "prints the starvation table (hung containers vs healthy ones with stats)"]
 async fn qa_starvation_table() {
     println!("hung  healthy_with_stats_of_30 (hung first in the list | hung last)");
     for hung in [0, 4, 8, 10, 11, 12, 13, 14, 20, 40] {
@@ -275,12 +276,21 @@ async fn qa_starvation_table() {
     }
 }
 
-/// The same, as the assertion the finding says should hold: 14 hung containers must not take the stats of 30
-/// healthy ones for good.
+/// The assertion the finding says should hold: 14 hung containers must not take the stats of 30 healthy ones
+/// for good (the ignore of E-CONT is gone: the strike in the sort key makes it pass), and neither may 12, 13,
+/// 20 or 40, with the hung ones first or last in the list.
 #[tokio::test(start_paused = true)]
-#[ignore = "F1: fails today (0 of 30 healthy containers have stats)"]
 async fn many_hung_containers_do_not_starve_the_healthy_ones() {
     assert_eq!(healthy_with_stats(14, 30, 12, true).await, 30);
+    for hung in [12, 13, 14, 20, 40] {
+        for hung_first in [true, false] {
+            let served = healthy_with_stats(hung, 30, 12, hung_first).await;
+            assert_eq!(
+                served, 30,
+                "{hung} hung containers, first in the list: {hung_first}"
+            );
+        }
+    }
 }
 
 /// A hung container is retried every cycle (pinned: a backoff would change this and the dev's test of the
@@ -645,12 +655,15 @@ async fn the_metrics_of_a_group_are_the_numbers_of_its_container() {
 }
 
 /// Which containers are a group. The old collector listed what `/containers/json` lists WITHOUT `all`
-/// (running, paused and restarting ones, as `docker ps` does) and made a group of each whose stats answered;
-/// the sweep makes a group of the containers whose state is `running` and that have stats. A paused or a
-/// restarting container is therefore no longer a group (F4, low: pinned here as the behaviour of the
-/// branch; the container list still shows them, with zeros).
+/// (running, paused and restarting ones, as `docker ps` does) and made a group of each whose stats answered.
+/// The sweep of E-CONT made a group of the containers whose state is `running` only (QA finding F4: a paused or
+/// a restarting container was no longer a group). VEZHA-208 E-CONT-2 gives them back: the containers with a
+/// call are the LIVE ones (running, paused, restarting), a group is a live container with stats, and exited,
+/// created, removing and dead containers cost no call and are no group. The container list shows all of them.
+/// (Test changed under rule 701.1 on the orchestrator's decision: it pinned the behaviour F4 reports as the
+/// defect; the assertion follows the intended behaviour, the old one was `["r1"]`.)
 #[tokio::test(start_paused = true)]
-async fn only_running_containers_with_stats_are_groups_paused_and_restarting_ones_are_not() {
+async fn the_live_containers_with_stats_are_groups_and_stopped_ones_are_not() {
     let mut list = vec![];
     for (id, state) in [
         ("r1", "running"),
@@ -659,21 +672,39 @@ async fn only_running_containers_with_stats_are_groups_paused_and_restarting_one
         ("e1", "exited"),
         ("c1", "created"),
         ("d1", "dead"),
+        ("g1", "removing"),
     ] {
         list.push(named(id, state, json!([format!("/{id}")]), json!({})));
     }
     let engine = Engine6::with(list);
     let published = cycle(&mut standard(), &engine).await;
-    let ids: Vec<String> = published
+    let mut ids: Vec<String> = published
         .docker_groups()
         .iter()
         .map(|g| g.group_id.clone())
         .collect();
-    assert_eq!(ids, ["r1"]);
+    ids.sort();
+    assert_eq!(ids, ["p1", "r1", "s1"]);
     assert_eq!(
         published.infos.len(),
-        6,
-        "all six are in the container list"
+        7,
+        "all seven are in the container list"
+    );
+    for stopped in ["e1", "c1", "d1", "g1"] {
+        assert_eq!(engine.tries(stopped), 0, "{stopped} costs no stats call");
+    }
+    for live in ["r1", "p1", "s1"] {
+        assert_eq!(engine.tries(live), 1, "{live} is called once");
+    }
+    assert_eq!(
+        info(&published, "p1").memory_mib,
+        64.0,
+        "a paused container has its stats"
+    );
+    assert_eq!(
+        (published.report.fresh, published.report.missing),
+        (3, 0),
+        "the report counts live containers"
     );
 }
 

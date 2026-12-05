@@ -267,6 +267,9 @@ agent/src/ports/registry_tests.rs
 agent/src/ports/scheduler.rs
 agent/src/ports/scheduler_tests.rs
 agent/src/process/container_sweep.rs
+agent/src/process/container_sweep_qa2_pipe_tests.rs
+agent/src/process/container_sweep_qa2_socket_tests.rs
+agent/src/process/container_sweep_qa2_tests.rs
 agent/src/process/container_sweep_qa_pipe_tests.rs
 agent/src/process/container_sweep_qa_socket_tests.rs
 agent/src/process/container_sweep_qa_tests.rs

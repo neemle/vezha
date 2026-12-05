@@ -357,18 +357,23 @@ async fn a_container_that_never_answers_is_tried_again_each_cycle_and_blocks_nob
     assert_eq!(tries, 4, "tried in each of the four cycles");
 }
 
+/// (Changed under rule 701.1 in VEZHA-208 E-CONT-2, approved by the orchestrator: the third stopped container
+/// of this test was a PAUSED one, `p01`, which the E-CONT sweep gave no call; QA finding F4 says a paused
+/// container is live again, so it has a call and its stats, tested in
+/// `paused_and_restarting_containers_get_stats_and_exited_ones_do_not`. The test keeps its point, the
+/// containers that are stopped, with a dead one, `x03`, in its place.)
 #[tokio::test(start_paused = true)]
 async fn the_ids_of_the_list_that_are_not_running_cost_no_call_and_keep_their_identity() {
     let mut containers = running(3);
     containers.push(listed("x01", "exited"));
     containers.push(listed("x02", "created"));
-    containers.push(listed("p01", "paused"));
+    containers.push(listed("x03", "dead"));
     let fake = Fake::with(containers);
     let published = cycle(&mut standard(), &fake).await;
 
     assert_eq!(published.infos.len(), 6);
     let calls = fake.called();
-    for id in ["x01", "x02", "p01"] {
+    for id in ["x01", "x02", "x03"] {
         assert!(!calls.contains(&id.to_string()), "no stats call for {id}");
     }
     let exited = by_id(&published, "x01");
@@ -779,4 +784,232 @@ async fn the_docker_groups_are_the_running_containers_that_have_stats() {
     );
     assert_eq!(group.metrics[1].value, 64.0);
     assert!(!group.is_watched);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// VEZHA-208 E-CONT-2: the strike in the order of the calls (QA finding F1), live containers (QA finding F4)
+// ---------------------------------------------------------------------------------------------------------
+
+/// The ids called in the cycle just run (the record of calls is cleared before it).
+async fn called_in(sweep: &mut Sweep, fake: &Fake) -> Vec<String> {
+    fake.forget_calls();
+    cycle(sweep, fake).await;
+    fake.called()
+}
+
+/// A container whose call hit its limit goes behind all the others in the next cycle (the strike), and is still
+/// called in it. Width 6: all five start at once, in the order of the list.
+#[tokio::test(start_paused = true)]
+async fn a_container_that_hit_its_limit_goes_after_the_others_in_the_next_cycle() {
+    let fake = Fake::with(running(5));
+    fake.answer("c00", Answer::Hang);
+    let mut sweep = standard();
+    assert_eq!(
+        called_in(&mut sweep, &fake).await,
+        ["c00", "c01", "c02", "c03", "c04"]
+    );
+    assert_eq!(
+        called_in(&mut sweep, &fake).await,
+        ["c01", "c02", "c03", "c04", "c00"],
+        "the one that timed out last is called last"
+    );
+}
+
+/// An error answer is a strike too (a container the engine cannot give stats for is no better than a hung one).
+#[tokio::test(start_paused = true)]
+async fn a_container_the_engine_answers_with_an_error_goes_after_the_others() {
+    let fake = Fake::with(running(4));
+    fake.answer("c00", Answer::Error);
+    let mut sweep = standard();
+    called_in(&mut sweep, &fake).await;
+    assert_eq!(
+        called_in(&mut sweep, &fake).await,
+        ["c01", "c02", "c03", "c00"]
+    );
+}
+
+/// A call the END OF THE BUDGET cut is no strike: the container did nothing wrong, it only came too late.
+/// One slot, 1.5 s budget, 1 s a call: cycle 1 answers c00 and cuts c01 at 1.5 s (c02 is never started); cycle
+/// 2 starts with c02 (never tried) and then c01 (tried, cut, not answered) before c00 (answered). With a strike
+/// for c01 it would be called after c00, and never reached again while c00 and c02 use the budget.
+#[tokio::test(start_paused = true)]
+async fn a_call_cut_by_the_budget_is_no_strike() {
+    let fake = Fake::with(running(3));
+    fake.answer_all(Answer::After(
+        Duration::from_millis(1000),
+        one_shot(0, 0, 64),
+    ));
+    let mut sweep = Sweep::new(config(1500, 1, 2000));
+    assert_eq!(called_in(&mut sweep, &fake).await, ["c00", "c01"]);
+    assert_eq!(called_in(&mut sweep, &fake).await, ["c02", "c01"]);
+}
+
+/// An answer clears the strikes: a container that recovered is in the order of the others again.
+#[tokio::test(start_paused = true)]
+async fn an_answer_clears_the_strikes() {
+    let fake = Fake::with(running(3));
+    fake.answer("c00", Answer::Hang);
+    let mut sweep = standard();
+    called_in(&mut sweep, &fake).await;
+    called_in(&mut sweep, &fake).await;
+    fake.answer(
+        "c00",
+        Answer::After(Duration::from_millis(100), one_shot(0, 0, 64)),
+    );
+    let third = called_in(&mut sweep, &fake).await;
+    assert_eq!(
+        third,
+        ["c01", "c02", "c00"],
+        "still last in the cycle it recovers in"
+    );
+    // c00, c01 and c02 all answered in cycle 3: no strike, the order of the list again
+    assert_eq!(called_in(&mut sweep, &fake).await, ["c00", "c01", "c02"]);
+}
+
+/// The way back, with the budget used up by the healthy ones: four containers of 300 ms a call and one slot do
+/// not fit a 1 s budget (the fourth is cut), so c00, which hung once, is behind them in every cycle and is not
+/// reached. After `PROBE_GAP` (4) cycles without a call it is called FIRST (a probe); here it has recovered and
+/// answers, and its strike is gone.
+///
+/// Timeline of cycle 1: c00 first (never tried), given up at its 300 ms limit (strike); c01 0.3-0.6, c02
+/// 0.6-0.9, c03 starts at 0.9 and is cut at 1.0; c04 is never started. Cycles 2 to 4 are the healthy ones (the
+/// budget goes to them; c00 is behind and the queue ends before it); in cycle 5 c00 has waited 4 cycles since
+/// cycle 1.
+#[tokio::test(start_paused = true)]
+async fn a_container_with_a_strike_is_called_first_after_four_cycles_and_comes_back() {
+    let fake = Fake::with(running(5));
+    fake.answer("c00", Answer::Hang);
+    fake.answer_all(Answer::After(
+        Duration::from_millis(300),
+        one_shot(0, 0, 64),
+    ));
+    let mut sweep = Sweep::new(config(1000, 1, 300));
+    assert_eq!(called_in(&mut sweep, &fake).await[0], "c00");
+    for cycle_no in 2..=4 {
+        let called = called_in(&mut sweep, &fake).await;
+        assert!(
+            !called.contains(&"c00".to_string()),
+            "cycle {cycle_no}: the struck container is behind the healthy ones, which take the whole budget: {called:?}"
+        );
+    }
+    fake.answer(
+        "c00",
+        Answer::After(Duration::from_millis(300), one_shot(0, 0, 50)),
+    );
+    fake.forget_calls();
+    let fifth = cycle(&mut sweep, &fake).await;
+    assert_eq!(fake.called()[0], "c00", "the probe goes first");
+    assert!(fifth.measured.contains("c00"), "and it answered");
+    assert_eq!(by_id(&fifth, "c00").memory_mib, 50.0);
+}
+
+/// The probe is at most ONE container a cycle: three hung containers with a strike, healthy ones that use the
+/// whole budget, one probe in each of cycles 5, 6 and 7 (each has waited four cycles since cycle 1) and then the
+/// round begins again at 9 (the first probed, in 5, has waited four cycles). Hung containers do not take the
+/// budget back by being probed together.
+#[tokio::test(start_paused = true)]
+async fn at_most_one_container_with_a_strike_is_probed_in_a_cycle() {
+    let fake = Fake::with(running(7));
+    let hung_ids = ["c00", "c01", "c02"];
+    for hung in hung_ids {
+        fake.answer(hung, Answer::Hang);
+    }
+    fake.answer_all(Answer::After(
+        Duration::from_millis(300),
+        one_shot(0, 0, 64),
+    ));
+    let mut sweep = Sweep::new(config(1000, 1, 300));
+    let mut hung_calls: Vec<Vec<String>> = Vec::new();
+    for _ in 1..=9 {
+        let called = called_in(&mut sweep, &fake).await;
+        let hung = called
+            .into_iter()
+            .filter(|id| hung_ids.contains(&id.as_str()));
+        hung_calls.push(hung.collect());
+    }
+    // cycle 1: the three hung ones, 300 ms each, in the order of the list; the healthy ones come after 0.9 s
+    assert_eq!(hung_calls[0], ["c00", "c01", "c02"], "{hung_calls:?}");
+    for (at, calls) in hung_calls.iter().enumerate().take(4).skip(1) {
+        assert!(
+            calls.is_empty(),
+            "no probe before the gap, cycle {}: {hung_calls:?}",
+            at + 1
+        );
+    }
+    assert_eq!(hung_calls[4], ["c00"], "{hung_calls:?}");
+    assert_eq!(hung_calls[5], ["c01"], "{hung_calls:?}");
+    assert_eq!(hung_calls[6], ["c02"], "{hung_calls:?}");
+    assert!(hung_calls[7].is_empty(), "{hung_calls:?}");
+    assert_eq!(
+        hung_calls[8],
+        ["c00"],
+        "the round begins again: {hung_calls:?}"
+    );
+}
+
+/// A paused container and a restarting one are LIVE: the engine's list without `all` has them, the old docker
+/// groups were made of them, and a paused container answers stats as usual. They get a stats call and their
+/// stats; exited, created, removing and dead containers get none.
+#[tokio::test(start_paused = true)]
+async fn paused_and_restarting_containers_get_stats_and_exited_ones_do_not() {
+    let mut containers = running(1);
+    for (id, state) in [
+        ("p01", "paused"),
+        ("s01", "restarting"),
+        ("x01", "exited"),
+        ("x02", "created"),
+        ("x03", "removing"),
+        ("x04", "dead"),
+    ] {
+        containers.push(listed(id, state));
+    }
+    let fake = Fake::with(containers);
+    let published = cycle(&mut standard(), &fake).await;
+
+    let mut called = fake.called();
+    called.sort();
+    assert_eq!(called, ["c00", "p01", "s01"]);
+    assert_eq!(published.infos.len(), 7);
+    assert_eq!(by_id(&published, "p01").memory_mib, 64.0);
+    assert_eq!(
+        by_id(&published, "p01").state,
+        ContainerState::Paused as i32
+    );
+    assert_eq!(
+        by_id(&published, "s01").state,
+        ContainerState::Restarting as i32
+    );
+    assert_eq!(by_id(&published, "x01").memory_mib, 0.0);
+    assert_eq!((published.report.fresh, published.report.missing), (3, 0));
+    let groups = published.docker_groups();
+    let mut groups: Vec<String> = groups.into_iter().map(|g| g.group_id).collect();
+    groups.sort();
+    assert_eq!(groups, ["c00-name", "p01-name", "s01-name"]);
+}
+
+/// A container that is paused between two cycles keeps its memory: its counters stay, so the CPU of the
+/// answer in the next cycle is a delta (here 20 %, as in the one-shot test) and not a first answer (0 %).
+#[tokio::test(start_paused = true)]
+async fn a_container_that_gets_paused_keeps_the_counters_of_its_cpu() {
+    let fake = Fake::with(running(1));
+    fake.answer(
+        "c00",
+        Answer::After(
+            Duration::from_millis(10),
+            one_shot(1_000_000_000, 100_000_000_000, 64),
+        ),
+    );
+    let mut sweep = standard();
+    cycle(&mut sweep, &fake).await;
+    fake.set_list(Ok(Some(vec![listed("c00", "paused")])));
+    fake.answer(
+        "c00",
+        Answer::After(
+            Duration::from_millis(10),
+            one_shot(1_050_000_000, 101_000_000_000, 64),
+        ),
+    );
+    let second = cycle(&mut sweep, &fake).await;
+    let cpu = by_id(&second, "c00").cpu_pct;
+    assert!((cpu - 20.0).abs() < 1e-9, "cpu was {cpu}");
 }

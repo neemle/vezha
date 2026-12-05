@@ -6,8 +6,9 @@
 //! binary again as a child (`DOCKER_HOST` names the socket, which `docker_socket_path` reads once per process:
 //! only a process of its own can use it), and the child enables both collectors and prints what they hand out.
 //! The engine lists five containers (two healthy, one whose stats never answer, one exited, one paused) and so
-//! the collectors must publish all five, stats for the two healthy ones, the self-metrics of the cycle, and
-//! one docker group for each of the two healthy ones.
+//! the collectors must publish all five, stats for the two healthy ones and the paused one (VEZHA-208 E-CONT-2: a
+//! paused container is live, it has stats and a docker group again), the self-metrics of the cycle, and
+//! one docker group for each of the three that answer.
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -40,7 +41,7 @@ fn stats_body() -> String {
     .to_string()
 }
 
-/// The fake engine: the list, stats for `c1` and `c2`, no answer for `h1`.
+/// The fake engine: the list, stats for `c1`, `c2` and the paused `p1`, no answer for `h1`.
 async fn engine(listener: UnixListener) {
     let list = json!([
         listed("c1", "qa-c1", "running"),
@@ -58,6 +59,10 @@ async fn engine(listener: UnixListener) {
         ),
         (
             "/containers/c2/stats?stream=false&one-shot=true".to_string(),
+            Some(stats_body()),
+        ),
+        (
+            "/containers/p1/stats?stream=false&one-shot=true".to_string(),
             Some(stats_body()),
         ),
         (
@@ -226,11 +231,11 @@ fn the_real_collectors_publish_the_list_the_stats_the_self_metrics_and_the_docke
         .filter_map(Value::as_str)
         .collect();
     with_stats.sort_unstable();
-    assert_eq!(with_stats, ["qa-c1", "qa-c2"], "{got}");
+    assert_eq!(with_stats, ["qa-c1", "qa-c2", "qa-p1"], "{got}");
     assert_eq!(got["stack"], "qa");
     let metric = |key: &str| got["metrics"][format!("agent.docker.{key}")].as_f64();
     assert_eq!(metric("containers_listed"), Some(5.0), "{got}");
-    assert_eq!(metric("stats_fresh"), Some(2.0), "{got}");
+    assert_eq!(metric("stats_fresh"), Some(3.0), "{got}");
     assert_eq!(metric("stats_timed_out"), Some(1.0), "{got}");
     assert_eq!(metric("stats_unavailable"), Some(1.0), "{got}");
     let cycle_ms = metric("cycle_ms").expect("cycle_ms");
@@ -243,7 +248,7 @@ fn the_real_collectors_publish_the_list_the_stats_the_self_metrics_and_the_docke
         5,
         "five self-metrics: {got}"
     );
-    assert_eq!(got["groups"], json!(["qa-c1", "qa-c2"]), "{got}");
+    assert_eq!(got["groups"], json!(["qa-c1", "qa-c2", "qa-p1"]), "{got}");
 }
 
 /// The numbers the loops of the two collectors are given: the sweep's budget is inside the watchdog, the calls

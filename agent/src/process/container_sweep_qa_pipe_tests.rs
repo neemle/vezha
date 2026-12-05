@@ -80,6 +80,11 @@ async fn answer(mut pipe: NamedPipeServer, routes: Vec<(String, u16, String)>) {
     );
     let _ = pipe.write_all(reply.as_bytes()).await;
     let _ = pipe.flush().await;
+    // wait for the client to take everything and close (the answer has `Connection: close`): a disconnect
+    // right after the write throws away what the pipe still holds, which a 32 MiB answer made visible
+    // (VEZHA-208 E-CONT-2: the exact-cap test read "broke off" from the harness, not from the agent)
+    let mut sink = [0u8; 64];
+    while matches!(pipe.read(&mut sink).await, Ok(n) if n > 0) {}
     let _ = pipe.disconnect();
 }
 
@@ -173,6 +178,28 @@ async fn six_concurrent_calls_to_a_pipe_with_a_gap_between_instances_all_get_thr
         "calls that met a busy pipe were given up: {:?}",
         published.report
     );
+}
+
+/// VEZHA-208 E-CONT-2 (F3): the cap on the body of an answer holds on the pipe too. A list of exactly
+/// `MAX_ENGINE_ANSWER` bytes is read, one byte more is an error that names the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_over_the_cap_is_an_error_on_the_pipe_and_one_of_the_cap_is_read() {
+    let cap = super::docker::MAX_ENGINE_ANSWER;
+    for (extra, fits) in [(0usize, true), (1, false)] {
+        let name = pipe_name();
+        let body = format!("[{}]", " ".repeat(cap + extra - 2));
+        let routes = vec![("/containers/json?all=true".to_string(), 200, body)];
+        tokio::spawn(serve_pipe(name.clone(), Duration::ZERO, routes));
+        sleep(Duration::from_millis(100)).await;
+        let result = timeout(Duration::from_secs(60), LiveEngine::at(&name).list())
+            .await
+            .expect("an answer");
+        match (fits, result) {
+            (true, Ok(Listing::Containers(list))) => assert!(list.is_empty()),
+            (false, Err(e)) => assert!(e.contains(&cap.to_string()), "{e}"),
+            (_, other) => panic!("a body of cap + {extra} bytes: {:?}", other.map(|_| ())),
+        }
+    }
 }
 
 /// The real Docker Desktop pipe of this host, read once with the sweep: how many calls get through, and the

@@ -91,13 +91,18 @@
                     </nz-tag>
                   </td>
                   <td>{{ c.status }}</td>
-                  <td>{{ c.cpuPct | number:'1.1-1' }}%</td>
-                  <td>
-                    {{ c.memoryMib | number:'1.0-0' }}
-                    @if (c.memoryLimitMib > 0) {
-                      / {{ c.memoryLimitMib | number:'1.0-0' }}
-                    } {{ 'containers.mib' | translate }}
-                  </td>
+                  @if (statsMissing(c)) {
+                    <td class="no-stats">&ndash;</td>
+                    <td class="no-stats">&ndash;</td>
+                  } @else {
+                    <td>{{ c.cpuPct | number:'1.1-1' }}%</td>
+                    <td>
+                      {{ c.memoryMib | number:'1.0-0' }}
+                      @if (c.memoryLimitMib > 0) {
+                        / {{ c.memoryLimitMib | number:'1.0-0' }}
+                      } {{ 'containers.mib' | translate }}
+                    </td>
+                  }
                   <td>{{ formatPorts(c.ports) }}</td>
                   <td>
                     @if (c.healthStatus) {

@@ -171,6 +171,18 @@ export class ContainerListComponent implements OnInit, OnDestroy {
     return parts[parts.length - 1];
   }
 
+  /**
+   * VEZHA-208 E-CONT-2: a running container the agent has no stats for (the first cycles after it
+   * appears, or an engine that does not answer for it). The wire has no "no value" for a number, so
+   * the agent sends zeros; a running container that HAS stats always has a memory usage and a
+   * limit above zero (the limit is the host's memory when the container is unlimited), so both
+   * zero means "no stats" and the table draws a dash instead of a false `0 %` and `0 MiB`. A
+   * container that is not running keeps its zeros.
+   */
+  statsMissing(c: ContainerInfo): boolean {
+    return c.state === 'running' && c.memoryMib === 0 && c.memoryLimitMib === 0;
+  }
+
   formatPorts(ports: ContainerInfo['ports']): string {
     return ports
       .filter((p) => p.publicPort > 0)
