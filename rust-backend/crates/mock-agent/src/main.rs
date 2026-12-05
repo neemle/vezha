@@ -32,6 +32,7 @@ mod proto {
     tonic::include_proto!("vezha.v1");
 }
 
+mod frame_cadence;
 mod rdp_inband;
 mod rdp_sim;
 
@@ -120,6 +121,12 @@ struct Cli {
     /// the current agent, whose capture loop restarts when the bridge ends.
     #[arg(long)]
     rdp_no_resume: bool,
+    /// With `--rdp-interactive`: the desktop never changes, so the capture loop sends its first
+    /// frame and then only the keep-frame every 5 s, as the real loop does on a still screen
+    /// (VEZHA-26 E-VIEW-3, QA F-QA-4). The default sends a frame every 500 ms for ever, which can
+    /// not tell a viewer with the right 15 s stall deadline from one whose deadline is too short.
+    #[arg(long)]
+    static_desktop: bool,
     /// With `--rdp-sim`: append what the viewer sent to this file, one JSON object per line.
     #[arg(long)]
     rdp_log: Option<std::path::PathBuf>,
@@ -137,6 +144,7 @@ impl Cli {
             no_hello: self.rdp_no_hello,
             black: self.rdp_black,
             no_resume: self.rdp_no_resume,
+            static_desktop: self.static_desktop,
         }
     }
 
