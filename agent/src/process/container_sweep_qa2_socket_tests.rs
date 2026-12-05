@@ -216,7 +216,7 @@ async fn a_chunked_body_of_exactly_the_cap_is_read_and_one_byte_more_is_not_in_e
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_longer_than_its_content_length_is_not_read_past_the_length() {
     let mut text = b"[]".to_vec();
-    text.extend(std::iter::repeat(b' ').take(10 * MIB));
+    text.extend(std::iter::repeat_n(b' ', 10 * MIB));
     let server = Server::start(Answer::Declared(2, Arc::new(text)));
     let result = timeout(Duration::from_secs(10), server.engine().list()).await;
     assert!(matches!(result, Ok(Ok(Listing::Containers(list))) if list.is_empty()));
