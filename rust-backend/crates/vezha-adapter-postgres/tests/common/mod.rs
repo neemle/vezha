@@ -4,6 +4,7 @@
 pub mod channels_db;
 pub mod fault;
 pub mod favorites_db;
+pub mod netfault;
 
 use std::time::Duration;
 

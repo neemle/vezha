@@ -1258,7 +1258,13 @@ impl PgPool {
                 self.shared.lock().idle.push(slot);
                 return Err(permit);
             }
-            if let Some(alive) = self.check_idle(slot, bound.min(remaining), after).await {
+            // VEZHA-35 PG2c-5 (PG2c-4 QA P-1): only the BOUND running out is a black hole's silence; a check cut short by the caller's
+            // own deadline (less time left than the bound) says nothing about the other idle connections of a healthy pool
+            let silence_is_a_black_hole = bound <= remaining;
+            if let Some(alive) = self
+                .check_idle(slot, bound.min(remaining), after, silence_is_a_black_hole)
+                .await
+            {
                 return Ok(self.hand_out(alive, permit));
             }
         }
@@ -1266,11 +1272,18 @@ impl PgPool {
 
     /// Asks `slot` an empty query (the ping of a connection pool, as r2d2-postgres asks it: the empty statement, no SQL text) for at
     /// most `bound`: the connection back when it answered (and may still be used: a forced reconnect or the lifetime can have made it
-    /// unusable meanwhile), `None` when it did not, in which case it is closed here. A check that got no answer at all sweeps the
-    /// other connections that have been idle for longer than `after` (see [`take_idle_verified`]).
+    /// unusable meanwhile), `None` when it did not, in which case it is closed here. A check that got no answer at all within its
+    /// own bound sweeps the other connections that have been idle for longer than `after` (see [`take_idle_verified`]); one that the
+    /// CALLER's deadline cut short (`silence_is_a_black_hole` false) closes its own connection only.
     ///
     /// [`take_idle_verified`]: Self::take_idle_verified
-    async fn check_idle(&self, slot: Slot, bound: StdDuration, after: StdDuration) -> Option<Slot> {
+    async fn check_idle(
+        &self,
+        slot: Slot,
+        bound: StdDuration,
+        after: StdDuration,
+        silence_is_a_black_hole: bool,
+    ) -> Option<Slot> {
         match tokio::time::timeout(bound, slot.client.execute("", &[])).await {
             Ok(Ok(_)) if self.shared.reusable(&slot) => Some(slot),
             Ok(Ok(_)) => None,
@@ -1281,7 +1294,11 @@ impl PgPool {
             Err(_no_answer) => {
                 let id = slot.id;
                 drop(slot);
-                let swept = self.sweep_stale_idle(after);
+                let swept = if silence_is_a_black_hole {
+                    self.sweep_stale_idle(after)
+                } else {
+                    0
+                };
                 self.log_unverified(id, "no answer", swept);
                 None
             }
@@ -1708,6 +1725,45 @@ impl std::fmt::Display for ConnectTimedOut {
 
 impl std::error::Error for ConnectTimedOut {}
 
+/// The driver's CONFIG with the kernel-level guard of the production pools ([`vezha_adapter_postgres::SocketGuard::production`],
+/// the same numbers the repositories' pools dial with, VEZHA-35 PG2c-5, F-A of the PG2c-4 QA): `tcp_user_timeout` and TCP keepalive
+/// on the socket. None of the pool's own timers (acquire, connect, verification) ends a statement whose packets a network swallowed
+/// after the connection was handed out; without the guard the kernel does, after about 15 minutes (`tcp_retries2`), and the pool's
+/// place is held for that long. A key the connection string sets itself is the operator's and is left as it is.
+pub(crate) fn guarded_config(
+    connection: &str,
+) -> Result<tokio_postgres::Config, tokio_postgres::Error> {
+    let mut config: tokio_postgres::Config = connection.parse()?;
+    apply_socket_guard(
+        &mut config,
+        connection,
+        &vezha_adapter_postgres::SocketGuard::production(),
+    );
+    Ok(config)
+}
+
+/// Sets the guard's four settings on `config`, except the ones `connection` names itself (a substring test of the lower-cased text: a
+/// connection string that mentions a key as part of a value only loses that setting, never gets a wrong one).
+pub(crate) fn apply_socket_guard(
+    config: &mut tokio_postgres::Config,
+    connection: &str,
+    guard: &vezha_adapter_postgres::SocketGuard,
+) {
+    let text = connection.to_ascii_lowercase();
+    for (key, seconds) in guard.parameters() {
+        if text.contains(&format!("{key}=")) {
+            continue;
+        }
+        let value = StdDuration::from_secs(seconds);
+        match key {
+            "tcp_user_timeout" => config.tcp_user_timeout(value),
+            "keepalives_idle" => config.keepalives_idle(value),
+            "keepalives_interval" => config.keepalives_interval(value),
+            _ => config.keepalives_retries(u32::try_from(seconds).unwrap_or(u32::MAX)),
+        };
+    }
+}
+
 /// `connect_postgres` with the bound as a parameter (the tests use a short one).
 pub(crate) async fn connect_postgres_within(
     connection: &str,
@@ -1715,7 +1771,8 @@ pub(crate) async fn connect_postgres_within(
     limit: StdDuration,
 ) -> Result<tokio_postgres::Client> {
     let normalized = normalize_pg_connection_string(connection)?;
-    let (client, task) = tokio::time::timeout(limit, tokio_postgres::connect(&normalized, NoTls))
+    let config = guarded_config(&normalized);
+    let (client, task) = tokio::time::timeout(limit, async move { config?.connect(NoTls).await })
         .await
         .map_err(|_| {
             anyhow::Error::new(ConnectTimedOut {

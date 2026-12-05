@@ -342,6 +342,10 @@ mod pg2c4_channel_read_tests;
 #[cfg(test)]
 mod pg2c4_pool_verify_tests;
 #[cfg(test)]
+mod pg2c5_netfault_tests;
+#[cfg(test)]
+mod pg2c5_tests;
+#[cfg(test)]
 mod pg_pool_qa_tests;
 #[cfg(test)]
 mod pg_pool_tests;

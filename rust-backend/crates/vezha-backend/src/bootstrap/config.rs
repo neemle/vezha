@@ -486,8 +486,11 @@ fn pool_config_with(
     lock_timeout: Option<std::time::Duration>,
     pool: &str,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
+    // VEZHA-35 PG2c-5 (F-A of the PG2c-4 QA): every connection of every repositories' pool carries the kernel-level guard
+    // (`tcp_user_timeout`, keepalive), also for the string that sets `options` itself (the fallback below keeps it)
     let config = vezha_adapter_postgres::PgConfig::new(connection, size)
-        .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?;
+        .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?
+        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production());
     let mut bounded = config.clone().with_statement_timeout(statement_timeout);
     if let Some(lock_timeout) = lock_timeout {
         bounded = bounded.with_lock_timeout(lock_timeout);
