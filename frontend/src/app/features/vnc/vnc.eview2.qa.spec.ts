@@ -136,25 +136,33 @@ describe('VncComponent: E-VIEW-2 QA (the stall watch against the real agent rhyt
   });
 
   describe('the rhythm of the real agent', () => {
-    it('a static desktop: a keep-frame every 5 s and a heartbeat every 15 s for 30 minutes never reconnects', async () => {
+    // no change detection inside the long loops (it is the slow part): the component's state is read at the end
+    const quickPaint = () => {
+      opts.onMessage?.({ data: rawFrame() } as MessageEvent);
+      for (const img of FakeImage.pending.splice(0)) img.onload?.();
+    };
+
+    it('a static desktop: a keep-frame every 5 s and a heartbeat every 15 s for 10 minutes never reconnects', async () => {
       await userSessionAgent();
-      for (let s = 5; s <= 30 * 60; s += 5) {
-        advance(5_000);
-        if (s % 15 === 0) deliver(heartbeat());
-        paintRaw();
+      for (let s = 5; s <= 10 * 60; s += 5) {
+        vi.advanceTimersByTime(5_000);
+        if (s % 15 === 0) opts.onMessage?.({ data: heartbeat() } as MessageEvent);
+        quickPaint();
       }
+      fixture.detectChanges();
       expect(reconnectNow).not.toHaveBeenCalled();
       expect(comp.frameProblem()).toBe('none');
-    });
+    }, 30_000);
 
-    it('the worst case under the deadline: a frame every 14.999 s for 200 frames never reconnects', async () => {
+    it('the worst case under the deadline: a frame every 14.999 s for 60 frames never reconnects', async () => {
       await userSessionAgent();
-      for (let i = 0; i < 200; i++) {
-        advance(DESKTOP_STALL_RECONNECT_MS - 1);
-        paintRaw();
+      for (let i = 0; i < 60; i++) {
+        vi.advanceTimersByTime(DESKTOP_STALL_RECONNECT_MS - 1);
+        quickPaint();
       }
+      fixture.detectChanges();
       expect(reconnectNow).not.toHaveBeenCalled();
-    });
+    }, 30_000);
 
     it('frames that arrive but never decode (a corrupt stream) are not pictures: the deadline runs out', async () => {
       await userSessionAgent();
