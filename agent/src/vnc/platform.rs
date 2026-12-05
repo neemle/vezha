@@ -2,7 +2,9 @@
 //!
 //! `VncManager` reaches the machine in exactly two ways: it starts the legacy screen capture of a
 //! session, and its RDP bridge asks for a guard on the host's Remote Desktop setting. Both go
-//! through a trait held in a [`VncPlatform`] that the manager is BUILT with:
+//! through a trait held in a [`VncPlatform`] that the manager is BUILT with (the bridge itself is
+//! a third seam, [`Bridge`]: a test plays a bridge that connects and then ends, which would need
+//! an RDP server that no unit test has; VEZHA-26 E-VIEW-2):
 //!
 //! * the agent builds it with [`VncPlatform::production`] (`VncManager::new`, called from
 //!   `adapters::commands::build`, the one composition point of the stream);
@@ -21,6 +23,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::capture;
+#[cfg(any(windows, test))]
+use super::heartbeat::BridgeStamp;
 use super::rdp_host::{HostGuard, HostProvider};
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncAction, VncData};
 
@@ -116,12 +120,61 @@ impl HostProvider for NoRdpHost {
     }
 }
 
+/// Everything one RDP bridge needs to run: what `rdp::run` takes.
+#[cfg(any(windows, test))]
+pub(crate) struct BridgeJob {
+    pub sid: String,
+    pub tx: mpsc::Sender<AgentToServer>,
+    pub login: super::rdp::Login,
+    pub quality: u8,
+    pub fps: u32,
+    pub cancel: CancellationToken,
+    pub input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub host: Arc<dyn HostProvider>,
+    pub progress: Arc<BridgeStamp>,
+}
+
+/// Runs one RDP bridge to its end (the session was cancelled, the login failed, or the connection
+/// dropped); reports to the viewer itself and never returns an error. The agent's bridge is
+/// [`RdpBridge`]; a test plays a scripted one (`vnc::testing`). What the manager does when a
+/// bridge ENDS (it brings the desktop stream back, VEZHA-26 E-VIEW-2) is the same for a login that
+/// never connected and for a session that connected and then ended.
+#[cfg(any(windows, test))]
+pub(crate) trait Bridge: Send + Sync {
+    /// The future is not `Send` (ironrdp's is not): the manager runs it on a thread of its own.
+    fn run(&self, job: BridgeJob) -> Pin<Box<dyn Future<Output = ()> + '_>>;
+}
+
+/// The agent's bridge: `rdp::run`, the loopback RDP client.
+#[cfg(any(windows, test))]
+pub(crate) struct RdpBridge;
+
+#[cfg(any(windows, test))]
+impl Bridge for RdpBridge {
+    fn run(&self, job: BridgeJob) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(super::rdp::run(
+            job.sid,
+            job.tx,
+            job.login,
+            job.quality,
+            job.fps,
+            job.cancel,
+            job.input_rx,
+            job.host,
+            job.progress,
+        ))
+    }
+}
+
 /// What the VNC manager of one agent stream runs on.
 #[derive(Clone)]
 pub(crate) struct VncPlatform {
     pub(super) capture: Arc<dyn Capture>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(super) host: Arc<dyn HostProvider>,
+    /// The RDP bridge a login starts (see [`Bridge`]); [`RdpBridge`] in the agent.
+    #[cfg(any(windows, test))]
+    pub(super) bridge: Arc<dyn Bridge>,
     /// Whether a `rdp_login` is understood by this build (the bridge is compiled in): what the
     /// capability hello says (hello.rs). The bridge is part of a Windows build and of nothing
     /// else, so [`VncPlatform::new`] takes it from the target; a test platform that drives the
@@ -134,8 +187,17 @@ impl VncPlatform {
         Self {
             capture,
             host,
+            #[cfg(any(windows, test))]
+            bridge: Arc::new(RdpBridge),
             rdp_bridge: cfg!(windows),
         }
+    }
+
+    /// The same platform with another bridge (a test's scripted one).
+    #[cfg(test)]
+    pub(crate) fn with_bridge(mut self, bridge: Arc<dyn Bridge>) -> Self {
+        self.bridge = bridge;
+        self
     }
 
     /// The same platform, saying whether it has the bridge (see the field).

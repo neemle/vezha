@@ -79,6 +79,16 @@ export const RDP_FIRST_FRAME_TIMEOUT_MS = 12_000;
  */
 export const LEGACY_FIRST_FRAME_TIMEOUT_MS = 10_000;
 
+/**
+ * VEZHA-26 E-VIEW-2 (QA F3): how long a desktop stream that the agent said it has (`capture:
+ * legacy`) may deliver no frame before the viewer reconnects. The agent's capture loop sends a frame
+ * at least every 5 s even when the screen does not change, and its own empty heartbeat (every 15 s
+ * on a session that was taken over by the bridge) keeps the socket's 120 s stall watchdog fed, so
+ * only a frame counts here. A stream that was alive and went silent is a dead capture loop, which a
+ * reconnect (a new agent-side session, a new loop) repairs.
+ */
+export const DESKTOP_STALL_RECONNECT_MS = 15_000;
+
 /** VEZHA-26 R4v-2: cadence of the status monitor (frame age, black-frame sampling). */
 export const VNC_MONITOR_TICK_MS = 1_000;
 
@@ -479,6 +489,15 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
   /** VEZHA-26 E-VIEW: the pending re-sends of the capability probe (cleared by the answer and on destroy). */
   private probeTimers: ReturnType<typeof setTimeout>[] = [];
+  /** VEZHA-26 E-VIEW-2: the deadline of the next desktop frame (see {@link DESKTOP_STALL_RECONNECT_MS}). */
+  private desktopStallTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * VEZHA-26 E-VIEW-2: a raw desktop frame arrived since the last sign-in ended (a bridge that
+   * ended, or a sign-in that failed here). The picture on the canvas is only live when it did: an
+   * agent from before the capture restart sends none, and "Back to the screen" would show the last
+   * frame frozen.
+   */
+  private desktopFrameSinceSignInEnded = true;
   private resizeObserver: ResizeObserver | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -526,6 +545,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.clearLoginTimers();
     this.clearProbeTimers();
     this.clearFirstFrameTimer();
+    this.clearDesktopStallTimer();
     this.stopMonitor();
     void this.audioCtx?.close().catch(() => undefined);
     this.wsConn?.close();
@@ -609,10 +629,52 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   /** Back from the form to the desktop picture (only possible while no login is under way). */
   closeLogin(): void {
     if (this.rdpState() === 'connecting') return;
+    const afterFailure = this.rdpState() === 'error';
     this.loginOpen.set(false);
     this.rdpError.set('');
     this.rdpProblem.set('none');
-    if (this.rdpState() === 'error') this.rdpState.set('idle');
+    if (afterFailure) this.rdpState.set('idle');
+    // VEZHA-26 E-VIEW-2 (QA F3): a sign-in took the session over and stopped its desktop stream;
+    // the agent starts it again when the bridge ends. An agent that does not (one from before that
+    // fix) leaves the canvas holding the last frame of the stream, which is not a live picture:
+    // ask for a new session instead of showing it, and the stall watch (below) guards the rest.
+    if (afterFailure && this.viewerPath() === 'legacy' && this.bridgeOffered() && !this.desktopFrameSinceSignInEnded) {
+      this.wsConn?.reconnectNow();
+    }
+  }
+
+  // ───────────────────── the desktop stream goes silent (E-VIEW-2) ─────────────────────
+
+  private clearDesktopStallTimer(): void {
+    if (this.desktopStallTimer) clearTimeout(this.desktopStallTimer);
+    this.desktopStallTimer = null;
+  }
+
+  /** The agent said it streams the desktop and nothing has taken the picture over: raw frames are owed. */
+  private expectsDesktopFrames(): boolean {
+    return (
+      !this.destroyed &&
+      this.connected() &&
+      this.agentCaps()?.capture === 'legacy' &&
+      this.rdpState() !== 'connecting' &&
+      this.rdpState() !== 'connected'
+    );
+  }
+
+  /**
+   * Reconnect when no frame arrives for {@link DESKTOP_STALL_RECONNECT_MS} on a desktop stream the
+   * agent said it has (re-armed by every drawn frame). A stream that never started has its own
+   * notice ({@link armFirstFrameWatchdog}); this one is for a stream that WAS alive and went
+   * silent, which the socket's own watchdog cannot see because the agent's heartbeat feeds it.
+   */
+  private armDesktopStallWatch(): void {
+    this.clearDesktopStallTimer();
+    if (!this.expectsDesktopFrames()) return;
+    this.desktopStallTimer = setTimeout(() => {
+      this.desktopStallTimer = null;
+      if (!this.expectsDesktopFrames()) return;
+      this.wsConn?.reconnectNow();
+    }, DESKTOP_STALL_RECONNECT_MS);
   }
 
   // ───────────────────────── login ─────────────────────────
@@ -680,6 +742,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private failLogin(problem: Exclude<RdpProblem, 'none'>): void {
     this.clearLoginTimers();
     this.clearFirstFrameTimer();
+    this.desktopFrameSinceSignInEnded = false;
     this.rdpProblem.set(problem);
     this.rdpError.set('');
     this.rdpState.set('error');
@@ -712,6 +775,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   /** A new socket connection is a new agent-side session: forget what the last one showed. */
   private resetFrameWatch(): void {
     this.clearFirstFrameTimer();
+    this.clearDesktopStallTimer();
     this.stopMonitor();
     this.frameProblem.set('none');
     this.hasFrame.set(false);
@@ -739,6 +803,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.framesTotal += 1;
     this.frameSeq += 1;
     this.lastFrameMs = now;
+    // a frame arrived on a desktop stream the agent said it has: the next one is due (E-VIEW-2)
+    this.armDesktopStallWatch();
     if (!this.hasFrame()) {
       this.hasFrame.set(true);
       this.lastFrameAgeS.set(0);
@@ -940,6 +1006,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
           this.connected.set(true);
           // a new connection is a new tunnel session: the bridge has not answered on it yet
           this.bridgeAnswered = false;
+          // a new agent-side session has no sign-in behind it (E-VIEW-2)
+          this.desktopFrameSinceSignInEnded = true;
           // After a reconnect the agent has a fresh session and the password
           // is gone (not kept past the login frame, VEZHA-26 R4v): show the
           // login form again with the user name filled in.
@@ -966,6 +1034,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
           this.connected.set(false);
           // no socket, no picture expected: the message must not blame the agent for the outage
           this.clearFirstFrameTimer();
+          this.clearDesktopStallTimer();
         },
         onMessage: (ev) => this.onSocketMessage(ev.data as ArrayBuffer),
       },
@@ -1013,6 +1082,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     if (tag === LEGACY_JPEG_BYTE) {
       // a bridge session owns the picture: a frame that was still in flight is stale
       if (this.rdpState() === 'connected') return;
+      this.desktopFrameSinceSignInEnded = true;
       this.awaitingFrame.set(false);
       this.drawJpeg(data);
       return;
@@ -1121,6 +1191,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         this.clearLoginTimers();
         this.clearFirstFrameTimer();
         this.frameProblem.set('none');
+        // E-VIEW-2: the bridge ended; a raw frame must follow it for the picture to be live
+        this.desktopFrameSinceSignInEnded = false;
         // QA R4v-2: the session is over: its black hint must not stay beside the login form
         this.blackRun = 0;
         this.blackScreen.set(false);

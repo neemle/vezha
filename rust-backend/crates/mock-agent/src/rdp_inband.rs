@@ -68,9 +68,8 @@ pub const TAG_FRAME: u8 = 0x01;
 pub const TAG_AUDIO: u8 = 0x02;
 pub const TAG_STATUS: u8 = 0x03;
 
-/// VEZHA-26 E-VIEW: the viewer's capability probe (`{"type":"vnc_probe"}`, sent on every socket
-/// open) and the `type` of the agent's answer, a `[0x03]` status. The real agent's constants are in
-/// `agent/src/vnc/hello.rs`.
+/// VEZHA-26 E-VIEW: the viewer's capability probe (sent on every socket open) and the `type` of the
+/// agent's `[0x03]` answer; the real constants are in `agent/src/vnc/hello.rs`.
 pub const PROBE_TYPE: &str = "vnc_probe";
 pub const HELLO_TYPE: &str = "vnc_hello";
 
@@ -416,6 +415,10 @@ pub struct SimSession {
     hello: bool,
     /// The legacy capture is black (a locked console).
     black: bool,
+    /// The agent's capture state (E-VIEW-2): stopped by a login, started again when the bridge ends.
+    capture_running: bool,
+    /// Whether the end of the bridge restarts the capture (an agent from before E-VIEW-2: no).
+    resume: bool,
     /// `Some((w, h))` while a login succeeded and the "desktop" is up.
     connected: Option<(u16, u16)>,
     /// A bridge task is running (the agent's `rdp_input` is set): from an accepted login until
@@ -442,6 +445,8 @@ impl SimSession {
             interactive: false,
             hello: true,
             black: false,
+            capture_running: false,
+            resume: true,
             connected: None,
             bridge_live: false,
             seq: 0,
@@ -461,10 +466,26 @@ impl SimSession {
         self
     }
 
-    /// A bridge agent in a user session: raw capture frames until a login (see the field).
+    /// A bridge agent in a user session (see the field).
     pub fn with_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
+        self.capture_running = interactive;
         self
+    }
+
+    /// Whether the end of a bridge brings the capture loop back (default: it does).
+    pub fn with_resume(mut self, resume: bool) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// The bridge ended, however (login failed, or connected and closed): as the agent's `bridge_ended`.
+    fn bridge_ended(&mut self) {
+        self.bridge_live = false;
+        self.connected = None;
+        if self.interactive && self.resume {
+            self.capture_running = true;
+        }
     }
 
     /// Whether the agent answers the viewer's capability probe (default: it does).
@@ -479,10 +500,9 @@ impl SimSession {
         self
     }
 
-    /// The capture loop of this session is running: an old agent's always, an interactive bridge
-    /// agent's until its bridge takes over. The driver ticks `legacy_frame` while it is true.
+    /// The capture loop runs: an old agent's always, else see `capture_running`. The driver ticks `legacy_frame`.
     pub fn captures(&self) -> bool {
-        self.legacy || (self.interactive && !self.bridge_live)
+        self.legacy || self.capture_running
     }
 
     /// The agent's answer to the viewer's probe: `[0x03] + JSON`, what `agent/src/vnc/hello.rs`
@@ -674,6 +694,8 @@ impl SimSession {
                 json!({"kind": "rdp_login_rejected", "len": data.len()}),
             );
         };
+        // the agent stops the capture loop when it accepts a login, before it can fail (`start_rdp`)
+        self.capture_running = false;
         let raw: Value = serde_json::from_slice(data).unwrap_or(Value::Null);
         let (sw, sh) = Self::server_size(&login);
         self.cap = (login.username == "capped").then_some(CAPPED_SIZE);
@@ -704,6 +726,7 @@ impl SimSession {
             actions.push(err(
                 "Login failed: the user name or password is incorrect (logon failure)",
             ));
+            self.bridge_ended();
             return (actions, record);
         }
         match login.username.as_str() {
@@ -712,16 +735,19 @@ impl SimSession {
                     "Login failed: CredSSP (Network Level Authentication) negotiation failed: \
                      the server rejected the credentials",
                 ));
+                self.bridge_ended();
                 return (actions, record);
             }
             "hostoff" => {
                 actions.push(err(
                     "Remote Desktop is disabled on this host (rdp_auto_enable = false)",
                 ));
+                self.bridge_ended();
                 return (actions, record);
             }
             "timeout" => {
                 actions.push(err("Timed out connecting to the Remote Desktop service"));
+                self.bridge_ended();
                 return (actions, record);
             }
             "stuck" => {
@@ -742,8 +768,7 @@ impl SimSession {
         if login.username == "dropper" {
             actions.push(Action::Sleep(Duration::from_millis(1500)));
             actions.push(err("Remote Desktop connection closed"));
-            self.connected = None;
-            self.bridge_live = false;
+            self.bridge_ended();
         }
         (actions, record)
     }
@@ -776,7 +801,7 @@ impl SimSession {
         (vec![self.frame(aw, ah)], record)
     }
 
-    /// One line from the test (`end`, `error <text>`, `status <json>`, `audio <ms> [rate [ch]]`,
+    /// One line from the test (`end`, `close`, `error <text>`, `status <json>`, `audio <ms> [rate [ch]]`,
     /// `mic-open [rate [ch [packet]]]`, `mic-close`, `frame [w h]`, `legacy-frame`, `raw <hex>`):
     /// what a real host does on its own timeline, on demand. Unknown lines do nothing.
     pub fn on_command(&mut self, line: &str) -> Vec<Action> {
@@ -789,6 +814,12 @@ impl SimSession {
         let num = |i: usize, default: u64| nums.get(i).copied().unwrap_or(default);
         match cmd {
             "end" => vec![Action::Stop],
+            "close" if self.connected.is_some() => {
+                self.bridge_ended();
+                vec![Self::status(
+                    &json!({"type": "rdp_error", "message": "Remote Desktop connection closed"}),
+                )]
+            }
             "error" => vec![Self::status(&json!({"type": "rdp_error", "message": rest}))],
             "status" => match serde_json::from_str::<Value>(rest) {
                 Ok(v) => vec![Self::status(&v)],
@@ -1953,6 +1984,8 @@ mod tests {
         .unwrap();
         assert_eq!(wire, literal);
     }
+
+    mod lifecycle_tests;
 
     #[test]
     fn tone_is_s16le_interleaved() {

@@ -533,6 +533,7 @@
     "noFrameTitle": "No picture from the remote computer.",
     "noFrameRdp": "The Remote Desktop session is connected, but no picture has arrived. The session may still be starting, the screen of that computer may be locked, or the agent is not sending frames. Wait a little, or reconnect and sign in again. If it keeps happening, send the connection details below to support.",
     "noFrameLegacy": "The agent is connected but has sent no picture. That computer may have no graphical session or its screen may be locked, or the agent may be too old (run \"vezha-agent install\" as administrator on that computer). Reconnect to try again. If it keeps happening, send the connection details below to support.",
+    "noFrameLegacyReported": "The agent reported that it streams the screen of this computer, but no picture has arrived. That computer may have no graphical session, its screen may be locked or cannot be captured, or the capture may have failed. Reconnect to try again. If it keeps happening, send the connection details below to support.",
     "noFrameUnknown": "This server did not report its operating system and the agent has sent nothing yet. If it is a Windows computer, sign in below to open a Remote Desktop session. Otherwise that computer may have no graphical session, or the agent is not responding. Reconnect to try again.",
     "reconnect": "Reconnect",
     "blackTitle": "The remote screen is locked or cannot be captured.",

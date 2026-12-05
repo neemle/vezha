@@ -314,6 +314,9 @@ agent/src/upgrade/tests/tl.rs
 agent/src/upgrade/tests/tl61.rs
 agent/src/vezha61b_tests.rs
 agent/src/vezha61bq_tests.rs
+agent/src/vnc/bridge_resume_qa_tests.rs
+agent/src/vnc/bridge_resume_tests.rs
+agent/src/vnc/bridge_resume_win_qa_tests.rs
 agent/src/vnc/capture.rs
 agent/src/vnc/heartbeat.rs
 agent/src/vnc/heartbeat_r4a2_tests.rs
@@ -379,6 +382,7 @@ agent/tests/fixtures/mcp_fs/server_command_fs_read.hex
 agent/tests/fixtures/rdp_inband/audio_44100_stereo.hex
 agent/tests/fixtures/rdp_inband/audio_48000_mono.hex
 agent/tests/fixtures/rdp_inband/audio_header_only.hex
+agent/tests/fixtures/rdp_inband/bridge_lifecycle.json
 agent/tests/fixtures/rdp_inband/frame_envelope_prefix.hex
 agent/tests/fixtures/rdp_inband/input_ctrl_alt_del.json
 agent/tests/fixtures/rdp_inband/input_keydown_a.json

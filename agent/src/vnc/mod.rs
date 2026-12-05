@@ -333,14 +333,20 @@ impl VncManager {
         };
         // From now on this session is an RDP-bridge session: a desktop that does not change sends
         // no frame, so the heartbeat keeps the viewer's 120 s watchdog and the NATS tunnel alive
-        // (a no-op when the session already has one). It stays after the bridge ends: the session
-        // sits at the login form with no capture loop to come back.
+        // (a no-op when the session already has one). It stays after the bridge ends, also when
+        // the capture loop comes back (below): the viewer's own watchdog for a stream that went
+        // silent while the agent said `capture: legacy` is what notices a loop that died.
         self.begin_heartbeat(session_id).await;
 
         let tx = self.tx.clone();
         let sid = session_id.to_string();
         let sessions = self.sessions.clone();
         let host = self.platform.host.clone();
+        let bridge_run = self.platform.bridge.clone();
+        let capture = self.platform.capture.clone();
+        // The end of the bridge restarts the capture loop, which must be spawned on the agent's
+        // runtime: the bridge thread's own runtime is gone when the thread ends.
+        let agent_rt = tokio::runtime::Handle::current();
         // ironrdp's futures are not `Send`, so the bridge cannot go through
         // `tokio::spawn`. Give each bridge its own thread with a
         // current-thread runtime; tokio's channels and locks work across
@@ -355,23 +361,27 @@ impl VncManager {
                         return;
                     }
                 };
+                let (run_sid, run_tx) = (sid.clone(), tx.clone());
                 rt.block_on(async move {
-                    rdp::run(
-                        sid.clone(),
-                        tx,
-                        login,
-                        quality,
-                        fps,
-                        cancel,
-                        rdp_rx,
-                        host,
-                        progress,
-                    )
-                    .await;
-                    // Bridge ended (error, wrong password, viewer left): allow
-                    // the viewer to try another login on the same WebSocket.
-                    let mut map = sessions.write().await;
-                    clear_rdp_input(&mut map, &sid, &bridge);
+                    bridge_run
+                        .run(platform::BridgeJob {
+                            sid: run_sid,
+                            tx: run_tx,
+                            login,
+                            quality,
+                            fps,
+                            cancel,
+                            input_rx: rdp_rx,
+                            host,
+                            progress,
+                        })
+                        .await;
+                });
+                // The bridge ended (the login failed, the connection dropped, the viewer left):
+                // allow the viewer to try another login on the same WebSocket, and give it the
+                // desktop stream back. Done on the agent's runtime, which a capture loop outlives.
+                agent_rt.spawn(async move {
+                    bridge_ended(&sessions, &sid, &bridge, capture.as_ref(), &tx).await;
                 });
             });
         if let Err(e) = spawned {
@@ -522,9 +532,9 @@ fn clear_rdp_input(
     sessions: &mut HashMap<String, VncSessionEntry>,
     session_id: &str,
     bridge: &mpsc::WeakUnboundedSender<Vec<u8>>,
-) {
+) -> bool {
     let Some(entry) = sessions.get_mut(session_id) else {
-        return;
+        return false;
     };
     let ours = match (&entry.rdp_input, bridge.upgrade()) {
         (Some(current), Some(mine)) => current.same_channel(&mine),
@@ -534,6 +544,50 @@ fn clear_rdp_input(
         entry.rdp_input = None;
         // no bridge is running now: the heartbeat has nothing to watch (F4b)
         entry.bridge.clear();
+    }
+    ours
+}
+
+/// What the manager does when the bridge of a session has ended, WHATEVER the way it ended
+/// (VEZHA-26 E-VIEW-2, QA F3): the login failed or was cancelled or timed out (the bridge never
+/// connected), or it connected and then the server closed the connection or the viewer's
+/// bridge ended on its own. The viewer is freed to log in again, and the session goes back to the
+/// legacy path: the capture loop that `start_rdp` stopped when the login came in is started again,
+/// with a fresh token, on the machine's capture. On a machine with no screen (a Windows service)
+/// the capture starts nothing and the session stays a bridge-only one, as before.
+///
+/// Only the bridge that is STILL the session's own does this: a session that was stopped, reaped
+/// or replaced under the same id while the bridge was ending has no entry of that bridge any more,
+/// and a session that is being torn down (its token cancelled) starts nothing.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn bridge_ended(
+    sessions: &RwLock<HashMap<String, VncSessionEntry>>,
+    session_id: &str,
+    bridge: &mpsc::WeakUnboundedSender<Vec<u8>>,
+    capture: &dyn platform::Capture,
+    tx: &mpsc::Sender<AgentToServer>,
+) {
+    let mut map = sessions.write().await;
+    if !clear_rdp_input(&mut map, session_id, bridge) {
+        return;
+    }
+    let Some(entry) = map.get_mut(session_id) else {
+        return;
+    };
+    if entry.cancel.is_cancelled() {
+        return;
+    }
+    let token = entry.cancel.child_token();
+    if capture.start(
+        session_id.to_owned(),
+        tx.clone(),
+        entry.quality,
+        entry.fps,
+        token.clone(),
+    ) {
+        // a login that comes next stops THIS loop (`start_rdp` cancels `capture_cancel`)
+        entry.capture_cancel = token;
+        tracing::info!("VNC session {}: the desktop stream is back", session_id);
     }
 }
 
@@ -657,3 +711,15 @@ mod hello_tests;
 // VEZHA-26 E-VIEW QA: the hello under a backed-up uplink, a flood, races and near-probes.
 #[cfg(test)]
 mod hello_qa_tests;
+
+// VEZHA-26 E-VIEW-2 (QA F3): the desktop stream comes back when the bridge of a session ends.
+#[cfg(test)]
+mod bridge_resume_tests;
+
+// VEZHA-26 E-VIEW-2 QA: the restart under a login storm, races, the one-loop invariant and a panicking bridge.
+#[cfg(test)]
+mod bridge_resume_qa_tests;
+
+// VEZHA-26 E-VIEW-2 QA: the restart with the REAL capture, native Windows only, ignored (handles, threads, GDI, the keep-frame rhythm).
+#[cfg(all(test, windows))]
+mod bridge_resume_win_qa_tests;

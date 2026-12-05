@@ -82,6 +82,7 @@ describe('VncComponent: the hello under attack (VEZHA-26 E-VIEW QA)', () => {
   let opts: ReconnectingOptions;
   let connect: ReturnType<typeof vi.fn>;
   let send: ReturnType<typeof vi.fn>;
+  let reconnectNow: ReturnType<typeof vi.fn>;
   let urlApi: Record<string, unknown>;
   let drawImage: ReturnType<typeof vi.fn>;
 
@@ -129,9 +130,10 @@ describe('VncComponent: the hello under attack (VEZHA-26 E-VIEW QA)', () => {
   async function mount(server: Record<string, unknown>): Promise<void> {
     vi.useRealTimers();
     send = vi.fn().mockReturnValue(true);
+    reconnectNow = vi.fn();
     connect = vi.fn((_path: string, o: ReconnectingOptions) => {
       opts = o;
-      return { socket: () => null, send, isConnected: () => true, reconnectNow: vi.fn(), close: vi.fn() };
+      return { socket: () => null, send, isConnected: () => true, reconnectNow, close: vi.fn() };
     });
     await TestBed.configureTestingModule({
       imports: [VncComponent, TranslateModule.forRoot()],
@@ -339,13 +341,14 @@ describe('VncComponent: the hello under attack (VEZHA-26 E-VIEW QA)', () => {
 
   describe('after a failed sign-in of a user-session agent', () => {
     /**
-     * QA F3 (see `hello_qa_tests.rs` in the agent): the agent cancels the desktop stream when a
-     * sign-in STARTS and never restarts it, and its heartbeat (an empty frame every 15 s) keeps the
-     * stall watchdog quiet. "Back to the screen" then shows the last frame as if it were live. The
-     * viewer cannot know, so the expected behaviour (some sign that the picture is not updating) is
-     * an expected-fail case until the agent resumes its stream.
+     * QA F3 (see `hello_qa_tests.rs` in the agent): the agent stops the desktop stream when a
+     * sign-in STARTS; since VEZHA-26 E-VIEW-2 it starts it again when the bridge ends, but an agent
+     * from before that fix never does, and its heartbeat (an empty frame every 15 s) keeps the
+     * stall watchdog quiet. "Back to the screen" then showed the last frame as if it were live (a
+     * `it.fails` case until the fix). Now the viewer does not present it as live: it asks for a new
+     * session. (The rest of the E-VIEW-2 cases are in `vnc.eview2.spec.ts`.)
      */
-    it.fails('KNOWN DEFECT QA F3: "Back to the screen" after a failed sign-in is not presented as a live picture', async () => {
+    it('QA F3 (was an expected failure): "Back to the screen" after a failed sign-in, with an agent that does not resume its stream, asks for a new session', async () => {
       await mountWindows();
       deliver(hello('legacy', 'available'));
       paintLegacy();
@@ -362,15 +365,12 @@ describe('VncComponent: the hello under attack (VEZHA-26 E-VIEW QA)', () => {
       form.dispatchEvent(new Event('submit', { cancelable: true }));
       deliver(status({ type: 'rdp_connecting' }));
       deliver(status({ type: 'rdp_error', code: 'auth', message: 'logon failure' }));
+      // what the agent did: no raw frame after the failure (only its heartbeat, below)
+      deliver(new ArrayBuffer(0));
+      expect(reconnectNow).not.toHaveBeenCalled();
       comp.closeLogin();
       fixture.detectChanges();
-      // what the agent does from here: nothing but its heartbeat
-      for (let i = 0; i < 12; i++) {
-        advance(15_000);
-        deliver(new ArrayBuffer(0));
-      }
-      const stillLooksLive = !comp.awaitingFrame() && comp.frameProblem() === 'none' && !comp.blackScreen();
-      expect(stillLooksLive, 'three minutes without a picture and nothing says so').toBe(false);
+      expect(reconnectNow, 'a picture older than the sign-in is not shown as live').toHaveBeenCalledTimes(1);
     });
   });
 
