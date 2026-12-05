@@ -120,6 +120,28 @@ pub(crate) async fn apply_migration(connection: &str, sql: &str, label: &str) ->
     Ok(())
 }
 
+/// The number of OPEN incidents above which the start-up schema block does not build the one-open unique index itself
+/// (VEZHA-208 E-INC-2, F-2): the collapse and the build hold `incidents` for about 0.7 ms per open incident. The SQL of
+/// the block (`bootstrap/schema.rs`) spells the same number; a test pins the two together.
+pub(crate) const ONE_OPEN_INLINE_MAX_OPEN: i64 = 10_000;
+
+/// The owner-run script that builds the index without a table lock, named exactly as the warning prints it.
+pub(crate) const ONE_OPEN_OWNER_SCRIPT: &str = "sql/incident-one-open-up-concurrently.sql";
+
+/// The text of the start-up warning of an absent one-open index with `open` open incidents: names the script, says why
+/// it was not run here and what the service does without the index.
+pub(crate) fn one_open_index_warning(open: i64) -> String {
+    format!(
+        "VEZHA-208 E-INC: idx_incidents_one_open_per_alert is ABSENT after the start-up schema script ({open} open \
+         incidents; the start-up builds it itself only up to {ONE_OPEN_INLINE_MAX_OPEN}, above that it would hold the \
+         incidents table for tens of seconds). The service runs WITHOUT it: the alert evaluator still keeps one open \
+         incident per rule, server and dimension by its advisory lock and the check under it, only a lost lock \
+         (a stalled connection) can let a duplicate in. Build the index without a lock: run {ONE_OPEN_OWNER_SCRIPT} \
+         (rust-backend/crates/vezha-adapter-postgres/{ONE_OPEN_OWNER_SCRIPT}) with psql outside a transaction, then \
+         restart; the next start finds the index and does nothing"
+    )
+}
+
 /// VEZHA-164 (BERSERK fix batch 1): the start-up schema block that builds
 /// `idx_licenses_one_trial_per_customer` downgrades its own failure to a WARNING (it must not
 /// stop a start-up), and a warning raised inside the SQL script is only a database notice nobody
@@ -127,16 +149,33 @@ pub(crate) async fn apply_migration(connection: &str, sql: &str, label: &str) ->
 /// logs an ERROR (never fails the start-up: the join statement's NOT EXISTS still mints at most
 /// one trial per customer; only the backstop against two racing joins is missing). Returns
 /// `true` when the index is absent. A failing check is logged and counts as "not absent".
+///
+/// VEZHA-208 E-INC-2 (F-2) rides the same read, for the same reason (the warning the schema block raises when it
+/// refuses to build the one-open incident index above 10 000 open incidents is a database notice nobody reads): when
+/// `idx_incidents_one_open_per_alert` is absent or INVALID the check logs ONE warning per start that names the owner-run
+/// script (`one_open_index_warning`); the return value is still the trial index's.
 pub(crate) async fn report_missing_trial_index(client: &tokio_postgres::Client) -> bool {
     match client
         .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = \
-             'idx_licenses_one_trial_per_customer')",
+            "WITH one_open AS (SELECT EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid \
+                 WHERE c.relname = 'idx_incidents_one_open_per_alert' \
+                 AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid) AS present) \
+             SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_licenses_one_trial_per_customer'), \
+                 NOT one_open.present, \
+                 CASE WHEN one_open.present THEN 0 \
+                      ELSE (SELECT count(*) FROM incidents WHERE ended_at IS NULL) END \
+             FROM one_open",
             &[],
         )
         .await
     {
-        Ok(row) if !row.get::<_, bool>(0) => {
+        Ok(row) => {
+            if row.get::<_, bool>(1) {
+                warn!("{}", one_open_index_warning(row.get::<_, i64>(2)));
+            }
+            if row.get::<_, bool>(0) {
+                return false;
+            }
             error!(
                 "VEZHA-164: idx_licenses_one_trial_per_customer is ABSENT after the start-up schema script: \
                  either another start-up was creating it, or a customer holds more than one trial licence \
@@ -146,9 +185,8 @@ pub(crate) async fn report_missing_trial_index(client: &tokio_postgres::Client) 
             );
             true
         }
-        Ok(_) => false,
         Err(err) => {
-            warn!(%err, "could not check that idx_licenses_one_trial_per_customer exists");
+            warn!(%err, "could not check that the start-up indexes exist");
             false
         }
     }
