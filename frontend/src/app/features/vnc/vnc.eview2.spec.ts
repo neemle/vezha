@@ -397,7 +397,9 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
 
     it('the timer dies with the connection: a dropped socket and a destroyed view leave nothing pending', async () => {
       await userSessionAgent();
+      const timersBefore = vi.getTimerCount();
       opts.onReconnecting?.({ reason: 'close', idleMs: 0, delayMs: 1_000, attempt: 1 });
+      expect(vi.getTimerCount(), 'the stall timer is cleared the moment the socket drops').toBe(timersBefore - 1);
       advance(10 * DESKTOP_STALL_RECONNECT_MS);
       expect(reconnectNow).not.toHaveBeenCalled();
 
@@ -406,6 +408,7 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
       deliver(hello('legacy', 'available'));
       paintRaw();
       fixture.destroy();
+      expect(vi.getTimerCount(), 'nothing is left pending by a destroyed view').toBe(0);
       advance(10 * DESKTOP_STALL_RECONNECT_MS);
       expect(reconnectNow).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
