@@ -11,6 +11,7 @@ use super::proto::{
     AgentToServer, Hello,
     CommandResult, IngestMode,
 };
+use super::ingest_notice;
 use crate::config::AgentConfig;
 use crate::events;
 use crate::ports::command::{CommandExecutor, Outcome, SessionFrame};
@@ -750,11 +751,6 @@ fn detect_gui_available() -> bool {
         false
     }
 }
-
-mod ingest_notice;
-
-#[cfg(test)]
-mod ingest_notice_tests;
 
 #[cfg(test)]
 mod test_support;

@@ -9,11 +9,11 @@
 //! says what the agent does and why, and a small pure rule for when to say it again (a policy
 //! refresh comes every 30 s: only a CHANGE is worth a line).
 
-use super::super::proto::{IgnoreReason, IngestMode};
+use super::proto::{IgnoreReason, IngestMode};
 
 /// What a policy update should add to the log, given what the agent was told before it.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum PolicyLog {
+pub(crate) enum PolicyLog {
     /// Nothing new to say.
     Silent,
     /// The agent is (still, or now) ignored for these reasons: a warning.
@@ -42,7 +42,7 @@ fn reason_text(reason: i32) -> &'static str {
 /// The sentence for a stream told to ignore, or `None` for an Active one. Mentions every distinct
 /// reason, in the order the server listed them; a mode that is Ignore with no reason is the server's
 /// own per-server setting.
-pub(super) fn ingest_notice(mode: IngestMode, reasons: &[i32]) -> Option<String> {
+pub(crate) fn ingest_notice(mode: IngestMode, reasons: &[i32]) -> Option<String> {
     if mode == IngestMode::Active {
         return None;
     }
@@ -68,7 +68,7 @@ pub(super) fn ingest_notice(mode: IngestMode, reasons: &[i32]) -> Option<String>
 /// `previous_notice` the sentence it last logged on this stream (`None` when it has logged none:
 /// the Welcome's own line counts as the first, so a stream that started ignored is not announced
 /// again by its first refresh).
-pub(super) fn policy_log(
+pub(crate) fn policy_log(
     previous_mode: IngestMode,
     previous_notice: Option<&str>,
     mode: IngestMode,

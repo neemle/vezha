@@ -5,8 +5,8 @@
 //! announce a stream that started ignored a second time at its first refresh; stay silent when the
 //! reason changes.
 
-use super::super::proto::{IgnoreReason, IngestMode};
 use super::ingest_notice::{ingest_notice, policy_log, PolicyLog};
+use super::proto::{IgnoreReason, IngestMode};
 
 const LICENCE: i32 = IgnoreReason::LicenseExpired as i32;
 const PAUSED: i32 = IgnoreReason::PlatformPaused as i32;
