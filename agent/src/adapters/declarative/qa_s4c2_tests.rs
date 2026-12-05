@@ -470,7 +470,10 @@ impl Rig {
         let mut last = self.poll();
         for _ in 0..5000 {
             let now = self.poll();
-            if now == last && self.src.retired() == 0 {
+            // quiet is also: no file waits out its grace any more (S4c-3: a finished old file is held for
+            // RETIRED_GRACE of the run clock, one second a poll here), so that "only the live file is held"
+            // is asked of a tail that has let go of everything it is going to
+            if now == last && self.src.retired() == 0 && self.src.lingering() == 0 {
                 return now;
             }
             last = now;
