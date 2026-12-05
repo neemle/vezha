@@ -453,3 +453,38 @@ fn random_hex(n_bytes: usize) -> String {
     rand::rng().fill_bytes(&mut buf);
     hex::encode(buf)
 }
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Cli {
+        let mut args = vec![
+            "mock-agent",
+            "--endpoint",
+            "http://localhost:1",
+            "--otp",
+            "x",
+            "--cluster-id",
+            "c",
+        ];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args).expect("the arguments parse")
+    }
+
+    #[test]
+    fn static_desktop_reaches_the_simulator_and_is_off_by_default() {
+        assert!(
+            parse(&["--rdp-interactive", "--static-desktop"])
+                .sim_options()
+                .static_desktop
+        );
+        assert!(!parse(&["--rdp-interactive"]).sim_options().static_desktop);
+    }
+
+    #[test]
+    fn the_other_simulator_flags_still_reach_the_options() {
+        let o = parse(&["--rdp-interactive", "--rdp-no-resume", "--rdp-black"]).sim_options();
+        assert!(o.interactive && o.no_resume && o.black && !o.static_desktop);
+    }
+}
