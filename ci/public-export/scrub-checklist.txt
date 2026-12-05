@@ -747,7 +747,9 @@ T01 agent/src/vezha61b_tests.rs:1
 T01 agent/src/vezha61b_tests.rs:47
 T01 agent/src/vezha61bq_tests.rs:1
 T01 agent/src/vezha61bq_tests.rs:7
+T01 agent/src/vnc/bridge_resume_qa_tests.rs:1
 T01 agent/src/vnc/bridge_resume_tests.rs:1
+T01 agent/src/vnc/bridge_resume_win_qa_tests.rs:1
 T01 agent/src/vnc/capture.rs:561
 T01 agent/src/vnc/heartbeat.rs:1
 T01 agent/src/vnc/heartbeat.rs:14
@@ -785,6 +787,8 @@ T01 agent/src/vnc/mod.rs:703
 T01 agent/src/vnc/mod.rs:707
 T01 agent/src/vnc/mod.rs:711
 T01 agent/src/vnc/mod.rs:715
+T01 agent/src/vnc/mod.rs:719
+T01 agent/src/vnc/mod.rs:723
 T01 agent/src/vnc/platform.rs:1
 T01 agent/src/vnc/platform.rs:7
 T01 agent/src/vnc/platform.rs:16
