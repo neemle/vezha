@@ -96,7 +96,10 @@ pub(super) async fn docker_logs_at(
     tail: u32,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let path = container_logs_path(id, tail)?;
-    let logs = docker_get(socket, &path).await?;
+    let resp = docker_get_response(socket, &path).await?;
+    let (bytes, dropped) = collect_tail(resp.into_body(), LOG_READ_MAX).await?;
+    note_dropped_log_bytes(dropped, LOG_READ_MAX, &LOG_READS_TRUNCATED);
+    let logs = String::from_utf8_lossy(&bytes).into_owned();
     Ok(cap_log_output(logs, DOCKER_LOGS_MAX_OUTPUT_BYTES))
 }
 
@@ -235,6 +238,9 @@ pub async fn list_running_containers(
 /// Public wrapper: inspect a container. The returned JSON carries the full
 /// `Mounts` array — that is how we discover where an in-container log path
 /// is exposed on the host filesystem.
+///
+/// An inspect is the description of ONE container (a few KB): an answer over [`MAX_OBJECT_ANSWER`]
+/// (1 MiB) is an [`AnswerError::TooLarge`].
 pub async fn inspect_container(
     id: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -247,7 +253,7 @@ pub(super) async fn inspect_container_at(
     id: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let path = format!("/containers/{id}/json");
-    let body = docker_get_answer(socket, &path).await?;
+    let body = docker_get_answer_max(socket, &path, MAX_OBJECT_ANSWER).await?;
     Ok(serde_json::from_str(&body)?)
 }
 
@@ -256,15 +262,31 @@ pub(super) async fn inspect_container_at(
 /// polls every 60 s rather than holding a persistent stream. The body
 /// is returned as received — callers are responsible for demultiplexing
 /// the 8-byte Docker frame headers (see `streamweb::demux_docker_log_stream`).
+///
+/// The read is capped at [`LOG_READ_MAX`] (8 MiB; VEZHA-208 E-CONT-3, QA finding F15): the log is what a
+/// CONTAINER writes, so a workload on the host can make this poll's answer as large as it likes. The FIRST
+/// 8 MiB are kept (whole frames, so the demux still reads them), the rest is not read, and the answer ends
+/// with a marker line (a stderr frame, or a line in TTY mode) so the collected data shows the cut.
+/// [`log_reads_truncated`] counts the cuts.
 pub async fn fetch_logs_since(
     id: &str,
     since_unix: i64,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let socket = docker_socket_path();
+    fetch_logs_since_at(docker_socket_path(), id, since_unix).await
+}
+
+/// [`fetch_logs_since`] on a given socket (the tests serve a fake one).
+pub(super) async fn fetch_logs_since_at(
+    socket: &str,
+    id: &str,
+    since_unix: i64,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let path = format!(
         "/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=false&tail=0"
     );
-    docker_get(socket, &path).await
+    let resp = docker_get_response(socket, &path).await?;
+    let (bytes, cut) = collect_prefix(resp.into_body(), LOG_READ_MAX).await?;
+    Ok(finish_prefix(bytes, cut, LOG_READ_MAX, &LOG_READS_TRUNCATED))
 }
 
 pub(super) fn container_name(info: &serde_json::Value) -> String {
@@ -321,61 +343,6 @@ pub(super) fn compute_blkio(stats: &serde_json::Value) -> (f64, f64) {
 }
 
 #[cfg(unix)]
-async fn docker_get(
-    socket: &str,
-    path: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    use http_body_util::{BodyExt, Empty};
-    use hyper::Request;
-    use hyper_util::rt::TokioIo;
-    use tokio::net::UnixStream;
-
-    let stream = UnixStream::connect(socket).await?;
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::debug!("Docker socket connection error: {}", e);
-        }
-    });
-    let req = Request::builder()
-        .uri(path)
-        .header("Host", "localhost")
-        .body(Empty::<hyper::body::Bytes>::new())?;
-    let resp = sender.send_request(req).await?;
-    let body = resp.into_body().collect().await?.to_bytes();
-    Ok(String::from_utf8_lossy(&body).into_owned())
-}
-
-#[cfg(windows)]
-async fn docker_get(
-    socket: &str,
-    path: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    use http_body_util::{BodyExt, Empty};
-    use hyper::Request;
-    use hyper_util::rt::TokioIo;
-    use tokio::net::windows::named_pipe::ClientOptions;
-
-    let pipe = ClientOptions::new().open(socket)?;
-    let io = TokioIo::new(pipe);
-    let (mut sender, conn) =
-        hyper::client::conn::http1::handshake(io).await?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::debug!("Docker pipe connection error: {}", e);
-        }
-    });
-    let req = Request::builder()
-        .uri(path)
-        .header("Host", "localhost")
-        .body(Empty::<hyper::body::Bytes>::new())?;
-    let resp = sender.send_request(req).await?;
-    let body = resp.into_body().collect().await?.to_bytes();
-    Ok(String::from_utf8_lossy(&body).into_owned())
-}
-
-#[cfg(unix)]
 async fn docker_post(
     socket: &str,
     path: &str,
@@ -444,13 +411,36 @@ async fn docker_post(
     }
 }
 
-/// A GET that hands back the status with the body (`docker_get` keeps only the body and so reads
-/// the error answer of the engine, a JSON `{"message": ...}`, as if it were the answer). The
-/// container sweep (`container_sweep.rs`) needs to tell the two apart.
-pub(super) async fn docker_get_status(
+/// The error of a read of an answer of the engine, as a class the caller can tell apart (VEZHA-208 E-CONT-3, QA
+/// finding F14). Reached through `downcast_ref::<AnswerError>()` on the boxed error of the read functions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AnswerError {
+    /// The answer is over the cap of this read (`max` bytes): refused from its Content-Length, or cut while read.
+    TooLarge { max: usize },
+    /// The connection or the body failed before the answer was whole.
+    BrokeOff(String),
+}
+
+impl std::fmt::Display for AnswerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { max } => write!(f, "the answer of the engine is over {max} bytes"),
+            Self::BrokeOff(why) => write!(f, "the answer of the engine broke off: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for AnswerError {}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Sends a GET to the engine and hands back the response, its body NOT yet read: the callers read it in the way
+/// their answer needs (capped as text, or a tail or a prefix of a log). On Windows the pipe is opened with the retry
+/// while it is busy ([`open_pipe`]).
+async fn docker_get_response(
     socket: &str,
     path: &str,
-) -> Result<(hyper::StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<hyper::Response<hyper::body::Incoming>, BoxError> {
     use http_body_util::Empty;
     use hyper::Request;
     use hyper_util::rt::TokioIo;
@@ -469,47 +459,222 @@ pub(super) async fn docker_get_status(
         .uri(path)
         .header("Host", "localhost")
         .body(Empty::<hyper::body::Bytes>::new())?;
-    let resp = sender.send_request(req).await?;
+    Ok(sender.send_request(req).await?)
+}
+
+/// A GET that hands back the status with the body (a plain read of the body keeps only the body and so reads
+/// the error answer of the engine, a JSON `{"message": ...}`, as if it were the answer). The container sweep
+/// (`container_sweep.rs`) needs to tell the two apart. The body is capped at `max` bytes ([`MAX_ENGINE_ANSWER`] for
+/// a list, [`MAX_OBJECT_ANSWER`] for the stats of ONE container): an answer over it is an [`AnswerError::TooLarge`].
+pub(super) async fn docker_get_status_max(
+    socket: &str,
+    path: &str,
+    max: usize,
+) -> Result<(hyper::StatusCode, String), BoxError> {
+    let resp = docker_get_response(socket, path).await?;
     let status = resp.status();
-    let body = read_capped(resp.into_body(), MAX_ENGINE_ANSWER).await?;
+    let body = read_capped(resp.into_body(), max).await?;
     Ok((status, body))
 }
 
-/// The most bytes of one answer of the engine that the agent reads for a list, a stats call or an inspect
-/// (VEZHA-208 E-CONT-2, QA finding F3). A real answer is far under it (a list of 10 000 containers is about
-/// 16 MB); a broken engine or a proxy that sends more is an error, and nothing past the limit is read: the
-/// agent holds at most this much of one answer (and the string made of it), not whatever the peer sends in
-/// the time the call is given.
+/// The most bytes of one answer of the engine that the agent reads for a LIST (VEZHA-208 E-CONT-2, QA finding F3).
+/// A real answer is far under it (a list of 10 000 containers is about 16 MB); a broken engine or a proxy that
+/// sends more is an error, and nothing past the limit is read: the agent holds at most this much of one answer
+/// (and the string made of it), not whatever the peer sends in the time the call is given.
 pub(super) const MAX_ENGINE_ANSWER: usize = 32 * 1024 * 1024;
 
+/// The most bytes of an answer that describes ONE container, a stats call or an inspect (VEZHA-208 E-CONT-3, QA
+/// finding F14). Such an answer is a few KB (an inspect with a long environment, 100 KB at the most); the cap
+/// of a list is 32 times that, and the sweep has six stats calls in flight: six answers of 32 MiB made +240 MiB
+/// of peak memory of the agent. Over it the read is an [`AnswerError::TooLarge`] and nothing past it is read.
+pub(super) const MAX_OBJECT_ANSWER: usize = 1024 * 1024;
+
 /// The body of an answer as text, at most `max` bytes; one byte more is an error (no more is read).
-async fn read_capped(
-    body: hyper::body::Incoming,
-    max: usize,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    use http_body_util::{BodyExt, Limited};
+async fn read_capped(body: hyper::body::Incoming, max: usize) -> Result<String, BoxError> {
+    use http_body_util::{BodyExt, LengthLimitError, Limited};
     use hyper::body::Body;
 
     // an engine that says how long the answer is, and says more than the cap, is not read at all
     if body.size_hint().lower() > max as u64 {
-        return Err(format!("the answer of the engine is over {max} bytes").into());
+        return Err(AnswerError::TooLarge { max }.into());
     }
     let bytes = Limited::new(body, max)
         .collect()
         .await
-        .map_err(|e| format!("the answer of the engine is over {max} bytes or broke off: {e}"))?
+        .map_err(|e| match e.downcast_ref::<LengthLimitError>() {
+            Some(_) => AnswerError::TooLarge { max },
+            None => AnswerError::BrokeOff(e.to_string()),
+        })?
         .to_bytes();
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// A GET for the answers the agent parses as JSON (the list of running containers, an inspect): the body
-/// of the answer whatever its status (as `docker_get`, which the log reads keep), but capped at
-/// [`MAX_ENGINE_ANSWER`], and on Windows with the retry while the pipe is busy.
-pub(super) async fn docker_get_answer(
+/// A GET for the answers the agent parses as JSON (the list of running containers): the body of the answer
+/// whatever its status, capped at [`MAX_ENGINE_ANSWER`], and on Windows with the retry while the pipe is busy.
+pub(super) async fn docker_get_answer(socket: &str, path: &str) -> Result<String, BoxError> {
+    docker_get_answer_max(socket, path, MAX_ENGINE_ANSWER).await
+}
+
+/// [`docker_get_answer`] with the cap of the caller.
+pub(super) async fn docker_get_answer_max(
     socket: &str,
     path: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(docker_get_status(socket, path).await?.1)
+    max: usize,
+) -> Result<String, BoxError> {
+    Ok(docker_get_status_max(socket, path, max).await?.1)
+}
+
+// ---- log reads (VEZHA-208 E-CONT-3, QA finding F15) ------------------------------------------------------------
+
+/// The most bytes of a container LOG that one read holds (8 MiB). The list, the stats and the inspect are what an
+/// engine sends; a log is what a CONTAINER writes, so a workload on the host (a chatty or a hostile one) fills it,
+/// and the Stream Web collector reads it every 60 s without anybody opening a page: a log of 192 MiB made the agent
+/// hold +394 MiB before the old code cut it. Over the cap the read keeps 8 MiB (the most recent for the log
+/// command, the first for the poll, see their functions) and says so.
+pub(super) const LOG_READ_MAX: usize = 8 * 1024 * 1024;
+
+/// How many log reads were cut at [`LOG_READ_MAX`] since the agent started.
+static LOG_READS_TRUNCATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of log reads cut at [`LOG_READ_MAX`] since the agent started (also in the warning each cut logs).
+pub fn log_reads_truncated() -> u64 {
+    LOG_READS_TRUNCATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts and logs a cut log read on `counter` (a parameter so that the tests count on their own).
+fn count_truncation(counter: &std::sync::atomic::AtomicU64, max: usize, what: &str) {
+    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    tracing::warn!(
+        cap_bytes = max,
+        truncated_reads_total = total,
+        "container log read cut at the cap: {what}"
+    );
+}
+
+/// The most recent `max` bytes of a body and how many bytes before them were dropped. Memory: `max` plus one chunk
+/// (the chunks are kept whole and dropped from the front; the front one is trimmed at the end), whatever the size
+/// of the body.
+pub(super) async fn collect_tail<B>(mut body: B, max: usize) -> Result<(Vec<u8>, u64), BoxError>
+where
+    B: hyper::body::Body<Data = hyper::body::Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    use http_body_util::BodyExt;
+    use std::collections::VecDeque;
+
+    let mut chunks: VecDeque<hyper::body::Bytes> = VecDeque::new();
+    let (mut held, mut dropped) = (0usize, 0u64);
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(|e| -> BoxError { e.into() })?.into_data() else {
+            continue;
+        };
+        held += data.len();
+        chunks.push_back(data);
+        while let Some(front) = chunks.front() {
+            if held - front.len() < max {
+                break;
+            }
+            held -= front.len();
+            dropped += front.len() as u64;
+            chunks.pop_front();
+        }
+    }
+    let excess = held.saturating_sub(max);
+    let mut out = Vec::with_capacity(held - excess);
+    for (at, chunk) in chunks.iter().enumerate() {
+        out.extend_from_slice(&chunk[if at == 0 { excess } else { 0 }..]);
+    }
+    Ok((out, dropped + excess as u64))
+}
+
+/// A log read of the log COMMAND (`tail` lines for a person to read) was cut: say so in the counter and the log.
+/// The visible marker is the notice of [`cap_log_output`]: the 3 MiB cut of the answer always applies to what an
+/// 8 MiB read dropped bytes from.
+pub(super) fn note_dropped_log_bytes(
+    dropped: u64,
+    max: usize,
+    counter: &std::sync::atomic::AtomicU64,
+) {
+    if dropped > 0 {
+        count_truncation(
+            counter,
+            max,
+            &format!("{dropped} older bytes were not kept"),
+        );
+    }
+}
+
+/// The first `max` bytes of a body and whether there was more (nothing past `max` is read: the connection is
+/// closed by dropping the body).
+pub(super) async fn collect_prefix<B>(mut body: B, max: usize) -> Result<(Vec<u8>, bool), BoxError>
+where
+    B: hyper::body::Body<Data = hyper::body::Bytes> + Unpin,
+    B::Error: Into<BoxError>,
+{
+    use http_body_util::BodyExt;
+
+    let mut out: Vec<u8> = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(data) = frame.map_err(|e| -> BoxError { e.into() })?.into_data() else {
+            continue;
+        };
+        let room = max - out.len();
+        if data.len() > room {
+            out.extend_from_slice(&data[..room]);
+            return Ok((out, true));
+        }
+        out.extend_from_slice(&data);
+    }
+    Ok((out, false))
+}
+
+/// Whether the demux of the Stream Web collector (`streamweb::demux_docker_log_stream`) takes `bytes` for the
+/// 8-byte framed stream: it takes a first byte that is not printable ASCII for a frame header, else for a TTY.
+fn looks_framed(bytes: &[u8]) -> bool {
+    bytes.first().is_some_and(|b| !(0x20..=0x7e).contains(b))
+}
+
+/// `bytes` as the text of a poll: unchanged when nothing was cut; else cut to whole frames (a framed stream)
+/// or as it is (a TTY), followed by a marker the demux reads as one log line of stderr, and counted.
+pub(super) fn finish_prefix(
+    mut bytes: Vec<u8>,
+    cut: bool,
+    max: usize,
+    counter: &std::sync::atomic::AtomicU64,
+) -> String {
+    if cut {
+        count_truncation(counter, max, "the rest of the poll window was not read");
+        let marker = format!(
+            "[vezha-agent: log read cut at {max} bytes; the rest of this read was not kept]\n"
+        );
+        if looks_framed(&bytes) {
+            let mut whole = 0;
+            while whole + 8 <= bytes.len() {
+                let size = u32::from_be_bytes([
+                    bytes[whole + 4],
+                    bytes[whole + 5],
+                    bytes[whole + 6],
+                    bytes[whole + 7],
+                ]) as usize;
+                if whole + 8 + size > bytes.len() {
+                    break;
+                }
+                whole += 8 + size;
+            }
+            bytes.truncate(whole);
+            bytes.extend_from_slice(&[2, 0, 0, 0]);
+            bytes.extend_from_slice(&(marker.len() as u32).to_be_bytes());
+        } else {
+            // a TTY log is text: end on its last whole line (a half line would be read as a line of its own)
+            if let Some(at) = bytes.iter().rposition(|b| *b == b'\n') {
+                bytes.truncate(at + 1);
+            } else {
+                bytes.push(b'\n');
+            }
+        }
+        bytes.extend_from_slice(marker.as_bytes());
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Opens the engine's named pipe, trying again while every instance of it is busy (ERROR_PIPE_BUSY, 231).

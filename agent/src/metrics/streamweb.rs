@@ -480,7 +480,7 @@ fn detect_format(
 /// for web servers). Frame layout: `[stream_type, 0, 0, 0, size_u32_be]`
 /// followed by `size` bytes of payload. We concatenate payloads, then
 /// split by newline.
-fn demux_docker_log_stream(raw: &str) -> Vec<String> {
+pub(crate) fn demux_docker_log_stream(raw: &str) -> Vec<String> {
     let bytes = raw.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;

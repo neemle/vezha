@@ -483,19 +483,18 @@ async fn qa_cut_before_the_limit_table() {
     }
 }
 
-/// F10 (repro): a list that takes 2.1 s (the real engine took 0.7 to 2.1 s for 63 containers on this loaded
+/// F10 (was an ignored repro; fixed in E-CONT-3: a call cut by the budget after half the base limit is a strike):
+/// a list that takes 2.1 s (the real engine took 0.7 to 2.1 s for 63 containers on this loaded
 /// host) leaves each call 1.9 s of budget, less than its own 2 s limit: every call of a hung container is
 /// cut by the end of the budget, which is no strike, so the hung ones stay in front of the healthy ones for ever.
 #[tokio::test(start_paused = true)]
-#[ignore = "QA finding F10: repro, fails until a call cut by the budget after it ran as long as a call may is a strike"]
 async fn twelve_hung_containers_starve_nobody_when_the_list_takes_2_1_seconds() {
     assert_eq!(after_the_fault(12, 30, 2100, false).await, 30);
 }
 
-/// F11 (repro): the same through an engine that answers with two samples: the call limit doubles to 4 s, as
+/// F11 (was an ignored repro; fixed in E-CONT-3 with F10): the same through an engine that answers with two samples: the call limit doubles to 4 s, as
 /// long as the budget, so no call can end at its own limit before the budget ends it.
 #[tokio::test(start_paused = true)]
-#[ignore = "QA finding F11: repro, fails until a call cut by the budget after it ran as long as a call may is a strike"]
 async fn twelve_hung_containers_starve_nobody_with_a_two_sample_engine() {
     assert_eq!(after_the_fault(12, 30, 20, true).await, 30);
 }

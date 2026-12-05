@@ -16,12 +16,15 @@
 //!   first, never answered before answered, then answered longest ago, then tried longest ago. A cycle that
 //!   ran out of budget so leaves the rest at the head of the next one and every container gets fresh stats
 //!   over a few cycles (a round robin that survives containers coming and going: no cursor to keep in step).
-//!   A container whose last call failed or ran into its own limit has a STRIKE (cleared by an answer) and
+//!   A container whose last call failed, ran into its own limit, or was cut by the end of the budget after it
+//!   had run for half of the base limit (E-CONT-3, F10 and F11) has a STRIKE (cleared by an answer) and
 //!   goes after all the others: containers that hang for good cannot use up the budget in front of the
 //!   healthy ones (VEZHA-208 E-CONT-2, QA finding F1: with 12 or more of them no healthy container was
 //!   called at all). It is still called every cycle after the others, and one of them, the one tried longest
 //!   ago, is called FIRST once it has waited `PROBE_GAP` cycles, so a container that recovered is found even
-//!   when the healthy ones use the whole budget;
+//!   when the healthy ones use the whole budget; as long as the probes are answered the number of probes a
+//!   cycle makes doubles (1, 2, 4), so a burst of struck containers is over in a few cycles (E-CONT-3, F12:
+//!   [`next_probe_quota`]);
 //! * a container is "live" when the engine lists it as running, paused or restarting (what the old
 //!   `/containers/json` without `all` listed, and what the docker groups of the process page were made of);
 //!   exited, created, removing and dead containers cost no call;
@@ -47,8 +50,9 @@ use serde_json::Value;
 use tokio::time::{timeout, timeout_at, Instant};
 
 use super::docker::{
-    compute_blkio, container_name, docker_get_status, docker_socket_exists, docker_socket_path,
-    extract_health_status, online_cpus, parse_container_state, parse_ports,
+    compute_blkio, container_name, docker_get_status_max, docker_socket_exists, docker_socket_path,
+    extract_health_status, online_cpus, parse_container_state, parse_ports, MAX_ENGINE_ANSWER,
+    MAX_OBJECT_ANSWER,
 };
 use super::docker_input::validate_container_id;
 use crate::wire::{
@@ -63,6 +67,25 @@ const KEEP_ON_LIST_FAILURE: u32 = 3;
 /// one container per cycle): the way back for a container that recovered while the healthy ones took the
 /// whole budget.
 const PROBE_GAP: u64 = 4;
+/// The most probes (struck containers called first) one cycle makes, before the cap by the width of the sweep
+/// (`Sweep::probe_cap`). The schedule of the number of probes is [`next_probe_quota`].
+const MAX_PROBES: usize = 4;
+
+/// The number of probes the NEXT cycle may make (VEZHA-208 E-CONT-3, QA finding F12). The schedule, in full:
+///
+/// * it starts at 1 (and is 1 in every cycle that follows a cycle with no probe);
+/// * after a cycle in which every probe was answered it doubles, up to `cap`: 1, 2, 4, 4, ...;
+/// * after a cycle in which any probe failed, hung or was cut (`answered < probed`) it is 1 again.
+///
+/// A burst of containers that were struck together (a load spike) is so probed 1, 2, 4, 4, ... a cycle and is
+/// back in about a third of the cycles the one-a-cycle probe took, while containers that hang for good cost one
+/// probe a cycle (the quota never leaves 1 while a probe hangs) and, at the worst, `cap` slots of one cycle.
+pub(super) fn next_probe_quota(quota: usize, cap: usize, probed: usize, answered: usize) -> usize {
+    match (probed, answered == probed) {
+        (0, _) | (_, false) => 1,
+        (_, true) => quota.saturating_mul(2).min(cap).max(1),
+    }
+}
 
 /// What the list call found.
 pub(crate) enum Listing {
@@ -134,7 +157,8 @@ struct Memory {
     sampled: u64,
     /// The cycle a call was last started for it (0 = never): the order of the next cycle.
     attempted: u64,
-    /// Calls in a row that failed or ran into their own limit (a call cut by the budget is no strike).
+    /// Calls in a row that failed, ran into their own limit, or were cut by the end of the budget after they
+    /// had run for at least half of the base limit (a call cut earlier is no strike: it only came too late).
     strikes: u32,
 }
 
@@ -302,6 +326,8 @@ pub(crate) struct Sweep {
     list_failures: u32,
     engine_seen: bool,
     last: Option<Published>,
+    /// How many probes the next cycle may make ([`next_probe_quota`]).
+    probe_quota: usize,
 }
 
 impl Sweep {
@@ -311,6 +337,7 @@ impl Sweep {
             cycle_no: 0,
             memory: HashMap::new(),
             two_samples: false,
+            probe_quota: 1,
             list_failures: 0,
             engine_seen: false,
             last: None,
@@ -329,8 +356,9 @@ impl Sweep {
         self.engine_seen = true;
         self.list_failures = 0;
         self.forget_gone(&entries);
-        let order = self.fetch_order(&entries);
+        let (order, probes) = self.fetch_order(&entries);
         let tally = self.fetch(engine, order, started).await;
+        self.settle_probes(&probes);
         let published = self.publish(&entries, &tally, started);
         self.last = Some(published.clone());
         Some(published)
@@ -381,34 +409,66 @@ impl Sweep {
     /// one answered longest ago, among equals the one tried longest ago (a stable sort: the list's order
     /// among the rest); then the ones with a strike in the same order. Sorting by the last TRY alone would
     /// send a container whose call was given up to the back of the queue behind ones it has just served, and
-    /// leave it there. The probe (`probe_due`) goes in front of all of them.
-    fn fetch_order(&self, entries: &[Entry]) -> Vec<String> {
+    /// leave it there. The probes (`probes_due`) go in front of all of them. Returns the order and the probes.
+    fn fetch_order(&self, entries: &[Entry]) -> (Vec<String>, Vec<String>) {
         let mut live: Vec<&Entry> = entries.iter().filter(|e| e.live).collect();
         live.sort_by_key(|e| {
             let memory = self.memory.get(&e.id);
             memory.map_or((false, 0, 0), |m| (m.strikes > 0, m.sampled, m.attempted))
         });
         let mut order: Vec<String> = live.into_iter().map(|e| e.id.clone()).collect();
-        if let Some(due) = self.probe_due(&order) {
-            let probe = order.remove(due);
-            order.insert(0, probe);
-        }
-        order
+        let probes = self.probes_due(&order);
+        order.retain(|id| !probes.contains(id));
+        order.splice(0..0, probes.iter().cloned());
+        (order, probes)
     }
 
-    /// The position in `order` of the container to call first although it has a strike: the one tried
-    /// longest ago among those that have waited `PROBE_GAP` cycles since their last call. At most one a
-    /// cycle, so containers that hang for good cost one slot of the cycle and not the whole budget.
-    fn probe_due(&self, order: &[String]) -> Option<usize> {
+    /// The containers to call first although they have a strike: the ones tried longest ago among those that
+    /// have waited `PROBE_GAP` cycles since their last call, at most `probe_quota` of them (one in a cycle until
+    /// probes are answered: [`next_probe_quota`]), so containers that hang for good cost one slot of the cycle
+    /// and not the whole budget.
+    fn probes_due(&self, order: &[String]) -> Vec<String> {
         let waited =
             |m: &Memory| m.strikes > 0 && self.cycle_no.saturating_sub(m.attempted) >= PROBE_GAP;
-        let due = order.iter().enumerate().filter_map(|(at, id)| {
-            self.memory
-                .get(id)
-                .filter(|m| waited(m))
-                .map(|m| (m.attempted, at))
-        });
-        due.min().map(|(_, at)| at)
+        let mut due: Vec<(u64, usize)> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(at, id)| {
+                self.memory
+                    .get(id)
+                    .filter(|m| waited(m))
+                    .map(|m| (m.attempted, at))
+            })
+            .collect();
+        due.sort_unstable();
+        due.truncate(self.probe_quota);
+        due.into_iter().map(|(_, at)| order[at].clone()).collect()
+    }
+
+    /// The most probes a cycle may make: [`MAX_PROBES`], and always a slot left for the other containers.
+    pub(super) fn probe_cap(&self) -> usize {
+        MAX_PROBES
+            .min(self.config.concurrency.saturating_sub(1))
+            .max(1)
+    }
+
+    /// The number of probes the next cycle may make (for the tests of the schedule).
+    #[cfg(test)]
+    pub(super) fn probe_quota(&self) -> usize {
+        self.probe_quota
+    }
+
+    /// The cycle is over: the quota of the next one follows from how the probes of this one ended.
+    fn settle_probes(&mut self, probes: &[String]) {
+        let answered = probes
+            .iter()
+            .filter(|id| {
+                let memory = self.memory.get(*id);
+                memory.is_some_and(|m| m.sampled == self.cycle_no)
+            })
+            .count();
+        self.probe_quota =
+            next_probe_quota(self.probe_quota, self.probe_cap(), probes.len(), answered);
     }
 
     fn call_limit(&self) -> Duration {
@@ -435,16 +495,43 @@ impl Sweep {
                 break;
             }
             match timeout_at(deadline, round.flight.next()).await {
-                Ok(Some((id, probe))) => self.record(&id, probe, &mut tally),
+                Ok(Some((id, probe))) => {
+                    round.begun.remove(&id);
+                    self.record(&id, probe, &mut tally);
+                }
                 Ok(None) => break,
                 Err(_) => {
                     tally.timed_out += round.flight.len();
+                    self.strike_the_cut(&round);
                     break;
                 }
             }
         }
         tally.deferred = round.queue.len();
         tally
+    }
+
+    /// How long a call must have run, when the end of the budget cuts it, to be a strike: half of the BASE limit
+    /// (VEZHA-208 E-CONT-3, QA findings F10 and F11). A call that only started late (the budget was nearly
+    /// spent) has done nothing wrong; one that had run this long and had no answer is a hung container as much
+    /// as one that ran into its own limit. Without this, a slow list (the budget is counted from the start of the
+    /// cycle) or an engine with two samples (the call limit doubles to the length of the budget) left every call of
+    /// a hung container cut by the budget BEFORE its own limit, so none was ever a strike and 12 hung containers
+    /// starved all the others. Half of the base limit, not of the doubled one: a call started at 2.1 s of a 4 s
+    /// budget with a 2 s limit runs 1.9 s, which a full limit as the threshold would not reach.
+    pub(super) fn cut_strike_after(&self) -> Duration {
+        self.config.stats_timeout / 2
+    }
+
+    /// The calls in flight at the end of the budget: the ones that had run for `cut_strike_after` get a strike.
+    fn strike_the_cut(&mut self, round: &Round<'_>) {
+        let threshold = self.cut_strike_after();
+        let now = Instant::now();
+        for (id, began) in &round.begun {
+            if now.saturating_duration_since(*began) >= threshold {
+                self.strike(id);
+            }
+        }
     }
 
     fn record(&mut self, id: &str, probe: Probe, tally: &mut Tally) {
@@ -464,7 +551,8 @@ impl Sweep {
         }
     }
 
-    /// A call that failed or ran into its own limit (a call the end of the budget cut is none).
+    /// A call that failed, ran into its own limit, or was cut by the end of the budget after at least
+    /// `cut_strike_after`.
     fn strike(&mut self, id: &str) {
         let memory = self.memory.entry(id.to_string()).or_default();
         memory.strikes = memory.strikes.saturating_add(1);
@@ -528,6 +616,9 @@ impl Sweep {
 struct Round<'e> {
     queue: std::vec::IntoIter<String>,
     flight: FuturesUnordered<BoxFuture<'e, (String, Probe)>>,
+    /// When each call in flight started (removed when it ends): the end of the budget needs to know how long
+    /// the calls it cuts had run.
+    begun: HashMap<String, Instant>,
     deadline: Instant,
     width: usize,
     limit: Duration,
@@ -538,6 +629,7 @@ impl<'e> Round<'e> {
         Self {
             queue: order.into_iter(),
             flight: FuturesUnordered::new(),
+            begun: HashMap::new(),
             deadline,
             width: width.max(1),
             limit,
@@ -550,6 +642,7 @@ impl<'e> Round<'e> {
         while self.flight.len() < self.width && Instant::now() < self.deadline {
             let Some(id) = self.queue.next() else { break };
             started.push(id.clone());
+            self.begun.insert(id.clone(), Instant::now());
             self.flight.push(probe(engine, id, self.limit).boxed());
         }
         started
@@ -699,8 +792,10 @@ impl LiveEngine {
         }
     }
 
-    async fn get(&self, path: &str) -> Result<String, String> {
-        let (status, body) = docker_get_status(&self.socket, path)
+    /// A GET whose answer is at most `max` bytes (a list: [`MAX_ENGINE_ANSWER`]; the stats of ONE container:
+    /// [`MAX_OBJECT_ANSWER`], 1 MiB, VEZHA-208 E-CONT-3 F14).
+    async fn get(&self, path: &str, max: usize) -> Result<String, String> {
+        let (status, body) = docker_get_status_max(&self.socket, path, max)
             .await
             .map_err(|e| e.to_string())?;
         match status.is_success() {
@@ -715,7 +810,9 @@ impl Engine for LiveEngine {
         if !docker_socket_exists(&self.socket) {
             return Ok(Listing::NoEngine);
         }
-        let body = self.get("/containers/json?all=true").await?;
+        let body = self
+            .get("/containers/json?all=true", MAX_ENGINE_ANSWER)
+            .await?;
         serde_json::from_str(&body)
             .map(Listing::Containers)
             .map_err(|e| e.to_string())
@@ -724,9 +821,10 @@ impl Engine for LiveEngine {
     async fn stats(&self, id: &str) -> Result<Value, String> {
         let id = validate_container_id(id).map_err(|e| e.to_string())?;
         let body = self
-            .get(&format!(
-                "/containers/{id}/stats?stream=false&one-shot=true"
-            ))
+            .get(
+                &format!("/containers/{id}/stats?stream=false&one-shot=true"),
+                MAX_OBJECT_ANSWER,
+            )
             .await?;
         serde_json::from_str(&body).map_err(|e| e.to_string())
     }
