@@ -3987,3 +3987,7 @@ mod qa_d3a2;
 
 // VEZHA-208 E-INC: one open incident per alert condition, re-notification, the offline agent
 mod einc;
+
+// VEZHA-208 E-INC QA: the attacks on the one-open rule, the severity and the offline pass
+mod qa_einc;
+mod qa_einc_wiring;
