@@ -145,6 +145,7 @@ agent/src/adapters/declarative/s3b_tests.rs
 agent/src/adapters/declarative/s3bqa_tests.rs
 agent/src/adapters/declarative/s4a_tests.rs
 agent/src/adapters/declarative/s4c2_tests.rs
+agent/src/adapters/declarative/s4c3_tests.rs
 agent/src/adapters/declarative/scrape_tests.rs
 agent/src/adapters/declarative/security_tests.rs
 agent/src/adapters/declarative/snmp/ber.rs
