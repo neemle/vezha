@@ -55551,4 +55551,289 @@ The scan that keeps the F-8 pattern out (`pg2c4_bounds_tests`) and the source pi
 
 ## VEZHA-35 PG2c-4 QA and TL review
 
-(INTERIM progress note, rewritten at the end.) Branch `run8-pg2c4-qa`, cut from `run8-pg2c4` (4b82b923). Containers `qapg2c4-w` (Rust 1.100.0, `--cpus 4`, `--memory 12g`) and `qapg2c4-pg` on `qapg2c4-net`; nothing pushed, nothing triggered on GitHub. Done so far: read of the dev section, the diff of production code and of every changed existing test (net `c6db15e4..tip`), trial merge into `15fa1c96` (`git merge-tree`: conflicts in `ci/baselines/test-floor.txt`, `rust-backend/TESTING.md`, `vezha-adapter-postgres/src/lib.rs` (both exports are wanted: `as_session_tick` and `PgNotificationPolicy`) and `http/notification_channels.rs`; main added a SEVENTH channel-store read route, `list_cluster_notification_deliveries`, and changed the list to `list_with_last_delivery`: both must use `channel_read_error` after the merge). Cold build of the dev tip in progress; then the experiments, plants, tiers.
+Independent QA and tech-lead review of `run8-pg2c4` (dev tip `4b82b923`, on `run8-pg2c3-qa` `95f5fbf4`, on `c6db15e4`; PG2c-3 and PG2c-4 merge together and are not
+in local main). Branch `run8-pg2c4-qa`, cut from `4b82b923`. Nothing pushed, nothing triggered on GitHub (owner rule), no tracker ticket, `stack/`, `agent/`,
+`frontend/`, `.claude/` untouched; commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no amend, no history rewrite. Everything ran in the container
+`qapg2c4-w` (`vezha165-live:1`, Rust 1.100.0, `--cpus 4`, `--memory 12g`, `CARGO_HOME=/cargo-home`, offline, `--locked`) and the Postgres `qapg2c4-pg` of
+`scripts/ci/start-postgres.sh` (18.6, `max_connections=200`) on `qapg2c4-net`; the host was a shared 24-CPU VM at a load of 17 to 56 the whole time.
+
+### 1. Verdict: APPROVE WITH NOTES (no HIGH)
+
+* **The F-1 fix does what it was asked**: the QA's black-hole repro (the file of `bd4b9e74`, which the dev registered unchanged apart from its header and the account pool) is green 3 of 3
+  with the PRODUCTION bounds (I checked `http_harness`: the 60 s bounds are gone, only the hold-off is zero): tick 1 in the hole `Keep`, unanswered, after 3.00 s;
+  tick 2 after the heal `End`, answered, 1.25 to 1.33 s; the first ordinary request after the heal `200` in **1.17 to 1.19 s** (the swallowed connection waits its 1 s check),
+  then 130 to 160 ms. PG2c-3 gave no answer in 15 s.
+* **F-4 holds** (sign-ins beside a lock on the member rows 120/120, 108/113, 111/111 at 4 CPUs; the accounting of 22 per replica recounted in code), **F-9 holds** (all six channel-read routes
+  `503 0x00090001` + `Retry-After: 1` on a real cut in 116 to 149 ms, the writes keep the 500), **F-8 holds** after I closed a hole in the dev's scan.
+* **What I changed on the branch** (six commits besides the interim note): `ff988a10` the in-tree pool hands out through the one `hand_out` again (the architecture ratchet 1025 -> 1024, section 8);
+  `ada1c3f8` the F-8 scan takes only an ASSIGNMENT as the twin of an acquire bound; `478294fc` and `760929bd` three new plain tests (v08 and t02 killed by behaviour, the deadline-over case) within 120 columns;
+  `92bccf79` the arch baseline 1024; `2d1aaa0f` the plain floor 4281. No other production line.
+
+### 2. Findings, ranked
+
+| # | severity | finding |
+|---|---|---|
+| F-A | **medium** | The check of an idle connection covers the QUIET pool only. A black hole that starts less than 5 s after the connections were used (every connection of a busy replica is that young) is not covered: measured, section 4: 0 of 3 statements ended 14 s after the hole began and 6 s after the heal, the pool exhausted (`in_use 3`), a new caller refused at its acquire bound. On a real network the kernel bounds it (minutes), the harness cannot say how many. The bound belongs on the connection (`tcp_user_timeout`, keepalive), not in the pool: a slice of its own, the owner's call. Not a regression (`c6db15e4` is the same). |
+| C-1 | **medium** (merge) | Main added a SEVENTH channel-store read route (`list_cluster_notification_deliveries`) and changed the list to `list_with_last_delivery`: the merge conflicts on the list and silently leaves the new route on the fixed 500 for a cut connection (section 12). The source scan of the slice is the guard that should catch it. Plus three trivial conflicts and the floors. |
+| T-1 | low-medium | 701.1: of the changed existing tests (section 3) all can be approved EXCEPT two that are weaker in what they count (`many_sessions_on_one_stalled_connection...`, `the_watchdog_gives_up...`): HOLD-N for the owner; one test's name now says the opposite of its assertion. |
+| T-2 | low | The `pg2a_wire_status` "flake" is deterministic outside a full run (6 of 6 red on the tip, 5 of 6 on the base tree `c6db15e4`: PRE-EXISTING), caused by tracing's call-site interest with thread-local capture; the dev's cure (a serial lock) would not help; one line in the capture helper does (6 of 6 green, section 9). Not applied: the owner's to approve. |
+| T-3 | low | The dev's F-8 scan took any mention of `.connect_timeout` as the twin of an acquire bound (plant f8b survived): FIXED. |
+| T-4 | low | Plant survivors: `q3` (the warning window of the check is not tested), `q7` (`reusable` after a check), `a_condemn` in the plain tier (the db tier kills it). The dev's v08 and t02 are killed now by behaviour. |
+| A-1 | low | Architecture: the dev's +2 became +1 (refactor) and the remaining `raw-sql-call` (the ping itself) is justified, section 8. |
+| P-1 | low | A check cut by the CALLER's deadline is read as "no answer" and sweeps every stale idle connection of a healthy pool (section 4). Not fixed (a design choice). |
+| T-5 | low | `pg2c4_bulkhead` at 1.5 CPUs: its last assertion (a request right after the lock is released) can meet the 3 s hold-off of a directory pool the starved host emptied (1 of 3 runs). A test hazard, not the product. |
+| I-1 | info | `qa_s7b_adapter`'s two 64-caller tests are load-sensitive on the base tree as well (4 of 4 whole-binary runs red on `c6db15e4`, alone 6 of 6 green): not this slice. |
+| I-2 | info | A sign-in that is refused by a starved account pool answers `Retry-After: 5` while the pool retries after 1 s; at 1.5 CPUs the sign-in tail is 7 to 10 s (CPU, not the pool). |
+| I-3 | info | The dev's header of `pg2c4_pool_verify_tests` and a comment of `ws_session_recheck_tests` still say `SELECT 1` for the check (it is the empty query now): comment text only, not touched. |
+
+### 3. Rulebook 701.1: every changed existing test, judged (the net diff `c6db15e4..tip`, which is what main will see)
+
+The method: `git diff -U2 c6db15e4 HEAD` over every test file with a removed line, read hunk by hunk (the dev's section 2 lists them per
+slice; the merge brings the NET effect, so the net is what is judged). Two facts the dev's table hides: (a) several "PG2c-4 changes" are
+changes of tests that PG2c-3 ADDED (`pg2c2_stall`'s sign-in test, `qa_pg2c3qa_generation_tests`, the generation-report test of
+`ws_session_recheck_tests`): against main they are pure additions or never existed, and need no approval; (b) PG2c-3 changed `qa_pg2c1b_qa`'s
+"starved pool" assertion and PG2c-4 changed it back: net zero (comments only). Verdict per row: APPROVE = not a weakening, the
+orchestrator may approve it; APPROVE-N = approve with the note; HOLD = weakened, the owner decides.
+
+| test | net change | verdict |
+|---|---|---|
+| `auth_db_outage_tests::a_pool_that_cannot_connect_refuses_the_account` | the log must carry the port's cause where it carried the in-tree pool's code; 503, text, `Retry-After`, warn, user id unchanged | APPROVE (a MOVE) |
+| `auth_db_outage_tests::a_failing_query_refuses_the_account` | the failing statement is injected at the port (`AllFail`), the in-tree pool no longer reads the account | APPROVE (a MOVE; the adapter's own failure mapping is pinned by `pg2c3_account` and the fail-closed matrices of PG2c-1b/2) |
+| `auth_f1_qa_compare_tests::EXPECTED_STATEMENTS` | six exact counts, each +1 per request (the adapter's verified recycle) | APPROVE (still an exact count on the wire; the +1 statement per authenticated request is a real cost, named by PG2c-3 QA, not a weakening) |
+| `s2_round2` (two tests) | helpers take the state (the port) | APPROVE (a MOVE) |
+| `http_characterization_admin_tests::the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call` | `pool.get()` count 1 -> 0 plus a pin that the read is the port's `account_standing_of` | APPROVE (by construction stronger) |
+| `http_characterization_clusters_tests::the_log_sites_of_a_database_error_use_error_chain_...` | two log sites pinned in a loop of their own, same rule | APPROVE (a MOVE) |
+| `owner_gate_tests::both_sides_use_the_one_predicate_...` | the old call asserted GONE, the new one asserted present | APPROVE |
+| `pg1_favorites_port::a_failing_repository_is_the_pools_503_or_the_fixed_500_on_every_route` | the expected answer of a CUT connection on the two gate reads is the 503 + `Retry-After: 1` instead of the fixed 500 (F-2 of the PG2c-2 QA, decided) | APPROVE as a decision; asserted per class and per route, writes keep the 500 |
+| `pg2a_wire_status::a_role_with_no_connection_left_...` | role limit 2 -> 3 and a third holder (the route needs a connection of each of three pools); the second site accepts the pool's 503 or the family's | APPROVE-N (the premise "never a 500, no role name, served when a place is free" is intact; it accepts one more 503 code inside the hold-off window, because the account pool holds off 1 s and the others 3 s) |
+| `qa_pg2c1b_qa::qa_the_lock_timeout_is_the_directory_pools_and_nobodys_else`, `pg2b_small_fixes_tests::the_directory_pool_has_eight_connections_...`, `pg1_wiring_tests::the_repository_pool_is_built_...`, `notification_channels_tests::the_notification_pool_is_two_connections_...`, `app_config_tests::the_repository_pool_holds_no_connection_...` | a CONSTANT pinned by the test changed by decision: directory pool 8 -> 6 (+ account 2), acquire bound 2 s -> 3 s; the accounting of 22 per replica re-asserted with four pools and RECOUNTED by me in code (10 + 6 + 2 + 2 + 2) | APPROVE (decisions of the owner's delegate; every pin is as strict as it was) |
+| `qa_pg2c1b_qa::qa_a_starved_directory_pool_answers_a_crowd_with_503_...` | net zero (PG2c-3 changed the expected code, PG2c-4 restored it) | nothing to approve |
+| `qa_pg2c1b_qa::qa_a_replica_holds_at_most_its_three_pools_connections_...`, `qa_pg2c1b_qa::qa_killed_connections_under_a_hammer_...`, `pg2c3_f2::killed_connections_under_a_hammer...` (PG2c-3's), `qa_pg2c3qa_cut` (PG2c-3's) | the totals (20, 41) and ceilings are the same numbers over four pools; the hammers now kill the account pool's sessions too (more is killed) | APPROVE (stronger or same) |
+| `vezha33_f2_tests::warm::db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one` | the workload is a raw read of the account row on an in-tree connection (the call it used left the in-tree pool); one dead arm gone | APPROVE-N (what the test measures - the in-tree pool's warm-up, size, bound, answers checked against the fixture - is unchanged; the substitute workload is one the in-tree pool really serves) |
+| `ws_session_recheck_tests::a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_kept` | the tick's connection is the adapter's (counts relative to the in-tree pool's own); the in-tree pool is replaced by VERIFICATION, which the test now sets with a 50 ms knob and a real 100 ms sleep | APPROVE-N (the property transfers: a stalled connection is not handed out again, one replacement and then kept; it now depends on a real 100 ms of idleness) |
+| `ws_session_recheck_tests::a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone`, `an_answer_just_inside_the_bound_is_not_a_stall_...`, `db_a_cancelled_tick_then_the_heal_...`, the seven `state_on` tests | state construction and absolute counts -> relative; every verdict, bound and "next tick asks again" assertion as it was | APPROVE (MOVES) |
+| `ws_session_recheck_tests::sessions_that_stall_on_connections_of_their_own_log_one_warning_each` | warnings 2 -> 1 (one per outage, `admit_stalled_tick_log`); "each session's own line" assertion removed | APPROVE-N (a log-volume decision of F-6; no safety property; the test name now says the opposite of the assertion: rename it in the merge) |
+| `ws_session_recheck_tests::many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warning_per_round` | `accepted == 24/48` -> `> base` / `> first_round`; `swallowed >= 24` -> `>= 1`; warnings 24/48 -> 1/1 | HOLD-N: the count assertions ARE weaker (any number of new connections passes). The storm bound the old numbers protected lives in the adapter now (`pg2c3_tick_stall`, `qa_pg0b` single-flight tests, both plain-runnable) and I confirm those tests exist and pass; I could not name a test that bounds the connections 24 ticks open at the adapter. The owner may approve on the strength of the adapter's single-flight tests, the name is stale |
+| `ws_session_recheck_tests::the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_next` | `accepted >= 2` ("the next tick on a NEW connection") -> `swallowed >= 2` and `accepted > base` | HOLD-N: weaker: the two new assertions also hold when the stalled connection is REUSED. The property ("a call dropped at its bound closes its connection, the next call opens a new one") is pinned by the adapter's `pg2c3_tick_stall::a_call_dropped_at_its_bound_...`; plant `a_condemn` (section 8) says whether that test sees it |
+| `qa_pg2c1_xdiff_matrix.txt` (42 lines) | 34 lines `PANIC` -> `503 0x00010028`, 8 lines of the three WS handshake kinds `NO-HTTP-ANSWER` -> 503 / `Keep`: ONLY the rows of accounts whose timestamps are `infinity`; I checked that no other line moved | APPROVE (a defect of the old code - a panic on a timestamp - is fixed and the transcript says so; the owner approved the difference by approving the slice) |
+| adapter tests `access_contract`, `clusters_contract`, `qa_pg1q`, `qa_pg2a`, `pg2b_one_pool` and the helpers `rewire*`, `state_with_directory_acquire` | constructor gained the account argument; sources pins 3 -> 4 pools, floors 13 -> 14 and 12 -> 13; storm helpers raise the connect bound with the acquire bound (F-8) | APPROVE (no assertion weaker) |
+| `pg2c2_stall` (the sign-in is answered while the directory pool is held) | a NEW test of PG2c-3/4, not a changed one; the old tests of the file only gained `account_apart` | nothing to approve |
+### 4. F-1, the check of an idle connection: the attack
+
+**Read of the code (`pg_pool.rs`, `take_idle_verified`, `pop_idle`, `check_idle`, `sweep_stale_idle`).** The popped connection is in neither list while it
+is asked (not in `idle`, not in `checked_out`): the permit of its caller accounts for it, so the pool never exceeds its places; `stats().in_use`
+and `open_connections()` under-count by one for at most the check bound, and only `warm` (a start-up call) reads the count to decide anything.
+A check that is dropped (the request is cancelled) closes the connection and gives the permit back: cancel-safe. A forced reconnect or the
+lifetime that lands while the check is out is seen by `reusable` after the answer. The window between that `reusable` and `hand_out`'s insert
+into `checked_out` is two lock acquisitions with no await between them (a multi-thread runtime can interleave a forced reconnect there: the
+connection is then handed out once although condemned and is closed on release: harmless, named). `pop_idle` takes a stale connection out under
+the lock, so two callers never ask the same connection.
+
+* **A ping while the connection is being returned**: `Drop for PgConn` pushes under the same lock with a fresh `idle_since`; the check pops under
+  it: no interleaving gives two owners. (plants v06, q16)
+* **Thundering herd after a long idle**: N callers pop N different stale connections and ask them at once (at most the pool's size, 10), so a
+  quiet pool costs one bound of wall time, not N. After a black hole the first timeout sweeps every connection that was idle as long, the
+  rest of the callers (their own checks are in flight) time out at the same moment; the connects that follow are single-flight with the
+  hold-off. Measured by `a_swallowed_check_closes_the_connection_and_every_other_that_sat_idle_as_long` (one statement reaches the dead end).
+* **A healthy but slow connection is closed**: a check that takes longer than the bound is the same as no answer: the connection is closed AND
+  every other that sat idle as long goes with it (the sweep). On a server that answers an empty query in more than 1 s (a saturated primary
+  after a quiet period) the pool drops all its idle connections at once and re-opens them one at a time; the price is connects (single-flight,
+  hold-off), never a wrong answer. Acceptable, and the bound is the owner's.
+* **Deadline arithmetic**: `bound.min(remaining)`; a caller with `remaining == 0` asks nothing and puts the connection back (my test
+  `a_caller_whose_deadline_is_over_asks_nothing_and_closes_nothing`, killed plant q4). One edge the dev's tests do not name: when the check is cut by
+  the CALLER'S deadline (remaining < the bound) the timeout is read as "no answer" and the sweep runs too, so a caller that arrives with a few
+  milliseconds left can close every stale connection of a healthy pool. It needs a caller that waited almost its whole acquire bound for a
+  permit while stale idle connections existed (the two rarely coexist: a stale connection means the pool was idle). Low; the fix is to sweep only
+  when the bound, not the deadline, ended the wait (not made: a design choice of the owner's delegate).
+* **`usable_connection*` hand out unverified connections** (`pop_idle(None)`): the only caller is the `last_seen_at` refresh of an agent stream, and it runs
+  inside `LAST_SEEN_UPDATE_BOUND` (the dropped connection is closed): bounded. Judged: by design, acceptable.
+* **The second place of `get_as` (v08, "the one that survived")**: production code is right (both places verify); the survivor was a test gap.
+  Closed by a behavioural test (a caller waits for the connect lock, a stale connection comes back meanwhile: it must be asked), which kills the plant.
+* **The coverage gap, measured** (scratch test `scratch_gap`, never committed; a forwarding endpoint to a real Postgres, pool of 3, acquire limit 2 s, the
+  pool's three connections each used one moment before `blackhole()`): inside the 5 s the three callers `get()` a connection UNASKED and send a statement
+  that is swallowed: after 4 s **0 of 3 requests ended**, the pool is `idle 0, in_use 3`, a fourth caller is refused the pool's 503 `0x00090001` after its
+  acquire bound (2.007 s); the network is restored and 6 s later (14 s after the hole began) **still 0 of 3** ended, a new caller is again refused at 2.003 s. In
+  this harness a swallowed packet is gone for ever, so the three permits are never given back by the pool itself: only the caller's own bound drops them
+  (the session tick's 10 s, `LAST_SEEN_UPDATE_BOUND`); an ordinary HTTP request has none in the pool. What bounds it on a REAL network I could not measure
+  (no packet-dropping tool in the container, and `docker pause` freezes the server while the kernel still acknowledges, which is another failure): a lost
+  segment is retransmitted by the kernel with a growing timeout (cap about 2 minutes) and a statement that sits unacknowledged is given up after
+  `tcp_retries2` (about 15 minutes with the default), the connection's keepalive default is 2 h. So the honest figure is: **a request that lands on a
+  connection used less than 5 s before the hole starts waits for the kernel (minutes), and so does the permit it holds; a pool whose connections are all
+  that young (a busy replica: the case that matters most) is exhausted for as long, every later request is the pool's 503 after its 5 s bound.** The check
+  covers the quiet pool (the QA's F-1 scenario) and nothing else. **Acceptable for this slice** (it is no worse than `c6db15e4`, and the named decision
+  of the dev stands), **not acceptable as the end of the story**: the bound that closes it is on the connection, not in the pool: `tcp_user_timeout` (and
+  keepalive) on the in-tree pool's connections (tokio-postgres' `Config` has both), a few seconds, would turn a swallowed statement into an error and the
+  permit back at once. That is a change of how every connection of the process is made, so it is a decision for the owner and a slice of its own (finding F-A).
+
+### 5. F-4, the account pool (bulkhead)
+
+* **Accounting recounted in code**: in-tree `PoolConfig::default_max_size(BusinessApi)` 10 + `REPOSITORY_POOL_MAX_SIZE` 6 + `ACCOUNT_POOL_MAX_SIZE` 2
+  + `FAVORITES_POOL_MAX_SIZE` 2 + `NOTIFICATION_POOL_MAX_SIZE` 2 = **22**, as before; `account_pool_config_with` takes
+  `business_pool_size.min(2)` (so `DB_POOL_MAX_SIZE=1` makes it 1, asserted). Own connect state: `PgRepositories::new` builds the account pool with its own
+  `PgPool::build`, its own `ConnectGate` and its own 1 s hold-off (`ACCOUNT_RECONNECT_BACKOFF`).
+* **Reproduced** (`pg2c4_bulkhead`, `LOCK TABLE cluster_members ACCESS EXCLUSIVE` for 6 s, 20 sign-ins and 20 members lists a second, production
+  pools, the account pool warmed with two sign-ins at once; dev tip binary, host load 20 to 45): `--cpus 4`: sign-ins answered **120/120, 108/113 (5 refused
+  with the family's 503), 111/111** (dev: 117/117, 117/120, 109/110); gate requests all refused `503 0x00090001` (the premise holds). `--cpus 1.5`
+  (`docker update --cpus 1.5`): **107/108, 74/79, 45/68** answered; the others the family's retryable 503 `0x00010028`, never a 500 or a 403; the
+  slowest sign-in 7.6 to 10.6 s (the process, the load generator and the 8 worker threads share 1.5 CPUs). Run 2 at 1.5 CPUs also FAILED the
+  test's last assertion (the members list right after `ROLLBACK` answered 503: the directory pool had lost all six connections to the starved host,
+  `size: 0`, and was inside its 3 s hold-off; the assertion does not wait for the hold-off): a hazard of the dev's test on a starved host, not of the product.
+* **Starvation of the pair by other account reads**: the account read is one statement by the primary key of `app_users` (never behind a row lock:
+  a SELECT) behind a verified recycle: about 2 ms on two connections is 1,000 reads a second at least; the burst at the product's pools (12,000 requests,
+  0 refused, dev) says the same at 4 CPUs. Everything that authenticates shares the two: every request, the sign-in family, the session tick of every
+  open session (60 s each) and the platform admin's four reads. It is a ceiling, not a queue the lock can fill; the thing that CAN starve it is the
+  host's CPU (the 1.5 CPU numbers above) or an `ACCESS EXCLUSIVE` on `app_users` itself (then nothing authenticates anyway; `lock_timeout` 2 s frees the
+  connections). **Judged acceptable.** One mismatch worth knowing: the family's 503 says `Retry-After: 5` while the account pool re-tries after 1 s.
+
+### 6. F-9, the channel store's reads
+
+Verified on the dev tip with a real server (`pg2c4_channel_cut`: the channel tables locked, the notification pool's session seen waiting and terminated):
+list 149 ms, get 142, deliveries 133, update (read before) 118, delete (read before) 120, test send (read before) 116: every one `503 0x00090001`,
+`Retry-After: 1`, nothing written; the writes (`create`, `update`, `delete`, `test_send` themselves) keep `channel_error` and its fixed 500. **Judged
+right**: every one of the six reads stands before every side effect of its request (I read each handler), so a retry cannot do anything twice, and the
+503 is what every read of a gate already answers (`repo_read_api_error`). **Merge hazard (finding C-1)**: main (`15fa1c96`) added a SEVENTH read route,
+`list_cluster_notification_deliveries` (`deliveries_of_cluster`), and changed the list to `list_with_last_delivery`; both are `channel_error` in main
+and conflict textually (the list) or not at all (the new route). After the merge the new route answers a cut connection with the fixed 500 unless it
+takes `channel_read_error` too. `pg2c4_channel_read_tests` (the source scan "no read is mapped like a write") should go red on it: it is the guard.
+
+### 7. F-8, the bounds helpers and `pg2c4_bounds_tests`
+
+The helpers (`rewire_production_with_acquire`, `qa_pg2c1_bulk::rewire`, `vezha33_f2_tests::state_with_directory_acquire`, `vezha33_d2_qa::rewire_directory_acquire`)
+all raise the connect bound with the acquire bound (read). The scan had a hole: its "twin" was any line within 8 lines that mentions `.connect_timeout`
+(a print, a comparison, a bare read counted), so replacing the assignment in a helper by `let _ = directory.connect_timeout;` kept it green while the
+10 s ceiling came back (plant f8b, survived the dev's scan). Fixed (commit `ada1c3f8`): the twin must be an ASSIGNMENT (`.connect_timeout =` not
+`==`), with two more shapes in the scan's own test. Scope limits of the scan, named: it reads `vezha-backend/src` only (the adapter's tests set
+acquire bounds of 2 to 5 s against the 10 s default connect bound: not affected), only the text `.acquire_timeout =` (a struct literal or a builder is not
+seen; none exists), and not the direction (a connect bound set SMALLER than the acquire bound passes). The in-tree pool's `with_acquire_limit` is not a
+`min` with the connect bound (it connects within the remaining deadline), so the 900 s of `d33_d1_qa` is a real 900 s.
+
+### 8. Architecture ratchet 1025 -> 1024
+
+Which two findings: `db-handle-outside-adapter` 22 -> 23 in `pg_pool.rs` and `raw-sql-call` 2 -> 3. The first was the dev's own helper: `conn_of` (a second
+function that names `PgConn` twice: the return type and the struct literal) next to `hand_out` and `take_idle`; removing it and letting
+`take_idle`/`take_idle_verified` call `hand_out` (which records the id in the `checked_out` set again: a set, so once) is behaviour-identical and brings
+the group back to 22 (**measured by the gate: 1024 in 186**, baseline lowered in `92bccf79`). The second is the call that asks the check
+(`slot.client.execute("", &[])`): the detector counts every `execute` with two arguments. It cannot be refactored away honestly: a ping IS a
+database call, the in-tree pool is the one place that holds a driver connection and has no adapter to ask (the adapter replaces this pool; the
+finding goes with it), and the ways to make the detector blind (`client.transaction()` + `commit()`, a BEGIN/COMMIT pair, which is two extra round
+trips and a transaction state on a connection of unknown health) would hide the call, not remove it. **Justified: +1 over 1023, on purpose, with the
+pool's retirement as its end.** The owner decides whether to accept 1024.
+### 9. The `pg2a_wire_status` interference: characterised, pre-existing, and the dev's cure is not enough
+
+* **It is not a flake and it is not from this slice.** The three tests (`a_table_lock_that_is_not_released_...`, `a_row_lock_on_the_favourite_...`,
+  `the_status_of_every_class_of_database_failure_...`) run together in ONE process (the filter of the three names, `--test-threads 3`, a fresh database each):
+  **on the dev tip 6 of 6 runs fail** (always `a_table_lock...`, at its log assertion: the captured log holds only an unrelated `client_ip` warning, not the
+  create's); **on the base tree `c6db15e4`, which I built in a copy of the target dir, 5 of 6 fail** the same way (the first run passed). Pairs on the tip:
+  `table lock` alone 3/3 green, with `a_row_lock` 2 of 3 fail, with `the_status_of_every_class` 3 of 3 fail, with `a_killed_idle_connection` 3 of 3 green. The
+  full db tier does not see it for one reason: some other test of the same process installs the PROCESS-WIDE subscriber first
+  (`enrolment_otp_tests::capture_warnings`, `set_global_default`).
+* **Mechanism** (tracing-core): `auth_db_outage_tests::capture_warnings` is a thread-local `set_default`. The `warn!` of "the database is busy (a lock could not
+  be taken)" in `repo_api_error_gated_with` is ONE call site shared by the tests; when the sibling test hits it first, on a thread that has no subscriber,
+  while the only registered dispatcher is another thread's, tracing decides the call site's interest against the current thread's (empty) dispatcher and
+  caches `never`; the capturing test then never sees the line. Evidence that this is the cause: the same three tests plus ONE test that installs the global
+  subscriber (`the_warning_for_a_used_up_code_names_the_subject_and_never_a_code`) in the same process pass 4 of 4 on the tip AND 4 of 4 on the base.
+* **The dev's cure ("a serial lock around the capturing tests") would not work**: the sibling that spoils the call site, `the_status_of_every_class_...`, does
+  not capture at all; a lock held by the capturing tests alone does not keep it out.
+* **Smallest fix (proposed, a change of a test helper, so the owner's to approve; I did not put it on the branch)**: the first line of
+  `auth_db_outage_tests::capture_warnings` becomes `let _ = crate::enrolment_otp_tests::capture_warnings();` (installs the process-wide subscriber once: the
+  project's own documented answer to this problem, see the comment of that function). I applied exactly that line in the plant tree and the result is in
+  section 11 (ff1).
+### 10. Plants (mine, beyond the dev's 23) and the two survivors the dev named
+
+A switchboard build of a COPY of the final tree (`/target/qapg2c4/pl`, `plants.py`: edits that branch on `QA_PLANT` at run time; never committed). The control
+(no plant) is red only on the two source scans of text the switchboard rewrites (`get_as_verifies_at_both_places_...`,
+`the_session_tick_asks_the_access_port_as_a_session_tick`), exactly as the dev found; they are left out of the "killed by" column. Plain tests run:
+`pg2c4_ qa_pg2c4qa pg_pool ws_session_recheck_tests ws_platform_admin_recheck_tests pg2b_small_fixes_tests pg2c3_standing_tests pg_tx_tests`.
+
+| id | mutation | result |
+|---|---|---|
+| `q1` | the idleness comparison inverted (fresh connections asked, stale ones not) | killed (at least 10 plain tests: `a_connection_used_a_moment_ago_is_not_asked_anything`, `a_connection_given_back_is_fresh_...`, `an_idle_connection_that_fails_its_check_...`, `the_check_is_bounded_by_the_callers_deadline`, `a_swallowed_check_...`, `pg_pool_qa_tests`, ...) |
+| `q3` | the one-line-per-window gate of the idle-check warning bypassed (every failed check warns) | **SURVIVED**: no test counts the warnings of the check; a black hole with ten callers would write a line per connection and caller (log volume only) |
+| `q4` | a caller whose deadline is over asks anyway (the `remaining.is_zero()` return removed) | killed ONLY by my `a_caller_whose_deadline_is_over_asks_nothing_and_closes_nothing` |
+| `q7` | a connection that answered its check is handed out although a forced reconnect or the lifetime made it unusable meanwhile (`reusable` not asked after the answer) | **SURVIVED**: needs a forced reconnect to land inside the 1 s of a check; no deterministic test of it (low) |
+| `v08` | the SECOND place of `get_as` that takes an idle connection (after the connect lock) takes it unverified (the dev's survivor) | killed by my `a_connection_that_comes_back_while_a_caller_waits_for_the_connect_lock_is_verified_too` (and by the deadline-over test) |
+| `q16` | `hand_out` stops recording the connection as checked out (the accounting my refactor leans on) | killed (at least 9 tests: `pg_pool_tests`, `pg_pool_qa_tests`, the verify tests) |
+| `t02` (the dev's: the tick is not asked as a session tick) | `as_session_tick` removed under the plant | killed by my BEHAVIOURAL `a_tick_that_queued_behind_a_failed_connect_makes_an_attempt_of_its_own` (an ordinary call starts a connect that fails after 400 ms, the tick queues behind it: with the wrapper a second connection is accepted, without it the tick shares the failure); the dev's text pin is red too |
+| `a_condemn` | the adapter's `checkout` no longer condemns the connection until the call ends | plain tier: **SURVIVED** (the adapter's `pg2c3_tick_stall` and all 48 tick tests stay green: the scope's deadline removes the connection of a tick independently of the condemn, so the plain tests cannot see it); **db tier: killed** by `qa_pg2a::qa_a_dropped_call_leaves_no_connection_in_a_transaction_and_the_pool_serves_the_next_call` (green with no plant). Consequence for the 701.1 rows of the two weakened watchdog tests: the "stalled connection is not handed out again" property has two guards, and I did NOT plant the deadline one |
+| `f8b` | the assignment of the connect bound in `rewire_production_with_acquire` replaced by a mere read | the dev's scan stayed green (it took any mention as the twin); **my strengthened scan is red** on `pg2c1b_gate_failures.rs:68` |
+| `ff1` (a FIX under test) | `capture_warnings` installs the process-wide subscriber first | the three PG2a tests together: **6 of 6 green** (red 6 of 6 without it on the same tree) |
+
+**Survivors to report: `q3`, `q7`, and `a_condemn` in the plain tier.** All three are low: a log count, a race of milliseconds against a forced
+reconnect, and a property with a second guard. I wrote no test for them (a test for `q3` would have to count warnings across a window, for `q7` would need a
+reconnect injected inside the check: neither is trivial).
+### 11. Floors and gates on the final tree (container `qapg2c4-w`, `--cpus 4`, `--memory 12g`; the host load was 17 to 45 throughout)
+
+The final tree is this branch's tip before this section (`rust-backend/TESTING.md` aside); the container's copy was checked file by file
+against the committed tree with `md5sum -c` (2,561 files, no difference) before the db run, and the plant tree was diffed against it after.
+
+| gate | result |
+|---|---|
+| plain tier (`FLOOR_SLACK=0 bash scripts/ci/backend-tests.sh plain`, a throw-away repository, the container DISCONNECTED from every network, `VEZHA_TEST_*` count 0) | **4281 passed, 0 failed, 2362 ignored**, 3,346 s including the incremental build, run from the plant tree restored to the final files (`diff -r` against the final tree: empty). The script prints its floor complaint only because the container copy of `test-floor.txt` was still the dev's 4278: the committed floor of this branch is **4281** (`2d1aaa0f`). My first run, on the tree one commit before the last (formatting and comments of two test files): 4281 passed, 0 failed, 3,588 s. The dev's 4278 plus my three tests |
+| db tier, ONE full run, `cargo test -p vezha-backend -p vezha-adapter-postgres --locked --no-fail-fast -- --ignored --test-threads 8 --skip real_keycloak --skip real_redis --skip real_nats --skip mail_e2e`, Postgres 18.6 `max_connections=200` (`scripts/ci/start-postgres.sh`), 28 test binaries, **5,974 s** (load average 20 at the start, 17 at the end) | **2,172 passed, 2 failed, 0 ignored: 2,174 in all = the floor.** The two failures are the dev's: `qa_s7b_adapter::sixty_four_concurrent_updates_of_one_version_make_exactly_one_winner` and `the_limit_of_fifty_is_exact_under_sixty_four_concurrent_creates_on_two_connections` (64 callers on a pool of two with a 3 s acquire bound; they failed in the first binaries of the run). **Rerun alone: 6 of 6 green** (2.6 to 3.7 s each); the whole binary as the tier runs it (8 threads) 2 of 3 green on the tip; **the same whole-binary run on the BASE tree `c6db15e4` failed 4 of 4 (5,4,4,4 passed of 6) and each test alone 6 of 6 green**: load-sensitive and PRE-EXISTING, not from this slice (the notification pool and the test are unchanged by it). Every differential (`qa_pg2c3_xdiff`, `qa_pg2c3qa_xdiff`, `qa_pg2c2_xdiff`, `qa_pg2c1_xdiff`) and every PG2c-4 database test was green in the run |
+| `cargo fmt --all --check` | exit 0 |
+| clippy (`clippy-gate.sh backend`) | **104 in 30 = the baseline**, no slack (2,134 s, cold, with another build running) |
+| architecture ratchet | **1024 in 186** (the dev's 1025 less the one finding I refactored away, section 8); baseline lowered, gate green, no slack |
+| the guards (`check-adapter-postgres-deps`, `-application-`, `-domain-`, `-adapter-crypto-`, `-keycloak-`, `-nats-`, `-notify-http-`, `-redis-`, `-smtp-deps`, `check-agent-ports`, `check-toolchain-pin`, `check-rust-version`, `check-waiver-scope`, `check-ci-guards`) and their self-tests (`test-*-deps` x9, `test-agent-ports`, `test-toolchain-pin`, `test-check-rust-version`, `test-ci-guard-calls`, `test-ci-paths`, `test-baseline-guard`, `test-waiver-scope`) | all 30 scripts exit 0 |
+| public export (`export-standalone.sh --check-only`) | 435 files scanned, secret and identity scan clean, structure and floors in step: exit 0 |
+| scrub of my commits | author of every commit Pavlo Ratushnyi, no attribution line, no personal path, address, key or token in an added line (checked by `git log --format` and a grep over the added lines before the final commit) |
+| floors | `ci/baselines/test-floor.txt`: plain 4278 -> **4281** (measured), db 2174 unchanged (measured); `backend-tests.sh` and the public export read the same file (the export's copy holds the agent lines only) |
+
+### 12. Trial merge into local main `15fa1c96` (the batch 9 tip), `git merge-tree`, the main checkout untouched
+
+Merge base `c6db15e4`. **Four conflicts**, all small, and one that is not textual:
+1. `ci/baselines/test-floor.txt`: main plain 4686 / db 2220; this branch changes base 4247 / 2149 to 4281 / 2174 (+34 plain, +25 db). Resolution: add the deltas to
+   main's numbers and MEASURE after the merge (about plain 4720, db 2245).
+2. `rust-backend/TESTING.md`: both appended sections: keep both.
+3. `vezha-adapter-postgres/src/lib.rs`: the export line: main added `PgNotificationPolicy`, this branch `as_session_tick`: keep both
+   (`pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};` and `pub use policy::PgNotificationPolicy;`).
+4. `http/notification_channels.rs`, the list handler: main made it `list_with_last_delivery(..)` with `list_item`; this branch maps the error with
+   `channel_read_error`: take main's call and `channel_read_error`.
+5. **Not textual (C-1)**: main's new route `list_cluster_notification_deliveries` (`deliveries_of_cluster`) is a seventh read of the channel store and merges
+   cleanly as `map_err(channel_error)`: a cut connection there stays the fixed 500. It must take `channel_read_error` too (the plain scan
+   `pg2c4_channel_read_tests` is meant to be red on it) and `pg2c4_channel_cut` should get its route.
+`ci/arch/baseline.txt` merged without a conflict but its numbers were not re-measured on the merged tree; main's own ratchet moved, so run the gate after the merge.
+
+### 13. Rulebook 301 / 302 by script (my own, `qa301.py`: a brace-stack scan, a method different from the dev's; the diff is `95f5fbf4..HEAD`, `*.rs`, the final commit)
+
+**104 changed units measured, 37 over a limit, 250 added lines longer than 120 characters**: the same 37 and 250 as the dev's (his 100 units; my four more are my
+tests and helpers, none over a limit, and every line I added is within 120 columns: my first run, before I reflowed, counted 39 and 266). Convention: function length =
+non-blank, non-comment lines from the `fn` line to the closing brace; nesting = deepest `{` inside the body; parameters = top-level commas + 1 (`self` counted);
+cyclomatic complexity = 1 + `if` + `while` + `for` + `=>` + `&&` + `||` + `?`.
+* **Production functions over a limit: five, ALL OLD** (each carries an added line of the dev's, none is new): `get_as` (77 lines, nesting 5, cc 15), `warm` (43, nesting 5),
+  `force_reconnect_as` (77, 5), `session_tick_outcome_within` (37), `open_pg_adapters_on` (40). **No NEW production function is over a limit.**
+* The other 32 are test functions (the repository's tests are long; the NEW ones: the dev's `pg2c4_account_pool` three, the stall test of `pg2c2_stall`, `pg2c4_blackhole`,
+  `pg2c4_bulkhead` (nesting 6, cc 12), `pg2c4_channel_cut`, two of `pg2c4_pool_verify_tests`; none of mine).
+* The 250 long lines: 19 are not comments (string literals and macro arguments in the dev's new tests), the rest are comments at the repository's 140 columns;
+  none is mine. **A measurement, not a conformance claim.**
+* **§302.2 review of the new production code** (read, not scripted): `pop_idle` + `take_idle_verified` + `check_idle` + `sweep_stale_idle` + `log_unverified` are five small
+  functions with one reason each; the `Idle` enum (None/Fresh/Stale) is the right size; `PgClusterAccess::with_account_pool` is a builder over a field that defaults to the
+  directory pool (no flag); `channel_read_error` is a six-line wrapper over `channel_error` (the table is not duplicated). §302.4: `account_pool_config_with` repeats the shape of
+  `repository_pool_config_with` and `favorites_pool_config_with` (three `*_pool_config_with` now: the rule of two says one helper; named, not done).
+### 14. Handover, NOT verified, leftovers
+
+**For the owner (decisions this record does not take):**
+1. **Merge (C-1)**: resolve as section 12 says, put `channel_read_error` on the seventh read route, measure the floors and the arch ratchet on the merged tree.
+2. **701.1 (section 3)**: approve the rows marked APPROVE and APPROVE-N; the two HOLD-N rows (`many_sessions_on_one_stalled_connection_...`, `the_watchdog_gives_up_...`) are yours.
+3. **Architecture 1024 (section 8)**: accept the one `raw-sql-call` of the ping, or say where the verification of an idle connection should live.
+4. **F-A**: a slice for `tcp_user_timeout` and keepalive on the in-tree pool's connections (and the adapter's), with a real packet-dropping test.
+5. **The `pg2a_wire_status` interference**: one line in `auth_db_outage_tests::capture_warnings` (section 9), a helper change, not applied.
+6. **DEPLOY.md** (unchanged here, `stack/` read-only): add the dev's line that a per-role connection limit must cover the in-tree pool plus ONE connection for each of the three repository pools.
+
+**NOT verified:**
+* a production binary against a production database and the hosted CI (owner rule);
+* the coverage gap on a REAL packet-dropping network (the container has no tool for it; `docker pause` is another failure): the kernel's bound on an unanswered statement
+  (retransmissions, `tcp_retries2`) is stated from how Linux works, not measured; the harness figure (never ends) is the worst case;
+* the dev's other 23 plants were not re-run by me (I read their table and re-ran the ones that name the two survivors; mine are 9 plus the control);
+* the adapter-level proof that a pool which REUSES a stalled connection is caught (the plant `a_condemn` is killed by `qa_pg2a` in the db tier only; the deadline guard of the scope
+  was not planted), which is what the two HOLD-N rows of section 3 lean on;
+* the burst at the product's pools on a saturated host (the dev's 0 of 12,000 is at 4 CPUs and host load 17 to 20);
+* `PgPool::stats()`/`open_connections()` under-count by the connection that is under check (up to 1 s): read, not measured, nothing decides on it but `warm`;
+* the merged tree was not built (only `git merge-tree`).
+
+**Leftovers on the host** (the hook forbids recursive deletion, `docker volume rm`, `git branch -D`; none worked around): in the volume `vezha165-target` the directory `/target/qapg2c4`
+(the source trees `tip`, `base`, `t95`, `pl`, logs `*.log`, scripts of the scratchpad mounted as `/sc`); the target directories `tt`, `tp`, `tb`, `arch`, `clp` were emptied with
+`cargo clean --target-dir` and checked (see the final report); the containers `qapg2c4-w`, `qapg2c4-pg` and the network `qapg2c4-net` (all mine) are removed at the end; the scratchpad
+`...\scratchpad\qapg2c4\` holds my scripts (`run.sh`, `direct.sh`, `plants.py`, `plantrun.sh`, `qa301.py`, `scratch_gap.rs`, ...) and the extracted base tree of the 301 measurement (`base301`).
+Two slips, repaired: a `pkill -f` in the container killed its own shell (nothing else); my first base build and my first plant build were started against a target directory whose workspace
+artifacts do not depend on the checkout path (cargo reused the other tree's rlibs: E0061 and E0046), so I rebuilt them in copies of the target directory with the workspace crates cleaned out; the
+shared `tt` ended up holding base-tree test binaries, so the final-tree plain run was done from the plant tree restored to the final files (`diff -r` against the final tree: empty).
