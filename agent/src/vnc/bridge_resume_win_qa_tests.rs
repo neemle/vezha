@@ -285,7 +285,10 @@ async fn qa_a_burst_of_restarts_with_the_real_capture_stays_bounded() {
     let burst = usage();
     println!("QAEVIEW2 burst before={before:?} at_end_of_burst={burst:?}");
     assert_eq!(bridge.runs(), 25);
-    assert!(wait_frames(&sink, 2, 20).await, "one loop streams afterwards");
+    assert!(
+        wait_frames(&sink, 2, 20).await,
+        "one loop streams afterwards"
+    );
     mgr.stop_session("s").await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     let after = usage();
@@ -326,7 +329,10 @@ async fn qa_the_real_capture_sends_a_frame_at_least_every_few_seconds_on_a_stati
     );
     mgr.stop_session("s").await;
     assert!(n >= 1);
-    assert!(gap < 8_000, "the longest gap between two frames was {gap} ms");
+    assert!(
+        gap < 8_000,
+        "the longest gap between two frames was {gap} ms"
+    );
 }
 
 /// The same after a restart: the loop that came back keeps the keep-frame rhythm too (a new
@@ -348,7 +354,10 @@ async fn qa_the_loop_that_came_back_keeps_the_keep_frame_rhythm() {
     let gap = sink.max_gap_ms.load(Ordering::SeqCst);
     println!("QAEVIEW2 static-after-restart window={secs}s frames={n} max_gap_ms={gap}");
     mgr.stop_session("s").await;
-    assert!(gap < 8_000, "the longest gap between two frames was {gap} ms");
+    assert!(
+        gap < 8_000,
+        "the longest gap between two frames was {gap} ms"
+    );
 }
 
 /// QA finding F-QA-3 (low): every capture loop that ends leaves ONE kernel handle behind. The 200-cycle

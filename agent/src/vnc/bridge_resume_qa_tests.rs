@@ -205,7 +205,14 @@ async fn settle_and_check(
                 "round {round} ({what}): the session has exactly one loop"
             );
             // the registry holds the token of the loop that runs
-            let token = mgr.sessions.read().await.get("s").unwrap().capture_cancel.clone();
+            let token = mgr
+                .sessions
+                .read()
+                .await
+                .get("s")
+                .unwrap()
+                .capture_cancel
+                .clone();
             token.cancel();
             assert_eq!(
                 capture.running(),
@@ -223,7 +230,11 @@ async fn the_end_of_a_bridge_racing_stop_replace_stop_all_and_a_login_keeps_the_
     for round in 0..80usize {
         let (platform, capture, bridge) = scripted_platform(BridgeScript::ConnectsThenEnds, true);
         let (tx, _rx) = mpsc::channel(4096);
-        let mgr = Arc::new(VncManager::for_test_with(tx, IdlePolicy::default(), platform));
+        let mgr = Arc::new(VncManager::for_test_with(
+            tx,
+            IdlePolicy::default(),
+            platform,
+        ));
         mgr.start_session("s", 50, 10).await;
         mgr.handle_input("s", LOGIN).await;
         until("connected", || bridge.is_connected()).await;
@@ -269,7 +280,10 @@ async fn a_reaped_session_gets_no_loop_when_its_bridge_ends() {
     until("connected", || bridge.is_connected()).await;
     until("the reaper took the session", || {
         // sync check through try_read: the map is only written by the reaper here
-        mgr.sessions.try_read().map(|m| m.is_empty()).unwrap_or(false)
+        mgr.sessions
+            .try_read()
+            .map(|m| m.is_empty())
+            .unwrap_or(false)
     })
     .await;
     until("the bridge ended", || bridge.ended() == 1).await;
@@ -347,7 +361,11 @@ async fn mashing_the_sign_in_never_overlaps_two_capture_loops() {
         .with_bridge(bridge.clone())
         .with_rdp_bridge(true);
     let (tx, _rx) = mpsc::channel(1 << 16);
-    let mgr = Arc::new(VncManager::for_test_with(tx, IdlePolicy::default(), platform));
+    let mgr = Arc::new(VncManager::for_test_with(
+        tx,
+        IdlePolicy::default(),
+        platform,
+    ));
     mgr.start_session("s", 50, 10).await;
     // ONE sender: the agent's command loop awaits every frame (`adapters/commands/session.rs`), so the
     // frames of a session reach `handle_input` one after the other; the concurrency below is the
@@ -379,7 +397,11 @@ async fn replacing_the_session_between_logins_never_overlaps_two_capture_loops()
         .with_bridge(bridge.clone())
         .with_rdp_bridge(true);
     let (tx, _rx) = mpsc::channel(1 << 16);
-    let mgr = Arc::new(VncManager::for_test_with(tx, IdlePolicy::default(), platform));
+    let mgr = Arc::new(VncManager::for_test_with(
+        tx,
+        IdlePolicy::default(),
+        platform,
+    ));
     mgr.start_session("s", 50, 10).await;
     let logins = {
         let mgr = mgr.clone();
@@ -486,18 +508,28 @@ async fn concurrent_logins_of_one_session_start_one_bridge() {
     for round in 0..100usize {
         let (platform, _capture, bridge) = scripted_platform(BridgeScript::ConnectsThenEnds, true);
         let (tx, _rx) = mpsc::channel(256);
-        let mgr = Arc::new(VncManager::for_test_with(tx, IdlePolicy::default(), platform));
+        let mgr = Arc::new(VncManager::for_test_with(
+            tx,
+            IdlePolicy::default(),
+            platform,
+        ));
         mgr.start_session("s", 50, 10).await;
         let mut tasks = Vec::new();
         for _ in 0..8 {
             let mgr = mgr.clone();
-            tasks.push(tokio::spawn(async move { mgr.handle_input("s", LOGIN).await }));
+            tasks.push(tokio::spawn(
+                async move { mgr.handle_input("s", LOGIN).await },
+            ));
         }
         for t in tasks {
             t.await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(bridge.runs(), 1, "round {round}: one bridge for one session");
+        assert_eq!(
+            bridge.runs(),
+            1,
+            "round {round}: one bridge for one session"
+        );
         bridge.end();
     }
 }
