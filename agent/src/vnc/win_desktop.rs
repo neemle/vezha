@@ -13,11 +13,13 @@ use std::sync::Mutex;
 
 use winapi::shared::minwindef::FALSE;
 use winapi::shared::windef::HDESK;
+use winapi::um::processthreadsapi::GetCurrentThreadId;
 use winapi::um::wingdi::DEVMODEW;
 use winapi::um::winnt::GENERIC_ALL;
 use winapi::um::winuser::{
     ChangeDisplaySettingsExW, CloseDesktop, EnumDisplaySettingsW, GetSystemMetrics,
-    GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, SM_CXSCREEN, SM_CYSCREEN,
+    GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, SM_CXSCREEN,
+    SM_CYSCREEN,
 };
 
 // Win32 values, spelled out so the build doesn't depend on which winapi
@@ -28,14 +30,25 @@ const DM_PELSHEIGHT: u32 = 0x0010_0000;
 const DISP_CHANGE_SUCCESSFUL: i32 = 0;
 const UOI_NAME: i32 = 2;
 
+/// Not `Send` (it holds raw handles), so it is created, used and dropped on ONE thread: that is
+/// what lets `Drop` detach exactly the thread that attached (VEZHA-26 E-VIEW-3, QA F-QA-3).
 pub struct DesktopFollower {
     current: HDESK,
     name: String,
+    /// The desktop the thread was attached to BEFORE the first `follow` of this follower (the
+    /// desktop it was born on). Not ours: `GetThreadDesktop` hands out a handle that is never
+    /// closed. `Drop` moves the thread back to it, because `CloseDesktop` refuses a desktop the
+    /// calling thread is still attached to.
+    original: HDESK,
 }
 
 impl DesktopFollower {
     pub fn new() -> Self {
-        Self { current: ptr::null_mut(), name: String::new() }
+        Self {
+            current: ptr::null_mut(),
+            name: String::new(),
+            original: ptr::null_mut(),
+        }
     }
 
     /// Attach the calling thread to the current input desktop. Returns
@@ -54,12 +67,18 @@ impl DesktopFollower {
                 CloseDesktop(input);
                 return false;
             }
+            // Remember where the thread was before we first moved it (read before the move).
+            let before = GetThreadDesktop(GetCurrentThreadId());
             if SetThreadDesktop(input) == 0 {
                 CloseDesktop(input);
                 return false;
             }
             let old = std::mem::replace(&mut self.current, input);
-            if !old.is_null() {
+            if old.is_null() {
+                // the first attach of this follower: `before` is the thread's own desktop. Later
+                // ones read one of OUR handles there, which must never become the way back.
+                self.original = before;
+            } else {
                 // Safe now: the thread no longer uses it.
                 CloseDesktop(old);
             }
@@ -69,6 +88,29 @@ impl DesktopFollower {
             self.name = name;
             true
         }
+    }
+}
+
+impl Drop for DesktopFollower {
+    /// Release the desktop handle `OpenInputDesktop` gave us (VEZHA-26 E-VIEW-3, QA F-QA-3: every
+    /// capture loop that ended left one kernel handle behind). The calling thread is still attached
+    /// to that desktop, and `CloseDesktop` fails on such a desktop, so the thread goes back to the
+    /// desktop it was born on first. If it cannot (a thread that owns a window or a hook on the
+    /// desktop refuses to move), the handle is left alone rather than closed under the thread.
+    fn drop(&mut self) {
+        if self.current.is_null() {
+            return;
+        }
+        unsafe {
+            if !self.original.is_null() && SetThreadDesktop(self.original) == 0 {
+                tracing::warn!("VNC helper could not detach from desktop '{}'; its handle stays open", self.name);
+                return;
+            }
+            if CloseDesktop(self.current) == 0 {
+                tracing::warn!("VNC helper could not close desktop '{}'", self.name);
+            }
+        }
+        self.current = ptr::null_mut();
     }
 }
 
