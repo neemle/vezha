@@ -80,6 +80,11 @@ async fn answer(mut pipe: NamedPipeServer, routes: Vec<(String, u16, String)>) {
     );
     let _ = pipe.write_all(reply.as_bytes()).await;
     let _ = pipe.flush().await;
+    // wait for the client to take everything and close (the answer has `Connection: close`): a disconnect
+    // right after the write throws away what the pipe still holds, which a 32 MiB answer made visible
+    // (VEZHA-208 E-CONT-2: the exact-cap test read "broke off" from the harness, not from the agent)
+    let mut sink = [0u8; 64];
+    while matches!(pipe.read(&mut sink).await, Ok(n) if n > 0) {}
     let _ = pipe.disconnect();
 }
 
