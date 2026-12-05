@@ -79,7 +79,8 @@ impl Rig {
         self.src
             .run(&mut em, self.t0 + Duration::from_secs(self.secs.get()))
             .map_err(|e| e.0)?;
-        self.dropped_total.set(self.dropped_total.get() + em.dropped);
+        self.dropped_total
+            .set(self.dropped_total.get() + em.dropped);
         let rows: Vec<_> = em.into_points().iter().map(row).collect();
         let get = |name: &str| value_of(&rows, &format!("app.lg.{name}"), "").unwrap_or(0.0);
         Ok(Seen {
@@ -89,7 +90,8 @@ impl Rig {
     }
 
     fn poll(&self) -> Seen {
-        self.try_poll().unwrap_or_else(|e| panic!("run failed: {e}"))
+        self.try_poll()
+            .unwrap_or_else(|e| panic!("run failed: {e}"))
     }
 
     /// Poll until the counts reach the wanted ones and the queue is empty.
@@ -159,7 +161,10 @@ fn qa_crlf_lines_are_counted_once_across_a_copytruncate_that_regrows() {
         append(&t.path(), &crlf(id));
     }
     let s = t.poll();
-    assert_eq!(s.lines, 20.0, "the 15 lines of the regrown file, none twice");
+    assert_eq!(
+        s.lines, 20.0,
+        "the 15 lines of the regrown file, none twice"
+    );
     assert_eq!(s.ids, (1..=20).sum::<u64>() as f64);
 }
 
@@ -230,7 +235,10 @@ fn qa_a_utf16_log_is_not_supported_but_costs_nothing_across_rotations_and_trunca
         }
     }
     let s = t.settle_to_quiet();
-    assert_eq!(s.lines, 0.0, "nothing of a UTF-16 log matches an ASCII pattern");
+    assert_eq!(
+        s.lines, 0.0,
+        "nothing of a UTF-16 log matches an ASCII pattern"
+    );
     assert_eq!(t.src.retired(), 0, "the queue drains");
 }
 
@@ -292,10 +300,14 @@ fn qa_a_file_created_and_rotated_away_between_two_looks_costs_only_that_file() {
     std::fs::write(t.path(), (10..=12).map(fixed).collect::<String>()).unwrap();
     let s = t.poll();
     assert_eq!(
-        s.lines, 4.0 + 2.0 + 3.0,
+        s.lines,
+        4.0 + 2.0 + 3.0,
         "A's unread end and C; B (7..=9) is the loss of a rotator that is faster than the poll"
     );
-    assert_eq!(s.ids, (1..=6).sum::<u64>() as f64 + (10..=12).sum::<u64>() as f64);
+    assert_eq!(
+        s.ids,
+        (1..=6).sum::<u64>() as f64 + (10..=12).sum::<u64>() as f64
+    );
     assert_eq!(t.src.given_up(), (0, 0));
 }
 
@@ -306,8 +318,14 @@ fn qa_a_file_created_and_rotated_away_between_two_looks_costs_only_that_file() {
 fn qa_a_rotator_that_creates_the_new_log_unreadable_does_not_lose_the_old_end_or_the_new_file() {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
-    if std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0) == 0 {
-        eprintln!("skipped: running as root, permissions do not apply (run the binary as uid 1000)");
+    if std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(0)
+        == 0
+    {
+        eprintln!(
+            "skipped: running as root, permissions do not apply (run the binary as uid 1000)"
+        );
         return;
     }
     let t = Rig::new(Some(150));
@@ -332,7 +350,11 @@ fn qa_a_rotator_that_creates_the_new_log_unreadable_does_not_lose_the_old_end_or
         last += 0.0;
     }
     let _ = last;
-    assert_eq!(t.src.retired(), 0, "the old end was read to its eof while the new file was refused");
+    assert_eq!(
+        t.src.retired(),
+        0,
+        "the old end was read to its eof while the new file was refused"
+    );
     std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
     let s = t.settle(15.0, (1..=15).sum::<u64>() as f64);
     assert_eq!(s.lines, 15.0, "every line once");
@@ -358,12 +380,22 @@ fn qa_win_a_deleted_log_with_a_backlog_over_the_budget_is_read_on_while_the_name
     std::fs::remove_file(t.path()).unwrap();
     let during = t.try_poll();
     let given_up = t.src.given_up();
-    println!("during the gap: {during:?}, queued {}, given up {given_up:?}", t.src.retired());
+    println!(
+        "during the gap: {during:?}, queued {}, given up {given_up:?}",
+        t.src.retired()
+    );
     std::fs::write(t.path(), fixed(21)).unwrap();
     let s = t.settle_to_quiet();
     println!("end: {s:?}, given up {:?}", t.src.given_up());
-    assert_eq!(given_up, (0, 0), "nothing is given up while the name is merely free");
-    assert_eq!(s.lines, 21.0, "all 20 lines of the deleted file and the new one");
+    assert_eq!(
+        given_up,
+        (0, 0),
+        "nothing is given up while the name is merely free"
+    );
+    assert_eq!(
+        s.lines, 21.0,
+        "all 20 lines of the deleted file and the new one"
+    );
 }
 
 // ── the books of the queue over a thousand rotations ────────────────────────────────────────────
@@ -379,7 +411,8 @@ fn handles_under(dir: &Path) -> usize {
 }
 
 #[test]
-fn qa_over_a_thousand_rotations_every_byte_is_read_or_given_up_and_counted_and_handles_stay_bounded() {
+fn qa_over_a_thousand_rotations_every_byte_is_read_or_given_up_and_counted_and_handles_stay_bounded(
+) {
     // a run reads 8 lines (400 bytes); every rotated file holds 40 lines; one poll per rotation: the queue is
     // always full and gives up its oldest files. The books: lines counted + unread bytes / 50 = written
     let t = Rig::new(Some(400));
@@ -397,7 +430,11 @@ fn qa_over_a_thousand_rotations_every_byte_is_read_or_given_up_and_counted_and_h
         // delete the rotated copy as a rotator with `rotate 0` would: only the handle of the tail keeps it
         std::fs::remove_file(t.rel("old.log")).unwrap();
         t.poll();
-        assert!(t.src.retired() <= MAX_RETIRED, "round {round}: {} queued", t.src.retired());
+        assert!(
+            t.src.retired() <= MAX_RETIRED,
+            "round {round}: {} queued",
+            t.src.retired()
+        );
         #[cfg(target_os = "linux")]
         assert!(
             handles_under(t.dir.path()) <= MAX_RETIRED + 1,
@@ -423,7 +460,10 @@ fn qa_over_a_thousand_rotations_every_byte_is_read_or_given_up_and_counted_and_h
         written
     );
     #[cfg(target_os = "linux")]
-    assert!(handles_under(t.dir.path()) <= 1, "the queue is empty: only the live file is held");
+    assert!(
+        handles_under(t.dir.path()) <= 1,
+        "the queue is empty: only the live file is held"
+    );
 }
 
 impl Rig {
@@ -463,7 +503,9 @@ fn qa_a_restart_forgets_the_queue_and_the_unread_end_of_the_live_file_alike() {
     again.run(&mut em, Instant::now()).unwrap();
     append(&t.path(), &fixed(31));
     let mut em = Emitter::new("lg", "inst", 50);
-    again.run(&mut em, Instant::now() + Duration::from_secs(1)).unwrap();
+    again
+        .run(&mut em, Instant::now() + Duration::from_secs(1))
+        .unwrap();
     let rows: Vec<_> = em.into_points().iter().map(row).collect();
     assert_eq!(
         value_of(&rows, "app.lg.lines", ""),
@@ -478,7 +520,11 @@ fn qa_a_restart_forgets_the_queue_and_the_unread_end_of_the_live_file_alike() {
 fn qa_a_log_of_identical_lines_that_only_grows_is_never_read_twice() {
     for seed in 1..=20u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let budget = if seed % 3 == 0 { Some(64 + (seed as usize) * 7) } else { None };
+        let budget = if seed % 3 == 0 {
+            Some(64 + (seed as usize) * 7)
+        } else {
+            None
+        };
         let t = Rig::new(budget);
         t.poll();
         let same = "ERROR id=7 the same line every time, with no time and no number in it\n";
@@ -490,7 +536,10 @@ fn qa_a_log_of_identical_lines_that_only_grows_is_never_read_twice() {
             }
             if rng.below(3) != 0 {
                 let s = t.poll();
-                assert!(s.lines <= written, "seed {seed}: read twice: {s:?} of {written}");
+                assert!(
+                    s.lines <= written,
+                    "seed {seed}: read twice: {s:?} of {written}"
+                );
             }
         }
         t.settle(written, written * 7.0);
@@ -502,11 +551,7 @@ fn qa_a_log_of_identical_lines_that_only_grows_is_never_read_twice() {
 /// An old file of `old_lines` lines and a rewritten one of `new_lines` lines (the same file after a truncate),
 /// from `line_of(i)` with `i` the number of the line in ITS file. The shape of the old file is what the tail
 /// holds; is the rewrite seen?
-fn rewrite_is_seen(
-    dir: &Path,
-    old_lines: &[String],
-    new_lines: &[String],
-) -> bool {
+fn rewrite_is_seen(dir: &Path, old_lines: &[String], new_lines: &[String]) -> bool {
     let p = dir.join("shape.log");
     let old: String = old_lines.concat();
     std::fs::write(&p, &old).unwrap();
@@ -532,7 +577,11 @@ fn qa_how_often_a_copytruncate_with_a_regrow_is_not_seen_for_logs_with_and_witho
     // many of the five phases the rewrite is seen.
     let stamp_s = |ms: u64| {
         let s = ms / 1000;
-        format!("2026-12-05T10:{:02}:{:02}Z GET /health 200 12\n", (s / 60) % 60, s % 60)
+        format!(
+            "2026-12-05T10:{:02}:{:02}Z GET /health 200 12\n",
+            (s / 60) % 60,
+            s % 60
+        )
     };
     let stamp_ms = |ms: u64| {
         let s = ms / 1000;
@@ -580,11 +629,17 @@ fn qa_how_often_a_copytruncate_with_a_regrow_is_not_seen_for_logs_with_and_witho
             table.push(format!(
                 "rate {rate:>4}/s, file filled in {period_ms:>5} ms ({n_old:>5} lines): seen in x of 5 phases: time to the second {seen_s}, time to the ms {seen_ms}, counter {seen_c}, no time and no number {seen_d}"
             ));
-            assert_eq!(seen_ms, 5, "a millisecond time always tells: rate {rate} period {period_ms}");
+            assert_eq!(
+                seen_ms, 5,
+                "a millisecond time always tells: rate {rate} period {period_ms}"
+            );
             assert_eq!(seen_c, 5, "a counter always tells");
             assert_eq!(seen_d, 0, "the pinned limit: no time, no number");
             if period_ms >= 2000 {
-                assert_eq!(seen_s, 5, "a time to the second tells once the file took 2 s to fill: rate {rate}");
+                assert_eq!(
+                    seen_s, 5,
+                    "a time to the second tells once the file took 2 s to fill: rate {rate}"
+                );
             }
         }
     }
@@ -600,9 +655,16 @@ fn qa_probe_a_pre_extended_file_filled_later() {
     use std::os::unix::fs::FileExt;
     let t = Rig::new(None);
     t.poll();
-    let f = std::fs::OpenOptions::new().write(true).open(t.path()).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(t.path())
+        .unwrap();
     f.set_len(4096).unwrap();
-    println!("after the pre-extension: {:?} long_lines={}", t.poll(), t.src.long_lines());
+    println!(
+        "after the pre-extension: {:?} long_lines={}",
+        t.poll(),
+        t.src.long_lines()
+    );
     let mut off = 0u64;
     let mut written = 0.0;
     for round in 0..8 {
@@ -623,7 +685,10 @@ fn qa_probe_a_writer_without_append_after_a_copytruncate() {
     use std::os::unix::fs::FileExt;
     let t = Rig::new(None);
     t.poll();
-    let w = std::fs::OpenOptions::new().write(true).open(t.path()).unwrap();
+    let w = std::fs::OpenOptions::new()
+        .write(true)
+        .open(t.path())
+        .unwrap();
     let mut off = 0u64;
     let mut written = 0.0;
     for round in 0..4 {
@@ -657,7 +722,10 @@ fn cut_reference(full: &[u8]) -> (usize, u64) {
     let mut kept = 0usize;
     let mut i = 0usize;
     while i < full.len() {
-        let end = full[i..].iter().position(|b| *b == b'\n').map_or(full.len(), |p| i + p);
+        let end = full[i..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(full.len(), |p| i + p);
         // the line is [i, end); its break (if any) is at `end`
         let complete = end < full.len() && end <= MAX_DATAGRAM;
         if complete {
@@ -692,7 +760,10 @@ fn serve_with(
     let shared = Mutex::new(Aggregator::new(100));
     let datagrams = AtomicU64::new(0);
     let budget_dropped = AtomicU64::new(0);
-    let wanted = vec![parse_expr("app.hits").unwrap(), parse_expr("app.queue").unwrap()];
+    let wanted = vec![
+        parse_expr("app.hits").unwrap(),
+        parse_expr("app.queue").unwrap(),
+    ];
     let base = Instant::now();
     let reads = Cell::new(0usize);
     let rests = Cell::new(0usize);
@@ -792,7 +863,11 @@ fn qa_a_random_script_of_receive_results_is_dropped_exactly() {
         let s = serve_with(script, u32::MAX, one_second_apart);
         assert_eq!(s.datagrams, ok, "seed {seed}");
         assert_eq!(s.budget_dropped, 0, "seed {seed}");
-        assert_eq!(s.dropped, over + lost, "seed {seed}: {over} oversizes, {lost} lines lost to the cut");
+        assert_eq!(
+            s.dropped,
+            over + lost,
+            "seed {seed}: {over} oversizes, {lost} lines lost to the cut"
+        );
     }
 }
 
@@ -800,13 +875,29 @@ fn qa_a_random_script_of_receive_results_is_dropped_exactly() {
 fn qa_a_datagram_without_a_line_break_over_the_limit_is_one_dropped_line() {
     let s = serve_with(vec![Ok(vec![b'a'; 65_000])], 100, one_second_apart);
     assert_eq!((s.dropped, s.bad, hits(&s)), (1, 0, 0.0));
-    let s = serve_with(vec![Ok(b"app.hits:1|c".repeat(2000))], 100, one_second_apart);
-    assert_eq!((s.dropped, hits(&s)), (1, 0.0), "a run of metrics with no break is one line");
+    let s = serve_with(
+        vec![Ok(b"app.hits:1|c".repeat(2000))],
+        100,
+        one_second_apart,
+    );
+    assert_eq!(
+        (s.dropped, hits(&s)),
+        (1, 0.0),
+        "a run of metrics with no break is one line"
+    );
 }
 
 #[test]
 fn qa_a_datagram_of_only_line_breaks_costs_nothing() {
-    let s = serve_with(vec![Ok(vec![b'\n'; 65_000]), Ok(b"\n".to_vec()), Ok(vec![b'\n', b'\r', b' '].repeat(20_000))], 100, one_second_apart);
+    let s = serve_with(
+        vec![
+            Ok(vec![b'\n'; 65_000]),
+            Ok(b"\n".to_vec()),
+            Ok(vec![b'\n', b'\r', b' '].repeat(20_000)),
+        ],
+        100,
+        one_second_apart,
+    );
     assert_eq!((s.dropped, s.bad), (0, 0));
     assert_eq!(s.datagrams, 3);
 }
@@ -853,7 +944,11 @@ fn qa_a_crlf_datagram_cut_between_the_return_and_the_newline_keeps_the_complete_
     // the `\n` is inside the cut (the last byte of it), or AT the cut: the pad line is whole either way
     for nl in [MAX_DATAGRAM - 1, MAX_DATAGRAM] {
         let s = serve_with(vec![Ok(build(nl))], 100, one_second_apart);
-        assert_eq!(hits(&s), 1.0, "nl {nl}: the first line; the pad is a bad line, not a metric");
+        assert_eq!(
+            hits(&s),
+            1.0,
+            "nl {nl}: the first line; the pad is a bad line, not a metric"
+        );
         assert_eq!(s.bad, 1, "nl {nl}");
         assert_eq!(s.dropped, 2, "nl {nl}: the two lines after the cut");
     }
@@ -877,7 +972,11 @@ fn qa_a_flood_of_datagrams_over_the_limit_costs_the_aggregator_lock_only_up_to_t
     assert_eq!(parsed, 5 * 50 + 1, "parsed {parsed}");
     assert!(s.rests >= 4, "it rested: {}", s.rests);
     assert_eq!(hits(&s), parsed as f64 * (8192 / 13) as f64);
-    assert_eq!(s.dropped, parsed * (65_536 / 13 + 1 - 8192 / 13) as u64, "the lines after the cut, counted");
+    assert_eq!(
+        s.dropped,
+        parsed * (65_536 / 13 + 1 - 8192 / 13) as u64,
+        "the lines after the cut, counted"
+    );
 }
 
 #[test]
@@ -893,7 +992,9 @@ fn qa_a_clock_that_never_moves_or_goes_back_does_not_hang_or_overflow_the_budget
     assert_eq!(hits(&s), 10.0, "one window, whichever way the clock goes");
     // a clock that jumps a day at every read opens a new window every time: nothing is dropped
     let script = (0..100).map(|_| Ok(b"app.hits:1|c\n".to_vec())).collect();
-    let s = serve_with(script, 1, |reads| Duration::from_secs(86_400 * reads as u64));
+    let s = serve_with(script, 1, |reads| {
+        Duration::from_secs(86_400 * reads as u64)
+    });
     assert_eq!(hits(&s), 100.0);
     assert_eq!(s.budget_dropped, 0);
     // an allowance of zero is one a second (the budget never stops the listener for good); the largest
@@ -931,7 +1032,12 @@ fn qa_the_real_socket_survives_a_flood_of_big_datagrams_and_reads_the_next_good_
     src.start();
     let addr = src.local_addr().unwrap();
     let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let big: Vec<u8> = b"app.queue:1|g\n".iter().copied().cycle().take(60_000).collect();
+    let big: Vec<u8> = b"app.queue:1|g\n"
+        .iter()
+        .copied()
+        .cycle()
+        .take(60_000)
+        .collect();
     for _ in 0..3000 {
         let _ = sender.send_to(&big, addr);
     }
@@ -942,13 +1048,17 @@ fn qa_the_real_socket_survives_a_flood_of_big_datagrams_and_reads_the_next_good_
     let mut got = None;
     for i in 0..1000 {
         let mut em = Emitter::new("statsdapp", "inst", 50);
-        src.run(&mut em, Instant::now() + Duration::from_secs(i)).unwrap();
+        src.run(&mut em, Instant::now() + Duration::from_secs(i))
+            .unwrap();
         let rows: Vec<_> = em.into_points().iter().map(row).collect();
         if value_of(&rows, "app.statsdapp.queue", "") == Some(42.0) {
             got = Some(i);
             break;
         }
-        assert!(Instant::now() < end, "the listener did not recover from the flood");
+        assert!(
+            Instant::now() < end,
+            "the listener did not recover from the flood"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(got.is_some());
