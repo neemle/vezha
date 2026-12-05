@@ -412,7 +412,10 @@ fn qa_a_dropped_desktop_follower_leaks_its_desktop_handle() {
     let before = usage();
     for _ in 0..50 {
         let mut f = DesktopFollower::new();
-        assert!(f.follow(), "an interactive desktop is needed (see the module comment)");
+        assert!(
+            f.follow(),
+            "an interactive desktop is needed (see the module comment)"
+        );
         drop(f);
     }
     let after = usage();
@@ -450,14 +453,28 @@ fn a_dropped_desktop_follower_puts_its_thread_back_where_it_was() {
     let born_on = unsafe { GetThreadDesktop(tid) };
     assert_ne!(born_on, 0, "the test thread has a desktop");
     drop(DesktopFollower::new());
-    assert_eq!(unsafe { GetThreadDesktop(tid) }, born_on, "a follower that never attached moves nothing");
+    assert_eq!(
+        unsafe { GetThreadDesktop(tid) },
+        born_on,
+        "a follower that never attached moves nothing"
+    );
 
     let mut f = DesktopFollower::new();
-    assert!(f.follow(), "an interactive desktop is needed (see the module comment)");
+    assert!(
+        f.follow(),
+        "an interactive desktop is needed (see the module comment)"
+    );
     let attached = unsafe { GetThreadDesktop(tid) };
-    assert_ne!(attached, born_on, "the follower attached the thread to a handle of its own");
+    assert_ne!(
+        attached, born_on,
+        "the follower attached the thread to a handle of its own"
+    );
     assert!(!f.follow(), "the same desktop again changes nothing");
     assert_eq!(unsafe { GetThreadDesktop(tid) }, attached);
     drop(f);
-    assert_eq!(unsafe { GetThreadDesktop(tid) }, born_on, "the thread is back on its own desktop");
+    assert_eq!(
+        unsafe { GetThreadDesktop(tid) },
+        born_on,
+        "the thread is back on its own desktop"
+    );
 }

@@ -222,7 +222,11 @@ async fn the_guard_of_a_session_that_was_stopped_starts_nothing() {
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert_eq!(st.capture.starts(), 1, "no restart for a session that is gone");
+    assert_eq!(
+        st.capture.starts(),
+        1,
+        "no restart for a session that is gone"
+    );
     assert_eq!(st.capture.running(), 0);
 }
 
@@ -242,7 +246,10 @@ async fn after_a_panicking_bridge_every_later_login_starts_a_bridge_again() {
     mgr.start_session("s", 50, 10).await;
     for round in 1..=3usize {
         mgr.handle_input("s", LOGIN).await;
-        until("the bridge ran", || bridge.runs.load(Ordering::SeqCst) == round).await;
+        until("the bridge ran", || {
+            bridge.runs.load(Ordering::SeqCst) == round
+        })
+        .await;
         until_route_freed(&mgr, "s").await;
         until("the desktop stream is back", || {
             capture.starts() == round + 1 && capture.running() == 1
@@ -273,7 +280,10 @@ async fn a_login_that_loses_the_race_for_the_write_lock_goes_to_the_running_brid
     let mgr = VncManager::for_test_with(tx, IdlePolicy::default(), platform);
     mgr.start_session("s", 50, 10).await;
     mgr.handle_input("s", LOGIN).await;
-    until("the bridge runs", || bridge.runs.load(Ordering::SeqCst) == 1).await;
+    until("the bridge runs", || {
+        bridge.runs.load(Ordering::SeqCst) == 1
+    })
+    .await;
     assert!(route_is_set(&mgr, "s").await);
 
     // the late login: parsed before the route existed, handed to start_rdp now
@@ -290,7 +300,11 @@ async fn a_login_that_loses_the_race_for_the_write_lock_goes_to_the_running_brid
         1,
         "no second bridge for the same session"
     );
-    assert_eq!(capture.starts(), 1, "and no restart: the bridge is still up");
+    assert_eq!(
+        capture.starts(),
+        1,
+        "and no restart: the bridge is still up"
+    );
     assert!(route_is_set(&mgr, "s").await);
     mgr.stop_session("s").await;
 }

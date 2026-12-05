@@ -103,7 +103,10 @@ impl Drop for DesktopFollower {
         }
         unsafe {
             if !self.original.is_null() && SetThreadDesktop(self.original) == 0 {
-                tracing::warn!("VNC helper could not detach from desktop '{}'; its handle stays open", self.name);
+                tracing::warn!(
+                    "VNC helper could not detach from desktop '{}'; its handle stays open",
+                    self.name
+                );
                 return;
             }
             if CloseDesktop(self.current) == 0 {

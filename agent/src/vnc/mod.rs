@@ -638,7 +638,9 @@ impl Drop for EndOfBridge {
 /// The runtime of a bridge thread: one thread, its own.
 #[cfg(any(windows, test))]
 fn build_bridge_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread().enable_all().build()
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 /// The body of a bridge thread: build the runtime, run the bridge on it to its end. `end` is held
