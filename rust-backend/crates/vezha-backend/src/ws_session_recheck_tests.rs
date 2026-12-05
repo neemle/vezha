@@ -850,8 +850,8 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
     // the in-tree pool is never asked by a tick and is not told anything by one (PG2c-4: what a tick that gave up used to tell it,
     // `mark_generation_stalled`, is gone); the connection of before the outage is the one it VERIFIES when it hands it out. The
     // test's knob is 50 ms of idleness and a 200 ms bound (the product's are 5 s and 1 s: `VERIFY_IDLE_AFTER`, `VERIFY_TIMEOUT`):
-    // the connection of `first` has been idle for longer, its `SELECT 1` is swallowed, it is closed and the caller gets a NEW one, which
-    // it keeps (a connection used a moment ago is not asked anything)
+    // the connection of `first` has been idle for longer, its check (the empty query) is swallowed, it is closed and the caller gets a
+    // NEW one, which it keeps (a connection used a moment ago is not asked anything)
     assert_eq!(pool.generation(), first);
     assert_eq!(
         pool.health
@@ -927,7 +927,7 @@ async fn a_statement_stuck_on_a_stalled_connection_does_not_hold_back_its_replac
 /// written once per `STALLED_TICK_LOG_WINDOW` per pool (`PgPool::admit_stalled_tick_log`), the same for both sessions: ONE warning for
 /// the outage, the second report is at debug.
 #[tokio::test]
-async fn sessions_that_stall_on_connections_of_their_own_log_one_warning_each() {
+async fn sessions_that_stall_together_log_one_warning_for_the_outage() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let fake = FaultyPostgres::never_answering_a_query().await;
     let (state, _, server) = state_on(&fake).await;

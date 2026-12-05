@@ -4,8 +4,8 @@
 //! statement, so the first ordinary request took such a connection and waited for ever (PG2c-3: no answer in 15 s). PG2c-3 told the pool
 //! about it from the session tick (a generation report), which only worked for a tick that ran out of its own bound, and made the pool
 //! hold twice its size while the old holders ran (F-6). The pool now asks a connection that has sat idle for longer than
-//! `VERIFY_IDLE_AFTER` a `SELECT 1` (at most `VERIFY_TIMEOUT`, never beyond the caller's own deadline) before it hands it out; a
-//! connection that does not answer is closed and the caller goes on to the next one or opens a new one.
+//! `VERIFY_IDLE_AFTER` an EMPTY query (no SQL text; at most `VERIFY_TIMEOUT`, never beyond the caller's own deadline) before it hands
+//! it out; a connection that does not answer is closed and the caller goes on to the next one or opens a new one.
 //!
 //! Plain tier (the fake server of `db_fault_harness`, no Postgres): the shape and the counts. Database tier: a black hole in front of a
 //! REAL server, and what a caller gets after the heal. NOTHING here depends on how long the host takes: idleness is moved by hand

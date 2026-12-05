@@ -101,6 +101,11 @@ impl LogBuffer {
 }
 
 pub(crate) fn capture_warnings() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+    // VEZHA-35 PG2c-5 (PG2c-4 QA T-2): install the PROCESS-WIDE subscriber first (the one `enrolment_otp_tests::capture_warnings`
+    // documents). `tracing` decides the interest of a call site against the dispatchers that exist when the site is first hit; a sibling
+    // test that logs through the same site on a thread with no subscriber while this thread's default is the only one registered makes it
+    // cache `never`, and this test then never sees its line (three tests of `pg2a_wire_status` failed together 6 of 6 without this).
+    let _ = crate::enrolment_otp_tests::capture_warnings();
     let buffer = LogBuffer::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(buffer.clone())
