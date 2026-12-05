@@ -5,12 +5,42 @@
 use super::channel_selection::NotifyTo;
 use super::{Condition, IncidentStarted};
 use serde::Serialize;
+use std::collections::HashMap;
+use tracing::{info, warn};
 use uuid::Uuid;
 use vezha_domain::alerting::{CooldownKey, Severity, cooldown_lock_name};
 use vezha_domain::alerting_incident::{
-    AGENT_OFFLINE_KEY, AGENT_OFFLINE_RULE_ID, CONNECTIVITY_TYPE, OFFLINE_REPEAT_SECS,
-    effective_offline_secs,
+    AGENT_OFFLINE_KEY, AGENT_OFFLINE_RULE_ID, CONNECTIVITY_TYPE, MetricClose, OFFLINE_REPEAT_SECS,
+    RuleNow, effective_offline_secs, metric_close_reason,
 };
+use vezha_domain::alerting_offline::OfflinePlan;
+
+/// The open incident that notifies again: its id, its repeat count now, the STORED severity (the highest it has had,
+/// which the notice carries whatever this breach observes) and whether this notice announces an escalation.
+pub(super) struct Renotice {
+    pub(super) id: Uuid,
+    pub(super) repeat: i32,
+    pub(super) severity: String,
+    pub(super) raised: bool,
+}
+
+/// What `open_or_renotify` did.
+pub(super) enum Opened {
+    /// A new incident was stored.
+    New(Uuid),
+    /// The open incident notifies again (the cooldown passed, or its severity was raised).
+    Repeat(Renotice),
+    /// Nothing to announce (inside the window, or acknowledged).
+    Held,
+}
+
+/// What the open incident of a key, if there is one, needs from this breach: a notice at the cooldown, or at once for a
+/// raise of the severity (which also clears the acknowledgement).
+pub(super) enum Existing {
+    Missing,
+    Quiet,
+    Needs { id: Uuid, raise: bool },
+}
 
 #[derive(Clone)]
 pub(super) struct AlertRuleGroup {
@@ -66,6 +96,95 @@ pub(super) struct OfflineRow {
     pub(super) server: OfflineServer,
     pub(super) incident: Option<Uuid>,
     pub(super) paused: bool,
+    /// The second its open incident started (the reason of a closing is judged against it).
+    pub(super) opened_secs: Option<i64>,
+    /// The servers of its cluster that can be judged (seen once, not paused), and the newest `last_seen_at` of every
+    /// server of the installation: what the guards of `OfflineWatch` judge by.
+    pub(super) cluster_total: usize,
+    pub(super) newest_all: Option<i64>,
+}
+
+/// What a pass reads: the rows of `OFFLINE_SCAN_SQL` and the facts they carry, gathered.
+pub(super) struct OfflineScan {
+    pub(super) rows: Vec<OfflineRow>,
+    pub(super) totals: HashMap<Uuid, usize>,
+    pub(super) newest_seen: Option<i64>,
+}
+
+impl OfflineScan {
+    pub(super) fn of(rows: Vec<OfflineRow>) -> Self {
+        let totals = rows
+            .iter()
+            .map(|r| (r.server.cluster_id, r.cluster_total))
+            .collect();
+        let newest_seen = rows.iter().filter_map(|r| r.newest_all).max();
+        Self {
+            rows,
+            totals,
+            newest_seen,
+        }
+    }
+}
+
+/// What the guards of the offline pass say, once each: no presence yet, and a mass flip held.
+pub(super) fn log_offline_plan(plan: &OfflinePlan) {
+    if plan.warming_up_first {
+        info!(
+            "alert_eval: the offline pass is idle until some agent has reported since this evaluator started"
+        );
+    }
+    for (cluster, held, total) in &plan.newly_held {
+        warn!(
+            %cluster, held, total,
+            "alert_eval: {held} of {total} servers of a cluster look offline at once: held, \
+             they open an incident only if still silent after the grace"
+        );
+    }
+}
+
+/// Why the metric incident of a row of the auto-resolve query closes (`MetricClose`): the rule as it is now against the
+/// threshold the incident opened with. A group incident has no rule of its own to compare with.
+pub(super) fn closing_reason(row: &tokio_postgres::Row, is_group: bool) -> MetricClose {
+    let rule = row
+        .try_get::<_, Option<bool>>("warn_enabled")
+        .ok()
+        .flatten()
+        .filter(|_| !is_group)
+        .and_then(|warn_enabled| {
+            Some(RuleNow {
+                warn_enabled,
+                warn_threshold: row.try_get("warn_threshold").ok()?,
+                crit_enabled: row.try_get("crit_enabled").ok()?,
+                crit_threshold: row.try_get("crit_threshold").ok()?,
+            })
+        });
+    let breached = row
+        .try_get::<_, Option<String>>("breached_threshold")
+        .ok()
+        .flatten()
+        .and_then(|text| text.parse::<i64>().ok());
+    let severity: String = row.try_get("severity").unwrap_or_default();
+    metric_close_reason(&severity, breached, rule.as_ref())
+}
+
+impl OfflineRow {
+    /// A row of `OFFLINE_SCAN_SQL`.
+    pub(super) fn from_row(row: &tokio_postgres::Row) -> Self {
+        Self {
+            server: OfflineServer {
+                server_id: row.get("server_id"),
+                cluster_id: row.get("cluster_id"),
+                owner_id: row.get("owner_id"),
+                threshold_secs: row.get("threshold"),
+                seen_secs: row.get("seen_secs"),
+            },
+            incident: row.get("incident_id"),
+            paused: row.get("paused"),
+            opened_secs: row.get("opened_secs"),
+            cluster_total: row.get::<_, i64>("cluster_total").max(0) as usize,
+            newest_all: row.get("newest_all"),
+        }
+    }
 }
 
 impl OfflineServer {

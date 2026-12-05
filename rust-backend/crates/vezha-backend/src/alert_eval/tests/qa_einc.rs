@@ -4,14 +4,15 @@
 //!
 //! Two kinds of test live here. The ATTACKS that hold (a storm of racers, a close that races repeats, a hostile
 //! table of legacy rows) assert the invariant. The CHARACTERISATIONS (named `qa_pin_...`) pin what the code does TODAY
-//! where QA judges that behaviour a finding (see `## VEZHA-208 E-INC QA and TL review` in rust-backend/TESTING.md): each
+//! where QA judges that behaviour a finding (see `## VEZHA-208 E-INC QA and TL review` in rust-backend/TESTING.md):
+//! each
 //! says in a comment what it pins and which finding it belongs to, so that a fix has to change the test on purpose.
 //!
 //! A child module of the evaluator tests (shares `world()`, the fixture and the production functions).
 
 use super::*;
 
-async fn fire(w: &World, rule: &EvaluatorRule, severity: Severity, avg: f64) {
+pub(super) async fn fire(w: &World, rule: &EvaluatorRule, severity: Severity, avg: f64) {
     fire_incident(
         &w.biz_pool,
         &w.met_pool,
@@ -26,7 +27,7 @@ async fn fire(w: &World, rule: &EvaluatorRule, severity: Severity, avg: f64) {
     .await;
 }
 
-async fn subjects(w: &World) -> Vec<String> {
+pub(super) async fn subjects(w: &World) -> Vec<String> {
     w.published("vezha.notification.request")
         .await
         .iter()
@@ -34,7 +35,7 @@ async fn subjects(w: &World) -> Vec<String> {
         .collect()
 }
 
-async fn backdate(w: &World, secs: i32) {
+pub(super) async fn backdate(w: &World, secs: i32) {
     w.biz
         .execute(
             "UPDATE incidents SET started_at = started_at - make_interval(secs => $1),
@@ -46,12 +47,26 @@ async fn backdate(w: &World, secs: i32) {
         .unwrap();
 }
 
-async fn open_count(w: &World) -> i64 {
+/// The only incident's severity, whether it is acknowledged (at, by) and its repeat counter.
+async fn state_of(w: &World) -> (String, bool, bool, i32) {
+    let r = w
+        .biz
+        .query_one(
+            "SELECT severity, acknowledged_at IS NOT NULL, acknowledged_by IS NOT NULL, repeat_count \
+             FROM incidents",
+            &[],
+        )
+        .await
+        .unwrap();
+    (r.get(0), r.get(1), r.get(2), r.get(3))
+}
+
+pub(super) async fn open_count(w: &World) -> i64 {
     w.count("SELECT count(*) FROM incidents WHERE ended_at IS NULL")
         .await
 }
 
-async fn events_of(w: &World, kind: &str) -> i64 {
+pub(super) async fn events_of(w: &World, kind: &str) -> i64 {
     w.biz
         .query_one(
             "SELECT count(*) FROM incident_events WHERE event_type = $1",
@@ -205,11 +220,14 @@ async fn qa_a_close_that_races_the_repeats_never_leaves_two_open_incidents_nor_a
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pin_a_critical_breach_of_an_acknowledged_warning_is_stored_and_never_notified() {
-    // QA finding F-1 (medium). The policy engine's escalation (`engine.rs::upgrade`) CLEARS the acknowledgement and
-    // builds its chains again, so the raised alert is told at once. The evaluator raises the stored severity quietly
-    // and, because the incident is acknowledged, never notifies it again: the people who acknowledged a WARNING are
-    // never told that it is CRITICAL now. This test pins today's behaviour.
+async fn an_acknowledged_warning_that_becomes_critical_loses_its_acknowledgement_and_is_announced_at_once()
+ {
+    // QA finding F-1 (medium), fixed in E-INC-2 on purpose (this test was `qa_pin_a_critical_breach_of_an_acknowledged_
+    // warning_is_stored_and_never_notified`, which pinned the old behaviour: stored Critical, acknowledgement kept,
+    // nobody told, ever). The policy engine's escalation (`engine.rs::upgrade`) CLEARS the acknowledgement and builds
+    // its chains again, so the raised alert is told at once; the evaluator does the same, one semantics: the people who
+    // acknowledged a WARNING are told that it is CRITICAL now, and the incident is unacknowledged until somebody
+    // acknowledges the Critical. A later acknowledgement is quiet again (the engine's `on_ack`).
     let w = world().await;
     w.channels().await;
     let rule = w
@@ -225,32 +243,53 @@ async fn qa_pin_a_critical_breach_of_an_acknowledged_warning_is_stored_and_never
         .unwrap();
     let told = subjects(&w).await.len();
     fire(&w, &rule, Severity::Crit, 99.0).await;
+    assert_eq!(
+        state_of(&w).await,
+        ("Critical".to_string(), false, false, 1),
+        "stored, unacknowledged (who acknowledged and when are gone with it), counted as a notice"
+    );
+    let all = subjects(&w).await;
+    assert_eq!(
+        all.len(),
+        told + 2,
+        "announced at once on both channels: {all:?}"
+    );
+    assert!(
+        all[told..]
+            .iter()
+            .all(|s| s == "Alert: cpu.total Critical threshold (severity raised, repeat 1)"),
+        "{all:?}"
+    );
+    assert_eq!(events_of(&w, "SeverityRaised").await, 1);
+
+    // inside the window it is quiet; somebody acknowledges the CRITICAL: quiet for good again, whatever happens
+    fire(&w, &rule, Severity::Crit, 99.0).await;
+    assert_eq!(subjects(&w).await.len(), told + 2);
+    w.biz
+        .execute(
+            "UPDATE incidents SET acknowledged_at = NOW(), acknowledged_by = $1",
+            &[&w.id("owner_user_id")],
+        )
+        .await
+        .unwrap();
     backdate(&w, 100_000).await;
     for _ in 0..3 {
         fire(&w, &rule, Severity::Crit, 99.0).await;
     }
-    let (severity, acked, repeats): (String, bool, i32) = {
-        let r = w
-            .biz
-            .query_one(
-                "SELECT severity, acknowledged_at IS NOT NULL, repeat_count FROM incidents",
-                &[],
-            )
-            .await
-            .unwrap();
-        (r.get(0), r.get(1), r.get(2))
-    };
-    assert_eq!(severity, "Critical", "stored");
-    assert!(acked, "the acknowledgement survives the raise");
-    assert_eq!(repeats, 0);
-    assert_eq!(subjects(&w).await.len(), told, "nobody is told, ever");
+    assert_eq!(state_of(&w).await, ("Critical".to_string(), true, true, 1));
+    assert_eq!(
+        subjects(&w).await.len(),
+        told + 2,
+        "acknowledged: nobody is told at the cooldown"
+    );
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pin_a_raise_waits_for_the_whole_cooldown_before_anyone_hears_of_it() {
-    // QA finding F-1 (the same engine reading, the unacknowledged half): a warning that becomes critical one second
-    // after the start is told only at the end of the cooldown (here 3600 s), where the engine would tell it at once.
+async fn a_raise_is_announced_at_once_even_a_second_into_a_cooldown_of_an_hour() {
+    // QA finding F-1 (the unacknowledged half), fixed on purpose (was `qa_pin_a_raise_waits_for_the_whole_cooldown_
+    // before_anyone_hears_of_it`): a warning that becomes critical one second after the start is told at once, as the
+    // engine tells it, not at the end of the cooldown (here 3600 s); and the cooldown restarts from that notice.
     let w = world().await;
     w.channels().await;
     let rule = w
@@ -259,14 +298,24 @@ async fn qa_pin_a_raise_waits_for_the_whole_cooldown_before_anyone_hears_of_it()
     fire(&w, &rule, Severity::Warn, 85.0).await;
     let told = subjects(&w).await.len();
     fire(&w, &rule, Severity::Crit, 99.0).await;
+    assert_eq!(
+        subjects(&w).await.len(),
+        told + 2,
+        "the critical breach is announced the moment it is stored"
+    );
+    assert_eq!(events_of(&w, "SeverityRaised").await, 1);
+    // the window of the next repeat is counted from the announcement of the raise
     backdate(&w, 3500).await;
     fire(&w, &rule, Severity::Crit, 99.0).await;
     assert_eq!(
         subjects(&w).await.len(),
-        told,
-        "100 s before the end of the cooldown the critical breach is still unannounced"
+        told + 2,
+        "100 s before the end of the new window: quiet"
     );
-    assert_eq!(events_of(&w, "SeverityRaised").await, 1);
+    backdate(&w, 101).await;
+    fire(&w, &rule, Severity::Crit, 99.0).await;
+    assert_eq!(subjects(&w).await.len(), told + 4);
+    assert_eq!(events_of(&w, "AlertRepeated").await, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -275,11 +324,15 @@ async fn qa_pin_a_raise_waits_for_the_whole_cooldown_before_anyone_hears_of_it()
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pin_every_migrated_open_incident_is_told_again_at_its_first_breach_after_the_upgrade() {
-    // QA finding F-6 (low): the migration leaves `last_notified_at` NULL on a survivor that had no duplicate, and the
-    // evaluator reads the age from `started_at` then: every open incident that is older than its cooldown is "due" at
-    // the very first breach message after the upgrade. N old open incidents are N notices at once (here 6 rules x the
-    // owner's two verified channels = 12), not one each cooldown later.
+async fn a_migrated_open_incident_is_not_told_again_at_its_first_breach_after_the_upgrade() {
+    // QA finding F-6 (low), fixed in E-INC-2 on purpose (was `qa_pin_every_migrated_open_incident_is_told_again_at_its_
+    // first_breach_after_the_upgrade`: 6 old open incidents were 12 notices at once at the deploy). The migration left
+    // `last_notified_at` NULL on a survivor that had no duplicate, and the evaluator read the age from `started_at`
+    // then. The migration now gives every open keyed incident that never notified a last notice of NOW (idempotently:
+    // only rows without a value), so the first breach after the upgrade tells nobody, and the incident is told again
+    // one
+    // cooldown later like any other. The rows here are the previous release's (no key, no last notice), migrated by the
+    // real start-up schema block with the index missing.
     let w = world().await;
     w.channels().await;
     let mut rules = Vec::new();
@@ -298,19 +351,63 @@ async fn qa_pin_every_migrated_open_incident_is_told_again_at_its_first_breach_a
             r#"{{"rule_id":"{}","metric_key":"cpu.core{i}","avg_value":90.0,"threshold":80,"dim_hash":"default"}}"#,
             rule.id
         );
-        let key = vezha_domain::alerting_incident::legacy_alert_key("MetricAlert", Some(&metadata));
         w.biz
             .execute(
                 "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global,
-                                        started_at, metadata_json, alert_key)
+                                        started_at, metadata_json)
                  VALUES (gen_random_uuid(), $1, $2, 't', 'MetricAlert', 'Warning', false,
-                         NOW() - interval '2 days', $3, $4)",
-                &[&w.id("cluster_id"), &w.id("server_id"), &metadata, &key],
+                         NOW() - interval '2 days', $3)",
+                &[&w.id("cluster_id"), &w.id("server_id"), &metadata],
             )
             .await
             .unwrap();
         rules.push(rule);
     }
+    // the upgrade: the start-up schema script on a table with the previous release's open incidents and no index
+    w.biz
+        .batch_execute("DROP INDEX idx_incidents_one_open_per_alert")
+        .await
+        .unwrap();
+    w.biz
+        .batch_execute(crate::BUSINESS_SCHEMA_SQL)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.count("SELECT count(*) FROM incidents WHERE alert_key IS NOT NULL AND last_notified_at IS NOT NULL")
+            .await,
+        6,
+        "keyed, and with a last notice of the migration"
+    );
+    // a second start changes nothing: the notice time is not moved again
+    let first: String = w
+        .biz
+        .query_one(
+            "SELECT string_agg(last_notified_at::text, ',' ORDER BY id) FROM incidents",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    w.biz
+        .batch_execute("DROP INDEX idx_incidents_one_open_per_alert")
+        .await
+        .unwrap();
+    w.biz
+        .batch_execute(crate::BUSINESS_SCHEMA_SQL)
+        .await
+        .unwrap();
+    let second: String = w
+        .biz
+        .query_one(
+            "SELECT string_agg(last_notified_at::text, ',' ORDER BY id) FROM incidents",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(first, second, "idempotent");
+
+    // the first breach after the upgrade tells nobody and opens nothing
     for rule in &rules {
         fire(&w, rule, Severity::Warn, 85.0).await;
     }
@@ -318,9 +415,19 @@ async fn qa_pin_every_migrated_open_incident_is_told_again_at_its_first_breach_a
     assert_eq!(
         w.count("SELECT COALESCE(sum(repeat_count), 0)::BIGINT FROM incidents")
             .await,
-        6
+        0
     );
-    assert_eq!(subjects(&w).await.len(), 12);
+    assert!(subjects(&w).await.is_empty(), "no notice at the deploy");
+    // one cooldown after the migration they are told again, once each
+    backdate(&w, 301).await;
+    for rule in &rules {
+        fire(&w, rule, Severity::Warn, 85.0).await;
+    }
+    assert_eq!(
+        subjects(&w).await.len(),
+        12,
+        "6 incidents x the owner's two channels"
+    );
 }
 
 #[tokio::test]
@@ -360,7 +467,7 @@ async fn qa_a_damaged_group_incident_and_a_keyless_legacy_row_never_hold_a_new_g
 // ---------------------------------------------------------------------------
 
 /// `n` more servers in the fixture's cluster, all last seen at `seen`.
-async fn more_servers(w: &World, n: usize, seen: Timestamp) -> Vec<uuid::Uuid> {
+pub(super) async fn more_servers(w: &World, n: usize, seen: Timestamp) -> Vec<uuid::Uuid> {
     let mut ids = Vec::new();
     for i in 0..n {
         let id = uuid::Uuid::new_v4();
@@ -380,13 +487,15 @@ async fn more_servers(w: &World, n: usize, seen: Timestamp) -> Vec<uuid::Uuid> {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pin_a_stale_presence_column_opens_an_incident_and_two_notices_for_every_server_at_once()
-{
-    // QA finding F-3 (medium): there is no hysteresis. What the pass reads is `servers.last_seen_at`; after a database
-    // outage longer than the cluster's threshold (or a stack that restarted as a whole and whose agents are not back
-    // yet) EVERY row is stale for up to one presence refresh (30 s), the pass runs every 15 s, and each server becomes
-    // an incident and a notice on every verified channel of the owner, then a `Resolved` notice each when the next
-    // refresh lands. 40 servers x 2 channels = 80 notices, then 80 more.
+async fn a_stale_presence_column_of_forty_servers_opens_no_incident_and_sends_no_notice() {
+    // QA finding F-3 (medium), fixed in E-INC-2 on purpose (was `qa_pin_a_stale_presence_column_opens_an_incident_and_
+    // two_notices_for_every_server_at_once`: 40 incidents and 80 notices in ONE pass, then 80 `Resolved`). What the
+    // pass
+    // reads is `servers.last_seen_at`; after a database outage longer than the cluster's threshold (or a stack that
+    // restarted as a whole and whose agents are not back yet) EVERY row is stale for up to one presence refresh (30 s)
+    // and the pass runs every 15 s. Now: a server needs two sightings 30 s apart, and more than max(5, 25 %) of a
+    // cluster at once is a mass flip that is held and told once; the presence lands before the grace and nothing was
+    // ever opened or sent. The injected clock is the whole timeline: no test waits.
     let w = world().await;
     w.channels().await;
     let now = datetime::now();
@@ -406,26 +515,193 @@ async fn qa_pin_a_stale_presence_column_opens_an_incident_and_two_notices_for_ev
         )
         .await
         .unwrap();
-    offline_pass(&w.biz_pool, &w.bus, now).await;
-    assert_eq!(open_count(&w).await, 40, "an incident per server");
-    assert_eq!(subjects(&w).await.len(), 80, "two notices per server");
-    // the next presence refresh of every stream lands: all of them close, with a notice each
+    // the first sighting, and the confirming pass 30 s later: 40 of 40 is a mass flip (limit max(5, 10) = 10): held
+    w.offline_once(now).await;
+    w.offline_once(datetime::plus_seconds(now, 15)).await;
+    w.offline_once(datetime::plus_seconds(now, 30)).await;
+    w.offline_once(datetime::plus_seconds(now, 45)).await;
+    assert_eq!(open_count(&w).await, 0, "no incident per server");
+    assert!(subjects(&w).await.is_empty(), "no notice");
+    // the next presence refresh of every stream lands inside the grace: nothing was opened, so nothing closes
     w.biz
-        .execute("UPDATE servers SET last_seen_at = $1", &[&now])
+        .execute(
+            "UPDATE servers SET last_seen_at = $1",
+            &[&datetime::plus_seconds(now, 50)],
+        )
         .await
         .unwrap();
-    offline_pass(&w.biz_pool, &w.bus, datetime::plus_seconds(now, 15)).await;
-    assert_eq!(open_count(&w).await, 0);
-    assert_eq!(subjects(&w).await.len(), 160);
+    for later in [60, 75, 150, 400] {
+        w.offline_once(datetime::plus_seconds(now, later)).await;
+    }
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 0);
+    assert!(subjects(&w).await.is_empty());
+    assert!(w.published("vezha.incident.started").await.is_empty());
+}
+
+/// The fixture's cluster with `total` servers, `silent` of which have not been seen for `secs` before `now`, the rest
+/// seen at `now`; the cluster's threshold 120 s.
+pub(super) async fn cluster_of(
+    w: &World,
+    total: usize,
+    silent: usize,
+    secs: i64,
+    now: Timestamp,
+) -> Vec<uuid::Uuid> {
+    let mut ids = more_servers(w, total - 1, now).await;
+    ids.push(w.id("server_id"));
+    let stale = datetime::plus_seconds(now, -secs);
+    for id in ids.iter().take(silent) {
+        w.biz
+            .execute(
+                "UPDATE servers SET last_seen_at = $1 WHERE id = $2",
+                &[&stale, id],
+            )
+            .await
+            .unwrap();
+    }
+    w.biz
+        .execute(
+            "UPDATE servers SET last_seen_at = $1 WHERE id = $2 AND NOT (id = ANY($3))",
+            &[
+                &now,
+                &w.id("server_id"),
+                &ids.iter().take(silent).copied().collect::<Vec<_>>(),
+            ],
+        )
+        .await
+        .unwrap();
+    w.biz
+        .execute(
+            "UPDATE clusters SET offline_threshold_seconds = 120 WHERE id = $1",
+            &[&w.id("cluster_id")],
+        )
+        .await
+        .unwrap();
+    ids
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pin_raising_the_threshold_or_pausing_the_server_closes_the_incident_as_the_agent_is_back_online()
+async fn one_agent_killed_among_forty_opens_exactly_one_incident_and_two_notices() {
+    // the other side of F-3: the guards must not hide a real outage. 39 agents beat, one is gone for 10 minutes: the
+    // first sighting opens nothing, the pass 30 s later opens ONE incident and the owner is told on both channels.
+    let w = world().await;
+    w.channels().await;
+    let now = datetime::now();
+    let ids = cluster_of(&w, 40, 1, 600, now).await;
+    w.offline_once(now).await;
+    assert_eq!(open_count(&w).await, 0, "one sighting is not an outage");
+    // the 39 beat again between the passes
+    w.biz
+        .execute(
+            "UPDATE servers SET last_seen_at = $1 WHERE id <> $2",
+            &[&datetime::plus_seconds(now, 25), &ids[0]],
+        )
+        .await
+        .unwrap();
+    w.offline_once(datetime::plus_seconds(now, 15)).await;
+    assert_eq!(
+        open_count(&w).await,
+        0,
+        "15 s after the first sighting: still one"
+    );
+    w.offline_once(datetime::plus_seconds(now, 30)).await;
+    assert_eq!(open_count(&w).await, 1);
+    assert_eq!(events_of(&w, "AgentOffline").await, 1);
+    assert_eq!(subjects(&w).await.len(), 2, "told once per channel");
+    w.offline_once(datetime::plus_seconds(now, 45)).await;
+    assert_eq!(open_count(&w).await, 1);
+    assert_eq!(subjects(&w).await.len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_whole_cluster_that_stays_silent_past_the_grace_is_reported_and_one_that_heals_inside_it_is_not()
  {
-    // QA finding F-7 (low): the incident closes on `servers.platform_paused` and on a raised threshold with the event
-    // text "The agent is back online" and the notice "Resolved: agent offline ... the agent is back online", while the
-    // agent is exactly as silent as before. The CLOSE is right (the condition is gone); the WORDS are not.
+    // F-3: "they flip only if still stale after the grace". 40 of 40 silent: held at the confirming pass, and when the
+    // grace (120 s) is over and they are still silent every one of them opens its incident, once.
+    let w = world().await;
+    w.channels().await;
+    let now = datetime::now();
+    cluster_of(&w, 40, 40, 900, now).await;
+    w.offline_once(now).await;
+    w.offline_once(datetime::plus_seconds(now, 30)).await;
+    w.offline_once(datetime::plus_seconds(now, 30 + 119)).await;
+    assert_eq!(open_count(&w).await, 0, "inside the grace");
+    w.offline_once(datetime::plus_seconds(now, 30 + 120)).await;
+    assert_eq!(open_count(&w).await, 40, "still silent after the grace");
+    assert_eq!(subjects(&w).await.len(), 80);
+    // and a second pass opens nothing more
+    w.offline_once(datetime::plus_seconds(now, 30 + 135)).await;
+    assert_eq!(w.count("SELECT count(*) FROM incidents").await, 40);
+    assert_eq!(subjects(&w).await.len(), 80);
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn an_evaluator_that_started_after_every_beat_opens_nothing_until_an_agent_has_reported() {
+    // F-3 (2): after a long stack outage the evaluator can come up before ingress. Its first look must not turn the
+    // stale column into incidents: no pass until some presence is newer than the evaluator's start. The watch here
+    // started AFTER every beat of the table; the pass at any later instant opens nothing and repeats nothing, closing
+    // is not held, and the first beat that lands after the start opens the gate.
+    let w = world().await;
+    w.channels().await;
+    let now = datetime::now();
+    let started = datetime::unix_secs(now);
+    cluster_of(&w, 3, 3, 900, now).await;
+    let mut watch = OfflineWatch::new(started);
+    for step in 0..6 {
+        let at = datetime::plus_seconds(now, step * 15);
+        offline_pass(&w.biz_pool, &w.bus, at, &mut watch).await;
+    }
+    assert_eq!(
+        open_count(&w).await,
+        0,
+        "every column predates this evaluator"
+    );
+    // an agent reports after the start: the gate opens, the silent ones are sighted from here and open after 30 s
+    w.biz
+        .execute(
+            "UPDATE servers SET last_seen_at = $1 WHERE id = $2",
+            &[&datetime::plus_seconds(now, 100), &w.id("server_id")],
+        )
+        .await
+        .unwrap();
+    offline_pass(
+        &w.biz_pool,
+        &w.bus,
+        datetime::plus_seconds(now, 105),
+        &mut watch,
+    )
+    .await;
+    assert_eq!(
+        open_count(&w).await,
+        0,
+        "the first sighting after the warm-up"
+    );
+    offline_pass(
+        &w.biz_pool,
+        &w.bus,
+        datetime::plus_seconds(now, 135),
+        &mut watch,
+    )
+    .await;
+    assert_eq!(
+        open_count(&w).await,
+        2,
+        "the two servers that stayed silent; the one that reported is fine"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_words_of_an_offline_incident_that_closes_say_why_it_closes() {
+    // QA finding F-7 (low), fixed in E-INC-2 on purpose (was
+    // `qa_pin_raising_the_threshold_or_pausing_the_server_closes_
+    // the_incident_as_the_agent_is_back_online`): the incident closes on `servers.platform_paused` and on a raised
+    // threshold, which is right (the condition is gone), but the event said "The agent is back online" and so did the
+    // notice, while the agent was exactly as silent as before. Now the words follow the reason: a threshold raised
+    // above the silence, a pause by the platform, and (the one case that says it) an agent that spoke again.
     let w = world().await;
     w.channels().await;
     let now = datetime::now();
@@ -444,7 +720,7 @@ async fn qa_pin_raising_the_threshold_or_pausing_the_server_closes_the_incident_
         )
         .await
         .unwrap();
-    offline_pass(&w.biz_pool, &w.bus, now).await;
+    w.offline_confirmed(now).await;
     assert_eq!(open_count(&w).await, 1);
     w.biz
         .execute(
@@ -453,7 +729,7 @@ async fn qa_pin_raising_the_threshold_or_pausing_the_server_closes_the_incident_
         )
         .await
         .unwrap();
-    offline_pass(&w.biz_pool, &w.bus, datetime::plus_seconds(now, 15)).await;
+    w.offline_once(datetime::plus_seconds(now, 15)).await;
     assert_eq!(open_count(&w).await, 0);
     let message: String = w
         .biz
@@ -464,7 +740,31 @@ async fn qa_pin_raising_the_threshold_or_pausing_the_server_closes_the_incident_
         .await
         .unwrap()
         .get(0);
-    assert_eq!(message, "The agent is back online");
+    assert!(
+        message
+            .starts_with("The cluster's offline threshold is now longer than the agent's silence"),
+        "{message}"
+    );
+    assert!(!message.contains("back online"), "{message}");
+    let notice: Vec<String> = subjects(&w).await;
+    assert_eq!(
+        notice
+            .iter()
+            .filter(|s| s.starts_with("Resolved: agent offline"))
+            .count(),
+        2
+    );
+    let bodies: Vec<String> = w
+        .published("vezha.notification.request")
+        .await
+        .iter()
+        .map(|p| p.json()["body"].as_str().unwrap_or_default().to_string())
+        .collect();
+    let resolved = bodies
+        .iter()
+        .find(|b| b.contains("offline threshold of the cluster"))
+        .expect("the notice says why");
+    assert!(!resolved.contains("back online"), "{resolved}");
     // and lowered again: the SAME silence is a new incident (the old one stays closed)
     w.biz
         .execute(
@@ -473,9 +773,61 @@ async fn qa_pin_raising_the_threshold_or_pausing_the_server_closes_the_incident_
         )
         .await
         .unwrap();
-    offline_pass(&w.biz_pool, &w.bus, datetime::plus_seconds(now, 30)).await;
+    w.offline_confirmed(datetime::plus_seconds(now, 30)).await;
     assert_eq!(open_count(&w).await, 1);
     assert_eq!(w.count("SELECT count(*) FROM incidents").await, 2);
+    // paused by the platform: closes, and says it was paused (the agent has not spoken)
+    w.biz
+        .execute(
+            "UPDATE servers SET platform_paused = true WHERE id = $1",
+            &[&w.id("server_id")],
+        )
+        .await
+        .unwrap();
+    w.offline_once(datetime::plus_seconds(now, 45)).await;
+    assert_eq!(open_count(&w).await, 0);
+    let paused: String = w
+        .biz
+        .query_one(
+            "SELECT message FROM incident_events WHERE event_type = 'AutoResolved' ORDER BY created_at DESC, id LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        paused.contains("paused") && !paused.contains("back online"),
+        "{paused}"
+    );
+    // a new outage, then the agent speaks again: the one case that says it is back online
+    w.biz
+        .execute(
+            "UPDATE servers SET platform_paused = false WHERE id = $1",
+            &[&w.id("server_id")],
+        )
+        .await
+        .unwrap();
+    w.offline_confirmed(datetime::plus_seconds(now, 60)).await;
+    assert_eq!(open_count(&w).await, 1);
+    w.biz
+        .execute(
+            "UPDATE servers SET last_seen_at = $1 WHERE id = $2",
+            &[&datetime::plus_seconds(now, 3600), &w.id("server_id")],
+        )
+        .await
+        .unwrap();
+    w.offline_once(datetime::plus_seconds(now, 3610)).await;
+    assert_eq!(open_count(&w).await, 0);
+    let back: String = w
+        .biz
+        .query_one(
+            "SELECT message FROM incident_events WHERE event_type = 'AutoResolved' ORDER BY created_at DESC, id LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(back, "The agent is back online");
 }
 
 #[tokio::test]
@@ -505,7 +857,7 @@ async fn qa_the_offline_pass_survives_hostile_rows_a_future_last_seen_a_zero_thr
             )
             .await
             .unwrap();
-        offline_pass(&w.biz_pool, &w.bus, now).await;
+        w.offline_confirmed(now).await;
         assert_eq!(
             open_count(&w).await,
             0,
@@ -519,13 +871,13 @@ async fn qa_the_offline_pass_survives_hostile_rows_a_future_last_seen_a_zero_thr
         )
         .await
         .unwrap();
-    offline_pass(&w.biz_pool, &w.bus, now).await;
+    w.offline_confirmed(now).await;
     assert_eq!(
         open_count(&w).await,
         0,
         "59 s of silence under a threshold of -5"
     );
-    offline_pass(&w.biz_pool, &w.bus, datetime::plus_seconds(now, 1)).await;
+    w.offline_confirmed(datetime::plus_seconds(now, 1)).await;
     assert_eq!(open_count(&w).await, 1, "60 s of silence: the floor");
 }
 

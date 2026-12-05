@@ -1286,6 +1286,9 @@ struct World {
     client: async_nats::Client,
     /// The bus over the SAME connection (VEZHA-36 O1b): what the evaluator functions take.
     bus: crate::SharedBus,
+    /// The memory of the offline condition between the passes of the world's evaluator (VEZHA-208 E-INC-2): an
+    /// evaluator that started at the epoch, so that its warm-up is over as soon as any presence exists.
+    offline: std::sync::Mutex<OfflineWatch>,
 }
 
 /// The cluster fixture of suite 2 with its incidents and alert rules removed
@@ -1334,12 +1337,43 @@ async fn world() -> World {
         nats,
         client,
         bus,
+        offline: std::sync::Mutex::new(OfflineWatch::new(0)),
     }
 }
 
 impl World {
     fn id(&self, name: &str) -> Uuid {
         self.fixture.id(name)
+    }
+
+    /// ONE offline pass of the world's evaluator at `now` (the watch is the world's, so the sightings carry over).
+    async fn offline_once(&self, now: Timestamp) {
+        let mut watch = std::mem::replace(&mut *self.offline.lock().unwrap(), OfflineWatch::new(0));
+        offline_pass(&self.biz_pool, &self.bus, now, &mut watch).await;
+        *self.offline.lock().unwrap() = watch;
+    }
+
+    /// An offline pass whose judgement has been CONFIRMED (F-3): the pass at `now` is the first sighting, the data are
+    /// moved 30 s forward (the agent is exactly as silent as it was), the pass 30 s later is the second sighting, and
+    /// the data are moved back. For the tests of everything that is not the hysteresis: the silence the test sets up
+    /// is the silence both sightings judge.
+    async fn offline_confirmed(&self, now: Timestamp) {
+        self.offline_once(now).await;
+        self.shift_last_seen(30).await;
+        self.offline_once(datetime::plus_seconds(now, 30)).await;
+        self.shift_last_seen(-30).await;
+    }
+
+    /// Every last beat moved by `secs` (a test's way of keeping the silence the same between two passes).
+    async fn shift_last_seen(&self, secs: i32) {
+        self.biz
+            .execute(
+                "UPDATE servers SET last_seen_at = last_seen_at + make_interval(secs => $1) \
+                 WHERE last_seen_at IS NOT NULL",
+                &[&f64::from(secs)],
+            )
+            .await
+            .unwrap();
     }
 
     /// What the evaluator published to NATS on subjects starting with `prefix`.
@@ -1811,7 +1845,8 @@ async fn two_rules_of_one_server_both_open_an_incident_and_each_keeps_its_own_co
         "the same rule inside its cooldown does not re-fire"
     );
 
-    // 301 s later: outside both windows, each rule notifies its own incident again (VEZHA-208 E-INC: the breach that goes
+    // 301 s later: outside both windows, each rule notifies its own incident again (VEZHA-208 E-INC: the breach that
+    // goes
     // on is no new incident; before it, this was 4 incidents)
     w.biz
         .execute(
@@ -2137,7 +2172,8 @@ async fn a_group_has_its_own_cooldown_and_silences_neither_a_rule_nor_another_gr
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn an_incident_stored_before_the_dimension_was_recorded_is_the_default_dimension_of_its_rule()
 {
-    // VEZHA-110 upgrade path, as VEZHA-208 E-INC reads it: an open incident from before the dimension was recorded has no
+    // VEZHA-110 upgrade path, as VEZHA-208 E-INC reads it: an open incident from before the dimension was recorded
+    // has no
     // `dim_hash`; the migration keys it as the `default` dimension of its rule (`legacy_alert_key`), so it holds that
     // key and only that key: the other dimensions of its rule open their own incidents (before E-INC it held every
     // dimension of its rule through the cooldown guard, which is gone), and other rules are as free as ever.
@@ -3203,7 +3239,8 @@ async fn the_cooldown_clamp_to_sixty_seconds_is_exact_for_standalone_and_group_i
         "default",
     )
     .await;
-    // (VEZHA-208 E-INC: what the boundary shows is a re-notification of the one incident, `repeat_count`, not a second one)
+    // (VEZHA-208 E-INC: what the boundary shows is a re-notification of the one incident, `repeat_count`, not a
+    // second one)
     let repeats = "SELECT COALESCE(sum(repeat_count), 0)::BIGINT FROM incidents";
     for (age, expected) in [("59.5", 0), ("60.5", 1)] {
         let place = format!(
@@ -3989,6 +4026,7 @@ mod qa_d3a2;
 mod einc;
 
 // VEZHA-208 E-INC QA: the attacks on the one-open rule, the severity and the offline pass
+mod einc2;
 mod qa_einc;
 mod qa_einc_survivors;
 mod qa_einc_wiring;

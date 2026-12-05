@@ -45,6 +45,16 @@ fn qa_the_evaluator_starts_the_offline_watch_with_the_documented_grace_and_caden
         watch.contains("datetime::now()"),
         "the pass takes the process clock as its `now`"
     );
+    // E-INC-2 (F-3): the memory of the guards belongs to the loop, starts when the evaluator does (a watch that started
+    // at the epoch would never be warming up), and is the one every pass is given
+    assert!(
+        watch.contains("OfflineWatch::new(datetime::unix_secs(datetime::now()))"),
+        "the watch starts when the evaluator does"
+    );
+    assert!(
+        watch.contains("offline_pass(&db, &nats, datetime::now(), &mut watch)"),
+        "every pass is given the one watch of the loop"
+    );
     assert!(source.contains(
         "const OFFLINE_PASS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);"
     ));

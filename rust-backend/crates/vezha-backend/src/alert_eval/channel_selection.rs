@@ -1,5 +1,7 @@
-//! Who an alert's notices are for and which channels a `channels_json` selects (VEZHA-132), moved out of `alert_eval.rs`
-//! unchanged apart from visibility (VEZHA-208 E-INC: that file is at the 2000-line size limit of the architecture gate).
+//! Who an alert's notices are for and which channels a `channels_json` selects (VEZHA-132), moved out of
+//! `alert_eval.rs`
+//! unchanged apart from visibility (VEZHA-208 E-INC: that file is at the 2000-line size limit of the architecture
+//! gate).
 //! Pure: no database, no clock. The evaluator reads the recipient's rows and sends; this decides what may be used.
 use super::AlertRuleGroup;
 use uuid::Uuid;

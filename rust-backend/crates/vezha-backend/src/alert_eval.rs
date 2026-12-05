@@ -61,11 +61,12 @@ use vezha_domain::alerting::{
 use vezha_domain::alerting_incident::{
     METRIC_ALERT_TYPE, MIN_OFFLINE_SECS, OFFLINE_REPEAT_SECS, OFFLINE_START_DELAY_SECS,
     describe_db_failure, group_alert_key, is_agent_offline, is_renotify_due, offline_event_message,
-    raises_severity, rule_alert_key, touch_event,
+    raises_severity, repeat_label, rule_alert_key, touch_event,
 };
 use vezha_domain::alerting_judge::{
     GroupIncidentRef, MetricPoint, TelemetryAccepted, Verdicts, judge_message,
 };
+use vezha_domain::alerting_offline::{OfflineWatch, StaleServer, offline_close_reason};
 // (no test-only import here: the source scans of the tests read this file up to the first cfg-test attribute as "the
 // production part", so the names only the tests use are imported in `alert_eval/tests.rs`)
 
@@ -115,23 +116,6 @@ struct Condition<'a> {
     cooldown_secs: i32,
 }
 
-/// What `open_or_renotify` did.
-enum Opened {
-    /// A new incident was stored.
-    New(Uuid),
-    /// The open incident notifies again: its id and its repeat count now.
-    Repeat(Uuid, i32),
-    /// Nothing to announce (inside the window, acknowledged, or the severity was raised quietly).
-    Held,
-}
-
-/// What the open incident of a key, if there is one, needs from this breach.
-enum Existing {
-    Missing,
-    Quiet,
-    Needs { id: Uuid, notice: bool, raise: bool },
-}
-
 /// The open incident of a key (`$1` cluster, `$2` server, `$3` key) and how long ago it last notified, by the
 /// database's clock (the age is read, so the rule that decides on it, `is_renotify_due`, has no clock).
 const OPEN_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NULL AS acked, \
@@ -145,13 +129,15 @@ const INSERT_INCIDENT_SQL: &str = "INSERT INTO incidents \
      (id, cluster_id, server_id, title, type, severity, is_global, started_at, metadata_json, alert_key, \
       last_notified_at) VALUES ($1, $2, $3, $4, $5, $6, $9, NOW(), $7, $8, NOW()) ON CONFLICT DO NOTHING";
 
-/// A re-notification (`$5`) and/or a raise of the severity (`$4`, with `$2` the severity and `$3` the title) of an
-/// incident that is still open.
+/// A notice of an incident that is still open, again: the cooldown passed, or (`$4`) its severity is raised (`$2` the
+/// severity, `$3` the title). A raise clears the acknowledgement and is a notice at once, as the policy engine's
+/// escalation is; either way the notice counts as a repeat. Returns the counter and the STORED severity.
 const TOUCH_INCIDENT_SQL: &str = "UPDATE incidents SET \
      severity = CASE WHEN $4 THEN $2 ELSE severity END, title = CASE WHEN $4 THEN $3 ELSE title END, \
-     last_notified_at = CASE WHEN $5 THEN NOW() ELSE last_notified_at END, \
-     repeat_count = repeat_count + CASE WHEN $5 THEN 1 ELSE 0 END \
-     WHERE id = $1 AND ended_at IS NULL RETURNING repeat_count";
+     acknowledged_at = CASE WHEN $4 THEN NULL ELSE acknowledged_at END, \
+     acknowledged_by = CASE WHEN $4 THEN NULL ELSE acknowledged_by END, \
+     last_notified_at = NOW(), repeat_count = repeat_count + 1 \
+     WHERE id = $1 AND ended_at IS NULL RETURNING repeat_count, severity";
 
 /// What the open incident of the condition needs now. A failed read keeps the incident quiet: a missed repeat is
 /// repaired by the next message, a second incident never is.
@@ -162,13 +148,11 @@ async fn existing(db: &impl GenericClient, c: &Condition<'_>) -> Existing {
     {
         Ok(None) => Existing::Missing,
         Ok(Some(row)) => {
-            let notice =
-                is_renotify_due(row.get("since_notice"), c.cooldown_secs, row.get("acked"));
+            let due = is_renotify_due(row.get("since_notice"), c.cooldown_secs, row.get("acked"));
             let raise = raises_severity(&row.get::<_, String>("severity"), c.severity);
-            if notice || raise {
+            if due || raise {
                 Existing::Needs {
                     id: row.get("id"),
-                    notice,
                     raise,
                 }
             } else {
@@ -229,35 +213,35 @@ async fn insert_incident(tx: &impl GenericClient, c: &Condition<'_>) -> Option<U
     }
 }
 
-/// A re-notification and/or a raise of the severity of the open incident `id`, with the event that says so.
+/// A notice of the open incident `id` again, and a raise of its severity when `raise`, with the event that says so.
 async fn touch_incident(
     tx: &impl GenericClient,
     c: &Condition<'_>,
     id: Uuid,
-    (notice, raise): (bool, bool),
+    raise: bool,
 ) -> Option<Opened> {
-    let severity = c.severity.to_string();
+    let observed = c.severity.to_string();
     let touched = tx
-        .query_opt(
-            TOUCH_INCIDENT_SQL,
-            &[&id, &severity, &c.title, &raise, &notice],
-        )
+        .query_opt(TOUCH_INCIDENT_SQL, &[&id, &observed, &c.title, &raise])
         .await;
-    let repeat: i32 = match touched {
-        Ok(Some(row)) => row.get("repeat_count"),
+    let (repeat, severity): (i32, String) = match touched {
+        Ok(Some(row)) => (row.get("repeat_count"), row.get("severity")),
         Ok(None) => return None,
         Err(e) => {
             error!(failure = %sql_failure!(e), %id, "[0x00050002] failed to update the incident");
             return None;
         }
     };
-    let (kind, message) = touch_event(notice, c.detail, repeat, &severity);
-    let announce = if notice {
-        Opened::Repeat(id, repeat)
-    } else {
-        Opened::Held
+    let (kind, message) = touch_event(raise, c.detail, repeat, &severity);
+    let notice = Renotice {
+        id,
+        repeat,
+        severity,
+        raised: raise,
     };
-    add_event(tx, id, kind, &message).await.then_some(announce)
+    add_event(tx, id, kind, &message)
+        .await
+        .then_some(Opened::Repeat(notice))
 }
 
 /// What the open incident of the condition needs, done inside the transaction of the caller (`None`: nothing to
@@ -266,7 +250,7 @@ async fn decide(tx: &impl GenericClient, c: &Condition<'_>) -> Option<Opened> {
     match existing(tx, c).await {
         Existing::Quiet => None,
         Existing::Missing => insert_incident(tx, c).await.map(Opened::New),
-        Existing::Needs { id, notice, raise } => touch_incident(tx, c, id, (notice, raise)).await,
+        Existing::Needs { id, raise } => touch_incident(tx, c, id, raise).await,
     }
 }
 
@@ -352,11 +336,19 @@ async fn close_in(tx: &impl GenericClient, incident_id: Uuid, message: &str) -> 
 /// The servers that need the offline pass's attention at `$1`: no open offline incident and offline, or an open one and
 /// back online (or paused), or an open one still offline whose last notice is `$3` seconds old. The prefilter of the
 /// rule `is_agent_offline` decides (the cluster's own threshold, at least `$2`; `last_seen_at` is the column the
-/// online count of the cluster reads, VEZHA-75), which re-judges every row, so the database never decides alone.
-const OFFLINE_SCAN_SQL: &str = "SELECT s.id AS server_id, s.cluster_id, c.owner_id, \
+/// online count of the cluster reads, VEZHA-75), which re-judges every row, so the database never decides alone. Each
+/// row also carries what the guards of `OfflineWatch` judge by (E-INC-2): the servers of its cluster that can be judged
+/// (seen once, not paused) and the newest `last_seen_at` of the whole installation, in the same statement.
+const OFFLINE_SCAN_SQL: &str = "WITH facts AS (SELECT cluster_id, \
+       COUNT(*) FILTER (WHERE NOT platform_paused) AS total, \
+       FLOOR(EXTRACT(EPOCH FROM MAX(last_seen_at)))::BIGINT AS newest \
+       FROM servers WHERE last_seen_at IS NOT NULL GROUP BY cluster_id) \
+     SELECT s.id AS server_id, s.cluster_id, c.owner_id, \
      c.offline_threshold_seconds AS threshold, s.platform_paused AS paused, \
-     FLOOR(EXTRACT(EPOCH FROM s.last_seen_at))::BIGINT AS seen_secs, i.id AS incident_id \
-     FROM servers s JOIN clusters c ON c.id = s.cluster_id \
+     FLOOR(EXTRACT(EPOCH FROM s.last_seen_at))::BIGINT AS seen_secs, i.id AS incident_id, \
+     FLOOR(EXTRACT(EPOCH FROM COALESCE(i.started_at, i.created_at)))::BIGINT AS opened_secs, \
+     f.total AS cluster_total, (SELECT MAX(newest) FROM facts) AS newest_all \
+     FROM servers s JOIN clusters c ON c.id = s.cluster_id JOIN facts f ON f.cluster_id = s.cluster_id \
      LEFT JOIN incidents i ON i.cluster_id = s.cluster_id AND i.server_id = s.id \
        AND i.type = 'Connectivity' AND i.alert_key = 'agent-offline' AND i.ended_at IS NULL \
      WHERE s.last_seen_at IS NOT NULL AND CASE \
@@ -367,34 +359,8 @@ const OFFLINE_SCAN_SQL: &str = "SELECT s.id AS server_id, s.cluster_id, c.owner_
          OR (i.acknowledged_at IS NULL AND COALESCE(i.last_notified_at, i.started_at, i.created_at) \
              <= $1::timestamptz - make_interval(secs => $3::int)) END";
 
-/// One pass of the offline condition at `now` (the clock is an argument): opens ONE incident for every server whose
-/// agent has been silent for its cluster's threshold, notifies again about one that stays offline (hourly), and closes
-/// the incident of a server that is back. The evaluator runs it every [`OFFLINE_PASS_INTERVAL`]. The condition is
-/// judged on `servers.last_seen_at`, the column the agent hello and the presence refresh of a live stream write and
-/// the online count of the cluster reads: there is no second clock.
-async fn offline_pass(db: &DbPool, nats: &crate::nats_calls::SharedBus, now: Timestamp) {
-    let Some(rows) = scan_offline(db, now).await else {
-        return;
-    };
-    let now_secs = datetime::unix_secs(now);
-    for OfflineRow {
-        server,
-        incident,
-        paused,
-    } in &rows
-    {
-        let seen = Some(server.seen_secs);
-        let offline = is_agent_offline(seen, now_secs, server.threshold_secs, *paused);
-        match (incident, offline) {
-            (Some(incident_id), false) => agent_is_back(db, nats, server, *incident_id).await,
-            (_, true) => agent_is_offline(db, nats, server, now_secs).await,
-            (None, false) => {}
-        }
-    }
-}
-
-/// The rows [`OFFLINE_SCAN_SQL`] answers at `now`; `None` (logged) when the scan failed.
-async fn scan_offline(db: &DbPool, now: Timestamp) -> Option<Vec<OfflineRow>> {
+/// The scan of a pass at `now`; `None` (logged) when it failed.
+async fn scan_offline(db: &DbPool, now: Timestamp) -> Option<OfflineScan> {
     let conn = step_conn(db, "the offline scan").await?;
     let rows = conn
         .query(
@@ -403,24 +369,64 @@ async fn scan_offline(db: &DbPool, now: Timestamp) -> Option<Vec<OfflineRow>> {
         )
         .await;
     match rows {
-        Ok(rows) => Some(
-            rows.iter()
-                .map(|row| OfflineRow {
-                    server: OfflineServer {
-                        server_id: row.get("server_id"),
-                        cluster_id: row.get("cluster_id"),
-                        owner_id: row.get("owner_id"),
-                        threshold_secs: row.get("threshold"),
-                        seen_secs: row.get("seen_secs"),
-                    },
-                    incident: row.get("incident_id"),
-                    paused: row.get("paused"),
-                })
-                .collect(),
-        ),
+        Ok(rows) => Some(OfflineScan::of(
+            rows.iter().map(OfflineRow::from_row).collect(),
+        )),
         Err(e) => {
             warn!(failure = %sql_failure!(e), "alert_eval: the offline scan failed");
             None
+        }
+    }
+}
+
+/// One pass of the offline condition at `now` (the clock is an argument): opens ONE incident for every server whose
+/// agent has been silent for its cluster's threshold AND that [`OfflineWatch`] lets through (two sightings, no pass
+/// before some presence is fresh, no mass flip: F-3 of the E-INC QA review), notifies again about one that stays
+/// offline (hourly), and closes the incident of a server that is back, paused or no longer silent for the threshold
+/// (with the words of the reason). The evaluator runs it every [`OFFLINE_PASS_INTERVAL`]. The condition is judged on
+/// `servers.last_seen_at`, the column the agent hello and the presence refresh of a live stream write and the online
+/// count of the cluster reads: there is no second clock.
+async fn offline_pass(
+    db: &DbPool,
+    nats: &crate::nats_calls::SharedBus,
+    now: Timestamp,
+    watch: &mut OfflineWatch,
+) {
+    let Some(scan) = scan_offline(db, now).await else {
+        watch.scan_failed();
+        return;
+    };
+    if scan.rows.is_empty() {
+        return watch.nothing_stale();
+    }
+    let now_secs = datetime::unix_secs(now);
+    let is_offline = |r: &OfflineRow| {
+        is_agent_offline(
+            Some(r.server.seen_secs),
+            now_secs,
+            r.server.threshold_secs,
+            r.paused,
+        )
+    };
+    let stale: Vec<StaleServer> = (scan.rows.iter())
+        .filter(|r| r.incident.is_none() && is_offline(r))
+        .map(|r| StaleServer {
+            server: r.server.server_id,
+            cluster: r.server.cluster_id,
+        })
+        .collect();
+    let plan = watch.plan(now_secs, scan.newest_seen, &scan.totals, &stale);
+    log_offline_plan(&plan);
+    for row in &scan.rows {
+        match (row.incident, is_offline(row)) {
+            (Some(incident_id), false) => agent_is_back(db, nats, row, incident_id).await,
+            (Some(_), true) if !plan.warming_up => {
+                agent_is_offline(db, nats, &row.server, now_secs).await;
+            }
+            (None, true) if plan.open.contains(&row.server.server_id) => {
+                agent_is_offline(db, nats, &row.server, now_secs).await;
+            }
+            _ => {}
         }
     }
 }
@@ -441,7 +447,13 @@ async fn agent_is_offline(
             publish_incident_started(nats, &server.started(id, now_secs)).await;
             (id, "Alert: agent offline".to_string())
         }
-        Opened::Repeat(id, repeat) => (id, format!("Alert: agent offline (repeat {repeat})")),
+        Opened::Repeat(n) => (
+            n.id,
+            format!(
+                "Alert: agent offline ({})",
+                repeat_label(n.repeat, n.raised)
+            ),
+        ),
     };
     info!(%incident_id, server = %server.server_id, "agent offline incident");
     let name = server_display_name(db, server.server_id).await;
@@ -450,20 +462,24 @@ async fn agent_is_offline(
     send_notification_requests(db, nats, &server.recipient(), &subject, &body).await;
 }
 
-/// An agent that is back (or paused): its open incident closes, and the owner is told.
+/// The open incident of an agent that is no longer offline closes, and the owner is told WHY it closes: the agent spoke
+/// again, the platform paused the server, or the cluster's threshold is now longer than the silence (F-7).
 async fn agent_is_back(
     db: &DbPool,
     nats: &crate::nats_calls::SharedBus,
-    server: &OfflineServer,
+    row: &OfflineRow,
     incident_id: Uuid,
 ) {
-    if !close_incident(db, incident_id, "The agent is back online").await {
+    let server = &row.server;
+    let opened = row.opened_secs.unwrap_or(0);
+    let reason = offline_close_reason(row.paused, server.seen_secs, opened);
+    if !close_incident(db, incident_id, reason.event_message()).await {
         return;
     }
-    info!(%incident_id, server = %server.server_id, "agent offline incident resolved");
+    info!(%incident_id, server = %server.server_id, ?reason, "agent offline incident resolved");
     publish_resolved(nats, server.cluster_id, server.server_id, incident_id).await;
     let name = server_display_name(db, server.server_id).await;
-    let text = format!("Server {name}: the agent is back online");
+    let text = format!("Server {name}: {}", reason.notice_text());
     let body = notice_body(&text, server.cluster_id, incident_id);
     let subject = "Resolved: agent offline";
     send_notification_requests(db, nats, &server.recipient(), subject, &body).await;
@@ -500,9 +516,10 @@ fn spawn_offline_watch(db: DbPool, nats: crate::nats_calls::SharedBus) -> AbortO
             tokio::time::Instant::now() + std::time::Duration::from_secs(OFFLINE_START_DELAY_SECS);
         let mut pass = tokio::time::interval_at(first, OFFLINE_PASS_INTERVAL);
         pass.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watch = OfflineWatch::new(datetime::unix_secs(datetime::now()));
         loop {
             pass.tick().await;
-            offline_pass(&db, &nats, datetime::now()).await;
+            offline_pass(&db, &nats, datetime::now(), &mut watch).await;
         }
     }))
 }
@@ -1177,23 +1194,17 @@ async fn fire_incident(
     };
     let incident_id = match open_or_renotify(db, &condition).await {
         Opened::Held => return,
-        Opened::Repeat(incident_id, repeat) => {
+        Opened::Repeat(notice) => {
+            // the STORED severity (the highest the incident has had), not the one this breach observes
+            let (stored, label) = (&notice.severity, repeat_label(notice.repeat, notice.raised));
             let server_display = server_display_name(db, server_id).await;
             let text = format!(
-                "Server {server_display}: {} still breaching, {detail} (repeat {repeat})",
+                "Server {server_display}: {} still breaching, {detail} ({label})",
                 rule.metric_key
             );
-            send_notification_requests(
-                db,
-                nats,
-                &NotifyTo::rule(rule),
-                &format!(
-                    "Alert: {} {severity_str} threshold (repeat {repeat})",
-                    rule.metric_key
-                ),
-                &notice_body(&text, cluster_id, incident_id),
-            )
-            .await;
+            let subject = format!("Alert: {} {stored} threshold ({label})", rule.metric_key);
+            let body = notice_body(&text, cluster_id, notice.id);
+            send_notification_requests(db, nats, &NotifyTo::rule(rule), &subject, &body).await;
             return;
         }
         Opened::New(incident_id) => incident_id,
@@ -1487,18 +1498,21 @@ async fn fire_group_incident(
     };
     let incident_id = match open_or_renotify(db, &condition).await {
         Opened::Held => return,
-        Opened::Repeat(incident_id, repeat) => {
+        Opened::Repeat(notice) => {
+            let (stored, label) = (&notice.severity, repeat_label(notice.repeat, notice.raised));
             let server_display = server_display_name(db, server_id).await;
             let text = format!(
-                "Server {server_display}: all conditions in '{}' still met ({severity_str}), repeat {repeat}",
+                "Server {server_display}: all conditions in '{}' still met ({stored}), {label}",
                 group.name
             );
+            let subject = format!("Alert Group: {} ({label})", group.name);
+            let body = notice_body(&text, cluster_id, notice.id);
             send_notification_requests(
                 db,
                 nats,
                 &NotifyTo::group(group, cluster_id),
-                &format!("Alert Group: {} (repeat {repeat})", group.name),
-                &notice_body(&text, cluster_id, incident_id),
+                &subject,
+                &body,
             )
             .await;
             return;
@@ -1613,11 +1627,12 @@ async fn resolve_stale_incidents(
     };
     let active = conn
         .query(
-            "SELECT i.id, i.metadata_json, i.started_at, \
+            "SELECT i.id, i.metadata_json, i.started_at, i.severity, \
                     ar.cooldown_seconds AS rule_cooldown_seconds, \
                     ag.cooldown_seconds AS group_cooldown_seconds, \
                     EXTRACT(EPOCH FROM (NOW() - i.started_at))::DOUBLE PRECISION AS age_secs, \
-                    ar.id AS rule_id \
+                    ar.id AS rule_id, m.meta ->> 'threshold' AS breached_threshold, \
+                    ar.warn_enabled, ar.warn_threshold, ar.crit_enabled, ar.crit_threshold \
              FROM incidents i \
              CROSS JOIN LATERAL ( \
                  SELECT CASE WHEN pg_input_is_valid(i.metadata_json, 'jsonb') \
@@ -1676,7 +1691,10 @@ async fn resolve_stale_incidents(
 
         // The closing and its event are one transaction: an incident is never closed without the
         // event that says so, and one that could not be closed stays open for the next message.
-        if !close_incident(db, incident_id, "Metric returned to normal range").await {
+        // why it closes, in words that are true (F-7): the series is clear; but when the rule was edited or its alert of
+        // this severity switched off the metric has not necessarily moved
+        let reason = closing_reason(row, group.is_some());
+        if !close_incident(db, incident_id, &reason.event_message()).await {
             continue;
         }
 
@@ -1739,8 +1757,10 @@ async fn resolve_stale_incidents(
                     rule_row.try_get("target_user_id").ok().flatten();
                 let server_display = server_display_name(db, telemetry.server_id).await;
 
-                let text =
-                    format!("Server {server_display}: {metric_key} returned to normal range");
+                let text = format!(
+                    "Server {server_display}: {metric_key} {}",
+                    reason.notice_text()
+                );
                 send_notification_requests(
                     db,
                     nats,

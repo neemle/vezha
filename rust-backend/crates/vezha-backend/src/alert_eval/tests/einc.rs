@@ -1,10 +1,13 @@
-//! VEZHA-208 E-INC: ONE open incident per alert condition, a persisting breach notifies the SAME incident again after the
-//! cooldown (`last_notified_at`, `repeat_count`, an `AlertRepeated` event) and the incident closes on recovery; an agent
+//! VEZHA-208 E-INC: ONE open incident per alert condition, a persisting breach notifies the SAME incident again after
+//! the
+//! cooldown (`last_notified_at`, `repeat_count`, an `AlertRepeated` event) and the incident closes on recovery; an
+//! agent
 //! that has not been seen for its cluster's offline threshold has its own incident (`offline_pass`, a `Connectivity`
 //! incident with the key `agent-offline`), under the same rule.
 //!
 //! Before this change a breach that went on opened a NEW incident every cooldown and left the old ones open (506
-//! incidents, 301 open, in 56 minutes from 6 rules: finding 3 of the local-stack run), and a killed agent was offline for
+//! incidents, 301 open, in 56 minutes from 6 rules: finding 3 of the local-stack run), and a killed agent was offline
+//! for
 //! minutes with no incident (finding 12). Database tier; the time is the database's `NOW()` for the cooldown (a test
 //! backdates the stored times, it never waits) and an ARGUMENT for the offline pass (`now`), so no test depends on how
 //! long it ran. No test asserts on a process-global counter.
@@ -284,12 +287,13 @@ async fn an_incident_is_closed_once_whatever_the_number_of_evaluators_that_find_
 }
 
 // ---------------------------------------------------------------------------
-// Severity: raised at once and quietly, never lowered, carried by the next notice
+// Severity: an escalation is announced at once (E-INC-2, F-1), never lowered, and every notice carries the stored one
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_warning_that_becomes_critical_is_raised_at_once_and_notified_at_the_cooldown() {
+async fn a_warning_that_becomes_critical_is_announced_at_once_and_every_notice_carries_the_stored_severity()
+ {
     let w = world().await;
     w.channels().await;
     let rule = w
@@ -309,8 +313,8 @@ async fn a_warning_that_becomes_critical_is_raised_at_once_and_notified_at_the_c
     assert_eq!(rows.len(), 1);
     assert_eq!(
         (rows[0].1.as_str(), rows[0].2),
-        ("Critical", 0),
-        "raised, not yet repeated"
+        ("Critical", 1),
+        "raised, and the announcement counts as a notice"
     );
     let title: String = w
         .biz
@@ -320,28 +324,49 @@ async fn a_warning_that_becomes_critical_is_raised_at_once_and_notified_at_the_c
         .get(0);
     assert_eq!(title, "cpu.total Critical threshold breached");
     assert_eq!(events_of(&w, "SeverityRaised").await, 1);
-    assert_eq!(subjects(&w).await.len(), 2, "the raise itself tells nobody");
-
-    // it never goes down again
-    fire(&w, &rule, Severity::Warn, 85.0).await;
-    assert_eq!(incident_rows(&w).await[0].1, "Critical");
-    assert_eq!(events_of(&w, "SeverityRaised").await, 1);
-
-    // the notice at the cooldown carries the raised severity
-    backdate(&w, 301).await;
-    fire(&w, &rule, Severity::Warn, 85.0).await;
+    // announced at once, to both channels, long before the cooldown of 300 s
     let all = subjects(&w).await;
-    assert_eq!(all.len(), 4);
+    assert_eq!(
+        all.len(),
+        4,
+        "the raise tells the owner on both channels: {all:?}"
+    );
     assert!(
         all[2..]
             .iter()
-            .all(|s| s == "Alert: cpu.total Warning threshold (repeat 1)")
+            .all(|s| s == "Alert: cpu.total Critical threshold (severity raised, repeat 1)"),
+        "{all:?}"
     );
-    assert_eq!(
-        incident_rows(&w).await[0].1,
-        "Critical",
-        "the stored severity is the highest seen"
+
+    // it never goes down again, and a breach of the lower severity tells nobody inside the window
+    fire(&w, &rule, Severity::Warn, 85.0).await;
+    assert_eq!(incident_rows(&w).await[0].1, "Critical");
+    assert_eq!(events_of(&w, "SeverityRaised").await, 1);
+    assert_eq!(subjects(&w).await.len(), 4);
+
+    // the notice at the cooldown carries the STORED (highest) severity, not the one this breach observes (F-5)
+    backdate(&w, 301).await;
+    fire(&w, &rule, Severity::Warn, 85.0).await;
+    let all = subjects(&w).await;
+    assert_eq!(all.len(), 6);
+    assert!(
+        all[4..]
+            .iter()
+            .all(|s| s == "Alert: cpu.total Critical threshold (repeat 2)"),
+        "{all:?}"
     );
+    let bodies: Vec<String> = w
+        .published("vezha.notification.request")
+        .await
+        .iter()
+        .map(|p| p.json()["body"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(
+        bodies[4].contains("still breaching, avg=85.00, threshold=80 (repeat 2)"),
+        "{}",
+        bodies[4]
+    );
+    assert_eq!(incident_rows(&w).await[0].1, "Critical");
 }
 
 // ---------------------------------------------------------------------------
@@ -562,7 +587,8 @@ async fn the_unique_index_alone_refuses_a_second_open_incident_of_a_key_even_wit
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_loser_of_the_insert_race_announces_nothing_and_leaves_the_winners_incident_alone() {
     // two transactions insert the same key without the advisory lock: the second waits for the first's commit and then
-    // gets no row (`ON CONFLICT DO NOTHING`): `insert_incident` answers `None`, so no event, no notice, no started event
+    // gets no row (`ON CONFLICT DO NOTHING`): `insert_incident` answers `None`, so no event, no notice, no started
+    // event
     let w = world().await;
     let rule = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
@@ -614,7 +640,8 @@ async fn a_loser_of_the_insert_race_announces_nothing_and_leaves_the_winners_inc
 // The agent offline condition
 // ---------------------------------------------------------------------------
 
-/// The fixture's web server last seen at `seen` (the database's text of a `Timestamp`), the cluster's threshold `threshold`.
+/// The fixture's web server last seen at `seen` (the database's text of a `Timestamp`), the cluster's threshold
+/// `threshold`.
 async fn seen_at(w: &World, seen: Timestamp, threshold: i32) {
     w.biz
         .execute(
@@ -632,8 +659,10 @@ async fn seen_at(w: &World, seen: Timestamp, threshold: i32) {
         .unwrap();
 }
 
+/// The offline pass of the world's evaluator at `now`, its judgement CONFIRMED (two sightings 30 s apart, F-3; see
+/// `World::offline_confirmed`): these tests are about the lifecycle of the incident, the hysteresis has its own tests.
 async fn pass(w: &World, now: Timestamp) {
-    offline_pass(&w.biz_pool, &w.bus, now).await;
+    w.offline_confirmed(now).await;
 }
 
 async fn offline_incidents(w: &World) -> Vec<(bool, bool, String, bool, String)> {
@@ -875,12 +904,25 @@ async fn concurrent_offline_passes_open_exactly_one_incident() {
     let seen = datetime::now();
     seen_at(&w, seen, 120).await;
     let now = datetime::plus_seconds(seen, 500);
-    let mut tasks = Vec::new();
+    // eight evaluators, each with its own memory of the passes: all have seen the agent stale once, then all take the
+    // confirming pass at the same moment
+    let mut watches = Vec::new();
     for _ in 0..8 {
+        let mut watch = OfflineWatch::new(0);
+        offline_pass(&w.biz_pool, &w.bus, now, &mut watch).await;
+        watches.push(watch);
+    }
+    assert!(
+        offline_incidents(&w).await.is_empty(),
+        "a first sighting opens nothing"
+    );
+    let later = datetime::plus_seconds(now, 30);
+    let mut tasks = Vec::new();
+    for mut watch in watches {
         let (pool, bus) = (w.biz_pool.clone(), w.bus.clone());
-        tasks.push(tokio::spawn(
-            async move { offline_pass(&pool, &bus, now).await },
-        ));
+        tasks.push(tokio::spawn(async move {
+            offline_pass(&pool, &bus, later, &mut watch).await
+        }));
     }
     for task in tasks {
         task.await.unwrap();
@@ -894,7 +936,8 @@ async fn concurrent_offline_passes_open_exactly_one_incident() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_offline_scan_agrees_with_the_one_rule_at_the_edges_of_the_second() {
-    // the scan SQL is a prefilter of `is_agent_offline`; around the threshold, with a last-seen that has a fraction of a
+    // the scan SQL is a prefilter of `is_agent_offline`; around the threshold, with a last-seen that has a fraction
+    // of a
     // second, the database may leave a row for the next pass but must never return one the rule calls online as offline
     let w = world().await;
     let base = datetime::now();
