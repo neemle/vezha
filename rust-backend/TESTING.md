@@ -61584,3 +61584,14 @@ Plants (one-line mutants of the committed files, applied one at a time with `per
 * Scratchpad (`econt2\` of the session): the tars of the trees, the Windows exe (640 MB) and two empty temp folders were removed by name; scripts and logs (the plants, the probes) are left in it (small).
 * `C:` has 95 GB free (97 GB at the start).
 * Branch `run8-agent-econt2` stays in the worktree repository; nothing was pushed; no branch was deleted. Commands that name `git` in a compound form were refused by the worktree guard and redone as plain commands; commits by Pavlo Ratushnyi, staged by explicit path, no attribution lines, no amend.
+
+## VEZHA-208 E-CONT-2 QA and TL review
+
+Branch `run8-agent-econt2-qa`, cut from `run8-agent-econt2` (dev tip `2bebc431`, on `run8-agent-econt-qa` `456b8bf8`). Nothing is pushed, nothing is triggered on the remote, the dev branch is untouched, no tracker ticket was made. This section is written in steps (progress notes first, the verdict and the numbers at the end).
+
+### Progress notes
+
+* Worker `qecont2-w` (image `qar4a4-win:1`, `--cpus 4 --memory 12g --network none`, cargo volume `r8int10-cargo` at `/ch` offline, the tree in the container's own layer under `/w`, targets under `/tgt*` in the layer: no new volume). Throw-away containers will be named `qecont2-*`.
+* Read: the whole of `container_sweep.rs`, the diff of `docker.rs`, the frontend change, the diff of the six changed tests (judgement in the section below). Trial merge of the dev tip with local main (`15fa1c96`): conflicts in the two `test-floor.txt` and in `TESTING.md` only.
+* Done so far (2026-12-05): dev-tip agent run 2096 passed / 0 failed / 48 ignored (cold, 2240 s in all, 904 s of tests); 16 QA tests + 12 ignored (repros, measurements, probes) in `container_sweep_qa2_tests.rs`, `container_sweep_qa2_socket_tests.rs`, `container_sweep_qa2_pipe_tests.rs` (commits `c12c1d88`, `3cf5963c`, `12e1215d`); the live probes (15 hung + 30 healthy fake containers; real paused, restarting, exited and created containers `qecont2-*`); the native Windows run against the real Docker Desktop pipe; 23 plants in two rounds; the verification of a fix proposed for F10 and F11 on a scratch tree.
+* Still to do: the full agent run on this branch and the floor, clippy, fmt, arch, ports, ci-guards, export, scrub, the frontend gates, the trial merge, the verdict section.
