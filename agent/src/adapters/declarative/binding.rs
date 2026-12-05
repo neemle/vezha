@@ -41,6 +41,7 @@ use super::definition::{
     Definition, SourceDef, MAX_INTERVAL_SECS, MAX_SERIES_BUDGET, MAX_TIMEOUT_SECS,
 };
 use super::snmp::SnmpBinding;
+use super::sources::log_parse::{HandleBudget, MAX_OPEN_HANDLES};
 
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 pub const MIN_MAX_RESPONSE_BYTES: usize = 1024;
@@ -143,6 +144,9 @@ pub struct Plan {
     pub interval: Duration,
     pub timeout: Duration,
     pub series_budget: usize,
+    /// The books of the file handles the log collectors of one load hold together (S4c-3): the loader
+    /// gives the plans of one load the same budget; a plan made alone has one of its own.
+    pub handles: Arc<HandleBudget>,
 }
 
 impl Plan {
@@ -198,6 +202,7 @@ impl Plan {
             interval: Duration::from_secs(interval_secs),
             timeout: Duration::from_secs(timeout_secs),
             series_budget,
+            handles: HandleBudget::new(MAX_OPEN_HANDLES),
         })
     }
 }

@@ -26,7 +26,7 @@
 //!   A rotated file whose end was reached is not let go at once (S4c-3): a writer that keeps its descriptor
 //!   until it is told to reopen goes on writing into it, so it is looked at in every run until
 //!   [`RETIRED_GRACE`] after its first end of file (the clock of the run), and then once more. All the log
-//!   collectors of the agent together hold at most [`MAX_OPEN_HANDLES`] files open (a [`HandleBudget`]); a
+//!   collectors of one load (of the agent's registry) together hold at most [`MAX_OPEN_HANDLES`] files open (a [`HandleBudget`]); a
 //!   collector that needs a handle over it fails the run with the class [`HANDLE_CEILING`] and the log of the
 //!   agent says so;
 //! * truncation in place (`copytruncate`, a file that got shorter than the position, OR that was truncated
@@ -46,7 +46,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::file_identity::{self, Identify, Identity, Native, Verdict};
@@ -68,7 +68,8 @@ pub const MAX_RETIRED: usize = 4;
 /// The file is looked at in EVERY run until a run whose instant is at least this long after the first end of
 /// file, and that run is the last look: the grace is a floor of one more look whatever the poll interval.
 pub const RETIRED_GRACE: Duration = Duration::from_secs(5);
-/// The ceiling on the file handles ALL log collectors of the agent hold together (S4c-3, QA F-4 of S4c-2):
+/// The ceiling on the file handles ALL log collectors of one load (the registry of one stream) hold together
+/// (S4c-3, QA F-4 of S4c-2):
 /// the live files and the rotated-away ones in their queues and in their grace. One collector holds at most
 /// `1 + MAX_RETIRED` = 5. A collector that needs a handle over the ceiling cannot open its log: the run fails
 /// with the class `handle_ceiling` and the agent log says so once (and once more when it is over).
@@ -78,7 +79,10 @@ pub const HANDLE_CEILING: &str = "handle_ceiling";
 const CHUNK: usize = 64 * 1024;
 
 /// The books of the open handles of the log tailers: how many are open, how many asks were refused at the
-/// ceiling, and whether the last ask was refused (the log says it on the change, not at every run).
+/// ceiling, and whether the last ask was refused (the log says it on the change, not at every run). One
+/// budget is shared by the log collectors of one load (`loader.rs` hands the same one to every plan): the
+/// adapters of this engine hold no process-wide state, so it is passed in and not a static.
+#[derive(Debug)]
 pub struct HandleBudget {
     ceiling: usize,
     open: AtomicUsize,
@@ -94,14 +98,6 @@ impl HandleBudget {
             refused: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
         })
-    }
-
-    /// The budget of the whole agent (one for every log collector).
-    pub fn global() -> Arc<Self> {
-        static GLOBAL: OnceLock<Arc<HandleBudget>> = OnceLock::new();
-        GLOBAL
-            .get_or_init(|| HandleBudget::new(MAX_OPEN_HANDLES))
-            .clone()
     }
 
     /// Reserve one handle, or none when the ceiling is reached. Never over it, whatever the threads do.
@@ -137,9 +133,9 @@ impl HandleBudget {
         self.refused.fetch_add(1, Ordering::AcqRel);
         if !self.degraded.swap(true, Ordering::AcqRel) {
             tracing::warn!(
-                open = self.open.load(Ordering::Acquire),
-                ceiling = self.ceiling,
-                refused = self.refused.load(Ordering::Acquire),
+                open = self.open(),
+                ceiling = self.ceiling(),
+                refused = self.refused(),
                 "log tail DEGRADED: the ceiling on file handles held by log collectors is reached; a collector that needs a handle (a log not opened yet, or the new file after a rotation) cannot open its log and reports handle_ceiling until another one lets a handle go"
             );
         }
@@ -266,7 +262,7 @@ pub struct LogSource {
     series_cap: usize,
     /// The bytes a run reads (`MAX_BYTES_PER_RUN`; a test makes it small).
     run_budget: usize,
-    /// The books of the open handles (the agent's, unless a test brings its own).
+    /// The books of the open handles (the plan's: shared by the collectors of one load).
     handles: Arc<HandleBudget>,
     /// Whether the file under a handle is deleted and waits for it (Windows; a test fakes the answer).
     pending: Box<dyn Fn(&File) -> bool + Send + Sync>,
@@ -305,7 +301,7 @@ impl LogSource {
             metrics,
             series_cap: plan.series_budget,
             run_budget: MAX_BYTES_PER_RUN,
-            handles: HandleBudget::global(),
+            handles: plan.handles.clone(),
             pending: Box::new(|file| Native.delete_pending(file)),
             tail: Mutex::new(tail),
         })
@@ -318,8 +314,7 @@ impl LogSource {
         self
     }
 
-    /// The books of the handles, replaced (a test holds a ceiling of its own: the agent's is shared by every
-    /// test of the process).
+    /// The books of the handles, replaced (a test holds a ceiling of its own).
     #[cfg(test)]
     pub fn with_handles(mut self, handles: Arc<HandleBudget>) -> Self {
         self.handles = handles;

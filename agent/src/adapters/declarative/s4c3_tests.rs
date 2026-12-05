@@ -482,18 +482,72 @@ fn collectors(n: usize, budget: &Arc<HandleBudget>) -> Vec<Tail> {
 }
 
 #[test]
-fn the_agents_budget_has_the_documented_ceiling() {
-    let global = HandleBudget::global();
-    assert_eq!(global.ceiling(), MAX_OPEN_HANDLES);
+fn a_plan_has_a_budget_of_the_documented_ceiling_of_its_own() {
+    let a = plan(DEF, "file = '/tmp/a.log'");
+    let b = plan(DEF, "file = '/tmp/b.log'");
+    assert_eq!(a.handles.ceiling(), MAX_OPEN_HANDLES);
     assert_eq!(MAX_OPEN_HANDLES, 256);
+    // under the soft limit of systemd (1024 descriptors), by a compile-time check
+    const _: () = assert!(MAX_OPEN_HANDLES < 1024);
     assert!(
-        MAX_OPEN_HANDLES < 1024,
-        "under the soft limit of systemd (1024 descriptors)"
+        !Arc::ptr_eq(&a.handles, &b.handles),
+        "two plans made alone do not share"
     );
-    assert!(
-        std::sync::Arc::ptr_eq(&global, &HandleBudget::global()),
-        "one budget for every log collector"
-    );
+}
+
+/// A configuration directory with the definition `lg` and one log collector table per file.
+struct Store {
+    root: tempfile::TempDir,
+}
+
+impl crate::ports::config::ConfigStore for Store {
+    fn data_dir(&self) -> PathBuf {
+        self.root.path().join("data")
+    }
+    fn config_path(&self) -> PathBuf {
+        self.root.path().join("agent.toml")
+    }
+}
+
+#[test]
+fn the_log_collectors_of_one_load_draw_on_one_budget_end_to_end() {
+    // the wiring, through the real loader and the real collectors (the class is what the operator sees: the
+    // run is `up 0`): three enabled log collectors, a ceiling of two
+    use crate::adapters::declarative::loader::load_with_handles;
+    use crate::adapters::declarative::pack::format::PackKeys;
+    let store = Store {
+        root: tempfile::tempdir().unwrap(),
+    };
+    let dir = store.root.path();
+    std::fs::create_dir_all(dir.join("collectors")).unwrap();
+    std::fs::write(dir.join("collectors").join("lg.toml"), DEF).unwrap();
+    let mut toml = String::from("server_id = \"srv\"\nendpoint = \"https://e.example\"\n");
+    for name in ["a", "b", "c"] {
+        let log = dir.join(format!("{name}.log"));
+        std::fs::write(&log, "").unwrap();
+        toml.push_str(&format!(
+            "[collectors.{name}]\ndefinition = \"lg\"\nenabled = true\nfile = '{}'\n",
+            log.to_string_lossy()
+        ));
+    }
+    std::fs::write(dir.join("agent.toml"), toml).unwrap();
+    let budget = HandleBudget::new(2);
+    let mut loaded = load_with_handles(&store, PackKeys::embedded(), budget.clone());
+    assert!(loaded.rejected.is_empty(), "{:?}", loaded.rejected.len());
+    assert_eq!(loaded.collectors.len(), 3);
+    let up = |c: &crate::adapters::declarative::collector::DeclarativeCollector| {
+        value_of(&run_once(c), "app.lg.up", "").expect("an up point")
+    };
+    let ups: Vec<f64> = loaded.collectors.iter().map(|(_, c, _)| up(c)).collect();
+    assert_eq!(ups, vec![1.0, 1.0, 0.0], "the third could not open its log");
+    assert_eq!(budget.open(), 2);
+    assert_eq!(budget.refused(), 1);
+    // the first collector goes away (a reload that no longer has it): its handle is back, the third runs
+    drop(loaded.collectors.remove(0));
+    assert_eq!(budget.open(), 1);
+    let (_, third, _) = &loaded.collectors[1];
+    assert_eq!(up(third), 1.0);
+    assert_eq!(budget.open(), 2);
 }
 
 #[test]
