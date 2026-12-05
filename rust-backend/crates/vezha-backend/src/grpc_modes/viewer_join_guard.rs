@@ -42,7 +42,10 @@ pub(super) fn release_viewer(counter: &AtomicU32) -> bool {
     previous <= 1
 }
 
-type StopDebounces = HashMap<(Uuid, &'static str), tokio_util::sync::CancellationToken>;
+/// The pending stop debounces of the hub, one per `(server, feature)`. The value is an `Arc` so that a timer can tell
+/// its own entry from the entry of a NEWER debounce of the same key (`Arc::ptr_eq`): see
+/// [`AgentHub::register_stop_debounce`].
+type StopDebounces = HashMap<(Uuid, &'static str), Arc<tokio_util::sync::CancellationToken>>;
 
 impl AgentHub {
     /// Registers in `debounce` (the hub's map, locked by the caller) the 5 s debounce that switches a collector off after its last
@@ -50,6 +53,11 @@ impl AgentHub {
     /// and to be called from inside a runtime (it spawns the timer). The caller takes the count down and calls this under ONE hold of
     /// the lock (O6c, hosted run 47159804092): whoever sees the count at zero and then reads the map finds the debounce, so "no viewer
     /// and no debounce in the map" is a quiet hub, not a leave that has not got round to registering.
+    ///
+    /// The timer removes its entry after its push, and only if the entry is still ITS OWN (O6d, F-2 of the O6c QA): the
+    /// push can wait for room (an agent that does not read), and a viewer that joins (removes the entry) and leaves
+    /// (registers a newer debounce) in that time must keep its entry, or the map would read empty while a stop push is
+    /// still owed.
     pub(super) fn register_stop_debounce(
         self: &Arc<Self>,
         debounce: &mut StopDebounces,
@@ -57,19 +65,24 @@ impl AgentHub {
         feature: &'static str,
     ) {
         let hub = self.clone();
-        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel = Arc::new(tokio_util::sync::CancellationToken::new());
         if let Some(old) = debounce.insert((server_id, feature), cancel.clone()) {
             old.cancel();
         }
-        let cancel_clone = cancel.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(StdDuration::from_secs(5)) => {
                     // No new viewer in 5s — send config update to stop collector
                     hub.push_collection_config(server_id).await;
-                    hub.stop_debounce.write().await.remove(&(server_id, feature));
+                    let mut debounce = hub.stop_debounce.write().await;
+                    if debounce
+                        .get(&(server_id, feature))
+                        .is_some_and(|entry| Arc::ptr_eq(entry, &cancel))
+                    {
+                        debounce.remove(&(server_id, feature));
+                    }
                 }
-                _ = cancel_clone.cancelled() => {
+                _ = cancel.cancelled() => {
                     // Cancelled — a new viewer connected, don't stop
                 }
             }
