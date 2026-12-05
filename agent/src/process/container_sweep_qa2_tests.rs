@@ -22,8 +22,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::time::sleep;
 
-use super::container_sweep::{Engine, Listing, Published, Sweep};
-use super::container_sweep_tests::{config, listed, one_shot};
+use super::container_sweep::{Engine, Listing, Published, Sweep, SweepConfig};
+use super::container_sweep_tests::{listed, one_shot};
 
 #[derive(Clone)]
 enum Reply {
@@ -114,9 +114,15 @@ fn running_ids(prefix: &str, count: usize) -> Vec<Value> {
         .collect()
 }
 
-/// The standard bounds: a 4 s budget, 6 calls at a time, 2 s for a call.
+/// The bounds the collectors run with (`STATS_BUDGET`, `STATS_CONCURRENCY`, `STATS_TIMEOUT`, `LIST_TIMEOUT`): a 4 s
+/// budget, 6 calls at a time, 2 s for a call, 4 s for the list (the dev's `config` helper gives the list 2 s).
 fn standard() -> Sweep {
-    Sweep::new(config(4000, 6, 2000))
+    Sweep::new(SweepConfig::bounded(
+        Duration::from_millis(4000),
+        6,
+        Duration::from_millis(2000),
+        Duration::from_millis(4000),
+    ))
 }
 
 async fn run(sweep: &mut Sweep, engine: &Scripted) -> Published {
