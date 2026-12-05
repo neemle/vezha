@@ -147,8 +147,8 @@ impl OfflineWatch {
         ready
     }
 
-    /// The servers of one cluster that are ready to open (`cluster`, the servers, the cluster's size): all of them within
-    /// the mass-flip limit, none inside the grace of a hold, all of them once the grace is over.
+    /// The servers of one cluster that are ready to open (`cluster`, the servers, the cluster's size): all of them
+    /// within the mass-flip limit, none inside the grace of a hold, all of them once the grace is over.
     fn judge_cluster(
         &mut self,
         now_secs: i64,
