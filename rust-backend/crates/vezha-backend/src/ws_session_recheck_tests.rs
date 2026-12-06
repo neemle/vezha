@@ -461,6 +461,15 @@ async fn a_failed_membership_lookup_is_an_error_for_a_request_and_for_the_watchd
                 "sqlstate XX000".into(),
             ))
         }
+        async fn account_standing(
+            &self,
+            _user: Uuid,
+        ) -> Result<Option<vezha_domain::access::OwnerStanding>, vezha_application::RepoError>
+        {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000".into(),
+            ))
+        }
     }
     let base = TestApp::unconnected().await.state;
     let state_with = |access: Arc<dyn vezha_application::ClusterAccess>| {
@@ -698,11 +707,17 @@ async fn db_the_watchdog_ticks_every_60_seconds_and_ends_only_a_revoked_session(
 // the session it guards outlives its revocation. `FaultyPostgres::never_answering_a_query` is
 // that database without a server: it connects and swallows every statement.
 
-/// A state whose business pool is connected to `fake`, and a user and server nobody knows.
+/// A state whose business pool is connected to `fake`, and a user and server nobody knows. VEZHA-35 PG2c-3: every read of a tick (the
+/// account's included) is a call of the access port, so the port is an adapter over the same fake (a pool of 24 connections: the
+/// tests that tick 24 sessions at once want a connection each); the in-tree pool is connected to it too, to show that it is NOT asked.
 async fn state_on(fake: &FaultyPostgres) -> (AppState, Uuid, Uuid) {
     let pool = PgPool::new(fake.url(), "tick-bound-test").await.unwrap();
     let mut state = (*TestApp::unconnected().await.state).clone();
     state.business_db = pool;
+    state.ports = Arc::new(vezha_application::Ports {
+        cluster_access: crate::pg2c3_standing_tests::adapter_on(fake.url(), 24),
+        ..(*state.ports).clone()
+    });
     (state, Uuid::new_v4(), Uuid::new_v4())
 }
 
@@ -803,9 +818,13 @@ async fn the_tick_bound_is_named_and_a_refused_connection_does_not_wait_for_it()
     );
 }
 
-/// What the pool does with the connection after a tick: one that did not answer in time is
-/// replaced by the next `get()` (a statement may sit unanswered in front of every later one, on
-/// a socket that looks open), one that ANSWERED, even with an error, is kept.
+/// What happens to the connection after a tick (VEZHA-218; VEZHA-35 PG2c-3: the tick's connection is a connection of the access
+/// adapter, whose call is condemned until it ends: a call that is dropped when the bound runs out closes its connection, it is not
+/// handed out again). One that did not answer in time is replaced by the next tick's call (a statement may sit unanswered in front
+/// of every later one, on a socket that looks open); the in-tree pool is not asked by a tick and not told by one (PG2c-4; PG2c-3 had a
+/// tick that gave up retire the in-tree connections that existed when it began): the connections an outage left it are found by the
+/// verification of an idle connection when it is handed out (`PgPool::take_idle_verified`), and one that ANSWERED, even with an
+/// error, leaves it alone: the same verdict as ever.
 #[tokio::test]
 async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_kept() {
     // stalled: replaced
@@ -814,42 +833,41 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
     let pool = state.business_db.clone();
     let recheck = &rechecks(user, server)[1];
     let first = pool.generation();
+    let in_tree = silent.accepted();
     let limit = StdDuration::from_millis(200);
     assert_eq!(tick_within(&state, user, recheck, limit).await, KEEP);
-    assert_eq!(silent.accepted(), 1, "the tick used the pool's connection");
     assert_eq!(
-        pool.generation(),
-        first,
-        "nothing is replaced inside the tick"
+        silent.accepted(),
+        in_tree + 1,
+        "the tick used a connection of the access adapter"
     );
     assert_eq!(tick_within(&state, user, recheck, limit).await, KEEP);
     assert_eq!(
         silent.accepted(),
-        2,
-        "the next tick asked on a new connection"
+        in_tree + 2,
+        "the next tick made a new connect attempt (this endpoint never completes a connect: no connection is handed out, this counts attempts; the reuse property is `qa_pg2c5_reuse`'s)"
     );
-    assert_eq!(pool.generation(), first + 1);
-    // the new connection stalled that tick as well: it is the one marked now, and a caller
-    // that only looks at the pool (no tick) gets a third one
+    // the in-tree pool is never asked by a tick and is not told anything by one (PG2c-4: what a tick that gave up used to tell it,
+    // `mark_generation_stalled`, is gone); the connection of before the outage is the one it VERIFIES when it hands it out. The
+    // test's knob is 50 ms of idleness and a 200 ms bound (the product's are 5 s and 1 s: `VERIFY_IDLE_AFTER`, `VERIFY_TIMEOUT`):
+    // the connection of `first` has been idle for longer, its check (the empty query) is swallowed, it is closed and the caller gets a
+    // NEW one, which it keeps (a connection used a moment ago is not asked anything)
+    assert_eq!(pool.generation(), first);
     assert_eq!(
         pool.health
             .stalled
             .load(std::sync::atomic::Ordering::SeqCst),
-        first + 1
+        0,
+        "a tick tells the in-tree pool nothing"
     );
-    assert!(pool.get().await.is_ok());
-    assert_eq!(
-        silent.accepted(),
-        3,
-        "a stalled connection is not handed out"
-    );
-    assert_eq!(pool.generation(), first + 2);
-    // and a connection nobody reported is handed out again and again
+    let pool = pool.with_verification(StdDuration::from_millis(50), StdDuration::from_millis(200));
+    tokio::time::sleep(StdDuration::from_millis(100)).await;
     assert!(pool.get().await.is_ok());
     assert!(pool.get().await.is_ok());
-    assert_eq!(silent.accepted(), 3);
+    assert_eq!(pool.generation(), first + 1, "one replacement, then kept");
+    assert_eq!(silent.accepted(), in_tree + 3);
 
-    // answered, with an error: kept
+    // answered, with an error: the verdict is the one of a 503 for every kind of session, the in-tree pool is untouched
     let failing = FaultyPostgres::answering_every_query_with_an_error().await;
     let (state, user, server) = state_on(&failing).await;
     let pool = state.business_db.clone();
@@ -861,12 +879,13 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
             assert_eq!(verdict, KEEP);
         }
     }
-    assert_eq!(
-        failing.accepted(),
-        1,
-        "an answered connection is not replaced"
-    );
     assert_eq!(pool.generation(), generation);
+    assert_eq!(
+        pool.health
+            .stalled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
 }
 
 /// The replacement of a stalled connection does not wait for the statements that are stuck on it
@@ -901,12 +920,14 @@ async fn a_statement_stuck_on_a_stalled_connection_does_not_hold_back_its_replac
     stuck.abort();
 }
 
-/// An outage is logged once per STALLED CONNECTION, not once per report: since VEZHA-33 every tick
-/// has a connection of its own (exclusive checkout), so two sessions whose ticks give up together
-/// warn once each, and a second report about the same connection is at debug (see
-/// `a_report_about_a_replaced_connection_does_not_condemn_its_replacement`).
+/// An outage is logged once per STALLED CONNECTION, not once per report (see
+/// `a_report_about_a_replaced_connection_does_not_condemn_its_replacement`). Since VEZHA-33 every tick had a connection of its own
+/// (exclusive checkout), so two sessions whose ticks gave up together warned once each; since VEZHA-35 PG2c-3 the tick's connections
+/// are the access adapter's, and since PG2c-4 the warning of a tick that got no answer and put no statement on an in-tree connection is
+/// written once per `STALLED_TICK_LOG_WINDOW` per pool (`PgPool::admit_stalled_tick_log`), the same for both sessions: ONE warning for
+/// the outage, the second report is at debug.
 #[tokio::test]
-async fn sessions_that_stall_on_connections_of_their_own_log_one_warning_each() {
+async fn sessions_that_stall_together_log_one_warning_for_the_outage() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let fake = FaultyPostgres::never_answering_a_query().await;
     let (state, _, server) = state_on(&fake).await;
@@ -925,10 +946,13 @@ async fn sessions_that_stall_on_connections_of_their_own_log_one_warning_each() 
         .filter(|line| line.contains(&first.to_string()) || line.contains(&second.to_string()))
         .map(str::to_string)
         .collect();
+    // VEZHA-35 PG2c-3, PG2c-4: the ticks' connections are the access adapter's, each its own, and the warning of a tick that got no
+    // answer is gated by the pool's window (`admit_stalled_tick_log`): one warning per OUTAGE, the second session's report about the
+    // same stall is at debug ("one warning per stalled connection, not one per open session")
     assert_eq!(
         warnings.len(),
-        2,
-        "one warning per stalled connection, each session's own: {warnings:#?}"
+        1,
+        "one warning per outage, the other session's report is at debug: {warnings:#?}"
     );
     for warning in &warnings {
         assert!(
@@ -937,11 +961,6 @@ async fn sessions_that_stall_on_connections_of_their_own_log_one_warning_each() 
             "{warnings:#?}"
         );
     }
-    assert!(
-        warnings.iter().any(|w| w.contains(&first.to_string()))
-            && warnings.iter().any(|w| w.contains(&second.to_string())),
-        "each session's own line: {warnings:#?}"
-    );
 }
 
 /// The real watchdog, both wrappers, on a database that connects and never answers, on a paused
@@ -954,6 +973,8 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
     for kind in [Kind::Tunnel, Kind::Stream, Kind::StreamWithCommandLines] {
         let fake = FaultyPostgres::never_answering_a_query().await;
         let (state, user, server) = state_on(&fake).await;
+        // (the in-tree pool's own connection is the first one the fake accepted; the ticks' are the access adapter's, PG2c-3)
+        let base = fake.accepted();
         let state = Arc::new(state);
         let auth = AuthContext {
             user_id: user,
@@ -982,8 +1003,8 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
         wait_until(|| fake.swallowed() >= 1, "the first tick's statement").await;
         assert_eq!(
             fake.accepted(),
-            1,
-            "{kind:?}: the first tick is on the pool's connection"
+            base + 1,
+            "{kind:?}: the first tick is on a connection of the access adapter"
         );
         assert!(
             !task.is_finished(),
@@ -997,8 +1018,29 @@ async fn the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_ne
 
         // the next tick: a new connection, its statement swallowed again, the bound again
         let_the_watchdog_run().await;
-        wait_until(|| fake.accepted() >= 2, "the next tick on a new connection").await;
+        eprintln!(
+            "pg2c3 watchdog | {kind:?}: before the next tick's statement: accepted {} (base {base}), swallowed {}",
+            fake.accepted(),
+            fake.swallowed()
+        );
+        // (the next tick's statement reaches the silent end again: the watchdog is not stuck on the first tick. That the call of a
+        // tick that was dropped at its bound leaves no stalled connection behind, and the next call opens a new one, is pinned by the
+        // adapter's own `pg2c3_tick_stall`; under this test's jumps of the clock the adapter's timers run ahead of its I/O)
         wait_until(|| fake.swallowed() >= 2, "the next tick's statement").await;
+        assert!(
+            fake.accepted() > base,
+            "{kind:?}: the ticks are on the access adapter's connections"
+        );
+        // VEZHA-35 PG2c-5 (the 701.1 hold of the PG2c-4 QA): the original assertion, relative to the in-tree pool's own connection
+        // (`accepted >= 2` was `base + 2` in a world where the in-tree pool's connection is the first one): the next tick made an attempt
+        // of ITS OWN (a second connection was dialled), it did not wait on or adopt the first tick's. Against the silent fake an
+        // attempt is a connect that never completes (see `pg2c5_silent_connect`), which is what a tick that reuses a stalled
+        // attempt could never produce. Run 10 of 10 together with the plain tier's other tick tests (TESTING.md, PG2c-5).
+        assert!(
+            fake.accepted() >= base + 2,
+            "{kind:?}: the next tick dialled a connection of its own: accepted {} after {base} before",
+            fake.accepted()
+        );
         advance_the_clock(SESSION_TICK_TIMEOUT + StdDuration::from_secs(1)).await;
         tokio::time::sleep(StdDuration::from_millis(100)).await;
         assert!(
@@ -1052,9 +1094,12 @@ async fn a_report_about_a_replaced_connection_does_not_condemn_its_replacement()
     assert!(!pool.mark_stalled(0));
 }
 
-/// The same, through a real tick: it is waiting on the first connection when something replaces
-/// it (`force_reconnect`, as the enrolment retry does), its bound runs out, and the connection
-/// that was put in place meanwhile is left alone.
+/// The same, through a real tick: it is waiting on its connection when something replaces the in-tree pool's connection
+/// (`force_reconnect`, as the enrolment retry does), its bound runs out, and the connection that was put in place meanwhile is left
+/// alone. VEZHA-35 PG2c-3: the tick's statement is on the access adapter's connection, not on the in-tree pool's, so the tick has no
+/// connection of its own in the in-tree pool to condemn; PG2c-4: and it reports none (what PG2c-3 made it report, every in-tree
+/// connection that existed when it began, is gone): the replacement, made after the tick began, stays and is not marked, and the
+/// tick's own connection is the one that is closed (the next call of the adapter opens a new one).
 #[tokio::test]
 async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone() {
     let fake = FaultyPostgres::never_answering_a_query().await;
@@ -1062,6 +1107,7 @@ async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone(
     let state = Arc::new(state);
     let pool = state.business_db.clone();
     let first = pool.generation();
+    let base = fake.accepted();
     let recheck = rechecks(user, server)[1].clone();
     let tick = tokio::spawn({
         let state = state.clone();
@@ -1086,9 +1132,16 @@ async fn a_tick_that_gives_up_on_a_replaced_connection_leaves_the_new_one_alone(
     pool.get().await.unwrap();
     assert_eq!(pool.generation(), first + 1);
     assert_eq!(
+        pool.health
+            .stalled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the tick tells the in-tree pool nothing: the replacement, made after the tick began, is not marked"
+    );
+    assert_eq!(
         fake.accepted(),
-        2,
-        "the tick condemned the connection it asked, which was gone: the new one stays"
+        base + 2,
+        "the adapter's connection of the tick and the in-tree pool's replacement; the replacement stays"
     );
 }
 
@@ -1207,17 +1260,27 @@ async fn callers_that_wait_for_a_reconnect_that_fails_share_its_failure() {
     assert_eq!(fake.accepted(), before + 3);
 }
 
-/// Many open sessions whose ticks wait on the same stalled connection: ONE statement each on the
-/// one connection (no connection per session), the bound runs out for all, ONE warning per stalled
-/// connection, and the next round makes ONE reconnect for all 24 (a storm would make 24), whose
-/// own stall is again one warning.
+/// Many open sessions whose ticks wait on a database that never answers: the bound runs out for all
+/// and the next round makes NEW connect ATTEMPTS (VEZHA-218; PG2c-3: the ticks' connections are the
+/// access adapter's).
+///
+/// What this test says, after the PG2c-5 QA (F-5) and the PG2c-6 correction (rulebook 701.1, text only):
+/// the endpoint of this test swallows the driver's setup statements, so it never completes a connect
+/// and NO connection is ever handed out (`pg2c5_silent_connect` pins that premise): what is counted
+/// is connect ATTEMPTS, not connections that were closed and not reused (the property that a stalled
+/// connection is closed and not handed out again is guarded in the plain tier by `qa_pg2c5_reuse`, which
+/// kills the plants `no_condemn`, `fast` and `reuse`, and in the database tier by the real-server
+/// tests of PG2c-5). The warning count is ONE per outage, however many ticks gave up and however many
+/// rounds there were; it was one per tick that gave up (24, then 48) until PG2c-3/PG2c-4 moved the ticks
+/// onto the adapter's pool and the pool's window of one warning: a CHANGE OF THE PROPERTY from
+/// PG2c-3/4, recorded in `## VEZHA-35 PG2c-5 QA` (section 3) and here, not a weakening of this test.
 #[tokio::test]
 async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warning_per_round() {
     let log = crate::enrolment_otp_tests::capture_warnings();
     let fake = FaultyPostgres::never_answering_a_query().await;
-    let (mut state, _, server) = state_on(&fake).await;
-    // a connection of its own per tick (VEZHA-33: exclusive checkout): room for all 24
-    state.business_db = state.business_db.clone().with_max_size(24);
+    let (state, _, server) = state_on(&fake).await;
+    // a connection of its own per tick (exclusive checkout of the access adapter's pool of 24: `state_on`)
+    let base = fake.accepted();
     let users: Vec<Uuid> = (0..24).map(|_| Uuid::new_v4()).collect();
     let mine = |log: &str| {
         log.lines()
@@ -1234,29 +1297,33 @@ async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warn
     };
     let verdicts = round().await;
     assert!(verdicts.iter().all(|v| *v == KEEP));
-    assert_eq!(
-        fake.accepted(),
-        24,
-        "each of the 24 ticks took a connection of its own (the pool had one)"
+    // (PG2c-3: the ticks' connections are the access adapter's, which opens its connections one attempt at a time: within the bound of
+    // the ticks it has made a few of them, not 24; what the adapter does with the connection of a call dropped at its bound is pinned
+    // by its own tests, `pg2c3_tick_stall`: the next call opens a NEW connection)
+    let first_round = fake.accepted();
+    assert!(
+        first_round > base,
+        "the ticks used connections of the access adapter, not the in-tree pool's: {first_round} accepted, {base} before"
     );
-    assert!(fake.swallowed() >= 24, "{}", fake.swallowed());
+    assert!(fake.swallowed() >= 1, "{}", fake.swallowed());
     assert_eq!(
         mine(&log.text()),
-        24,
-        "one warning per stalled connection (each tick's own), however many callers report it"
+        1,
+        "one warning for the outage (one line per window of the pool), however many ticks gave up"
     );
 
     let verdicts = round().await;
     assert!(verdicts.iter().all(|v| *v == KEEP));
-    assert_eq!(
-        fake.accepted(),
-        48,
-        "the stalled connections were closed, not handed out again: 24 new ones, one per tick"
+    assert!(
+        fake.accepted() > first_round,
+        "the second round made new connect attempts ({} accepted after {first_round}): against this silent endpoint no connection is ever handed out, so this counts ATTEMPTS, not the reuse of a connection",
+        fake.accepted()
     );
+    // (the first round's line opened the pool's window; the second round's ticks gave up inside it: still the one warning of the outage)
     assert_eq!(
         mine(&log.text()),
-        48,
-        "the second round's connections stalled too: one warning each"
+        1,
+        "the second round's ticks gave up too, about the same outage: no second warning"
     );
 }
 
@@ -1291,21 +1358,22 @@ async fn an_answer_just_inside_the_bound_is_not_a_stall_and_none_just_after_it_i
             .expect("the tick ends")
             .unwrap();
         assert_eq!(verdict, KEEP, "in_time={in_time}");
+        // VEZHA-35 PG2c-3: the tick's statement was the access adapter's, so the in-tree pool is neither marked nor replaced either
+        // way (what the adapter does with its own connection after a call that was dropped is the adapter's own test)
         let stalled = pool
             .health
             .stalled
             .load(std::sync::atomic::Ordering::SeqCst);
-        if in_time {
-            assert_eq!(stalled, 0, "an answer, even a late one, is not a stall");
-            assert!(pool.get().await.is_ok());
-            assert_eq!(fake.accepted(), 1, "the connection is kept");
-            assert_eq!(pool.generation(), first);
-        } else {
-            assert_eq!(stalled, first, "no answer in the bound: condemned");
+        assert_eq!(stalled, 0, "the tick asked nothing of the in-tree pool");
+        assert_eq!(pool.generation(), first);
+        if !in_time {
             fake.release(); // the late answer is discarded
-            assert!(pool.get().await.is_ok());
-            assert_eq!(fake.accepted(), 2, "and replaced");
-            assert_eq!(pool.generation(), first + 1);
+        }
+        assert!(pool.get().await.is_ok());
+        assert_eq!(pool.generation(), first, "the in-tree connection is kept");
+        if in_time {
+            // the in-tree pool's connection and the one connection of the adapter, which answered (with an error) and was kept
+            assert_eq!(fake.accepted(), 2, "in time: no connection was replaced");
         }
     }
 }
@@ -2041,6 +2109,7 @@ async fn db_a_cancelled_tick_then_the_heal_ends_the_removed_session_on_a_new_con
     );
 
     // the network heals: the same pool, the next tick
+    let accepted_before_the_heal = endpoint.accepted();
     endpoint.restore();
     for member in [false, true] {
         let verdict = tokio::time::timeout(
@@ -2059,9 +2128,16 @@ async fn db_a_cancelled_tick_then_the_heal_ends_the_removed_session_on_a_new_con
             "member={member}: the removed admin is refused"
         );
     }
+    // (VEZHA-35 PG2c-3: the tick's connection is the access adapter's, not the in-tree pool's: what was condemned and replaced is the
+    // adapter's connection, seen as a new connection through the endpoint after the heal; the in-tree pool was never asked)
     assert!(
-        pool.generation() > first_connection,
-        "the condemned connection was replaced"
+        endpoint.accepted() > accepted_before_the_heal,
+        "the condemned connection was replaced by a new one"
+    );
+    assert_eq!(
+        pool.generation(),
+        first_connection,
+        "the in-tree pool was not touched by the ticks"
     );
     // someone who still has access is kept by the same pool
     assert_eq!(

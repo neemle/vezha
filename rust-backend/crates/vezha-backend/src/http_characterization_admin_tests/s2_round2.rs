@@ -71,10 +71,12 @@ async fn a_pool_that_cannot_connect_is_the_pools_503_for_every_lookup_the_run_wr
     let id = Uuid::new_v4();
 
     let peer = target_is_platform_admin(&state, id).await.unwrap_err();
-    let customers = customer_is_actionable(&pool, id, true, "w")
+    // (VEZHA-35 PG2c-3: both reads of a target user go through the access port, whose pool in this state is the one that cannot be
+    // reached: the answer is the same 503, from the port's `Unavailable`)
+    let customers = customer_is_actionable(&state, id, true, "w")
         .await
         .unwrap_err();
-    let everyone = customer_is_actionable(&pool, id, false, "w")
+    let everyone = customer_is_actionable(&state, id, false, "w")
         .await
         .unwrap_err();
     let gate = require_remote_session_allowed(&state, id)
@@ -111,7 +113,78 @@ async fn a_statement_that_fails_is_a_fixed_error_and_its_cause_goes_to_the_log_o
     let id = Uuid::new_v4();
     let (log, _guard) = capture_warnings();
 
-    let peer = target_is_platform_admin(&state, id).await.unwrap_err();
+    // VEZHA-35 PG2c-3: the peer-admin check and the actionable-customer read ask the account through the access port (the directory
+    // pool), no longer on the in-tree pool whose every statement fails above; the failing statement is the port's (the same `Internal`
+    // class, whose text is the fault endpoint's own secret), and what the helpers do with it is what they did: the fixed 500 with the
+    // route's text, the cause in the log only.
+    struct FailingStanding;
+    #[tonic::async_trait]
+    impl vezha_application::ClusterAccess for FailingStanding {
+        async fn owner(
+            &self,
+            _c: Uuid,
+        ) -> Result<Option<vezha_application::ClusterOwner>, vezha_application::RepoError> {
+            unreachable!("a read of an account asks nothing else")
+        }
+        async fn member_role(
+            &self,
+            _c: Uuid,
+            _u: Uuid,
+        ) -> Result<Option<String>, vezha_application::RepoError> {
+            unreachable!("a read of an account asks nothing else")
+        }
+        async fn holds_grant(
+            &self,
+            _c: Uuid,
+            _u: Uuid,
+        ) -> Result<bool, vezha_application::RepoError> {
+            unreachable!("a read of an account asks nothing else")
+        }
+        async fn server_cluster(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<Uuid>, vezha_application::RepoError> {
+            unreachable!("a read of an account asks nothing else")
+        }
+        async fn server_paused(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<bool>, vezha_application::RepoError> {
+            unreachable!("a read of an account asks nothing else")
+        }
+        async fn server_licences(
+            &self,
+            _s: Uuid,
+        ) -> Result<Option<vezha_domain::policy::LicenceFacts>, vezha_application::RepoError>
+        {
+            unreachable!("a read of an account asks nothing else")
+        }
+        async fn licence_of_server_owner(
+            &self,
+            _s: Uuid,
+            _l: Uuid,
+        ) -> Result<Option<bool>, vezha_application::RepoError> {
+            unreachable!("a read of an account asks nothing else")
+        }
+        async fn account_standing(
+            &self,
+            _u: Uuid,
+        ) -> Result<Option<vezha_domain::access::OwnerStanding>, vezha_application::RepoError>
+        {
+            Err(vezha_application::RepoError::Internal(
+                "sqlstate XX000 fault-endpoint-secret".into(),
+            ))
+        }
+    }
+    let mut standing_state = (*state).clone();
+    standing_state.ports = std::sync::Arc::new(vezha_application::Ports {
+        cluster_access: std::sync::Arc::new(FailingStanding),
+        ..(*standing_state.ports).clone()
+    });
+
+    let peer = target_is_platform_admin(&standing_state, id)
+        .await
+        .unwrap_err();
     assert_eq!(
         (peer.status, peer.code, peer.message.as_str()),
         (
@@ -124,7 +197,7 @@ async fn a_statement_that_fails_is_a_fixed_error_and_its_cause_goes_to_the_log_o
         (true, "failed to read customer for block"),
         (false, "failed to read customer for unblock"),
     ] {
-        let err = customer_is_actionable(&pool, id, customers_only, what)
+        let err = customer_is_actionable(&standing_state, id, customers_only, what)
             .await
             .unwrap_err();
         assert_eq!(
@@ -185,6 +258,13 @@ async fn a_statement_that_fails_is_a_fixed_error_and_its_cause_goes_to_the_log_o
             _l: Uuid,
         ) -> Result<Option<bool>, vezha_application::RepoError> {
             unreachable!("the remote-session gate does not read licence ownership")
+        }
+        async fn account_standing(
+            &self,
+            _u: Uuid,
+        ) -> Result<Option<vezha_domain::access::OwnerStanding>, vezha_application::RepoError>
+        {
+            unreachable!("the remote-session gate does not read an account")
         }
     }
     let mut gate_state = (*state).clone();

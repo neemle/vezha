@@ -5,7 +5,7 @@
 //! |---|---|
 //! | bounded, lazily grown pool, LIFO reuse | deadpool `max_size`; a sequential caller keeps one connection |
 //! | one deadline per caller for the place and the connect | `get_as(class)`: the wait for a place is bounded by the class's limit and the attempt takes what is left |
-//! | caller-class bounds (VEZHA-251) | [`CallerClass`]: `Standard` / `Unauthenticated`, an argument of `get_as`, not state of the pool |
+//! | caller-class bounds (VEZHA-251) | [`CallerClass`]: `Standard` / `Unauthenticated`, an argument of `get_as`, not state of the pool; `SessionTick` (the third, VEZHA-35 PG2c-3) is ambient, set by `as_session_tick`, and does not adopt another caller's failed connect |
 //! | single-flight reconnect, shared failure, hold-off (VEZHA-214, 251) | [`GatedManager`] puts every CONNECT of the pool through a [`ConnectGate`] |
 //! | a dead or stalled idle connection is not handed out (VEZHA-218) | `RecyclingMethod::Verified` (a `SELECT 1`) bounded by `recycle_timeout`; a connection that is dropped after the deadline of an enclosing bound, or condemned, is REMOVED from the pool ([`PooledConn`]) |
 //! | maximum lifetime | the manager refuses a connection older than `max_lifetime` when it is handed out again |
@@ -159,7 +159,7 @@ impl PgPool {
     /// tests that start against a database that is down.
     pub fn build(config: &PgConfig) -> Result<Self, RepoError> {
         let url = config
-            .dial_string()
+            .dial_url()
             .map_err(|e| RepoError::Internal(e.to_string()))?;
         let mut manager_config = ManagerConfig::<Conn>::default();
         manager_config.recycling_method = RecyclingMethod::Verified;

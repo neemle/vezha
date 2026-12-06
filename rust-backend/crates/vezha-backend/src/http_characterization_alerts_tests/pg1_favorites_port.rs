@@ -137,6 +137,7 @@ fn every_error() -> Vec<(&'static str, RepoError)> {
             RepoError::Unavailable(format!("pool exhausted {SECRET}")),
         ),
         ("connection lost", RepoError::ConnectionLost),
+        ("overloaded", RepoError::Overloaded),
         ("timeout", RepoError::Timeout),
         ("lock not available", RepoError::LockNotAvailable),
         ("retryable", RepoError::Retryable),
@@ -225,9 +226,18 @@ async fn a_failing_repository_is_the_pools_503_or_the_fixed_500_on_every_route()
             // PG2a (F-4, F-5 of the PG1 QA): a call that could not run now and may be repeated is the pool's 503 with a Retry-After
             // (no connection, or a lock that could not be taken: 5 s; the unit the database asks to run again: 1 s); every other
             // failure is the fixed 500 with none
+            //
+            // PG2c-3 (the F-2 of the PG2c-2 QA): the two READS of these routes that stand before every side effect (the cluster
+            // read of the list and the create, the favourite's ownership read of the delete) answer a connection cut under them
+            // with the retryable 503 (`Retry-After: 1`); a WRITE (and the list's own read of the favourites, which is no gate) keeps
+            // the fixed 500, because its outcome is unknown. A server out of resources (class 53) is the 503 with 5 s on every route.
+            let is_gate_read = failing == "clusters" || failing == "ownership";
             let retry_after = match error {
-                RepoError::Unavailable(_) | RepoError::LockNotAvailable => Some("5"),
+                RepoError::Unavailable(_) | RepoError::LockNotAvailable | RepoError::Overloaded => {
+                    Some("5")
+                }
                 RepoError::Retryable => Some("1"),
+                RepoError::ConnectionLost if is_gate_read => Some("1"),
                 _ => None,
             };
             match retry_after {

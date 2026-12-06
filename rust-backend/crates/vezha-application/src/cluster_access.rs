@@ -17,6 +17,7 @@
 //! | [`ClusterAccess::server_paused`] (PG2c-2) | has the platform paused the server | `SELECT platform_paused FROM servers WHERE id = $1` (`require_remote_session_allowed`) |
 //! | [`ClusterAccess::server_licences`] (PG2c-2) | the licence assignments of a server and the database's date | the statement of `load_licence_facts` (`server_license_assignments JOIN licenses`, `CURRENT_DATE`), behind the Total gates, the tunnels' gate and the watchdog's tick |
 //! | [`ClusterAccess::licence_of_server_owner`] (PG2c-2) | is the licence the customer's of the cluster the server is in | `SELECT l.customer_id = c.owner_id FROM licenses l JOIN servers s ON s.id = $2 JOIN clusters c ON c.id = s.cluster_id WHERE l.id = $1` (`require_license_of_cluster_owner_db`) |
+//! | [`ClusterAccess::account_standing`] (PG2c-3) | the standing of an account (deleted, blocked, paused, live) and its STORED platform-admin flag | `SELECT <standing columns> FROM app_users u WHERE u.id = $1` (`owner_standing::read_user`: the read behind every authenticated request, the session watchdog's tick and four routes of the platform admin) |
 //!
 //! Rules every implementation keeps (the contract suite `port_contract_cluster_access` pins them against the double and the real
 //! adapter):
@@ -43,11 +44,16 @@
 //!   licensed server);
 //! * [`ClusterAccess::licence_of_server_owner`] compares the licence's customer with the CURRENT maker of the server's cluster (a
 //!   cluster that changed hands is seen by the next call), `Some(false)` for another customer's licence, `None` when the licence or
-//!   the server is not there, and an error for a failed read (never `Some(true)`).
+//!   the server is not there, and an error for a failed read (never `Some(true)`);
+//! * [`ClusterAccess::account_standing`] reads the account as it is NOW (a block, a delete, a pause and their undoing are seen by the
+//!   next call: nothing is remembered), classifies its marks by the domain's one rule (deleted before blocked before paused: an
+//!   account that is both reads as deleted), carries the STORED `is_admin` of the same row (one statement, one snapshot), and answers
+//!   `None` for an id that names no account (the caller's own rule says what a missing account means); a failed read is an error,
+//!   NEVER `Active` (an account that cannot be read cannot be told from a blocked one) and never `None`.
 
 use async_trait::async_trait;
 use uuid::Uuid;
-use vezha_domain::access::OwnerState;
+use vezha_domain::access::{OwnerStanding, OwnerState};
 use vezha_domain::policy::LicenceFacts;
 
 use crate::repo::RepoError;
@@ -101,4 +107,9 @@ pub trait ClusterAccess: Send + Sync {
         server: Uuid,
         licence: Uuid,
     ) -> Result<Option<bool>, RepoError>;
+
+    /// The standing of the account `user` (deleted, blocked, paused or live) and the stored platform-admin flag of the same row, as the
+    /// row says NOW; `None` when there is no such account. VEZHA-35 PG2c-3: the fact every authenticated request, the session
+    /// watchdog's tick and the platform admin's peer-admin guard stand on (`read_account_standing`, `owner_standing::read_user`).
+    async fn account_standing(&self, user: Uuid) -> Result<Option<OwnerStanding>, RepoError>;
 }

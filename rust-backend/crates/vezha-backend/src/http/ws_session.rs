@@ -13,7 +13,11 @@ use vezha_domain::access::cluster_role_rank;
 ///
 /// 1. the account status of the captured user id (`read_account_standing`, the statement of
 ///    `reject_if_blocked_or_deleted`, which also returns the STORED platform-admin flag of the
-///    row): a 403 (blocked, deleted) ends the session;
+///    row; VEZHA-35 PG2c-3: through the access port, ONE checkout of the directory pool, like
+///    every read of the gate below it, so a tick of a remote-control session makes eight checkouts
+///    one after the other: the account, the cluster of the server, the owner and the member row
+///    twice (the Admin gate asks the membership and the role), the pause and the licence): a 403
+///    (blocked, deleted) ends the session;
 /// 2. only when that passed, the SAME gate the route used at its upgrade
 ///    (`SessionRecheck`): the Admin gate `verify_server_admin_access` for the three remote
 ///    control tunnels (terminal, VNC, docker exec), the membership gate
@@ -278,16 +282,31 @@ pub(crate) async fn session_tick_outcome_within(
     // the connection the tick asked last is the one to condemn, and one the tick's future drops
     // when the bound runs out is closed, not put back in the pool (see `TICK_CONNECTION`)
     let scope = pg_pool::TickScope::session_tick(limit);
+    // (VEZHA-35 PG2c-3: every read of a tick is a call of the access port on the directory pool; as `own_attempt` of the in-tree
+    // scope above does for the in-tree pool, `as_session_tick` makes the adapter's pool take its connections as the third caller
+    // class: a tick that queued behind another caller's failed connect makes an attempt of its own instead of adopting the
+    // failure: the first tick after a database that dropped packets is reachable again ends the sessions it must end)
     let tick = TICK_CONNECTION.scope(
         scope.clone(),
-        ask_the_session_gates(state, user_id, recheck),
+        vezha_adapter_postgres::as_session_tick(ask_the_session_gates(state, user_id, recheck)),
     );
     match tokio::time::timeout(limit, tick).await {
         Ok(outcome) => outcome,
         Err(_elapsed) => {
             // (the tick future is gone, the connection it held with it: closed)
             let asked = scope.asked();
-            let first_report = state.business_db.mark_stalled(asked);
+            // VEZHA-35 PG2c-4 (the F-1 of the PG2c-3 QA): every read of a tick is a call of the access port (the account's included),
+            // whose connection is one of the DIRECTORY pool and is closed by the adapter when the call is dropped under it (`checkout`
+            // hands it out condemned until the call ends). What a tick that gave up used to tell the IN-TREE pool (PG2c-3: every
+            // connection that existed when it began, the generation report) is not told any more: the in-tree pool verifies an idle
+            // connection when it hands it out (`PgPool::take_idle_verified`), so a connection a black hole swallowed is found by the
+            // first caller that would use it, whatever asked first. Only a tick that DID put a statement on an in-tree connection (`asked`
+            // is its id) still reports that one, as before PG2c-3 (`mark_stalled`).
+            let first_report = if asked != 0 {
+                state.business_db.mark_stalled(asked)
+            } else {
+                state.business_db.admit_stalled_tick_log().is_some()
+            };
             if first_report {
                 tracing::warn!(
                     user_id = %user_id,

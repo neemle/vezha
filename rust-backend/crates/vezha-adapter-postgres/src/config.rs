@@ -62,6 +62,96 @@ pub const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
 /// of VEZHA-218). One second is generous for a `SELECT 1` on an open socket.
 pub const DEFAULT_RECYCLE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long a connection may stay without ANY answer from the database while something is waiting for one, before the kernel closes it
+/// (`TCP_USER_TIMEOUT`, the connection string's `tcp_user_timeout`): **30 s** (VEZHA-35 PG2c-6, F-2 of the PG2c-5 QA; it was 10 s in
+/// PG2c-5, and the kernel's own bound is `tcp_retries2`, about 15 minutes). A network that has been silent for that long is a black
+/// hole, not a slow one, and the statement then ends with a closed connection, which the port maps to a retryable error.
+///
+/// Why 30 and not 10 (the measurements are in `## VEZHA-35 PG2c-6` of rust-backend/TESTING.md): once a user timeout is set the kernel
+/// ignores the number of keepalive probes and closes the connection at the first probe timer that finds MORE than the user timeout of
+/// silence with a probe outstanding. With a user timeout that is not above `keepalives_idle` that is the timer after probe 1, so ONE lost
+/// probe ended a running statement at 15 s and a hole of 8 s that was healed at 8 s ended a statement in flight at 10.4 s. With 30 s a hole
+/// of up to 12 s ends nothing (the retransmissions and the probes that come after it get through) and a hole that lasts ends the
+/// statement at about 30 s. The value is deliberately ABOVE the connect bound ([`DEFAULT_CONNECT_TIMEOUT`], 10 s), the session tick's 10 s and
+/// the repositories' 15 s `statement_timeout` (a server-side bound cannot fire when the packets never arrive; in a hole this is the one
+/// that ends the statement). A caller with a deadline of its own is not made to wait for it: dropping its call closes the connection
+/// (the pool condemns a connection that was under a statement); what waits is a call without one, and the place of the pool it holds.
+pub const DEFAULT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Seconds of silence after which the kernel probes a connection (`keepalives_idle`): 10 s. A statement that was sent and
+/// ACKNOWLEDGED before a black hole began has no data in flight, so the retransmission timer never fires for it; the answer that never
+/// comes is found by the probes: the first after 10 s of silence, then one every [`DEFAULT_KEEPALIVE_INTERVAL`], and the connection is
+/// closed at the first probe timer that finds [`DEFAULT_TCP_USER_TIMEOUT`] of silence with a probe outstanding, that is about 30 s after
+/// the last packet that arrived. The number of probes ([`DEFAULT_KEEPALIVE_RETRIES`]) is NOT what ends it where the kernel has the user
+/// timeout (Linux), it only counts where it has not.
+pub const DEFAULT_KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
+/// Seconds between two keepalive probes (`keepalives_interval`): 5 s.
+pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// Unanswered keepalive probes after which the connection is dropped (`keepalives_retries`): 3.
+pub const DEFAULT_KEEPALIVE_RETRIES: u32 = 3;
+
+/// The kernel-level guard of a connection to the database: `tcp_user_timeout` and TCP keepalive (idle, interval, retries), sent in
+/// the connection string the driver dials (whole seconds; no SQL, no environment variable). The pools' own bounds (acquire, connect,
+/// recycle) are timers of THIS process; none of them ends a statement whose packets a network swallowed, so the guard is what gives
+/// the connection, and the place of the pool it holds, back (VEZHA-35 PG2c-5, F-A of the PG2c-4 QA). A key the connection string
+/// already sets is the operator's and is left as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketGuard {
+    /// `tcp_user_timeout`: data sent and not acknowledged for this long closes the connection.
+    pub tcp_user_timeout: Duration,
+    /// `keepalives_idle`: an idle connection is probed after this long.
+    pub keepalive_idle: Duration,
+    /// `keepalives_interval`: the time between two probes.
+    pub keepalive_interval: Duration,
+    /// `keepalives_retries`: unanswered probes that drop the connection.
+    pub keepalive_retries: u32,
+}
+
+impl SocketGuard {
+    /// The production values ([`DEFAULT_TCP_USER_TIMEOUT`], [`DEFAULT_KEEPALIVE_IDLE`], [`DEFAULT_KEEPALIVE_INTERVAL`],
+    /// [`DEFAULT_KEEPALIVE_RETRIES`]).
+    pub const fn production() -> Self {
+        Self {
+            tcp_user_timeout: DEFAULT_TCP_USER_TIMEOUT,
+            keepalive_idle: DEFAULT_KEEPALIVE_IDLE,
+            keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
+            keepalive_retries: DEFAULT_KEEPALIVE_RETRIES,
+        }
+    }
+
+    /// How many probes the kernel sends, and after how much silence it closes a connection that nobody answers, with these numbers
+    /// (VEZHA-35 PG2c-6, F-2 of the PG2c-5 QA): a MODEL of what the kernel was MEASURED to do (`real_netfault_*`, on both address
+    /// families), so that the numbers cannot be changed to a pair that makes the keepalive inert without a test going red. The probe
+    /// timer fires at `idle`, `idle + interval`, `idle + 2 x interval`, ...; the first fires a probe, and with a user timeout the kernel
+    /// closes the connection at the first LATER timer at which the silence is at least `tcp_user_timeout` (the count of probes does not
+    /// matter then). So a user timeout not above `idle` closes at the timer after the first probe (`idle + interval`: 15 s with the
+    /// numbers of PG2c-5, one lost probe), and the production 30 s closes at `idle + 4 x interval` = 30 s after four probes. Returns
+    /// `(probes sent before the close, silence at the close)`.
+    pub fn probes_and_silence_before_close(&self) -> (u64, Duration) {
+        let [(_, user_timeout), (_, idle), (_, interval), _] = self.parameters();
+        let later_timers = if user_timeout > idle {
+            (user_timeout - idle).div_ceil(interval).max(1)
+        } else {
+            1
+        };
+        (later_timers, Duration::from_secs(idle + later_timers * interval))
+    }
+
+    /// The `(key, value)` pairs of the connection string, in whole seconds (a value below a second is one second: `0` means "the
+    /// system default" to libpq and to the driver, which would remove the guard).
+    pub fn parameters(&self) -> [(&'static str, u64); 4] {
+        let seconds = |d: Duration| d.as_secs().max(1);
+        [
+            ("tcp_user_timeout", seconds(self.tcp_user_timeout)),
+            ("keepalives_idle", seconds(self.keepalive_idle)),
+            ("keepalives_interval", seconds(self.keepalive_interval)),
+            (
+                "keepalives_retries",
+                u64::from(self.keepalive_retries.max(1)),
+            ),
+        ]
+    }
+}
+
 /// The environment variable that overrides the size of every pool of the process (the in-tree name; the composition
 /// root reads it and passes the text to [`resolve_max_size`]).
 pub const DB_POOL_MAX_SIZE_ENV: &str = "DB_POOL_MAX_SIZE";
@@ -95,6 +185,9 @@ pub struct PgConfig {
     pub recycle_timeout: Duration,
     /// How long no new attempt is made after a connect FAILED.
     pub reconnect_backoff: Duration,
+    /// The kernel-level guard of every connection (`tcp_user_timeout`, keepalive), or `None` (the bare default of `new`: the operating
+    /// system's own, which gives up on a black hole after minutes). The production pools set it ([`SocketGuard::production`]).
+    pub socket_guard: Option<SocketGuard>,
 }
 
 impl fmt::Debug for PgConfig {
@@ -110,6 +203,7 @@ impl fmt::Debug for PgConfig {
             .field("unauthenticated_timeout", &self.unauthenticated_timeout)
             .field("recycle_timeout", &self.recycle_timeout)
             .field("reconnect_backoff", &self.reconnect_backoff)
+            .field("socket_guard", &self.socket_guard)
             .finish()
     }
 }
@@ -129,7 +223,15 @@ impl PgConfig {
             unauthenticated_timeout: DEFAULT_UNAUTHENTICATED_TIMEOUT,
             recycle_timeout: DEFAULT_RECYCLE_TIMEOUT,
             reconnect_backoff: DEFAULT_RECONNECT_BACKOFF,
+            socket_guard: None,
         })
+    }
+
+    /// The same with the kernel-level guard of its connections (see [`SocketGuard`]).
+    #[must_use]
+    pub fn with_socket_guard(mut self, guard: SocketGuard) -> Self {
+        self.socket_guard = Some(guard);
+        self
     }
 
     /// The same with a per-connection `statement_timeout`.
@@ -148,13 +250,134 @@ impl PgConfig {
 
     /// The connection string the pool dials: the normalised one, with the `options` parameter that carries the
     /// per-connection `statement_timeout` and `lock_timeout` when there are any. A string that already sets `options` is
-    /// refused (two settings of the same parameter would leave the winner to the driver).
+    /// refused (two settings of the same parameter would leave the winner to the driver). This is the SERVER-side half of what the pool
+    /// dials and it has been so since PG0b (tests pin it string for string); the string the pool really dials is [`dial_url`], which
+    /// adds the kernel-level [`SocketGuard`] to it.
+    ///
+    /// [`dial_url`]: Self::dial_url
     pub fn dial_string(&self) -> Result<String, ConfigError> {
         if self.statement_timeout.is_none() && self.lock_timeout.is_none() {
             return Ok(self.connection.clone());
         }
         with_server_settings(&self.connection, self.statement_timeout, self.lock_timeout)
     }
+
+    /// The connection string the pool DIALS: [`dial_string`](Self::dial_string) and, with a [`SocketGuard`], `tcp_user_timeout` and the
+    /// keepalive keys the connection string does not set itself (independent of `options`; VEZHA-35 PG2c-5). Without a guard it is
+    /// `dial_string` exactly.
+    pub fn dial_url(&self) -> Result<String, ConfigError> {
+        let server_side = self.dial_string()?;
+        Ok(match &self.socket_guard {
+            Some(guard) => with_socket_guard(&server_side, guard),
+            None => server_side,
+        })
+    }
+}
+
+/// `connection` with the guard's keys that it does not set itself: `key=seconds` after a `?` or an `&` for a URL (see
+/// [`push_url_parameter`]), ` key=seconds` for a key/value string. An operator's own value (including `keepalives_idle=0` or a longer
+/// one) is left alone.
+fn with_socket_guard(connection: &str, guard: &SocketGuard) -> String {
+    let is_url = connection.starts_with("postgres://") || connection.starts_with("postgresql://");
+    let mut dial = connection.to_string();
+    for (key, seconds) in guard.parameters() {
+        if names_parameter(&dial, key) {
+            continue;
+        }
+        if is_url {
+            push_url_parameter(&mut dial, &format!("{key}={seconds}"));
+        } else {
+            dial.push_str(&format!(" {key}={seconds}"));
+        }
+    }
+    dial
+}
+
+/// Appends `parameter` (`key=value`) to the query of a URL: `?` when there is no query yet, `&` when there is one, and NOTHING when the
+/// string already ends in `?` or in `&` (an operator's template `...db?${params}` with no params, a trailing `&`): a separator after a
+/// separator is an EMPTY parameter, which the driver refuses (`invalid connection string`), and the operator's own string works
+/// (VEZHA-35 PG2c-6, F-1 of the PG2c-5 QA).
+fn push_url_parameter(url: &mut String, parameter: &str) {
+    if !url.contains('?') {
+        url.push('?');
+    } else if !(url.ends_with('?') || url.ends_with('&')) {
+        url.push('&');
+    }
+    url.push_str(parameter);
+}
+
+/// Does the connection string SET the parameter `key`: a key of the query of a URL (`?key=`, `&key=`), a key of a libpq key/value string
+/// (a word before its `=`, quoted values skipped)? The rule of the guard's keys, of `options`, and (through
+/// [`names_connection_parameter`]) of the backend's own pool, which dials with the same guard: ONE rule, read like the driver reads the
+/// string, so that the text of a key inside a VALUE (an application name, a password, a quoted value) is not a key and never makes the
+/// guard skip a setting (VEZHA-35 PG2c-6, F-4 of the PG2c-5 QA). The match is ASCII case-insensitive: an upper-case key is not a key the
+/// driver knows, it refuses the string, with or without the guard. A URL-encoded key (`keepalives%5Fidle`) is not recognised: the
+/// driver decodes it, the guard's own value is added after it and wins (stricter, never weaker).
+fn names_parameter(connection: &str, key: &str) -> bool {
+    parameter_keys(connection)
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(key))
+}
+
+/// The keys of the connection string (see [`names_parameter`]), as written (not decoded, not lower-cased).
+fn parameter_keys(connection: &str) -> Vec<String> {
+    if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
+        let query = connection
+            .split_once('?')
+            .map(|(_, query)| query.split('#').next().unwrap_or(""))
+            .unwrap_or("");
+        return query
+            .split('&')
+            .filter_map(|pair| pair.split_once('=').map(|(key, _)| key.to_string()))
+            .collect();
+    }
+    // libpq key/value: `key = value` pairs separated by whitespace; a value is a run of non-blanks or `'...'` with `\` escapes
+    let chars: Vec<char> = connection.chars().collect();
+    let mut keys = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        while at < chars.len() && chars[at].is_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while at < chars.len() && chars[at] != '=' && !chars[at].is_whitespace() {
+            at += 1;
+        }
+        if at == start {
+            break;
+        }
+        let key: String = chars[start..at].iter().collect();
+        while at < chars.len() && chars[at].is_whitespace() {
+            at += 1;
+        }
+        if at >= chars.len() || chars[at] != '=' {
+            // a word without `=` is no pair (the driver refuses the string); it is not a key either
+            continue;
+        }
+        keys.push(key);
+        at += 1;
+        while at < chars.len() && chars[at].is_whitespace() {
+            at += 1;
+        }
+        if at < chars.len() && chars[at] == '\'' {
+            at += 1;
+            while at < chars.len() && chars[at] != '\'' {
+                at += if chars[at] == '\\' { 2 } else { 1 };
+            }
+            at += 1;
+        } else {
+            while at < chars.len() && !chars[at].is_whitespace() {
+                at += if chars[at] == '\\' { 2 } else { 1 };
+            }
+        }
+    }
+    keys
+}
+
+/// [`names_parameter`] for another crate of the process: the backend's in-tree pool asks the same question of the same string with the
+/// same rule as the adapter's pools do.
+pub fn names_connection_parameter(connection: &str, key: &str) -> bool {
+    names_parameter(connection, key)
 }
 
 /// `DB_POOL_MAX_SIZE` as the in-tree pool reads it: no value (or an empty one) is the mode's default; a number of at
@@ -188,12 +411,13 @@ fn with_server_settings(
         .filter_map(|(name, limit)| limit.map(|limit| (name, limit.as_millis().max(1))))
         .collect();
     if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
-        let sep = if connection.contains('?') { '&' } else { '?' };
         let options: Vec<String> = settings
             .iter()
             .map(|(name, ms)| format!("-c%20{name}%3D{ms}"))
             .collect();
-        Ok(format!("{connection}{sep}options={}", options.join("%20")))
+        let mut url = connection.to_string();
+        push_url_parameter(&mut url, &format!("options={}", options.join("%20")));
+        Ok(url)
     } else {
         let options: Vec<String> = settings
             .iter()
@@ -203,15 +427,10 @@ fn with_server_settings(
     }
 }
 
-/// Is there an `options` parameter in a URL (`?options=`, `&options=`) or a key/value string (` options=`)?
+/// Is there an `options` parameter in a URL (`?options=`, `&options=`) or a key/value string (a key `options`): by the one rule of
+/// [`names_parameter`] (the text `options=` inside a quoted password is not a key).
 fn has_options_parameter(connection: &str) -> bool {
-    let lower = connection.to_ascii_lowercase();
-    lower.contains("?options=")
-        || lower.contains("&options=")
-        || lower.starts_with("options=")
-        || lower
-            .split_whitespace()
-            .any(|word| word.starts_with("options="))
+    names_parameter(connection, "options")
 }
 
 /// The connection string of the backend as the driver wants it: a URL is kept, the .NET form is converted.
@@ -613,6 +832,239 @@ mod tests {
             .dial_string()
             .unwrap();
         assert!(url.ends_with("%3D1"), "{url}");
+    }
+
+    /// VEZHA-35 PG2c-5 (F-A of the PG2c-4 QA): the kernel-level guard travels in the connection string, as whole seconds, next to the
+    /// `options` of the server-side bounds and independent of them; a pool without a guard dials the string it always did.
+    #[test]
+    fn the_socket_guard_goes_into_the_url_and_the_key_value_string() {
+        let guard = SocketGuard::production();
+        let guarded =
+            "tcp_user_timeout=30&keepalives_idle=10&keepalives_interval=5&keepalives_retries=3";
+        let url = PgConfig::new("postgres://u@h/db", 2)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert_eq!(url, format!("postgres://u@h/db?{guarded}"));
+        let url = PgConfig::new("postgres://u@h/db?sslmode=disable", 2)
+            .unwrap()
+            .with_statement_timeout(Duration::from_secs(15))
+            .with_lock_timeout(Duration::from_secs(2))
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert_eq!(
+            url,
+            format!(
+                "postgres://u@h/db?sslmode=disable&options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000&{guarded}"
+            )
+        );
+        let kv = PgConfig::new("Host=h;Database=d;Username=u", 2)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert!(
+            kv.ends_with(
+                " tcp_user_timeout=30 keepalives_idle=10 keepalives_interval=5 keepalives_retries=3"
+            ),
+            "{kv}"
+        );
+        // no guard: exactly the string of before
+        let plain = PgConfig::new("postgres://u@h/db", 2).unwrap();
+        assert_eq!(plain.socket_guard, None);
+        assert_eq!(plain.dial_url().unwrap(), "postgres://u@h/db");
+        assert_eq!(plain.dial_url().unwrap(), plain.dial_string().unwrap());
+    }
+
+    /// A key the connection string sets itself is the operator's: it is not added a second time (a repeated key would leave the winner
+    /// to the driver) and it is not changed, whatever it says (`keepalives_idle=0`, a longer idle time, upper case).
+    #[test]
+    fn a_key_the_operator_sets_is_left_alone() {
+        let guard = SocketGuard::production();
+        let url = PgConfig::new("postgres://u@h/db?keepalives_idle=60&TCP_USER_TIMEOUT=0", 1)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert_eq!(
+            url,
+            "postgres://u@h/db?keepalives_idle=60&TCP_USER_TIMEOUT=0&keepalives_interval=5&keepalives_retries=3"
+        );
+        // (a libpq key/value string as the normaliser makes it from the .NET form: the function that adds the keys, directly)
+        let kv = with_socket_guard(
+            "host=h dbname=d user=u keepalives_retries=9 tcp_user_timeout=3",
+            &guard,
+        );
+        assert!(
+            kv.ends_with(" keepalives_idle=10 keepalives_interval=5"),
+            "{kv}"
+        );
+        assert_eq!(kv.matches("keepalives_retries=").count(), 1, "{kv}");
+        assert_eq!(kv.matches("tcp_user_timeout=").count(), 1, "{kv}");
+        // `keepalives=0` (keepalive off) is a different key from `keepalives_idle`, and does not hide it
+        let off = PgConfig::new("postgres://u@h/db?keepalives=0", 1)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert!(off.contains("&keepalives_idle=10"), "{off}");
+    }
+
+    /// F-1 of the PG2c-5 QA: the string the pool dials never has an empty parameter. A query that is empty (`...db?`, a template
+    /// `...?${params}` with nothing in it) or ends in `&` gets its first key right after the `?` or the `&`; a string with no query
+    /// gets a `?`, one with a query an `&`. Over the shapes, for the guard, for the server-side `options` of the repositories' pools
+    /// (`dial_string`: the same separator rule, it had the same fault) and for both together. The driver's own verdict on each string
+    /// is `tests/qa_pg2c5_dial_url.rs`.
+    #[test]
+    fn no_separator_follows_an_empty_query_or_a_trailing_ampersand() {
+        let guard = SocketGuard::production();
+        let keys = "tcp_user_timeout=30&keepalives_idle=10&keepalives_interval=5&keepalives_retries=3";
+        let options = "options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000";
+        for (raw, query) in [
+            ("postgres://u@h/db", ""),
+            ("postgres://u@h/db?", ""),
+            ("postgres://u@h/db?x=1", "x=1&"),
+            ("postgres://u@h/db?x=1&", "x=1&"),
+            ("postgres://u@h/db?sslmode=disable&", "sslmode=disable&"),
+            ("postgresql://u@h/db?", ""),
+            ("postgres://u@h", ""),
+            ("postgres://u@h/?", ""),
+        ] {
+            let base = raw.trim_end_matches(['?', '&']);
+            let base = base.split('?').next().unwrap_or(base);
+            let config = || PgConfig::new(raw, 1).unwrap();
+            assert_eq!(
+                config().with_socket_guard(guard).dial_url().unwrap(),
+                format!("{base}?{query}{keys}"),
+                "guard only: {raw}"
+            );
+            let bounded = || {
+                config()
+                    .with_statement_timeout(Duration::from_secs(15))
+                    .with_lock_timeout(Duration::from_secs(2))
+            };
+            assert_eq!(
+                bounded().dial_string().unwrap(),
+                format!("{base}?{query}{options}"),
+                "options only: {raw}"
+            );
+            assert_eq!(
+                bounded().with_socket_guard(guard).dial_url().unwrap(),
+                format!("{base}?{query}{options}&{keys}"),
+                "options and guard: {raw}"
+            );
+            for dial in [
+                config().with_socket_guard(guard).dial_url().unwrap(),
+                bounded().dial_string().unwrap(),
+                bounded().with_socket_guard(guard).dial_url().unwrap(),
+            ] {
+                assert!(
+                    !dial.contains("?&") && !dial.contains("&&") && !dial.ends_with(['?', '&']),
+                    "an empty parameter in {dial}"
+                );
+            }
+        }
+    }
+
+    /// F-4 of the PG2c-5 QA: the rule that finds the operator's own keys reads the string like the driver: a key of the query of a URL or
+    /// of a key/value string. The TEXT of a key inside a value (an application name, a password, a quoted value, a `?` inside a query
+    /// value) is not a key and never makes the guard skip a setting; an upper-case key counts as the operator's (the driver refuses it,
+    /// with or without the guard) and a URL-encoded key is not recognised (the guard's value is added after it and wins).
+    #[test]
+    fn the_operators_keys_are_found_like_the_driver_finds_them() {
+        let key = "keepalives_idle";
+        for (text, set) in [
+            ("postgres://u@h/db?keepalives_idle=60", true),
+            ("postgres://u@h/db?a=1&keepalives_idle=60&b=2", true),
+            ("postgresql://u@h/db?keepalives_idle=", true),
+            ("postgres://u@h/db?KEEPALIVES_IDLE=60", true),
+            ("postgres://u@h/db?keepalives_idle", false),
+            ("postgres://u@h/db?keepalives_idle_x=60", false),
+            ("postgres://u@h/db?application_name=keepalives_idle=5", false),
+            ("postgres://u@h/db?application_name=x?keepalives_idle=5", false),
+            ("postgres://u@h/db?application_name=x%26keepalives_idle=5", false),
+            ("postgres://u:keepalives_idle=1@h/db", false),
+            ("postgres://u@h/db?keepalives%5Fidle=60", false),
+            ("host=h keepalives_idle=60", true),
+            ("keepalives_idle=60 host=h", true),
+            ("host=h keepalives_idle = 60", true),
+            ("host=h KEEPALIVES_IDLE=60", true),
+            ("host=h password='a keepalives_idle=1'", false),
+            ("host=h password='it\\'s keepalives_idle=1 x' dbname=d", false),
+            ("host=h password=a\\ keepalives_idle=1 dbname=d", false),
+            ("host=h password='x' keepalives_idle=1", true),
+            ("host=h application_name=keepalives_idle=1", false),
+            ("", false),
+        ] {
+            assert_eq!(names_parameter(text, key), set, "{text}");
+        }
+        // the one rule serves `options` too: a password that says `options=` is not an `options` parameter
+        assert!(has_options_parameter("host=h options='-c x=1'"));
+        assert!(!has_options_parameter("host=h password='options=1'"));
+        // and the guard's keys survive a password that holds the text of one
+        let kv = PgConfig::new("Host=h;Database=d;Username=u;Password=a keepalives_idle=1", 1)
+            .unwrap()
+            .with_statement_timeout(Duration::from_secs(15))
+            .with_socket_guard(SocketGuard::production())
+            .dial_url()
+            .expect("a password with the text of an option is not an options parameter");
+        assert!(kv.contains(" keepalives_idle=10"), "{kv}");
+        assert!(kv.contains(" options='-c statement_timeout=15000'"), "{kv}");
+        assert!(kv.contains(" tcp_user_timeout=30"), "{kv}");
+    }
+
+    /// The model of what the kernel does with the numbers (see [`SocketGuard::probes_and_silence_before_close`]): the PG2c-5 pair closed
+    /// at the first lost probe, 15 s; the production pair after four probes at 30 s; a user timeout below the idle time still waits for
+    /// one probe.
+    #[test]
+    fn the_kernel_model_says_what_the_old_numbers_did_and_what_the_new_ones_do() {
+        let pair = |user: u64, idle: u64, interval: u64| SocketGuard {
+            tcp_user_timeout: Duration::from_secs(user),
+            keepalive_idle: Duration::from_secs(idle),
+            keepalive_interval: Duration::from_secs(interval),
+            keepalive_retries: 3,
+        };
+        let model = |g: SocketGuard| g.probes_and_silence_before_close();
+        assert_eq!(model(pair(10, 10, 5)), (1, Duration::from_secs(15)));
+        assert_eq!(model(pair(30, 10, 5)), (4, Duration::from_secs(30)));
+        assert_eq!(model(SocketGuard::production()), model(pair(30, 10, 5)));
+        assert_eq!(model(pair(5, 10, 5)), (1, Duration::from_secs(15)));
+        assert_eq!(model(pair(12, 10, 5)), (1, Duration::from_secs(15)));
+        assert_eq!(model(pair(13, 10, 5)), (1, Duration::from_secs(15)));
+        assert_eq!(model(pair(16, 10, 5)), (2, Duration::from_secs(20)));
+        // the production guard must survive the loss of at least three probes in a row (a hole of up to 15 s after the first probe)
+        assert!(SocketGuard::production().probes_and_silence_before_close().0 >= 3);
+    }
+
+    /// The numbers are the owner's decision in ONE place and a test pins them (VEZHA-35 PG2c-6, F-2 of the PG2c-5 QA; the PG2c-5 version
+    /// of this test pinned `tcp_user_timeout` = the 10 s connect bound and `worst = idle + retries x interval = 25 s`, which the kernel does
+    /// not do: rulebook 701.1, flipped): `tcp_user_timeout` 30 s, idle 10 s, interval 5 s, count 3; the kernel closes a connection nobody
+    /// answers after four probes and 30 s of silence, not after one probe and 15 s (the old pair); a value below a second is one second
+    /// (`0` means "the default" to the driver and would remove the guard).
+    #[test]
+    fn the_production_guard_is_tied_to_the_pool_bounds() {
+        let g = SocketGuard::production();
+        assert_eq!(g.tcp_user_timeout, Duration::from_secs(30));
+        assert_eq!(g.keepalive_idle, Duration::from_secs(10));
+        assert_eq!(g.keepalive_interval, Duration::from_secs(5));
+        assert_eq!(g.keepalive_retries, 3);
+        assert_eq!(
+            g.probes_and_silence_before_close(),
+            (4, Duration::from_secs(30))
+        );
+        // above the connect bound (a connect that may try 10 s must not be cut by the kernel first) and above the repositories' 15 s
+        // statement bound, which cannot fire when the packets never arrive
+        assert!(g.tcp_user_timeout > DEFAULT_CONNECT_TIMEOUT * 2);
+        assert!(g.tcp_user_timeout >= Duration::from_secs(15) * 2);
+        let tiny = SocketGuard {
+            tcp_user_timeout: Duration::from_millis(10),
+            keepalive_idle: Duration::ZERO,
+            keepalive_interval: Duration::from_millis(1),
+            keepalive_retries: 0,
+        };
+        assert!(tiny.parameters().iter().all(|(_, seconds)| *seconds == 1));
     }
 
     #[test]

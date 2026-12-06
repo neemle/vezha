@@ -235,32 +235,35 @@ async fn burst(warmed: usize, connect_delay: StdDur) -> Burst {
     let (cluster, f) = (fixture.cluster_id, &fixture);
     let open_before = state.business_db.open_connections();
     let started = Instant::now();
-    // VEZHA-35 PG2c-1: the workload is what still takes its connection from the IN-TREE pool on every authenticated request, the account
-    // status of the caller (`owner_standing::read_user`, `reject_if_blocked_or_deleted`: it is the next slice's and it does NOT move
-    // before the bulkhead has been seen in production). The gate calls this burst used (`lookup_server_cluster`,
-    // `server_role_rank`, `has_cluster_membership`) read through the access port's own pools now, so a burst of them no longer
-    // warms or fills the in-tree pool this test is about; `cluster`, `server` and `f` stay for the answers' sake.
+    // VEZHA-35 PG2c-3: the workload is a read that takes its connection from the IN-TREE pool, which is what this burst is about (the
+    // pool's size, bound and warm-up). It used to be the gate calls (`has_cluster_membership`, ...) and then the account standing of
+    // the caller (`reject_if_blocked_or_deleted`); every one of them reads through the access port's own pool now (PG2c-1, PG2c-3), so a
+    // burst of them no longer warms or fills the in-tree pool. What the in-tree pool still serves is every other read of a request
+    // (the identity lookup, the handlers' own queries): the same row the standing read, read here on an in-tree connection, answers
+    // "is this account blocked or deleted" and the answer is checked against the fixture's. `cluster`, `server` stay for the fixture's sake.
     let _ = (server, cluster);
+    async fn blocked_or_deleted(state: &AppState, id: &Uuid) -> Result<bool, ApiError> {
+        let conn = state.business_db.get().await?;
+        let row = conn
+            .query_one(
+                "SELECT (blocked_at IS NOT NULL OR deleted_at IS NOT NULL) FROM app_users WHERE id = $1",
+                &[id],
+            )
+            .await
+            .map_err(|e| crate::http::support::db_error("in-tree read of the burst", e))?;
+        Ok(row.get::<_, bool>(0))
+    }
     let answers = join_all((0..2000usize).map(|n| async move {
-        let answer = match n % 5 {
-            0 => reject_if_blocked_or_deleted(state, &f.manager.id)
-                .await
-                .map(|()| true),
-            1 => reject_if_blocked_or_deleted(state, &f.outsider.id)
-                .await
-                .map(|()| true),
-            // the blocked account is the gate's refusal (403 `0x00010017`), which is the right answer for it
-            2 => match reject_if_blocked_or_deleted(state, &f.blocked.id).await {
-                Err(refusal) if refusal.code == 0x0001_0017 => Ok(true),
-                other => other.map(|()| false),
-            },
-            3 => reject_if_blocked_or_deleted(state, &f.viewer.id)
-                .await
-                .map(|()| true),
-            _ => reject_if_blocked_or_deleted(state, &f.owner.id)
-                .await
-                .map(|()| true),
+        let (id, expect_blocked) = match n % 5 {
+            0 => (&f.manager.id, false),
+            1 => (&f.outsider.id, false),
+            2 => (&f.blocked.id, true),
+            3 => (&f.viewer.id, false),
+            _ => (&f.owner.id, false),
         };
+        let answer = blocked_or_deleted(state, id)
+            .await
+            .map(|blocked| blocked == expect_blocked);
         (n % 5, answer)
     }))
     .await;
@@ -270,15 +273,13 @@ async fn burst(warmed: usize, connect_delay: StdDur) -> Burst {
         open_after: state.business_db.open_connections(),
         ..Burst::default()
     };
-    for (kind, answer) in answers {
-        match (kind, answer) {
-            (_, Ok(true)) => result.right += 1,
-            // the membership gate under `Deny` answers false when the pool could not give a connection
-            (3, Ok(false)) => result.refused_deny += 1,
-            (_, Err(e)) if e.code == 0x00090001 => result.refused_503 += 1,
-            (_, Err(e)) if e.code == 0x00030022 => result.refused_deny += 1,
-            (_, Ok(false)) => result.wrong += 1,
-            (_, Err(e)) => {
+    for (_kind, answer) in answers {
+        match answer {
+            Ok(true) => result.right += 1,
+            Err(e) if e.code == 0x00090001 => result.refused_503 += 1,
+            Err(e) if e.code == 0x00030022 => result.refused_deny += 1,
+            Ok(false) => result.wrong += 1,
+            Err(e) => {
                 result.other_error += 1;
                 result.other_seen = (e.status.as_u16(), e.code);
             }

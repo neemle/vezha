@@ -34,13 +34,13 @@ pub use access::PgClusterAccess;
 pub use channels::PgChannels;
 pub use clusters::PgClusterDirectory;
 pub use config::{
-    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string,
-    refuse_tls_requirement_in, resolve_max_size,
+    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, SocketGuard, names_connection_parameter,
+    normalize_connection_string, refuse_tls_requirement_in, resolve_max_size,
 };
 pub use deliveries::{cluster_page_statement, last_per_channel_statement};
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
-pub use gate::{CallerClass, ConnectGate, GateError, GateLimits};
+pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use repositories::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories, PgRepositories};

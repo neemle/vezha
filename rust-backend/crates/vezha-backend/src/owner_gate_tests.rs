@@ -1343,7 +1343,10 @@ fn both_sides_use_the_one_predicate_and_neither_has_its_own_copy() {
         !GRPC_MODES_SOURCE.contains("blocked_at"),
         "grpc_modes.rs must not read `blocked_at` itself: ask owner_standing"
     );
-    assert!(MAIN_SOURCE.contains("owner_standing::read_user(client, user_id)"));
+    // (VEZHA-35 PG2c-3: the HTTP side reads the account through the access port, whose adapter applies the same domain
+    // classification `OwnerState::classify`; the in-tree `read_user` is the evaluator's alone)
+    assert!(MAIN_SOURCE.contains(".account_standing(*user_id)"));
+    assert!(!MAIN_SOURCE.contains("owner_standing::read_user(client, user_id)"));
     assert!(
         !MAIN_SOURCE.contains("SELECT blocked_at, deleted_at, is_admin FROM app_users"),
         "the HTTP side's own copy of the status statement is gone"

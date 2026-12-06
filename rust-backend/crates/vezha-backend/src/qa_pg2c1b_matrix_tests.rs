@@ -160,6 +160,12 @@ impl ClusterAccess for Port {
     ) -> Result<Option<bool>, RepoError> {
         Ok(None)
     }
+    async fn account_standing(
+        &self,
+        _user: Uuid,
+    ) -> Result<Option<vezha_domain::access::OwnerStanding>, RepoError> {
+        Ok(None)
+    }
 }
 
 #[tonic::async_trait]
@@ -702,6 +708,13 @@ async fn qa_a_panic_in_a_gate_read_is_never_a_decision() {
             _s: Uuid,
             _l: Uuid,
         ) -> Result<Option<bool>, RepoError> {
+            tick(self);
+            Ok(None)
+        }
+        async fn account_standing(
+            &self,
+            _u: Uuid,
+        ) -> Result<Option<vezha_domain::access::OwnerStanding>, RepoError> {
             tick(self);
             Ok(None)
         }

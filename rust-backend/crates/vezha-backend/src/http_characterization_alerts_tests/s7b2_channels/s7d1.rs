@@ -331,9 +331,20 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
         log_rows(&built, cluster, *id, 3, "delivered", "alert").await;
     }
     // a request costs the same number of transactions however many channels the cluster has (the probe itself is one per reading)
+    //
+    // THE ESTIMATOR, re-based in PG2c-6 (rulebook 701.1, approved by the orchestrator; the property and the production code are unchanged):
+    // `pg_stat_database` is fed by each backend at most once a second, and a backend that is idle flushes later still, so an UNPACED sample
+    // counts transactions of the requests before it (the old estimator, the minimum of three samples with no pause, read 6 where the steady
+    // cost is 17 on the merged tree and on main alike, for 2 channels and for 50: PG2c-5 QA, section 4) and the test failed on whichever tree
+    // it ran. Every sample now waits `PACE` (longer than the one-second flush interval) before and after the request, two samples are
+    // thrown away (they carry the flush lag of the setup, 48 channels written just before) and the MEDIAN of five is the cost. This is still
+    // a delta on a database-wide counter (the test database is this test's own); it is an estimator of the shape of the cost, not an exact
+    // count, and a read per channel adds 48 or more to the median, far outside any lag.
+    const PACE: Duration = Duration::from_millis(1300);
     let measure = || async {
-        let mut least = i64::MAX;
-        for _ in 0..3 {
+        let mut samples = Vec::new();
+        for round in 0..7 {
+            tokio::time::sleep(PACE).await;
             let before = transactions(&built).await;
             expect(
                 &call(&built, Some(Who::Manager), "GET", COLLECTION, None).await,
@@ -341,9 +352,14 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
                 None,
                 "list",
             );
-            least = least.min(transactions(&built).await - before);
+            tokio::time::sleep(PACE).await;
+            let cost = transactions(&built).await - before;
+            if round >= 2 {
+                samples.push(cost);
+            }
         }
-        least
+        samples.sort_unstable();
+        samples[samples.len() / 2]
     };
     let with_two = measure().await;
     for n in 2..50 {
