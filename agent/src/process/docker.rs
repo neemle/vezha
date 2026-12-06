@@ -168,7 +168,7 @@ pub(super) fn docker_socket_exists(path: &str) -> bool {
     }
 }
 
-pub(super) fn docker_socket_path() -> &'static str {
+pub(crate) fn docker_socket_path() -> &'static str {
     static SOCKET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let path = SOCKET.get_or_init(|| {
         // Respect DOCKER_HOST env var on all platforms
@@ -228,7 +228,13 @@ pub(super) async fn list_containers(
 /// are bind-mounted to the host.
 pub async fn list_running_containers(
 ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
-    let socket = docker_socket_path();
+    list_running_containers_at(docker_socket_path()).await
+}
+
+/// [`list_running_containers`] on a given socket (the Stream Web state keeps its own, the tests serve a fake one).
+pub(crate) async fn list_running_containers_at(
+    socket: &str,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
     if !docker_socket_exists(socket) {
         return Ok(Vec::new());
     }
@@ -248,7 +254,7 @@ pub async fn inspect_container(
 }
 
 /// [`inspect_container`] on a given socket (the tests serve a fake one).
-pub(super) async fn inspect_container_at(
+pub(crate) async fn inspect_container_at(
     socket: &str,
     id: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -298,13 +304,7 @@ pub(super) fn note_refused_inspect(
     warned: &WarnedSet,
 ) -> bool {
     let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let first = {
-        let mut warned = warned.lock().unwrap_or_else(|e| e.into_inner());
-        if warned.len() >= WARNED_INSPECTS_MAX {
-            warned.clear();
-        }
-        warned.insert(id.to_string())
-    };
+    let first = remember_once(warned, id, WARNED_INSPECTS_MAX);
     if first {
         tracing::warn!(
             container = %id,
@@ -316,9 +316,79 @@ pub(super) fn note_refused_inspect(
     first
 }
 
-/// Public wrapper: fetch stdout+stderr log output for a container since
-/// `since_unix` (inclusive). Used by the Stream Web collector which
-/// polls every 60 s rather than holding a persistent stream. The body
+/// Whether `id` is new to `seen` (and now remembered). The set is bounded: when it holds `limit` ids it starts
+/// again, so a host with more containers than that gets the note for each again (never an unbounded set). A
+/// poisoned lock does not turn the note off.
+fn remember_once(seen: &WarnedSet, id: &str, limit: usize) -> bool {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= limit {
+        seen.clear();
+    }
+    seen.insert(id.to_string())
+}
+
+/// The container's own statement of whether it was started with a TTY: `Config.Tty` of the inspect (VEZHA-208
+/// E-CONT-5). `None` when the inspect has no such boolean (nothing is guessed from a missing or odd value).
+pub(crate) fn tty_of_inspect(inspect: &serde_json::Value) -> Option<bool> {
+    inspect["Config"]["Tty"].as_bool()
+}
+
+/// Whether the log answer `bytes` is the 8-byte-framed (multiplexed) stream, and not the plain text of a TTY
+/// container (VEZHA-208 E-CONT-5). The authority is the container's `Config.Tty` (`tty`): the engine multiplexes
+/// when the container has NO TTY and only then, whatever the first byte of the log is (a TTY log that starts with a
+/// line break, an ANSI escape or a non-ASCII character looks like a frame header to the first-byte rule, and a
+/// framed log whose first header happens to be printable looks like text). With no `Config.Tty` (the inspect was
+/// unavailable, over its cap, or failed) the first-byte rule decides: [`looks_framed`].
+pub(crate) fn log_is_framed(tty: Option<bool>, bytes: &[u8]) -> bool {
+    match tty {
+        Some(tty) => !tty,
+        None => looks_framed(bytes),
+    }
+}
+
+/// How many log reads were laid out by the first-byte rule because the container's `Config.Tty` was not known.
+static LOG_FRAMING_GUESSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The containers whose fallback to the first-byte rule was already logged (bounded: [`WARNED_INSPECTS_MAX`]).
+static LOG_FRAMING_NOTED: std::sync::LazyLock<WarnedSet> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The number of log reads that were laid out by the first-byte rule since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_framing_guessed() -> u64 {
+    LOG_FRAMING_GUESSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A log read of `id` whose `Config.Tty` is not known: counts it on `counter` and, the first time `noted` sees the
+/// container, logs at WARN which way the first-byte rule decided (the counter and the set are parameters so that
+/// the tests run on their own). Returns whether it logged. An empty answer decides nothing and is not noted.
+pub(super) fn note_framing_guess(
+    id: &str,
+    bytes: &[u8],
+    counter: &std::sync::atomic::AtomicU64,
+    noted: &WarnedSet,
+) -> bool {
+    let Some(first_byte) = bytes.first().copied() else {
+        return false;
+    };
+    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !remember_once(noted, id, WARNED_INSPECTS_MAX) {
+        return false;
+    }
+    tracing::warn!(
+        container = %id,
+        framed = looks_framed(bytes),
+        first_byte,
+        guessed_reads_total = total,
+        "container log layout decided by the first byte: the container's Config.Tty is not known (its inspect was unavailable), so a TTY log that starts with a line break, an escape or a non-ASCII character may be misread"
+    );
+    true
+}
+
+/// Fetch stdout+stderr log output for a container since
+/// `since_unix` (inclusive) on `socket`. Used by the Stream Web collector which
+/// polls every 60 s rather than holding a persistent stream. `tty` is the container's `Config.Tty` (from its
+/// inspect; `None` when it is not known): it says how the answer is laid out, see [`log_is_framed`]. The body
 /// is returned as received, as BYTES (VEZHA-208 E-CONT-4, QA finding F20): callers are responsible for
 /// demultiplexing the 8-byte Docker frame headers (see `streamweb::demux_docker_log_stream`). It is not text
 /// until the frames are cut out of it: the size field of a frame header is a binary number, and every size with a
@@ -330,30 +400,38 @@ pub(super) fn note_refused_inspect(
 /// 8 MiB are kept (whole frames, so the demux still reads them), the rest is not read, and the answer ends
 /// with a marker line (a stderr frame, or a line in TTY mode) so the collected data shows the cut.
 /// [`log_reads_truncated`] counts the cuts.
-pub async fn fetch_logs_since(
-    id: &str,
-    since_unix: i64,
-) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
-    fetch_logs_since_at(docker_socket_path(), id, since_unix).await
-}
-
-/// [`fetch_logs_since`] on a given socket (the tests serve a fake one).
-pub(super) async fn fetch_logs_since_at(
+pub(crate) async fn fetch_logs_since_for(
     socket: &str,
     id: &str,
     since_unix: i64,
+    tty: Option<bool>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let path = format!(
         "/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=false&tail=0"
     );
     let resp = docker_get_response(socket, &path).await?;
     let (bytes, cut) = collect_prefix(resp.into_body(), LOG_READ_MAX).await?;
-    Ok(finish_prefix(
+    if tty.is_none() {
+        note_framing_guess(id, &bytes, &LOG_FRAMING_GUESSED, &LOG_FRAMING_NOTED);
+    }
+    Ok(finish_prefix_for(
         bytes,
         cut,
         LOG_READ_MAX,
         &LOG_READS_TRUNCATED,
+        tty,
     ))
+}
+
+/// [`fetch_logs_since_for`] with no `Config.Tty` (the first-byte rule decides); the tests of E-CONT-3 and
+/// E-CONT-4 read the poll through it on a fake socket.
+#[cfg(test)]
+pub(super) async fn fetch_logs_since_at(
+    socket: &str,
+    id: &str,
+    since_unix: i64,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    fetch_logs_since_for(socket, id, since_unix, None).await
 }
 
 pub(super) fn container_name(info: &serde_json::Value) -> String {
@@ -598,7 +676,7 @@ pub(super) async fn docker_get_answer_max(
 /// and the Stream Web collector reads it every 60 s without anybody opening a page: a log of 192 MiB made the agent
 /// hold +394 MiB before the old code cut it. Over the cap the read keeps 8 MiB (the most recent for the log
 /// command, the first for the poll, see their functions) and says so.
-pub(super) const LOG_READ_MAX: usize = 8 * 1024 * 1024;
+pub(crate) const LOG_READ_MAX: usize = 8 * 1024 * 1024;
 
 /// How many log reads were cut at [`LOG_READ_MAX`] since the agent started.
 static LOG_READS_TRUNCATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -704,28 +782,45 @@ where
     Ok((out, false))
 }
 
-/// Whether the demux of the Stream Web collector (`streamweb::demux_docker_log_stream`) takes `bytes` for the
-/// 8-byte framed stream: it takes a first byte that is not printable ASCII for a frame header, else for a TTY.
+/// The first-byte rule that tells a framed log from a TTY one when the container's `Config.Tty` is not known (the
+/// fallback of [`log_is_framed`]): a first byte that is not printable ASCII is taken for a frame header, else for
+/// a TTY. A heuristic, wrong for a TTY log that starts with a line break, an escape or a non-ASCII character, and
+/// for a framed log whose first header is printable; it is the fallback only.
 fn looks_framed(bytes: &[u8]) -> bool {
     bytes.first().is_some_and(|b| !(0x20..=0x7e).contains(b))
+}
+
+/// [`finish_prefix_for`] with no `Config.Tty` (the first-byte rule decides); the tests of E-CONT-3 and E-CONT-4 call it.
+#[cfg(test)]
+pub(super) fn finish_prefix(
+    bytes: Vec<u8>,
+    cut: bool,
+    max: usize,
+    counter: &std::sync::atomic::AtomicU64,
+) -> Vec<u8> {
+    finish_prefix_for(bytes, cut, max, counter, None)
 }
 
 /// `bytes` as the answer of a poll: unchanged when nothing was cut; else cut to whole frames (a framed stream)
 /// or as it is (a TTY), followed by a marker the demux reads as one log line of stderr, and counted. Bytes in,
 /// bytes out (E-CONT-4, F20): the answer is never turned into text before the demux has cut the frames out of it, so
 /// a frame size with a byte over 0x7f is read as it is, and the answer is never longer than the bytes read.
-pub(super) fn finish_prefix(
+///
+/// `tty` is the container's `Config.Tty` when it is known (VEZHA-208 E-CONT-5): it, and not the first byte of the
+/// log, says whether `bytes` are frames ([`log_is_framed`]).
+pub(super) fn finish_prefix_for(
     mut bytes: Vec<u8>,
     cut: bool,
     max: usize,
     counter: &std::sync::atomic::AtomicU64,
+    tty: Option<bool>,
 ) -> Vec<u8> {
     if cut {
         count_truncation(counter, max, "the rest of the poll window was not read");
         let mut marker = format!(
             "[vezha-agent: log read cut at {max} bytes; the rest of this read was not kept]\n"
         );
-        if looks_framed(&bytes) {
+        if log_is_framed(tty, &bytes) {
             bytes.truncate(whole_frames(&bytes));
             // the engine may end a frame in the middle of a line (a long line comes in several frames): the marker
             // starts a line of its own, or the collector would read it glued to the fragment (E-CONT-4)

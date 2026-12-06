@@ -245,20 +245,43 @@ struct ContainerEntry {
     /// None = stdout-only (poll it). Some = bind-mount already handled by file tailer.
     bind_mount: Option<PathBuf>,
     since_unix: i64,
+    /// `Config.Tty` of the container `id`, from its inspect (VEZHA-208 E-CONT-5): it says whether the log is the
+    /// framed stream or plain text. Kept with the entry, so a poll never makes an inspect of its own; `None` when
+    /// no inspect of this container has answered (the poll then falls back to the first-byte rule).
+    tty: Option<bool>,
 }
 
-struct StreamWebState {
+/// The `Config.Tty` to keep for a container after a reconcile. A fresh answer always wins. Without one (the inspect
+/// failed or was over its cap) the old value stays ONLY while the container id is the same: the flag belongs to a
+/// container, not to its key, and a recreated container (a new id under the same key) may have another value, so
+/// its old flag is dropped and the poll falls back to the first-byte rule.
+fn kept_tty(same_id: bool, kept: Option<bool>, fresh: Option<bool>) -> Option<bool> {
+    match fresh {
+        Some(_) => fresh,
+        None if same_id => kept,
+        None => None,
+    }
+}
+
+pub(crate) struct StreamWebState {
     /// Key = stable identity (see module docs). Value = per-container state.
     containers: HashMap<String, ContainerEntry>,
     clf_re: Regex,
     /// Where each cycle's snapshots are published.
     snapshots: SnapshotCache,
+    /// The engine's socket (the process-wide one; the tests serve a fake one).
+    socket: String,
 }
 
 impl StreamWebState {
-    fn new(snapshots: SnapshotCache) -> Self {
+    pub(crate) fn new(snapshots: SnapshotCache) -> Self {
+        Self::on_socket(snapshots, crate::process::docker::docker_socket_path())
+    }
+
+    pub(crate) fn on_socket(snapshots: SnapshotCache, socket: &str) -> Self {
         Self {
             snapshots,
+            socket: socket.to_string(),
             containers: HashMap::new(),
             // Groups: 1=ip 2=time 3=method 4=path 5=status 6=bytes
             clf_re: Regex::new(
@@ -268,14 +291,15 @@ impl StreamWebState {
         }
     }
 
-    async fn reconcile(&mut self) {
-        let containers = match crate::process::docker::list_running_containers().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(%e, "stream-web: list_running_containers failed");
-                Vec::new()
-            }
-        };
+    pub(crate) async fn reconcile(&mut self) {
+        let containers =
+            match crate::process::docker::list_running_containers_at(&self.socket).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(%e, "stream-web: list_running_containers failed");
+                    Vec::new()
+                }
+            };
 
         let now_unix = now_unix_seconds();
         let mut seen_keys: Vec<String> = Vec::new();
@@ -296,15 +320,22 @@ impl StreamWebState {
 
             seen_keys.push(key.clone());
 
-            let inspect = crate::process::docker::inspect_container(&id).await.ok();
+            let inspect = crate::process::docker::inspect_container_at(&self.socket, &id)
+                .await
+                .ok();
             let bind_mount = inspect
                 .as_ref()
                 .and_then(|v| find_bind_mount(&server_type, v));
             let format = detect_format(&server_type, inspect.as_ref());
+            let tty = inspect
+                .as_ref()
+                .and_then(crate::process::docker::tty_of_inspect);
 
             match self.containers.get_mut(&key) {
                 Some(existing) => {
-                    if existing.id != id {
+                    let same_id = existing.id == id;
+                    existing.tty = kept_tty(same_id, existing.tty, tty);
+                    if !same_id {
                         tracing::info!(key = %key, old = %existing.id, new = %id,
                             "stream-web: container re-ID'd, resetting cursor");
                         existing.id = id;
@@ -330,6 +361,7 @@ impl StreamWebState {
                             bind_mount,
                             // Start one window behind so the first cycle has data.
                             since_unix: now_unix - CYCLE_SECS as i64,
+                            tty,
                         },
                     );
                 }
@@ -340,7 +372,7 @@ impl StreamWebState {
         self.containers.retain(|k, _| seen_keys.contains(k));
     }
 
-    async fn poll_and_snapshot(&mut self) {
+    pub(crate) async fn poll_and_snapshot(&mut self) {
         let mut snapshots: Vec<StreamWebEntry> = Vec::new();
         let now_unix = now_unix_seconds();
 
@@ -349,7 +381,14 @@ impl StreamWebState {
                 continue; // file tailer owns it
             }
             let since = entry.since_unix;
-            let raw = match crate::process::docker::fetch_logs_since(&entry.id, since).await {
+            let raw = match crate::process::docker::fetch_logs_since_for(
+                &self.socket,
+                &entry.id,
+                since,
+                entry.tty,
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::debug!(id = %entry.id, %e, "stream-web: log fetch failed");
@@ -358,7 +397,7 @@ impl StreamWebState {
             };
             entry.since_unix = now_unix;
 
-            let lines = demux_docker_log_stream(&raw);
+            let lines = demux_docker_log_stream_for(&raw, entry.tty);
             let (stats, offenders) = aggregate_window(&self.clf_re, entry.format, &lines);
             snapshots.push(build_entry(entry, stats, offenders));
         }
@@ -486,15 +525,14 @@ fn detect_format(
 /// came out of a lossy conversion that had replaced it with U+FFFD and read the frames after it out of step. The
 /// payloads become text only after the frames are cut out and joined: a character that a frame boundary splits is
 /// whole again, and a byte that is not UTF-8 becomes U+FFFD inside its own line.
-pub(crate) fn demux_docker_log_stream(bytes: &[u8]) -> Vec<String> {
+///
+/// `tty` is the container's `Config.Tty` when it is known (VEZHA-208 E-CONT-5), and it alone decides whether the
+/// bytes are frames or plain text (`crate::process::docker::log_is_framed`): the container has frames exactly when
+/// it has no TTY, whatever its first byte is. Only without it does the first byte decide (printable ASCII: plain).
+pub(crate) fn demux_docker_log_stream_for(bytes: &[u8], tty: Option<bool>) -> Vec<String> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    // Heuristic: if the first byte is printable ASCII, treat as raw (TTY mode).
-    let tty_mode = bytes
-        .first()
-        .map(|b| (0x20..=0x7e).contains(b))
-        .unwrap_or(false);
-    if tty_mode {
+    if !crate::process::docker::log_is_framed(tty, bytes) {
         out.extend_from_slice(bytes);
     } else {
         while i + 8 <= bytes.len() {
@@ -512,6 +550,13 @@ pub(crate) fn demux_docker_log_stream(bytes: &[u8]) -> Vec<String> {
         .filter(|l| !l.is_empty())
         .map(|s| s.to_string())
         .collect()
+}
+
+/// [`demux_docker_log_stream_for`] with no `Config.Tty` (the first-byte rule decides); the tests of E-CONT-3 and
+/// E-CONT-4 read the poll through it.
+#[cfg(test)]
+pub(crate) fn demux_docker_log_stream(bytes: &[u8]) -> Vec<String> {
+    demux_docker_log_stream_for(bytes, None)
 }
 
 struct WindowStats {
@@ -662,6 +707,11 @@ fn build_entry(
 }
 
 
+
+/// The poll lays a log out by the container's `Config.Tty` (VEZHA-208 E-CONT-5), against a fake engine on a unix socket.
+#[cfg(all(test, unix))]
+#[path = "streamweb_econt5_socket_tests.rs"]
+mod econt5_socket_tests;
 
 #[cfg(test)]
 mod tests {
