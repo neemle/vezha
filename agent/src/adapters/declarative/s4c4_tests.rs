@@ -1,12 +1,16 @@
 //! VEZHA-208 S4c-4: the two findings the QA of S4c-3 queued for this slice, held by tests.
 //!
-//! * F-1 (Windows): a finished rotated file in its grace is let go at once when it is delete pending (the
-//!   rotator deleted it the classic way, delete on close), WHATEVER the state of the live name. Until S4c-4 it
-//!   was let go at once only while the live name was blocked, so a rotator that deleted `app.log.1` and rotated
-//!   onto that name again was refused (`PermissionDenied`) for the whole grace and the run after it. The
-//!   Linux tests fake the Windows answer "delete pending" for chosen files (`Deleted`: by the identity of the
-//!   file the handle is of, so the live log and the other rotated files do not answer it); the module
-//!   `windows` asks the real system.
+//! * F-1 (Windows): a finished rotated file in its grace is let go at once when the rotator deleted it the
+//!   CLASSIC way (delete on close: the file keeps its own name while the tail holds it), WHATEVER the state of
+//!   the live name. Until S4c-4 it was let go at once only while the live name was blocked, so a rotator that
+//!   deleted `app.log.1` and rotated onto that name again was refused (`PermissionDenied`) for the whole grace
+//!   and the run after it. A file that is delete pending in another way (a POSIX delete, a file replaced by a
+//!   rename over it) has no name any more and keeps its grace: the writer that still holds it goes on writing
+//!   into it (the first version of this fix released every delete-pending file and lost those lines: the
+//!   native test `qa_a_log_replaced_by_renaming_a_new_file_over_it_...` found it). The Linux tests fake the
+//!   Windows answers "delete pending" and "classic, own name held" for chosen files (`Deleted`: by the
+//!   identity of the file the handle is of, so the live log and the other rotated files do not answer); the
+//!   module `windows` asks the real system.
 //! * F-2: the ceiling on the handles of the log collectors is `MAX_COLLECTORS + HANDLE_HEADROOM`; a rotation
 //!   needs the new file's handle while the old one waits out its grace, so with a ceiling equal to the number
 //!   of collectors every collector that rotated was refused once. The tests go through the real loader.
@@ -46,24 +50,46 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-/// The files that answer "delete pending", chosen by identity: what the handle of a file that the rotator
-/// deleted says on Windows, while the live log and the other files of the rotation say no.
+/// The files that answer "delete pending" (and, for the classic delete, "my own name is held"), chosen by
+/// identity: what the handle of a file that the rotator deleted says on Windows, while the live log and the
+/// other files of the rotation say no.
 #[derive(Clone, Default)]
-struct Deleted(Arc<Mutex<Vec<Identity>>>);
+struct Deleted {
+    classic: Arc<Mutex<Vec<Identity>>>,
+    posix: Arc<Mutex<Vec<Identity>>>,
+}
+
+fn is_in(list: &Mutex<Vec<Identity>>, file: &File) -> bool {
+    match Native.of_handle(file) {
+        Ok(id) => list.lock().unwrap().iter().any(|d| same_file(d, &id)),
+        Err(_) => false,
+    }
+}
 
 impl Deleted {
-    /// The file that `path` names now is deleted (from now on its handle answers "delete pending").
-    fn mark(&self, path: &Path) {
+    /// The file that `path` names now is deleted the classic way (delete pending, its own name held).
+    fn classic(&self, path: &Path) {
         let id = Native.of_path(&path.to_string_lossy()).unwrap();
-        self.0.lock().unwrap().push(id);
+        self.classic.lock().unwrap().push(id);
     }
 
-    fn answer(&self) -> impl Fn(&File) -> bool + Send + Sync + 'static {
+    /// The file that `path` names now is deleted with POSIX semantics, or replaced by a rename over it
+    /// (delete pending, no name any more).
+    fn posix(&self, path: &Path) {
+        let id = Native.of_path(&path.to_string_lossy()).unwrap();
+        self.posix.lock().unwrap().push(id);
+    }
+
+    /// The answer "delete pending": both kinds.
+    fn pending(&self) -> impl Fn(&File) -> bool + Send + Sync + 'static {
         let me = self.clone();
-        move |file| match Native.of_handle(file) {
-            Ok(id) => me.0.lock().unwrap().iter().any(|d| same_file(d, &id)),
-            Err(_) => false,
-        }
+        move |file| is_in(&me.classic, file) || is_in(&me.posix, file)
+    }
+
+    /// The answer "deleted the classic way, its own name is held": the first kind only.
+    fn named(&self) -> impl Fn(&File) -> bool + Send + Sync + 'static {
+        let me = self.clone();
+        move |file| is_in(&me.classic, file)
     }
 }
 
@@ -87,7 +113,8 @@ impl Tail {
         let mut src = LogSource::new(&plan(DEF, &binding))
             .unwrap()
             .with_handles(budget.clone())
-            .with_delete_pending(deleted.answer());
+            .with_delete_pending(deleted.pending())
+            .with_own_name_held(deleted.named());
         if let Some(bytes) = run_budget {
             src = src.with_run_budget(bytes);
         }
@@ -144,7 +171,7 @@ fn a_finished_file_that_the_rotator_deletes_is_let_go_at_the_next_look_while_the
         "the finished file waits out its grace"
     );
     assert_eq!(t.budget.open(), 2, "the live file and the old one");
-    t.deleted.mark(&t.rel("app.log.1"));
+    t.deleted.classic(&t.rel("app.log.1"));
     assert_eq!(t.lines(ms(1100)), 1.0);
     assert_eq!(t.src.lingering(), 0, "deleted: let go at the look");
     assert_eq!(t.budget.open(), 1, "its handle is back in the books");
@@ -166,7 +193,7 @@ fn a_line_written_before_the_delete_is_read_in_the_run_that_lets_the_file_go() {
     t.rotate_to("app.log.1");
     assert_eq!(t.lines(ms(1000)), 1.0);
     append(&t.rel("app.log.1"), &fixed(2));
-    t.deleted.mark(&t.rel("app.log.1"));
+    t.deleted.classic(&t.rel("app.log.1"));
     assert_eq!(t.lines(ms(1100)), 2.0, "read, then let go");
     assert_eq!(t.src.lingering(), 0);
     assert_eq!(t.budget.open(), 1);
@@ -199,7 +226,7 @@ fn only_the_finished_file_that_is_deleted_is_let_go_not_the_others_in_grace() {
     t.rotate_to("app.log.2");
     assert_eq!(t.lines(ms(2000)), 2.0);
     assert_eq!(t.src.lingering(), 2);
-    t.deleted.mark(&t.rel("app.log.1"));
+    t.deleted.classic(&t.rel("app.log.1"));
     assert_eq!(t.lines(ms(2100)), 2.0);
     assert_eq!(t.src.lingering(), 1, "the other one is still in its grace");
     assert_eq!(t.budget.open(), 2, "the live file and the second old file");
@@ -218,7 +245,7 @@ fn a_deleted_backlog_is_still_read_on_while_the_live_name_opens() {
     append(&t.path(), &(1..=20).map(fixed).collect::<String>());
     assert_eq!(t.lines(ms(1000)), 2.0, "100 bytes of 1000");
     t.rotate_to("app.log.1");
-    t.deleted.mark(&t.rel("app.log.1"));
+    t.deleted.classic(&t.rel("app.log.1"));
     let mut at = 2000;
     let mut seen = t.lines(ms(at));
     assert_eq!(
@@ -234,6 +261,45 @@ fn a_deleted_backlog_is_still_read_on_while_the_live_name_opens() {
     assert_eq!(seen, 20.0, "all 20 lines of the deleted backlog");
     assert_eq!(t.src.given_up(), (0, 0), "nothing was given up");
     assert_eq!(t.src.lingering(), 0, "and the finished file is let go");
+}
+
+#[test]
+fn a_finished_file_that_is_delete_pending_without_its_name_keeps_its_grace_and_its_late_lines() {
+    // a POSIX delete, or a file replaced by a rename over it: delete pending, but its name is gone and nobody
+    // is kept from creating anything. The writer that still holds it goes on writing into it: those lines
+    // are read in the grace. A rule that let every delete-pending file go at once (the first version of the
+    // fix of F-1, and the literal reading of the decision) loses them on Windows: the native test
+    // `qa_a_log_replaced_by_renaming_a_new_file_over_it_is_read_to_its_end_and_graced` is the real witness
+    let t = Tail::new(None);
+    t.lines(ms(0));
+    append(&t.path(), &fixed(1));
+    t.rotate_to("app.log.1");
+    assert_eq!(t.lines(ms(1000)), 1.0);
+    t.deleted.posix(&t.rel("app.log.1"));
+    append(&t.rel("app.log.1"), &fixed(2));
+    assert_eq!(t.lines(ms(1100)), 2.0);
+    assert_eq!(t.src.lingering(), 1, "no name is held: the grace runs");
+    assert_eq!(t.budget.open(), 2);
+    append(&t.rel("app.log.1"), &fixed(3));
+    assert_eq!(t.lines(ms(1200)), 3.0, "a late line is read in the grace");
+    let g = RETIRED_GRACE.as_millis() as u64;
+    assert_eq!(t.lines(ms(1000 + g)), 3.0);
+    assert_eq!(t.src.lingering(), 0, "and the grace ends at its deadline");
+}
+
+#[test]
+fn the_place_where_ntfs_keeps_a_deleted_file_is_not_a_name() {
+    use super::sources::file_identity::names_a_deleted_file;
+    // what GetFinalPathNameByHandle gave for a POSIX-deleted file and for one replaced by a rename (native probe)
+    assert!(names_a_deleted_file(
+        r"\\?\C:\$Extend\$Deleted\000C0000000FC550552C7DD2"
+    ));
+    assert!(names_a_deleted_file(r"\\?\c:\$EXTEND\$DELETED\0001"));
+    // the real name of a file that waits for its handle after a classic delete
+    assert!(!names_a_deleted_file(r"\\?\C:\Users\x\logs\app.log.1"));
+    assert!(!names_a_deleted_file(r"\\?\C:\logs\$Deleted\app.log"));
+    assert!(!names_a_deleted_file(r"\\?\C:\logs\$Extend\app.log"));
+    assert!(!names_a_deleted_file(""));
 }
 
 // ── F-2: the ceiling has headroom ───────────────────────────────────────────────────────────────
@@ -399,6 +465,7 @@ fn every_log_rotating_at_once_refuses_only_the_collectors_over_the_headroom_once
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use crate::adapters::declarative::sources::file_identity::open_regular;
     use std::os::windows::fs::OpenOptionsExt;
 
     /// The classic delete: the name stays "delete pending" until the last handle closes.
@@ -462,21 +529,67 @@ mod windows {
     }
 
     #[test]
-    fn a_posix_deleted_finished_file_is_let_go_at_the_look_natively() {
-        // `std::fs::remove_file` on a current Windows frees the name at once but the handle of the tail still
-        // answers "delete pending": the finished file goes at the next look too (its name was free already)
+    fn a_posix_deleted_finished_file_keeps_its_grace_and_the_late_lines_of_its_writer_natively() {
+        // `std::fs::remove_file` on a current Windows frees the name at once; the handle of the tail answers
+        // "delete pending" but the file has no name: the grace runs, and a writer that still holds the file
+        // (it shares delete, as a rotator needs) goes on writing into it
         let (dir, src, t0, budget) = native();
         let log = dir.path().join("app.log");
         let old = dir.path().join("app.log.1");
         run(&src, t0, ms(0));
-        append(&log, &fixed(1));
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .share_mode(7)
+            .open(&log)
+            .unwrap();
+        writer.write_all(fixed(1).as_bytes()).unwrap();
         std::fs::rename(&log, &old).unwrap();
         std::fs::write(&log, "").unwrap();
         assert_eq!(run(&src, t0, ms(1000)), 1.0);
         assert_eq!(src.lingering(), 1);
         std::fs::remove_file(&old).unwrap();
-        assert_eq!(run(&src, t0, ms(1100)), 1.0);
-        assert_eq!(src.lingering(), 0);
-        assert_eq!(budget.open(), 1);
+        writer.write_all(fixed(2).as_bytes()).unwrap();
+        assert_eq!(run(&src, t0, ms(1100)), 2.0, "the late line is read");
+        assert_eq!(src.lingering(), 1, "no name is held: the grace runs");
+        assert_eq!(budget.open(), 2);
+        drop(writer);
+        assert_eq!(run(&src, t0, ms(1000) + RETIRED_GRACE), 2.0);
+        assert_eq!(src.lingering(), 0, "and the grace ends at its deadline");
+    }
+
+    #[test]
+    fn the_system_says_classic_only_for_a_classic_delete() {
+        // the discriminator, natively: `own_name_held` is true for a file deleted on close (it keeps its own
+        // name while a handle is open), false for a POSIX delete, a replace by rename, a rename aside and a
+        // file that is not deleted at all
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name);
+        let open = |path: &Path| open_regular(&path.to_string_lossy()).unwrap().0;
+        // not deleted
+        std::fs::write(p("plain.log"), "x\n").unwrap();
+        let held = open(&p("plain.log"));
+        assert!(!Native.own_name_held(&held));
+        // renamed aside
+        std::fs::rename(p("plain.log"), p("aside.log")).unwrap();
+        assert!(!Native.own_name_held(&held));
+        // renamed aside and then deleted the classic way
+        classic_delete(&p("aside.log"));
+        assert!(Native.delete_pending(&held));
+        assert!(Native.own_name_held(&held), "classic: the name is held");
+        drop(held);
+        // POSIX delete
+        std::fs::write(p("posix.log"), "x\n").unwrap();
+        let held = open(&p("posix.log"));
+        std::fs::remove_file(p("posix.log")).unwrap();
+        assert!(Native.delete_pending(&held));
+        assert!(!Native.own_name_held(&held), "POSIX: no name left");
+        drop(held);
+        // replaced by a rename over it
+        std::fs::write(p("over.log"), "old\n").unwrap();
+        std::fs::write(p("over.tmp"), "new\n").unwrap();
+        let held = open(&p("over.log"));
+        std::fs::rename(p("over.tmp"), p("over.log")).unwrap();
+        assert!(Native.delete_pending(&held));
+        assert!(!Native.own_name_held(&held), "replaced: no name left");
     }
 }

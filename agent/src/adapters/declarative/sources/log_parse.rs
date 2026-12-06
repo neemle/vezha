@@ -275,6 +275,9 @@ pub struct LogSource {
     handles: Arc<HandleBudget>,
     /// Whether the file under a handle is deleted and waits for it (Windows; a test fakes the answer).
     pending: Box<dyn Fn(&File) -> bool + Send + Sync>,
+    /// Whether the file under a handle was deleted the classic way and still has its own name (Windows:
+    /// delete on close; a test fakes the answer, S4c-4).
+    named: Box<dyn Fn(&File) -> bool + Send + Sync>,
     tail: Mutex<Tail>,
 }
 
@@ -312,6 +315,7 @@ impl LogSource {
             run_budget: MAX_BYTES_PER_RUN,
             handles: plan.handles.clone(),
             pending: Box::new(|file| Native.delete_pending(file)),
+            named: Box::new(|file| Native.own_name_held(file)),
             tail: Mutex::new(tail),
         })
     }
@@ -338,6 +342,17 @@ impl LogSource {
         pending: impl Fn(&File) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.pending = Box::new(pending);
+        self
+    }
+
+    /// The answer to "was this file deleted the classic way and does it still have its own name", replaced
+    /// (S4c-4: a test makes a Linux file look like the Windows one that the rotator deleted).
+    #[cfg(test)]
+    pub fn with_own_name_held(
+        mut self,
+        named: impl Fn(&File) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.named = Box::new(named);
         self
     }
 
@@ -504,11 +519,13 @@ impl LogSource {
     /// log yet goes on writing into it, so it is looked at in every run until [`RETIRED_GRACE`] has passed
     /// since its first end of file (`now` is the instant of the run), and the run that finds the grace over
     /// is its last look. Then it is let go and its partial last line is dropped (it does not stick to the
-    /// first line of the next). A file that is deleted (delete pending on its handle, Windows) is let go at
-    /// its end with no grace, whatever the state of the live name (S4c-4: the rotator that deletes the rotated
-    /// file the classic way cannot create the name again while the handle is open). A backlog that is deleted
-    /// is given up only while the live name cannot be opened (`name_blocked`). Returns what is left of the
-    /// budget.
+    /// first line of the next). A file that was deleted the classic way (Windows: delete on close, it keeps
+    /// its own name while the handle is open) is let go at its end with no grace, whatever the state of the
+    /// live name (S4c-4: the rotator that deleted the rotated file cannot create that name again while the
+    /// handle is open); a file that is delete pending in another way (POSIX delete, replaced by a rename
+    /// over it) is let go at its end with no grace only while the live name cannot be opened
+    /// (`name_blocked`, S4c-3). A BACKLOG that is deleted is given up only while the live name cannot be
+    /// opened. Returns what is left of the budget.
     fn drain_retired(
         &self,
         tail: &mut Tail,
@@ -528,11 +545,16 @@ impl LogSource {
             if out.eof {
                 let first = *old.eof_at.get_or_insert(now);
                 let over = now.saturating_duration_since(first) >= RETIRED_GRACE;
-                // a finished file that is deleted is let go at once, WHATEVER the live name says (S4c-4, QA F-1
-                // of S4c-3): the rotator that deleted it the classic way (delete on close) cannot make that
-                // name again while the handle is open, and nobody opens a deleted file again
-                let deleted = (self.pending)(&old.file);
-                if !over && !deleted {
+                // a finished file that was deleted the CLASSIC way (delete on close: the file keeps its own name
+                // while we hold it) is let go at once, WHATEVER the live name says (S4c-4, QA F-1 of S4c-3): the
+                // rotator that deleted `app.log.1` cannot create that name again while the handle is open.
+                // Any other deleted file (POSIX delete, replaced by a rename over it: its name is gone and
+                // nobody is kept from anything) waits out its grace like any rotated file, because the writer
+                // that still holds it goes on writing into it; it is let go at once only while the live name
+                // is blocked (the rule of S4c-3)
+                let released =
+                    (self.named)(&old.file) || (name_blocked && (self.pending)(&old.file));
+                if !over && !released {
                     kept.push_back(old);
                 }
                 continue;

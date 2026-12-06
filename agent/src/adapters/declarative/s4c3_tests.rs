@@ -428,10 +428,11 @@ fn a_delete_pending_backlog_is_given_up_when_something_else_holds_the_name() {
 }
 
 #[test]
-fn a_finished_file_that_is_delete_pending_is_let_go_at_once_whatever_the_name_says() {
-    // the grace must not keep the name from the writer: a finished file that is delete pending is let go at
-    // once while the live name is in the way AND while it is free (S4c-4, QA F-1 of S4c-3: until then the
-    // second half said "it waits out the grace", which holds the rotated name against a classic delete)
+fn a_finished_file_that_is_delete_pending_is_held_in_grace_only_while_the_name_is_free() {
+    // the grace must not keep the name from the writer: a finished file that is delete pending while the
+    // name is in the way is let go at once; while the name is free it waits out the grace like any other
+    // (S4c-4: that holds for a delete that is not the classic one; a classic delete that keeps its own name
+    // is let go whatever the live name says, `s4c4_tests`)
     let pending = Arc::new(AtomicBool::new(false));
     let blocked = windows_like(None, &pending);
     blocked.run_at(ms(0));
@@ -462,10 +463,9 @@ fn a_finished_file_that_is_delete_pending_is_let_go_at_once_whatever_the_name_sa
     assert_eq!(free.try_run_at(ms(2000)), Err("file"));
     assert_eq!(
         free.src.lingering(),
-        0,
-        "the name is free and the file is deleted: let go at once all the same"
+        1,
+        "the name is free: it waits out the grace"
     );
-    assert_eq!(free.src.given_up(), (0, 0));
 }
 
 // ── F-4: the ceiling on the handles of all the log collectors ───────────────────────────────────
