@@ -287,7 +287,7 @@ async fn qa_real_netfault_holes_of_four_to_twelve_seconds_under_data_in_flight_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL and a real network fault (VEZHA_TEST_NETFAULT=1, CAP_NET_ADMIN)"]
 async fn qa_real_netfault_a_one_second_hole_that_swallows_a_probe_does_not_end_a_running_statement()
- {
+{
     let _ = NEEDS_DATABASE;
     let (ended, took) = running(1, 40.0).await;
     eprintln!(

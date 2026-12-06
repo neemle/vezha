@@ -418,7 +418,9 @@ async fn real_netfault_an_idle_connection_survives_a_short_hole_and_a_long_one_i
         };
         // (the connection is closed by the kernel at the first timer at or past 30 s of silence; the silence began at the last packet,
         // a moment before `began`)
-        eprintln!("netfault | idle, hole left open: the kernel closed the socket {closed:?} after the hole opened");
+        eprintln!(
+            "netfault | idle, hole left open: the kernel closed the socket {closed:?} after the hole opened"
+        );
         closed
     };
     assert!(closed_after >= secs(15), "{closed_after:?}");
