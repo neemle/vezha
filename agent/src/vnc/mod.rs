@@ -798,6 +798,14 @@ mod bridge_resume_qa_tests;
 #[cfg(test)]
 mod bridge_guard_tests;
 
+// VEZHA-26 E-VIEW-3 QA: the guard where the agent's runtime is gone, a storm of concurrent logins, two red repros (F-QA-6, F-QA-7).
+#[cfg(test)]
+mod bridge_guard_qa_tests;
+
+// VEZHA-26 E-VIEW-3 QA: attacks on `DesktopFollower::drop`, native Windows only.
+#[cfg(all(test, windows))]
+mod bridge_guard_win_qa_tests;
+
 // VEZHA-26 E-VIEW-2 QA, E-VIEW-3: the restart with the REAL capture, native Windows only (handles, threads, GDI; the long rhythm runs are ignored).
 #[cfg(all(test, windows))]
 mod bridge_resume_win_qa_tests;

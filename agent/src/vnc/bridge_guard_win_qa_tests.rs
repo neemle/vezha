@@ -1,0 +1,401 @@
+//! VEZHA-26 E-VIEW-3 QA, NATIVE WINDOWS ONLY: attacks on `DesktopFollower::drop` (QA F-QA-3's fix)
+//! that the dev's own native tests do not make: a panic on the way out, a thread that was born on
+//! a desktop that is not the default one, the thread that cannot move back, two followers on one
+//! thread, a follower dropped on another thread, a follower handed over by `mem::replace`, and the
+//! real `run_capture` that unwinds.
+//!
+//! Needs an interactive desktop (session 1), like `capture::smoke_tests`. The grabber reads the
+//! screen of the host: frames are counted and dropped in memory, only counts are printed. Run by
+//! hand (not elevated), by the exact module path, one thread (the handle counts are per process):
+//! `vezha-agent-tests.exe vnc::bridge_guard_win_qa_tests:: --nocapture --test-threads=1`
+//!
+//! The tests that must pass on a correct fix are normal tests. The ones that CHARACTERISE a way
+//! the type can still be misused (it is `!Send` and a thread holds one follower) print what they
+//! measured and assert only the part of it that is a promise.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use super::win_desktop::DesktopFollower;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetProcessHandleCount(process: isize, count: *mut u32) -> i32;
+    fn GetCurrentThreadId() -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetThreadDesktop(thread_id: u32) -> isize;
+    fn SetThreadDesktop(desktop: isize) -> i32;
+    fn CreateDesktopW(
+        name: *const u16,
+        device: *const u16,
+        devmode: *const u16,
+        flags: u32,
+        access: u32,
+        sa: *mut core::ffi::c_void,
+    ) -> isize;
+    fn CloseDesktop(desktop: isize) -> i32;
+    fn GetGuiResources(process: isize, flags: u32) -> u32;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: isize,
+        menu: isize,
+        instance: isize,
+        param: *mut core::ffi::c_void,
+    ) -> isize;
+    fn DestroyWindow(window: isize) -> i32;
+}
+
+fn handles() -> u32 {
+    let mut n = 0u32;
+    // SAFETY: the pseudo handle of this process and an out-parameter that lives across the call
+    assert_ne!(unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }, 0);
+    n
+}
+
+fn gdi_objects() -> u32 {
+    // SAFETY: plain query about this process
+    unsafe { GetGuiResources(GetCurrentProcess(), 0) }
+}
+
+fn my_desktop() -> isize {
+    // SAFETY: plain query about the calling thread
+    unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ---- the type is !Send: the drop is on the thread that attached --------------------------------
+
+trait AmbiguousIfSend<A> {
+    fn probe() {}
+}
+impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+
+/// `DesktopFollower::drop` detaches "the calling thread", which is only the thread that attached
+/// because the type cannot cross threads. This does not compile if someone makes it `Send`.
+#[test]
+fn the_follower_cannot_cross_threads() {
+    // ambiguous (an error) exactly when `DesktopFollower: Send`
+    let _ = <DesktopFollower as AmbiguousIfSend<_>>::probe;
+}
+
+// ---- unwinding: the follower of a thread that panics --------------------------------------------
+
+/// A panic while a follower is attached: the unwind drops it, the thread is back on the desktop it
+/// was born on, and the handle is closed (no handle left behind over many panics).
+#[test]
+fn a_panic_with_an_attached_follower_puts_the_thread_back_and_leaks_nothing() {
+    let born = my_desktop();
+    let before = handles();
+    for _ in 0..60 {
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            let mut f = DesktopFollower::new();
+            assert!(f.follow(), "an interactive desktop is needed");
+            assert_ne!(my_desktop(), born, "attached to a handle of its own");
+            panic!("the capture thread panics (a QA test)");
+        }));
+        assert!(r.is_err());
+        assert_eq!(my_desktop(), born, "the unwind moved the thread back");
+    }
+    let after = handles();
+    println!("QAEV3 panic-unwind handles before={before} after={after}");
+    assert!(after <= before + 4, "60 unwinds left {} handles", after as i64 - before as i64);
+}
+
+/// The same on threads of their own that die by the panic (the shape of the blocking pool's thread
+/// that runs a capture loop that panics): no handle is left per thread.
+#[test]
+fn threads_that_die_by_a_panic_with_an_attached_follower_leak_nothing() {
+    let before = handles();
+    for _ in 0..60 {
+        let r = std::thread::spawn(|| {
+            let mut f = DesktopFollower::new();
+            assert!(f.follow(), "an interactive desktop is needed");
+            panic!("the capture thread panics (a QA test)");
+        })
+        .join();
+        assert!(r.is_err());
+    }
+    let after = handles();
+    println!("QAEV3 dying-threads handles before={before} after={after}");
+    assert!(after <= before + 4, "60 dead threads left {} handles", after as i64 - before as i64);
+}
+
+// ---- a follower handed over (the grabber's `refresh`): the empty one drops as a no-op -----------
+
+/// `FrameGrabber::refresh` moves the live follower into the new grabber and leaves an empty one in
+/// the old: the empty one drops (nothing happens), the live one drops once, later. 100 rounds.
+#[test]
+fn a_follower_handed_over_by_replace_is_released_once() {
+    let born = my_desktop();
+    let before = handles();
+    for _ in 0..100 {
+        let mut slot = DesktopFollower::new();
+        assert!(slot.follow(), "an interactive desktop is needed");
+        let live = std::mem::replace(&mut slot, DesktopFollower::new());
+        drop(slot); // the empty one
+        assert_ne!(my_desktop(), born, "the empty one's drop did not move the thread");
+        drop(live);
+        assert_eq!(my_desktop(), born);
+    }
+    let after = handles();
+    println!("QAEV3 replace handles before={before} after={after}");
+    assert!(after <= before + 4);
+}
+
+/// A follower whose first `follow` happens again after a previous follower of the same thread was
+/// dropped (a restart on the same blocking thread): the second one remembers the BIRTH desktop, not
+/// the handle of the first.
+#[test]
+fn a_second_follower_on_the_same_thread_goes_back_to_the_birth_desktop() {
+    let born = my_desktop();
+    let before = handles();
+    for _ in 0..100 {
+        let mut f = DesktopFollower::new();
+        assert!(f.follow(), "an interactive desktop is needed");
+        drop(f);
+        assert_eq!(my_desktop(), born);
+    }
+    assert!(handles() <= before + 4);
+}
+
+// ---- a thread born on a desktop that is not the default one -------------------------------------
+
+/// The design promise: `Drop` goes back to the desktop the thread was BORN on, whatever it is (not
+/// "Default"). A thread is put on a desktop of its own first; the follower attaches it to the input
+/// desktop and, dropped, the thread is on its own desktop again; the follower's handle is closed.
+#[test]
+fn the_follower_goes_back_to_a_birth_desktop_that_is_not_the_default_one() {
+    let name = wide(&format!("qaev3_birth_{}", std::process::id()));
+    std::thread::spawn(move || {
+        // SAFETY: a desktop object of this process (no switch, nothing shown); closed below
+        let mine = unsafe {
+            CreateDesktopW(
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0x1000_0000, // GENERIC_ALL
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(mine, 0, "a non-elevated process may create a desktop in its own window station");
+        let process_desktop = my_desktop();
+        assert_ne!(unsafe { SetThreadDesktop(mine) }, 0);
+        assert_eq!(my_desktop(), mine);
+        let before = handles();
+        for _ in 0..30 {
+            let mut f = DesktopFollower::new();
+            assert!(f.follow(), "an interactive desktop is needed");
+            assert_ne!(my_desktop(), mine);
+            drop(f);
+            assert_eq!(my_desktop(), mine, "back on the desktop it was born on, not on the default one");
+        }
+        let after = handles();
+        println!("QAEV3 birth-desktop handles before={before} after={after}");
+        assert!(after <= before + 2, "{} handles left", after as i64 - before as i64);
+        assert_ne!(unsafe { SetThreadDesktop(process_desktop) }, 0);
+        assert_ne!(unsafe { CloseDesktop(mine) }, 0);
+    })
+    .join()
+    .unwrap();
+}
+
+// ---- the thread that cannot move back ----------------------------------------------------------
+
+/// The warning path the dev did not exercise: a thread that owns a window on the follower's desktop
+/// cannot be moved (`SetThreadDesktop` fails). `Drop` must not close the handle under the thread, must
+/// not panic, and leaves the thread where it is. (The handle is then left open for good: documented.)
+#[test]
+fn a_thread_that_owns_a_window_is_left_attached_and_its_handle_is_not_closed_under_it() {
+    std::thread::spawn(|| {
+        let born = my_desktop();
+        let mut f = DesktopFollower::new();
+        assert!(f.follow(), "an interactive desktop is needed");
+        let attached = my_desktop();
+        let class = wide("STATIC");
+        let title = wide("qaev3");
+        // SAFETY: a hidden, never shown, zero-size window of this thread, destroyed below
+        let win = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(win, 0, "the window was created");
+        let before = handles();
+        drop(f); // cannot detach: warns, keeps the handle
+        let after = handles();
+        println!("QAEV3 window-owner handles before={before} after={after}");
+        assert_eq!(my_desktop(), attached, "the thread stayed where it was (it owns a window there)");
+        assert_eq!(after, before, "the handle was not closed under the thread");
+        // tidy: the thread is its own again
+        assert_ne!(unsafe { DestroyWindow(win) }, 0);
+        assert_ne!(unsafe { SetThreadDesktop(born) }, 0);
+    })
+    .join()
+    .unwrap();
+}
+
+// ---- misuse that the type's !Send makes impossible, characterised -------------------------------
+
+struct Smuggled(DesktopFollower);
+// SAFETY: NONE. This is the misuse the type forbids; the test measures what it would cost.
+unsafe impl Send for Smuggled {}
+
+/// A follower smuggled to another thread (only possible with an `unsafe impl Send`): the dropping
+/// thread is moved to the process's initial desktop (harmless), but the attached thread still uses
+/// the handle, so `CloseDesktop` refuses and the handle stays. Printed, not asserted.
+#[test]
+fn characterise_a_follower_dropped_on_another_thread() {
+    let (to_b, from_a) = std::sync::mpsc::channel::<Smuggled>();
+    let (b_done, a_wait) = std::sync::mpsc::channel::<()>();
+    let a = std::thread::spawn(move || {
+        let mut f = DesktopFollower::new();
+        assert!(f.follow(), "an interactive desktop is needed");
+        let attached = my_desktop();
+        to_b.send(Smuggled(f)).unwrap();
+        a_wait.recv().unwrap(); // B dropped it
+        (attached, my_desktop())
+    });
+    let b = std::thread::spawn(move || {
+        let born = my_desktop();
+        let smuggled = from_a.recv().unwrap();
+        let before = handles();
+        drop(smuggled);
+        let after = handles();
+        let on = my_desktop();
+        b_done.send(()).unwrap();
+        (born, on, before, after)
+    });
+    let (born, on, before, after) = b.join().unwrap();
+    let (a_attached, a_after) = a.join().unwrap();
+    println!(
+        "QAEV3 other-thread: B born={born} B after drop={on} handles {before}->{after}; A attached={a_attached} A after={a_after}"
+    );
+    assert_eq!(on, born, "the dropping thread ends on a desktop it could have been born on");
+}
+
+/// Two live followers on ONE thread dropped in the wrong order (the older first): the younger one
+/// remembered the older one's handle as its way back, which is closed by then. Only possible by
+/// holding two followers on a thread (the grabber holds one). Printed, not asserted.
+#[test]
+fn characterise_two_followers_on_one_thread_dropped_oldest_first() {
+    std::thread::spawn(|| {
+        let born = my_desktop();
+        let h0 = handles();
+        let mut a = DesktopFollower::new();
+        assert!(a.follow(), "an interactive desktop is needed");
+        let mut b = DesktopFollower::new();
+        assert!(b.follow());
+        drop(a);
+        drop(b);
+        let h1 = handles();
+        let on = my_desktop();
+        println!(
+            "QAEV3 two-followers (oldest first): thread back on birth desktop: {}; handles {h0}->{h1}",
+            on == born
+        );
+        // clean up whatever is left, for the sake of the other tests
+        // SAFETY: plain call; the thread has no window
+        unsafe { SetThreadDesktop(born) };
+    })
+    .join()
+    .unwrap();
+    std::thread::spawn(|| {
+        let born = my_desktop();
+        let h0 = handles();
+        let mut a = DesktopFollower::new();
+        assert!(a.follow());
+        let mut b = DesktopFollower::new();
+        assert!(b.follow());
+        drop(b);
+        drop(a);
+        let h1 = handles();
+        println!(
+            "QAEV3 two-followers (youngest first): thread back on birth desktop: {}; handles {h0}->{h1}",
+            my_desktop() == born
+        );
+        assert_eq!(my_desktop(), born, "the youngest first is the stack order: it must be clean");
+        assert!(h1 <= h0 + 1);
+    })
+    .join()
+    .unwrap();
+}
+
+// ---- the REAL capture loop that unwinds ---------------------------------------------------------
+
+/// The real GDI `run_capture` whose frame sink panics on the first frame (the unwind passes over
+/// `grabber.cleanup()`): the follower's handle is released (the fix), the thread's desktop is
+/// restored. The GDI objects of the grabber (the two DCs and the screen-sized bitmap) are NOT
+/// released by an unwind (`FrameGrabber` has no `Drop`; that is older than the slice): the number is
+/// printed, because a capture thread that panics repeatedly would leak those.
+#[test]
+fn the_real_capture_loop_that_unwinds_releases_its_desktop_handle() {
+    let n = std::env::var("QAEV3_PANICS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
+    // warm-up: the first loop's one-off handles are not a leak
+    let _ = std::thread::spawn(|| {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _ = super::capture::run_capture(50, 10, &cancel, |_| false);
+    })
+    .join();
+    let (h0, g0) = (handles(), gdi_objects());
+    for _ in 0..n {
+        let r = std::thread::spawn(|| {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _ = super::capture::run_capture(50, 10, &cancel, |_| panic!("the sink panics (a QA test)"));
+        })
+        .join();
+        assert!(r.is_err(), "the capture really panicked");
+    }
+    let (h1, g1) = (handles(), gdi_objects());
+    println!("QAEV3 real-capture-unwind x{n}: handles {h0}->{h1}, GDI objects {g0}->{g1}");
+    assert!(h1 <= h0 + 4, "{} handles left by {n} unwinds", h1 as i64 - h0 as i64);
+}
+
+/// The same loop ended the normal way (the sink says stop): handles AND GDI objects are flat.
+#[test]
+fn the_real_capture_loop_that_stops_normally_releases_everything() {
+    let n = std::env::var("QAEV3_STOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
+    let _ = std::thread::spawn(|| {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _ = super::capture::run_capture(50, 10, &cancel, |_| false);
+    })
+    .join();
+    let (h0, g0) = (handles(), gdi_objects());
+    for _ in 0..n {
+        std::thread::spawn(|| {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _ = super::capture::run_capture(50, 10, &cancel, |_| false);
+        })
+        .join()
+        .unwrap();
+    }
+    let (h1, g1) = (handles(), gdi_objects());
+    println!("QAEV3 real-capture-stop x{n}: handles {h0}->{h1}, GDI objects {g0}->{g1}");
+    assert!(h1 <= h0 + 4, "{} handles left", h1 as i64 - h0 as i64);
+    assert!(g1 <= g0, "{} GDI objects left", g1 as i64 - g0 as i64);
+}
