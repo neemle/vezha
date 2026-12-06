@@ -35,6 +35,20 @@
 //! the failure texts of the connect are scrubbed of the login's values before
 //! they reach the log or the viewer (`scrub_credentials`).
 //!
+//! # The viewer's input is bounded (VEZHA-26 E-STALL-2)
+//!
+//! A bridge parked in a write to a server that stopped reading takes no input, and the input of
+//! the viewer waits in the bridge's queue (`input_queue.rs`). The queue never drops an event (a
+//! dropped key-up leaves a key held on the remote machine); it ENDS the session instead, with the
+//! whole `stop_session` teardown (the host setting is put back, the socket is closed), and the
+//! viewer is told with `{"type":"rdp_error","code":<class>,"message":...}` (the class is the
+//! `code` the viewer shows as `[code] message`) before the `Stopped`: `input_stalled` (a non-empty
+//! queue and nothing taken for 30 s), `input_backlog` (more than 65 536 messages or 8 MiB
+//! waiting), `input_too_large` (a single message over 64 KiB). While the queue is deep (256
+//! messages), a mouse move that follows a mouse move replaces it; nothing else is merged.
+//! A session that ends because a write to the server FAILED says `Remote Desktop connection
+//! closed`, as a failed read does (a cancelled session ends in silence).
+//!
 //! # The desktop stream around a bridge (VEZHA-26 E-VIEW-2)
 //!
 //! An agent in a user session streams raw desktop frames (the legacy capture loop) until a login
@@ -92,6 +106,7 @@ use tokio_util::sync::CancellationToken;
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncAction, VncData};
 
 use super::heartbeat::BridgeStamp;
+use super::input_queue::{self, InputRx};
 use super::rdp_host::HostProvider;
 use super::secret::Secret;
 
@@ -246,6 +261,56 @@ fn build_error(message: &str) -> Vec<u8> {
 
 fn build_connection_closed() -> Vec<u8> {
     build_error(MSG_CONNECTION_CLOSED)
+}
+
+/// Why the manager ended a session because of the input queue of its bridge (VEZHA-26 E-STALL-2).
+/// The viewer is told with an `rdp_error` that carries the class as `code` ([`build_input_ended`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputEnd {
+    /// The bridge took nothing from a non-empty queue for [`input_queue::STALL_LIMIT`].
+    Stalled,
+    /// More input was waiting than the backstop allows (messages or bytes).
+    Backlog,
+    /// One viewer message was over [`input_queue::MESSAGE_LIMIT`] and was refused.
+    TooLarge,
+}
+
+impl InputEnd {
+    /// The error class, as the viewer's `code`.
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Stalled => "input_stalled",
+            Self::Backlog => "input_backlog",
+            Self::TooLarge => "input_too_large",
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Stalled => format!(
+                "The Remote Desktop connection took no input for {} seconds, so the session was ended",
+                input_queue::STALL_LIMIT.as_secs()
+            ),
+            Self::Backlog => {
+                "Too much input was waiting for the Remote Desktop connection, so the session was ended"
+                    .to_owned()
+            }
+            Self::TooLarge => format!(
+                "A message from the viewer was larger than {} KiB and was refused, so the session was ended",
+                input_queue::MESSAGE_LIMIT / 1024
+            ),
+        }
+    }
+}
+
+/// The `rdp_error` frame for a session that ended because of its input queue: the class is the
+/// `code` field the viewer shows as `[code] message`.
+pub(super) fn build_input_ended(end: InputEnd) -> Vec<u8> {
+    Out::status_bytes(serde_json::json!({
+        "type": "rdp_error",
+        "code": end.code(),
+        "message": end.message(),
+    }))
 }
 
 fn build_protocol_error(e: &dyn std::fmt::Display) -> Vec<u8> {
@@ -822,7 +887,7 @@ pub async fn run(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
-    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    input_rx: InputRx,
     host: Arc<dyn HostProvider>,
     progress: Arc<BridgeStamp>,
 ) {
@@ -854,7 +919,7 @@ async fn run_with_host<H>(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
-    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    input_rx: InputRx,
 ) where
     H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
 {
@@ -951,7 +1016,7 @@ async fn run_bridge<H>(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
-    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    input_rx: InputRx,
     progress: Arc<BridgeStamp>,
 ) where
     H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
@@ -1016,7 +1081,7 @@ async fn run_session<S>(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
-    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut input_rx: InputRx,
     mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
     mic: Arc<Mutex<MicState>>,
     progress: Arc<BridgeStamp>,
@@ -1138,8 +1203,13 @@ async fn run_session<S>(
             match item {
                 ActiveStageOutput::ResponseFrame(f) => {
                     // ends with the cancel too (F4c): a write the server does not take must not
-                    // outlive `stop_session`
+                    // outlive `stop_session`. F1 (E-STALL QA): a write that FAILED by itself (the
+                    // server reset or closed the connection) is an end the viewer must hear
+                    // about, as it does for a failed read; a cancelled session ends in silence
                     if !write_to_server(&cancel, &mut writer, &f).await {
+                        if !cancel.is_cancelled() {
+                            out.status(build_connection_closed()).await;
+                        }
                         break 'session;
                     }
                 }
@@ -1162,12 +1232,16 @@ async fn run_session<S>(
                             Some(Err(_)) | None => break 'session,
                         };
                         progress.stamp();
+                        // F1: as above, only a write that failed by itself is told to the viewer
                         if written.size().is_some()
                             && !matches!(
                                 until_cancelled(&cancel, writer.write_all(buf.filled())).await,
                                 Some(Ok(()))
                             )
                         {
+                            if !cancel.is_cancelled() {
+                                out.status(build_connection_closed()).await;
+                            }
                             break 'session;
                         }
                         if let ConnectionActivationState::Finalized {
@@ -1961,7 +2035,7 @@ mod wire_tests {
         host: Arc<TestHost>,
         pub(super) rx: mpsc::Receiver<AgentToServer>,
         cancel: CancellationToken,
-        input_tx: mpsc::UnboundedSender<Vec<u8>>,
+        input_tx: input_queue::InputTx,
         pub(super) done: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
     }
 
@@ -1979,7 +2053,7 @@ mod wire_tests {
         });
         let (tx, rx) = mpsc::channel(64);
         let cancel = CancellationToken::new();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_queue::channel();
         let ops: Arc<dyn HostOps> = host.clone();
         let done = Box::pin(run_with_host(
             async move { HostGuard::acquire_with(ops, Arc::new(HostState::default())) },
@@ -2048,7 +2122,7 @@ mod wire_tests {
     #[tokio::test]
     async fn a_host_that_cannot_enable_rdp_is_reported_as_rdp_error() {
         let (tx, mut rx) = mpsc::channel(8);
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = input_queue::channel();
         let login = login(fixture!("login_viewer.json")).expect("login");
         within(
             5,
@@ -2418,7 +2492,7 @@ mod wire_tests {
         // 1. the host refuses
         {
             let (tx, mut rx) = mpsc::channel(8);
-            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            let (_input_tx, input_rx) = input_queue::channel();
             within(
                 5,
                 run_with_host(
@@ -2603,7 +2677,7 @@ mod wire_tests {
             log: log.clone(),
         };
         let (tx, mut rx) = mpsc::channel(8);
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = input_queue::channel();
         let ops: Arc<dyn HostOps> = Arc::new(WindowsHost(sys));
         within(
             10,
@@ -2650,7 +2724,7 @@ mod wire_tests {
             log: log.clone(),
         };
         let (tx, mut rx) = mpsc::channel(8);
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = input_queue::channel();
         let ops: Arc<dyn HostOps> = Arc::new(WindowsHost(sys));
         within(
             5,

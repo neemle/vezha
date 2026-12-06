@@ -163,6 +163,13 @@ impl VncManager {
         Self::for_test_with(tx, IdlePolicy::default(), platform().0)
     }
 
+    /// The same manager with other bounds for the input queue of its bridges (E-STALL-2): a test
+    /// of the session that floods input and needs every message delivered as sent.
+    pub(crate) fn with_input_limits(mut self, limits: input_queue::Limits) -> Self {
+        self.input_limits = limits;
+        self
+    }
+
     /// A manager on `platform` and `policy`, with no heartbeat.
     pub(crate) fn for_test_with(
         tx: mpsc::Sender<AgentToServer>,

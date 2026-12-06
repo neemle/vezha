@@ -201,7 +201,7 @@ fn goodbye_frame() -> Vec<u8> {
 struct Rig {
     cancel: CancellationToken,
     /// the viewer's input, as `handle_input` routes it to the bridge
-    input: mpsc::UnboundedSender<Vec<u8>>,
+    input: input_queue::InputTx,
     /// the gRPC stream of the agent
     grpc: mpsc::Receiver<AgentToServer>,
     /// the handlers of the RDP channels hold this; dropped, the loop would spin on a closed channel
@@ -222,7 +222,10 @@ fn rig_over(stream: TcpStream, tx: Option<mpsc::Sender<AgentToServer>>) -> Rig {
     let (own_tx, grpc) = mpsc::channel(4);
     let tx = tx.unwrap_or(own_tx);
     let cancel = CancellationToken::new();
-    let (input, input_rx) = mpsc::unbounded_channel();
+    // E-STALL-2: these tests check that every frame of the series reaches a reading peer in order,
+    // so the queue they feed does not merge mouse moves (the bounds are the production ones
+    // otherwise; the merge has its own tests in `stall2`)
+    let (input, input_rx) = input_queue::channel_with(input_queue::Limits::exact());
     let (_cmd, cmd_rx) = mpsc::unbounded_channel();
     let out = Out::new(tx, SID.to_owned(), cancel.clone());
     let session_cancel = cancel.clone();
@@ -429,7 +432,7 @@ async fn a_peer_that_resumes_reading_gets_every_byte_in_order_and_the_session_go
 /// the agent's one gRPC sender is shared.
 struct Threaded {
     cancel: CancellationToken,
-    input: mpsc::UnboundedSender<Vec<u8>>,
+    input: input_queue::InputTx,
     ended: Arc<AtomicBool>,
     parked: std::sync::mpsc::Receiver<()>,
     peer: std::net::TcpStream,
@@ -546,7 +549,7 @@ use super::super::{IdlePolicy, VncManager};
 /// A bridge parked in a write to a peer that stopped reading: it holds its input queue and never
 /// takes a message from it.
 struct ParkedBridge {
-    queue: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
+    queue: Mutex<Option<input_queue::InputRx>>,
 }
 
 impl Bridge for ParkedBridge {
@@ -565,11 +568,11 @@ impl Bridge for ParkedBridge {
 /// message (mouse moves, keys, microphone chunks) into the UNBOUNDED channel that feeds it: the
 /// agent holds all of them until the session ends (the heartbeat goes quiet after 45 s, the
 /// viewer cuts the stream at 120 s, the backend then stops the session). A viewer that sends fast
-/// makes that as much memory as it likes. The code does not bound this today; a bound has to
-/// decide what to drop (a dropped key-up leaves a key held on the remote machine), which is a
-/// design decision, so the test is a reproduction and is not part of the suite.
+/// makes that as much memory as it likes. E-STALL-2 bounds it (`input_queue.rs`): a flood of mouse
+/// moves is merged while the queue is deep, so the queue holds a few hundred of them, and the
+/// stall limit and the backstop end a session whose queue still grows (a key-up is never dropped).
+/// This was the `#[ignore]`d reproduction of E-STALL-1; it is part of the suite now.
 #[tokio::test]
-#[ignore = "E-STALL-1: the input queue of a bridge parked in a stalled write is unbounded; needs a decision on what to drop (a key-up must not be lost)"]
 async fn a_bridge_parked_in_a_stalled_write_does_not_queue_the_viewers_input_without_bound() {
     const FLOOD: usize = 20_000;
     // generous: far more than the viewer's event rate over the 45 s the heartbeat takes to notice
@@ -683,3 +686,9 @@ fn the_session_ends_with_its_loop() {
 #[cfg(test)]
 #[path = "rdp_estall_qa_tests.rs"]
 mod qa;
+
+// VEZHA-26 E-STALL-2: F1 (a failed write is told to the viewer) and the bounds of the viewer's
+// input (stall, backstop, message cap, merge of mouse moves), through the session and the manager.
+#[cfg(test)]
+#[path = "rdp_estall2_tests.rs"]
+mod stall2;

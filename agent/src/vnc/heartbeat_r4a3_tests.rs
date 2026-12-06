@@ -368,10 +368,10 @@ async fn attach_bridge(
     mgr: &VncManager,
     id: &str,
 ) -> (
-    mpsc::UnboundedReceiver<Vec<u8>>,
-    mpsc::WeakUnboundedSender<Vec<u8>>,
+    input_queue::InputRx,
+    input_queue::WeakInputTx,
 ) {
-    let (route, receiver) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (route, receiver) = input_queue::channel();
     let weak = route.downgrade();
     let mut map = mgr.sessions.write().await;
     let entry = map.get_mut(id).unwrap();

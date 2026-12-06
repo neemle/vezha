@@ -129,7 +129,7 @@ pub(crate) struct BridgeJob {
     pub quality: u8,
     pub fps: u32,
     pub cancel: CancellationToken,
-    pub input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub input_rx: super::input_queue::InputRx,
     pub host: Arc<dyn HostProvider>,
     pub progress: Arc<BridgeStamp>,
 }

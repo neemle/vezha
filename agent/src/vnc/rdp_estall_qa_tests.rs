@@ -72,9 +72,9 @@ fn explained_by_frames_then_goodbye_or_prefix(got: &[u8], table: &[Vec<u8>]) -> 
 /// A `TcpStream` that says when a write of it answered `Pending` (the proof that the session is
 /// parked in a write of a frame the kernel could not take), for tests that cannot poll the
 /// session by hand (the manager runs it on a thread of its own).
-struct Watched {
-    inner: TcpStream,
-    pending: Arc<AtomicBool>,
+pub(super) struct Watched {
+    pub(super) inner: TcpStream,
+    pub(super) pending: Arc<AtomicBool>,
 }
 
 impl AsyncRead for Watched {
@@ -148,7 +148,6 @@ async fn qa_a_peer_that_resets_while_the_write_is_parked_ends_the_session_by_its
 /// machine with no screen, with the heartbeat still going). Reproduction of QA finding F1.
 #[tokio::test]
 #[allow(deprecated)]
-#[ignore = "QA E-STALL F1: a failed write ends the session without a status to the viewer; fails today, remove the ignore with the fix"]
 async fn qa_finding_a_session_that_ends_on_a_failed_write_tells_the_viewer() {
     let (client, peer) = pair().await;
     let mut rig = rig_over(client, None);
@@ -502,14 +501,19 @@ async fn parked_session() -> (
 ) {
     let bridge = SocketBridge::new();
     let (tx, grpc) = mpsc::channel(100_000);
-    let mgr = Arc::new(VncManager::for_test_with(
-        tx,
-        IdlePolicy::default(),
-        platform()
-            .0
-            .with_bridge(bridge.clone())
-            .with_rdp_bridge(true),
-    ));
+    // E-STALL-2: every message of the flood must reach the bridge as sent (these tests compare the
+    // bytes the peer got with the series), so the queue does not merge mouse moves here
+    let mgr = Arc::new(
+        VncManager::for_test_with(
+            tx,
+            IdlePolicy::default(),
+            platform()
+                .0
+                .with_bridge(bridge.clone())
+                .with_rdp_bridge(true),
+        )
+        .with_input_limits(input_queue::Limits::exact()),
+    );
     mgr.start_session("s", 50, 10).await;
     mgr.handle_input(
         "s",
@@ -698,11 +702,14 @@ async fn qa_probe_what_one_held_event_costs() {
         }
         let took = started.elapsed();
         let after = rss_kib();
+        // E-STALL-2: the queue is bounded, so the events HELD are what the queue says, not the
+        // events sent (mouse moves merge; the backstop ends the session at 65 536 messages or 8 MiB)
+        let held = parked.queue.lock().unwrap().as_ref().unwrap().len().max(1);
         println!(
-            "QA-PROBE {name}: {} bytes/event, {n} events held, rss +{} KiB = {:.1} bytes/event, {:.0} events/s through handle_input",
+            "QA-PROBE {name}: {} bytes/event, {n} events sent, {held} held, rss +{} KiB = {:.1} bytes/held event, {:.0} events/s through handle_input",
             message.len(),
             after.saturating_sub(before),
-            (after.saturating_sub(before) * 1024) as f64 / n as f64,
+            (after.saturating_sub(before) * 1024) as f64 / held as f64,
             n as f64 / took.as_secs_f64()
         );
         // drain between shapes, so that the next one is measured from the same base
@@ -825,7 +832,7 @@ async fn qa_probe_a_tls_stream_over_a_stopped_peer() {
     fn rig_over_tls(stream: Tls) -> Rig {
         let (tx, grpc) = mpsc::channel(4);
         let cancel = CancellationToken::new();
-        let (input, input_rx) = mpsc::unbounded_channel();
+        let (input, input_rx) = input_queue::channel_with(input_queue::Limits::exact());
         let (_cmd, cmd_rx) = mpsc::unbounded_channel();
         let out = Out::new(tx, SID.to_owned(), cancel.clone());
         let session_cancel = cancel.clone();
@@ -924,6 +931,8 @@ async fn qa_probe_the_queue_depth_of_a_healthy_bridge_under_a_burst() {
     for n in [1_000usize, 4_096, 16_384, 65_536] {
         let bridge = SocketBridge::new();
         let (tx, _grpc) = mpsc::channel(1_000_000);
+        // E-STALL-2: the probe measures the RAW depth of a burst, so the queue does not merge here
+        // (`stall2::a_burst_of_ten_thousand_...` is the test of what production does with it)
         let mgr = VncManager::for_test_with(
             tx,
             IdlePolicy::default(),
@@ -931,7 +940,8 @@ async fn qa_probe_the_queue_depth_of_a_healthy_bridge_under_a_burst() {
                 .0
                 .with_bridge(bridge.clone())
                 .with_rdp_bridge(true),
-        );
+        )
+        .with_input_limits(input_queue::Limits::exact());
         mgr.start_session("h", 50, 10).await;
         mgr.handle_input(
             "h",

@@ -304,7 +304,7 @@ async fn a_probe_is_not_a_login_not_input_and_not_forwarded_to_a_running_bridge(
     mgr.start_session("s", 50, 10).await;
     frames(&mut rx);
     // a bridge is running: its input route is open
-    let (route_tx, mut route_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (route_tx, mut route_rx) = input_queue::channel();
     mgr.sessions.write().await.get_mut("s").unwrap().rdp_input = Some(route_tx);
     mgr.handle_input("s", PROBE).await;
     assert_eq!(hellos(&mut rx).len(), 1, "answered while a bridge runs");
