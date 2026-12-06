@@ -8,7 +8,7 @@
 146 rustfmt src/integrity.rs
 31 rustfmt src/main.rs
 37 rustfmt src/metrics/ssl.rs
-74 rustfmt src/metrics/streamweb.rs
+71 rustfmt src/metrics/streamweb.rs
 256 rustfmt src/metrics/webstats.rs
 28 rustfmt src/process/docker.rs
 63 rustfmt src/process/mod.rs

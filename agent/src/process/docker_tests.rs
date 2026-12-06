@@ -88,11 +88,13 @@ async fn a_good_id_reaches_the_docker_socket_as_exactly_the_documented_request()
             .await
             .unwrap_or_else(|e| panic!("{what}: logs: {e}"));
         assert_eq!(logs, "ok", "{what}");
+        // E-CONT-5 (701.1): the command asks for `Config.Tty` first (one inspect), then reads the log as before
         assert_eq!(
             docker.requests()[before..],
-            [format!(
-                "GET /containers/{id}/logs?stdout=true&stderr=true&tail=1000 HTTP/1.1"
-            )],
+            [
+                format!("GET /containers/{id}/json HTTP/1.1"),
+                format!("GET /containers/{id}/logs?stdout=true&stderr=true&tail=1000 HTTP/1.1")
+            ],
             "{what}"
         );
     }
@@ -205,10 +207,13 @@ async fn a_tail_above_the_cap_is_refused_and_the_cap_itself_is_read() {
         .await
         .unwrap();
     docker_logs_at(&socket, "c0ffee0123", 0).await.unwrap();
+    // E-CONT-5 (701.1): each command is one inspect (for `Config.Tty`) and the log read
     assert_eq!(
         docker.requests(),
         [
+            "GET /containers/c0ffee0123/json HTTP/1.1",
             "GET /containers/c0ffee0123/logs?stdout=true&stderr=true&tail=10000 HTTP/1.1",
+            "GET /containers/c0ffee0123/json HTTP/1.1",
             "GET /containers/c0ffee0123/logs?stdout=true&stderr=true&tail=0 HTTP/1.1",
         ]
     );

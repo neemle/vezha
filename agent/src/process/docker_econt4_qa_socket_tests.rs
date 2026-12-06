@@ -432,7 +432,7 @@ async fn real_get(socket: &str, path: &str) -> Vec<u8> {
 /// F20 does with the bytes. Ignored until the request is fixed (drop `&tail=0`: the window is `since`, the cap bounds the
 /// read); then it must pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "F-QA4-1: the poll asks the engine for tail=0, which the real engine answers with no lines (found on a real engine)"]
+// E-CONT-5 (701.1): the `#[ignore]` is removed; the poll no longer asks for `tail=0`, the assertions are unchanged.
 async fn qa4_the_poll_against_an_engine_that_honours_tail_gets_the_log() {
     let wire: Vec<u8> = (0..100)
         .flat_map(|n| {
@@ -455,7 +455,7 @@ async fn qa4_the_poll_against_an_engine_that_honours_tail_gets_the_log() {
 /// 200-byte lines gave 1 050 bytes with 35 control bytes. Nothing in the frontend strips them. Ignored until the command
 /// demultiplexes the answer (E-CONT-5 learns whether a container has a terminal from `Config.Tty`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "F-QA4-2: the log command returns the engine's frame headers inside the text (found on a real engine)"]
+// E-CONT-5 (701.1): the `#[ignore]` is removed; the command demultiplexes the answer, the assertions are unchanged.
 async fn qa4_the_log_command_returns_lines_without_frame_headers() {
     let wire: Vec<u8> = (0..5)
         .flat_map(|n| {

@@ -21,7 +21,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
-use crate::process::docker::{fetch_logs_since_for, log_reads_truncated, LOG_READ_MAX};
+use crate::process::docker::{
+    docker_logs_at, fetch_logs_since_for, log_command_inspects, log_reads_truncated, LOG_READ_MAX,
+};
 
 /// What the fake engine answers to the inspect of a container.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,12 +38,32 @@ enum Inspect {
     Huge,
 }
 
+/// One line a container wrote: when (unix seconds), on which stream (1 stdout, 2 stderr), what.
+#[derive(Clone)]
+struct LogLine {
+    ts: i64,
+    stream: u8,
+    text: String,
+}
+
+/// What the container's log holds.
+#[derive(Clone)]
+enum Content {
+    /// Bytes served as they are for a request that asks for all of them (both streams, no `tail`, no timestamps): the
+    /// fake cannot cut them by `since`, `tail` or stream, so a request that needs that is answered 400 ("not modelled")
+    /// and the test fails loudly instead of passing by accident.
+    Raw(Arc<Vec<u8>>),
+    /// Lines with their times: the fake cuts them by `since`, `tail` and stream like the engine does and lays them out
+    /// as frames (`tty` false) or as the plain text of a terminal (`tty` true).
+    Lines { tty: bool, lines: Arc<Vec<LogLine>> },
+}
+
 #[derive(Clone)]
 struct Cont {
     id: String,
     name: String,
     inspect: Inspect,
-    log: std::sync::Arc<Vec<u8>>,
+    content: Content,
 }
 
 #[derive(Default)]
@@ -50,6 +72,80 @@ struct Engine {
     /// The container ids of every inspect and every log read, in order.
     inspects: Vec<String>,
     logs: Vec<String>,
+    /// The path and query of every log request, in order.
+    log_requests: Vec<String>,
+}
+
+/// The query of a request path as pairs.
+fn query_of(path: &str) -> std::collections::HashMap<String, String> {
+    path.split_once('?')
+        .map(|(_, q)| {
+            q.split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn message(status: u16, text: &str) -> (u16, Vec<u8>) {
+    (
+        status,
+        serde_json::to_vec(&serde_json::json!({ "message": text })).unwrap(),
+    )
+}
+
+/// The answer of `GET /containers/{id}/logs?...` the way the REAL engine gives it (Docker 29.9.3, API 1.56, measured by
+/// the QA of E-CONT-4): `stdout` and `stderr` are false unless asked and at least one must be true; `tail=0` is NO lines
+/// at all (not "no limit"), `tail=N` the last N lines, no `tail` all of them; `since` keeps the lines from that second
+/// on; `timestamps=true` puts a time in front of each line.
+fn log_answer(c: &Cont, path: &str) -> (u16, Vec<u8>) {
+    let q = query_of(path);
+    let on = |key: &str| q.get(key).is_some_and(|v| v == "true");
+    let (stdout, stderr, timestamps) = (on("stdout"), on("stderr"), on("timestamps"));
+    if !stdout && !stderr {
+        return message(400, "you must choose at least one stream");
+    }
+    let tail = match q.get("tail").map(String::as_str) {
+        None | Some("all") => None,
+        Some(n) => match n.parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => return message(400, "invalid tail"),
+        },
+    };
+    let since: i64 = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
+    match &c.content {
+        Content::Raw(bytes) => match (tail, stdout && stderr, timestamps) {
+            (Some(0), _, _) => (200, Vec::new()),
+            (Some(_), _, _) => message(400, "tail=N is not modelled for a raw log"),
+            (None, true, false) => (200, bytes.as_ref().clone()),
+            _ => message(400, "this request is not modelled for a raw log"),
+        },
+        Content::Lines { tty, lines } => {
+            let mut keep: Vec<&LogLine> = lines
+                .iter()
+                .filter(|l| l.ts >= since)
+                .filter(|l| (l.stream == 1 && stdout) || (l.stream == 2 && stderr))
+                .collect();
+            if let Some(n) = tail {
+                keep.drain(..keep.len().saturating_sub(n));
+            }
+            let mut out = Vec::new();
+            for l in keep {
+                let text = if timestamps {
+                    format!("{} {}\n", l.ts, l.text)
+                } else {
+                    format!("{}\n", l.text)
+                };
+                if *tty {
+                    out.extend_from_slice(text.as_bytes());
+                } else {
+                    out.extend(frame(l.stream, text.as_bytes()));
+                }
+            }
+            (200, out)
+        }
+    }
 }
 
 struct Fake {
@@ -88,6 +184,31 @@ impl Fake {
 
     fn log_reads(&self) -> Vec<String> {
         self.engine.lock().unwrap().logs.clone()
+    }
+
+    fn log_requests(&self) -> Vec<String> {
+        self.engine.lock().unwrap().log_requests.clone()
+    }
+
+    /// A plain GET (HTTP/1.0, the connection is closed after the answer): the status and the body.
+    async fn get(&self, path: &str) -> (u16, Vec<u8>) {
+        let mut stream = UnixStream::connect(self.socket()).await.expect("connect");
+        let request = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let at = answer
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("a header")
+            + 4;
+        let status = String::from_utf8_lossy(&answer[..at])
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("a status");
+        (status, answer.split_off(at))
     }
 }
 
@@ -150,7 +271,8 @@ async fn serve(mut stream: UnixStream, engine: Arc<Mutex<Engine>>) {
                 }
                 (Some(c), "logs") => {
                     engine.logs.push(id.to_string());
-                    Some((200, c.log.as_ref().clone()))
+                    engine.log_requests.push(path.clone());
+                    Some(log_answer(&c, &path))
                 }
                 _ => Some((404, br#"{"message":"no such container"}"#.to_vec())),
             }
@@ -219,8 +341,32 @@ fn cont(id: &str, inspect: Inspect, log: Vec<u8>) -> Cont {
         id: id.to_string(),
         name: "web".to_string(),
         inspect,
-        log: Arc::new(log),
+        content: Content::Raw(Arc::new(log)),
     }
+}
+
+/// A container with a log of timed lines; `tty` is whether the engine lays it out as a terminal.
+fn cont_lines(id: &str, inspect: Inspect, tty: bool, lines: Vec<LogLine>) -> Cont {
+    Cont {
+        id: id.to_string(),
+        name: "web".to_string(),
+        inspect,
+        content: Content::Lines {
+            tty,
+            lines: Arc::new(lines),
+        },
+    }
+}
+
+/// `count` lines of the access log of the CLF the collector counts, written at `ts`.
+fn clf_lines(count: usize, ts: i64) -> Vec<LogLine> {
+    (0..count)
+        .map(|n| LogLine {
+            ts,
+            stream: 1 + (n % 2) as u8,
+            text: clf(n).trim_end().to_string(),
+        })
+        .collect()
 }
 
 const LINES: usize = 20;
@@ -646,4 +792,336 @@ async fn a_log_of_12_mib_is_cut_at_the_cap_on_both_kinds() {
             answer.len()
         );
     }
+}
+
+// ---- the fake engine answers like the real one (F-QA4-1) -----------------------------------------------------------------
+
+/// The fake engine is as strict as the real one about the query, so a request the real engine would answer with nothing
+/// is answered with nothing here: `tail=0` is no lines (the poll used to ask for it and never got a line on a real
+/// engine, because every fake served its body whatever the query said), `since` cuts, a request for no stream is 400.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_fake_engine_answers_the_query_like_the_real_one() {
+    let mut lines = clf_lines(10, 1_000);
+    lines.extend(clf_lines(5, 2_000));
+    let fake = Fake::start(vec![
+        cont_lines("honest00001", Inspect::Tty(false), false, lines),
+        cont("honest00002", Inspect::Tty(true), tty_log("", 7)),
+    ]);
+    let base = "/containers/honest00001/logs?stdout=true&stderr=true&timestamps=false";
+    let count = |body: &[u8]| {
+        crate::process::docker::unframe(body)
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .count()
+    };
+    assert_eq!(count(&fake.get(base).await.1), 15, "no tail: all of it");
+    assert_eq!(
+        fake.get(&format!("{base}&tail=0")).await.1.len(),
+        0,
+        "tail=0: no lines at all"
+    );
+    assert_eq!(count(&fake.get(&format!("{base}&tail=4")).await.1), 4);
+    assert_eq!(
+        count(&fake.get(&format!("{base}&since=1500")).await.1),
+        5,
+        "since cuts"
+    );
+    assert_eq!(count(&fake.get(&format!("{base}&since=3000")).await.1), 0);
+    let (status, _) = fake
+        .get("/containers/honest00001/logs?stdout=false&stderr=false")
+        .await;
+    assert_eq!(status, 400, "no stream asked for");
+    // a raw log: whole, or nothing for tail=0; what the fake cannot cut is refused, not served
+    let raw = "/containers/honest00002/logs?stdout=true&stderr=true";
+    assert!(!fake.get(raw).await.1.is_empty());
+    assert_eq!(fake.get(&format!("{raw}&tail=0")).await.1.len(), 0);
+    assert_eq!(fake.get(&format!("{raw}&tail=3")).await.0, 400);
+    assert_eq!(
+        fake.get("/containers/honest00002/logs?stdout=true").await.0,
+        400
+    );
+}
+
+/// The poll asks for the window (`since`) and for both streams and says what it wants of the timestamps, and asks for no
+/// `tail` (a `tail=0` is no lines on a real engine).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_poll_asks_for_the_window_and_not_a_tail() {
+    let mut rig = Rig::new(vec![cont(
+        "window00001",
+        Inspect::Tty(true),
+        tty_log("", LINES),
+    )]);
+    rig.reconcile().await;
+    assert_eq!(rig.poll().await, LINES as i64);
+    let requests = rig.fake.log_requests();
+    assert_eq!(requests.len(), 1);
+    let q = query_of(&requests[0]);
+    assert!(
+        requests[0].starts_with("/containers/window00001/logs?"),
+        "{requests:?}"
+    );
+    assert_eq!(q.get("stdout").map(String::as_str), Some("true"));
+    assert_eq!(q.get("stderr").map(String::as_str), Some("true"));
+    assert_eq!(q.get("timestamps").map(String::as_str), Some("false"));
+    let since: i64 = q["since"].parse().expect("a number");
+    assert!(since > 0 && since <= now_unix_seconds(), "{since}");
+    assert!(!q.contains_key("tail"), "no tail: {requests:?}");
+    assert_eq!(q.len(), 4, "{requests:?}");
+}
+
+/// What the poll reads is what the engine holds for the window: the lines older than `since` are not read, the ones in
+/// the window are, on both layouts and for a log that starts the awkward way. Through the honest fake, so a poll that
+/// asked for `tail=0` would read nothing here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_poll_reads_the_window_of_a_timed_log_on_both_layouts() {
+    let now = now_unix_seconds();
+    for (tty, head) in [
+        (false, ""),
+        (true, ""),
+        (true, "\u{1b}[0m"),
+        (true, "\u{e9}"),
+    ] {
+        let mut lines = clf_lines(30, 1); // 30 lines of 1970: before any window
+        let mut fresh = clf_lines(LINES, now + 5); // 20 lines at or after the cursor
+        fresh[0].text = format!("{head}{}", fresh[0].text);
+        lines.extend(fresh);
+        let mut rig = Rig::new(vec![cont_lines(
+            "window00002",
+            Inspect::Tty(tty),
+            tty,
+            lines,
+        )]);
+        rig.reconcile().await;
+        assert_eq!(rig.poll().await, LINES as i64, "tty {tty} head {head:?}");
+    }
+}
+
+// ---- the log command (F-QA4-2) --------------------------------------------------------------------------------------------
+
+fn text_lines(count: usize, width: usize) -> Vec<LogLine> {
+    (0..count)
+        .map(|n| LogLine {
+            ts: 1,
+            stream: 1 + (n % 2) as u8,
+            text: format!("{n:05} {}", "x".repeat(width)),
+        })
+        .collect()
+}
+
+fn text_of(lines: &[LogLine]) -> String {
+    lines.iter().map(|l| format!("{}\n", l.text)).collect()
+}
+
+/// The log command of a container WITHOUT a terminal returns the text of the log, not the frames: no header bytes, blank
+/// lines and non-ASCII text intact, both streams in order; of a TTY container, the text as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_log_command_returns_the_text_and_not_the_frames() {
+    let mut lines = text_lines(6, 100);
+    lines[2].text = String::new(); // a blank line
+    lines[3].text = "caf\u{e9} \u{65e5}\u{672c} \u{1f600}".to_string();
+    for (tty, inspect) in [(false, Inspect::Tty(false)), (true, Inspect::Tty(true))] {
+        let fake = Fake::start(vec![cont_lines("command0001", inspect, tty, lines.clone())]);
+        let text = docker_logs_at(&fake.socket(), "command0001", 6)
+            .await
+            .expect("the log");
+        assert_eq!(text, text_of(&lines), "tty {tty}");
+        assert!(
+            text.bytes().all(|b| b >= 0x20 || b == b'\n'),
+            "no control bytes"
+        );
+        let request = &fake.log_requests()[0];
+        assert!(
+            request.contains("tail=6")
+                && request.contains("stdout=true")
+                && request.contains("stderr=true"),
+            "{request}"
+        );
+    }
+}
+
+/// A TTY log that starts with an escape or a line break is returned whole by the command, and a framed log whose first
+/// frame header looks like text is cut into its payloads (the flag, not the first byte, decides).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_log_command_follows_the_flag_and_not_the_first_byte() {
+    let mut lines = text_lines(4, 60);
+    lines[0].text = format!("\u{1b}[32m{}", lines[0].text);
+    let fake = Fake::start(vec![cont_lines(
+        "command0002",
+        Inspect::Tty(true),
+        true,
+        lines.clone(),
+    )]);
+    assert_eq!(
+        docker_logs_at(&fake.socket(), "command0002", 4)
+            .await
+            .unwrap(),
+        text_of(&lines)
+    );
+    let mut blank = text_lines(4, 60);
+    blank.insert(
+        0,
+        LogLine {
+            ts: 1,
+            stream: 1,
+            text: String::new(),
+        },
+    );
+    let fake = Fake::start(vec![cont_lines(
+        "command0003",
+        Inspect::Tty(true),
+        true,
+        blank.clone(),
+    )]);
+    assert_eq!(
+        docker_logs_at(&fake.socket(), "command0003", 5)
+            .await
+            .unwrap(),
+        text_of(&blank)
+    );
+    // a framed log whose first header is printable (size 0x2041, 'A' in the low byte): still frames
+    let big = "A".repeat(0x2040);
+    let framed = vec![LogLine {
+        ts: 1,
+        stream: 1,
+        text: big.clone(),
+    }];
+    let fake = Fake::start(vec![cont_lines(
+        "command0004",
+        Inspect::Tty(false),
+        false,
+        framed,
+    )]);
+    assert_eq!(
+        docker_logs_at(&fake.socket(), "command0004", 1)
+            .await
+            .unwrap(),
+        format!("{big}\n")
+    );
+}
+
+/// ONE inspect per command (counted), after the id was checked: a bad id is an error before any request. Without the
+/// inspect (dropped, over the cap) the first byte decides and the command still answers, with its own warnings.
+#[tokio::test(flavor = "current_thread")]
+async fn the_log_command_makes_one_counted_inspect_and_falls_back_without_it() {
+    let lines = text_lines(5, 80);
+    let fake = Fake::start(vec![cont_lines(
+        "command0005",
+        Inspect::Tty(false),
+        false,
+        lines.clone(),
+    )]);
+    let before = log_command_inspects();
+    for _ in 0..3 {
+        assert_eq!(
+            docker_logs_at(&fake.socket(), "command0005", 5)
+                .await
+                .unwrap(),
+            text_of(&lines)
+        );
+    }
+    assert_eq!(fake.inspects().len(), 3, "one inspect per command");
+    assert!(log_command_inspects() >= before + 3);
+    assert!(docker_logs_at(&fake.socket(), "../etc", 5).await.is_err());
+    assert_eq!(fake.inspects().len(), 3, "a bad id makes no request");
+    assert_eq!(fake.log_reads().len(), 3);
+
+    for (id, inspect) in [
+        ("command0006", Inspect::Drop),
+        ("command0007", Inspect::NoFlag),
+        ("command0008", Inspect::Huge),
+    ] {
+        let (_guard, log) = capture_logs();
+        let fake = Fake::start(vec![cont_lines(id, inspect, false, lines.clone())]);
+        for _ in 0..2 {
+            assert_eq!(
+                docker_logs_at(&fake.socket(), id, 5).await.unwrap(),
+                text_of(&lines),
+                "{inspect:?}: framed by the first byte"
+            );
+        }
+        let text = log.text();
+        assert_eq!(text.matches(NOTE).count(), 1, "{inspect:?}: {text}");
+        assert_eq!(
+            text.matches("container inspect refused").count(),
+            usize::from(inspect == Inspect::Huge),
+            "{text}"
+        );
+        if inspect == Inspect::Huge {
+            assert!(
+                text.contains("the layout of the log answer is decided by the first byte"),
+                "{text}"
+            );
+            assert!(!text.contains("skipped"), "{text}");
+        }
+    }
+}
+
+/// An answer over the 8 MiB read cap is only the END of the log and may begin inside a frame: the command finds the
+/// first whole frame and returns whole lines (no headers) after the 3 MiB notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_command_answer_cut_at_the_front_starts_on_a_whole_line() {
+    let width = 993; // 999 characters and a line break per line: frames of 1 008 bytes, 10 000 lines = 10 MB
+    let lines = text_lines(10_000, width);
+    let fake = Fake::start(vec![cont_lines(
+        "command0009",
+        Inspect::Tty(false),
+        false,
+        lines.clone(),
+    )]);
+    let text = timeout(
+        Duration::from_secs(120),
+        docker_logs_at(&fake.socket(), "command0009", 10_000),
+    )
+    .await
+    .expect("an answer")
+    .expect("the log");
+    let mut it = text.lines();
+    assert!(it
+        .next()
+        .unwrap()
+        .starts_with("[vezha-agent: log output cut to its most recent"));
+    let body: Vec<&str> = it.collect();
+    assert!(body.len() > 2_000, "{} lines", body.len());
+    let first: usize = body[0][..5].parse().expect("a line number");
+    for (at, line) in body.iter().enumerate() {
+        assert_eq!(*line, lines[first + at].text, "line {at}");
+    }
+    assert_eq!(
+        first + body.len(),
+        10_000,
+        "the last line is the last of the log"
+    );
+    assert!(
+        text.bytes().all(|b| b >= 0x20 || b == b'\n'),
+        "no frame header in the text"
+    );
+}
+
+// ---- the warning says what THIS caller does (F-QA4-4) -------------------------------------------------------------------
+
+/// The refused inspect of the data collector is not "skipped": the container goes on, stdout-only, by the first byte.
+/// The discovery loop's refusal says the same, and the same container refused by two callers is two warnings.
+#[tokio::test(flavor = "current_thread")]
+async fn the_refusal_names_what_the_stream_web_collector_does_with_the_container() {
+    let (_guard, log) = capture_logs();
+    let mut rig = Rig::new(vec![cont(
+        "refusal00001",
+        Inspect::Huge,
+        tty_log("", LINES),
+    )]);
+    rig.reconcile().await;
+    rig.reconcile().await;
+    assert_eq!(rig.poll().await, LINES as i64, "the container is polled");
+    let text = log.text();
+    assert_eq!(
+        text.matches("container inspect refused").count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("container=refusal00001"), "{text}");
+    assert!(
+        text.contains("goes on as a stdout-only container"),
+        "{text}"
+    );
+    assert!(!text.contains("skipped"), "{text}");
 }

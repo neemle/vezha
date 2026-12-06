@@ -20,8 +20,10 @@ use futures::stream::{self, Iter};
 use http_body_util::StreamBody;
 use hyper::body::{Bytes, Frame};
 
-use super::docker::{collect_prefix, finish_prefix, note_refused_inspect, WARNED_INSPECTS_MAX};
-use crate::metrics::streamweb::demux_docker_log_stream;
+use super::docker::{
+    collect_prefix, finish_prefix, finish_prefix_for, note_refused_inspect, WARNED_INSPECTS_MAX,
+};
+use crate::metrics::streamweb::{demux_docker_log_stream, demux_docker_log_stream_for};
 
 type Body = StreamBody<Iter<std::vec::IntoIter<Result<Frame<Bytes>, Infallible>>>>;
 
@@ -489,20 +491,45 @@ fn qa4_tty_misread_measurement() {
     println!("misread: {misread} of {}", tty_logs().len());
 }
 
+// E-CONT-5 (701.1): the repros below were `#[ignore]`d, failing, and read the log with the first-byte rule alone
+// (`demux_docker_log_stream`, `finish_prefix`). The container's `Config.Tty` replaces the rule, so they now pass the
+// flag a TTY container has (`Some(true)`) to the same functions and assert the same lines; the ignore is removed.
 macro_rules! tty_repro {
     ($name:ident, $text:expr) => {
         #[test]
-        #[ignore = "E-CONT-5: the first-byte rule reads this TTY log as frames; the container's Config.Tty replaces the rule"]
         fn $name() {
             let text: &str = $text;
-            assert_eq!(demux_docker_log_stream(text.as_bytes()), tty_expect(text), "the poll");
+            assert_eq!(
+                demux_docker_log_stream_for(text.as_bytes(), Some(true)),
+                tty_expect(text),
+                "the poll"
+            );
             // and the cut path: a cap inside the log must keep the whole lines before it and add the marker last
             let cap = text.len() - text.lines().last().map_or(0, |l| l.len() + 1) + 1;
-            let cut = finish_prefix(text.as_bytes()[..cap].to_vec(), true, cap, &AtomicU64::new(0));
-            let lines = demux_docker_log_stream(&cut);
-            assert!(lines.len() >= 2, "the lines before the cut and the marker: {lines:?}");
-            assert!(lines.last().unwrap().starts_with("[vezha-agent: log read cut"), "{lines:?}");
-            assert_eq!(&lines[..lines.len() - 1], &tty_expect(text)[..lines.len() - 1], "the kept lines");
+            let cut = finish_prefix_for(
+                text.as_bytes()[..cap].to_vec(),
+                true,
+                cap,
+                &AtomicU64::new(0),
+                Some(true),
+            );
+            let lines = demux_docker_log_stream_for(&cut, Some(true));
+            assert!(
+                lines.len() >= 2,
+                "the lines before the cut and the marker: {lines:?}"
+            );
+            assert!(
+                lines
+                    .last()
+                    .unwrap()
+                    .starts_with("[vezha-agent: log read cut"),
+                "{lines:?}"
+            );
+            assert_eq!(
+                &lines[..lines.len() - 1],
+                &tty_expect(text)[..lines.len() - 1],
+                "the kept lines"
+            );
         }
     };
 }
@@ -535,6 +562,19 @@ tty_repro!(
     qa4_tty_log_starting_with_cyrillic_text_is_read_as_lines,
     "Сервер запущено\nGET / 200\n"
 );
+
+/// E-CONT-5: with the flag of a TTY container EVERY realistic TTY log of the table is read as its lines (the eight the
+/// first-byte rule lost, and the six it read), whole and cut.
+#[test]
+fn qa4_every_realistic_tty_log_is_read_as_lines_when_the_container_has_a_tty() {
+    for (name, text) in tty_logs() {
+        assert_eq!(
+            demux_docker_log_stream_for(text.as_bytes(), Some(true)),
+            tty_expect(text),
+            "{name}"
+        );
+    }
+}
 
 /// The dev's change made NEITHER direction worse: the old demux (`&str` in, the same first-byte rule, the frames cut
 /// out of the bytes of the lossy text) and the new one agree on every input that is TEXT (a TTY log, valid UTF-8, any
@@ -704,14 +744,22 @@ fn qa4_once_per_container_holds_up_to_the_bound_less_one() {
 /// 3 072 warnings, not 1 024; the same for 1 100). Not reachable on a real host (1 024 inspects over 1 MiB, each a host
 /// with about 8 000 published ports), so it is a note for the owner, not a defect to fix now: a membership test first, and
 /// no clear for an id that is already in the set, would make the bound exact.
+///
+/// E-CONT-5 (701.1, F-QA4-3 fixed): this test used to assert the measurement above (3 072 and 3 300 warnings). The
+/// membership is asked first now, so with exactly 1 024 containers the answer is the bound's own, one warning each over
+/// any number of cycles; above the bound the volume is still bounded by the cycles (at most one warning per container
+/// per cycle) and at least one per container.
 #[test]
-fn qa4_from_the_bound_up_every_container_warns_in_every_cycle() {
+fn qa4_at_the_bound_once_per_container_holds_and_above_it_the_volume_stays_bounded() {
     assert_eq!(
         warnings_after(WARNED_INSPECTS_MAX, 3),
-        3 * WARNED_INSPECTS_MAX
+        WARNED_INSPECTS_MAX,
+        "exactly the bound: once per container however many cycles"
     );
-    assert_eq!(
-        warnings_after(WARNED_INSPECTS_MAX + 76, 3),
-        3 * (WARNED_INSPECTS_MAX + 76)
+    let above = WARNED_INSPECTS_MAX + 76;
+    let warned = warnings_after(above, 3);
+    assert!(
+        (above..=3 * above).contains(&warned),
+        "above the bound: {warned} warnings for {above} containers over 3 cycles"
     );
 }

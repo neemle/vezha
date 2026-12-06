@@ -90,17 +90,132 @@ pub async fn docker_logs(
 }
 
 /// [`docker_logs`] on a given socket (the tests serve a fake one).
-pub(super) async fn docker_logs_at(
+pub(crate) async fn docker_logs_at(
     socket: &str,
     id: &str,
     tail: u32,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let path = container_logs_path(id, tail)?;
+    // The engine multiplexes the log of a container WITHOUT a TTY into 8-byte-framed chunks (VEZHA-208 E-CONT-5, QA
+    // finding F-QA4-2): the text of the answer is the payloads, not the frames. Whether the container has a TTY is
+    // `Config.Tty` of its inspect: one extra inspect (counted, capped at 1 MiB like every inspect, after the id was
+    // validated); without it the first-byte rule decides, as in the poll.
+    let tty = log_command_tty(socket, id).await;
     let resp = docker_get_response(socket, &path).await?;
     let (bytes, dropped) = collect_tail(resp.into_body(), LOG_READ_MAX).await?;
     note_dropped_log_bytes(dropped, LOG_READ_MAX, &LOG_READS_TRUNCATED);
-    let logs = String::from_utf8_lossy(&bytes).into_owned();
+    if tty.is_none() {
+        note_framing_guess(id, &bytes, &LOG_FRAMING_GUESSED, &LOG_FRAMING_NOTED);
+    }
+    let logs = log_text(&bytes, tty, dropped > 0);
     Ok(cap_log_output(logs, DOCKER_LOGS_MAX_OUTPUT_BYTES))
+}
+
+/// How many inspects the log command made to learn `Config.Tty` since the agent started (one per log command).
+static LOG_COMMAND_INSPECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of inspects the log command made since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_command_inspects() -> u64 {
+    LOG_COMMAND_INSPECTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `Config.Tty` of the container for the log command: one counted inspect; `None` when it did not answer.
+async fn log_command_tty(socket: &str, id: &str) -> Option<bool> {
+    LOG_COMMAND_INSPECTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    inspect_container_for(socket, id, InspectUse::LogCommand)
+        .await
+        .ok()
+        .as_ref()
+        .and_then(tty_of_inspect)
+}
+
+/// The text of a log answer: `bytes` as they are for a TTY container, the payloads of the frames for a container
+/// without one ([`log_is_framed`]; bytes that are not UTF-8 become U+FFFD inside their own line, a character that a
+/// frame boundary splits is whole again). `front_cut` says the answer is only the END of the log (its first bytes were
+/// dropped at the read cap), so it may begin in the middle of a frame: the first frame boundary that tiles the rest
+/// of the answer exactly is looked for ([`framed_start_after_cut`], bounded work); without one the answer is returned
+/// as it is, headers included, as it used to be.
+pub(crate) fn log_text(bytes: &[u8], tty: Option<bool>, front_cut: bool) -> String {
+    if !log_is_framed(tty, bytes) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let from = if front_cut {
+        match framed_start_after_cut(bytes) {
+            Some(at) => at,
+            None => return String::from_utf8_lossy(bytes).into_owned(),
+        }
+    } else {
+        0
+    };
+    String::from_utf8_lossy(&unframe(&bytes[from..])).into_owned()
+}
+
+/// The payloads of the whole frames of a multiplexed log stream, joined (a frame that the end of `bytes` cuts is not
+/// in it): an 8-byte header (stream, three zeros, the size big-endian) and the payload, over and over.
+pub(crate) fn unframe(bytes: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let size =
+            u32::from_be_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
+        i += 8;
+        if i + size > bytes.len() {
+            break;
+        }
+        out.extend_from_slice(&bytes[i..i + size]);
+        i += size;
+    }
+    out
+}
+
+/// How far into a front-cut answer the first frame header is looked for, and how many headers the whole search may
+/// read: a frame is at most a few KB (the engine splits a line at 16 KiB), and a log the container fills with
+/// header-looking bytes must not make the search quadratic.
+const RESYNC_SCAN: usize = 64 * 1024;
+const RESYNC_STEPS: usize = 200_000;
+
+/// Where the frames of `bytes` begin when its front was cut off in the middle of the stream: the first offset (within
+/// [`RESYNC_SCAN`]) from which header after header tiles `bytes` to its very end (the answer is complete at its end,
+/// so a true boundary lands exactly on the end). `None` when there is none within the bounds.
+pub(super) fn framed_start_after_cut(bytes: &[u8]) -> Option<usize> {
+    let mut budget = RESYNC_STEPS;
+    for start in 0..bytes.len().min(RESYNC_SCAN) {
+        if !header_at(bytes, start) {
+            continue;
+        }
+        if tiles_to_end(bytes, start, &mut budget) {
+            return Some(start);
+        }
+        if budget == 0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether a frame header (stream 0, 1 or 2, three zeros) starts at `at` and all 8 bytes of it are there.
+fn header_at(bytes: &[u8], at: usize) -> bool {
+    bytes.len() >= at + 8 && bytes[at] <= 2 && bytes[at + 1..at + 4] == [0, 0, 0]
+}
+
+/// Whether frames from `at` end exactly at the end of `bytes`; every header read costs one step of `budget`.
+fn tiles_to_end(bytes: &[u8], mut at: usize, budget: &mut usize) -> bool {
+    loop {
+        if at == bytes.len() {
+            return true;
+        }
+        if !header_at(bytes, at) || *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let size = u32::from_be_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
+            as usize;
+        match (at + 8).checked_add(size) {
+            Some(end) if end <= bytes.len() => at = end,
+            _ => return false,
+        }
+    }
 }
 
 /// The most bytes of a container log answer the agent puts in ONE `CommandResult` (VEZHA-148).
@@ -258,14 +373,62 @@ pub(crate) async fn inspect_container_at(
     socket: &str,
     id: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
+    inspect_container_for(socket, id, InspectUse::WebLogDiscovery).await
+}
+
+/// What the caller of an inspect does when the inspect is refused as over its cap (VEZHA-208 E-CONT-5, QA finding
+/// F-QA4-4): the warning of the refusal says what happens to the container at THIS call site, and says it once per
+/// container and call site.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InspectUse {
+    /// `webstats.rs`: the container is dropped from the web-log discovery.
+    WebLogDiscovery,
+    /// `streamweb.rs` (the discovery loop and the data collector): the container goes on as a stdout-only container.
+    StreamWeb,
+    /// The log command: the answer is laid out by the first byte.
+    LogCommand,
+}
+
+impl InspectUse {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::WebLogDiscovery => "web-log-discovery",
+            Self::StreamWeb => "stream-web",
+            Self::LogCommand => "log-command",
+        }
+    }
+
+    fn effect(self) -> &'static str {
+        match self {
+            Self::WebLogDiscovery => "so the container is skipped by the web-log discovery",
+            Self::StreamWeb => "so the container goes on as a stdout-only container, without the bind-mount and logs-disabled checks, and its log layout is decided by the first byte",
+            Self::LogCommand => "so the layout of the log answer is decided by the first byte",
+        }
+    }
+}
+
+/// [`inspect_container_at`] for a named use: the same call, and a refusal over the cap is warned about with what
+/// `use_` does without the inspect.
+pub(crate) async fn inspect_container_for(
+    socket: &str,
+    id: &str,
+    use_: InspectUse,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let path = format!("/containers/{id}/json");
     let body = match docker_get_answer_max(socket, &path, MAX_OBJECT_ANSWER).await {
         Ok(body) => body,
         Err(e) => {
             // the cap refusing a REAL container (a wide published port range makes an inspect of 1 MiB) is not
-            // a "debug" event: the callers drop the container without a word (VEZHA-208 E-CONT-4, QA finding F-4)
+            // a "debug" event: the callers go on without the inspect and without a word (VEZHA-208 E-CONT-4, QA
+            // finding F-4)
             if let Some(AnswerError::TooLarge { max }) = e.downcast_ref::<AnswerError>() {
-                note_refused_inspect(id, *max, &INSPECTS_REFUSED, &INSPECT_REFUSALS_WARNED);
+                note_refused_inspect_for(
+                    id,
+                    *max,
+                    &INSPECTS_REFUSED,
+                    &INSPECT_REFUSALS_WARNED,
+                    use_,
+                );
             }
             return Err(e);
         }
@@ -284,9 +447,13 @@ static INSPECT_REFUSALS_WARNED: std::sync::LazyLock<WarnedSet> =
 /// The ids of the containers that were warned about.
 type WarnedSet = std::sync::Mutex<std::collections::HashSet<String>>;
 
-/// How many container ids the "refused inspect" warning remembers; the set starts again when it is full (a host
-/// with that many such containers gets a warning for each again, which is still bounded by the discovery cycle).
+/// How many container ids the "refused inspect" warning remembers; when the set is full a new id evicts a batch of
+/// [`WARNED_EVICT_BATCH`] old ones (a host with more such containers than that gets a warning for some of them
+/// again, which is still bounded by the discovery cycle).
 pub(super) const WARNED_INSPECTS_MAX: usize = 1024;
+
+/// How many ids a full set drops to make room (VEZHA-208 E-CONT-5, QA finding F-QA4-3).
+const WARNED_EVICT_BATCH: usize = WARNED_INSPECTS_MAX / 8;
 
 /// The number of inspects refused as over [`MAX_OBJECT_ANSWER`] since the agent started (also in the warning).
 #[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
@@ -297,32 +464,56 @@ pub fn inspects_refused() -> u64 {
 /// Counts a refused inspect on `counter` and logs it at WARN, naming the container, the first time `warned` sees
 /// that container (the counters and the set are parameters so that the tests run on their own). Returns whether
 /// it logged.
+pub(super) fn note_refused_inspect_for(
+    id: &str,
+    max: usize,
+    counter: &std::sync::atomic::AtomicU64,
+    warned: &WarnedSet,
+    use_: InspectUse,
+) -> bool {
+    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    // once per container AND call site: the same container refused by two callers is two different consequences
+    let first = remember_once(warned, &format!("{}/{id}", use_.tag()), WARNED_INSPECTS_MAX);
+    if first {
+        tracing::warn!(
+            container = %id,
+            cap_bytes = max,
+            refused_inspects_total = total,
+            "container inspect refused: the answer is over the cap, {}",
+            use_.effect()
+        );
+    }
+    first
+}
+
+/// [`note_refused_inspect_for`] for the web-log discovery (the tests of E-CONT-4 call it).
+#[cfg(test)]
 pub(super) fn note_refused_inspect(
     id: &str,
     max: usize,
     counter: &std::sync::atomic::AtomicU64,
     warned: &WarnedSet,
 ) -> bool {
-    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let first = remember_once(warned, id, WARNED_INSPECTS_MAX);
-    if first {
-        tracing::warn!(
-            container = %id,
-            cap_bytes = max,
-            refused_inspects_total = total,
-            "container inspect refused: the answer is over the cap, so the container is skipped by the web-log discovery"
-        );
-    }
-    first
+    note_refused_inspect_for(id, max, counter, warned, InspectUse::WebLogDiscovery)
 }
 
-/// Whether `id` is new to `seen` (and now remembered). The set is bounded: when it holds `limit` ids it starts
-/// again, so a host with more containers than that gets the note for each again (never an unbounded set). A
-/// poisoned lock does not turn the note off.
+/// Whether `id` is new to `seen` (and now remembered), the set bounded by `limit` (VEZHA-208 E-CONT-5, QA finding
+/// F-QA4-3). The membership is asked FIRST: an id that is in the set is never new, and a full set is touched only by
+/// a new id, which makes room by dropping [`WARNED_EVICT_BATCH`] ids (the smallest ones: an arbitrary but
+/// deterministic choice) before it is added. So "once per container" holds for exactly `limit` containers (it used
+/// to hold for one less: a full set was cleared before the question, so at `limit` containers every one of them was
+/// new in every cycle). A poisoned lock does not turn the note off.
 fn remember_once(seen: &WarnedSet, id: &str, limit: usize) -> bool {
     let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(id) {
+        return false;
+    }
     if seen.len() >= limit {
-        seen.clear();
+        let mut ids: Vec<String> = seen.iter().cloned().collect();
+        ids.sort_unstable();
+        for old in ids.into_iter().take(WARNED_EVICT_BATCH.max(1)) {
+            seen.remove(&old);
+        }
     }
     seen.insert(id.to_string())
 }
@@ -406,8 +597,11 @@ pub(crate) async fn fetch_logs_since_for(
     since_unix: i64,
     tty: Option<bool>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    // No `tail`: the window is `since` and the read is capped at LOG_READ_MAX. The poll used to ask for `tail=0`, which
+    // the REAL engine answers with NO lines at all (Docker 29.9.3: 0 bytes against 20 800 for the same 100-line log
+    // without it): the Stream Web poll never returned a line there (VEZHA-208 E-CONT-5, QA finding F-QA4-1).
     let path = format!(
-        "/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=false&tail=0"
+        "/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=false"
     );
     let resp = docker_get_response(socket, &path).await?;
     let (bytes, cut) = collect_prefix(resp.into_body(), LOG_READ_MAX).await?;

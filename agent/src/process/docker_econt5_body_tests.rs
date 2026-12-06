@@ -18,8 +18,8 @@ use http_body_util::StreamBody;
 use hyper::body::{Bytes, Frame};
 
 use super::docker::{
-    collect_prefix, finish_prefix_for, log_is_framed, note_framing_guess, tty_of_inspect,
-    WARNED_INSPECTS_MAX,
+    collect_prefix, finish_prefix_for, framed_start_after_cut, log_is_framed, log_text,
+    note_framing_guess, note_refused_inspect_for, tty_of_inspect, InspectUse, WARNED_INSPECTS_MAX,
 };
 use crate::metrics::streamweb::demux_docker_log_stream_for;
 
@@ -483,4 +483,207 @@ fn a_poisoned_set_still_notes() {
     assert!(noted.is_poisoned());
     assert!(note_framing_guess("dddd4444", b"x", &counter, &noted));
     assert!(log.text().contains("container=dddd4444"));
+}
+
+// ---- the warned set (F-QA4-3) -------------------------------------------------------------------------------------------
+
+/// "Once per container" holds up to the bound ITSELF, not one container less: with exactly 1 024 containers asked in
+/// cycle after cycle the set stays full and nobody is new again (a full set used to be cleared before the question, so
+/// at 1 024 every container warned in every cycle). 10 000 distinct ids keep the set at the bound.
+#[test]
+fn once_per_container_holds_at_the_bound_and_the_set_never_grows_past_it() {
+    let (_guard, _log) = capture_logs();
+    let (counter, noted) = (AtomicU64::new(0), Noted::default());
+    for cycle in 0..5 {
+        for n in 0..WARNED_INSPECTS_MAX {
+            let first = note_framing_guess(&format!("b{n:05}"), b"x", &counter, &noted);
+            assert_eq!(first, cycle == 0, "container {n} in cycle {cycle}");
+        }
+    }
+    assert_eq!(noted.lock().unwrap().len(), WARNED_INSPECTS_MAX);
+
+    // ten thousand distinct ids: never over the bound
+    for n in 0..10_000 {
+        note_framing_guess(&format!("d{n:05}"), b"x", &counter, &noted);
+        assert!(
+            noted.lock().unwrap().len() <= WARNED_INSPECTS_MAX,
+            "after {n}"
+        );
+    }
+    let held = noted.lock().unwrap().len();
+    assert!(
+        (WARNED_INSPECTS_MAX - WARNED_INSPECTS_MAX / 8..=WARNED_INSPECTS_MAX).contains(&held),
+        "{held}"
+    );
+}
+
+/// A full set is touched only by a NEW id, and it makes room for a batch (128) at a time: an id that is in the set is
+/// never a reason to forget anything.
+#[test]
+fn a_full_set_is_only_touched_by_a_new_id_and_drops_a_bounded_batch() {
+    let (_guard, _log) = capture_logs();
+    let (counter, noted) = (AtomicU64::new(0), Noted::default());
+    for n in 0..WARNED_INSPECTS_MAX {
+        assert!(note_framing_guess(
+            &format!("f{n:05}"),
+            b"x",
+            &counter,
+            &noted
+        ));
+    }
+    // every id in the set again: not new, nothing dropped
+    for n in 0..WARNED_INSPECTS_MAX {
+        assert!(!note_framing_guess(
+            &format!("f{n:05}"),
+            b"x",
+            &counter,
+            &noted
+        ));
+    }
+    assert_eq!(noted.lock().unwrap().len(), WARNED_INSPECTS_MAX);
+    // one new id: a batch goes (the smallest ids, deterministically), the new one comes
+    assert!(note_framing_guess("g00000", b"x", &counter, &noted));
+    assert_eq!(
+        noted.lock().unwrap().len(),
+        WARNED_INSPECTS_MAX - WARNED_INSPECTS_MAX / 8 + 1
+    );
+    assert!(
+        note_framing_guess("f00000", b"x", &counter, &noted),
+        "the smallest was dropped"
+    );
+    assert!(
+        !note_framing_guess("f01023", b"x", &counter, &noted),
+        "the largest stayed"
+    );
+}
+
+// ---- the warning names the caller (F-QA4-4) ---------------------------------------------------------------------------
+
+/// Each call site gets the consequence that is true for it; the same container refused for two call sites is warned
+/// about once for each, and once for each however often it is asked.
+#[test]
+fn the_refusal_warning_says_what_each_caller_does_and_is_once_per_caller_and_container() {
+    let (_guard, log) = capture_logs();
+    let (counter, warned) = (AtomicU64::new(0), Noted::default());
+    let cases = [
+        (
+            InspectUse::WebLogDiscovery,
+            "is skipped by the web-log discovery",
+        ),
+        (InspectUse::StreamWeb, "goes on as a stdout-only container"),
+        (
+            InspectUse::LogCommand,
+            "layout of the log answer is decided by the first byte",
+        ),
+    ];
+    for _ in 0..2 {
+        for (use_, _) in cases {
+            note_refused_inspect_for("refused00001", 1 << 20, &counter, &warned, use_);
+        }
+    }
+    assert_eq!(counter.load(Ordering::SeqCst), 6, "every refusal counts");
+    let text = log.text();
+    assert_eq!(
+        text.matches("container inspect refused").count(),
+        3,
+        "{text}"
+    );
+    for (use_, effect) in cases {
+        let line = text
+            .lines()
+            .find(|l| l.contains(effect))
+            .unwrap_or_else(|| panic!("{use_:?}: {text}"));
+        assert!(line.contains(effect), "{use_:?}: {line}");
+        assert!(line.contains("container=refused00001"), "{line}");
+        // and only its own consequence
+        for (other, other_effect) in cases {
+            if other != use_ {
+                assert!(
+                    !line.contains(other_effect),
+                    "{use_:?} says {other_effect}: {line}"
+                );
+            }
+        }
+    }
+    assert!(!text
+        .lines()
+        .filter(|l| l.contains("stdout-only"))
+        .any(|l| l.contains("skipped")));
+}
+
+// ---- the text of a log answer and the start of a front-cut one (F-QA4-2) ----------------------------------------------
+
+/// `log_text` is the payloads of a framed answer (blank lines, non-ASCII and a split character intact) and the bytes of
+/// a TTY one; an answer that was not cut at the front needs no search for its start.
+#[test]
+fn the_text_of_an_answer_is_its_payloads_when_framed_and_its_bytes_when_a_tty() {
+    let text = "first\n\ncaf\u{e9} \u{65e5}\u{672c}\nlast\n";
+    let bytes = text.as_bytes();
+    // frames that cut the multi-byte characters in the middle
+    let mut framed = Vec::new();
+    for piece in bytes.chunks(3) {
+        framed.extend(frame(1 + (piece.len() % 2) as u8, piece));
+    }
+    assert_eq!(log_text(&framed, Some(false), false), text);
+    assert_eq!(
+        log_text(&framed, None, false),
+        text,
+        "the first byte agrees for a framed log"
+    );
+    assert_eq!(log_text(bytes, Some(true), false), text);
+    assert_eq!(log_text(b"", Some(false), false), "");
+    assert_eq!(log_text(b"", Some(true), true), "");
+    // a TTY log that looks like frames is text
+    assert_eq!(
+        log_text(&framed, Some(true), false),
+        String::from_utf8_lossy(&framed)
+    );
+}
+
+/// A framed answer that was cut at the FRONT, at every offset of a stream of mixed frames: the text is the payloads of
+/// the frames from the first boundary on, whole (a partial first frame is dropped, never half-read, never a header in
+/// the text).
+#[test]
+fn a_front_cut_framed_answer_is_read_from_its_first_whole_frame() {
+    let mut stream = Vec::new();
+    let mut boundaries = vec![0];
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    for n in 0..40usize {
+        let payload = format!("{n:03} {}\n", "w".repeat(n % 13 * 7)).into_bytes();
+        stream.extend(frame(1 + (n % 2) as u8, &payload));
+        boundaries.push(stream.len());
+        payloads.push(payload);
+    }
+    // every cut up to the start of the LAST frame (a cut inside the last frame leaves no boundary to find: the
+    // bytes as they are; the real answer is never that short, it is the last 8 MiB)
+    for cut in 0..=boundaries[boundaries.len() - 2] {
+        let rest = &stream[cut..];
+        // the first boundary at or after the cut, as the frames it starts
+        let first = boundaries.iter().position(|b| *b >= cut).unwrap();
+        let expected: Vec<u8> = payloads[first..].concat();
+        assert_eq!(
+            log_text(rest, Some(false), true),
+            String::from_utf8_lossy(&expected),
+            "cut at {cut}"
+        );
+    }
+}
+
+/// The search for the start is bounded: a log the container fills with header-looking bytes (a million zero-size frames
+/// and a stray tail, so that every start walks the whole chain and fails at the end) is given up after a bounded number
+/// of headers, and the answer is then the bytes as they are (headers included, as the command always did), not a hang.
+#[test]
+fn the_search_for_the_start_of_a_front_cut_answer_is_bounded() {
+    let mut bytes: Vec<u8> = std::iter::repeat_n([1u8, 0, 0, 0, 0, 0, 0, 0], 125_000)
+        .flatten()
+        .collect();
+    bytes.extend_from_slice(&[9, 9, 9]);
+    assert_eq!(framed_start_after_cut(&bytes), None);
+    let text = log_text(&bytes, Some(false), true);
+    assert_eq!(text.len(), bytes.len(), "given up: the bytes as they are");
+    // the same chain that DOES end on a boundary is found at once
+    bytes.truncate(bytes.len() - 3);
+    assert_eq!(framed_start_after_cut(&bytes), Some(0));
+    // and no boundary at all inside the scan window is `None` too
+    assert_eq!(framed_start_after_cut(&vec![b'x'; 200_000]), None);
 }

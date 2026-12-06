@@ -136,7 +136,13 @@ async fn refresh_discovery() {
             let Some(server_type) = crate::metrics::webstats::classify_web_image_public(image)
             else { continue };
             let id = match c["Id"].as_str() { Some(s) => s, None => continue };
-            let inspect = crate::process::docker::inspect_container(id).await.ok();
+            let inspect = crate::process::docker::inspect_container_for(
+                crate::process::docker::docker_socket_path(),
+                id,
+                crate::process::docker::InspectUse::StreamWeb,
+            )
+            .await
+            .ok();
 
             let labels = c["Labels"].clone();
             let key = stable_container_key(&c, &labels);
@@ -320,9 +326,13 @@ impl StreamWebState {
 
             seen_keys.push(key.clone());
 
-            let inspect = crate::process::docker::inspect_container_at(&self.socket, &id)
-                .await
-                .ok();
+            let inspect = crate::process::docker::inspect_container_for(
+                &self.socket,
+                &id,
+                crate::process::docker::InspectUse::StreamWeb,
+            )
+            .await
+            .ok();
             let bind_mount = inspect
                 .as_ref()
                 .and_then(|v| find_bind_mount(&server_type, v));
@@ -530,21 +540,11 @@ fn detect_format(
 /// bytes are frames or plain text (`crate::process::docker::log_is_framed`): the container has frames exactly when
 /// it has no TTY, whatever its first byte is. Only without it does the first byte decide (printable ASCII: plain).
 pub(crate) fn demux_docker_log_stream_for(bytes: &[u8], tty: Option<bool>) -> Vec<String> {
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    if !crate::process::docker::log_is_framed(tty, bytes) {
-        out.extend_from_slice(bytes);
+    let out: Vec<u8> = if crate::process::docker::log_is_framed(tty, bytes) {
+        crate::process::docker::unframe(bytes)
     } else {
-        while i + 8 <= bytes.len() {
-            let size = u32::from_be_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
-            i += 8;
-            if i + size > bytes.len() {
-                break;
-            }
-            out.extend_from_slice(&bytes[i..i + size]);
-            i += size;
-        }
-    }
+        bytes.to_vec()
+    };
     String::from_utf8_lossy(&out)
         .split('\n')
         .filter(|l| !l.is_empty())
