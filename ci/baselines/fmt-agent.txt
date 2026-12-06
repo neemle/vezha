@@ -10,7 +10,7 @@
 37 rustfmt src/metrics/ssl.rs
 74 rustfmt src/metrics/streamweb.rs
 256 rustfmt src/metrics/webstats.rs
-31 rustfmt src/process/docker.rs
+28 rustfmt src/process/docker.rs
 63 rustfmt src/process/mod.rs
 19 rustfmt src/process/services.rs
 47 rustfmt src/service/linux.rs
