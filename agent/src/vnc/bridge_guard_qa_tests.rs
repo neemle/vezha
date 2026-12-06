@@ -203,11 +203,13 @@ async fn one_bridge_future_at_a_time_under_many_concurrent_failing_logins() {
         );
         assert_eq!(capture.running(), 1, "one capture loop at the end");
         assert!(!route_is_set(&mgr, "s").await);
-        // every bridge that started handed the stream back once: the session's own start plus one per bridge
-        assert_eq!(
-            capture.starts(),
-            1 + runs,
-            "one restart per bridge that ran"
+        // every bridge that started handed the stream back at most once (the session's own start plus
+        // one per bridge; a bridge whose dead route a later login replaced would hand nothing back,
+        // which is what the fix of F-QA-6 does): never more, and the last one did
+        assert!(
+            (2..=1 + runs).contains(&capture.starts()),
+            "{} loop starts for {runs} bridges",
+            capture.starts()
         );
         mgr.stop_session("s").await;
     }
@@ -224,7 +226,12 @@ async fn one_bridge_future_at_a_time_under_many_concurrent_failing_logins() {
 ///
 /// The fix is `is_closed()` on the route (a closed route is no route: fall through to `start_rdp`,
 /// which replaces it; `bridge_ended` of the dead bridge then finds a route that is not its own and
-/// does nothing). Red on this tip.
+/// does nothing). Red on this tip. Checked in a copy of the tree: with that fix, in `handle_input`
+/// and in the re-check of `start_rdp`, this passes and so do all the other `vnc::bridge` tests,
+/// PROVIDED the `ScriptedBridge` double of `testing.rs` keeps its input receiver (it destructures
+/// the job with `..`, edition 2021 captures only the fields it names, so the receiver is dropped
+/// when `run` returns and every scripted route looks closed from the start; the real bridge holds
+/// its receiver to the end): bind `input_rx: _keep_alive` there.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "red repro of QA F-QA-6: a login that finds the closed route of an ended bridge is lost"]
 async fn a_login_between_the_end_of_the_bridge_thread_and_its_end_handling_starts_a_bridge() {
