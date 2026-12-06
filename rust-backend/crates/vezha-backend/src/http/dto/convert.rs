@@ -273,9 +273,10 @@ pub(crate) fn server_to_response(server: &Server) -> ServerResponse {
 pub(crate) async fn server_response_db(
     client: &tokio_postgres::Client,
     server: &Server,
+    owner_may_run_agents: Option<bool>,
 ) -> ServerResponse {
     let mut resp = server_to_response(server);
-    apply_licence_state(&mut resp, client, server, None).await;
+    apply_licence_state(&mut resp, client, server, owner_may_run_agents).await;
     resp
 }
 
@@ -286,20 +287,16 @@ pub(crate) async fn server_response_db(
 /// and claims no missing licence (`ingest_block` is told `None`; since E-UX2 it then answers
 /// `licenceUnknown` when no other fact decides, so the page does not draw "ingesting").
 ///
-/// E-UX2 (F-6): the owner's standing comes first. `known_owner` is `Some(read)` when the caller already
-/// read it (the server list reads it once for the whole cluster) and `None` when this call reads it.
+/// E-UX2 (F-6): the owner's standing comes first. The caller reads it BEFORE it takes its connection of the
+/// in-tree pool ([`owner_may_run_agents_via_port`]: the directory pool, as every gate does, VEZHA-35 PG2c-1b
+/// QA F-1) and passes it in: `Some(true)` the owner may run agents, `Some(false)` the hello of its agents is
+/// refused, `None` not known.
 pub(crate) async fn apply_licence_state(
     resp: &mut ServerResponse,
     client: &tokio_postgres::Client,
     server: &Server,
-    known_owner: Option<Option<bool>>,
+    owner_may_run_agents: Option<bool>,
 ) {
-    let owner_may_run_agents = match known_owner {
-        Some(read) => read,
-        None => owner_may_run_agents_of(
-            crate::owner_standing::read_owner_of_cluster(client, server.cluster_id).await,
-        ),
-    };
     let lookup = try_effective_license_level(client, server.id).await.ok();
     resp.ingest_blocked_reason = vezha_domain::policy::ingest_block(
         owner_may_run_agents,
@@ -312,12 +309,21 @@ pub(crate) async fn apply_licence_state(
 }
 
 /// The owner's standing as the agent side judges it (`OwnerState::may_run_agents`: the hello of a blocked,
-/// deleted or paused owner's agent is refused), from a read of the owner of a cluster. `None` when the read
-/// failed or found no cluster (a failed read claims nothing: VEZHA-214's rule, E-UX2 F-6).
-pub(crate) fn owner_may_run_agents_of<E>(
-    read: Result<Option<vezha_domain::access::OwnerStanding>, E>,
+/// deleted or paused owner's agent is refused) of a cluster, through the access port (the directory pool, the
+/// read every gate uses; it never panics on an odd mark of the account the way `Row::get` does). `None` when
+/// the read failed or found no cluster (a failed read claims nothing: VEZHA-214's rule, E-UX2 F-6).
+pub(crate) async fn owner_may_run_agents_via_port(
+    state: &AppState,
+    cluster_id: Uuid,
 ) -> Option<bool> {
-    read.ok().flatten().map(|s| s.state.may_run_agents())
+    state
+        .ports
+        .cluster_access
+        .owner(cluster_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|owner| owner.state.may_run_agents())
 }
 
 /// Populate the web-discovery capability flags on a server response from

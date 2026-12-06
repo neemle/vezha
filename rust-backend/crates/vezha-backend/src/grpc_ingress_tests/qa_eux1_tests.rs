@@ -19,7 +19,14 @@ async fn http_reason(world: &World, server_id: Uuid) -> Option<&'static str> {
         .expect("the server row");
     let server = crate::server_from_row(&row);
     let mut resp = crate::server_to_response(&server);
-    crate::apply_licence_state(&mut resp, &world.db, &server, None).await;
+    // the owner's standing the way the routes pass it (the real `owner_may_run_agents_via_port` needs an
+    // `AppState`; this reads the same standing with the one statement the hello uses)
+    let owner = crate::owner_standing::read_owner_of_cluster(&world.db, server.cluster_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|standing| standing.state.may_run_agents());
+    crate::apply_licence_state(&mut resp, &world.db, &server, owner).await;
     resp.ingest_blocked_reason
 }
 
