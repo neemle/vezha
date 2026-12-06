@@ -165,12 +165,20 @@ describe('VncComponent: QA probes of the Back wait (VEZHA-26 E-VIEW-3)', () => {
     expect(reconnectNow).toHaveBeenCalledTimes(1);
   });
 
-  it('a clock that steps FORWARD asks at once (a late click: as before this slice), once', async () => {
+  // E-VIEW-4 (701.1): this spec used to say that a wall clock that steps FORWARD makes the click ask at
+  // once (the wait was counted with `Date.now()`). The wait is counted with a monotonic reading now
+  // (F-QA-8), which a wall-clock step does not touch: the wait runs its course, in either direction,
+  // and asks once at its end. The step itself is the same; the expectation changed on purpose.
+  it('a wall clock that steps FORWARD changes nothing: the wait runs to its end and asks once', async () => {
     await userSessionAgent();
     failedSignIn();
     advance(100);
     vi.setSystemTime(Date.now() + 60 * 60 * 1000);
     comp.closeLogin();
+    expect(reconnectNow).not.toHaveBeenCalled();
+    advance(BACK_RESUME_WAIT_MS - 100 - 1);
+    expect(reconnectNow).not.toHaveBeenCalled();
+    advance(1);
     expect(reconnectNow).toHaveBeenCalledTimes(1);
     advance(BACK_RESUME_WAIT_MS * 5);
     expect(reconnectNow).toHaveBeenCalledTimes(1);
