@@ -173,10 +173,12 @@ fn qa4_every_value_of_every_byte_of_the_size_field() {
             wire.extend_from_slice(b"first");
             wire.extend_from_slice(&[1, 0, 0, 0]);
             wire.extend_from_slice(&size.to_be_bytes());
-            // fewer bytes than the header claims, unless the size is small
-            wire.extend_from_slice(b"\nrest\n");
+            // fewer bytes than the header claims, unless the size is small; what follows is a WELL-FORMED frame, so a
+            // reader that took the size for a smaller number (it ignores a byte of it) would go on and read it
+            wire.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 5]);
+            wire.extend_from_slice(b"\nrest");
             let lines = demux_docker_log_stream(&wire);
-            if size <= 6 {
+            if size <= 13 {
                 continue;
             }
             assert_eq!(
