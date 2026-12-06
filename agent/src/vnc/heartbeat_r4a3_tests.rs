@@ -367,10 +367,7 @@ async fn the_replacement_of_a_session_does_not_inherit_the_stamp_of_the_old_brid
 async fn attach_bridge(
     mgr: &VncManager,
     id: &str,
-) -> (
-    input_queue::InputRx,
-    input_queue::WeakInputTx,
-) {
+) -> (input_queue::InputRx, input_queue::WeakInputTx) {
     let (route, receiver) = input_queue::channel();
     let weak = route.downgrade();
     let mut map = mgr.sessions.write().await;

@@ -602,13 +602,7 @@ async fn dropped_manager_never_announces_after_the_drop() {
 impl VncManager {
     /// Install an RDP input route on a session (what `start_rdp` does) and
     /// return the weak handle its bridge thread keeps.
-    async fn attach_rdp(
-        &self,
-        id: &str,
-    ) -> (
-        input_queue::WeakInputTx,
-        input_queue::InputRx,
-    ) {
+    async fn attach_rdp(&self, id: &str) -> (input_queue::WeakInputTx, input_queue::InputRx) {
         let (rdp_tx, rdp_rx) = input_queue::channel();
         let bridge = rdp_tx.downgrade();
         self.sessions.write().await.get_mut(id).unwrap().rdp_input = Some(rdp_tx);
