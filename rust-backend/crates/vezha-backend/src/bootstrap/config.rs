@@ -433,7 +433,10 @@ pub(crate) fn notification_pool_config_with(
 /// ever behind an `ACCESS EXCLUSIVE` lock on its table (a migration, a `TRUNCATE`), and four such reads held the whole pool of the
 /// repositories. It is the in-tree pool's own bound for a statement of a transaction (`TxOptions::default`, 15 s). A statement that
 /// reaches it ends with SQLSTATE 57014, the port's `Timeout`, which a route answers with its fixed 500 (a retry would meet the same
-/// load: `## VEZHA-35 PG2a`, section 2).
+/// load: `## VEZHA-35 PG2a`, section 2). It is the SERVER's bound: it cannot fire when the packets never arrive. In a network black hole the
+/// statement is ended by the kernel's `tcp_user_timeout` of the pools' connections (30 s, [`vezha_adapter_postgres::SocketGuard`]), which is
+/// above this bound on purpose, so that a healthy network that merely takes long is never cut by the kernel first (VEZHA-35 PG2c-6; the
+/// ladder of the pool deadlines is pinned by `pg2c6_tests`).
 pub(crate) const REPOSITORY_STATEMENT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(15);
 
