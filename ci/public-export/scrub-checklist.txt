@@ -847,8 +847,11 @@ T01 agent/src/vnc/rdp.rs:2713
 T01 agent/src/vnc/rdp.rs:2718
 T01 agent/src/vnc/rdp.rs:2723
 T01 agent/src/vnc/rdp.rs:2728
+T01 agent/src/vnc/rdp_estall_qa_tests.rs:1
 T01 agent/src/vnc/rdp_estall_tests.rs:1
 T01 agent/src/vnc/rdp_estall_tests.rs:30
+T01 agent/src/vnc/rdp_estall_tests.rs:259
+T01 agent/src/vnc/rdp_estall_tests.rs:682
 T01 agent/src/vnc/rdp_host.rs:13
 T01 agent/src/vnc/rdp_host.rs:22
 T01 agent/src/vnc/rdp_host.rs:38

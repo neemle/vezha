@@ -678,7 +678,7 @@ async fn qa_probe_what_one_held_event_costs() {
     let mut key = br#"{"type":"keydown","key":"a","code":"KeyA"}"#.to_vec();
     key.resize(62, b' ');
     let mut audio = vec![TAG_AUDIO];
-    audio.extend(std::iter::repeat(7u8).take(960));
+    audio.extend(std::iter::repeat_n(7u8, 960));
     for (name, message, n) in [
         ("mousemove json", mouse_move(321), 200_000usize),
         ("keydown json", key, 200_000usize),
