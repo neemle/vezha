@@ -83,6 +83,8 @@ mod qa_s4c2_logrotate_tests;
 #[cfg(test)]
 mod qa_s4c2_tests;
 #[cfg(test)]
+mod qa_s4c3_tests;
+#[cfg(test)]
 mod qa_s4c_tests;
 #[cfg(test)]
 mod qa_tests;
@@ -100,8 +102,6 @@ mod s4a_tests;
 mod s4c2_tests;
 #[cfg(test)]
 mod s4c3_tests;
-#[cfg(test)]
-mod qa_s4c3_tests;
 #[cfg(test)]
 mod scrape_tests;
 #[cfg(test)]

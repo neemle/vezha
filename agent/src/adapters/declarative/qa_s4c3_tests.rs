@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use super::emit::Emitter;
 use super::pattern::MAX_LINE_BYTES;
-use super::sources::log_parse::{HandleBudget, LogSource, HANDLE_CEILING, MAX_RETIRED, RETIRED_GRACE};
+use super::sources::log_parse::{
+    HandleBudget, LogSource, HANDLE_CEILING, MAX_RETIRED, RETIRED_GRACE,
+};
 use super::sources::Source;
 use super::testkit::*;
 
@@ -47,11 +49,7 @@ struct Rig {
 
 impl Rig {
     fn new(tweak: impl FnOnce(LogSource) -> LogSource) -> Rig {
-        Rig::on(
-            Arc::new(tempfile::tempdir().unwrap()),
-            "app.log",
-            tweak,
-        )
+        Rig::on(Arc::new(tempfile::tempdir().unwrap()), "app.log", tweak)
     }
 
     fn on(
@@ -200,15 +198,27 @@ fn qa_a_file_deleted_not_renamed_is_read_through_the_writers_descriptor_in_the_g
     assert_eq!(r.lines(ms(1500)), 2.0);
     // the writer makes the log again: the unlinked file is queued, read to its end and graced
     std::fs::write(r.path(), fixed(3)).unwrap();
-    assert_eq!(r.lines(ms(2000)), 3.0, "the unlinked file's two and the new one");
+    assert_eq!(
+        r.lines(ms(2000)),
+        3.0,
+        "the unlinked file's two and the new one"
+    );
     assert_eq!(r.src.lingering(), 1);
     writer.write_all(fixed(4).as_bytes()).unwrap(); // late line into the unlinked, finished file
     assert_eq!(r.lines(ms(3000)), 4.0);
     writer.write_all(fixed(5).as_bytes()).unwrap();
-    assert_eq!(r.lines(ms(2000) + RETIRED_GRACE), 5.0, "the last look reads it");
+    assert_eq!(
+        r.lines(ms(2000) + RETIRED_GRACE),
+        5.0,
+        "the last look reads it"
+    );
     assert_eq!(r.src.lingering(), 0);
     writer.write_all(fixed(6).as_bytes()).unwrap();
-    assert_eq!(r.lines(ms(2000) + RETIRED_GRACE * 2), 5.0, "and after it nothing");
+    assert_eq!(
+        r.lines(ms(2000) + RETIRED_GRACE * 2),
+        5.0,
+        "and after it nothing"
+    );
     assert_eq!(r.src.given_up(), (0, 0));
 }
 
@@ -225,7 +235,11 @@ fn qa_a_partial_line_completed_at_the_deadline_is_counted_and_one_completed_afte
         let deadline = ms(1000) + g;
         if completed_in_time {
             append(&r.rel("a.log"), "tial\n");
-            assert_eq!(r.lines(deadline), 3.0, "completed in the last look: counted");
+            assert_eq!(
+                r.lines(deadline),
+                3.0,
+                "completed in the last look: counted"
+            );
         } else {
             assert_eq!(r.lines(deadline), 2.0, "the last look, nothing to read");
             append(&r.rel("a.log"), "tial\n");
@@ -276,7 +290,11 @@ fn qa_a_very_long_line_in_the_grace_is_skipped_and_does_not_leak_into_the_next_f
     let big = "x".repeat(MAX_LINE_BYTES + 100);
     append(&r.rel("a.log"), &format!("ERROR id=2 {big}\n"));
     append(&r.rel("a.log"), &fixed(3));
-    assert_eq!(r.lines(ms(2000)), 2.0, "the long line is skipped, the next one counted");
+    assert_eq!(
+        r.lines(ms(2000)),
+        2.0,
+        "the long line is skipped, the next one counted"
+    );
     assert_eq!(r.src.long_lines(), 1);
     // an unfinished long line at the end of the grace goes with the file, not into the next one
     append(&r.rel("a.log"), &format!("ERROR id=4 {big}"));
@@ -286,7 +304,11 @@ fn qa_a_very_long_line_in_the_grace_is_skipped_and_does_not_leak_into_the_next_f
     assert_eq!(r.src.long_lines(), 2);
     append(&r.path(), &fixed(5));
     assert_eq!(r.lines(ms(1000) + RETIRED_GRACE + ms(1000)), 3.0);
-    assert_eq!(r.src.long_lines(), 2, "nothing of the dropped line is counted again");
+    assert_eq!(
+        r.src.long_lines(),
+        2,
+        "nothing of the dropped line is counted again"
+    );
 }
 
 #[test]
@@ -303,7 +325,11 @@ fn qa_a_log_replaced_by_renaming_a_new_file_over_it_is_read_to_its_end_and_grace
     std::fs::write(r.rel("new.tmp"), fixed(9)).unwrap();
     std::fs::rename(r.rel("new.tmp"), r.path()).unwrap();
     writer.write_all(fixed(2).as_bytes()).unwrap(); // after the rename, before the first look
-    assert_eq!(r.lines(ms(1000)), 3.0, "both old lines and the new file's one");
+    assert_eq!(
+        r.lines(ms(1000)),
+        3.0,
+        "both old lines and the new file's one"
+    );
     assert_eq!(r.src.lingering(), 1);
     writer.write_all(fixed(3).as_bytes()).unwrap(); // late, in the grace
     assert_eq!(r.lines(ms(2000)), 4.0);
@@ -364,7 +390,10 @@ fn qa_probe_a_rotated_and_deleted_file_keeps_its_disk_space_until_the_last_look(
     let held = |needle: &str| -> bool {
         std::fs::read_dir("/proc/self/fd").unwrap().any(|e| {
             std::fs::read_link(e.unwrap().path())
-                .map(|t| t.to_string_lossy().contains(needle) && t.to_string_lossy().contains("(deleted)"))
+                .map(|t| {
+                    t.to_string_lossy().contains(needle)
+                        && t.to_string_lossy().contains("(deleted)")
+                })
                 .unwrap_or(false)
         })
     };
@@ -397,7 +426,11 @@ fn qa_probe_data_over_the_run_budget_in_the_grace_makes_a_backlog_and_the_grace_
     r.run_at(ms(5500));
     assert_eq!(r.src.retired(), 1, "the flood is a backlog");
     r.run_at(ms(6500));
-    assert_eq!(r.src.retired() + r.src.lingering(), 1, "past the first deadline it is still held");
+    assert_eq!(
+        r.src.retired() + r.src.lingering(),
+        1,
+        "past the first deadline it is still held"
+    );
     let mut at = 6500;
     while r.src.retired() > 0 {
         at += 1000;
@@ -405,7 +438,11 @@ fn qa_probe_data_over_the_run_budget_in_the_grace_makes_a_backlog_and_the_grace_
         assert!(at < 60_000);
     }
     assert_eq!(r.src.lingering(), 1, "read to a new end: graced from there");
-    assert_eq!(r.lines(ms(at + 1000)), 21.0, "all 21 lines of A counted once");
+    assert_eq!(
+        r.lines(ms(at + 1000)),
+        21.0,
+        "all 21 lines of A counted once"
+    );
 }
 
 // ── F-4: the ceiling, attacked ──────────────────────────────────────────────────────────────────
@@ -449,7 +486,11 @@ fn qa_all_logs_rotating_at_once_on_a_full_ceiling_cost_each_collector_one_failed
             assert_eq!(r.try_run_at(ms(round * 10_000)), Err(HANDLE_CEILING));
             assert!(budget.open() <= N);
         }
-        assert_eq!(budget.refused() - before, N as u64, "round {round}: each once");
+        assert_eq!(
+            budget.refused() - before,
+            N as u64,
+            "round {round}: each once"
+        );
         for r in &rigs {
             r.run_at(ms(round * 10_000 + 1000));
             assert!(budget.open() <= N);
@@ -480,7 +521,10 @@ fn qa_one_spare_handle_does_not_help_a_simultaneous_rotation_of_many_logs() {
     }
     rotate_all(&rigs, 1);
     let results: Vec<_> = rigs.iter().map(|r| r.try_run_at(ms(10_000))).collect();
-    let refused = results.iter().filter(|r| **r == Err(HANDLE_CEILING)).count();
+    let refused = results
+        .iter()
+        .filter(|r| **r == Err(HANDLE_CEILING))
+        .count();
     assert_eq!(refused, N - 1, "{results:?}");
     for r in &rigs {
         let _ = r.try_run_at(ms(11_000));
@@ -530,7 +574,11 @@ fn qa_two_loads_have_two_independent_budgets_and_a_dropped_load_gives_its_handle
         let rows = run_once(c);
         assert_eq!(value_of(&rows, "app.lg.up", ""), Some(1.0));
     }
-    assert_eq!((one.open(), two.open()), (2, 2), "each load counts its own, nobody counts twice");
+    assert_eq!(
+        (one.open(), two.open()),
+        (2, 2),
+        "each load counts its own, nobody counts twice"
+    );
     first.collectors.clear();
     assert_eq!((one.open(), two.open()), (0, 2));
     second.collectors.clear();
@@ -560,11 +608,16 @@ fn qa_a_refusal_is_not_an_attempt_even_through_the_loader_and_the_first_run() {
     assert_eq!(budget.open(), 0);
     let rows = run_once(&b);
     assert_eq!(value_of(&rows, "app.lg.up", ""), Some(1.0));
-    assert_eq!(value_of(&rows, "app.lg.lines", ""), None, "three old lines are history: no series yet");
+    assert_eq!(
+        value_of(&rows, "app.lg.lines", ""),
+        None,
+        "three old lines are history: no series yet"
+    );
 }
 
 #[test]
-fn qa_the_largest_configuration_of_log_collectors_is_at_the_ceiling_and_a_rotation_of_all_costs_each_one_run() {
+fn qa_the_largest_configuration_of_log_collectors_is_at_the_ceiling_and_a_rotation_of_all_costs_each_one_run(
+) {
     // MAX_COLLECTORS (256) log collectors against MAX_OPEN_HANDLES (256), through the real loader with the
     // documented ceiling: every live file holds a handle and there is no headroom at all. A rotation of every
     // log at once (a daily cron) refuses each collector once; the next run recovers it
@@ -583,7 +636,11 @@ fn qa_the_largest_configuration_of_log_collectors_is_at_the_ceiling_and_a_rotati
         value_of(&run_once(c), "app.lg.up", "").expect("an up point")
     };
     assert!(loaded.collectors.iter().all(|(_, c, _)| up(c) == 1.0));
-    assert_eq!(budget.open(), MAX_OPEN_HANDLES, "the ceiling is reached by the live files alone");
+    assert_eq!(
+        budget.open(),
+        MAX_OPEN_HANDLES,
+        "the ceiling is reached by the live files alone"
+    );
     for name in &names {
         let log = store.root.path().join(format!("{name}.log"));
         append(&log, &fixed(1));
@@ -594,7 +651,10 @@ fn qa_the_largest_configuration_of_log_collectors_is_at_the_ceiling_and_a_rotati
     let refused = first.iter().filter(|u| **u == 0.0).count();
     eprintln!("QA 256 collectors at a ceiling of 256: {refused} refused at the first look after a simultaneous rotation");
     let second: Vec<f64> = loaded.collectors.iter().map(|(_, c, _)| up(c)).collect();
-    assert!(second.iter().all(|u| *u == 1.0), "every collector recovers at its next run");
+    assert!(
+        second.iter().all(|u| *u == 1.0),
+        "every collector recovers at its next run"
+    );
     assert_eq!(refused, MAX_COLLECTORS, "no headroom: each is refused once");
     assert_eq!(budget.open(), MAX_OPEN_HANDLES);
 }
@@ -618,14 +678,20 @@ fn qa_a_log_that_cannot_be_opened_holds_no_handle_in_the_books() {
         assert_eq!(r.try_run_at(ms(at * 1000)), Err("file"));
         assert_eq!(budget.open(), 0, "a directory, run {at}");
     }
-    assert_eq!(budget.refused(), 0, "nothing was refused: the ceiling was never near");
+    assert_eq!(
+        budget.refused(),
+        0,
+        "nothing was refused: the ceiling was never near"
+    );
 }
 
 #[test]
 fn qa_stop_gives_back_the_handles_of_the_queue_and_of_the_grace_as_well_as_the_live_file() {
     let budget = HandleBudget::new(10);
     let dir = Arc::new(tempfile::tempdir().unwrap());
-    let r = Rig::on(dir, "app.log", |s| s.with_handles(budget.clone()).with_run_budget(100));
+    let r = Rig::on(dir, "app.log", |s| {
+        s.with_handles(budget.clone()).with_run_budget(100)
+    });
     r.run_at(ms(0));
     // one finished file in grace, and one backlog behind it
     append(&r.path(), &fixed(1));
@@ -638,7 +704,11 @@ fn qa_stop_gives_back_the_handles_of_the_queue_and_of_the_grace_as_well_as_the_l
     assert_eq!(r.src.retired(), 1);
     assert_eq!(budget.open(), 3, "live, grace, backlog");
     r.src.stop();
-    assert_eq!(budget.open(), 0, "switching the collector off gives everything back");
+    assert_eq!(
+        budget.open(),
+        0,
+        "switching the collector off gives everything back"
+    );
 }
 
 // ── F-4: the lifecycle of a stream's collectors ─────────────────────────────────────────────────
@@ -715,7 +785,8 @@ async fn qa_the_collectors_of_a_stream_that_ended_are_dropped_before_the_next_lo
 }
 
 #[tokio::test(start_paused = true)]
-async fn qa_probe_in_ignore_mode_the_loop_of_an_ended_stream_holds_its_handles_for_nine_virtual_seconds() {
+async fn qa_probe_in_ignore_mode_the_loop_of_an_ended_stream_holds_its_handles_for_nine_virtual_seconds(
+) {
     // the same lifecycle with the ingest mode IGNORE (the collectors opened their logs while the stream was
     // Active, then the backend paused ingest): the loop only learns that the stream ended at its next
     // HEARTBEAT, the tenth tick, so the old registry (and its handles) lives up to nine seconds after the stream
@@ -877,8 +948,14 @@ mod windows {
         let w = dir.path().join("w.log");
         let mut writer = foreign_holder(&w, "ReadWrite");
         let opened = kind_of(&w);
-        table.push(("held by another process, share read+write (no delete)".into(), opened));
-        assert_eq!(opened, None, "a writer that does not share delete can still be tailed");
+        table.push((
+            "held by another process, share read+write (no delete)".into(),
+            opened,
+        ));
+        assert_eq!(
+            opened, None,
+            "a writer that does not share delete can still be tailed"
+        );
         writer.kill().unwrap();
         writer.wait().unwrap();
         for (what, k) in &table {
@@ -888,7 +965,8 @@ mod windows {
 
     #[test]
     #[ignore = "QA finding F-1 of the S4c-3 QA: repro, fails natively on Windows today (the repro of the fix)"]
-    fn qa_win_a_finished_file_in_grace_that_the_rotator_deletes_classically_keeps_its_own_name_blocked() {
+    fn qa_win_a_finished_file_in_grace_that_the_rotator_deletes_classically_keeps_its_own_name_blocked(
+    ) {
         // the rotator renames app.log to app.log.1 and, a moment later, deletes app.log.1 the CLASSIC way, then
         // rotates again onto app.log.1. While the tail holds the finished old file in its grace, the name
         // app.log.1 is "delete pending": the rotator cannot make it again. Before the grace the tail let the
@@ -921,7 +999,8 @@ mod windows {
         r.rotate_to("app.log.1");
         assert_eq!(r.lines(ms(1000)), 1.0);
         std::fs::remove_file(r.rel("app.log.1")).unwrap();
-        std::fs::write(r.rel("app.log.1"), "again\n").expect("a POSIX delete frees the name at once");
+        std::fs::write(r.rel("app.log.1"), "again\n")
+            .expect("a POSIX delete frees the name at once");
         assert_eq!(r.src.lingering(), 1);
         append(&r.rel("app.log.1"), "ERROR id=7\n");
         // the file that is read now is the unlinked old one (late lines through a handle are not made here),
@@ -930,14 +1009,18 @@ mod windows {
     }
 
     #[test]
-    fn qa_win_a_writer_that_shares_no_delete_is_tailed_and_its_rotation_by_rename_is_refused_by_the_system() {
+    fn qa_win_a_writer_that_shares_no_delete_is_tailed_and_its_rotation_by_rename_is_refused_by_the_system(
+    ) {
         // the other direction: the foreign writer holds app.log without FILE_SHARE_DELETE. The tail opens it
         // (share all) and reads; the rotator's rename of the log fails in the system, not in the tail
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let r = Rig::on(dir.clone(), "app.log", |s| s);
         let mut writer = foreign_holder(&r.path(), "ReadWrite");
         r.run_at(ms(0));
-        assert!(r.src.holds_live_file(), "the tail holds a file another process holds");
+        assert!(
+            r.src.holds_live_file(),
+            "the tail holds a file another process holds"
+        );
         let rename = std::fs::rename(r.path(), r.rel("app.log.1"));
         eprintln!("QA rename of a log held by a writer without share-delete: {rename:?}");
         assert!(rename.is_err(), "the system refuses it");
