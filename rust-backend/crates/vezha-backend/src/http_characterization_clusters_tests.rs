@@ -81,6 +81,7 @@ use super::http_harness::{TestRequest, next_client_ip};
 mod eux1;
 mod eux1_qa;
 mod keyed_upgrade;
+mod qa_eux2;
 mod qa_first_sign_in_race;
 mod qa_vezha75;
 mod qa_vezha76;
