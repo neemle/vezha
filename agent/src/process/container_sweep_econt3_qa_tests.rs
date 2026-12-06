@@ -63,10 +63,6 @@ impl Scripted {
         self.phase.store(phase, Ordering::SeqCst);
     }
 
-    fn set_list_ms(&self, ms: u64) {
-        self.list_ms.store(ms as usize, Ordering::SeqCst);
-    }
-
     /// The ids called since the last time, in the order of their calls.
     fn taken(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().unwrap())
@@ -435,8 +431,8 @@ async fn walk_a_mixed_engine(calls: usize) -> (usize, Duration, usize) {
         let roll = mix(id, nth / 3);
         match (id.starts_with('h'), phase) {
             (true, 1) => Reply::Hang,
-            (true, _) if roll % 4 == 0 => Reply::Hang,
-            (false, _) if roll % 11 == 0 => Reply::Hang,
+            (true, _) if roll.is_multiple_of(4) => Reply::Hang,
+            (false, _) if roll.is_multiple_of(11) => Reply::Hang,
             _ => good(100 + roll % 1400),
         }
     });
@@ -516,7 +512,7 @@ async fn half_dead() -> (usize, usize, Duration) {
     let mut list = ids("d", 50);
     list.extend(ids("c", 50));
     let engine = Scripted::new(list, 20, |id, nth, _| {
-        if id.starts_with('d') && mix(id, nth) % 2 == 0 {
+        if id.starts_with('d') && mix(id, nth).is_multiple_of(2) {
             Reply::Hang
         } else {
             good(150 + mix(id, nth) % 500)
