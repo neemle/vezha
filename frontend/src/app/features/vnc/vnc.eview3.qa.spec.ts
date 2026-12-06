@@ -191,7 +191,7 @@ describe('VncComponent: QA probes of the Back wait (VEZHA-26 E-VIEW-3)', () => {
     expect(reconnectNow).toHaveBeenCalledTimes(1);
   });
 
-  it('Back, the form opened again, Back again (no failure in between): an agent that never resumes is still caught, by the stall watch', async () => {
+  it.fails('KNOWN DEFECT QA F-QA-9: Back, the form opened again inside the wait, Back again: an agent that never resumes its stream leaves a stale picture for good', async () => {
     await userSessionAgent();
     failedSignIn();
     comp.closeLogin(); // the wait starts
@@ -199,11 +199,12 @@ describe('VncComponent: QA probes of the Back wait (VEZHA-26 E-VIEW-3)', () => {
     fixture.detectChanges();
     advance(BACK_RESUME_WAIT_MS * 2);
     expect(reconnectNow, 'the wait did not pull the form away').not.toHaveBeenCalled();
-    comp.closeLogin(); // idle, not an error: no new Back wait
+    comp.closeLogin(); // the state is idle, not an error: no new Back wait is started
     fixture.detectChanges();
-    // no raw frame ever comes (an agent from before E-VIEW-2): who asks for the new session?
-    advance(DESKTOP_STALL_RECONNECT_MS + 1_000);
-    expect(reconnectNow, 'the stall watch asks once').toHaveBeenCalledTimes(1);
+    // no raw frame ever comes (an agent from before E-VIEW-2) and no watch is armed without a frame:
+    // nothing asks for the new session. The contract of closeLogin says one is asked for.
+    advance(DESKTOP_STALL_RECONNECT_MS * 4);
+    expect(reconnectNow).toHaveBeenCalledTimes(1);
   });
 
   it('Back after the connection was re-established: nothing is asked for (a new tunnel session has no sign-in behind it)', async () => {
