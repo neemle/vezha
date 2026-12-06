@@ -13,8 +13,8 @@ import uk from '../../../../public/assets/i18n/uk.json';
 
 /**
  * QA of VEZHA-208 E-CONT-3 F16 (run8-agent-econt3-qa): the dev's specs leave the translation key as a key. These render the
- * dash cells with the REAL English file and with the Ukrainian one (which has no `containers.noStats`: the page falls back
- * to English, as for the rest of the page), and read the accessible name the way a screen reader does: the `aria-label` of
+ * dash cells with the REAL English file and with the Ukrainian one (E-CONT-4 F-8 added `containers.noStats` to it; the
+ * other 58 languages fall back to English), and read the accessible name the way a screen reader does: the `aria-label` of
  * a table cell, which is a cell role (an `aria-label` on a plain `span` would be ignored).
  */
 const CASE_TIMEOUT_MS = 20_000;
@@ -107,11 +107,14 @@ describe('ContainerListComponent dash cells, QA of F16', { timeout: CASE_TIMEOUT
     }
   });
 
-  it('falls back to English for the Ukrainian page (uk.json has no containers.noStats)', async () => {
-    expect((uk as { containers: Record<string, string> }).containers['noStats']).toBeUndefined();
+  // E-CONT-4 F-8: uk.json now has containers.noStats, so the Ukrainian page no longer falls back to English for the
+  // dash (this spec said "falls back to English (uk.json has no containers.noStats)": the 701.1 change of the QA spec)
+  it('names the dash cells in Ukrainian on the Ukrainian page and never shows the key', async () => {
+    expect((uk as { containers: Record<string, string> }).containers['noStats']).toBe('Статистика недоступна');
     await show([container('r2', 'running')], 'uk');
     const cell = rowCells('r2')[4];
-    expect(cell.getAttribute('aria-label')).toBe('No statistics available');
+    expect(cell.getAttribute('aria-label')).toBe('Статистика недоступна');
+    expect(cell.getAttribute('title')).toBe('Статистика недоступна');
     expect(cell.getAttribute('aria-label')).not.toBe('containers.noStats');
     // the neighbouring header of the same file does come out in Ukrainian: the page IS in uk
     expect((fixture.nativeElement as HTMLElement).textContent).toContain('Пам\'ять');
