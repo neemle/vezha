@@ -7,15 +7,23 @@
 //! frame is what the kernel really took, and the close of the connection is a real FIN that the
 //! peer sees. These tests run the whole session loop (`run_session`, the code `run_bridge` runs
 //! after the connect) over a `TcpStream` on 127.0.0.1 whose peer is a plain socket that the test
-//! keeps from reading: the buffers are filled with `try_write` until the kernel says `WouldBlock`,
-//! one input event then makes the loop write a fast-path frame into the full buffers.
+//! keeps from reading.
 //!
-//! No test asserts a wall-clock threshold. A stall is established by POLLING the session future
-//! by hand (one `poll!` runs it until every branch waits, so "parked in the write" is a fact, not
-//! a guess after a sleep); the bound of the goodbye is measured on tokio's PAUSED clock (virtual
-//! time moves only when everything waits); a hang is caught by a generous guard (`within`) that
-//! only ever fires for a defect. What a peer received is checked by content: the bytes the test
-//! wrote, then at most a prefix of the frame that was being written, then the end of the stream.
+//! How the stall is made. The viewer's input is a queue of mouse moves, far more than the kernel
+//! can hold (260 KB of frames against buffers of a few KB), so the session itself fills the
+//! buffers and parks in a write of a frame it cannot place; the future is POLLED BY HAND (and
+//! made unconstrained, so that tokio's cooperative budget does not end a poll early): one `poll!`
+//! runs the loop until every branch waits, and with input always queued the only place it can wait
+//! is the write, so "parked in the write" is a fact and not a guess after a sleep. The kernel may
+//! take a few more bytes at any moment (a delayed ACK frees send buffer, a window probe is
+//! accepted), so no test depends on an exact byte count: the peer must have received WHOLE frames
+//! in order and then at most a PREFIX of the next one. The one test that needs an idle loop with
+//! full buffers (the goodbye) fills the socket by hand and waits until the kernel has stopped
+//! taking bytes (a settle of real time, not an assertion on a duration).
+//!
+//! No test asserts a wall-clock threshold: the bound of the goodbye is measured on tokio's PAUSED
+//! clock (virtual time moves only when everything waits), and a hang is caught by a generous guard
+//! (`within`, or a socket read timeout) that fires only for a defect.
 //!
 //! Not covered: a TLS stream (the production stream is TLS over this socket; the stall is the
 //! same at the socket, the TLS layer is not in these tests), a real RDP server (the xrdp harness
@@ -38,8 +46,12 @@ const SID: &str = "sess-estall";
 /// The kernel buffers of both ends (a request: Linux doubles it and keeps a floor), small so that
 /// the fill is quick.
 const SOCKET_BUFFER: u32 = 8 * 1024;
-/// What the test writes into the full buffers: no byte of an RDP frame is `0xAB` followed by the
-/// frame start, and the content check tells the two apart by LENGTH, never by guessing.
+/// How many distinct mouse positions the input cycles through (consecutive ones always differ,
+/// so every message is a move and every move is a frame).
+const POSITIONS: usize = 1200;
+/// Queued input events: far more frames than any kernel buffer holds.
+const FLOOD: usize = 20_000;
+/// What the idle test writes into the socket by hand.
 const FILL: u8 = 0xAB;
 
 async fn within<F: Future>(secs: u64, f: F) -> F::Output {
@@ -63,22 +75,29 @@ async fn pair() -> (TcpStream, TcpStream) {
     (bridge.unwrap(), accepted.unwrap().0)
 }
 
-/// Write into `stream` until the kernel refuses (`WouldBlock`): the send buffer is full and, since
-/// nothing reads the peer, so is the peer's receive buffer. Returns the bytes taken. The last
-/// rounds are one byte at a time, so that nothing a later write needs is left over.
-async fn fill(stream: &TcpStream) -> usize {
+/// Write into `stream` by hand until the kernel refuses (`WouldBlock`), then keep trying after
+/// every pause of real time (longer than the kernel's longest delayed-ACK timer, 200 ms) until a
+/// whole pause passes with nothing taken: the buffers are full and the kernel has stopped taking
+/// bytes. Returns the bytes taken. A blocking `thread::sleep`, so that tokio's paused clock is not
+/// involved, and a plain `std` socket: every write is a real system call (tokio's `try_write`
+/// answers `WouldBlock` from its cached readiness without asking the kernel again, and the cache
+/// is refreshed only when the runtime turns its I/O driver, which a blocking pause does not).
+fn fill_and_settle(stream: &mut std::net::TcpStream) -> usize {
+    use std::io::Write;
     let mut taken = 0;
-    for chunk in [1024usize, 1, 1, 1] {
-        let bytes = vec![FILL; chunk];
+    let chunk = [FILL; 512];
+    let mut quiet_rounds = 0;
+    while quiet_rounds < 2 {
+        let before = taken;
         loop {
-            match stream.try_write(&bytes) {
+            match stream.write(&chunk) {
                 Ok(n) => taken += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => panic!("filling the socket: {e}"),
             }
         }
-        // let the kernel finish whatever it was doing with the bytes it has (acks, window)
-        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(250));
+        quiet_rounds = if taken == before { quiet_rounds + 1 } else { 0 };
     }
     taken
 }
@@ -142,6 +161,11 @@ fn mouse_move(x: u16) -> Vec<u8> {
     format!(r#"{{"type":"mousemove","x":{x},"y":7}}"#).into_bytes()
 }
 
+/// The `i`-th message of the input series: a move to a position that differs from the previous one.
+fn series(i: usize) -> Vec<u8> {
+    mouse_move((i % POSITIONS) as u16)
+}
+
 /// The bytes the session writes to the server for the viewer message `message` (computed with the
 /// same stage and input state, so the test knows the frame without parsing the loop's output).
 fn frame_for(message: &[u8]) -> Vec<u8> {
@@ -157,6 +181,13 @@ fn frame_for(message: &[u8]) -> Vec<u8> {
     let mut frames = response_frames(stage().process_fastpath_input(&mut image, &events).unwrap());
     assert_eq!(frames.len(), 1);
     frames.remove(0)
+}
+
+/// The frames of every position of the series (one per position, all of one length).
+fn frame_table() -> Vec<Vec<u8>> {
+    let table: Vec<Vec<u8>> = (0..POSITIONS).map(|i| frame_for(&series(i))).collect();
+    assert!(table.iter().all(|f| f.len() == table[0].len()));
+    table
 }
 
 /// What the session writes to the server when it says goodbye.
@@ -178,19 +209,26 @@ struct Rig {
     session: Pin<Box<dyn Future<Output = ()>>>,
 }
 
-fn rig_over(
-    stream: TcpStream,
-    grpc_capacity: usize,
-    tx: Option<mpsc::Sender<AgentToServer>>,
-) -> Rig {
-    let (own_tx, grpc) = mpsc::channel(grpc_capacity);
+impl Rig {
+    /// Queue `n` messages of the input series.
+    fn flood(&self, n: usize) {
+        for i in 0..n {
+            self.input.send(series(i)).unwrap();
+        }
+    }
+}
+
+fn rig_over(stream: TcpStream, tx: Option<mpsc::Sender<AgentToServer>>) -> Rig {
+    let (own_tx, grpc) = mpsc::channel(4);
     let tx = tx.unwrap_or(own_tx);
     let cancel = CancellationToken::new();
     let (input, input_rx) = mpsc::unbounded_channel();
     let (_cmd, cmd_rx) = mpsc::unbounded_channel();
     let out = Out::new(tx, SID.to_owned(), cancel.clone());
     let session_cancel = cancel.clone();
-    let session = Box::pin(async move {
+    // unconstrained: tokio's cooperative budget would otherwise end a poll after 128 queue reads,
+    // a Pending that is not a stall
+    let session = Box::pin(tokio::task::unconstrained(async move {
         run_session(
             TokioFramed::new(stream),
             connection(),
@@ -205,7 +243,7 @@ fn rig_over(
             BridgeStamp::new(),
         )
         .await
-    });
+    }));
     Rig {
         cancel,
         input,
@@ -223,21 +261,27 @@ async fn read_to_the_end(mut peer: TcpStream) -> Vec<u8> {
     got
 }
 
-/// `got` is exactly: `filled` bytes of [`FILL`], then at most a PREFIX of `frame` (the write the
-/// cancel cut short), nothing else.
-fn assert_fill_then_a_prefix_of(got: &[u8], filled: usize, frame: &[u8]) {
-    assert!(got.len() >= filled, "the kernel lost bytes it had accepted");
-    assert!(
-        got[..filled].iter().all(|b| *b == FILL),
-        "the bytes before the stalled write were altered"
+/// `got` is WHOLE frames of the series, in order from the first, then at most a PREFIX of the
+/// next one (the write the cancel cut short), nothing else; and not the whole input. Returns the
+/// number of whole frames.
+fn assert_frames_then_a_prefix(got: &[u8], table: &[Vec<u8>]) -> usize {
+    let flen = table[0].len();
+    let whole = got.len() / flen;
+    assert!(whole < FLOOD, "the whole input got through a stalled peer");
+    for i in 0..whole {
+        assert_eq!(
+            &got[i * flen..(i + 1) * flen],
+            &table[i % POSITIONS][..],
+            "frame {i} is not the frame the viewer's input {i} makes"
+        );
+    }
+    let rest = &got[whole * flen..];
+    assert_eq!(
+        rest,
+        &table[whole % POSITIONS][..rest.len()],
+        "a mix of frames, not a prefix"
     );
-    let rest = &got[filled..];
-    assert!(
-        rest.len() < frame.len(),
-        "a whole frame got through a full socket ({} bytes)",
-        rest.len()
-    );
-    assert_eq!(rest, &frame[..rest.len()], "a mix of frames, not a prefix");
+    whole
 }
 
 // ----- 1. a frame written to a peer that stopped reading --------------------------------------
@@ -245,14 +289,11 @@ fn assert_fill_then_a_prefix_of(got: &[u8], filled: usize, frame: &[u8]) {
 #[tokio::test(start_paused = true)]
 async fn a_write_to_a_peer_that_stopped_reading_blocks_and_only_the_cancel_ends_it() {
     let (client, peer) = pair().await;
-    let filled = fill(&client).await;
-    assert!(filled > 0, "the kernel took nothing");
-    let mut rig = rig_over(client, 4, None);
-    let message = mouse_move(10);
-    rig.input.send(message.clone()).unwrap();
+    let mut rig = rig_over(client, None);
+    rig.flood(FLOOD);
 
-    // one poll runs the loop until every branch waits: the event is taken, the frame is built and
-    // the write to the full socket is pending
+    // one poll runs the loop until every branch waits: it takes input and writes frames until the
+    // kernel cannot take another; with input still queued, the only way to wait is the write
     assert!(poll!(rig.session.as_mut()).is_pending());
     // the only thing sent to the viewer so far is the `rdp_connected` status of the start
     let connected = rig.grpc.try_recv().expect("the connected status");
@@ -260,14 +301,14 @@ async fn a_write_to_a_peer_that_stopped_reading_blocks_and_only_the_cancel_ends_
         panic!("not a VNC message");
     };
     assert_eq!(sent.data.first(), Some(&TAG_STATUS));
-    // it stays so: the session does not end by itself and drops no frame (a mutant that gave the
-    // write a short limit would end it here once the paused clock moves; this one stays parked)
+    // it stays so: the session does not end by itself (a mutant that gave the write a limit would
+    // end it here once the paused clock has moved past that limit)
     tokio::time::advance(Duration::from_secs(3600)).await;
     assert!(poll!(rig.session.as_mut()).is_pending());
     assert!(rig.grpc.try_recv().is_err(), "nothing else was sent");
 
-    // the cancel ends the write at once: no goodbye (the write was not the cancel arm's), so no
-    // virtual time passes at all
+    // the cancel ends the write at once: the goodbye is not tried (the loop is not at its cancel
+    // arm), so no virtual time passes at all; with the loop idle it would take the goodbye limit
     rig.cancel.cancel();
     let before = tokio::time::Instant::now();
     within(10, rig.session.as_mut()).await;
@@ -279,7 +320,8 @@ async fn a_write_to_a_peer_that_stopped_reading_blocks_and_only_the_cancel_ends_
 
     // the socket is released: the peer reads what the kernel took, then the end of the stream
     let got = read_to_the_end(peer).await;
-    assert_fill_then_a_prefix_of(&got, filled, &frame_for(&message));
+    let whole = assert_frames_then_a_prefix(&got, &frame_table());
+    assert!(whole > 0, "the session wrote nothing before it stalled");
 }
 
 // ----- 2. the goodbye to a peer that stopped reading ------------------------------------------
@@ -287,8 +329,11 @@ async fn a_write_to_a_peer_that_stopped_reading_blocks_and_only_the_cancel_ends_
 #[tokio::test(start_paused = true)]
 async fn the_goodbye_to_a_peer_that_stopped_reading_ends_at_its_limit_and_the_socket_closes() {
     let (client, peer) = pair().await;
-    let filled = fill(&client).await;
-    let mut rig = rig_over(client, 4, None);
+    let mut by_hand = client.into_std().unwrap();
+    let filled = fill_and_settle(&mut by_hand);
+    assert!(filled > 0, "the kernel took nothing");
+    let client = TcpStream::from_std(by_hand).unwrap();
+    let mut rig = rig_over(client, None);
     // idle: nothing to write, every branch waits
     assert!(poll!(rig.session.as_mut()).is_pending());
 
@@ -310,8 +355,13 @@ async fn the_goodbye_to_a_peer_that_stopped_reading_ends_at_its_limit_and_the_so
         took <= Duration::from_secs(5),
         "a goodbye to a stalled peer holds the session for {took:?}"
     );
+    // the peer gets the bytes the test wrote, then at most a prefix of the goodbye, then the end
     let got = read_to_the_end(peer).await;
-    assert_fill_then_a_prefix_of(&got, filled, &goodbye_frame());
+    assert!(got.len() >= filled && got[..filled].iter().all(|b| *b == FILL));
+    let rest = &got[filled..];
+    let goodbye = goodbye_frame();
+    assert!(rest.len() < goodbye.len(), "the whole goodbye got through");
+    assert_eq!(rest, &goodbye[..rest.len()]);
 }
 
 // ----- 3. a slow peer is not a stalled one ------------------------------------------------------
@@ -319,22 +369,18 @@ async fn the_goodbye_to_a_peer_that_stopped_reading_ends_at_its_limit_and_the_so
 #[tokio::test]
 async fn a_peer_that_resumes_reading_gets_every_byte_in_order_and_the_session_goes_on() {
     let (client, mut peer) = pair().await;
-    let filled = fill(&client).await;
-    let mut rig = rig_over(client, 4, None);
-    let first = mouse_move(20);
-    let second = mouse_move(21);
-    rig.input.send(first.clone()).unwrap();
+    let mut rig = rig_over(client, None);
+    rig.flood(FLOOD);
     assert!(
         poll!(rig.session.as_mut()).is_pending(),
         "parked in the write"
     );
-    rig.input.send(second.clone()).unwrap();
 
-    // the peer comes back and reads everything: the session writes the first frame, then the
-    // second, with nothing dropped or reordered (back-pressure, not loss)
-    let (f1, f2) = (frame_for(&first), frame_for(&second));
-    let total = filled + f1.len() + f2.len();
-    let mut got = vec![0u8; total];
+    // the peer comes back and reads everything: the session writes every frame, in order, with
+    // nothing dropped or reordered (back-pressure, not loss)
+    let table = frame_table();
+    let flen = table[0].len();
+    let mut got = vec![0u8; FLOOD * flen];
     {
         let mut session = rig.session.as_mut();
         tokio::select! {
@@ -342,9 +388,13 @@ async fn a_peer_that_resumes_reading_gets_every_byte_in_order_and_the_session_go
             _ = &mut session => panic!("the session ended while the peer was only slow"),
         }
     }
-    assert!(got[..filled].iter().all(|b| *b == FILL));
-    assert_eq!(&got[filled..filled + f1.len()], &f1[..]);
-    assert_eq!(&got[filled + f1.len()..], &f2[..]);
+    for i in 0..FLOOD {
+        assert_eq!(
+            &got[i * flen..(i + 1) * flen],
+            &table[i % POSITIONS][..],
+            "frame {i}"
+        );
+    }
     assert!(
         poll!(rig.session.as_mut()).is_pending(),
         "the session is still alive"
@@ -367,7 +417,6 @@ struct Threaded {
     ended: Arc<AtomicBool>,
     parked: std::sync::mpsc::Receiver<()>,
     peer: std::net::TcpStream,
-    filled: usize,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -383,16 +432,15 @@ fn spawn_bridge(tx: mpsc::Sender<AgentToServer>, stalled: bool) -> Threaded {
             .unwrap();
         rt.block_on(async move {
             let (client, peer) = pair().await;
-            let filled = if stalled { fill(&client).await } else { 0 };
-            let mut rig = rig_over(client, 4, Some(tx));
+            let mut rig = rig_over(client, Some(tx));
             if stalled {
-                // an event that leaves the loop parked in the write of its frame
-                rig.input.send(mouse_move(30)).unwrap();
+                // input that leaves the loop parked in the write of a frame
+                rig.flood(FLOOD);
             }
             let peer = peer.into_std().unwrap();
             peer.set_nonblocking(false).unwrap();
             setup_tx
-                .send((rig.cancel.clone(), rig.input.clone(), peer, filled))
+                .send((rig.cancel.clone(), rig.input.clone(), peer))
                 .unwrap();
             // the first poll: a stalled loop is parked in the write, a healthy one waits for input
             assert!(poll!(rig.session.as_mut()).is_pending());
@@ -401,14 +449,13 @@ fn spawn_bridge(tx: mpsc::Sender<AgentToServer>, stalled: bool) -> Threaded {
             ended_by_thread.store(true, Ordering::SeqCst);
         });
     });
-    let (cancel, input, peer, filled) = setup_rx.recv().unwrap();
+    let (cancel, input, peer) = setup_rx.recv().unwrap();
     Threaded {
         cancel,
         input,
         ended,
         parked,
         peer,
-        filled,
         thread,
     }
 }
@@ -427,7 +474,7 @@ fn a_bridge_stalled_on_its_peer_does_not_hold_up_another_bridge_or_the_agents_st
     // the healthy bridge does its job while the other one is stuck: the viewer's event becomes a
     // frame that the healthy peer reads (a blocking read: it returns when the bytes arrive; a
     // bridge held up by the stalled one would never write them)
-    let message = mouse_move(40);
+    let message = series(40);
     healthy.input.send(message.clone()).unwrap();
     let frame = frame_for(&message);
     let mut peer = healthy.peer.try_clone().unwrap();
@@ -455,7 +502,7 @@ fn a_bridge_stalled_on_its_peer_does_not_hold_up_another_bridge_or_the_agents_st
         .unwrap(); // a hang guard only
     let mut got = Vec::new();
     peer.read_to_end(&mut got).unwrap();
-    assert_fill_then_a_prefix_of(&got, stalled.filled, &frame_for(&mouse_move(30)));
+    assert!(assert_frames_then_a_prefix(&got, &frame_table()) > 0);
     drop(stalled.input);
 }
 
