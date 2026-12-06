@@ -951,7 +951,7 @@ async fn run_bridge<H>(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
-    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     progress: Arc<BridgeStamp>,
 ) where
     H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
@@ -971,7 +971,7 @@ async fn run_bridge<H>(
     };
 
     let mic = Arc::new(Mutex::new(MicState::default()));
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
 
     let connected = tokio::select! {
         r = tokio::time::timeout(
@@ -993,6 +993,36 @@ async fn run_bridge<H>(
         }
     };
 
+    run_session(
+        framed, result, &sid, &out, quality, fps, cancel, input_rx, cmd_rx, mic, progress,
+    )
+    .await;
+
+    tracing::info!("RDP bridge {} ended", sid);
+    drop(host);
+}
+
+/// The session loop of a connected bridge, over any stream (VEZHA-26 E-STALL): everything
+/// `run_bridge` did after the connect, moved out unchanged so that a test can run it over a
+/// real loopback socket whose peer stops reading. `framed` and `result` are what the connect
+/// produced; the stream (and so the socket) is dropped when this returns, BEFORE `run_bridge`
+/// drops the host guard that puts the Remote Desktop setting back.
+#[allow(clippy::too_many_arguments)]
+async fn run_session<S>(
+    framed: ironrdp_tokio::TokioFramed<S>,
+    result: ironrdp_connector::ConnectionResult,
+    sid: &str,
+    out: &Out,
+    quality: u8,
+    fps: u32,
+    cancel: CancellationToken,
+    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
+    mic: Arc<Mutex<MicState>>,
+    progress: Arc<BridgeStamp>,
+) where
+    S: Send + Sync + Unpin + AsyncRead + AsyncWrite,
+{
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let mut image = DecodedImage::new(
         PixelFormat::RgbA32,
@@ -1177,9 +1207,6 @@ async fn run_bridge<H>(
             }
         }
     }
-
-    tracing::info!("RDP bridge {} ended", sid);
-    drop(host);
 }
 
 #[cfg(test)]
@@ -2697,3 +2724,8 @@ mod r4a4_tests;
 #[cfg(test)]
 #[path = "rdp_r4a4qa_tests.rs"]
 mod r4a4qa_tests;
+
+// VEZHA-26 E-STALL: the session loop over a real loopback socket whose peer stops reading (F4c).
+#[cfg(test)]
+#[path = "rdp_estall_tests.rs"]
+mod estall_tests;
