@@ -524,6 +524,9 @@ async fn concurrent_logins_of_one_session_start_one_bridge() {
         for t in tasks {
             t.await.unwrap();
         }
+        // the bridge runs on a thread of its own: wait until it has started (a fixed sleep alone
+        // is not enough on a loaded machine: QA E-VIEW-3 F-QA-10), then give a second one time to show
+        until("the bridge started", || bridge.runs() >= 1).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(
             bridge.runs(),
