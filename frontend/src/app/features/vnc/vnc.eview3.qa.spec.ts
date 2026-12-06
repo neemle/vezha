@@ -154,7 +154,7 @@ describe('VncComponent: QA probes of the Back wait (VEZHA-26 E-VIEW-3)', () => {
 
   // ───────────────────────── QA probes of the Back wait ─────────────────────────
 
-  it.fails('KNOWN DEFECT QA F-QA-8: a clock that steps BACK between the end of the sign-in and the click stretches the wait by the size of the step', async () => {
+  it('QA F-QA-8 (fixed in E-VIEW-4, monotonic clock): a clock that steps BACK between the end of the sign-in and the click does not stretch the wait', async () => {
     await userSessionAgent();
     failedSignIn();
     advance(100);
@@ -191,7 +191,7 @@ describe('VncComponent: QA probes of the Back wait (VEZHA-26 E-VIEW-3)', () => {
     expect(reconnectNow).toHaveBeenCalledTimes(1);
   });
 
-  it.fails('KNOWN DEFECT QA F-QA-9: Back, the form opened again inside the wait, Back again: an agent that never resumes its stream leaves a stale picture for good', async () => {
+  it('QA F-QA-9 (fixed in E-VIEW-4): Back, the form opened again inside the wait, Back again: an agent that never resumes its stream still gets the new session', async () => {
     await userSessionAgent();
     failedSignIn();
     comp.closeLogin(); // the wait starts
