@@ -13,8 +13,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 
 use crate::characterization::assert_clean_environment;
-use crate::http_harness::{HttpResponse, TestApp};
 use crate::http::middleware::{content_etag, if_none_match_matches, is_i18n_resource};
+use crate::http_harness::{HttpResponse, TestApp};
 
 struct Web {
     base: std::path::PathBuf,
@@ -77,7 +77,8 @@ async fn a_translation_file_is_revalidated_on_every_load_and_never_cached_for_a_
             "{name}"
         );
         assert!(
-            r.header("etag").is_some_and(|t| t.starts_with('"') && t.ends_with('"')),
+            r.header("etag")
+                .is_some_and(|t| t.starts_with('"') && t.ends_with('"')),
             "{name}: a strong validator makes the question cheap"
         );
         assert!(
@@ -93,7 +94,8 @@ async fn a_translation_file_is_revalidated_on_every_load_and_never_cached_for_a_
 }
 
 #[tokio::test]
-async fn a_browser_that_holds_the_current_file_gets_a_304_and_one_that_holds_an_old_file_gets_the_new_one() {
+async fn a_browser_that_holds_the_current_file_gets_a_304_and_one_that_holds_an_old_file_gets_the_new_one()
+ {
     let web = Web::new().await;
     let first = web.get("/assets/i18n/en.json", None).await;
     let tag = first.header("etag").expect("an ETag").to_string();
@@ -107,7 +109,11 @@ async fn a_browser_that_holds_the_current_file_gets_a_304_and_one_that_holds_an_
     // an upgrade changes the file: the old validator no longer matches, the new answer is a full 200
     web.rewrite("en.json", "{\"a\":\"one\",\"b\":\"two\"}");
     let upgraded = web.get("/assets/i18n/en.json", Some(&tag)).await;
-    assert_eq!(upgraded.status, StatusCode::OK, "a stale validator must not get a 304");
+    assert_eq!(
+        upgraded.status,
+        StatusCode::OK,
+        "a stale validator must not get a 304"
+    );
     assert!(upgraded.text().contains("two"));
     assert_ne!(upgraded.header("etag"), Some(tag.as_str()));
 
@@ -132,7 +138,10 @@ async fn the_other_cache_classes_are_unchanged() {
     assert!(hashed.header("etag").is_none());
     // the shell: always revalidated
     let shell = web.get("/", None).await;
-    assert_eq!(shell.header("cache-control"), Some("no-cache, must-revalidate"));
+    assert_eq!(
+        shell.header("cache-control"),
+        Some("no-cache, must-revalidate")
+    );
     // an image and a JSON file that is NOT a translation file: the daily class as before
     for path in ["/logo.svg", "/assets/data.json"] {
         let r = web.get(path, None).await;
@@ -168,7 +177,10 @@ fn the_validator_comparison_follows_if_none_match() {
     };
     assert!(if_none_match_matches(&with(&tag), &tag));
     assert!(if_none_match_matches(&with(&format!("W/{tag}")), &tag));
-    assert!(if_none_match_matches(&with(&format!("\"zzz\", {tag}")), &tag));
+    assert!(if_none_match_matches(
+        &with(&format!("\"zzz\", {tag}")),
+        &tag
+    ));
     assert!(if_none_match_matches(&with("*"), &tag));
     assert!(!if_none_match_matches(&with("\"zzz\""), &tag));
     assert!(!if_none_match_matches(&HeaderMap::new(), &tag));
