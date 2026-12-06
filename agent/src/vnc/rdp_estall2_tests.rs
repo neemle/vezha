@@ -614,6 +614,10 @@ async fn a_bridge_really_parked_in_a_write_is_ended_as_a_whole_session_after_the
     let bridge = LiveBridge::new(false);
     let mut w = world(bridge.clone()).await;
     settle("the bridge connected", || bridge.started()).await;
+    // The test's clock stops HERE, before anything slow happens: however long the flood below
+    // takes on a loaded machine, the stall limit is measured on the clock that only `advance`
+    // moves, so nothing ends the session before the test says so.
+    tokio::time::pause();
     // enough keys that the frames outgrow the kernel buffers: the bridge parks in a write
     for message in key_burst(40_000) {
         w.input(&message).await;
@@ -625,10 +629,12 @@ async fn a_bridge_really_parked_in_a_write_is_ended_as_a_whole_session_after_the
     assert!(w.registered().await);
     assert!(!bridge.ended());
 
-    // the clock moves past the limit (the bridge stamped its last take on its own clock, so only
-    // the lower bound is asserted here: the exact bounds are the tests above)
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(120)).await;
+    // The clock moves past the limit. The bridge (on a thread of its own, with its own real
+    // clock) stamped its last take with real time, which is AHEAD of this paused clock by as
+    // much real time as the flood took; so only a lower bound is asserted here (the exact
+    // bounds are the tests above), and the advance is large (25 minutes) while still inside the
+    // idle reaper's 30.
+    tokio::time::advance(Duration::from_secs(25 * 60)).await;
     settle("the bridge ended", || bridge.ended()).await;
     w.assert_ended_with("input_stalled").await;
 
@@ -774,6 +780,9 @@ async fn a_burst_of_ten_thousand_key_events_through_a_healthy_bridge_ends_nothin
     let bridge = LiveBridge::new(true);
     let mut w = world(bridge.clone()).await;
     settle("the bridge connected", || bridge.started()).await;
+    // the test's clock stops here: what is asserted is the backstop and the delivery, not how fast
+    // a loaded machine drains (the stall clock is exercised on the paused clock in its own tests)
+    tokio::time::pause();
     let burst = key_burst(BURST);
     let expected = wire_of(&burst);
     let mut worst = 0usize;
@@ -814,6 +823,7 @@ async fn a_burst_of_ten_thousand_mouse_moves_through_a_healthy_bridge_ends_nothi
     let bridge = LiveBridge::new(true);
     let mut w = world(bridge.clone()).await;
     settle("the bridge connected", || bridge.started()).await;
+    tokio::time::pause(); // as above
     let mut worst = 0usize;
     for i in 0..BURST {
         w.input(&series(i)).await;

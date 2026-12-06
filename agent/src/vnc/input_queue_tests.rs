@@ -59,6 +59,10 @@ fn the_limits_are_the_decided_ones() {
     assert_eq!(production.message, MESSAGE_LIMIT);
     assert_eq!(production.coalesce_from, Some(COALESCE_DEPTH));
     assert_eq!(Limits::exact().coalesce_from, None);
+    assert_eq!(Limits::exact().stall, Duration::MAX);
+    assert_eq!(Limits::exact().messages, BACKLOG_MESSAGES);
+    assert_eq!(Limits::exact().bytes, BACKLOG_BYTES);
+    assert_eq!(Limits::exact().message, MESSAGE_LIMIT);
     // the watchdog looks well inside the limit
     assert!(WATCH_EVERY * 10 <= STALL_LIMIT);
 }

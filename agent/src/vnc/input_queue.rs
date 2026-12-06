@@ -75,11 +75,14 @@ impl Limits {
         }
     }
 
-    /// The production bounds without merging: every message is delivered as it was sent.
+    /// A queue that only delivers: nothing is merged (every message arrives as it was sent) and no
+    /// stall is declared (the stall is a clock, and a test of the session loop that spends real
+    /// time must not be ended by it under load). The backstop and the message cap stay.
     #[cfg(test)]
     pub(crate) const fn exact() -> Self {
         Self {
             coalesce_from: None,
+            stall: Duration::MAX,
             ..Self::production()
         }
     }
