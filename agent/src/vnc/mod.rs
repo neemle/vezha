@@ -207,7 +207,8 @@ impl VncManager {
 
     pub async fn start_session(&self, session_id: &str, quality: u8, fps: u32) {
         let (_, capture_cancel) = self.register_session(session_id, quality, fps).await;
-        self.start_registered(session_id, quality, fps, capture_cancel).await;
+        self.start_registered(session_id, quality, fps, capture_cancel)
+            .await;
     }
 
     /// The rest of [`Self::start_session`], for a session that is registered: say `Started`, then
