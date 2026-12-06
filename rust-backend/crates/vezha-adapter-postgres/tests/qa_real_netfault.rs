@@ -1,18 +1,20 @@
-//! VEZHA-35 PG2c-5 QA: the kernel-level guard (`tcp_user_timeout` 10 s, keepalive 10 s + 3 x 5 s) against holes the dev's tests do not
-//! make: SHORT holes that heal (the guard must not condemn a connection for a blip), holes of both address families (IPv4 and IPv6),
-//! and the port's error for a statement the guard ended.
+//! VEZHA-35 PG2c-5 QA (flipped to the PG2c-6 numbers, rulebook 701.1, each flip says so): the kernel-level guard (`tcp_user_timeout` 30 s
+//! since PG2c-6, 10 s in PG2c-5; keepalive 10 s idle, 5 s apart) against holes the dev's tests do not make: SHORT holes that heal (the
+//! guard must not condemn a connection for a blip), holes of both address families (IPv4 and IPv6), and the port's error for a
+//! statement the guard ended.
 //!
-//! The measurement that motivates them: the dev's record says "a hole shorter than 10 s changes nothing (the retransmissions get
-//! through)". Two kernel facts say otherwise, and the tests below measure both:
+//! The measurement that motivated them (PG2c-5 QA, F-2): the dev's record said "a hole shorter than 10 s changes nothing (the
+//! retransmissions get through)". With the PG2c-5 numbers two kernel facts said otherwise, and these tests measured both:
 //!
-//! * data SENT into a hole is retransmitted at 0.2, 0.6, 1.4, 3.0, 6.2 s ... after the first send (the retransmission timer doubles) and
-//!   the kernel gives up at `tcp_user_timeout`, with no retransmission between 6.2 s and the 10 s mark: a hole that heals between those
-//!   two moments still ends the statement;
-//! * a statement that is RUNNING (nothing in flight) is watched by the keepalive only, and with `TCP_USER_TIMEOUT` (10 s) not above
-//!   `keepalives_idle` (10 s) the kernel closes the connection at the timer that follows the FIRST probe if that probe was not answered
-//!   (`tcp_keepalive_timer`: more than `tcp_user_timeout` since the last packet it received and a probe outstanding), without sending
-//!   a second one and whether or not the network is back by then: ONE lost probe (a hole of one second that swallows it) ends a
-//!   running statement about 5 s later, not after `keepalives_retries` probes.
+//! * data SENT into a hole is retransmitted at 0.2, 0.6, 1.4, 3.0, 6.2, 12.6 s ... after the first send (the retransmission timer
+//!   doubles) and the kernel gives up at `tcp_user_timeout`; with 10 s there was no retransmission between 6.2 s and the 10 s mark, so a
+//!   hole that healed between those two moments still ended the statement. With 30 s the next retransmission after 6.2 s is at 12.6 s,
+//!   so a hole of up to 12 s is survived (the tests below assert it);
+//! * a statement that is RUNNING (nothing in flight) is watched by the keepalive only, and with `TCP_USER_TIMEOUT` not above
+//!   `keepalives_idle` the kernel closes the connection at the timer that follows the FIRST probe if that probe was not answered
+//!   (`tcp_keepalive_timer`: more than `tcp_user_timeout` since the last packet it received and a probe outstanding): ONE lost probe
+//!   ended a running statement about 5 s later. With 30 s the kernel closes at the first probe timer that finds 30 s of silence (the
+//!   probes at 10, 15, 20, 25 s, closed at 30 s), so a hole that swallows three probes in a row is survived (asserted below).
 //!
 //! Every test makes the kernel of THIS machine drop the packets (`iptables` or `ip6tables`, `CAP_NET_ADMIN`), so each is `#[ignore]`d,
 //! needs `VEZHA_TEST_NETFAULT=1`, carries `real_netfault` in its name (the database tier skips it) and is run by hand or by the QA's
@@ -259,71 +261,70 @@ async fn qa_real_netfault_a_short_hole_under_data_in_flight_is_survived() {
     );
 }
 
-/// The measured table for data in flight: which hole lengths end the statement (printed; the assertion is the one the kernel's
-/// schedule makes certain: a 9 s hole is over before the 10 s mark but no retransmission falls in 6.2 s to 10 s, so it ends the
-/// statement even though it healed).
+/// FLIPPED in PG2c-6 (rulebook 701.1, F-2; it was `..._holes_of_four_to_nine_seconds_under_data_in_flight_measured`, which asserted that a
+/// 9 s hole that healed before the 10 s mark STILL ended the statement, the PG2c-5 numbers: no retransmission fell between 6.2 s and 10 s).
+/// With `tcp_user_timeout` 30 s the next retransmission after 6.2 s is at 12.6 s: holes of 4, 6, 8, 9 and 12 s are all survived.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL and a real network fault (VEZHA_TEST_NETFAULT=1, CAP_NET_ADMIN)"]
-async fn qa_real_netfault_holes_of_four_to_nine_seconds_under_data_in_flight_measured() {
+async fn qa_real_netfault_holes_of_four_to_twelve_seconds_under_data_in_flight_are_survived() {
     let _ = NEEDS_DATABASE;
     let mut table = Vec::new();
-    for len in [4_u64, 6, 8, 9] {
+    for len in [4_u64, 6, 8, 9, 12] {
         let (ended, took) = in_flight(len).await;
         eprintln!("qa netfault | in flight, hole {len} s: ended ok {ended}, after {took:?}");
         table.push((len, ended));
     }
     eprintln!("qa netfault | in flight (hole s, survived): {table:?}");
-    let nine = table.last().expect("measured").1;
     assert!(
-        !nine,
-        "a 9 s hole that healed before the 10 s mark: measured as ending the statement ({table:?})"
+        table.iter().all(|(_, survived)| *survived),
+        "a hole of up to 12 s that healed must not end the statement ({table:?})"
     );
 }
 
-/// A hole of ONE second that swallows the first keepalive probe of a running statement ends it: the kernel closes the connection at the
-/// timer after the probe (about 5 s later, 15 s into the statement) although the network is back long before. (The dev's record says a
-/// hole shorter than 10 s changes nothing; with these numbers a single lost probe, or a lost answer to it, is enough.)
+/// FLIPPED in PG2c-6 (701.1, F-2; it was `..._a_one_second_hole_that_swallows_a_probe_ends_a_running_statement`, which asserted that the
+/// statement ENDED with an error about 15 s in: one lost probe closed the connection at the next timer, the PG2c-5 numbers). Now a hole of
+/// ONE second that swallows the first keepalive probe of a running statement changes nothing: the statement is answered at its own end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL and a real network fault (VEZHA_TEST_NETFAULT=1, CAP_NET_ADMIN)"]
-async fn qa_real_netfault_a_one_second_hole_that_swallows_a_probe_ends_a_running_statement() {
+async fn qa_real_netfault_a_one_second_hole_that_swallows_a_probe_does_not_end_a_running_statement()
+ {
     let _ = NEEDS_DATABASE;
     let (ended, took) = running(1, 40.0).await;
     eprintln!(
         "qa netfault | running, hole 1 s from the first probe: ended ok {ended}, after {took:?}"
     );
-    assert!(!ended, "one swallowed probe ends the statement");
+    assert!(ended, "one swallowed probe must not end the statement");
     assert!(
-        took < secs(30),
-        "it ended at the timer after the probe, not at the end of the statement"
+        took >= secs(39),
+        "the statement ran to its own end (40 s), it was not cut: {took:?}"
     );
 }
 
-/// The same with a hole of 7 s (it covers both the first and the second probe): the statement ends with an error, as above.
+/// FLIPPED in PG2c-6 (701.1, F-2; it was `..._a_seven_second_hole_over_two_probes_ends_a_running_statement`, which asserted an error at
+/// about 16 s): a hole of 7 s (the first and the second probe) and one of 12 s (three probes) end nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL and a real network fault (VEZHA_TEST_NETFAULT=1, CAP_NET_ADMIN)"]
-async fn qa_real_netfault_a_seven_second_hole_over_two_probes_ends_a_running_statement() {
+async fn qa_real_netfault_holes_over_two_and_three_probes_do_not_end_a_running_statement() {
     let _ = NEEDS_DATABASE;
-    let (ended, took) = running(7, 40.0).await;
-    eprintln!(
-        "qa netfault | running, hole 7 s from the first probe: ended ok {ended}, after {took:?}"
-    );
-    assert!(
-        !ended,
-        "a hole that covers two probes ends the statement although it healed (tcp_user_timeout at the second probe)"
-    );
-    assert!(
-        took < secs(30),
-        "it ended at the second probe, about 16 s into the statement, not at the end of the statement"
-    );
+    for len in [7_u64, 12] {
+        let (ended, took) = running(len, 40.0).await;
+        eprintln!(
+            "qa netfault | running, hole {len} s from the first probe: ended ok {ended}, after {took:?}"
+        );
+        assert!(
+            ended,
+            "a hole of {len} s that covers probes and healed must not end the statement"
+        );
+        assert!(took >= secs(39), "{took:?}");
+    }
 }
 
-/// An IDLE connection of a pool behind a 7 s hole that covers two probes is closed by the kernel; the next request is answered all the
-/// same: the pool's `Verified` recycle finds it closed and the pool dials another (no error reaches the caller). Prints whether the
-/// backend process of the connection changed.
+/// An IDLE connection of a pool behind a 7 s hole that covers two probes. FLIPPED in PG2c-6 (701.1, F-2; it was
+/// `..._an_idle_pool_connection_closed_by_a_healed_hole_is_replaced_without_an_error` and only PRINTED whether the backend changed: with
+/// the PG2c-5 numbers the kernel closed the connection and the pool replaced it): now the connection is the same one afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL and a real network fault (VEZHA_TEST_NETFAULT=1, CAP_NET_ADMIN)"]
-async fn qa_real_netfault_an_idle_pool_connection_closed_by_a_healed_hole_is_replaced_without_an_error()
- {
+async fn qa_real_netfault_an_idle_pool_connection_is_not_closed_by_a_healed_hole() {
     let _ = NEEDS_DATABASE;
     let mut hole = Hole::to(&database_url());
     let pool = PgPool::build(&guarded_config(1)).expect("the pool");
@@ -345,6 +346,10 @@ async fn qa_real_netfault_an_idle_pool_connection_closed_by_a_healed_hole_is_rep
     eprintln!(
         "qa netfault | idle connection, hole 7 s over two probes: backend pid {first} -> {again} (changed: {})",
         first != again
+    );
+    assert_eq!(
+        first, again,
+        "the kernel did not close the idle connection: the same backend answers"
     );
 }
 
@@ -373,7 +378,9 @@ async fn qa_real_netfault_a_statement_the_guard_ended_is_connection_lost_at_the_
         matches!(port, vezha_application::RepoError::ConnectionLost),
         "{port:?}"
     );
-    assert!(took < secs(30));
+    // (a hang guard: the kernel ends it at the 30 s user timeout, the figure is printed above and recorded in `## VEZHA-35 PG2c-6`;
+    // flipped from `took < 30 s`, the PG2c-5 bound for a 10 s user timeout, rulebook 701.1)
+    assert!(took < secs(45));
 }
 
 /// The kernel holds the keepalive the pool asked for, for the address family of the URL (`ss -o`).

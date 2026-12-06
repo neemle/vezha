@@ -39,20 +39,23 @@ pub fn host_port(url: &str) -> (String, u16) {
     }
 }
 
-fn iptables(args: &[&str]) -> bool {
-    let out = Command::new("iptables")
+/// `iptables` for an IPv4 server, `ip6tables` for an IPv6 one (PG2c-6: the address family is the one of the test database's URL).
+fn iptables(v6: bool, args: &[&str]) -> bool {
+    let tool = if v6 { "ip6tables" } else { "iptables" };
+    let out = Command::new(tool)
         .args(["-w", "10"])
         .args(args)
         .output()
         .unwrap_or_else(|e| {
-            panic!("`iptables` could not be run ({e}): the real-network tests need iptables and CAP_NET_ADMIN")
+            panic!("`{tool}` could not be run ({e}): the real-network tests need iptables and CAP_NET_ADMIN")
         });
     out.status.success()
 }
 
 impl NetHole {
     /// The hole for the server of `url` (still closed). Panics when the switch is off, `iptables` is not there or the firewall cannot
-    /// be changed: a test that asked for a real network fault must not pass without one.
+    /// be changed: a test that asked for a real network fault must not pass without one. A host name resolves to its IPv4 address when it
+    /// has one; an IPv6 literal (`postgres://u@[fd00:c5::2]:5432/db`) makes the hole an IPv6 one (`ip6tables`).
     pub fn to(url: &str) -> Self {
         assert_eq!(
             std::env::var(NETFAULT_ENV).as_deref(),
@@ -60,11 +63,17 @@ impl NetHole {
             "{NETFAULT_ENV}=1 is needed: this test changes the firewall of the machine (scripts/ci/netfault-tests.sh)"
         );
         let (host, port) = host_port(url);
-        let server = (host.as_str(), port)
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let addresses: Vec<SocketAddr> = (host, port)
             .to_socket_addrs()
             .unwrap_or_else(|e| panic!("the test database host does not resolve: {e}"))
+            .collect();
+        let server = addresses
+            .iter()
+            .copied()
             .find(SocketAddr::is_ipv4)
-            .expect("an IPv4 address of the test database host");
+            .or_else(|| addresses.first().copied())
+            .expect("an address of the test database host");
         let hole = Self {
             server,
             open: false,
@@ -114,7 +123,7 @@ impl NetHole {
             // `-I CHAIN 1 <spec>`: first in the chain, ahead of any ACCEPT
             args.insert(0, "-I");
             args.extend(rule[1..].iter().map(String::as_str));
-            iptables(&args)
+            iptables(self.server.is_ipv6(), &args)
         })
     }
 
@@ -124,7 +133,7 @@ impl NetHole {
         for rule in self.rules() {
             let mut args = vec!["-D"];
             args.extend(rule.iter().map(String::as_str));
-            any |= iptables(&args);
+            any |= iptables(self.server.is_ipv6(), &args);
         }
         any
     }
@@ -141,12 +150,35 @@ impl NetHole {
         self.open = false;
     }
 
+    /// How many connections of this machine to the server the kernel lists as ESTABLISHED (`ss`): a connection the kernel has closed is
+    /// not listed any more, whatever the process above it still believes.
+    pub fn established(&self) -> usize {
+        let out = Command::new("ss")
+            .args(["-H", "-t", "-n", "state", "established", "dst"])
+            .arg(if self.server.is_ipv6() {
+                format!("[{}]:{}", self.server.ip(), self.server.port())
+            } else {
+                format!("{}:{}", self.server.ip(), self.server.port())
+            })
+            .output()
+            .unwrap_or_else(|e| panic!("`ss` could not be run ({e}): the tests need iproute2"));
+        assert!(out.status.success(), "ss failed");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+    }
+
     /// The seconds still to run on the KEEPALIVE timer of every established connection of this machine to the server (what `ss -o`
     /// prints): the socket option as the kernel really holds it, not as a connection string says it. Empty when there is none.
     pub fn keepalive_timers(&self) -> Vec<f64> {
         let out = Command::new("ss")
             .args(["-t", "-n", "-o", "state", "established", "dst"])
-            .arg(format!("{}:{}", self.server.ip(), self.server.port()))
+            .arg(if self.server.is_ipv6() {
+                format!("[{}]:{}", self.server.ip(), self.server.port())
+            } else {
+                format!("{}:{}", self.server.ip(), self.server.port())
+            })
             .output()
             .unwrap_or_else(|e| panic!("`ss` could not be run ({e}): the tests need iproute2"));
         assert!(out.status.success(), "ss failed");

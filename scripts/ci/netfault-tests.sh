@@ -22,6 +22,11 @@ set -uo pipefail
 
 [ -n "${VEZHA_TEST_DATABASE_URL:-}" ] || { echo "netfault-tests: VEZHA_TEST_DATABASE_URL is not set (a disposable Postgres, see rust-backend/TESTING.md)" >&2; exit 2; }
 command -v iptables >/dev/null 2>&1 || { echo "netfault-tests: iptables is not installed (the tests drop packets with it)" >&2; exit 2; }
+case "$VEZHA_TEST_DATABASE_URL" in
+  *'@['* | *'//['*) # an IPv6 literal (PG2c-6: the helper makes an IPv6 hole with ip6tables)
+    command -v ip6tables >/dev/null 2>&1 || { echo "netfault-tests: the URL is an IPv6 address and ip6tables is not installed" >&2; exit 2; }
+    ;;
+esac
 command -v ss >/dev/null 2>&1 || { echo "netfault-tests: ss (iproute2) is not installed (the tests read the keepalive timer with it)" >&2; exit 2; }
 # a rule can only be added by root or with CAP_NET_ADMIN: try one that matches nothing, and remove it
 if ! iptables -w 10 -A OUTPUT -d 192.0.2.1 -p tcp --dport 9 -j DROP 2>/dev/null; then
