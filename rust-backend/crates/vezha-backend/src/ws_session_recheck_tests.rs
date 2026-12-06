@@ -845,7 +845,7 @@ async fn a_connection_that_stalled_a_tick_is_replaced_and_one_that_answered_is_k
     assert_eq!(
         silent.accepted(),
         in_tree + 2,
-        "the next tick asked on a new connection: the stalled one was closed, not handed out again"
+        "the next tick made a new connect attempt (this endpoint never completes a connect: no connection is handed out, this counts attempts; the reuse property is `qa_pg2c5_reuse`'s)"
     );
     // the in-tree pool is never asked by a tick and is not told anything by one (PG2c-4: what a tick that gave up used to tell it,
     // `mark_generation_stalled`, is gone); the connection of before the outage is the one it VERIFIES when it hands it out. The
@@ -1260,10 +1260,20 @@ async fn callers_that_wait_for_a_reconnect_that_fails_share_its_failure() {
     assert_eq!(fake.accepted(), before + 3);
 }
 
-/// Many open sessions whose ticks wait on a database that never answers: the bound runs out for all,
-/// ONE warning per tick that gave up, and the next round needs NEW connections (the stalled ones were
-/// closed), whose own stall is again one warning each (VEZHA-218; PG2c-3: the ticks' connections are
-/// the access adapter's).
+/// Many open sessions whose ticks wait on a database that never answers: the bound runs out for all
+/// and the next round makes NEW connect ATTEMPTS (VEZHA-218; PG2c-3: the ticks' connections are the
+/// access adapter's).
+///
+/// What this test says, after the PG2c-5 QA (F-5) and the PG2c-6 correction (rulebook 701.1, text only):
+/// the endpoint of this test swallows the driver's setup statements, so it never completes a connect
+/// and NO connection is ever handed out (`pg2c5_silent_connect` pins that premise): what is counted
+/// is connect ATTEMPTS, not connections that were closed and not reused (the property that a stalled
+/// connection is closed and not handed out again is guarded in the plain tier by `qa_pg2c5_reuse`, which
+/// kills the plants `no_condemn`, `fast` and `reuse`, and in the database tier by the real-server
+/// tests of PG2c-5). The warning count is ONE per outage, however many ticks gave up and however many
+/// rounds there were; it was one per tick that gave up (24, then 48) until PG2c-3/PG2c-4 moved the ticks
+/// onto the adapter's pool and the pool's window of one warning: a CHANGE OF THE PROPERTY from
+/// PG2c-3/4, recorded in `## VEZHA-35 PG2c-5 QA` (section 3) and here, not a weakening of this test.
 #[tokio::test]
 async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warning_per_round() {
     let log = crate::enrolment_otp_tests::capture_warnings();
@@ -1306,7 +1316,7 @@ async fn many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warn
     assert!(verdicts.iter().all(|v| *v == KEEP));
     assert!(
         fake.accepted() > first_round,
-        "the stalled connections were closed, not handed out again: the second round needed new ones ({} after {first_round})",
+        "the second round made new connect attempts ({} accepted after {first_round}): against this silent endpoint no connection is ever handed out, so this counts ATTEMPTS, not the reuse of a connection",
         fake.accepted()
     );
     // (the first round's line opened the pool's window; the second round's ticks gave up inside it: still the one warning of the outage)

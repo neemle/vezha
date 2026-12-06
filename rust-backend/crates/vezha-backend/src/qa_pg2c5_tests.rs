@@ -1,5 +1,8 @@
-//! VEZHA-35 PG2c-5 QA, plain tier: attacks on the "a key the operator sets is left alone" rule of the kernel-level guard (the in-tree
-//! pool's substring test of the lower-cased string, the adapter's `has_parameter`), and a token-based scan of the channel mapping.
+//! VEZHA-35 PG2c-5 QA, plain tier: attacks on the "a key the operator sets is left alone" rule of the kernel-level guard (in PG2c-5 the
+//! in-tree pool's substring test of the lower-cased string and the adapter's `has_parameter`; since PG2c-6 ONE rule, the adapter's
+//! `names_connection_parameter`, for both). The two tests that pinned the PG2c-5 divergence are FLIPPED (rulebook 701.1, F-4 of the
+//! PG2c-5 QA, each says so); the token-based scan of the channel mapping that was also here is adopted by `pg2c4_channel_read_tests`
+//! (F-7), where it replaced the exact-text scan.
 //!
 //! The guard is read back as the DRIVER reads it (`tokio_postgres::Config`), for the in-tree pool (`guarded_config`) and for the string
 //! the adapter's pools dial (`PgConfig::dial_url`), over the spellings an operator can write a key in. What is pinned here is the
@@ -54,7 +57,7 @@ fn secs(n: u64) -> Duration {
 }
 
 const PRODUCTION: Guard = (
-    Some(Duration::from_secs(10)),
+    Some(Duration::from_secs(30)),
     true,
     Duration::from_secs(10),
     Some(Duration::from_secs(5)),
@@ -71,7 +74,7 @@ fn qa_both_rules_agree_on_the_plain_spellings_of_an_operators_key() {
         (format!("{base}?sslmode=disable"), PRODUCTION),
         (
             format!("{base}?keepalives_idle=60"),
-            (Some(secs(10)), true, secs(60), Some(secs(5)), Some(3)),
+            (Some(secs(30)), true, secs(60), Some(secs(5)), Some(3)),
         ),
         (
             format!("{base}?tcp_user_timeout=0"),
@@ -80,11 +83,11 @@ fn qa_both_rules_agree_on_the_plain_spellings_of_an_operators_key() {
         ),
         (
             format!("{base}?keepalives_idle=6&keepalives_idle=61"),
-            (Some(secs(10)), true, secs(61), Some(secs(5)), Some(3)),
+            (Some(secs(30)), true, secs(61), Some(secs(5)), Some(3)),
         ),
         (
             format!("{base}?keepalives_retries=9&keepalives_interval=2"),
-            (Some(secs(10)), true, secs(10), Some(secs(2)), Some(9)),
+            (Some(secs(30)), true, secs(10), Some(secs(2)), Some(9)),
         ),
     ] {
         assert_eq!(adapter(&url), Ok(want), "the adapter's rule: {url}");
@@ -122,56 +125,60 @@ fn qa_a_url_encoded_operator_key_is_overridden_by_the_guard_in_both_rules() {
     assert_eq!(in_tree(url), Ok(PRODUCTION), "the in-tree rule");
 }
 
-/// The in-tree rule is a substring test of the whole string: the text of a key anywhere (a value, an application name, a password) makes it
-/// skip that setting, so the setting is LOST (the driver's default, which for `tcp_user_timeout` is none: the kernel's 15 minutes). The
-/// adapter's rule looks at the position of a key (`?key=`, `&key=`, a word of a key/value string) and keeps the guard. The two rules
-/// diverge on a string that the operator wrote and the guard misreads in one of them: measured, with the direction (the in-tree
-/// pool loses a setting; nothing is ever set wrongly).
+/// FLIPPED in PG2c-6 (rulebook 701.1, F-4 of the PG2c-5 QA; it was `qa_the_text_of_a_key_inside_a_value_makes_the_in_tree_rule_lose_that_setting`,
+/// which pinned the PG2c-5 behaviour: the in-tree rule was a substring test of the whole string, so the TEXT of a key anywhere (a value, an
+/// application name, a password) made it skip that setting and `tcp_user_timeout` was left unset, the kernel's 15 minutes, while the adapter's
+/// rule kept the guard). Now both pools use ONE rule, the adapter's `names_connection_parameter`, which reads the keys of the query like the
+/// driver does: the text of a key inside a value, a `?` inside a value, an encoded `&` are not keys, and the guard is complete in both.
 #[test]
-fn qa_the_text_of_a_key_inside_a_value_makes_the_in_tree_rule_lose_that_setting() {
-    // `=` is legal inside a query value
-    let url = "postgres://u:p@h/db?application_name=tcp_user_timeout=5";
-    let parsed: tokio_postgres::Config = url.parse().expect("the driver reads it");
-    assert_eq!(
-        parsed.get_tcp_user_timeout(),
-        None,
-        "the control: `tcp_user_timeout` is NOT set by this string, it is the text of a value"
-    );
-    let adapter_guard = adapter(url).expect("the adapter's rule parses it");
-    assert_eq!(
-        adapter_guard, PRODUCTION,
-        "the adapter's rule keeps the guard: the text is not at the position of a key"
-    );
-    let in_tree_guard = in_tree(url).expect("the in-tree rule parses it");
-    assert_eq!(
-        in_tree_guard.0, None,
-        "the in-tree rule took the text for the operator's key and left `tcp_user_timeout` unset (the guard's other three are set)"
-    );
-    assert_eq!(
-        (in_tree_guard.2, in_tree_guard.3, in_tree_guard.4),
-        (secs(10), Some(secs(5)), Some(3))
-    );
+fn qa_the_text_of_a_key_inside_a_value_loses_no_setting_in_either_rule() {
+    for url in [
+        // `=` is legal inside a query value
+        "postgres://u:p@h/db?application_name=tcp_user_timeout=5",
+        "postgres://u:p@h/db?application_name=x?tcp_user_timeout=5",
+        "postgres://u:p@h/db?application_name=x%26tcp_user_timeout=5",
+    ] {
+        let parsed: tokio_postgres::Config = url.parse().expect("the driver reads it");
+        assert_eq!(
+            parsed.get_tcp_user_timeout(),
+            None,
+            "the control: `tcp_user_timeout` is NOT set by `{url}`, it is the text of a value"
+        );
+        assert_eq!(adapter(url), Ok(PRODUCTION), "the adapter's rule: {url}");
+        assert_eq!(in_tree(url), Ok(PRODUCTION), "the in-tree rule: {url}");
+    }
 }
 
 /// A `.NET` form string is rebuilt by the normaliser from `host`, `port`, `database`, `user` and `password` only (the operator's other
-/// keys are DROPPED: there is no override in this form), so the guard is always the production one; the password is quoted, and a
-/// password that contains the text of a key is the same case as above for the in-tree rule (and for the adapter's, whose key/value
-/// rule reads words: a space inside the quoted password makes a word that starts with the key).
+/// keys are DROPPED: there is no override in this form), so the guard is always the production one. FLIPPED in PG2c-6 (701.1, F-4; it was
+/// `qa_the_dotnet_form_drops_the_operators_keys_and_a_password_with_a_keys_text_loses_one_setting`, which pinned that a password holding the
+/// text of a key lost that setting in BOTH rules, the driver's two hours running for `keepalives_idle`): the password is a quoted value of
+/// the key/value string, not a key, and the guard is complete in both rules. The text of `options=` in a password does not make the
+/// repositories' pools drop their statement bound either.
 #[test]
-fn qa_the_dotnet_form_drops_the_operators_keys_and_a_password_with_a_keys_text_loses_one_setting() {
+fn qa_the_dotnet_form_drops_the_operators_keys_and_a_password_with_a_keys_text_loses_no_setting() {
     let plain = "Host=h;Database=d;Username=u;Password=p;Keepalives_Idle=60";
     assert_eq!(adapter(plain), Ok(PRODUCTION), "no override in this form");
     assert_eq!(in_tree(plain), Ok(PRODUCTION), "no override in this form");
-    let odd_password = "Host=h;Database=d;Username=u;Password=a keepalives_idle=1";
-    let adapter_guard = adapter(odd_password).expect("parses");
-    let in_tree_guard = in_tree(odd_password).expect("parses");
-    assert_eq!(
-        (adapter_guard.2, in_tree_guard.2),
-        (secs(2 * 3600), secs(2 * 3600)),
-        "both rules read the password's text as an operator's `keepalives_idle` and set none: the driver's default (two hours) runs"
+    for password in [
+        "a keepalives_idle=1",
+        "keepalives_idle=1 tcp_user_timeout=2 keepalives_interval=3 keepalives_retries=4",
+        "it's keepalives_idle=1",
+    ] {
+        let odd_password = format!("Host=h;Database=d;Username=u;Password={password}");
+        assert_eq!(adapter(&odd_password), Ok(PRODUCTION), "{password}");
+        assert_eq!(in_tree(&odd_password), Ok(PRODUCTION), "{password}");
+    }
+    let options_text = vezha_adapter_postgres::PgConfig::new(
+        "Host=h;Database=d;Username=u;Password=a options=1",
+        1,
+    )
+    .expect("a configuration")
+    .with_statement_timeout(Duration::from_secs(15));
+    assert!(
+        options_text.dial_string().is_ok(),
+        "the text `options=` inside a password is not an `options` parameter"
     );
-    assert_eq!(adapter_guard.0, Some(secs(10)));
-    assert_eq!(in_tree_guard.0, Some(secs(10)));
 }
 
 /// An address that is not a TCP one (a Unix socket directory) and a list of hosts take the keys without an error (the driver applies the
@@ -186,95 +193,4 @@ fn qa_unix_socket_and_host_list_strings_still_parse_with_the_guard() {
         assert!(adapter(url).is_ok(), "{url}");
         assert!(in_tree(url).is_ok(), "{url}");
     }
-}
-
-/// QA of C-1: a scan of the TOKEN `channel_error` (not of one spelling of the call), so a closure (`.map_err(|e| channel_error(e))`) or
-/// a path (`.map_err(super::channel_error)`) is as visible as `.map_err(channel_error)`. Every use of the write mapping must follow a
-/// call of one of the four writes of the channel service.
-const WRITES: [&str; 4] = ["create", "update", "delete", "test_send"];
-
-fn uses_of_the_write_mapping_outside_the_writes(source: &str) -> Vec<String> {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut found = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        let code = line.split("//").next().unwrap_or("");
-        let uses = code
-            .match_indices("channel_error")
-            .filter(|(i, _)| {
-                let before = code[..*i].chars().next_back();
-                let after = code[*i + "channel_error".len()..].chars().next();
-                !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-                    && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
-            })
-            .count();
-        if uses == 0 || code.contains("fn channel_error(") {
-            continue;
-        }
-        let start = (0..at)
-            .rev()
-            .find(|i| lines[*i].trim_start().contains("fn "))
-            .unwrap_or(0);
-        // the read mapping delegates every error but a cut connection to the write mapping: that use is not a route
-        if lines[start].contains("fn channel_read_error(") {
-            continue;
-        }
-        let context = lines[start..at].join("\n");
-        let call: String = context
-            .rfind(".channels")
-            .map(|position| {
-                context[position + ".channels".len()..]
-                    .trim_start()
-                    .strip_prefix('.')
-                    .unwrap_or("")
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || *c == '_')
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !WRITES.contains(&call.as_str()) {
-            found.push(format!("line {}: `{call}`", at + 1));
-        }
-    }
-    found
-}
-
-#[test]
-fn qa_the_write_mapping_is_used_after_the_four_writes_only_in_whatever_spelling() {
-    let source = include_str!("http/notification_channels.rs");
-    let production = source
-        .split("\n#[cfg(test)]")
-        .next()
-        .expect("the production text");
-    let found = uses_of_the_write_mapping_outside_the_writes(production);
-    assert!(found.is_empty(), "{found:#?}");
-    let uses = production
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//") && !l.contains("fn channel_error("))
-        .filter(|l| {
-            l.contains("channel_error")
-                && !l.contains("channel_read_error")
-                && !l.contains("other => channel_error(other)")
-        })
-        .count();
-    assert_eq!(uses, WRITES.len(), "one use per write");
-}
-
-#[test]
-fn qa_the_token_scan_sees_the_spellings_the_call_scan_cannot() {
-    let closure = "async fn read_it() {\n    let rows = state\n        .channels\n        .deliveries_of_cluster(id)\n        .await\n        .map_err(|e| channel_error(e))?;\n}";
-    let path = "async fn read_it() {\n    let rows = state\n        .channels\n        .list_with_last_delivery(id)\n        .await\n        .map_err(super::notification_channels::channel_error)?;\n}";
-    let write = "async fn make() {\n    let v = state\n        .channels\n        .create(x)\n        .await\n        .map_err(|e| channel_error(e))?;\n}";
-    let read_mapping =
-        "async fn read_it() {\n    state.channels.list(id).await.map_err(channel_read_error)?;\n}";
-    assert_eq!(
-        uses_of_the_write_mapping_outside_the_writes(closure).len(),
-        1
-    );
-    assert_eq!(uses_of_the_write_mapping_outside_the_writes(path).len(), 1);
-    assert!(uses_of_the_write_mapping_outside_the_writes(write).is_empty());
-    assert!(uses_of_the_write_mapping_outside_the_writes(read_mapping).is_empty());
-    // the call scan of `pg2c4_channel_read_tests` only examines a line that contains the exact text `.map_err(channel_error)`: neither of
-    // the two spellings above contains it, so that scan never looks at them (the premise of this test)
-    assert!(!closure.contains(".map_err(channel_error)"));
-    assert!(!path.contains(".map_err(channel_error)"));
 }

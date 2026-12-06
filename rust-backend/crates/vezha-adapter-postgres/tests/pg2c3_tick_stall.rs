@@ -38,7 +38,7 @@ async fn a_call_dropped_at_its_bound_closes_its_connection_and_the_next_call_ope
         assert_eq!(
             fake.accepted(),
             round,
-            "round {round}: every call needed a NEW connection (the stalled one was closed, not handed out again)"
+            "round {round}: every call made a NEW connect attempt (this endpoint never completes a connect, `pg2c5_silent_connect`: no connection is handed out, so this counts attempts; that a stalled connection is closed and not handed out again is `qa_pg2c5_reuse`'s)"
         );
         assert!(
             fake.swallowed() >= round,

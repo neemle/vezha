@@ -1742,16 +1742,19 @@ pub(crate) fn guarded_config(
     Ok(config)
 }
 
-/// Sets the guard's four settings on `config`, except the ones `connection` names itself (a substring test of the lower-cased text: a
-/// connection string that mentions a key as part of a value only loses that setting, never gets a wrong one).
+/// Sets the guard's four settings on `config`, except the ones `connection` names itself. "Names itself" is the ADAPTER's rule, the same
+/// function ([`vezha_adapter_postgres::names_connection_parameter`]): a key of the query of a URL or of a key/value string, read as
+/// the driver reads it, so the TEXT of a key inside a value (an application name, a quoted password) is not a key and the setting is not
+/// lost (it was a substring test of the whole string in PG2c-5: VEZHA-35 PG2c-6, F-4 of the PG2c-5 QA). An upper-case key is the
+/// operator's by this rule and the driver refuses the string; a URL-encoded key is not recognised, so the guard's value, set after the
+/// operator's, wins (stricter, never weaker).
 pub(crate) fn apply_socket_guard(
     config: &mut tokio_postgres::Config,
     connection: &str,
     guard: &vezha_adapter_postgres::SocketGuard,
 ) {
-    let text = connection.to_ascii_lowercase();
     for (key, seconds) in guard.parameters() {
-        if text.contains(&format!("{key}=")) {
+        if vezha_adapter_postgres::names_connection_parameter(connection, key) {
             continue;
         }
         let value = StdDuration::from_secs(seconds);

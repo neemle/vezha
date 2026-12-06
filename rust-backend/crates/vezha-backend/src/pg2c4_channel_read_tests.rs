@@ -136,7 +136,8 @@ fn no_read_of_the_channel_store_is_mapped_like_a_write_and_no_write_like_a_read(
         production.matches(".map_err(channel_read_error)").count(),
         4
     );
-    assert_eq!(production.matches(".map_err(channel_error)").count(), 4);
+    // (the four mappings of the writes are counted by TOKEN in `only_the_four_writes_of_the_channel_service_are_mapped_with_the_write_mapping`:
+    // an exact-text count here made a write spelled as a closure look like a missing site)
 }
 
 #[test]
@@ -159,45 +160,57 @@ fn the_scan_of_the_channel_mappings_is_red_on_the_shapes_it_exists_for() {
     assert!(misrouted(right).is_empty(), "{:?}", misrouted(right));
 }
 
-/// VEZHA-35 PG2c-5 (C-1 of the PG2c-4 QA): the scan above knows the NAMES of the reads (`get`, `list`, `deliveries`); a read route added
-/// later under another name (main's `list_cluster_notification_deliveries` calls `deliveries_of_cluster`, its list `list_with_last_delivery`)
-/// merged silently as `map_err(channel_error)`, the fixed 500 for a cut connection. This scan turns the rule round: only the four WRITES may
-/// be mapped with `channel_error`; the call above any other mapping with it, whatever it is called, is reported.
-const WRITE_CALLS: [&str; 4] = ["create", "update", "delete", "test_send"];
+/// VEZHA-35 PG2c-5 (C-1 of the PG2c-4 QA), a scan of the TOKEN since PG2c-6 (F-7 of the PG2c-5 QA): the scan above knows the NAMES of the
+/// reads (`get`, `list`, `deliveries`); a read route added later under another name (main's `list_cluster_notification_deliveries` calls
+/// `deliveries_of_cluster`, its list `list_with_last_delivery`) merged silently as the fixed 500 for a cut connection. This scan turns the
+/// rule round: only the four WRITES may use `channel_error`; the call above any other use of it, whatever it is called, is reported.
+///
+/// It looks for the TOKEN `channel_error` (an identifier, not a part of one: `channel_read_error` is another), not for one spelling of
+/// the call. The first version (PG2c-5) examined a line only when it held the exact text `.map_err(channel_error)`, so a route written
+/// as a closure (`.map_err(|e| channel_error(e))`) or a path (`.map_err(super::notification_channels::channel_error)`) was never looked at
+/// and merged as the fixed 500; those spellings are red now (`the_token_scan_is_red_on_a_new_read_under_any_name_and_any_spelling`).
+pub(crate) const WRITE_CALLS: [&str; 4] = ["create", "update", "delete", "test_send"];
 
-fn mapped_like_a_write_but_not_a_write(source: &str) -> Vec<String> {
+/// What the scan reports: one line per use of the write mapping that does not stand after one of [`WRITE_CALLS`].
+pub(crate) fn uses_of_the_write_mapping_outside_the_writes(source: &str) -> Vec<String> {
     let lines: Vec<&str> = source.lines().collect();
     let mut found = Vec::new();
     for (at, line) in lines.iter().enumerate() {
-        if !line.contains(".map_err(channel_error)") {
+        let code = line.split("//").next().unwrap_or("");
+        let uses = code
+            .match_indices("channel_error")
+            .filter(|(i, _)| {
+                let before = code[..*i].chars().next_back();
+                let after = code[*i + "channel_error".len()..].chars().next();
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                    && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+            .count();
+        if uses == 0 || code.contains("fn channel_error(") {
             continue;
         }
-        // the handler's text above the mapping: from its `fn` line (a struct literal of an argument can be longer than any fixed window)
+        // the handler's text above the use: from its `fn` line (a struct literal of an argument can be longer than any fixed window)
         let start = (0..at)
             .rev()
-            .find(|i| {
-                let l = lines[*i].trim_start();
-                l.starts_with("fn ")
-                    || l.starts_with("async fn ")
-                    || l.starts_with("pub(crate) fn ")
-                    || l.starts_with("pub(crate) async fn ")
-            })
+            .find(|i| lines[*i].trim_start().contains("fn "))
             .unwrap_or(0);
-        let context = lines[start..at].join("\n");
-        let Some(position) = context.rfind(".channels") else {
-            found.push(format!(
-                "line {}: no call of the channel service above the mapping",
-                at + 1
-            ));
+        // the read mapping delegates every error but a cut connection to the write mapping: that use is not a route
+        if lines[start].contains("fn channel_read_error(") {
             continue;
-        };
-        let call: String = context[position + ".channels".len()..]
-            .trim_start()
-            .strip_prefix('.')
-            .unwrap_or("")
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
+        }
+        let context = lines[start..at].join("\n");
+        let call: String = context
+            .rfind(".channels")
+            .map(|position| {
+                context[position + ".channels".len()..]
+                    .trim_start()
+                    .strip_prefix('.')
+                    .unwrap_or("")
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .unwrap_or_default();
         if !WRITE_CALLS.contains(&call.as_str()) {
             found.push(format!(
                 "line {}: `{call}` is mapped with channel_error but is not one of the writes {WRITE_CALLS:?}",
@@ -215,26 +228,63 @@ fn only_the_four_writes_of_the_channel_service_are_mapped_with_the_write_mapping
         .split("\n#[cfg(test)]")
         .next()
         .expect("the production text");
-    let found = mapped_like_a_write_but_not_a_write(production);
+    let found = uses_of_the_write_mapping_outside_the_writes(production);
     assert!(found.is_empty(), "{found:#?}");
-    assert_eq!(
-        production.matches(".map_err(channel_error)").count(),
-        WRITE_CALLS.len(),
-        "the scan sees one mapping per write"
-    );
+    // the scan sees the sites at all: one use per write (the delegation of the read mapping and the definition are not routes)
+    let uses = production
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//") && !l.contains("fn channel_error("))
+        .filter(|l| {
+            l.contains("channel_error")
+                && !l.contains("channel_read_error")
+                && !l.contains("other => channel_error(other)")
+        })
+        .count();
+    assert_eq!(uses, WRITE_CALLS.len(), "one use per write");
 }
 
 #[test]
-fn the_scan_by_the_write_names_is_red_on_a_new_read_under_any_name() {
-    let new_read = "let rows = state\n    .channels\n    .deliveries_of_cluster(cluster_id, channel, cursor, limit)\n    .await\n    .map_err(channel_error)?;";
-    let new_list = "let channels = state\n    .channels\n    .list_with_last_delivery(cluster_id)\n    .await\n    .map_err(channel_error)?;";
-    let write = "let view = state\n    .channels\n    .create(CreateChannel {\n        id: 1,\n    })\n    .await\n    .map_err(channel_error)?;";
-    assert_eq!(
-        mapped_like_a_write_but_not_a_write(new_read).len(),
-        1,
-        "{:?}",
-        mapped_like_a_write_but_not_a_write(new_read)
+fn the_token_scan_is_red_on_a_new_read_under_any_name_and_any_spelling() {
+    let shape = |call: &str, mapping: &str| {
+        format!("async fn route() {{\n    let v = state\n        .channels\n        .{call}(x)\n        .await\n        {mapping}?;\n}}")
+    };
+    let spellings = [
+        ".map_err(channel_error)",
+        ".map_err(|e| channel_error(e))",
+        ".map_err(super::notification_channels::channel_error)",
+        ".map_err(crate::http::notification_channels::channel_error)",
+        ".map_err(move |e| { channel_error(e) })",
+    ];
+    for mapping in spellings {
+        for read in ["deliveries_of_cluster", "list_with_last_delivery", "get", "some_new_read"] {
+            assert_eq!(
+                uses_of_the_write_mapping_outside_the_writes(&shape(read, mapping)).len(),
+                1,
+                "a read `{read}` mapped as `{mapping}` must be reported"
+            );
+        }
+        for write in WRITE_CALLS {
+            assert!(
+                uses_of_the_write_mapping_outside_the_writes(&shape(write, mapping)).is_empty(),
+                "the write `{write}` mapped as `{mapping}` is the rule"
+            );
+        }
+    }
+    // the read mapping is not the write mapping (an identifier is matched whole), and a comment is not a use
+    assert!(
+        uses_of_the_write_mapping_outside_the_writes(&shape("list", ".map_err(channel_read_error)"))
+            .is_empty()
     );
-    assert_eq!(mapped_like_a_write_but_not_a_write(new_list).len(), 1);
-    assert!(mapped_like_a_write_but_not_a_write(write).is_empty());
+    assert!(
+        uses_of_the_write_mapping_outside_the_writes(
+            "async fn route() {\n    state.channels.list(x).await; // not channel_error(e)\n}"
+        )
+        .is_empty()
+    );
+    // a use with no call of the channel service above it at all is reported too
+    assert_eq!(
+        uses_of_the_write_mapping_outside_the_writes("fn orphan() {\n    foo().map_err(channel_error);\n}")
+            .len(),
+        1
+    );
 }

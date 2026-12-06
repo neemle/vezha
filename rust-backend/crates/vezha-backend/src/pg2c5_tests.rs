@@ -37,8 +37,9 @@ fn effective(
     )
 }
 
-/// What the production guard makes of a driver configuration: 10 s of unacknowledged data, keepalive on, probed after 10 s of idleness,
-/// 5 s apart, 3 times.
+/// What the production guard makes of a driver configuration: 30 s of unanswered data (PG2c-6; it was 10 s: rulebook 701.1, flipped with
+/// the numbers), keepalive on, probed after 10 s of idleness, 5 s apart, 3 times (the count is the driver's; the kernel ignores it where it
+/// has the user timeout).
 fn production_guard_as_the_driver_reads_it() -> (
     Option<Duration>,
     bool,
@@ -47,7 +48,7 @@ fn production_guard_as_the_driver_reads_it() -> (
     Option<u32>,
 ) {
     (
-        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(30)),
         true,
         Duration::from_secs(10),
         Some(Duration::from_secs(5)),
@@ -153,12 +154,12 @@ fn the_in_tree_pool_dials_with_the_same_guard_as_the_adapters_pools() {
 /// A key the connection string sets itself is the operator's (the in-tree pool, like the adapter's): it is not overridden.
 #[test]
 fn an_operators_own_keepalive_and_user_timeout_are_not_overridden() {
-    let url = "postgres://u@h/db?keepalives_idle=60&tcp_user_timeout=30";
+    let url = "postgres://u@h/db?keepalives_idle=60&tcp_user_timeout=45";
     let config = guarded_config(url).expect("a configuration");
     assert_eq!(config.get_keepalives_idle(), Duration::from_secs(60));
     assert_eq!(
         config.get_tcp_user_timeout().copied(),
-        Some(Duration::from_secs(30))
+        Some(Duration::from_secs(45))
     );
     // what the operator did not set is the guard's
     assert_eq!(

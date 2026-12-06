@@ -346,6 +346,8 @@ mod pg2c5_netfault_tests;
 #[cfg(test)]
 mod pg2c5_tests;
 #[cfg(test)]
+mod pg2c6_tests;
+#[cfg(test)]
 mod pg_pool_qa_tests;
 #[cfg(test)]
 mod pg_pool_tests;
