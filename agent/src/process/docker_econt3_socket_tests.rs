@@ -372,7 +372,7 @@ async fn a_poll_of_a_small_log_is_unchanged() {
     let text = fetch_logs_since_at(&server.socket(), LOG_PATH_ID, 0)
         .await
         .expect("the poll");
-    assert_eq!(text.as_bytes(), body.as_slice());
+    assert_eq!(&text, body.as_ref());
     assert_eq!(demux_docker_log_stream(&text), lines);
 }
 
@@ -430,13 +430,12 @@ async fn the_log_command_of_a_twenty_mib_log_answers_with_its_most_recent_lines_
     );
 }
 
-/// PRE-EXISTING, found while reading `fetch_logs_since` for F15 and NOT fixed in E-CONT-3: the poll hands the body
-/// back as a `String` made with `from_utf8_lossy`, and a frame header whose size has a byte over 0x7f (a line of 128
-/// to 255 bytes: the size ends in 0x80..0xff) is not valid UTF-8, so it is replaced by U+FFFD and the frames after
-/// it are read out of step. Access-log lines are usually 100 to 300 bytes. A repro for a follow-up (the answer
-/// should be bytes, and the demux should read bytes).
+/// F20 (PRE-EXISTING, found while reading `fetch_logs_since` for F15, fixed in E-CONT-4; this was its `#[ignore]`d
+/// repro, un-ignored by the fix, the assertion unchanged): the poll used to hand the body back as a `String` made
+/// with `from_utf8_lossy`, and a frame header whose size has a byte over 0x7f (a line of 128 to 255 bytes: the size
+/// ends in 0x80..0xff) is not valid UTF-8, so it was replaced by U+FFFD and the frames after it were read out of step
+/// (2 lines of 100). Access-log lines are usually 100 to 300 bytes. The answer is bytes now and so is the demux.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "a repro of a pre-existing defect: the lossy conversion breaks the frames of lines of 128 to 255 bytes"]
 async fn a_poll_of_lines_of_two_hundred_bytes_is_read_line_by_line() {
     let lines: Vec<String> = (0..100)
         .map(|n| format!("{n:04} {}\n", "y".repeat(194)))

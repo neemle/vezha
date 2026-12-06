@@ -253,15 +253,77 @@ pub(super) async fn inspect_container_at(
     id: &str,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let path = format!("/containers/{id}/json");
-    let body = docker_get_answer_max(socket, &path, MAX_OBJECT_ANSWER).await?;
+    let body = match docker_get_answer_max(socket, &path, MAX_OBJECT_ANSWER).await {
+        Ok(body) => body,
+        Err(e) => {
+            // the cap refusing a REAL container (a wide published port range makes an inspect of 1 MiB) is not
+            // a "debug" event: the callers drop the container without a word (VEZHA-208 E-CONT-4, QA finding F-4)
+            if let Some(AnswerError::TooLarge { max }) = e.downcast_ref::<AnswerError>() {
+                note_refused_inspect(id, *max, &INSPECTS_REFUSED, &INSPECT_REFUSALS_WARNED);
+            }
+            return Err(e);
+        }
+    };
     Ok(serde_json::from_str(&body)?)
+}
+
+/// How many inspects were refused as over [`MAX_OBJECT_ANSWER`] since the agent started (VEZHA-208 E-CONT-4, QA
+/// finding F-4). Every refusal counts; the warning is logged once per container.
+static INSPECTS_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The containers whose refused inspect was already logged (bounded: [`WARNED_INSPECTS_MAX`]).
+static INSPECT_REFUSALS_WARNED: std::sync::LazyLock<WarnedSet> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The ids of the containers that were warned about.
+type WarnedSet = std::sync::Mutex<std::collections::HashSet<String>>;
+
+/// How many container ids the "refused inspect" warning remembers; the set starts again when it is full (a host
+/// with that many such containers gets a warning for each again, which is still bounded by the discovery cycle).
+pub(super) const WARNED_INSPECTS_MAX: usize = 1024;
+
+/// The number of inspects refused as over [`MAX_OBJECT_ANSWER`] since the agent started (also in the warning).
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn inspects_refused() -> u64 {
+    INSPECTS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts a refused inspect on `counter` and logs it at WARN, naming the container, the first time `warned` sees
+/// that container (the counters and the set are parameters so that the tests run on their own). Returns whether
+/// it logged.
+pub(super) fn note_refused_inspect(
+    id: &str,
+    max: usize,
+    counter: &std::sync::atomic::AtomicU64,
+    warned: &WarnedSet,
+) -> bool {
+    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let first = {
+        let mut warned = warned.lock().unwrap_or_else(|e| e.into_inner());
+        if warned.len() >= WARNED_INSPECTS_MAX {
+            warned.clear();
+        }
+        warned.insert(id.to_string())
+    };
+    if first {
+        tracing::warn!(
+            container = %id,
+            cap_bytes = max,
+            refused_inspects_total = total,
+            "container inspect refused: the answer is over the cap, so the container is skipped by the web-log discovery"
+        );
+    }
+    first
 }
 
 /// Public wrapper: fetch stdout+stderr log output for a container since
 /// `since_unix` (inclusive). Used by the Stream Web collector which
 /// polls every 60 s rather than holding a persistent stream. The body
-/// is returned as received — callers are responsible for demultiplexing
-/// the 8-byte Docker frame headers (see `streamweb::demux_docker_log_stream`).
+/// is returned as received, as BYTES (VEZHA-208 E-CONT-4, QA finding F20): callers are responsible for
+/// demultiplexing the 8-byte Docker frame headers (see `streamweb::demux_docker_log_stream`). It is not text
+/// until the frames are cut out of it: the size field of a frame header is a binary number, and every size with a
+/// byte over 0x7f (a line of 128 to 255 bytes: 0x80..0xff in the low byte) is not valid UTF-8, so a lossy
+/// conversion of the body replaced it with U+FFFD and put every frame after it out of step.
 ///
 /// The read is capped at [`LOG_READ_MAX`] (8 MiB; VEZHA-208 E-CONT-3, QA finding F15): the log is what a
 /// CONTAINER writes, so a workload on the host can make this poll's answer as large as it likes. The FIRST
@@ -271,7 +333,7 @@ pub(super) async fn inspect_container_at(
 pub async fn fetch_logs_since(
     id: &str,
     since_unix: i64,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     fetch_logs_since_at(docker_socket_path(), id, since_unix).await
 }
 
@@ -280,7 +342,7 @@ pub(super) async fn fetch_logs_since_at(
     socket: &str,
     id: &str,
     since_unix: i64,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
     let path = format!(
         "/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=false&tail=0"
     );
@@ -648,21 +710,28 @@ fn looks_framed(bytes: &[u8]) -> bool {
     bytes.first().is_some_and(|b| !(0x20..=0x7e).contains(b))
 }
 
-/// `bytes` as the text of a poll: unchanged when nothing was cut; else cut to whole frames (a framed stream)
-/// or as it is (a TTY), followed by a marker the demux reads as one log line of stderr, and counted.
+/// `bytes` as the answer of a poll: unchanged when nothing was cut; else cut to whole frames (a framed stream)
+/// or as it is (a TTY), followed by a marker the demux reads as one log line of stderr, and counted. Bytes in,
+/// bytes out (E-CONT-4, F20): the answer is never turned into text before the demux has cut the frames out of it, so
+/// a frame size with a byte over 0x7f is read as it is, and the answer is never longer than the bytes read.
 pub(super) fn finish_prefix(
     mut bytes: Vec<u8>,
     cut: bool,
     max: usize,
     counter: &std::sync::atomic::AtomicU64,
-) -> String {
+) -> Vec<u8> {
     if cut {
         count_truncation(counter, max, "the rest of the poll window was not read");
-        let marker = format!(
+        let mut marker = format!(
             "[vezha-agent: log read cut at {max} bytes; the rest of this read was not kept]\n"
         );
         if looks_framed(&bytes) {
             bytes.truncate(whole_frames(&bytes));
+            // the engine may end a frame in the middle of a line (a long line comes in several frames): the marker
+            // starts a line of its own, or the collector would read it glued to the fragment (E-CONT-4)
+            if bytes.last().is_some_and(|b| *b != b'\n') {
+                marker.insert(0, '\n');
+            }
             bytes.extend_from_slice(&[2, 0, 0, 0]);
             bytes.extend_from_slice(&(marker.len() as u32).to_be_bytes());
         } else if let Some(at) = bytes.iter().rposition(|b| *b == b'\n') {
@@ -673,7 +742,7 @@ pub(super) fn finish_prefix(
         }
         bytes.extend_from_slice(marker.as_bytes());
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }
 
 /// The length of the longest prefix of `bytes` that is whole frames of the multiplexed log stream (an 8-byte

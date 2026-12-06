@@ -5,8 +5,10 @@
 //!   cap, one byte under and one byte over, frames with multi-byte text across the cap;
 //! * the connection of a capped poll is closed (an endless log does not stay open behind the agent);
 //! * the log command's most recent 8 MiB with multi-byte text across both cuts (no panic, no split character);
-//! * the length of the marker frame (a size over 0x7f would be broken by the lossy text of the poll, finding F20);
-//! * F20 itself, independently: which frame sizes the poll reads right (an ignored table, and an ignored repro);
+//! * the length of the marker frame (a size over 0x7f was broken by the lossy text of the poll, finding F20, fixed in
+//!   E-CONT-4: the poll is bytes now);
+//! * F20 itself, independently: which frame sizes the poll reads right (assertions since E-CONT-4; they were an
+//!   ignored table and an ignored repro of the defect);
 //! * memory (ignored measurements; the fake engine GENERATES its answer, so the peak of the child is the agent's):
 //!   a 192 MiB log through the poll and through the command, six 32 MiB stats answers at once, six answers of the cap.
 //!
@@ -190,7 +192,7 @@ fn is_marker(line: &str) -> bool {
     line.starts_with("[vezha-agent: log read cut at 8388608 bytes")
 }
 
-async fn poll(body: Vec<u8>) -> String {
+async fn poll(body: Vec<u8>) -> Vec<u8> {
     let server = Server::start(Answer::Plain(Arc::new(body)));
     timeout(
         Duration::from_secs(60),
@@ -225,7 +227,7 @@ async fn the_poll_cut_at_every_offset_of_a_frame_keeps_exactly_the_whole_frames_
             read[lines.len()]
         );
         assert_eq!(
-            &text.as_bytes()[..kept],
+            &text[..kept],
             sent.as_slice(),
             "cap {inside}: the kept bytes are the first ones, untouched"
         );
@@ -241,22 +243,14 @@ async fn a_poll_of_exactly_the_cap_is_whole_and_one_byte_over_is_cut() {
     // exactly the cap: every frame whole, the last frame ends on the cap
     let exact = body[..kept].to_vec();
     let text = poll(exact.clone()).await;
-    assert_eq!(
-        text.as_bytes(),
-        exact.as_slice(),
-        "exactly the cap is not touched"
-    );
+    assert_eq!(text, exact, "exactly the cap is not touched");
     assert_eq!(demux_docker_log_stream(&text), trimmed(&lines));
     // one byte under the cap: this log has whole frames that end one byte before the cap, and is not cut either
     let (body_under, lines_under, kept_under) = log_cut_inside(1);
     assert_eq!(kept_under, LOG_READ_MAX - 1);
     let under = body_under[..kept_under].to_vec();
     let text = poll(under.clone()).await;
-    assert_eq!(
-        text.as_bytes(),
-        under.as_slice(),
-        "one byte under the cap is not touched"
-    );
+    assert_eq!(text, under, "one byte under the cap is not touched");
     assert_eq!(demux_docker_log_stream(&text), trimmed(&lines_under));
     // the cap and one stray byte
     let mut over = exact.clone();
@@ -309,7 +303,7 @@ async fn multi_byte_text_across_the_cap_is_never_split() {
         }
         let text = poll(body).await;
         assert!(
-            !text.contains('\u{fffd}'),
+            !String::from_utf8_lossy(&text).contains('\u{fffd}'),
             "variant {variant} shift {shift}: a split character"
         );
         let read = demux_docker_log_stream(&text);
@@ -357,9 +351,10 @@ async fn a_cut_tty_poll_ends_on_a_whole_line_and_a_line_without_a_break_gets_a_b
     );
     // one line of 9 MiB with no break
     let text = poll(vec![b'z'; LOG_READ_MAX + 10]).await;
-    assert!(text.ends_with("not kept]\n"));
+    let shown = String::from_utf8_lossy(&text);
+    assert!(shown.ends_with("not kept]\n"));
     assert!(
-        text.contains("\n[vezha-agent: log read cut"),
+        shown.contains("\n[vezha-agent: log read cut"),
         "a break before the marker"
     );
 }
@@ -478,18 +473,19 @@ async fn lines_whose_frame_size_ends_in_a_byte_under_0x80_are_read_line_by_line(
     }
 }
 
-/// F20 measured by its own table (not an assertion of the defect: the fix flips it): for the payloads around the
-/// 0x80 edges, how many of 100 lines the demux reads of the text the poll returns.
+/// F20, the QA's table (E-CONT-4: it was an `#[ignore]`d measurement that printed `2` for 128 to 200, `1` for 255; the
+/// fix turned it into this assertion, renamed from `qa3_f20_table`, a 701.1 change): for the payloads around the
+/// 0x80 edges, all 100 lines are read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "a QA measurement of the pre-existing defect F20: run by hand with --ignored --nocapture"]
-async fn qa3_f20_table() {
+async fn lines_of_every_size_around_the_0x80_edges_are_read_line_by_line() {
     for payload in [
         127usize, 128, 129, 130, 150, 200, 255, 256, 257, 383, 384, 400, 511, 512,
     ] {
-        println!(
-            "QA3 F20: lines of {payload} bytes (size low byte 0x{:02x}): {} of 100 read",
-            payload & 0xff,
-            lines_read_for(payload).await
+        assert_eq!(
+            lines_read_for(payload).await,
+            100,
+            "lines of {payload} bytes (size low byte 0x{:02x})",
+            payload & 0xff
         );
     }
 }
@@ -510,12 +506,15 @@ fn mib_from(env: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// The child: the poll over a framed log of `QA3_LOG_MIB` MiB (192) that the fake engine generates (nothing held).
+/// The child: the poll over a framed log of `QA3_LOG_MIB` MiB (192) that the fake engine generates (nothing held), of
+/// lines of `QA3_LINE_BYTES` bytes (100; E-CONT-4 added the variable to measure the wide lines of F20, 200 and 255).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "the child of a measurement: run only by it"]
 async fn child_a_poll_of_a_huge_log() {
     let mib = mib_from("QA3_LOG_MIB", 192);
-    let unit = Arc::new(frame(line_of(0, 100).as_bytes()));
+    let unit = Arc::new(frame(
+        line_of(0, mib_from("QA3_LINE_BYTES", 100)).as_bytes(),
+    ));
     let server = Server::start(Answer::Generated {
         total: mib * MIB / unit.len() * unit.len(),
         unit,
@@ -650,31 +649,41 @@ async fn six_stats_answers_of_exactly_the_cap_are_all_read() {
     assert!(answers.iter().all(|a| a.is_ok()));
 }
 
-/// F20 meets the cap: a log of 12 MiB of 200-byte lines is cut at 8 MiB (the counter and the warning say so), but the
-/// collector's demux, which reads the lossy text, stops after the first frame, so the marker is not among the lines it
-/// gets either, and neither is anything else of the poll. What the collector sees is exactly what it sees of an uncut
-/// poll of such lines: the cap does not make F20 worse, and its marker cannot help while F20 stands.
+/// F20 meets the cap (E-CONT-4: it was the `#[ignore]`d measurement `qa3_f20_hides_the_marker_of_a_cut_poll_of_wide_
+/// lines`, which printed 2 lines and no marker; renamed and turned into assertions by the fix, a 701.1 change): a log of
+/// 12 MiB of 200-byte lines is cut at 8 MiB (the counter and the warning say so) and the collector's demux reads the
+/// first whole frames that fit, in order, and the marker as the last line; the answer is not longer than the bytes
+/// read (it was 8 469 179 bytes for 8 388 608 when every size byte over 0x7f became three).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "a QA measurement of the pre-existing defect F20 against the cap: run by hand with --ignored --nocapture"]
-async fn qa3_f20_hides_the_marker_of_a_cut_poll_of_wide_lines() {
+async fn a_cut_poll_of_wide_lines_reaches_the_collector_with_all_its_whole_lines_and_the_marker() {
     let mut body = Vec::new();
-    let mut n = 0usize;
+    let mut lines = Vec::new();
     while body.len() < 12 * MIB {
-        body.extend_from_slice(&frame(line_of(n, 200).as_bytes()));
-        n += 1;
+        let line = line_of(lines.len(), 200);
+        body.extend_from_slice(&frame(line.as_bytes()));
+        lines.push(line.trim_end().to_string());
     }
     let cut = poll(body.clone()).await;
-    let small: Vec<u8> = body[..100 * 208].to_vec();
-    let uncut = poll(small).await;
-    let (cut_lines, uncut_lines) = (
-        demux_docker_log_stream(&cut),
-        demux_docker_log_stream(&uncut),
+    let kept = LOG_READ_MAX / 208;
+    let read = demux_docker_log_stream(&cut);
+    assert_eq!(
+        read.len(),
+        kept + 1,
+        "the whole frames that fit, the marker"
     );
-    println!(
-        "QA3 F20+cap: the cut poll has {} bytes and the demux reads {} line(s), marker among them: {}; an uncut poll of 100 such lines reads {} line(s)",
-        cut.len(),
-        cut_lines.len(),
-        cut_lines.iter().any(|l| is_marker(l)),
-        uncut_lines.len()
+    assert_eq!(read[..kept], lines[..kept], "whole and in order");
+    assert!(is_marker(&read[kept]), "{}", read[kept]);
+    assert!(
+        cut.len() < LOG_READ_MAX + 128,
+        "the answer is the bytes read and the marker, not three times the cap: {}",
+        cut.len()
     );
+    assert_eq!(
+        cut[..kept * 208],
+        body[..kept * 208],
+        "the bytes are the engine's"
+    );
+    // an uncut poll of 100 such lines
+    let uncut = poll(body[..100 * 208].to_vec()).await;
+    assert_eq!(demux_docker_log_stream(&uncut), lines[..100]);
 }

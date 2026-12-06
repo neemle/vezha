@@ -181,7 +181,7 @@ fn a_framed_poll_that_fits_is_unchanged_and_not_counted() {
     let (bytes, lines) = framed_lines(50);
     let counter = AtomicU64::new(0);
     let text = finish_prefix(bytes.clone(), false, 1 << 20, &counter);
-    assert_eq!(text.as_bytes(), bytes.as_slice());
+    assert_eq!(text, bytes);
     assert_eq!(demux_docker_log_stream(&text), lines);
     assert_eq!(counter.load(Ordering::SeqCst), 0);
 }
@@ -210,7 +210,7 @@ fn a_cut_framed_poll_ends_with_a_marker_line_the_demux_reads_and_is_counted() {
     );
     assert_eq!(counter.load(Ordering::SeqCst), 1);
     // the marker is a frame of its own: stderr
-    let marker_frame = &text.as_bytes()[30 * frame_len..];
+    let marker_frame = &text[30 * frame_len..];
     assert_eq!(&marker_frame[..4], &[2, 0, 0, 0]);
     let size = u32::from_be_bytes(marker_frame[4..8].try_into().unwrap()) as usize;
     assert_eq!(

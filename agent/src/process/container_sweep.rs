@@ -70,6 +70,26 @@ const PROBE_GAP: u64 = 4;
 /// The most probes (struck containers called first) one cycle makes, before the cap by the width of the sweep
 /// (`Sweep::probe_cap`). The schedule of the number of probes is [`next_probe_quota`].
 const MAX_PROBES: usize = 4;
+/// Cycles between two warnings about a slow list (VEZHA-208 E-CONT-4, QA finding F-2): the first slow list of a
+/// stretch warns at once, then at most one warning every `LIST_CLIFF_WARN_EVERY` cycles however many cycles are slow.
+const LIST_CLIFF_WARN_EVERY: u64 = 30;
+
+/// How many cycles had a list over the cliff ([`Sweep::list_cliff`]) since the agent started (VEZHA-208 E-CONT-4, QA
+/// finding F-2). Every such cycle counts; the warning is rate-limited ([`list_cliff_warning_due`]).
+static LIST_CLIFF_CYCLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of sweep cycles whose list took longer than the cliff (the part of the budget after which a hung
+/// container can no longer earn a strike, so hung containers starve healthy ones) since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn list_cliff_cycles() -> u64 {
+    LIST_CLIFF_CYCLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the warning about a slow list is due in cycle `cycle_no`: never warned yet, or the last warning was
+/// `LIST_CLIFF_WARN_EVERY` cycles ago or more. Pure.
+pub(super) fn list_cliff_warning_due(cycle_no: u64, last_warned: Option<u64>) -> bool {
+    last_warned.is_none_or(|at| cycle_no.saturating_sub(at) >= LIST_CLIFF_WARN_EVERY)
+}
 
 /// The number of probes the NEXT cycle may make (VEZHA-208 E-CONT-3, QA finding F12). The schedule, in full:
 ///
@@ -328,6 +348,12 @@ pub(crate) struct Sweep {
     last: Option<Published>,
     /// How many probes the next cycle may make ([`next_probe_quota`]).
     probe_quota: usize,
+    /// Cycles of this sweep whose list took longer than [`Sweep::list_cliff`].
+    list_cliff_cycles: u64,
+    /// The cycle of the last warning about a slow list.
+    list_cliff_warned: Option<u64>,
+    /// How many warnings about a slow list this sweep has logged.
+    list_cliff_warnings: u64,
 }
 
 impl Sweep {
@@ -341,7 +367,55 @@ impl Sweep {
             list_failures: 0,
             engine_seen: false,
             last: None,
+            list_cliff_cycles: 0,
+            list_cliff_warned: None,
+            list_cliff_warnings: 0,
         }
+    }
+
+    /// How long the LIST may take before it is too slow (VEZHA-208 E-CONT-4, QA finding F-2): the budget less
+    /// [`Sweep::cut_strike_after`]. A call that starts when the list ends has the rest of the budget; one the end of
+    /// the budget cuts before it has run for `cut_strike_after` is no strike, so with a list over this edge a hung
+    /// container never earns one and 12 or more of them starve every healthy container (E-CONT-2, F1 again). The edge
+    /// is a cliff, not a slope: at 3.000 s of a 4 s budget the starvation heals, at 3.001 s it does not.
+    pub(super) fn list_cliff(&self) -> Duration {
+        self.config.budget.saturating_sub(self.cut_strike_after())
+    }
+
+    /// A list that took `took`: over the cliff it is counted, and warned about, at most once in
+    /// `LIST_CLIFF_WARN_EVERY` cycles.
+    fn note_list_time(&mut self, took: Duration) {
+        if took <= self.list_cliff() {
+            return;
+        }
+        self.list_cliff_cycles += 1;
+        let total = LIST_CLIFF_CYCLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if !list_cliff_warning_due(self.cycle_no, self.list_cliff_warned) {
+            return;
+        }
+        self.list_cliff_warned = Some(self.cycle_no);
+        self.list_cliff_warnings += 1;
+        tracing::warn!(
+            list_ms = took.as_millis() as u64,
+            budget_ms = self.config.budget.as_millis() as u64,
+            cliff_ms = self.list_cliff().as_millis() as u64,
+            slow_list_cycles_total = total,
+            "container list took more than {} ms of the {} ms budget: stats calls of hung containers can no longer earn a strike, so they may starve the healthy ones (repeats at most every {LIST_CLIFF_WARN_EVERY} cycles)",
+            self.list_cliff().as_millis(),
+            self.config.budget.as_millis(),
+        );
+    }
+
+    /// The cycles of this sweep whose list was over the cliff (for the tests).
+    #[cfg(test)]
+    pub(super) fn list_cliff_cycles(&self) -> u64 {
+        self.list_cliff_cycles
+    }
+
+    /// The warnings about a slow list this sweep has logged (for the tests).
+    #[cfg(test)]
+    pub(super) fn list_cliff_warnings(&self) -> u64 {
+        self.list_cliff_warnings
     }
 
     /// One cycle. `None`: this host has no engine (publish nothing).
@@ -349,7 +423,10 @@ impl Sweep {
         let started = Instant::now();
         self.cycle_no += 1;
         let entries = match self.list(engine).await {
-            Ok(Some(entries)) => entries,
+            Ok(Some(entries)) => {
+                self.note_list_time(started.elapsed());
+                entries
+            }
             Ok(None) => return None,
             Err(()) => return Some(self.list_failed(started)),
         };

@@ -480,8 +480,13 @@ fn detect_format(
 /// for web servers). Frame layout: `[stream_type, 0, 0, 0, size_u32_be]`
 /// followed by `size` bytes of payload. We concatenate payloads, then
 /// split by newline.
-pub(crate) fn demux_docker_log_stream(raw: &str) -> Vec<String> {
-    let bytes = raw.as_bytes();
+///
+/// It takes the RAW BYTES of the answer (VEZHA-208 E-CONT-4, QA finding F20): the size field of a header is a
+/// binary number, and one with a byte over 0x7f (a line of 128 to 255 bytes) is not valid UTF-8, so the old `&str`
+/// came out of a lossy conversion that had replaced it with U+FFFD and read the frames after it out of step. The
+/// payloads become text only after the frames are cut out and joined: a character that a frame boundary splits is
+/// whole again, and a byte that is not UTF-8 becomes U+FFFD inside its own line.
+pub(crate) fn demux_docker_log_stream(bytes: &[u8]) -> Vec<String> {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     // Heuristic: if the first byte is printable ASCII, treat as raw (TTY mode).
