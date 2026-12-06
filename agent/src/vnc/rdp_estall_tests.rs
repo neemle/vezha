@@ -417,7 +417,20 @@ struct Threaded {
     ended: Arc<AtomicBool>,
     parked: std::sync::mpsc::Receiver<()>,
     peer: std::net::TcpStream,
+    done: std::sync::mpsc::Receiver<()>,
     thread: std::thread::JoinHandle<()>,
+}
+
+impl Threaded {
+    /// Wait for the end of the bridge (a hang guard: a bridge that does not end is a defect, and a
+    /// bare `join` would hang the test run with it).
+    fn end(self) -> std::net::TcpStream {
+        self.done
+            .recv_timeout(Duration::from_secs(60))
+            .expect("a defect: the bridge did not end after its cancel (guard)");
+        self.thread.join().unwrap();
+        self.peer
+    }
 }
 
 fn spawn_bridge(tx: mpsc::Sender<AgentToServer>, stalled: bool) -> Threaded {
@@ -425,6 +438,7 @@ fn spawn_bridge(tx: mpsc::Sender<AgentToServer>, stalled: bool) -> Threaded {
     let (parked_tx, parked) = std::sync::mpsc::channel();
     let ended = Arc::new(AtomicBool::new(false));
     let ended_by_thread = ended.clone();
+    let (done_tx, done) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -448,6 +462,7 @@ fn spawn_bridge(tx: mpsc::Sender<AgentToServer>, stalled: bool) -> Threaded {
             rig.session.as_mut().await;
             ended_by_thread.store(true, Ordering::SeqCst);
         });
+        let _ = done_tx.send(());
     });
     let (cancel, input, peer) = setup_rx.recv().unwrap();
     Threaded {
@@ -456,6 +471,7 @@ fn spawn_bridge(tx: mpsc::Sender<AgentToServer>, stalled: bool) -> Threaded {
         ended,
         parked,
         peer,
+        done,
         thread,
     }
 }
@@ -486,24 +502,23 @@ fn a_bridge_stalled_on_its_peer_does_not_hold_up_another_bridge_or_the_agents_st
 
     // the healthy bridge ends with its cancel, says goodbye to its reading peer and closes
     healthy.cancel.cancel();
-    healthy.thread.join().unwrap();
+    let _ = healthy.end();
     let mut rest = Vec::new();
     peer.read_to_end(&mut rest).unwrap();
     assert_eq!(rest, goodbye_frame());
     // meanwhile the stalled one is still where it was, and it was not touched by the other's end
-    assert!(!stalled.ended.load(Ordering::SeqCst));
+    let stalled_ended = stalled.ended.clone();
+    assert!(!stalled_ended.load(Ordering::SeqCst));
 
     // its own cancel ends it, with the socket closed
     stalled.cancel.cancel();
-    stalled.thread.join().unwrap();
-    assert!(stalled.ended.load(Ordering::SeqCst));
-    let mut peer = stalled.peer;
+    let mut peer = stalled.end();
+    assert!(stalled_ended.load(Ordering::SeqCst));
     peer.set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap(); // a hang guard only
     let mut got = Vec::new();
     peer.read_to_end(&mut got).unwrap();
     assert!(assert_frames_then_a_prefix(&got, &frame_table()) > 0);
-    drop(stalled.input);
 }
 
 // ----- 5. what a stalled bridge costs the agent in memory (finding E-STALL-1) -------------------
