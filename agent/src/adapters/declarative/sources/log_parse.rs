@@ -56,6 +56,7 @@ use super::{Source, SourceError};
 use crate::adapters::declarative::binding::Plan;
 use crate::adapters::declarative::definition::MetricKind;
 use crate::adapters::declarative::emit::Emitter;
+use crate::adapters::declarative::loader::MAX_COLLECTORS;
 use crate::adapters::declarative::pattern::MAX_LINE_BYTES;
 
 pub const MAX_BYTES_PER_RUN: usize = 8 * 1024 * 1024;
@@ -73,7 +74,15 @@ pub const RETIRED_GRACE: Duration = Duration::from_secs(5);
 /// the live files and the rotated-away ones in their queues and in their grace. One collector holds at most
 /// `1 + MAX_RETIRED` = 5. A collector that needs a handle over the ceiling cannot open its log: the run fails
 /// with the class `handle_ceiling` and the agent log says so once (and once more when it is over).
-pub const MAX_OPEN_HANDLES: usize = 256;
+///
+/// The ceiling is the largest number of collectors plus [`HANDLE_HEADROOM`] (S4c-4, QA F-2 of S4c-3): when
+/// every live file holds a handle, a rotation needs the new file's handle while the old one waits out its
+/// grace, so a ceiling equal to the number of collectors refuses every collector that rotates (the QA saw all
+/// 256 refused once). The headroom lets that many collectors hold two files at once; one more collector that
+/// rotates at the same time is refused once and recovers at its next run.
+pub const MAX_OPEN_HANDLES: usize = MAX_COLLECTORS + HANDLE_HEADROOM;
+/// The handles over one per collector that the ceiling leaves for rotations in their grace (S4c-4).
+pub const HANDLE_HEADROOM: usize = 32;
 /// The class of a run that could not open its log because the ceiling is reached.
 pub const HANDLE_CEILING: &str = "handle_ceiling";
 const CHUNK: usize = 64 * 1024;
@@ -495,9 +504,11 @@ impl LogSource {
     /// log yet goes on writing into it, so it is looked at in every run until [`RETIRED_GRACE`] has passed
     /// since its first end of file (`now` is the instant of the run), and the run that finds the grace over
     /// is its last look. Then it is let go and its partial last line is dropped (it does not stick to the
-    /// first line of the next). A file that is deleted and only waits for its handle, while the name cannot
-    /// be opened (Windows: the writer cannot create the name until the handle closes), is let go at its end
-    /// with no grace. Returns what is left of the budget.
+    /// first line of the next). A file that is deleted (delete pending on its handle, Windows) is let go at
+    /// its end with no grace, whatever the state of the live name (S4c-4: the rotator that deletes the rotated
+    /// file the classic way cannot create the name again while the handle is open). A backlog that is deleted
+    /// is given up only while the live name cannot be opened (`name_blocked`). Returns what is left of the
+    /// budget.
     fn drain_retired(
         &self,
         tail: &mut Tail,
@@ -517,8 +528,11 @@ impl LogSource {
             if out.eof {
                 let first = *old.eof_at.get_or_insert(now);
                 let over = now.saturating_duration_since(first) >= RETIRED_GRACE;
-                let name_held = name_blocked && (self.pending)(&old.file);
-                if !over && !name_held {
+                // a finished file that is deleted is let go at once, WHATEVER the live name says (S4c-4, QA F-1
+                // of S4c-3): the rotator that deleted it the classic way (delete on close) cannot make that
+                // name again while the handle is open, and nobody opens a deleted file again
+                let deleted = (self.pending)(&old.file);
+                if !over && !deleted {
                     kept.push_back(old);
                 }
                 continue;

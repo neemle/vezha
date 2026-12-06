@@ -103,6 +103,8 @@ mod s4c2_tests;
 #[cfg(test)]
 mod s4c3_tests;
 #[cfg(test)]
+mod s4c4_tests;
+#[cfg(test)]
 mod scrape_tests;
 #[cfg(test)]
 mod security_tests;

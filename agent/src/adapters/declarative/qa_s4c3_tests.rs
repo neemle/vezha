@@ -616,14 +616,16 @@ fn qa_a_refusal_is_not_an_attempt_even_through_the_loader_and_the_first_run() {
 }
 
 #[test]
-fn qa_the_largest_configuration_of_log_collectors_is_at_the_ceiling_and_a_rotation_of_all_costs_each_one_run(
+fn qa_the_largest_configuration_of_log_collectors_has_the_headroom_and_a_rotation_of_all_costs_the_rest_one_run(
 ) {
-    // MAX_COLLECTORS (256) log collectors against MAX_OPEN_HANDLES (256), through the real loader with the
-    // documented ceiling: every live file holds a handle and there is no headroom at all. A rotation of every
-    // log at once (a daily cron) refuses each collector once; the next run recovers it
+    // MAX_COLLECTORS (256) log collectors against MAX_OPEN_HANDLES, through the real loader with the
+    // documented ceiling. S4c-4 (701.1, the finding F-2 of this QA fixed): the ceiling was 256 and every
+    // collector was refused once by a rotation of every log at once; it is now MAX_COLLECTORS + HANDLE_HEADROOM,
+    // so the headroom's worth of collectors takes the spare handle for its grace and the others (a rotation of
+    // EVERY log at once is the worst case) are refused once and recover at their next run
     use crate::adapters::declarative::loader::{load_with_handles, MAX_COLLECTORS};
     use crate::adapters::declarative::pack::format::PackKeys;
-    use crate::adapters::declarative::sources::log_parse::MAX_OPEN_HANDLES;
+    use crate::adapters::declarative::sources::log_parse::{HANDLE_HEADROOM, MAX_OPEN_HANDLES};
     const SMALL: &str = "schema = 1\nid = \"lg\"\nname = \"L\"\nseries_budget = 5\n[source]\nkind = \"log_parse\"\n[metrics.lines]\nkind = \"counter\"\nexpr = 'ERROR id=\\d+'\n";
     let names: Vec<String> = (0..MAX_COLLECTORS).map(|i| format!("c{i}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -638,8 +640,8 @@ fn qa_the_largest_configuration_of_log_collectors_is_at_the_ceiling_and_a_rotati
     assert!(loaded.collectors.iter().all(|(_, c, _)| up(c) == 1.0));
     assert_eq!(
         budget.open(),
-        MAX_OPEN_HANDLES,
-        "the ceiling is reached by the live files alone"
+        MAX_COLLECTORS,
+        "the live files alone leave the headroom free"
     );
     for name in &names {
         let log = store.root.path().join(format!("{name}.log"));
@@ -649,14 +651,20 @@ fn qa_the_largest_configuration_of_log_collectors_is_at_the_ceiling_and_a_rotati
     }
     let first: Vec<f64> = loaded.collectors.iter().map(|(_, c, _)| up(c)).collect();
     let refused = first.iter().filter(|u| **u == 0.0).count();
-    eprintln!("QA 256 collectors at a ceiling of 256: {refused} refused at the first look after a simultaneous rotation");
+    eprintln!("QA {MAX_COLLECTORS} collectors at a ceiling of {MAX_OPEN_HANDLES}: {refused} refused at the first look after a simultaneous rotation");
     let second: Vec<f64> = loaded.collectors.iter().map(|(_, c, _)| up(c)).collect();
     assert!(
         second.iter().all(|u| *u == 1.0),
         "every collector recovers at its next run"
     );
-    assert_eq!(refused, MAX_COLLECTORS, "no headroom: each is refused once");
-    assert_eq!(budget.open(), MAX_OPEN_HANDLES);
+    assert_eq!(
+        refused,
+        MAX_COLLECTORS - HANDLE_HEADROOM,
+        "the headroom's worth of collectors keep two files each, the others are refused once"
+    );
+    // (the collectors run on the real clock here, so how many of the early ones still hold their old file in
+    // its grace at this point is not asserted: bounds only)
+    assert!(budget.open() >= MAX_COLLECTORS && budget.open() <= MAX_OPEN_HANDLES);
 }
 
 // ── F-4: the books through failures and stops ────────────────────────────────────────────────────
@@ -964,13 +972,18 @@ mod windows {
     }
 
     #[test]
-    #[ignore = "QA finding F-1 of the S4c-3 QA: repro, fails natively on Windows today (the repro of the fix)"]
     fn qa_win_a_finished_file_in_grace_that_the_rotator_deletes_classically_keeps_its_own_name_blocked(
     ) {
         // the rotator renames app.log to app.log.1 and, a moment later, deletes app.log.1 the CLASSIC way, then
         // rotates again onto app.log.1. While the tail holds the finished old file in its grace, the name
         // app.log.1 is "delete pending": the rotator cannot make it again. Before the grace the tail let the
         // finished file go at once. The free name of the LIVE log is the only name the tail protects
+        //
+        // S4c-4 (701.1: this was the ignored repro of the finding F-1 of the S4c-3 QA; it is un-ignored and
+        // changed in ONE way): the tail cannot know of the delete before it looks, so a run is made between
+        // the delete and the second rotation. The window between the delete and the tail's next look is not
+        // closed by any fix (the name is blocked there, `blocked_before_the_look` is printed); what the fix
+        // closes is the grace that followed: the file is let go at that look, not at the end of the grace
         let r = Rig::new(|s| s);
         r.run_at(ms(0));
         append(&r.path(), &fixed(1));
@@ -979,16 +992,17 @@ mod windows {
         assert_eq!(r.src.lingering(), 1);
         classic_delete(&r.rel("app.log.1"));
         let made = std::fs::write(r.rel("app.log.1"), "again\n");
-        let blocked_in_grace = made.is_err();
-        eprintln!("QA the name of a classically deleted file in grace: {made:?}");
-        // after the grace's last look the handle is gone and the name is free
-        let _ = r.lines(ms(1000) + RETIRED_GRACE);
-        assert_eq!(r.src.lingering(), 0);
-        std::fs::write(r.rel("app.log.1"), "again\n").expect("free after the grace");
-        assert!(
-            !blocked_in_grace,
-            "the finished file of a rotated log that is deleted classically holds its name for the grace"
+        eprintln!("QA the name of a classically deleted file in grace, before the tail's next look: blocked_before_the_look = {made:?}");
+        // the next look, well inside the grace
+        assert_eq!(r.lines(ms(1100)), 1.0);
+        assert_eq!(
+            r.src.lingering(),
+            0,
+            "the finished file that is deleted is let go at the look that finds it so"
         );
+        std::fs::write(r.rel("app.log.1"), "again\n")
+            .expect("the rotator can make the name again at once, not after the grace");
+        assert_eq!(r.src.given_up(), (0, 0));
     }
 
     #[test]

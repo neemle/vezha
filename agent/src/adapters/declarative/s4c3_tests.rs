@@ -428,9 +428,10 @@ fn a_delete_pending_backlog_is_given_up_when_something_else_holds_the_name() {
 }
 
 #[test]
-fn a_finished_file_that_is_delete_pending_is_held_in_grace_only_while_the_name_is_free() {
-    // the grace must not keep the name from the writer: a finished file that is delete pending while the
-    // name is in the way is let go at once; while the name is free it waits out the grace like any other
+fn a_finished_file_that_is_delete_pending_is_let_go_at_once_whatever_the_name_says() {
+    // the grace must not keep the name from the writer: a finished file that is delete pending is let go at
+    // once while the live name is in the way AND while it is free (S4c-4, QA F-1 of S4c-3: until then the
+    // second half said "it waits out the grace", which holds the rotated name against a classic delete)
     let pending = Arc::new(AtomicBool::new(false));
     let blocked = windows_like(None, &pending);
     blocked.run_at(ms(0));
@@ -461,9 +462,10 @@ fn a_finished_file_that_is_delete_pending_is_held_in_grace_only_while_the_name_i
     assert_eq!(free.try_run_at(ms(2000)), Err("file"));
     assert_eq!(
         free.src.lingering(),
-        1,
-        "the name is free: it waits out the grace"
+        0,
+        "the name is free and the file is deleted: let go at once all the same"
     );
+    assert_eq!(free.src.given_up(), (0, 0));
 }
 
 // ── F-4: the ceiling on the handles of all the log collectors ───────────────────────────────────
@@ -486,7 +488,12 @@ fn a_plan_has_a_budget_of_the_documented_ceiling_of_its_own() {
     let a = plan(DEF, "file = '/tmp/a.log'");
     let b = plan(DEF, "file = '/tmp/b.log'");
     assert_eq!(a.handles.ceiling(), MAX_OPEN_HANDLES);
-    assert_eq!(MAX_OPEN_HANDLES, 256);
+    // the ceiling has headroom over the collectors (S4c-4: it used to be 256, the number of collectors)
+    assert_eq!(
+        MAX_OPEN_HANDLES,
+        crate::adapters::declarative::loader::MAX_COLLECTORS
+            + crate::adapters::declarative::sources::log_parse::HANDLE_HEADROOM
+    );
     // under the soft limit of systemd (1024 descriptors), by a compile-time check
     const _: () = assert!(MAX_OPEN_HANDLES < 1024);
     assert!(
