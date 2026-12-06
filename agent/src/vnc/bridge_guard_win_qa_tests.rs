@@ -12,6 +12,12 @@
 //! The tests that must pass on a correct fix are normal tests. The ones that CHARACTERISE a way
 //! the type can still be misused (it is `!Send` and a thread holds one follower) print what they
 //! measured and assert only the part of it that is a promise.
+//!
+//! The last tests (`characterise_memory_over_many_capture_loops` and the `characterise_commit_of_*`
+//! controls) are `#[ignore]`d and long: they isolate QA F-QA-13, a growth of the private commit by
+//! about 10.5 MiB per capture loop on a fresh thread that comes from the JPEG encode (flat on one
+//! thread). By hand: `... vnc::bridge_guard_win_qa_tests::characterise --ignored --nocapture
+//! --test-threads=1` (`QAEV3_MEM_LOOPS`, default 100).
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -485,6 +491,7 @@ fn memory_kib() -> (usize, usize) {
 /// Only the slope of the PRIVATE COMMIT is asserted, loosely (a leak of the frame buffers would be
 /// 25 MB per loop).
 #[test]
+#[ignore = "red repro of QA F-QA-13: the private commit grows by about 10.5 MiB per capture loop on a fresh thread (windows-gnu, mimalloc); long, by hand"]
 fn characterise_memory_over_many_capture_loops() {
     let n = std::env::var("QAEV3_MEM_LOOPS")
         .ok()
@@ -524,4 +531,234 @@ fn characterise_memory_over_many_capture_loops() {
             "{per_loop_kib} KiB of private commit per capture loop"
         );
     }
+}
+
+/// The private commit of the process after `n` runs of `one`, sampled every 25 (a warm-up run first).
+fn commit_slope(label: &str, n: usize, one: impl Fn()) -> i64 {
+    one();
+    let mut samples = Vec::new();
+    for i in 1..=n {
+        one();
+        if i % 25 == 0 {
+            let (ws, commit) = memory_kib();
+            println!(
+                "QAEV3 {label} loop {i}: working set {} MiB, private commit {} MiB",
+                ws >> 10,
+                commit >> 10
+            );
+            samples.push(commit);
+        }
+    }
+    if samples.len() < 2 {
+        return 0;
+    }
+    let per_loop =
+        (*samples.last().unwrap() as i64 - samples[0] as i64) / (25 * (samples.len() as i64 - 1));
+    println!("QAEV3 {label}: {per_loop} KiB of private commit per loop");
+    per_loop
+}
+
+/// CONTROL 1 for `characterise_memory_over_many_capture_loops`: the two big buffers of a capture loop
+/// (the RGB buffer, 2560x1440x3, and the BGRA buffer, x4), allocated zeroed, written all over and
+/// dropped, on a fresh thread each time, with no capture and no GDI at all. If this grows, it is the
+/// allocator of this build, not the capture.
+#[test]
+#[ignore = "bisect control of QA F-QA-13, by hand"]
+fn characterise_commit_of_big_zeroed_buffers() {
+    let n = std::env::var("QAEV3_MEM_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100usize);
+    commit_slope("control-buffers", n, || {
+        std::thread::spawn(|| {
+            let mut rgb = vec![0u8; 2560 * 1440 * 3];
+            rgb.fill(7);
+            let mut bgra = vec![0u8; 2560 * 1440 * 4];
+            bgra.fill(9);
+            std::hint::black_box((&rgb, &bgra));
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+/// CONTROL 2: only the GDI half of a grab, as `FrameGrabber` does it (screen DC, compatible DC,
+/// screen-sized compatible bitmap, one BitBlt, one GetDIBits into a BGRA buffer, then the cleanup
+/// in the same order), on a fresh thread each time, and nothing else (no JPEG, no RGB buffer).
+#[test]
+#[ignore = "bisect control of QA F-QA-13, by hand"]
+fn characterise_commit_of_the_gdi_grab_alone() {
+    use std::ptr::null_mut;
+    use winapi::um::wingdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    };
+    use winapi::um::winuser::{GetDC, GetSystemMetrics, ReleaseDC, SM_CXSCREEN, SM_CYSCREEN};
+    let n = std::env::var("QAEV3_MEM_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100usize);
+    commit_slope("control-gdi", n, || {
+        std::thread::spawn(|| unsafe {
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let screen_dc = GetDC(null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            let old = SelectObject(mem_dc, bmp as _);
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            assert_ne!(BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY), 0);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            assert_ne!(
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h as u32,
+                    buf.as_mut_ptr() as *mut _,
+                    &mut bi,
+                    DIB_RGB_COLORS
+                ),
+                0
+            );
+            std::hint::black_box(&buf);
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+/// CONTROL 3 (bisect of `characterise_memory_over_many_capture_loops`, which grew the private commit
+/// by about 10.5 MiB per loop, the size of the RGB buffer): ONE thread runs the whole `run_capture`
+/// again and again. Flat here and growing with a fresh thread per loop would mean a per-thread cost.
+#[test]
+#[ignore = "bisect control of QA F-QA-13, by hand"]
+fn characterise_commit_of_repeated_capture_loops_on_one_thread() {
+    let n = std::env::var("QAEV3_MEM_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100usize);
+    std::thread::spawn(move || {
+        commit_slope("same-thread-capture", n, || {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _ = super::capture::run_capture(50, 10, &cancel, |_| false);
+        });
+    })
+    .join()
+    .unwrap();
+}
+
+/// CONTROL 4: only the JPEG encode of a 2560x1440 RGB buffer, as `run_capture` does it, on a fresh
+/// thread each time.
+#[test]
+#[ignore = "bisect control of QA F-QA-13 (this one grows: the JPEG encode of a fresh thread), by hand"]
+fn characterise_commit_of_the_jpeg_encode_alone() {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::ColorType;
+    let n = std::env::var("QAEV3_MEM_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100usize);
+    commit_slope("control-jpeg", n, || {
+        std::thread::spawn(|| {
+            let (w, h) = (2560usize, 1440usize);
+            let mut rgb = vec![0u8; w * h * 3];
+            for (i, b) in rgb.iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut enc = JpegEncoder::new_with_quality(&mut out, 50);
+            enc.encode(&rgb, w as u32, h as u32, ColorType::Rgb8.into())
+                .unwrap();
+            std::hint::black_box(out.into_inner());
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+/// CONTROL 5: only the `DesktopFollower` (attach to the input desktop, drop), on a fresh thread each
+/// time.
+#[test]
+#[ignore = "bisect control of QA F-QA-13, by hand"]
+fn characterise_commit_of_the_follower_alone() {
+    let n = std::env::var("QAEV3_MEM_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100usize);
+    commit_slope("control-follower", n, || {
+        std::thread::spawn(|| {
+            let mut f = DesktopFollower::new();
+            assert!(f.follow(), "an interactive desktop is needed");
+            drop(f);
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+/// CONTROL 6: the GDI half of a grab (control 2) WITH the follower attached first, on a fresh thread
+/// each time: the thread sits on the input desktop's own handle while it creates and frees the bitmap.
+#[test]
+#[ignore = "bisect control of QA F-QA-13, by hand"]
+fn characterise_commit_of_the_gdi_grab_with_the_follower_attached() {
+    use std::ptr::null_mut;
+    use winapi::um::wingdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    };
+    use winapi::um::winuser::{GetDC, GetSystemMetrics, ReleaseDC, SM_CXSCREEN, SM_CYSCREEN};
+    let n = std::env::var("QAEV3_MEM_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100usize);
+    commit_slope("control-gdi-follower", n, || {
+        std::thread::spawn(|| unsafe {
+            let mut f = DesktopFollower::new();
+            assert!(f.follow(), "an interactive desktop is needed");
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let screen_dc = GetDC(null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            let old = SelectObject(mem_dc, bmp as _);
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            assert_ne!(BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY), 0);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            assert_ne!(
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h as u32,
+                    buf.as_mut_ptr() as *mut _,
+                    &mut bi,
+                    DIB_RGB_COLORS
+                ),
+                0
+            );
+            std::hint::black_box(&buf);
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            drop(f);
+        })
+        .join()
+        .unwrap();
+    });
 }
