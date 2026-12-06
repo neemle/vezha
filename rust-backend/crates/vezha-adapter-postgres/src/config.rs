@@ -133,7 +133,10 @@ impl SocketGuard {
         } else {
             1
         };
-        (later_timers, Duration::from_secs(idle + later_timers * interval))
+        (
+            later_timers,
+            Duration::from_secs(idle + later_timers * interval),
+        )
     }
 
     /// The `(key, value)` pairs of the connection string, in whole seconds (a value below a second is one second: `0` means "the
@@ -920,7 +923,8 @@ mod tests {
     #[test]
     fn no_separator_follows_an_empty_query_or_a_trailing_ampersand() {
         let guard = SocketGuard::production();
-        let keys = "tcp_user_timeout=30&keepalives_idle=10&keepalives_interval=5&keepalives_retries=3";
+        let keys =
+            "tcp_user_timeout=30&keepalives_idle=10&keepalives_interval=5&keepalives_retries=3";
         let options = "options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000";
         for (raw, query) in [
             ("postgres://u@h/db", ""),
@@ -982,9 +986,18 @@ mod tests {
             ("postgres://u@h/db?KEEPALIVES_IDLE=60", true),
             ("postgres://u@h/db?keepalives_idle", false),
             ("postgres://u@h/db?keepalives_idle_x=60", false),
-            ("postgres://u@h/db?application_name=keepalives_idle=5", false),
-            ("postgres://u@h/db?application_name=x?keepalives_idle=5", false),
-            ("postgres://u@h/db?application_name=x%26keepalives_idle=5", false),
+            (
+                "postgres://u@h/db?application_name=keepalives_idle=5",
+                false,
+            ),
+            (
+                "postgres://u@h/db?application_name=x?keepalives_idle=5",
+                false,
+            ),
+            (
+                "postgres://u@h/db?application_name=x%26keepalives_idle=5",
+                false,
+            ),
             ("postgres://u:keepalives_idle=1@h/db", false),
             ("postgres://u@h/db?keepalives%5Fidle=60", false),
             ("host=h keepalives_idle=60", true),
@@ -992,7 +1005,10 @@ mod tests {
             ("host=h keepalives_idle = 60", true),
             ("host=h KEEPALIVES_IDLE=60", true),
             ("host=h password='a keepalives_idle=1'", false),
-            ("host=h password='it\\'s keepalives_idle=1 x' dbname=d", false),
+            (
+                "host=h password='it\\'s keepalives_idle=1 x' dbname=d",
+                false,
+            ),
             ("host=h password=a\\ keepalives_idle=1 dbname=d", false),
             ("host=h password='x' keepalives_idle=1", true),
             ("host=h application_name=keepalives_idle=1", false),
@@ -1004,12 +1020,15 @@ mod tests {
         assert!(has_options_parameter("host=h options='-c x=1'"));
         assert!(!has_options_parameter("host=h password='options=1'"));
         // and the guard's keys survive a password that holds the text of one
-        let kv = PgConfig::new("Host=h;Database=d;Username=u;Password=a keepalives_idle=1", 1)
-            .unwrap()
-            .with_statement_timeout(Duration::from_secs(15))
-            .with_socket_guard(SocketGuard::production())
-            .dial_url()
-            .expect("a password with the text of an option is not an options parameter");
+        let kv = PgConfig::new(
+            "Host=h;Database=d;Username=u;Password=a keepalives_idle=1",
+            1,
+        )
+        .unwrap()
+        .with_statement_timeout(Duration::from_secs(15))
+        .with_socket_guard(SocketGuard::production())
+        .dial_url()
+        .expect("a password with the text of an option is not an options parameter");
         assert!(kv.contains(" keepalives_idle=10"), "{kv}");
         assert!(kv.contains(" options='-c statement_timeout=15000'"), "{kv}");
         assert!(kv.contains(" tcp_user_timeout=30"), "{kv}");
@@ -1035,7 +1054,12 @@ mod tests {
         assert_eq!(model(pair(13, 10, 5)), (1, Duration::from_secs(15)));
         assert_eq!(model(pair(16, 10, 5)), (2, Duration::from_secs(20)));
         // the production guard must survive the loss of at least three probes in a row (a hole of up to 15 s after the first probe)
-        assert!(SocketGuard::production().probes_and_silence_before_close().0 >= 3);
+        assert!(
+            SocketGuard::production()
+                .probes_and_silence_before_close()
+                .0
+                >= 3
+        );
     }
 
     /// The numbers are the owner's decision in ONE place and a test pins them (VEZHA-35 PG2c-6, F-2 of the PG2c-5 QA; the PG2c-5 version

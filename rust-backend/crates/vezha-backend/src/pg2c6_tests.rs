@@ -43,7 +43,10 @@ fn the_pool_deadlines_and_the_kernel_guard_are_one_ordered_ladder() {
         ("the directory acquire bound", DIRECTORY_ACQUIRE_TIMEOUT),
         ("the default acquire bound", DEFAULT_ACQUIRE_TIMEOUT),
         ("the connect bound", DEFAULT_CONNECT_TIMEOUT),
-        ("the repositories' statement_timeout", REPOSITORY_STATEMENT_TIMEOUT),
+        (
+            "the repositories' statement_timeout",
+            REPOSITORY_STATEMENT_TIMEOUT,
+        ),
         ("tcp_user_timeout", guard.tcp_user_timeout),
     ];
     for pair in ladder.windows(2) {
@@ -66,7 +69,10 @@ fn the_pool_deadlines_and_the_kernel_guard_are_one_ordered_ladder() {
     // whole bound, and the keepalive finds a silent connection no later than the user timeout
     assert!(guard.tcp_user_timeout >= REPOSITORY_STATEMENT_TIMEOUT * 2);
     let (probes, silence) = guard.probes_and_silence_before_close();
-    assert_eq!(silence, guard.tcp_user_timeout, "the probes and the user timeout end a hole together");
+    assert_eq!(
+        silence, guard.tcp_user_timeout,
+        "the probes and the user timeout end a hole together"
+    );
     assert!(
         probes >= 3,
         "{probes} probes: a hole must be able to swallow three of them in a row before the connection is closed"

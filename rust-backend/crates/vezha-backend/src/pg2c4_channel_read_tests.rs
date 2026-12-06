@@ -246,7 +246,9 @@ fn only_the_four_writes_of_the_channel_service_are_mapped_with_the_write_mapping
 #[test]
 fn the_token_scan_is_red_on_a_new_read_under_any_name_and_any_spelling() {
     let shape = |call: &str, mapping: &str| {
-        format!("async fn route() {{\n    let v = state\n        .channels\n        .{call}(x)\n        .await\n        {mapping}?;\n}}")
+        format!(
+            "async fn route() {{\n    let v = state\n        .channels\n        .{call}(x)\n        .await\n        {mapping}?;\n}}"
+        )
     };
     let spellings = [
         ".map_err(channel_error)",
@@ -256,7 +258,12 @@ fn the_token_scan_is_red_on_a_new_read_under_any_name_and_any_spelling() {
         ".map_err(move |e| { channel_error(e) })",
     ];
     for mapping in spellings {
-        for read in ["deliveries_of_cluster", "list_with_last_delivery", "get", "some_new_read"] {
+        for read in [
+            "deliveries_of_cluster",
+            "list_with_last_delivery",
+            "get",
+            "some_new_read",
+        ] {
             assert_eq!(
                 uses_of_the_write_mapping_outside_the_writes(&shape(read, mapping)).len(),
                 1,
@@ -272,8 +279,11 @@ fn the_token_scan_is_red_on_a_new_read_under_any_name_and_any_spelling() {
     }
     // the read mapping is not the write mapping (an identifier is matched whole), and a comment is not a use
     assert!(
-        uses_of_the_write_mapping_outside_the_writes(&shape("list", ".map_err(channel_read_error)"))
-            .is_empty()
+        uses_of_the_write_mapping_outside_the_writes(&shape(
+            "list",
+            ".map_err(channel_read_error)"
+        ))
+        .is_empty()
     );
     assert!(
         uses_of_the_write_mapping_outside_the_writes(
@@ -283,8 +293,10 @@ fn the_token_scan_is_red_on_a_new_read_under_any_name_and_any_spelling() {
     );
     // a use with no call of the channel service above it at all is reported too
     assert_eq!(
-        uses_of_the_write_mapping_outside_the_writes("fn orphan() {\n    foo().map_err(channel_error);\n}")
-            .len(),
+        uses_of_the_write_mapping_outside_the_writes(
+            "fn orphan() {\n    foo().map_err(channel_error);\n}"
+        )
+        .len(),
         1
     );
 }
