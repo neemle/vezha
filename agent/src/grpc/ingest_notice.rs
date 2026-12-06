@@ -65,9 +65,10 @@ pub(crate) fn ingest_notice(mode: IngestMode, reasons: &[i32]) -> Option<String>
 }
 
 /// What a policy update adds to the log. `previous_mode` is the mode the agent was running in,
-/// `previous_notice` the sentence it last logged on this stream (`None` when it has logged none:
-/// the Welcome's own line counts as the first, so a stream that started ignored is not announced
-/// again by its first refresh).
+/// `previous_notice` the sentence it last logged on this stream (`None` when it has logged none).
+/// The message loop starts with the sentence of the Welcome, so a stream that started ignored is
+/// not announced again by its first refresh and a later change of the reasons is (E-UX2, F-1); an
+/// ignored agent that has said nothing yet is told in words, whatever its previous mode was.
 pub(crate) fn policy_log(
     previous_mode: IngestMode,
     previous_notice: Option<&str>,
@@ -78,8 +79,8 @@ pub(crate) fn policy_log(
         None if previous_mode != IngestMode::Active => PolicyLog::SendingAgain,
         None => PolicyLog::Silent,
         Some(notice) => {
-            let changed = previous_mode == IngestMode::Active
-                || previous_notice.is_some_and(|before| before != notice);
+            let changed =
+                previous_mode == IngestMode::Active || previous_notice != Some(notice.as_str());
             if changed {
                 PolicyLog::Ignored(notice)
             } else {

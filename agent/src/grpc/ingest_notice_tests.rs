@@ -68,9 +68,15 @@ fn an_ignored_stream_with_no_reason_is_the_servers_own_setting_and_an_unknown_re
 
 #[test]
 fn a_stream_that_started_ignored_is_not_announced_again_by_its_first_refresh() {
-    // the Welcome logged it; the refresh says the same
+    // the Welcome logged it (and the loop remembers its sentence); the refresh says the same
+    let welcome_said = ingest_notice(IngestMode::Ignore, &[LICENCE]).expect("ignored");
     assert_eq!(
-        policy_log(IngestMode::Ignore, None, IngestMode::Ignore, &[LICENCE]),
+        policy_log(
+            IngestMode::Ignore,
+            Some(&welcome_said),
+            IngestMode::Ignore,
+            &[LICENCE]
+        ),
         PolicyLog::Silent
     );
 }
@@ -112,22 +118,20 @@ fn a_changed_reason_is_said_again() {
     }
 }
 
-/// QA finding (VEZHA-208 E-UX1 QA, F-1): the Welcome's own sentence is logged but never remembered, so
-/// `serve_messages` starts its loop with `previous_notice = None`. For a stream that STARTED ignored, a
-/// later change of the reasons (a licence-less server that the platform then pauses) is therefore
-/// judged "no notice before, same mode" and stays silent until the mode flips; the "once per change"
-/// promise holds only for streams that began Active. The fix is wiring (seed `last_ingest_notice` from
-/// the Welcome in `run_stream`), not this rule. Ignored: it states what must hold and fails today.
+/// QA finding (VEZHA-208 E-UX1 QA, F-1), fixed in E-UX2: the Welcome's own sentence was logged but never
+/// remembered, so the message loop judged a later change of the reasons of a stream that STARTED ignored
+/// (a licence-less server that the platform then pauses) as "no notice before, same mode" and stayed
+/// silent. The loop now starts with the Welcome's sentence (`stream_session`; the wiring is tested in
+/// `stream/ingest_wiring_tests.rs`); this is the rule it relies on: after a Welcome that said "licence",
+/// "licence AND pause" is a change and is said.
 #[test]
-#[ignore = "QA finding F-1: the Welcome notice is not remembered by the message loop (see TESTING.md, E-UX1 QA)"]
 fn a_changed_reason_of_a_stream_that_started_ignored_is_said_again() {
-    // what the loop passes today: nothing (the Welcome's sentence was only logged)
-    let passed_today: Option<&str> = None;
+    let welcome_said = ingest_notice(IngestMode::Ignore, &[LICENCE]).expect("ignored");
     assert!(
         matches!(
             policy_log(
                 IngestMode::Ignore,
-                passed_today,
+                Some(&welcome_said),
                 IngestMode::Ignore,
                 &[LICENCE, PAUSED]
             ),
@@ -135,6 +139,16 @@ fn a_changed_reason_of_a_stream_that_started_ignored_is_said_again() {
         ),
         "the server now says licence AND pause: that is a change after the Welcome and must be logged"
     );
+}
+
+/// An ignored agent that has logged nothing on this stream is told in words, whatever its mode was: an
+/// unknown past is never read as "same as before".
+#[test]
+fn an_ignored_agent_that_has_said_nothing_yet_is_told() {
+    assert!(matches!(
+        policy_log(IngestMode::Ignore, None, IngestMode::Ignore, &[LICENCE]),
+        PolicyLog::Ignored(_)
+    ));
 }
 
 #[test]

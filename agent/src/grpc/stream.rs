@@ -371,12 +371,7 @@ async fn run_stream(
     crate::adapters::commands::fs::arm(&config.mcp_fs, config_store().config_path());
     serve_messages(
         &mut stream,
-        StreamSession {
-            tx,
-            commands,
-            knobs,
-            collectors,
-        },
+        stream_session(&welcome, tx, commands, knobs, collectors),
     )
     .await
 }
@@ -435,6 +430,31 @@ struct StreamSession {
     knobs: LoopKnobs,
     /// The collectors of the stream: a ConfigUpdate switches them on and off.
     collectors: Arc<CollectorRegistry>,
+    /// The sentence the Welcome logged about an ignored stream (`None`: it started Active). The
+    /// message loop remembers it as the last thing said, so that a refresh that repeats it is
+    /// silent and a change of the reasons is a line of its own (VEZHA-208 E-UX2, F-1).
+    welcome_notice: Option<String>,
+}
+
+/// The session of the message loop of a stream that the given Welcome opened: the one place that
+/// carries what the Welcome said into the loop (the notice of an ignored stream).
+fn stream_session(
+    welcome: &super::proto::Welcome,
+    tx: mpsc::Sender<AgentToServer>,
+    commands: Arc<dyn CommandExecutor>,
+    knobs: LoopKnobs,
+    collectors: Arc<CollectorRegistry>,
+) -> StreamSession {
+    StreamSession {
+        tx,
+        commands,
+        knobs,
+        collectors,
+        welcome_notice: ingest_notice::ingest_notice(
+            welcome.ingest_mode(),
+            &welcome.ignore_reasons,
+        ),
+    }
 }
 
 /// Switches every collector off when the message loop of a stream ends, however it ends (the end of
@@ -463,11 +483,13 @@ where
         commands,
         knobs,
         collectors,
+        welcome_notice,
     } = session;
     let _stop_collectors = StopCollectors(Arc::clone(&collectors));
 
-    // The sentence last logged about an ignored stream (VEZHA-208 E-UX1)
-    let mut last_ingest_notice: Option<String> = None;
+    // The sentence last logged about an ignored stream (VEZHA-208 E-UX1): the Welcome's own when
+    // the stream started ignored (E-UX2, F-1)
+    let mut last_ingest_notice: Option<String> = welcome_notice;
 
     // Process server-to-agent messages
     loop {
@@ -784,3 +806,6 @@ mod knobs_tests;
 
 #[cfg(test)]
 mod collectors_tests;
+
+#[cfg(test)]
+mod ingest_wiring_tests;
