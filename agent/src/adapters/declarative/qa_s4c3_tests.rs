@@ -543,11 +543,11 @@ fn qa_refused_opens_never_leave_a_handle_in_the_books_over_many_rounds() {
         for (i, r) in rigs.iter().enumerate() {
             let _ = r.try_run_at(ms(round * 1000));
             assert!(budget.open() <= 3);
-            if (round + i as u64) % 5 == 0 {
+            if (round + i as u64).is_multiple_of(5) {
                 append(&r.path(), &fixed(round));
                 r.rotate_to(&format!("{}.{round}", r.name));
             }
-            if (round * 7 + i as u64) % 11 == 0 {
+            if (round * 7 + i as u64).is_multiple_of(11) {
                 r.src.stop();
             }
         }
