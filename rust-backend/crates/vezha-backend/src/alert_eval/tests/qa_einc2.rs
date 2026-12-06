@@ -1,8 +1,13 @@
 //! VEZHA-208 E-INC-2, QA attack tests on the escalation, the missing index and the offline guards (rulebook 701.4).
 //! Database tier. Same rules as `qa_einc.rs`: the cooldowns are moved back with an `UPDATE`, the offline pass takes
 //! `now`
-//! as an argument, no test asserts on a process-global counter. The tests named `qa_pin_` pin what the code does TODAY
-//! where QA judges it a finding or a note (`## VEZHA-208 E-INC-2 QA and TL review` in rust-backend/TESTING.md).
+//! as an argument, no test asserts on a process-global counter. The tests named `qa_pin_` pinned what the code did
+//! where QA judged it a finding or a note (`## VEZHA-208 E-INC-2 QA and TL review` in rust-backend/TESTING.md). E-INC-3
+//! FLIPPED the three that lived here (701.1): the raised incident whose Critical threshold was edited (QF-5), the
+//! deleted rule (QF-5) and the refused start-up that told the old incidents again (QF-1) are now
+//! `qa_qf5_a_critical_incident_whose_critical_threshold_was_edited_after_the_raise_names_the_edit`,
+//! `qa_qf5_a_deleted_rule_closes_its_incident_with_the_words_of_a_deleted_rule` and
+//! `qa_qf1_a_refused_start_up_keeps_the_old_incidents_and_tells_nobody_again` in `einc3.rs`, with the same scenarios.
 
 use super::qa_einc::{backdate, cluster_of, events_of, fire, open_count, subjects};
 use super::*;
@@ -264,9 +269,8 @@ async fn qa_a_raise_that_races_an_acknowledgement_a_close_and_many_evaluators_le
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_without_the_one_open_index_three_hundred_concurrent_openers_still_hold_one_incident() {
-    // the start-up refuses to build the index above 10 000 open incidents (F-2): what keeps ONE open incident then is
-    // the
-    // evaluator's advisory lock and the check under it
+    // the start-up refuses to build the index above 2 000 open incidents (F-2, QF-3): what keeps ONE open incident then
+    // is the evaluator's advisory lock and the check under it
     let w = world().await;
     w.channels().await;
     w.biz
@@ -378,73 +382,6 @@ async fn qa_a_cluster_whose_silent_servers_are_mostly_paused_is_judged_by_the_se
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pin_a_critical_incident_whose_critical_threshold_was_edited_after_the_raise_says_returned()
- {
-    // NOTE (low, wording): the incident opened as a Warning at 80 (the metadata keeps it), was raised to Critical at
-    // 95.
-    // The rule is then edited twice: the Warning alert is switched off and the Critical threshold moved to 99. The
-    // words
-    // compare the opening threshold with BOTH of today's thresholds (the disabled Warning one is still 80), so they say
-    // "returned to normal range" although the Critical threshold of this incident was edited.
-    let w = world().await;
-    w.channels().await;
-    let rule = w
-        .rule("cpu.total", "Above", Some(80), Some(95), 300, None)
-        .await;
-    fire(&w, &rule, Severity::Warn, 85.0).await;
-    fire(&w, &rule, Severity::Crit, 97.0).await;
-    super::dev111::age_all(&w, 1000).await;
-    w.biz
-        .batch_execute("UPDATE alert_rules SET warn_enabled = false; UPDATE alert_rules SET crit_threshold = 99")
-        .await
-        .unwrap();
-    super::dev111::resolve_with(&w, &[(&rule, false)]).await;
-    assert_eq!(open_count(&w).await, 0);
-    let message: String = w
-        .biz
-        .query_one(
-            "SELECT message FROM incident_events WHERE event_type = 'AutoResolved'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(message, "Metric returned to normal range", "pinned");
-}
-
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pin_a_deleted_rule_closes_its_incident_with_the_words_of_a_returned_metric() {
-    // NOTE (low, the same family as F-7): the rule is deleted, the incident closes as an orphan after the grace of
-    // 300 s
-    // and says "returned to normal range" although the metric was never judged
-    let w = world().await;
-    w.channels().await;
-    let rule = w
-        .rule("cpu.total", "Above", Some(80), Some(95), 300, None)
-        .await;
-    fire(&w, &rule, Severity::Warn, 85.0).await;
-    super::dev111::age_all(&w, 1000).await;
-    w.biz
-        .batch_execute("DELETE FROM alert_rules")
-        .await
-        .unwrap();
-    super::dev111::resolve_with(&w, &[]).await;
-    assert_eq!(open_count(&w).await, 0);
-    let message: String = w
-        .biz
-        .query_one(
-            "SELECT message FROM incident_events WHERE event_type = 'AutoResolved'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(message, "Metric returned to normal range", "pinned");
-}
-
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a_rule_edited_twice_names_the_edit_and_an_edit_back_reads_as_returned() {
     let w = world().await;
     w.channels().await;
@@ -486,112 +423,4 @@ async fn qa_a_rule_edited_twice_names_the_edit_and_an_edit_back_reads_as_returne
         .unwrap()
         .get(0);
     assert_eq!(last, "Metric returned to normal range");
-}
-
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_pin_a_refused_start_up_leaves_the_old_incidents_keyless_so_the_evaluator_tells_each_one_again_as_new()
- {
-    // NOTE (medium-low): above 10 000 open incidents the start-up block keys nothing, so the F-6 protection (a last
-    // notice
-    // of NOW on every migrated open incident) does not apply either. The evaluator sees no keyed incident for a
-    // condition
-    // whose OLD incident is still open and opens a NEW one with a NEW notice: every still-breaching condition of the
-    // previous release is announced again at the first message after the deploy. The collapse then keeps the OLD
-    // (oldest) incident and closes the new one as `Superseded`.
-    let w = world().await;
-    w.channels().await;
-    let mut rules = Vec::new();
-    for i in 0..4 {
-        let rule = w
-            .rule(
-                &format!("cpu.core{i}"),
-                "Above",
-                Some(80),
-                Some(95),
-                300,
-                None,
-            )
-            .await;
-        let metadata = format!(
-            r#"{{"rule_id":"{}","metric_key":"cpu.core{i}","avg_value":90.0,"threshold":80,"dim_hash":"default"}}"#,
-            rule.id
-        );
-        w.biz
-            .execute(
-                "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at,
-                                        metadata_json)
-                 VALUES (gen_random_uuid(), $1, $2, 'old', 'MetricAlert', 'Warning', false,
-                         NOW() - interval '2 days', $3)",
-                &[&w.id("cluster_id"), &w.id("server_id"), &metadata],
-            )
-            .await
-            .unwrap();
-        rules.push(rule);
-    }
-    // padding: other open incidents, so that the count passes the threshold (10 001 open in all)
-    w.biz
-        .execute(
-            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at)
-             SELECT gen_random_uuid(), $1, NULL, 'pad', 'Maintenance', 'Warning', false, NOW()
-             FROM generate_series(1, 9997)",
-            &[&w.id("cluster_id")],
-        )
-        .await
-        .unwrap();
-    w.biz
-        .batch_execute("DROP INDEX idx_incidents_one_open_per_alert")
-        .await
-        .unwrap();
-    w.biz
-        .batch_execute(crate::BUSINESS_SCHEMA_SQL)
-        .await
-        .unwrap();
-    assert_eq!(
-        w.count(
-            "SELECT count(*) FROM pg_indexes WHERE indexname = 'idx_incidents_one_open_per_alert'"
-        )
-        .await,
-        0,
-        "refused: no index"
-    );
-    assert_eq!(
-        w.count("SELECT count(*) FROM incidents WHERE alert_key IS NOT NULL")
-            .await,
-        0,
-        "nothing keyed"
-    );
-    // the first messages after the deploy: the old incidents are open and keyless; each condition opens its own new one
-    for rule in &rules {
-        fire(&w, rule, Severity::Warn, 85.0).await;
-    }
-    assert_eq!(
-        w.count("SELECT count(*) FROM incidents WHERE type = 'MetricAlert' AND ended_at IS NULL")
-            .await,
-        8,
-        "pinned: 4 old + 4 new, two open incidents per condition"
-    );
-    assert_eq!(
-        subjects(&w).await.len(),
-        8,
-        "pinned: 4 new incidents x 2 channels told as NEW"
-    );
-    // the collapse (here the start-up form, once the padding is closed): the old incident survives
-    w.biz
-        .batch_execute("UPDATE incidents SET ended_at = NOW() WHERE title = 'pad'")
-        .await
-        .unwrap();
-    w.biz
-        .batch_execute(crate::BUSINESS_SCHEMA_SQL)
-        .await
-        .unwrap();
-    assert_eq!(open_count(&w).await, 4);
-    let survivors = w
-        .count("SELECT count(*) FROM incidents WHERE ended_at IS NULL AND title = 'old' AND repeat_count = 1")
-        .await;
-    assert_eq!(
-        survivors, 4,
-        "the OLD incident survives and counts the new one as its repeat"
-    );
-    assert_eq!(events_of(&w, "Superseded").await, 4);
 }

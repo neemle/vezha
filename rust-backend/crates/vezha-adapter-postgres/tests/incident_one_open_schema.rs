@@ -1036,41 +1036,42 @@ async fn index_keys_open(conn: &mut AsyncPgConnection) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_start_up_builds_the_index_itself_up_to_ten_thousand_open_incidents_and_refuses_above()
+async fn the_start_up_builds_the_index_itself_up_to_two_thousand_open_incidents_and_refuses_above()
 {
-    // F-2 of the E-INC QA review: the plain start-up form holds `incidents` in proportion to the OPEN incidents (0.7 ms
-    // each), so above 10 000 of them it does nothing but warn (and name the owner-run script) and the service starts
-    // without the index. The edges: exactly 10 000 open is built inline, 10 001 is refused; CLOSED incidents do not
-    // count (10 001 rows of which one is closed are 10 000 open).
+    // F-2 of the E-INC QA review (the threshold was 10 000 until E-INC-3, QF-3): the plain start-up form holds
+    // `incidents` for a time that grows with the OPEN incidents and the size of the table (the E-INC-2 QA lab: 12.8 s
+    // at 2 000 open on 500 000 rows, 37.6 s at 9 999), so above 2 000 of them it does nothing but warn (and name the
+    // owner-run script) and the service starts without the index. The edges: exactly 2 000 open is built inline,
+    // 2 001 is refused; CLOSED incidents do not count (2 001 rows of which one is closed are 2 000 open).
     let _ = NEEDS_DATABASE;
     for (open, total, inline) in [
-        (10_000, 10_000, true),
-        (10_001, 10_001, false),
-        (10_000, 10_001, true),
+        (2_000, 2_000, true),
+        (2_001, 2_001, false),
+        (2_000, 2_001, true),
     ] {
         let (mut conn, name, admin_url) = database_with_incidents(open, total).await;
         exec(&mut conn, baseline_schema_sql()).await;
         let got = index_keys_open(&mut conn).await;
         if inline {
             assert_eq!(
-                got, "1 10000 10",
+                got, "1 2000 10",
                 "{open} open of {total}: the index is built, ten keys remain open"
             );
         } else {
             assert_eq!(
-                got, "0 0 10001",
+                got, "0 0 2001",
                 "{open} open of {total}: no index, nothing keyed, nothing closed: the block did nothing"
             );
             // the columns are there (the evaluator writes them), and a second start refuses again, changing nothing
             let columns = text(&mut conn, "SELECT count(*)::text AS text FROM information_schema.columns WHERE table_name = 'incidents' AND column_name IN ('alert_key', 'last_notified_at', 'repeat_count')").await;
             assert_eq!(columns, "3");
             exec(&mut conn, baseline_schema_sql()).await;
-            assert_eq!(index_keys_open(&mut conn).await, "0 0 10001");
+            assert_eq!(index_keys_open(&mut conn).await, "0 0 2001");
             // the owner-run script is the way out: statement by statement, outside a transaction
             for statement in statements(UP_SCRIPT) {
                 exec(&mut conn, &statement).await;
             }
-            assert_eq!(index_keys_open(&mut conn).await, "1 10001 10");
+            assert_eq!(index_keys_open(&mut conn).await, "1 2001 10");
             // and the start-up that follows finds the index and changes nothing
             let before = outcome(&mut conn).await;
             exec(&mut conn, baseline_schema_sql()).await;
@@ -1084,8 +1085,8 @@ async fn the_start_up_builds_the_index_itself_up_to_ten_thousand_open_incidents_
 fn the_threshold_of_the_block_and_the_script_name_of_the_warning_are_the_ones_documented() {
     let block = the_block();
     assert!(
-        block.contains("IF open_now > 10000 THEN"),
-        "the block refuses above 10 000 open incidents"
+        block.contains("IF open_now > 2000 THEN"),
+        "the block refuses above 2 000 open incidents"
     );
     assert!(
         block.contains("run sql/incident-one-open-up-concurrently.sql"),
@@ -1132,4 +1133,100 @@ async fn one_incident_with_a_dimension_too_long_to_index_no_longer_stops_the_ind
         "indexed; the poisonous row is open and keyless"
     );
     drop_database(&name, &admin_url).await;
+}
+
+/// The seven incidents of the QF-4 test: (n, server, severity, hours ago, repeat_count, threshold, keyed).
+const QF4_ROWS: [(u32, u32, &str, i64, i32, i32, bool); 7] = [
+    // one key: the older keyed incident has 5 repeats, the newer keyed duplicate 2 and is Critical (threshold 95)
+    (1, 1, "Warning", 3, 5, 80, true),
+    (2, 1, "Critical", 2, 2, 95, true),
+    // a key whose duplicate never repeated: it still counts for the one notice that opened it
+    (3, 2, "Warning", 3, 0, 80, true),
+    (4, 2, "Warning", 2, 0, 80, true),
+    // a survivor with 5 repeats and two legacy (keyless) duplicates: one each, as before
+    (5, 3, "Warning", 5, 5, 80, true),
+    (6, 3, "Warning", 2, 0, 80, false),
+    (7, 3, "Warning", 1, 0, 80, false),
+];
+
+fn qf4_insert() -> String {
+    let mut sql = format!(
+        "INSERT INTO app_users (id, email, password, name) VALUES ('{OWNER}', 'a@einc.test', 'x', 'a'); \
+         INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+         VALUES ('{CLUSTER}', '{OWNER}', 'c', 120);"
+    );
+    for (n, srv, severity, hours, repeats, threshold, keyed) in QF4_ROWS {
+        let at = format!("\"threshold\":{threshold}");
+        let metadata = rule_meta(R1, Some("default")).replace("\"threshold\":80", &at);
+        let key = if keyed {
+            format!("'rule:{R1}:default'")
+        } else {
+            "NULL".to_string()
+        };
+        sql.push_str(&format!(
+            " INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+             metadata_json, alert_key, repeat_count) VALUES ('{}', '{CLUSTER}', '{}', 't{n}', 'MetricAlert', \
+             '{severity}', false, NOW() - interval '{hours} hours', '{metadata}', {key}, {repeats});",
+            id(n),
+            server(srv)
+        ));
+    }
+    sql
+}
+
+/// Per incident: its repeat counter, whether it is open, its severity and the threshold its metadata carries.
+async fn qf4_state(conn: &mut AsyncPgConnection) -> String {
+    text(
+        conn,
+        "SELECT string_agg(right(id::text, 2) || ' rep=' || repeat_count || ' open=' || (ended_at IS NULL)::text \
+         || ' sev=' || severity || ' thr=' || coalesce(metadata_json::jsonb ->> 'threshold', '-'), \
+         E'\\n' ORDER BY id) AS text FROM incidents",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_collapse_adds_the_repeats_of_the_duplicates_to_the_survivors_own_and_carries_the_critical_threshold()
+ {
+    // E-INC-3 (QF-4): the survivor of a key used to END with `repeat_count = (number of duplicates)`, whatever it and
+    // they had counted before (an older keyed incident with 5 repeats and a keyed duplicate with 2 ended with 1). The
+    // survivor now ADDS the repeats of the closed ones to its own, each duplicate counting for its own `repeat_count`
+    // and for at least one (the notice that opened it: a legacy duplicate has none counted, and counts one, as before).
+    // When a Critical duplicate raises the survivor, the survivor also carries that duplicate's metadata, so the
+    // threshold the closing words compare is the Critical one (QF-5). Both forms (the start-up block and the owner-run
+    // script) end alike, and a second run changes nothing.
+    let _ = NEEDS_DATABASE;
+    let expected = [
+        "01 rep=7 open=true sev=Critical thr=95",
+        "02 rep=2 open=false sev=Critical thr=95",
+        "03 rep=1 open=true sev=Warning thr=80",
+        "04 rep=0 open=false sev=Warning thr=80",
+        "05 rep=7 open=true sev=Warning thr=80",
+        "06 rep=0 open=false sev=Warning thr=80",
+        "07 rep=0 open=false sev=Warning thr=80",
+    ]
+    .join("\n");
+    for owner_run in [false, true] {
+        let (url, name, admin_url) = empty_database().await;
+        let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+        exec(&mut conn, baseline_schema_sql()).await;
+        exec(&mut conn, "DROP INDEX idx_incidents_one_open_per_alert").await;
+        exec(&mut conn, &qf4_insert()).await;
+        for _ in 0..2 {
+            if owner_run {
+                for statement in statements(UP_SCRIPT) {
+                    exec(&mut conn, &statement).await;
+                }
+            } else {
+                exec(&mut conn, baseline_schema_sql()).await;
+            }
+            assert_eq!(
+                qf4_state(&mut conn).await,
+                expected,
+                "owner-run script: {owner_run}"
+            );
+        }
+        drop_database(&name, &admin_url).await;
+    }
 }

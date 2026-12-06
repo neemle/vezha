@@ -285,18 +285,27 @@ fn a_metric_incident_closes_with_the_words_of_its_reason() {
         crit_threshold: crit,
     };
     let same = rule(true, true, 80, 95);
-    // the rule as it was (the incident opened at the Warning threshold or the Critical one): the metric returned
-    for (severity, opened_at) in [("Warning", 80), ("Critical", 95), ("Critical", 80)] {
+    // the rule as it was (the incident carries the threshold of its stored severity): the metric returned
+    for (severity, carried) in [("Warning", 80), ("Critical", 95)] {
         assert_eq!(
-            metric_close_reason(severity, Some(opened_at), Some(&same)),
+            metric_close_reason(severity, Some(carried), Some(&same)),
             MetricClose::Returned,
-            "{severity} opened at {opened_at}"
+            "{severity} carrying {carried}"
         );
     }
-    // no rule, a group incident, an incident whose metadata has no threshold: nothing to compare with
+    // E-INC-3 (QF-5), 701.1: the third case of this loop, `("Critical", 80)` -> Returned, pinned the finding (a
+    // Critical incident was compared with BOTH of today's thresholds, so the Warning one made an edit read as a
+    // return). A raise now stores the Critical threshold in the metadata, so a Critical incident that carries 80 is
+    // one whose Critical threshold was 80 and is 95 now: an edit, named
+    assert_eq!(
+        metric_close_reason("Critical", Some(80), Some(&same)),
+        MetricClose::ThresholdEdited { was: 80 }
+    );
+    // E-INC-3 (QF-5), 701.1: no rule was `Returned` here (the words of a returned metric for an incident whose rule is
+    // gone); it is `RuleDeleted` now. An incident whose metadata has no threshold is still `Returned`
     assert_eq!(
         metric_close_reason("Warning", Some(80), None),
-        MetricClose::Returned
+        MetricClose::RuleDeleted
     );
     assert_eq!(
         metric_close_reason("Warning", None, Some(&same)),

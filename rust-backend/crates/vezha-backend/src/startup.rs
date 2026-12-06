@@ -310,7 +310,7 @@ mod tests {
         use crate::bootstrap::utility::{
             ONE_OPEN_INLINE_MAX_OPEN, ONE_OPEN_OWNER_SCRIPT, one_open_index_warning,
         };
-        assert_eq!(ONE_OPEN_INLINE_MAX_OPEN, 10_000);
+        assert_eq!(ONE_OPEN_INLINE_MAX_OPEN, 2_000);
         assert!(
             BUSINESS_SCHEMA_SQL.contains(&format!("IF open_now > {ONE_OPEN_INLINE_MAX_OPEN} THEN")),
             "the SQL refuses above the number the Rust side prints"
@@ -320,13 +320,14 @@ mod tests {
             "sql/incident-one-open-up-concurrently.sql"
         );
         assert!(BUSINESS_SCHEMA_SQL.contains(&format!("run {ONE_OPEN_OWNER_SCRIPT}")));
-        let text = one_open_index_warning(10_001);
+        let text = one_open_index_warning(2_001);
         for needed in [
             ONE_OPEN_OWNER_SCRIPT,
-            "(10001 open incidents",
-            "up to 10000",
+            "(2001 open incidents",
+            "up to 2000",
             "advisory lock",
             "WITHOUT it",
+            "adopts the open incidents",
         ] {
             assert!(text.contains(needed), "`{needed}` is not in: {text}");
         }

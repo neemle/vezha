@@ -135,12 +135,14 @@ fn qa_a_whole_cluster_of_six_is_reported_after_the_thirty_seconds_and_the_grace(
 }
 
 #[test]
-fn qa_pin_the_mass_flip_limit_is_per_cluster_so_eight_small_clusters_flip_together() {
-    // FINDING (low/medium): the guard is per cluster. A storm that touches many small clusters (a database blip longer
-    // than 30 s, a shed presence refresh of the whole installation) is under every cluster's floor of 5 and opens one
+fn qa_qf2_eight_small_clusters_are_held_by_the_installation_wide_limit_and_reported_after_the_grace()
+ {
+    // E-INC-3 (QF-2), FLIPPED from `qa_pin_the_mass_flip_limit_is_per_cluster_so_eight_small_clusters_flip_together`
+    // (701.1): the guard was per cluster, so a storm that touches many small clusters (a database blip longer than
+    // 30 s, a shed presence refresh of the whole installation) was under every cluster's floor of 5 and opened one
     // incident per server: 8 clusters x 5 servers = 40 incidents (80 notices) at the second sighting, the very storm
-    // F-3
-    // was written to prevent. A global bound (a share of the installation) would hold them.
+    // F-3 was written to prevent. The cap of one pass across clusters is `mass_flip_limit` of the servers of the
+    // installation (here 40 servers, so 10): the forty are held, said once, and reported after the grace.
     let mut watch = OfflineWatch::new(START);
     let mut t = HashMap::new();
     let mut s = Vec::new();
@@ -150,13 +152,24 @@ fn qa_pin_the_mass_flip_limit_is_per_cluster_so_eight_small_clusters_flip_togeth
     }
     let now = START + 500;
     assert!(watch.plan(now, Some(now), &t, &s).open.is_empty());
-    let plan = watch.plan(now + 30, Some(now + 30), &t, &s);
-    assert_eq!(
-        plan.open.len(),
-        40,
-        "pinned: every small cluster is under its own floor"
+    let held = watch.plan(now + 30, Some(now + 30), &t, &s);
+    assert!(
+        held.open.is_empty(),
+        "no incident, so no notice, at the second sighting"
     );
-    assert!(plan.newly_held.is_empty());
+    assert_eq!(held.newly_held_all, Some((40, 40)));
+    assert!(
+        held.newly_held.is_empty(),
+        "no cluster is over its own limit"
+    );
+    // said once, held through the grace
+    let again = watch.plan(now + 45, Some(now + 45), &t, &s);
+    assert!(again.open.is_empty() && again.newly_held_all.is_none());
+    let late = watch.plan(now + 30 + MASS_FLIP_GRACE_SECS - 1, Some(now + 200), &t, &s);
+    assert!(late.open.is_empty());
+    // a real outage of all forty is reported once the grace is over
+    let after = watch.plan(now + 30 + MASS_FLIP_GRACE_SECS, Some(now + 200), &t, &s);
+    assert_eq!(after.open.len(), 40);
 }
 
 #[test]
@@ -245,28 +258,52 @@ fn qa_a_flapping_agent_never_opens_and_a_two_beat_flap_does_not_either() {
 }
 
 #[test]
-fn qa_pin_the_warm_up_gate_compares_a_database_stamp_with_the_process_clock() {
-    // NOTE (clock skew): the gate is `newest last_seen_at (database clock) >= evaluator start (process clock)`.
-    // A process clock AHEAD of the database keeps the gate closed longer (safe); a process clock BEHIND the database by
-    // more than the downtime lets a beat from BEFORE the start open it at once. The claim in the dev's record
-    // "never open it early" holds only for the first direction.
+fn qa_qf6_the_warm_up_gate_is_on_the_database_clock_whatever_the_process_clock_says() {
+    // E-INC-3 (QF-6), FLIPPED from `qa_pin_the_warm_up_gate_compares_a_database_stamp_with_the_process_clock`
+    // (701.1): the gate was `newest last_seen_at (database clock) >= evaluator start (process clock)`. A process clock
+    // AHEAD of the database kept the gate closed longer (safe); one BEHIND it by more than the downtime let a beat from
+    // BEFORE the start open it at once. The watch now learns its start as the database's reading MINUS the age of the
+    // evaluator (`OfflineWatch::started_ago`: a duration), so the process wall clock is no input at all. The test
+    // gives the process clock every skew in both directions, one hour and ten minutes: the wall readings at the start
+    // and at the first pass are both wrong by the skew, and their difference (the age) is not.
     let cluster = id(1);
     let t = totals(&[(cluster, 3)]);
     let s = stale(cluster, 100, 3);
-    let mut behind = OfflineWatch::new(START);
-    // the newest beat is 200 s BEFORE the start by the true time, but the database clock is 300 s ahead of the process
-    let newest_by_database_clock = START - 200 + 300;
+    let database_at_first_pass = START + 60;
+    for skew in [-3_600, -600, 0, 600, 3_600] {
+        let (process_at_start, process_at_pass) = (START + skew, START + 60 + skew);
+        let age = process_at_pass - process_at_start;
+        let started = database_at_first_pass - age;
+        // a beat 200 s BEFORE the start (the previous run's, by the database's clock): the gate stays closed
+        let mut stale_beat = OfflineWatch::started_ago(database_at_first_pass, age);
+        assert!(
+            stale_beat
+                .plan(database_at_first_pass, Some(started - 200), &t, &s)
+                .warming_up,
+            "skew {skew}: a beat of the previous run opened the gate"
+        );
+        // a beat 5 s AFTER the start: the gate opens
+        let mut fresh_beat = OfflineWatch::started_ago(database_at_first_pass, age);
+        assert!(
+            !fresh_beat
+                .plan(database_at_first_pass, Some(started + 5), &t, &s)
+                .warming_up,
+            "skew {skew}: a beat after the start did not open the gate"
+        );
+    }
+    // the start is exactly the reading minus the age; an age that is negative (a clock stepped back) counts as none
+    let mut exact = OfflineWatch::started_ago(START + 100, 40);
+    assert!(!exact.plan(START + 100, Some(START + 60), &t, &s).warming_up);
+    assert!(exact.plan(START + 100, Some(START + 59), &t, &s).warming_up);
+    let mut negative = OfflineWatch::started_ago(START + 100, -50);
     assert!(
-        !behind
-            .plan(START + 5, Some(newest_by_database_clock), &t, &s)
-            .warming_up,
-        "pinned: a stale beat of the previous run passes the gate when the database is ahead of the process"
+        !negative
+            .plan(START + 100, Some(START + 100), &t, &s)
+            .warming_up
     );
-    let mut ahead = OfflineWatch::new(START);
-    // a beat that happened after the start by the true time but the process clock is 300 s ahead of the database
     assert!(
-        ahead
-            .plan(START + 5, Some(START + 10 - 300), &t, &s)
+        negative
+            .plan(START + 100, Some(START + 99), &t, &s)
             .warming_up
     );
 }
@@ -295,22 +332,36 @@ fn qa_a_rule_edited_twice_is_named_when_the_thresholds_differ_from_both_of_today
 }
 
 #[test]
-fn qa_pin_an_edited_threshold_that_lands_on_the_other_levels_value_reads_as_returned() {
-    // NOTE (low, wording only): the incident opened Critical at 90 (warn 80 / crit 90). The rule is then edited twice:
-    // the Warning threshold is moved to 90 and the Critical one raised to 99. `was` (90) equals today's WARNING
-    // threshold, so the words say "returned to normal range" although the Critical threshold of this incident was
-    // edited from 90 to 99 and the metric may sit at 95.
+fn qa_qf5_an_edited_threshold_that_lands_on_the_other_levels_value_is_named() {
+    // E-INC-3 (QF-5), FLIPPED from `qa_pin_an_edited_threshold_that_lands_on_the_other_levels_value_reads_as_returned`
+    // (701.1). The incident opened Critical at 90 (warn 80 / crit 90). The rule is then edited twice: the Warning
+    // threshold is moved to 90 and the Critical one raised to 99. `was` (90) equals today's WARNING threshold; the
+    // closing words compared it with BOTH of today's thresholds and said "returned to normal range" although the
+    // Critical threshold of this incident was edited from 90 to 99. They compare it with the threshold of the STORED
+    // severity only now.
     assert_eq!(
         metric_close_reason("Critical", Some(90), Some(&rule(true, 90, true, 99))),
-        MetricClose::Returned,
-        "pinned: the comparison against BOTH of today's thresholds cannot tell the two levels apart"
+        MetricClose::ThresholdEdited { was: 90 },
+        "the other level's value cannot make an edit read as a return"
     );
-    // the same for an incident that opened as a Warning at 80, was raised, and whose Critical threshold was then edited
-    // while the Warning one kept its value (the metadata keeps the OPENING threshold, 80)
+    // the same for an incident that opened as a Warning at 80, was RAISED to Critical (a raise stores the Critical
+    // threshold, 95, in the metadata), and whose Critical threshold was then edited while the Warning alert was
+    // switched off: it carries 95 and the Critical threshold is 99 now
     assert_eq!(
-        metric_close_reason("Critical", Some(80), Some(&rule(true, 80, true, 99))),
-        MetricClose::Returned,
-        "pinned: an incident raised after it opened never names an edit of the Critical threshold"
+        metric_close_reason("Critical", Some(95), Some(&rule(false, 80, true, 99))),
+        MetricClose::ThresholdEdited { was: 95 },
+        "an incident raised after it opened names an edit of the Critical threshold"
+    );
+    // and the Warning level is judged by the Warning threshold alone: a Warning incident whose Warning threshold
+    // was edited to the Critical one's value is named too
+    assert_eq!(
+        metric_close_reason("Warning", Some(80), Some(&rule(true, 95, true, 95))),
+        MetricClose::ThresholdEdited { was: 80 }
+    );
+    // an incident whose Critical threshold has not moved returned, whatever the Warning one did
+    assert_eq!(
+        metric_close_reason("Critical", Some(95), Some(&rule(true, 70, true, 95))),
+        MetricClose::Returned
     );
 }
 
@@ -359,13 +410,16 @@ fn qa_a_failed_or_an_empty_scan_in_the_middle_of_a_hold_starts_the_whole_wait_ag
 fn qa_a_disabled_alert_of_the_other_level_is_not_the_reason_a_critical_closes() {
     // Critical stored; only the Warning alert was switched off: the Critical incident closes on the metric, not on a
     // disabled alert
+    // (E-INC-3, 701.1: the fixture said `Some(80)` for a CRITICAL incident, the Warning threshold, which the closing
+    // words used to accept for either level; a Critical incident carries its own, 95, since QF-5. The assertions are
+    // the same: a disabled Warning is not the reason, a disabled Critical is)
     assert_eq!(
-        metric_close_reason("Critical", Some(80), Some(&rule(false, 80, true, 95))),
+        metric_close_reason("Critical", Some(95), Some(&rule(false, 80, true, 95))),
         MetricClose::Returned
     );
     // the Critical alert switched off: named
     assert_eq!(
-        metric_close_reason("Critical", Some(80), Some(&rule(true, 80, false, 95))),
+        metric_close_reason("Critical", Some(95), Some(&rule(true, 80, false, 95))),
         MetricClose::Disabled {
             severity: "Critical".into()
         }

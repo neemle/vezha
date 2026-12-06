@@ -121,9 +121,10 @@ pub(crate) async fn apply_migration(connection: &str, sql: &str, label: &str) ->
 }
 
 /// The number of OPEN incidents above which the start-up schema block does not build the one-open unique index itself
-/// (VEZHA-208 E-INC-2, F-2): the collapse and the build hold `incidents` for about 0.7 ms per open incident. The SQL of
-/// the block (`bootstrap/schema.rs`) spells the same number; a test pins the two together.
-pub(crate) const ONE_OPEN_INLINE_MAX_OPEN: i64 = 10_000;
+/// (VEZHA-208 E-INC-2, F-2; 2000 since E-INC-3, QF-3: the E-INC-2 QA lab measured every read and write of `incidents`
+/// blocked for 12.8 s at 2000 open incidents on 500000 rows and 37.6 s at 9999, and the cost has a part that grows with
+/// the table). The SQL of the block (`bootstrap/schema.rs`) spells the same number; a test pins the two together.
+pub(crate) const ONE_OPEN_INLINE_MAX_OPEN: i64 = 2_000;
 
 /// The owner-run script that builds the index without a table lock, named exactly as the warning prints it.
 pub(crate) const ONE_OPEN_OWNER_SCRIPT: &str = "sql/incident-one-open-up-concurrently.sql";
@@ -134,11 +135,12 @@ pub(crate) fn one_open_index_warning(open: i64) -> String {
     format!(
         "VEZHA-208 E-INC: idx_incidents_one_open_per_alert is ABSENT after the start-up schema script ({open} open \
          incidents; the start-up builds it itself only up to {ONE_OPEN_INLINE_MAX_OPEN}, above that it would hold the \
-         incidents table for tens of seconds). The service runs WITHOUT it: the alert evaluator still keeps one open \
-         incident per rule, server and dimension by its advisory lock and the check under it, only a lost lock \
-         (a stalled connection) can let a duplicate in. Build the index without a lock: run {ONE_OPEN_OWNER_SCRIPT} \
-         (rust-backend/crates/vezha-adapter-postgres/{ONE_OPEN_OWNER_SCRIPT}) with psql outside a transaction, then \
-         restart; the next start finds the index and does nothing"
+         incidents table for more than ten seconds). The service runs WITHOUT it: the alert evaluator still keeps one \
+         open incident per rule, server and dimension by its advisory lock and the check under it, only a lost lock \
+         (a stalled connection) can let a duplicate in, and it adopts the open incidents of the release before the \
+         keys at their first evaluation (keyed, not announced again). Build the index without a lock: run \
+         {ONE_OPEN_OWNER_SCRIPT} (rust-backend/crates/vezha-adapter-postgres/{ONE_OPEN_OWNER_SCRIPT}) with psql \
+         outside a transaction, then restart; the next start finds the index and does nothing"
     )
 }
 
@@ -162,7 +164,7 @@ const START_UP_INDEXES_SQL: &str = "WITH one_open AS (SELECT EXISTS (SELECT 1 FR
 /// `true` when the index is absent. A failing check is logged and counts as "not absent".
 ///
 /// VEZHA-208 E-INC-2 (F-2) rides the same read, for the same reason (the warning the schema block raises when it
-/// refuses to build the one-open incident index above 10 000 open incidents is a database notice nobody reads): when
+/// refuses to build the one-open incident index above 2 000 open incidents is a database notice nobody reads): when
 /// `idx_incidents_one_open_per_alert` is absent or INVALID the check logs ONE warning per start that names the
 /// owner-run script (`one_open_index_warning`); the return value is still the trial index's.
 pub(crate) async fn report_missing_trial_index(client: &tokio_postgres::Client) -> bool {

@@ -60,13 +60,14 @@ async fn qa_a_late_repeat_cannot_touch_an_incident_that_was_closed_in_the_meanti
         title: "cpu.total Critical threshold breached",
         severity: Severity::Crit,
         metadata: "{}",
+        threshold: None,
         opened: ("AlertTriggered", "opened"),
         detail: "d",
         cooldown_secs: 300,
     };
     let mut conn = w.biz_pool.get().await.unwrap();
     let tx = conn.begin().await.unwrap();
-    let touched = touch_incident(&*tx, &condition, id, true).await;
+    let touched = touch_incident(&*tx, &condition, id, Touch::repeat(true)).await;
     let _ = tx.rollback().await;
     assert!(touched.is_none(), "a closed incident is not touched");
     let (severity, repeats): (String, i32) = {

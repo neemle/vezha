@@ -602,6 +602,7 @@ async fn a_loser_of_the_insert_race_announces_nothing_and_leaves_the_winners_inc
         title,
         severity: Severity::Warn,
         metadata: "{}",
+        threshold: None,
         opened: ("AlertTriggered", "opened"),
         detail: "d",
         cooldown_secs: 300,

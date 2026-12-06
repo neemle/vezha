@@ -39,7 +39,7 @@ use crate::pg_test_harness::TestDb;
 use std::collections::HashSet;
 use vezha_domain::alerting::{
     ABOVE_SPELLINGS, BELOW_SPELLINGS, Comparator, MIN_COOLDOWN_SECS, evaluate_threshold,
-    keep_worst_breach, resolve_window_secs,
+    is_past_resolve_window, is_worse_breach, keep_worst_breach, resolve_window_secs,
 };
 // the rules of D3a2 (judgement of a message, hash and filter): the evaluator passes `note_malformed_filter` to them, so
 // the tests keep the old call shapes through the two functions below (the domain's `judge_message` and
@@ -2828,7 +2828,10 @@ async fn stale_incidents_are_closed_only_when_old_enough_and_no_longer_triggerin
         )
         .await
         .unwrap();
-    assert_eq!((events.get::<_, i64>(0), events.get::<_, i64>(1)), (4, 1));
+    // (E-INC-3, QF-5, 701.1: this was `(4, 1)`, one message for all four. The two orphans, the deleted rule and the
+    // incident with no metadata, no longer say "Metric returned to normal range" (the metric was never judged): they
+    // close with the words of a rule that is gone, so there are two messages, and the two judged ones still share one)
+    assert_eq!((events.get::<_, i64>(0), events.get::<_, i64>(1)), (4, 2));
     let resolved = w.published("vezha.incident.resolved").await;
     assert_eq!(resolved.len(), 4);
     let first = resolved
@@ -4029,6 +4032,7 @@ mod einc;
 
 // VEZHA-208 E-INC QA: the attacks on the one-open rule, the severity and the offline pass
 mod einc2;
+mod einc3;
 mod qa_einc;
 mod qa_einc2;
 mod qa_einc_survivors;

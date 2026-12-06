@@ -923,7 +923,7 @@ async fn the_loser_of_the_ca_race_takes_the_authority_of_the_winner() {
 
 /// VEZHA-208 E-INC-2 (F-2): the start-up logs ONE warning per start, naming the owner-run script, when the one-open
 /// index is absent after the schema script (the warning raised inside the SQL is a database notice nobody reads), and
-/// none when the index is there. With more than 10 000 OPEN incidents the schema script refuses to build the index
+/// none when the index is there. With more than 2 000 OPEN incidents the schema script refuses to build the index
 /// itself, so the service starts without it and says so.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]

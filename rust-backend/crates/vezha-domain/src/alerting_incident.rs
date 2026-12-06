@@ -302,46 +302,66 @@ pub struct RuleNow {
 
 /// Why an open metric incident closes, which the words of its event and its notice must say (F-7 of the E-INC QA
 /// review: "returned to normal range" was said when the rule had been edited or switched off and the metric had not
-/// moved).
+/// moved; QF-5 of the E-INC-2 QA review: and when the rule was deleted, and for a group incident).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetricClose {
     /// The series was evaluated and is clear of the thresholds of the rule as it was.
     Returned,
-    /// The rule's threshold is not the one the incident opened with (`was`): the metric is within the current one.
+    /// The rule's threshold of the incident's severity is not the one the incident carries (`was`): the metric is
+    /// within the current one.
     ThresholdEdited { was: i64 },
     /// The alert of the incident's severity was disabled on the rule.
     Disabled { severity: String },
+    /// The rule of the incident no longer exists (or the incident's metadata names none): there was nothing to judge
+    /// the metric by, the incident closed after its grace.
+    RuleDeleted,
+    /// A group incident: one of its rules is positively clear on the message, so the AND-condition no longer holds.
+    GroupCleared,
+    /// A group incident whose rules were all deleted or taken out of the group (or the group itself was deleted):
+    /// there is no condition left to be met, the incident closed after its grace.
+    GroupRulesGone,
 }
 
-/// Why the metric incident of `stored_severity` that opened at `breached_threshold` (its metadata's `threshold`: the
-/// threshold of the severity it OPENED with, which a later raise does not change) closes while the rule is `rule` now.
-/// A deleted rule, a group incident and anything unreadable is [`MetricClose::Returned`]: no rule to compare with.
+/// Why the metric incident of `stored_severity` whose metadata carries `carried_threshold` closes while the rule is
+/// `rule` now. The threshold the metadata carries is the threshold of the STORED severity: the one the incident opened
+/// with, replaced by the Critical threshold when a breach raised the incident to Critical (`TOUCH_INCIDENT_SQL`, and
+/// the carry of the migration's collapse). So only the rule's threshold OF THAT SEVERITY is compared: an incident
+/// raised after it opened, whose Critical threshold was edited, names the edit (QF-5 of the E-INC-2 QA review); the
+/// other level's value cannot make an edit read as a return. No rule (deleted, or no rule id in the metadata) is
+/// [`MetricClose::RuleDeleted`]: the metric was never judged.
 pub fn metric_close_reason(
     stored_severity: &str,
-    breached_threshold: Option<i64>,
+    carried_threshold: Option<i64>,
     rule: Option<&RuleNow>,
 ) -> MetricClose {
     let Some(rule) = rule else {
-        return MetricClose::Returned;
+        return MetricClose::RuleDeleted;
     };
     let critical = stored_severity == Severity::Crit.to_string();
-    let enabled = if critical {
-        rule.crit_enabled
+    let (enabled, current) = if critical {
+        (rule.crit_enabled, rule.crit_threshold)
     } else {
-        rule.warn_enabled
+        (rule.warn_enabled, rule.warn_threshold)
     };
     if !enabled {
         return MetricClose::Disabled {
             severity: stored_severity.to_string(),
         };
     }
-    match breached_threshold {
-        Some(was)
-            if was != i64::from(rule.warn_threshold) && was != i64::from(rule.crit_threshold) =>
-        {
-            MetricClose::ThresholdEdited { was }
-        }
+    match carried_threshold {
+        Some(was) if was != i64::from(current) => MetricClose::ThresholdEdited { was },
         _ => MetricClose::Returned,
+    }
+}
+
+/// Why a GROUP incident closes: one of its rules is clear (`rules_left`: some of them still belong to the group), or
+/// none is left. A group incident has no rule of its own to compare thresholds with, and never said "returned to normal
+/// range" truthfully (it names no metric that returned).
+pub fn group_close_reason(rules_left: bool) -> MetricClose {
+    if rules_left {
+        MetricClose::GroupCleared
+    } else {
+        MetricClose::GroupRulesGone
     }
 }
 
@@ -357,10 +377,20 @@ impl MetricClose {
             MetricClose::Disabled { severity } => {
                 format!("The {severity} alert of the rule was disabled")
             }
+            MetricClose::RuleDeleted => "The rule of this incident no longer exists, or the incident names none; \
+                 it was closed after its grace period (the metric was not judged)"
+                .to_string(),
+            MetricClose::GroupCleared => {
+                "A rule of the alert group is no longer breaching: the group's conditions are not all met".to_string()
+            }
+            MetricClose::GroupRulesGone => "The rules of the alert group no longer exist or left the group; the \
+                 incident was closed after its grace period"
+                .to_string(),
         }
     }
 
-    /// The text of the `Resolved` notice after the metric's key.
+    /// The text of the `Resolved` notice after the metric's key (only a rule incident has a notice: a closed group
+    /// incident, or one whose rule is gone, has nobody to address it to).
     pub fn notice_text(&self) -> String {
         match self {
             MetricClose::Returned => "returned to normal range".to_string(),
@@ -370,6 +400,16 @@ impl MetricClose {
             ),
             MetricClose::Disabled { severity } => {
                 format!("is no longer alerted on: the {severity} alert of the rule was disabled")
+            }
+            MetricClose::RuleDeleted => {
+                "is no longer alerted on: the rule no longer exists (the metric was not judged)"
+                    .to_string()
+            }
+            MetricClose::GroupCleared => {
+                "is no longer breaching as part of its alert group".to_string()
+            }
+            MetricClose::GroupRulesGone => {
+                "is no longer alerted on: the rules of its alert group are gone".to_string()
             }
         }
     }

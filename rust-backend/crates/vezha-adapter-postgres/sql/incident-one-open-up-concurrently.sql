@@ -14,15 +14,21 @@
 --   1. three additive columns (no table rewrite);
 --   2. the key of every OPEN incident stored before the keys (rows lock one by one, no table lock);
 --   3. every duplicate open incident of one key but the OLDEST is closed with a `Superseded` event (no row is deleted;
---      a closed one ends where it started, so it adds no duration; the survivor counts the closed ones as its repeats,
---      carries the highest severity of the group and the latest acknowledgement given to an incident of that
---      severity): re-running it changes nothing;
+--      a closed one ends where it started, so it adds no duration; the survivor ADDS the repeats of the closed ones to
+--      its own, each closed duplicate counting for its own `repeat_count` and at least one (the notice that opened
+--      it), carries the highest severity of the group with the title and the metadata of the newest incident that
+--      held it, and the latest acknowledgement given to an incident of that severity): re-running it changes nothing;
 --   4. every open keyed incident that never notified gets a last notice of NOW (a migrated incident is not told again
 --      at the first breach after the upgrade); only rows without a value, so a re-run changes nothing;
 --   5. the unique partial index, built CONCURRENTLY (writes continue). The previous release keeps running while this
 --      script runs: its incidents carry no key, so they are neither constrained nor touched.
--- The start-up block REFUSES to do this itself above 10000 open incidents (it warns and names this script); on such a
--- table this script is the only way to build the index.
+-- The start-up block REFUSES to do this itself above 2000 open incidents (it warns and names this script; E-INC-3,
+-- QF-3: the inline form blocks every read and write of `incidents` for 13 s at 2000 open incidents on a table of
+-- 500000 rows, this script blocks nothing: its worst write wait was 0.9 s); on such a table this script is the only way
+-- to build the index. RUN IT BEFORE THE RELEASE on every installation that has more than 2000 open incidents: the
+-- evaluator then finds every open incident keyed. Without it the service still starts and ADOPTS the keyless open
+-- incidents at their first evaluation (E-INC-3, QF-1: they are keyed, not announced again), but the index is absent
+-- until this script has run.
 -- The start-up block then finds the index and does nothing (it runs only while the index does not exist or is INVALID).
 --
 -- A build that was interrupted leaves an INVALID index under the same name, which `IF NOT EXISTS` takes for present
@@ -54,13 +60,14 @@ FROM (SELECT id, CASE WHEN pg_input_is_valid(metadata_json, 'jsonb')
 WHERE i.id = m.id AND m.meta IS NOT NULL;
 WITH ranked AS (
     SELECT id, severity, title, acknowledged_at, acknowledged_by, COALESCE(started_at, created_at) AS t,
-           row_number() OVER w AS rn, first_value(id) OVER w AS survivor
+           repeat_count, metadata_json, row_number() OVER w AS rn, first_value(id) OVER w AS survivor
     FROM incidents
     WHERE ended_at IS NULL AND alert_key IS NOT NULL AND server_id IS NOT NULL
     WINDOW w AS (PARTITION BY cluster_id, server_id, alert_key
                  ORDER BY COALESCE(started_at, created_at), id)
 ), dups AS (
-    SELECT survivor, count(*) - 1 AS repeats, bool_or(severity = 'Critical') AS crit,
+    SELECT survivor, COALESCE(sum(GREATEST(repeat_count, 1)) FILTER (WHERE rn > 1), 0) AS repeats,
+           bool_or(severity = 'Critical') AS crit,
            COALESCE(bool_or(severity = 'Critical') FILTER (WHERE rn = 1), false) AS was_crit
     FROM ranked GROUP BY survivor HAVING count(*) > 1
 ), closed AS (
@@ -78,12 +85,14 @@ WITH ranked AS (
            'Severity raised to Critical: a duplicate open incident, closed as Superseded, was Critical'
     FROM dups d WHERE d.crit AND NOT d.was_crit
 )
-UPDATE incidents s SET repeat_count = d.repeats,
+UPDATE incidents s SET repeat_count = LEAST(s.repeat_count + d.repeats, 2147483647),
     severity = CASE WHEN d.crit THEN 'Critical' ELSE s.severity END,
     title = CASE WHEN d.crit AND NOT d.was_crit THEN COALESCE(c.title, s.title) ELSE s.title END,
+    metadata_json = CASE WHEN d.crit AND NOT d.was_crit THEN COALESCE(c.metadata_json, s.metadata_json)
+                         ELSE s.metadata_json END,
     acknowledged_at = a.acknowledged_at, acknowledged_by = a.acknowledged_by
 FROM dups d
-LEFT JOIN LATERAL (SELECT r.title FROM ranked r
+LEFT JOIN LATERAL (SELECT r.title, r.metadata_json FROM ranked r
                    WHERE r.survivor = d.survivor AND r.severity = 'Critical'
                    ORDER BY r.t DESC, r.id LIMIT 1) c ON true
 LEFT JOIN LATERAL (SELECT r.acknowledged_at, r.acknowledged_by FROM ranked r
