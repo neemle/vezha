@@ -220,6 +220,7 @@ agent/src/grpc/stream/collectors_tests.rs
 agent/src/grpc/stream/dispatch_golden_tests.rs
 agent/src/grpc/stream/executor_tests.rs
 agent/src/grpc/stream/hello_signing_tests.rs
+agent/src/grpc/stream/ingest_wiring_tests.rs
 agent/src/grpc/stream/knobs_tests.rs
 agent/src/grpc/stream/mcp_tests.rs
 agent/src/grpc/stream/qa_probe_tests.rs

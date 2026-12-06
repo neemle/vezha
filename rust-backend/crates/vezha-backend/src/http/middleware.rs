@@ -317,13 +317,13 @@ pub(crate) async fn try_serve_file(path: &Path, request_headers: &HeaderMap) -> 
     // 304 for a browser that already holds them (the 24 h of the class below left a browser with the
     // old file showing the raw keys of every new page, for up to a day after an upgrade).
     let etag = is_i18n_resource(path).then(|| content_etag(&bytes));
-    if let Some(etag) = &etag {
-        if if_none_match_matches(request_headers, etag) {
-            let mut response = StatusCode::NOT_MODIFIED.into_response();
-            stamp_i18n_validators(&mut response, etag);
-            apply_security_headers(&mut response, false);
-            return Some(response);
-        }
+    if let Some(etag) = &etag
+        && if_none_match_matches(request_headers, etag)
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        stamp_i18n_validators(&mut response, etag);
+        apply_security_headers(&mut response, false);
+        return Some(response);
     }
 
     let mut response = bytes.into_response();
