@@ -34,6 +34,8 @@ pub mod alerting_offline;
 #[cfg(test)]
 mod alerting_offline_einc3_tests;
 #[cfg(test)]
+mod alerting_offline_qa3_tests;
+#[cfg(test)]
 mod alerting_offline_qa_tests;
 #[cfg(test)]
 mod alerting_offline_tests;
