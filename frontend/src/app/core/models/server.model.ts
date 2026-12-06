@@ -10,8 +10,8 @@ export interface Server {
   createdAt: string;
   effectiveLicenseLevel: string;
   /** VEZHA-208 E-UX1: why the agent of this server is told to ignore its telemetry although the server
-   *  is online. Absent while the server ingests (and from a backend that does not know the field, and
-   *  when the licence lookup failed: nothing is claimed then). Geo and address decisions are per
+   *  is online. Absent while the server ingests (and from a backend that does not know the field).
+   *  Geo and address decisions are per
    *  connection and are not reflected. */
   ingestBlockedReason?: IngestBlockedReason;
   alias: string | null;
@@ -42,8 +42,15 @@ export interface Server {
   hasGui?: boolean;
 }
 
-/** The three reasons a server can tell for a not-ingesting agent (`ingestBlockedReason`). */
-export type IngestBlockedReason = 'licenceRequired' | 'platformPaused' | 'ignoreMode';
+/** The reasons a server can tell for a not-ingesting agent (`ingestBlockedReason`). `ownerBlocked`: the
+ *  cluster's owner is blocked, deleted or paused, so the agent is refused (E-UX2). `licenceUnknown`: the
+ *  licence lookup failed and nothing else blocks the server, so it is not known whether it ingests. */
+export type IngestBlockedReason =
+  | 'ownerBlocked'
+  | 'licenceRequired'
+  | 'licenceUnknown'
+  | 'platformPaused'
+  | 'ignoreMode';
 
 export interface OtpResponse {
   otp: string;

@@ -78,9 +78,10 @@ describe('ServerListComponent, VEZHA-208 E-UX1 QA', () => {
 
   afterEach(() => vi.useRealTimers());
 
-  // QA-1: two clicks before the first answer arrive: nothing is outstanding yet, so BOTH mint, the
-  // second silently voids the first, and when the answers cross the card shows the VOIDED code.
-  it.fails('a second click while the first mint is still in flight does not mint a second code', () => {
+  // QA-1 (fixed in E-UX2, F-2): two clicks before the first answer arrives. Nothing is outstanding yet, so
+  // BOTH used to mint, the second silently voided the first, and when the answers crossed the card
+  // showed the VOIDED code. One mint is in flight at a time now.
+  it('a second click while the first mint is still in flight does not mint a second code', () => {
     const first = new Subject<OtpResponse>();
     serverService.generateJoinOtp.mockReturnValueOnce(first);
     component.generateJoinOtp();
@@ -88,16 +89,19 @@ describe('ServerListComponent, VEZHA-208 E-UX1 QA', () => {
     expect(serverService.generateJoinOtp).toHaveBeenCalledTimes(1);
   });
 
-  it.fails('answers that cross: the card shows the code of the LAST mint the operator made', () => {
+  it('the card shows the answer of the one mint (the answers can no longer cross), then a click mints again', () => {
     const first = new Subject<OtpResponse>();
     const second = new Subject<OtpResponse>();
     serverService.generateJoinOtp.mockReturnValueOnce(first).mockReturnValueOnce(second);
     component.generateJoinOtp();
     component.generateJoinOtp();
-    // the server handled the mints in order (first, second) but the answers arrive second, first
-    second.next(otp({ otp: '222222', replacedPrevious: false }));
     first.next(otp({ otp: '111111', replacedPrevious: false }));
-    expect(component.otpResult()!.otp).toBe('222222');
+    first.complete();
+    expect(component.otpResult()!.otp).toBe('111111');
+    expect(serverService.generateJoinOtp).toHaveBeenCalledTimes(1);
+    // the answer is in: the operator can ask for another code (and is asked first: this one is alive)
+    component.generateJoinOtp();
+    expect(modal.confirm).toHaveBeenCalledTimes(1);
   });
 
   // QA-2 (withdrawn): with the component's method called twice and a MOCKED modal, two dialogs open; in

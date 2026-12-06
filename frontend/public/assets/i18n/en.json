@@ -188,7 +188,8 @@
     "forensicsGroup": "Forensics",
     "accessGroup": "Access",
     "notIngesting": "Not ingesting",
-    "voidedNotice": "This code replaced a join code that was still valid: the older code no longer works.",
+    "replacingCode": "Creating a new code. The code shown before is replaced and must not be used.",
+    "voidedNotice":"This code replaced a join code that was still valid: the older code no longer works.",
     "voidedWouldExpire": "it would have expired",
     "voidJoinCode": {
       "title": "Replace the current join code?",
@@ -199,7 +200,11 @@
       "ingesting": "Ingesting",
       "ingestingHint": "The agent sends telemetry and it is stored.",
       "licenceRequired": "Licence required - not ingesting",
-      "licenceRequiredHint": "The agent is online but this server has no active licence, so it is told to ignore its stream: nothing is sent or stored.",
+      "licenceRequiredHint": "This server has no active licence, so its agent is told to ignore its stream: nothing is sent or stored.",
+      "ownerBlocked": "Refused - owner not active",
+      "ownerBlockedHint": "The owner of this cluster is blocked, paused or deleted, so the platform refuses the agent of this server: nothing is sent or stored.",
+      "unknown": "Status unknown",
+      "unknownHint": "The licence of this server could not be read just now, so it is not known whether its agent is ingesting. Reload the page to try again.",
       "platformPaused": "Paused - not ingesting",
       "platformPausedHint": "The platform paused this server: its agent is told to ignore its stream.",
       "ignored": "Ignored - not ingesting",
@@ -207,9 +212,10 @@
       "licencesLink": "Licences"
     },
     "licenceRequired": {
-      "title": "No licence: the agent is connected but sends nothing",
-      "body": "The agent is online, but this server has no active licence, so it is told to ignore its stream: no metrics are stored and the live view stays empty. Nothing is wrong with the agent or the network.",
+      "title": "No licence: this server's agent sends nothing",
+      "body": "This server has no active licence, so its agent is told to ignore its stream: no metrics are stored and the live view stays empty. If the agent is running, nothing is wrong with the agent or the network.",
       "trial": "A free 30-day trial licence is issued to the first server a customer enrols only; every further server needs a licence assigned to it.",
+      "ended": "This server had a licence assigned, but none of its licences is active now (ended, paused or not yet started). Assign a licence that is active to start storing its metrics.",
       "adminLink": "Open this server's licences",
       "askAdmin": "Ask a platform administrator to issue or assign a licence to this server."
     }
@@ -438,7 +444,7 @@
     "ingestNotActive": "Ingest is not active",
     "ingestHint": "This server is not actively ingesting telemetry. Live view data is unavailable.",
     "licenceRequired": "Licence required",
-    "licenceRequiredHint": "This server is online but has no active licence, so its agent sends nothing and there is nothing to draw. Assign a licence to start the live view.",
+    "licenceRequiredHint": "This server has no active licence, so its agent sends nothing and there is nothing to draw. Assign a licence to start the live view.",
     "liveNote": "Charts update in real time as telemetry arrives.",
     "ingestMode": "Ingest Mode"
   },
@@ -645,7 +651,7 @@
     "retry": "Retry",
     "noDownloads": "This server has no agent downloads",
     "noDownloadsHint": "No agent binary is installed on this server, so there is nothing to download here. Get the agent from your own distribution, then follow the enrolment steps for your platform.",
-    "otpEnvNote": "The code goes in the VEZHA_OTP environment variable for this one command. A code given as a command-line flag is deprecated: it shows in the process list and the shell history."
+    "otpEnvNote": "The code goes in the VEZHA_OTP environment variable, so the process list does not show it the way it shows a command-line flag. It is still part of the line you type: your shell history keeps that line (remove it on a shared machine), and in PowerShell the variable stays in the session until it is removed, which the last line of the command does. The code works once and expires after 10 minutes. The --otp flag is deprecated."
   },
   "prometheus": {
     "title": "Prometheus Export",

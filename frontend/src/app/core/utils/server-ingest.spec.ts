@@ -51,6 +51,10 @@ describe('INGEST_KIND_RANK', () => {
     const order = Object.entries(INGEST_KIND_RANK)
       .sort((a, b) => a[1] - b[1])
       .map(([kind]) => kind);
-    expect(order).toEqual(['ingesting', 'platformPaused', 'ignored', 'licenceRequired']);
+    // E-UX2 added `unknown` (the licence could not be read) and `ownerBlocked` (the agent is refused):
+    // the existing four keep their relative order
+    expect(order).toEqual([
+      'ingesting', 'platformPaused', 'ignored', 'unknown', 'licenceRequired', 'ownerBlocked',
+    ]);
   });
 });

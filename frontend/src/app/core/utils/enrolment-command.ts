@@ -57,6 +57,11 @@ export function enrolmentCommand(input: EnrolmentCommandInput): string {
   args.forEach((arg, index) => {
     lines.push(`  ${arg}${index < args.length - 1 ? continuation : ''}`);
   });
+  if (powershell) {
+    // VEZHA-208 E-UX2 (F-10): `$env:` stays in the session and is inherited by every child process
+    // until it is removed; the POSIX form sets the variable for that one command only
+    lines.push(`Remove-Item Env:${OTP_ENV}`);
+  }
   return lines.join('\n');
 }
 

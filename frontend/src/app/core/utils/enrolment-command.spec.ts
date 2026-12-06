@@ -57,8 +57,22 @@ describe('enrolmentCommand', () => {
         '  --cluster-id <CLUSTER_ID> `',
         `  --endpoint ${ENDPOINT} \``,
         `  --ingress-endpoint ${ENDPOINT}`,
+        // E-UX2 (F-10): the session variable is removed again; a POSIX line needs no such step
+        'Remove-Item Env:VEZHA_OTP',
       ].join('\n'),
     );
+  });
+
+  it('only the PowerShell form clears the variable (the POSIX prefix assignment never reaches the shell)', () => {
+    const posix = enrolmentCommand({ target: { kind: 'join', clusterId: 'c' }, otp: '1', endpoint: ENDPOINT });
+    expect(posix).not.toContain('Remove-Item');
+    const ps = enrolmentCommand({
+      target: { kind: 'reconnect', serverId: 's' },
+      otp: '1',
+      endpoint: ENDPOINT,
+      shell: 'powershell',
+    });
+    expect(ps.split('\n').at(-1)).toBe('Remove-Item Env:VEZHA_OTP');
   });
 
   it('never uses the deprecated --otp flag, in any shell or for any target', () => {

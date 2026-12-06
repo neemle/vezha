@@ -260,7 +260,13 @@
                   [nzDescription]="licenceDescription" />
         <ng-template #licenceDescription>
           <p>{{ 'servers.licenceRequired.body' | translate }}</p>
-          <p>{{ 'servers.licenceRequired.trial' | translate }}</p>
+          @if (assignments().length === 0) {
+            <p>{{ 'servers.licenceRequired.trial' | translate }}</p>
+          } @else {
+            <!-- VEZHA-208 E-UX2 (F-11): this server HAD a licence (its own trial included): the sentence
+                 about the trial of the first server would be wrong for it -->
+            <p data-testid="licence-ended">{{ 'servers.licenceRequired.ended' | translate }}</p>
+          }
           @if (isPlatformAdmin()) {
             <a data-testid="licence-admin-link" [routerLink]="['/admin/servers', server()!.id, 'licenses']">
               {{ 'servers.licenceRequired.adminLink' | translate }}

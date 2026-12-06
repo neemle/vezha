@@ -1,7 +1,7 @@
 import {
   Component, computed, inject, signal, OnInit, OnChanges, OnDestroy, SimpleChanges, input,
 } from '@angular/core';
-import { Subscription } from 'rxjs';
+import { Subscription, finalize } from 'rxjs';
 import { Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
@@ -33,7 +33,12 @@ import {
   prefersReducedMotion,
 } from '../../core/utils/dialog-a11y';
 import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
-import { INGEST_KIND_RANK, ingestKindOf, isIngesting } from '../../core/utils/server-ingest';
+import {
+  INGEST_KIND_RANK,
+  ingestKindOf,
+  isIngesting,
+  type IngestKind,
+} from '../../core/utils/server-ingest';
 import {
   isGrantHolderAnswer,
   MyRole,
@@ -82,6 +87,15 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly otpResult = signal<OtpResponse | null>(null);
+  /** The cluster a code mint (join or reconnect) is in flight for, null when none is. One mint at a time
+   *  per page (E-UX2, F-2 of the E-UX1 QA): a second click on a code that does not exist yet used to send
+   *  a second mint that voided the first, and when the two answers crossed the card showed the voided
+   *  code. While it is set, the button is disabled and a repeated call does nothing. */
+  private readonly mintingFor = signal<string | null>(null);
+  readonly minting = computed(() => this.mintingFor() === this.id());
+  /** The card shows a join code that a mint in flight is about to replace: it is not drawn (it is, or
+   *  will be, voided), only a line that says a new code is being made. */
+  readonly replacingCode = computed(() => this.minting() && this.otpResult()?.serverId == null);
   /** The join code on the card voided another one that was still valid (the server said so). */
   readonly otpVoidedExpiry = computed<string | null>(() => {
     const result = this.otpResult();
@@ -159,6 +173,10 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   /** True while the server's telemetry is taken (the Running tag is drawn only then). */
   isIngesting(server: Server): boolean {
     return isIngesting(server);
+  }
+
+  ingestKind(server: Server): IngestKind {
+    return ingestKindOf(server);
   }
   readonly sortByCreatedAt = (a: Server, b: Server): number => a.createdAt.localeCompare(b.createdAt);
 
@@ -282,6 +300,7 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
    * is still alive, the operator is asked first; the question shows its age and expiry, never the code.
    */
   generateJoinOtp(): void {
+    if (this.minting()) return;
     const clusterId = this.id();
     const outstanding = this.joinCodes.outstanding(clusterId);
     if (outstanding === null) {
@@ -311,8 +330,10 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   }
 
   private mintJoinOtp(): void {
+    if (this.minting()) return;
     const clusterId = this.id();
-    this.serverService.generateJoinOtp(clusterId).subscribe({
+    this.mintingFor.set(clusterId);
+    this.serverService.generateJoinOtp(clusterId).pipe(finalize(() => this.endMint(clusterId))).subscribe({
       next: (result) => {
         this.joinCodes.remember(clusterId, result.expiresAt);
         // the card belongs to the cluster the page shows now: an answer that arrives after the page
@@ -327,17 +348,28 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
     });
   }
 
+  /** The mint for `clusterId` is over (answered, failed or cancelled): the next one may start. */
+  private endMint(clusterId: string): void {
+    if (this.mintingFor() === clusterId) this.mintingFor.set(null);
+  }
+
   generateReconnectOtp(serverId: string): void {
-    this.serverService.generateReconnectOtp(this.id(), serverId).subscribe({
-      next: (result) => {
-        this.otpResult.set(result);
-      },
-      error: (err: unknown) => {
-        if (err instanceof HttpErrorResponse) {
-          this.message.error(escapedApiError(err.error, 'Failed to generate reconnect OTP'));
-        }
-      },
-    });
+    if (this.minting()) return;
+    const clusterId = this.id();
+    this.mintingFor.set(clusterId);
+    this.serverService
+      .generateReconnectOtp(clusterId, serverId)
+      .pipe(finalize(() => this.endMint(clusterId)))
+      .subscribe({
+        next: (result) => {
+          if (clusterId === this.id()) this.otpResult.set(result);
+        },
+        error: (err: unknown) => {
+          if (err instanceof HttpErrorResponse) {
+            this.message.error(escapedApiError(err.error, 'Failed to generate reconnect OTP'));
+          }
+        },
+      });
   }
 
   private showLicenseRequiredModal(feature: string): void {

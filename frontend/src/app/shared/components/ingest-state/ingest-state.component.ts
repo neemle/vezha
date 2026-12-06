@@ -10,6 +10,8 @@ import { ingestKindOf, type IngestKind } from '../../../core/utils/server-ingest
 const COLOURS: Readonly<Record<IngestKind, string>> = {
   ingesting: 'green',
   licenceRequired: 'orange',
+  ownerBlocked: 'red',
+  unknown: 'default',
   platformPaused: 'red',
   ignored: 'orange',
 };

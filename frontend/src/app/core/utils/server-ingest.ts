@@ -6,8 +6,18 @@ import type { Server } from '../models/server.model';
  * is told to ignore the stream and sends nothing; a page that draws "Active" and "Running" for it lies.
  * One rule for every page: the explicit reason of the backend (`ingestBlockedReason`) first, then the
  * pause flag, then the row's own mode.
+ *
+ * E-UX2: two more states the backend now tells, so a page never draws a green "Ingesting" for them:
+ * `ownerBlocked` (the owner's account is blocked, deleted or paused: the agent is refused, F-6) and
+ * `unknown` (the licence lookup failed: it is not known, F-11).
  */
-export type IngestKind = 'ingesting' | 'licenceRequired' | 'platformPaused' | 'ignored';
+export type IngestKind =
+  | 'ingesting'
+  | 'ownerBlocked'
+  | 'licenceRequired'
+  | 'unknown'
+  | 'platformPaused'
+  | 'ignored';
 
 export type IngestStateInput = Pick<Server, 'ingestMode' | 'platformPaused' | 'ingestBlockedReason'>;
 
@@ -16,14 +26,19 @@ export const INGEST_KIND_RANK: Readonly<Record<IngestKind, number>> = {
   ingesting: 0,
   platformPaused: 1,
   ignored: 2,
-  licenceRequired: 3,
+  unknown: 3,
+  licenceRequired: 4,
+  ownerBlocked: 5,
 };
 
 export function ingestKindOf(server: IngestStateInput): IngestKind {
-  // the order of the agent's policy: no licence, then the pause, then the row's own Ignore
+  // the order of the backend's decision: the owner's standing (the agent is refused at its hello),
+  // then, as the agent's policy does, no licence, the pause, and the row's own Ignore
+  if (server.ingestBlockedReason === 'ownerBlocked') return 'ownerBlocked';
   if (server.ingestBlockedReason === 'licenceRequired') return 'licenceRequired';
   if (server.ingestBlockedReason === 'platformPaused' || server.platformPaused) return 'platformPaused';
   if (server.ingestBlockedReason === 'ignoreMode' || server.ingestMode !== 'Active') return 'ignored';
+  if (server.ingestBlockedReason === 'licenceUnknown') return 'unknown';
   return 'ingesting';
 }
 
