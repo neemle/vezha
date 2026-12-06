@@ -250,6 +250,7 @@ agent/src/mcp/wire_tests.rs
 agent/src/metrics/mod.rs
 agent/src/metrics/ssl.rs
 agent/src/metrics/streamweb.rs
+agent/src/metrics/streamweb_econt5_socket_tests.rs
 agent/src/metrics/webstats.rs
 agent/src/metrics/webstats/qa23_tests.rs
 agent/src/metrics/webstats/qa23_tests/qa8.rs
@@ -284,6 +285,7 @@ agent/src/process/docker_econt3_qa_socket_tests.rs
 agent/src/process/docker_econt3_socket_tests.rs
 agent/src/process/docker_econt4_body_tests.rs
 agent/src/process/docker_econt4_socket_tests.rs
+agent/src/process/docker_econt5_body_tests.rs
 agent/src/process/docker_input.rs
 agent/src/process/docker_logs_cap_tests.rs
 agent/src/process/docker_tests.rs
