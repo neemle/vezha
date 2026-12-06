@@ -8,11 +8,11 @@
 //!   under a storm from many tasks, with bridges that fail at once and bridges that take a moment:
 //!   never two bridge futures of one session at the same time, and the session ends with no route
 //!   and one capture loop.
-//! * two RED repros (`#[ignore]`d, they fail on this tip; the fix of each is one line):
-//!   F-QA-6 a login that arrives after the bridge thread has ended and before `bridge_ended` ran
-//!   goes into a closed channel and is lost; F-QA-7 `bridge_ended` runs after the bridge's
-//!   runtime is torn down, so a blocking task of the bridge that outlives its future holds up
-//!   the route and the stream restart (before the slice it ran before the teardown).
+//! * two repros of the QA's findings, red on the E-VIEW-3 tip and un-ignored by E-VIEW-4 with
+//!   their one-line fixes: F-QA-6 a login that arrives after the bridge thread has ended and
+//!   before `bridge_ended` ran went into a closed channel and was lost; F-QA-7 `bridge_ended` ran
+//!   after the bridge's runtime was torn down, so a blocking task of the bridge that outlives its
+//!   future held up the route and the stream restart (before the slice it ran before the teardown).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -215,7 +215,7 @@ async fn one_bridge_future_at_a_time_under_many_concurrent_failing_logins() {
     }
 }
 
-// ----- F-QA-6 (red repro): a login between the end of the thread and `bridge_ended` --------------
+// ----- F-QA-6 (red on the E-VIEW-3 tip, fixed in E-VIEW-4): a login between the end of the thread and `bridge_ended` --------------
 
 /// The window the dev named ("a login arriving just before `bridge_ended` clears the route still
 /// reaches the dead bridge"), made DETERMINISTIC: the test runs on a current-thread runtime and does
@@ -226,14 +226,13 @@ async fn one_bridge_future_at_a_time_under_many_concurrent_failing_logins() {
 ///
 /// The fix is `is_closed()` on the route (a closed route is no route: fall through to `start_rdp`,
 /// which replaces it; `bridge_ended` of the dead bridge then finds a route that is not its own and
-/// does nothing). Red on this tip. Checked in a copy of the tree: with that fix, in `handle_input`
+/// does nothing). Red on the E-VIEW-3 tip; fixed in E-VIEW-4 as written here (checked first in a copy of the tree: with that fix, in `handle_input`
 /// and in the re-check of `start_rdp`, this passes and so do all the other `vnc::bridge` tests,
 /// PROVIDED the `ScriptedBridge` double of `testing.rs` keeps its input receiver (it destructures
 /// the job with `..`, edition 2021 captures only the fields it names, so the receiver is dropped
 /// when `run` returns and every scripted route looks closed from the start; the real bridge holds
-/// its receiver to the end): bind `input_rx: _keep_alive` there.
+/// its receiver to the end): bind `input_rx: _keep_alive` there, done in E-VIEW-4).
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "red repro of QA F-QA-6: a login that finds the closed route of an ended bridge is lost"]
 async fn a_login_between_the_end_of_the_bridge_thread_and_its_end_handling_starts_a_bridge() {
     let bridge = CountingBridge::new(Duration::ZERO);
     let (mgr, capture, _rx) = manager_with(bridge.clone()).await;
@@ -279,19 +278,18 @@ async fn a_login_between_the_end_of_the_bridge_thread_and_its_end_handling_start
     );
 }
 
-// ----- F-QA-7 (red repro): the end is handled before the runtime of the bridge is torn down -------
+// ----- F-QA-7 (red on the E-VIEW-3 tip, fixed in E-VIEW-4): the end is handled before the runtime of the bridge is torn down -------
 
 /// `bridge_ended` used to be spawned right after `block_on` returned, BEFORE the thread's runtime was
 /// dropped; the guard of this slice runs after the runtime is dropped (the doc says "as the call did
 /// before": it did not). Dropping a runtime waits for its blocking tasks, so a bridge that leaves a
 /// blocking task behind (a DNS lookup of a Kerberos KDC through `reqwest`, `spawn_blocking` of the
 /// host guard) holds up the freeing of the route and the restart of the stream for as long as that
-/// task runs. Here the task waits on a gate; the end must be handled while it waits. Red on this tip.
+/// task runs. Here the task waits on a gate; the end must be handled while it waits. Red on the E-VIEW-3 tip, green with the fix.
 ///
 /// The fix is the order of two locals in `bridge_thread_main` (`end` moved into a local declared AFTER
 /// the runtime drops it first): no new mechanism.
 #[test]
-#[ignore = "red repro of QA F-QA-7: the end of a bridge waits for the teardown of the bridge's runtime"]
 fn the_end_of_a_bridge_is_handled_while_a_blocking_task_of_its_runtime_still_runs() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -349,4 +347,51 @@ fn the_end_of_a_bridge_is_handled_while_a_blocking_task_of_its_runtime_still_run
             "the route stayed set and the stream stayed down for 3 s while a blocking task of the bridge ran"
         );
     });
+}
+
+// ----- E-VIEW-4 (F-QA-13): the bridge's thread is a kept one --------------------------------------
+
+/// A bridge that notes the thread it runs on.
+struct ThreadBridge {
+    threads: std::sync::Mutex<Vec<std::thread::ThreadId>>,
+}
+
+impl Bridge for ThreadBridge {
+    fn run(&self, _job: BridgeJob) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+        Box::pin(async move {
+            self.threads
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+        })
+    }
+}
+
+/// The bridge encodes JPEG frames on its thread, and a thread that ends leaves its allocator heap
+/// behind on the windows-gnu build (QA F-QA-13, measured: about 10.5 MiB per fresh thread that
+/// encodes). Bridges one after another therefore run on ONE kept thread, not on a thread each
+/// (a test pool, so that no other test of the process can take the thread in between). Each login
+/// waits for the thread to be idle again: the end of a bridge is handled (the route is freed) from
+/// inside the thread, before it is idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridges_one_after_another_run_on_one_kept_thread() {
+    let bridge = Arc::new(ThreadBridge {
+        threads: std::sync::Mutex::new(Vec::new()),
+    });
+    let (mut mgr, _capture, _rx) = manager_with(bridge.clone()).await;
+    let pool: &'static capture::CaptureThreads =
+        Box::leak(Box::new(capture::CaptureThreads::new()));
+    mgr.capture_threads = pool;
+    for round in 1..=12 {
+        mgr.handle_input("s", LOGIN).await;
+        until("the bridge ran and its thread is idle again", || {
+            bridge.threads.lock().unwrap().len() == round && pool.idle() == 1
+        })
+        .await;
+        until_route_freed(&mgr, "s").await;
+    }
+    let ids = bridge.threads.lock().unwrap().clone();
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    assert_eq!(pool.spawned(), 1, "a bridge started a thread of its own");
+    mgr.stop_session("s").await;
 }

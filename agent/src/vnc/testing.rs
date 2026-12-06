@@ -250,8 +250,16 @@ impl Bridge for ScriptedBridge {
     fn run(&self, job: BridgeJob) -> Pin<Box<dyn Future<Output = ()> + '_>> {
         Box::pin(async move {
             self.runs.fetch_add(1, Ordering::SeqCst);
+            // the input receiver is held to the end of the run, as the real bridge does: a route
+            // that reads as closed while the bridge runs would be a different bridge (QA F-QA-11;
+            // with `..` alone the future captures only the named fields and the receiver is dropped
+            // when `run` returns)
             let BridgeJob {
-                sid, tx, cancel, ..
+                sid,
+                tx,
+                cancel,
+                input_rx: _keep_alive,
+                ..
             } = job;
             let _ = tx
                 .send(status_frame(

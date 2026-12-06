@@ -491,7 +491,7 @@ fn memory_kib() -> (usize, usize) {
 /// Only the slope of the PRIVATE COMMIT is asserted, loosely (a leak of the frame buffers would be
 /// 25 MB per loop).
 #[test]
-#[ignore = "red repro of QA F-QA-13: the private commit grows by about 10.5 MiB per capture loop on a fresh thread (windows-gnu, mimalloc); long, by hand"]
+#[ignore = "CAUSE of QA F-QA-13, still red by design: a capture loop on a FRESH std thread grows the private commit by about 10.5 MiB per loop (windows-gnu + mimalloc: the thread's heap is never freed). The agent no longer starts a fresh thread per loop (E-VIEW-4: `capture::CaptureThreads`); the fix is measured by ..._through_the_kept_thread; long, by hand"]
 fn characterise_memory_over_many_capture_loops() {
     let n = std::env::var("QAEV3_MEM_LOOPS")
         .ok()
@@ -761,4 +761,145 @@ fn characterise_commit_of_the_gdi_grab_with_the_follower_attached() {
         .join()
         .unwrap();
     });
+}
+
+// ---- E-VIEW-4: what the JPEG encode of a fresh thread leaves behind (F-QA-13) ---------------------
+
+extern "C" {
+    /// mimalloc's own thread-exit hook and collector (the exe links mimalloc as the global allocator).
+    fn mi_thread_done();
+    fn mi_collect(force: bool);
+}
+
+/// One JPEG encode of a 2560x1440 RGB buffer as `run_capture` does it, with the output vector of the
+/// given starting capacity.
+fn jpeg_encode_once(out_capacity: usize) {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::ColorType;
+    let (w, h) = (2560usize, 1440usize);
+    let mut rgb = vec![0u8; w * h * 3];
+    for (i, b) in rgb.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let mut out = std::io::Cursor::new(Vec::with_capacity(out_capacity));
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 50);
+    enc.encode(&rgb, w as u32, h as u32, ColorType::Rgb8.into())
+        .unwrap();
+    std::hint::black_box(out.into_inner());
+}
+
+fn mem_loops() -> usize {
+    std::env::var("QAEV3_MEM_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100usize)
+}
+
+/// DIAGNOSIS 1: the encode, then `mi_thread_done()` by hand at the end of the fresh thread.
+#[test]
+#[ignore = "diagnosis of QA F-QA-13, by hand"]
+fn diagnose_jpeg_encode_then_mi_thread_done() {
+    commit_slope("diag-thread-done", mem_loops(), || {
+        std::thread::spawn(|| {
+            jpeg_encode_once(0);
+            // SAFETY: the allocator's own hook, called once at the end of a thread that allocates no more
+            unsafe { mi_thread_done() };
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+/// DIAGNOSIS 2: the encode, then `mi_collect(true)` at the end of the fresh thread.
+#[test]
+#[ignore = "diagnosis of QA F-QA-13, by hand"]
+fn diagnose_jpeg_encode_then_mi_collect() {
+    commit_slope("diag-collect", mem_loops(), || {
+        std::thread::spawn(|| {
+            jpeg_encode_once(0);
+            // SAFETY: the allocator's own collector, no pointer involved
+            unsafe { mi_collect(true) };
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+/// DIAGNOSIS 3: the output vector pre-sized to 16 MiB, so that it never grows by doubling through the
+/// sizes the thread's own heap serves.
+#[test]
+#[ignore = "diagnosis of QA F-QA-13, by hand"]
+fn diagnose_jpeg_encode_with_a_presized_output() {
+    commit_slope("diag-presized", mem_loops(), || {
+        std::thread::spawn(|| jpeg_encode_once(16 << 20))
+            .join()
+            .unwrap();
+    });
+}
+
+/// DIAGNOSIS 4: the plain encode on a fresh thread (as control 4), for the same exe and env.
+#[test]
+#[ignore = "diagnosis of QA F-QA-13, by hand"]
+fn diagnose_jpeg_encode_plain() {
+    commit_slope("diag-plain", mem_loops(), || {
+        std::thread::spawn(|| jpeg_encode_once(0)).join().unwrap();
+    });
+}
+
+/// DIAGNOSIS 5: only small vectors grown by doubling to 3 MiB on a fresh thread (no JPEG at all).
+#[test]
+#[ignore = "diagnosis of QA F-QA-13, by hand"]
+fn diagnose_a_vector_grown_by_doubling() {
+    commit_slope("diag-vec-doubling", mem_loops(), || {
+        std::thread::spawn(|| {
+            let mut v: Vec<u8> = Vec::new();
+            for i in 0..(3 << 20) {
+                v.push(i as u8);
+            }
+            std::hint::black_box(v);
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+/// E-VIEW-4: the FIX of F-QA-13, measured. `capture::capture_loop` (the real GDI grab, the first
+/// frame, the sink says stop: the receiver of the channel is gone) run `QAEV3_MEM_LOOPS` times on a
+/// runtime whose own blocking threads end at once (`thread_keep_alive` zero), so that the old
+/// `spawn_blocking` path would have had a fresh thread per loop. Through the kept capture threads the
+/// private commit is flat and so is the number of threads.
+#[test]
+#[ignore = "native measurement of the F-QA-13 fix, long, by hand"]
+fn characterise_memory_over_many_capture_loops_through_the_kept_thread() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_keep_alive(std::time::Duration::ZERO)
+        .enable_all()
+        .build()
+        .unwrap();
+    let before = handles();
+    let slope = commit_slope("kept-thread-capture-loop", mem_loops(), || {
+        rt.block_on(async {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            drop(rx);
+            let outcome = super::capture::capture_loop(
+                "s",
+                tx,
+                50,
+                10,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+            assert!(outcome.is_ok(), "{outcome:?}");
+        });
+    });
+    println!(
+        "QAEV3 kept-thread-capture-loop: handles {before}->{}, GDI objects {}",
+        handles(),
+        gdi_objects()
+    );
+    assert!(
+        slope < 1_000,
+        "{slope} KiB of private commit per capture loop"
+    );
 }

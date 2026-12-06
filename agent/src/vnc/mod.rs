@@ -145,6 +145,10 @@ pub struct VncManager {
     platform: VncPlatform,
     /// How often every session sends its empty heartbeat frame (heartbeat.rs); `None` = none.
     heartbeat_every: Option<Duration>,
+    /// The threads an RDP bridge runs on: those of the capture loops, kept and reused (see
+    /// `capture::CaptureThreads`). A test can give its manager a pool of its own.
+    #[cfg(any(windows, test))]
+    capture_threads: &'static capture::CaptureThreads,
 }
 
 impl VncManager {
@@ -168,6 +172,8 @@ impl VncManager {
             shutdown: CancellationToken::new(),
             platform,
             heartbeat_every: Some(VNC_HEARTBEAT_INTERVAL),
+            #[cfg(any(windows, test))]
+            capture_threads: capture::capture_threads(),
         };
         mgr.spawn_idle_reaper(policy);
         mgr
@@ -332,7 +338,10 @@ impl VncManager {
         let (cancel, quality, fps) = {
             let mut sessions = self.sessions.write().await;
             let Some(entry) = sessions.get_mut(session_id) else { return };
-            if let Some(running) = &entry.rdp_input {
+            // a closed route is no route (QA F-QA-6): its bridge thread is over and only its end
+            // is not handled yet, so the login replaces it, and `bridge_ended` of the dead bridge
+            // then finds a route that is not its own and does nothing
+            if let Some(running) = entry.rdp_input.as_ref().filter(|tx| !tx.is_closed()) {
                 let _ = running.send(raw.to_vec());
                 return;
             }
@@ -369,28 +378,29 @@ impl VncManager {
             tx: tx.clone(),
         };
         // ironrdp's futures are not `Send`, so the bridge cannot go through
-        // `tokio::spawn`. Give each bridge its own thread with a
-        // current-thread runtime; tokio's channels and locks work across
-        // runtimes, so it talks to the gRPC stream normally.
-        let spawned = std::thread::Builder::new()
-            .name("vezha-rdp".to_string())
-            .spawn(move || {
-                bridge_thread_main(end, build_bridge_runtime, move || async move {
-                    bridge_run
-                        .run(platform::BridgeJob {
-                            sid,
-                            tx,
-                            login,
-                            quality,
-                            fps,
-                            cancel,
-                            input_rx: rdp_rx,
-                            host,
-                            progress,
-                        })
-                        .await;
-                })
-            });
+        // `tokio::spawn`. Give each bridge a thread with a current-thread
+        // runtime; tokio's channels and locks work across runtimes, so it
+        // talks to the gRPC stream normally. The thread is one of the kept
+        // capture threads, not a fresh one per bridge (E-VIEW-4, QA F-QA-13): the bridge
+        // encodes JPEG frames too, and a thread that ends leaves its allocator heap behind on
+        // the windows-gnu build (see `capture::CaptureThreads`).
+        let spawned = self.capture_threads.spawn(move || {
+            bridge_thread_main(end, build_bridge_runtime, move || async move {
+                bridge_run
+                    .run(platform::BridgeJob {
+                        sid,
+                        tx,
+                        login,
+                        quality,
+                        fps,
+                        cancel,
+                        input_rx: rdp_rx,
+                        host,
+                        progress,
+                    })
+                    .await;
+            })
+        });
         if let Err(e) = spawned {
             // the closure was dropped with its guard: the end of the bridge is being handled
             tracing::error!("Could not start RDP bridge thread: {}", e);
@@ -442,7 +452,9 @@ impl VncManager {
                 let sessions = self.sessions.read().await;
                 match sessions.get(session_id) {
                     None => return,
-                    Some(entry) => entry.rdp_input.clone(),
+                    // a closed route (the bridge thread is over, its end not handled yet) is
+                    // no route: the login starts a bridge (QA F-QA-6)
+                    Some(entry) => entry.rdp_input.clone().filter(|tx| !tx.is_closed()),
                 }
             };
             if let Some(tx) = existing {
@@ -643,9 +655,13 @@ fn build_bridge_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
-/// The body of a bridge thread: build the runtime, run the bridge on it to its end. `end` is held
-/// for the whole body and dropped last (after the thread's runtime), so the end of the bridge is
-/// handled whether this returns, returns early or unwinds. `build_runtime` and `run` are
+/// The body of a bridge thread: build the runtime, run the bridge on it to its end. The end of the
+/// bridge is handled whether this returns, returns early or unwinds, and BEFORE the thread's runtime
+/// is torn down, as the call was before E-VIEW-3 (QA F-QA-7): a runtime waits for its blocking
+/// tasks when it is dropped, and a blocking task that outlives the bridge's future must not hold up
+/// the freeing of the route and the restart of the stream. `end` is a parameter (dropped with the
+/// call when the runtime cannot be built, or `build_runtime` unwinds) and, once the runtime exists,
+/// moves into a local declared AFTER `rt`, which locals drop first. `build_runtime` and `run` are
 /// parameters so that each way out can be played by a test (the agent passes
 /// `build_bridge_runtime` and the bridge's own future, built on this thread: it is not `Send`).
 #[cfg(any(windows, test))]
@@ -654,7 +670,6 @@ fn bridge_thread_main<F: std::future::Future<Output = ()>>(
     build_runtime: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime>,
     run: impl FnOnce() -> F,
 ) {
-    let _end = end;
     let rt = match build_runtime() {
         Ok(rt) => rt,
         Err(e) => {
@@ -662,6 +677,7 @@ fn bridge_thread_main<F: std::future::Future<Output = ()>>(
             return;
         }
     };
+    let _end = end; // declared after `rt`: dropped before it
     rt.block_on(run());
 }
 

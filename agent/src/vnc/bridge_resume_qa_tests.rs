@@ -380,8 +380,17 @@ async fn mashing_the_sign_in_never_overlaps_two_capture_loops() {
     assert_eq!(strict.overlaps.load(Ordering::SeqCst), 0, "no overlap");
     assert_eq!(strict.live(), 1, "one loop at the end");
     assert!(bridge.runs() >= 1 && bridge.runs() <= 320);
-    // every accepted login was followed by exactly one restart
-    assert_eq!(strict.tokens.lock().unwrap().len(), bridge.runs() + 1);
+    // every bridge hands the stream back once, except a bridge whose closed route a later login
+    // replaced before its end was handled: it hands nothing back (E-VIEW-4, QA F-QA-6: a closed
+    // route is no route; the later login's bridge restarts the loop when IT ends). The session's own
+    // start counts one, and the last bridge always restarts the loop. (701.1: this was an equality,
+    // `runs + 1`, which held only while a login could be lost in the closed channel.)
+    let starts = strict.tokens.lock().unwrap().len();
+    assert!(
+        (2..=bridge.runs() + 1).contains(&starts),
+        "{starts} loop starts for {} bridges",
+        bridge.runs()
+    );
 }
 
 /// The same, with the end of a connected bridge and a stop interleaved: still no overlap.

@@ -18,7 +18,7 @@
 55 rustfmt src/terminal/mod.rs
 40 rustfmt src/terminal/pty_session.rs
 5 rustfmt src/upgrade.rs
-120 rustfmt src/vnc/capture.rs
+93 rustfmt src/vnc/capture.rs
 2 rustfmt src/vnc/input.rs
 32 rustfmt src/vnc/mod.rs
 9 rustfmt src/wake_lock.rs
