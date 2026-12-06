@@ -270,6 +270,7 @@ agent/src/ports/scheduler_tests.rs
 agent/src/process/container_sweep.rs
 agent/src/process/container_sweep_econt3_qa_tests.rs
 agent/src/process/container_sweep_econt3_tests.rs
+agent/src/process/container_sweep_econt4_qa_tests.rs
 agent/src/process/container_sweep_econt4_tests.rs
 agent/src/process/container_sweep_qa2_pipe_tests.rs
 agent/src/process/container_sweep_qa2_socket_tests.rs
@@ -284,6 +285,8 @@ agent/src/process/docker_econt3_body_tests.rs
 agent/src/process/docker_econt3_qa_socket_tests.rs
 agent/src/process/docker_econt3_socket_tests.rs
 agent/src/process/docker_econt4_body_tests.rs
+agent/src/process/docker_econt4_qa_body_tests.rs
+agent/src/process/docker_econt4_qa_socket_tests.rs
 agent/src/process/docker_econt4_socket_tests.rs
 agent/src/process/docker_econt5_body_tests.rs
 agent/src/process/docker_input.rs

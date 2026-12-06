@@ -4,6 +4,8 @@ mod container_sweep_econt3_qa_tests;
 #[cfg(test)]
 mod container_sweep_econt3_tests;
 #[cfg(test)]
+mod container_sweep_econt4_qa_tests;
+#[cfg(test)]
 mod container_sweep_econt4_tests;
 #[cfg(all(test, windows))]
 mod container_sweep_qa2_pipe_tests;
@@ -30,6 +32,10 @@ mod docker_econt3_qa_socket_tests;
 mod docker_econt3_socket_tests;
 #[cfg(test)]
 mod docker_econt4_body_tests;
+#[cfg(test)]
+mod docker_econt4_qa_body_tests;
+#[cfg(all(test, unix))]
+mod docker_econt4_qa_socket_tests;
 #[cfg(all(test, unix))]
 mod docker_econt4_socket_tests;
 #[cfg(test)]
