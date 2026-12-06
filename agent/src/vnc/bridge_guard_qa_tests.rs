@@ -94,7 +94,11 @@ impl Bridge for CountingBridge {
 
 async fn manager_with(
     bridge: Arc<dyn Bridge>,
-) -> (VncManager, Arc<RecordingCapture>, mpsc::Receiver<AgentToServer>) {
+) -> (
+    VncManager,
+    Arc<RecordingCapture>,
+    mpsc::Receiver<AgentToServer>,
+) {
     let (platform, capture, _unused) = scripted_platform(BridgeScript::NeverConnects, true);
     let platform = platform.with_bridge(bridge);
     let (tx, rx) = mpsc::channel(4096);
@@ -133,14 +137,17 @@ fn the_guard_of_a_runtime_that_is_gone_does_not_panic() {
         (mgr, capture, end, route, route_rx, rx)
     });
     drop(doomed); // the agent's runtime is gone
-    // the thread of the bridge, panicking: the guard drops during the unwind
+                  // the thread of the bridge, panicking: the guard drops during the unwind
     let joined = std::thread::spawn(move || {
         bridge_thread_main(end, build_bridge_runtime, || async {
             panic!("the bridge panics while the agent exits (a QA test)")
         })
     })
     .join();
-    assert!(joined.is_err(), "it was the bridge's own panic, not an abort from the guard");
+    assert!(
+        joined.is_err(),
+        "it was the bridge's own panic, not an abort from the guard"
+    );
     assert_eq!(capture.starts(), 0, "no runtime: nothing was started");
     drop(mgr);
 }
@@ -190,11 +197,18 @@ async fn one_bridge_future_at_a_time_under_many_concurrent_failing_logins() {
             capture.starts()
         );
         assert!(runs >= 1);
-        assert_eq!(max_alive, 1, "two bridge futures of one session were alive at once");
+        assert_eq!(
+            max_alive, 1,
+            "two bridge futures of one session were alive at once"
+        );
         assert_eq!(capture.running(), 1, "one capture loop at the end");
         assert!(!route_is_set(&mgr, "s").await);
         // every bridge that started handed the stream back once: the session's own start plus one per bridge
-        assert_eq!(capture.starts(), 1 + runs, "one restart per bridge that ran");
+        assert_eq!(
+            capture.starts(),
+            1 + runs,
+            "one restart per bridge that ran"
+        );
         mgr.stop_session("s").await;
     }
 }
@@ -217,7 +231,7 @@ async fn a_login_between_the_end_of_the_bridge_thread_and_its_end_handling_start
     let bridge = CountingBridge::new(Duration::ZERO);
     let (mgr, capture, _rx) = manager_with(bridge.clone()).await;
     mgr.handle_input("s", LOGIN).await; // the first bridge: ends at once, on its own thread
-    // wait WITHOUT yielding to the runtime until that thread is over: its route is closed
+                                        // wait WITHOUT yielding to the runtime until that thread is over: its route is closed
     let mut over = false;
     for _ in 0..10_000 {
         if let Ok(map) = mgr.sessions.try_read() {
@@ -233,7 +247,11 @@ async fn a_login_between_the_end_of_the_bridge_thread_and_its_end_handling_start
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(over, "the bridge thread never ended");
-    assert_eq!(capture.starts(), 1, "the end is not handled yet (this runtime has not run the task)");
+    assert_eq!(
+        capture.starts(),
+        1,
+        "the end is not handled yet (this runtime has not run the task)"
+    );
 
     // the viewer's next login, in that window
     mgr.handle_input("s", LOGIN).await;
@@ -299,10 +317,10 @@ fn the_end_of_a_bridge_is_handled_while_a_blocking_task_of_its_runtime_still_run
         let thread = std::thread::spawn(move || {
             bridge_thread_main(end, build_bridge_runtime, move || async move {
                 // a blocking task of the bridge's own runtime that outlives the bridge future
-                let _ = tokio::task::spawn_blocking(move || {
+                drop(tokio::task::spawn_blocking(move || {
                     witness.store(true, Ordering::SeqCst);
                     let _ = gate_rx.recv();
-                });
+                }));
                 while !started.load(Ordering::SeqCst) {
                     tokio::task::yield_now().await;
                 }

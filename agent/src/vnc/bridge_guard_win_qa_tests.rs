@@ -58,7 +58,10 @@ extern "system" {
 fn handles() -> u32 {
     let mut n = 0u32;
     // SAFETY: the pseudo handle of this process and an out-parameter that lives across the call
-    assert_ne!(unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }, 0);
+    assert_ne!(
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) },
+        0
+    );
     n
 }
 
@@ -112,7 +115,11 @@ fn a_panic_with_an_attached_follower_puts_the_thread_back_and_leaks_nothing() {
     }
     let after = handles();
     println!("QAEV3 panic-unwind handles before={before} after={after}");
-    assert!(after <= before + 4, "60 unwinds left {} handles", after as i64 - before as i64);
+    assert!(
+        after <= before + 4,
+        "60 unwinds left {} handles",
+        after as i64 - before as i64
+    );
 }
 
 /// The same on threads of their own that die by the panic (the shape of the blocking pool's thread
@@ -131,7 +138,11 @@ fn threads_that_die_by_a_panic_with_an_attached_follower_leak_nothing() {
     }
     let after = handles();
     println!("QAEV3 dying-threads handles before={before} after={after}");
-    assert!(after <= before + 4, "60 dead threads left {} handles", after as i64 - before as i64);
+    assert!(
+        after <= before + 4,
+        "60 dead threads left {} handles",
+        after as i64 - before as i64
+    );
 }
 
 // ---- a follower handed over (the grabber's `refresh`): the empty one drops as a no-op -----------
@@ -147,7 +158,11 @@ fn a_follower_handed_over_by_replace_is_released_once() {
         assert!(slot.follow(), "an interactive desktop is needed");
         let live = std::mem::replace(&mut slot, DesktopFollower::new());
         drop(slot); // the empty one
-        assert_ne!(my_desktop(), born, "the empty one's drop did not move the thread");
+        assert_ne!(
+            my_desktop(),
+            born,
+            "the empty one's drop did not move the thread"
+        );
         drop(live);
         assert_eq!(my_desktop(), born);
     }
@@ -192,7 +207,10 @@ fn the_follower_goes_back_to_a_birth_desktop_that_is_not_the_default_one() {
                 std::ptr::null_mut(),
             )
         };
-        assert_ne!(mine, 0, "a non-elevated process may create a desktop in its own window station");
+        assert_ne!(
+            mine, 0,
+            "a non-elevated process may create a desktop in its own window station"
+        );
         let process_desktop = my_desktop();
         assert_ne!(unsafe { SetThreadDesktop(mine) }, 0);
         assert_eq!(my_desktop(), mine);
@@ -202,11 +220,19 @@ fn the_follower_goes_back_to_a_birth_desktop_that_is_not_the_default_one() {
             assert!(f.follow(), "an interactive desktop is needed");
             assert_ne!(my_desktop(), mine);
             drop(f);
-            assert_eq!(my_desktop(), mine, "back on the desktop it was born on, not on the default one");
+            assert_eq!(
+                my_desktop(),
+                mine,
+                "back on the desktop it was born on, not on the default one"
+            );
         }
         let after = handles();
         println!("QAEV3 birth-desktop handles before={before} after={after}");
-        assert!(after <= before + 2, "{} handles left", after as i64 - before as i64);
+        assert!(
+            after <= before + 2,
+            "{} handles left",
+            after as i64 - before as i64
+        );
         assert_ne!(unsafe { SetThreadDesktop(process_desktop) }, 0);
         assert_ne!(unsafe { CloseDesktop(mine) }, 0);
     })
@@ -250,7 +276,11 @@ fn a_thread_that_owns_a_window_is_left_attached_and_its_handle_is_not_closed_und
         drop(f); // cannot detach: warns, keeps the handle
         let after = handles();
         println!("QAEV3 window-owner handles before={before} after={after}");
-        assert_eq!(my_desktop(), attached, "the thread stayed where it was (it owns a window there)");
+        assert_eq!(
+            my_desktop(),
+            attached,
+            "the thread stayed where it was (it owns a window there)"
+        );
         assert_eq!(after, before, "the handle was not closed under the thread");
         // tidy: the thread is its own again
         assert_ne!(unsafe { DestroyWindow(win) }, 0);
@@ -296,7 +326,10 @@ fn characterise_a_follower_dropped_on_another_thread() {
     println!(
         "QAEV3 other-thread: B born={born} B after drop={on} handles {before}->{after}; A attached={a_attached} A after={a_after}"
     );
-    assert_eq!(on, born, "the dropping thread ends on a desktop it could have been born on");
+    assert_eq!(
+        on, born,
+        "the dropping thread ends on a desktop it could have been born on"
+    );
 }
 
 /// Two live followers on ONE thread dropped in the wrong order (the older first): the younger one
@@ -355,7 +388,10 @@ fn characterise_two_followers_on_one_thread_dropped_oldest_first() {
 /// printed, because a capture thread that panics repeatedly would leak those.
 #[test]
 fn the_real_capture_loop_that_unwinds_releases_its_desktop_handle() {
-    let n = std::env::var("QAEV3_PANICS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
+    let n = std::env::var("QAEV3_PANICS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8usize);
     // warm-up: the first loop's one-off handles are not a leak
     let _ = std::thread::spawn(|| {
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -366,20 +402,29 @@ fn the_real_capture_loop_that_unwinds_releases_its_desktop_handle() {
     for _ in 0..n {
         let r = std::thread::spawn(|| {
             let cancel = tokio_util::sync::CancellationToken::new();
-            let _ = super::capture::run_capture(50, 10, &cancel, |_| panic!("the sink panics (a QA test)"));
+            let _ = super::capture::run_capture(50, 10, &cancel, |_| {
+                panic!("the sink panics (a QA test)")
+            });
         })
         .join();
         assert!(r.is_err(), "the capture really panicked");
     }
     let (h1, g1) = (handles(), gdi_objects());
     println!("QAEV3 real-capture-unwind x{n}: handles {h0}->{h1}, GDI objects {g0}->{g1}");
-    assert!(h1 <= h0 + 4, "{} handles left by {n} unwinds", h1 as i64 - h0 as i64);
+    assert!(
+        h1 <= h0 + 4,
+        "{} handles left by {n} unwinds",
+        h1 as i64 - h0 as i64
+    );
 }
 
 /// The same loop ended the normal way (the sink says stop): handles AND GDI objects are flat.
 #[test]
 fn the_real_capture_loop_that_stops_normally_releases_everything() {
-    let n = std::env::var("QAEV3_STOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
+    let n = std::env::var("QAEV3_STOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8usize);
     let _ = std::thread::spawn(|| {
         let cancel = tokio_util::sync::CancellationToken::new();
         let _ = super::capture::run_capture(50, 10, &cancel, |_| false);
@@ -398,4 +443,85 @@ fn the_real_capture_loop_that_stops_normally_releases_everything() {
     println!("QAEV3 real-capture-stop x{n}: handles {h0}->{h1}, GDI objects {g0}->{g1}");
     assert!(h1 <= h0 + 4, "{} handles left", h1 as i64 - h0 as i64);
     assert!(g1 <= g0, "{} GDI objects left", g1 as i64 - g0 as i64);
+}
+
+// ---- memory over many capture loops ------------------------------------------------------------
+
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_faults: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    quota_peak_paged: usize,
+    quota_paged: usize,
+    quota_peak_non_paged: usize,
+    quota_non_paged: usize,
+    pagefile: usize,
+    peak_pagefile: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn K32GetProcessMemoryInfo(process: isize, c: *mut ProcessMemoryCounters, cb: u32) -> i32;
+}
+
+/// (working set, private commit) in KiB.
+fn memory_kib() -> (usize, usize) {
+    // SAFETY: the pseudo handle of this process, an out-structure that lives across the call
+    unsafe {
+        let mut pmc: ProcessMemoryCounters = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb);
+        (pmc.working_set >> 10, pmc.pagefile >> 10)
+    }
+}
+
+/// The E-VIEW-3 restart run showed the working set of the process growing by about 0.1 MB per
+/// restart while handles stayed flat. Is it the capture loop (what this run isolates: ONLY
+/// `run_capture` started and stopped on a fresh thread, no bridge, no session) or the session
+/// machinery of the restart test? The private commit (what a real leak would grow) and the working
+/// set are printed every 25 loops; the slope of the second half against the first is what decides.
+/// Only the slope of the PRIVATE COMMIT is asserted, loosely (a leak of the frame buffers would be
+/// 25 MB per loop).
+#[test]
+fn characterise_memory_over_many_capture_loops() {
+    let n = std::env::var("QAEV3_MEM_LOOPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100usize);
+    let one = || {
+        std::thread::spawn(|| {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _ = super::capture::run_capture(50, 10, &cancel, |_| false);
+        })
+        .join()
+        .unwrap();
+    };
+    one(); // warm-up
+    let mut samples = Vec::new();
+    for i in 1..=n {
+        one();
+        if i % 25 == 0 {
+            let (ws, commit) = memory_kib();
+            println!(
+                "QAEV3 memory loop {i}: working set {} MiB, private commit {} MiB",
+                ws >> 10,
+                commit >> 10
+            );
+            samples.push(commit);
+        }
+    }
+    if samples.len() >= 2 {
+        let first = samples[0];
+        let last = *samples.last().unwrap();
+        let per_loop_kib = (last as i64 - first as i64) / (25 * (samples.len() as i64 - 1));
+        println!(
+            "QAEV3 memory: private commit {first} KiB -> {last} KiB, {per_loop_kib} KiB per loop"
+        );
+        assert!(
+            per_loop_kib < 5_000,
+            "{per_loop_kib} KiB of private commit per capture loop"
+        );
+    }
 }
