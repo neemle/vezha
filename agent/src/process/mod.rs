@@ -1,10 +1,10 @@
 pub mod container_sweep;
+#[cfg(test)]
+mod container_sweep_econt3_tests;
 #[cfg(all(test, windows))]
 mod container_sweep_qa2_pipe_tests;
 #[cfg(all(test, unix))]
 mod container_sweep_qa2_socket_tests;
-#[cfg(test)]
-mod container_sweep_econt3_tests;
 #[cfg(test)]
 mod container_sweep_qa2_tests;
 #[cfg(all(test, windows))]
@@ -18,11 +18,11 @@ mod container_sweep_socket_tests;
 #[cfg(test)]
 mod container_sweep_tests;
 pub mod docker;
-pub mod docker_input;
 #[cfg(test)]
 mod docker_econt3_body_tests;
 #[cfg(all(test, unix))]
 mod docker_econt3_socket_tests;
+pub mod docker_input;
 #[cfg(all(test, unix))]
 mod docker_logs_cap_tests;
 #[cfg(all(test, unix))]

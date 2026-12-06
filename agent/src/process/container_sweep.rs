@@ -491,24 +491,30 @@ impl Sweep {
             for id in round.fill(engine) {
                 self.memory.entry(id).or_default().attempted = self.cycle_no;
             }
-            if round.flight.is_empty() {
+            if round.flight.is_empty() || !self.step(&mut round, deadline, &mut tally).await {
                 break;
-            }
-            match timeout_at(deadline, round.flight.next()).await {
-                Ok(Some((id, probe))) => {
-                    round.begun.remove(&id);
-                    self.record(&id, probe, &mut tally);
-                }
-                Ok(None) => break,
-                Err(_) => {
-                    tally.timed_out += round.flight.len();
-                    self.strike_the_cut(&round);
-                    break;
-                }
             }
         }
         tally.deferred = round.queue.len();
         tally
+    }
+
+    /// Waits for the next call in flight to end (true) or for the end of the budget (false: the calls still in
+    /// flight are given up, and the ones that had run long enough get a strike).
+    async fn step(&mut self, round: &mut Round<'_>, deadline: Instant, tally: &mut Tally) -> bool {
+        match timeout_at(deadline, round.flight.next()).await {
+            Ok(Some((id, probe))) => {
+                round.begun.remove(&id);
+                self.record(&id, probe, tally);
+                true
+            }
+            Ok(None) => false,
+            Err(_) => {
+                tally.timed_out += round.flight.len();
+                self.strike_the_cut(round);
+                false
+            }
+        }
     }
 
     /// How long a call must have run, when the end of the budget cuts it, to be a strike: half of the BASE limit

@@ -286,7 +286,12 @@ pub(super) async fn fetch_logs_since_at(
     );
     let resp = docker_get_response(socket, &path).await?;
     let (bytes, cut) = collect_prefix(resp.into_body(), LOG_READ_MAX).await?;
-    Ok(finish_prefix(bytes, cut, LOG_READ_MAX, &LOG_READS_TRUNCATED))
+    Ok(finish_prefix(
+        bytes,
+        cut,
+        LOG_READ_MAX,
+        &LOG_READS_TRUNCATED,
+    ))
 }
 
 pub(super) fn container_name(info: &serde_json::Value) -> String {
@@ -537,6 +542,7 @@ pub(super) const LOG_READ_MAX: usize = 8 * 1024 * 1024;
 static LOG_READS_TRUNCATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The number of log reads cut at [`LOG_READ_MAX`] since the agent started (also in the warning each cut logs).
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
 pub fn log_reads_truncated() -> u64 {
     LOG_READS_TRUNCATED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -570,21 +576,29 @@ where
         };
         held += data.len();
         chunks.push_back(data);
-        while let Some(front) = chunks.front() {
-            if held - front.len() < max {
-                break;
-            }
+        while let Some(front) = chunks.front().filter(|front| held - front.len() >= max) {
             held -= front.len();
             dropped += front.len() as u64;
             chunks.pop_front();
         }
     }
+    Ok(join_tail(&chunks, held, max, dropped))
+}
+
+/// The last `max` bytes of the chunks (`held` bytes in all; the front chunk is trimmed) and the number of bytes
+/// that were dropped before them (`dropped` already, plus what the trim of the front chunk drops).
+fn join_tail(
+    chunks: &std::collections::VecDeque<hyper::body::Bytes>,
+    held: usize,
+    max: usize,
+    dropped: u64,
+) -> (Vec<u8>, u64) {
     let excess = held.saturating_sub(max);
     let mut out = Vec::with_capacity(held - excess);
     for (at, chunk) in chunks.iter().enumerate() {
         out.extend_from_slice(&chunk[if at == 0 { excess } else { 0 }..]);
     }
-    Ok((out, dropped + excess as u64))
+    (out, dropped + excess as u64)
 }
 
 /// A log read of the log COMMAND (`tail` lines for a person to read) was cut: say so in the counter and the log.
@@ -648,33 +662,33 @@ pub(super) fn finish_prefix(
             "[vezha-agent: log read cut at {max} bytes; the rest of this read was not kept]\n"
         );
         if looks_framed(&bytes) {
-            let mut whole = 0;
-            while whole + 8 <= bytes.len() {
-                let size = u32::from_be_bytes([
-                    bytes[whole + 4],
-                    bytes[whole + 5],
-                    bytes[whole + 6],
-                    bytes[whole + 7],
-                ]) as usize;
-                if whole + 8 + size > bytes.len() {
-                    break;
-                }
-                whole += 8 + size;
-            }
-            bytes.truncate(whole);
+            bytes.truncate(whole_frames(&bytes));
             bytes.extend_from_slice(&[2, 0, 0, 0]);
             bytes.extend_from_slice(&(marker.len() as u32).to_be_bytes());
-        } else {
+        } else if let Some(at) = bytes.iter().rposition(|b| *b == b'\n') {
             // a TTY log is text: end on its last whole line (a half line would be read as a line of its own)
-            if let Some(at) = bytes.iter().rposition(|b| *b == b'\n') {
-                bytes.truncate(at + 1);
-            } else {
-                bytes.push(b'\n');
-            }
+            bytes.truncate(at + 1);
+        } else {
+            bytes.push(b'\n');
         }
         bytes.extend_from_slice(marker.as_bytes());
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The length of the longest prefix of `bytes` that is whole frames of the multiplexed log stream (an 8-byte
+/// header, its size, the payload); a frame that the end of `bytes` cuts is not in it.
+fn whole_frames(bytes: &[u8]) -> usize {
+    let mut whole = 0;
+    while whole + 8 <= bytes.len() {
+        let size = [4, 5, 6, 7].map(|at| bytes[whole + at]);
+        let end = whole + 8 + u32::from_be_bytes(size) as usize;
+        if end > bytes.len() {
+            break;
+        }
+        whole = end;
+    }
+    whole
 }
 
 /// Opens the engine's named pipe, trying again while every instance of it is busy (ERROR_PIPE_BUSY, 231).

@@ -34,7 +34,6 @@ struct Scripted {
     phase: AtomicUsize,
     calls: Mutex<HashMap<String, usize>>,
     log: Mutex<Vec<String>>,
-    answered: Mutex<Vec<String>>,
 }
 
 impl Scripted {
@@ -50,7 +49,6 @@ impl Scripted {
             phase: AtomicUsize::new(0),
             calls: Mutex::new(HashMap::new()),
             log: Mutex::new(Vec::new()),
-            answered: Mutex::new(Vec::new()),
         }
     }
 
@@ -61,11 +59,6 @@ impl Scripted {
     /// The ids called since the last time, in the order of their calls.
     fn taken(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().unwrap())
-    }
-
-    /// The ids whose call was answered since the last time.
-    fn answers(&self) -> Vec<String> {
-        std::mem::take(&mut *self.answered.lock().unwrap())
     }
 }
 
@@ -86,7 +79,6 @@ impl Engine for Scripted {
         match (self.script)(id, nth, self.phase.load(Ordering::SeqCst)) {
             Reply::After(ms, value) => {
                 sleep(Duration::from_millis(ms)).await;
-                self.answered.lock().unwrap().push(id.to_string());
                 Ok(value)
             }
             Reply::Hang => std::future::pending().await,
