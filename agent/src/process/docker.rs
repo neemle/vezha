@@ -424,8 +424,8 @@ pub(crate) async fn fetch_logs_since_for(
 }
 
 /// [`fetch_logs_since_for`] with no `Config.Tty` (the first-byte rule decides); the tests of E-CONT-3 and
-/// E-CONT-4 read the poll through it on a fake socket.
-#[cfg(test)]
+/// E-CONT-4 read the poll through it on a fake socket (unix only, like those tests).
+#[cfg(all(test, unix))]
 pub(super) async fn fetch_logs_since_at(
     socket: &str,
     id: &str,
