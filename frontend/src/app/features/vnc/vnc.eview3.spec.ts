@@ -255,6 +255,23 @@ describe('VncComponent: Back to the screen waits for the restarted stream; a sta
       expect(reconnectNow).not.toHaveBeenCalled();
     });
 
+    it('a sign-in that CONNECTS during the wait keeps its bridge session: the late reconnect is not asked for', async () => {
+      await userSessionAgent();
+      failedSignIn();
+      comp.closeLogin();
+      advance(100);
+      comp.openLogin();
+      fixture.detectChanges();
+      signIn();
+      deliver(status({ type: 'rdp_connecting' }));
+      deliver(status({ type: 'rdp_connected', width: 800, height: 600 }));
+      expect(comp.rdpState()).toBe('connected');
+      expect(comp.loginOpen(), 'the form is gone: only the state tells the wait to stand down').toBe(false);
+      advance(BACK_RESUME_WAIT_MS * 2);
+      expect(reconnectNow).not.toHaveBeenCalled();
+      expect(comp.rdpState()).toBe('connected');
+    });
+
     it('the form opened again during the wait is not pulled away by the late reconnect', async () => {
       await userSessionAgent();
       failedSignIn();
