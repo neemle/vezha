@@ -255,10 +255,26 @@ fn rig_over(stream: TcpStream, tx: Option<mpsc::Sender<AgentToServer>>) -> Rig {
 
 /// Everything the peer still gets after the session ended: the bytes in the kernel, then the end
 /// of the stream (a real FIN: this returns only because the bridge closed its socket).
-async fn read_to_the_end(mut peer: TcpStream) -> Vec<u8> {
-    let mut got = Vec::new();
-    within(10, peer.read_to_end(&mut got)).await.unwrap();
-    got
+///
+/// QA finding F2 (VEZHA-26 E-STALL QA): the guard is on the REAL clock (a blocking read on a thread
+/// of its own, 60 s read timeout). It was `within(10, peer.read_to_end(..))`, and in the tests with
+/// a paused clock that guard runs on VIRTUAL time, which tokio advances the moment the runtime is
+/// idle; the runtime is idle exactly while the kernel is still delivering the last bytes and the
+/// FIN of the connection the session just closed (real I/O, no timer), so on a loaded machine the
+/// 10 virtual seconds elapsed before the kernel had delivered and the test failed with "a defect:
+/// this never ended (guard)" although nothing was wrong.
+async fn read_to_the_end(peer: TcpStream) -> Vec<u8> {
+    let mut std = peer.into_std().unwrap();
+    std.set_nonblocking(false).unwrap();
+    std.set_read_timeout(Some(Duration::from_secs(60))).unwrap(); // a hang guard only
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut got = Vec::new();
+        std.read_to_end(&mut got).unwrap();
+        got
+    })
+    .await
+    .unwrap()
 }
 
 /// `got` is WHOLE frames of the series, in order from the first, then at most a PREFIX of the
@@ -662,3 +678,8 @@ fn the_session_ends_with_its_loop() {
     assert_eq!(session.matches("writer.write_all(").count(), 1);
     assert_eq!(session.matches("write_goodbye(").count(), 1);
 }
+
+// VEZHA-26 E-STALL QA: what the real-socket tests above did not try (a child, so it reuses their helpers).
+#[cfg(test)]
+#[path = "rdp_estall_qa_tests.rs"]
+mod qa;
