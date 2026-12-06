@@ -395,3 +395,33 @@ async fn bridges_one_after_another_run_on_one_kept_thread() {
     assert_eq!(pool.spawned(), 1, "a bridge started a thread of its own");
     mgr.stop_session("s").await;
 }
+
+// ----- E-VIEW-4: a session's own start must not start a loop that a login has stopped already -----
+
+/// `start_session` registers the session, says `Started` (an await), THEN starts its capture loop. A
+/// login that comes in between stops the loop that has not started yet (`start_rdp` cancels the
+/// session's capture token) and its bridge can fail and hand a NEW loop back before the original start
+/// goes on; the original start then ran a second loop on a token that was cancelled before it began,
+/// which the strict capture of `replacing_the_session_between_logins_never_overlaps_two_capture_loops`
+/// counted as an overlap (flaky under load: found by the E-STALL-2 dev). Made deterministic: the two
+/// halves of `start_session` are driven by hand, with the cancel the login does in between.
+#[tokio::test(flavor = "current_thread")]
+async fn a_start_whose_capture_token_a_login_cancelled_in_between_starts_no_loop() {
+    let (platform, capture, _bridge) = scripted_platform(BridgeScript::NeverConnects, true);
+    let (tx, _rx) = mpsc::channel(64);
+    let mgr = VncManager::for_test_with(tx, IdlePolicy::default(), platform);
+
+    let (_, cancelled) = mgr.register_session("s", 50, 10).await;
+    cancelled.cancel(); // the login of `start_rdp`, between the registration and the start
+    mgr.start_registered("s", 50, 10, cancelled).await;
+    assert_eq!(
+        capture.starts(),
+        0,
+        "a loop was started on a capture token that was cancelled before it began"
+    );
+
+    // the same start with a token that is alive starts its loop, as before
+    let (_, alive) = mgr.register_session("t", 50, 10).await;
+    mgr.start_registered("t", 50, 10, alive).await;
+    assert_eq!(capture.starts(), 1);
+}

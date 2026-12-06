@@ -207,6 +207,23 @@ impl VncManager {
 
     pub async fn start_session(&self, session_id: &str, quality: u8, fps: u32) {
         let (_, capture_cancel) = self.register_session(session_id, quality, fps).await;
+        self.start_registered(session_id, quality, fps, capture_cancel).await;
+    }
+
+    /// The rest of [`Self::start_session`], for a session that is registered: say `Started`, then
+    /// start its capture loop on `capture_cancel`, unless that token is cancelled already (E-VIEW-4:
+    /// a login that came in while `Started` was being sent has stopped the capture loop that was
+    /// not started yet, and its bridge may already have handed a NEW loop back; starting this one
+    /// then would run two loops, the overlap the strict capture of the resume tests counts). The
+    /// same for a session stopped or replaced meanwhile. The check and the start are one step under
+    /// the registry lock, which every cancel of a capture token (`start_rdp`) also takes.
+    async fn start_registered(
+        &self,
+        session_id: &str,
+        quality: u8,
+        fps: u32,
+        capture_cancel: CancellationToken,
+    ) {
         let tx = self.tx.clone();
         let sid = session_id.to_string();
 
@@ -223,7 +240,13 @@ impl VncManager {
         // the start, any other when the bridge takes it over (`start_rdp`). A session with a
         // running capture loop gets none, so a dead loop goes quiet and the viewer's 15 s stall
         // watchdog reconnects it, as before R4a.
-        let captured = self.run_capture(sid.clone(), quality, fps, capture_cancel);
+        let captured = {
+            let _registry = self.sessions.read().await;
+            if capture_cancel.is_cancelled() {
+                return;
+            }
+            self.run_capture(sid.clone(), quality, fps, capture_cancel)
+        };
         if !captured {
             self.begin_heartbeat(&sid).await;
         }
