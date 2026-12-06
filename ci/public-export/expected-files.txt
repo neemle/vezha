@@ -334,6 +334,7 @@ agent/src/vnc/platform.rs
 agent/src/vnc/platform_tests.rs
 agent/src/vnc/r4aqa_tests.rs
 agent/src/vnc/rdp.rs
+agent/src/vnc/rdp_estall_tests.rs
 agent/src/vnc/rdp_host.rs
 agent/src/vnc/rdp_host_fix_tests.rs
 agent/src/vnc/rdp_host_marker_tests.rs
