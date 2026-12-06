@@ -412,6 +412,7 @@ T01 agent/src/adapters/declarative/qa_s3_tests.rs:1
 T01 agent/src/adapters/declarative/qa_s4c2_logrotate_tests.rs:1
 T01 agent/src/adapters/declarative/qa_s4c2_tests.rs:1
 T01 agent/src/adapters/declarative/qa_s4c3_tests.rs:1
+T01 agent/src/adapters/declarative/qa_s4c4_tests.rs:1
 T01 agent/src/adapters/declarative/qa_s4c_tests.rs:1
 T01 agent/src/adapters/declarative/qa_tests.rs:1
 T01 agent/src/adapters/declarative/rotation_tests.rs:1
