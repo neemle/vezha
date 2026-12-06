@@ -407,6 +407,8 @@ mod snapshot;
 mod socket_harness;
 #[cfg(test)]
 mod source_corpus;
+#[cfg(test)]
+mod spa_i18n_cache_tests;
 mod startup;
 #[cfg(test)]
 mod startup_qa_tests;

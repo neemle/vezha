@@ -53,8 +53,10 @@ fn the_three_facts_every_way() {
         (Some(false), false, "Ignore", Some(LicenceRequired)),
         (Some(true), true, "Ignore", Some(PlatformPaused)),
         (Some(false), true, "Ignore", Some(LicenceRequired)),
-        // a licence lookup that failed claims nothing about the licence
-        (None, false, "Active", None),
+        // a licence lookup that failed claims no licence is missing (VEZHA-214) but is not drawn as
+        // "ingesting" either (E-UX2, F-11): the page is told that it does not know, unless another
+        // fact already decides
+        (None, false, "Active", Some(LicenceUnknown)),
         (None, true, "Active", Some(PlatformPaused)),
         (None, false, "Ignore", Some(IgnoreMode)),
         // only the text `Ignore` ignores
@@ -63,10 +65,34 @@ fn the_three_facts_every_way() {
     ];
     for (licence, paused, stored, expected) in table {
         assert_eq!(
-            ingest_block(*licence, *paused, stored),
+            ingest_block(Some(true), *licence, *paused, stored),
             *expected,
             "licence {licence:?}, paused {paused}, stored {stored:?}"
         );
+    }
+}
+
+/// VEZHA-208 E-UX2 (F-6): an owner who may not run agents (blocked, deleted, paused: the hello of every
+/// agent of the cluster is refused before any policy is asked) outranks every other fact; an owner that
+/// could not be read claims nothing.
+#[test]
+fn an_owner_who_may_not_run_agents_outranks_every_other_fact() {
+    for licence in [Some(true), Some(false), None] {
+        for paused in [false, true] {
+            for stored in ["Active", "Ignore"] {
+                assert_eq!(
+                    ingest_block(Some(false), licence, paused, stored),
+                    Some(IngestBlock::OwnerBlocked),
+                    "licence {licence:?}, paused {paused}, stored {stored:?}"
+                );
+                // an unreadable owner: the answer is the one of the other three facts
+                assert_eq!(
+                    ingest_block(None, licence, paused, stored),
+                    ingest_block(Some(true), licence, paused, stored),
+                    "licence {licence:?}, paused {paused}, stored {stored:?}"
+                );
+            }
+        }
     }
 }
 
@@ -75,6 +101,8 @@ fn the_wire_spellings_are_pinned() {
     assert_eq!(IngestBlock::LicenceRequired.wire(), "licenceRequired");
     assert_eq!(IngestBlock::PlatformPaused.wire(), "platformPaused");
     assert_eq!(IngestBlock::IgnoreMode.wire(), "ignoreMode");
+    assert_eq!(IngestBlock::OwnerBlocked.wire(), "ownerBlocked");
+    assert_eq!(IngestBlock::LicenceUnknown.wire(), "licenceUnknown");
 }
 
 /// The drift guard: for every combination of the three facts (no geo rule, no address mismatch) the
@@ -88,7 +116,7 @@ fn ingest_block_agrees_with_decide_policy_on_every_combination() {
             for stored in ["Active", "Ignore"] {
                 let decision = decide_policy(&facts(licensed, paused, stored));
                 let held = decide_licence(facts(licensed, paused, stored).licence.as_ref());
-                let block = ingest_block(Some(held.licence.is_some()), paused, stored);
+                let block = ingest_block(Some(true), Some(held.licence.is_some()), paused, stored);
                 let case = format!("licensed {licensed}, paused {paused}, stored {stored}");
                 assert_eq!(
                     decision.ingest_mode == IngestMode::Active,

@@ -312,11 +312,18 @@ pub struct PolicyDecision {
 }
 
 /// Why the agent of a server is told to ignore its telemetry, as the HTTP side can tell it WITHOUT the
-/// request-time facts (the geo rules and the address check need the connection of the agent): the three
-/// reasons that are properties of the server. VEZHA-208 E-UX1: a server that holds no licence is online and
+/// request-time facts (the geo rules and the address check need the connection of the agent): the four
+/// reasons that are properties of the server or of its owner. VEZHA-208 E-UX1: a server that holds no licence is online and
 /// its row says `Active`, yet its agent is told `Ignore` and sends nothing, so the list has to say it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IngestBlock {
+    /// The owner of the cluster is blocked, deleted or paused by the platform (`OwnerState::may_run_agents`
+    /// is false): the hello of the agent is refused before any policy is told, so nothing is ingested whatever
+    /// the licence says (VEZHA-208 E-UX2, F-6: the list drew a green "Ingesting" for such a server).
+    OwnerBlocked,
+    /// The licence lookup FAILED and nothing else blocks the server: whether it ingests is not known (E-UX2,
+    /// F-11: a green "Ingesting" would claim it is).
+    LicenceUnknown,
     /// The server holds no licence that counts (`IgnoreReason::LicenseExpired` on the wire).
     LicenceRequired,
     /// The platform paused the server (`IgnoreReason::PlatformPaused`).
@@ -329,6 +336,8 @@ impl IngestBlock {
     /// The one spelling of the JSON field `ingestBlockedReason` of a server.
     pub fn wire(self) -> &'static str {
         match self {
+            IngestBlock::OwnerBlocked => "ownerBlocked",
+            IngestBlock::LicenceUnknown => "licenceUnknown",
             IngestBlock::LicenceRequired => "licenceRequired",
             IngestBlock::PlatformPaused => "platformPaused",
             IngestBlock::IgnoreMode => "ignoreMode",
@@ -336,16 +345,23 @@ impl IngestBlock {
     }
 }
 
-/// What keeps a server from ingesting, in the order of [`decide_policy`] (no licence, then the pause, then the
-/// row's own Ignore, which only counts when no reason did). `holds_licence` is `Some(true)` when the licence
+/// What keeps a server from ingesting: first the owner's standing (an owner who may not run agents has the hello
+/// of every agent of the cluster refused, before the policy is asked: `owner_may_run_agents` is
+/// `OwnerState::may_run_agents`, `None` when it could not be read: nothing is claimed then), then, in the order of
+/// [`decide_policy`], no licence, the pause, and the row's own Ignore, which only counts when no reason did.
+/// `holds_licence` is `Some(true)` when the licence
 /// lookup found a licence that counts, `Some(false)` when it found none and `None` when the lookup FAILED
-/// (VEZHA-214: that is not "no licence": nothing is claimed about the licence then). `None` is returned for a
-/// server that ingests as far as these three facts say.
+/// (VEZHA-214: that is not "no licence": no licence is claimed then; since E-UX2 the answer is `LicenceUnknown`
+/// unless another fact already decides). `None` is returned for a server that ingests as far as the facts say.
 pub fn ingest_block(
+    owner_may_run_agents: Option<bool>,
     holds_licence: Option<bool>,
     platform_paused: bool,
     stored_ingest_mode: &str,
 ) -> Option<IngestBlock> {
+    if owner_may_run_agents == Some(false) {
+        return Some(IngestBlock::OwnerBlocked);
+    }
     if holds_licence == Some(false) {
         return Some(IngestBlock::LicenceRequired);
     }
@@ -354,6 +370,11 @@ pub fn ingest_block(
     }
     if stored_ingest_mode == "Ignore" {
         return Some(IngestBlock::IgnoreMode);
+    }
+    // E-UX2 (F-11): a licence lookup that failed is not drawn as "ingesting" either: the page is told
+    // that it does not know (it is not "no licence": VEZHA-214)
+    if holds_licence.is_none() {
+        return Some(IngestBlock::LicenceUnknown);
     }
     None
 }

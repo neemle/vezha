@@ -34,11 +34,15 @@ pub(crate) async fn list_servers_by_cluster(
         .await
         .map_err(|err| db_error("failed to list servers", err))?;
 
+    // the owner's standing is the cluster's: read it once for the whole list
+    let owner_runs_agents = owner_may_run_agents_of(
+        crate::owner_standing::read_owner_of_cluster(client, cluster_id).await,
+    );
     let mut servers = Vec::new();
     for row in &rows {
         let server = server_from_row(row);
         let mut resp = server_to_response(&server);
-        apply_licence_state(&mut resp, client, &server).await;
+        apply_licence_state(&mut resp, client, &server, Some(owner_runs_agents)).await;
         servers.push(resp);
     }
     Ok(Json(servers))

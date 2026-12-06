@@ -3,7 +3,9 @@
 //! servers: expired, not started, cancelled, deleted, paused and unknown-level licences, deactivated and
 //! future assignments, two licences, a paused server, the row's own Ignore, blocked / deleted / paused
 //! owners). The dev pinned the domain function against `decide_policy` for the three booleans; this pins the
-//! WHOLE chain (SQL loader, `decide_licence`, `ingest_block`) against the policy the handshake and the 30 s
+//! (E-UX2, F-6: the servers of an owner who may not run agents are no longer an "informational"
+//! divergence: the HTTP side says `ownerBlocked`, and the test pins that against the owner standing the
+//! real resolver read.) WHOLE chain (SQL loader, `decide_licence`, `ingest_block`) against the policy the handshake and the 30 s
 //! refresh really send.
 
 use super::*;
@@ -17,7 +19,7 @@ async fn http_reason(world: &World, server_id: Uuid) -> Option<&'static str> {
         .expect("the server row");
     let server = crate::server_from_row(&row);
     let mut resp = crate::server_to_response(&server);
-    crate::apply_licence_state(&mut resp, &world.db, &server).await;
+    crate::apply_licence_state(&mut resp, &world.db, &server, None).await;
     resp.ingest_blocked_reason
 }
 
@@ -63,7 +65,7 @@ async fn the_http_reason_is_the_one_the_real_policy_tells_for_every_seeded_serve
     // no geo rules, a plain public address, no pin: the three facts are the whole policy here
     let ip: Option<std::net::IpAddr> = Some("198.51.100.7".parse().expect("an address"));
     let mut differ: Vec<String> = Vec::new();
-    let mut owner_out_only: Vec<String> = Vec::new();
+    let mut owner_out = 0usize;
     for row in &rows {
         let id: Uuid = row.get("id");
         let name: String = row.get("name");
@@ -81,22 +83,26 @@ async fn the_http_reason_is_the_one_the_real_policy_tells_for_every_seeded_serve
         } else {
             None
         };
-        if http != policy_reason {
-            if owner != "active" {
-                // the agent of such an owner is refused at the hello, long before a policy is told;
-                // its licence is not read, so the policy says "no licence" where the HTTP side reads
-                // the licence the server holds (VEZHA-163)
-                owner_out_only.push(format!(
-                    "{name} (owner {owner}): HTTP {http:?}, policy {policy_reason:?} [{line}]"
-                ));
-            } else {
+        if owner != "active" {
+            // VEZHA-208 E-UX2 (F-6): the agent of such an owner is refused at the hello, long before a
+            // policy is told (and its licence is not read: the policy says "no licence"): the HTTP side
+            // says so, whatever the policy of the licence would be
+            owner_out += 1;
+            if http != Some("ownerBlocked") {
                 differ.push(format!(
-                    "{name}: HTTP {http:?}, policy {policy_reason:?} [{line}]"
+                    "{name} (owner {owner}): HTTP {http:?}, expected ownerBlocked [{line}]"
                 ));
             }
+        } else if http != policy_reason {
+            differ.push(format!(
+                "{name}: HTTP {http:?}, policy {policy_reason:?} [{line}]"
+            ));
         }
     }
-    println!("owner-out divergences (informational): {owner_out_only:#?}");
+    assert!(
+        owner_out >= 3,
+        "the world seeds three servers of a blocked, a deleted and a paused owner: {owner_out}"
+    );
     assert!(
         differ.is_empty(),
         "servers whose HTTP reason differs from the real policy:\n{}",

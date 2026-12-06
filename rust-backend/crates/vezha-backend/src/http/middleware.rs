@@ -221,6 +221,7 @@ pub(crate) fn refuse_role(
 pub(crate) async fn spa_fallback(
     State(state): State<Arc<AppState>>,
     method: axum::http::Method,
+    headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> Response {
     let path = uri.path();
@@ -240,13 +241,13 @@ pub(crate) async fn spa_fallback(
     }
 
     if let Some(file_path) = resolve_static_file(&state.web_root, path) {
-        if let Some(response) = try_serve_file(&file_path).await {
+        if let Some(response) = try_serve_file(&file_path, &headers).await {
             return response;
         }
     }
 
     let index_path = state.web_root.join("index.html");
-    try_serve_file(&index_path)
+    try_serve_file(&index_path, &headers)
         .await
         .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
@@ -306,12 +307,29 @@ pub(crate) fn normalize_request_path(request_path: &str) -> Option<PathBuf> {
     Some(normalized)
 }
 
-pub(crate) async fn try_serve_file(path: &Path) -> Option<Response> {
+pub(crate) async fn try_serve_file(path: &Path, request_headers: &HeaderMap) -> Option<Response> {
     let bytes = tokio::fs::read(path).await.ok()?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let is_html = mime.essence_str() == "text/html";
 
+    // VEZHA-208 E-UX2 (F-5): the translation files are not content-hashed, so they must be asked
+    // about on every load, and a validator makes that ask cheap: the strong ETag of the bytes, and a
+    // 304 for a browser that already holds them (the 24 h of the class below left a browser with the
+    // old file showing the raw keys of every new page, for up to a day after an upgrade).
+    let etag = is_i18n_resource(path).then(|| content_etag(&bytes));
+    if let Some(etag) = &etag {
+        if if_none_match_matches(request_headers, etag) {
+            let mut response = StatusCode::NOT_MODIFIED.into_response();
+            stamp_i18n_validators(&mut response, etag);
+            apply_security_headers(&mut response, false);
+            return Some(response);
+        }
+    }
+
     let mut response = bytes.into_response();
+    if let Some(etag) = &etag {
+        stamp_i18n_validators(&mut response, etag);
+    }
     if let Ok(content_type) = HeaderValue::from_str(mime.as_ref()) {
         response
             .headers_mut()
@@ -340,6 +358,8 @@ pub(crate) async fn try_serve_file(path: &Path) -> Option<Response> {
     //     deploy reaches users immediately.
     let cache_value = if is_html {
         "no-cache, must-revalidate"
+    } else if etag.is_some() {
+        I18N_CACHE_CONTROL
     } else if is_hashed_asset(path) {
         "public, max-age=31536000, immutable"
     } else {
@@ -357,6 +377,51 @@ pub(crate) async fn try_serve_file(path: &Path) -> Option<Response> {
     apply_security_headers(&mut response, is_html);
 
     Some(response)
+}
+
+/// `no-cache` is "store it, but ask before using it": with the ETag every load is one cheap question.
+const I18N_CACHE_CONTROL: &str = "no-cache";
+
+/// A translation file of the SPA: `assets/i18n/<language>.json` (the loader fetches them by name).
+pub(crate) fn is_i18n_resource(path: &Path) -> bool {
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    is_json
+        && path
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .is_some_and(|dir| dir == "i18n")
+}
+
+/// The strong ETag of some bytes: the quoted SHA-256 prefix (128 bits).
+pub(crate) fn content_etag(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hex = format!("{:x}", Sha256::digest(bytes));
+    format!("\"{}\"", &hex[..32])
+}
+
+/// Does the request's `If-None-Match` name this ETag (a list, `*`, and the weak spelling of a strong tag
+/// all count: RFC 9110 section 13.1.2 compares weakly for this header)?
+pub(crate) fn if_none_match_matches(request_headers: &HeaderMap, etag: &str) -> bool {
+    request_headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || candidate.trim_start_matches("W/") == etag)
+}
+
+fn stamp_i18n_validators(response: &mut Response, etag: &str) {
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        response.headers_mut().insert(header::ETAG, v);
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(I18N_CACHE_CONTROL),
+    );
 }
 
 /// True if the file's basename matches Angular's hashed-output

@@ -477,7 +477,7 @@
           "alias": {"type": "string", "nullable": true},
           "createdAt": {"type": "string", "format": "date-time"},
           "effectiveLicenseLevel": {"type": "string", "nullable": true, "enum": ["360", "720", "Total"]},
-          "ingestBlockedReason": {"type": "string", "enum": ["licenceRequired", "platformPaused", "ignoreMode"], "description": "Why the agent of this server is told to ignore its telemetry although the server is online. Absent while the server ingests and when the licence lookup failed. Geo rules and the address check are decided per connection and are not reflected."}
+          "ingestBlockedReason": {"type": "string", "enum": ["ownerBlocked", "licenceRequired", "licenceUnknown", "platformPaused", "ignoreMode"], "description": "Why the agent of this server is told to ignore its telemetry (or is refused, for ownerBlocked: the cluster's owner is blocked, deleted or paused) although the server is online; licenceUnknown: the licence lookup failed and nothing else blocks the server, so it is not known whether it ingests. Absent while the server ingests. Geo rules and the address check are decided per connection and are not reflected."}
         }
       },
       "UpdateServerRequest": {

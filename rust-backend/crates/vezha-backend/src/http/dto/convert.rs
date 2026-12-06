@@ -275,7 +275,7 @@ pub(crate) async fn server_response_db(
     server: &Server,
 ) -> ServerResponse {
     let mut resp = server_to_response(server);
-    apply_licence_state(&mut resp, client, server).await;
+    apply_licence_state(&mut resp, client, server, None).await;
     resp
 }
 
@@ -283,20 +283,41 @@ pub(crate) async fn server_response_db(
 /// E-UX1, `ingestBlockedReason` (why the agent of the server is told to ignore its telemetry, so the
 /// list can say "licence required - not ingesting" instead of a green "Active" next to an agent that
 /// sends nothing). One lookup serves both; a lookup that FAILED leaves the level absent, as before,
-/// and claims nothing about the licence (`ingest_block` is told `None`).
+/// and claims no missing licence (`ingest_block` is told `None`; since E-UX2 it then answers
+/// `licenceUnknown` when no other fact decides, so the page does not draw "ingesting").
+///
+/// E-UX2 (F-6): the owner's standing comes first. `known_owner` is `Some(read)` when the caller already
+/// read it (the server list reads it once for the whole cluster) and `None` when this call reads it.
 pub(crate) async fn apply_licence_state(
     resp: &mut ServerResponse,
     client: &tokio_postgres::Client,
     server: &Server,
+    known_owner: Option<Option<bool>>,
 ) {
+    let owner_may_run_agents = match known_owner {
+        Some(read) => read,
+        None => owner_may_run_agents_of(
+            crate::owner_standing::read_owner_of_cluster(client, server.cluster_id).await,
+        ),
+    };
     let lookup = try_effective_license_level(client, server.id).await.ok();
     resp.ingest_blocked_reason = vezha_domain::policy::ingest_block(
+        owner_may_run_agents,
         lookup.as_ref().map(|level| level.is_some()),
         server.platform_paused,
         &server.ingest_mode,
     )
     .map(|block| block.wire());
     resp.effective_license_level = lookup.flatten();
+}
+
+/// The owner's standing as the agent side judges it (`OwnerState::may_run_agents`: the hello of a blocked,
+/// deleted or paused owner's agent is refused), from a read of the owner of a cluster. `None` when the read
+/// failed or found no cluster (a failed read claims nothing: VEZHA-214's rule, E-UX2 F-6).
+pub(crate) fn owner_may_run_agents_of<E>(
+    read: Result<Option<vezha_domain::access::OwnerStanding>, E>,
+) -> Option<bool> {
+    read.ok().flatten().map(|s| s.state.may_run_agents())
 }
 
 /// Populate the web-discovery capability flags on a server response from

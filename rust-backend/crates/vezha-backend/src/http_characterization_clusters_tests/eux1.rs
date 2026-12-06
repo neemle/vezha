@@ -154,6 +154,61 @@ async fn a_server_that_is_online_but_not_ingesting_says_why() {
     assert_reason(&built, "server_id", web, None, "licensed again").await;
 }
 
+/// VEZHA-208 E-UX2 (F-6 of the E-UX1 QA): the agent of a server whose cluster owner is blocked, deleted
+/// or paused by the platform is refused at the hello, so the page must not draw a green "Ingesting"
+/// for it whatever the licence says. Through the real router: the single GET and the list agree, the
+/// reason outranks the licence (a licensed server and an unlicensed one both say `ownerBlocked`), and it
+/// is gone again when the owner is restored.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_server_of_a_blocked_deleted_or_paused_owner_says_owner_blocked_in_get_and_list() {
+    assert_clean_environment();
+    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    let web = "/api/clusters/{cluster_id}/servers/{server_id}";
+    for (what, out, back) in [
+        (
+            "blocked",
+            "UPDATE app_users SET blocked_at = now() WHERE id = '{owner_user_id}'",
+            "UPDATE app_users SET blocked_at = NULL WHERE id = '{owner_user_id}'",
+        ),
+        (
+            "platform-paused",
+            "UPDATE app_users SET platform_paused = true WHERE id = '{owner_user_id}'",
+            "UPDATE app_users SET platform_paused = false WHERE id = '{owner_user_id}'",
+        ),
+        (
+            "deleted",
+            "UPDATE app_users SET deleted_at = now() WHERE id = '{owner_user_id}'",
+            "UPDATE app_users SET deleted_at = NULL WHERE id = '{owner_user_id}'",
+        ),
+    ] {
+        exec_sql(&built, out).await;
+        // a platform admin reads every cluster (a deleted owner's cluster is hidden from members)
+        for (server, path) in [("server_id", web), ("db_server_id", DB_SERVER)] {
+            assert_eq!(
+                reason_of_get(&built, Who::Admin, path).await.as_deref(),
+                Some("ownerBlocked"),
+                "{what} owner: GET of {server} (licensed and unlicensed alike)"
+            );
+            assert_eq!(
+                reason_in_list(&built, Who::Admin, server).await.as_deref(),
+                Some("ownerBlocked"),
+                "{what} owner: the list for {server}"
+            );
+        }
+        exec_sql(&built, back).await;
+        assert_reason(&built, "server_id", web, None, "owner restored").await;
+        assert_reason(
+            &built,
+            "db_server_id",
+            DB_SERVER,
+            Some("licenceRequired"),
+            "owner restored, no licence",
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_answer_of_a_write_carries_the_reason_like_the_read() {

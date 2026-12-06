@@ -18,9 +18,11 @@ pub(crate) struct ServerResponse {
     pub(crate) created_at: String,
     pub(crate) effective_license_level: Option<String>,
     /// VEZHA-208 E-UX1: why the agent of this server is told to ignore its telemetry although the server
-    /// is online: `licenceRequired` (no licence that counts), `platformPaused` or `ignoreMode` (the row's
-    /// own setting). Absent while the server ingests, and when the licence lookup failed. The geo rules
-    /// and the address check are decided per connection and are not reflected here.
+    /// is online: `ownerBlocked` (the cluster's owner is blocked, deleted or paused, so the agent is refused at
+    /// its hello: E-UX2), `licenceRequired` (no licence that counts), `platformPaused` or `ignoreMode` (the
+    /// row's own setting), or `licenceUnknown` (the licence lookup failed and nothing else blocks it: not
+    /// known). Absent while the server ingests. The geo rules and the address check are decided per
+    /// connection and are not reflected here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ingest_blocked_reason: Option<&'static str>,
     pub(crate) agent_version: Option<String>,
