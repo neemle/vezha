@@ -512,9 +512,10 @@ fn characterise_memory_over_many_capture_loops() {
         if i % 25 == 0 {
             let (ws, commit) = memory_kib();
             println!(
-                "QAEV3 memory loop {i}: working set {} MiB, private commit {} MiB",
+                "QAEV3 memory loop {i}: working set {} MiB, private commit {} MiB, handles {}",
                 ws >> 10,
-                commit >> 10
+                commit >> 10,
+                handles()
             );
             samples.push(commit);
         }
@@ -542,9 +543,10 @@ fn commit_slope(label: &str, n: usize, one: impl Fn()) -> i64 {
         if i % 25 == 0 {
             let (ws, commit) = memory_kib();
             println!(
-                "QAEV3 {label} loop {i}: working set {} MiB, private commit {} MiB",
+                "QAEV3 {label} loop {i}: working set {} MiB, private commit {} MiB, handles {}",
                 ws >> 10,
-                commit >> 10
+                commit >> 10,
+                handles()
             );
             samples.push(commit);
         }

@@ -188,10 +188,10 @@ fn worker_main(shared: &PoolShared, first: CaptureJob) {
     loop {
         let publish = job();
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.idle += 1; // idle BEFORE the result is published (see `spawn`)
-        drop(state);
+        // idle and published in one step under the lock: a `spawn` that has seen the result takes
+        // the lock after this, and finds this thread idle (see `spawn`)
+        state.idle += 1;
         publish();
-        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(next) = state.queue.pop_front() {
                 job = next;
@@ -814,11 +814,28 @@ mod capture_thread_tests {
     use std::sync::Arc;
     use std::thread::ThreadId;
 
+    /// The result of a loop. The bound only turns a loop that never ends (a pool that lost its
+    /// thread) into a failure instead of a hang; it is not a time anything is measured against.
+    fn wait_for<R>(mut done: tokio::sync::oneshot::Receiver<R>) -> R {
+        for _ in 0..30_000 {
+            match done.try_recv() {
+                Ok(result) => return result,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    panic!("the capture thread ended without a result")
+                }
+            }
+        }
+        panic!("the loop never ended");
+    }
+
     fn run_to_the_end<R: Send + 'static>(
         pool: &CaptureThreads,
         f: impl FnOnce() -> R + Send + 'static,
     ) -> std::thread::Result<R> {
-        pool.spawn(f).unwrap().blocking_recv().unwrap()
+        wait_for(pool.spawn(f).unwrap())
     }
 
     /// The point of the fix: a loop started after another one ended does not start a thread. The
@@ -858,10 +875,13 @@ mod capture_thread_tests {
                 std::thread::current().id()
             })
             .unwrap();
-        started_rx.recv().unwrap(); // the first loop is running and holds its thread
+        // the first loop is running and holds its thread (the bound only guards against a hang)
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the first loop never started");
         let second = run_to_the_end(&pool, || std::thread::current().id()).unwrap();
         release_tx.send(()).unwrap();
-        let first = long.blocking_recv().unwrap().unwrap();
+        let first = wait_for(long).unwrap();
         assert_ne!(first, second, "a loop queued behind a running loop");
         assert_eq!(pool.spawned(), 2);
         for _ in 0..20 {
@@ -934,8 +954,13 @@ mod capture_thread_tests {
         let pool = CaptureThreads::new();
         let (tx, _rx) = mpsc::channel(4);
         for _ in 0..25 {
-            let outcome =
-                capture_loop_on(&pool, "s", tx.clone(), 50, 10, CancellationToken::new()).await;
+            // (the bound only turns a loop that never ends into a failure instead of a hang)
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                capture_loop_on(&pool, "s", tx.clone(), 50, 10, CancellationToken::new()),
+            )
+            .await
+            .expect("the capture loop never ended");
             let err = outcome.expect_err("headless Linux has no screen");
             assert!(err.to_string().contains("not supported"), "{err}");
         }
