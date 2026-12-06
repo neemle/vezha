@@ -32,8 +32,8 @@ pub use access::PgClusterAccess;
 pub use channels::PgChannels;
 pub use clusters::PgClusterDirectory;
 pub use config::{
-    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, SocketGuard, normalize_connection_string,
-    refuse_tls_requirement_in, resolve_max_size,
+    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, SocketGuard, names_connection_parameter,
+    normalize_connection_string, refuse_tls_requirement_in, resolve_max_size,
 };
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
