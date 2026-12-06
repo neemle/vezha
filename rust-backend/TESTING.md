@@ -55976,3 +55976,133 @@ A build of a COPY of the tree in the container (`/w`, never committed; `scratchp
 **NOT verified:** a production binary against a production database and the hosted CI (owner rule); the real-network tests on any kernel but the Docker VM's (WSL2 6.18, `tcp_retries2` 15); IPv6; the plants `guard_off` and `dial_no_guard` on the FINAL tree (they ran before the `dial_url` split; the tests they were killed by read `dial_url` now and passed on the final tree); the unguarded in-tree pool's statements-pending-after-30-s (the in-tree control is the plant `guard_off`, which stops at its keepalive-timer assertion in the first test and at the 80 s bound in the second; the adapter's control measures the 30 s); the control of the three `pg2a_wire_status` tests without the line (the QA's 6 of 6 is the record); `qa_a_seeded_storm_...` flake cause; a hole during the connect itself (the connect bound's case, not the guard's); `scripts/ci/netfault-tests.sh` as a script.
 
 **Leftovers on the host** (the hook forbids recursive deletion, `docker volume rm` and `git branch -D`; I did not work around it): branches `run8-pg2c5-trial` (the merge commit; also left by a failed `git worktree add`) and the hidden refs `refs/pg2c5/dry`, `dry2`, `dry3`, `dry4` (earlier dry runs of the same plumbing); in the volume `vezha165-target` the directory `/target/pg2c5` (logs and plant logs; the target directories `tgt`, `clp`, `arch` are emptied with `cargo clean --target-dir` at the end and checked); the image `pg2c5-w:1`; the scratchpad `scratchpad\pg2c5\` (scripts, `trial.sh`, `switchboard.py`, the section drafts). Containers `pg2c5-w` and `pg2c5-pg` and the network `pg2c5-net` (all mine) are removed at the end. Slips: three heredocs of mine were refused by the hook (text only, nothing ran); `docker cp` and `git` need Windows-style paths from Git Bash (found at the first try); the first trial merge missed two conflicts that appeared only after my own commits added lines next to main's (a build of the merged tree found the marker), `trial.sh` now refuses to run when the set of conflicted paths is not the one it handles.
+
+## VEZHA-35 PG2c-5 QA
+
+Independent QA of `run8-pg2c5` (f861c854, 8 commits on 7de7fb61) and of the trial merge `run8-pg2c5-trial` (e99acb45, first parent local main 01c60140). Branch `run8-pg2c5-qa` (one commit on f861c854: tests and the plain floor only, no line of `src/` changed). Nothing pushed, nothing triggered on GitHub. Own containers `qapg2c5-w` (image `qapg2c5-w:1` = `vezha165-live:1` + `iptables` + `iproute2`; `--cpus 4 --memory 12g --cap-add NET_ADMIN`, kernel WSL2 6.18.58, `tcp_retries2` 15) and `qapg2c5-pg` (`scripts/ci/start-postgres.sh`, 18.6, `max_connections=200`) on `qapg2c5-net` (IPv4) and `qapg2c5-net6` (IPv4 + `fd00:c5::/64`); the host was a shared VM at load 25 to 95 the whole time. Every number below was printed by the command named next to it.
+
+**VERDICT: APPROVE WITH NOTES.** No HIGH finding. The guard does what the dev says in the scenario the dev measured (re-measured, section 2), all six plants are killed by named tests on the FINAL tree, the trial merge is green (plain 4787, db 2262, 0 failed). Two findings need a fix before this is relied on in production (F-1, F-2), two are corrections of the record (F-3, F-5).
+
+### 1. Findings
+
+| # | severity | finding | evidence | suggested fix |
+|---|---|---|---|---|
+| F-1 | **MEDIUM** (a regression for a string that works today) | A connection string whose query is empty or ends in `&` (`postgres://u:p@h/db?`, `...?sslmode=disable&`) is REFUSED by the driver once the guard is added: `PgConfig::dial_url` appends `?&tcp_user_timeout=10&...` or `&&tcp_user_timeout=...`, and the driver rejects an empty parameter ("invalid connection string"). The operator's own string connects. All four repositories' pools would fail to dial (a templated `...?${params}` with no params is the realistic way to get here). The in-tree pool is not affected (it sets typed fields). | Repro below (red on f861c854), `qa_pg2c5_dial_url` (green: the shapes that keep working). `...db?` says `error connecting to server` alone and `invalid connection string` when dialled with the guard. | In `with_socket_guard`: no separator when the string already ends in `?` or `&`. |
+| F-2 | **MEDIUM** (owner decision; the record says the opposite of the measurement) | "A hole shorter than 10 s changes nothing (the retransmissions get through)" (section 1 of the dev's record, `config.rs` doc) is false. Measured on the real kernel, both address families: data in flight survives holes of 2, 4 and 6 s but a hole of 8 or 9 s (healed before the 10 s mark) ends the statement at 10.3 to 10.4 s (no retransmission falls between 6.2 s and the user timeout). A RUNNING statement (nothing in flight) is ended by a hole of ONE second that swallows a single keepalive probe: the connection is closed 15.1 to 15.3 s into the statement although the network was back after 1 s. Reason (kernel `tcp_keepalive_timer`): with `TCP_USER_TIMEOUT` set the `keepalives_retries` count is ignored; the connection is closed at the first timer, after the first probe, at which more than `tcp_user_timeout` has passed since the last packet received and a probe is outstanding; `tcp_user_timeout` (10 s) is not above `keepalives_idle` (10 s), so that is the timer after probe 1. So the `3 x 5 s = 25 s` of the comments and of the owner decision list is inert (the dev's own measurement, 15.3 s, shows it); ONE lost probe or answer ends a statement that runs more than 10 s in silence (the repositories' statements are bounded at 15 s: a window of 5 s; the in-tree pool's statements are not bounded). Idle pool connections hit by it are replaced without an error (measured). | `qa_real_netfault_*` (section 2), table there. | Owner: either accept and correct the text, or pick numbers so that `idle + k x interval >= tcp_user_timeout` for the number of lost probes to tolerate (for example idle 5 s, interval 3 s: probes at 5, 8 and 11 s, closed at the 11 s timer only if both of the first two went unanswered). NOT measured with such numbers. |
+| F-3 | LOW | Comments of `config.rs`, the TESTING.md table and the owner list describe the keepalive as "10 s then 3 probes 5 s apart, at most 25 s". The kernel ends it at about 15 s (see F-2). | 15.1 to 15.3 s in the dev's runs and in mine. | text. |
+| F-4 | LOW | The operator-key rule. In-tree (`apply_socket_guard`): a substring test of the lower-cased whole string, so the TEXT of a key inside any value (an application name, a password) makes it skip that setting: `?application_name=tcp_user_timeout=5` leaves `tcp_user_timeout` unset (the kernel's 15 minutes) while the adapter's rule (position-aware) keeps the guard; the two rules diverge. A URL-encoded key (`keepalives%5Fidle=60`) is decoded by the driver but not recognised: the operator's value is parsed first, the guard's is set after it and wins (stricter, the override is ignored). The `.NET` form is rebuilt by the normaliser from host, port, database, user and password only: no override is possible there (the guard always applies); a password that contains `keepalives_idle=` loses that one setting in both rules. An upper-case key is refused by the driver, before and after the guard (control in the test). Nothing is ever set to a weaker value by a spelling alone; the guard is off only for an operator's own `0`. | `qa_pg2c5_tests::qa_*` (8 tests, characterisation with the direction pinned). | In-tree: ask the parsed `tokio_postgres::Config` whether the key was set instead of searching the text. |
+| F-5 | LOW (record) | The plain tier CAN see a pool that reuses a stalled connection; the dev's premise (section 4: "no plain test can") is a limit of the fake of `common/fault.rs`, which swallows the driver's setup statements, not of the tier. A fake that answers the setup and then goes silent (`qa_pg2c5_reuse.rs`, 3 tests) kills `no_condemn`, `fast` and `reuse` in the plain tier while the 59 existing plain tests of the stall family (adapter lib 56, `pg2c3_tick_stall` 2, `pg2c5_silent_connect` 1) stay green under every one of the plants (section 3). The comments and assertion messages of `pg2c3_tick_stall` and of `many_sessions_on_one_stalled_connection_...` ("the stalled connection was closed, not handed out again") are untrue as written: against the silent fake nothing is ever handed out; what is counted is connect ATTEMPTS. | section 3. | text of the messages. |
+| F-6 | LOW | T-5: `RECOVERS_WITHIN` (32 s) in `pg2c4_bulkhead` is an elapsed-time assertion inside a loop. It works as a hang guard and the message says so; keep it as the outer guard only. | read. | none required. |
+| F-7 | LOW | C-1: the scan only examines a line that contains the exact text `.map_err(channel_error)`: a closure spelling (`.map_err(\|e\| channel_error(e))`) and a path spelling (`.map_err(super::notification_channels::channel_error)`) are never looked at, so a new read route written that way merges silently as the fixed 500. | `qa_pg2c5_tests::qa_the_token_scan_sees_the_spellings_the_call_scan_cannot` (a scan of the TOKEN, green on the tree, red on both spellings). | keep the token scan. |
+| F-8 | INFO | `s7d1::a_list_of_fifty_channels_costs_what_a_list_of_two_costs` is NOT a regression of the chain and not a failure of the property: it is an unsound estimator (section 4). | section 4. | re-base the measurement (paced). |
+| F-9 | INFO (integrator) | The db floor of the trial commit (`2246`) lags: measured on the merged tree **2262** (main's 2236 + 26), so the gate with `FLOOR_SLACK=0` fails on e99acb45 as it stands. Plain 4787 is exact. | section 5. | set `db 2262` in the merge commit. |
+| F-10 | INFO | Two existing plain tests are environment-sensitive and not caused by this branch: `vezha-adapter-notify-http` `qa_the_real_system_resolver_refuses_names_that_point_home` times out (`localhost4: Timeout`) when the container has Docker's DNS (green with the container disconnected from every network: the gate text does not say it must be); `pg_pool_qa_tests::qa_the_storm_with_condemned_connections_still_ends_with_exactly_the_pools_size` failed 1 of 30 SOLO runs at its plan-coverage assertion (`[10, 205, ...]`), the signature of the dev's own `qa_a_seeded_storm_...` flake; not run on the base tree, so "pre-existing" is by signature, not measured. | logs. | none here. |
+
+**F-1 repro** (not committed: it is red on the tree under review; `rust-backend/crates/vezha-adapter-postgres/tests/`, needs only the adapter crate):
+
+```rust
+mod common;
+use diesel_async::{AsyncConnection, AsyncPgConnection};
+use vezha_adapter_postgres::{PgConfig, SocketGuard};
+
+async fn says(url: String) -> String {
+    match AsyncPgConnection::establish(&url).await {
+        Ok(_) => "connected".into(),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn qa_f1_repro_a_query_that_is_empty_or_ends_in_an_ampersand() {
+    for raw in ["postgres://u:p@127.0.0.1:1/db?", "postgres://u:p@127.0.0.1:1/db?sslmode=disable&"] {
+        let control = says(raw.to_string()).await; // "error connecting to server"
+        let dial = PgConfig::new(raw, 1).unwrap().with_socket_guard(SocketGuard::production()).dial_url().unwrap();
+        let guarded = says(dial).await; // "invalid connection string"
+        assert_eq!(control.contains("invalid connection string"), guarded.contains("invalid connection string"), "{raw}");
+    }
+}
+```
+
+### 2. F-A re-measured on a real kernel black hole
+
+`scripts/ci/netfault-tests.sh` RUN AS A SCRIPT (attack point 1: the dev ran its two cargo parts by hand), against `qapg2c5-pg` by its IPv4 address: **exit 0**, `OK: adapter: 4 real-network tests passed (all 4 listed)`, `OK: backend: 2 real-network tests passed (all 2 listed)`, no `vezha-netfault` rule left behind. Numbers, with the guard: statements sent right after use end at **10.365 s** (adapter) and **10.388 s** (in-tree); under a running statement at **15.28 s** (hole open 14.25 s) and **15.14 s**; the first request after the heal in **67, 51, 31, 41 ms**; the control without the guard is still pending at 30 s; `ss -o` keepalive timers 9.8 s with the guard, 7140 s without. They match the dev's (10.2 to 10.4 s, 15.1 to 15.4 s, 25 to 57 ms).
+
+My own real-network tests (`tests/qa_real_netfault.rs`, 7 tests, `#[ignore]`d, `real_netfault` in the names so the db tier skips them, `VEZHA_TEST_NETFAULT=1`; the address family is the one of `VEZHA_TEST_DATABASE_URL`; `iptables` or `ip6tables`), run on IPv4 (`172.25.0.2`) and on IPv6 (`[fd00:c5::2]`): 7 of 7 passed on IPv4 in the final run; on IPv6 the same tests behaved identically (the same outcomes within 0.1 s; the one test that failed in that first IPv6 run, the 4 s running-statement hole, was my own wrong expectation, corrected afterwards and re-run on IPv4 only). Measurements (both families the same):
+
+| scenario | result |
+|---|---|
+| in flight, hole 2 s | statement answered, 3.1 s |
+| in flight, hole 4 s / 6 s | answered, 6.4 to 6.7 s (the 6.2 s retransmission) |
+| in flight, hole 8 s / 9 s | **ended with an error at 10.3 to 10.4 s though the network was back** |
+| running statement, hole 1 s over the first probe | **ended with an error at 15.2 s** |
+| running statement, hole 4 s | ended at 15.2 s (my prediction that it survives was wrong; it is the single-probe rule of F-2) |
+| running statement, hole 7 s | ended at 15.1 to 15.3 s |
+| idle pool connection, hole 7 s over two probes | closed by the kernel; the next request is answered on a new backend (pid changed), no error |
+| the statement the guard ended, at the port | adapter `Unavailable(Closed)`, port `ConnectionLost` after 10.4 s (a read: the retryable 503, a write: the fixed 500) |
+| keepalive timers, IPv6 | 9.88 and 9.93 s (IPv4: 9.91 and 9.95 s) |
+
+The dev's real-network helper picks an IPv4 address (`find(is_ipv4)`): the dev's own six tests do not run over IPv6; mine do.
+
+### 3. The plants, on the FINAL tree (after the `dial_url` split), and the two held rows
+
+Built once with `QA_PLANT` switches in a throw-away copy (never committed; restored from files kept aside and compared with git by `md5sum`). Plain: adapter `config::` 15 tests, backend `pg2c5` filter 13 tests (the dev's 5 and my 8); real network: `real_netfault` (adapter, 4) and the in-tree `real_netfault` (2).
+
+| plant | killed by (named) |
+|---|---|
+| `guard_off` | plain: `pg2c5_tests::an_operators_own_keepalive_and_user_timeout_are_not_overridden`, `pg2c5_tests::the_in_tree_pool_dials_with_the_same_guard_as_the_adapters_pools` (plus six of my characterisation tests); real network: both in-tree tests (timers 7140 s; the statement does not end) |
+| `dial_no_guard` | plain: adapter `config::tests::a_key_the_operator_sets_is_left_alone`, `config::tests::the_socket_guard_goes_into_the_url_and_the_key_value_string`; backend `pg2c5_tests::the_in_tree_pool_dials_with_the_same_guard_as_the_adapters_pools`, `pg2c5_tests::every_pool_of_the_repositories_dials_with_the_kernel_level_guard`; real network: 3 of the adapter's 4 (the 4th is the control) |
+| `no_pool_guard` | plain: `pg2c5_tests::every_pool_of_the_repositories_dials_with_the_kernel_level_guard`, `pg2c5_tests::the_in_tree_pool_dials_with_the_same_guard_as_the_adapters_pools` |
+| `no_condemn` | **plain (mine)**: `qa_pg2c5_reuse::qa_a_call_dropped_under_an_unanswered_statement_leaves_no_connection_and_the_next_call_dials_a_new_one`; the 59 existing plain tests of the family stay green |
+| `fast` | **plain (mine)**: `qa_pg2c5_reuse::qa_a_connection_that_went_silent_while_idle_is_not_handed_out_again`; existing: green |
+| `reuse` (both) | **plain (mine)**: both of the above; existing: green |
+
+Control (no plant): all green in every set.
+
+**The two rows the dev left held (rulebook 701.1):**
+
+* `the_watchdog_gives_up_on_a_tick_nobody_answers_and_asks_again_at_the_next`: **APPROVE.** The restored assertion (`accepted >= base + 2`) is stronger than the held one. It is a statement about connect attempts, not about reuse (F-5).
+* `many_sessions_on_one_stalled_connection_cost_one_reconnect_and_one_warning_per_round`: **APPROVE WITH NOTES.** `accepted > first_round` is the strongest assertion that is true against the silent fake; the old `24` and `48` cannot hold (the adapter's connect gate lets one attempt through at a time). Notes: (a) the assertion message "the stalled connections were closed, not handed out again" is untrue for this fake (F-5), correct the text; (b) the warning counts `24 -> 1` and `48 -> 1` are a change of the property (one warning per outage, the in-tree window of PG2c-4), outside this hold, recorded here; (c) the property the old numbers protected is now guarded in the PLAIN tier by `qa_pg2c5_reuse` (killing `no_condemn`, `fast`, `reuse`) and in the db tier by the dev's real-server tests: the hold can be lifted with both on record.
+
+### 4. Retry-After, C-1, P-1, T-5, and the `s7d1` test
+
+* **Retry-After**: APPROVE the decision (5 s for the account's 503 and the busy classes, 1 s for a unit to run again and a cut read). The relation that makes 5 s true (never earlier than a hold-off: 3 s for the pools of the repositories, 1 s for the account pool) is pinned by `retry_after_is_five_seconds_...`, which is in the plain gate; the dev's plants `retry_lock_1` and `retry_account_1` were not re-run. The cost of the longer account hint is at most 4 s of a client's wait.
+* **C-1**: F-7. The dev's scan is green on the tree and red on the unfixed shapes by name; my token scan covers the two spellings it cannot see.
+* **P-1** (`silence_is_a_black_hole = bound <= remaining`): read, correct; its test is in the plain gate. A caller whose deadline is always shorter than the bound (not the case for the in-tree pool's callers today) would close one connection per request instead of sweeping: noted, not a defect.
+* **T-5**: F-6.
+* **`s7d1::a_list_of_fifty_channels_costs_what_a_list_of_two_costs` on the trial merge: NOT a regression, a test to re-base.** On the merged tree (e99acb45) it PASSED 2 of 2 in my runs (`--ignored --test-threads 1`, 22 s and 12 s); on local main (01c60140) 3 of 3. The dev's failure (`3` vs `6`) is reproducible as a measurement artefact: the test counts `xact_commit + xact_rollback` of the database around a request, the minimum of 3 samples, with no pause, and `pg_stat_database` is fed by each backend at most once a second. A probe appended to the test file in a throw-away copy (never committed; 8 requests per row, `transactions()` before and after) measured:
+
+  | tree | 2 channels, no pause | 2 channels, 1.5 s pauses | 50 channels, no pause | 50 channels, 1.5 s pauses |
+  |---|---|---|---|---|
+  | merged e99acb45 | 18, 6, 3, 50, 9, 31, 9, 9 | 31, 21, then 17 x 6 | 20, 3, 3, 3, 61, 3, 3, 45 | 17, then 17 x 7 |
+  | local main 01c60140 | 4, 3, 3, 38, 35, 3, 3, 35 | 35, 17, 19, then 17 x 5 | 30, 3, 3, 3, 3, 73, 3, 3 | 45, then 17 x 7 |
+
+  The steady cost of the list request is **17 transactions on both trees, for 2 channels and for 50**: the property the test guards (one read for all channels) holds and the chain adds no transaction per request. A minimum of the first three unpaced samples can land on 6 (the merged tree's first row: `18, 6, 3`) and the test then fails whichever tree it runs on. Re-base: pause before and after each request (at least 1.2 s) and compare the steady value, or take the minimum of more samples. `pg2c4_channel_cut::a_session_killed_under_a_read_of_the_channel_store_is_the_retryable_503` passed on the merged tree (9 s, all 7 cases, main's new route included).
+
+### 5. Gates and floors (each MEASURED, none summed)
+
+| gate | result |
+|---|---|
+| plain tier on `run8-pg2c5` (f861c854), `FLOOR_SLACK=0`, container with no network | **4293 passed, 0 failed**, 2369 ignored, 894 s; floor 4293 holds; snapshots unchanged. (With the container on a Docker network: 1 failure, F-10, the `notify-http` resolver test.) |
+| plain tier on the QA tree | **4305 passed, 0 failed**, 2376 ignored, 1247 s = 4293 + my 12 plain tests (3 `qa_pg2c5_reuse`, 1 `qa_pg2c5_dial_url`, 8 `qa_pg2c5_tests`); floor set to **4305** in the same commit (`FLOOR_SLACK=25` for the measurement). The db floor stays 2175: my 7 real-network tests are `#[ignore]`d with `real_netfault` in the name (skipped by the tier). A first full run of the QA tree failed 2 tests: my own test with a wrong expectation (fixed) and the F-10 storm flake; the passing run is the one counted. |
+| `cargo fmt --all --check` | exit 0 |
+| clippy (`clippy-gate.sh backend`, QA tree) | **104 in 30** = baseline, nothing new (1738 s): my tests add no finding |
+| architecture ratchet (`arch-gate.sh`, QA tree) | **1024 in 186** = baseline, nothing new, no slack |
+| the guards and their self-tests (the dev's list of 31 scripts: `check-adapter-postgres-deps`, `-application-`, `-domain-`, `-adapter-crypto-`, `-keycloak-`, `-nats-`, `-notify-http-`, `-redis-`, `-smtp-deps`, `check-agent-ports`, `check-toolchain-pin`, `check-rust-version`, `check-waiver-scope`, `check-ci-guards`, the matching `test-*` scripts, `test-backend-tests`, `test-baseline-guard`, `test-ci-guard-calls`, `test-ci-paths`) on the QA tree | all 31 exit 0 (3 self-tests, `test-application-deps`, `test-agent-ports` and `test-toolchain-pin`, were cut off by my own 600 s bound while clippy loaded the host and passed on a rerun with a 2400 s bound) |
+| trial merge e99acb45, plain tier | **4787 passed, 0 failed**, 2458 ignored (one is my probe), 984 s = the floor in the commit |
+| trial merge e99acb45, db tier | **2262 passed, 0 failed**, 43 test binaries, `--no-fail-fast`, 8 threads, the command of `backend-tests.sh db` plus `--skip qa_probe_transactions` (my probe, not in the commit), one run of **8692 s** including the rebuild, EXIT 0, no leaked database. The dev's own run of this tree was killed at 9000 s after 1714 passed; the three failures it saw did not reproduce (the cut test and `s7d1` pass; the 64-caller `qa_s7b_adapter` test passed in the full run). **Floor for the merge commit: db 2262** (the commit says 2246: F-9). |
+
+### 6. Tests added (commit on `run8-pg2c5-qa`)
+
+* `vezha-adapter-postgres/tests/qa_pg2c5_reuse.rs` (3, plain): a quiet endpoint that completes the connect and answers a call; a call dropped under an unanswered statement leaves no connection and the next call dials a new one (3 rounds); a connection that went silent while idle is not handed out again.
+* `vezha-adapter-postgres/tests/qa_pg2c5_dial_url.rs` (1, plain): the URL shapes the guard keeps working (F-1 lists the ones it does not).
+* `vezha-backend/src/qa_pg2c5_tests.rs` (8, plain): the operator-key rule in both paths (agree on plain spellings; upper case refused by the driver; URL-encoded overridden; text of a key inside a value; `.NET` form; unix socket, host list and IPv6 literal parse) and the token scan of C-1.
+* `vezha-adapter-postgres/tests/qa_real_netfault.rs` (7, `#[ignore]`, `real_netfault`): in flight 2 s; in flight 4 to 9 s table; running statement 1 s and 7 s holes; idle pool connection; the statement the guard ended is `ConnectionLost` at the port; the kernel keepalive for the address family. By hand: `VEZHA_TEST_NETFAULT=1 VEZHA_TEST_DATABASE_ALLOW_REMOTE=1 VEZHA_TEST_DATABASE_URL=postgres://postgres@IPV4:5432/postgres cargo test -p vezha-adapter-postgres --test qa_real_netfault -- --ignored --test-threads 1 --nocapture` (an IPv6 URL for the other family; needs `iptables` or `ip6tables`, `ss` and `CAP_NET_ADMIN`).
+* `ci/baselines/test-floor.txt`: plain 4293 -> 4305.
+
+### 7. NOT verified
+
+A production binary against a production database and the hosted CI (owner rule); the kernel behaviour of F-2 on any kernel but WSL2 6.18.58 (the code path quoted is the mainline `tcp_keepalive_timer`, not read from this kernel's source; the measurements are); the suggested numbers of F-2; a Postgres behind a pooler that answers probes for a dead backend; `tcp_user_timeout` on a non-Linux host; the F-10 storm test on the base tree; the dev's `retry_*`, `sweep_always` and `sd_*` plants (not re-planted); the dev's own real-network tests over IPv6 (their helper is IPv4 only; mine run on both).
+
+### 8. Leftovers
+
+Removed: containers `qapg2c5-w` and `qapg2c5-pg` (with its anonymous volume), networks `qapg2c5-net` and `qapg2c5-net6`, image `qapg2c5-w:1`, the three cargo target directories (`cargo clean --target-dir`, 57 GiB, 2.3 GiB, 67 MiB) and my logs and the empty `/target/qapg2c5` on the volume `vezha165-target`; the container-local trees and `/tmp` went with the container. Nothing of mine remains in Docker. Not removable by me (the hook forbids it): nothing. Left on purpose: the worktree `.claude/worktrees/qapg2c5` and the branch `run8-pg2c5-qa` (the deliverable). Host disk free on `C:` 81 GB at the end (87 GB at the start: Docker Desktop's disk image grew with the build cache and does not shrink without a compaction that the rules forbid me to trigger).
