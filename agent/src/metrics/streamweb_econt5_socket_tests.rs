@@ -22,7 +22,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::time::timeout;
 
 use crate::process::docker::{
-    docker_logs_at, fetch_logs_since_for, log_command_inspects, log_reads_truncated, LOG_READ_MAX,
+    docker_logs_at, fetch_logs_since_for, inspect_container_for, log_command_inspects,
+    log_reads_truncated, tty_of_inspect, InspectUse, LOG_READ_MAX,
 };
 
 /// What the fake engine answers to the inspect of a container.
@@ -1124,4 +1125,46 @@ async fn the_refusal_names_what_the_stream_web_collector_does_with_the_container
         "{text}"
     );
     assert!(!text.contains("skipped"), "{text}");
+}
+
+// ---- PROBE against a REAL engine (ignored) -------------------------------------------------------------------------------
+
+/// PROBE (ignored: it needs the socket of a real engine and containers of its own): for each container id of
+/// `ECONT5_IDS` (comma separated) on the engine socket `ECONT5_SOCK`: the container's `Config.Tty` from its inspect, the
+/// poll's bytes (`fetch_logs_since_for` with the flag), the lines the collector reads with the flag and with the first
+/// byte alone, and the text of the log command. It prints one line per container and asserts only that the poll is not
+/// empty for a container that has output (the F-QA4-1 check on a real engine).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "probe: needs a real engine socket (ECONT5_SOCK) and containers (ECONT5_IDS)"]
+async fn e5_real_engine_probe() {
+    let sock = std::env::var("ECONT5_SOCK").expect("ECONT5_SOCK: the engine socket");
+    let ids = std::env::var("ECONT5_IDS").expect("ECONT5_IDS: container ids, comma separated");
+    for id in ids.split(',').filter(|i| !i.is_empty()) {
+        let inspect = inspect_container_for(&sock, id, InspectUse::StreamWeb)
+            .await
+            .ok();
+        let tty = inspect.as_ref().and_then(tty_of_inspect);
+        let raw = fetch_logs_since_for(&sock, id, 0, tty)
+            .await
+            .expect("the poll");
+        let with_flag = demux_docker_log_stream_for(&raw, tty);
+        let by_first_byte = demux_docker_log_stream_for(&raw, None);
+        let command = docker_logs_at(&sock, id, 1000).await.expect("the command");
+        let controls = command
+            .bytes()
+            .filter(|b| *b < 0x20 && !matches!(*b, b'\n' | b'\r' | b'\t' | 0x1b))
+            .count();
+        println!(
+            "PROBE {id}: Config.Tty {tty:?}, poll {} raw bytes, {} lines with the flag, {} by the first byte alone, command {} bytes, {controls} control bytes, starts {:?}",
+            raw.len(),
+            with_flag.len(),
+            by_first_byte.len(),
+            command.len(),
+            command.chars().take(30).collect::<String>()
+        );
+        assert!(
+            !raw.is_empty(),
+            "{id}: the poll got nothing from a container that has output"
+        );
+    }
 }
